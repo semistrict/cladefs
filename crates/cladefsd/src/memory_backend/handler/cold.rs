@@ -136,22 +136,76 @@ pub(super) struct ColdFaultDone {
     pub(super) result: Result<ColdOutcome, Error>,
 }
 
+/// Parameters for off-thread [`prepare_node_listing`].
+#[cfg(target_os = "linux")]
+pub(super) struct PrepareNodeListing {
+    pub(super) tenant: Arc<Tenant>,
+    pub(super) image: CellBlocks,
+    pub(super) range: Range<u64>,
+    pub(super) image_start: u64,
+    pub(super) pending_discards: Vec<Range<u64>>,
+    pub(super) record_reads: bool,
+    pub(super) allow_ahead: bool,
+}
+
+/// Parameters for committing prepared node listings via [`Vm::apply_nodes_listing`].
+#[cfg(target_os = "linux")]
+pub(super) struct ApplyListing {
+    pub(super) index: usize,
+    pub(super) nodes_placed: Vec<(u64, Placed)>,
+    pub(super) from_to: Range<u64>,
+    pub(super) wake: Range<u64>,
+    pub(super) listing: Listing,
+    pub(super) leases: Vec<PinnedLease>,
+    pub(super) admitted_at: Instant,
+    pub(super) allow_defer: bool,
+    pub(super) is_hot: bool,
+}
+
+/// Parameters for [`Vm::admit_or_defer_bring_in`].
+#[cfg(target_os = "linux")]
+pub(super) struct BringInRequest {
+    pub(super) index: usize,
+    pub(super) installs: Vec<(u64, u64)>,
+    pub(super) wake: Range<u64>,
+    pub(super) fetches: Vec<futures::future::BoxFuture<'static, cladefs_core::error::Result<bool>>>,
+    pub(super) admitted_at: Instant,
+    pub(super) allow_defer: bool,
+    pub(super) leases: Vec<PinnedLease>,
+}
+
+/// Parameters for [`Vm::admit_or_defer_prepare_node`].
+#[cfg(target_os = "linux")]
+pub(super) struct PrepareNodeRequest {
+    pub(super) fault: Option<(Fault, bool)>,
+    pub(super) index: usize,
+    pub(super) node: u64,
+    pub(super) range: Range<u64>,
+    pub(super) from_to: Range<u64>,
+    pub(super) wake: Range<u64>,
+    pub(super) node_bytes: u64,
+    pub(super) materialize_only: bool,
+    pub(super) admitted_at: Instant,
+}
+
 /// Prepares an unmapped image node off the `Vm::run` thread: pinned unlocked
 /// `BlockDevice::runs_async_pinned` (preventing concurrent flushes from freeing extents before
 /// `extent_for_list` / `place` / `bring_in` complete), discard overlay, `OpenCell::extent_for_list`,
 /// `CachedExtent::place`, and concurrent `bring_in` for all missing parts (board 15558, review 380
 /// #2297, review 389 #2352, #2353, #2355). Returns `(listing, tree_epoch)`.
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_node_listing(
-    tenant: Arc<Tenant>,
-    image: CellBlocks,
-    range: Range<u64>,
-    image_start: u64,
-    pending_discards: Vec<Range<u64>>,
-    record_reads: bool,
-    allow_ahead: bool,
+    req: PrepareNodeListing,
 ) -> Result<(Listing, u64, PinnedLease), Error> {
+    let PrepareNodeListing {
+        tenant,
+        image,
+        range,
+        image_start,
+        pending_discards,
+        record_reads,
+        allow_ahead,
+    } = req;
     let ps = page_size();
     let began = record_reads.then(Instant::now);
     let (runs, tree_epoch, lease) = image
@@ -300,11 +354,10 @@ pub(super) async fn read_image_bytes_async(
 ) -> Result<(Vec<u8>, u64), Error> {
     let len = (range.end - range.start) as usize;
     let mut bytes = vec![0u8; len];
-    let (runs, tree_epoch, lease) = image
-        .blocks()
-        .runs_async_pinned(range.start, range.end - range.start)
-        .await
-        .map_err(|err| Error::Storage(err.context(format!("reading image runs at {:#x}", range.start))))?;
+    let (runs, tree_epoch, lease) =
+        image.blocks().runs_async_pinned(range.start, range.end - range.start).await.map_err(
+            |err| Error::Storage(err.context(format!("reading image runs at {:#x}", range.start))),
+        )?;
     let _lease = PinnedLease::new(lease, image.cell().clone());
     let cell = image.cell();
     for (raw_run, raw_contents) in runs {
@@ -441,10 +494,10 @@ impl Vm {
     /// #2324, review 393 #2372).
     #[cfg(target_os = "linux")]
     pub(super) fn existing_cover_range(&self, index: usize, address: u64) -> Option<Range<u64>> {
-        if let Some(p) = self.inflight_faults.values().find(|p| p.covers(index, address)) {
+        if let Some(p) = self.cold.inflight.values().find(|p| p.covers(index, address)) {
             return Some(p.wake.clone());
         }
-        self.deferred_cold_faults.iter().find(|d| d.wake.contains(&address)).map(|d| d.wake.clone())
+        self.cold.deferred.iter().find(|d| d.wake.contains(&address)).map(|d| d.wake.clone())
     }
 
     /// Wakes every sub-range of `original` not covered by `covered` (zero syscalls when `covered`
@@ -513,8 +566,9 @@ impl Vm {
                         )));
                     }
                     Err(err) => {
-                        return Err(err
-                            .with_context(format!("disk commit worker failed before {context}")));
+                        return Err(
+                            err.with_context(format!("disk commit worker failed before {context}"))
+                        );
                     }
                 }
             }
@@ -656,13 +710,14 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn has_pending_fault_overlapping(&self, index: usize, wake: &Range<u64>) -> bool {
         if self
-            .inflight_faults
+            .cold
+            .inflight
             .values()
             .any(|p| p.index == index && p.wake.start < wake.end && wake.start < p.wake.end)
         {
             return true;
         }
-        self.deferred_cold_faults.iter().any(|d| d.wake.start < wake.end && wake.start < d.wake.end)
+        self.cold.deferred.iter().any(|d| d.wake.start < wake.end && wake.start < d.wake.end)
     }
 
     /// Maps an unmapped image node synchronously if every tree leaf, extent, and cache part is
@@ -717,17 +772,17 @@ impl Vm {
                 drop(listing);
                 drop(lease);
                 let observed = observe_single(self);
-                return self.admit_or_defer_prepare_node(
-                    Some((fault, observed)),
+                return self.admit_or_defer_prepare_node(PrepareNodeRequest {
+                    fault: Some((fault, observed)),
                     index,
                     node,
-                    start..end,
-                    from..to,
+                    range: start..end,
+                    from_to: from..to,
                     wake,
                     node_bytes,
-                    false,
+                    materialize_only: false,
                     admitted_at,
-                );
+                });
             }
             let mut steps = self.lay_out(index, &listing.entries);
             if self.mappings(windows) > budget {
@@ -736,17 +791,17 @@ impl Vm {
                 drop(lease);
                 let observed = observe_single(self);
                 if self.regions[index].disk().is_some() {
-                    return self.admit_or_defer_prepare_node(
-                        Some((fault, observed)),
+                    return self.admit_or_defer_prepare_node(PrepareNodeRequest {
+                        fault: Some((fault, observed)),
                         index,
                         node,
-                        start..end,
-                        from..to,
+                        range: start..end,
+                        from_to: from..to,
                         wake,
                         node_bytes,
-                        true,
+                        materialize_only: true,
                         admitted_at,
-                    );
+                    });
                 }
                 // Fence all in-flight cold preparations before `map_node` -> `rewrite()` mutates
                 // the shared guest-RAM `BlockDevice` root (review 387 finding 2333).
@@ -838,59 +893,31 @@ impl Vm {
             if !lookahead_observed && self.regions[index].disk().is_some() {
                 self.maybe_spawn_disk_lookahead_range(index, node, batch_last, node_bytes);
             }
-            return self.apply_nodes_listing(
+            return self.apply_nodes_listing(ApplyListing {
                 index,
                 nodes_placed,
-                from..batch_to,
-                host(start)..host(batch_end),
+                from_to: from..batch_to,
+                wake: host(start)..host(batch_end),
                 listing,
                 leases,
                 admitted_at,
-                true,
-                true,
-            );
+                allow_defer: true,
+                is_hot: true,
+            });
         }
 
         let observed = observe_single(self);
-        self.admit_or_defer_prepare_node(
-            Some((fault, observed)),
+        self.admit_or_defer_prepare_node(PrepareNodeRequest {
+            fault: Some((fault, observed)),
             index,
             node,
-            start..end,
-            from..to,
+            range: start..end,
+            from_to: from..to,
             wake,
             node_bytes,
-            false,
+            materialize_only: false,
             admitted_at,
-        )
-    }
-
-    /// Commits a prepared single-node `Listing` via [`Self::apply_nodes_listing`].
-    #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_node_listing(
-        &mut self,
-        index: usize,
-        node: u64,
-        from_to: Range<u64>,
-        wake: Range<u64>,
-        mut listing: Listing,
-        lease: PinnedLease,
-        admitted_at: Instant,
-        allow_defer: bool,
-    ) -> Result<FaultOutcome, Error> {
-        let placed = std::mem::take(&mut listing.placed);
-        self.apply_nodes_listing(
-            index,
-            vec![(node, placed)],
-            from_to,
-            wake,
-            listing,
-            vec![lease],
-            admitted_at,
-            allow_defer,
-            false,
-        )
+        })
     }
 
     /// Commits one or more contiguous prepared node `Listing`s (`send_map`, `pieces`, `nodes`,
@@ -900,19 +927,18 @@ impl Vm {
     /// compaction; review 380 #2298, review 389 #2351, review 395 #2399/#2401/#2402, review 396
     /// #2408/#2410/#2411, board 15654).
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_nodes_listing(
-        &mut self,
-        index: usize,
-        nodes_placed: Vec<(u64, Placed)>,
-        from_to: Range<u64>,
-        wake: Range<u64>,
-        listing: Listing,
-        leases: Vec<PinnedLease>,
-        admitted_at: Instant,
-        allow_defer: bool,
-        is_hot: bool,
-    ) -> Result<FaultOutcome, Error> {
+    pub(super) fn apply_nodes_listing(&mut self, req: ApplyListing) -> Result<FaultOutcome, Error> {
+        let ApplyListing {
+            index,
+            nodes_placed,
+            from_to,
+            wake,
+            listing,
+            leases,
+            admitted_at,
+            allow_defer,
+            is_hot,
+        } = req;
         let Listing { entries, fds, pieces, .. } = listing;
         let first_node = nodes_placed.first().map_or(0, |(n, _)| *n);
         let node_count = nodes_placed.len() as u64;
@@ -1039,15 +1065,15 @@ impl Vm {
                 }
                 if !fetches.is_empty() {
                     if allow_defer {
-                        return self.admit_or_defer_bring_in(
+                        return self.admit_or_defer_bring_in(BringInRequest {
                             index,
-                            remaining,
+                            installs: remaining,
                             wake,
                             fetches,
                             admitted_at,
-                            true,
+                            allow_defer: true,
                             leases,
-                        );
+                        });
                     }
                     // Called from `finish_cold_fault` or `Vm::run` replay when
                     // `inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS`.
@@ -1077,20 +1103,20 @@ impl Vm {
         wake: &Range<u64>,
         admitted_at: Instant,
     ) -> Result<FaultOutcome, Error> {
-        if self.inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS {
+        if self.cold.inflight.len() < MAX_INFLIGHT_COLD_FAULTS {
             return Ok(FaultOutcome::Resolved(None));
         }
         if let Some(work) = defer_work
-            && self.deferred_cold_faults.len() < MAX_DEFERRED_COLD_FAULTS
+            && self.cold.deferred.len() < MAX_DEFERRED_COLD_FAULTS
         {
-            self.deferred_cold_faults.push_back(DeferredColdFault {
+            self.cold.deferred.push_back(DeferredColdFault {
                 wake: wake.clone(),
                 admitted_at,
                 work,
             });
             return Ok(FaultOutcome::Pending(wake.clone()));
         }
-        while self.inflight_faults.len() >= MAX_INFLIGHT_COLD_FAULTS {
+        while self.cold.inflight.len() >= MAX_INFLIGHT_COLD_FAULTS {
             if !self.wait_one_cold_fault()? {
                 return Ok(FaultOutcome::Disconnected);
             }
@@ -1148,14 +1174,14 @@ impl Vm {
             }
         }
 
-        let id = self.next_cold_id;
-        self.next_cold_id = self.next_cold_id.wrapping_add(1).max(1);
+        let id = self.cold.next_id;
+        self.cold.next_id = self.cold.next_id.wrapping_add(1).max(1);
         crate::metrics::inc_uffd_faults_in_flight();
         let guard = ColdFaultGuard {
             id,
-            tx: self.cold_done_tx.clone(),
-            bell: self.bell.clone(),
-            cancelled: Arc::clone(&self.cold_cancelled),
+            tx: self.cold.done_tx.clone(),
+            bell: self.window_dispatch.bell.clone(),
+            cancelled: Arc::clone(&self.cold.cancelled),
             sent: false,
         };
         // A cancelled cold fault can own the last version pin. Keep drain
@@ -1166,36 +1192,30 @@ impl Vm {
             let result = task_fn().await;
             guard.send(result);
         });
-        self.inflight_faults
-            .insert(id, PendingColdFault { index, wake, work, admitted_at, handle });
+        self.cold.inflight.insert(id, PendingColdFault { index, wake, work, admitted_at, handle });
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn admit_or_defer_bring_in(
         &mut self,
-        index: usize,
-        installs: Vec<(u64, u64)>,
-        wake: Range<u64>,
-        fetches: Vec<futures::future::BoxFuture<'static, cladefs_core::error::Result<bool>>>,
-        admitted_at: Instant,
-        allow_defer: bool,
-        leases: Vec<PinnedLease>,
+        req: BringInRequest,
     ) -> Result<FaultOutcome, Error> {
-        if self.inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS {
+        let BringInRequest { index, installs, wake, fetches, admitted_at, allow_defer, leases } =
+            req;
+        if self.cold.inflight.len() < MAX_INFLIGHT_COLD_FAULTS {
             let pending_wake = wake.clone();
             self.spawn_cold_bring_in(index, installs, wake, fetches, admitted_at, leases);
             return Ok(FaultOutcome::Pending(pending_wake));
         }
-        if allow_defer && self.deferred_cold_faults.len() < MAX_DEFERRED_COLD_FAULTS {
-            self.deferred_cold_faults.push_back(DeferredColdFault {
+        if allow_defer && self.cold.deferred.len() < MAX_DEFERRED_COLD_FAULTS {
+            self.cold.deferred.push_back(DeferredColdFault {
                 wake: wake.clone(),
                 admitted_at,
                 work: DeferredWork::BringIn { index, installs, leases },
             });
             return Ok(FaultOutcome::Pending(wake));
         }
-        while self.inflight_faults.len() >= MAX_INFLIGHT_COLD_FAULTS {
+        while self.cold.inflight.len() >= MAX_INFLIGHT_COLD_FAULTS {
             if !self.wait_one_cold_fault()? {
                 return Ok(FaultOutcome::Disconnected);
             }
@@ -1236,19 +1256,21 @@ impl Vm {
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn admit_or_defer_prepare_node(
         &mut self,
-        fault: Option<(Fault, bool)>,
-        index: usize,
-        node: u64,
-        range: Range<u64>,
-        from_to: Range<u64>,
-        wake: Range<u64>,
-        node_bytes: u64,
-        materialize_only: bool,
-        admitted_at: Instant,
+        req: PrepareNodeRequest,
     ) -> Result<FaultOutcome, Error> {
+        let PrepareNodeRequest {
+            fault,
+            index,
+            node,
+            range,
+            from_to,
+            wake,
+            node_bytes,
+            materialize_only,
+            admitted_at,
+        } = req;
         let defer = fault
             .map(|(fault, lookahead_observed)| DeferredWork::Fault { fault, lookahead_observed });
         match self.ensure_cold_slot_or_defer(defer, &wake, admitted_at)? {
@@ -1283,15 +1305,15 @@ impl Vm {
                             read_image_bytes_async(image, task_range, pending_discards).await?;
                         return Ok(ColdOutcome::PreparedMaterialized { bytes, tree_epoch });
                     }
-                    let (listing, tree_epoch, lease) = prepare_node_listing(
+                    let (listing, tree_epoch, lease) = prepare_node_listing(PrepareNodeListing {
                         tenant,
                         image,
-                        task_range,
+                        range: task_range,
                         image_start,
                         pending_discards,
                         record_reads,
                         allow_ahead,
-                    )
+                    })
                     .await?;
                     Ok(ColdOutcome::PreparedListing { listing, tree_epoch, lease })
                 })
@@ -1377,8 +1399,8 @@ impl Vm {
         &mut self,
         done: ColdFaultDone,
     ) -> Result<ColdFinishOutcome, Error> {
-        let Some(pending) = self.inflight_faults.remove(&done.id) else {
-            return Ok(if self.cold_cancelled.load(Ordering::Acquire) {
+        let Some(pending) = self.cold.inflight.remove(&done.id) else {
+            return Ok(if self.cold.cancelled.load(Ordering::Acquire) {
                 ColdFinishOutcome::Disconnected
             } else {
                 ColdFinishOutcome::Done
@@ -1492,17 +1514,17 @@ impl Vm {
                 {
                     drop(listing);
                     drop(lease);
-                    return match self.admit_or_defer_prepare_node(
-                        None,
+                    return match self.admit_or_defer_prepare_node(PrepareNodeRequest {
+                        fault: None,
                         index,
                         node,
                         range,
                         from_to,
-                        pending.wake,
+                        wake: pending.wake,
                         node_bytes,
-                        false,
-                        pending.admitted_at,
-                    )? {
+                        materialize_only: false,
+                        admitted_at: pending.admitted_at,
+                    })? {
                         FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
                         _ => Ok(ColdFinishOutcome::Requeued),
                     };
@@ -1515,17 +1537,17 @@ impl Vm {
                     drop(listing);
                     drop(lease);
                     if self.regions[index].disk().is_some() {
-                        return match self.admit_or_defer_prepare_node(
-                            None,
+                        return match self.admit_or_defer_prepare_node(PrepareNodeRequest {
+                            fault: None,
                             index,
                             node,
                             range,
                             from_to,
-                            pending.wake,
+                            wake: pending.wake,
                             node_bytes,
-                            true,
-                            pending.admitted_at,
-                        )? {
+                            materialize_only: true,
+                            admitted_at: pending.admitted_at,
+                        })? {
                             FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
                             _ => Ok(ColdFinishOutcome::Requeued),
                         };
@@ -1543,19 +1565,22 @@ impl Vm {
                     return Ok(ColdFinishOutcome::Done);
                 }
                 drop(steps);
-                // Keep `lease` alive through `apply_node_listing` (`send_map` + install + any
+                // Keep `lease` alive through `apply_nodes_listing` (`send_map` + install + any
                 // requeued `BringIn`) without ever remapping after publication (review 395 #2399,
                 // review 396 #2408).
-                match self.apply_node_listing(
+                let mut listing = listing;
+                let placed = std::mem::take(&mut listing.placed);
+                match self.apply_nodes_listing(ApplyListing {
                     index,
-                    node,
+                    nodes_placed: vec![(node, placed)],
                     from_to,
-                    pending.wake,
+                    wake: pending.wake,
                     listing,
-                    lease,
-                    pending.admitted_at,
-                    false,
-                )? {
+                    leases: vec![lease],
+                    admitted_at: pending.admitted_at,
+                    allow_defer: false,
+                    is_hot: false,
+                })? {
                     FaultOutcome::Resolved(_) => Ok(ColdFinishOutcome::Done),
                     FaultOutcome::Pending(_) | FaultOutcome::Coalesced(_) => {
                         Ok(ColdFinishOutcome::Requeued)
@@ -1579,17 +1604,17 @@ impl Vm {
                 self.check_image_healthy(index, &format!("materializing node {node}"))?;
                 let blocks = self.image_of(index).0;
                 if tree_epoch != blocks.tree_epoch() {
-                    return match self.admit_or_defer_prepare_node(
-                        None,
+                    return match self.admit_or_defer_prepare_node(PrepareNodeRequest {
+                        fault: None,
                         index,
                         node,
                         range,
                         from_to,
-                        pending.wake,
+                        wake: pending.wake,
                         node_bytes,
-                        true,
-                        pending.admitted_at,
-                    )? {
+                        materialize_only: true,
+                        admitted_at: pending.admitted_at,
+                    })? {
                         FaultOutcome::Disconnected => Ok(ColdFinishOutcome::Disconnected),
                         _ => Ok(ColdFinishOutcome::Requeued),
                     };
@@ -1646,7 +1671,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn drain_ready_cold_faults(&mut self) -> Result<bool, Error> {
         let mut drained = false;
-        while let Ok(done) = self.cold_done_rx.try_recv() {
+        while let Ok(done) = self.cold.done_rx.try_recv() {
             let outcome = self.finish_cold_fault(done)?;
             drained = true;
             if outcome == ColdFinishOutcome::Disconnected {
@@ -1666,13 +1691,13 @@ impl Vm {
             if crate::drain::draining(self.tenant.daemon()) {
                 return Err(Error::cancelled("the daemon drains"));
             }
-            if let Ok(done) = self.cold_done_rx.try_recv() {
+            if let Ok(done) = self.cold.done_rx.try_recv() {
                 return Ok(self.finish_cold_fault(done)? != ColdFinishOutcome::Disconnected);
             }
-            if self.gone.load(Ordering::Acquire) || self.cold_cancelled.load(Ordering::Acquire) {
+            if self.gone.load(Ordering::Acquire) || self.cold.cancelled.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            match self.cold_done_rx.recv_timeout(Duration::from_millis(50)) {
+            match self.cold.done_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(done) => {
                     return Ok(self.finish_cold_fault(done)? != ColdFinishOutcome::Disconnected);
                 }
@@ -1750,24 +1775,24 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn drain_inflight_faults(&mut self) -> Result<bool, Error> {
         bucket_cell::buggify::maybe_yield_sync("mem::drain_inflight_faults");
-        if self.gone.load(Ordering::Acquire) || self.cold_cancelled.load(Ordering::Acquire) {
+        if self.gone.load(Ordering::Acquire) || self.cold.cancelled.load(Ordering::Acquire) {
             self.abort_remaining_cold_faults();
             return Ok(false);
         }
-        while !self.inflight_faults.is_empty() {
+        while !self.cold.inflight.is_empty() {
             if !self.wait_one_cold_fault()? {
                 self.abort_remaining_cold_faults();
                 return Ok(false);
             }
         }
-        while let Some(deferred) = self.deferred_cold_faults.pop_front() {
-            if self.gone.load(Ordering::Acquire) || self.cold_cancelled.load(Ordering::Acquire) {
+        while let Some(deferred) = self.cold.deferred.pop_front() {
+            if self.gone.load(Ordering::Acquire) || self.cold.cancelled.load(Ordering::Acquire) {
                 self.abort_remaining_cold_faults();
                 return Ok(false);
             }
             self.resolve_deferred_cold_fault_sync(deferred)?;
         }
-        if self.gone.load(Ordering::Acquire) || self.cold_cancelled.load(Ordering::Acquire) {
+        if self.gone.load(Ordering::Acquire) || self.cold.cancelled.load(Ordering::Acquire) {
             self.abort_remaining_cold_faults();
             return Ok(false);
         }
@@ -1776,15 +1801,15 @@ impl Vm {
 
     #[cfg(target_os = "linux")]
     pub(super) fn abort_remaining_cold_faults(&mut self) {
-        self.cold_cancelled.store(true, Ordering::Release);
-        if !self.inflight_faults.is_empty() {
-            let count = self.inflight_faults.len() as u64;
-            for (_, pending) in self.inflight_faults.drain() {
+        self.cold.cancelled.store(true, Ordering::Release);
+        if !self.cold.inflight.is_empty() {
+            let count = self.cold.inflight.len() as u64;
+            for (_, pending) in self.cold.inflight.drain() {
                 pending.handle.abort();
             }
             crate::metrics::dec_uffd_faults_in_flight(count);
         }
-        self.deferred_cold_faults.clear();
+        self.cold.deferred.clear();
     }
 
     /// Aborts every in-flight cold fault task, awaits their cancellation so held `CellBlocks` /
@@ -1793,11 +1818,11 @@ impl Vm {
     /// 462 #2946).
     #[cfg(target_os = "linux")]
     pub(super) fn abort_and_drain_cold_faults(&mut self) {
-        self.cold_cancelled.store(true, Ordering::Release);
+        self.cold.cancelled.store(true, Ordering::Release);
         let mut handles = Vec::new();
-        if !self.inflight_faults.is_empty() {
-            let count = self.inflight_faults.len() as u64;
-            for (_, pending) in self.inflight_faults.drain() {
+        if !self.cold.inflight.is_empty() {
+            let count = self.cold.inflight.len() as u64;
+            for (_, pending) in self.cold.inflight.drain() {
                 pending.handle.abort();
                 handles.push(pending.handle);
             }
@@ -1812,18 +1837,14 @@ impl Vm {
                 }
             });
         }
-        while self.cold_done_rx.try_recv().is_ok() {}
-        self.deferred_cold_faults.clear();
+        while self.cold.done_rx.try_recv().is_ok() {}
+        self.cold.deferred.clear();
     }
 
     /// Brings in every distinct part spanned by `ranges` in region `index` concurrently so
     /// multi-extent and multi-part nodes read from local disk cache, peers, or object storage in
     /// parallel rather than serially page-by-page (board 15486).
-    pub(super) fn prefetch_pieces(
-        &self,
-        index: usize,
-        ranges: &[(u64, u64)],
-    ) -> Result<(), Error> {
+    pub(super) fn prefetch_pieces(&self, index: usize, ranges: &[(u64, u64)]) -> Result<(), Error> {
         #[cfg(target_os = "linux")]
         if matches!(self.filling, Filling::Closed) {
             return Ok(());

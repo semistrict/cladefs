@@ -525,7 +525,7 @@ impl Vm {
             self.next_disk_id = self.next_disk_id.wrapping_add(1).max(1);
             id
         };
-        let private_budget_pages = self.disk_private_bytes / ps;
+        let private_budget_pages = self.reclaim.disk_private_bytes / ps;
         #[cfg(target_os = "linux")]
         let monitor = Arc::new(disk_metrics::Monitor {
             vm: self._live_guard.as_ref().expect("registered before attach").id,
@@ -610,7 +610,7 @@ impl Vm {
         bucket_cell::buggify::probe("fdisk_resize");
         #[cfg(target_os = "linux")]
         {
-            if self.active_reclaim.as_ref().is_some_and(|a| a.index == index) {
+            if self.reclaim.active.as_ref().is_some_and(|a| a.index == index) {
                 self.settle_active_reclaim()?;
             }
             self.pause_commit_queue(index)?;
@@ -619,7 +619,7 @@ impl Vm {
                 return Ok(Err(Errno::EIO));
             }
             self.drain_disk(index)?;
-            debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
+            debug_assert!(self.cold.inflight.is_empty() && self.cold.deferred.is_empty());
             if let Some(disk) = self.regions[index].disk_mut() {
                 disk.cancel_and_reset_lookahead();
             }
@@ -847,10 +847,8 @@ impl Vm {
                     runs.iter().map(|r| r.end - r.start).fold(0u64, u64::saturating_add);
                 let elapsed = if total_claimed > LARGE_DIRTY_CLAIM_BYTES {
                     let t0 = Instant::now();
-                    let pagemap = self
-                        .guest
-                        .private_pages()
-                        .map_err(|err| Error::io("its pagemap", err))?;
+                    let pagemap =
+                        self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
                     let mut filtered: Vec<Range<u64>> = Vec::new();
                     for r in runs.drain(..) {
                         let found = pagemap
@@ -1174,7 +1172,7 @@ impl Vm {
             }
         };
         if eager_reclaim {
-            if self.active_reclaim.is_some() {
+            if self.reclaim.active.is_some() {
                 self.settle_active_reclaim()?;
             }
             self.reclaim_disk_private_sync(index)?;
@@ -1252,7 +1250,7 @@ impl Vm {
                 // with EFAULT instead of deadlocking (review 1511 #6407, review 1513 #6419).
                 self.close_uffd_on_dead_peer();
             } else {
-                while let Some(fault) = self.pending_faults.pop_front() {
+                while let Some(fault) = self.window_dispatch.pending_faults.pop_front() {
                     self.fault_sync(fault)?;
                 }
             }
@@ -1301,7 +1299,7 @@ impl Vm {
                 bell.wait(100).map_err(|err| Error::io("waiting for disk drain", err))?;
                 return Ok(());
             }
-            while let Some(fault) = self.pending_faults.pop_front() {
+            while let Some(fault) = self.window_dispatch.pending_faults.pop_front() {
                 self.fault_sync(fault)?;
             }
             match self.uffd().next(100, Some(bell.fd())) {
@@ -1504,7 +1502,7 @@ impl Vm {
         // discard in `BlockDevice`.
         #[cfg(target_os = "linux")]
         {
-            if self.active_reclaim.as_ref().is_some_and(|a| a.index == index) {
+            if self.reclaim.active.as_ref().is_some_and(|a| a.index == index) {
                 self.settle_active_reclaim()?;
             }
             self.pause_commit_queue(index)?;
@@ -1513,7 +1511,7 @@ impl Vm {
                 return Ok(Err(Errno::EIO));
             }
             self.drain_disk(index)?;
-            debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
+            debug_assert!(self.cold.inflight.is_empty() && self.cold.deferred.is_empty());
             if let Some(disk) = self.regions[index].disk_mut() {
                 disk.cancel_and_reset_lookahead();
             }
@@ -1735,9 +1733,9 @@ impl Vm {
             }
             let len = (end - start) as usize;
             let mut bytes = vec![0u8; len];
-            let read = blocks
-                .read(start, &mut bytes)
-                .map_err(|err| Error::Storage(err.context(format!("reading disk node at {start:#x}"))))?;
+            let read = blocks.read(start, &mut bytes).map_err(|err| {
+                Error::Storage(err.context(format!("reading disk node at {start:#x}")))
+            })?;
             if read != len {
                 return Err(Error::internal(format!(
                     "{read} bytes of disk node at {start:#x}, of {len}"
@@ -1797,7 +1795,7 @@ impl Vm {
 
         // Drop stale pre-`mremap` WP faults and wake any vCPUs sleeping in `fault_wqh` on the
         // replaced ranges so they retry on the new `Entry::Lazy` VMA.
-        self.pending_faults.retain(|fault| {
+        self.window_dispatch.pending_faults.retain(|fault| {
             if !fault.wp {
                 return true;
             }
@@ -1841,7 +1839,7 @@ impl Vm {
         #[cfg(target_os = "linux")]
         let mut peer_exited = {
             let mut discarded_dead_peer = false;
-            if self.active_reclaim.as_ref().is_some_and(|a| a.index == index) {
+            if self.reclaim.active.as_ref().is_some_and(|a| a.index == index) {
                 if self.peer.has_exited() {
                     self.discard_active_reclaim_on_dead_peer();
                     discarded_dead_peer = true;
@@ -1860,7 +1858,7 @@ impl Vm {
                 }
                 RevokeOutcome::PeerExited => true,
                 RevokeOutcome::Clean => {
-                    if self.vq_broken.load(Ordering::Acquire) {
+                    if self.commit_vq.broken.load(Ordering::Acquire) {
                         return Err(Error::internal("commit queue revocation failed"));
                     }
                     discarded_dead_peer || self.peer.has_exited()
@@ -1914,7 +1912,7 @@ impl Vm {
             if peer_exited {
                 // Clear stale queued guest faults and drain the local flush worker without
                 // servicing UFFD against a dead process (review 461 #2942).
-                self.pending_faults.clear();
+                self.window_dispatch.pending_faults.clear();
                 self.drain_disk_no_uffd(index)?;
             } else if let Err(err) = self.drain_disk(index) {
                 // If the peer exited mid-flush while `drain_disk` serviced UFFD faults, drop
@@ -1924,13 +1922,13 @@ impl Vm {
                 if self.peer.has_exited() {
                     peer_exited = true;
                     self.gone.store(true, Ordering::Release);
-                    self.pending_faults.clear();
+                    self.window_dispatch.pending_faults.clear();
                     self.drain_disk_no_uffd(index)?;
                 } else {
                     return Err(err);
                 }
             }
-            debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
+            debug_assert!(self.cold.inflight.is_empty() && self.cold.deferred.is_empty());
             // Nothing here reads the window's pages to judge them. A detach is the VM process
             // hanging up its cell, which this can't tell apart: a paused VM's `release_cell` for a
             // migration, whose window stays mapped, or its VMM tearing down, which unmaps or
@@ -1982,7 +1980,9 @@ impl Vm {
         #[cfg(target_os = "linux")]
         {
             let base = self.regions[index].described.base_host_virt_addr;
-            self.pending_faults.retain(|fault| !(base..base + window_len).contains(&fault.address));
+            self.window_dispatch
+                .pending_faults
+                .retain(|fault| !(base..base + window_len).contains(&fault.address));
             if !peer_exited
                 && window_len > 0
                 && let Filling::Faults(uffd) = &self.filling

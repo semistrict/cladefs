@@ -200,12 +200,15 @@ pub(super) fn verify_disk_dax_incremental(
                     if committed_buf.len() < len {
                         committed_buf.resize(len, 0);
                     }
-                    guest
-                        .read(base + off, &mut live_buf[..len])
-                        .map_err(|err| Error::io(format!("reading live DAX window at {off:#x}"), err))?;
-                    let read = blocks.read_no_fill(off, &mut committed_buf[..len]).map_err(|err| {
-                        Error::Storage(err.context(format!("reading committed disk at {off:#x}")))
+                    guest.read(base + off, &mut live_buf[..len]).map_err(|err| {
+                        Error::io(format!("reading live DAX window at {off:#x}"), err)
                     })?;
+                    let read =
+                        blocks.read_no_fill(off, &mut committed_buf[..len]).map_err(|err| {
+                            Error::Storage(
+                                err.context(format!("reading committed disk at {off:#x}")),
+                            )
+                        })?;
                     if read != len {
                         return Err(Error::internal(format!(
                             "short committed disk read ({read} of {len} bytes) at {off:#x} \
@@ -253,13 +256,13 @@ impl Vm {
         };
         // Settle active reclaim only when it targets this disk (matching `discard_disk`) so
         // replaying a parked verification never drains unrelated later deferred operations.
-        if self.active_reclaim.as_ref().is_some_and(|a| a.index == index) {
+        if self.reclaim.active.as_ref().is_some_and(|a| a.index == index) {
             self.settle_active_reclaim()?;
         }
         // Complete commit-VQ fence: pause the fast path, then drain any in-flight `pending_slow`
         // request, the full avail ring, and pending Fast WAL durability completions in one step
         // so no racing fast-path or slow-path commit can remain outstanding during the scan.
-        let paused = self.commit_queues.iter().any(|q| q.region_index == index);
+        let paused = self.commit_vq.queues.iter().any(|q| q.region_index == index);
         if let Err(err) = self.pause_and_drain_commit_queue(index) {
             log::error!(
                 "cladefsd: DAX VERIFY ERROR draining commit queue on device {device}: {err}"
@@ -282,27 +285,32 @@ impl Vm {
         &mut self,
         region_index: usize,
     ) -> Result<(), Error> {
-        let Some(q_idx) = self.commit_queues.iter().position(|q| q.region_index == region_index)
+        let Some(q_idx) = self.commit_vq.queues.iter().position(|q| q.region_index == region_index)
         else {
             return Ok(());
         };
         {
-            let mut fp =
-                self.commit_queues[q_idx].fast_path.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut fp = self.commit_vq.queues[q_idx]
+                .fast_path
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             fp.pause();
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let reply_bell = self.commit_queues[q_idx].reply_bell.clone();
-        if self.commit_queues[q_idx].ctrl_tx.send(VqWorkerCtrl::Drain { reply: reply_tx }).is_err()
+        let reply_bell = self.commit_vq.queues[q_idx].reply_bell.clone();
+        if self.commit_vq.queues[q_idx]
+            .ctrl_tx
+            .send(VqWorkerCtrl::Drain { reply: reply_tx })
+            .is_err()
         {
             return Err(Error::internal("commit virtqueue worker is no longer running"));
         }
-        self.commit_queues[q_idx].ctrl_bell.ring();
+        self.commit_vq.queues[q_idx].ctrl_bell.ring();
         let deadline = Instant::now() + ANSWER;
         match self.wait_for_vq_reply(&reply_rx, &reply_bell, deadline, true) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) | Err(err) => {
-                self.vq_broken.store(true, Ordering::Release);
+                self.commit_vq.broken.store(true, Ordering::Release);
                 Err(err)
             }
         }

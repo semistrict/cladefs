@@ -124,7 +124,7 @@ impl Vm {
         // Never wait for speculative network I/O in the fault loop. The
         // bell wakes an idle guest, so even a paused target drains cold RAM.
         while let Some(read) = incoming.background() {
-            let bell = self.bell.clone();
+            let bell = self.window_dispatch.bell.clone();
             self.runtime.spawn(async move {
                 if read.await {
                     bell.ring();

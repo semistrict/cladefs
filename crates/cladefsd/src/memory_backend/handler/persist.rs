@@ -22,7 +22,9 @@ pub(super) fn rollback_persist(blocks: &BlockDevice, error: &Error) -> Result<()
         return Ok(());
     }
     blocks.abort_staged().map_err(|abort| {
-        Error::Storage(abort.context(format!("persist failed: {error}, rolling back staged memory")))
+        Error::Storage(
+            abort.context(format!("persist failed: {error}, rolling back staged memory")),
+        )
     })
 }
 
@@ -136,7 +138,7 @@ impl Vm {
         // read disk `BlockDevice`s.
         #[cfg(target_os = "linux")]
         let paused_regions: Vec<usize> =
-            self.commit_queues.iter().map(|q| q.region_index).collect();
+            self.commit_vq.queues.iter().map(|q| q.region_index).collect();
         #[cfg(target_os = "linux")]
         {
             self.settle_active_reclaim()?;
@@ -185,8 +187,9 @@ impl Vm {
                     let woken = self.map_node(index, node)?;
                     #[cfg(target_os = "linux")]
                     if let Filling::Faults(uffd) = &self.filling {
-                        uffd.wake(woken.start, woken.end - woken.start)
-                            .map_err(|err| Error::io(format!("waking persisted node {node}"), err))?;
+                        uffd.wake(woken.start, woken.end - woken.start).map_err(|err| {
+                            Error::io(format!("waking persisted node {node}"), err)
+                        })?;
                     }
                     #[cfg(not(target_os = "linux"))]
                     let _ = woken;
@@ -289,8 +292,9 @@ impl Vm {
                 let already_materialized =
                     materialized_nodes.iter().any(|&(idx, n, _)| idx == index && n == node);
                 if disk.is_lazy(offset) && !already_materialized {
-                    uffd.wake(address, ps)
-                        .map_err(|err| Error::io(format!("waking stale wp fault at {address:#x}"), err))?;
+                    uffd.wake(address, ps).map_err(|err| {
+                        Error::io(format!("waking stale wp fault at {address:#x}"), err)
+                    })?;
                     return Ok(false);
                 }
                 disk_dirty.push((index, offset, node));
@@ -312,7 +316,18 @@ impl Vm {
         };
         if has_piece {
             self.check_image_healthy(index, "installing persist fault pages")?;
-            let stale = self.install_inner(uffd, index, offset, ps, true, true, false, of_image)?;
+            let stale = self.install_inner(
+                uffd,
+                index,
+                offset,
+                ps,
+                InstallOptions {
+                    refetch: RefetchPolicy::SyncRefetch,
+                    wake: WakePolicy::DontWake,
+                    write_protect: false,
+                    stale_fallback: of_image,
+                },
+            )?;
             if stale.is_none() {
                 self.check_image_healthy(index, "installing persist fault pages")?;
                 uffd.wake(address, ps).map_err(|err| Error::io("waking persist fault", err))?;
@@ -350,9 +365,10 @@ impl Vm {
                     let pending_discards = self.effective_pending_discards(index);
                     let mut page = vec![0u8; ps as usize];
                     let read = blocks.read(image_start + offset, &mut page).map_err(|err| {
-                        Error::Storage(
-                            err.context(format!("reading backing page at {:#x}", image_start + offset)),
-                        )
+                        Error::Storage(err.context(format!(
+                            "reading backing page at {:#x}",
+                            image_start + offset
+                        )))
                     })?;
                     if read != ps as usize {
                         return Err(Error::internal(format!(
@@ -428,7 +444,10 @@ impl Vm {
                     }
                 }
                 Err(err) => {
-                    return Err(Error::io(format!("installing backing node at {:#x}", base + from), err));
+                    return Err(Error::io(
+                        format!("installing backing node at {:#x}", base + from),
+                        err,
+                    ));
                 }
             }
             materialized_nodes.push((index, node, from..to));
@@ -436,7 +455,9 @@ impl Vm {
                 .map_err(|err| Error::io("waking persist fault", err))?;
             return Ok(!is_disk);
         }
-        Err(Error::internal(format!("fault on unmapped window page at {address:#x} during persist")))
+        Err(Error::internal(format!(
+            "fault on unmapped window page at {address:#x} during persist"
+        )))
     }
 
     /// [`keep_private_pages`], on a thread of its own, this one serving the faults its reads
@@ -526,7 +547,8 @@ impl Vm {
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        fatal.get_or_insert_with(|| err.with_context(format!("{at}, unresolvable")));
+                        fatal
+                            .get_or_insert_with(|| err.with_context(format!("{at}, unresolvable")));
                         abort_scan(&mut uffd, Some(address));
                         break;
                     }

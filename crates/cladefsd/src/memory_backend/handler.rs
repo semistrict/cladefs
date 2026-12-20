@@ -89,6 +89,8 @@ use commit_queue::*;
 use commit_worker::*;
 use diff::*;
 use disk::*;
+#[cfg(target_os = "linux")]
+use faults::{InstallOptions, RefetchPolicy, WakePolicy};
 use flush::*;
 use live::*;
 use lookahead::*;
@@ -227,6 +229,16 @@ pub(crate) fn serve_from(
             served
         })
         .expect("a thread for a VM's memory")
+}
+
+/// Parameters for listing one extent slice into a [`Listing`].
+struct ExtentSlice<'a> {
+    cell: &'a ImageSource,
+    extent: ExtentId,
+    at: u64,
+    len: u64,
+    offset: u64,
+    placed: Option<&'a Arc<Placed>>,
 }
 
 /// A piece of a region a file entry maps: of a placed part of an extent.
@@ -1082,83 +1094,113 @@ impl crate::embedded::ServedTo for Peer {
     }
 }
 
-/// One VM's memory, served.
-struct Vm {
-    /// Unregisters this handler from `daemon.memory_backends` before `swaps` and `memory` drop.
-    /// Registered only after handshake completes (`ToVmm::Ready` sent) right before `Vm::run()`
-    /// starts polling `swaps`, so a concurrent `PromoteEphemeralCell` during handshake fails fast
-    /// with `EBUSY` instead of stalling behind an unstarted event loop (board 15775).
-    _live_guard: Option<LiveGuard>,
-    #[cfg(target_os = "linux")]
-    incoming: Option<post_copy::Incoming>,
-    /// Incoming live promotion swap requests from `PromoteEphemeralCell`.
-    swaps: Receiver<SwapRequest>,
-    /// Frames to the VM process, from this thread and the reader.
-    writer: Arc<Mutex<UnixStream>>,
-    filling: Filling,
+/// Direct `F_DISK` commit virtqueue (`F_COMMIT_VQ`) state owned by [`Vm`].
+///
+/// Field declaration order is load-bearing (reviews 857, 858): `slow_tx` and `slow_rx` drop
+/// before `queues` so any waiting `CommitVqWorker` unblocks immediately on teardown, and the
+/// whole struct sits after `Vm::filling` (closing `uffd`) and before `Vm::committer`.
+struct CommitVqState {
     /// Slow-path commits forwarded from `CommitVqWorker` threads to `Vm`. Unbounded because each
     /// worker has at most one in-flight `pending_slow` request at a time, so `send` can never
     /// block a worker from answering `VqWorkerCtrl::Barrier` (review 858 #5012). Dropped before
-    /// `commit_queues` so any waiting worker unblocks immediately on teardown.
+    /// `queues` so any waiting worker unblocks immediately on teardown.
     #[cfg(target_os = "linux")]
-    vq_slow_tx: mpsc::Sender<VqSlowCommit>,
+    slow_tx: mpsc::Sender<VqSlowCommit>,
     #[cfg(target_os = "linux")]
-    vq_slow_rx: Receiver<VqSlowCommit>,
-    /// Conflicting slow-path VQ and window requests parked while an [`ActiveReclaimVerify`] job
-    /// runs on that same disk (dropped before `commit_queues` so any waiting `CommitVqWorker`
-    /// unblocks immediately on teardown; review 857 #5008).
-    #[cfg(target_os = "linux")]
-    deferred_reclaim_ops: std::collections::VecDeque<DeferredReclaimOp>,
+    slow_rx: Receiver<VqSlowCommit>,
     /// Attached direct `F_DISK` commit virtqueues (`F_COMMIT_VQ`). Dropped after `Vm::drop`
     /// signals stop and after `filling` closes `uffd` (unblocking any worker fault on a hostile
     /// peer), and before `committer` drains `FlushWorker`.
     #[cfg(target_os = "linux")]
-    commit_queues: Vec<CommitQueueHandle>,
-    /// Persistent worker threads for disk commits (board 14870, board 15487), spawned lazily on
-    /// first disk attach. Dropped after `Vm::drop` shuts down the socket, after `filling` closes
-    /// the userfaultfd, and after `commit_queues` stop, so joining the copy worker cannot block on
-    /// a stuck guest memory read, while the flush worker still drains every already-snapshotted
-    /// async `Ordered` commit before `regions` drops `Disk`s.
+    queues: Vec<CommitQueueHandle>,
+    /// Devices whose direct commit virtqueue failed a prior detach/sync; subsequent sync/detach
+    /// calls refuse until a fresh attach clears the entry.
     #[cfg(target_os = "linux")]
-    committer: Option<CommitWorker>,
+    failed: std::collections::HashSet<String>,
+    /// Final `(next_avail, next_used, dirty_pages, dirty_all)` preserved when a backend-initiated
+    /// `DetachDisk` revokes an attached commit queue before the VMM syncs/detaches it.
+    #[cfg(target_os = "linux")]
+    revoked: HashMap<String, (u16, u16, BTreeSet<u64>, bool)>,
+    /// Set by any `CommitVqWorker` on a fatal ring/notification error so `Vm::run` terminates the
+    /// backend cleanly rather than stranding a waiting guest.
+    #[cfg(target_os = "linux")]
+    broken: Arc<AtomicBool>,
+    /// At most one direct commit virtqueue control event that arrived while waiting for a map
+    /// answer (bounded to one outstanding RPC so a hostile peer cannot accumulate FDs).
+    due: Option<CommitQueueControl>,
+}
+
+/// Background `F_DISK` private-page reclaim state owned by [`Vm`].
+///
+/// Sits after `Vm::filling` (closing `uffd`) and before `Vm::regions` so `worker` drains any
+/// in-flight verification before `regions` drops `Disk`s (board 16619, reviews 842, 849, 857).
+/// `Vm::drop` drains `deferred_ops` before any field drops so parked `CommitVqWorker` slow
+/// requests unblock before `commit_vq.queues` drops (review 858 #5012, #5015).
+struct ReclaimController {
+    /// Conflicting slow-path VQ and window requests parked while an [`ActiveReclaimVerify`] job
+    /// runs on that same disk (drained in `Vm::drop` before `commit_vq.queues` drops; review 857
+    /// #5008).
+    #[cfg(target_os = "linux")]
+    deferred_ops: std::collections::VecDeque<DeferredReclaimOp>,
     /// Per-VM handle for background `F_DISK` private-page reclaim verification on
     /// [`DiskReclaimPool`], dropped after `filling` closes `uffd` so any in-flight verification
     /// finishes before `regions` drops `Disk`s (board 16619).
     #[cfg(target_os = "linux")]
-    reclaim_worker: ReclaimWorker,
+    worker: ReclaimWorker,
     /// In-flight asynchronous `F_DISK` reclaim verification job polled by `Vm::run` so unrelated
     /// commits (both VQ and stream) and disjoint same-disk commits proceed without waiting for
     /// verification I/O (board 16661, board 16673).
     #[cfg(target_os = "linux")]
-    active_reclaim: Option<ActiveReclaimVerify>,
+    active: Option<ActiveReclaimVerify>,
     /// Active UFFD-WP write-freeze ranges while reclaim verification runs, consulted automatically
     /// by [`Vm::fault`] and [`Vm::fault_sync`] (review 842 #4936, board 16661).
     #[cfg(target_os = "linux")]
-    reclaim_wp: Option<ReclaimWpState>,
+    wp: Option<ReclaimWpState>,
     /// Consecutive busy `Vm::run` turns since checking background disk reclaim eligibility
     /// (board 16619).
     #[cfg(target_os = "linux")]
-    turns_since_reclaim_check: u32,
+    turns_since_check: u32,
     /// Round-robin starting region index for [`Vm::next_reclaim_disk`] so a continuously-due first
     /// disk cannot starve later disks on the same VM (review 849 #4974).
     #[cfg(target_os = "linux")]
-    next_reclaim_region: usize,
-    /// In-flight asynchronous cold UFFD faults running on `self.runtime` (board 15558).
+    next_region: usize,
+    /// High-water cap (bytes) on private anonymous pages in an `F_DISK` window.
+    disk_private_bytes: u64,
+    /// Whether `reclaim_disk_private` waits for host/cgroup memory pressure before reclaiming down
+    /// to `disk_private_bytes` (board 15816).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
+    disk_private_reclaim_on_pressure: bool,
+    /// Bounded-age cache of `governor::pid_cgroup_pressured(self.peer.pid())` (250 ms TTL) so
+    /// commit/idle loops do not resample `/proc/<pid>/cgroup` + cgroupfs on every tick (review
+    /// 461 #2935).
     #[cfg(target_os = "linux")]
-    inflight_faults: HashMap<u64, PendingColdFault>,
-    /// Cold faults deferred when `inflight_faults` is at [`MAX_INFLIGHT_COLD_FAULTS`] so `Vm::run`
+    cgroup_pressure_cache: Option<(Instant, bool)>,
+}
+
+/// Asynchronous cold UFFD fault tracking owned by [`Vm`] (board 15558, reviews 380, 387).
+///
+/// Sits before `Vm::regions` and `Vm::memory`; `Vm::drop` marks `cancelled` and aborts/drains all
+/// tasks before field drops run.
+#[cfg(target_os = "linux")]
+struct ColdFaultPool {
+    /// In-flight asynchronous cold UFFD faults running on `self.runtime` (board 15558).
+    inflight: HashMap<u64, PendingColdFault>,
+    /// Cold faults deferred when `inflight` is at [`MAX_INFLIGHT_COLD_FAULTS`] so `Vm::run`
     /// keeps serving hot faults without blocking (review 380 finding 2296). Stores the effective
     /// wake range alongside each fault so deduplication never swallows sibling pages (review 387
     /// finding 2324).
-    #[cfg(target_os = "linux")]
-    deferred_cold_faults: std::collections::VecDeque<DeferredColdFault>,
-    #[cfg(target_os = "linux")]
-    cold_done_tx: mpsc::Sender<ColdFaultDone>,
-    #[cfg(target_os = "linux")]
-    cold_done_rx: Receiver<ColdFaultDone>,
-    regions: Vec<Region>,
-    /// Open memory cell handles; `None` only while parked inside [`Vm::handle_swap`].
-    memory: Option<MemoryHandle>,
+    deferred: std::collections::VecDeque<DeferredColdFault>,
+    done_tx: mpsc::Sender<ColdFaultDone>,
+    done_rx: Receiver<ColdFaultDone>,
+    /// Set to `true` in `Vm::drop` before aborting cold tasks so aborted guards do not ring `bell`
+    /// during teardown, while real task panics still deliver an error completion (findings 2295 &
+    /// 2310).
+    cancelled: Arc<AtomicBool>,
+    next_id: u64,
+}
+
+/// VMM event, window request, and UFFD fault dispatch state owned by [`Vm`].
+struct WindowDispatch {
     /// What the async reader task passes on: Firecracker's answers to maps, and persists.
     events: async_mpsc::Receiver<Event>,
     /// Changes to its windows, from its extent devices' streams ([`window::Window::map`]).
@@ -1175,14 +1217,51 @@ struct Vm {
     bell: Arc<Bell>,
     /// A persist that came as a map waited for its answer: served after.
     persist_due: Option<PersistAsked>,
-    /// At most one direct commit virtqueue control event that arrived while waiting for a map
-    /// answer (bounded to one outstanding RPC so a hostile peer cannot accumulate FDs).
-    commit_queue_due: Option<CommitQueueControl>,
     /// Faults read from `uffd` while waiting for a live `Map` answer (`UFFD_FEATURE_EVENT_REMAP`):
     /// served as soon as the map completes.
     #[cfg(target_os = "linux")]
     pending_faults: std::collections::VecDeque<Fault>,
     next_id: u64,
+}
+
+/// One VM's memory, served.
+///
+/// Field declaration order is load-bearing across teardown (reviews 281, 380, 387, 842, 849, 857,
+/// 858): `_live_guard` -> `incoming`/`swaps`/`writer`/`filling` (closes `uffd`) -> `commit_vq`
+/// (`slow_*` before `queues`) -> `committer` -> `reclaim` -> `cold` -> `regions`/`memory` ->
+/// `window_dispatch` -> scalars -> `runtime` -> `tenant` (last).
+struct Vm {
+    /// Unregisters this handler from `daemon.memory_backends` before `swaps` and `memory` drop.
+    /// Registered only after handshake completes (`ToVmm::Ready` sent) right before `Vm::run()`
+    /// starts polling `swaps`, so a concurrent `PromoteEphemeralCell` during handshake fails fast
+    /// with `EBUSY` instead of stalling behind an unstarted event loop (board 15775).
+    _live_guard: Option<LiveGuard>,
+    #[cfg(target_os = "linux")]
+    incoming: Option<post_copy::Incoming>,
+    /// Incoming live promotion swap requests from `PromoteEphemeralCell`.
+    swaps: Receiver<SwapRequest>,
+    /// Frames to the VM process, from this thread and the reader.
+    writer: Arc<Mutex<UnixStream>>,
+    filling: Filling,
+    /// Direct `F_DISK` commit virtqueue state (`F_COMMIT_VQ`).
+    commit_vq: CommitVqState,
+    /// Persistent worker threads for disk commits (board 14870, board 15487), spawned lazily on
+    /// first disk attach. Dropped after `Vm::drop` shuts down the socket, after `filling` closes
+    /// the userfaultfd, and after `commit_vq.queues` stop, so joining the copy worker cannot block
+    /// on a stuck guest memory read, while the flush worker still drains every already-snapshotted
+    /// async `Ordered` commit before `regions` drops `Disk`s.
+    #[cfg(target_os = "linux")]
+    committer: Option<CommitWorker>,
+    /// Background `F_DISK` private-page reclaim controller.
+    reclaim: ReclaimController,
+    /// Asynchronous cold UFFD fault pool.
+    #[cfg(target_os = "linux")]
+    cold: ColdFaultPool,
+    regions: Vec<Region>,
+    /// Open memory cell handles; `None` only while parked inside [`Vm::handle_swap`].
+    memory: Option<MemoryHandle>,
+    /// VMM event, window request, and pending fault dispatch queues.
+    window_dispatch: WindowDispatch,
     /// Whether the VM process went, which the reader says.
     gone: Arc<AtomicBool>,
     /// The VM process.
@@ -1197,31 +1276,8 @@ struct Vm {
     handshake_deadline: Option<(Instant, Duration)>,
     /// The mappings it lists at most.
     budget: Budget,
-    /// High-water cap (bytes) on private anonymous pages in an `F_DISK` window.
-    disk_private_bytes: u64,
-    /// Whether `reclaim_disk_private` waits for host/cgroup memory pressure before reclaiming down
-    /// to `disk_private_bytes` (board 15816).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
-    disk_private_reclaim_on_pressure: bool,
-    /// Bounded-age cache of `governor::pid_cgroup_pressured(self.peer.pid())` (250 ms TTL) so
-    /// commit/idle loops do not resample `/proc/<pid>/cgroup` + cgroupfs on every tick (review
-    /// 461 #2935).
-    #[cfg(target_os = "linux")]
-    cgroup_pressure_cache: Option<(Instant, bool)>,
     /// Whether it said its guest memory passed its budget: said once.
     over_budget: bool,
-    /// Devices whose direct commit virtqueue failed a prior detach/sync; subsequent sync/detach
-    /// calls refuse until a fresh attach clears the entry.
-    #[cfg(target_os = "linux")]
-    failed_commit_queues: std::collections::HashSet<String>,
-    /// Final `(next_avail, next_used, dirty_pages, dirty_all)` preserved when a backend-initiated
-    /// `DetachDisk` revokes an attached commit queue before the VMM syncs/detaches it.
-    #[cfg(target_os = "linux")]
-    revoked_commit_queues: HashMap<String, (u16, u16, BTreeSet<u64>, bool)>,
-    /// Set by any `CommitVqWorker` on a fatal ring/notification error so `Vm::run` terminates the
-    /// backend cleanly rather than stranding a waiting guest.
-    #[cfg(target_os = "linux")]
-    vq_broken: Arc<AtomicBool>,
     /// Reusable dirty-run scratch buffer for `commit_disk` (kept on `Vm` rather than inside
     /// `CommitWorker` so `self.committer` stays borrowed across fault loops).
     #[cfg(target_os = "linux")]
@@ -1229,18 +1285,11 @@ struct Vm {
     /// Next per-VM monotonic `Disk::id`.
     #[cfg(target_os = "linux")]
     next_disk_id: u64,
-    /// Set to `true` in `Vm::drop` before aborting cold tasks so aborted guards do not ring `bell`
-    /// during teardown, while real task panics still deliver an error completion (findings 2295 &
-    /// 2310).
-    #[cfg(target_os = "linux")]
-    cold_cancelled: Arc<AtomicBool>,
-    #[cfg(target_os = "linux")]
-    next_cold_id: u64,
     /// Pinned `Placed` guards for arena mappings sent to a `Filling::Eager` VM, recorded before
     /// `send_map` and fenced in `Vm::drop` until the peer process exits so a disconnected eager VM
     /// retaining `MAP_PRIVATE` arena VMAs can never observe reused slab offsets (board 15421).
     eager_pinned: Vec<Placed>,
-    /// Kept near the end so `regions`, `commit_queues`, `committer`, and `memory` can spawn
+    /// Kept near the end so `regions`, `commit_vq`, `committer`, and `memory` can spawn
     /// asynchronous `OpenCell::close()` tasks during teardown while the daemon runtime is live.
     runtime: tokio::runtime::Handle,
     /// Kept last so `Daemon` (and its Tokio runtime) outlives every field dropped above.
@@ -1399,9 +1448,7 @@ impl Vm {
         let runtime = tenant.daemon().runtime().handle().clone();
         let cell = embedded.open_cell().clone();
         let blocks = open_blocks(&embedded)?;
-        let image = blocks
-            .size()
-            .map_err(|err| Error::Storage(err.context("its image's size")))?;
+        let image = blocks.size().map_err(|err| Error::Storage(err.context("its image's size")))?;
         if source.is_some()
             && (image != 0 || end == 0 || diffs.is_some() || matches!(filling, Filling::Eager))
         {
@@ -1410,12 +1457,12 @@ impl Vm {
         let ram = || regions.iter().filter(|r| r.pmem_id.is_none());
         if image == 0 && end > 0 {
             // A new memory cell, a booting VM's: made its memory, of zeros.
-            blocks
-                .resize(end)
-                .map_err(|err| Error::Storage(err.context(format!("its image made {end} bytes"))))?;
-            blocks
-                .flush()
-                .map_err(|err| Error::Storage(err.context(format!("its image made {end} bytes"))))?;
+            blocks.resize(end).map_err(|err| {
+                Error::Storage(err.context(format!("its image made {end} bytes")))
+            })?;
+            blocks.flush().map_err(|err| {
+                Error::Storage(err.context(format!("its image made {end} bytes")))
+            })?;
         } else if let Some(past) = ram().find(|r| r.offset + r.size as u64 > image) {
             return Err(Error::protocol(format!("{past:?} is past its image, of {image} bytes")));
         }
@@ -1435,32 +1482,70 @@ impl Vm {
         let bell = Arc::new(Bell::new().map_err(|err| Error::io("a pipe", err))?);
         let cell_key = crate::cells::cell_dir_key(cell.path());
         let mut vm = Self {
-            tenant,
             _live_guard: None,
             #[cfg(target_os = "linux")]
             incoming: None,
             swaps,
-            memory: Some(MemoryHandle::served(blocks, cell, embedded, &peer)),
             writer: writer.clone(),
             filling,
+            commit_vq: CommitVqState {
+                #[cfg(target_os = "linux")]
+                slow_tx: vq_slow_tx,
+                #[cfg(target_os = "linux")]
+                slow_rx: vq_slow_rx,
+                #[cfg(target_os = "linux")]
+                queues: Vec::new(),
+                #[cfg(target_os = "linux")]
+                failed: std::collections::HashSet::new(),
+                #[cfg(target_os = "linux")]
+                revoked: HashMap::new(),
+                #[cfg(target_os = "linux")]
+                broken: Arc::new(AtomicBool::new(false)),
+                due: None,
+            },
+            #[cfg(target_os = "linux")]
+            committer: None,
+            reclaim: ReclaimController {
+                #[cfg(target_os = "linux")]
+                deferred_ops: std::collections::VecDeque::new(),
+                #[cfg(target_os = "linux")]
+                worker: ReclaimWorker::new(),
+                #[cfg(target_os = "linux")]
+                active: None,
+                #[cfg(target_os = "linux")]
+                wp: None,
+                #[cfg(target_os = "linux")]
+                turns_since_check: 0,
+                #[cfg(target_os = "linux")]
+                next_region: 0,
+                disk_private_bytes: limits.disk_private_bytes,
+                disk_private_reclaim_on_pressure: limits.disk_private_reclaim_on_pressure,
+                #[cfg(target_os = "linux")]
+                cgroup_pressure_cache: None,
+            },
+            #[cfg(target_os = "linux")]
+            cold: ColdFaultPool {
+                inflight: HashMap::new(),
+                deferred: std::collections::VecDeque::new(),
+                done_tx: cold_done_tx,
+                done_rx: cold_done_rx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                next_id: 1,
+            },
             regions: regions.into_iter().map(Region::new).collect(),
-            events: async_mpsc::channel(1).1,
-            windows: Some(windows),
-            pending_windows: std::collections::VecDeque::new(),
-            prefaults: Arc::default(),
-            registered: None,
-            bell,
-            persist_due: None,
-            commit_queue_due: None,
-            #[cfg(target_os = "linux")]
-            vq_slow_tx,
-            #[cfg(target_os = "linux")]
-            vq_slow_rx,
-            #[cfg(target_os = "linux")]
-            deferred_reclaim_ops: std::collections::VecDeque::new(),
-            #[cfg(target_os = "linux")]
-            pending_faults: std::collections::VecDeque::new(),
-            next_id: 0,
+            memory: Some(MemoryHandle::served(blocks, cell, embedded, &peer)),
+            window_dispatch: WindowDispatch {
+                events: async_mpsc::channel(1).1,
+                windows: Some(windows),
+                pending_windows: std::collections::VecDeque::new(),
+                prefaults: Arc::default(),
+                registered: None,
+                bell,
+                persist_due: None,
+                #[cfg(target_os = "linux")]
+                pending_faults: std::collections::VecDeque::new(),
+                next_id: 0,
+            },
             gone: Arc::default(),
             peer,
             #[cfg(target_os = "linux")]
@@ -1468,49 +1553,14 @@ impl Vm {
             persist_deadline: limits.persist,
             handshake_deadline: Some((connect_deadline, limits.connect)),
             budget: limits.mappings,
-            disk_private_bytes: limits.disk_private_bytes,
-            disk_private_reclaim_on_pressure: limits.disk_private_reclaim_on_pressure,
-            #[cfg(target_os = "linux")]
-            cgroup_pressure_cache: None,
             over_budget: false,
-            runtime,
-            #[cfg(target_os = "linux")]
-            commit_queues: Vec::new(),
-            #[cfg(target_os = "linux")]
-            failed_commit_queues: std::collections::HashSet::new(),
-            #[cfg(target_os = "linux")]
-            revoked_commit_queues: HashMap::new(),
-            #[cfg(target_os = "linux")]
-            vq_broken: Arc::new(AtomicBool::new(false)),
-            #[cfg(target_os = "linux")]
-            committer: None,
-            #[cfg(target_os = "linux")]
-            reclaim_worker: ReclaimWorker::new(),
-            #[cfg(target_os = "linux")]
-            active_reclaim: None,
-            #[cfg(target_os = "linux")]
-            reclaim_wp: None,
-            #[cfg(target_os = "linux")]
-            turns_since_reclaim_check: 0,
-            #[cfg(target_os = "linux")]
-            next_reclaim_region: 0,
             #[cfg(target_os = "linux")]
             commit_runs_buf: Vec::new(),
             #[cfg(target_os = "linux")]
             next_disk_id: 1,
-            #[cfg(target_os = "linux")]
-            inflight_faults: HashMap::new(),
-            #[cfg(target_os = "linux")]
-            deferred_cold_faults: std::collections::VecDeque::new(),
             eager_pinned: Vec::new(),
-            #[cfg(target_os = "linux")]
-            cold_cancelled: Arc::new(AtomicBool::new(false)),
-            #[cfg(target_os = "linux")]
-            next_cold_id: 1,
-            #[cfg(target_os = "linux")]
-            cold_done_tx,
-            #[cfg(target_os = "linux")]
-            cold_done_rx,
+            runtime,
+            tenant,
         };
         let post_copy = source.is_some();
         #[cfg(target_os = "linux")]
@@ -1578,20 +1628,20 @@ impl Vm {
                 lens,
                 vm.runtime.clone(),
                 requests,
-                vm.prefaults.clone(),
-                vm.bell.clone(),
+                vm.window_dispatch.prefaults.clone(),
+                vm.window_dispatch.bell.clone(),
             );
-            let registered = vm
-                .tenant
-                .memory_windows()
-                .register(identity, window)
-                .map_err(|err| Error::internal(format!("registering the VM process's windows: {err}")))?;
-            vm.registered = Some(
+            let registered =
+                vm.tenant.memory_windows().register(identity, window).map_err(|err| {
+                    Error::internal(format!("registering the VM process's windows: {err}"))
+                })?;
+            vm.window_dispatch.registered = Some(
                 registered
                     .ok_or_else(|| Error::protocol("its VM process has another memory backend"))?,
             );
         }
-        vm.events = read_on(&vm.runtime, stream, vm.gone.clone(), vm.bell.clone())?;
+        vm.window_dispatch.events =
+            read_on(&vm.runtime, stream, vm.gone.clone(), vm.window_dispatch.bell.clone())?;
         if !lazy {
             vm.list_resolved()?;
         }
@@ -1605,7 +1655,7 @@ impl Vm {
             vm.tenant.daemon(),
             cell_key,
             swaps_tx,
-            vm.bell.clone(),
+            vm.window_dispatch.bell.clone(),
             vm.tenant.memory_arena().clone(),
             #[cfg(target_os = "linux")]
             post_copy::Endpoint::for_vm(&vm),
@@ -1642,7 +1692,7 @@ impl Vm {
         #[cfg(target_os = "linux")]
         let filling = &self.filling;
         #[cfg(target_os = "linux")]
-        let pending_faults = &mut self.pending_faults;
+        let pending_faults = &mut self.window_dispatch.pending_faults;
 
         let mut step_err: Option<Error> = None;
         let result = protocol::recv_nonblocking::<T>(stream, |need_poll| {
@@ -1762,10 +1812,8 @@ impl Vm {
         // Pin the snapshot across `list_extent` and caller's `send_map` + `install` so concurrent
         // `Ordered` / VQ compactions cannot free an extent before installation completes (review
         // 395 findings 2399 & 2400).
-        let (runs, epoch, lease) = image
-            .blocks()
-            .runs_pinned(start, range.end - range.start)
-            .map_err(Error::Storage)?;
+        let (runs, epoch, lease) =
+            image.blocks().runs_pinned(start, range.end - range.start).map_err(Error::Storage)?;
         for (raw_run, raw_contents) in runs {
             for (run, contents) in overlay_discards(raw_run, raw_contents, &pending_discards) {
                 let offset = run.start - from;
@@ -1793,7 +1841,7 @@ impl Vm {
                 if let Some(began) = began {
                     cell.guest_read(extent, at, len, began);
                 }
-                (self.list_extent(listing, cell, extent, at, len, offset, placed))
+                (self.list_extent(listing, ExtentSlice { cell, extent, at, len, offset, placed }))
                     .map_err(|errno| Error::cell(format!("{extent:?} at {at:#x}"), errno))?;
             }
         }
@@ -1840,8 +1888,8 @@ impl Vm {
     }
 
     fn next_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+        self.window_dispatch.next_id += 1;
+        self.window_dispatch.next_id
     }
 
     /// Maximum host pages installed by one low-priority prefault turn so a large prefault hint
@@ -1857,7 +1905,7 @@ impl Vm {
                 return Err(Error::cancelled("the daemon drains"));
             }
             #[cfg(target_os = "linux")]
-            if self.vq_broken.load(Ordering::Acquire) {
+            if self.commit_vq.broken.load(Ordering::Acquire) {
                 return Err(Error::internal("direct commit virtqueue failed"));
             }
             // Drain every region, including pages the guest never reads.
@@ -1876,8 +1924,8 @@ impl Vm {
                 continue;
             }
             #[cfg(target_os = "linux")]
-            if self.active_reclaim.is_none()
-                && let Some(op) = self.deferred_reclaim_ops.pop_front()
+            if self.reclaim.active.is_none()
+                && let Some(op) = self.reclaim.deferred_ops.pop_front()
             {
                 match op {
                     DeferredReclaimOp::VqSlow(slow) => self.serve_vq_slow_commit(slow)?,
@@ -1887,8 +1935,8 @@ impl Vm {
                 continue;
             }
             #[cfg(target_os = "linux")]
-            if self.inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS
-                && let Some(deferred) = self.deferred_cold_faults.pop_front()
+            if self.cold.inflight.len() < MAX_INFLIGHT_COLD_FAULTS
+                && let Some(deferred) = self.cold.deferred.pop_front()
             {
                 let DeferredColdFault { wake, admitted_at, work } = deferred;
                 match work {
@@ -1964,7 +2012,7 @@ impl Vm {
             }
             let mut did_work = copied;
             let mut persisted = false;
-            if let Some(ctrl) = self.commit_queue_due.take() {
+            if let Some(ctrl) = self.commit_vq.due.take() {
                 self.handle_commit_queue_control(ctrl)?;
                 did_work = true;
             }
@@ -1972,12 +2020,12 @@ impl Vm {
             // synchronous window request a turn before taking the next `Persist` so a steady
             // stream of `Persist` frames cannot starve F_DISK commits (review 349 #2067,
             // board 15538).
-            if let Some(asked) = self.persist_due.take() {
+            if let Some(asked) = self.window_dispatch.persist_due.take() {
                 self.persist(asked)?;
                 did_work = true;
                 persisted = true;
             } else {
-                match self.events.try_recv() {
+                match self.window_dispatch.events.try_recv() {
                     Ok(Event::Persist(asked)) => {
                         self.persist(asked)?;
                         did_work = true;
@@ -2011,7 +2059,7 @@ impl Vm {
             // window request before looping so heavy faulting or `Persist` bursts cannot starve
             // control or window work either.
             #[cfg(target_os = "linux")]
-            let did_fault = if let Some(fault) = self.pending_faults.pop_front() {
+            let did_fault = if let Some(fault) = self.window_dispatch.pending_faults.pop_front() {
                 self.fault(fault)?;
                 did_work = true;
                 true
@@ -2033,11 +2081,11 @@ impl Vm {
                     continue;
                 }
                 if !persisted {
-                    if let Some(asked) = self.persist_due.take() {
+                    if let Some(asked) = self.window_dispatch.persist_due.take() {
                         self.persist(asked)?;
                         persisted = true;
                     } else {
-                        match self.events.try_recv() {
+                        match self.window_dispatch.events.try_recv() {
                             Ok(Event::Persist(asked)) => {
                                 self.persist(asked)?;
                                 persisted = true;
@@ -2068,7 +2116,7 @@ impl Vm {
             // conflicting commit on the actively reclaiming disk so unrelated disks' slow-path and
             // stream commits never wait behind it (review 857 #5008).
             #[cfg(target_os = "linux")]
-            if let Ok(slow) = self.vq_slow_rx.try_recv() {
+            if let Ok(slow) = self.commit_vq.slow_rx.try_recv() {
                 if self.vq_slow_conflicts_with_active_reclaim(&slow) {
                     self.park_deferred_reclaim_op(DeferredReclaimOp::VqSlow(slow));
                 } else {
@@ -2081,10 +2129,10 @@ impl Vm {
             // events are never starved by bursts of window requests (board 15132). Conflicting
             // requests on the disk with an active reclaim verification are parked in FIFO order
             // until verification completes (review 857 #5008).
-            if let Some(request) = self
-                .pending_windows
-                .pop_front()
-                .or_else(|| self.windows.as_ref().and_then(|w| w.try_recv().ok()))
+            if let Some(request) =
+                self.window_dispatch.pending_windows.pop_front().or_else(|| {
+                    self.window_dispatch.windows.as_ref().and_then(|w| w.try_recv().ok())
+                })
             {
                 #[cfg(target_os = "linux")]
                 if self.window_conflicts_with_active_reclaim(&request) {
@@ -2106,19 +2154,18 @@ impl Vm {
             // the bounded queue so even a large prefault range yields promptly to `Persist`,
             // swaps, faults, and sync window requests (review 318 #1843, board 15558).
             #[cfg(target_os = "linux")]
-            let has_cold_faults =
-                !self.inflight_faults.is_empty() || !self.deferred_cold_faults.is_empty();
+            let has_cold_faults = !self.cold.inflight.is_empty() || !self.cold.deferred.is_empty();
             #[cfg(not(target_os = "linux"))]
             let has_cold_faults = false;
             #[cfg(target_os = "linux")]
             let has_active_verify =
-                self.active_reclaim.is_some() || !self.deferred_reclaim_ops.is_empty();
+                self.reclaim.active.is_some() || !self.reclaim.deferred_ops.is_empty();
             #[cfg(not(target_os = "linux"))]
             let has_active_verify = false;
             let hint = if has_cold_faults || has_active_verify {
                 None
             } else {
-                self.prefaults.lock().unwrap().pop_front()
+                self.window_dispatch.prefaults.lock().unwrap().pop_front()
             };
             if let Some(hint) = hint {
                 let ps = page_size();
@@ -2132,7 +2179,7 @@ impl Vm {
                     hint.len
                 };
                 if self.prefault(&hint.device, hint.at, step).is_ok() && hint.len > step {
-                    let mut queue = self.prefaults.lock().unwrap();
+                    let mut queue = self.window_dispatch.prefaults.lock().unwrap();
                     if queue.len() < window::MAX_PREFAULT_HINTS {
                         queue.push_front(window::PrefaultHint {
                             device: hint.device,
@@ -2152,7 +2199,7 @@ impl Vm {
             // nothing due do zero procfs I/O (review 461 #2935).
             #[cfg(target_os = "linux")]
             if !has_cold_faults && !has_active_verify {
-                self.turns_since_reclaim_check = 0;
+                self.reclaim.turns_since_check = 0;
                 if let Some(index) = self.next_reclaim_disk()
                     && self.step_reclaim_disk_private(index)?
                 {
@@ -2176,7 +2223,7 @@ impl Vm {
             // Release memory-cell handles and stop speculative/VQ work immediately once the VM is
             // gone so neither the memory cell nor cold faults stay open while already-acknowledged
             // async disk commits finish draining (board 18707).
-            for queue in &mut self.commit_queues {
+            for queue in &mut self.commit_vq.queues {
                 queue.signal_stop();
             }
             self.abort_remaining_cold_faults();
@@ -2205,7 +2252,7 @@ impl Vm {
         #[cfg(target_os = "linux")]
         let has_deferred_for_device = {
             let req_region = self.window_of(&request.device);
-            self.deferred_reclaim_ops.iter().any(|op| match op {
+            self.reclaim.deferred_ops.iter().any(|op| match op {
                 DeferredReclaimOp::Window(r) => r.device == request.device,
                 DeferredReclaimOp::VqSlow(s) => req_region == Some(s.region_index),
             })
@@ -2214,14 +2261,15 @@ impl Vm {
         let has_deferred_for_device = false;
         if matches!(request.change, window::Change::Commit { .. })
             && !has_deferred_for_device
-            && self.pending_windows.len() < Self::MAX_COMMIT_COALESCE_SCAN
-            && self.pending_windows.iter().all(|r| r.device != request.device)
+            && self.window_dispatch.pending_windows.len() < Self::MAX_COMMIT_COALESCE_SCAN
+            && self.window_dispatch.pending_windows.iter().all(|r| r.device != request.device)
         {
             let mut extra_answers = Vec::new();
             let mut scanned = 0usize;
             while scanned < Self::MAX_COMMIT_COALESCE_SCAN
-                && self.pending_windows.len() < Self::MAX_COMMIT_COALESCE_SCAN
-                && let Some(Ok(next)) = self.windows.as_ref().map(Receiver::try_recv)
+                && self.window_dispatch.pending_windows.len() < Self::MAX_COMMIT_COALESCE_SCAN
+                && let Some(Ok(next)) =
+                    self.window_dispatch.windows.as_ref().map(Receiver::try_recv)
             {
                 scanned += 1;
                 #[cfg(target_os = "linux")]
@@ -2249,7 +2297,7 @@ impl Vm {
                     extra_answers.push(next.answer);
                 } else {
                     let same_device = next.device == request.device;
-                    self.pending_windows.push_back(next);
+                    self.window_dispatch.pending_windows.push_back(next);
                     if same_device {
                         break;
                     }
@@ -2326,9 +2374,10 @@ impl Vm {
             drop(swap_hold);
             return Ok(());
         }
-        let ReopenCell { embedded, ack } = req.reopen.blocking_recv().map_err(|_| {
-            Error::internal("memory cell promotion ended before reopening cell")
-        })?;
+        let ReopenCell { embedded, ack } = req
+            .reopen
+            .blocking_recv()
+            .map_err(|_| Error::internal("memory cell promotion ended before reopening cell"))?;
         let embedded = match embedded {
             Ok(embedded) => embedded,
             Err(err) => {
@@ -2696,20 +2745,12 @@ impl Vm {
         self.check_image_healthy(index, &format!("materializing node {node}"))
     }
 
-    /// Lists `len` bytes of extent `extent` of `cell`'s, from its byte `at`, mapped at `offset` in
-    /// a region: its parts placed, each a file entry of its arena, the pieces they map held by
-    /// `placed` if a window's; what of `len` is past the extent, zeros.
-    #[allow(clippy::too_many_arguments)]
-    fn list_extent(
-        &self,
-        listing: &mut Listing,
-        cell: &ImageSource,
-        extent: ExtentId,
-        at: u64,
-        len: u64,
-        offset: u64,
-        placed: Option<&Arc<Placed>>,
-    ) -> Result<(), Errno> {
+    /// Lists `slice.len` bytes of extent `slice.extent` of `slice.cell`, from byte `slice.at`,
+    /// mapped at `slice.offset` in a region: its parts placed, each a file entry of its arena, the
+    /// pieces they map held by `slice.placed` if a window's; what of `slice.len` is past the
+    /// extent, zeros.
+    fn list_extent(&self, listing: &mut Listing, slice: ExtentSlice<'_>) -> Result<(), Errno> {
+        let ExtentSlice { cell, extent, at, len, offset, placed } = slice;
         let ps = page_size();
         // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
         let (cached, within) = self.runtime.block_on(cell.extent_for_list(extent, at, len))?;
@@ -2925,7 +2966,7 @@ impl Vm {
             let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 return Err(Error::timeout(format!("no answer to map {id}")));
             };
-            match self.events.try_recv() {
+            match self.window_dispatch.events.try_recv() {
                 Ok(Event::Answer(answered, result)) if answered == id => return result,
                 Ok(Event::Answer(answered, _)) => {
                     return Err(Error::protocol(format!(
@@ -2934,21 +2975,21 @@ impl Vm {
                 }
                 // Served once this map is done; a second concurrent persist is a protocol violation.
                 Ok(Event::Persist(asked)) => {
-                    if self.persist_due.is_some() {
+                    if self.window_dispatch.persist_due.is_some() {
                         return Err(Error::protocol(
                             "a second persist while one is already pending",
                         ));
                     }
-                    self.persist_due = Some(asked);
+                    self.window_dispatch.persist_due = Some(asked);
                     continue;
                 }
                 Ok(Event::CommitQueue(ctrl)) => {
-                    if self.commit_queue_due.is_some() {
+                    if self.commit_vq.due.is_some() {
                         return Err(Error::protocol(
                             "a second commit queue control request while one is already pending",
                         ));
                     }
-                    self.commit_queue_due = Some(ctrl);
+                    self.commit_vq.due = Some(ctrl);
                     continue;
                 }
                 Err(async_mpsc::error::TryRecvError::Disconnected) => {
@@ -2960,30 +3001,35 @@ impl Vm {
                 #[cfg(target_os = "linux")]
                 Filling::Faults(uffd) => {
                     let wait_ms = (left.as_millis().min(50) as i32).max(1);
-                    match uffd
-                        .next(wait_ms, Some(self.bell.fd()))
-                        .map_err(|e| Error::io(format!("its faults while waiting for map {id}"), e))?
-                    {
+                    match uffd.next(wait_ms, Some(self.window_dispatch.bell.fd())).map_err(|e| {
+                        Error::io(format!("its faults while waiting for map {id}"), e)
+                    })? {
                         Next::Fault(fault) => {
-                            if self.pending_faults.len() >= MAX_PENDING_FAULTS {
+                            if self.window_dispatch.pending_faults.len() >= MAX_PENDING_FAULTS {
                                 return Err(Error::protocol(format!(
                                     "too many pending faults ({MAX_PENDING_FAULTS}) while waiting for map {id}"
                                 )));
                             }
-                            self.pending_faults.push_back(fault);
+                            self.window_dispatch.pending_faults.push_back(fault);
                         }
-                        Next::Also => self.bell.answer(),
+                        Next::Also => self.window_dispatch.bell.answer(),
                         Next::Nothing => {}
                     }
                 }
                 #[cfg(target_os = "linux")]
                 Filling::Closed => {
                     let wait_ms = (left.as_millis().min(50) as i32).max(1);
-                    self.bell.wait(wait_ms).map_err(|err| Error::io("its bell", err))?;
+                    self.window_dispatch
+                        .bell
+                        .wait(wait_ms)
+                        .map_err(|err| Error::io("its bell", err))?;
                 }
                 Filling::Eager => {
                     let wait_ms = (left.as_millis().min(50) as i32).max(1);
-                    self.bell.wait(wait_ms).map_err(|err| Error::io("its bell", err))?;
+                    self.window_dispatch
+                        .bell
+                        .wait(wait_ms)
+                        .map_err(|err| Error::io("its bell", err))?;
                 }
             }
         }
@@ -3002,13 +3048,13 @@ impl Drop for Vm {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         {
-            for queue in &mut self.commit_queues {
+            for queue in &mut self.commit_vq.queues {
                 queue.signal_stop();
             }
             // Drain parked reclaim ops and unread slow VQ requests before dropping `commit_queues`,
             // releasing any parked window's `Arc<OpenCell>` asynchronously on `self.runtime` and
             // waking waiting `CommitVqWorker` threads via `reply_bell` (review 858 #5012, #5015).
-            while let Some(op) = self.deferred_reclaim_ops.pop_front() {
+            while let Some(op) = self.reclaim.deferred_ops.pop_front() {
                 match op {
                     DeferredReclaimOp::VqSlow(slow) => slow.reply(Err(Errno::EIO)),
                     DeferredReclaimOp::Window(req) => {
@@ -3018,22 +3064,22 @@ impl Drop for Vm {
                     }
                 }
             }
-            while let Ok(slow) = self.vq_slow_rx.try_recv() {
+            while let Ok(slow) = self.commit_vq.slow_rx.try_recv() {
                 slow.reply(Err(Errno::EIO));
             }
             self.abort_remaining_cold_faults();
-            while self.cold_done_rx.try_recv().is_ok() {}
+            while self.cold.done_rx.try_recv().is_ok() {}
         }
         // Unregister windows and drain any queued window requests early, releasing every borrowed
         // `Arc<OpenCell>` asynchronously on `self.runtime` if its `GUEST_STREAM` caller already
         // closed concurrently (board 15747).
-        drop(self.registered.take());
-        while let Some(req) = self.pending_windows.pop_front() {
+        drop(self.window_dispatch.registered.take());
+        while let Some(req) = self.window_dispatch.pending_windows.pop_front() {
             drop(req.cell);
             // A closed channel means the receiver has gone.
             let _ = req.answer.send(Err(Errno::EIO));
         }
-        if let Some(windows) = self.windows.take() {
+        if let Some(windows) = self.window_dispatch.windows.take() {
             while let Ok(req) = windows.try_recv() {
                 drop(req.cell);
                 // A closed channel means the receiver has gone.
@@ -3280,9 +3326,10 @@ fn read_on(
     let _enter = runtime.enter();
     // SAFETY: `AsyncFd` owns `stream`, so the descriptor stays open until `AsyncFd` drops
     // and deregisters it from the reactor.
-    let afd = unsafe { AsyncFd::register_with_interest(stream, Interest::READABLE) }.map_err(
-        |err| Error::io("registering VM memory backend socket with reactor", err.into()),
-    )?;
+    let afd =
+        unsafe { AsyncFd::register_with_interest(stream, Interest::READABLE) }.map_err(|err| {
+            Error::io("registering VM memory backend socket with reactor", err.into())
+        })?;
     let (events, passed) = async_mpsc::channel(4);
     runtime.spawn(async move {
         loop {

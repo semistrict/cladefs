@@ -6,6 +6,34 @@
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(super) enum RefetchPolicy {
+    /// Install only pages already present in the extent cache, returning `Some((offset, len))`
+    /// on the first miss so the caller can requeue asynchronously.
+    PresentOnly,
+    /// Synchronously bring in missing parts from storage via `self.runtime.block_on`.
+    SyncRefetch,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(super) enum WakePolicy {
+    /// Let `UFFDIO_CONTINUE` / `UFFDIO_COPY` wake parked faulting threads immediately.
+    Wake,
+    /// Pass `DONTWAKE` so the caller wakes the range once post-install checks complete.
+    DontWake,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(super) struct InstallOptions {
+    pub(super) refetch: RefetchPolicy,
+    pub(super) wake: WakePolicy,
+    pub(super) write_protect: bool,
+    pub(super) stale_fallback: bool,
+}
+
 impl Vm {
     /// Waits a while for a fault, which it serves, or the reader's bell, which it silences: whether
     /// it served a fault.
@@ -32,7 +60,7 @@ impl Vm {
             #[cfg(target_os = "linux")]
             Filling::Faults(uffd) => {
                 match uffd
-                    .next(timeout_ms, Some(self.bell.fd()))
+                    .next(timeout_ms, Some(self.window_dispatch.bell.fd()))
                     .map_err(|e| Error::io("its faults", e))?
                 {
                     Next::Fault(fault) => {
@@ -40,17 +68,23 @@ impl Vm {
                         return Ok(true);
                     }
                     // Rung as the reader passed an event on: what shortens the wait for it.
-                    Next::Also => self.bell.answer(),
+                    Next::Also => self.window_dispatch.bell.answer(),
                     Next::Nothing => {}
                 }
             }
             // Nothing faults: what it waits for is the reader's.
             #[cfg(target_os = "linux")]
             Filling::Closed => {
-                self.bell.wait(timeout_ms).map_err(|err| Error::io("its bell", err))?;
+                self.window_dispatch
+                    .bell
+                    .wait(timeout_ms)
+                    .map_err(|err| Error::io("its bell", err))?;
             }
             Filling::Eager => {
-                self.bell.wait(timeout_ms).map_err(|err| Error::io("its bell", err))?;
+                self.window_dispatch
+                    .bell
+                    .wait(timeout_ms)
+                    .map_err(|err| Error::io("its bell", err))?;
             }
         }
         Ok(false)
@@ -65,7 +99,7 @@ impl Vm {
         if matches!(self.filling, Filling::Faults(_)) {
             self.filling = Filling::Closed;
         }
-        self.pending_faults.clear();
+        self.window_dispatch.pending_faults.clear();
     }
 
     /// Its userfaultfd, which a VM process filled lazily has. After [`Self::close_uffd_on_dead_peer`],
@@ -196,9 +230,9 @@ impl Vm {
                 // Stale WP fault queued before an atomic reclaim replaced this node with
                 // `Entry::Lazy`: wake the waiter so it retries on the new `Entry::Lazy` VMA
                 // (`UFFD_MISSING`) rather than sleeping forever on `fault_wqh`.
-                self.uffd()
-                    .wake(address, ps)
-                    .map_err(|err| Error::io(format!("waking stale wp fault at {address:#x}"), err))?;
+                self.uffd().wake(address, ps).map_err(|err| {
+                    Error::io(format!("waking stale wp fault at {address:#x}"), err)
+                })?;
                 return Ok(FaultOutcome::Resolved(Some(address..address + ps)));
             }
             // Invalidate the VQ fast path BEFORE unprotecting the newly WP-dirtied page so no
@@ -225,15 +259,15 @@ impl Vm {
                 }
                 let fetches = self.missing_piece_fetches(index, &[(offset, ps)]);
                 if !fetches.is_empty() {
-                    return self.admit_or_defer_bring_in(
+                    return self.admit_or_defer_bring_in(BringInRequest {
                         index,
-                        vec![(offset, ps)],
+                        installs: vec![(offset, ps)],
                         wake,
                         fetches,
                         admitted_at,
-                        true,
-                        Vec::new(),
-                    );
+                        allow_defer: true,
+                        leases: Vec::new(),
+                    });
                 }
                 match self.try_install_all_or_requeue(
                     index,
@@ -263,15 +297,15 @@ impl Vm {
                     let wake = address..address + ps;
                     let fetches = self.missing_piece_fetches(index, &[(offset, ps)]);
                     if !fetches.is_empty() {
-                        return self.admit_or_defer_bring_in(
+                        return self.admit_or_defer_bring_in(BringInRequest {
                             index,
-                            vec![(offset, ps)],
+                            installs: vec![(offset, ps)],
                             wake,
                             fetches,
                             admitted_at,
-                            true,
-                            Vec::new(),
-                        );
+                            allow_defer: true,
+                            leases: Vec::new(),
+                        });
                     }
                     match self.try_install_all_or_requeue(
                         index,
@@ -420,7 +454,18 @@ impl Vm {
         let Filling::Faults(uffd) = &self.filling else {
             return Ok(None);
         };
-        self.install_inner(&**uffd, index, offset, len, true, true, wp, true)
+        self.install_inner(
+            &**uffd,
+            index,
+            offset,
+            len,
+            InstallOptions {
+                refetch: RefetchPolicy::SyncRefetch,
+                wake: WakePolicy::DontWake,
+                write_protect: wp,
+                stale_fallback: true,
+            },
+        )
     }
 
     /// Synchronously reads one authoritative backing page at `offset` from region `index`'s
@@ -492,7 +537,18 @@ impl Vm {
         let Filling::Faults(uffd) = &self.filling else {
             return Ok(None);
         };
-        self.install_inner(&**uffd, index, offset, len, false, true, false, false)
+        self.install_inner(
+            &**uffd,
+            index,
+            offset,
+            len,
+            InstallOptions {
+                refetch: RefetchPolicy::PresentOnly,
+                wake: WakePolicy::DontWake,
+                write_protect: false,
+                stale_fallback: false,
+            },
+        )
     }
 
     /// [`Vm::install`] / [`Vm::install_dontwake`] through `uffd`: fast-paths already-present runs
@@ -521,24 +577,35 @@ impl Vm {
         dontwake: bool,
         wp: bool,
     ) -> Result<(), Error> {
-        let missing = self.install_inner(uffd, index, offset, len, true, dontwake, wp, false)?;
+        let missing = self.install_inner(
+            uffd,
+            index,
+            offset,
+            len,
+            InstallOptions {
+                refetch: RefetchPolicy::SyncRefetch,
+                wake: if dontwake { WakePolicy::DontWake } else { WakePolicy::Wake },
+                write_protect: wp,
+                stale_fallback: false,
+            },
+        )?;
         debug_assert!(missing.is_none());
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn install_inner(
         &self,
         uffd: &dyn Userfaultfd,
         index: usize,
         offset: u64,
         len: u64,
-        allow_sync_refetch: bool,
-        dontwake: bool,
-        wp: bool,
-        allow_stale_fallback: bool,
+        opts: InstallOptions,
     ) -> Result<Option<(u64, u64)>, Error> {
+        let allow_sync_refetch = matches!(opts.refetch, RefetchPolicy::SyncRefetch);
+        let dontwake = matches!(opts.wake, WakePolicy::DontWake);
+        let wp = opts.write_protect;
+        let allow_stale_fallback = opts.stale_fallback;
         let ps = page_size();
         let region = &self.regions[index];
         let base = region.described.base_host_virt_addr;

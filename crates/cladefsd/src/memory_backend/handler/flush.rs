@@ -1147,24 +1147,30 @@ pub(super) fn flush_queued_batch_with(
     Ok(DiskStats { write_ns, flush_ns, ..DiskStats::default() })
 }
 
-/// Reads `runs` from `guest` at `base`, writes them into `blocks` (all-zero pages as holes), and
-/// commits `blocks`, reusing `buf` across commits. On error (or cooperative `cancel` when the VM
-/// process exits before this unacknowledged commit lands; board 18707), calls
-/// `BlockDevice::abort_staged()` and returns `(err, rollback_ok)` so callers know whether the last
-/// committed root was cleanly restored.
+/// Inputs for a synchronous [`commit_runs`] disk commit.
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments, reason = "internal worker entrypoint")]
+pub(super) struct CommitRunsJob<'a> {
+    pub(super) guest: &'a dyn GuestMemory,
+    pub(super) blocks: &'a BlockDevice,
+    pub(super) base: u64,
+    pub(super) runs: &'a [Range<u64>],
+    pub(super) discards: &'a [Range<u64>],
+    pub(super) wp_ns: u64,
+    pub(super) cancel: &'a AtomicBool,
+}
+
+/// Reads `job.runs` from `job.guest` at `job.base`, writes them into `job.blocks` (all-zero pages
+/// as holes), and commits `job.blocks`, reusing `buf` across commits. On error (or cooperative
+/// `job.cancel` when the VM process exits before this unacknowledged commit lands; board 18707),
+/// calls `BlockDevice::abort_staged()` and returns [`CommitRunsError`] so callers know whether the
+/// last committed root was cleanly restored.
+#[cfg(target_os = "linux")]
 pub(super) fn commit_runs(
-    guest: &dyn GuestMemory,
+    job: CommitRunsJob<'_>,
     buf: &mut Vec<u8>,
-    blocks: &BlockDevice,
-    base: u64,
-    runs: &[Range<u64>],
-    discards: &[Range<u64>],
-    wp_ns: u64,
-    cancel: &AtomicBool,
 ) -> Result<DiskStats, CommitRunsError> {
-    match commit_runs_inner(guest, buf, blocks, base, runs, discards, wp_ns, cancel) {
+    let blocks = job.blocks;
+    match commit_runs_inner(job, buf) {
         Ok(stats) => Ok(stats),
         Err(error) => {
             let rollback_ok = blocks.abort_staged().is_ok();
@@ -1174,17 +1180,8 @@ pub(super) fn commit_runs(
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments, reason = "internal worker entrypoint")]
-fn commit_runs_inner(
-    guest: &dyn GuestMemory,
-    buf: &mut Vec<u8>,
-    blocks: &BlockDevice,
-    base: u64,
-    runs: &[Range<u64>],
-    discards: &[Range<u64>],
-    wp_ns: u64,
-    cancel: &AtomicBool,
-) -> anyhow::Result<DiskStats> {
+fn commit_runs_inner(job: CommitRunsJob<'_>, buf: &mut Vec<u8>) -> anyhow::Result<DiskStats> {
+    let CommitRunsJob { guest, blocks, base, runs, discards, wp_ns, cancel } = job;
     const MAX_IOV: usize = 64;
     let ps = page_size();
     let total_bytes: usize =
