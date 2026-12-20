@@ -31,11 +31,13 @@ use tonic::{Request, Response, Status};
 pub use cells::ServedMemory;
 pub use status::{ERRNO, errno, failed};
 pub(crate) use status::{saying, status};
+pub(super) use transport::Drained;
+#[cfg(not(madsim))]
+pub(super) use transport::Refusal;
 #[cfg(not(madsim))]
 pub(crate) use transport::routes;
 #[cfg(madsim)]
 pub(super) use transport::serve_control_on;
-pub(super) use transport::{Drained, Refusal};
 pub use transport::{channel, client, connect};
 #[cfg(not(madsim))]
 pub use transport::{serve_control, unix_channel};

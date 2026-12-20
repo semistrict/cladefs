@@ -2129,12 +2129,10 @@ impl Vm {
             // events are never starved by bursts of window requests (board 15132). Conflicting
             // requests on the disk with an active reclaim verification are parked in FIFO order
             // until verification completes (review 857 #5008).
-            if let Some(request) =
-                self.window_dispatch.pending_windows.pop_front().or_else(|| {
-                    // Empty or disconnected channel means no pending window request.
-                    self.window_dispatch.windows.as_ref().and_then(|w| w.try_recv().ok())
-                })
-            {
+            if let Some(request) = self.window_dispatch.pending_windows.pop_front().or_else(|| {
+                // Empty or disconnected channel means no pending window request.
+                self.window_dispatch.windows.as_ref().and_then(|w| w.try_recv().ok())
+            }) {
                 #[cfg(target_os = "linux")]
                 if self.window_conflicts_with_active_reclaim(&request) {
                     self.park_deferred_reclaim_op(DeferredReclaimOp::Window(request));
