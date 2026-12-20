@@ -187,7 +187,9 @@ shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/export.rs a_waiting
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/drain.rs drain_waits_for_admitted_calls_and_their_cleanup
   drain.rs
 transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_upload_again_once_their_bucket_is_reached_again
-  boot.rs control.rs daemon.rs disk.rs disk_image.rs disks.rs doctor.rs embedded.rs
+  boot.rs control/cells.rs control/disks_stats.rs control/exports.rs control/migration.rs
+  control/mod.rs control/status.rs control/tenants_kms.rs control/transport.rs
+  daemon.rs disk.rs disk_image.rs disks.rs doctor.rs embedded.rs
   events.rs external.rs fuse.rs fuse/kernel.rs governor.rs grants.rs grpc.rs guest.rs held.rs
   http.rs lib.rs logging.rs memory.rs metrics.rs otel.rs otel/batch.rs peers.rs pool.rs
   process.rs promote.rs quota.rs reads.rs rewind_faults.rs run.rs stats.rs storage.rs telemetry.rs
