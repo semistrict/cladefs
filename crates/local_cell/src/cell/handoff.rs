@@ -106,6 +106,7 @@ impl<D: Dir> LocalCell<D> {
                     }
                     let keys = self.keys.clone();
                     let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage)?;
+                    let unchecked_sectors = state.segments.is_unchecked_sectors(segment);
                     Ok(Closed {
                         number,
                         footer,
@@ -115,6 +116,7 @@ impl<D: Dir> LocalCell<D> {
                         keys,
                         data_len,
                         bucket_format,
+                        unchecked_sectors,
                     })
                 })();
                 match opened_one {
@@ -240,6 +242,7 @@ impl<D: Dir> LocalCell<D> {
                     }
                     let keys = self.keys.clone();
                     let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage)?;
+                    let unchecked_sectors = state.segments.is_unchecked_sectors(segment);
                     closed.push(Closed {
                         number,
                         footer,
@@ -249,6 +252,7 @@ impl<D: Dir> LocalCell<D> {
                         keys,
                         data_len,
                         bucket_format,
+                        unchecked_sectors,
                     });
                 }
                 Ok(closed)

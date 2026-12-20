@@ -190,6 +190,61 @@ fn fold<F>(cell_id: CellId, group: &[Closed<F>]) -> Folded {
     folded
 }
 
+/// Samples any `unchecked_sectors` segment in `group` (segments framed as uncompressed
+/// `Encryption::Sectors` under v21 `sector_in_place` backlog mode or recovered from disk as
+/// `Encryption::Sectors`) using the same `framing::Look` heuristic as `frame_segment`, returning
+/// `true` if any such segment compresses enough to warrant repacking into `Encryption::Encrypted`
+/// rather than uploading verbatim uncompressed to object storage (board 19224).
+async fn sectors_group_compresses<F: File>(
+    cell_id: CellId,
+    group: &[Closed<F>],
+) -> Result<bool, Failure> {
+    let candidates: Vec<(u64, Arc<F>, Arc<Ring>)> = group
+        .iter()
+        .filter(|s| s.unchecked_sectors && s.data_len > 0)
+        .map(|s| (s.number, Arc::clone(&s.file), Arc::clone(&s.keys)))
+        .collect();
+    if candidates.is_empty() || extent_frame::zstd_level() == 0 {
+        return Ok(false);
+    }
+    host_fs::blocking_async(move || -> Result<bool, anyhow::Error> {
+        let mut packer = extent_frame::PartPacker::new();
+        for (seg_num, file, keys) in candidates {
+            let ring_view = keys.of(cell_id.id);
+            let Some((parts, _)) = crate::framed::read_frame(&*file, &ring_view)? else {
+                anyhow::bail!(
+                    "segment {seg_num} framed tail unreadable during compressibility check"
+                );
+            };
+            if !matches!(parts.frame.encryption, extent_frame::Encryption::Sectors { .. })
+                || parts.frame.data_len == 0
+            {
+                continue;
+            }
+            let mut look = crate::framing::Look::default();
+            let mut last_part: Option<(usize, u64, Vec<u8>)> = None;
+            for part_idx in parts.frame.parts_of(0..parts.frame.data_len) {
+                let place = parts.part(part_idx)?.place;
+                let plain = crate::framed::read_closed_run(
+                    &file,
+                    &parts,
+                    place.start,
+                    place.end - place.start,
+                    0,
+                    &mut last_part,
+                )?;
+                look = look.plus(crate::framing::Look::at(&plain, &mut packer));
+            }
+            if !look.saves_little() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(Failure::from)
+}
+
 fn own_body(reader: ClosedOwn, stop_token: Option<std::sync::Weak<RunningUploader>>) -> Body {
     Body::new_async(reader.size, move || {
         let reader = reader.clone();
@@ -431,9 +486,22 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 || folded.elided_runs > 0
                 || !folded.elided_own.is_empty()
                 || dead_intra_segment;
-            let want_repack = !force_verbatim
+            let mut want_repack = !force_verbatim
                 && is_complete_commit
                 && (must_repack || (group.len() >= 2 && surviving_bytes <= COALESCE_PACK_LIMIT));
+            // A segment framed locally as uncompressed `Encryption::Sectors` under v21
+            // `sector_in_place` backlog mode (or recovered from disk as `Encryption::Sectors`)
+            // skipped compression sampling at close time. Never upload compressible data verbatim
+            // uncompressed via `dense()` when isolated into a single-segment group (e.g. by a
+            // `MakeVersion` cut) or a large dense group (board 19224).
+            if !want_repack
+                && !force_verbatim
+                && is_complete_commit
+                && self.cell().local_punch_enabled()
+                && sectors_group_compresses(cell_id, &group).await?
+            {
+                want_repack = true;
+            }
 
             if !want_repack {
                 self.dense(&mut batch, group).await?;
