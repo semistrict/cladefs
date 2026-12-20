@@ -307,6 +307,7 @@ impl Connection {
                 .await?;
             }
             if req_cell.id != 0 {
+                crate::migration::handover::finish_pending_install(self.daemon(), req_cell).await?;
                 (
                     cells::managed_cell_dir(pool, req_cell).await?,
                     how,
