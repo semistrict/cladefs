@@ -179,6 +179,7 @@ impl FaultProxy {
                     Err(err) => return drop(listening.send(Err(err))),
                 };
                 tokio::select! {
+                    biased;
                     _ = stopped => {}
                     () = serve(listener, upstream, served) => {}
                 }
@@ -264,9 +265,10 @@ async fn serve(listener: tokio::net::TcpListener, upstream: SocketAddr, state: A
             continue;
         }
         let accepted = tokio::select! {
-            accepted = listener.accept() => accepted,
+            biased;
             // Told otherwise, perhaps to black-hole: looks again.
             () = state.left(mode) => continue,
+            accepted = listener.accept() => accepted,
         };
         let (stream, from) = match accepted {
             Ok(accepted) => accepted,

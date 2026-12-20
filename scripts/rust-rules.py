@@ -881,12 +881,67 @@ def unseeded_rand(path, text):
 
 MADSIM_TEMPFILE = re.compile(r"\btempfile::")
 MADSIM_TEMPFILE_OK = ("outside the simulation", "not(madsim)")
+UNBIASED_SELECT = re.compile(r"\b(?:(tokio|futures)::)?select!\s*[\{\(\[]")
+UNBIASED_SELECT_OK = ("outside the simulation", "not(madsim)")
 # Exclude unit/shuttle/loom test cfgs, while keeping `#[cfg(madsim)]` and `feature = "testing"`
 # code scanned because `madsim_test` links `*_testing` / `feature = "testing"` helpers.
 NON_MADSIM_TESTS = ("test", 'feature="shuttle"', 'feature="loom"')
 MADSIM_TEST_SRCS = re.compile(
     r"crates/[^/]+/tests/madsim(?:_fuzz)?(?:/|\.rs$)|crates/cladefs/tests/common/budgets\.rs$"
 )
+
+
+def _select_is_biased(lines, number, open_end):
+    """Whether a `tokio::select! { ... }` opening at 1-based `number`, column `open_end`
+    (just past its opening delimiter) starts with `biased;` before any branch."""
+    rest = re.sub(r"/\*.*?\*/", "", lines[number - 1][open_end:].split("//", 1)[0]).strip()
+    if rest:
+        return bool(re.match(r"biased\s*;", rest))
+    for follow in lines[number:]:
+        code = re.sub(r"/\*.*?\*/", "", follow.split("//", 1)[0]).strip()
+        if not code:
+            continue
+        return bool(re.match(r"biased\s*;", code))
+    return False
+
+
+def unbiased_select(path, text):
+    """Unbiased `tokio::select!` (and `futures::select!`) picks a random starting branch using
+    Tokio/futures' OS-seeded thread-local RNG instead of madsim's `GlobalRng` (board 16572). That
+    perturbs poll order and `madsim`'s `BinaryHeap` timer layout across replays of the same seed,
+    breaking `MADSIM_TEST_CHECK_DETERMINISM=1`. Require `biased;` (or `futures::select_biased!`)
+    in simulated crates and madsim tests, or explain why the call is outside the simulation."""
+    posix = path.as_posix()
+    in_madsim_test = bool(MADSIM_TEST_SRCS.search(posix))
+    crate = re.search(r"crates/([^/]+)/src/", posix)
+    in_sim_src = (
+        crate is not None
+        and crate.group(1) in simulated_crates()
+        and "/tests/" not in posix
+        and "/src/bin/" not in posix
+        and "/sim/" not in posix
+        and not posix.endswith(("/tests.rs", "_tests.rs"))
+        and not built_only_in(path, NON_MADSIM_TESTS)
+    )
+    if not (in_madsim_test or in_sim_src):
+        return
+    lines = text.splitlines()
+    scan = enumerate(lines, 1) if in_madsim_test else outside_tests(lines, NON_MADSIM_TESTS)
+    for number, line in scan:
+        code = line.split("//", 1)[0]
+        for match in UNBIASED_SELECT.finditer(code):
+            if said_above(lines, number, UNBIASED_SELECT_OK):
+                continue
+            if match.group(1) == "futures":
+                yield Match(path, number, "unbiased-select",
+                            "`futures::select!` draws OS-seeded randomness outside madsim: "
+                            "use `futures::select_biased!` instead (board 16572)")
+                continue
+            if not _select_is_biased(lines, number, match.end()):
+                yield Match(path, number, "unbiased-select",
+                            "unbiased `select!` draws Tokio's OS-seeded RNG outside madsim, "
+                            "breaking deterministic replay: add `biased;` or explain why it is "
+                            "outside the simulation (board 16572)")
 
 
 def madsim_tempfile(path, text):
@@ -974,6 +1029,7 @@ RULES = [
     (process_wide_static, []),
     (unseeded_rand, []),
     (madsim_tempfile, []),
+    (unbiased_select, []),
     (flat_refs_list, [
         "writer-cleanup-flat-lists-refs",
         "collector-stale-pin-relist-flat-lists-refs",
