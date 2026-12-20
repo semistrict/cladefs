@@ -1,3 +1,7 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
 diff --git a/src/sync/watch.rs b/src/sync/watch.rs
 --- a/src/sync/watch.rs
 +++ b/src/sync/watch.rs
@@ -50,7 +54,7 @@ diff --git a/src/sync/watch.rs b/src/sync/watch.rs
 diff --git a/src/runtime/context.rs b/src/runtime/context.rs
 --- a/src/runtime/context.rs
 +++ b/src/runtime/context.rs
-@@ -127,8 +127,14 @@
+@@ -127,8 +127,17 @@
          }
      }
  }
@@ -59,6 +63,9 @@ diff --git a/src/runtime/context.rs b/src/runtime/context.rs
 +#[cfg(all(madsim, any(feature = "macros", feature = "rt")))]
 +pub(crate) fn thread_rng_n(_n: u32) -> u32 {
 +    // Under madsim, never draw from Tokio's OS-seeded thread-local FastRand.
++    // Returning 0 also pins unbiased `tokio::select!` in third-party deps (e.g.
++    // tonic, hyper-util) to start polling at branch 0 under simulation (an
++    // intentional determinism tradeoff; cladefs crates enforce `biased;`).
 +    0
 +}
 +
