@@ -1694,46 +1694,38 @@ impl Vm {
         #[cfg(target_os = "linux")]
         let pending_faults = &mut self.window_dispatch.pending_faults;
 
-        let mut step_err: Option<Error> = None;
-        let result = protocol::recv_nonblocking::<T>(stream, |need_poll| {
-            let res = (|| -> Result<(), Error> {
-                if !need_poll {
-                    return check_within(deadline, within, daemon);
-                }
-                #[cfg(target_os = "linux")]
-                if let Filling::Faults(uffd) = filling {
-                    loop {
-                        check_within(deadline, within, daemon)?;
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        let wait = left.min(Duration::from_millis(50)).as_millis().max(1) as i32;
-                        match uffd
-                            .next(wait, Some(stream.as_fd()))
-                            .map_err(|e| Error::io("its faults during handshake", e))?
-                        {
-                            Next::Fault(fault) => {
-                                if pending_faults.len() >= MAX_PENDING_FAULTS {
-                                    return Err(Error::protocol(format!(
-                                        "too many pending faults ({MAX_PENDING_FAULTS}) during handshake"
-                                    )));
-                                }
-                                pending_faults.push_back(fault);
+        protocol::recv_nonblocking::<T, Error>(stream, |need_poll| {
+            if !need_poll {
+                return check_within(deadline, within, daemon);
+            }
+            #[cfg(target_os = "linux")]
+            if let Filling::Faults(uffd) = filling {
+                loop {
+                    check_within(deadline, within, daemon)?;
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let wait = left.min(Duration::from_millis(50)).as_millis().max(1) as i32;
+                    match uffd
+                        .next(wait, Some(stream.as_fd()))
+                        .map_err(|e| Error::io("its faults during handshake", e))?
+                    {
+                        Next::Fault(fault) => {
+                            if pending_faults.len() >= MAX_PENDING_FAULTS {
+                                return Err(Error::protocol(format!(
+                                    "too many pending faults ({MAX_PENDING_FAULTS}) during handshake"
+                                )));
                             }
-                            Next::Also => {
-                                check_within(deadline, within, daemon)?;
-                                return Ok(());
-                            }
-                            Next::Nothing => {}
+                            pending_faults.push_back(fault);
                         }
+                        Next::Also => {
+                            check_within(deadline, within, daemon)?;
+                            return Ok(());
+                        }
+                        Next::Nothing => {}
                     }
                 }
-                poll_stream_within(stream, libc::POLLIN, deadline, within, daemon)
-            })();
-            res.map_err(|err| {
-                step_err = Some(err);
-                String::new()
-            })
-        });
-        result.map_err(|wire_msg| step_err.unwrap_or_else(|| wire_frame_error(wire_msg)))
+            }
+            poll_stream_within(stream, libc::POLLIN, deadline, within, daemon)
+        })
     }
 
     fn memory(&self) -> &MemoryHandle {
@@ -3611,16 +3603,6 @@ fn node_bytes(blocks: &BlockDevice) -> u64 {
     blocks.node_bytes().next_multiple_of(page_size())
 }
 
-/// Maps a stringified wire-protocol error from `cladefs_wire::memory_backend::{recv,send}_nonblocking`
-/// into a structured [`Error`].
-fn wire_frame_error(wire_msg: String) -> Error {
-    if wire_msg == protocol::FrameError::Gone.to_string() {
-        Error::peer_gone(wire_msg)
-    } else {
-        Error::protocol(wire_msg)
-    }
-}
-
 /// The connection of the VM process `listener` listens for, which must come before `deadline`, the
 /// daemon not draining meanwhile: so that a listening no VM process came to holds its memory cell
 /// no longer.
@@ -3701,19 +3683,13 @@ fn recv_within<T: serde::de::DeserializeOwned + protocol::Message>(
     within: Duration,
     daemon: &crate::Daemon,
 ) -> Result<(T, Vec<File>), Error> {
-    let mut step_err: Option<Error> = None;
-    let result = protocol::recv_nonblocking::<T>(stream, |need_poll| {
-        let res = if need_poll {
+    protocol::recv_nonblocking::<T, Error>(stream, |need_poll| {
+        if need_poll {
             poll_stream_within(stream, libc::POLLIN, deadline, within, daemon)
         } else {
             check_within(deadline, within, daemon)
-        };
-        res.map_err(|err| {
-            step_err = Some(err);
-            String::new()
-        })
-    });
-    result.map_err(|wire_msg| step_err.unwrap_or_else(|| wire_frame_error(wire_msg)))
+        }
+    })
 }
 
 /// Sends a framed message on `stream` before `deadline`, preserving partial progress across
@@ -3727,19 +3703,13 @@ fn send_within<T: serde::Serialize + protocol::Message>(
     within: Duration,
     daemon: &crate::Daemon,
 ) -> Result<(), Error> {
-    let mut step_err: Option<Error> = None;
-    let result = protocol::send_nonblocking(stream, msg, fds, |need_poll| {
-        let res = if need_poll {
+    protocol::send_nonblocking::<T, Error>(stream, msg, fds, |need_poll| {
+        if need_poll {
             poll_stream_within(stream, libc::POLLOUT, deadline, within, daemon)
         } else {
             check_within(deadline, within, daemon)
-        };
-        res.map_err(|err| {
-            step_err = Some(err);
-            String::new()
-        })
-    });
-    result.map_err(|wire_msg| step_err.unwrap_or_else(|| wire_frame_error(wire_msg)))
+        }
+    })
 }
 
 /// Removes `socket`, a VM's memory socket, connected to, or given up on.

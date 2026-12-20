@@ -159,7 +159,10 @@ impl Error {
             Self::Cancelled(msg) => Self::Cancelled(msg.clone()),
             Self::Timeout(msg) => Self::Timeout(msg.clone()),
             Self::Conflict(msg) => Self::Conflict(msg.clone()),
-            Self::Storage(err) => Self::Storage(anyhow::anyhow!("{err:#}")),
+            Self::Storage(err) => match self.errno() {
+                Some(errno) => Self::CellContext { context: format!("{err:#}").into(), errno },
+                None => Self::Storage(anyhow::anyhow!("{err:#}")),
+            },
             Self::Core(err) => match err.errno() {
                 Some(errno) => Self::CellContext { context: format!("{err:#}").into(), errno },
                 None => Self::Internal(format!("{err:#}")),
@@ -168,22 +171,34 @@ impl Error {
         }
     }
 
-    /// Extracts the underlying [`Errno`] if this error carries one.
+    /// Extracts the underlying OS or cell [`Errno`] if this error carries one.
     pub fn errno(&self) -> Option<Errno> {
         match self {
             Self::Cell(errno) | Self::CellContext { errno, .. } => Some(*errno),
             Self::Io { source, .. } => source.raw_os_error().map(Errno::from_raw),
-            Self::Timeout(_) => Some(Errno::ETIMEDOUT),
-            Self::Cancelled(_) => Some(Errno::EINTR),
-            Self::PeerGone(_) => Some(Errno::EPIPE),
-            Self::Protocol(_) => Some(Errno::EINVAL),
             Self::Storage(err) => err.downcast_ref::<Errno>().copied().or_else(|| {
                 err.downcast_ref::<std::io::Error>()
                     .and_then(std::io::Error::raw_os_error)
                     .map(Errno::from_raw)
             }),
             Self::Core(err) => err.errno(),
-            Self::Conflict(_) | Self::Internal(_) => None,
+            Self::Protocol(_)
+            | Self::PeerGone(_)
+            | Self::Cancelled(_)
+            | Self::Timeout(_)
+            | Self::Conflict(_)
+            | Self::Internal(_) => None,
+        }
+    }
+}
+
+impl From<cladefs_wire::memory_backend::FrameError> for Error {
+    fn from(err: cladefs_wire::memory_backend::FrameError) -> Self {
+        use cladefs_wire::memory_backend::FrameError;
+        match err {
+            FrameError::Gone => Self::peer_gone("the VM process went"),
+            FrameError::Io(source) => Self::io("the memory backend's socket", source),
+            other => Self::protocol(other.to_string()),
         }
     }
 }
