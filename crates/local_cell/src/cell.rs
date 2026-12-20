@@ -329,8 +329,9 @@ pub struct LocalCell<D: Dir> {
 /// [`LocalCell`] (board 17309).
 pub(crate) enum AckSpec {
     /// Single local segment uploaded verbatim (or restamped at a shifted `(bucket_segment,
-    /// bucket_epoch)` after an earlier coalesced group).
-    Single { number: u64, shifted: Option<(u64, u64)> },
+    /// bucket_epoch)` after an earlier coalesced group, or re-encoded from `Encryption::Sectors`
+    /// to compressed `Encryption::Encrypted` during upload).
+    Single { number: u64, shifted: Option<(u64, u64)>, reencoded: bool },
     /// Intermediate `Continued` bucket segment of a coalesced upload group (its local segments
     /// release atomically when the group's ending `Coalesced` spec is acknowledged).
     Continued,

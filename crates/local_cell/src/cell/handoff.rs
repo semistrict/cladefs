@@ -400,7 +400,7 @@ impl<D: Dir> LocalCell<D> {
                     for spec in specs {
                         match spec {
                             AckSpec::Continued => {}
-                            AckSpec::Single { number, shifted } => {
+                            AckSpec::Single { number, shifted, reencoded } => {
                                 if let Some((seg, epoch)) = *shifted {
                                     state.wal.set_shifted(*number, seg, epoch);
                                 }
@@ -418,7 +418,7 @@ impl<D: Dir> LocalCell<D> {
                                     let own = queued.own_locations(self.cell, self.paths);
                                     let segment =
                                         SegmentId { cell: self.cell.id, number: queued.number };
-                                    let at = (key.as_str(), !queued.restamped);
+                                    let at = (key.as_str(), !queued.restamped && !*reencoded);
                                     leaving.extend(state.acknowledge(
                                         segment,
                                         at,

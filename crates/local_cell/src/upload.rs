@@ -3629,7 +3629,7 @@ mod in_flight_window_tests {
         for seg in 0..MAX_UNACKNOWLEDGED_SEGMENTS as u64 {
             st.segments.push_back(Uploading {
                 segment: seg,
-                spec: crate::cell::AckSpec::Single { number: seg, shifted: None },
+                spec: crate::cell::AckSpec::Single { number: seg, shifted: None, reencoded: false },
                 tag: seg,
                 continues: false,
             });
@@ -3645,7 +3645,7 @@ mod in_flight_window_tests {
         for seg in 0..(MAX_UNACKNOWLEDGED_SEGMENTS as u64 + 5) {
             giant.segments.push_back(Uploading {
                 segment: seg,
-                spec: crate::cell::AckSpec::Single { number: seg, shifted: None },
+                spec: crate::cell::AckSpec::Single { number: seg, shifted: None, reencoded: false },
                 tag: seg,
                 continues: true,
             });

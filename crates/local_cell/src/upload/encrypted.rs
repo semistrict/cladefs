@@ -921,8 +921,29 @@ async fn healthy_v21_uploads_do_not_spuriously_disable_compression() {
             local_sectors.is_empty(),
             "healthy v21 upload round {i} must not spuriously frame as Encryption::Sectors: {local_sectors:?}"
         );
-        // Give the uploader loop a chance to process `SegmentReady` before closing the next.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Wait for the uploader to process `SegmentReady` and PUT this segment to the bucket
+        // (explicit event wait rather than a fixed sleep; default `ack_coalesce` keeps the WAL
+        // non-empty across rounds so a premature `sector_in_place` flip would persist).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let uploaded_segs = world
+                .objects()
+                .await
+                .into_iter()
+                .filter(|(k, _)| {
+                    matches!(layout::kind(k), layout::Kind::Segment { cell: of, .. } if of == cell)
+                })
+                .count();
+            if uploaded_segs >= i as usize {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for segment {i} upload"
+            );
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         seqs.push(ext);
     }
     recorded(&open_cell, &uploader).await;
