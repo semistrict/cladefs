@@ -716,10 +716,14 @@ struct Told {
     /// cladefs: the blocks of [`Told::unsure`] settled as not there: each reads as no extent
     /// (`ENOENT`) to the end, no other answer (hotbed review 795).
     absent: std::sync::Mutex<Blocks>,
-    /// cladefs: the rounds whose writers died as they wrote, their hosts killed under them: what
+    /// The rounds whose writers died as they wrote, their hosts killed under them: what
     /// tells a free its writer died committing from one its writer, fenced, was refused
     /// ([`Freeing::Committing`]).
     died: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    /// The cell ID published by round 0's `open_new` before any writes or `told` mutations, so a
+    /// writer cancelled after `open_new` succeeded still binds `attrition_of` to that cell instead
+    /// of opening a second cell with stale `told` entries (review 1573 #6556).
+    opened: std::sync::Mutex<Option<u64>>,
     /// Whether writers make versions, as the seed says, after a commit.
     versioning: bool,
     /// Whether writers free blocks told uploaded, as the seed says, after a commit.
@@ -912,6 +916,9 @@ async fn write_round(
             return Err(errno);
         }
     };
+    if existing.is_none() {
+        *told.opened.lock().unwrap() = Some(cell);
+    }
     let first = match guest.next_sequence().await {
         Ok(first) => first,
         Err(errno) => {
@@ -2408,15 +2415,33 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
                         cell = Some(*id);
                         break;
                     }
-                    // Transient round-0 boot restart (`exit_and_restart` cancelling `write_round`
-                    // while waiting in `guest()`) or temporary disk-limit pressure (`ENOSPC`):
-                    // retry within `STARTED_WITHIN` so a one-off fault does not abort before the
-                    // cell exists, while a persistent failure still fails hard naming the error
-                    // (board 19236). Non-transient refusals (e.g. `ENOTSUP`, board 16149) fail
-                    // immediately.
-                    RoundEnd::Cancelled(reason) => format!("writer cancelled ({reason})"),
+                    // If the cancelled writer already opened a cell before its host died, keep
+                    // that cell so `told` entries recorded for it stay bound to the same cell
+                    // (review 1573 #6556). Otherwise retry within `STARTED_WITHIN` so a transient
+                    // round-0 boot restart (`exit_and_restart` cancelling `write_round` while
+                    // waiting in `guest()`) recovers, while a persistent boot failure still fails
+                    // hard naming the error (board 19236).
+                    RoundEnd::Cancelled(reason) => {
+                        if let Some(id) = *told.opened.lock().unwrap() {
+                            cell = Some(id);
+                            break;
+                        }
+                        format!("writer cancelled ({reason})")
+                    }
+                    // Transient round-0 refusals: temporary disk-limit pressure (`ENOSPC`) or a
+                    // transient bucket/network/drain outage (`EIO`, `EAGAIN`, `ECONNABORTED`,
+                    // `ETIMEDOUT`, `ENOTCONN`; review 1573 #6557). Non-transient refusals (e.g.
+                    // `ENOTSUP`, board 16149; `EINVAL`; `EACCES`; `EROFS`) fail immediately.
                     RoundEnd::Refused(errno)
-                        if profile.pressure && *errno == cladefs::Errno::ENOSPC =>
+                        if (profile.pressure && *errno == cladefs::Errno::ENOSPC)
+                            || matches!(
+                                *errno,
+                                cladefs::Errno::EIO
+                                    | cladefs::Errno::EAGAIN
+                                    | cladefs::Errno::ECONNABORTED
+                                    | cladefs::Errno::ETIMEDOUT
+                                    | cladefs::Errno::ENOTCONN
+                            ) =>
                     {
                         format!("open_new refused ({errno:?})")
                     }

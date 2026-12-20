@@ -374,10 +374,13 @@ impl ObjectBucket {
     }
 
     /// Returns a handle backed by the same underlying object store (`backend`, `pages`, `prefix`,
-    /// `directory`, `file_create`, `clock`, and rate-limit cooldown duration) with fresh per-host
-    /// client state: independent `Counts` (`Turns` write-failure throttle and failure stats),
+    /// `directory`, `file_create`, and rate-limit cooldown duration) with fresh per-host client
+    /// state: independent `Counts` (`Turns` write-failure throttle and failure stats),
     /// conditional-write probe state, decoded checkpoint cache, object-ID allocator, reactive
     /// rewrite cooldown map, `ratchet`, and `stopping` signal (board 19236).
+    ///
+    /// `clock` is intentionally shared with the underlying `backend` (`Clock::Served` is updated
+    /// in-place by `Gcs`/HTTP responses on that shared backend handle).
     ///
     /// Simulated multi-host worlds (`madsim`) must use this when handing a shared in-memory or
     /// simulated-GCS store to distinct hosts so one host's network partition or failures cannot
