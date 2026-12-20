@@ -72,7 +72,7 @@ for patch in "${patches[@]}"; do
     log=$logs/$name.log
     began=$SECONDS
     patch_run "$patch" "$log" bazel test "//crates/$crate:${crate}_loom_test" \
-        --test_filter="^${test}$" --test_output=all --nocache_test_results
+        --test_arg=--exact --test_arg="$test" --test_output=all --nocache_test_results
     status=$?
     case $status:$equivalent in
         0:yes) fate="survived, as equivalent" ;;

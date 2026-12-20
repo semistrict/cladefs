@@ -337,13 +337,29 @@ impl DiskPool {
         let mut found: HashMap<CellId, PathBuf> = HashMap::new();
         for disk in &self.disks {
             let Ok(mut tenants) = host_fs::aio::read_dir(&disk.cells_dir).await else { continue };
-            while let Ok(Some(tenant_entry)) = tenants.next_entry().await {
+            loop {
+                let tenant_entry = match tenants.next_entry().await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(err) => {
+                        log::warn!("cladefsd: reading {}: {err}", disk.cells_dir.display());
+                        continue;
+                    }
+                };
                 let tenant_name = tenant_entry.file_name();
                 let Some(tenant_str) = tenant_name.to_str() else { continue };
                 let Some(tenant) = base32_id::parse_padded(tenant_str) else { continue };
                 let tenant_dir = tenant_entry.path();
                 let Ok(mut cells) = host_fs::aio::read_dir(&tenant_dir).await else { continue };
-                while let Ok(Some(cell_entry)) = cells.next_entry().await {
+                loop {
+                    let cell_entry = match cells.next_entry().await {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => break,
+                        Err(err) => {
+                            log::warn!("cladefsd: reading {}: {err}", tenant_dir.display());
+                            continue;
+                        }
+                    };
                     let cell_name = cell_entry.file_name();
                     let Some(cell_str) = cell_name.to_str() else { continue };
                     let Some(id) = base32_id::parse_padded(cell_str) else { continue };
@@ -545,13 +561,44 @@ impl DiskPool {
     /// be made anew on another disk (board 14795). If any disk booted degraded (offline), an
     /// inconclusive miss also returns `EIO` (review 424 #2633, review 427 #2663).
     pub(crate) async fn find_cell(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
-        async fn entry_exists(path: &Path) -> Result<bool, Errno> {
+        self.find_cell_with(cell, async |path: &Path| {
             match host_fs::aio::symlink_metadata(path).await {
                 Ok(_) => Ok(true),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(err) => Err(crate::cells::stat_failed(path, err)),
             }
+        })
+        .await
+    }
+
+    /// Synchronous counterpart to [`Self::find_cell`] for synchronous FUSE handlers and white-box
+    /// tests (`Daemon::cell_path`). Shares the lookup, eviction, and degraded-disk logic with
+    /// [`Self::find_cell`] via [`Self::find_cell_with`] using immediately-ready futures.
+    pub(crate) fn find_cell_sync(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
+        let mut fut = std::pin::pin!(self.find_cell_with(cell, |path: &Path| {
+            // sync host_fs: synchronous lookup for the FUSE kernel thread and white-box test
+            // helper `Daemon::cell_path`.
+            std::future::ready(match host_fs::symlink_metadata(path) {
+                Ok(_) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(crate::cells::stat_failed(path, err)),
+            })
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(res) => res,
+            std::task::Poll::Pending => unreachable!("find_cell_with only awaits ready futures"),
         }
+    }
+
+    async fn find_cell_with<F>(
+        &self,
+        cell: CellId,
+        mut entry_exists: F,
+    ) -> Result<Option<PathBuf>, Errno>
+    where
+        F: AsyncFnMut(&Path) -> Result<bool, Errno>,
+    {
         let cached = self.index.lock().unwrap().get(&cell).cloned();
         if let Some(cached) = cached {
             if entry_exists(&cached).await? {
@@ -563,39 +610,6 @@ impl DiskPool {
         for disk in &self.disks {
             let candidate = Self::cell_path(disk, cell);
             if entry_exists(&candidate).await? {
-                self.index.lock().unwrap().insert(cell, candidate.clone());
-                return Ok(Some(candidate));
-            }
-        }
-        if !self.degraded.is_empty() {
-            return Err(Errno::EIO);
-        }
-        Ok(None)
-    }
-
-    /// Synchronous counterpart to [`Self::find_cell`] for synchronous FUSE handlers and white-box
-    /// tests (`Daemon::cell_path`).
-    pub(crate) fn find_cell_sync(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
-        let entry_exists = |path: &Path| {
-            // sync host_fs: synchronous lookup for the FUSE kernel thread and white-box test
-            // helper `Daemon::cell_path`.
-            match host_fs::symlink_metadata(path) {
-                Ok(_) => Ok(true),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(err) => Err(crate::cells::stat_failed(path, err)),
-            }
-        };
-        let cached = self.index.lock().unwrap().get(&cell).cloned();
-        if let Some(cached) = cached {
-            if entry_exists(&cached)? {
-                return Ok(Some(cached));
-            }
-            bucket_cell::buggify::maybe_yield_sync("disks::find_cell_evict");
-            self.index.lock().unwrap().remove(&cell);
-        }
-        for disk in &self.disks {
-            let candidate = Self::cell_path(disk, cell);
-            if entry_exists(&candidate)? {
                 self.index.lock().unwrap().insert(cell, candidate.clone());
                 return Ok(Some(candidate));
             }
@@ -766,11 +780,28 @@ impl DiskPool {
         let mut pending_owned = Vec::new();
         for disk in &self.disks {
             let Ok(mut tenants) = host_fs::aio::read_dir(&disk.cells_dir).await else { continue };
-            while let Ok(Some(tenant_entry)) = tenants.next_entry().await {
-                let Ok(mut entries) = host_fs::aio::read_dir(tenant_entry.path()).await else {
+            loop {
+                let tenant_entry = match tenants.next_entry().await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(err) => {
+                        log::warn!("cladefsd: reading {}: {err}", disk.cells_dir.display());
+                        continue;
+                    }
+                };
+                let tenant_dir = tenant_entry.path();
+                let Ok(mut entries) = host_fs::aio::read_dir(&tenant_dir).await else {
                     continue;
                 };
-                while let Ok(Some(entry)) = entries.next_entry().await {
+                loop {
+                    let entry = match entries.next_entry().await {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => break,
+                        Err(err) => {
+                            log::warn!("cladefsd: reading {}: {err}", tenant_dir.display());
+                            continue;
+                        }
+                    };
                     let name = entry.file_name();
                     if name.to_str().is_some_and(|s| s.starts_with(".staging-")) {
                         let path = entry.path();
@@ -778,15 +809,18 @@ impl DiskPool {
                             host_fs::aio::exists(path.join(local_cell::DESCRIPTION)).await,
                             Ok(false)
                         );
-                        let ownership =
-                            host_fs::blocking_async(|| local_cell::unmade_ownership_host(&path))
-                                .await;
-                        let preserve = has_store
-                            && !matches!(
-                                ownership,
+                        let preserve = if has_store {
+                            !matches!(
+                                host_fs::blocking_async(|| local_cell::unmade_ownership_host(
+                                    &path
+                                ))
+                                .await,
                                 Ok(local_cell::UnmadeOwnership::Absent
                                     | local_cell::UnmadeOwnership::Unmarked)
-                            );
+                            )
+                        } else {
+                            false
+                        };
                         if preserve {
                             pending_owned.push(path);
                             continue;

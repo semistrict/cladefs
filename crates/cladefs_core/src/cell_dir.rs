@@ -100,11 +100,8 @@ fn mark_on(
     dir.sync_dir("")
 }
 
-/// The record `name` in `dir`: none if it isn't there; `EIO`, logged, saying what it is (`what`),
-/// if it can't be read.
-fn read(dir: &Path, name: &str, what: &str) -> Result<Option<String>> {
-    // sync host_fs: synchronous helper for `ancestry`; async callers use `ancestry_async`.
-    match host_fs::read_to_string(dir.join(name)) {
+fn finish_read(dir: &Path, what: &str, result: io::Result<String>) -> Result<Option<String>> {
+    match result {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => {
@@ -114,16 +111,29 @@ fn read(dir: &Path, name: &str, what: &str) -> Result<Option<String>> {
     }
 }
 
+/// The record `name` in `dir`: none if it isn't there; `EIO`, logged, saying what it is (`what`),
+/// if it can't be read.
+fn read(dir: &Path, name: &str, what: &str) -> Result<Option<String>> {
+    // sync host_fs: synchronous helper for `ancestry`; async callers use `ancestry_async`.
+    finish_read(dir, what, host_fs::read_to_string(dir.join(name)))
+}
+
 /// Async counterpart to [`read`] using `host_fs::aio`.
 async fn read_async(dir: &Path, name: &str, what: &str) -> Result<Option<String>> {
-    match host_fs::aio::read_to_string(dir.join(name)).await {
-        Ok(text) => Ok(Some(text)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => {
-            log::error!("cladefs: reading {what} of {}: {err}", dir.display());
-            Err(Errno::EIO)
-        }
-    }
+    finish_read(dir, what, host_fs::aio::read_to_string(dir.join(name)).await)
+}
+
+fn parse_record_lines<T>(
+    dir: &Path,
+    what: &str,
+    text: Option<String>,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Result<Vec<T>> {
+    let Some(text) = text else { return Ok(Vec::new()) };
+    parse_lines(&text, parse).map_err(|said| {
+        log::error!("cladefs: {} says {said} of {what}", dir.display());
+        Errno::EIO
+    })
 }
 
 /// The lines of the record `name` in `dir`, each as `parse` reads it: `EIO`, logged, for one it
@@ -134,11 +144,7 @@ fn lines<T>(
     what: &str,
     parse: impl Fn(&str) -> Option<T>,
 ) -> Result<Vec<T>> {
-    let Some(text) = read(dir, name, what)? else { return Ok(Vec::new()) };
-    parse_lines(&text, parse).map_err(|said| {
-        log::error!("cladefs: {} says {said} of {what}", dir.display());
-        Errno::EIO
-    })
+    parse_record_lines(dir, what, read(dir, name, what)?, parse)
 }
 
 /// `EIO`, logged, for `err`, doing `what` to the cell in `dir`.
@@ -154,13 +160,12 @@ pub fn ancestry(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
 
 /// Async counterpart to [`ancestry`] using `host_fs::aio`.
 pub async fn ancestry_async(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
-    let Some(text) = read_async(dir, ANCESTRY, "what it was forked from").await? else {
-        return Ok(Vec::new());
-    };
-    parse_lines(&text, ancestry_line).map_err(|said| {
-        log::error!("cladefs: {} says {said} of what it was forked from", dir.display());
-        Errno::EIO
-    })
+    let text = read_async(dir, ANCESTRY, "what it was forked from").await?;
+    parse_record_lines(dir, "what it was forked from", text, ancestry_line)
+}
+
+fn parse_public_cell_name(name: &std::ffi::OsStr) -> Option<u64> {
+    name.to_str().and_then(|name| name.strip_prefix(PUBLIC)).and_then(base32_id::parse_padded)
 }
 
 /// The cells of the cell in `dir` marked public; `EIO`, logged, if its directory can't be
@@ -175,9 +180,7 @@ pub fn public_cells(dir: &Path) -> Result<BTreeSet<u64>> {
         // sync host_fs: synchronous helper for `inherit` inside `Making`; async callers use
         // `public_cells_async`.
         for entry in host_fs::read_dir(dir)? {
-            let name = entry?.file_name();
-            let marked = name.to_str().and_then(|name| name.strip_prefix(PUBLIC));
-            if let Some(cell) = marked.and_then(base32_id::parse_padded) {
+            if let Some(cell) = parse_public_cell_name(&entry?.file_name()) {
                 public.insert(cell);
             }
         }
@@ -195,9 +198,7 @@ pub async fn public_cells_async(dir: &Path) -> Result<BTreeSet<u64>> {
         let mut public = BTreeSet::new();
         let mut entries = host_fs::aio::read_dir(dir).await?;
         while let Some(entry) = entries.next_entry().await? {
-            let name = entry.file_name();
-            let marked = name.to_str().and_then(|name| name.strip_prefix(PUBLIC));
-            if let Some(cell) = marked.and_then(base32_id::parse_padded) {
+            if let Some(cell) = parse_public_cell_name(&entry.file_name()) {
                 public.insert(cell);
             }
         }

@@ -255,11 +255,13 @@ if [[ $os == Darwin ]]; then
     (cd "$root" && bazel build --config="$cladefsd_cfg" //crates/cladefs:cladefsd //crates/cladefs:cladefsctl)
     (cd "$root" && bazel build --config=release //crates/bucket_cell:cladefs-gc)
     cladefsd_bin=$(bazel_output --config="$cladefsd_cfg" //crates/cladefs:cladefsd)
-    export CLADEFSCTL_BIN=$(bazel_output --config="$cladefsd_cfg" //crates/cladefs:cladefsctl)
-    export CLADEFS_GC_BIN=$(bazel_output --config=release //crates/bucket_cell:cladefs-gc)
+    CLADEFSCTL_BIN=$(bazel_output --config="$cladefsd_cfg" //crates/cladefs:cladefsctl)
+    CLADEFS_GC_BIN=$(bazel_output --config=release //crates/bucket_cell:cladefs-gc)
+    export CLADEFSCTL_BIN CLADEFS_GC_BIN
     if [[ -z ${CLADEFS_FIRECRACKER:-} ]]; then
         (cd "$root" && bazel build //crates/libmachine-firecracker:libmachine-firecracker)
-        export CLADEFS_FIRECRACKER=$(bazel_output //crates/libmachine-firecracker:libmachine-firecracker)
+        CLADEFS_FIRECRACKER=$(bazel_output //crates/libmachine-firecracker:libmachine-firecracker)
+        export CLADEFS_FIRECRACKER
     fi
     # mkfs.ext4, for the cases' root filesystems and images.
     PATH=$(e2e_macos_e2fsprogs):$PATH
@@ -280,15 +282,17 @@ cladefsd_bin=$(bazel_output --config="$cladefsd_cfg" //crates/cladefs:cladefsd)
 # cladefs: cladefsctl, beside it, for cases that run it against the daemon (fxfs-guest-stats,
 # TASK-111.4); and the bucket's collector, cladefs-gc, for those that collect their bucket
 # (fxfs-guest-soak). All Linux binaries are static musl builds.
-export CLADEFSCTL_BIN=$(bazel_output --config="$cladefsd_cfg" //crates/cladefs:cladefsctl)
-export CLADEFS_GC_BIN=$(bazel_output --config="$musl_cfg" //crates/bucket_cell:cladefs-gc)
+CLADEFSCTL_BIN=$(bazel_output --config="$cladefsd_cfg" //crates/cladefs:cladefsctl)
+CLADEFS_GC_BIN=$(bazel_output --config="$musl_cfg" //crates/bucket_cell:cladefs-gc)
+export CLADEFSCTL_BIN CLADEFS_GC_BIN
 musl_verify_static "$cladefsd_bin" "$CLADEFSCTL_BIN" "$CLADEFS_GC_BIN"
 # cladefs: SQLite's loadable extension, libsqlite_cladefs_ext.so, built for this host as a program
 # here loads it, for sqlite-xfs-dax-disk, which measures SQLite through it (SQLITE_CLADEFS_EXT):
 # only for a run selecting that case, as no other loads it, unless SQLITE_CLADEFS_EXT names one.
 if [[ -z ${SQLITE_CLADEFS_EXT:-} ]] && printf '%s\n' ${tests[@]+"${tests[@]}"} | grep -qx sqlite-xfs-dax-disk; then
     (cd "$root" && bazel build --config=release //crates/sqlite_cladefs_ext:sqlite_cladefs_ext)
-    export SQLITE_CLADEFS_EXT=$(bazel_output --config=release //crates/sqlite_cladefs_ext:sqlite_cladefs_ext)
+    SQLITE_CLADEFS_EXT=$(bazel_output --config=release //crates/sqlite_cladefs_ext:sqlite_cladefs_ext)
+    export SQLITE_CLADEFS_EXT
 fi
 # Firecracker built via Bazel (`//vendor:firecracker`, with its cladefs feature and merged seccomp
 # BPF compiled by `//tools/bazel:firecracker_seccomp_build.rs`). CLADEFS_FIRECRACKER_SECCOMP builds
@@ -301,7 +305,8 @@ fi
 case "$seccomp" in
     none)
         (cd "$root" && bazel build --config=release //vendor:firecracker)
-        export CLADEFS_FIRECRACKER=$(bazel_output --config=release //vendor:firecracker)
+        CLADEFS_FIRECRACKER=$(bazel_output --config=release //vendor:firecracker)
+        export CLADEFS_FIRECRACKER
         ;;
     real | log)
         musl="$(uname -m)-unknown-linux-musl"
@@ -310,9 +315,11 @@ case "$seccomp" in
             fc_targets+=(//vendor:jailer)
         fi
         (cd "$root" && bazel build --config="$musl_cfg" "${fc_targets[@]}")
-        export CLADEFS_FIRECRACKER=$(bazel_output --config="$musl_cfg" //vendor:firecracker)
+        CLADEFS_FIRECRACKER=$(bazel_output --config="$musl_cfg" //vendor:firecracker)
+        export CLADEFS_FIRECRACKER
         if [[ -n $build_only || -n ${CLADEFS_FIRECRACKER_JAIL:-} ]]; then
-            export CLADEFS_FIRECRACKER_JAILER=$(bazel_output --config="$musl_cfg" //vendor:jailer)
+            CLADEFS_FIRECRACKER_JAILER=$(bazel_output --config="$musl_cfg" //vendor:jailer)
+            export CLADEFS_FIRECRACKER_JAILER
         fi
         if [[ $seccomp == log ]]; then
             # The filter the build compiled in: upstream's, with cladefs's rules before each thread's
@@ -453,7 +460,8 @@ fi
 if [[ -z $prebuilt ]]; then
     # Built statically for Linux musl hermetically via Bazel (cross-built on macOS, native on Linux).
     (cd "$root" && bazel build --config="musl-$guest_arch" //guest/tests/guest-agent:guest-agent)
-    export CLADEFS_GUEST_AGENT=$(bazel_output --config="musl-$guest_arch" //guest/tests/guest-agent:guest-agent)
+    CLADEFS_GUEST_AGENT=$(bazel_output --config="musl-$guest_arch" //guest/tests/guest-agent:guest-agent)
+    export CLADEFS_GUEST_AGENT
 fi
 # cladefs: the artifacts, copied for runs to take as they are (CLADEFS_E2E_PREBUILT), and what they
 # were built from and as; and nothing run.

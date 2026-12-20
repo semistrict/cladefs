@@ -387,62 +387,53 @@ impl HostDisk {
         Self::of_disks_async(&host.disks, path).await
     }
 
+    fn find_live_disk(disks: &Disks, dev: u64) -> Option<Arc<Self>> {
+        let mut live = disks.disks.lock().unwrap();
+        live.retain(|disk| disk.strong_count() > 0);
+        live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
+    }
+
+    fn insert_or_get_disk(disks: &Disks, dev: u64, dir: host_fs::aio::File) -> Arc<Self> {
+        let mut live = disks.disks.lock().unwrap();
+        live.retain(|disk| disk.strong_count() > 0);
+        if let Some(disk) =
+            live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
+        {
+            return disk;
+        }
+        let disk = Arc::new(Self::with(Sampler::Fs { dev, dir }, Some(Arc::clone(&disks.woken))));
+        live.push(Arc::downgrade(&disk));
+        disk
+    }
+
     /// The disk of the filesystem `path` is on, registered in `disks`.
     pub(crate) fn of_disks(disks: &Disks, path: &Path) -> io::Result<Arc<Self>> {
         use host_fs::MetadataExt as _;
         // sync host_fs: synchronous disk lookup for `HostDir` and `footprint`; async callers use
         // `of_disks_async`.
         let dev = host_fs::metadata(path)?.dev();
-        {
-            let mut live = disks.disks.lock().unwrap();
-            live.retain(|disk| disk.strong_count() > 0);
-            if let Some(disk) =
-                live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
-            {
-                return Ok(disk);
-            }
+        if let Some(disk) = Self::find_live_disk(disks, dev) {
+            return Ok(disk);
         }
         // Open outside `disks.disks` so a stalled filesystem registration never blocks
         // `HostDisk::all_on` during `/metrics` scrapes (review 494 #3108).
         // sync host_fs: synchronous disk descriptor open for `of_disks`; async callers use
         // `of_disks_async`.
         let dir = host_fs::aio::File::from_inner(host_fs::File::open(path)?);
-        let mut live = disks.disks.lock().unwrap();
-        live.retain(|disk| disk.strong_count() > 0);
-        if let Some(disk) =
-            live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
-        {
-            return Ok(disk);
-        }
-        let disk = Arc::new(Self::with(Sampler::Fs { dev, dir }, Some(Arc::clone(&disks.woken))));
-        live.push(Arc::downgrade(&disk));
-        Ok(disk)
+        Ok(Self::insert_or_get_disk(disks, dev, dir))
     }
 
     /// Async counterpart to [`Self::of_disks`] using per-syscall `host_fs::aio`.
     pub(crate) async fn of_disks_async(disks: &Disks, path: &Path) -> io::Result<Arc<Self>> {
         use host_fs::MetadataExt as _;
         let dev = host_fs::aio::metadata(path).await?.dev();
-        {
-            let mut live = disks.disks.lock().unwrap();
-            live.retain(|disk| disk.strong_count() > 0);
-            if let Some(disk) =
-                live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
-            {
-                return Ok(disk);
-            }
-        }
-        let dir = host_fs::aio::File::open(path).await?;
-        let mut live = disks.disks.lock().unwrap();
-        live.retain(|disk| disk.strong_count() > 0);
-        if let Some(disk) =
-            live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
-        {
+        if let Some(disk) = Self::find_live_disk(disks, dev) {
             return Ok(disk);
         }
-        let disk = Arc::new(Self::with(Sampler::Fs { dev, dir }, Some(Arc::clone(&disks.woken))));
-        live.push(Arc::downgrade(&disk));
-        Ok(disk)
+        // Open outside `disks.disks` so a stalled filesystem registration never blocks
+        // `HostDisk::all_on` during `/metrics` scrapes (review 494 #3108).
+        let dir = host_fs::aio::File::open(path).await?;
+        Ok(Self::insert_or_get_disk(disks, dev, dir))
     }
 
     /// The disk of the filesystem `path` is on for the process's default host outside `madsim`.

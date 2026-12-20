@@ -107,7 +107,7 @@ class LoomMutants(unittest.TestCase):
         )
         self.assertEqual(
             self.ran.read_text().splitlines(),
-            ["bazel test //crates/c:c_loom_test --test_filter=^loom::m$ --test_output=all --nocache_test_results"] * 4,
+            ["bazel test //crates/c:c_loom_test --test_arg=--exact --test_arg=loom::m --test_output=all --nocache_test_results"] * 4,
         )
 
     def test_a_run_whose_mutants_all_have_their_fates_passes(self):
