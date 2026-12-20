@@ -122,18 +122,6 @@ pub(crate) async fn blocking<T: Send + 'static>(
     })
 }
 
-/// Like [`blocking`], preserving a detailed [`CellError`] reason for control API status messages
-/// (board 14314, review 487 #3072).
-pub(super) async fn blocking_detailed<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, CellError> + Send + 'static,
-) -> Result<T, CellError> {
-    // Convert task failure into an error for the caller below.
-    crate::run::off_the_runtime(work).await.unwrap_or_else(|err| {
-        log::error!("cladefsd: a cell's blocking work: {err}");
-        Err(CellError { errno: Errno::EIO, reason: Some(err.to_string()) })
-    })
-}
-
 /// A cell the daemon works on, and what it lets go of once the cell is closed, if anything,
 /// dropped in that order (TASK-79.34): the daemon's hold of its path is let go only once the
 /// cell, one the daemon opened, is closed, whoever drops it last, a call or a blocking thread

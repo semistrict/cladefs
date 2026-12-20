@@ -1345,11 +1345,7 @@ async fn stage_for_cell(
     fsync: bucket_cell::layout::Fsync,
 ) -> Result<(Arc<crate::disks::ManagedDisk>, PathBuf), Status> {
     let disk = pick_for_fsync(daemon, fsync)?;
-    let disk_for_stage = Arc::clone(&disk);
-    let staging =
-        cells::blocking(move || crate::disks::DiskPool::staging_path(&disk_for_stage, tenant))
-            .await
-            .map_err(status)?;
+    let staging = crate::disks::DiskPool::staging_path(&disk, tenant).await.map_err(status)?;
     Ok((disk, staging))
 }
 
@@ -1384,11 +1380,7 @@ async fn commit_staged(
         };
         cladefs_core::caller::finish_to_end(async move {
             let _held = held;
-            let staging_for_commit = staging.clone();
-            match cells::blocking(move || Ok(pool.commit_staged(&disk, made, &staging_for_commit)))
-                .await
-                .map_err(status)?
-            {
+            match pool.commit_staged(&disk, made, &staging).await {
                 Ok(final_path) => {
                     // Clear any `UNMADE` ownership marker carried through staging publication now
                     // that `final_path` is durably published (review 446 #2820).
@@ -2008,12 +2000,9 @@ impl Cladefsd for Control {
         let pool = Arc::clone(self.disk_pool()?);
         if version != 0 && is_ephemeral {
             let disk = pick_for_fsync(&self.daemon, fsync)?;
-            let disk_dir = Arc::clone(&disk);
-            let tenant_dir = cells::blocking(move || {
-                crate::disks::DiskPool::ensure_tenant_dir(&disk_dir, dest_tenant)
-            })
-            .await
-            .map_err(status)?;
+            let tenant_dir = crate::disks::DiskPool::ensure_tenant_dir(&disk, dest_tenant)
+                .await
+                .map_err(status)?;
             let (forked, final_path) = match cells::fork_ephemeral_of_version_in(
                 &self.daemon,
                 of,
@@ -2866,8 +2855,11 @@ impl Cladefsd for Control {
         let GrantRequest { tenant, uid, gid } = request.into_inner();
         let pool = Arc::clone(self.disk_pool()?);
         let grants = self.grants.clone();
+        let all_dirs = match pool.ensure_tenant_dirs(tenant).await {
+            Ok(dirs) => dirs,
+            Err(errno) => return reply(Err(errno)),
+        };
         let granted = cells::blocking(move || {
-            let all_dirs = pool.ensure_tenant_dirs(tenant)?;
             let socket = grants.grant_many(tenant, &all_dirs, (uid, gid))?;
             let socket = socket.into_os_string().into_string().map_err(|_| Errno::EINVAL)?;
             Ok(GrantResponse { socket })
