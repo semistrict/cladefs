@@ -1209,6 +1209,9 @@ async fn partitioned_host_bucket_failures_do_not_throttle_healthy_host() {
     use bucket_cell::object_bucket::Request;
     let world = gcs_world(bucket_cell::gcs_server::Layout::Zonal);
     world.faults.set(bucket_cell::faults::Odds::NONE);
+    // Disable BUGGIFY zombie_hold (up to 8 s per put across ~9 fresh-bucket puts) so the latency
+    // bound below isolates cross-host `Turns` throttling instead of random hold rolls.
+    bucket_cell::buggify::disable();
     let (nodes, _roots) = hosts(2, &world.bucket);
     let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
     let handle = madsim::runtime::Handle::current();
@@ -1279,9 +1282,10 @@ async fn partitioned_host_bucket_failures_do_not_throttle_healthy_host() {
         g.commit(cladefs::Commit::Uploaded).await.expect("host 1 commit");
         g.close();
     });
-    // Allow headroom for a single BUGGIFY zombie_hold (<= 8 s), still well below the 30 s boot
-    // timeout or starvation under shared Turns.
-    madsim::time::timeout(Duration::from_secs(12), h1_write)
+    // Without shared `Turns` backoff or BUGGIFY holds, fresh-bucket setup + open_new + commit
+    // takes ~1.5 s (including GCS's 1 s probe rate limit). Under shared `Turns`, host 2's failures
+    // stall each of host 1's ~7 Creates by 5 s (>35 s).
+    madsim::time::timeout(Duration::from_secs(5), h1_write)
         .await
         .expect("healthy host 1 was stalled by partitioned host 2")
         .unwrap();
