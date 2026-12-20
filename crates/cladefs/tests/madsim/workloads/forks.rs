@@ -1227,33 +1227,11 @@ async fn live_incarnations(healed: &Healed<'_>) -> Result<std::collections::BTre
 async fn settled(healed: &Healed<'_>, forks: &Forks) -> Result<(), String> {
     // A collector's node of its own, numbered past the collector family's rounds' (`collector_node`).
     let node = super::collector::collector_node(healed.bucket, 200);
-    // Settle every live `cuts` cell onto host 1 at a fencing token above every `Plan::cut`
-    // takeover (`token_of(round) + 100`, boards 16711, 16817): this finishes any cell left
-    // `mid_take()` when a taker died or was aborted between its claim record and its first state
-    // (doc-33 "No open swap"), and fences any lingering `Plan::cut` burst writer or in-flight
-    // `CreateCell` takeover before `collect_until_quiet` and version checks run.
+    // Settle every live `cuts` cell onto host 1 before `collect_until_quiet` and version checks.
     let cut_cells: std::collections::BTreeSet<u64> =
         forks.cuts.lock().unwrap().iter().map(|cut| cut.cell).collect();
     for cell in cut_cells {
-        let bucket = healed.bucket.clone();
-        let id = bucket_cell::layout::CellId { tenant: 0, id: cell };
-        let reading = async move { bucket_cell::head::get(&*bucket, id).await };
-        let head = node
-            .spawn(reading)
-            .await
-            .unwrap()
-            .map_err(|error| format!("cell {cell}'s head, the bucket whole: {error}"))?;
-        if let Some(head) = head
-            && !head.deleted()
-        {
-            let token = head.token.max(token_of(100) + 100).saturating_add(1);
-            healed
-                .manager
-                .spawn(crate::try_take(1, cell, token))
-                .await
-                .unwrap()
-                .map_err(|err| format!("cut cell {cell} was not settled: {err}"))?;
-        }
+        settle_cut_cell(healed, &node, cell).await?;
     }
     if healed.profile.collector {
         // Hosts lost with their disks, as hosts replaced are, retired as an operator does for
@@ -1299,6 +1277,36 @@ async fn settled(healed: &Healed<'_>, forks: &Forks) -> Result<(), String> {
     check_cuts(healed, &node, cuts).await
 }
 
+/// Takes `cell` onto host 1 if it has a live bucket head, at a fencing token above every
+/// `Plan::cut` takeover (`token_of(round) + 100`, boards 16711, 16817): finishes any abandoned
+/// `mid_take()` cell (doc-33 "No open swap") and fences lingering `Plan::cut` burst writers and
+/// in-flight `CreateCell` takeovers.
+async fn settle_cut_cell(
+    healed: &Healed<'_>,
+    node: &madsim::runtime::NodeHandle,
+    cell: u64,
+) -> Result<(), String> {
+    let bucket = healed.bucket.clone();
+    let id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+    let head = node
+        .spawn(async move { bucket_cell::head::get(&*bucket, id).await })
+        .await
+        .unwrap()
+        .map_err(|error| format!("cell {cell}'s head, the bucket whole: {error}"))?;
+    if let Some(head) = head
+        && !head.deleted()
+    {
+        let token = head.token.max(token_of(100) + 100).saturating_add(1);
+        healed
+            .manager
+            .spawn(crate::try_take(1, cell, token))
+            .await
+            .unwrap()
+            .map_err(|err| format!("cut cell {cell} was not settled: {err}"))?;
+    }
+    Ok(())
+}
+
 /// Reads `cell`'s head trusted (doc-33, board 16711): untrusted `head::get` on a mid-take cell can
 /// join the taker's record with a late, uncounted state of the fenced epoch naming a version that
 /// the taker's freeze never carried, causing `ForkCell` (`states::read_trusted`) to answer
@@ -1318,23 +1326,7 @@ async fn trusted_cut_head(
     match read_once().await.unwrap() {
         Ok(head) => Ok(head),
         Err(bucket_cell::Error::Raced) => {
-            let bucket = healed.bucket.clone();
-            let current = node
-                .spawn(async move { bucket_cell::head::get(&*bucket, id).await })
-                .await
-                .unwrap()
-                .map_err(|error| format!("cell {cell}'s head, the bucket whole: {error}"))?;
-            let token = current
-                .as_ref()
-                .map_or(0, |head| head.token)
-                .max(token_of(100) + 100)
-                .saturating_add(1);
-            healed
-                .manager
-                .spawn(crate::try_take(1, cell, token))
-                .await
-                .unwrap()
-                .map_err(|err| format!("mid-take cell {cell} was not settled: {err}"))?;
+            settle_cut_cell(healed, node, cell).await?;
             read_once()
                 .await
                 .unwrap()
