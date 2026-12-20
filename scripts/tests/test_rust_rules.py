@@ -777,6 +777,13 @@ class UnbiasedSelect(unittest.TestCase):
                 futures::select! {
                     a = one() => a,
                 }
+                futures_util::select! {
+                    a = one() => a,
+                }
+                tokio::select!
+                {
+                    a = one() => a,
+                }
                 futures::select_biased! {
                     a = one() => a,
                 }
@@ -785,7 +792,7 @@ class UnbiasedSelect(unittest.TestCase):
                     a = one() => a,
                 }
             }
-            """), [2, 17])
+            """), [2, 17, 20, 23])
 
     def test_scope_checks_madsim_tests_and_skips_unit_tests_and_bins(self):
         src = "tokio::select! { _ = a => {} _ = b => {} }\n"

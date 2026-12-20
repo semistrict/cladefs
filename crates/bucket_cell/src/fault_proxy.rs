@@ -135,7 +135,9 @@ impl State {
             if now.mode != mode {
                 return Poll::Ready(());
             }
-            now.waiting.push(cx.waker().clone());
+            if !now.waiting.iter().any(|w| w.will_wake(cx.waker())) {
+                now.waiting.push(cx.waker().clone());
+            }
             Poll::Pending
         })
         .await;

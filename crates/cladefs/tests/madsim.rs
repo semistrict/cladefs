@@ -1679,7 +1679,7 @@ impl Profile {
             forks: rng.gen_bool(0.3),
             collector_dies: rng.gen_bool(0.3),
             gcs: rng.gen_bool(0.3),
-            // Drawn last, so that the draws before it are as they were.
+            // New draws go at the end so earlier seeds keep their draws before them.
             large: rng.gen_bool(0.3),
             disk_latency: if rng.gen_bool(0.3) {
                 host_fs::faults::Latency::NVME
