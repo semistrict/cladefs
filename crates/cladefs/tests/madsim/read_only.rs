@@ -1129,6 +1129,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
 /// 3. Recover identically in the kin `local_cell::upload::Shared::version` at-version open path.
 #[madsim::test]
 async fn version_fork_and_open_recover_from_reader_pin_expiry() {
+    use super::{Home, Kept, ROOTS, boot, control, current_daemon};
     use bucket_cell::collector::Collector;
     use bucket_cell::layout::{self, Kind};
     use bucket_cell::object_bucket::ObjectBucket;
@@ -1144,6 +1145,7 @@ async fn version_fork_and_open_recover_from_reader_pin_expiry() {
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
         PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
+    use std::path::Path;
     use std::sync::Mutex;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1310,8 +1312,8 @@ async fn version_fork_and_open_recover_from_reader_pin_expiry() {
     bucket_cell::buggify::disable();
     let objects = Arc::new(object_store::memory::InMemory::new());
     let hooked = Arc::new(HookStore::new(objects.clone()));
-    let bucket1 = Arc::new(ObjectBucket::new(hooked.clone(), "").unrouted());
-    let bucket2 = Arc::new(ObjectBucket::new(hooked.clone(), "").unrouted());
+    let bucket1 = Arc::new(ObjectBucket::new(hooked.clone(), ""));
+    let bucket2 = Arc::new(ObjectBucket::new(hooked.clone(), ""));
     let own = ObjectBucket::new(objects.clone(), "");
     // Give each host its own `ObjectBucket` (separate `Decoded` checkpoint cache and allocator),
     // matching production hosts so host 2 actually fetches host 1's checkpoints from object storage.
@@ -1626,7 +1628,7 @@ async fn version_fork_and_open_recover_from_reader_pin_expiry() {
             action: HookAction::Pause { hit: ver_hit_tx, release: ver_rel_rx },
         });
     });
-    let b_ver = Arc::new(ObjectBucket::new(hooked.clone(), "").unrouted());
+    let b_ver = Arc::new(ObjectBucket::new(hooked.clone(), ""));
     let open_ver = node(1).spawn(async move {
         let host = cladefs::Host::new();
         let url = format!("memory:///madsim-pin-retry-{:p}", Arc::as_ptr(&b_ver));
