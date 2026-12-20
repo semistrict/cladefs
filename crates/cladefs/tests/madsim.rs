@@ -4159,3 +4159,30 @@ async fn retire_readers_but(
     }
     Ok(())
 }
+
+/// Regression guard for `tools/bazel/patches/tokio-madsim-determinism.patch` (board 19180,
+/// board 19220): `tokio::sync::watch` uses an 8-shard `BigNotify` that upstream indexes via
+/// `tokio::runtime::context::thread_rng_n(8)` (Tokio's OS-seeded thread-local `FastRand`).
+/// Under `MADSIM_TEST_CHECK_DETERMINISM=1`, waking many tasks waiting on a `watch` channel
+/// diverges immediately if `tokio` is upgraded without preserving the `#[cfg(madsim)]` patch.
+#[madsim::test]
+async fn tokio_watch_multi_waiter_wakeup_is_deterministic() {
+    use madsim::rand::Rng as _;
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    let mut handles = Vec::with_capacity(16);
+    for id in 0..16u64 {
+        let mut rx = tx.subscribe();
+        handles.push(madsim::task::spawn(async move {
+            rx.wait_for(|v| *v).await.unwrap();
+            let delay_us = madsim::rand::thread_rng().gen_range(1..=100) + id;
+            madsim::time::sleep(Duration::from_micros(delay_us)).await;
+            id
+        }));
+    }
+    // Let all 16 waiters register on `BigNotify` before broadcasting.
+    madsim::time::sleep(Duration::from_millis(1)).await;
+    tx.send_replace(true);
+    for (expected, handle) in handles.into_iter().enumerate() {
+        assert_eq!(handle.await.unwrap(), expected as u64);
+    }
+}
