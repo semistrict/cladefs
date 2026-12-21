@@ -330,7 +330,9 @@ async fn part_cache_reopen_check_waits_for_shard_cold_recovery() {
     host_fs::faults::kill_disk(host, &cache1);
     crate::restart_host(host).await;
     let daemon = served(host, crate::STARTED_WITHIN).await.unwrap();
-    assert!(daemon.held().part_cache.as_ref().unwrap().shards[1].is_none());
+    let booted = daemon.held().part_cache.expect("part cache");
+    assert!(!booted.initialized[1], "dead shard 1 must start Uninitialized");
+    assert!(booted.shards[1].is_none());
 
     // Place a superseding marker for `key_on_shard1` on shard 0 (as an adoption on shard 0 would
     // while shard 1 was offline), then fault shard 0's `cladefs-superseding/` directory so shard 1's
@@ -358,6 +360,10 @@ async fn part_cache_reopen_check_waits_for_shard_cold_recovery() {
     // `shadowed()` before the next 5s probe interval completes shard 1's recovery.
     host_fs::faults::revive_disk(host, &sup0);
     let mid = daemon.held().part_cache.expect("part cache");
+    assert!(
+        mid.initialized[1],
+        "shard 1 must have completed Shard::initialize() and entered Reconciling: {mid:?}"
+    );
     assert!(
         mid.shards[1].is_none(),
         "unreconciled shard 1 must stay None in held().part_cache: {mid:?}"

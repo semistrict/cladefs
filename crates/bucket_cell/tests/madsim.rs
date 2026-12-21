@@ -302,12 +302,13 @@ async fn opened_holdings_reflects_disk_before_shared_block_budget_eviction() {
     };
 
     let reopened = Cache::open_on(&host, &dir, budget).await.unwrap();
-    // Non-vacuous: `set_budget` on reopen actually evicted obj-b's part 0 because obj-a's phantom
-    // part 0 inflated the walked size past `budget`.
+    // Non-vacuous: today `Files::found` (`SEEK_DATA`) counts `obj-a`'s unwritten part 0 sharing
+    // block 0 with its `TAIL` (tracked in board 19248), pushing the walked total past `budget` so
+    // `set_budget` evicts `obj-b`'s part 0. Update this setup check once board 19248 is fixed.
     let post_budget = reopened.holdings();
     assert!(
         !post_budget.shards[0].as_ref().unwrap()["obj-b"].contains_key(&0),
-        "test setup must trigger set_budget eviction of obj-b part 0 on reopen: {post_budget:?}"
+        "test setup expects board 19248's set_budget eviction of obj-b part 0 on reopen: {post_budget:?}"
     );
     // `opened_holdings()` must still match live's real parts (obj-b still has part 0).
     let opened = reopened.opened_holdings();
