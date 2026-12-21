@@ -410,17 +410,6 @@ impl SimulatedVm {
         assert_eq!(status, 0, "vm {} slot {slot} COMMIT_DIRTY failed: status={status}", self.id);
     }
 
-    fn commit_local(&mut self) {
-        let tag = self.next_tag;
-        self.next_tag += 1;
-        let req = doc4_req(doc4::VIRTIO_EXTENT_T_COMMIT, 0, tag, &[0u8; 8], &[]);
-        let guest = self.guest.as_mut().unwrap();
-        stream_send(guest, tag, &req, 8);
-        let (rtag, _, status) = stream_recv(guest);
-        assert_eq!(rtag, tag);
-        assert_eq!(status, 0, "vm {} COMMIT_LOCAL failed: status={status}", self.id);
-    }
-
     fn finish(mut self) {
         if self.client.is_some() {
             self.detach_disk();
@@ -471,7 +460,6 @@ fn vm_worker_helper() {
         vm.write_slot(slot, seed);
         vm.commit_dirty_ordered(slot);
     }
-    vm.commit_local();
 
     if verify {
         vm.detach_disk();
