@@ -702,8 +702,7 @@ i=0
 cflags=({cflags})
 copts=({copts})
 for src in {srcs}; do
-    "$clang" "${{cflags[@]}}" ${{copts[@]+"${{copts[@]}}"}} -O2 -ffunction-sections -fdata-sections \\
-        -pthread -D__linux__ -D__unix__ \\
+    "$clang" "${{cflags[@]}}" ${{copts[@]+"${{copts[@]}}"}} -O2 -pthread -D__linux__ -D__unix__ \\
         -nostdinc -isystem "$sysroot/include" -c "$root/$src" -o "$work/prog_$i.o"
     objs+=("$work/prog_$i.o")
     i=$((i + 1))
@@ -748,14 +747,15 @@ done
 "$clang" "${{cflags[@]}}" -c "$work/ctors.S" -o "$work/ctors.o"
 
 # 4. Fused with the kernel. Place `libuk_dynsys.a` AFTER `program_local.o` so programs that use
-#    only direct `kw_sys_*` entrypoints never pull `kw_uk_syscall` or `sys_call_table`.
+#    only direct `kw_sys_*` entrypoints never pull `kw_uk_syscall` or `sys_call_table`. Require
+#    the archive up front: under `--import-undefined`, omitting it would turn a dynamic
+#    `kw_uk_syscall` reference into an unsatisfied Wasm import instead of failing the link.
+[[ -s "$kit/libuk_dynsys.a" ]] || {{ echo "{out}: unikernel kit lacks libuk_dynsys.a" >&2; exit 1; }}
 export_o=()
 [[ -f "$kit/vmlinux.export.o" ]] && export_o=("$kit/vmlinux.export.o")
-dynsys_a=()
-[[ -f "$kit/libuk_dynsys.a" ]] && dynsys_a=("$kit/libuk_dynsys.a")
 "$wasm_ld" --script="$kit/vmlinux.lds" -Map="$root/{out_map}" {link_flags} \\
     "$kit/vmlinux.o" ${{export_o[@]+"${{export_o[@]}}"}} "$kit/version-timestamp.o" \\
-    "$work/program_local.o" "$work/ctors.o" ${{dynsys_a[@]+"${{dynsys_a[@]}}"}} -o "$root/{out}"
+    "$work/program_local.o" "$work/ctors.o" "$kit/libuk_dynsys.a" -o "$root/{out}"
 
 # 5. Nothing left that the kit's linker script doesn't place: wasm-ld puts such sections behind
 #    _end (.data.bonus, .bss.bonus), in memory the kernel neither reserves nor knows is taken, so
@@ -765,6 +765,14 @@ if awk '$4 ~ /^\\.(data|bss)\\.bonus$/ && $3 != "0" {{ found = 1 }} END {{ exit 
     echo "{out}: sections the kit's linker script doesn't place, which would land behind _end:" >&2
     awk '$4 ~ /^\\.(data|bss)\\.bonus$/ {{ on = $3 != "0"; next }} $1 == "-" {{ on = 0 }} on && $4 ~ /:\\(/ {{ print "  " $4 }}' \\
         "$root/{out_map}" >&2
+    exit 1
+fi
+
+# 6. When forbid_dynsys=1, fail hard if anything pulled `libuk_dynsys.a` (`kw_uk_syscall` /
+#    `sys_call_table`), keeping every guest syscall on direct `kw_sys_*` entrypoints.
+if [[ "{forbid_dynsys}" == "1" ]] && grep -Eq '\\b(kw_uk_syscall|sys_call_table|uk_dyn_syscall)\\b' "$root/{out_map}"; then
+    echo "{out}: unexpectedly pulled libuk_dynsys.a (kw_uk_syscall / sys_call_table):" >&2
+    grep -En '\\b(kw_uk_syscall|sys_call_table|uk_dyn_syscall)\\b' "$root/{out_map}" | head -n 20 >&2
     exit 1
 fi
 """.format(
@@ -778,6 +786,7 @@ fi
         copts = _sh_words(ctx.attr.copts),
         localize = ctx.executable._localize.path,
         link_flags = " ".join(_FUSED_LINK_FLAGS),
+        forbid_dynsys = "1" if ctx.attr.forbid_dynsys else "0",
         out = out.path,
         out_map = out_map.path,
     )
@@ -808,6 +817,10 @@ unkernel_fused_guest = rule(
             doc = "The program's wasm64 objects or archives, built elsewhere (a Rust program's).",
         ),
         "copts": attr.string_list(),
+        "forbid_dynsys": attr.bool(
+            default = False,
+            doc = "Fail the link if anything pulls libuk_dynsys.a (kw_uk_syscall / sys_call_table).",
+        ),
         "kit": attr.label(mandatory = True, doc = "The unikernel kit (an unkernel_dax_kernel's `kit` group)."),
         "sysroot": attr.label(mandatory = True, doc = "The wasm64 musl sysroot (unkernel_musl_sysroot)."),
         "wasm_ld": attr.label(mandatory = True, allow_single_file = True),

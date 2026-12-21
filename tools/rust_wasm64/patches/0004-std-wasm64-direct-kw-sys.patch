@@ -5,7 +5,9 @@
 # On wasm64 fused unikernels (CONFIG_KW_UNIKERNEL), dispatch std's constant raw_syscall!
 # calls directly to the kernel's exact-arity kw_sys_<name> entrypoints instead of going
 # through variadic libc::syscall() -> kw_uk_syscall -> sys_call_table. This accelerates
-# futex/gettid/getrandom/statx/etc. and lets wasm-ld --gc-sections drop libuk_dynsys.a.
+# futex/gettid/getrandom/statx/etc. and keeps wasm-ld from pulling libuk_dynsys.a (linked
+# lazily after program_local.o). Wasm64Arg is kept separate from SyscallArg so patch 0003
+# remains a verbatim backport of rust-lang/rust#167880.
 
 diff --git a/std/src/sys/pal/unix/syscall.rs b/std/src/sys/pal/unix/syscall.rs
 --- a/std/src/sys/pal/unix/syscall.rs
@@ -72,7 +74,7 @@ diff --git a/std/src/sys/pal/unix/syscall.rs b/std/src/sys/pal/unix/syscall.rs
 +impl<T> Wasm64Arg for *const T {
 +    #[inline(always)]
 +    fn into_raw(self) -> libc::c_long {
-+        self as usize as libc::c_long
++        self.expose_provenance() as libc::c_long
 +    }
 +}
 +
@@ -80,7 +82,7 @@ diff --git a/std/src/sys/pal/unix/syscall.rs b/std/src/sys/pal/unix/syscall.rs
 +impl<T> Wasm64Arg for *mut T {
 +    #[inline(always)]
 +    fn into_raw(self) -> libc::c_long {
-+        self as usize as libc::c_long
++        self.expose_provenance() as libc::c_long
 +    }
 +}
 +

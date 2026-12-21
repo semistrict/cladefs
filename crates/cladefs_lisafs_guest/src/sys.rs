@@ -6,9 +6,9 @@
 //
 // On wasm64 fused guests (`CONFIG_KW_UNIKERNEL`), call the kernel's direct exact-arity
 // `kw_sys_<name>` entrypoints directly instead of variadic `libc::syscall()`: this avoids
-// `kw_uk_syscall` / `sys_call_table` indirect dispatch and lets `--gc-sections` drop `libuk_dynsys.a`
-// altogether. On other Linux targets, pass every argument widened to `c_long` through
-// `libc::syscall()`.
+// `kw_uk_syscall` / `sys_call_table` indirect dispatch and keeps `wasm-ld` from pulling
+// `libuk_dynsys.a` (linked lazily after `program_local.o`). On other Linux targets, pass every
+// argument widened to `c_long` through `libc::syscall()`.
 
 use libc::{c_char, c_int, c_long, c_uint, c_void};
 
