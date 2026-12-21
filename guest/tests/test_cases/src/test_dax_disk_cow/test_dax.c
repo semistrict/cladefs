@@ -27,6 +27,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1278,7 +1279,7 @@ struct pipe_drain_ctx {
 	int wfd;
 	uint8_t exp_byte;
 	int delay_ms;
-	int do_mmap_probe;
+	void *probe_vma;
 	pthread_barrier_t *bar;
 	atomic_int *errors;
 };
@@ -1296,19 +1297,16 @@ static void *pipe_drain_thread(void *arg)
 	nanosleep(&ts, NULL);
 
 	/*
-	 * Verify mmap_write_lock is NOT held by the waiting CoW fault thread:
-	 * if the fault slept holding mmap_read_lock, mmap()/munmap() here
-	 * before draining the pipe would deadlock.
+	 * Verify neither mmap_read_lock nor the faulting VMA's per-VMA read
+	 * lock is held by the waiting CoW fault thread: toggling MADV_RANDOM /
+	 * MADV_NORMAL on the faulting VMA itself requires both mmap_write_lock
+	 * and vma_start_write(vma), so it would deadlock before draining the
+	 * pipe if release_fault_lock() had not released the fault lock.
 	 */
-	if (ctx->do_mmap_probe) {
-		void *probe = mmap(NULL, PAGE_SZ, PROT_READ | PROT_WRITE,
-				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (probe == MAP_FAILED) {
+	if (ctx->probe_vma) {
+		if (madvise(ctx->probe_vma, PAGE_SZ, MADV_RANDOM) != 0 ||
+		    madvise(ctx->probe_vma, PAGE_SZ, MADV_NORMAL) != 0)
 			atomic_fetch_add(ctx->errors, 1);
-		} else {
-			((volatile uint8_t *)probe)[0] = 0x42;
-			munmap(probe, PAGE_SZ);
-		}
 	}
 
 	size_t done = 0;
@@ -1340,7 +1338,7 @@ static void *pipe_drain_thread(void *arg)
  * (full_pmd == 0 -> dax_downgrade_pmd_entry()) or replaces the PMD entry
  * directly (full_pmd == 1 -> dax_insert_entry()).  Covers both head-page and
  * tail-page pins, verifies the fault waits for the drain (elapsed >= 15 ms),
- * and proves mmap_lock is dropped during the wait via do_mmap_probe.
+ * and proves the fault lock (mmap_lock / per-VMA lock) is dropped via probe_vma.
  */
 static int run_cow_pmd_pinned_test(const char *name, const char *dir,
 				   int full_pmd)
@@ -1403,12 +1401,13 @@ static int run_cow_pmd_pinned_test(const char *name, const char *dir,
 			pthread_barrier_t bar;
 			pthread_barrier_init(&bar, NULL, 2);
 			atomic_int pipe_errs = 0;
+			volatile uint8_t *target = full_pmd ? &v1[0] : &vc[0];
 			struct pipe_drain_ctx pctx = {
 				.rfd = pfd[0],
 				.wfd = pfd[1],
 				.exp_byte = expected_byte(pin_pg, salt),
 				.delay_ms = 25,
-				.do_mmap_probe = 1,
+				.probe_vma = (void *)target,
 				.bar = &bar,
 				.errors = &pipe_errs,
 			};
@@ -1421,7 +1420,6 @@ static int run_cow_pmd_pinned_test(const char *name, const char *dir,
 
 			struct timespec t0, t1;
 			clock_gettime(CLOCK_MONOTONIC, &t0);
-			volatile uint8_t *target = full_pmd ? &v1[0] : &vc[0];
 			if (safe_write_byte(target, new_val) < 0) {
 				printf("FAIL [%s]: pin_pg=%u SIGBUS on CoW write\n",
 				       name, pin_pg);
@@ -1584,7 +1582,7 @@ static int run_cow_pmd_twin_pinned_race_test(const char *dir)
 				.wfd = pfd[1],
 				.exp_byte = expected_byte(1, salt),
 				.delay_ms = 25,
-				.do_mmap_probe = 1,
+				.probe_vma = (void *)vc1,
 				.bar = &bar,
 				.errors = &errs,
 			};
@@ -1721,7 +1719,7 @@ static int run_cow_pte_pinned_replace_test(const char *dir)
 			.wfd = pfd[1],
 			.exp_byte = expected_byte(pg, salt),
 			.delay_ms = 25,
-			.do_mmap_probe = 1,
+			.probe_vma = (void *)v,
 			.bar = &bar,
 			.errors = &pipe_errs,
 		};
@@ -1944,6 +1942,177 @@ static int run_cow_pmd_pinned_killable_test(const char *dir)
 	failed = settle_files(failed, 1, ex, 2);
 
 	return case_result("cow_pmd_pinned_killable", failed);
+}
+
+static volatile sig_atomic_t g_sigalrm_seen = 0;
+
+static void sigalrm_handler(int sig)
+{
+	(void)sig;
+	g_sigalrm_seen = 1;
+}
+
+/*
+ * Kernel-mode copy_to_user() write fault (read(2) into a reflinked DAX mmap)
+ * hitting a pinned PMD while a non-fatal SIGALRM becomes pending: arch
+ * fault_signal_pending() ignores non-fatal signals for !user_mode faults, so
+ * dax_wait_busy_folio() must sleep killably (not interruptibly) instead of
+ * livelocking in the retry loop burning CPU.
+ */
+static int run_cow_pmd_pinned_uaccess_signal_test(const char *dir)
+{
+	char p1[256], p2[256];
+	snprintf(p1, sizeof(p1), "%s/uasig_a", dir);
+	snprintf(p2, sizeof(p2), "%s/uasig_b", dir);
+
+	uint8_t salt = 0xf2;
+	unsigned int cow_pg = 7;
+	int fd1 = create_file(p1, PMD_SZ, salt);
+	int fd2 = clone_file(p2, fd1);
+	int failed = 0;
+
+	volatile uint8_t *v1 = mmap_pmd_aligned(fd1, PMD_SZ, PROT_READ);
+	volatile uint8_t b0 = v1[0];
+	(void)b0;
+
+	int pfd[2], src_pfd[2];
+	if (pipe(pfd) < 0 || pipe(src_pfd) < 0) {
+		perror("pipe uasig");
+		exit(1);
+	}
+	struct iovec iov = {
+		.iov_base = (void *)(v1 + PAGE_SZ),
+		.iov_len = PAGE_SZ,
+	};
+	if (vmsplice(pfd[1], &iov, 1, 0) != (ssize_t)PAGE_SZ) {
+		perror("vmsplice uasig");
+		failed = 1;
+	}
+
+	uint8_t new_val = (uint8_t)(expected_byte(cow_pg, salt) ^ 0x77U);
+	if (!failed && write(src_pfd[1], &new_val, 1) != 1) {
+		perror("write src_pfd uasig");
+		failed = 1;
+	}
+
+	volatile uint8_t *vc = mmap(NULL, PAGE_SZ, PROT_READ | PROT_WRITE,
+				    MAP_SHARED, fd1, (off_t)cow_pg * PAGE_SZ);
+	if (vc == MAP_FAILED) {
+		perror("mmap uasig");
+		exit(1);
+	}
+
+	if (!failed) {
+		struct sigaction sa, old_sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = sigalrm_handler;
+		sigemptyset(&sa.sa_mask);
+		g_sigalrm_seen = 0;
+		sigaction(SIGALRM, &sa, &old_sa);
+
+		pthread_barrier_t bar;
+		pthread_barrier_init(&bar, NULL, 2);
+		atomic_int pipe_errs = 0;
+		struct pipe_drain_ctx pctx = {
+			.rfd = pfd[0],
+			.wfd = pfd[1],
+			.exp_byte = expected_byte(1, salt),
+			.delay_ms = 60,
+			.probe_vma = (void *)vc,
+			.bar = &bar,
+			.errors = &pipe_errs,
+		};
+		pthread_t th;
+		sigset_t alrm_mask, old_mask;
+		sigemptyset(&alrm_mask);
+		sigaddset(&alrm_mask, SIGALRM);
+		/* Block SIGALRM in pipe_drain_thread so ITIMER_REAL always targets the faulting thread. */
+		pthread_sigmask(SIG_BLOCK, &alrm_mask, &old_mask);
+		if (pthread_create(&th, NULL, pipe_drain_thread, &pctx) != 0) {
+			perror("pthread_create uasig");
+			exit(1);
+		}
+		pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+		pthread_barrier_wait(&bar);
+
+		/* Fire a non-fatal SIGALRM 5 ms into the 60 ms pin window. */
+		struct itimerval itv;
+		memset(&itv, 0, sizeof(itv));
+		itv.it_value.tv_usec = 5000;
+		setitimer(ITIMER_REAL, &itv, NULL);
+
+		struct timespec wt0, wt1, ct0, ct1;
+		clock_gettime(CLOCK_MONOTONIC, &wt0);
+		clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ct0);
+		ssize_t nr = read(src_pfd[0], (void *)vc, 1);
+		clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ct1);
+		clock_gettime(CLOCK_MONOTONIC, &wt1);
+
+		memset(&itv, 0, sizeof(itv));
+		setitimer(ITIMER_REAL, &itv, NULL);
+		sigaction(SIGALRM, &old_sa, NULL);
+
+		pthread_join(th, NULL);
+		pthread_barrier_destroy(&bar);
+
+		double wall_ms = elapsed_ms(wt0, wt1);
+		double cpu_ms = elapsed_ms(ct0, ct1);
+		if (nr != 1) {
+			printf("FAIL [cow_pmd_pinned_uaccess_signal]: read=%zd errno=%d\n",
+			       nr, errno);
+			failed = 1;
+		} else if (wall_ms < 40.0) {
+			printf("FAIL [cow_pmd_pinned_uaccess_signal]: did not wait (wall=%.1f ms)\n",
+			       wall_ms);
+			failed = 1;
+		} else if (cpu_ms > 25.0) {
+			printf("FAIL [cow_pmd_pinned_uaccess_signal]: spun on SIGALRM (cpu=%.1f ms, wall=%.1f ms)\n",
+			       cpu_ms, wall_ms);
+			failed = 1;
+		} else if (!g_sigalrm_seen) {
+			printf("FAIL [cow_pmd_pinned_uaccess_signal]: SIGALRM not delivered\n");
+			failed = 1;
+		} else if (atomic_load(&pipe_errs) > 0) {
+			printf("FAIL [cow_pmd_pinned_uaccess_signal]: pipe/probe errors=%d\n",
+			       atomic_load(&pipe_errs));
+			failed = 1;
+		}
+		printf("[cow_pmd_pinned_uaccess_signal] wall=%.1f ms cpu=%.2f ms sigalrm=%d\n",
+		       wall_ms, cpu_ms, (int)g_sigalrm_seen);
+	} else {
+		close(pfd[0]);
+		close(pfd[1]);
+	}
+
+	close(src_pfd[0]);
+	close(src_pfd[1]);
+	munmap((void *)vc, PAGE_SZ);
+	fsync(fd1);
+
+	if (!failed) {
+		volatile uint8_t *v2 = mmap_pmd_aligned(fd2, PMD_SZ, PROT_READ);
+		for (unsigned int p = 0; p < PMD_PAGES && !failed; p++) {
+			uint8_t e1 = (p == cow_pg) ? new_val : expected_byte(p, salt);
+			uint8_t e2 = expected_byte(p, salt);
+			if (v1[p * PAGE_SZ] != e1 || v2[p * PAGE_SZ] != e2) {
+				printf("FAIL [cow_pmd_pinned_uaccess_signal]: data mismatch page %u\n", p);
+				failed = 1;
+			}
+		}
+		munmap((void *)v2, PMD_SZ);
+	}
+
+	munmap((void *)v1, PMD_SZ);
+	close(fd1);
+	close(fd2);
+
+	struct file_expect ex[2];
+	expect_init(&ex[0], "cow_pmd_pinned_uaccess_signal", p1, PMD_SZ, salt);
+	expect_write(&ex[0], (size_t)cow_pg * PAGE_SZ, 1, new_val);
+	expect_init(&ex[1], "cow_pmd_pinned_uaccess_signal", p2, PMD_SZ, salt);
+	failed = settle_files(failed, 1, ex, 2);
+
+	return case_result("cow_pmd_pinned_uaccess_signal", failed);
 }
 
 struct pwrite_ctx {
@@ -3179,6 +3348,7 @@ int main(int argc, char **argv)
 		failures += run_cow_pmd_twin_pinned_race_test(dir);
 		failures += run_cow_pte_pinned_replace_test(dir);
 		failures += run_cow_pmd_pinned_killable_test(dir);
+		failures += run_cow_pmd_pinned_uaccess_signal_test(dir);
 		failures += run_cow_pmd_concurrent_write2_test(dir);
 		failures += run_cow_pmd_edge_offsets_and_hi_pmd_test(dir);
 		failures += run_cow_pmd_fatal_oom_rollback_test(dir);

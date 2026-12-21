@@ -69,7 +69,7 @@ Fixes: 38607c62b34b ("fs/dax: properly refcount fs dax pages")
 Signed-off-by: Ramon Nogueira <ramon@echophase.com>
 
 diff --git a/fs/dax.c b/fs/dax.c
-index 7756309..abdb8cf 100644
+index 7756309..177052d 100644
 --- a/fs/dax.c
 +++ b/fs/dax.c
 @@ -11,6 +11,7 @@
@@ -597,7 +597,7 @@ index 7756309..abdb8cf 100644
  unlock_entry:
  	dax_unlock_entry(&xas, entry);
  fallback:
-@@ -2388,12 +2586,125 @@ out:
+@@ -2388,12 +2586,135 @@ out:
  }
  #else
  static vm_fault_t dax_iomap_pmd_fault(struct vm_fault *vmf, unsigned long *pfnp,
@@ -647,8 +647,20 @@ index 7756309..abdb8cf 100644
 +			       const struct dax_busy_wait *busy)
 +{
 +	unsigned int flags = vmf->flags;
++	/*
++	 * Only wait interruptibly when the caller can bail out on a non-fatal
++	 * signal: arch fault_signal_pending() ignores non-fatal signals for
++	 * kernel-mode faults (e.g. copy_to_user), even though FAULT_FLAG_DEFAULT
++	 * includes FAULT_FLAG_INTERRUPTIBLE, so waking on a non-fatal signal
++	 * there would spin in the retry loop.
++	 */
++	bool interruptible = (flags & (FAULT_FLAG_INTERRUPTIBLE |
++				       FAULT_FLAG_USER |
++				       FAULT_FLAG_KILLABLE)) ==
++			     (FAULT_FLAG_INTERRUPTIBLE | FAULT_FLAG_USER |
++			      FAULT_FLAG_KILLABLE);
 +	struct file *fpin;
-+	int err = 0;
++	int err;
 +
 +	if (fault_flag_allow_retry_first(flags)) {
 +		if (flags & FAULT_FLAG_RETRY_NOWAIT)
@@ -656,31 +668,29 @@ index 7756309..abdb8cf 100644
 +
 +		fpin = get_file(vmf->vma->vm_file);
 +		release_fault_lock(vmf);
-+		if (flags & FAULT_FLAG_INTERRUPTIBLE)
++		if (interruptible)
 +			wait_var_event_interruptible(&busy->folio->page,
 +						     dax_folio_wait_done(busy));
-+		else if (flags & FAULT_FLAG_KILLABLE)
++		else
 +			wait_var_event_killable(&busy->folio->page,
 +						dax_folio_wait_done(busy));
-+		else
-+			wait_var_event(&busy->folio->page,
-+				       dax_folio_wait_done(busy));
 +		fput(fpin);
 +		return VM_FAULT_RETRY;
 +	}
 +
-+	if (flags & FAULT_FLAG_INTERRUPTIBLE)
++	if (interruptible)
 +		err = wait_var_event_interruptible(&busy->folio->page,
 +						   dax_folio_wait_done(busy));
-+	else if (flags & FAULT_FLAG_KILLABLE)
++	else
 +		err = wait_var_event_killable(&busy->folio->page,
 +					      dax_folio_wait_done(busy));
-+	else
-+		wait_var_event(&busy->folio->page, dax_folio_wait_done(busy));
 +
 +	if (err) {
-+		release_fault_lock(vmf);
-+		return VM_FAULT_RETRY;
++		if (flags & FAULT_FLAG_KILLABLE) {
++			release_fault_lock(vmf);
++			return VM_FAULT_RETRY;
++		}
++		return VM_FAULT_SIGBUS;
 +	}
 +
 +	{
@@ -724,7 +734,7 @@ index 7756309..abdb8cf 100644
  /**
   * dax_iomap_fault - handle a page fault on a DAX file
   * @vmf: The description of the fault
-@@ -2411,12 +2722,29 @@ vm_fault_t dax_iomap_fault(struct vm_fault *vmf, unsigned int order,
+@@ -2411,12 +2732,25 @@ vm_fault_t dax_iomap_fault(struct vm_fault *vmf, unsigned int order,
  			unsigned long *pfnp, int *iomap_errp,
  			const struct iomap_ops *ops)
  {
@@ -732,8 +742,11 @@ index 7756309..abdb8cf 100644
 -		return dax_iomap_pte_fault(vmf, pfnp, iomap_errp, ops);
 -	else if (order == PMD_ORDER)
 -		return dax_iomap_pmd_fault(vmf, pfnp, ops);
+-	else
+-		return VM_FAULT_FALLBACK;
 +	struct dax_busy_wait busy = { };
 +	vm_fault_t ret;
++	int err;
 +
 +	ret = dax_iomap_fault_wait(vmf, order, pfnp, iomap_errp, ops, &busy);
 +	if (!busy.folio)
@@ -742,19 +755,13 @@ index 7756309..abdb8cf 100644
 +	/*
 +	 * Callers of dax_iomap_fault() still hold filesystem locks such as
 +	 * invalidate_lock, so we cannot release mmap_lock here.  The DAX
-+	 * entry lock has already been dropped; wait for the folio to become
-+	 * idle (or a signal) and let the caller retry the fault.
++	 * entry lock has already been dropped; wait killably for the folio
++	 * to become idle and let the caller retry the fault.
 +	 */
-+	if (vmf->flags & FAULT_FLAG_INTERRUPTIBLE)
-+		wait_var_event_interruptible(&busy.folio->page,
-+					     dax_folio_wait_done(&busy));
-+	else if (vmf->flags & FAULT_FLAG_KILLABLE)
-+		wait_var_event_killable(&busy.folio->page,
-+					dax_folio_wait_done(&busy));
- 	else
--		return VM_FAULT_FALLBACK;
-+		wait_var_event(&busy.folio->page, dax_folio_wait_done(&busy));
-+
++	err = wait_var_event_killable(&busy.folio->page,
++				      dax_folio_wait_done(&busy));
++	if (err && !(vmf->flags & FAULT_FLAG_KILLABLE))
++		return VM_FAULT_SIGBUS;
 +	return VM_FAULT_NOPAGE;
  }
  EXPORT_SYMBOL_GPL(dax_iomap_fault);
