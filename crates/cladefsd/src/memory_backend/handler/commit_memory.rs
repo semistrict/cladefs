@@ -126,7 +126,7 @@ impl DiskCommitMemory {
         self.peak_bytes.load(Ordering::Relaxed).max(self.total_bytes())
     }
 
-    /// Current governed active limit for `F_DISK` commit queues + `BlockDevice` dirty/plan buffers.
+    /// Current governed active limit for in-flight `F_DISK` commit snapshots.
     pub(crate) fn limit(&self) -> u64 {
         self.limit.load(Ordering::Relaxed)
     }
@@ -139,7 +139,7 @@ impl DiskCommitMemory {
     }
 
     /// Per-chunk byte cap for multi-chunk asynchronous `F_DISK` commits, scaled down under tight
-    /// memory budgets so a single chunk + `BlockDevice` dirty/plan copies fit inside `limit`.
+    /// memory budgets so individual snapshot chunks fit comfortably inside `limit`.
     #[cfg(target_os = "linux")]
     pub(super) fn async_chunk_cap(&self) -> usize {
         let ps = page_size().max(1);
