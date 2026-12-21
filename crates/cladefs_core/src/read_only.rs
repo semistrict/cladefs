@@ -655,6 +655,7 @@ impl ReadOnlyCell {
     async fn map_many_with(&self, mappings: &[WindowMapping], warm: bool) -> Result<()> {
         let start = std::time::Instant::now();
         let mut pieces = Vec::with_capacity(mappings.len());
+        let mut starts = Vec::with_capacity(mappings.len());
         let mut piece_extents: Vec<(usize, Arc<CachedExtent>, u64, u64)> =
             Vec::with_capacity(mappings.len());
         let mut failed = None;
@@ -668,6 +669,7 @@ impl ReadOnlyCell {
             }
             match mapping.contents {
                 MappingContents::Zeros => {
+                    starts.push(pieces.len());
                     pieces.push(crate::dax::DaxMapping {
                         offset: mapping.window_offset,
                         len: mapping.len,
@@ -677,6 +679,7 @@ impl ReadOnlyCell {
                 MappingContents::Extent { extent, offset } => {
                     match self.resolve_mapping(extent, offset, mapping.len).await {
                         Ok((cached, within)) => {
+                            starts.push(pieces.len());
                             if within > 0 {
                                 let cached = cached.current();
                                 let idx = pieces.len();
@@ -717,10 +720,17 @@ impl ReadOnlyCell {
             self.check_live()?;
             let mut dax = self.window.dax.lock(&self.halt)?;
             let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
-            if let Err(errno) = dax.map_many(&pieces) {
-                failed = Some(errno);
-            }
-            for (_, cached, _, _) in &piece_extents {
+            let applied_pieces = match dax.map_many_grouped(&pieces, &starts) {
+                Ok(()) => pieces.len(),
+                Err((fail_at, errno)) => {
+                    failed = Some(errno);
+                    starts[fail_at]
+                }
+            };
+            for (idx, cached, _, _) in &piece_extents {
+                if *idx >= applied_pieces {
+                    continue;
+                }
                 if let Some(promoted) = cached.promoted_to() {
                     let from: Arc<dyn Source> = cached.clone();
                     let to: Arc<dyn Source> = promoted;

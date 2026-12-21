@@ -555,6 +555,8 @@ struct WindowState {
     max_mappings: usize,
     /// Maximum staged runs allowed in [`Self::ptes`] (board 19254).
     max_staged_runs: usize,
+    /// Clock hand offset for evicting staged runs when [`Self::ptes`] reaches `max_staged_runs`.
+    evict_cursor: u64,
     /// Maximum disjoint entries kept in [`Self::kept`] before conservative collapse (board 19254).
     max_kept_runs: usize,
 }
@@ -672,6 +674,7 @@ impl WindowState {
             window_size,
             max_mappings: crate::protocol::MAX_WINDOW_MAPPINGS,
             max_staged_runs: crate::protocol::MAX_WINDOW_STAGED_RUNS,
+            evict_cursor: 0,
             max_kept_runs: MAX_WINDOW_KEPT_RUNS,
         }
     }
@@ -861,11 +864,17 @@ impl WindowState {
     }
 
     /// Removes all staged host pages in `h_start..h_end` (host-page-aligned), splitting any
-    /// straddling runs, and returns the coalesced host-page ranges removed together with any
-    /// composed [`PartSlab`]s dropped (to be released only after sending second-stage unmaps).
-    fn remove_pte_range(&mut self, h_start: u64, h_end: u64) -> (Vec<Range<u64>>, Vec<PartSlab>) {
+    /// straddling runs unless doing so would exceed [`Self::max_staged_runs`] (in which case the
+    /// whole enclosing run is dropped and its portions outside `h_start..h_end` are returned in
+    /// `widened_keep` so callers stage-unmap them with [`Private::Keep`]). Returns
+    /// `(removed_within, widened_keep, dropped_slabs)`.
+    fn remove_pte_range(
+        &mut self,
+        h_start: u64,
+        h_end: u64,
+    ) -> (Vec<Range<u64>>, Vec<Range<u64>>, Vec<PartSlab>) {
         if h_start >= h_end {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         }
         let ps = page_size();
         let before = self
@@ -877,23 +886,35 @@ impl WindowState {
         let within = self.ptes.range(h_start..h_end).map(|(&start, &run)| (start, run));
         let overlapping: Vec<(u64, StagedRun)> = before.into_iter().chain(within).collect();
         let mut removed_runs: Vec<Range<u64>> = Vec::new();
+        let mut widened_keep: Vec<Range<u64>> = Vec::new();
         let mut removed_pages = 0u64;
         for (r_start, run) in overlapping {
             self.ptes.remove(&r_start);
             let r_end = r_start + run.len;
-            if r_start < h_start {
-                self.ptes.insert(r_start, StagedRun { len: h_start - r_start, ..run });
-            }
-            if r_end > h_end {
-                let phys_offset = match run.kind {
-                    RunKind::Direct => run.phys_offset + (h_end - r_start),
-                    RunKind::Zeros | RunKind::Composed => run.phys_offset,
-                };
-                self.ptes.insert(h_end, StagedRun { len: r_end - h_end, phys_offset, ..run });
-            }
             let c_start = r_start.max(h_start);
             let c_end = r_end.min(h_end);
-            removed_pages += (c_end - c_start) / ps;
+            // A split removes 1 entry and would insert 2; drop the whole enclosing run instead if
+            // splitting would push `ptes` past `max_staged_runs` (review 1590 #6598).
+            let drop_whole =
+                r_start < h_start && r_end > h_end && self.ptes.len() + 2 > self.max_staged_runs;
+            if drop_whole {
+                debug_assert!(run.kind != RunKind::Composed);
+                widened_keep.push(r_start..h_start);
+                widened_keep.push(h_end..r_end);
+                removed_pages += (r_end - r_start) / ps;
+            } else {
+                if r_start < h_start {
+                    self.ptes.insert(r_start, StagedRun { len: h_start - r_start, ..run });
+                }
+                if r_end > h_end {
+                    let phys_offset = match run.kind {
+                        RunKind::Direct => run.phys_offset + (h_end - r_start),
+                        RunKind::Zeros | RunKind::Composed => run.phys_offset,
+                    };
+                    self.ptes.insert(h_end, StagedRun { len: r_end - h_end, phys_offset, ..run });
+                }
+                removed_pages += (c_end - c_start) / ps;
+            }
             match removed_runs.last_mut() {
                 Some(last) if last.end == c_start => last.end = c_end,
                 _ => removed_runs.push(c_start..c_end),
@@ -913,7 +934,7 @@ impl WindowState {
                 }
             }
         }
-        (removed_runs, dropped)
+        (removed_runs, widened_keep, dropped)
     }
 
     /// Exact number of entries [`Self::mappings`] would hold after forgetting `span` (and
@@ -1453,11 +1474,16 @@ impl Window {
                         let Some(at) = self.zeros.repeated_page() else {
                             return Err(Errno::EIO);
                         };
-                        if !state.can_insert_run(offset, at, ps, RunKind::Zeros) {
-                            return Err(Errno::ENOMEM);
-                        }
+                        let evicted_slabs = if !state.can_insert_run(offset, at, ps, RunKind::Zeros)
+                        {
+                            self.evict_staged_runs_for(&mut state, offset..offset + ps)
+                        } else {
+                            Vec::new()
+                        };
                         state.insert_run(offset, at, ps, RunKind::Zeros);
                         self.map_run(offset, at, ps);
+                        drop(state);
+                        drop(evicted_slabs);
                         return Ok(waited);
                     }
                     HostPagePlan::Direct { source, src_page } => {
@@ -1509,7 +1535,16 @@ impl Window {
                             return Ok(waited);
                         }
                         if capped {
-                            return Err(Errno::ENOMEM);
+                            let evicted_slabs =
+                                self.evict_staged_runs_for(&mut state, offset..offset + ps);
+                            self.install(&mut state, offset, offset + ps);
+                            let installed = state.has_pte(offset);
+                            drop(state);
+                            drop(evicted_slabs);
+                            if installed {
+                                return Ok(waited);
+                            }
+                            continue;
                         }
                     }
                 }
@@ -1573,12 +1608,14 @@ impl Window {
                             drop(slab);
                             return Err(Errno::EACCES);
                         }
-                        if state.ptes.len() >= state.max_staged_runs {
-                            drop(state);
-                            drop(slab);
-                            return Err(Errno::ENOMEM);
-                        }
+                        let evicted_slabs = if state.ptes.len() >= state.max_staged_runs {
+                            self.evict_staged_runs_for(&mut state, offset..offset + ps)
+                        } else {
+                            Vec::new()
+                        };
                         self.install_composed(&mut state, offset, slab, deps);
+                        drop(state);
+                        drop(evicted_slabs);
                         return Ok(waited);
                     }
                     drop(state);
@@ -1586,6 +1623,37 @@ impl Window {
                 }
             }
         }
+    }
+
+    /// Evicts existing staged runs from `state.ptes` (sending [`Private::Keep`] unmaps so private
+    /// pages remain intact) until `state.ptes.len() < state.max_staged_runs`, avoiding `avoid`.
+    /// Returns any composed [`PartSlab`]s to drop after releasing `state` (review 1590 #6594).
+    fn evict_staged_runs_for(&self, state: &mut WindowState, avoid: Range<u64>) -> Vec<PartSlab> {
+        let mut dropped = Vec::new();
+        let mut evicted = Vec::new();
+        while state.ptes.len() >= state.max_staged_runs {
+            let victim = state
+                .ptes
+                .range(state.evict_cursor..)
+                .chain(state.ptes.range(..state.evict_cursor))
+                .find(|&(&start, run)| start + run.len <= avoid.start || start >= avoid.end)
+                .map(|(&start, &run)| (start, run));
+            let Some((r_start, run)) = victim else {
+                break;
+            };
+            let r_end = r_start + run.len;
+            state.evict_cursor = r_end;
+            let (removed, widened, slabs) = state.remove_pte_range(r_start, r_end);
+            debug_assert!(widened.is_empty());
+            evicted.extend(removed);
+            dropped.extend(slabs);
+        }
+        if !evicted.is_empty() {
+            let evicted = coalesce_ranges(evicted);
+            self.kept_ranges(state, &evicted);
+            state.fence.bump();
+        }
+        dropped
     }
 
     /// Stages an already-populated composed `slab` to the VM process if any, records the composed
@@ -1702,12 +1770,18 @@ impl Window {
             if gone.is_empty() {
                 return 0;
             }
-            let gone = coalesce_ranges(gone);
+            let mut gone = coalesce_ranges(gone);
             let _change = self.change();
             let mut dropped = Vec::with_capacity(gone.len());
+            let mut widened = Vec::new();
             for range in &gone {
-                let (_, slabs) = state.remove_pte_range(range.start, range.end);
+                let (_, extra, slabs) = state.remove_pte_range(range.start, range.end);
+                widened.extend(extra);
                 dropped.extend(slabs);
+            }
+            if !widened.is_empty() {
+                gone.extend(widened);
+                gone = coalesce_ranges(gone);
             }
             self.kept_ranges(&mut state, &gone);
             state.fence.bump();
@@ -1801,47 +1875,58 @@ impl Window {
     fn map_many_with<'a>(
         self: &Arc<Self>,
         pieces: &[Piece<'a>],
+        group_starts: Option<&[usize]>,
         private: Private,
         atomic: bool,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), (usize, Errno)> {
         let ps = page_size();
         let mut pending_composed = BTreeMap::new();
         let (dropped, failed) = {
             let mut state = self.state.with(Mutex::lock);
             if atomic && !state.fits_atomic_batch(pieces) {
-                return Err(Errno::ENOMEM);
+                return Err((0, Errno::ENOMEM));
             }
             let _change = self.change();
             let mut mapped_runs: Vec<Range<u64>> = Vec::new();
             let mut anew: Vec<Range<u64>> = Vec::new();
             let mut dropped = DeferredDrops::default();
             let mut failed = None;
-            for &Piece { offset, source, source_offset, len } in pieces {
-                let Some(span) = Span::of(offset, len) else { continue };
-                let (removed, forgotten) =
-                    match self.place(&mut state, span, source, source_offset, private) {
-                        Ok(res) => res,
-                        Err(errno) => {
-                            failed = Some(errno);
-                            break;
-                        }
-                    };
-                self.unmapped(&state, &forgotten);
-                dropped.slabs.extend(removed);
-                dropped.sources.extend(forgotten);
-                match mapped_runs.last_mut() {
-                    Some(run) if offset >= run.start && offset <= run.end => {
-                        run.end = run.end.max(span.end);
-                    }
-                    _ => mapped_runs.push(offset..span.end),
+            let group_count = group_starts.map_or(pieces.len(), <[usize]>::len);
+            for group_idx in 0..group_count {
+                let (g_start, g_end) = match group_starts {
+                    Some(starts) => (
+                        starts[group_idx],
+                        starts.get(group_idx + 1).copied().unwrap_or(pieces.len()),
+                    ),
+                    None => (group_idx, group_idx + 1),
+                };
+                let group = &pieces[g_start..g_end];
+                if !atomic && !state.fits_atomic_batch(group) {
+                    failed = Some((group_idx, Errno::ENOMEM));
+                    break;
                 }
-                let h_start = offset - offset % ps;
-                let h_end = span.end.next_multiple_of(ps);
-                match anew.last_mut() {
-                    Some(run) if h_start >= run.start && h_start <= run.end => {
-                        run.end = run.end.max(h_end);
+                for &Piece { offset, source, source_offset, len } in group {
+                    let Some(span) = Span::of(offset, len) else { continue };
+                    let (removed, forgotten) = self
+                        .place(&mut state, span, source, source_offset, private)
+                        .expect("mapping group already verified against max_mappings");
+                    self.unmapped(&state, &forgotten);
+                    dropped.slabs.extend(removed);
+                    dropped.sources.extend(forgotten);
+                    match mapped_runs.last_mut() {
+                        Some(run) if offset >= run.start && offset <= run.end => {
+                            run.end = run.end.max(span.end);
+                        }
+                        _ => mapped_runs.push(offset..span.end),
                     }
-                    _ => anew.push(h_start..h_end),
+                    let h_start = offset - offset % ps;
+                    let h_end = span.end.next_multiple_of(ps);
+                    match anew.last_mut() {
+                        Some(run) if h_start >= run.start && h_start <= run.end => {
+                            run.end = run.end.max(h_end);
+                        }
+                        _ => anew.push(h_start..h_end),
+                    }
                 }
             }
             if let Some(stage) = self.stage() {
@@ -1867,7 +1952,7 @@ impl Window {
         drop(dropped);
         self.install_eager_composed(pending_composed);
         match failed {
-            Some(errno) => Err(errno),
+            Some(err) => Err(err),
             None => Ok(()),
         }
     }
@@ -2114,8 +2199,9 @@ impl Window {
             for start in &starts {
                 let end = state.mappings[start].end;
                 let (h_start, h_end) = (start - start % ps, end.next_multiple_of(ps));
-                let (removed, slabs) = state.remove_pte_range(h_start, h_end);
+                let (removed, widened, slabs) = state.remove_pte_range(h_start, h_end);
                 gone.extend(removed);
+                gone.extend(widened);
                 dropped.extend(slabs);
                 state.mappings.get_mut(start).expect("a mapping's start").source = to.clone();
             }
@@ -2192,11 +2278,17 @@ impl Window {
                     }
                 }
             }
-            let gone = coalesce_ranges(gone);
+            let mut gone = coalesce_ranges(gone);
             let mut dropped = Vec::new();
+            let mut widened = Vec::new();
             for range in &gone {
-                let (_, slabs) = state.remove_pte_range(range.start, range.end);
+                let (_, extra, slabs) = state.remove_pte_range(range.start, range.end);
+                widened.extend(extra);
                 dropped.extend(slabs);
+            }
+            if !widened.is_empty() {
+                gone.extend(widened);
+                gone = coalesce_ranges(gone);
             }
             self.kept_ranges(&mut state, &gone);
             if !gone.is_empty() {
@@ -2441,9 +2533,13 @@ impl Window {
     ) -> Vec<PartSlab> {
         let ps = page_size();
         let (h_start, h_end) = (start - start % ps, end.next_multiple_of(ps));
-        let (gone, dropped) = state.remove_pte_range(h_start, h_end);
+        let (gone, widened, dropped) = state.remove_pte_range(h_start, h_end);
         match private {
-            Private::Keep => self.kept_ranges(state, &gone),
+            Private::Keep => {
+                let mut all = gone;
+                all.extend(widened);
+                self.kept_ranges(state, &coalesce_ranges(all));
+            }
             Private::End if self.copying && rules().guests_changes_end_private => {
                 let mut runs: Vec<Range<u64>> = state.take_kept(start, end);
                 for range in &gone {
@@ -2467,10 +2563,16 @@ impl Window {
                 for run in coalesce_ranges(runs) {
                     self.unmap_range(run.start, run.end - run.start, private);
                 }
+                if !widened.is_empty() {
+                    self.kept_ranges(state, &coalesce_ranges(widened));
+                }
             }
             Private::End => {
                 for range in &gone {
                     self.unmap_range(range.start, range.end - range.start, private);
+                }
+                if !widened.is_empty() {
+                    self.kept_ranges(state, &coalesce_ranges(widened));
                 }
             }
         }
@@ -2826,14 +2928,27 @@ impl Dax {
     /// cladefs: maps each of `mappings`, in order, as [`Dax::map`] would, or zeros, as
     /// [`Dax::map_zeros`] would, where it names no source, in one change of the second stage
     /// (TASK-92.14).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn map_many(&mut self, mappings: &[DaxMapping]) -> Result<()> {
-        self.map_many_with(mappings, Private::End, false)
+        self.map_many_with(mappings, None, Private::End, false).map_err(|(_, errno)| errno)
+    }
+
+    /// Maps `mappings` grouped by logical caller `WindowMapping` (`group_starts[g]` is the first
+    /// piece of caller mapping `g`). Each group is applied atomically (so an extent+zeros split is
+    /// never half-applied); returns `Err((failed_group_idx, ENOMEM))` on the first group that
+    /// would exceed `MAX_WINDOW_MAPPINGS` (review 1590 #6596).
+    pub fn map_many_grouped(
+        &mut self,
+        mappings: &[DaxMapping],
+        group_starts: &[usize],
+    ) -> std::result::Result<(), (usize, Errno)> {
+        self.map_many_with(mappings, Some(group_starts), Private::End, false)
     }
 
     /// Maps `mappings` atomically (refusing the whole batch before mutating if it would exceed
     /// `MAX_WINDOW_MAPPINGS`) with [`Private::End`].
     pub fn map_many_atomic(&mut self, mappings: &[DaxMapping]) -> Result<()> {
-        self.map_many_with(mappings, Private::End, true)
+        self.map_many_with(mappings, None, Private::End, true).map_err(|(_, errno)| errno)
     }
 
     /// Maps `mappings` atomically (refusing the batch before mutating if it would exceed
@@ -2841,15 +2956,16 @@ impl Dax {
     /// ([`Private::Keep`]): used when refreshing `F_DISK` `DaxWindow` entries after `BlockDevice`
     /// compaction frees an old extent without discarding uncommitted/clean private guest pages.
     pub fn map_many_keeping_private(&mut self, mappings: &[DaxMapping]) -> Result<()> {
-        self.map_many_with(mappings, Private::Keep, true)
+        self.map_many_with(mappings, None, Private::Keep, true).map_err(|(_, errno)| errno)
     }
 
     fn map_many_with(
         &mut self,
         mappings: &[DaxMapping],
+        group_starts: Option<&[usize]>,
         private: Private,
         atomic: bool,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), (usize, Errno)> {
         let zeros = &self.zeros;
         let pieces: Vec<Piece<'_>> = mappings
             .iter()
@@ -2862,7 +2978,7 @@ impl Dax {
                 Piece { offset: *offset, len: *len, source, source_offset }
             })
             .collect();
-        self.window.map_many_with(&pieces, private, atomic)
+        self.window.map_many_with(&pieces, group_starts, private, atomic)
     }
 
     /// Unmaps `len` bytes of the window at `offset`: the guest's `UNMAP`.
@@ -2879,7 +2995,7 @@ impl Dax {
     ) {
         let mut state = self.window.state.with(Mutex::lock);
         state.max_mappings = max_mappings;
-        state.max_staged_runs = max_staged_runs;
+        state.max_staged_runs = max_staged_runs.max(1);
         state.max_kept_runs = max_kept_runs;
     }
 
@@ -3886,39 +4002,92 @@ pub mod tests {
         );
         assert_eq!(dax.mappings(), before);
 
-        // 2. Staged run limit: map 0..10*ps as zeros (1 mapping) and 12*ps..13*ps as filled (2 mappings).
+        // Grouped non-atomic MAP_MANY applies group 0, rejects group 1 (a 2-piece extent+zeros
+        // split that would push mappings from 4 to 5) atomically without half-applying piece 0,
+        // and reports exact failing group index 1 (review 1590 #6596).
+        let before_grouped = dax.mappings();
+        let src_tail = TestSource::filled(1, 0xaa).source();
+        assert_eq!(
+            dax.map_many_grouped(
+                &[
+                    DaxMapping { offset: 20 * ps, len: ps, source: None },
+                    DaxMapping { offset: 24 * ps, len: ps, source: Some((src_tail.clone(), 0)) },
+                    DaxMapping { offset: 25 * ps, len: ps, source: None },
+                    DaxMapping { offset: 28 * ps, len: ps, source: None },
+                ],
+                &[0, 1, 3],
+            ),
+            Err((1, Errno::ENOMEM))
+        );
+        assert_eq!(dax.mappings().len(), before_grouped.len() + 1);
+        assert!(dax.mappings().iter().any(|m| m.window_offset == 20 * ps));
+        assert!(!dax.mappings().iter().any(|m| m.window_offset == 24 * ps));
+        assert!(!dax.mappings().iter().any(|m| m.window_offset == 25 * ps));
+
+        // 2. Staged run limit: map 0..10*ps as zeros (1 mapping) and 12*ps..16*ps as 4-page filled
+        // (2 mappings). Demand faults at the cap evict old runs with Private::Keep instead of
+        // failing ENOMEM, keeping `ptes.len() <= max_staged_runs` (review 1590 #6594).
         dax.unmap(0, 32 * ps).unwrap();
         dax.map_zeros(0, 10 * ps).unwrap();
         // Fault 3 non-adjacent zero pages -> fills max_staged_runs = 3.
         for page in [0u64, 2, 4] {
             futures::executor::block_on(window.fault(page * ps, Access::Read)).unwrap();
         }
-        // 4th non-adjacent fault fails ENOMEM instead of growing or spinning.
-        assert_eq!(
-            futures::executor::block_on(window.fault(8 * ps, Access::Read)),
-            Err(Errno::ENOMEM)
-        );
-        // Adjacent zero fault bridges pages 0 and 2 into one 3-page run and succeeds at the cap.
-        futures::executor::block_on(window.fault(ps, Access::Read)).unwrap();
-        assert_eq!(dax.window.state.with(Mutex::lock).ptes.len(), 2);
+        assert_eq!(dax.window.state.with(Mutex::lock).ptes.len(), 3);
+        // 4th non-adjacent zero fault succeeds by evicting an old run, keeping ptes.len() <= 3.
+        futures::executor::block_on(window.fault(8 * ps, Access::Read)).unwrap();
+        {
+            let state = dax.window.state.with(Mutex::lock);
+            assert!(state.ptes.len() <= 3);
+            assert!(state.has_pte(8 * ps));
+        }
+        // Adjacent zero fault bridges pages 2 and 4 (or coalesces) and succeeds.
+        futures::executor::block_on(window.fault(3 * ps, Access::Read)).unwrap();
         // Refill cap to 3 runs.
-        futures::executor::block_on(window.fault(6 * ps, Access::Read)).unwrap();
+        for page in [0u64, 6] {
+            futures::executor::block_on(window.fault(page * ps, Access::Read)).unwrap();
+        }
         assert_eq!(dax.window.state.with(Mutex::lock).ptes.len(), 3);
 
         // Non-coalescing eager MAP stops staging at the cap without failing MAP, and a subsequent
-        // non-coalescing direct FAULT returns ENOMEM cleanly without spinning.
-        let src_filled = TestSource::filled(1, 0x55).source();
-        dax.map(12 * ps, &src_filled, 0, ps).unwrap();
+        // direct FAULT succeeds by evicting an old staged run.
+        let src_filled = TestSource::filled(4, 0x55).source();
+        dax.map(12 * ps, &src_filled, 0, 4 * ps).unwrap();
         assert!(!dax.window.state.with(Mutex::lock).has_pte(12 * ps));
-        assert_eq!(
-            futures::executor::block_on(window.fault(12 * ps, Access::Read)),
-            Err(Errno::ENOMEM)
-        );
+        futures::executor::block_on(window.fault(12 * ps, Access::Read)).unwrap();
+        {
+            let state = dax.window.state.with(Mutex::lock);
+            assert!(state.ptes.len() <= 3);
+            assert!(state.has_pte(12 * ps));
+        }
+        // Eviction splitting a multi-page Direct run at max_staged_runs drops the whole enclosing
+        // run with Private::Keep rather than growing ptes past max_staged_runs (review 1590 #6598).
+        dax.unmap(0, 32 * ps).unwrap();
+        dax.map(12 * ps, &src_filled, 0, 4 * ps).unwrap();
+        dax.map_zeros(0, 10 * ps).unwrap();
+        for page in [0u64, 2] {
+            futures::executor::block_on(window.fault(page * ps, Access::Read)).unwrap();
+        }
+        assert_eq!(dax.window.state.with(Mutex::lock).ptes.len(), 3);
+        let middle_phys = {
+            let state = dax.window.state.with(Mutex::lock);
+            let run = state.ptes[&(12 * ps)];
+            assert_eq!(run.len, 4 * ps);
+            PhysLocation { arena: run.arena, offset: run.phys_offset + ps }
+        };
+        window.0.unmap_pages_of(source_identity(&src_filled), &|p| p == middle_phys);
+        {
+            let state = dax.window.state.with(Mutex::lock);
+            assert!(state.ptes.len() <= 3, "eviction split must not exceed max_staged_runs");
+            assert!(!state.has_pte(12 * ps));
+            assert!(!state.has_pte(14 * ps));
+        }
 
         // 3. Kept range limit: > max_kept_runs collapses conservatively to 0..window_size, and
         // splitting take_kept at the cap never grows kept past max_kept_runs.
         {
             let mut state = dax.window.state.with(Mutex::lock);
+            state.kept.clear();
             state.keep_range(0, ps);
             state.keep_range(2 * ps, 3 * ps);
             assert_eq!(state.kept.len(), 2);
