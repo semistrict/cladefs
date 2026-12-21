@@ -271,6 +271,7 @@ struct Entry {
     input: Vec<u8>,
     states: Vec<u64>,
     discovery_step: Option<usize>,
+    exec_us: u64,
     picks: u32,
     wins: f64,
 }
@@ -307,7 +308,7 @@ impl Found {
             return true;
         }
         if structured && guided {
-            self.edges >= 8 || (corpus_len < 32 && self.edges > 0)
+            self.edges >= 24 || (corpus_len < 32 && self.edges > 0)
         } else {
             self.edges > 0 || self.features > 0
         }
@@ -516,7 +517,9 @@ where
         if !seen_hashes.insert(hash) {
             continue;
         }
+        let exec_start = Instant::now();
         let (found, cmps) = feedback.exec(&config, &mut target, &seed, use_cmplog);
+        let exec_us = exec_start.elapsed().as_micros() as u64;
         executions += 1;
         if use_cmplog {
             dict.absorb_cmplog(&cmps);
@@ -533,6 +536,7 @@ where
                 input: seed,
                 states: found.state_set,
                 discovery_step: found.discovery_step,
+                exec_us,
                 picks: 0,
                 wins: 0.0,
             });
@@ -624,7 +628,9 @@ where
             false
         };
 
+        let exec_start = Instant::now();
         let (found, _) = feedback.exec(&config, &mut target, &candidate, false);
+        let exec_us = exec_start.elapsed().as_micros() as u64;
         executions += 1;
 
         let won = found.admits(feedback.guided, is_structured, corpus.len());
@@ -672,6 +678,7 @@ where
                     input: saved,
                     states: found.state_set,
                     discovery_step: found.discovery_step,
+                    exec_us,
                     picks: 0,
                     wins: 0.0,
                 });
@@ -710,7 +717,13 @@ where
     eprintln!(
         "fuzz[{}]: mode={} execs={} ({:.0}/s) seeds={} corpus={} edges={}/{} features={} cmplog_hits={} states={} state_finds={} max_finds={} sometimes={}/{} elapsed={:.2}s",
         config.name,
-        if stats.sancov { "sancov+cmplog" } else { "smoke" },
+        if !stats.sancov {
+            "smoke"
+        } else if use_cmplog {
+            "sancov+cmplog"
+        } else {
+            "sancov"
+        },
         stats.executions,
         stats.execs_per_sec(),
         stats.seeds_loaded,
@@ -836,19 +849,27 @@ fn select_frontier_parent(
         };
     }
 
-    // Tier 3: Recency + uniform fallback.
-    let idx = if rng.bool() {
-        let recent_start = corpus.len() / 2;
-        recent_start + rng.below(corpus.len() - recent_start)
-    } else {
-        rng.below(corpus.len())
+    // Tier 3: Recency + uniform fallback with 2-way speed tournament (75% favors faster entry so
+    // a single slow LargeExtent/GCS tape doesn't hijack wall-clock throughput).
+    let pick_one = |rng: &mut Rng| {
+        if rng.bool() {
+            let recent_start = corpus.len() / 2;
+            recent_start + rng.below(corpus.len() - recent_start)
+        } else {
+            rng.below(corpus.len())
+        }
     };
+    let a = pick_one(rng);
+    let b = pick_one(rng);
+    let idx = if rng.below(4) != 0 && corpus[b].exec_us < corpus[a].exec_us { b } else { a };
     corpus[idx].picks = corpus[idx].picks.saturating_add(1);
     SelectedParent { entry: idx, branch_step: corpus[idx].discovery_step, max_key: None }
 }
 
-/// Falsum-style pick-decayed rarity selection: rare state tuples that haven't been forked heavily
-/// yet dominate selection, then decay smoothly as `(1 + picks)^2` so stale entries clear fast.
+/// Falsum-style pick-decayed rarity selection with AFL++-style execution-time attenuation:
+/// rare state tuples that haven't been forked heavily yet dominate selection, then decay smoothly
+/// as `(1 + picks)^2`, while fast frontier entries earn proportionally more wall-clock energy
+/// (capped at 8x attenuation so slow `LargeExtent`/`GCS` entries are never starved).
 fn weighted_rare_entry(
     corpus: &[Entry],
     states: &StateMap,
@@ -862,7 +883,8 @@ fn weighted_rare_entry(
         let rarity = (completed as f64 + 1.0) / (f64::from(min_hits) + 0.5);
         let decay = (1.0 + f64::from(entry.picks)).powi(2);
         let len_factor = 1.0 / (1.0 + (entry.input.len() as f64) / 120.0);
-        let w = rarity * (1.0 + entry.wins) * len_factor / decay;
+        let time_penalty = (1.0 + (entry.exec_us as f64) / 8_000.0).min(8.0);
+        let w = rarity * (1.0 + entry.wins) * len_factor / (decay * time_penalty);
         weights.push((idx, w));
         total += w;
     }

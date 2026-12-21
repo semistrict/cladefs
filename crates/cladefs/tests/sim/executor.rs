@@ -49,6 +49,7 @@ const BASE_CELL_CAP: u64 = 16 << 20;
 const LARGE_CELL_CAP: u64 = 64 << 20;
 const MAX_CELLS: usize = 6;
 const MAX_READERS: usize = 4;
+const MAX_LARGE_EXTENTS_PER_SCHEDULE: usize = 6;
 
 /// Ensures thread-local `host_fs` and `node_local` maps are cleaned even if an iteration panics.
 struct ThreadStateCleanup;
@@ -131,6 +132,7 @@ struct ExecCtx {
     nvme_latency_on: bool,
     granted_tenants: BTreeSet<(u8, u64)>,
     collector_holder: u64,
+    large_extents_written: usize,
 }
 
 impl ExecCtx {
@@ -1367,7 +1369,16 @@ impl ExecCtx {
                 let is_eph = self.model.cells[idx].is_ephemeral();
                 // Ephemeral cells don't upload to bucket — always use Commit::Ordered.
                 let eff_commit = if is_eph { SimCommit::Ordered } else { commit };
-                let count = burst_len.clamp(1, 4);
+                // Bound 4 MiB LargeExtent volume per schedule so repeated mutations cannot fill
+                // the in-memory ObjectStore + MemDir past the 512 MiB per-input fuzz heap cap.
+                let is_large = size == super::ops::WriteSize::LargeExtent;
+                if is_large && self.large_extents_written >= MAX_LARGE_EXTENTS_PER_SCHEDULE {
+                    return Outcome::Skipped;
+                }
+                let count = if is_large { 1 } else { burst_len.clamp(1, 4) };
+                if is_large {
+                    self.large_extents_written = self.large_extents_written.saturating_add(1);
+                }
                 let byte_len = size.byte_len();
                 let node = Cluster::node_handle(self.cluster.host_node(owner));
                 let run_res = node
@@ -3165,6 +3176,7 @@ async fn execute_schedule(schedule: Schedule, mut trace: StateTrace) -> (Coverag
                 nvme_latency_on: nvme_latency,
                 granted_tenants: BTreeSet::new(),
                 collector_holder: 1,
+                large_extents_written: 0,
             };
 
             // Wait for initial hosts' control APIs to come online before issuing steps.

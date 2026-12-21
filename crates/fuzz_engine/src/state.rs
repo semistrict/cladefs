@@ -286,11 +286,14 @@ impl MaxFrontier {
         if value > best {
             return (true, true);
         }
-        let dominated = self.skyline.iter().any(|p| p.value >= value && p.at_step <= at_step);
+        let dominated = self
+            .skyline
+            .iter()
+            .any(|p| p.value >= value && p.at_step <= at_step.saturating_add(1));
         if dominated {
             return (false, false);
         }
-        (self.runs_at_best <= 16, false)
+        (self.runs_at_best <= 8, false)
     }
 
     pub(crate) fn is_milestone(old_best: u64, new_val: u64) -> bool {

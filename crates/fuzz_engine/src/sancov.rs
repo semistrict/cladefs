@@ -264,37 +264,38 @@ impl CoverageMap {
             let seen_slice = &mut self.seen[offset..offset + len];
 
             let presence = self.edge_buckets == EdgeBuckets::Presence;
-            // Fast path: scan 8 counters per iteration; skip untouched zero words without dirtying.
+            // Fast path: scan 32 counters (4 x u64) per iteration so LLVM emits NEON/AVX wide
+            // zero-skipping loads without dirtying untouched counter pages.
             let mut i = 0usize;
-            while i + 8 <= len {
-                let word = u64::from_ne_bytes([
-                    slice[i],
-                    slice[i + 1],
-                    slice[i + 2],
-                    slice[i + 3],
-                    slice[i + 4],
-                    slice[i + 5],
-                    slice[i + 6],
-                    slice[i + 7],
-                ]);
-                if word != 0 {
-                    for j in 0..8 {
-                        let hits = slice[i + j];
-                        if hits != 0 {
-                            slice[i + j] = 0;
-                            let bit = if presence { 1 } else { bucket_bit(hits) };
-                            let prev = seen_slice[i + j];
-                            if prev & bit == 0 {
-                                if prev == 0 {
-                                    new_edges += 1;
+            while i + 32 <= len {
+                let w0 = u64::from_ne_bytes(slice[i..i + 8].try_into().unwrap());
+                let w1 = u64::from_ne_bytes(slice[i + 8..i + 16].try_into().unwrap());
+                let w2 = u64::from_ne_bytes(slice[i + 16..i + 24].try_into().unwrap());
+                let w3 = u64::from_ne_bytes(slice[i + 24..i + 32].try_into().unwrap());
+                if (w0 | w1 | w2 | w3) != 0 {
+                    for (sub, w) in [(0, w0), (8, w1), (16, w2), (24, w3)] {
+                        if w == 0 {
+                            continue;
+                        }
+                        let base = i + sub;
+                        for j in 0..8 {
+                            let hits = slice[base + j];
+                            if hits != 0 {
+                                slice[base + j] = 0;
+                                let bit = if presence { 1 } else { bucket_bit(hits) };
+                                let prev = seen_slice[base + j];
+                                if prev & bit == 0 {
+                                    if prev == 0 {
+                                        new_edges += 1;
+                                    }
+                                    new_features += 1;
+                                    seen_slice[base + j] = prev | bit;
                                 }
-                                new_features += 1;
-                                seen_slice[i + j] = prev | bit;
                             }
                         }
                     }
                 }
-                i += 8;
+                i += 32;
             }
             while i < len {
                 let hits = slice[i];
