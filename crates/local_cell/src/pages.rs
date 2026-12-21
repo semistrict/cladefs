@@ -223,7 +223,7 @@ pub struct PageCache {
     flusher_died: AtomicBool,
     /// Number of Linux flusher threads that confirmed `PR_SET_IO_FLUSHER` (`PR_GET_IO_FLUSHER == 1`).
     #[cfg(all(target_os = "linux", not(madsim)))]
-    io_flusher_threads: std::sync::atomic::AtomicUsize,
+    io_flusher_threads: AtomicUsize,
     /// Ensures a failed `PR_SET_IO_FLUSHER` on a flusher thread logs at most once per cache.
     #[cfg(all(target_os = "linux", not(madsim)))]
     io_flusher_warned: AtomicBool,
@@ -335,7 +335,7 @@ impl PageCache {
             flusher,
             flusher_died: AtomicBool::new(false),
             #[cfg(all(target_os = "linux", not(madsim)))]
-            io_flusher_threads: std::sync::atomic::AtomicUsize::new(0),
+            io_flusher_threads: AtomicUsize::new(0),
             #[cfg(all(target_os = "linux", not(madsim)))]
             io_flusher_warned: AtomicBool::new(false),
             held: AtomicU64::new(0),
@@ -906,9 +906,6 @@ impl PageCache {
     }
 }
 
-/// One per-`HostDisk` flusher: while the cache is there, a pass ([`PageCache::flush_pass_for`])
-/// each time it is woken, or a quarter of [`Options::expire`] after the last. The process's work
-/// for its life ([`FLUSHER`]); unwound by a panic, it says so ([`Dying`]).
 /// Linux `prctl(2)` options (`include/uapi/linux/prctl.h`, not exported by the pinned `libc`
 /// crate) marking/querying `PF_MEMALLOC_NOIO | PF_LOCAL_THROTTLE` on the calling thread.
 #[cfg(all(target_os = "linux", not(madsim)))]
@@ -959,6 +956,9 @@ fn enable_io_flusher(cache: &PageCache) {
     }
 }
 
+/// One per-`HostDisk` flusher: while the cache is there, a pass ([`PageCache::flush_pass_for`])
+/// each time it is woken, or a quarter of [`Options::expire`] after the last. The process's work
+/// for its life ([`FLUSHER`]); unwound by a panic, it says so ([`Dying`]).
 #[cfg(not(madsim))]
 fn flush_disk_while(cache: Weak<PageCache>, disk_key: DiskKey, flusher: Arc<DiskFlusher>) {
     let _work = Holding::work(FLUSHER);

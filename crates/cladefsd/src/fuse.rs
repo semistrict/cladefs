@@ -554,6 +554,12 @@ impl Daemon {
         #[cfg(not(all(target_os = "linux", not(madsim))))]
         0
     }
+
+    /// Number of Linux `local_cell::pages` flusher threads on this daemon's own host that
+    /// confirmed `PR_SET_IO_FLUSHER`.
+    pub fn page_cache_io_flusher_threads(&self) -> usize {
+        self.host.local().pages().io_flusher_threads()
+    }
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
