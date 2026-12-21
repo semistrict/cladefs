@@ -25,23 +25,26 @@ hangs, the iolock held, for as long as a reader of the same file runs.
 No wake-up tells of a pin that goes under a mapping, and unpinning can't afford
 one.  So sleep for DAX_BUSY_RECHECK at most, then unmap the folio again and look
 again.  The last put of a folio that isn't mapped still wakes the waiter at
-once.  dax_break_layout_final() needs none of it: an inode being evicted has no
+once.  For dax_break_layout() the filesystem's callback does the sleeping: XFS's
+is bounded here, and ext4's and fuse's, which still call schedule(), need the
+same.  dax_break_layout_final() needs none of it: an inode being evicted has no
 mappings.
 
 Fixes: 38607c62b34b ("fs/dax: properly refcount fs dax pages")
 Signed-off-by: Ramon Nogueira <ramon@echophase.com>
 diff --git a/fs/dax.c b/fs/dax.c
-index 4e5f6f4..faf0e0e 100644
+index 4e5f6f4..77c9f8d 100644
 --- a/fs/dax.c
 +++ b/fs/dax.c
-@@ -1221,12 +1221,20 @@ void dax_delete_mapping_range(struct address_space *mapping,
+@@ -1221,12 +1221,21 @@ void dax_delete_mapping_range(struct address_space *mapping,
  }
  EXPORT_SYMBOL_GPL(dax_delete_mapping_range);
  
 +/*
 + * Sleeps once at most: @cb drops the lock that keeps page faults out, so the
 + * page may be mapped again by now, and the caller has to unmap it again to see
-+ * whether what it waits for is gone (DAX_BUSY_RECHECK).
++ * whether what it waits for is gone.  @cb must bound its sleep, by
++ * DAX_BUSY_RECHECK, as nothing wakes it once the page is mapped again.
 + */
  static int wait_page_idle(struct page *page,
  			void (cb)(struct inode *),
@@ -57,7 +60,7 @@ index 4e5f6f4..faf0e0e 100644
  }
  
  static void wait_page_idle_uninterruptible(struct page *page,
-@@ -2697,6 +2705,24 @@ static bool dax_folio_wait_done(const struct dax_busy_wait *busy)
+@@ -2697,6 +2706,24 @@ static bool dax_folio_wait_done(const struct dax_busy_wait *busy)
  	return done;
  }
  
@@ -82,7 +85,7 @@ index 4e5f6f4..faf0e0e 100644
  /**
   * dax_wait_busy_folio - wait for a busy DAX folio to become idle after
   *                       dropping filesystem and DAX entry locks
-@@ -2727,6 +2753,7 @@ vm_fault_t dax_wait_busy_folio(struct vm_fault *vmf,
+@@ -2727,6 +2754,7 @@ vm_fault_t dax_wait_busy_folio(struct vm_fault *vmf,
  				       FAULT_FLAG_KILLABLE)) ==
  			     (FAULT_FLAG_INTERRUPTIBLE | FAULT_FLAG_USER |
  			      FAULT_FLAG_KILLABLE);
@@ -90,7 +93,7 @@ index 4e5f6f4..faf0e0e 100644
  	struct file *fpin;
  	int err;
  
-@@ -2736,23 +2763,12 @@ vm_fault_t dax_wait_busy_folio(struct vm_fault *vmf,
+@@ -2736,23 +2764,12 @@ vm_fault_t dax_wait_busy_folio(struct vm_fault *vmf,
  
  		fpin = get_file(vmf->vma->vm_file);
  		release_fault_lock(vmf);
@@ -116,7 +119,7 @@ index 4e5f6f4..faf0e0e 100644
  	if (err) {
  		if (flags & FAULT_FLAG_KILLABLE) {
  			release_fault_lock(vmf);
-@@ -2778,14 +2794,14 @@ EXPORT_SYMBOL_GPL(dax_wait_busy_folio);
+@@ -2778,14 +2795,14 @@ EXPORT_SYMBOL_GPL(dax_wait_busy_folio);
   * dax_wait_busy_folio_idle - wait for the folio a write found busy
   * @busy: Folio and device populated by dax_iomap_rw_wait()
   *
