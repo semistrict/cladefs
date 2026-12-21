@@ -185,7 +185,7 @@ impl Pages {
                 .await?;
             self.scan_liveness(device, &shape, &mut scratch, cancel).await?;
             let Classified { dead, sparse, overflow_sparse, live_updates } =
-                self.classify(device, &scratch, &promoted_extents, cancel).await?;
+                self.classify(&scratch, &promoted_extents)?;
             let mut layout = self.layout(
                 &mut scratch,
                 &mut mint,
@@ -346,12 +346,10 @@ impl Pages {
         Ok(())
     }
 
-    pub(super) async fn classify(
+    pub(super) fn classify(
         &self,
-        device: &dyn Device,
         scratch: &PlanScratch,
         promoted_extents: &HashMap<ExtentId, u32>,
-        cancel: Option<&AtomicBool>,
     ) -> Result<Classified, Error> {
         let mut dead = Vec::new();
         let mut sparse = Vec::new();
@@ -370,11 +368,13 @@ impl Pages {
         }
         let overflow_sparse =
             if sparse.len() > SPARSE_KEPT { sparse.split_off(SPARSE_KEPT) } else { Vec::new() };
-        // Every retired delta-journal extent is unreferenced once this checkpoint root commits —
-        // verify decoded journal extents are strictly disjoint from the entire committed radix
-        // tree before marking them dead (review 453 #2897, review 458 #2918).
+        // Verify decoded journal extents are disjoint from `scratch.touched`, `tree.top`,
+        // `sparse`, and resident radix-tree nodes before retiring them. Same-cell tree aliasing is
+        // refused at decode via monotonic sequence ordering against `tree.top`; cross-cell
+        // unverified entries are omitted from `dead` so a crafted root naming an ancestor extent in
+        // a cold leaf can never free live radix-tree storage.
         if !self.journal.entries.is_empty() {
-            self.verify_unverified_journal_disjoint(device, cancel).await?;
+            self.check_unverified_journal_resident(self.journal.entries.iter().map(|e| e.extent))?;
             for entry in &self.journal.entries {
                 if let Some(&live) = promoted_extents.get(&entry.extent) {
                     live_updates.push((entry.extent, live));
@@ -403,7 +403,9 @@ impl Pages {
                     "corrupt root: delta-journal extent {:?} aliases tree.sparse",
                     entry.extent
                 );
-                dead.push(entry.extent);
+                if !self.is_unverified_cross_cell_journal(entry.extent) {
+                    dead.push(entry.extent);
+                }
             }
         }
         Ok(Classified { dead, sparse, overflow_sparse, live_updates })
@@ -656,8 +658,10 @@ impl Pages {
     }
 
     /// Makes `plan`, written and committed, the last commit: what it changed of what the
-    /// window's region maps is stale ([`Pages::mark_stale`]), to be mapped again.
-    pub fn apply(&mut self, plan: Plan) {
+    /// window's region maps is stale ([`Pages::mark_stale`]), to be mapped again. Returns the
+    /// per-node delta so [`CommittedTree::apply_tree_delta`] can update the concurrent reader view
+    /// in O(rebuilt nodes) without copying any 4 KiB blocks.
+    pub fn apply(&mut self, plan: Plan) -> TreeDelta {
         let Plan {
             mut data,
             mut owners,
@@ -709,10 +713,18 @@ impl Pages {
                 *level <= height && *index < counts.get(*level as usize).copied().unwrap_or(0)
             });
         }
+        let mut delta = Vec::with_capacity(nodes.len());
         for (place, node) in nodes {
             let old = match node {
-                Some(node) => tree.nodes.insert(place, (now, node)),
-                None => tree.nodes.remove(&place),
+                Some(node) => {
+                    let node = Arc::new(node);
+                    delta.push((place, Some(Arc::clone(&node))));
+                    tree.nodes.insert(place, (now, node))
+                }
+                None => {
+                    delta.push((place, None));
+                    tree.nodes.remove(&place)
+                }
             };
             if let Some((_, old)) = old {
                 tree.recycle(old);
@@ -737,7 +749,7 @@ impl Pages {
             if retain == 0 {
                 self.dirty_free.shrink_to_fit();
             }
-            return;
+            return TreeDelta(delta);
         }
         self.mark_stale(merged(changed));
         // What it wrote of what the region maps as before it, to read until mapped again: of the
@@ -793,6 +805,7 @@ impl Pages {
         if retain == 0 {
             self.dirty_free.shrink_to_fit();
         }
+        TreeDelta(delta)
     }
 }
 
@@ -842,7 +855,7 @@ impl TreeSnapshot {
             let top_place = (h, 0);
             if !self.tree.nodes.contains_key(&top_place) {
                 let node = self.tree.level(h).read(device, 0, top_ref, false).await?;
-                self.tree.nodes.insert(top_place, (0, node));
+                self.tree.nodes.insert(top_place, (0, Arc::new(node)));
             }
 
             // Build per-level target node sets from leaves up to level `h - 1`.
@@ -889,7 +902,7 @@ impl TreeSnapshot {
                             break;
                         }
                         let (c_idx, node) = res?;
-                        self.tree.nodes.insert((level, c_idx), (0, node));
+                        self.tree.nodes.insert((level, c_idx), (0, Arc::new(node)));
                     }
                 }
             }

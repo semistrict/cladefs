@@ -96,10 +96,9 @@ impl Default for Options {
 /// ([`BlockDevice::stage`]), published together by the next [`BlockDevice::flush`] or rolled back
 /// by [`BlockDevice::abort_staged`] (board 15220).
 struct Staged {
-    /// The last committed, sealed tree + delta journal before the first `stage()` in this batch:
-    /// served to `runs*` / `warm_tree*` / `resolve_extents_async` so concurrent DAX mappers never
-    /// observe uncommitted open staged extents (board 16700), and restored directly on
-    /// `abort_staged()`.
+    /// The last committed, sealed tree + delta journal before the first `stage()` in this batch,
+    /// restored directly on `abort_staged()` (board 16700; concurrent `runs*` readers stay pinned
+    /// to `BlockDevice::committed` until `flush()` seals the staged root).
     committed: Pages,
     /// The `mint` watermark of the durable root before the first `stage()` in this batch, used to
     /// cap staged sequence advancement within `MAX_STAGED_SPAN` so crash recovery never skips
@@ -173,19 +172,46 @@ struct Inner {
     /// Optional daemon-scoped memory tracker attached to `pages` and preserved across
     /// `stage`/`abort_staged`.
     memory: Option<Arc<crate::MemoryTracker>>,
+    /// Last `CommittedTree::merge_gen()` pulled into `self.pages.tree`.
+    synced_merge_gen: u64,
 }
 
-impl Inner {
-    /// The last committed, sealed view of the tree and delta journal: `staged.committed` while a
-    /// multi-chunk `stage()` batch is open, otherwise `self.pages`.
-    fn committed_pages(&self) -> &Pages {
-        self.staged.as_ref().map_or(&self.pages, |staged| &staged.committed)
-    }
+/// Never-held-across-I/O committed view of the radix tree and delta journal so `runs*`,
+/// `try_runs_cached*`, `warm_tree*`, and `resolve_extents_async` never block behind slow cold
+/// `BlockDevice::flush`, `stage`, or `discard` I/O holding `self.inner`.
+///
+/// Lock ordering is strictly `inner` -> `committed` -> `reclaim` (never reverse).
+struct CommittedView {
+    tree: crate::pages::CommittedTree,
+    failed: Option<String>,
+    /// Set under `inner -> committed -> reclaim` in `close_preflight` once `active_runs == 0`,
+    /// rejecting concurrent `runs*` / `read_unlocked_async` snapshot admission while `close()` is
+    /// freeing extents or closing the underlying extent device.
+    closing: bool,
+}
 
-    /// Mutable counterpart to [`Self::committed_pages`].
-    fn committed_pages_mut(&mut self) -> &mut Pages {
-        self.staged.as_mut().map_or(&mut self.pages, |staged| &mut staged.committed)
+/// RAII guard resetting `CommittedView::closing` if `close()` returns early or is cancelled before
+/// `Device::close` is invoked.
+struct ClosingGuard<'a> {
+    device: &'a BlockDevice,
+    armed: bool,
+}
+
+impl Drop for ClosingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.device.committed().closing = false;
+        }
     }
+}
+
+/// Dying extents and updated dying-list pointer returned by `commit_root_inner_async` so callers
+/// publish the new `CommittedView` and bump `tree_epoch` BEFORE exposing retired extents to
+/// concurrent reclamation.
+struct PendingDying {
+    list: Option<ExtentId>,
+    dying_lists: Vec<ExtentId>,
+    dying: Vec<ExtentId>,
 }
 
 /// Fast-only bookkeeping for unlocked `runs_async*` snapshots and deferred dying-extent reclamation
@@ -394,10 +420,13 @@ pub struct BlockDevice {
     /// When `true`, opened over the committed root only without running orphan recovery or
     /// permitting mutations (review 300 finding 1752).
     read_only: bool,
-    /// Hybrid sync/async mutex so `runs_async*` callers yield without blocking runtime threads
-    /// while sync callers (`size`, `check`, `flush`, `read`) never re-enter `block_on`
-    /// (review 389 #2352, review 393 #2378).
+    /// Hybrid sync/async mutex guarding mutable writer/planning state (`write`, `discard`,
+    /// `stage`, `flush`, `read`). Committed-tree readers (`runs*`, `warm_tree*`,
+    /// `resolve_extents_async`) use `committed` instead so they never block behind cold flushes.
     inner: HybridMutex<Inner>,
+    /// Never-held-across-I/O committed view for `runs*`, `try_runs_cached*`, `warm_tree*`, and
+    /// `resolve_extents_async` (lock ordering: `inner` -> `committed` -> `reclaim`).
+    committed: Mutex<CommittedView>,
     /// Never-held-across-I/O lock guarding `active_runs`, `dying`, and `freeing_batches`.
     reclaim: Mutex<ReclaimState>,
     /// Never-reused monotonic epoch incremented on every tree apply, stage, rollback, or terminal
@@ -552,6 +581,11 @@ impl BlockDevice {
         window: Option<(Box<dyn Window>, u64)>,
     ) -> Arc<Self> {
         let fetched = AtomicU64::new(0);
+        let committed = Mutex::new(CommittedView {
+            tree: crate::pages::CommittedTree::from_pages(&inner.pages),
+            failed: None,
+            closing: false,
+        });
         let inner = HybridMutex::new(inner);
         let reclaim = Mutex::new(reclaim);
         let tree_epoch = AtomicU64::new(1);
@@ -561,6 +595,7 @@ impl BlockDevice {
             options,
             read_only,
             inner,
+            committed,
             reclaim,
             tree_epoch,
             failed,
@@ -637,9 +672,8 @@ impl BlockDevice {
         format::check_block_size(block_size)?;
         let root = Root::decode(&device.root().await.context("reading the root")?)?;
         let pages = match root {
-            Some(root) => {
-                Pages::open(block_size, &root.tree, &root.journal).context("opening the tree")?
-            }
+            Some(root) => Pages::open(block_size, &root.tree, &root.journal, Some(device.cell()))
+                .context("opening the tree")?,
             None => Pages::new(block_size),
         };
         Ok(Inner {
@@ -655,6 +689,7 @@ impl BlockDevice {
             sparse_denom: 2,
             max_cached_nodes: MAX_CACHED_NODES,
             memory: None,
+            synced_merge_gen: 0,
         })
     }
 
@@ -682,6 +717,7 @@ impl BlockDevice {
             sparse_denom: 2,
             max_cached_nodes: MAX_CACHED_NODES,
             memory: None,
+            synced_merge_gen: 0,
         };
         let mut reclaim = ReclaimState::default();
         let Some(root) = decoded else {
@@ -703,8 +739,8 @@ impl BlockDevice {
                 );
             }
         }
-        inner.pages =
-            Pages::open(block_size, &root.tree, &root.journal).context("opening the tree")?;
+        inner.pages = Pages::open(block_size, &root.tree, &root.journal, Some(cell))
+            .context("opening the tree")?;
         let orphan_extents: Vec<ExtentId> = match device.live_extents_since(root.minted).await? {
             Some(live) => {
                 ensure!(
@@ -753,12 +789,12 @@ impl BlockDevice {
             return Ok(());
         }
         let mut inner = self.lock()?;
-        self.close_preflight(&inner)?;
+        let mut closing = self.close_preflight(&inner)?;
         block_on(self.close_free_staged_async(&mut inner))?;
         if self.window.is_some() {
             self.refresh(&mut inner);
         }
-        block_on(self.close_finish_async(&mut inner))
+        block_on(self.close_finish_async(&mut inner, &mut closing))
     }
 
     /// Async variant of [`BlockDevice::close`]. Refuses mapped devices because
@@ -773,32 +809,36 @@ impl BlockDevice {
             return Ok(());
         }
         let mut inner = self.lock_async().await?;
-        self.close_preflight(&inner)?;
+        let mut closing = self.close_preflight(&inner)?;
         self.close_free_staged_async(&mut inner).await?;
-        self.close_finish_async(&mut inner).await
+        self.close_finish_async(&mut inner, &mut closing).await
     }
 
-    fn close_preflight(&self, inner: &Inner) -> Result<(), Error> {
+    fn close_preflight(&self, inner: &Inner) -> Result<ClosingGuard<'_>, Error> {
         // Refuse closing while fetched pointers or unlocked `runs_async` snapshots remain live so
         // we never free extents or close the device behind active readers (review 306 finding 1785,
-        // review 387 finding 2326).
+        // review 387 finding 2326). Set `committed.closing = true` while holding both `committed`
+        // and `reclaim` (order `inner -> committed -> reclaim`) so no new pinned reader can be
+        // admitted after preflight passes.
         ensure!(
             inner.fetches == 0,
             "closing block device while {} fetched page(s) remain held",
             inner.fetches
         );
         {
+            let mut committed = self.committed();
             let reclaim = self.reclaim();
             ensure!(
                 reclaim.active_runs == 0 && reclaim.freeing_batches.is_empty(),
                 "closing block device while {} active runs snapshot(s) remain held",
                 reclaim.active_runs
             );
+            committed.closing = true;
         }
         if inner.pages.changed() || inner.staged.is_some() {
             log::warn!("block_device: closed with changes not flushed, which are lost");
         }
-        Ok(())
+        Ok(ClosingGuard { device: self, armed: true })
     }
 
     async fn close_free_staged_async(&self, inner: &mut Inner) -> Result<(), Error> {
@@ -817,7 +857,11 @@ impl BlockDevice {
         Ok(())
     }
 
-    async fn close_finish_async(&self, inner: &mut Inner) -> Result<(), Error> {
+    async fn close_finish_async(
+        &self,
+        inner: &mut Inner,
+        closing: &mut ClosingGuard<'_>,
+    ) -> Result<(), Error> {
         // Superseded dying-list metadata extents are never mapped in the window, so always try to
         // free any remaining ones on close.
         let dying_lists = std::mem::take(&mut inner.dying_lists);
@@ -845,6 +889,9 @@ impl BlockDevice {
                 }
             }
         }
+        // Keep `committed.closing = true` once `device.close()` begins so no reader can be
+        // admitted concurrently with or after the underlying extent device closing.
+        closing.armed = false;
         self.device.close().await.context("closing the device")
     }
 
@@ -871,10 +918,74 @@ impl BlockDevice {
         self.failed.load(Ordering::Acquire)
     }
 
+    fn committed(&self) -> std::sync::MutexGuard<'_, CommittedView> {
+        self.committed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_committed(&self) -> Result<std::sync::MutexGuard<'_, CommittedView>, Error> {
+        let mut committed = self.committed();
+        if let Some(failed) = &committed.failed {
+            bail!(Failed(failed.clone()));
+        }
+        ensure!(!committed.closing, "block device is closing");
+        if self.window.as_ref().is_some_and(|(w, _)| w.is_lost()) {
+            let reason = "the window's backing daemon was lost".to_owned();
+            committed.failed = Some(reason.clone());
+            self.failed.store(true, Ordering::Release);
+            bail!(Failed(reason));
+        }
+        Ok(committed)
+    }
+
+    fn try_lock_committed(
+        &self,
+    ) -> Result<Option<std::sync::MutexGuard<'_, CommittedView>>, Error> {
+        let mut committed = match self.committed.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        if let Some(failed) = &committed.failed {
+            bail!(Failed(failed.clone()));
+        }
+        ensure!(!committed.closing, "block device is closing");
+        if self.window.as_ref().is_some_and(|(w, _)| w.is_lost()) {
+            let reason = "the window's backing daemon was lost".to_owned();
+            committed.failed = Some(reason.clone());
+            self.failed.store(true, Ordering::Release);
+            bail!(Failed(reason));
+        }
+        Ok(Some(committed))
+    }
+
+    fn sync_warm_nodes(&self, inner: &mut Inner) {
+        if inner.staged.is_some() {
+            return;
+        }
+        let committed = self.committed();
+        let merge_gen = committed.tree.merge_gen();
+        if merge_gen != inner.synced_merge_gen {
+            committed.tree.seed_into_pages(&mut inner.pages);
+            inner.synced_merge_gen = merge_gen;
+        }
+    }
+
+    fn install_pending_dying(&self, inner: &mut Inner, pending: PendingDying) {
+        inner.list = pending.list;
+        if !pending.dying_lists.is_empty() {
+            inner.dying_lists.extend(pending.dying_lists);
+        }
+        let mut reclaim = self.reclaim();
+        reclaim.list_present = inner.list.is_some();
+        reclaim.dying.extend(pending.dying);
+    }
+
     fn check_window_live(&self, inner: &mut Inner) -> Result<(), Error> {
         if self.window.as_ref().is_some_and(|(w, _)| w.is_lost()) {
             let reason = "the window's backing daemon was lost".to_owned();
             inner.failed = Some(reason.clone());
+            self.committed().failed = Some(reason.clone());
+            self.failed.store(true, Ordering::Release);
             bail!(Failed(reason));
         }
         Ok(())
@@ -1133,16 +1244,27 @@ impl BlockDevice {
     ) -> Result<usize, Error> {
         let (total_len, unresolved, runs, _guard) = {
             let mut inner = self.lock_async().await?;
-            // When a `stage()` batch is open, `inner.pages` holds the staged (uncommitted) tree
-            // rather than `committed_pages()`; pass epoch 0 so `try_merge_loaded` never merges
-            // staged tree nodes into `staged.committed`.
-            let epoch =
-                if inner.staged.is_some() { 0 } else { self.tree_epoch.load(Ordering::Acquire) };
-            let plan = inner.pages.plan_unlocked_read(offset, buf, epoch);
-            let Some(runs) = plan.runs else {
-                return Ok(plan.total_len);
-            };
-            (plan.total_len, plan.unresolved, runs, self.pin())
+            // When no `stage()` batch is open, resolve committed runs against `self.committed`
+            // (lock order `inner -> committed -> reclaim`) so repeated `read()` / `read_no_fill()`
+            // calls reuse the warm committed tree cache instead of re-reading cold tree nodes.
+            // While `stage()` is open, read from `inner.pages` with epoch 0 so staged tree nodes
+            // are never merged into `self.committed`.
+            if inner.staged.is_none() {
+                let mut committed = self.lock_committed()?;
+                let epoch = self.tree_epoch.load(Ordering::Acquire);
+                let plan =
+                    inner.pages.plan_unlocked_read(offset, buf, epoch, Some(&mut committed.tree));
+                let Some(runs) = plan.runs else {
+                    return Ok(plan.total_len);
+                };
+                (plan.total_len, plan.unresolved, runs, self.pin())
+            } else {
+                let plan = inner.pages.plan_unlocked_read(offset, buf, 0, None);
+                let Some(runs) = plan.runs else {
+                    return Ok(plan.total_len);
+                };
+                (plan.total_len, plan.unresolved, runs, self.pin())
+            }
         };
         let span = unresolved[0].index..unresolved[unresolved.len() - 1].index + 1;
         let runs = match runs {
@@ -1192,20 +1314,18 @@ impl BlockDevice {
         block_on(self.runs_async(offset, len))
     }
 
-    /// Non-blocking fast path of [`BlockDevice::runs`]: uses `try_lock` so it never blocks behind
-    /// concurrent cold device I/O (review 387 finding 2329), returning `Ok(Some(extents))` only
-    /// when `self.inner` is immediately available and every radix-tree node needed for
-    /// `offset..offset + len` is already cached in memory, or `Ok(None)` otherwise.
+    /// Non-blocking fast path of [`BlockDevice::runs`]: uses `try_lock` on `self.committed` so it
+    /// never blocks behind concurrent cold device I/O or flushes (review 387 finding 2329),
+    /// returning `Ok(Some(extents))` only when `self.committed` is immediately available and every
+    /// radix-tree node needed for `offset..offset + len` is already cached in memory, or `Ok(None)`
+    /// otherwise.
     pub fn try_runs_cached(&self, offset: u64, len: u64) -> Result<Option<Extents>, Error> {
         let block_size = self.block_size();
         let chunks = run_chunks(offset, len, block_size, "the runs of")?;
-        let Some(mut inner) = self.inner.try_lock() else {
+        let Some(mut committed) = self.try_lock_committed()? else {
             return Ok(None);
         };
-        if let Some(failed) = &inner.failed {
-            bail!(Failed(failed.clone()));
-        }
-        let Some(runs) = inner.committed_pages_mut().try_runs_cached(chunks) else {
+        let Some(runs) = committed.tree.try_runs_cached(chunks) else {
             return Ok(None);
         };
         Ok(Some(byte_runs(runs, block_size)))
@@ -1222,13 +1342,13 @@ impl BlockDevice {
         let block_size = self.block_size();
         let chunks = run_chunks(offset, len, block_size, "the runs of")?;
         let (cached_or_snapshot, epoch, lease) = {
-            let mut inner = self.lock()?;
+            let mut committed = self.lock_committed()?;
             let epoch = self.tree_epoch.load(Ordering::Acquire);
             let lease = self.pin_owned();
-            if let Some(runs) = inner.committed_pages_mut().try_runs_cached(chunks.clone()) {
+            if let Some(runs) = committed.tree.try_runs_cached(chunks.clone()) {
                 (Ok(runs), epoch, lease)
             } else {
-                let snapshot = inner.committed_pages().snapshot_tree_for(chunks.clone(), epoch);
+                let snapshot = committed.tree.snapshot_tree_for(chunks.clone(), epoch);
                 (Err(snapshot), epoch, lease)
             }
         };
@@ -1257,13 +1377,10 @@ impl BlockDevice {
     ) -> Result<Option<(Extents, u64, PinnedRuns)>, Error> {
         let block_size = self.block_size();
         let chunks = run_chunks(offset, len, block_size, "the runs of")?;
-        let Some(mut inner) = self.inner.try_lock() else {
+        let Some(mut committed) = self.try_lock_committed()? else {
             return Ok(None);
         };
-        if let Some(failed) = &inner.failed {
-            bail!(Failed(failed.clone()));
-        }
-        let Some(runs) = inner.committed_pages_mut().try_runs_cached(chunks) else {
+        let Some(runs) = committed.tree.try_runs_cached(chunks) else {
             return Ok(None);
         };
         let epoch = self.tree_epoch.load(Ordering::Acquire);
@@ -1409,24 +1526,25 @@ impl BlockDevice {
         }
     }
 
-    /// Merges tree nodes loaded by an unlocked snapshot back into `self.inner` if `self.inner` is
-    /// uncontended and `self.tree_epoch` has not changed (never blocks a runtime thread behind a
-    /// slow concurrent flush; review 387 #2327, review 389 #2352).
+    /// Merges tree nodes loaded by an unlocked snapshot back into `self.committed` if
+    /// `self.tree_epoch` has not changed (never touches `self.inner`, so nodes loaded during a
+    /// concurrent flush are still cached immediately; review 387 #2327, review 389 #2352).
     fn try_merge_loaded(&self, loaded: crate::pages::LoadedNodes) {
         if loaded.is_empty() {
             return;
         }
-        if let Some(mut inner) = self.inner.try_lock()
-            && inner.failed.is_none()
+        let mut committed = self.committed();
+        if committed.failed.is_none()
+            && !committed.closing
             && self.tree_epoch.load(Ordering::Acquire) == loaded.epoch
         {
-            inner.committed_pages_mut().merge_loaded_nodes(loaded);
+            committed.tree.merge_loaded_nodes(loaded);
         }
     }
 
-    /// Async, unlocked variant of [`BlockDevice::runs`]: awaits `self.inner` without blocking
-    /// runtime threads, snapshots the committed tree root, and releases `self.inner` before
-    /// reading missing radix-tree nodes (board 15559, review 380 #2297/#2300, review 387
+    /// Async, unlocked variant of [`BlockDevice::runs`]: snapshots the committed tree under
+    /// `self.committed` (never blocking behind `self.inner` during cold flushes) and reads missing
+    /// radix-tree nodes without holding any lock (board 15559, review 380 #2297/#2300, review 387
     /// #2326–2328, review 389 #2352, review 393 #2377).
     pub async fn runs_async(&self, offset: u64, len: u64) -> Result<Extents, Error> {
         Ok(self
@@ -1448,13 +1566,13 @@ impl BlockDevice {
         let block_size = self.block_size();
         let chunks = run_chunks(offset, len, block_size, "the runs of")?;
         let (cached_or_snapshot, epoch, lease) = {
-            let mut inner = self.lock_async().await?;
+            let mut committed = self.lock_committed()?;
             let epoch = self.tree_epoch.load(Ordering::Acquire);
             let lease = self.pin_owned();
-            if let Some(runs) = inner.committed_pages_mut().try_runs_cached(chunks.clone()) {
+            if let Some(runs) = committed.tree.try_runs_cached(chunks.clone()) {
                 (Ok(runs), epoch, lease)
             } else {
-                let snapshot = inner.committed_pages().snapshot_tree_for(chunks.clone(), epoch);
+                let snapshot = committed.tree.snapshot_tree_for(chunks.clone(), epoch);
                 (Err(snapshot), epoch, lease)
             }
         };
@@ -1473,12 +1591,10 @@ impl BlockDevice {
         Ok((extents, epoch, lease))
     }
 
-    async fn pinned_root(
-        &self,
-    ) -> Result<(crate::pages::TreeSnapshot, ActiveRunsGuard<&Self>), Error> {
-        let inner = self.lock_async().await?;
+    fn pinned_root(&self) -> Result<(crate::pages::TreeSnapshot, ActiveRunsGuard<&Self>), Error> {
+        let committed = self.lock_committed()?;
         let epoch = self.tree_epoch.load(Ordering::Acquire);
-        Ok((inner.committed_pages().snapshot_tree_root(epoch), self.pin()))
+        Ok((committed.tree.snapshot_tree_root(epoch), self.pin()))
     }
 
     /// A cache hit needs no pin. On a miss, pin under the same lock as the snapshot
@@ -1496,12 +1612,12 @@ impl BlockDevice {
         let block_size = self.block_size();
         let chunks = run_chunks(offset, len, block_size, "the runs of")?;
         let (snapshot, _guard) = {
-            let mut inner = self.lock_async().await?;
-            if let Some(runs) = inner.committed_pages_mut().try_runs_cached(chunks.clone()) {
+            let mut committed = self.lock_committed()?;
+            if let Some(runs) = committed.tree.try_runs_cached(chunks.clone()) {
                 return Ok(Some((byte_runs(runs, block_size), cached)));
             }
             let epoch = self.tree_epoch.load(Ordering::Acquire);
-            (inner.committed_pages().snapshot_tree_for(chunks.clone(), epoch), self.pin())
+            (committed.tree.snapshot_tree_for(chunks.clone(), epoch), self.pin())
         };
         let Some((runs, loaded, extra)) = load(snapshot, chunks).await? else {
             return Ok(None);
@@ -1568,7 +1684,7 @@ impl BlockDevice {
         if cap == 0 {
             return Ok(0);
         }
-        let (snapshot, _guard) = self.pinned_root().await?;
+        let (snapshot, _guard) = self.pinned_root()?;
         let (loaded, count) = snapshot.warm_with(cap, should_continue, read_node).await?;
         self.try_merge_loaded(loaded);
         Ok(count)
@@ -1587,7 +1703,7 @@ impl BlockDevice {
         if cap == 0 || !should_continue() {
             return Ok(0);
         }
-        let (snapshot, _guard) = self.pinned_root().await?;
+        let (snapshot, _guard) = self.pinned_root()?;
         let (loaded, count) = snapshot.warm_device(&**self.device, cap, should_continue).await?;
         self.try_merge_loaded(loaded);
         Ok(count)
@@ -1621,7 +1737,7 @@ impl BlockDevice {
         if chunk_ranges.is_empty() {
             return Ok(Vec::new());
         }
-        let (snapshot, _guard) = self.pinned_root().await?;
+        let (snapshot, _guard) = self.pinned_root()?;
         let cap = crate::pages::MAX_CACHED_NODES / 2;
         let (resolved, loaded) =
             snapshot.resolve_ranges(&**self.device, &chunk_ranges, cap, should_continue).await?;
@@ -1672,6 +1788,7 @@ impl BlockDevice {
         let block_size = self.block_size();
         whole_blocks(offset, len, block_size, "discarding")?;
         let mut inner = self.lock()?;
+        self.sync_warm_nodes(&mut inner);
         // Synchronous discard still computes the end after locking (board 17923).
         let chunks = offset / block_size..(offset + len) / block_size;
         block_on(inner.pages.discard_cancellable(&**self.device, chunks, cancel))
@@ -1689,6 +1806,7 @@ impl BlockDevice {
             .checked_add(len)
             .ok_or_else(|| anyhow::anyhow!("zero range {offset} + {len} overflows u64"))?;
         let mut inner = self.lock()?;
+        self.sync_warm_nodes(&mut inner);
         let chunks = offset / block_size..end / block_size;
         block_on(inner.pages.write_zeros_preserving_holes(&**self.device, chunks))
     }
@@ -1702,6 +1820,7 @@ impl BlockDevice {
             .checked_add(len)
             .ok_or_else(|| anyhow::anyhow!("discard range {offset} + {len} overflows u64"))?;
         let mut inner = self.lock_async().await?;
+        self.sync_warm_nodes(&mut inner);
         let chunks = offset / block_size..end / block_size;
         inner.pages.discard(&**self.device, chunks).await
     }
@@ -1793,6 +1912,16 @@ impl BlockDevice {
         stats
     }
 
+    /// Non-blocking variant of [`BlockDevice::flush_stats`]: returns `None` if `self.inner` is
+    /// currently held by another thread (e.g. an active flush on a shared `BlockDevice`), avoiding
+    /// blocking `Drop` paths solely to log telemetry.
+    pub fn try_flush_stats(&self) -> Option<FlushStats> {
+        let mut stats = self.inner.try_lock()?.flush_stats;
+        let async_free_ns = self.reclaim().async_free_ns;
+        stats.free_ns = stats.free_ns.saturating_add(async_free_ns);
+        Some(stats)
+    }
+
     /// Sets the sparse-extent compaction denominator: an extent is scheduled for compaction on the
     /// next commit when `live * denom < blocks` (default 2 = < 50% live; F_DISK raises this to 8 =
     /// < 12.5% live to cut compaction read-back churn, board 15418).
@@ -1813,6 +1942,25 @@ impl BlockDevice {
     pub fn set_max_cached_nodes(&self, max_nodes: usize) {
         let mut inner = self.inner.lock_sync();
         inner.max_cached_nodes = max_nodes;
+        let clear_pages = self.window.is_none();
+        let retired = {
+            let mut committed = self.committed();
+            committed.tree.set_max_nodes(max_nodes);
+            if inner.staged.is_none() {
+                let retired = committed.tree.absorb_and_prune_pages(&mut inner.pages, clear_pages);
+                inner.synced_merge_gen = if clear_pages {
+                    committed.tree.merge_gen().wrapping_sub(1)
+                } else {
+                    committed.tree.merge_gen()
+                };
+                Some(retired)
+            } else {
+                None
+            }
+        };
+        if let Some(retired) = retired {
+            inner.pages.recycle_nodes(retired);
+        }
         inner.pages.set_max_nodes(max_nodes);
         if let Some(staged) = &mut inner.staged {
             staged.committed.set_max_nodes(max_nodes);
@@ -1865,14 +2013,19 @@ impl BlockDevice {
         if !inner.pages.changed() {
             return Ok(());
         }
+        self.sync_warm_nodes(inner);
         let device = &**self.device;
         let base_minted = inner.staged.as_ref().map_or(inner.mint, |staged| staged.base_minted);
         let mut new_committed = if inner.staged.is_none() {
             let base_root = inner.pages.root();
             let base_journal = inner.pages.journal();
-            let mut committed =
-                Pages::open(device.block_size() as usize, &base_root, &base_journal)
-                    .context("snapshotting committed tree before staging")?;
+            let mut committed = Pages::open(
+                device.block_size() as usize,
+                &base_root,
+                &base_journal,
+                Some(device.cell()),
+            )
+            .context("snapshotting committed tree before staging")?;
             committed.set_sparse_denom(inner.sparse_denom);
             committed.set_max_nodes(inner.max_cached_nodes);
             committed.set_memory_tracker(inner.memory.clone());
@@ -1973,15 +2126,30 @@ impl BlockDevice {
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
             inner.pages.set_memory_tracker(inner.memory.clone());
+            let committed = self.committed();
+            if self.window.is_some() {
+                committed.tree.seed_into_pages(&mut inner.pages);
+                inner.synced_merge_gen = committed.tree.merge_gen();
+            } else {
+                inner.synced_merge_gen = committed.tree.merge_gen().wrapping_sub(1);
+            }
             self.tree_epoch.fetch_add(1, Ordering::Release);
         } else if inner.pages.changed() {
             let base_root = inner.pages.root();
             let base_journal = inner.pages.journal();
-            inner.pages = Pages::open(block_size, &base_root, &base_journal)
-                .context("restoring the committed tree after aborting uncommitted changes")?;
+            inner.pages =
+                Pages::open(block_size, &base_root, &base_journal, Some(device.cell()))
+                    .context("restoring the committed tree after aborting uncommitted changes")?;
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
             inner.pages.set_memory_tracker(inner.memory.clone());
+            let committed = self.committed();
+            if self.window.is_some() {
+                committed.tree.seed_into_pages(&mut inner.pages);
+                inner.synced_merge_gen = committed.tree.merge_gen();
+            } else {
+                inner.synced_merge_gen = committed.tree.merge_gen().wrapping_sub(1);
+            }
             self.tree_epoch.fetch_add(1, Ordering::Release);
         }
         Ok(())
@@ -2107,14 +2275,16 @@ impl BlockDevice {
             // #2892).
             let empty = inner.pages.empty_plan();
             inner.flush_stats.flushes += 1;
-            self.commit_root_inner_async(
-                inner,
-                &[],
-                CommitPayload::Tree { plan: &empty, capacity, preserve_journal: true },
-                None,
-            )
-            .await
-            .context("flushing the block device")?;
+            let pending = self
+                .commit_root_inner_async(
+                    inner,
+                    &[],
+                    CommitPayload::Tree { plan: &empty, capacity, preserve_journal: true },
+                    None,
+                )
+                .await
+                .context("flushing the block device")?;
+            self.install_pending_dying(inner, pending);
             if let Some(cb) = on_durable.take() {
                 cb();
             }
@@ -2129,17 +2299,34 @@ impl BlockDevice {
                 inner.flush_stats.flushes += 1;
                 inner.flush_stats.journal_flushes += 1;
                 inner.flush_stats.plan_rest_ns += plan_ns;
-                self.commit_journal_root_async(inner, &jplan, on_durable.take())
+                let pending = self
+                    .commit_journal_root_async(inner, &jplan, on_durable.take())
                     .await
                     .context("flushing the block device")?;
                 let t_apply = crate::Timer::start();
                 inner.pages.apply_journal(jplan);
-                self.tree_epoch.fetch_add(1, Ordering::Release);
+                let clear_pages = self.window.is_none();
+                let retired = {
+                    let mut committed = self.committed();
+                    committed.tree.apply_journal_overlay(inner.pages.journal_overlay());
+                    let retired =
+                        committed.tree.absorb_and_prune_pages(&mut inner.pages, clear_pages);
+                    inner.synced_merge_gen = if clear_pages {
+                        committed.tree.merge_gen().wrapping_sub(1)
+                    } else {
+                        committed.tree.merge_gen()
+                    };
+                    self.tree_epoch.fetch_add(1, Ordering::Release);
+                    retired
+                };
+                inner.pages.recycle_nodes(retired);
+                self.install_pending_dying(inner, pending);
                 inner.flush_stats.apply_ns += t_apply.elapsed_ns();
                 applied_journal = true;
             }
         }
         if !applied_journal {
+            self.sync_warm_nodes(inner);
             let mut plan = if changed || !inner.pages.journal_entries().is_empty() {
                 let (cell, mut next) = (device.cell(), inner.mint);
                 let mint = || mint_extent(cell, &mut next);
@@ -2165,24 +2352,56 @@ impl BlockDevice {
             if let Some(staged) = &staged {
                 plan.dead.extend(staged.dead.iter().copied());
             }
-            if let Err(err) = self
+            let pending = match self
                 .commit_root_async(inner, &plan, capacity, on_durable.take())
                 .await
                 .context("flushing the block device")
             {
-                inner.staged = staged;
-                return Err(err);
-            }
+                Ok(pending) => pending,
+                Err(err) => {
+                    inner.staged = staged;
+                    return Err(err);
+                }
+            };
+            let clear_pages = self.window.is_none();
             if changed || !inner.pages.journal_entries().is_empty() {
                 let t_apply = crate::Timer::start();
-                inner.pages.apply(plan);
-                self.tree_epoch.fetch_add(1, Ordering::Release);
+                let delta = inner.pages.apply(plan);
+                let retired = {
+                    let mut committed = self.committed();
+                    let retired = if staged.is_some() {
+                        committed.tree.replace_from_pages(&mut inner.pages, clear_pages)
+                    } else {
+                        committed.tree.apply_tree_delta(&mut inner.pages, &delta, clear_pages)
+                    };
+                    inner.synced_merge_gen = if clear_pages {
+                        committed.tree.merge_gen().wrapping_sub(1)
+                    } else {
+                        committed.tree.merge_gen()
+                    };
+                    self.tree_epoch.fetch_add(1, Ordering::Release);
+                    retired
+                };
+                inner.pages.recycle_nodes(retired);
                 inner.flush_stats.apply_ns += t_apply.elapsed_ns();
             } else if staged.is_some() {
-                // `committed_pages()` just transitioned from `staged.committed` to the newly
-                // sealed `inner.pages`; bump `tree_epoch` so concurrent readers refresh.
-                self.tree_epoch.fetch_add(1, Ordering::Release);
+                // `committed` just transitioned from the pre-stage tree to the newly sealed
+                // `inner.pages`; update `committed` and bump `tree_epoch` before exposing dying
+                // extents to reclamation.
+                let retired = {
+                    let mut committed = self.committed();
+                    let retired = committed.tree.replace_from_pages(&mut inner.pages, clear_pages);
+                    inner.synced_merge_gen = if clear_pages {
+                        committed.tree.merge_gen().wrapping_sub(1)
+                    } else {
+                        committed.tree.merge_gen()
+                    };
+                    self.tree_epoch.fetch_add(1, Ordering::Release);
+                    retired
+                };
+                inner.pages.recycle_nodes(retired);
             }
+            self.install_pending_dying(inner, pending);
         }
         // Reclaim superseded dying-list metadata extents (never mapped in DAX window) and dying
         // data extents AFTER the committed page tree / journal has been installed in memory so
@@ -2243,7 +2462,7 @@ impl BlockDevice {
         plan: &Plan,
         capacity: Option<u64>,
         on_durable: Option<extent_device::DurableCallback<'_>>,
-    ) -> Result<(), Error> {
+    ) -> Result<PendingDying, Error> {
         self.commit_root_inner_async(
             inner,
             &plan.dead,
@@ -2259,7 +2478,7 @@ impl BlockDevice {
         inner: &mut Inner,
         jplan: &crate::pages::JournalPlan,
         on_durable: Option<extent_device::DurableCallback<'_>>,
-    ) -> Result<(), Error> {
+    ) -> Result<PendingDying, Error> {
         self.commit_root_inner_async(
             inner,
             &jplan.dead,
@@ -2275,7 +2494,7 @@ impl BlockDevice {
         plan_dead: &[ExtentId],
         payload: CommitPayload<'_>,
         on_durable: Option<extent_device::DurableCallback<'_>>,
-    ) -> Result<(), Error> {
+    ) -> Result<PendingDying, Error> {
         let device = &**self.device;
         // The last root's list among them: the root this commits names it not.
         let (carried, in_flight_freeing) = {
@@ -2374,16 +2593,21 @@ impl BlockDevice {
                 if !self.armed {
                     return;
                 }
+                let reason =
+                    "block device flush cancelled while root commit was in flight".to_owned();
                 if let Some(inner) = self.inner.as_mut() {
-                    inner.failed =
-                        Some("block device flush cancelled while root commit was in flight".into());
+                    inner.failed = Some(reason.clone());
                     inner.dying_lists.extend(std::mem::take(&mut self.carried.lists));
                     if let Some(ext) = self.carried.named.take() {
                         inner.dying_lists.push(ext);
                     }
                 }
+                {
+                    let mut committed = self.device.committed();
+                    committed.failed = Some(reason);
+                    self.device.tree_epoch.fetch_add(1, Ordering::Release);
+                }
                 self.device.failed.store(true, Ordering::Release);
-                self.device.tree_epoch.fetch_add(1, Ordering::Release);
                 {
                     let mut reclaim = self.device.reclaim();
                     reclaim.failed = true;
@@ -2437,30 +2661,32 @@ impl BlockDevice {
             }
             Err(Failure::Committing(error)) => {
                 let error = error.context("committing the block device's root");
-                inner.failed = Some(format!("{error:#}"));
+                let reason = format!("{error:#}");
+                inner.failed = Some(reason.clone());
+                {
+                    let mut committed = self.committed();
+                    committed.failed = Some(reason);
+                    self.tree_epoch.fetch_add(1, Ordering::Release);
+                }
                 self.failed.store(true, Ordering::Release);
-                self.tree_epoch.fetch_add(1, Ordering::Release);
                 self.reclaim().failed = true;
                 return Err(error);
             }
         }
-        inner.list = list.map(|(extent, _)| extent);
-        // Install dying list metadata synchronously with zero `.await` points after `written`
-        // succeeds so the caller immediately installs the committed page tree before yielding to
-        // reclamation (review 522 #3348).
+        // Return dying extents without installing them into `self.reclaim` yet: the caller first
+        // updates `self.committed` and bumps `tree_epoch` synchronously (zero `.await` points),
+        // then calls `install_pending_dying` so no concurrent `reclaim_deferred_dying` can free an
+        // extent that a `runs*` snapshot could still observe.
+        let list = list.map(|(extent, _)| extent);
         if self.window.is_none() {
-            let mut reclaim = self.reclaim();
-            reclaim.list_present = inner.list.is_some();
-            reclaim.dying.extend(next_dying);
+            Ok(PendingDying { list, dying_lists: Vec::new(), dying: next_dying })
         } else {
-            inner.dying_lists.extend(carried.lists);
-            inner.dying_lists.extend(carried.named);
-            let mut reclaim = self.reclaim();
-            reclaim.list_present = inner.list.is_some();
-            reclaim.dying.extend(carried.dying);
-            reclaim.dying.extend(plan_dead.iter().copied());
+            let mut dying_lists = carried.lists;
+            dying_lists.extend(carried.named);
+            let mut dying = carried.dying;
+            dying.extend(plan_dead.iter().copied());
+            Ok(PendingDying { list, dying_lists, dying })
         }
-        Ok(())
     }
 
     /// Fails unless the block device is usable: what its users see as an error of their own.
@@ -2772,5 +2998,521 @@ mod tests {
         drop(bd1);
         drop(bd2);
         assert_eq!(tracker.held(), 0, "dropping BlockDevices must release all tracked bytes");
+    }
+
+    #[test]
+    fn cold_reopen_with_journal_does_not_scan_full_radix_tree() {
+        const BS: usize = 4096;
+        const FANOUT: usize = 170;
+        const LEAVES: usize = 32;
+        let options = Options { max_extent_blocks: 64 };
+        let trips = Arc::new(RoundTrips::default());
+        let holder =
+            DeviceHolder::new(FakeDevice::new(1 << 18, BS as u32).with_round_trips(trips.clone()));
+        let bd = BlockDevice::open(holder, options).unwrap();
+
+        // Populate 32 distinct radix-tree leaves (height >= 2) in two separate commits so leaf 0's
+        // data extent does not share owners with leaves 1..LEAVES.
+        let mut page = vec![0u8; BS];
+        page.fill(1);
+        bd.write(0, &vec![1u8; 20 * BS]).unwrap();
+        bd.flush().unwrap();
+        for leaf in 1..LEAVES {
+            page.fill((leaf as u8).wrapping_add(1));
+            bd.write((leaf * FANOUT * BS) as u64, &page).unwrap();
+        }
+        bd.flush().unwrap();
+        assert_eq!(bd.flush_stats().journal_flushes, 0, "checkpoint flushes must write to tree");
+
+        // Append a 1-block delta-journal commit on chunk 0 so the persisted v3 root carries a
+        // trailing journal entry (as happens on VM capture/fork or clean reopen).
+        let j1 = vec![0xA1u8; BS];
+        bd.write(0, &j1).unwrap();
+        bd.flush().unwrap();
+        assert_eq!(bd.flush_stats().journal_flushes, 1);
+
+        let next = bd.device().take_when_dropped();
+        drop(bd);
+
+        // Reopen cold: overwriting chunk 0 cancels the reopened journal entry on the delta journal
+        // without forcing a checkpoint or scanning the 32-leaf radix tree.
+        let bd = BlockDevice::open(block_on(next), options).unwrap();
+        let j2 = vec![0xB2u8; BS];
+        bd.write(0, &j2).unwrap();
+        let reads_before = trips.reads.count();
+        bd.flush().unwrap();
+        assert_eq!(
+            trips.reads.count() - reads_before,
+            0,
+            "cancelling a reopened journal entry must not scan the radix tree"
+        );
+        assert_eq!(bd.flush_stats().journal_flushes, 1);
+
+        // Reopen cold again with that journal entry persisted, then force a checkpoint flush
+        // touching only leaf 0 (20 blocks > MAX_JOURNAL_BLOCKS_PER_ENTRY). Must read only the
+        // touched branch (top + leaf 0 + owner trailer), never the 31 untouched leaves.
+        let next = bd.device().take_when_dropped();
+        drop(bd);
+        let bd = BlockDevice::open(block_on(next), options).unwrap();
+        let ckpt = vec![0xC3u8; 20 * BS];
+        bd.write(0, &ckpt).unwrap();
+        let reads_before = trips.reads.count();
+        bd.flush().unwrap();
+        let flush_reads = trips.reads.count() - reads_before;
+        assert!(
+            flush_reads <= 8,
+            "checkpoint flush after cold reopen with journal issued {flush_reads} reads across \
+             {LEAVES} leaves (must not walk 0..u64::MAX)"
+        );
+
+        // Verify both checkpointed chunks and an untouched cold leaf read back intact.
+        let mut got = vec![0u8; 20 * BS];
+        assert_eq!(bd.read(0, &mut got).unwrap(), got.len());
+        assert_eq!(got, ckpt);
+        let mut last = vec![0u8; BS];
+        assert_eq!(bd.read(((LEAVES - 1) * FANOUT * BS) as u64, &mut last).unwrap(), BS);
+        assert!(last.iter().all(|&b| b == LEAVES as u8));
+    }
+
+    #[test]
+    fn runs_pinned_and_try_runs_cached_do_not_block_during_cold_flush() {
+        const BS: usize = 4096;
+        const LEAF1_CHUNK: usize = 200; // > fanout (170), so guaranteed distinct leaf from chunk 0
+        let options = Options { max_extent_blocks: 64 };
+
+        let flush_tid: Arc<Mutex<Option<std::thread::ThreadId>>> = Arc::new(Mutex::new(None));
+        let stall_state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+
+        let mut fake = FakeDevice::new(1 << 16, BS as u32);
+        {
+            let flush_tid = Arc::clone(&flush_tid);
+            let stall_state = Arc::clone(&stall_state);
+            fake.set_op_callback(move |op| {
+                if !matches!(op, Op::Read) {
+                    return Ok(());
+                }
+                let target = *flush_tid.lock().unwrap();
+                if target != Some(std::thread::current().id()) {
+                    return Ok(());
+                }
+                let (lock, cv) = &*stall_state;
+                let mut guard = lock.lock().unwrap();
+                if !guard.0 {
+                    guard.0 = true;
+                    cv.notify_all();
+                    while !guard.1 {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        let holder = DeviceHolder::new(fake);
+        let next = holder.take_when_dropped();
+        let bd = BlockDevice::open(holder, options).unwrap();
+        // Write two separate radix-tree leaves in TWO separate flushes so chunk 0's 20-block
+        // extent does not share blocks with leaf 1 — ensuring overwriting chunk 0 genuinely
+        // retires `old_ext` into `dying_extents()`.
+        bd.write(0, &vec![0x11u8; 20 * BS]).unwrap();
+        bd.flush().unwrap();
+        bd.write((LEAF1_CHUNK * BS) as u64, &vec![0x22u8; 20 * BS]).unwrap();
+        bd.flush().unwrap();
+        drop(bd);
+
+        // Reopen cold so leaf 0 is uncached; warm leaf 1 (chunk 200) via `runs_pinned`.
+        let bd = BlockDevice::open(block_on(next), options).unwrap();
+        let (warm_runs, epoch_before, warm_lease) =
+            bd.runs_pinned((LEAF1_CHUNK * BS) as u64, BS as u64).unwrap();
+        assert_eq!(warm_runs.len(), 1);
+        drop(warm_lease);
+
+        // Queue a checkpoint write touching cold leaf 0 so `flush()` must perform a cold read of
+        // leaf 0 while holding `self.inner`.
+        bd.write(0, &vec![0x33u8; 20 * BS]).unwrap();
+
+        let bd_flush = Arc::clone(&bd);
+        let flush_tid_thread = Arc::clone(&flush_tid);
+        let flush_handle = std::thread::spawn(move || {
+            *flush_tid_thread.lock().unwrap() = Some(std::thread::current().id());
+            bd_flush.flush().unwrap();
+        });
+
+        // Wait until `flush()` has entered its cold `Device::read` while holding `self.inner`.
+        {
+            let (lock, cv) = &*stall_state;
+            let mut guard = lock.lock().unwrap();
+            while !guard.0 {
+                guard = cv.wait(guard).unwrap();
+            }
+        }
+
+        // While `flush()` is stalled holding `self.inner`:
+        // 1. Hot cached `try_runs_cached_pinned` on leaf 1 must succeed immediately.
+        let (hot_runs, hot_epoch, hot_lease) = bd
+            .try_runs_cached_pinned((LEAF1_CHUNK * BS) as u64, BS as u64)
+            .unwrap()
+            .expect("try_runs_cached_pinned must hit self.committed while flush holds self.inner");
+        assert_eq!(hot_epoch, epoch_before);
+        assert_eq!(hot_runs, warm_runs);
+
+        // 2. Cold `runs_async_pinned` on uncached leaf 0 must also complete immediately without
+        // blocking behind `flush()`. Run on a helper thread with a bounded timeout so any
+        // regression fails cleanly instead of hanging until test timeout.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bd_cold = Arc::clone(&bd);
+        let cold_handle = std::thread::spawn(move || {
+            let res = block_on(bd_cold.runs_async_pinned(0, BS as u64));
+            let _ = tx.send(res);
+        });
+        let cold_res = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let (cold_runs, cold_epoch, cold_lease) = match cold_res {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(err)) => {
+                let (lock, cv) = &*stall_state;
+                let mut guard = lock.lock().unwrap();
+                guard.1 = true;
+                cv.notify_all();
+                drop(guard);
+                let _ = flush_handle.join();
+                let _ = cold_handle.join();
+                panic!("runs_async_pinned failed during cold flush: {err:#}");
+            }
+            Err(timeout) => {
+                let (lock, cv) = &*stall_state;
+                let mut guard = lock.lock().unwrap();
+                guard.1 = true;
+                cv.notify_all();
+                drop(guard);
+                let _ = flush_handle.join();
+                let _ = cold_handle.join();
+                panic!("runs_async_pinned blocked during cold flush: {timeout}");
+            }
+        };
+        cold_handle.join().unwrap();
+        assert_eq!(cold_epoch, epoch_before);
+        assert_eq!(cold_runs.len(), 1);
+        assert_eq!(bd.tree_epoch(), epoch_before);
+
+        // Release the stalled flush and verify it completes cleanly and advances `tree_epoch`.
+        {
+            let (lock, cv) = &*stall_state;
+            let mut guard = lock.lock().unwrap();
+            guard.1 = true;
+            cv.notify_all();
+        }
+        flush_handle.join().unwrap();
+        assert!(bd.tree_epoch() > epoch_before, "flush must advance tree_epoch");
+
+        // Old extent pinned by `cold_lease` must be queued in `dying_extents()`, stay readable
+        // across `reclaim_deferred_dying` while `cold_lease` alone remains held, and disappear
+        // (`NoExtent`) once `cold_lease` drops and reclamation runs again.
+        let Some((_, Some(crate::window::Contents::Extent { extent: old_ext, offset: old_off }))) =
+            cold_runs.first().map(|(r, c)| (r, *c))
+        else {
+            panic!("expected extent run for chunk 0, got {cold_runs:?}");
+        };
+        drop(hot_lease);
+        assert!(
+            bd.dying_extents().contains(&old_ext),
+            "overwriting leaf 0's whole extent must queue {old_ext:?} in dying_extents"
+        );
+        let cancel = AtomicBool::new(false);
+        bd.reclaim_deferred_dying(&cancel);
+        {
+            let mut pinned_buf = block_on(bd.device().allocate_buffer(BS));
+            block_on(bd.device().read(old_ext, old_off, pinned_buf.as_mut()))
+                .expect("old extent must stay pinned until PinnedRuns lease drops");
+            assert!(pinned_buf.as_slice().iter().all(|&b| b == 0x11));
+        }
+
+        drop(cold_lease);
+        bd.reclaim_deferred_dying(&cancel);
+        {
+            let mut probe = block_on(bd.device().allocate_buffer(BS));
+            let err = block_on(bd.device().read(old_ext, old_off, probe.as_mut()))
+                .expect_err("retired extent must be freed once last PinnedRuns lease drops");
+            assert!(err.is::<extent_device::NoExtent>(), "expected NoExtent, got {err:#}");
+        }
+
+        // Post-flush committed data reads back with the new bytes and new extent.
+        let (new_runs, new_epoch, _new_lease) =
+            block_on(bd.runs_async_pinned(0, BS as u64)).unwrap();
+        assert_eq!(new_epoch, bd.tree_epoch());
+        assert_ne!(new_runs, cold_runs);
+        let mut verify = vec![0u8; 20 * BS];
+        assert_eq!(bd.read(0, &mut verify).unwrap(), verify.len());
+        assert!(verify.iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn cross_cell_aliased_journal_extent_is_never_freed() {
+        const BS: usize = 4096;
+        const FANOUT: usize = 170;
+        const COLD_CHUNK: u64 = FANOUT as u64; // leaf 1, distinct from chunk 0 (leaf 0)
+        let options = Options { max_extent_blocks: 64 };
+
+        // Step 1: Build a 2-level tree in cell 1 (`COLD_CHUNK` in leaf 1, chunk 0 in leaf 0).
+        let dev1 = FakeDevice::new(1 << 16, BS as u32);
+        let bd1 = BlockDevice::open(DeviceHolder::new(dev1), options).unwrap();
+        let leaf0_orig = vec![0x11u8; 20 * BS];
+        let cold_orig = vec![0x77u8; BS];
+        bd1.write(0, &leaf0_orig).unwrap();
+        bd1.flush().unwrap();
+        bd1.write(COLD_CHUNK * BS as u64, &cold_orig).unwrap();
+        bd1.flush().unwrap();
+        // Force a checkpoint so `COLD_CHUNK` lives in a radix-tree leaf in cell 1.
+        bd1.write(BS as u64, &vec![0x12u8; 20 * BS]).unwrap();
+        bd1.flush().unwrap();
+
+        // Find the cell-1 extent backing `COLD_CHUNK`.
+        let runs = bd1.runs(COLD_CHUNK * BS as u64, BS as u64).unwrap();
+        let Some((_, Some(crate::window::Contents::Extent { extent: cold_ext, .. }))) =
+            runs.first()
+        else {
+            panic!("expected extent for cold leaf chunk, got {runs:?}");
+        };
+        let cold_ext = *cold_ext;
+
+        // Step 2: Fork into cell 2 and update leaf 0 so `tree.top` lives in cell 2 while leaf 1
+        // still points to ancestor `cold_ext` in cell 1.
+        let dev2 = bd1.device().fork(2).unwrap();
+        drop(bd1);
+        let next2 = dev2.take_when_dropped();
+        let bd2 = BlockDevice::open(dev2, options).unwrap();
+        bd2.write(0, &vec![0x22u8; 20 * BS]).unwrap();
+        bd2.flush().unwrap();
+        drop(bd2);
+        let dev = block_on(next2);
+
+        // Craft a corrupt v3 root whose `tree.top` is in cell 2 while `journal` aliases `cold_ext`
+        // (cell 1 != cell 2) on chunk 0. Test both journal overwrite cancellation AND checkpoint!
+        let mut crafted = Root::decode(&block_on(dev.root()).unwrap()).unwrap().unwrap();
+        assert_eq!(crafted.tree.top.unwrap().extent.cell, 2);
+        assert_ne!(cold_ext.cell, 2);
+        crafted.journal = vec![JournalEntry {
+            extent: cold_ext,
+            runs: vec![format::JournalRun { chunk_start: 0, blocks: 1 }],
+        }];
+        let crafted_bytes = crafted.encode_checked().unwrap();
+
+        // Subtest A: Overwriting chunk 0 cancels the aliased cross-cell journal entry in
+        // `plan_journal` without queuing `cold_ext` in `dying` or freeing it on `close()`.
+        block_on(dev.commit_root(&crafted_bytes)).unwrap();
+        let next3 = dev.take_when_dropped();
+        let bd = BlockDevice::open(dev, options).unwrap();
+        bd.write(0, &vec![0xAAu8; BS]).unwrap();
+        bd.flush().unwrap();
+        bd.close().unwrap();
+        drop(bd);
+        let dev = block_on(next3);
+        dev.reopen(false);
+        {
+            let mut check_cold = block_on(dev.allocate_buffer(BS));
+            block_on(dev.read(cold_ext, 0, check_cold.as_mut()))
+                .expect("journal overwrite cancellation must never free aliased cross-cell extent");
+        }
+
+        // Subtest B: Checkpointing the aliased cross-cell journal entry in `Pages::plan` /
+        // `classify` also must never queue `cold_ext` in `dying` or free it on `close()`, and cold
+        // leaf reads after reopen must stay intact.
+        block_on(dev.commit_root(&crafted_bytes)).unwrap();
+        let next4 = dev.take_when_dropped();
+        let bd = BlockDevice::open(dev, options).unwrap();
+        bd.write(0, &vec![0xBBu8; 20 * BS]).unwrap();
+        bd.flush().unwrap();
+        bd.close().unwrap();
+        drop(bd);
+        let dev = block_on(next4);
+        dev.reopen(false);
+        let bd = BlockDevice::open(dev, options).unwrap();
+        let mut got_cold = vec![0u8; BS];
+        assert_eq!(bd.read(COLD_CHUNK * BS as u64, &mut got_cold).unwrap(), BS);
+        assert_eq!(
+            got_cold, cold_orig,
+            "cold leaf data must survive cross-cell journal retirement"
+        );
+    }
+
+    #[test]
+    fn fork_own_cell_journal_extent_over_ancestor_top_is_freed_after_reopen() {
+        const BS: usize = 4096;
+        let options = Options { max_extent_blocks: 64 };
+
+        // Step 1: Checkpoint a tree in ancestor cell 1 (`tree.top.cell == 1`).
+        let dev1 = FakeDevice::new(1 << 16, BS as u32);
+        let bd1 = BlockDevice::open(DeviceHolder::new(dev1), options).unwrap();
+        bd1.write(0, &vec![0x11u8; 20 * BS]).unwrap();
+        bd1.flush().unwrap();
+
+        // Step 2: Fork into cell 2 and write a 1-block delta-journal commit over cell 1's top.
+        let dev2 = bd1.device().fork(2).unwrap();
+        drop(bd1);
+        let next1 = dev2.take_when_dropped();
+        let bd2 = BlockDevice::open(dev2, options).unwrap();
+        bd2.write(0, &vec![0x22u8; BS]).unwrap();
+        bd2.flush().unwrap();
+        assert_eq!(bd2.flush_stats().journal_flushes, 1);
+        drop(bd2);
+        let dev2 = block_on(next1);
+
+        let root_after_j1 = Root::decode(&block_on(dev2.root()).unwrap()).unwrap().unwrap();
+        assert_eq!(root_after_j1.tree.top.unwrap().extent.cell, 1);
+        assert_eq!(root_after_j1.journal.len(), 1);
+        let j1_ext = root_after_j1.journal[0].extent;
+        assert_eq!(j1_ext.cell, 2);
+
+        // Subtest A: Reopen cold in cell 2, overwrite chunk 0 (cancelling `j1_ext` in
+        // `plan_journal`), flush and close -> `j1_ext` must be freed (NoExtent), not leaked!
+        let next2 = dev2.take_when_dropped();
+        let bd2 = BlockDevice::open(dev2, options).unwrap();
+        bd2.write(0, &vec![0x33u8; BS]).unwrap();
+        bd2.flush().unwrap();
+        assert_eq!(bd2.flush_stats().journal_flushes, 1);
+        bd2.close().unwrap();
+        drop(bd2);
+        let dev2 = block_on(next2);
+        dev2.reopen(false);
+        {
+            let mut probe = block_on(dev2.allocate_buffer(BS));
+            let err = block_on(dev2.read(j1_ext, 0, probe.as_mut()))
+                .expect_err("reopened own-cell journal extent must be freed on cancellation");
+            assert!(err.is::<extent_device::NoExtent>(), "expected NoExtent, got {err:#}");
+        }
+
+        // Subtest B: The second own-cell journal extent (`j2_ext`, still under cell 1's top) must
+        // also be freed on cold reopen + checkpoint flush (`Pages::plan` / `classify`).
+        let root_after_j2 = Root::decode(&block_on(dev2.root()).unwrap()).unwrap().unwrap();
+        assert_eq!(root_after_j2.tree.top.unwrap().extent.cell, 1);
+        assert_eq!(root_after_j2.journal.len(), 1);
+        let j2_ext = root_after_j2.journal[0].extent;
+        assert_eq!(j2_ext.cell, 2);
+
+        let next3 = dev2.take_when_dropped();
+        let bd2 = BlockDevice::open(dev2, options).unwrap();
+        bd2.write(0, &vec![0x44u8; 20 * BS]).unwrap();
+        bd2.flush().unwrap();
+        bd2.close().unwrap();
+        drop(bd2);
+        let dev2 = block_on(next3);
+        dev2.reopen(false);
+        {
+            let mut probe = block_on(dev2.allocate_buffer(BS));
+            let err = block_on(dev2.read(j2_ext, 0, probe.as_mut()))
+                .expect_err("reopened own-cell journal extent must be freed on checkpoint");
+            assert!(err.is::<extent_device::NoExtent>(), "expected NoExtent, got {err:#}");
+        }
+    }
+
+    #[test]
+    fn close_refuses_concurrent_pinned_readers() {
+        const BS: usize = 4096;
+        let options = Options { max_extent_blocks: 64 };
+        let close_tid: Arc<Mutex<Option<std::thread::ThreadId>>> = Arc::new(Mutex::new(None));
+        let stall = Arc::new((Mutex::new((false, false)), Condvar::new()));
+
+        let mut fake = FakeDevice::new(1 << 16, BS as u32);
+        {
+            let close_tid = Arc::clone(&close_tid);
+            let stall = Arc::clone(&stall);
+            fake.set_op_callback(move |op| {
+                if !matches!(op, Op::Free) {
+                    return Ok(());
+                }
+                if *close_tid.lock().unwrap() != Some(std::thread::current().id()) {
+                    return Ok(());
+                }
+                let (lock, cv) = &*stall;
+                let mut guard = lock.lock().unwrap();
+                if !guard.0 {
+                    guard.0 = true;
+                    cv.notify_all();
+                    while !guard.1 {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        let bd = BlockDevice::open(DeviceHolder::new(fake), options).unwrap();
+        bd.write(0, &vec![0x11u8; 20 * BS]).unwrap();
+        bd.flush().unwrap();
+        // Stage an uncommitted batch so `close()` enters `Op::Free` inside `close_free_staged`.
+        bd.write(0, &vec![0x22u8; 20 * BS]).unwrap();
+        bd.stage().unwrap();
+
+        let bd_close = Arc::clone(&bd);
+        let close_tid_thread = Arc::clone(&close_tid);
+        let close_handle = std::thread::spawn(move || {
+            *close_tid_thread.lock().unwrap() = Some(std::thread::current().id());
+            bd_close.close().unwrap();
+        });
+
+        {
+            let (lock, cv) = &*stall;
+            let mut guard = lock.lock().unwrap();
+            while !guard.0 {
+                guard = cv.wait(guard).unwrap();
+            }
+        }
+
+        // While `close()` is paused inside `Op::Free`, committed-view readers must be rejected
+        // rather than admitting a new pin behind `close_preflight`.
+        assert!(
+            block_on(bd.runs_async_pinned(0, BS as u64)).is_err(),
+            "runs_async_pinned must be refused while close() is in progress"
+        );
+        assert!(
+            bd.try_runs_cached_pinned(0, BS as u64).is_err(),
+            "try_runs_cached_pinned must be refused while close() is in progress"
+        );
+
+        {
+            let (lock, cv) = &*stall;
+            let mut guard = lock.lock().unwrap();
+            guard.1 = true;
+            cv.notify_all();
+        }
+        close_handle.join().unwrap();
+    }
+
+    #[test]
+    fn unlocked_read_reuses_warm_committed_tree_cache() {
+        const BS: usize = 4096;
+        const FANOUT: usize = 170;
+        let options = Options { max_extent_blocks: 64 };
+        let trips = Arc::new(RoundTrips::default());
+        let holder =
+            DeviceHolder::new(FakeDevice::new(1 << 18, BS as u32).with_round_trips(trips.clone()));
+        let next = holder.take_when_dropped();
+        let bd = BlockDevice::open(holder, options).unwrap();
+        // Write across 2 leaves so tree height >= 2 (top + leaf).
+        bd.write(0, &vec![0x55u8; 20 * BS]).unwrap();
+        bd.write((FANOUT * BS) as u64, &vec![0x66u8; 20 * BS]).unwrap();
+        bd.flush().unwrap();
+        drop(bd);
+
+        // Reopen cold read-only (unmapped): first read loads top + leaf + data (3 reads);
+        // second read of the same block must hit the warm committed cache and issue only 1 read.
+        let bd = BlockDevice::open_read_only(block_on(next), options).unwrap();
+        let mut buf = vec![0u8; BS];
+        let r0 = trips.reads.count();
+        assert_eq!(bd.read(0, &mut buf).unwrap(), BS);
+        assert!(buf.iter().all(|&b| b == 0x55));
+        let first_reads = trips.reads.count() - r0;
+        assert!(
+            first_reads >= 3,
+            "first cold read should load top + leaf + data, got {first_reads}"
+        );
+
+        let r1 = trips.reads.count();
+        assert_eq!(bd.read_no_fill(0, &mut buf).unwrap(), BS);
+        assert!(buf.iter().all(|&b| b == 0x55));
+        let second_reads = trips.reads.count() - r1;
+        assert_eq!(
+            second_reads, 1,
+            "second read must reuse warm committed tree cache (1 data read), got {second_reads}"
+        );
     }
 }

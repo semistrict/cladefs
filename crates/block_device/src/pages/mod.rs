@@ -56,8 +56,9 @@ use tree::*;
 pub(crate) use journal::JournalPlan;
 pub(crate) use plan::{Failure, Plan};
 pub(crate) use tree::{
-    ExtentPiece, LoadedNodes, MAX_CACHED_NODES, TreeSnapshot, UnlockedReadPlan, UnresolvedChunk,
-    build_extent_pieces_from_runs, read_extent_pieces,
+    CommittedTree, ExtentPiece, LoadedNodes, MAX_CACHED_NODES, RetiredNodes, TreeDelta,
+    TreeSnapshot, UnlockedReadPlan, UnresolvedChunk, build_extent_pieces_from_runs,
+    read_extent_pieces,
 };
 
 /// Checks a cooperative cancellation flag before expensive cold storage work (board 18707).
@@ -194,9 +195,13 @@ pub(crate) struct Pages {
     /// into the radix tree at checkpoint without rewriting their data blocks.
     journal_owned: std::collections::HashSet<ExtentId>,
     /// Extents decoded from an untrusted on-disk `Root::journal` when `tree.top.is_some()`, not
-    /// minted by this writer: never cancelled-and-freed blindly without disjointness verification
-    /// against the radix tree and trailing EOF probe in [`Pages::plan`] (review 453 #2897).
+    /// minted by this writer: never promoted without owners verification, and checked against
+    /// `tree.top`, `sparse`, `scratch.touched`, and resident radix-tree nodes before retirement.
     unverified_journal: BTreeSet<ExtentId>,
+    /// The owning extent device's cell ID, when opened over a [`Device`]: lets
+    /// [`Pages::is_unverified_cross_cell_journal`] distinguish a fork's own-cell journal extents
+    /// (freeable after reopen over an ancestor `tree.top`) from ancestor/third-cell extents.
+    cell: Option<u64>,
 }
 
 /// The region of the window the contents are mapped into.
@@ -248,15 +253,16 @@ fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
 impl Pages {
     /// Contents of no bytes, never committed.
     pub fn new(block_size: usize) -> Self {
-        Self::open(block_size, &TreeRoot::default(), &[]).expect("an empty tree's root")
+        Self::open(block_size, &TreeRoot::default(), &[], None).expect("an empty tree's root")
     }
 
     /// The contents `root` and `journal` name, on a device of blocks of `block_size`: nothing read
-    /// yet.
+    /// yet. Pass `Some(device.cell())` when opening over an extent device.
     pub fn open(
         block_size: usize,
         root: &TreeRoot,
         journal: &[JournalEntry],
+        cell: Option<u64>,
     ) -> Result<Self, Error> {
         for &(extent, blocks) in &root.sparse {
             ensure!(
@@ -284,6 +290,16 @@ impl Pages {
         ensure!(root.top.is_none() || height > 0, "contents of no chunks with a top node");
         let committed_chunks = counts[0];
         for entry in journal {
+            if let Some(top) = root.top {
+                ensure!(
+                    top.extent != entry.extent
+                        && (top.extent.cell != entry.extent.cell
+                            || entry.extent.sequence > top.extent.sequence),
+                    "journal entry {:?} aliases or predates tree.top {:?}",
+                    entry.extent,
+                    top.extent
+                );
+            }
             for run in &entry.runs {
                 let end = run
                     .chunk_start
@@ -340,6 +356,7 @@ impl Pages {
             } else {
                 BTreeSet::new()
             },
+            cell,
         })
     }
 
@@ -631,6 +648,16 @@ impl Pages {
         &self.committed
     }
 
+    pub(crate) fn journal_overlay(&self) -> Arc<BTreeMap<u64, Ref>> {
+        Arc::clone(&self.journal.overlay)
+    }
+
+    pub(crate) fn recycle_nodes(&mut self, retired: RetiredNodes) {
+        for node in retired.0 {
+            self.tree.recycle(node);
+        }
+    }
+
     pub(crate) fn dirty_buf(&self) -> &[u8] {
         &self.dirty_buf
     }
@@ -873,93 +900,14 @@ impl Pages {
     /// needed to resolve `chunks` is already cached in memory (updating LRU recency), or `None` if
     /// any node would require device I/O (board 15558, review 380).
     pub(crate) fn try_runs_cached(&mut self, chunks: Range<u64>) -> Option<Extents> {
-        let committed = self.tree.counts[0];
-        let known = chunks.start.min(committed)..chunks.end.min(committed);
-        if !known.is_empty() && !journal_covers(&self.journal.overlay, &known) {
-            let nodes = self.tree.leaves(&known);
-            let now = self.tree.next_tick();
-            for index in nodes {
-                let mut place = (1, index);
-                while place.0 >= 1 && self.tree.has(place) {
-                    let (used, _) = self.tree.nodes.get_mut(&place)?;
-                    if *used == now {
-                        break;
-                    }
-                    *used = now;
-                    place = self.tree.parent(place);
-                }
-            }
-        }
-        Some(runs_from_tree(&self.tree, &self.journal.overlay, chunks))
+        self.tree.try_runs_cached(&self.journal.overlay, chunks)
     }
 
     /// Snapshots the committed tree root plus any already-cached nodes along the paths to `chunks`
     /// so [`TreeSnapshot::runs_checked`] can load missing tree nodes without holding
     /// `BlockDevice`'s mutex across device I/O (board 15559, review 380 finding 2300).
     pub(crate) fn snapshot_tree_for(&self, chunks: Range<u64>, epoch: u64) -> TreeSnapshot {
-        let committed = self.tree.counts[0];
-        let known = chunks.start.min(committed)..chunks.end.min(committed);
-        let mut nodes = HashMap::new();
-        let mut preloaded = BTreeSet::new();
-        let mut pool = Vec::new();
-        if !known.is_empty() {
-            let leaves = self.tree.leaves(&known);
-            for index in leaves {
-                let mut place = (1, index);
-                while place.0 >= 1 && self.tree.has(place) {
-                    if !preloaded.contains(&place)
-                        && let Some((_, node)) = self.tree.nodes.get(&place)
-                    {
-                        nodes.insert(place, (0, node.clone_pooled(&mut pool)));
-                        preloaded.insert(place);
-                    }
-                    place = self.tree.parent(place);
-                }
-            }
-        }
-        TreeSnapshot {
-            tree: self.tree.detached(nodes, usize::MAX),
-            journal: Arc::clone(&self.journal.overlay),
-            preloaded,
-            epoch,
-        }
-    }
-
-    /// Snapshots the committed tree root plus any already-cached upper/small-tree nodes for
-    /// non-blocking metadata pre-warming ([`TreeSnapshot::warm_with`], board 15654).
-    pub(crate) fn snapshot_tree_root(&self, epoch: u64) -> TreeSnapshot {
-        let mut nodes = HashMap::new();
-        let mut preloaded = BTreeSet::new();
-        let mut pool = Vec::new();
-        let copy_all = self.tree.nodes.len() <= 64;
-        for (&place, (_, node)) in &self.tree.nodes {
-            if copy_all || place.0 >= 2 {
-                nodes.insert(place, (0, node.clone_pooled(&mut pool)));
-                preloaded.insert(place);
-            }
-        }
-        TreeSnapshot {
-            tree: self.tree.detached(nodes, usize::MAX),
-            journal: Arc::clone(&self.journal.overlay),
-            preloaded,
-            epoch,
-        }
-    }
-
-    /// Merges tree nodes loaded by an unlocked [`TreeSnapshot`] back into `self.tree` (caller
-    /// must verify `Inner::tree_epoch == loaded.epoch` under `BlockDevice::inner`; review 387
-    /// finding 2327).
-    pub(crate) fn merge_loaded_nodes(&mut self, loaded: LoadedNodes) {
-        if loaded.nodes.is_empty() {
-            return;
-        }
-        let now = self.tree.next_tick();
-        for (place, node) in loaded.nodes {
-            if self.tree.has(place) {
-                self.tree.nodes.entry(place).or_insert((now, node));
-            }
-        }
-        self.tree.trim();
+        self.tree.snapshot_for(&self.journal.overlay, chunks, epoch)
     }
 
     /// Coarse populated/hole summary of `chunks`, inspecting at most the tree's single top node
@@ -1066,6 +1014,7 @@ impl Pages {
         offset: u64,
         buf: &mut [u8],
         epoch: u64,
+        committed_view: Option<&mut CommittedTree>,
     ) -> UnlockedReadPlan {
         let end = offset.saturating_add(buf.len() as u64).min(self.size).max(offset);
         let total_len = (end - offset) as usize;
@@ -1107,9 +1056,16 @@ impl Pages {
             return UnlockedReadPlan { total_len, unresolved, runs: None };
         }
         let span = unresolved[0].index..unresolved[unresolved.len() - 1].index + 1;
-        let runs = match self.try_runs_cached(span.clone()) {
-            Some(runs) => Ok(runs),
-            None => Err(self.snapshot_tree_for(span, epoch)),
+        let runs = if let Some(view) = committed_view {
+            match view.try_runs_cached(span.clone()) {
+                Some(runs) => Ok(runs),
+                None => Err(view.snapshot_tree_for(span, epoch)),
+            }
+        } else {
+            match self.try_runs_cached(span.clone()) {
+                Some(runs) => Ok(runs),
+                None => Err(self.snapshot_tree_for(span, epoch)),
+            }
         };
         UnlockedReadPlan { total_len, unresolved, runs: Some(runs) }
     }

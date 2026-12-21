@@ -741,6 +741,13 @@ impl Root {
                     "delta-journal extent {extent:?} aliases tree.top"
                 );
                 ensure!(
+                    top.is_none_or(|top_ref| {
+                        top_ref.extent.cell != extent.cell
+                            || extent.sequence > top_ref.extent.sequence
+                    }),
+                    "delta-journal extent {extent:?} does not postdate same-cell tree.top"
+                );
+                ensure!(
                     !sparse.iter().any(|&(sparse_ext, _)| sparse_ext == extent),
                     "delta-journal extent {extent:?} aliases tree.sparse"
                 );
@@ -1324,6 +1331,23 @@ mod tests {
             Root::decode(&with_top.encode_checked().unwrap()).is_err(),
             "journal aliasing tree.top must be refused"
         );
+        // Same-cell journal extent predating tree.top must be refused (monotonic sequence guard).
+        let mut predates_top = base_v3.clone();
+        predates_top.tree.top = Some(Ref { extent: ExtentId::new(1, 20), block: 0, blocks: 1 });
+        predates_top.journal = jentry.clone(); // sequence 10 < 20 in cell 1
+        assert!(
+            Root::decode(&predates_top.encode_checked().unwrap()).is_err(),
+            "same-cell journal extent predating tree.top must be refused"
+        );
+        // Cross-cell journal extent (e.g. fork writing a journal entry over an ancestor base's
+        // tree.top) is valid even with a smaller sequence number than the ancestor's top.
+        let mut cross_cell_top = base_v3.clone();
+        cross_cell_top.tree.top = Some(Ref { extent: ExtentId::new(2, 20), block: 0, blocks: 1 });
+        cross_cell_top.journal = jentry.clone(); // cell 1 != cell 2
+        assert!(
+            Root::decode(&cross_cell_top.encode_checked().unwrap()).is_ok(),
+            "cross-cell journal extent must be accepted"
+        );
         let mut with_sparse = base_v3.clone();
         with_sparse.tree.sparse = vec![(alias, 4)];
         with_sparse.journal = jentry;
@@ -1339,8 +1363,13 @@ mod tests {
             .expect("corpus root")
             .1;
         let decoded_corpus = Root::decode(&corpus_v3_root).unwrap().unwrap();
-        crate::pages::Pages::open(CORPUS_BLOCK, &decoded_corpus.tree, &decoded_corpus.journal)
-            .expect("v3 corpus root must pass Pages::open");
+        crate::pages::Pages::open(
+            CORPUS_BLOCK,
+            &decoded_corpus.tree,
+            &decoded_corpus.journal,
+            None,
+        )
+        .expect("v3 corpus root must pass Pages::open");
 
         // 13. Adversarial byte mutation survival on a valid v3 root with journal entries.
         let valid_v3 = Root {
