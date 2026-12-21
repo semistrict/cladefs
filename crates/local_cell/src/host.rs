@@ -261,6 +261,8 @@ pub struct Host {
     pub(crate) takings: crate::takings::Takings,
     /// Host-wide upload lag-wait, segment framing, and commit-seal copy vs. new metrics (board 17254).
     pub(crate) upload_metrics: UploadHostMetrics,
+    /// Host-wide active framing concurrency and zstd packer fan-out budget.
+    pub(crate) framing: crate::framing::FramingBudget,
 }
 
 impl Host {
@@ -287,6 +289,7 @@ impl Host {
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
             upload_metrics: UploadHostMetrics::default(),
+            framing: crate::framing::FramingBudget::new(),
         })
     }
 
@@ -307,6 +310,12 @@ impl Host {
     /// metrics (board 17254).
     pub fn upload_metrics(&self) -> UploadHostStats {
         self.upload_metrics.snapshot()
+    }
+
+    /// Updates this host's governed active segment-framing memory limit (bounding concurrent
+    /// `frame_segment` buffers, zstd packer fan-out, and speculative `pack_ahead`).
+    pub fn govern_framing(&self, active_limit: u64) {
+        self.framing.govern(active_limit);
     }
 
     /// Configures the worker thread count for this host's `cladefs bucket` runtime (from TOML

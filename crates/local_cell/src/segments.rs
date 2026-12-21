@@ -2216,50 +2216,55 @@ fn frame_segment<D: Dir>(
             How { in_place: false, len, read: len, held: 0 },
         ));
     }
+    // cladefs: bound concurrent segment framings and zstd packer fan-out under the host's
+    // memory governor before allocating part buffers.
+    let _framing_permit = dir.host().map(|host| host.framing.acquire(len, dir.concurrent()));
     // cladefs: its parts read, each in a buffer kept for the framings after; checksummed and looked
     // at if it may be framed in place (TASK-336), but for those seen ahead, and those packed then
     // (TASK-400).
     // cladefs: in a copy, its parts encrypted with AES-GCM (TASK-411.2, TASK-411.3).
     let mut packer = extent_frame::Packer::new(encrypting);
     let in_place_maybe = quiet && len > 0 && len.is_multiple_of(SECTOR);
-    let mut parts = framing::read(&**raw, len, in_place_maybe, ahead)?;
+    let mut read_parts = framing::read(&**raw, len, in_place_maybe, ahead)?;
     // cladefs: in place at once if a look at its parts says compressing them saves too little,
     // compressing no more of them: compressing every part to tell was most of what framings took
     // with eight VMs framing at once, up to 0.9 s each; else by them all (TASK-310). The parts
     // packed ahead, held, held no more either way.
-    let look = parts.iter().fold(Look::default(), |look, part| look.plus(part.seen.look));
+    let look = read_parts.iter().fold(Look::default(), |look, part| look.plus(part.seen.look));
     let sampled = in_place_maybe && look.saves_little();
     if !sampled {
-        framing::fill(&**raw, len, &mut parts)?;
+        framing::fill(&**raw, len, &mut read_parts)?;
     }
     let bytes = |of: fn(&framing::Read) -> bool| -> u64 {
-        parts.iter().filter(|part| of(part)).map(|part| part.len).sum()
+        read_parts.iter().filter(|part| of(part)).map(|part| part.len).sum()
     };
     let (read, held) = (bytes(|part| part.data.is_some()), bytes(|part| part.packed.is_some()));
     FRAMING_READ.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
     timing.took(framing_phase::READ);
-    let mut packed = Vec::new();
+    let mut offsets = Vec::new();
     if !sampled {
         // On threads of their own, whose waits to run count in this one's stead.
         let handing = timing.waits.handing();
-        let waited = framing::pack(&mut parts, packer.key());
+        let waited = framing::pack(dir.host().map(Arc::as_ref), &mut read_parts, packer.key());
         timing.waits.handed(handing, waited);
-        for part in &parts {
+        offsets.reserve(read_parts.len());
+        for part in &read_parts {
             let (stored, how) = part.stored();
-            packer.push_stored(&mut packed, part.len, stored, how);
+            offsets.push(packer.record_stored(part.len, stored, how));
         }
     }
     let in_place =
         sampled || (in_place_maybe && packer.end() > len - len / framing::IN_PLACE_SAVING);
     if in_place {
         packer = extent_frame::Packer::in_place(sectors.clone());
-        let raw_parts = parts.iter().zip(0..).map(|(read, part)| {
+        let raw_parts = read_parts.iter().zip(0..).map(|(read, part)| {
             debug_assert_eq!(read.seen.part.len, (len - part * PART).min(PART), "part {part}");
             read.seen.part
         });
         packer.push_raw_parts(raw_parts);
+        drop(read_parts);
+        read_parts = Vec::new();
     }
-    drop(parts);
     let end = packer.end();
     let (tail, parts) = packer.finish_parts(footer);
     timing.took(framing_phase::COMPRESS);
@@ -2292,7 +2297,22 @@ fn frame_segment<D: Dir>(
                     at += take as u64;
                 }
             } else {
-                write_framed(&file, &packed, 0)?;
+                // Stream each packed part directly to the framed file and drop its buffer as we
+                // go, avoiding a second contiguous segment-sized copy in memory.
+                let mut cursor = 0u64;
+                for (part, offset) in read_parts.into_iter().zip(offsets) {
+                    while cursor < offset {
+                        const ZEROS: [u8; 64] = [0; 64];
+                        let pad = ((offset - cursor) as usize).min(ZEROS.len());
+                        write_framed(&file, &ZEROS[..pad], cursor)?;
+                        cursor += pad as u64;
+                    }
+                    let (stored, _) = part.stored();
+                    write_framed(&file, stored, offset)?;
+                    cursor = offset + stored.len() as u64;
+                    drop(part);
+                }
+                debug_assert_eq!(cursor, end);
             }
             write_framed(&file, &tail, end)?;
             Framed::new(Arc::new(file), parts, unpacked)

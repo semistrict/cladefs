@@ -798,6 +798,7 @@ impl Recovered {
         for (footer, number) in &self.segments {
             let segment = SegmentId { cell: cell.id, number: *number };
             if let Some(kept) = self.closing.get(number) {
+                let _framing_permit = acquire_recovery_permit(dir, segment);
                 let Logged { records, data, encryption, .. } =
                     log_records(dir, segment, Some(keys))?;
                 ensure!(
@@ -867,6 +868,7 @@ impl Recovered {
         for (footer, number) in &self.segments {
             let Some(kept) = self.closing.get(number) else { continue };
             let segment = SegmentId { cell: cell.id, number: *number };
+            let _framing_permit = acquire_recovery_permit(dir, segment);
             let Logged { records, mut data, encryption, .. } =
                 log_records(dir, segment, Some(keys))?;
             ensure!(
@@ -923,10 +925,34 @@ impl Recovered {
                 crate::written::wrote(crate::written::Kind::Framed, data.len() + tail.len());
             } else {
                 encryption.decrypt(0, &mut data);
-                let framed =
-                    extent_frame::framed(&data, &encoded_footer, (&encrypting.0, encrypting.1));
-                file.write_at(&framed, 0)?;
-                crate::written::wrote(crate::written::Kind::Framed, framed.len());
+                // Stream-pack and write one 1 MiB part at a time using a governed, pooled
+                // compressor rather than `extent_frame::framed` (which would allocate a second
+                // full segment copy + `Vec<PackedPart>` outside `FramingBudget`).
+                let mut packer = extent_frame::Packer::new((&encrypting.0, encrypting.1));
+                let mut part_packer = crate::framing::take_packer();
+                let mut cursor = 0u64;
+                for (index, chunk) in data.chunks(extent_frame::PART as usize).enumerate() {
+                    let packed = part_packer.pack(index as u64, chunk, packer.key());
+                    let stored = packed.stored_bytes().unwrap_or(chunk);
+                    let offset = packer.record_stored(chunk.len() as u64, stored, &packed);
+                    while cursor < offset {
+                        const ZEROS: [u8; 64] = [0; 64];
+                        let pad = ((offset - cursor) as usize).min(ZEROS.len());
+                        file.write_at(&ZEROS[..pad], cursor)?;
+                        cursor += pad as u64;
+                    }
+                    file.write_at(stored, offset)?;
+                    cursor = offset + stored.len() as u64;
+                }
+                drop(part_packer);
+                drop(data);
+                let end = packer.end();
+                let tail = packer.finish(&encoded_footer);
+                file.write_at(&tail, end)?;
+                crate::written::wrote(
+                    crate::written::Kind::Framed,
+                    (end + tail.len() as u64) as usize,
+                );
             }
             file.sync()?;
         }
@@ -1096,6 +1122,7 @@ fn recover_mode<D: Dir>(
         };
         let records = match (&footer, raw.contains(&number)) {
             (None, true) => {
+                let _framing_permit = acquire_recovery_permit(dir, segment);
                 let Logged { records, refused, .. } = log_records(dir, segment, read_only_keys)?;
                 if refused {
                     refusing.insert(number);
@@ -1109,6 +1136,7 @@ fn recover_mode<D: Dir>(
             // prefer the newer log over the stale framed file instead of discarding durable
             // commits.
             (Some(found_footer), true) if acknowledged(found_footer) && own.contains(&number) => {
+                let _framing_permit = acquire_recovery_permit(dir, segment);
                 let Logged { records, refused, .. } = log_records(dir, segment, read_only_keys)?;
                 if after_start(&records) {
                     footer = None;
@@ -1482,6 +1510,24 @@ struct Logged {
     /// cladefs: what its raw data is encrypted under and its log authenticated with, read holding
     /// the cell's keys; none read holding no key (TASK-411.5).
     encryption: Option<Arc<RawEncryption>>,
+}
+
+/// Acquires a [`crate::framing::FramingPermit`] sized to `segment`'s open raw file so concurrent
+/// WAL recoveries and re-framings stay inside the host's governed framing budget.
+fn acquire_recovery_permit<D: Dir>(
+    dir: &D,
+    segment: SegmentId,
+) -> Option<crate::framing::FramingPermit<'_>> {
+    let host = dir.host()?;
+    // Best-effort probe of the raw segment length for budget sizing; if missing or unreadable,
+    // `log_records` will handle the open error directly.
+    let bytes = dir
+        .open(&open_segment_path(segment), true)
+        .ok()
+        .and_then(|f| f.size().ok())
+        .unwrap_or(0)
+        .min(crate::MAX_RAW_SEGMENT_BYTES);
+    Some(host.framing.acquire(bytes, dir.concurrent()))
 }
 
 /// What the log of `segment` and its raw file hold ([`Logged`]); none if it has no log. Read

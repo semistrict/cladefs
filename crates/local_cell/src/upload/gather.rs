@@ -217,7 +217,7 @@ fn maybe_compress_sectors(
     })?;
     let raw_footer = parts.check_footer(footer_slice).map_err(std::io::Error::other)?;
     let num_parts = parts.frame.parts();
-    let mut part_packer = extent_frame::PartPacker::new();
+    let mut part_packer = crate::framing::take_packer();
     let mut look = crate::framing::Look::default();
     let mut part_buf = Vec::with_capacity(
         usize::try_from(parts.frame.data_len.min(extent_frame::PART)).expect("PART fits in usize"),
@@ -240,7 +240,8 @@ fn maybe_compress_sectors(
     };
     for idx in 0..num_parts {
         open_part(idx, &mut part_buf)?;
-        look = look.plus(crate::framing::Look::at(&part_buf, &mut part_packer));
+        look = look.plus(crate::framing::Look::at(&part_buf, part_packer.get_mut()));
+        part_packer.sync();
     }
     if look.saves_little() {
         return Ok((object, false));

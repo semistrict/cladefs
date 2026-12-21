@@ -772,13 +772,15 @@ fn many_fdisk_vms_fsyncing_stay_within_tight_memory_budget() {
     assert!(!peaks.caches_line.is_empty(), "missing sustained cache stats");
     let observed_disk_commit = peaks.holders.get("disk-commits").copied().unwrap_or(0);
     let observed_block_buf = peaks.holders.get("block-buffers").copied().unwrap_or(0);
+    let observed_framing_in_use = peaks.holders.get("framing-in-use").copied().unwrap_or(0);
     assert!(
         observed_disk_commit > 0 && observed_block_buf > 0,
         "expected governor stats to observe both disk-commits and block-buffers, got {:?}",
         peaks.holders
     );
-    // Uncapped, 24 VMs writing 16 MiB each can hold hundreds of MiB across F_DISK commit queues
-    // and retained BlockDevice buffers; under a 128 MiB budget both must remain tightly bounded.
+    // Uncapped, 24 VMs writing 16 MiB each can hold hundreds of MiB across F_DISK commit queues,
+    // retained BlockDevice buffers, and concurrent segment framings; under a 128 MiB budget all
+    // three must remain tightly bounded.
     let holder_cap = (budget.caches / 3).max(24 * MIB);
     assert!(
         observed_disk_commit <= holder_cap,
@@ -792,6 +794,14 @@ fn many_fdisk_vms_fsyncing_stay_within_tight_memory_budget() {
         "block-buffers peak {} MiB exceeded {} MiB cap; holders={:?}",
         mib(observed_block_buf),
         mib(holder_cap),
+        peaks.holders,
+    );
+    let framing_cap = budget.caches / 2;
+    assert!(
+        observed_framing_in_use <= framing_cap,
+        "framing-in-use peak {} MiB exceeded {} MiB cap; holders={:?}",
+        mib(observed_framing_in_use),
+        mib(framing_cap),
         peaks.holders,
     );
     assert!(

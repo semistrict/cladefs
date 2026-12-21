@@ -427,6 +427,8 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> u64 {
     // cladefs: every tenant's bytes in flight within a share of what it allows (board 8465).
     let commit_limit = allowance / GOVERNED_IN_FLIGHT_SHARE;
     total_in_flight_on(daemon).govern(commit_limit);
+    // Bound concurrent segment framings and zstd compressor fan-out inside the same share.
+    daemon.host.local().govern_framing(commit_limit.max(16 << 20));
     let room = allowance
         .saturating_sub(daemon.host.slabs().arenas_bytes())
         .saturating_sub(daemon.versions.bytes(daemon));
@@ -475,9 +477,9 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> u64 {
         pages.evict_to(room);
     }
     let room = room.saturating_sub(pages.bytes());
-    if local_cell::framing_buffers_bytes() > room {
-        local_cell::evict_framing_buffers_to(room);
-    }
+    // Always update the idle framing buffer/packer retention caps (even when currently 0) so
+    // returned buffers and zstd contexts cannot refill past `room` between governor ticks.
+    local_cell::evict_framing_buffers_to(room);
     let room = room.saturating_sub(local_cell::framing_buffers_bytes());
     if cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host) > room {
         cladefs_core::host_cell::evict_decoded_on(&daemon.host, room);
