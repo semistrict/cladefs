@@ -427,12 +427,16 @@ mod tests {
             std::fs::write(path, bytes).unwrap();
         };
 
-        let kek =
-            bucket_cell::keys::Kek { generation: 1, wrapped: extent_keys::Wrapped(vec![1; 40]) };
+        let kek = bucket_cell::keys::Kek {
+            generation: 1,
+            wrapped: extent_keys::Wrapped(vec![1; 40]),
+            unknown: Default::default(),
+        };
         let dek = bucket_cell::keys::Dek {
             generation: 1,
             kek: 1,
             wrapped: extent_keys::Wrapped(vec![2; 40]),
+            unknown: Default::default(),
         };
         let secret = extent_keys::Secret::from_bytes(&[7; extent_keys::KEY_LEN]);
         let encrypted_seg = |cell: CellId| {
