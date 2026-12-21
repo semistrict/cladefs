@@ -42,6 +42,9 @@ if [[ ${@: -1} == olddefconfig && -n $DROP_OPTION ]]; then
     sed "/^CONFIG_$DROP_OPTION=/d" "$src/.config" > "$src/resolved"
     mv "$src/resolved" "$src/.config"
 fi
+if [[ ${@: -1} == olddefconfig && -n $ENABLE_OPTION ]]; then
+    printf 'CONFIG_%s=y\n' "$ENABLE_OPTION" >> "$src/.config"
+fi
 if [[ ${@: -1} == vmlinux ]]; then
     : > "$src/vmlinux"
 fi
@@ -105,6 +108,13 @@ class GuestKernelBuild(unittest.TestCase):
                 self.assertNotEqual(status, 0)
                 self.assertIn(f"CONFIG_{option}=y", errors)
                 self.assertFalse(self.built())
+
+    def test_refuses_memory_failure_enabled(self):
+        # Patches 0018-0020 skip dax_flush() on PageHWPoison; MEMORY_FAILURE must stay off.
+        status, _, errors = self.build(env={"ENABLE_OPTION": "MEMORY_FAILURE"})
+        self.assertNotEqual(status, 0)
+        self.assertIn("CONFIG_MEMORY_FAILURE", errors)
+        self.assertFalse(self.built())
 
     def test_the_kernel_is_built_with_the_commit_the_tree_is_of(self):
         self.build(env={"CLADEFS_BUILD_COMMIT": "0123abcd-dirty"})

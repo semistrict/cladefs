@@ -38,3 +38,14 @@ cc_library(
         "uk_host.h",
     ],
 )
+
+# The parking slots, which park_test compiles into itself (#include "gpl/host/park.c") using the
+# real gpl/host/host.h and a deterministic clock hook to test wait/notify races.
+cc_library(
+    name = "park_textual",
+    textual_hdrs = [
+        "host.h",
+        "park.c",
+        "uk_host.h",
+    ],
+)

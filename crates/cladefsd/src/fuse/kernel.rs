@@ -17,10 +17,42 @@ use fuser::{
     LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
     ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, SessionACL, WriteFlags,
 };
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+/// Marks the calling FUSE worker thread with `PR_SET_IO_FLUSHER` (`PF_MEMALLOC_NOIO |
+/// PF_LOCAL_THROTTLE`) once per OS thread so kernel direct reclaim on FUSE workers cannot recurse
+/// back into a loop-mounted filesystem backed by this FUSE mount.
+fn ensure_io_flusher(daemon: &Daemon) {
+    thread_local! {
+        // Per thread, outside the simulation: records whether this Linux OS FUSE worker thread
+        // has already invoked prctl(PR_SET_IO_FLUSHER, 1).
+        static IO_FLUSHER_SET: Cell<bool> = const { Cell::new(false) };
+    }
+    IO_FLUSHER_SET.with(|done| {
+        if done.replace(true) {
+            return;
+        }
+        match local_cell::pages::enable_thread_io_flusher() {
+            Ok(()) => {
+                daemon.fuse.io_flusher_threads.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                if !daemon.fuse.io_flusher_warned.swap(true, Ordering::Relaxed) {
+                    log::warn!(
+                        "cladefsd: FUSE worker prctl(PR_SET_IO_FLUSHER, 1) did not activate \
+                         ({err}); loop-mounted FUSE writeback lacks reclaim-recursion protection \
+                         without CAP_SYS_RESOURCE"
+                    );
+                }
+            }
+        }
+    });
+}
 
 /// How long the kernel keeps what a lookup or `stat(2)` said: a cell's size changes only as the
 /// control API resizes it, refused while its image is open here.
@@ -107,9 +139,19 @@ fn file_attr(daemon: &Daemon, attr: Attr) -> FileAttr {
 }
 
 impl Files {
+    /// Upgrades the daemon handle and activates `PR_SET_IO_FLUSHER` on the calling FUSE worker
+    /// thread so every daemon callback (including `release` and `releasedir`, which commit via
+    /// `Disk::shut`) is protected against kernel memory-reclaim recursion.
+    fn daemon(&self) -> Option<Arc<Daemon>> {
+        let daemon = self.daemon.upgrade()?;
+        ensure_io_flusher(&daemon);
+        Some(daemon)
+    }
+
     /// Runs `serve` with the daemon, or fails `EIO` if it is gone.
     fn with<T>(&self, serve: impl FnOnce(&Arc<Daemon>) -> Result<T, Errno>) -> Result<T, Errno> {
-        serve(&self.daemon.upgrade().ok_or(Errno::EIO)?)
+        let daemon = self.daemon().ok_or(Errno::EIO)?;
+        serve(&daemon)
     }
 }
 
@@ -259,7 +301,7 @@ impl Filesystem for Files {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        if let Some(daemon) = self.daemon.upgrade() {
+        if let Some(daemon) = self.daemon() {
             super::release(&daemon, fh.0);
         }
         // FUSE reply.ok sends success and returns no Result.
@@ -311,7 +353,7 @@ impl Filesystem for Files {
         _flags: OpenFlags,
         reply: ReplyEmpty,
     ) {
-        if let Some(daemon) = self.daemon.upgrade() {
+        if let Some(daemon) = self.daemon() {
             super::release(&daemon, fh.0);
         }
         // FUSE reply.ok sends success and returns no Result.

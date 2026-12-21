@@ -78,15 +78,17 @@ if [[ "{arch}" == "x86_64" && "{profile}" == "1" ]]; then
 fi
 if [[ "{debug}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable PROVE_LOCKING \\
-        --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable KCSAN --enable DEBUG_FS \\
-        --enable FAULT_INJECTION --enable FAILSLAB --enable FAIL_PAGE_ALLOC \\
+        --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable DEBUG_VM --enable KCSAN \\
+        --enable DEBUG_FS --enable FAULT_INJECTION --enable FAILSLAB --enable FAIL_PAGE_ALLOC \\
         --enable FAULT_INJECTION_DEBUG_FS --enable FAULT_INJECTION_STACKTRACE_FILTER \\
         --enable XFS_DEBUG
 fi
 if [[ "{kasan}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable KASAN \\
-        --enable KASAN_GENERIC --enable KFENCE --enable PROVE_LOCKING --enable DEBUG_ATOMIC_SLEEP \\
-        --enable DEBUG_LIST --disable KCSAN --disable PVH
+        --enable KASAN_GENERIC --enable KFENCE --enable UBSAN --enable UBSAN_BOUNDS \\
+        --enable UBSAN_SHIFT --disable UBSAN_TRAP --enable PROVE_LOCKING \\
+        --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable DEBUG_VM --disable KCSAN \\
+        --disable PVH
 fi
 if [[ "{lock_stat}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable LOCK_STAT
@@ -108,6 +110,13 @@ for opt in LD_IS_LLD DEBUG_INFO_BTF VIRTIO_EXTENT VIRTIO_PMEM XFS_FS SERIAL_8250
     grep -qx "CONFIG_${{opt}}=y" "$src/.config" || {{ echo "missing CONFIG_${{opt}}=y" >&2; exit 1; }}
 done
 grep -qxF '# CONFIG_ROOT_NFS is not set' "$src/.config" || {{ echo 'expected CONFIG_ROOT_NFS to be disabled' >&2; exit 1; }}
+if grep -q '^CONFIG_MEMORY_FAILURE=y' "$src/.config"; then
+    echo 'expected CONFIG_MEMORY_FAILURE to be disabled (0018-0020 dirty tracking invariant)' >&2
+    exit 1
+fi
+if [[ "{debug}" == "1" || "{kasan}" == "1" ]]; then
+    grep -qx 'CONFIG_DEBUG_VM=y' "$src/.config" || {{ echo 'missing CONFIG_DEBUG_VM=y' >&2; exit 1; }}
+fi
 grep -q '^CONFIG_PANIC_TIMEOUT=-1' "$src/.config"
 if [[ "{arch}" == "x86_64" ]]; then
     grep -q '^CONFIG_KVM_AMD=y' "$src/.config"

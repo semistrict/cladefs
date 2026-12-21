@@ -221,6 +221,12 @@ pub struct PageCache {
     /// Whether any of its flushers died, a panic unwinding it: nothing writes back for its disk
     /// since.
     flusher_died: AtomicBool,
+    /// Number of Linux flusher threads that confirmed `PR_SET_IO_FLUSHER` (`PR_GET_IO_FLUSHER == 1`).
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    io_flusher_threads: AtomicUsize,
+    /// Ensures a failed `PR_SET_IO_FLUSHER` on a flusher thread logs at most once per cache.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    io_flusher_warned: AtomicBool,
     held: AtomicU64,
     peak: AtomicU64,
     dirty: AtomicU64,
@@ -328,6 +334,10 @@ impl PageCache {
             most: AtomicU64::new(options.most),
             flusher,
             flusher_died: AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", not(madsim)))]
+            io_flusher_threads: AtomicUsize::new(0),
+            #[cfg(all(target_os = "linux", not(madsim)))]
+            io_flusher_warned: AtomicBool::new(false),
             held: AtomicU64::new(0),
             peak: AtomicU64::new(0),
             dirty: AtomicU64::new(0),
@@ -398,10 +408,24 @@ impl PageCache {
             let thread_flusher = flusher.clone();
             std::thread::Builder::new()
                 .name(name)
-                .spawn(move || flush_disk_while(weak, disk_key, thread_flusher))
+                .spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    if let Some(cache) = weak.upgrade() {
+                        enable_io_flusher(&cache);
+                    }
+                    flush_disk_while(weak, disk_key, thread_flusher)
+                })
                 .expect("starting the page cache's flusher");
         }
         flusher
+    }
+
+    /// Number of Linux flusher threads on this cache that confirmed `PR_SET_IO_FLUSHER`.
+    pub fn io_flusher_threads(&self) -> usize {
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        return self.io_flusher_threads.load(Ordering::Relaxed);
+        #[cfg(not(all(target_os = "linux", not(madsim))))]
+        0
     }
 
     /// What it holds.
@@ -879,6 +903,56 @@ impl PageCache {
             }
         }
         self.drained();
+    }
+}
+
+/// Linux `prctl(2)` options (`include/uapi/linux/prctl.h`, not exported by the pinned `libc`
+/// crate) marking/querying `PF_MEMALLOC_NOIO | PF_LOCAL_THROTTLE` on the calling thread.
+#[cfg(all(target_os = "linux", not(madsim)))]
+const PR_SET_IO_FLUSHER: libc::c_int = 57;
+#[cfg(all(target_os = "linux", not(madsim)))]
+const PR_GET_IO_FLUSHER: libc::c_int = 58;
+
+/// Marks the calling Linux OS thread with `PR_SET_IO_FLUSHER` (`PF_MEMALLOC_NOIO |
+/// PF_LOCAL_THROTTLE`) and verifies `PR_GET_IO_FLUSHER == 1`. Returns `Ok(())` when active, or
+/// the OS error if activation failed (e.g. `EPERM` without `CAP_SYS_RESOURCE`).
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub fn enable_thread_io_flusher() -> io::Result<()> {
+    // SAFETY: `PR_SET_IO_FLUSHER` and `PR_GET_IO_FLUSHER` take only integer arguments and operate
+    // on the calling thread's reclaim flags.
+    let rc = unsafe { libc::prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Querying the calling thread's IO_FLUSHER state takes no pointer arguments.
+    let active = unsafe { libc::prctl(PR_GET_IO_FLUSHER, 0, 0, 0, 0) };
+    if active == 1 {
+        Ok(())
+    } else if active < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Err(io::Error::other(format!("PR_GET_IO_FLUSHER returned {active}")))
+    }
+}
+
+/// Marks a Linux page-cache flusher thread with `PR_SET_IO_FLUSHER` so direct reclaim while
+/// flushing dirty cell data cannot recurse back into a FUSE-mounted filesystem whose writers wait
+/// on this flusher.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn enable_io_flusher(cache: &PageCache) {
+    match enable_thread_io_flusher() {
+        Ok(()) => {
+            cache.io_flusher_threads.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(err) => {
+            if !cache.io_flusher_warned.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "local_cell: page-cache flusher prctl(PR_SET_IO_FLUSHER, 1) did not activate \
+                     ({err}); FUSE loop-mount writeback may be vulnerable to reclaim recursion \
+                     without CAP_SYS_RESOURCE"
+                );
+            }
+        }
     }
 }
 

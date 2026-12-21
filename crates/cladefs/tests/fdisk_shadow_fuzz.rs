@@ -2700,3 +2700,353 @@ fn fdisk_shadow_fuzz_syscall_stalls_and_enospc() {
     assert_eq!(open_maps_refused(), 0, "ORACLE 2 VIOLATION: open_maps_refused > 0");
     eprintln!("fdisk_shadow_fuzz_syscall_stalls_and_enospc PASSED (seed={seed:#x})");
 }
+
+// ============================================================================
+// Test 4: Host MM Gremlin (MADV_COLD / MADV_PAGEOUT / MADV_COLLAPSE / WILLNEED)
+// ============================================================================
+
+/// Linux `madvise(2)` advice values (from `include/uapi/asm-generic/mman-common.h`).
+const MADV_COLD: libc::c_int = 20;
+const MADV_PAGEOUT: libc::c_int = 21;
+const MADV_POPULATE_READ: libc::c_int = 22;
+const MADV_COLLAPSE: libc::c_int = 25;
+
+#[derive(Default)]
+struct GremlinStats {
+    cold_ok: AtomicU64,
+    pageout_ok: AtomicU64,
+    /// Resident pages that actually transitioned resident -> non-resident across `MADV_PAGEOUT`
+    /// (`mincore(2)` before=1, after=0).
+    evicted_pages: AtomicU64,
+    /// Pages observed with Linux pagemap bit 62 (`PAGE_SWAPPED`) immediately after `MADV_PAGEOUT`.
+    swapped_pages: AtomicU64,
+    /// Non-resident pages that actually transitioned `0 -> 1` across `MADV_POPULATE_READ`
+    /// (`mincore(2)` before=0, after=1), proving real kernel-driven fault-in over `userfaultfd`.
+    populated_pages: AtomicU64,
+    collapse_ok: AtomicU64,
+    willneed_ok: AtomicU64,
+    populate_ok: AtomicU64,
+    transient_err: AtomicU64,
+}
+
+fn host_has_active_swap() -> bool {
+    std::fs::read_to_string("/proc/swaps")
+        .map(|s| s.lines().skip(1).any(|line| !line.trim().is_empty()))
+        .unwrap_or(false)
+}
+
+/// Counts pages in `[addr, addr + pages * ps)` that have the Linux `/proc/self/pagemap` swapped
+/// bit (bit 62) set.
+fn count_swapped_pagemap(pagemap: &File, addr: usize, pages: usize, ps: usize) -> u64 {
+    use std::os::unix::fs::FileExt as _;
+    let mut raw = vec![0u8; pages * 8];
+    let byte_off = ((addr / ps) as u64) * 8;
+    if pagemap.read_exact_at(&mut raw, byte_off).is_err() {
+        return 0;
+    }
+    raw.chunks_exact(8)
+        .filter(|chunk| {
+            let entry = u64::from_ne_bytes(chunk[..8].try_into().unwrap());
+            (entry & (1u64 << 62)) != 0
+        })
+        .count() as u64
+}
+
+/// Continuously disturbs the live `F_DISK` DAX window with host-side `process_madvise`-able MM
+/// operations (`MADV_COLD`, `MADV_PAGEOUT`, `MADV_COLLAPSE`, `MADV_WILLNEED`, `MADV_POPULATE_READ`)
+/// while concurrent guest workers read, write, commit, discard, resize, and trigger private-page
+/// reclaim.
+///
+/// Measures real kernel MM state transitions (`mincore` residency drops and `/proc/self/pagemap`
+/// swap entries after `MADV_PAGEOUT`), asserting real evictions (and real swap-outs whenever the
+/// host has active swap) rather than merely counting `madvise() == 0`. Every disturbance must
+/// remain invisible to the existing live-coherence and cold-restore shadow oracles.
+#[test]
+fn fdisk_shadow_fuzz_mm_gremlin() {
+    cladefs::userfaultfd_accessible().expect("/dev/userfaultfd must be accessible on Linux");
+    let _bucket = BucketEnv::start();
+    let seed = env_u64("CLADEFS_FDISK_FUZZ_SEED", 0x5eed_99e3_11a0_0004);
+    let ops_per_worker = env_u64("CLADEFS_FDISK_FUZZ_OPS", 55) as usize;
+    let workers = env_u64("CLADEFS_FDISK_FUZZ_WORKERS", 4).clamp(2, 8) as usize;
+    let root = tempfile::tempdir().unwrap();
+    let stats = Arc::new(FuzzStats::default());
+    let gremlin_stats = Arc::new(GremlinStats::default());
+    let shadow = Arc::new(ShadowDisk::new(INITIAL_DISK_SIZE));
+
+    // Pre-seed the first 2 MiB with non-zero committed data and reattach on a fresh cold daemon so
+    // those offsets start as UFFD-registered `Entry::Lazy` (never anonymous `Entry::Zeros`).
+    const SEED_BYTES: usize = 2 << 20;
+    let seed_daemon = TestDaemon::start_cold(root.path(), "gremlin-seed");
+    let disk_cell = seed_daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
+    let seed_dir = root.path().join("sess-gremlin-seed");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    let seed_session = AttachedSession::attach(&seed_daemon, disk_cell, 4 << 20, &seed_dir, None);
+    let mut seed_buf = vec![0u8; SEED_BYTES];
+    for (i, b) in seed_buf.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(31) ^ (i >> 8) ^ 0xa5) as u8).max(1);
+    }
+    shadow.write_live(seed_session.peer.pmem_base(), 0, &seed_buf);
+    shadow
+        .commit_full(|| seed_session.stream.lock().unwrap().commit_full(true))
+        .expect("initial MM gremlin seed commit failed");
+    seed_session.detach_and_verify(&seed_daemon, disk_cell);
+    drop(seed_daemon);
+
+    let daemon = TestDaemon::start_cold(root.path(), "gremlin-a");
+    let taken = daemon.create_cell(disk_cell.id, INITIAL_DISK_SIZE, CellKind::Disk, Some(2));
+    assert_eq!(taken, disk_cell);
+    let sess_dir = root.path().join("sess-gremlin");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    // Tight 1 MiB reclaim budget forces constant compare-then-drop reclaim alongside MM disturbances.
+    let session = AttachedSession::attach(&daemon, disk_cell, 1 << 20, &sess_dir, None);
+    assert_eq!(session.attached_size, INITIAL_DISK_SIZE);
+
+    let pmem_base = session.peer.pmem_base();
+    let ps = shadow.ps;
+    let ps_usize = ps as usize;
+
+    // Controlled pre-phase witness: call `MADV_POPULATE_READ` on a known seeded `Entry::Lazy` range
+    // before any worker starts, proving the kernel faults through `userfaultfd` (triggering a real
+    // `ToVmm::Map` + non-zero page install) rather than populating unregistered `Entry::Zeros`.
+    const PROBE_PAGES: usize = 16;
+    let probe_len = PROBE_PAGES * ps_usize;
+    let mut probe_before = vec![0u8; PROBE_PAGES];
+    let mut probe_after = vec![0u8; PROBE_PAGES];
+    let maps_before = session.peer.maps_applied.load(Ordering::Relaxed);
+    // SAFETY: `[pmem_base, pmem_base + probe_len)` is page-aligned inside `WINDOW_LEN`.
+    let before_rc = unsafe {
+        libc::mincore(pmem_base as *mut libc::c_void, probe_len, probe_before.as_mut_ptr())
+    };
+    assert_eq!(before_rc, 0, "controlled pre-phase mincore(before) failed");
+    assert!(
+        probe_before.iter().any(|&b| (b & 1) == 0),
+        "expected cold-attached seeded Entry::Lazy range to start non-resident"
+    );
+    // SAFETY: Same live page-aligned range inside `WINDOW_LEN`.
+    let pop_rc =
+        unsafe { libc::madvise(pmem_base as *mut libc::c_void, probe_len, MADV_POPULATE_READ) };
+    assert_eq!(
+        pop_rc,
+        0,
+        "controlled MADV_POPULATE_READ on UFFD-registered Entry::Lazy range failed: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: Same live page-aligned range inside `WINDOW_LEN`.
+    let after_rc = unsafe {
+        libc::mincore(pmem_base as *mut libc::c_void, probe_len, probe_after.as_mut_ptr())
+    };
+    assert_eq!(after_rc, 0, "controlled pre-phase mincore(after) failed");
+    let probe_populated = probe_before
+        .iter()
+        .zip(&probe_after)
+        .filter(|&(&b, &a)| (b & 1) == 0 && (a & 1) == 1)
+        .count();
+    let maps_after = session.peer.maps_applied.load(Ordering::Relaxed);
+    assert!(
+        probe_populated > 0 && maps_after > maps_before,
+        "controlled MADV_POPULATE_READ did not fault through userfaultfd \
+         (probe_populated={probe_populated}, maps_before={maps_before}, maps_after={maps_after})"
+    );
+    shadow.read_and_verify_live(pmem_base, 0, probe_len as u64, "mm-gremlin-uffd-probe");
+    let has_swap = host_has_active_swap();
+    let pagemap = File::open("/proc/self/pagemap").ok();
+    let has_pagemap = pagemap.is_some();
+    let stop_gremlin = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_gremlin);
+    let gstats = Arc::clone(&gremlin_stats);
+    let shadow_for_gremlin = Arc::clone(&shadow);
+
+    std::thread::scope(|outer| {
+        outer.spawn(move || {
+            let mut rng = Rng::new(seed ^ 0x6772_656d_6c69_6e01u64);
+            let mut before = vec![0u8; 64];
+            let mut after = vec![0u8; 64];
+            while !stop_flag.load(Ordering::Acquire) {
+                let disk_size = shadow_for_gremlin.size().min(WINDOW_LEN);
+                let kind = rng.usize(6);
+                let (off, len, advice, counter) = match kind {
+                    0 => {
+                        let span = (rng.range(1, 33) * ps).min(disk_size);
+                        let at = rng.range(0, (disk_size - span) / ps + 1) * ps;
+                        (at, span, MADV_COLD, &gstats.cold_ok)
+                    }
+                    1 | 2 => {
+                        let span = (rng.range(1, 33) * ps).min(disk_size);
+                        let at = rng.range(0, (disk_size - span) / ps + 1) * ps;
+                        (at, span, MADV_PAGEOUT, &gstats.pageout_ok)
+                    }
+                    3 => {
+                        // 2 MiB-aligned range for synchronous THP collapse attempts.
+                        let aligned_max = (disk_size / THP_BYTES) * THP_BYTES;
+                        let span = THP_BYTES.min(aligned_max.max(ps));
+                        let at = if aligned_max >= THP_BYTES {
+                            rng.range(0, aligned_max / THP_BYTES) * THP_BYTES
+                        } else {
+                            0
+                        };
+                        (at, span, MADV_COLLAPSE, &gstats.collapse_ok)
+                    }
+                    4 => {
+                        let span = (rng.range(1, 33) * ps).min(disk_size);
+                        let at = rng.range(0, (disk_size - span) / ps + 1) * ps;
+                        (at, span, libc::MADV_WILLNEED, &gstats.willneed_ok)
+                    }
+                    _ => {
+                        let span = (rng.range(1, 17) * ps).min(disk_size);
+                        let at = rng.range(0, (disk_size - span) / ps + 1) * ps;
+                        (at, span, MADV_POPULATE_READ, &gstats.populate_ok)
+                    }
+                };
+                let target_addr = pmem_base + off as usize;
+                let pages = (len as usize) / ps_usize;
+                let measure_residency =
+                    matches!(advice, MADV_PAGEOUT | MADV_POPULATE_READ) && pages <= before.len();
+                let had_before = if measure_residency {
+                    // SAFETY: `[target_addr, target_addr + len)` is page-aligned and stays inside
+                    // the process's live `WINDOW_LEN` reservation while `session` is alive.
+                    let rc = unsafe {
+                        libc::mincore(
+                            target_addr as *mut libc::c_void,
+                            len as usize,
+                            before.as_mut_ptr(),
+                        )
+                    };
+                    rc == 0
+                } else {
+                    false
+                };
+                // SAFETY: `[target_addr, target_addr + len)` is page-aligned and stays inside
+                // the process's live `WINDOW_LEN` reservation for the lifetime of `session`,
+                // which outlives this scoped thread.
+                let rc = unsafe {
+                    libc::madvise(target_addr as *mut libc::c_void, len as usize, advice)
+                };
+                if rc == 0 {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    if had_before {
+                        // SAFETY: Same live page-aligned range as above.
+                        let after_rc = unsafe {
+                            libc::mincore(
+                                target_addr as *mut libc::c_void,
+                                len as usize,
+                                after.as_mut_ptr(),
+                            )
+                        };
+                        if after_rc == 0 {
+                            if advice == MADV_PAGEOUT {
+                                let evicted = before[..pages]
+                                    .iter()
+                                    .zip(&after[..pages])
+                                    .filter(|&(&b, &a)| (b & 1) == 1 && (a & 1) == 0)
+                                    .count() as u64;
+                                if evicted > 0 {
+                                    gstats.evicted_pages.fetch_add(evicted, Ordering::Relaxed);
+                                }
+                            } else if advice == MADV_POPULATE_READ {
+                                let populated = before[..pages]
+                                    .iter()
+                                    .zip(&after[..pages])
+                                    .filter(|&(&b, &a)| (b & 1) == 0 && (a & 1) == 1)
+                                    .count() as u64;
+                                if populated > 0 {
+                                    gstats.populated_pages.fetch_add(populated, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        if advice == MADV_PAGEOUT
+                            && let Some(pm) = &pagemap
+                        {
+                            let swapped = count_swapped_pagemap(pm, target_addr, pages, ps_usize);
+                            if swapped > 0 {
+                                gstats.swapped_pages.fetch_add(swapped, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                } else {
+                    gstats.transient_err.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::yield_now();
+            }
+        });
+        let _stop_guard = StopOnDrop(Arc::clone(&stop_gremlin));
+
+        run_concurrent_phase(
+            seed,
+            3,
+            ops_per_worker,
+            workers,
+            &shadow,
+            &session,
+            &daemon,
+            disk_cell,
+            &stats,
+            None,
+            true,
+        );
+        stop_gremlin.store(true, Ordering::Release);
+    });
+
+    let cold_ok = gremlin_stats.cold_ok.load(Ordering::Relaxed);
+    let pageout_ok = gremlin_stats.pageout_ok.load(Ordering::Relaxed);
+    let evicted_pages = gremlin_stats.evicted_pages.load(Ordering::Relaxed);
+    let swapped_pages = gremlin_stats.swapped_pages.load(Ordering::Relaxed);
+    let populated_pages = gremlin_stats.populated_pages.load(Ordering::Relaxed);
+    let collapse_ok = gremlin_stats.collapse_ok.load(Ordering::Relaxed);
+    let willneed_ok = gremlin_stats.willneed_ok.load(Ordering::Relaxed);
+    let populate_ok = gremlin_stats.populate_ok.load(Ordering::Relaxed);
+    let transient_err = gremlin_stats.transient_err.load(Ordering::Relaxed);
+    eprintln!(
+        "fdisk_shadow_fuzz_mm_gremlin: has_swap={has_swap} evicted_pages={evicted_pages} \
+         swapped_pages={swapped_pages} populated_pages={populated_pages} cold={cold_ok} \
+         pageout={pageout_ok} collapse={collapse_ok} willneed={willneed_ok} \
+         populate={populate_ok} transient_err={transient_err}"
+    );
+    // Measure actual kernel MM transitions (not just `madvise == 0`) so the test cannot silently
+    // pass without disturbing live window pages.
+    assert!(
+        populated_pages > 0,
+        "MM gremlin observed 0 mincore page fault-ins across {populate_ok} MADV_POPULATE_READ calls"
+    );
+    if has_swap {
+        assert!(
+            evicted_pages > 0,
+            "host has active swap (/proc/swaps), but MM gremlin observed 0 mincore page evictions \
+             across {pageout_ok} MADV_PAGEOUT calls"
+        );
+        if has_pagemap {
+            assert!(
+                swapped_pages > 0,
+                "host has active swap (/proc/swaps), but MM gremlin observed 0 swapped window \
+                 pages in /proc/self/pagemap across {pageout_ok} MADV_PAGEOUT calls"
+            );
+        }
+    } else {
+        eprintln!(
+            "fdisk_shadow_fuzz_mm_gremlin: /proc/swaps has no active swap; swap-backed \
+             MADV_PAGEOUT eviction assertions skipped on this host"
+        );
+    }
+
+    // Durable commit + cold-restore onto a fresh daemon to prove no dirty state was lost to
+    // pageout/swap or kernel MM disturbances.
+    shadow
+        .commit_full(|| session.stream.lock().unwrap().commit_full(true))
+        .expect("ORACLE 3: Durable commit failed after MM gremlin phase");
+    session.detach_and_verify(&daemon, disk_cell);
+    drop(daemon);
+
+    let cold = TestDaemon::start_cold(root.path(), "gremlin-cold");
+    let taken = cold.create_cell(disk_cell.id, shadow.size(), CellKind::Disk, Some(3));
+    assert_eq!(taken, disk_cell);
+    let cold_dir = root.path().join("sess-gremlin-cold");
+    std::fs::create_dir_all(&cold_dir).unwrap();
+    let cold_session = AttachedSession::attach(&cold, disk_cell, 1 << 20, &cold_dir, None);
+    shadow.verify_cold_restored(
+        cold_session.peer.pmem_base(),
+        cold_session.attached_size,
+        "mm-gremlin-cold-restore",
+    );
+    cold_session.detach_and_verify(&cold, disk_cell);
+    assert_eq!(open_maps_refused(), 0, "ORACLE 2 VIOLATION: open_maps_refused > 0");
+    eprintln!("fdisk_shadow_fuzz_mm_gremlin PASSED (seed={seed:#x})");
+}

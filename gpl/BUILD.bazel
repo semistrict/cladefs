@@ -182,6 +182,27 @@ cc_test(
     deps = ["//gpl/host:fd_disk_textual"],
 )
 
+cc_library(
+    name = "park_test_stubs",
+    hdrs = [
+        "tests/park_stubs/uk.h",
+        "tests/park_stubs/wasm-rt-exceptions.h",
+        "tests/park_stubs/wasm-rt-impl.h",
+    ],
+    strip_include_prefix = "tests/park_stubs",
+)
+
+cc_test(
+    name = "park_test",
+    size = "small",
+    srcs = ["tests/park_test.c"],
+    linkopts = ["-lpthread"],
+    deps = [
+        ":park_test_stubs",
+        "//gpl/host:park_textual",
+    ],
+)
+
 unkernel_wasm_ld(
     name = "unkernel_wasm_ld",
     patches = [":unkernel_llvm_patches"],

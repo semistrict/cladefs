@@ -257,16 +257,58 @@ done
 rejected=0
 survived=0
 trapped=0
+crc_valid=0
 for idx in $(seq 1 "$corrupt_cases"); do
     bad="$work/corrupt-$idx.img"
     cp --sparse=auto "$base_img" "$bad"
     python3 - "$bad" "$idx" <<'PY'
-import os, random, sys
+import os, random, struct, sys
 
 path = sys.argv[1]
 case_id = int(sys.argv[2])
 rng = random.Random(0x58465300 + case_id)
 size = os.path.getsize(path)
+
+# Castagnoli CRC32C table (XFS v5 stores ~crc32c(~0, buf_with_zero_crc) as little-endian u32).
+CRC32C_TABLE = []
+for i in range(256):
+    c = i
+    for _ in range(8):
+        c = (c >> 1) ^ 0x82F63B78 if (c & 1) else (c >> 1)
+    CRC32C_TABLE.append(c)
+
+
+def xfs_crc32c(data: bytes, crc_off: int) -> int:
+    crc = 0xFFFFFFFF
+    end = crc_off + 4
+    for idx, b in enumerate(data):
+        if crc_off <= idx < end:
+            b = 0
+        crc = CRC32C_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+# Known XFS v5 on-disk metadata headers: (magic, size, crc_off, protected_ranges)
+# Protected ranges keep magic/UUID/CRC intact so mutations bypass the CRC and UUID verifiers and
+# reach deeper XFS structural verifiers, btree walkers, and reflink/inode code.
+V5_SECTOR_HEADERS = {
+    b"XFSB": (512, 0xE0, [(0, 4), (0x20, 0x30), (0xE0, 0xE4), (0xF8, 0x108)]),
+    b"XAGF": (512, 0xD8, [(0, 4), (0x40, 0x50), (0xD8, 0xDC)]),
+    b"XAGI": (512, 0x138, [(0, 4), (0x128, 0x138), (0x138, 0x13C)]),
+    b"XAFL": (512, 0x20, [(0, 4), (0x08, 0x18), (0x20, 0x24)]),
+}
+V5_BLOCK_HEADERS = {
+    b"AB3B": (4096, 0x34, [(0, 4), (0x20, 0x30), (0x34, 0x38)]),
+    b"AB3C": (4096, 0x34, [(0, 4), (0x20, 0x30), (0x34, 0x38)]),
+    b"IAB3": (4096, 0x34, [(0, 4), (0x20, 0x30), (0x34, 0x38)]),
+    b"FIB3": (4096, 0x34, [(0, 4), (0x20, 0x30), (0x34, 0x38)]),
+    b"RMB3": (4096, 0x34, [(0, 4), (0x20, 0x30), (0x34, 0x38)]),
+    b"R3FC": (4096, 0x34, [(0, 4), (0x20, 0x30), (0x34, 0x38)]),
+    b"BMA3": (4096, 0x40, [(0, 4), (0x28, 0x38), (0x40, 0x44)]),
+    b"XDB3": (4096, 0x04, [(0, 4), (0x04, 0x08), (0x18, 0x28)]),
+    b"XDD3": (4096, 0x04, [(0, 4), (0x04, 0x08), (0x18, 0x28)]),
+    b"XDF3": (4096, 0x04, [(0, 4), (0x04, 0x08), (0x18, 0x28)]),
+}
 
 # Target XFS metadata regions (superblock, AGF/AGI/AGFL, root/btree/refcountbt blocks, AG1+,
 # and internal log area around mid-image) plus random sparse offsets.
@@ -276,37 +318,183 @@ hot_offsets = [
     size // 2, (size // 2) + 4096, (size // 2) + 65536,
 ]
 
-with open(path, "r+b") as f:
-    mode = case_id % 4
-    if mode == 0:
-        # Bit-flips inside metadata header / btree blocks.
-        off = hot_offsets[case_id % len(hot_offsets)]
-        f.seek(off)
-        b = bytearray(f.read(4096))
-        for _ in range(rng.randint(1, 24)):
-            pos = rng.randrange(len(b))
-            b[pos] ^= 1 << rng.randrange(8)
-        f.seek(off)
-        f.write(b)
-    elif mode == 1:
-        # Overwrite a metadata block with extreme values (0xff / 0x00 / random).
-        off = hot_offsets[(case_id * 3) % len(hot_offsets)]
-        fill = bytes([0xff] * 4096) if (case_id & 4) else os.urandom(4096)
-        f.seek(off)
-        f.write(fill)
-    elif mode == 2:
-        # Spray small corruptions across multiple AGs and btree/log regions.
-        for _ in range(16):
-            off = rng.choice(hot_offsets) + rng.randrange(0, 4096)
-            if off < size:
+
+def discover_crc_verified(f):
+    candidates = []
+    # Scan sector-aligned AG headers & v3 inodes across the first 256 KiB of AG0 and AG1.
+    scan_bases = [0, size // 4]
+    for base in scan_bases:
+        limit = min(size, base + 262144)
+        for off in range(base, limit, 512):
+            f.seek(off)
+            head = f.read(8)
+            if len(head) < 8:
+                break
+            magic4 = head[:4]
+            if magic4 in V5_SECTOR_HEADERS:
+                blen, crc_off, prot = V5_SECTOR_HEADERS[magic4]
                 f.seek(off)
-                f.write(bytes([rng.randrange(256) for _ in range(rng.randint(1, 64))]))
-    else:
-        # Zero a 4 KiB metadata block (e.g. root inode / btree / AGF / log header).
-        off = hot_offsets[(case_id * 5) % len(hot_offsets)]
+                buf = f.read(blen)
+                if len(buf) == blen and struct.unpack_from("<I", buf, crc_off)[0] == xfs_crc32c(buf, crc_off):
+                    candidates.append((off, blen, crc_off, prot, magic4))
+            elif head[:2] == b"IN" and head[4] == 3:
+                blen, crc_off = 512, 0x64
+                prot = [(0, 5), (0x64, 0x68), (0xA0, 0xB0)]
+                f.seek(off)
+                buf = f.read(blen)
+                if len(buf) == blen and struct.unpack_from("<I", buf, crc_off)[0] == xfs_crc32c(buf, crc_off):
+                    candidates.append((off, blen, crc_off, prot, b"INv3"))
+            if off % 4096 == 0 and magic4 in V5_BLOCK_HEADERS:
+                blen, crc_off, prot = V5_BLOCK_HEADERS[magic4]
+                if off + blen <= size:
+                    f.seek(off)
+                    buf = f.read(blen)
+                    if len(buf) == blen and struct.unpack_from("<I", buf, crc_off)[0] == xfs_crc32c(buf, crc_off):
+                        candidates.append((off, blen, crc_off, prot, magic4))
+    return candidates
+
+
+def is_protected(pos, width, prot):
+    end = pos + width
+    return any(not (end <= a or pos >= b) for a, b in prot)
+
+
+# Leaf record and internal key sizes for XFS v5 btree blocks (`fs/xfs/libxfs/xfs_format.h`).
+SHORT_BTREE_LAYOUT = {
+    b"AB3B": (8, 8),   # xfs_alloc_rec_t / xfs_alloc_key_t
+    b"AB3C": (8, 8),
+    b"IAB3": (16, 4),  # xfs_inobt_rec_t / xfs_inobt_key_t
+    b"FIB3": (16, 4),
+    b"RMB3": (24, 20), # xfs_rmap_rec_t / xfs_rmap_key_t
+    b"R3FC": (12, 4),  # xfs_refcount_rec_t / xfs_refcount_key_t
+}
+
+
+def live_ranges_for(kind, buf):
+    """Returns byte ranges containing only active XFS v5 structural fields (never spare/slack)."""
+    blen = len(buf)
+    if kind == b"XFSB":
+        # Active superblock fields (excluding sb_uuid/sb_meta_uuid/sb_crc and trailing pad).
+        return [(0x04, min(blen, 0xE0)), (0xE4, min(blen, 0xF8))]
+    if kind == b"XAGF":
+        # Active AGF fields only: core counters/roots/levels (0x04..0x40), rmap/refcount fields
+        # (0x50..0x60), and agf_lsn (0xD0..0xD8). Excludes agf_spare64 (0x60..0xD0) and agf_spare2.
+        return [(0x04, 0x40), (0x50, 0x60), (0xD0, 0xD8)]
+    if kind == b"XAGI":
+        # Active AGI header fields (0x04..0x28) and agi_lsn/free_root/free_level (0x140..0x150),
+        # excluding agi_pad32 (0x13C..0x140) and empty unlinked hash buckets.
+        return [(0x04, 0x28), (0x140, min(blen, 0x150))]
+    if kind == b"XAFL":
+        # Active AGFL header (seqno, lsn) plus only populated (non-NULLAGBLOCK) freelist slots.
+        ranges = [(0x04, 0x08), (0x18, 0x20)]
+        for pos in range(0x24, min(blen, 0x64), 4):
+            if struct.unpack_from(">I", buf, pos)[0] != 0xFFFFFFFF:
+                ranges.append((pos, pos + 4))
+        return ranges
+    if kind == b"INv3":
+        # Active v3 inode core fields (0x08..0x94), excluding di_pad2 (0x94..0xA0) and empty fork.
+        return [(0x08, 0x94)]
+    if kind in SHORT_BTREE_LAYOUT:
+        level, numrecs = struct.unpack_from(">HH", buf, 0x04)
+        rec_size, key_size = SHORT_BTREE_LAYOUT[kind]
+        ranges = [(0x04, 0x34)]
+        if numrecs > 0:
+            elem = rec_size if level == 0 else key_size
+            active_end = min(blen, 0x38 + numrecs * elem)
+            if active_end > 0x38:
+                ranges.append((0x38, active_end))
+        return ranges
+    if kind == b"BMA3":
+        level, numrecs = struct.unpack_from(">HH", buf, 0x04)
+        ranges = [(0x04, 0x40)]
+        if numrecs > 0:
+            elem = 16 if level == 0 else 8
+            active_end = min(blen, 0x48 + numrecs * elem)
+            if active_end > 0x48:
+                ranges.append((0x48, active_end))
+        return ranges
+    if kind in (b"XDB3", b"XDD3", b"XDF3"):
+        # Active dir3/free header fields (blkno, lsn, owner, bestfree/free header).
+        return [(0x08, 0x40)]
+    return [(0x04, min(blen, 0x40))]
+
+
+with open(path, "r+b") as f:
+    if case_id % 2 == 1:
+        # CRC-valid structural corruption: mutate live fields inside a CRC-verified XFS v5 metadata
+        # object and recompute its CRC32C so the corruption bypasses the CRC verifier.
+        candidates = discover_crc_verified(f)
+        if not candidates:
+            raise SystemExit("CRC-valid XFS mutator found 0 CRC-verified v5 metadata blocks")
+        # Group by kind so every run exercises superblocks, AGF/AGI, inodes, and btrees.
+        by_kind = {}
+        for item in candidates:
+            by_kind.setdefault(item[4], []).append(item)
+        kinds = sorted(by_kind.keys())
+        chosen_kind = kinds[(case_id // 2) % len(kinds)]
+        off, blen, crc_off, prot, _ = rng.choice(by_kind[chosen_kind])
         f.seek(off)
-        f.write(b"\x00" * 4096)
+        orig = f.read(blen)
+        buf = bytearray(orig)
+        # Collect every 4-byte-aligned live structural word not covered by magic/UUID/CRC.
+        positions = []
+        for lo, hi in live_ranges_for(chosen_kind, buf):
+            start = (lo + 3) & ~3
+            for pos in range(start, hi - 3, 4):
+                if not is_protected(pos, 4, prot):
+                    positions.append(pos)
+        if not positions:
+            raise SystemExit(f"no live unprotected fields found in {chosen_kind!r}")
+        # Mutate 1..4 distinct live structural words, guaranteeing an actual byte change each time.
+        extremes = [0, 1, 2, 0xFFFF, 0x7FFFFFFF, 0xFFFFFFFF]
+        mutated = 0
+        for pos in rng.sample(positions, min(len(positions), rng.randint(1, 4))):
+            before = bytes(buf[pos:pos + 4])
+            if rng.random() < 0.6:
+                struct.pack_into(">I", buf, pos, rng.choice(extremes))
+            if bytes(buf[pos:pos + 4]) == before:
+                buf[pos + rng.randrange(4)] ^= 1 << rng.randrange(8)
+            mutated += 1
+        if mutated == 0 or bytes(buf) == orig:
+            raise SystemExit(f"failed to mutate any live unprotected field in {chosen_kind!r}")
+        new_crc = xfs_crc32c(buf, crc_off)
+        struct.pack_into("<I", buf, crc_off, new_crc)
+        f.seek(off)
+        f.write(buf)
+    else:
+        mode = (case_id // 2) % 4
+        if mode == 0:
+            # Bit-flips inside metadata header / btree blocks.
+            off = hot_offsets[case_id % len(hot_offsets)]
+            f.seek(off)
+            b = bytearray(f.read(4096))
+            for _ in range(rng.randint(1, 24)):
+                pos = rng.randrange(len(b))
+                b[pos] ^= 1 << rng.randrange(8)
+            f.seek(off)
+            f.write(b)
+        elif mode == 1:
+            # Overwrite a metadata block with extreme values (0xff / 0x00 / random).
+            off = hot_offsets[(case_id * 3) % len(hot_offsets)]
+            fill = bytes([0xff] * 4096) if (case_id & 4) else os.urandom(4096)
+            f.seek(off)
+            f.write(fill)
+        elif mode == 2:
+            # Spray small corruptions across multiple AGs and btree/log regions.
+            for _ in range(16):
+                off = rng.choice(hot_offsets) + rng.randrange(0, 4096)
+                if off < size:
+                    f.seek(off)
+                    f.write(bytes([rng.randrange(256) for _ in range(rng.randint(1, 64))]))
+        else:
+            # Zero a 4 KiB metadata block (e.g. root inode / btree / AGF / log header).
+            off = hot_offsets[(case_id * 5) % len(hot_offsets)]
+            f.seek(off)
+            f.write(b"\x00" * 4096)
 PY
+    if (( idx % 2 == 1 )); then
+        crc_valid=$((crc_valid + 1))
+    fi
 
     mout="$work/corrupt-$idx.out"
     merr="$work/corrupt-$idx.err"
@@ -346,4 +534,4 @@ PY
     fi
 done
 
-echo "FUSED-XFS-FUZZ-OK (hostile_ops=$hostile_ops, seeds=[$fuzz_seeds], crash_rounds=$crash_rounds, corrupt=$corrupt_cases [rejected=$rejected survived=$survived trapped=$trapped])"
+echo "FUSED-XFS-FUZZ-OK (hostile_ops=$hostile_ops, seeds=[$fuzz_seeds], crash_rounds=$crash_rounds, corrupt=$corrupt_cases [crc_valid=$crc_valid rejected=$rejected survived=$survived trapped=$trapped])"

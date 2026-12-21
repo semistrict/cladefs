@@ -57,25 +57,29 @@ const KCSAN_REVIEWED_PEERS: [(&str, u64); 6] = [
 ];
 
 /// Whether the kernel's function `function` is cladefs's code's: fs/cladefs's, its Rust's
-/// (whose mangled names name its crates, fxfs and cladefs_linux), or virtio_extent's.
+/// (whose mangled names name its crates, fxfs and cladefs_linux), virtio_extent's, or the
+/// patched `fs/dax.c` / `drivers/dax/` functions exercised by the guest kernel patch series.
 ///
 /// A debug kernel's KCSAN reports races in all of the kernel; a test fails on those of cladefs's
-/// code: a report naming a function of fs/cladefs's, virtio_extent's or their Rust's, whether both
-/// of its accesses are, or one is at unknown origin (one KCSAN doesn't see: uninstrumented, as the
-/// Rust and the scheduler are, or the host's, writing shared memory). But for its races whose
-/// change is KCSAN_REVIEWED_CHANGE's, looked into. The others are the kernel's, which the tests
-/// leave to it. Those seen, each looked into: two of the kernel's accesses, alloc_pid /
-/// copy_process (a PID namespace's flags), _find_next_bit / gen_pool_alloc_algo_owner (genalloc's
-/// lockless bitmap, of fs/cladefs's DAX window), folio_batch_move_lru / folios_put_refs (a folio's
-/// flags); at unknown origin, kthread_is_per_cpu, wq_worker_running and kick_pool (a task's flags,
-/// CPU time and wake CPU, which the scheduler writes), process_one_work (a work item of
-/// fs/cladefs's Rust runtime, rt.c, as the Rust writes it), virtqueue_enable_cb, virtqueue_get_buf_ctx_split and vring_interrupt (the used
-/// ring's index, which the device, the host, writes as virtio has it).
+/// code: a report naming a function of fs/cladefs's, virtio_extent's, patched DAX's, or their
+/// Rust's, whether both of its accesses are, or one is at unknown origin (one KCSAN doesn't see:
+/// uninstrumented, as the Rust and the scheduler are, or the host's, writing shared memory). But
+/// for its races whose change is KCSAN_REVIEWED_CHANGE's, looked into. The others are the
+/// kernel's, which the tests leave to it. Those seen, each looked into: two of the kernel's
+/// accesses, alloc_pid / copy_process (a PID namespace's flags), _find_next_bit /
+/// gen_pool_alloc_algo_owner (genalloc's lockless bitmap, of fs/cladefs's DAX window),
+/// folio_batch_move_lru / folios_put_refs (a folio's flags); at unknown origin, kthread_is_per_cpu,
+/// wq_worker_running and kick_pool (a task's flags, CPU time and wake CPU, which the scheduler
+/// writes), process_one_work (a work item of fs/cladefs's Rust runtime, rt.c, as the Rust writes
+/// it), virtqueue_enable_cb, virtqueue_get_buf_ctx_split and vring_interrupt (the used ring's
+/// index, which the device, the host, writes as virtio has it).
 fn ours(function: &str) -> bool {
     function.contains("cladefs")
-        || function.contains("cladefs")
         || function.starts_with("vext_")
         || function.starts_with("virtio_extent")
+        || function.starts_with("dax_")
+        || function.starts_with("__dax_")
+        || function == "grab_mapping_entry"
 }
 
 /// The function of a frame or of a KCSAN report's title, "FUNCTION[+OFFSET/LENGTH]".
@@ -500,6 +504,18 @@ mod tests {
                 "a kernel complained: {:#?}",
                 vec![
                     "[ 1.0] BUG: KCSAN: data-race in cladefs_dax_region_open+0x10/0x20 / cladefs_dax_map_to+0x30/0x40"
+                ]
+            ))
+        );
+        // Races confined to our patched fs/dax.c functions (patches 0011, 0016-0020) must not be
+        // filtered out by the ownership predicate.
+        let dax = kcsan("dax_fault_iter+0x40/0x120 / dax_revert_cow_entry+0x18/0x80", "0x0 -> 0x1");
+        assert_eq!(
+            checked("patched-dax.console.txt", &dax),
+            Err(format!(
+                "a kernel complained: {:#?}",
+                vec![
+                    "[ 1.0] BUG: KCSAN: data-race in dax_fault_iter+0x40/0x120 / dax_revert_cow_entry+0x18/0x80"
                 ]
             ))
         );

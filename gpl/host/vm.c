@@ -37,7 +37,7 @@ void uk_vm_end(struct kw_w2c_vm *vm, enum uk_end end, int code) {
 			vm->exit_code = code;
 		else if (end == UK_TRAPPED)
 			vm->trap_code = code;
-		atomic_store_explicit(&vm->ending, 1, memory_order_release);
+		atomic_store_explicit(&vm->ending, 1, memory_order_seq_cst);
 	}
 	pthread_mutex_unlock(&vm->end_mu);
 	uk_unpark_all(vm);

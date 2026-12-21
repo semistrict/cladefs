@@ -119,8 +119,8 @@ fi
 # and XFS's own checks and debug knobs (XFS_DEBUG: always_cow, which dax-disk-xfs-cow sets).
 if [[ ${CLADEFS_GUEST_KERNEL_DEBUG:-} == 1 ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable PROVE_LOCKING \
-        --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable KCSAN --enable DEBUG_FS \
-        --enable FAULT_INJECTION --enable FAILSLAB --enable FAIL_PAGE_ALLOC \
+        --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable DEBUG_VM --enable KCSAN \
+        --enable DEBUG_FS --enable FAULT_INJECTION --enable FAILSLAB --enable FAIL_PAGE_ALLOC \
         --enable FAULT_INJECTION_DEBUG_FS --enable FAULT_INJECTION_STACKTRACE_FILTER \
         --enable XFS_DEBUG
 fi
@@ -132,7 +132,8 @@ if [[ ${CLADEFS_GUEST_KERNEL_KASAN:-} == 1 ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable KASAN \
         --enable KASAN_GENERIC --enable KFENCE --enable UBSAN --enable UBSAN_BOUNDS \
         --enable UBSAN_SHIFT --disable UBSAN_TRAP --enable PROVE_LOCKING \
-        --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --disable KCSAN --disable PVH
+        --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable DEBUG_VM --disable KCSAN \
+        --disable PVH
 fi
 # cladefs: with CLADEFS_GUEST_KERNEL_LOCK_STAT=1, a kernel that counts each lock's contention in
 # /proc/lock_stat.
@@ -149,14 +150,14 @@ if [[ ${CLADEFS_GUEST_KERNEL_LOCK_STAT:-} == 1 ]]; then
         { echo "the lock_stat kernel has no CONFIG_LOCK_STAT" >&2; exit 1; }
 fi
 if [[ ${CLADEFS_GUEST_KERNEL_DEBUG:-} == 1 ]]; then
-    for option in PROVE_LOCKING DEBUG_ATOMIC_SLEEP KCSAN FAILSLAB FAIL_PAGE_ALLOC \
+    for option in PROVE_LOCKING DEBUG_ATOMIC_SLEEP DEBUG_VM KCSAN FAILSLAB FAIL_PAGE_ALLOC \
         FAULT_INJECTION_DEBUG_FS FAULT_INJECTION_STACKTRACE_FILTER XFS_DEBUG; do
         grep -q "^CONFIG_$option=y" "$src/.config" ||
             { echo "the debug kernel has no CONFIG_$option" >&2; exit 1; }
     done
 fi
 if [[ ${CLADEFS_GUEST_KERNEL_KASAN:-} == 1 ]]; then
-    for option in KASAN KFENCE UBSAN UBSAN_BOUNDS UBSAN_SHIFT PROVE_LOCKING; do
+    for option in KASAN KFENCE UBSAN UBSAN_BOUNDS UBSAN_SHIFT PROVE_LOCKING DEBUG_VM; do
         grep -q "^CONFIG_$option=y" "$src/.config" ||
             { echo "the KASAN kernel has no CONFIG_$option" >&2; exit 1; }
     done
@@ -197,6 +198,10 @@ for option in NFS_FS NFS_V4 NFS_V4_1 SUNRPC; do
 done
 grep -qxF '# CONFIG_ROOT_NFS is not set' "$src/.config" ||
     { echo 'expected CONFIG_ROOT_NFS to be disabled' >&2; exit 1; }
+if grep -q '^CONFIG_MEMORY_FAILURE=y' "$src/.config"; then
+    echo 'expected CONFIG_MEMORY_FAILURE to be disabled (0018-0020 dirty tracking invariant)' >&2
+    exit 1
+fi
 
 commit=$("$root/scripts/build-commit.sh")
 make -C "$src" "${make_args[@]}" -j"${CLADEFS_GUEST_KERNEL_JOBS:-$(nproc)}" KBUILD_BUILD_USER=root KBUILD_BUILD_HOST=cladefs \

@@ -94,30 +94,43 @@ uint32_t uk_park(struct uk_cpu *cpu, uint64_t addr, uint64_t expected, bool wide
 	if (timeout_ns == 0)
 		return 2;
 	uint64_t start = now_ns();
-	uint64_t deadline = timeout_ns < 0 ? UINT64_MAX : start + (uint64_t)timeout_ns;
+	uint64_t deadline = timeout_ns < 0 || (uint64_t)timeout_ns > UINT64_MAX - start
+	                        ? UINT64_MAX
+	                        : start + (uint64_t)timeout_ns;
 
-	uint32_t seen = atomic_load_explicit(&cpu->park_seq, memory_order_seq_cst);
 	atomic_store_explicit(&cpu->park_addr, addr, memory_order_seq_cst);
 	/*
-	 * From here a notify on addr bumps the count seen above. One that came before this point
-	 * changed the word first (the kernel's notifies follow a store to it), which the looks below
-	 * see; one after it bumps the count, so that the sleep returns at once.
+	 * From here a notify on addr claims this slot by CASing park_addr from addr to
+	 * UK_NOT_PARKED and then bumping park_seq. Reading seen = park_seq before checking
+	 * uk_vm_ending and park_addr guarantees that any notify (or uk_unpark_all) after our check
+	 * bumps park_seq past seen, so seq_sleep cannot miss it; re-reading seen on each iteration
+	 * prevents a delayed seq_wake from an earlier wait from spinning or spuriously waking this
+	 * one. On timeout we CAS park_addr back to UK_NOT_PARKED so a waiter cannot absorb a
+	 * notify(count=1) into a timeout while another waiter stays asleep.
 	 */
-	uint32_t result;
 	for (;;) {
+		uint32_t seen = atomic_load_explicit(&cpu->park_seq, memory_order_seq_cst);
 		if (uk_vm_ending(vm)) {
 			atomic_store_explicit(&cpu->park_addr, UK_NOT_PARKED, memory_order_seq_cst);
 			uk_cpu_leave(cpu);
 		}
-		if (atomic_load_explicit(&cpu->park_seq, memory_order_seq_cst) != seen ||
-		    guest_load(vm, addr, wide) != expected) {
-			result = 0;
-			break;
+		if (atomic_load_explicit(&cpu->park_addr, memory_order_seq_cst) != addr)
+			return 0;
+		if (guest_load(vm, addr, wide) != expected) {
+			uint64_t want = addr;
+			(void)atomic_compare_exchange_strong_explicit(
+			    &cpu->park_addr, &want, UK_NOT_PARKED, memory_order_seq_cst,
+			    memory_order_seq_cst);
+			return 0;
 		}
 		uint64_t now = now_ns();
 		if (now >= deadline) {
-			result = 2;
-			break;
+			uint64_t want = addr;
+			if (atomic_compare_exchange_strong_explicit(
+			        &cpu->park_addr, &want, UK_NOT_PARKED, memory_order_seq_cst,
+			        memory_order_seq_cst))
+				return 2;
+			return 0;
 		}
 		/* Spin a little first: most wakeups come within it. */
 		if (now - start < UK_SPIN_NS) {
@@ -127,8 +140,6 @@ uint32_t uk_park(struct uk_cpu *cpu, uint64_t addr, uint64_t expected, bool wide
 		}
 		seq_sleep(&cpu->park_seq, seen, deadline == UINT64_MAX ? UINT64_MAX : deadline - now);
 	}
-	atomic_store_explicit(&cpu->park_addr, UK_NOT_PARKED, memory_order_seq_cst);
-	return result;
 }
 
 uint32_t uk_unpark(struct kw_w2c_vm *vm, uint64_t addr, uint32_t count) {
@@ -137,7 +148,10 @@ uint32_t uk_unpark(struct kw_w2c_vm *vm, uint64_t addr, uint32_t count) {
 		struct uk_cpu *cpu = vm->cpus[i];
 		if (!cpu)
 			continue;
-		if (atomic_load_explicit(&cpu->park_addr, memory_order_seq_cst) != addr)
+		uint64_t want = addr;
+		if (!atomic_compare_exchange_strong_explicit(&cpu->park_addr, &want, UK_NOT_PARKED,
+		                                             memory_order_seq_cst,
+		                                             memory_order_seq_cst))
 			continue;
 		seq_wake(&cpu->park_seq);
 		woken++;

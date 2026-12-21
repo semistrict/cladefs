@@ -277,6 +277,195 @@ fn a_second_writer_is_refused() {
     drain(&daemon, &mountpoint);
 }
 
+/// RAII guard that creates a sibling cgroup v2 leaf with `memory.high` set, moves the current
+/// process into it so both the FUSE daemon (workers + page-cache flushers) and writers experience
+/// real kernel direct reclaim and throttling without memcg OOM-kills, and restores the original
+/// cgroup on drop.
+struct TightMemoryCgroup {
+    parent_procs: PathBuf,
+    leaf: PathBuf,
+}
+
+/// Outcome of attempting to enter a tight cgroup v2 `memory.high` leaf.
+enum CgroupSetup {
+    /// Entered the leaf cgroup; the caller must assert direct-reclaim events (`high > 0`).
+    Entered(TightMemoryCgroup),
+    /// Host lacks writable unified cgroup v2 with the `memory` controller.
+    Unsupported(String),
+}
+
+impl TightMemoryCgroup {
+    fn enter(memory_high_bytes: u64) -> Result<CgroupSetup, String> {
+        let root = Path::new("/sys/fs/cgroup");
+        if !root.join("cgroup.controllers").exists() {
+            return Ok(CgroupSetup::Unsupported(
+                "/sys/fs/cgroup/cgroup.controllers absent (not unified cgroup v2)".into(),
+            ));
+        }
+        let root_controllers = std::fs::read_to_string(root.join("cgroup.controllers"))
+            .map_err(|e| format!("reading {}/cgroup.controllers: {e}", root.display()))?;
+        if !root_controllers.split_whitespace().any(|c| c == "memory") {
+            return Ok(CgroupSetup::Unsupported(format!(
+                "kernel cgroup v2 lacks memory controller ({root_controllers:?})"
+            )));
+        }
+        let cgroups = std::fs::read_to_string("/proc/self/cgroup")
+            .map_err(|e| format!("reading /proc/self/cgroup: {e}"))?;
+        let Some(rel) = cgroups.lines().find_map(|line| line.strip_prefix("0::")) else {
+            return Ok(CgroupSetup::Unsupported(format!(
+                "process not on unified cgroup v2 ({cgroups:?})"
+            )));
+        };
+        let trimmed = rel.trim_start_matches('/');
+        let current = if trimmed.is_empty() { root.to_path_buf() } else { root.join(trimmed) };
+        // When running directly in the cgroup v2 root (`0::/`), create a child directly under
+        // `/sys/fs/cgroup` (the root cgroup is exempt from the no-internal-processes rule).
+        // Otherwise create a sibling leaf under `current`'s parent.
+        let parent = if current == root {
+            root
+        } else {
+            current
+                .parent()
+                .ok_or_else(|| format!("current cgroup {} has no parent", current.display()))?
+        };
+        let subtree_path = parent.join("cgroup.subtree_control");
+        let subtree = std::fs::read_to_string(&subtree_path)
+            .map_err(|e| format!("reading {}: {e}", subtree_path.display()))?;
+        if !subtree.split_whitespace().any(|c| c == "memory") {
+            if let Err(err) = std::fs::write(&subtree_path, "+memory") {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EROFS | libc::EACCES | libc::EPERM | libc::EBUSY)
+                ) {
+                    return Ok(CgroupSetup::Unsupported(format!(
+                        "cannot enable +memory in {}: {err}",
+                        subtree_path.display()
+                    )));
+                }
+                return Err(format!("enabling +memory in {}: {err}", subtree_path.display()));
+            }
+            let updated = std::fs::read_to_string(&subtree_path)
+                .map_err(|e| format!("re-reading {}: {e}", subtree_path.display()))?;
+            if !updated.split_whitespace().any(|c| c == "memory") {
+                return Err(format!(
+                    "memory controller still absent in {} after +memory ({updated:?})",
+                    subtree_path.display()
+                ));
+            }
+        }
+        let leaf = parent.join(format!("cladefs-fuse-reclaim-{}", std::process::id()));
+        let _ = std::fs::remove_dir(&leaf);
+        if let Err(err) = std::fs::create_dir(&leaf) {
+            if matches!(err.raw_os_error(), Some(libc::EROFS | libc::EACCES | libc::EPERM)) {
+                return Ok(CgroupSetup::Unsupported(format!(
+                    "cgroupfs {} is not writable: {err}",
+                    parent.display()
+                )));
+            }
+            return Err(format!("mkdir {}: {err}", leaf.display()));
+        }
+        if let Err(err) = std::fs::write(leaf.join("memory.high"), memory_high_bytes.to_string())
+            .and_then(|()| {
+                std::fs::write(leaf.join("cgroup.procs"), std::process::id().to_string())
+            })
+        {
+            let _ = std::fs::remove_dir(&leaf);
+            return Err(format!("configuring {}: {err}", leaf.display()));
+        }
+        Ok(CgroupSetup::Entered(Self { parent_procs: current.join("cgroup.procs"), leaf }))
+    }
+
+    fn high_events(&self) -> u64 {
+        std::fs::read_to_string(self.leaf.join("memory.events"))
+            .unwrap_or_default()
+            .lines()
+            .find_map(|line| line.strip_prefix("high "))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for TightMemoryCgroup {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.parent_procs, std::process::id().to_string());
+        let _ = std::fs::remove_dir(&self.leaf);
+    }
+}
+
+/// Heavy dirty writeback on a loop-mounted XFS over FUSE under a tight cgroup v2 `memory.high`
+/// reclaim threshold (when the memory controller is enabled in `cgroup.subtree_control`) must
+/// complete without deadlocking FUSE worker or `local_cell::pages` flusher threads, and verifies
+/// both thread pools on this daemon activated `PR_SET_IO_FLUSHER` (`PR_GET_IO_FLUSHER == 1`).
+#[test]
+#[ignore = "root's: mounts FUSE and XFS on a loop device (scripts/test-fuse-disks.sh)"]
+fn xfs_loop_heavy_writeback_does_not_deadlock_fuse_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut hosts = Hosts::new(dir.path());
+    let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Local);
+    let cell = disk_cell(&mut daemon, XFS_CAPACITY);
+    let volume = file(&mountpoint, cell, "volume.img");
+    let xfs = dir.path().join("xfs");
+    std::fs::create_dir(&xfs).unwrap();
+    let (volume_path, xfs_path) = (volume.to_str().unwrap(), xfs.to_str().unwrap());
+    run("mkfs.xfs", &["-q", volume_path]);
+    run("mount", &["-o", "loop", volume_path, xfs_path]);
+
+    // Set a 64 MiB cgroup v2 `memory.high` threshold while writing 128 MiB of dirty XFS page-cache
+    // data so kernel direct reclaim and throttling fire without OOM-killing the in-process daemon.
+    // Fail hard on broken cgroup setup rather than silently skipping the reclaim assertion.
+    let cgroup = match TightMemoryCgroup::enter(64 << 20)
+        .expect("failed to configure tight cgroup v2 memory.high")
+    {
+        CgroupSetup::Entered(cg) => Some(cg),
+        CgroupSetup::Unsupported(why) => {
+            eprintln!("fuse writeback test: running without cgroup v2 memory.high ({why})");
+            None
+        }
+    };
+    let payload = vec![0x5au8; 1 << 20];
+    std::thread::scope(|scope| {
+        for worker in 0..4usize {
+            let xfs = xfs.clone();
+            let payload = &payload;
+            scope.spawn(move || {
+                for i in 0..32usize {
+                    let path = xfs.join(format!("w{worker}-{i}.bin"));
+                    let mut f = std::fs::File::create(&path).unwrap();
+                    f.write_all(payload).unwrap();
+                    if i % 8 == 7 {
+                        f.sync_data().unwrap();
+                    }
+                }
+            });
+        }
+    });
+    run("sync", &[]);
+    if let Some(cg) = &cgroup {
+        let high = cg.high_events();
+        eprintln!("fuse writeback cgroup memory.events high={high}");
+        assert!(
+            high > 0,
+            "expected 128 MiB writeback under 64 MiB memory.high to trigger direct reclaim"
+        );
+    }
+    drop(cgroup);
+
+    // Root mounts must activate PR_SET_IO_FLUSHER on both this daemon's FUSE worker threads and
+    // its own Host's page-cache flusher threads (verified via PR_GET_IO_FLUSHER == 1).
+    assert!(
+        daemon.inner.fuse_io_flusher_threads() > 0,
+        "expected FUSE worker threads to activate PR_SET_IO_FLUSHER under root"
+    );
+    assert!(
+        daemon.inner.page_cache_io_flusher_threads() > 0,
+        "expected daemon page-cache flusher threads to activate PR_SET_IO_FLUSHER under root"
+    );
+
+    run("umount", &[xfs_path]);
+    run("xfs_repair", &["-n", "-f", volume_path]);
+    drain(&daemon, &mountpoint);
+}
+
 /// `[fuse]`'s owner and mode, with `allow_other`, are what the kernel holds every user to: `stat`
 /// says them, the user they name reads the cell's files, and another user is refused.
 #[test]
