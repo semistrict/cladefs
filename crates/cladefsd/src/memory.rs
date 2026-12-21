@@ -484,13 +484,16 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> u64 {
     }
     // Deduct un-evictable non-slab cache holders (active F_DISK commits, BlockDevice buffers,
     // pinned held-parts, versions, and any dirty-page overshoot past the page cache's dirty budget)
-    // from the slab allowance so total sustained caches remain within `allowance + dirty`.
+    // from the slab allowance so total sustained caches remain within `allowance + dirty`, while
+    // keeping a floor of `allowance / 2` so transient `held-parts` spikes cannot crush
+    // `ExtentCache` below active page-ins and trigger `ENOMEM`.
     let dirty_slack = (allowance / 5).max(8 << 20);
     let pinned_non_slab = disk_and_block
         .saturating_add(parts.bytes())
         .saturating_add(daemon.versions.bytes(daemon))
         .saturating_add(pages.usage().dirty.saturating_sub(dirty_slack));
-    (allowance.saturating_sub(pinned_non_slab) / SLAB * SLAB).max(SLAB)
+    let slab_floor = (allowance / 2 / SLAB * SLAB).max(SLAB);
+    (allowance.saturating_sub(pinned_non_slab) / SLAB * SLAB).max(slab_floor)
 }
 
 fn weighted_tenants(daemon: &Daemon) -> Vec<(u64, u64)> {
