@@ -286,34 +286,84 @@ struct TightMemoryCgroup {
     leaf: PathBuf,
 }
 
+/// Outcome of attempting to enter a tight cgroup v2 `memory.high` leaf.
+enum CgroupSetup {
+    /// Entered the leaf cgroup; the caller must assert direct-reclaim events (`high > 0`).
+    Entered(TightMemoryCgroup),
+    /// Host lacks writable unified cgroup v2 with the `memory` controller.
+    Unsupported(String),
+}
+
 impl TightMemoryCgroup {
-    fn enter(memory_high_bytes: u64) -> Result<Self, String> {
+    fn enter(memory_high_bytes: u64) -> Result<CgroupSetup, String> {
+        let root = Path::new("/sys/fs/cgroup");
+        if !root.join("cgroup.controllers").exists() {
+            return Ok(CgroupSetup::Unsupported(
+                "/sys/fs/cgroup/cgroup.controllers absent (not unified cgroup v2)".into(),
+            ));
+        }
+        let root_controllers = std::fs::read_to_string(root.join("cgroup.controllers"))
+            .map_err(|e| format!("reading {}/cgroup.controllers: {e}", root.display()))?;
+        if !root_controllers.split_whitespace().any(|c| c == "memory") {
+            return Ok(CgroupSetup::Unsupported(format!(
+                "kernel cgroup v2 lacks memory controller ({root_controllers:?})"
+            )));
+        }
         let cgroups = std::fs::read_to_string("/proc/self/cgroup")
             .map_err(|e| format!("reading /proc/self/cgroup: {e}"))?;
-        let rel = cgroups
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))
-            .ok_or_else(|| format!("not on unified cgroup v2: {cgroups:?}"))?;
-        let current = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
-        let parent = current
-            .parent()
-            .ok_or_else(|| format!("current cgroup {} has no parent", current.display()))?;
-        let subtree = std::fs::read_to_string(parent.join("cgroup.subtree_control"))
-            .map_err(|e| format!("reading {}/cgroup.subtree_control: {e}", parent.display()))?;
+        let Some(rel) = cgroups.lines().find_map(|line| line.strip_prefix("0::")) else {
+            return Ok(CgroupSetup::Unsupported(format!(
+                "process not on unified cgroup v2 ({cgroups:?})"
+            )));
+        };
+        let trimmed = rel.trim_start_matches('/');
+        let current = if trimmed.is_empty() { root.to_path_buf() } else { root.join(trimmed) };
+        // When running directly in the cgroup v2 root (`0::/`), create a child directly under
+        // `/sys/fs/cgroup` (the root cgroup is exempt from the no-internal-processes rule).
+        // Otherwise create a sibling leaf under `current`'s parent.
+        let parent = if current == root {
+            root
+        } else {
+            current
+                .parent()
+                .ok_or_else(|| format!("current cgroup {} has no parent", current.display()))?
+        };
+        let subtree_path = parent.join("cgroup.subtree_control");
+        let subtree = std::fs::read_to_string(&subtree_path)
+            .map_err(|e| format!("reading {}: {e}", subtree_path.display()))?;
         if !subtree.split_whitespace().any(|c| c == "memory") {
-            let _ = std::fs::write(parent.join("cgroup.subtree_control"), "+memory");
-            let updated =
-                std::fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap_or_default();
+            if let Err(err) = std::fs::write(&subtree_path, "+memory") {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EROFS | libc::EACCES | libc::EPERM | libc::EBUSY)
+                ) {
+                    return Ok(CgroupSetup::Unsupported(format!(
+                        "cannot enable +memory in {}: {err}",
+                        subtree_path.display()
+                    )));
+                }
+                return Err(format!("enabling +memory in {}: {err}", subtree_path.display()));
+            }
+            let updated = std::fs::read_to_string(&subtree_path)
+                .map_err(|e| format!("re-reading {}: {e}", subtree_path.display()))?;
             if !updated.split_whitespace().any(|c| c == "memory") {
                 return Err(format!(
-                    "memory controller not enabled in {}/cgroup.subtree_control ({updated:?})",
-                    parent.display()
+                    "memory controller still absent in {} after +memory ({updated:?})",
+                    subtree_path.display()
                 ));
             }
         }
         let leaf = parent.join(format!("cladefs-fuse-reclaim-{}", std::process::id()));
         let _ = std::fs::remove_dir(&leaf);
-        std::fs::create_dir(&leaf).map_err(|e| format!("mkdir {}: {e}", leaf.display()))?;
+        if let Err(err) = std::fs::create_dir(&leaf) {
+            if matches!(err.raw_os_error(), Some(libc::EROFS | libc::EACCES | libc::EPERM)) {
+                return Ok(CgroupSetup::Unsupported(format!(
+                    "cgroupfs {} is not writable: {err}",
+                    parent.display()
+                )));
+            }
+            return Err(format!("mkdir {}: {err}", leaf.display()));
+        }
         if let Err(err) = std::fs::write(leaf.join("memory.high"), memory_high_bytes.to_string())
             .and_then(|()| {
                 std::fs::write(leaf.join("cgroup.procs"), std::process::id().to_string())
@@ -322,7 +372,7 @@ impl TightMemoryCgroup {
             let _ = std::fs::remove_dir(&leaf);
             return Err(format!("configuring {}: {err}", leaf.display()));
         }
-        Ok(Self { parent_procs: current.join("cgroup.procs"), leaf })
+        Ok(CgroupSetup::Entered(Self { parent_procs: current.join("cgroup.procs"), leaf }))
     }
 
     fn high_events(&self) -> u64 {
@@ -362,9 +412,12 @@ fn xfs_loop_heavy_writeback_does_not_deadlock_fuse_workers() {
 
     // Set a 64 MiB cgroup v2 `memory.high` threshold while writing 128 MiB of dirty XFS page-cache
     // data so kernel direct reclaim and throttling fire without OOM-killing the in-process daemon.
-    let cgroup = match TightMemoryCgroup::enter(64 << 20) {
-        Ok(cg) => Some(cg),
-        Err(why) => {
+    // Fail hard on broken cgroup setup rather than silently skipping the reclaim assertion.
+    let cgroup = match TightMemoryCgroup::enter(64 << 20)
+        .expect("failed to configure tight cgroup v2 memory.high")
+    {
+        CgroupSetup::Entered(cg) => Some(cg),
+        CgroupSetup::Unsupported(why) => {
             eprintln!("fuse writeback test: running without cgroup v2 memory.high ({why})");
             None
         }

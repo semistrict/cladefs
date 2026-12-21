@@ -139,10 +139,18 @@ fn file_attr(daemon: &Daemon, attr: Attr) -> FileAttr {
 }
 
 impl Files {
+    /// Upgrades the daemon handle and activates `PR_SET_IO_FLUSHER` on the calling FUSE worker
+    /// thread so every daemon callback (including `release` and `releasedir`, which commit via
+    /// `Disk::shut`) is protected against kernel memory-reclaim recursion.
+    fn daemon(&self) -> Option<Arc<Daemon>> {
+        let daemon = self.daemon.upgrade()?;
+        ensure_io_flusher(&daemon);
+        Some(daemon)
+    }
+
     /// Runs `serve` with the daemon, or fails `EIO` if it is gone.
     fn with<T>(&self, serve: impl FnOnce(&Arc<Daemon>) -> Result<T, Errno>) -> Result<T, Errno> {
-        let daemon = self.daemon.upgrade().ok_or(Errno::EIO)?;
-        ensure_io_flusher(&daemon);
+        let daemon = self.daemon().ok_or(Errno::EIO)?;
         serve(&daemon)
     }
 }
@@ -293,7 +301,7 @@ impl Filesystem for Files {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        if let Some(daemon) = self.daemon.upgrade() {
+        if let Some(daemon) = self.daemon() {
             super::release(&daemon, fh.0);
         }
         // FUSE reply.ok sends success and returns no Result.
@@ -345,7 +353,7 @@ impl Filesystem for Files {
         _flags: OpenFlags,
         reply: ReplyEmpty,
     ) {
-        if let Some(daemon) = self.daemon.upgrade() {
+        if let Some(daemon) = self.daemon() {
             super::release(&daemon, fh.0);
         }
         // FUSE reply.ok sends success and returns no Result.

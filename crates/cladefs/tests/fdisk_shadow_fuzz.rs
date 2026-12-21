@@ -2773,8 +2773,28 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
     let gremlin_stats = Arc::new(GremlinStats::default());
     let shadow = Arc::new(ShadowDisk::new(INITIAL_DISK_SIZE));
 
+    // Pre-seed the first 2 MiB with non-zero committed data and reattach on a fresh cold daemon so
+    // those offsets start as UFFD-registered `Entry::Lazy` (never anonymous `Entry::Zeros`).
+    const SEED_BYTES: usize = 2 << 20;
+    let seed_daemon = TestDaemon::start_cold(root.path(), "gremlin-seed");
+    let disk_cell = seed_daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
+    let seed_dir = root.path().join("sess-gremlin-seed");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    let seed_session = AttachedSession::attach(&seed_daemon, disk_cell, 4 << 20, &seed_dir, None);
+    let mut seed_buf = vec![0u8; SEED_BYTES];
+    for (i, b) in seed_buf.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(31) ^ (i >> 8) ^ 0xa5) as u8).max(1);
+    }
+    shadow.write_live(seed_session.peer.pmem_base(), 0, &seed_buf);
+    shadow
+        .commit_full(|| seed_session.stream.lock().unwrap().commit_full(true))
+        .expect("initial MM gremlin seed commit failed");
+    seed_session.detach_and_verify(&seed_daemon, disk_cell);
+    drop(seed_daemon);
+
     let daemon = TestDaemon::start_cold(root.path(), "gremlin-a");
-    let disk_cell = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
+    let taken = daemon.create_cell(disk_cell.id, INITIAL_DISK_SIZE, CellKind::Disk, Some(2));
+    assert_eq!(taken, disk_cell);
     let sess_dir = root.path().join("sess-gremlin");
     std::fs::create_dir_all(&sess_dir).unwrap();
     // Tight 1 MiB reclaim budget forces constant compare-then-drop reclaim alongside MM disturbances.
@@ -2784,6 +2804,50 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
     let pmem_base = session.peer.pmem_base();
     let ps = shadow.ps;
     let ps_usize = ps as usize;
+
+    // Controlled pre-phase witness: call `MADV_POPULATE_READ` on a known seeded `Entry::Lazy` range
+    // before any worker starts, proving the kernel faults through `userfaultfd` (triggering a real
+    // `ToVmm::Map` + non-zero page install) rather than populating unregistered `Entry::Zeros`.
+    const PROBE_PAGES: usize = 16;
+    let probe_len = PROBE_PAGES * ps_usize;
+    let mut probe_before = vec![0u8; PROBE_PAGES];
+    let mut probe_after = vec![0u8; PROBE_PAGES];
+    let maps_before = session.peer.maps_applied.load(Ordering::Relaxed);
+    // SAFETY: `[pmem_base, pmem_base + probe_len)` is page-aligned inside `WINDOW_LEN`.
+    let before_rc = unsafe {
+        libc::mincore(pmem_base as *mut libc::c_void, probe_len, probe_before.as_mut_ptr())
+    };
+    assert_eq!(before_rc, 0, "controlled pre-phase mincore(before) failed");
+    assert!(
+        probe_before.iter().any(|&b| (b & 1) == 0),
+        "expected cold-attached seeded Entry::Lazy range to start non-resident"
+    );
+    // SAFETY: Same live page-aligned range inside `WINDOW_LEN`.
+    let pop_rc =
+        unsafe { libc::madvise(pmem_base as *mut libc::c_void, probe_len, MADV_POPULATE_READ) };
+    assert_eq!(
+        pop_rc,
+        0,
+        "controlled MADV_POPULATE_READ on UFFD-registered Entry::Lazy range failed: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: Same live page-aligned range inside `WINDOW_LEN`.
+    let after_rc = unsafe {
+        libc::mincore(pmem_base as *mut libc::c_void, probe_len, probe_after.as_mut_ptr())
+    };
+    assert_eq!(after_rc, 0, "controlled pre-phase mincore(after) failed");
+    let probe_populated = probe_before
+        .iter()
+        .zip(&probe_after)
+        .filter(|&(&b, &a)| (b & 1) == 0 && (a & 1) == 1)
+        .count();
+    let maps_after = session.peer.maps_applied.load(Ordering::Relaxed);
+    assert!(
+        probe_populated > 0 && maps_after > maps_before,
+        "controlled MADV_POPULATE_READ did not fault through userfaultfd \
+         (probe_populated={probe_populated}, maps_before={maps_before}, maps_after={maps_after})"
+    );
+    shadow.read_and_verify_live(pmem_base, 0, probe_len as u64, "mm-gremlin-uffd-probe");
     let has_swap = host_has_active_swap();
     let pagemap = File::open("/proc/self/pagemap").ok();
     let has_pagemap = pagemap.is_some();
@@ -2972,7 +3036,7 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
     drop(daemon);
 
     let cold = TestDaemon::start_cold(root.path(), "gremlin-cold");
-    let taken = cold.create_cell(disk_cell.id, shadow.size(), CellKind::Disk, Some(2));
+    let taken = cold.create_cell(disk_cell.id, shadow.size(), CellKind::Disk, Some(3));
     assert_eq!(taken, disk_cell);
     let cold_dir = root.path().join("sess-gremlin-cold");
     std::fs::create_dir_all(&cold_dir).unwrap();

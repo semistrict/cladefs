@@ -359,9 +359,59 @@ def is_protected(pos, width, prot):
     return any(not (end <= a or pos >= b) for a, b in prot)
 
 
+# Leaf record and internal key sizes for XFS v5 btree blocks (`fs/xfs/libxfs/xfs_format.h`).
+SHORT_BTREE_LAYOUT = {
+    b"AB3B": (8, 8),   # xfs_alloc_rec_t / xfs_alloc_key_t
+    b"AB3C": (8, 8),
+    b"IAB3": (16, 4),  # xfs_inobt_rec_t / xfs_inobt_key_t
+    b"FIB3": (16, 4),
+    b"RMB3": (24, 20), # xfs_rmap_rec_t / xfs_rmap_key_t
+    b"R3FC": (12, 4),  # xfs_refcount_rec_t / xfs_refcount_key_t
+}
+
+
+def live_ranges_for(kind, buf):
+    """Returns byte ranges containing live XFS v5 structural fields (never trailing slack)."""
+    blen = len(buf)
+    if kind == b"XFSB":
+        return [(0x04, min(blen, 0x108))]
+    if kind == b"XAGF":
+        return [(0x04, min(blen, 0xE0))]
+    if kind == b"XAGI":
+        return [(0x04, min(blen, 0x140))]
+    if kind == b"XAFL":
+        # Header (seqno, lsn) plus the first 8 freelist block numbers.
+        return [(0x04, min(blen, 0x44))]
+    if kind == b"INv3":
+        # v3 inode core (0x08..0xB0) and the start of its data fork (0xB0..0x100).
+        return [(0x08, min(blen, 0x100))]
+    if kind in SHORT_BTREE_LAYOUT:
+        level, numrecs = struct.unpack_from(">HH", buf, 0x04)
+        rec_size, key_size = SHORT_BTREE_LAYOUT[kind]
+        ranges = [(0x04, 0x34)]
+        if numrecs > 0:
+            elem = rec_size if level == 0 else key_size
+            active_end = min(blen, 0x38 + numrecs * elem)
+            if active_end > 0x38:
+                ranges.append((0x38, active_end))
+        return ranges
+    if kind == b"BMA3":
+        level, numrecs = struct.unpack_from(">HH", buf, 0x04)
+        ranges = [(0x04, 0x48)]
+        if numrecs > 0:
+            elem = 16 if level == 0 else 8
+            active_end = min(blen, 0x48 + numrecs * elem)
+            if active_end > 0x48:
+                ranges.append((0x48, active_end))
+        return ranges
+    if kind in (b"XDB3", b"XDD3", b"XDF3"):
+        return [(0x08, min(blen, 0x100))]
+    return [(0x04, min(blen, 0x100))]
+
+
 with open(path, "r+b") as f:
     if case_id % 2 == 1:
-        # CRC-valid structural corruption: mutate fields inside a CRC-verified XFS v5 metadata
+        # CRC-valid structural corruption: mutate live fields inside a CRC-verified XFS v5 metadata
         # object and recompute its CRC32C so the corruption bypasses the CRC verifier.
         candidates = discover_crc_verified(f)
         if not candidates:
@@ -374,22 +424,29 @@ with open(path, "r+b") as f:
         chosen_kind = kinds[(case_id // 2) % len(kinds)]
         off, blen, crc_off, prot, _ = rng.choice(by_kind[chosen_kind])
         f.seek(off)
-        buf = bytearray(f.read(blen))
-        # Mutate 1..4 structural fields with extreme big-endian values or bit flips.
+        orig = f.read(blen)
+        buf = bytearray(orig)
+        # Collect every 4-byte-aligned live structural word not covered by magic/UUID/CRC.
+        positions = []
+        for lo, hi in live_ranges_for(chosen_kind, buf):
+            start = (lo + 3) & ~3
+            for pos in range(start, hi - 3, 4):
+                if not is_protected(pos, 4, prot):
+                    positions.append(pos)
+        if not positions:
+            raise SystemExit(f"no live unprotected fields found in {chosen_kind!r}")
+        # Mutate 1..4 distinct live structural words, guaranteeing an actual byte change each time.
         extremes = [0, 1, 2, 0xFFFF, 0x7FFFFFFF, 0xFFFFFFFF]
         mutated = 0
-        for _ in range(rng.randint(1, 4)):
-            for _attempt in range(32):
-                pos = rng.randrange(4, blen - 4) & ~3
-                if not is_protected(pos, 4, prot):
-                    if rng.random() < 0.6:
-                        struct.pack_into(">I", buf, pos, rng.choice(extremes))
-                    else:
-                        buf[pos + rng.randrange(4)] ^= 1 << rng.randrange(8)
-                    mutated += 1
-                    break
-        if mutated == 0:
-            raise SystemExit(f"failed to mutate any unprotected field in {chosen_kind!r}")
+        for pos in rng.sample(positions, min(len(positions), rng.randint(1, 4))):
+            before = bytes(buf[pos:pos + 4])
+            if rng.random() < 0.6:
+                struct.pack_into(">I", buf, pos, rng.choice(extremes))
+            if bytes(buf[pos:pos + 4]) == before:
+                buf[pos + rng.randrange(4)] ^= 1 << rng.randrange(8)
+            mutated += 1
+        if mutated == 0 or bytes(buf) == orig:
+            raise SystemExit(f"failed to mutate any live unprotected field in {chosen_kind!r}")
         new_crc = xfs_crc32c(buf, crc_off)
         struct.pack_into("<I", buf, crc_off, new_crc)
         f.seek(off)
