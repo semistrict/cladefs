@@ -292,6 +292,15 @@ impl Tree {
         }
     }
 
+    /// Trims excess cached nodes without populating `self.node_pool` (used by [`CommittedTree`],
+    /// which never runs `Pages::rebuild` and therefore does not consume `node_pool`).
+    pub(super) fn trim_discarding(&mut self) {
+        if self.nodes.len() > self.max_nodes {
+            let mut dropped = Vec::new();
+            self.trim_keeping_with(&BTreeSet::new(), Some(&mut dropped));
+        }
+    }
+
     fn trim_keeping_with(
         &mut self,
         keep: &BTreeSet<Place>,
@@ -885,10 +894,9 @@ impl CommittedTree {
 
     pub(crate) fn set_max_nodes(&mut self, max_nodes: usize) {
         self.tree.max_nodes = max_nodes;
-        let pool_cap = max_nodes.min(MAX_NODE_POOL);
-        self.tree.node_pool.truncate(pool_cap);
-        self.tree.node_pool.shrink_to(pool_cap);
-        self.tree.trim();
+        self.tree.node_pool.clear();
+        self.tree.node_pool.shrink_to_fit();
+        self.tree.trim_discarding();
         self.tree.nodes.shrink_to(max_nodes);
     }
 
@@ -931,7 +939,7 @@ impl CommittedTree {
             }
         }
         if inserted {
-            self.tree.trim();
+            self.tree.trim_discarding();
             self.merge_gen = self.merge_gen.wrapping_add(1);
         }
     }
@@ -940,14 +948,43 @@ impl CommittedTree {
         self.journal = overlay;
     }
 
+    /// Absorbs any cached nodes from `pages.tree` (when both reference the same committed tree
+    /// root), trims `self.tree` to `max_nodes`, and either clears `pages.tree.nodes` (unmapped
+    /// devices, leaving `self.tree` as the sole cache at rest) or prunes `pages.tree.nodes` to
+    /// keys retained in `self.tree`. Returns evicted nodes so `Pages::recycle_nodes` can refill
+    /// `node_pool` after releasing the committed lock.
+    pub(crate) fn absorb_and_prune_pages(
+        &mut self,
+        pages: &mut Pages,
+        clear_pages: bool,
+    ) -> RetiredNodes {
+        let mut retired = Vec::new();
+        if pages.tree.top == self.tree.top && pages.tree.counts == self.tree.counts {
+            let now = self.tree.next_tick();
+            for (&place, (_, node)) in &pages.tree.nodes {
+                if self.tree.has(place) && !self.tree.nodes.contains_key(&place) {
+                    self.tree.nodes.insert(place, (now, Arc::clone(node)));
+                }
+            }
+            self.tree.trim_collecting(&mut retired);
+        }
+        if clear_pages {
+            pages.tree.nodes.clear();
+        } else {
+            pages.tree.nodes.retain(|place, _| self.tree.nodes.contains_key(place));
+        }
+        RetiredNodes(retired)
+    }
+
     /// Applies `delta` from `Pages::apply` onto the committed view, absorbs any newly loaded nodes
-    /// from `pages.tree` so both stay bounded by a single `max_nodes` budget (sharing identical
-    /// `Arc<Node>` entries), and returns replaced/evicted nodes so the caller can recycle their
-    /// 4 KiB buffers back into `pages.tree.node_pool` once the committed lock is released.
+    /// from `pages.tree` so both stay bounded by a single `max_nodes` budget, and returns
+    /// replaced/evicted nodes so the caller can recycle their 4 KiB buffers back into
+    /// `pages.tree.node_pool` once the committed lock is released.
     pub(crate) fn apply_tree_delta(
         &mut self,
         pages: &mut Pages,
         delta: &TreeDelta,
+        clear_pages: bool,
     ) -> RetiredNodes {
         let counts = &pages.tree.counts;
         let n = counts[0];
@@ -982,14 +1019,22 @@ impl CommittedTree {
             }
         }
         self.tree.trim_collecting(&mut retired);
-        pages.tree.nodes.retain(|place, _| self.tree.nodes.contains_key(place));
+        if clear_pages {
+            pages.tree.nodes.clear();
+        } else {
+            pages.tree.nodes.retain(|place, _| self.tree.nodes.contains_key(place));
+        }
         self.journal = Arc::clone(&pages.journal.overlay);
         RetiredNodes(retired)
     }
 
     /// Replaces the committed view from `pages` (when sealing a `stage()` batch), keeping both
     /// caches unified under one `max_nodes` budget and returning replaced nodes for recycling.
-    pub(crate) fn replace_from_pages(&mut self, pages: &mut Pages) -> RetiredNodes {
+    pub(crate) fn replace_from_pages(
+        &mut self,
+        pages: &mut Pages,
+        clear_pages: bool,
+    ) -> RetiredNodes {
         let mut retired: Vec<Arc<Node>> =
             self.tree.nodes.drain().map(|(_, (_, node))| node).collect();
         self.tree.top = pages.tree.top;
@@ -999,7 +1044,11 @@ impl CommittedTree {
             self.tree.nodes.insert(place, (now, Arc::clone(node)));
         }
         self.tree.trim_collecting(&mut retired);
-        pages.tree.nodes.retain(|place, _| self.tree.nodes.contains_key(place));
+        if clear_pages {
+            pages.tree.nodes.clear();
+        } else {
+            pages.tree.nodes.retain(|place, _| self.tree.nodes.contains_key(place));
+        }
         self.journal = Arc::clone(&pages.journal.overlay);
         RetiredNodes(retired)
     }

@@ -1014,6 +1014,7 @@ impl Pages {
         offset: u64,
         buf: &mut [u8],
         epoch: u64,
+        committed_view: Option<&mut CommittedTree>,
     ) -> UnlockedReadPlan {
         let end = offset.saturating_add(buf.len() as u64).min(self.size).max(offset);
         let total_len = (end - offset) as usize;
@@ -1055,9 +1056,16 @@ impl Pages {
             return UnlockedReadPlan { total_len, unresolved, runs: None };
         }
         let span = unresolved[0].index..unresolved[unresolved.len() - 1].index + 1;
-        let runs = match self.try_runs_cached(span.clone()) {
-            Some(runs) => Ok(runs),
-            None => Err(self.snapshot_tree_for(span, epoch)),
+        let runs = if let Some(view) = committed_view {
+            match view.try_runs_cached(span.clone()) {
+                Some(runs) => Ok(runs),
+                None => Err(view.snapshot_tree_for(span, epoch)),
+            }
+        } else {
+            match self.try_runs_cached(span.clone()) {
+                Some(runs) => Ok(runs),
+                None => Err(self.snapshot_tree_for(span, epoch)),
+            }
         };
         UnlockedReadPlan { total_len, unresolved, runs: Some(runs) }
     }
