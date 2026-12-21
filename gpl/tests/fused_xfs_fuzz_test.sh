@@ -293,7 +293,7 @@ def xfs_crc32c(data: bytes, crc_off: int) -> int:
 # reach deeper XFS structural verifiers, btree walkers, and reflink/inode code.
 V5_SECTOR_HEADERS = {
     b"XFSB": (512, 0xE0, [(0, 4), (0x20, 0x30), (0xE0, 0xE4), (0xF8, 0x108)]),
-    b"XAGF": (512, 0xD8, [(0, 4), (0x40, 0x60), (0xD8, 0xDC)]),
+    b"XAGF": (512, 0xD8, [(0, 4), (0x40, 0x50), (0xD8, 0xDC)]),
     b"XAGI": (512, 0x138, [(0, 4), (0x128, 0x138), (0x138, 0x13C)]),
     b"XAFL": (512, 0x20, [(0, 4), (0x08, 0x18), (0x20, 0x24)]),
 }
@@ -371,20 +371,29 @@ SHORT_BTREE_LAYOUT = {
 
 
 def live_ranges_for(kind, buf):
-    """Returns byte ranges containing live XFS v5 structural fields (never trailing slack)."""
+    """Returns byte ranges containing only active XFS v5 structural fields (never spare/slack)."""
     blen = len(buf)
     if kind == b"XFSB":
-        return [(0x04, min(blen, 0x108))]
+        # Active superblock fields (excluding sb_uuid/sb_meta_uuid/sb_crc and trailing pad).
+        return [(0x04, min(blen, 0xE0)), (0xE4, min(blen, 0xF8))]
     if kind == b"XAGF":
-        return [(0x04, min(blen, 0xE0))]
+        # Active AGF fields only: core counters/roots/levels (0x04..0x40), rmap/refcount fields
+        # (0x50..0x60), and agf_lsn (0xD0..0xD8). Excludes agf_spare64 (0x60..0xD0) and agf_spare2.
+        return [(0x04, 0x40), (0x50, 0x60), (0xD0, 0xD8)]
     if kind == b"XAGI":
-        return [(0x04, min(blen, 0x140))]
+        # Active AGI header fields (0x04..0x28) and agi_lsn/free_root/free_level (0x140..0x150),
+        # excluding agi_pad32 (0x13C..0x140) and empty unlinked hash buckets.
+        return [(0x04, 0x28), (0x140, min(blen, 0x150))]
     if kind == b"XAFL":
-        # Header (seqno, lsn) plus the first 8 freelist block numbers.
-        return [(0x04, min(blen, 0x44))]
+        # Active AGFL header (seqno, lsn) plus only populated (non-NULLAGBLOCK) freelist slots.
+        ranges = [(0x04, 0x08), (0x18, 0x20)]
+        for pos in range(0x24, min(blen, 0x64), 4):
+            if struct.unpack_from(">I", buf, pos)[0] != 0xFFFFFFFF:
+                ranges.append((pos, pos + 4))
+        return ranges
     if kind == b"INv3":
-        # v3 inode core (0x08..0xB0) and the start of its data fork (0xB0..0x100).
-        return [(0x08, min(blen, 0x100))]
+        # Active v3 inode core fields (0x08..0x94), excluding di_pad2 (0x94..0xA0) and empty fork.
+        return [(0x08, 0x94)]
     if kind in SHORT_BTREE_LAYOUT:
         level, numrecs = struct.unpack_from(">HH", buf, 0x04)
         rec_size, key_size = SHORT_BTREE_LAYOUT[kind]
@@ -397,7 +406,7 @@ def live_ranges_for(kind, buf):
         return ranges
     if kind == b"BMA3":
         level, numrecs = struct.unpack_from(">HH", buf, 0x04)
-        ranges = [(0x04, 0x48)]
+        ranges = [(0x04, 0x40)]
         if numrecs > 0:
             elem = 16 if level == 0 else 8
             active_end = min(blen, 0x48 + numrecs * elem)
@@ -405,8 +414,9 @@ def live_ranges_for(kind, buf):
                 ranges.append((0x48, active_end))
         return ranges
     if kind in (b"XDB3", b"XDD3", b"XDF3"):
-        return [(0x08, min(blen, 0x100))]
-    return [(0x04, min(blen, 0x100))]
+        # Active dir3/free header fields (blkno, lsn, owner, bestfree/free header).
+        return [(0x08, 0x40)]
+    return [(0x04, min(blen, 0x40))]
 
 
 with open(path, "r+b") as f:
