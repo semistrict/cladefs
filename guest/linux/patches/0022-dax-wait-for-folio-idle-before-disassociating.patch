@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Upstream: not yet sent (board 19256); drop once upstream and in the base kernel.
+fs/dax: wait for folio idle before disassociating on CoW or stale replace
+
+After commit 38607c62b34b ("fs/dax: properly refcount fs dax pages"),
+FS-DAX page table mappings take a reference on the mapped folio via
+folio_get() and drop it on unmap via tlb_remove_page_size() /
+tlb_finish_mmu() -> folios_put_refs() -> free_zone_device_folio(), which
+calls wake_up_var(&folio->page) when the refcount reaches zero.
+
+When dax_downgrade_pmd_entry() or dax_insert_entry() replaces an existing
+real DAX entry on a CoW write fault (or a stale shared read fault), it
+calls unmap_mapping_pages() and then dax_disassociate_entry() ->
+dax_folio_put().  However, unmap_mapping_pages() returning does not
+guarantee folio_ref_count(folio) == 0:
+
+- A concurrent madvise(MADV_DONTNEED) or munmap() may already have cleared
+  the PMD/PTE under ptl and queued &folio->page in its mmu_gather batch,
+  deferring folios_put_refs() until tlb_finish_mmu() (after TLB shootdown
+  IPIs).  unmap_mapping_pages() sees pmd_none/pte_none and returns
+  immediately while the other thread still holds a reference.
+- A concurrent lockless get_user_pages_fast() may still be dropping a
+  speculative reference after observing the cleared page table entry.
+- A GUP holder (such as vmsplice or O_DIRECT) may actively pin the folio.
+
+If dax_folio_put() runs on the last XArray association of a compound PMD
+folio while folio_ref_count(folio) > 0, it resets the folio order and
+clears PageHead and compound_head on all 512 pages while live references
+remain, tripping WARN_ON_ONCE(folio_ref_count(new_folio)) in
+dax_folio_put() and corrupting refcounts when a tail-page holder later
+calls put_page() or a subsequent fault re-associates subpages.
+
+Add dax_unmap_entry_wait_idle() and call it from both
+dax_downgrade_pmd_entry() and dax_fault_iter() (before dax_insert_entry()
+when replacing a real entry on CoW or stale shared faults).  After
+unmap_mapping_pages(), while the caller holds the DAX entry lock so no
+new mappings can be installed in this address_space, if no other inode
+holds a share on the folio (mapping != NULL || share <= 1) and
+!dax_page_is_idle(&folio->page), wait killably on &folio->page via
+wait_var_event_killable() until folio_ref_count() drops to zero, another
+inode shares the folio (which now wakes &folio->page in
+dax_associate_entry()), or the DAX device dies.  Release dax_read_lock()
+across the sleep so waiting on a GUP pin cannot extend a dax_srcu grace
+period, and re-check dax_alive() under dax_read_lock() inside the wait
+predicate and after waking.
+
+Fixes: 38607c62b34b ("fs/dax: properly refcount fs dax pages")
+Signed-off-by: Ramon Nogueira <ramon@echophase.com>
+
+diff --git a/fs/dax.c b/fs/dax.c
+index 7756309..2901afe 100644
+--- a/fs/dax.c
++++ b/fs/dax.c
+@@ -350,7 +350,22 @@ static unsigned long dax_entry_size(void *entry)
+  */
+ static inline bool dax_folio_is_shared(struct folio *folio)
+ {
+-	return !folio->mapping && folio->share;
++	return !READ_ONCE(folio->mapping) && READ_ONCE(folio->share);
++}
++
++/*
++ * Return true if another address_space still holds an association on @folio
++ * (share > 1), so our dax_folio_put() will only decrement folio->share and
++ * leave the compound folio intact.  Pairs with dax_folio_make_shared()'s
++ * store ordering so a non-shared folio->index > 1 cannot be misread as
++ * share > 1.
++ */
++static inline bool dax_folio_is_shared_other(struct folio *folio)
++{
++	if (READ_ONCE(folio->mapping))
++		return false;
++	smp_rmb();
++	return READ_ONCE(folio->share) > 1;
+ }
+ 
+ /*
+@@ -366,16 +381,19 @@ static inline bool dax_folio_is_shared(struct folio *folio)
+ static void dax_folio_make_shared(struct folio *folio)
+ {
+ 	/*
+-	 * folio is not currently shared so mark it as shared by clearing
+-	 * folio->mapping.
++	 * folio has previously been mapped into one address space so set the
++	 * share count before clearing folio->mapping, so a concurrent reader
++	 * of dax_folio_is_shared_other() cannot see mapping == NULL with the
++	 * old folio->index still in the union word.
+ 	 */
+-	folio->mapping = NULL;
++	WRITE_ONCE(folio->share, 1);
++	smp_wmb();
+ 
+ 	/*
+-	 * folio has previously been mapped into one address space so set the
+-	 * share count.
++	 * folio is not currently shared so mark it as shared by clearing
++	 * folio->mapping.
+ 	 */
+-	folio->share = 1;
++	WRITE_ONCE(folio->mapping, NULL);
+ }
+ 
+ static inline unsigned long dax_folio_put(struct folio *folio)
+@@ -383,16 +401,18 @@ static inline unsigned long dax_folio_put(struct folio *folio)
+ 	unsigned long ref;
+ 	int order, i;
+ 
+-	if (!dax_folio_is_shared(folio))
++	if (!dax_folio_is_shared(folio)) {
+ 		ref = 0;
+-	else
+-		ref = --folio->share;
++	} else {
++		ref = READ_ONCE(folio->share) - 1;
++		WRITE_ONCE(folio->share, ref);
++	}
+ 
+ 	if (ref)
+ 		return ref;
+ 
+-	folio->mapping = NULL;
+-	folio->share = 0;
++	WRITE_ONCE(folio->mapping, NULL);
++	WRITE_ONCE(folio->share, 0);
+ 	order = folio_order(folio);
+ 	if (!order)
+ 		return 0;
+@@ -457,7 +477,9 @@ static void dax_associate_entry(void *entry, struct address_space *mapping,
+ 
+ 		WARN_ON_ONCE(!folio->share);
+ 		WARN_ON_ONCE(dax_entry_order(entry) != folio_order(folio));
+-		folio->share++;
++		WRITE_ONCE(folio->share, READ_ONCE(folio->share) + 1);
++		smp_mb();
++		wake_up_var(&folio->page);
+ 	} else {
+ 		WARN_ON_ONCE(folio->mapping);
+ 		dax_folio_init(entry);
+@@ -762,6 +784,78 @@ static bool dax_entry_has_hwpoison(void *entry)
+ 	return false;
+ }
+ 
++static bool dax_folio_idle_or_shared_or_dead(struct dax_device *dax_dev,
++					     struct folio *folio)
++{
++	bool done;
++	int id;
++
++	id = dax_read_lock();
++	done = !dax_alive(dax_dev) || dax_page_is_idle(&folio->page) ||
++	       dax_folio_is_shared_other(folio);
++	dax_read_unlock(id);
++	return done;
++}
++
++/*
++ * Unmap all mappings of @entry in @mapping and wait for any remaining folio
++ * references to drain before the caller disassociates @entry.
++ *
++ * unmap_mapping_pages() clears every present PTE/PMD in @mapping, and the
++ * caller holds the DAX entry lock so no new mappings can be established in
++ * @mapping.  However, a concurrent madvise(MADV_DONTNEED) / munmap() that
++ * already cleared the page table entry under ptl may still hold a folio
++ * reference in its mmu_gather batch until tlb_finish_mmu(), a lockless
++ * get_user_pages_fast() may still be dropping a speculative reference, or a
++ * GUP holder (such as vmsplice or O_DIRECT) may pin the folio.
++ *
++ * Waiting until folio_ref_count() drops to zero (unless another inode holds a
++ * share on the folio, in which case dax_folio_put() will only decrement
++ * folio->share and leave the compound folio intact) ensures dax_folio_put()
++ * never tears down a compound folio while references to it remain live.
++ */
++static int dax_unmap_entry_wait_idle(struct address_space *mapping,
++				     struct dax_device *dax_dev,
++				     unsigned long index, void *entry)
++{
++	struct folio *folio;
++	bool busy;
++	int id, err;
++
++	if (dax_is_pmd_entry(entry))
++		unmap_mapping_pages(mapping, index & ~PG_PMD_COLOUR,
++				    PG_PMD_NR, false);
++	else
++		unmap_mapping_pages(mapping, index, 1, false);
++
++	if (dax_is_zero_entry(entry) || dax_is_empty_entry(entry))
++		return 0;
++
++	id = dax_read_lock();
++	if (!dax_alive(dax_dev)) {
++		dax_read_unlock(id);
++		return -ENXIO;
++	}
++	folio = dax_to_folio(entry);
++	busy = !dax_folio_is_shared_other(folio) &&
++	       !dax_page_is_idle(&folio->page);
++	dax_read_unlock(id);
++
++	if (!busy)
++		return 0;
++
++	err = wait_var_event_killable(&folio->page,
++				      dax_folio_idle_or_shared_or_dead(dax_dev,
++								       folio));
++	if (err)
++		return err;
++
++	id = dax_read_lock();
++	err = dax_alive(dax_dev) ? 0 : -ENXIO;
++	dax_read_unlock(id);
++	return err;
++}
++
+ /*
+  * Downgrade an existing locked real PMD entry to a locked order-0 DAX_EMPTY
+  * entry at xas->xa_index before inserting a PTE CoW or stale shared entry,
+@@ -779,8 +873,8 @@ static bool dax_entry_has_hwpoison(void *entry)
+  * dax_is_conflict() instead of livelocking.
+  *
+  * On success, updates *@entryp to the locked order-0 DAX_EMPTY entry and
+- * returns 0.  On failure (-ENOMEM or -ENXIO), leaves *@entryp as the
+- * original locked PMD entry.
++ * returns 0.  On failure (-ENOMEM, -ENXIO, or -ERESTARTSYS), leaves *@entryp
++ * as the original locked PMD entry.
+  */
+ static int dax_downgrade_pmd_entry(struct xa_state *xas,
+ 				   struct address_space *mapping,
+@@ -813,7 +907,11 @@ static int dax_downgrade_pmd_entry(struct xa_state *xas,
+ 			return -ENOMEM;
+ 	}
+ 
+-	unmap_mapping_pages(mapping, pmd_start, PG_PMD_NR, false);
++	err = dax_unmap_entry_wait_idle(mapping, dax_dev, index, entry);
++	if (err) {
++		xas_destroy(&rollback_xas);
++		return err;
++	}
+ 
+ 	id = dax_read_lock();
+ 	if (!dax_alive(dax_dev)) {
+@@ -2145,6 +2243,14 @@ static vm_fault_t dax_fault_iter(struct vm_fault *vmf,
+ 		if (err)
+ 			return dax_fault_return(err);
+ 		unmapped = true;
++	} else if ((cow || stale_shared) &&
++		   !dax_is_zero_entry(*entry) && !dax_is_empty_entry(*entry)) {
++		err = dax_unmap_entry_wait_idle(vmf->vma->vm_file->f_mapping,
++						iomap->dax_dev, xas->xa_index,
++						*entry);
++		if (err)
++			return dax_fault_return(err);
++		unmapped = true;
+ 	}
+ 
+ 	old_entry = *entry;

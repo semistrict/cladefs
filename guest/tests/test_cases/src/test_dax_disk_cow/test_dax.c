@@ -27,6 +27,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1269,6 +1270,196 @@ static int run_cow_pmd_pmd_contender_test(const char *dir)
 	return case_result("cow_pmd_pmd_contender", failed);
 }
 
+struct pipe_drain_ctx {
+	int rfd;
+	int wfd;
+	uint8_t exp_byte;
+	int delay_ms;
+	pthread_barrier_t *bar;
+	atomic_int *errors;
+};
+
+static void *pipe_drain_thread(void *arg)
+{
+	struct pipe_drain_ctx *ctx = arg;
+	struct timespec ts = {
+		.tv_sec = ctx->delay_ms / 1000,
+		.tv_nsec = (long)(ctx->delay_ms % 1000) * 1000000L,
+	};
+	uint8_t buf[PAGE_SZ];
+
+	pthread_barrier_wait(ctx->bar);
+	nanosleep(&ts, NULL);
+
+	size_t done = 0;
+	while (done < PAGE_SZ) {
+		ssize_t n = read(ctx->rfd, buf + done, PAGE_SZ - done);
+		if (n <= 0) {
+			atomic_fetch_add(ctx->errors, 1);
+			break;
+		}
+		done += (size_t)n;
+	}
+	if (done == PAGE_SZ) {
+		for (size_t i = 0; i < PAGE_SZ; i++) {
+			if (buf[i] != ctx->exp_byte) {
+				atomic_fetch_add(ctx->errors, 1);
+				break;
+			}
+		}
+	}
+	close(ctx->rfd);
+	close(ctx->wfd);
+	return NULL;
+}
+
+/*
+ * Deterministically hold a folio reference across unmap_mapping_pages() via
+ * vmsplice() (which pins the DAX folio in the pipe buffer via GUP until
+ * drained) while a CoW write fault either downgrades the PMD entry to PTE
+ * (full_pmd == 0 -> dax_downgrade_pmd_entry()) or replaces the PMD entry
+ * directly (full_pmd == 1 -> dax_insert_entry()).  Covers both head-page and
+ * tail-page pins so compound-folio teardown while refcount > 0 is caught
+ * immediately rather than relying on the narrow madvise() mmu_gather window.
+ */
+static int run_cow_pmd_pinned_test(const char *name, const char *dir,
+				   int full_pmd)
+{
+	const unsigned int pin_pages[] = { 0, 1 };
+	int failed = 0;
+
+	for (size_t i = 0; i < sizeof(pin_pages) / sizeof(pin_pages[0]) && !failed; i++) {
+		unsigned int pin_pg = pin_pages[i];
+		unsigned int cow_pg = full_pmd ? 0 : (pin_pg == 0 ? 7 : 0);
+		char p1[256], p2[256];
+		snprintf(p1, sizeof(p1), "%s/%s_%u_a", dir, name, pin_pg);
+		snprintf(p2, sizeof(p2), "%s/%s_%u_b", dir, name, pin_pg);
+
+		uint8_t salt = (uint8_t)((full_pmd ? 0xb4 : 0xa4) + i);
+		int fd1 = create_file(p1, PMD_SZ, salt);
+		int fd2 = clone_file(p2, fd1);
+
+		volatile uint8_t *v1 = mmap_pmd_aligned(fd1, PMD_SZ,
+							PROT_READ | PROT_WRITE);
+		volatile uint8_t b0 = v1[0];
+		(void)b0;
+		long pmd_kb = get_vma_rss_kb((void *)v1);
+		if (pmd_kb < 2048) {
+			printf("FAIL [%s]: pin_pg=%u expected PMD (2048 kB), got %ld kB\n",
+			       name, pin_pg, pmd_kb);
+			failed = 1;
+		}
+
+		int pfd[2];
+		if (pipe(pfd) < 0) {
+			perror("pipe pinned");
+			exit(1);
+		}
+		if (!failed) {
+			struct iovec iov = {
+				.iov_base = (void *)(v1 + (size_t)pin_pg * PAGE_SZ),
+				.iov_len = PAGE_SZ,
+			};
+			ssize_t vn = vmsplice(pfd[1], &iov, 1, 0);
+			if (vn != (ssize_t)PAGE_SZ) {
+				printf("FAIL [%s]: pin_pg=%u vmsplice=%zd errno=%d\n",
+				       name, pin_pg, vn, errno);
+				failed = 1;
+			}
+		}
+
+		volatile uint8_t *vc = NULL;
+		if (!failed && !full_pmd) {
+			vc = mmap(NULL, PAGE_SZ, PROT_READ | PROT_WRITE,
+				  MAP_SHARED, fd1, (off_t)cow_pg * PAGE_SZ);
+			if (vc == MAP_FAILED) {
+				perror("mmap pinned cow");
+				exit(1);
+			}
+		}
+
+		uint8_t new_val = (uint8_t)(expected_byte(cow_pg, salt) ^ 0xffU);
+		if (!failed) {
+			pthread_barrier_t bar;
+			pthread_barrier_init(&bar, NULL, 2);
+			atomic_int pipe_errs = 0;
+			struct pipe_drain_ctx pctx = {
+				.rfd = pfd[0],
+				.wfd = pfd[1],
+				.exp_byte = expected_byte(pin_pg, salt),
+				.delay_ms = 20,
+				.bar = &bar,
+				.errors = &pipe_errs,
+			};
+			pthread_t th;
+			if (pthread_create(&th, NULL, pipe_drain_thread, &pctx) != 0) {
+				perror("pthread_create pipe_drain");
+				exit(1);
+			}
+			pthread_barrier_wait(&bar);
+
+			volatile uint8_t *target = full_pmd ? &v1[0] : &vc[0];
+			if (safe_write_byte(target, new_val) < 0) {
+				printf("FAIL [%s]: pin_pg=%u SIGBUS on CoW write\n",
+				       name, pin_pg);
+				failed = 1;
+			}
+
+			pthread_join(th, NULL);
+			pthread_barrier_destroy(&bar);
+			if (atomic_load(&pipe_errs) > 0) {
+				printf("FAIL [%s]: pin_pg=%u pipe drain mismatch/error (%d)\n",
+				       name, pin_pg, atomic_load(&pipe_errs));
+				failed = 1;
+			}
+		} else {
+			close(pfd[0]);
+			close(pfd[1]);
+		}
+
+		if (vc)
+			munmap((void *)vc, PAGE_SZ);
+		fsync(fd1);
+
+		if (!failed) {
+			for (unsigned int p = 0; p < PMD_PAGES && !failed; p++) {
+				uint8_t exp = (p == cow_pg) ? new_val : expected_byte(p, salt);
+				if (v1[p * PAGE_SZ] != exp) {
+					printf("FAIL [%s]: pin_pg=%u page %u got 0x%02x exp 0x%02x\n",
+					       name, pin_pg, p, v1[p * PAGE_SZ], exp);
+					failed = 1;
+				}
+			}
+		}
+		if (!failed) {
+			volatile uint8_t *v2 = mmap_pmd_aligned(fd2, PMD_SZ, PROT_READ);
+			for (unsigned int p = 0; p < PMD_PAGES; p++) {
+				if (v2[p * PAGE_SZ] != expected_byte(p, salt)) {
+					printf("FAIL [%s]: pin_pg=%u twin corrupted page %u\n",
+					       name, pin_pg, p);
+					failed = 1;
+					break;
+				}
+			}
+			munmap((void *)v2, PMD_SZ);
+		}
+
+		munmap((void *)v1, PMD_SZ);
+		close(fd1);
+		close(fd2);
+
+		struct file_expect ex[2];
+		expect_init(&ex[0], name, p1, PMD_SZ, salt);
+		expect_write(&ex[0], (size_t)cow_pg * PAGE_SZ, 1, new_val);
+		expect_init(&ex[1], name, p2, PMD_SZ, salt);
+		failed = settle_files(failed,
+				      i == sizeof(pin_pages) / sizeof(pin_pages[0]) - 1,
+				      ex, 2);
+	}
+
+	return case_result(name, failed);
+}
+
 struct pwrite_ctx {
 	int fd;
 	off_t off;
@@ -2497,6 +2688,8 @@ int main(int argc, char **argv)
 		failures += run_cow_pmd_concurrent_test(dir);
 		failures += run_cow_pmd_failslab_writers_test(dir);
 		failures += run_cow_pmd_pmd_contender_test(dir);
+		failures += run_cow_pmd_pinned_test("cow_pmd_pinned_downgrade", dir, 0);
+		failures += run_cow_pmd_pinned_test("cow_pmd_full_pinned", dir, 1);
 		failures += run_cow_pmd_concurrent_write2_test(dir);
 		failures += run_cow_pmd_edge_offsets_and_hi_pmd_test(dir);
 		failures += run_cow_pmd_fatal_oom_rollback_test(dir);
