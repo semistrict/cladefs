@@ -517,7 +517,6 @@ impl Setup {
             cache_cap: None,
             dirty_budget: None,
             placement: cladefs::config::PlacementSpec::ReadWrite,
-            durable: true,
         });
         let config = dir.path().join("cladefs.toml");
         std::fs::write(&config, cfg.to_toml_string().unwrap()).unwrap();
