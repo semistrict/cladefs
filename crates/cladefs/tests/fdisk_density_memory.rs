@@ -438,12 +438,23 @@ impl SimulatedVm {
 #[ignore = "child-process helper invoked via --ignored by many_fdisk_vms_fsyncing_stay_within_tight_memory_budget"]
 fn vm_worker_helper() {
     let id: usize = std::env::var("FDISK_DENSITY_VM_ID").unwrap().parse().unwrap();
+    let daemon_pid: u32 = std::env::var("FDISK_DENSITY_DAEMON_PID").unwrap().parse().unwrap();
     let disk_id: u64 = std::env::var("FDISK_DENSITY_DISK_CELL").unwrap().parse().unwrap();
     let mem_sock = PathBuf::from(std::env::var("FDISK_DENSITY_MEM_SOCK").unwrap());
     let vms_sock = PathBuf::from(std::env::var("FDISK_DENSITY_VMS_SOCK").unwrap());
     let dir = PathBuf::from(std::env::var("FDISK_DENSITY_DIR").unwrap());
     let gate_sock = PathBuf::from(std::env::var("FDISK_DENSITY_GATE_SOCK").unwrap());
     let verify = std::env::var("FDISK_DENSITY_VERIFY").unwrap() == "1";
+
+    // Under Yama (`ptrace_scope = 1`, e.g. GitHub Actions Ubuntu runners), sibling `cladefsd`
+    // needs explicit `PR_SET_PTRACER` permission to read this worker's guest pages via
+    // `process_vm_readv`. Ignore `EINVAL` on kernels without Yama.
+    // SAFETY: Plain `prctl` naming the live `cladefsd` child process as tracer.
+    let rc = unsafe { libc::prctl(libc::PR_SET_PTRACER, daemon_pid as libc::c_ulong, 0, 0, 0) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "PR_SET_PTRACER failed: {err}");
+    }
 
     let mut vm =
         SimulatedVm::connect(id, CellId { tenant: 0, id: disk_id }, &mem_sock, &vms_sock, &dir);
@@ -719,6 +730,7 @@ fn many_fdisk_vms_fsyncing_stay_within_tight_memory_budget() {
         let child = Command::new(&exe)
             .args(["--ignored", "--exact", "vm_worker_helper", "--nocapture"])
             .env("FDISK_DENSITY_VM_ID", id.to_string())
+            .env("FDISK_DENSITY_DAEMON_PID", daemon.child.id().to_string())
             .env("FDISK_DENSITY_DISK_CELL", disk_id.to_string())
             .env("FDISK_DENSITY_MEM_SOCK", &mem_sock)
             .env("FDISK_DENSITY_VMS_SOCK", &setup.vms)
