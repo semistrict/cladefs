@@ -1,0 +1,523 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Upstream: not yet sent (board 17980, board 17906); drop once upstream and in the base kernel.
+xfs, fs/dax: keep page faults out of a CoW write(2)
+
+A write(2) to a reflinked FS-DAX file can report success and lose what it
+wrote.  xfs_file_dax_write() holds the iolock, and a page fault the
+mmaplock shared, so nothing keeps a fault from landing between the write's
+iomap_begin, which allocates the CoW extent, and its iomap_end, which
+remaps the file to it:
+
+  write(2)                          write fault, same range
+  iomap_begin: dst = new block,
+    src = old, shared block
+  copies the user's data to new
+                                    iomap_begin: finds the same new
+                                      block, src = the old one
+                                    dax_iomap_copy_around(): copies the
+                                      old block over the new one
+                                    iomap_end: remaps the file
+  iomap_end: nothing left to remap
+  returns the full length
+
+The faulting store lands and the rest of the page, or of the 2 MiB of a PMD
+fault, is the old data.  The same window loses a store to a page whose edge
+an unaligned write copies around, and lets a read fault map the old block,
+which the mapping goes on showing after the file has moved off it.
+
+The write also takes down what maps the range in the wrong order.
+invalidate_inode_pages2_range() drops the DAX entries and unmaps them
+afterwards, so since commit 38607c62b34b ("fs/dax: properly refcount fs dax
+pages") the last association of a mapped PMD folio splits the folio under
+its mapping: dax_folio_put() warns, and the counts the unmap then takes off
+the wrong pages leave dax_break_layout_final() waiting for good when the
+inode is evicted.  That takes no race: a write to part of a PMD-mapped
+reflinked file, then unlink(2), is enough.  Zeroing the rest of a shared EOF
+block, for a write past it, does the same.
+
+Hold the mmaplock exclusively from iomap_begin to iomap_end, for an inode
+that may share extents, as fallocate and truncate do.  A fault takes it
+inside mmap_lock, so the write must not fault on its own buffer meanwhile:
+fault the buffer in first, copy with page faults disabled, 2 MiB at a time,
+and when the buffer isn't resident after all, go through a bounce page.
+That happens whenever the buffer is a mapping of the range being written,
+which the write itself unmaps.
+
+With faults kept out, dax_unmap_cow_range() can take the range down in the
+right order: unmap it, in whole PMD entries; flush what the entries still
+have dirty, of which a write covers only a part, rather than clear their
+marks as __dax_clear_dirty_range() did; then drop the entries through
+dax_try_disassociate_entry().  A folio still referenced then (a GUP pin, a
+deferred mmu_gather put) is waited for, interruptibly, with the mmaplock
+dropped, by dax_wait_busy_folio_idle().  Filesystems that CoW pass
+dax_iomap_rw_wait() where to say which; dax_iomap_rw() is it for the rest.
+
+Last, copy the rest of the page a short copy stops in from the source:
+iomap_end remaps that whole page, and showed what the new block held.
+
+A write whose own task pins the range, by vmsplice(2) of its mapping, waits
+until the pipe is drained or a signal comes.  An inode that never shared an
+extent takes none of this, only the test for it.
+
+The alternative, to have the fault copy the write's data around its store
+instead of the old block's, can't work: the fault can't tell which bytes of
+the new block the write has filled yet, and it would leave the stale read
+mapping, the store beside an unaligned write, and the mapped folio's split.
+
+Fixes: ea6c49b784f0 ("xfs: support CoW in fsdax mode")
+Fixes: 38607c62b34b ("fs/dax: properly refcount fs dax pages")
+Link: https://lore.kernel.org/20261106-fix-dax-invalidate-mapped-v1-1-292ce5958d67@nvidia.com
+Signed-off-by: Ramon Nogueira <ramon@echophase.com>
+
+diff --git a/fs/dax.c b/fs/dax.c
+index 177052d..4e5f6f4 100644
+--- a/fs/dax.c
++++ b/fs/dax.c
+@@ -1172,35 +1172,6 @@ static int __dax_invalidate_entry(struct address_space *mapping,
+ 	return ret;
+ }
+ 
+-static int __dax_clear_dirty_range(struct address_space *mapping,
+-		pgoff_t start, pgoff_t end)
+-{
+-	XA_STATE(xas, &mapping->i_pages, start);
+-	unsigned int scanned = 0;
+-	void *entry;
+-
+-	xas_lock_irq(&xas);
+-	xas_for_each(&xas, entry, end) {
+-		entry = wait_entry_unlocked_exclusive(&xas, entry);
+-		if (!entry)
+-			continue;
+-		xas_clear_mark(&xas, PAGECACHE_TAG_DIRTY);
+-		xas_clear_mark(&xas, PAGECACHE_TAG_TOWRITE);
+-		put_unlocked_entry(&xas, entry, WAKE_NEXT);
+-
+-		if (++scanned % XA_CHECK_SCHED)
+-			continue;
+-
+-		xas_pause(&xas);
+-		xas_unlock_irq(&xas);
+-		cond_resched();
+-		xas_lock_irq(&xas);
+-	}
+-	xas_unlock_irq(&xas);
+-
+-	return 0;
+-}
+-
+ /*
+  * Delete DAX entry at @index from @mapping.  Wait for it
+  * to be unlocked before deleting it.
+@@ -2043,7 +2014,94 @@ int dax_truncate_page(struct inode *inode, loff_t pos, bool *did_zero,
+ }
+ EXPORT_SYMBOL_GPL(dax_truncate_page);
+ 
+-static int dax_iomap_iter(struct iomap_iter *iomi, struct iov_iter *iter)
++/*
++ * Take down what maps and caches [@start, @end] of @mapping, which a CoW write
++ * is about to move to new blocks: page tables first, then the entries, so that
++ * no folio loses its last association, and a compound one its order, while it
++ * is mapped or pinned.  (invalidate_inode_pages2_range() drops the entries
++ * first.)  A PMD entry reaching into the range goes as a whole.
++ *
++ * The caller's filesystem lock keeps page faults out until the write has
++ * remapped the range.  If a folio is still referenced (a GUP pin, a deferred
++ * mmu_gather put), sets *@busy and returns -EBUSY, for the caller to wait with
++ * that lock dropped and start again.
++ */
++static int dax_unmap_cow_range(struct address_space *mapping,
++			       struct dax_device *dax_dev, pgoff_t start,
++			       pgoff_t end, struct dax_busy_wait *busy)
++{
++	XA_STATE(xas, &mapping->i_pages, start);
++	unsigned int scanned = 0;
++	struct folio *folio;
++	void *entry;
++	int ret = 0;
++	int id;
++
++	if (mapping_empty(mapping))
++		return 0;
++
++	xas_lock_irq(&xas);
++	entry = xas_load(&xas);
++	if (entry && dax_is_pmd_entry(entry))
++		start &= ~PG_PMD_COLOUR;
++	xas_set(&xas, end);
++	entry = xas_load(&xas);
++	if (entry && dax_is_pmd_entry(entry))
++		end |= PG_PMD_COLOUR;
++	xas_unlock_irq(&xas);
++
++	unmap_mapping_pages(mapping, start, end - start + 1, false);
++
++	/*
++	 * Stores to pages of these entries that the write doesn't cover (the
++	 * rest of a PMD entry, or of a short copy) are still to be flushed.
++	 */
++	if (mapping_tagged(mapping, PAGECACHE_TAG_DIRTY)) {
++		ret = filemap_fdatawrite_range(mapping,
++				(loff_t)start << PAGE_SHIFT,
++				((loff_t)end << PAGE_SHIFT) + PAGE_SIZE - 1);
++		if (ret)
++			return ret;
++	}
++
++	id = dax_read_lock();
++	if (!dax_alive(dax_dev)) {
++		dax_read_unlock(id);
++		return -ENXIO;
++	}
++	xas_set(&xas, start);
++	xas_lock_irq(&xas);
++	xas_for_each(&xas, entry, end) {
++		entry = wait_entry_unlocked_exclusive(&xas, entry);
++		if (!entry)
++			continue;
++		if (!dax_try_disassociate_entry(entry, mapping, &folio)) {
++			put_unlocked_entry(&xas, entry, WAKE_NEXT);
++			busy->folio = folio;
++			busy->dax_dev = dax_dev;
++			busy->mapping = mapping;
++			ret = -EBUSY;
++			break;
++		}
++		xas_store(&xas, NULL);
++		mapping->nrpages -= 1UL << dax_entry_order(entry);
++		put_unlocked_entry(&xas, entry, WAKE_ALL);
++
++		if (++scanned % XA_CHECK_SCHED)
++			continue;
++
++		xas_pause(&xas);
++		xas_unlock_irq(&xas);
++		cond_resched();
++		xas_lock_irq(&xas);
++	}
++	xas_unlock_irq(&xas);
++	dax_read_unlock(id);
++	return ret;
++}
++
++static int dax_iomap_iter(struct iomap_iter *iomi, struct iov_iter *iter,
++			  struct dax_busy_wait *busy)
+ {
+ 	const struct iomap *iomap = &iomi->iomap;
+ 	const struct iomap *srcmap = iomap_iter_srcmap(iomi);
+@@ -2081,17 +2139,16 @@ static int dax_iomap_iter(struct iomap_iter *iomi, struct iov_iter *iter)
+ 	 * into page tables. We have to tear down these mappings so that data
+ 	 * written by write(2) is visible in mmap.
+ 	 */
+-	if (iomap->flags & IOMAP_F_NEW || cow) {
+-		/*
+-		 * Filesystem allows CoW on non-shared extents. The src extents
+-		 * may have been mmapped with dirty mark before. To be able to
+-		 * invalidate its dax entries, we need to clear the dirty mark
+-		 * in advance.
+-		 */
+-		if (cow)
+-			__dax_clear_dirty_range(iomi->inode->i_mapping,
+-						pos >> PAGE_SHIFT,
+-						(end - 1) >> PAGE_SHIFT);
++	if (cow) {
++		/* A filesystem that shares extents calls dax_iomap_rw_wait(). */
++		if (WARN_ON_ONCE(!busy))
++			return -EIO;
++		ret = dax_unmap_cow_range(iomi->inode->i_mapping, dax_dev,
++					  pos >> PAGE_SHIFT,
++					  (end - 1) >> PAGE_SHIFT, busy);
++		if (ret)
++			return ret;
++	} else if (iomap->flags & IOMAP_F_NEW) {
+ 		invalidate_inode_pages2_range(iomi->inode->i_mapping,
+ 					      pos >> PAGE_SHIFT,
+ 					      (end - 1) >> PAGE_SHIFT);
+@@ -2148,6 +2205,24 @@ static int dax_iomap_iter(struct iomap_iter *iomi, struct iov_iter *iter)
+ 			xfer = dax_copy_to_iter(dax_dev, pgoff, kaddr,
+ 					map_len, iter);
+ 
++		/*
++		 * iomap_end remaps the whole of the page a short copy stopped
++		 * in: the rest of it is the source's, not what the new block
++		 * held.
++		 */
++		if (cow && xfer && xfer < map_len &&
++		    offset_in_page(pos + xfer)) {
++			loff_t from = max_t(loff_t, pos, round_down(pos + xfer, PAGE_SIZE));
++
++			ret = dax_iomap_copy_around(from, pos + xfer - from,
++					PAGE_SIZE, srcmap,
++					kaddr + (from - pos) - offset_in_page(from));
++			if (ret) {
++				iov_iter_revert(iter, xfer);
++				break;
++			}
++		}
++
+ 		length = xfer;
+ 		ret = iomap_iter_advance(iomi, &length);
+ 		if (!ret && xfer == 0)
+@@ -2161,18 +2236,27 @@ static int dax_iomap_iter(struct iomap_iter *iomi, struct iov_iter *iter)
+ }
+ 
+ /**
+- * dax_iomap_rw - Perform I/O to a DAX file
++ * dax_iomap_rw_wait - Perform I/O to a DAX file that may share extents
+  * @iocb:	The control block for this I/O
+  * @iter:	The addresses to do I/O from or to
+  * @ops:	iomap ops passed from the file system
++ * @busy:	Output populated if the caller must drop its fault lock and call
++ *		dax_wait_busy_folio_idle() before it goes on
+  *
+  * This function performs read and write operations to directly mapped
+  * persistent memory.  The callers needs to take care of read/write exclusion
+  * and evicting any page cache pages in the region under I/O.
++ *
++ * A write that may CoW must also keep page faults on the file out: a fault
++ * between iomap_begin, which allocates the new blocks, and iomap_end, which
++ * remaps the file to them, would copy the old blocks over what this wrote, or
++ * map them.  As that lock nests inside mmap_lock, and @iter may be a mapping of
++ * this very file, the caller must disable page faults too, and fault @iter in
++ * with the lock dropped when this stops short.
+  */
+ ssize_t
+-dax_iomap_rw(struct kiocb *iocb, struct iov_iter *iter,
+-		const struct iomap_ops *ops)
++dax_iomap_rw_wait(struct kiocb *iocb, struct iov_iter *iter,
++		const struct iomap_ops *ops, struct dax_busy_wait *busy)
+ {
+ 	struct iomap_iter iomi = {
+ 		.inode		= iocb->ki_filp->f_mapping->host,
+@@ -2200,13 +2284,13 @@ dax_iomap_rw(struct kiocb *iocb, struct iov_iter *iter,
+ 		iomi.flags |= IOMAP_NOWAIT;
+ 
+ 	while ((ret = iomap_iter(&iomi, ops)) > 0)
+-		iomi.status = dax_iomap_iter(&iomi, iter);
++		iomi.status = dax_iomap_iter(&iomi, iter, busy);
+ 
+ 	done = iomi.pos - iocb->ki_pos;
+ 	iocb->ki_pos = iomi.pos;
+ 	return done ? done : ret;
+ }
+-EXPORT_SYMBOL_GPL(dax_iomap_rw);
++EXPORT_SYMBOL_GPL(dax_iomap_rw_wait);
+ 
+ static vm_fault_t dax_fault_return(int error)
+ {
+@@ -2690,6 +2774,21 @@ vm_fault_t dax_wait_busy_folio(struct vm_fault *vmf,
+ }
+ EXPORT_SYMBOL_GPL(dax_wait_busy_folio);
+ 
++/**
++ * dax_wait_busy_folio_idle - wait for the folio a write found busy
++ * @busy: Folio and device populated by dax_iomap_rw_wait()
++ *
++ * Called with no lock held that a page fault takes.
++ *
++ * Return: 0, or -ERESTARTSYS if a signal came first.
++ */
++int dax_wait_busy_folio_idle(const struct dax_busy_wait *busy)
++{
++	return wait_var_event_interruptible(&busy->folio->page,
++					    dax_folio_wait_done(busy));
++}
++EXPORT_SYMBOL_GPL(dax_wait_busy_folio_idle);
++
+ /**
+  * dax_iomap_fault_wait - handle a page fault on a DAX file, deferring any
+  *                        busy-folio wait to the caller after lock release
+diff --git a/fs/xfs/xfs_file.c b/fs/xfs/xfs_file.c
+index 314534a..e0d4f5c 100644
+--- a/fs/xfs/xfs_file.c
++++ b/fs/xfs/xfs_file.c
+@@ -410,7 +410,17 @@ xfs_file_write_zero_eof(
+ 	trace_xfs_zero_eof(ip, isize, iocb->ki_pos - isize);
+ 
+ 	xfs_ilock(ip, XFS_MMAPLOCK_EXCL);
+-	error = xfs_zero_range(ip, isize, iocb->ki_pos - isize, ac, NULL);
++	/*
++	 * Zeroing the rest of a shared EOF block is a CoW of it: unmap it, and
++	 * wait for its pins, first.
++	 */
++	error = 0;
++	if (IS_DAX(VFS_I(ip)) && xfs_is_cow_inode(ip) &&
++	    (isize & ip->i_mount->m_blockmask))
++		error = xfs_break_dax_layouts(VFS_I(ip));
++	if (!error)
++		error = xfs_zero_range(ip, isize, iocb->ki_pos - isize, ac,
++				NULL);
+ 	xfs_iunlock(ip, XFS_MMAPLOCK_EXCL);
+ 
+ 	return error;
+@@ -908,6 +918,133 @@ xfs_file_dio_write(
+ 			&xfs_direct_write_iomap_ops, &xfs_dio_write_ops, NULL);
+ }
+ 
++/*
++ * One go at a DAX write that may CoW, from a buffer that is not to be faulted
++ * in: a page fault takes the mmaplock, and before it mmap_lock.  Returns what it
++ * wrote, or -EFAULT if the buffer isn't resident.
++ *
++ * The mmaplock keeps faults on the file out from xfs_direct_write_iomap_begin(),
++ * which allocates the CoW extent, to xfs_dax_write_iomap_end(), which remaps the
++ * file to it.  A write fault in between would find that extent and copy the
++ * shared block over what this has written there, or store what this then
++ * overwrites with its own copy of a page's edge; a read fault would map the
++ * shared block, and go on showing it once the file has moved off it.
++ */
++static ssize_t
++xfs_dax_cow_write_nofault(
++	struct kiocb		*iocb,
++	struct iov_iter		*from)
++{
++	struct xfs_inode	*ip = XFS_I(iocb->ki_filp->f_mapping->host);
++	struct dax_busy_wait	busy;
++	ssize_t			ret;
++
++	do {
++		busy.folio = NULL;
++		ret = xfs_ilock_iocb(iocb, XFS_MMAPLOCK_EXCL);
++		if (ret)
++			return ret;
++		pagefault_disable();
++		ret = dax_iomap_rw_wait(iocb, from, &xfs_dax_write_iomap_ops,
++				&busy);
++		pagefault_enable();
++		xfs_iunlock(ip, XFS_MMAPLOCK_EXCL);
++
++		if (!busy.folio || ret > 0)
++			return ret;
++		if (iocb->ki_flags & IOCB_NOWAIT)
++			return -EAGAIN;
++		ret = dax_wait_busy_folio_idle(&busy);
++	} while (!ret);
++
++	return ret;
++}
++
++/*
++ * Write up to a page by way of @bounce, for a buffer that can't be kept
++ * resident: a mapping of the range being written, which the write unmaps.
++ */
++static ssize_t
++xfs_dax_cow_write_bounce(
++	struct kiocb		*iocb,
++	struct iov_iter		*from,
++	void			*bounce)
++{
++	size_t			copied;
++	struct iov_iter		iter;
++	struct kvec		kvec;
++	ssize_t			ret;
++
++	copied = copy_from_iter(bounce, min_t(size_t, iov_iter_count(from),
++				PAGE_SIZE - offset_in_page(iocb->ki_pos)), from);
++	if (!copied)
++		return -EFAULT;
++
++	kvec.iov_base = bounce;
++	kvec.iov_len = copied;
++	iov_iter_kvec(&iter, ITER_SOURCE, &kvec, 1, copied);
++	ret = xfs_dax_cow_write_nofault(iocb, &iter);
++	iov_iter_revert(from, copied - max_t(ssize_t, ret, 0));
++	return ret;
++}
++
++/* The most a DAX CoW write holds page faults on the file out for at a time. */
++#define XFS_DAX_COW_CHUNK	SZ_2M
++
++/* A DAX write to a file that may share extents.  The caller holds the iolock. */
++static ssize_t
++xfs_dax_cow_write(
++	struct kiocb		*iocb,
++	struct iov_iter		*from)
++{
++	void			*bounce = NULL;
++	ssize_t			written = 0;
++	ssize_t			ret = 0;
++
++	while (iov_iter_count(from)) {
++		size_t		chunk = min_t(size_t, iov_iter_count(from),
++				XFS_DAX_COW_CHUNK -
++				(iocb->ki_pos & (XFS_DAX_COW_CHUNK - 1)));
++		size_t		rest = iov_iter_count(from) - chunk;
++		bool		evicted = false;
++
++		/* A chunk that lost its buffer goes on through the bounce page. */
++		iov_iter_truncate(from, chunk);
++		while (iov_iter_count(from)) {
++			if (!evicted) {
++				if (fault_in_iov_iter_readable(from,
++						iov_iter_count(from)) ==
++				    iov_iter_count(from)) {
++					ret = -EFAULT;
++					break;
++				}
++				ret = xfs_dax_cow_write_nofault(iocb, from);
++				evicted = ret == -EFAULT;
++			}
++			if (evicted) {
++				if (!bounce)
++					bounce = (void *)__get_free_page(GFP_KERNEL);
++				if (!bounce) {
++					ret = -ENOMEM;
++					break;
++				}
++				ret = xfs_dax_cow_write_bounce(iocb, from,
++						bounce);
++			}
++			if (ret <= 0)
++				break;
++			written += ret;
++		}
++		iov_iter_reexpand(from, iov_iter_count(from) + rest);
++		if (ret <= 0)
++			break;
++		cond_resched();
++	}
++
++	free_page((unsigned long)bounce);
++	return written ? written : ret;
++}
++
+ static noinline ssize_t
+ xfs_file_dax_write(
+ 	struct kiocb		*iocb,
+@@ -929,7 +1066,10 @@ xfs_file_dax_write(
+ 	pos = iocb->ki_pos;
+ 
+ 	trace_xfs_file_dax_write(iocb, from);
+-	ret = dax_iomap_rw(iocb, from, &xfs_dax_write_iomap_ops);
++	if (xfs_is_cow_inode(ip))
++		ret = xfs_dax_cow_write(iocb, from);
++	else
++		ret = dax_iomap_rw(iocb, from, &xfs_dax_write_iomap_ops);
+ 	if (ret > 0 && iocb->ki_pos > i_size_read(inode)) {
+ 		i_size_write(inode, iocb->ki_pos);
+ 		error = xfs_setfilesize(ip, pos, ret);
+diff --git a/include/linux/dax.h b/include/linux/dax.h
+index 2624cef..1cfd07c 100644
+--- a/include/linux/dax.h
++++ b/include/linux/dax.h
+@@ -265,8 +265,17 @@ struct dax_busy_wait {
+ 	struct address_space *mapping;
+ };
+ 
+-ssize_t dax_iomap_rw(struct kiocb *iocb, struct iov_iter *iter,
+-		const struct iomap_ops *ops);
++ssize_t dax_iomap_rw_wait(struct kiocb *iocb, struct iov_iter *iter,
++		const struct iomap_ops *ops, struct dax_busy_wait *busy);
++
++/* dax_iomap_rw_wait() for reads, and for writes that never CoW. */
++static inline ssize_t dax_iomap_rw(struct kiocb *iocb, struct iov_iter *iter,
++		const struct iomap_ops *ops)
++{
++	return dax_iomap_rw_wait(iocb, iter, ops, NULL);
++}
++
++int dax_wait_busy_folio_idle(const struct dax_busy_wait *busy);
+ vm_fault_t dax_iomap_fault(struct vm_fault *vmf, unsigned int order,
+ 			unsigned long *pfnp, int *errp,
+ 			const struct iomap_ops *ops);
