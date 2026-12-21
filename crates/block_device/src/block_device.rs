@@ -652,9 +652,8 @@ impl BlockDevice {
         format::check_block_size(block_size)?;
         let root = Root::decode(&device.root().await.context("reading the root")?)?;
         let pages = match root {
-            Some(root) => {
-                Pages::open(block_size, &root.tree, &root.journal).context("opening the tree")?
-            }
+            Some(root) => Pages::open(block_size, &root.tree, &root.journal, Some(device.cell()))
+                .context("opening the tree")?,
             None => Pages::new(block_size),
         };
         Ok(Inner {
@@ -720,8 +719,8 @@ impl BlockDevice {
                 );
             }
         }
-        inner.pages =
-            Pages::open(block_size, &root.tree, &root.journal).context("opening the tree")?;
+        inner.pages = Pages::open(block_size, &root.tree, &root.journal, Some(cell))
+            .context("opening the tree")?;
         let orphan_extents: Vec<ExtentId> = match device.live_extents_since(root.minted).await? {
             Some(live) => {
                 ensure!(
@@ -1955,9 +1954,13 @@ impl BlockDevice {
         let mut new_committed = if inner.staged.is_none() {
             let base_root = inner.pages.root();
             let base_journal = inner.pages.journal();
-            let mut committed =
-                Pages::open(device.block_size() as usize, &base_root, &base_journal)
-                    .context("snapshotting committed tree before staging")?;
+            let mut committed = Pages::open(
+                device.block_size() as usize,
+                &base_root,
+                &base_journal,
+                Some(device.cell()),
+            )
+            .context("snapshotting committed tree before staging")?;
             committed.set_sparse_denom(inner.sparse_denom);
             committed.set_max_nodes(inner.max_cached_nodes);
             committed.set_memory_tracker(inner.memory.clone());
@@ -2065,8 +2068,9 @@ impl BlockDevice {
         } else if inner.pages.changed() {
             let base_root = inner.pages.root();
             let base_journal = inner.pages.journal();
-            inner.pages = Pages::open(block_size, &base_root, &base_journal)
-                .context("restoring the committed tree after aborting uncommitted changes")?;
+            inner.pages =
+                Pages::open(block_size, &base_root, &base_journal, Some(device.cell()))
+                    .context("restoring the committed tree after aborting uncommitted changes")?;
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
             inner.pages.set_memory_tracker(inner.memory.clone());
@@ -3219,5 +3223,75 @@ mod tests {
             got_cold, cold_orig,
             "cold leaf data must survive cross-cell journal retirement"
         );
+    }
+
+    #[test]
+    fn fork_own_cell_journal_extent_over_ancestor_top_is_freed_after_reopen() {
+        const BS: usize = 4096;
+        let options = Options { max_extent_blocks: 64 };
+
+        // Step 1: Checkpoint a tree in ancestor cell 1 (`tree.top.cell == 1`).
+        let dev1 = FakeDevice::new(1 << 16, BS as u32);
+        let bd1 = BlockDevice::open(DeviceHolder::new(dev1), options).unwrap();
+        bd1.write(0, &vec![0x11u8; 20 * BS]).unwrap();
+        bd1.flush().unwrap();
+
+        // Step 2: Fork into cell 2 and write a 1-block delta-journal commit over cell 1's top.
+        let dev2 = bd1.device().fork(2).unwrap();
+        drop(bd1);
+        let next1 = dev2.take_when_dropped();
+        let bd2 = BlockDevice::open(dev2, options).unwrap();
+        bd2.write(0, &vec![0x22u8; BS]).unwrap();
+        bd2.flush().unwrap();
+        assert_eq!(bd2.flush_stats().journal_flushes, 1);
+        drop(bd2);
+        let dev2 = block_on(next1);
+
+        let root_after_j1 = Root::decode(&block_on(dev2.root()).unwrap()).unwrap().unwrap();
+        assert_eq!(root_after_j1.tree.top.unwrap().extent.cell, 1);
+        assert_eq!(root_after_j1.journal.len(), 1);
+        let j1_ext = root_after_j1.journal[0].extent;
+        assert_eq!(j1_ext.cell, 2);
+
+        // Subtest A: Reopen cold in cell 2, overwrite chunk 0 (cancelling `j1_ext` in
+        // `plan_journal`), flush and close -> `j1_ext` must be freed (NoExtent), not leaked!
+        let next2 = dev2.take_when_dropped();
+        let bd2 = BlockDevice::open(dev2, options).unwrap();
+        bd2.write(0, &vec![0x33u8; BS]).unwrap();
+        bd2.flush().unwrap();
+        assert_eq!(bd2.flush_stats().journal_flushes, 1);
+        bd2.close().unwrap();
+        drop(bd2);
+        let dev2 = block_on(next2);
+        dev2.reopen(false);
+        {
+            let mut probe = block_on(dev2.allocate_buffer(BS));
+            let err = block_on(dev2.read(j1_ext, 0, probe.as_mut()))
+                .expect_err("reopened own-cell journal extent must be freed on cancellation");
+            assert!(err.is::<extent_device::NoExtent>(), "expected NoExtent, got {err:#}");
+        }
+
+        // Subtest B: The second own-cell journal extent (`j2_ext`, still under cell 1's top) must
+        // also be freed on cold reopen + checkpoint flush (`Pages::plan` / `classify`).
+        let root_after_j2 = Root::decode(&block_on(dev2.root()).unwrap()).unwrap().unwrap();
+        assert_eq!(root_after_j2.tree.top.unwrap().extent.cell, 1);
+        assert_eq!(root_after_j2.journal.len(), 1);
+        let j2_ext = root_after_j2.journal[0].extent;
+        assert_eq!(j2_ext.cell, 2);
+
+        let next3 = dev2.take_when_dropped();
+        let bd2 = BlockDevice::open(dev2, options).unwrap();
+        bd2.write(0, &vec![0x44u8; 20 * BS]).unwrap();
+        bd2.flush().unwrap();
+        bd2.close().unwrap();
+        drop(bd2);
+        let dev2 = block_on(next3);
+        dev2.reopen(false);
+        {
+            let mut probe = block_on(dev2.allocate_buffer(BS));
+            let err = block_on(dev2.read(j2_ext, 0, probe.as_mut()))
+                .expect_err("reopened own-cell journal extent must be freed on checkpoint");
+            assert!(err.is::<extent_device::NoExtent>(), "expected NoExtent, got {err:#}");
+        }
     }
 }

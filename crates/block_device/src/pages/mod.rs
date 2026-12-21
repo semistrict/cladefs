@@ -198,6 +198,10 @@ pub(crate) struct Pages {
     /// minted by this writer: never promoted without owners verification, and checked against
     /// `tree.top`, `sparse`, `scratch.touched`, and resident radix-tree nodes before retirement.
     unverified_journal: BTreeSet<ExtentId>,
+    /// The owning extent device's cell ID, when opened over a [`Device`]: lets
+    /// [`Pages::is_unverified_cross_cell_journal`] distinguish a fork's own-cell journal extents
+    /// (freeable after reopen over an ancestor `tree.top`) from ancestor/third-cell extents.
+    cell: Option<u64>,
 }
 
 /// The region of the window the contents are mapped into.
@@ -249,15 +253,16 @@ fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
 impl Pages {
     /// Contents of no bytes, never committed.
     pub fn new(block_size: usize) -> Self {
-        Self::open(block_size, &TreeRoot::default(), &[]).expect("an empty tree's root")
+        Self::open(block_size, &TreeRoot::default(), &[], None).expect("an empty tree's root")
     }
 
     /// The contents `root` and `journal` name, on a device of blocks of `block_size`: nothing read
-    /// yet.
+    /// yet. Pass `Some(device.cell())` when opening over an extent device.
     pub fn open(
         block_size: usize,
         root: &TreeRoot,
         journal: &[JournalEntry],
+        cell: Option<u64>,
     ) -> Result<Self, Error> {
         for &(extent, blocks) in &root.sparse {
             ensure!(
@@ -351,6 +356,7 @@ impl Pages {
             } else {
                 BTreeSet::new()
             },
+            cell,
         })
     }
 

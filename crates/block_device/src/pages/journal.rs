@@ -176,14 +176,19 @@ pub(super) fn overlay_populated(
 }
 
 impl Pages {
-    /// Whether `extent` is an unverified decoded journal entry from a different cell than
-    /// `tree.top`: decode-time sequence ordering (`extent.sequence > top.sequence`) only proves
-    /// disjointness for `tree.top`'s cell, so cross-cell decoded entries are never freed on
-    /// retirement/cancellation (dropped from `Root::journal` instead) to prevent a crafted root
-    /// from freeing a live extent referenced by a cold ancestor leaf without walking `0..u64::MAX`.
+    /// Whether `extent` is an unverified decoded journal entry from an ancestor/third cell whose
+    /// disjointness from cold radix-tree leaves is not proved at decode time:
+    /// - Same cell as `tree.top`: proved disjoint at decode by `extent.sequence > top.sequence`.
+    /// - This device's own cell (`Some(extent.cell) == self.cell`) over an ancestor `tree.top`
+    ///   (`top.extent.cell != extent.cell`): an ancestor's tree cannot reference extents of a
+    ///   later fork cell, so own-cell journal extents remain freeable after reopen without leaking.
+    /// - Any other cell (e.g. a crafted root naming an ancestor extent under a newer cell's top):
+    ///   never pushed to `dead` (dropped from `Root::journal` instead) so a crafted root aliasing
+    ///   a cold ancestor leaf extent cannot free live storage.
     pub(super) fn is_unverified_cross_cell_journal(&self, extent: ExtentId) -> bool {
         self.unverified_journal.contains(&extent)
             && self.tree.top.is_some_and(|top| top.extent.cell != extent.cell)
+            && self.cell != Some(extent.cell)
     }
 
     /// Checks in O(resident nodes) with zero device I/O that none of `extents` (decoded from an

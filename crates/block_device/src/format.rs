@@ -1363,8 +1363,13 @@ mod tests {
             .expect("corpus root")
             .1;
         let decoded_corpus = Root::decode(&corpus_v3_root).unwrap().unwrap();
-        crate::pages::Pages::open(CORPUS_BLOCK, &decoded_corpus.tree, &decoded_corpus.journal)
-            .expect("v3 corpus root must pass Pages::open");
+        crate::pages::Pages::open(
+            CORPUS_BLOCK,
+            &decoded_corpus.tree,
+            &decoded_corpus.journal,
+            None,
+        )
+        .expect("v3 corpus root must pass Pages::open");
 
         // 13. Adversarial byte mutation survival on a valid v3 root with journal entries.
         let valid_v3 = Root {
