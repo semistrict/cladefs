@@ -415,7 +415,7 @@ impl<D: Dir> LocalCell<D> {
                 Runs::Synced => LogRecord {
                     contents: contents.clone(),
                     runs: Runs::Synced,
-                    unknown: prost::UnknownFieldList::new(),
+                    unknown: extent_frame::UnknownFields::new(),
                 },
                 Runs::Checked(_) | Runs::Held(_) => {
                     let file = match &raw {

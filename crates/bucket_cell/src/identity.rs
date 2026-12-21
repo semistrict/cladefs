@@ -29,6 +29,8 @@ pub const NONE: u16 = u16::MAX;
 /// The root bucket's number: the first bucket's, which keeps the record of every bucket.
 pub const ROOT: u16 = 1;
 
+pub use crate::layout::v45::RegistryLeftovers;
+
 /// What a bucket's identity object holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Identity {
@@ -41,7 +43,7 @@ pub struct Identity {
     pub id: u64,
     /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: extent_frame::UnknownFields,
 }
 
 impl Identity {
@@ -78,9 +80,6 @@ pub struct Details {
     pub kms: Option<String>,
     /// Under the bucket KMS, the ID of the master key that wraps its tenants' KEKs.
     pub master_key_id: Option<String>,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
-    #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
 }
 
 /// A bucket, as the registry records it.
@@ -90,9 +89,6 @@ pub struct Entry {
     /// Its identity's random ID ([`Identity::id`]).
     pub id: u64,
     pub details: Details,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
-    #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
 }
 
 /// The record of the bucket ([`layout::BUCKETS`]).
@@ -104,9 +100,9 @@ pub struct Registry {
     pub version: u64,
     /// Recorded bucket entries, by number.
     pub buckets: Vec<Entry>,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
+    /// Boxed wire leftovers for `Registry` and its nested `Entry`/`Details` sub-messages.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: RegistryLeftovers,
 }
 
 impl Registry {
@@ -117,7 +113,6 @@ impl Registry {
 
     fn has_unknown(&self) -> bool {
         !self.unknown.is_empty()
-            || self.buckets.iter().any(|e| !e.unknown.is_empty() || !e.details.unknown.is_empty())
     }
 
     /// Encodes `self` using its `format` (v45+ Protobuf, <= 44 bincode refusing unknown fields).
@@ -289,7 +284,7 @@ pub(crate) async fn format_with_gates(
                     format: write_format,
                     number: ROOT,
                     id,
-                    unknown: prost::UnknownFieldList::new(),
+                    unknown: extent_frame::UnknownFields::new(),
                 };
                 match bucket::create(bucket, layout::IDENTITY, made.encode_bytes()?).await? {
                     Created::Created(_) => made,
@@ -335,17 +330,12 @@ async fn recorded(
             Some((found, _)) => found,
             None => {
                 let id = bucket.random_u64();
-                let entry = Entry {
-                    number: ROOT,
-                    id,
-                    details: details.clone(),
-                    unknown: prost::UnknownFieldList::new(),
-                };
+                let entry = Entry { number: ROOT, id, details: details.clone() };
                 let made = Registry {
                     format: write_format,
                     version: 1,
                     buckets: vec![entry],
-                    unknown: prost::UnknownFieldList::new(),
+                    unknown: RegistryLeftovers::new(),
                 };
                 match bucket::create(bucket, layout::BUCKETS, made.encode_bytes()?).await? {
                     Created::Created(_) => return Ok(Recorded::Formatting(id)),
@@ -393,17 +383,12 @@ async fn follow(
     loop {
         match registry_versioned(bucket).await? {
             None => {
-                let entry = Entry {
-                    number: ROOT,
-                    id: identity.id,
-                    details: details.clone(),
-                    unknown: prost::UnknownFieldList::new(),
-                };
+                let entry = Entry { number: ROOT, id: identity.id, details: details.clone() };
                 let made = Registry {
                     format: write_format,
                     version: 1,
                     buckets: vec![entry],
-                    unknown: prost::UnknownFieldList::new(),
+                    unknown: RegistryLeftovers::new(),
                 };
                 match bucket::create(bucket, layout::BUCKETS, made.encode_bytes()?).await? {
                     Created::Created(_) => return Ok(()),

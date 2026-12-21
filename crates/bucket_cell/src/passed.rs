@@ -44,6 +44,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// starving no other's sweeps nor holding its cells past their time. A pass taking a cell early,
 /// as one whose clock is ahead would, fences the pass holding it, which then deletes nothing:
 /// never wrong, only late.
+pub use crate::layout::v45::CollectorLeaseLeftovers;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct CollectorLease {
     pub format: u32,
@@ -57,19 +59,15 @@ pub struct CollectorLease {
     /// that began before leaves the cell to it ([`Left::Swept`]). 0 if none did.
     pub ended: u64,
     pub passed: Option<Passed>,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
+    /// Boxed wire leftovers for `CollectorLease` and its nested `Passed`/`Usage`/`KindSum`
+    /// sub-messages.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: CollectorLeaseLeftovers,
 }
 
 impl CollectorLease {
     fn has_unknown(&self) -> bool {
         !self.unknown.is_empty()
-            || self.passed.as_ref().is_some_and(|p| {
-                !p.unknown.is_empty()
-                    || !p.usage.unknown.is_empty()
-                    || p.usage.kind_unknown.values().any(|u| !u.is_empty())
-            })
     }
 
     /// Encodes `self` using its `format` (v45+ Protobuf, <= 44 bincode refusing unknown fields).
@@ -145,9 +143,6 @@ pub struct Passed {
     pub listing: Option<[u8; 32]>,
     /// The cell's objects and bytes, as of its listing, less what it deleted.
     pub usage: Usage,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
-    #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
 }
 
 impl Passed {
@@ -168,12 +163,6 @@ pub struct Usage {
     /// objects, its collector's lease and marks, and the references of
     /// forks of its cells; the garbage among them the collector has yet to reclaim too.
     pub kinds: BTreeMap<String, Sum>,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
-    #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `ProtoKindSum` entries (keyed by kind name).
-    #[serde(skip)]
-    pub kind_unknown: BTreeMap<String, prost::UnknownFieldList>,
 }
 
 impl Usage {
@@ -409,7 +398,7 @@ pub(crate) async fn take(
         // the read found it.
         let now = bucket.now();
         let (epoch, ended, passed, unknown) = match found {
-            None => (1, 0, None, prost::UnknownFieldList::new()),
+            None => (1, 0, None, CollectorLeaseLeftovers::new()),
             Some(lease) => match lease.leaves(holder, holding, now) {
                 Some(left) => return Err(Error::Left(left)),
                 None => {
@@ -550,8 +539,7 @@ mod tests {
     fn leases_count_themselves() {
         let mut usage = Usage { measured: 3, ..Usage::default() };
         usage.add(&layout::head(CellId { tenant: TEST_CELL.tenant, id: 1 }), 40);
-        let passed =
-            Some(Passed { listing: Some([7; 32]), usage, unknown: prost::UnknownFieldList::new() });
+        let passed = Some(Passed { listing: Some([7; 32]), usage });
         let lease = CollectorLease {
             format: FORMAT.current,
             epoch: 2,
@@ -559,7 +547,7 @@ mod tests {
             until: 4,
             ended: 5,
             passed,
-            unknown: prost::UnknownFieldList::new(),
+            unknown: CollectorLeaseLeftovers::new(),
         };
         let lease = lease.counting_itself().unwrap();
         let encoded = lease.encode_bytes().unwrap();
@@ -581,7 +569,7 @@ mod tests {
                 until: 0,
                 ended: 0,
                 passed: None,
-                unknown: prost::UnknownFieldList::new(),
+                unknown: CollectorLeaseLeftovers::new(),
             };
             let refused = Error::Format { cell: TEST_CELL, format };
             assert_eq!(CollectorLease::decode(TEST_CELL, &layout::encode(&lease)), Err(refused));
@@ -607,7 +595,7 @@ mod tests {
             until: 0,
             ended: 0,
             passed: None,
-            unknown: prost::UnknownFieldList::new(),
+            unknown: CollectorLeaseLeftovers::new(),
         };
         block_on(async {
             bucket

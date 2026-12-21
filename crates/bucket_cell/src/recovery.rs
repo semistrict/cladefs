@@ -70,21 +70,10 @@ pub struct State<P = Extents> {
     /// ([`crate::checkpoint`]).
     #[serde(skip)]
     pub lengths: Lengths,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ checkpoint rewrites.
+    /// Boxed wire leftovers for `State`, its nested `Begun`, its enclosing checkpoint
+    /// `TableFooter`/`Appendix`, and its `ProtoCheckpointAppendix` payload.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields on the enclosing checkpoint [`extent_frame::table::TableFooter`],
-    /// kept verbatim across v45+ checkpoint rewrites.
-    #[serde(skip)]
-    pub footer_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields on the enclosing checkpoint `TableFooter::appendix` descriptor,
-    /// kept verbatim across v45+ checkpoint rewrites.
-    #[serde(skip)]
-    pub table_appendix_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields on the checkpoint appendix payload (`ProtoCheckpointAppendix`),
-    /// kept verbatim across v45+ checkpoint rewrites.
-    #[serde(skip)]
-    pub appendix_unknown: prost::UnknownFieldList,
+    pub unknown: layout::v45::StateLeftovers,
 }
 
 /// cladefs: the length of the data of each of a cell's own segments, by key ([`State::lengths`]).
@@ -97,9 +86,6 @@ pub type Lengths = imbl::OrdMap<Arc<str>, u64>;
 pub struct Begun {
     pub commit: u64,
     pub runs: Vec<(ExtentId, Location)>,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ checkpoint rewrites.
-    #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
 }
 
 impl TypeFingerprint for State {
@@ -118,9 +104,6 @@ impl TypeFingerprint for State {
                 begun,
                 lengths,
                 unknown: _,
-                footer_unknown: _,
-                table_appendix_unknown: _,
-                appendix_unknown: _,
             } = s;
             let _: (
                 &CellId,
@@ -226,17 +209,14 @@ impl<P> State<P> {
             capacity: None,
             begun: None,
             lengths: Lengths::new(),
-            unknown: prost::UnknownFieldList::new(),
-            footer_unknown: prost::UnknownFieldList::new(),
-            table_appendix_unknown: prost::UnknownFieldList::new(),
-            appendix_unknown: prost::UnknownFieldList::new(),
+            unknown: layout::v45::StateLeftovers::new(),
         }
     }
 
-    /// Returns `true` if `self.unknown` or `self.begun.unknown` is non-empty.
+    /// Returns `true` if `self.unknown` carries unknown fields on `State` or `Begun`.
     #[cfg(feature = "full")]
     pub(crate) fn has_state_unknown(&self) -> bool {
-        !self.unknown.is_empty() || self.begun.as_ref().is_some_and(|b| !b.unknown.is_empty())
+        self.unknown.has_state_unknown()
     }
 
     /// The state of `child`, forked from this one, before its first segment, its extents placed
@@ -264,9 +244,6 @@ impl<P> State<P> {
             begun,
             lengths,
             unknown,
-            footer_unknown,
-            table_appendix_unknown,
-            appendix_unknown,
         } = self;
         let extents = place(extents);
         State {
@@ -281,9 +258,6 @@ impl<P> State<P> {
             begun,
             lengths,
             unknown,
-            footer_unknown,
-            table_appendix_unknown,
-            appendix_unknown,
         }
     }
 }
@@ -378,11 +352,7 @@ impl<P: Places> State<P> {
                 Some(begun) => begun.runs.extend(runs),
                 None => {
                     let runs = runs.collect();
-                    self.begun = Some(Begun {
-                        commit: continued.commit,
-                        runs,
-                        unknown: prost::UnknownFieldList::new(),
-                    });
+                    self.begun = Some(Begun { commit: continued.commit, runs });
                 }
             }
         }

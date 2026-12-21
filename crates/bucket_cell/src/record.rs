@@ -184,7 +184,7 @@ mod tests {
             segment: 1,
             epoch: 2,
             contents: crate::layout::Contents::default(),
-            unknown: prost::UnknownFieldList::new(),
+            unknown: extent_frame::UnknownFields::new(),
         };
         let ext = extent_device::ExtentId::new(cell.id, 9);
         let cp_state = crate::recovery::State::new(cell);

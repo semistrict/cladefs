@@ -84,7 +84,7 @@ struct Slot {
     serial: u64,
     start: Option<u64>,
     #[serde(skip)]
-    unknown: prost::UnknownFieldList,
+    unknown: extent_frame::UnknownFields,
 }
 
 /// The whole slots of `bytes`, the start file's. A slot whole, of a version this build doesn't
@@ -123,7 +123,7 @@ fn slots(bytes: &[u8]) -> Result<Vec<Slot>, Error> {
 pub(crate) struct StartFile {
     made: bool,
     serial: u64,
-    unknown: prost::UnknownFieldList,
+    unknown: extent_frame::UnknownFields,
 }
 
 impl StartFile {
@@ -133,7 +133,7 @@ impl StartFile {
             Ok(file) => file,
             Err(err) if not_found(&err) => {
                 return Ok((
-                    Self { made: false, serial: 0, unknown: prost::UnknownFieldList::new() },
+                    Self { made: false, serial: 0, unknown: extent_frame::UnknownFields::new() },
                     None,
                 ));
             }
@@ -143,7 +143,7 @@ impl StartFile {
         let slots = slots(&bytes).context("reading the WAL's start")?;
         let latest = slots.into_iter().max_by_key(|slot| slot.serial);
         let (serial, start, unknown) = latest
-            .map_or((0, None, prost::UnknownFieldList::new()), |slot| {
+            .map_or((0, None, extent_frame::UnknownFields::new()), |slot| {
                 (slot.serial, slot.start, slot.unknown)
             });
         Ok((Self { made: true, serial, unknown }, start))
@@ -182,7 +182,10 @@ impl StartFile {
                 }
                 .into());
             }
-            versioned_as(&Slot { serial, start, unknown: prost::UnknownFieldList::new() }, format)
+            versioned_as(
+                &Slot { serial, start, unknown: extent_frame::UnknownFields::new() },
+                format,
+            )
         };
         let record = frame_salted(&payload, 0);
         ensure!(record.len() as u64 <= SLOT, "a start's record exceeds its slot");
@@ -222,12 +225,12 @@ pub(crate) mod golden {
             LogRecord {
                 contents: contents(1, 1),
                 runs: Runs::Checked(vec![0xc0ffee]),
-                unknown: prost::UnknownFieldList::new(),
+                unknown: extent_frame::UnknownFields::new(),
             },
             LogRecord {
                 contents: contents(2, 2),
                 runs: Runs::Held(Bytes(vec![0xab; 16])),
-                unknown: prost::UnknownFieldList::new(),
+                unknown: extent_frame::UnknownFields::new(),
             },
         ];
         for record in &records {
@@ -272,7 +275,11 @@ pub(crate) mod golden {
         unknown: prost::UnknownFieldList,
     ) -> Vec<u8> {
         let dir = crate::MemDir::new();
-        let mut file = StartFile { made: false, serial: serial.saturating_sub(1), unknown };
+        let mut file = StartFile {
+            made: false,
+            serial: serial.saturating_sub(1),
+            unknown: extent_frame::UnknownFields::from_list(unknown),
+        };
         file.write(&dir, start).expect("write start slot with unknown");
         read_file(&dir.open(START, false).expect("open start"), crate::MAX_START_BYTES)
             .expect("read start")
@@ -280,7 +287,7 @@ pub(crate) mod golden {
 
     /// Decodes a raw `StartFile` into its slots' unknown field lists for verification.
     pub(crate) fn start_file_unknowns(bytes: &[u8]) -> Result<Vec<prost::UnknownFieldList>, Error> {
-        Ok(slots(bytes)?.into_iter().map(|s| s.unknown).collect())
+        Ok(slots(bytes)?.into_iter().map(|s| s.unknown.to_list()).collect())
     }
 
     /// Encodes and decodes a v22 `LogRecord` directly from a raw Protobuf payload (after the 4-byte version).
@@ -297,11 +304,12 @@ pub(crate) mod golden {
             contents: Contents {
                 commits: vec![1],
                 next_sequence: 2,
-                unknown: contents_unknown,
+                unknown: extent_frame::segment::ContentsLeftovers::new()
+                    .with_contents(contents_unknown),
                 ..Contents::default()
             },
             runs: Runs::Checked(vec![0x1234]),
-            unknown,
+            unknown: extent_frame::UnknownFields::from_list(unknown),
         };
         let raw = crate::v22::encode_log_record(&record, FORMAT.current)?;
         crate::v22::decode_log_record(&raw[4..])
@@ -319,7 +327,7 @@ pub(crate) struct LogRecord {
     pub contents: Contents,
     pub runs: Runs,
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: extent_frame::UnknownFields,
 }
 
 /// What a [`LogRecord`] holds of the runs its commit sealed, in the order its contents name them
@@ -393,7 +401,7 @@ impl LogRecord {
             return Ok(Self {
                 contents,
                 runs: Runs::Held(Bytes(bytes)),
-                unknown: prost::UnknownFieldList::new(),
+                unknown: extent_frame::UnknownFields::new(),
             });
         }
         let mut crcs = Vec::with_capacity(contents.extents.len());
@@ -406,7 +414,11 @@ impl LogRecord {
                 .with_context(|| format!("reading {extent:?}'s run back"))?;
             crcs.push(extent_frame::crc(&scratch[..len]));
         }
-        Ok(Self { contents, runs: Runs::Checked(crcs), unknown: prost::UnknownFieldList::new() })
+        Ok(Self {
+            contents,
+            runs: Runs::Checked(crcs),
+            unknown: extent_frame::UnknownFields::new(),
+        })
     }
 
     /// The bytes of the runs `contents` names.

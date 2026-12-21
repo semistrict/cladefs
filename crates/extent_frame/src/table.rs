@@ -47,6 +47,8 @@ pub struct Entry {
     pub len: u64,
 }
 
+pub use crate::proto::TableFooterLeftovers;
+
 /// What follows a table's blocks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct TableFooter {
@@ -62,23 +64,20 @@ pub struct TableFooter {
     pub blocks: Vec<Block>,
     /// cladefs: where its appendix is.
     pub appendix: Appendix,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    /// Boxed wire leftovers for `TableFooter` and its nested `Appendix` / `Block` entries.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: TableFooterLeftovers,
 }
 
 /// cladefs: where in a table's data its appendix is, after its blocks, and its CRC32C: what its
 /// writer keeps that a reader of the table whole reads, and one after a single extent never does,
 /// so that the footer that one reads stays as small as the entries' index (doc-27: a checkpoint's
 /// lengths of its segments' data).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Appendix {
     pub offset: u64,
     pub len: u64,
     pub crc: u32,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
-    #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
 }
 
 /// A table read whole ([`decode`]): its footer, its entries and its appendix.
@@ -90,15 +89,12 @@ pub struct Decoded {
 }
 
 /// Where a block is, the first extent it holds, and its CRC32C.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Block {
     pub first: ExtentId,
     pub offset: u64,
     pub len: u32,
     pub crc: u32,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
-    #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
 }
 
 /// Encodes `footer` prefixed with its bucket layout `version` (doc-28, board 10038): Protobuf at
@@ -108,10 +104,7 @@ pub fn try_encode_footer(footer: &TableFooter, version: u32) -> Result<Vec<u8>, 
     if version >= crate::proto::PROTO_MIN_VERSION {
         bytes.extend_from_slice(&crate::proto::encode_table_footer(footer)?);
     } else {
-        if !footer.unknown.is_empty()
-            || !footer.appendix.unknown.is_empty()
-            || footer.blocks.iter().any(|b| !b.unknown.is_empty())
-        {
+        if !footer.unknown.is_empty() {
             return Err(Corrupt(format!(
                 "a table's footer: unknown fields require bucket layout >= {}",
                 crate::proto::PROTO_MIN_VERSION
@@ -143,12 +136,11 @@ pub fn try_encode<'a>(
     key: (&Secret, KeyId),
     version: u32,
 ) -> Result<Vec<u8>, Corrupt> {
-    let empty = prost::UnknownFieldList::new();
-    try_encode_with_unknown(entries, rest, appendix, key, version, &empty, &empty)
+    try_encode_with_unknown(entries, rest, appendix, key, version, &TableFooterLeftovers::new())
 }
 
-/// Like [`try_encode`], carrying `unknown` Protobuf fields on the outer [`TableFooter`] and
-/// `appendix_unknown` on its nested [`Appendix`] (v45+).
+/// Like [`try_encode`], carrying `leftovers` on the outer [`TableFooter`] and its nested
+/// [`Appendix`] (v45+).
 #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub fn try_encode_with_unknown<'a>(
     entries: impl IntoIterator<Item = (ExtentId, &'a str, u64, u64)>,
@@ -156,8 +148,7 @@ pub fn try_encode_with_unknown<'a>(
     appendix: &[u8],
     (dek, id): (&Secret, KeyId),
     version: u32,
-    unknown: &prost::UnknownFieldList,
-    appendix_unknown: &prost::UnknownFieldList,
+    leftovers: &TableFooterLeftovers,
 ) -> Result<Vec<u8>, Corrupt> {
     let mut keys = Vec::new();
     let mut indexes = std::collections::HashMap::new();
@@ -168,13 +159,7 @@ pub fn try_encode_with_unknown<'a>(
     let mut flush = |block: &mut Vec<u8>, first: &mut Option<ExtentId>, data: &mut Vec<u8>| {
         if let Some(first) = first.take() {
             let len = block.len() as u32;
-            blocks.push(Block {
-                first,
-                offset: data.len() as u64,
-                len,
-                crc: crc(block),
-                unknown: prost::UnknownFieldList::new(),
-            });
+            blocks.push(Block { first, offset: data.len() as u64, len, crc: crc(block) });
             data.append(block);
         }
     };
@@ -196,13 +181,8 @@ pub fn try_encode_with_unknown<'a>(
     flush(&mut block, &mut first, &mut data);
     let at = data.len() as u64;
     data.extend_from_slice(appendix);
-    let appendix = Appendix {
-        offset: at,
-        len: appendix.len() as u64,
-        crc: crc(appendix),
-        unknown: appendix_unknown.clone(),
-    };
-    let footer = TableFooter { rest, keys, blocks, appendix, unknown: unknown.clone() };
+    let appendix = Appendix { offset: at, len: appendix.len() as u64, crc: crc(appendix) };
+    let footer = TableFooter { rest, keys, blocks, appendix, unknown: leftovers.without_blocks() };
     let footer = try_encode_footer(&footer, version)?;
     let footer_len = footer.len() as u64;
     let parts = (data.len() as u64).div_ceil(crate::PART);
@@ -568,7 +548,7 @@ mod tests {
             keys: keys.iter().map(|k| Arc::from(k.as_str())).collect(),
             blocks: Vec::new(),
             appendix: Appendix::default(),
-            unknown: prost::UnknownFieldList::new(),
+            unknown: TableFooterLeftovers::new(),
         };
         let bytes = encode_footer(&footer, TEST_FORMAT.current);
         assert_eq!(TableFooter::decode(&bytes, TEST_FORMAT), Ok(footer));

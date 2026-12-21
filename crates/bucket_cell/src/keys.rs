@@ -101,7 +101,7 @@ pub fn wrap_dek(
     dek: &Secret,
 ) -> Dek {
     let wrapped = wrapping_key(kek, cell, generation).wrap(dek);
-    Dek { generation, kek: kek_generation, wrapped, unknown: prost::UnknownFieldList::new() }
+    Dek { generation, kek: kek_generation, wrapped, unknown: extent_frame::UnknownFields::new() }
 }
 
 /// The DEK `dek` of `cell` holds, unwrapped under `kek`, the generation of its cell's KEK it
@@ -142,9 +142,9 @@ pub fn wrap_inherited(
             generation,
             kek: kek_generation,
             wrapped,
-            unknown: prost::UnknownFieldList::new(),
+            unknown: extent_frame::UnknownFields::new(),
         },
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     }
 }
 
@@ -1915,7 +1915,7 @@ async fn take_cell_kek(
     let (secret, wrapped, tenancy, epoch) = kms.take_kek(cell).await?;
     Ok((
         secret,
-        Kek { generation: FIRST, wrapped, unknown: prost::UnknownFieldList::new() },
+        Kek { generation: FIRST, wrapped, unknown: extent_frame::UnknownFields::new() },
         tenancy,
         epoch,
     ))
@@ -2168,7 +2168,7 @@ pub async fn rotate(
     let inherited = found.inherited.iter().map(|had| &had.dek);
     let keks = old.keks(found.deks.iter().chain(inherited).map(|dek| dek.kek)).await?;
     let (wrapped, tenancy, asked) = kms.wrap(cell, &secret).await?;
-    let kek = Kek { generation, wrapped, unknown: prost::UnknownFieldList::new() };
+    let kek = Kek { generation, wrapped, unknown: extent_frame::UnknownFields::new() };
     let kek_of = |dek: &Dek| {
         keks.get(&dek.kek)
             .ok_or_else(|| Error::Corrupt(format!("cell {cell}'s DEK under a KEK not read")))

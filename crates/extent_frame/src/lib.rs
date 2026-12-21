@@ -72,6 +72,7 @@ pub mod table;
 
 pub use extent_keys::xts::SECTOR;
 pub use extent_keys::{KeyId, Salt, Secret};
+pub use proto::UnknownFields;
 
 #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 use extent_keys::Aead;

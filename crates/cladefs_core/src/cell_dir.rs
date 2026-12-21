@@ -92,6 +92,81 @@ fn ancestry_line(line: &str) -> Option<(u64, PathBuf)> {
     Some((base32_id::parse(cell)?, from.into()))
 }
 
+/// Boxed unknown JSON fields carried on extensible `cell records` and `ephemeral host` structs.
+/// Costs one pointer (`8` bytes) and allocates nothing in the common empty case; `Debug` renders
+/// as a map so golden snapshots match verbatim.
+#[derive(Clone, Default, PartialEq)]
+pub struct JsonUnknown(Option<Box<serde_json::Map<String, serde_json::Value>>>);
+
+const _: () = assert!(std::mem::size_of::<JsonUnknown>() == std::mem::size_of::<usize>());
+
+impl JsonUnknown {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.as_deref().into_iter().flat_map(|m| m.keys())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &serde_json::Value)> {
+        self.0.as_deref().into_iter().flat_map(|m| m.iter())
+    }
+
+    pub fn insert(&mut self, key: String, value: serde_json::Value) -> Option<serde_json::Value> {
+        self.0.get_or_insert_with(|| Box::new(serde_json::Map::new())).insert(key, value)
+    }
+}
+
+impl std::fmt::Debug for JsonUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl Serialize for JsonUnknown {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self.0.as_deref() {
+            Some(map) => map.serialize(serializer),
+            None => {
+                use serde::ser::SerializeMap as _;
+                serializer.serialize_map(Some(0))?.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for JsonUnknown {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let map = serde_json::Map::deserialize(deserializer)?;
+        Ok(if map.is_empty() { Self(None) } else { Self(Some(Box::new(map))) })
+    }
+}
+
+impl FromIterator<(String, serde_json::Value)> for JsonUnknown {
+    fn from_iter<T: IntoIterator<Item = (String, serde_json::Value)>>(iter: T) -> Self {
+        let map: serde_json::Map<String, serde_json::Value> = iter.into_iter().collect();
+        if map.is_empty() { Self(None) } else { Self(Some(Box::new(map))) }
+    }
+}
+
+impl std::ops::Index<&str> for JsonUnknown {
+    type Output = serde_json::Value;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        &self.0.as_deref().expect("key not found in empty JsonUnknown")[key]
+    }
+}
+
 /// One ancestor entry in a cell's [`Ancestry`] record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AncestryEntry {
@@ -99,7 +174,7 @@ pub struct AncestryEntry {
     pub path: PathBuf,
     /// Fields added by newer builds, kept verbatim across forks and copies.
     #[serde(flatten, default)]
-    pub unknown: serde_json::Map<String, serde_json::Value>,
+    pub unknown: JsonUnknown,
 }
 
 /// What a cell was forked from, nearest first, plus any unknown fields added by newer builds.
@@ -108,7 +183,7 @@ pub struct Ancestry {
     pub entries: Vec<AncestryEntry>,
     /// Fields added by newer builds, kept verbatim across forks and copies.
     #[serde(flatten, default)]
-    pub unknown: serde_json::Map<String, serde_json::Value>,
+    pub unknown: JsonUnknown,
 }
 
 impl Ancestry {
@@ -193,10 +268,10 @@ impl Ancestry {
                     for line in rest.lines() {
                         let (cell, path) =
                             ancestry_line(line).ok_or_else(|| anyhow!("{line:?}"))?;
-                        entries.push(AncestryEntry { cell, path, unknown: serde_json::Map::new() });
+                        entries.push(AncestryEntry { cell, path, unknown: JsonUnknown::new() });
                     }
                 }
-                Ok(Self { entries, unknown: serde_json::Map::new() })
+                Ok(Self { entries, unknown: JsonUnknown::new() })
             }
             2 => {
                 let body = rest.ok_or_else(|| anyhow!("ancestry v2 truncated after header"))?;
@@ -460,7 +535,7 @@ pub fn inherit(
     let from = host_fs::canonicalize(&from)
         .map_err(|err| failed(from, "finding the cell directory", err))?;
     let mut entries = Vec::with_capacity(forked_from.entries.len().saturating_add(1));
-    entries.push(AncestryEntry { cell, path: from, unknown: serde_json::Map::new() });
+    entries.push(AncestryEntry { cell, path: from, unknown: JsonUnknown::new() });
     entries.extend(forked_from.entries.iter().cloned());
     let ancestry = Ancestry { entries, unknown: forked_from.unknown.clone() };
     let encoded = ancestry.encode_for_storage(storage).map_err(|err| {
@@ -505,7 +580,7 @@ pub struct Marker {
     pub incarnation: u64,
     pub token: u64,
     /// Fields added by newer builds, kept verbatim across v2 rewrites.
-    pub unknown: serde_json::Map<String, serde_json::Value>,
+    pub unknown: JsonUnknown,
 }
 
 /// Frozen format 1 marker file: `#[serde(deny_unknown_fields)]` preserved for decoding version 1
@@ -529,7 +604,7 @@ struct MarkerFileV2 {
     incarnation: u64,
     token: u64,
     #[serde(flatten, default)]
-    unknown: serde_json::Map<String, serde_json::Value>,
+    unknown: JsonUnknown,
 }
 
 impl Marker {
@@ -614,7 +689,7 @@ impl Marker {
             1 => {
                 let MarkerFileV1 { migration, peer, incarnation, token, .. } =
                     serde_json::from_slice(bytes)?;
-                Ok(Marker { migration, peer, incarnation, token, unknown: serde_json::Map::new() })
+                Ok(Marker { migration, peer, incarnation, token, unknown: JsonUnknown::new() })
             }
             2 => {
                 let MarkerFileV2 { migration, peer, incarnation, token, unknown, .. } =
@@ -674,9 +749,9 @@ mod tests {
             entries: vec![AncestryEntry {
                 cell: 3,
                 path: PathBuf::from("/cells/grandparent"),
-                unknown: serde_json::Map::new(),
+                unknown: JsonUnknown::new(),
             }],
-            unknown: serde_json::Map::new(),
+            unknown: JsonUnknown::new(),
         };
         let cell = local_cell::CellId { tenant: 0, id: 6 };
         let description = local_cell::Description { block_size: 4096, capacity: 1 << 20, cell };
@@ -756,22 +831,22 @@ mod tests {
                     AncestryEntry {
                         cell: 4,
                         path: "/cells/parent".into(),
-                        unknown: serde_json::Map::new(),
+                        unknown: JsonUnknown::new(),
                     },
                     AncestryEntry {
                         cell: 3,
                         path: "/cells/grandparent".into(),
-                        unknown: serde_json::Map::new(),
+                        unknown: JsonUnknown::new(),
                     },
                 ],
-                unknown: serde_json::Map::new(),
+                unknown: JsonUnknown::new(),
             };
             let marker = Marker {
                 migration: 0x51,
                 peer: "10.0.0.7:7777".to_owned(),
                 incarnation: 0xfedc_ba98,
                 token: u64::MAX,
-                unknown: serde_json::Map::new(),
+                unknown: JsonUnknown::new(),
             };
             vec![
                 (
@@ -952,7 +1027,7 @@ mod tests {
             peer: "10.0.0.1:1".into(),
             incarnation: 2,
             token: 3,
-            unknown: serde_json::Map::new(),
+            unknown: JsonUnknown::new(),
         };
         let v1_bytes = marker.bytes_for_storage(floor).unwrap();
         let v1_val: serde_json::Value = serde_json::from_slice(&v1_bytes).unwrap();
@@ -970,9 +1045,9 @@ mod tests {
             entries: vec![AncestryEntry {
                 cell: 7,
                 path: "/cells/a".into(),
-                unknown: serde_json::Map::new(),
+                unknown: JsonUnknown::new(),
             }],
-            unknown: serde_json::Map::new(),
+            unknown: JsonUnknown::new(),
         };
         let v1_anc = anc.encode_for_storage(floor).unwrap();
         assert!(v1_anc.starts_with(b"cladefs cell records 1\n"));
@@ -1014,7 +1089,7 @@ mod tests {
             peer: "10.0.0.1:7777".into(),
             incarnation: 6,
             token: 7,
-            unknown: serde_json::Map::new(),
+            unknown: JsonUnknown::new(),
         };
         for key in MARKER_KNOWN_FIELDS {
             let mut bad = base_marker.clone();
@@ -1053,11 +1128,11 @@ mod tests {
         assert!(bad_anc.encode_for_storage(formats::gates::CURRENT_STORAGE).is_err());
 
         for key in ANCESTRY_ENTRY_KNOWN_FIELDS {
-            let mut unknown = serde_json::Map::new();
+            let mut unknown = JsonUnknown::new();
             unknown.insert(key.to_owned(), serde_json::json!(1));
             let bad = Ancestry {
                 entries: vec![AncestryEntry { cell: 1, path: "/a".into(), unknown }],
-                unknown: serde_json::Map::new(),
+                unknown: JsonUnknown::new(),
             };
             assert!(bad.encode_for_storage(formats::gates::CURRENT_STORAGE).is_err());
         }

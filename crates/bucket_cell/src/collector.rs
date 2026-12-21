@@ -642,11 +642,7 @@ impl Collector {
         // a pass decides by as this one did while it holds.
         if pass.taking() {
             let Recording { digest, usage, .. } = &pass.recording;
-            let passed = Passed {
-                listing: *digest,
-                usage: usage.clone(),
-                unknown: prost::UnknownFieldList::new(),
-            };
+            let passed = Passed { listing: *digest, usage: usage.clone() };
             return Ok((Report { taking: 1, ..Report::default() }, Some(passed)));
         }
         let mut report = Report::default();
@@ -745,7 +741,7 @@ impl Collector {
         }
         let listing =
             if retired_ephemeral.is_empty() { pass.recorded_listing(&doomed) } else { None };
-        Ok((report, Some(Passed { listing, usage, unknown: prost::UnknownFieldList::new() })))
+        Ok((report, Some(Passed { listing, usage })))
     }
 
     /// Read-only selection of proven-dead keepers under `<C>refs/<lost_at>/` (already-marked stale

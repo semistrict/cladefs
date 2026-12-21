@@ -261,7 +261,7 @@ impl VersionSource {
             kek: head.keks.first().cloned(),
             deks: head.deks.clone(),
             inherited: head.inherited.clone(),
-            unknown: prost::UnknownFieldList::new(),
+            unknown: extent_frame::UnknownFields::new(),
         };
         inheriting.made();
         let cell_keys = CellKeys::fresh(child.cell, &head, self.keys.kms.clone());

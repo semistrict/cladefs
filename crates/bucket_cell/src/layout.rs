@@ -439,21 +439,8 @@ pub struct Head {
     /// commits (`docs/design/peer-wal.md`). Mutually exclusive with legacy `wal`, `ephemeral_owner`,
     /// `promoting`, deleted, shredded, and unclaimed (`epoch == 0`) records.
     pub wal_peer: Option<WalPeer>,
-    /// Unknown Protobuf fields from the cell's taking [`Record`], kept verbatim across rewrites.
-    pub unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields from the cell's newest [`EpochState`], kept verbatim across state
-    /// writes.
-    pub state_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `ProtoMade` on the taking [`Record`].
-    pub made_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by the active `ProtoMade` variant (`Root`/`Own`/`Forking`).
-    pub made_variant_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `ProtoOrigin` (inside `Forking` or `Clone`).
-    pub origin_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `ProtoCheckpointRef` on [`EpochState`].
-    pub checkpoint_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `ProtoVersion` entries (keyed by `Version::id`).
-    pub versions_unknown: std::collections::BTreeMap<u64, prost::UnknownFieldList>,
+    /// Boxed wire leftovers for both this head's taking [`Record`] and its newest [`EpochState`].
+    pub unknown: HeadLeftovers,
 }
 
 /// Process-scoped backup peer holding un-uploaded `Fsync::Wal` commits (`storage` v12 / `bucket
@@ -466,9 +453,6 @@ pub struct WalPeer {
     pub incarnation: [u8; 16],
     /// Peer gRPC endpoint (`host:port`) for direct recovery contact.
     pub addr: String,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
-    #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
 }
 
 /// Maximum byte length of [`WalPeer::addr`].
@@ -575,15 +559,6 @@ pub struct ActiveWal {
     pub epoch: u64,
     pub bucket: String,
     pub shared: Option<SharedWal>,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
-    #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `ProtoSharedWal`.
-    #[serde(skip)]
-    pub shared_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `ProtoSharedWalKey`.
-    #[serde(skip)]
-    pub shared_key_unknown: prost::UnknownFieldList,
 }
 
 /// cladefs: a cell's fast WAL configuration in [`Head::fast_wal`] (doc-29).
@@ -595,9 +570,6 @@ pub struct FastWal {
     /// the cold bucket head. None until the writer activates its WAL (or after recovery completes
     /// when disabling fast WAL).
     pub active: Option<ActiveWal>,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
-    #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
 }
 
 /// cladefs: what a guest's fsync waits for in a cell (doc-12, doc-21, doc-29, board 16717): its
@@ -627,6 +599,7 @@ pub(crate) mod v42;
 pub(crate) mod v43;
 pub(crate) mod v45;
 pub use transfer::{Decision, Transfer};
+pub use v45::{EpochStateLeftovers, HeadLeftovers, RecordLeftovers};
 
 /// cladefs: a cell's taking record, format 39+ (doc-33, board 16319; format 40 adds `wal`, board
 /// 16717): its head object, which holds what a take, a deletion, a shred, a key rotation, a
@@ -688,18 +661,9 @@ pub struct Record {
     /// commits (`docs/design/peer-wal.md`). Mutually exclusive with legacy `wal`, `ephemeral_owner`,
     /// `promoting`, deleted, shredded, and unclaimed (`epoch == 0`) records.
     pub wal_peer: Option<WalPeer>,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    /// Boxed wire leftovers for `Record` and its nested sub-messages (`Made`, `Origin`, `WalPeer`).
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `ProtoMade`.
-    #[serde(skip)]
-    pub made_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by the active `ProtoMade` variant (`Root`/`Own`/`Forking`).
-    #[serde(skip)]
-    pub made_variant_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `ProtoOrigin` (inside `Forking` or `Clone`).
-    #[serde(skip)]
-    pub origin_unknown: prost::UnknownFieldList,
+    pub unknown: RecordLeftovers,
 }
 
 /// cladefs: the taking record of format 39 as its first writers wrote it, before it named its
@@ -733,15 +697,10 @@ pub struct EpochState {
     pub dropped: Vec<u64>,
     /// The cell's fast WAL, its active one among it (doc-29).
     pub fast_wal: Option<FastWal>,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    /// Boxed wire leftovers for `EpochState` and its nested `CheckpointRef`/`Version`/`FastWal`
+    /// sub-messages.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `ProtoCheckpointRef`.
-    #[serde(skip)]
-    pub checkpoint_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `ProtoVersion` entries (keyed by `Version::id`).
-    #[serde(skip)]
-    pub versions_unknown: std::collections::BTreeMap<u64, prost::UnknownFieldList>,
+    pub unknown: EpochStateLeftovers,
 }
 
 impl Record {
@@ -770,10 +729,7 @@ impl Record {
             transfer: head.transfer.clone(),
             ephemeral_owner: head.ephemeral_owner,
             wal_peer: head.wal_peer.clone(),
-            unknown: head.unknown.clone(),
-            made_unknown: head.made_unknown.clone(),
-            made_variant_unknown: head.made_variant_unknown.clone(),
-            origin_unknown: head.origin_unknown.clone(),
+            unknown: head.unknown.record().with_wal_peer_if(head.wal_peer.is_some()),
         }
     }
 
@@ -782,14 +738,10 @@ impl Record {
     }
 
     pub(crate) fn has_unknown(&self) -> bool {
-        !self.unknown.is_empty()
-            || !self.made_unknown.is_empty()
-            || !self.made_variant_unknown.is_empty()
-            || !self.origin_unknown.is_empty()
+        self.unknown.has_for(self.wal_peer.is_some())
             || self.keks.iter().any(|k| !k.unknown.is_empty())
             || self.deks.iter().any(|d| !d.unknown.is_empty())
             || self.inherited.iter().any(|i| !i.unknown.is_empty() || !i.dek.unknown.is_empty())
-            || self.wal_peer.as_ref().is_some_and(|p| !p.unknown.is_empty())
             || self.legacy.as_ref().is_some_and(EpochState::has_unknown)
     }
 
@@ -1077,24 +1029,12 @@ impl EpochState {
             versions: head.versions.clone(),
             dropped: head.dropped.clone(),
             fast_wal: head.fast_wal.clone(),
-            unknown: head.state_unknown.clone(),
-            checkpoint_unknown: head.checkpoint_unknown.clone(),
-            versions_unknown: head.versions_unknown.clone(),
+            unknown: head.unknown.state(),
         }
     }
 
     pub(crate) fn has_unknown(&self) -> bool {
         !self.unknown.is_empty()
-            || !self.checkpoint_unknown.is_empty()
-            || self.versions_unknown.values().any(|u| !u.is_empty())
-            || self.fast_wal.as_ref().is_some_and(|fw| {
-                !fw.unknown.is_empty()
-                    || fw.active.as_ref().is_some_and(|a| {
-                        !a.unknown.is_empty()
-                            || !a.shared_unknown.is_empty()
-                            || !a.shared_key_unknown.is_empty()
-                    })
-            })
     }
 
     /// The runs it names, those of `epoch`'s among them: every segment of `0..end`.
@@ -1313,16 +1253,12 @@ impl Head {
             transfer: record.transfer,
             ephemeral_owner: record.ephemeral_owner,
             wal_peer: record.wal_peer,
-            unknown: record.unknown,
-            state_unknown: progress.unknown,
-            made_unknown: record.made_unknown,
-            made_variant_unknown: record.made_variant_unknown,
-            origin_unknown: record.origin_unknown,
-            checkpoint_unknown: progress.checkpoint_unknown,
-            versions_unknown: if deleted {
-                std::collections::BTreeMap::new()
-            } else {
-                progress.versions_unknown
+            unknown: {
+                let mut state_unknown = progress.unknown;
+                if deleted {
+                    state_unknown.clear_versions();
+                }
+                HeadLeftovers::from_parts(record.unknown, state_unknown)
             },
         }))
     }
@@ -1410,7 +1346,7 @@ impl Head {
                 let keep = usize::try_from(keep).unwrap_or(usize::MAX).max(1);
                 let dropped = self.versions.len().saturating_sub(keep);
                 for v in self.versions.drain(..dropped) {
-                    self.versions_unknown.remove(&v.id);
+                    self.unknown.remove_version(v.id);
                 }
             }
         }
@@ -1425,7 +1361,7 @@ impl Head {
     /// cladefs: the head naming none of the versions `ids` names.
     pub fn without(mut self, ids: &BTreeSet<u64>) -> Self {
         self.versions.retain(|version| !ids.contains(&version.id));
-        self.versions_unknown.retain(|id, _| !ids.contains(id));
+        self.unknown.retain_versions(|id| !ids.contains(&id));
         self
     }
 
@@ -1450,7 +1386,7 @@ pub struct Reference {
     pub owner: u64,
     /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: extent_frame::UnknownFields,
 }
 
 impl Reference {
@@ -1463,7 +1399,7 @@ impl Reference {
 
     /// The reference of `owner` tagged with bucket layout version `format`.
     pub fn of_format(owner: u64, format: u32) -> Self {
-        Self { format, owner, unknown: prost::UnknownFieldList::new() }
+        Self { format, owner, unknown: extent_frame::UnknownFields::new() }
     }
 
     /// Encodes `self` using its `format` (v45+ Protobuf, <= 44 bincode).
@@ -1514,7 +1450,7 @@ pub struct Mirror {
     pub state: MirrorState,
     /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: extent_frame::UnknownFields,
 }
 
 impl Mirror {
@@ -1524,7 +1460,7 @@ impl Mirror {
     }
 
     pub fn marked_as(format: u32) -> Self {
-        Self { format, state: MirrorState::Marked, unknown: prost::UnknownFieldList::new() }
+        Self { format, state: MirrorState::Marked, unknown: extent_frame::UnknownFields::new() }
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -1536,7 +1472,7 @@ impl Mirror {
         Self {
             format,
             state: MirrorState::Copying { owner },
-            unknown: prost::UnknownFieldList::new(),
+            unknown: extent_frame::UnknownFields::new(),
         }
     }
 
@@ -1581,7 +1517,7 @@ pub struct Retired {
     pub format: u32,
     /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: extent_frame::UnknownFields,
 }
 
 impl Retired {
@@ -1591,7 +1527,7 @@ impl Retired {
     }
 
     pub fn of_format(format: u32) -> Self {
-        Self { format, unknown: prost::UnknownFieldList::new() }
+        Self { format, unknown: extent_frame::UnknownFields::new() }
     }
 
     /// Encodes `self` using its `format` (v45+ Protobuf, <= 44 bincode).
@@ -1831,5 +1767,58 @@ impl Segment {
         let frame = extent_frame::Frame::of(bytes)?;
         footer.validate_runs_within(frame.data_len)?;
         Ok(footer)
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod size_guards {
+    use super::*;
+
+    /// Guard against silent inline bloat on hot domain types carried across async frames
+    /// (PR #355 stack-overflow regression in `gc_explain_test`).
+    ///
+    /// Bounds are `main` (`8a31c2be9`, fastbuild 64-bit) sizes plus at most 16 bytes:
+    /// - `layout::Head`: 896 B on main -> <= 912 B (+16 B)
+    /// - `layout::Record`: 656 B on main -> <= 672 B (+16 B)
+    /// - `layout::EpochState`: 248 B on main -> <= 264 B (+16 B; actual 256 B)
+    /// - `head::Held`: 992 B on main -> <= 1008 B (+16 B)
+    /// - `recovery::State`: 200 B on main -> <= 216 B (+16 B; actual 208 B)
+    /// - `passed::CollectorLease`: 112 B on main -> <= 128 B (+16 B; actual 120 B)
+    /// - `identity::Registry`: 40 B on main -> <= 56 B (+16 B; actual 48 B)
+    #[test]
+    fn core_layout_types_stay_within_size_bounds() {
+        use std::mem::size_of;
+        assert!(size_of::<Head>() <= 896 + 16, "Head grew to {} B (limit 912)", size_of::<Head>());
+        assert!(
+            size_of::<Record>() <= 656 + 16,
+            "Record grew to {} B (limit 672)",
+            size_of::<Record>()
+        );
+        assert!(
+            size_of::<EpochState>() <= 248 + 16,
+            "EpochState grew to {} B (limit 264)",
+            size_of::<EpochState>()
+        );
+        #[cfg(feature = "full")]
+        assert!(
+            size_of::<crate::head::Held>() <= 992 + 16,
+            "head::Held grew to {} B (limit 1008)",
+            size_of::<crate::head::Held>()
+        );
+        assert!(
+            size_of::<crate::recovery::State>() <= 200 + 16,
+            "recovery::State grew to {} B (limit 216)",
+            size_of::<crate::recovery::State>()
+        );
+        assert!(
+            size_of::<crate::passed::CollectorLease>() <= 112 + 16,
+            "CollectorLease grew to {} B (limit 128)",
+            size_of::<crate::passed::CollectorLease>()
+        );
+        assert!(
+            size_of::<crate::identity::Registry>() <= 40 + 16,
+            "Registry grew to {} B (limit 56)",
+            size_of::<crate::identity::Registry>()
+        );
     }
 }

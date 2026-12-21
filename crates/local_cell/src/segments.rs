@@ -1033,14 +1033,8 @@ impl<F: File> Segments<F> {
         let mut records = Vec::with_capacity(self.full.len() + 1);
         for &number in &self.full {
             let extents = runs.remove(&number).unwrap_or_default();
-            let record = Contents {
-                continued: Some(Continued {
-                    commit,
-                    extents,
-                    unknown: prost::UnknownFieldList::new(),
-                }),
-                ..Contents::default()
-            };
+            let record =
+                Contents { continued: Some(Continued { commit, extents }), ..Contents::default() };
             let Phase::Full { window, .. } = &mut self.tracked.get_mut(&number).unwrap().phase
             else {
                 unreachable!("{number:?}, filled since the last commit, is full")
@@ -2565,8 +2559,7 @@ impl Window {
             capacity: self.capacity,
             continued: self.continued,
             versions: self.versions,
-            unknown: prost::UnknownFieldList::new(),
-            versions_unknown: std::collections::BTreeMap::new(),
+            ..Contents::default()
         }
     }
 }

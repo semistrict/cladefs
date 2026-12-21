@@ -17,7 +17,7 @@ pub struct Kek {
     pub wrapped: Wrapped,
     /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: extent_frame::UnknownFields,
 }
 
 /// A generation of a cell's DEK, wrapped by its cell's KEK of generation `kek`: what its record
@@ -29,7 +29,7 @@ pub struct Dek {
     pub wrapped: Wrapped,
     /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: extent_frame::UnknownFields,
 }
 
 /// The first generation of a key.
@@ -44,5 +44,5 @@ pub struct InheritedDek {
     pub dek: Dek,
     /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: extent_frame::UnknownFields,
 }

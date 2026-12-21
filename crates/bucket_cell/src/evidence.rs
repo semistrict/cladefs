@@ -124,7 +124,7 @@ pub(crate) struct Footer {
     pub(crate) key: String,
     /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
     #[serde(skip)]
-    pub(crate) unknown: prost::UnknownFieldList,
+    pub(crate) unknown: extent_frame::UnknownFields,
 }
 
 #[cfg(feature = "full")]
@@ -170,7 +170,8 @@ pub fn encode_as(
     encrypting: impl layout::KeyArg,
     format: u32,
 ) -> Vec<u8> {
-    let footer = Footer { format, key: key.to_owned(), unknown: prost::UnknownFieldList::new() };
+    let footer =
+        Footer { format, key: key.to_owned(), unknown: extent_frame::UnknownFields::new() };
     let footer_bytes = footer.encode_bytes().expect("evidence footer encodes");
     let data_bytes = if format >= layout::v45::PROTO_MIN_VERSION {
         layout::v45::encode_evidence_units(units)
@@ -444,7 +445,7 @@ mod tests {
         let footer = Footer {
             format: layout::FORMAT.current + 1,
             key: key.clone(),
-            unknown: prost::UnknownFieldList::new(),
+            unknown: extent_frame::UnknownFields::new(),
         };
         let newer =
             layout::with_footer(&layout::encode(&units(1)), &footer, testing::encrypting(cell));

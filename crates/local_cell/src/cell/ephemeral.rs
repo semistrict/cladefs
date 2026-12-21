@@ -94,6 +94,146 @@ mod v18 {
     }
 }
 
+/// Boxed wire leftovers for [`Rest`] (`rest` and nested `parent` unknown Protobuf fields). Costs
+/// one pointer (`8` bytes) and allocates nothing in the common empty case.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RestLeftovers(Option<Box<RestLeftoversInner>>);
+
+const _: () = assert!(std::mem::size_of::<RestLeftovers>() == std::mem::size_of::<usize>());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RestLeftoversInner {
+    rest: prost::UnknownFieldList,
+    parent: prost::UnknownFieldList,
+}
+
+impl RestLeftovers {
+    const fn new() -> Self {
+        Self(None)
+    }
+
+    fn from_parts(rest: prost::UnknownFieldList, parent: prost::UnknownFieldList) -> Self {
+        if rest.is_empty() && parent.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(RestLeftoversInner { rest, parent })))
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn rest_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.rest).filter(|u| !u.is_empty())
+    }
+
+    fn parent_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.parent).filter(|u| !u.is_empty())
+    }
+}
+
+/// Boxed wire leftovers for [`LocalCheckpoint`] and [`Ephemeral`] (`Rest`, nested `Parent`, and
+/// enclosing `TableFooter`/`Appendix`). Costs one pointer (`8` bytes) and allocates nothing when
+/// empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LocalCheckpointLeftovers(Option<Box<LocalCheckpointLeftoversInner>>);
+
+const _: () =
+    assert!(std::mem::size_of::<LocalCheckpointLeftovers>() == std::mem::size_of::<usize>());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LocalCheckpointLeftoversInner {
+    rest: prost::UnknownFieldList,
+    parent: prost::UnknownFieldList,
+    table_footer: extent_frame::table::TableFooterLeftovers,
+}
+
+#[cfg(test)]
+impl LocalCheckpointLeftoversInner {
+    fn is_empty(&self) -> bool {
+        self.rest.is_empty() && self.parent.is_empty() && self.table_footer.is_empty()
+    }
+}
+
+impl LocalCheckpointLeftovers {
+    const fn new() -> Self {
+        Self(None)
+    }
+
+    fn from_parts(
+        rest: RestLeftovers,
+        table_footer: extent_frame::table::TableFooterLeftovers,
+    ) -> Self {
+        let (rest, parent) = match rest.0 {
+            Some(inner) => (inner.rest, inner.parent),
+            None => (prost::UnknownFieldList::new(), prost::UnknownFieldList::new()),
+        };
+        if rest.is_empty() && parent.is_empty() && table_footer.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(LocalCheckpointLeftoversInner { rest, parent, table_footer })))
+        }
+    }
+
+    #[cfg(test)]
+    fn normalize(&mut self) {
+        if self.0.as_ref().is_some_and(|i| i.is_empty()) {
+            self.0 = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn inner_mut(&mut self) -> &mut LocalCheckpointLeftoversInner {
+        self.0.get_or_insert_with(|| Box::new(LocalCheckpointLeftoversInner::default()))
+    }
+
+    fn rest_leftovers(&self) -> RestLeftovers {
+        match self.0.as_deref() {
+            Some(i) => RestLeftovers::from_parts(i.rest.clone(), i.parent.clone()),
+            None => RestLeftovers::new(),
+        }
+    }
+
+    fn table_footer(&self) -> Option<&extent_frame::table::TableFooterLeftovers> {
+        self.0.as_deref().map(|i| &i.table_footer).filter(|t| !t.is_empty())
+    }
+
+    #[cfg(test)]
+    fn rest_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.rest).filter(|u| !u.is_empty())
+    }
+
+    #[cfg(test)]
+    fn parent_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.parent).filter(|u| !u.is_empty())
+    }
+
+    #[cfg(test)]
+    fn set_rest(&mut self, list: prost::UnknownFieldList) {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().rest = list;
+            self.normalize();
+        }
+    }
+
+    #[cfg(test)]
+    fn set_parent(&mut self, list: prost::UnknownFieldList) {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().parent = list;
+            self.normalize();
+        }
+    }
+
+    #[cfg(test)]
+    fn set_table_footer(&mut self, tf: extent_frame::table::TableFooterLeftovers) {
+        if !tf.is_empty() || self.0.is_some() {
+            self.inner_mut().table_footer = tf;
+            self.normalize();
+        }
+    }
+}
+
 /// The non-extent state stored in `TableFooter::rest` of a [`LocalCheckpoint`] (cell-directory v19):
 /// `parent` is `None` for a standalone host-local ephemeral cell (such as an ephemeral memory cell)
 /// with no parent version in a bucket.
@@ -110,9 +250,7 @@ struct Rest {
     through: Option<u64>,
     keys: Vec<u8>,
     #[serde(skip)]
-    unknown: prost::UnknownFieldList,
-    #[serde(skip)]
-    parent_unknown: prost::UnknownFieldList,
+    unknown: RestLeftovers,
 }
 
 impl From<v18::Rest> for Rest {
@@ -128,8 +266,7 @@ impl From<v18::Rest> for Rest {
             punch: v18.punch,
             through: v18.through,
             keys: v18.keys,
-            unknown: prost::UnknownFieldList::new(),
-            parent_unknown: prost::UnknownFieldList::new(),
+            unknown: RestLeftovers::new(),
         }
     }
 }
@@ -137,6 +274,7 @@ impl From<v18::Rest> for Rest {
 impl Rest {
     fn encode_as(&self, format: u32) -> Result<Vec<u8>, Error> {
         if format >= crate::v22::PROTO_MIN_VERSION {
+            let empty = prost::UnknownFieldList::new();
             crate::v22::encode_local_checkpoint_rest(
                 self.parent,
                 &self.freed,
@@ -148,12 +286,12 @@ impl Rest {
                 &self.punch,
                 self.through,
                 &self.keys,
-                &self.unknown,
-                &self.parent_unknown,
+                self.unknown.rest_fields().unwrap_or(&empty),
+                self.unknown.parent_fields().unwrap_or(&empty),
                 format,
             )
         } else {
-            if !self.unknown.is_empty() || !self.parent_unknown.is_empty() {
+            if !self.unknown.is_empty() {
                 return Err(bucket_cell::Error::FormatGated {
                     family: "storage",
                     needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
@@ -186,8 +324,7 @@ fn decode_rest(bytes: &[u8]) -> Result<Rest, Error> {
                 punch: d.punch,
                 through: d.through,
                 keys: d.keys,
-                unknown: d.unknown,
-                parent_unknown: d.parent_unknown,
+                unknown: RestLeftovers::from_parts(d.unknown, d.parent_unknown),
             })
         }
         _ => unreachable!("FORMAT.check admitted unknown cell directory version {version}"),
@@ -218,8 +355,7 @@ pub(crate) fn golden_rest() -> Vec<u8> {
         punch: vec![(1, 4096, 8192)],
         through: Some(5),
         keys: crate::upload::golden_keys(),
-        unknown: prost::UnknownFieldList::new(),
-        parent_unknown: prost::UnknownFieldList::new(),
+        unknown: RestLeftovers::new(),
     };
     rest.encode_as(crate::layout::FORMAT.current).expect("golden rest encodes")
 }
@@ -239,8 +375,7 @@ pub(crate) fn golden_rest_root() -> Vec<u8> {
         punch: Vec::new(),
         through: Some(1),
         keys: crate::upload::golden_keys(),
-        unknown: prost::UnknownFieldList::new(),
-        parent_unknown: prost::UnknownFieldList::new(),
+        unknown: RestLeftovers::new(),
     };
     rest.encode_as(crate::layout::FORMAT.current).expect("golden rest root encodes")
 }
@@ -298,14 +433,8 @@ pub struct LocalCheckpoint {
     through: Option<u64>,
     /// Its keys, as its caller keeps them, wrapped.
     keys: Vec<u8>,
-    /// Unknown Protobuf fields carried in `Rest` (v22+), preserved verbatim across rewrites.
-    unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried in `Rest.parent` (v22+), preserved verbatim across rewrites.
-    parent_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried on the outer `TableFooter` (v45+), preserved across rewrites.
-    footer_unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried on `TableFooter::appendix` (v45+), preserved across rewrites.
-    table_appendix_unknown: prost::UnknownFieldList,
+    /// Boxed wire leftovers (`Rest`, `Rest.parent`, and outer `TableFooter`/`Appendix`).
+    unknown: LocalCheckpointLeftovers,
 }
 
 impl LocalCheckpoint {
@@ -327,10 +456,7 @@ impl LocalCheckpoint {
             punch: Vec::new(),
             through: None,
             keys,
-            unknown: prost::UnknownFieldList::new(),
-            parent_unknown: prost::UnknownFieldList::new(),
-            footer_unknown: prost::UnknownFieldList::new(),
-            table_appendix_unknown: prost::UnknownFieldList::new(),
+            unknown: LocalCheckpointLeftovers::new(),
         }
     }
 
@@ -349,10 +475,7 @@ impl LocalCheckpoint {
             punch: Vec::new(),
             through: None,
             keys,
-            unknown: prost::UnknownFieldList::new(),
-            parent_unknown: prost::UnknownFieldList::new(),
-            footer_unknown: prost::UnknownFieldList::new(),
-            table_appendix_unknown: prost::UnknownFieldList::new(),
+            unknown: LocalCheckpointLeftovers::new(),
         }
     }
 
@@ -372,35 +495,37 @@ impl LocalCheckpoint {
     }
 
     #[cfg(test)]
-    pub(crate) fn unknown(&self) -> &prost::UnknownFieldList {
-        &self.unknown
+    pub(crate) fn unknown_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.unknown.rest_fields()
     }
 
     #[cfg(test)]
-    pub(crate) fn parent_unknown(&self) -> &prost::UnknownFieldList {
-        &self.parent_unknown
+    pub(crate) fn parent_unknown_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.unknown.parent_fields()
     }
 
     #[cfg(test)]
-    pub(crate) fn footer_unknown(&self) -> &prost::UnknownFieldList {
-        &self.footer_unknown
+    pub(crate) fn footer_unknown_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.unknown.table_footer().and_then(|t| t.footer_fields())
     }
 
     #[cfg(test)]
     pub(crate) fn with_unknown(mut self, unknown: prost::UnknownFieldList) -> Self {
-        self.unknown = unknown;
+        self.unknown.set_rest(unknown);
         self
     }
 
     #[cfg(test)]
     pub(crate) fn with_parent_unknown(mut self, unknown: prost::UnknownFieldList) -> Self {
-        self.parent_unknown = unknown;
+        self.unknown.set_parent(unknown);
         self
     }
 
     #[cfg(test)]
     pub(crate) fn with_footer_unknown(mut self, unknown: prost::UnknownFieldList) -> Self {
-        self.footer_unknown = unknown;
+        let mut tf = self.unknown.table_footer().cloned().unwrap_or_default();
+        tf = tf.with_footer(unknown);
+        self.unknown.set_table_footer(tf);
         self
     }
 
@@ -423,8 +548,7 @@ impl LocalCheckpoint {
             punch: self.punch.clone(),
             through: self.through,
             keys: self.keys.clone(),
-            unknown: self.unknown.clone(),
-            parent_unknown: self.parent_unknown.clone(),
+            unknown: self.unknown.rest_leftovers(),
         };
         let rest_bytes = rest.encode_as(dir_format)?;
         ensure!(
@@ -434,6 +558,7 @@ impl LocalCheckpoint {
             crate::MAX_LOCAL_CHECKPOINT_BYTES
         );
         let entries = own.iter().map(|(id, at)| (*id, &*at.key, at.offset, at.len));
+        let empty_tf = extent_frame::table::TableFooterLeftovers::new();
         // Its rest says the cell directory's version (doc-28): the table around it is the bucket
         // layout's checkpoints', tagged with the bucket's storage-gated format (board 15048,
         // review 241 finding 1241), and its frame the extent frames'.
@@ -443,8 +568,7 @@ impl LocalCheckpoint {
             &[],
             encrypting.as_key(),
             bucket_format,
-            &self.footer_unknown,
-            &self.table_appendix_unknown,
+            self.unknown.table_footer().unwrap_or(&empty_tf),
         )
         .context("encoding an ephemeral cell's local checkpoint")?;
         ensure!(
@@ -473,7 +597,6 @@ impl LocalCheckpoint {
             through,
             keys,
             unknown,
-            parent_unknown,
         } = decode_rest(&footer.rest)
             .context("decoding an ephemeral cell's local checkpoint state")?;
         let own = entries
@@ -494,10 +617,7 @@ impl LocalCheckpoint {
             punch,
             through,
             keys,
-            unknown,
-            parent_unknown,
-            footer_unknown: footer.unknown,
-            table_appendix_unknown: footer.appendix.unknown,
+            unknown: LocalCheckpointLeftovers::from_parts(unknown, footer.unknown.without_blocks()),
         })
     }
 
@@ -737,10 +857,7 @@ pub(crate) struct Ephemeral {
     /// Reaped segment numbers whose `dir.remove` failed transiently and must be retried on later
     /// checkpoints (review 460 #2926).
     pending_unlinks: std::collections::BTreeSet<u64>,
-    unknown: prost::UnknownFieldList,
-    parent_unknown: prost::UnknownFieldList,
-    footer_unknown: prost::UnknownFieldList,
-    table_appendix_unknown: prost::UnknownFieldList,
+    unknown: LocalCheckpointLeftovers,
 }
 
 impl Ephemeral {
@@ -770,9 +887,6 @@ impl Ephemeral {
             unpunched,
             pending_unlinks,
             unknown: checkpoint.unknown.clone(),
-            parent_unknown: checkpoint.parent_unknown.clone(),
-            footer_unknown: checkpoint.footer_unknown.clone(),
-            table_appendix_unknown: checkpoint.table_appendix_unknown.clone(),
         }
     }
 
@@ -792,9 +906,6 @@ impl Ephemeral {
             through: self.through,
             keys: self.keys.clone(),
             unknown: self.unknown.clone(),
-            parent_unknown: self.parent_unknown.clone(),
-            footer_unknown: self.footer_unknown.clone(),
-            table_appendix_unknown: self.table_appendix_unknown.clone(),
         }
     }
 }

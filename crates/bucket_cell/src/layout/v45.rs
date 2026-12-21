@@ -22,7 +22,9 @@ use crate::passed::{CollectorLease, Passed, Sum, Usage};
 use crate::record::Made;
 use crate::recovery::{Begun, State};
 use extent_device::ExtentId;
+use extent_frame::UnknownFields;
 use extent_frame::spent::Spent;
+use extent_frame::table::TableFooterLeftovers;
 use extent_keys::Wrapped;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -30,6 +32,778 @@ use std::sync::Arc;
 /// First bucket layout version using Protobuf wire encoding so fields added by newer builds are
 /// preserved across rewrites and copies.
 pub const PROTO_MIN_VERSION: u32 = 45;
+
+// ---------------------------------------------------------------------------
+// Single-pointer boxed wire leftovers (`Option<Box<...>>`, 8 B when empty)
+// ---------------------------------------------------------------------------
+
+/// Boxed wire leftovers for [`Record`] and its nested `ProtoMade` / `ProtoOrigin` / `ProtoWalPeer`
+/// sub-messages. Costs one pointer (`8` bytes) and allocates nothing when empty.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RecordLeftovers(Option<Box<RecordLeftoversInner>>);
+
+const _: () = assert!(std::mem::size_of::<RecordLeftovers>() == std::mem::size_of::<usize>());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RecordLeftoversInner {
+    record: prost::UnknownFieldList,
+    made: prost::UnknownFieldList,
+    made_variant: prost::UnknownFieldList,
+    origin: prost::UnknownFieldList,
+    wal_peer: prost::UnknownFieldList,
+}
+
+impl RecordLeftoversInner {
+    fn is_empty(&self) -> bool {
+        self.record.is_empty()
+            && self.made.is_empty()
+            && self.made_variant.is_empty()
+            && self.origin.is_empty()
+            && self.wal_peer.is_empty()
+    }
+}
+
+impl RecordLeftovers {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn from_parts(
+        record: prost::UnknownFieldList,
+        made: prost::UnknownFieldList,
+        made_variant: prost::UnknownFieldList,
+        origin: prost::UnknownFieldList,
+        wal_peer: prost::UnknownFieldList,
+    ) -> Self {
+        let inner = RecordLeftoversInner { record, made, made_variant, origin, wal_peer };
+        if inner.is_empty() { Self(None) } else { Self(Some(Box::new(inner))) }
+    }
+
+    fn normalize(&mut self) {
+        if self.0.as_ref().is_some_and(|i| i.is_empty()) {
+            self.0 = None;
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut RecordLeftoversInner {
+        self.0.get_or_insert_with(|| Box::new(RecordLeftoversInner::default()))
+    }
+
+    pub(crate) fn has_for(&self, has_wal_peer: bool) -> bool {
+        self.0.as_deref().is_some_and(|i| {
+            !i.record.is_empty()
+                || !i.made.is_empty()
+                || !i.made_variant.is_empty()
+                || !i.origin.is_empty()
+                || (has_wal_peer && !i.wal_peer.is_empty())
+        })
+    }
+
+    pub(crate) fn with_wal_peer_if(&self, keep_wal_peer: bool) -> Self {
+        match self.0.as_deref() {
+            None => Self(None),
+            Some(i) if keep_wal_peer || i.wal_peer.is_empty() => self.clone(),
+            Some(i) => Self::from_parts(
+                i.record.clone(),
+                i.made.clone(),
+                i.made_variant.clone(),
+                i.origin.clone(),
+                prost::UnknownFieldList::new(),
+            ),
+        }
+    }
+
+    pub fn with_record(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().record = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_made(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().made = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_made_variant(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().made_variant = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_origin(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().origin = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_wal_peer(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().wal_peer = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn record_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.record).filter(|u| !u.is_empty())
+    }
+
+    pub fn made_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.made).filter(|u| !u.is_empty())
+    }
+
+    pub fn made_variant_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.made_variant).filter(|u| !u.is_empty())
+    }
+
+    pub fn origin_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.origin).filter(|u| !u.is_empty())
+    }
+
+    pub fn wal_peer_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.wal_peer).filter(|u| !u.is_empty())
+    }
+}
+
+impl std::fmt::Debug for RecordLeftovers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RecordLeftovers").field(&self.0).finish()
+    }
+}
+
+/// Boxed wire leftovers for [`EpochState`] and its nested `ProtoCheckpointRef`, `ProtoVersion`,
+/// `ProtoFastWal`, `ProtoActiveWal`, `ProtoSharedWal`, and `ProtoSharedWalKey` sub-messages.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct EpochStateLeftovers(Option<Box<EpochStateLeftoversInner>>);
+
+const _: () = assert!(std::mem::size_of::<EpochStateLeftovers>() == std::mem::size_of::<usize>());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct EpochStateLeftoversInner {
+    state: prost::UnknownFieldList,
+    checkpoint: prost::UnknownFieldList,
+    versions: BTreeMap<u64, prost::UnknownFieldList>,
+    fast_wal: prost::UnknownFieldList,
+    active_wal: prost::UnknownFieldList,
+    shared_wal: prost::UnknownFieldList,
+    shared_wal_key: prost::UnknownFieldList,
+}
+
+impl EpochStateLeftoversInner {
+    fn is_empty(&self) -> bool {
+        self.state.is_empty()
+            && self.checkpoint.is_empty()
+            && self.versions.is_empty()
+            && self.fast_wal.is_empty()
+            && self.active_wal.is_empty()
+            && self.shared_wal.is_empty()
+            && self.shared_wal_key.is_empty()
+    }
+}
+
+impl EpochStateLeftovers {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        state: prost::UnknownFieldList,
+        checkpoint: prost::UnknownFieldList,
+        mut versions: BTreeMap<u64, prost::UnknownFieldList>,
+        fast_wal: prost::UnknownFieldList,
+        active_wal: prost::UnknownFieldList,
+        shared_wal: prost::UnknownFieldList,
+        shared_wal_key: prost::UnknownFieldList,
+    ) -> Self {
+        versions.retain(|_, u| !u.is_empty());
+        let inner = EpochStateLeftoversInner {
+            state,
+            checkpoint,
+            versions,
+            fast_wal,
+            active_wal,
+            shared_wal,
+            shared_wal_key,
+        };
+        if inner.is_empty() { Self(None) } else { Self(Some(Box::new(inner))) }
+    }
+
+    fn normalize(&mut self) {
+        if self.0.as_ref().is_some_and(|i| i.is_empty()) {
+            self.0 = None;
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut EpochStateLeftoversInner {
+        self.0.get_or_insert_with(|| Box::new(EpochStateLeftoversInner::default()))
+    }
+
+    pub(crate) fn clear_versions(&mut self) {
+        if let Some(i) = self.0.as_deref_mut() {
+            i.versions.clear();
+            self.normalize();
+        }
+    }
+
+    pub(crate) fn remove_version(&mut self, id: u64) {
+        if let Some(i) = self.0.as_deref_mut() {
+            i.versions.remove(&id);
+            self.normalize();
+        }
+    }
+
+    pub(crate) fn retain_versions(&mut self, mut keep: impl FnMut(u64) -> bool) {
+        if let Some(i) = self.0.as_deref_mut() {
+            i.versions.retain(|&id, _| keep(id));
+            self.normalize();
+        }
+    }
+
+    pub fn with_state(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().state = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_checkpoint(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().checkpoint = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_version(mut self, id: u64, list: prost::UnknownFieldList) -> Self {
+        if list.is_empty() {
+            self.remove_version(id);
+        } else {
+            self.inner_mut().versions.insert(id, list);
+        }
+        self
+    }
+
+    pub fn with_fast_wal(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().fast_wal = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_active_wal(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().active_wal = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_shared_wal(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().shared_wal = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_shared_wal_key(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().shared_wal_key = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn state_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.state).filter(|u| !u.is_empty())
+    }
+
+    pub fn checkpoint_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.checkpoint).filter(|u| !u.is_empty())
+    }
+
+    pub fn version_fields(&self, id: u64) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().and_then(|i| i.versions.get(&id))
+    }
+
+    pub fn fast_wal_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.fast_wal).filter(|u| !u.is_empty())
+    }
+
+    pub fn active_wal_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.active_wal).filter(|u| !u.is_empty())
+    }
+
+    pub fn shared_wal_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.shared_wal).filter(|u| !u.is_empty())
+    }
+
+    pub fn shared_wal_key_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.shared_wal_key).filter(|u| !u.is_empty())
+    }
+}
+
+impl std::fmt::Debug for EpochStateLeftovers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("EpochStateLeftovers").field(&self.0).finish()
+    }
+}
+
+/// Boxed wire leftovers carried by [`super::Head`] for both its taking [`Record`] and its newest
+/// [`EpochState`]. Costs one pointer (`8` bytes) and allocates nothing when empty.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct HeadLeftovers(Option<Box<HeadLeftoversInner>>);
+
+const _: () = assert!(std::mem::size_of::<HeadLeftovers>() == std::mem::size_of::<usize>());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HeadLeftoversInner {
+    record: RecordLeftovers,
+    state: EpochStateLeftovers,
+}
+
+impl HeadLeftovers {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub fn from_parts(record: RecordLeftovers, state: EpochStateLeftovers) -> Self {
+        if record.is_empty() && state.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(HeadLeftoversInner { record, state })))
+        }
+    }
+
+    fn normalize(&mut self) {
+        if self.0.as_ref().is_some_and(|i| i.record.is_empty() && i.state.is_empty()) {
+            self.0 = None;
+        }
+    }
+
+    pub fn record(&self) -> RecordLeftovers {
+        self.0.as_deref().map(|i| i.record.clone()).unwrap_or_default()
+    }
+
+    pub fn state(&self) -> EpochStateLeftovers {
+        self.0.as_deref().map(|i| i.state.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn remove_version(&mut self, id: u64) {
+        if let Some(i) = self.0.as_deref_mut() {
+            i.state.remove_version(id);
+            self.normalize();
+        }
+    }
+
+    pub(crate) fn retain_versions(&mut self, keep: impl FnMut(u64) -> bool) {
+        if let Some(i) = self.0.as_deref_mut() {
+            i.state.retain_versions(keep);
+            self.normalize();
+        }
+    }
+}
+
+impl std::fmt::Debug for HeadLeftovers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HeadLeftovers").field(&self.0).finish()
+    }
+}
+
+/// Boxed wire leftovers for [`State`] (`recovery::State`, its nested `Begun`, its enclosing
+/// checkpoint `TableFooter`/`Appendix`, and its `ProtoCheckpointAppendix` payload).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct StateLeftovers(Option<Box<StateLeftoversInner>>);
+
+const _: () = assert!(std::mem::size_of::<StateLeftovers>() == std::mem::size_of::<usize>());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StateLeftoversInner {
+    state: prost::UnknownFieldList,
+    begun: prost::UnknownFieldList,
+    table_footer: TableFooterLeftovers,
+    appendix: prost::UnknownFieldList,
+}
+
+impl StateLeftoversInner {
+    fn is_empty(&self) -> bool {
+        self.state.is_empty()
+            && self.begun.is_empty()
+            && self.table_footer.is_empty()
+            && self.appendix.is_empty()
+    }
+}
+
+impl StateLeftovers {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn normalize(&mut self) {
+        if self.0.as_ref().is_some_and(|i| i.is_empty()) {
+            self.0 = None;
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut StateLeftoversInner {
+        self.0.get_or_insert_with(|| Box::new(StateLeftoversInner::default()))
+    }
+
+    fn from_state_parts(state: prost::UnknownFieldList, begun: prost::UnknownFieldList) -> Self {
+        if state.is_empty() && begun.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(StateLeftoversInner {
+                state,
+                begun,
+                table_footer: TableFooterLeftovers::new(),
+                appendix: prost::UnknownFieldList::new(),
+            })))
+        }
+    }
+
+    #[cfg(feature = "full")]
+    pub(crate) fn has_state_unknown(&self) -> bool {
+        self.0.as_deref().is_some_and(|i| !i.state.is_empty() || !i.begun.is_empty())
+    }
+
+    pub(crate) fn set_table_footer(&mut self, table_footer: TableFooterLeftovers) {
+        if !table_footer.is_empty() || self.0.is_some() {
+            self.inner_mut().table_footer = table_footer;
+            self.normalize();
+        }
+    }
+
+    pub(crate) fn set_appendix(&mut self, appendix: prost::UnknownFieldList) {
+        if !appendix.is_empty() || self.0.is_some() {
+            self.inner_mut().appendix = appendix;
+            self.normalize();
+        }
+    }
+
+    pub fn with_state(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().state = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_begun(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().begun = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_table_footer(mut self, table_footer: TableFooterLeftovers) -> Self {
+        self.set_table_footer(table_footer);
+        self
+    }
+
+    pub fn with_appendix(mut self, list: prost::UnknownFieldList) -> Self {
+        self.set_appendix(list);
+        self
+    }
+
+    pub fn state_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.state).filter(|u| !u.is_empty())
+    }
+
+    pub fn begun_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.begun).filter(|u| !u.is_empty())
+    }
+
+    pub fn table_footer(&self) -> Option<&TableFooterLeftovers> {
+        self.0.as_deref().map(|i| &i.table_footer).filter(|t| !t.is_empty())
+    }
+
+    pub fn appendix_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.appendix).filter(|u| !u.is_empty())
+    }
+}
+
+impl std::fmt::Debug for StateLeftovers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StateLeftovers").field(&self.0).finish()
+    }
+}
+
+/// Boxed wire leftovers for [`CollectorLease`] and its nested `Passed`, `Usage`, and `ProtoKindSum`
+/// sub-messages.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CollectorLeaseLeftovers(Option<Box<CollectorLeaseLeftoversInner>>);
+
+const _: () =
+    assert!(std::mem::size_of::<CollectorLeaseLeftovers>() == std::mem::size_of::<usize>());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CollectorLeaseLeftoversInner {
+    lease: prost::UnknownFieldList,
+    passed: prost::UnknownFieldList,
+    usage: prost::UnknownFieldList,
+    usage_kinds: BTreeMap<String, prost::UnknownFieldList>,
+}
+
+impl CollectorLeaseLeftoversInner {
+    fn is_empty(&self) -> bool {
+        self.lease.is_empty()
+            && self.passed.is_empty()
+            && self.usage.is_empty()
+            && self.usage_kinds.is_empty()
+    }
+}
+
+impl CollectorLeaseLeftovers {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn from_parts(
+        lease: prost::UnknownFieldList,
+        passed: prost::UnknownFieldList,
+        usage: prost::UnknownFieldList,
+        mut usage_kinds: BTreeMap<String, prost::UnknownFieldList>,
+    ) -> Self {
+        usage_kinds.retain(|_, u| !u.is_empty());
+        let inner = CollectorLeaseLeftoversInner { lease, passed, usage, usage_kinds };
+        if inner.is_empty() { Self(None) } else { Self(Some(Box::new(inner))) }
+    }
+
+    fn normalize(&mut self) {
+        if self.0.as_ref().is_some_and(|i| i.is_empty()) {
+            self.0 = None;
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut CollectorLeaseLeftoversInner {
+        self.0.get_or_insert_with(|| Box::new(CollectorLeaseLeftoversInner::default()))
+    }
+
+    pub fn with_lease(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().lease = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_passed(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().passed = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_usage(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().usage = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_usage_kind(
+        mut self,
+        kind: impl Into<String>,
+        list: prost::UnknownFieldList,
+    ) -> Self {
+        let kind = kind.into();
+        if list.is_empty() {
+            if let Some(i) = self.0.as_deref_mut() {
+                i.usage_kinds.remove(&kind);
+                self.normalize();
+            }
+        } else {
+            self.inner_mut().usage_kinds.insert(kind, list);
+        }
+        self
+    }
+
+    pub fn lease_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.lease).filter(|u| !u.is_empty())
+    }
+
+    pub fn passed_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.passed).filter(|u| !u.is_empty())
+    }
+
+    pub fn usage_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.usage).filter(|u| !u.is_empty())
+    }
+
+    pub fn usage_kind_fields(&self, kind: &str) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().and_then(|i| i.usage_kinds.get(kind))
+    }
+}
+
+impl std::fmt::Debug for CollectorLeaseLeftovers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CollectorLeaseLeftovers").field(&self.0).finish()
+    }
+}
+
+/// Boxed wire leftovers for [`Registry`] and its nested [`Entry`] and [`Details`] sub-messages
+/// (keyed by bucket `number`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RegistryLeftovers(Option<Box<RegistryLeftoversInner>>);
+
+const _: () = assert!(std::mem::size_of::<RegistryLeftovers>() == std::mem::size_of::<usize>());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct EntryLeftovers {
+    entry: prost::UnknownFieldList,
+    details: prost::UnknownFieldList,
+}
+
+impl EntryLeftovers {
+    fn is_empty(&self) -> bool {
+        self.entry.is_empty() && self.details.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RegistryLeftoversInner {
+    registry: prost::UnknownFieldList,
+    entries: BTreeMap<u16, EntryLeftovers>,
+}
+
+impl RegistryLeftoversInner {
+    fn is_empty(&self) -> bool {
+        self.registry.is_empty() && self.entries.is_empty()
+    }
+}
+
+impl RegistryLeftovers {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn from_parts(
+        registry: prost::UnknownFieldList,
+        mut entries: BTreeMap<u16, EntryLeftovers>,
+    ) -> Self {
+        entries.retain(|_, e| !e.is_empty());
+        let inner = RegistryLeftoversInner { registry, entries };
+        if inner.is_empty() { Self(None) } else { Self(Some(Box::new(inner))) }
+    }
+
+    fn normalize(&mut self) {
+        if self.0.as_ref().is_some_and(|i| i.is_empty()) {
+            self.0 = None;
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut RegistryLeftoversInner {
+        self.0.get_or_insert_with(|| Box::new(RegistryLeftoversInner::default()))
+    }
+
+    pub fn with_registry(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().registry = list;
+            self.normalize();
+        }
+        self
+    }
+
+    pub fn with_entry(mut self, number: u16, list: prost::UnknownFieldList) -> Self {
+        if list.is_empty() {
+            if let Some(i) = self.0.as_deref_mut()
+                && let Some(e) = i.entries.get_mut(&number)
+            {
+                e.entry = prost::UnknownFieldList::new();
+                if e.is_empty() {
+                    i.entries.remove(&number);
+                }
+                self.normalize();
+            }
+        } else {
+            self.inner_mut().entries.entry(number).or_default().entry = list;
+        }
+        self
+    }
+
+    pub fn with_entry_details(mut self, number: u16, list: prost::UnknownFieldList) -> Self {
+        if list.is_empty() {
+            if let Some(i) = self.0.as_deref_mut()
+                && let Some(e) = i.entries.get_mut(&number)
+            {
+                e.details = prost::UnknownFieldList::new();
+                if e.is_empty() {
+                    i.entries.remove(&number);
+                }
+                self.normalize();
+            }
+        } else {
+            self.inner_mut().entries.entry(number).or_default().details = list;
+        }
+        self
+    }
+
+    pub fn registry_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.registry).filter(|u| !u.is_empty())
+    }
+
+    pub fn entry_fields(&self, number: u16) -> Option<&prost::UnknownFieldList> {
+        self.0
+            .as_deref()
+            .and_then(|i| i.entries.get(&number))
+            .map(|e| &e.entry)
+            .filter(|u| !u.is_empty())
+    }
+
+    pub fn entry_details_fields(&self, number: u16) -> Option<&prost::UnknownFieldList> {
+        self.0
+            .as_deref()
+            .and_then(|i| i.entries.get(&number))
+            .map(|e| &e.details)
+            .filter(|u| !u.is_empty())
+    }
+}
+
+impl std::fmt::Debug for RegistryLeftovers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RegistryLeftovers").field(&self.0).finish()
+    }
+}
 
 pub(crate) const MAX_RECORD_BYTES: usize = 4 << 20;
 pub(crate) const MAX_STATE_BYTES: usize = 4 << 20;
@@ -451,6 +1225,7 @@ fn origin_from_proto(o: ProtoOrigin) -> (Origin, prost::UnknownFieldList) {
 
 fn state_to_proto(s: &EpochState) -> Result<ProtoEpochState, Error> {
     validate_epoch_state_collections(s)?;
+    let leftovers = s.unknown.0.as_deref();
     Ok(ProtoEpochState {
         epoch: s.epoch,
         n: s.n,
@@ -468,7 +1243,7 @@ fn state_to_proto(s: &EpochState) -> Result<ProtoEpochState, Error> {
         checkpoint: s.checkpoint.map(|(segment, epoch)| ProtoCheckpointRef {
             segment,
             epoch,
-            unknown_fields: s.checkpoint_unknown.clone(),
+            unknown_fields: leftovers.map(|l| l.checkpoint.clone()).unwrap_or_default(),
         }),
         versions: s
             .versions
@@ -478,7 +1253,10 @@ fn state_to_proto(s: &EpochState) -> Result<ProtoEpochState, Error> {
                 at: v.at,
                 epoch: v.epoch,
                 shared: v.shared,
-                unknown_fields: s.versions_unknown.get(&v.id).cloned().unwrap_or_default(),
+                unknown_fields: leftovers
+                    .and_then(|l| l.versions.get(&v.id))
+                    .cloned()
+                    .unwrap_or_default(),
             })
             .collect(),
         dropped: s.dropped.clone(),
@@ -494,37 +1272,43 @@ fn state_to_proto(s: &EpochState) -> Result<ProtoEpochState, Error> {
                     key: sh.key.map(|k| ProtoSharedWalKey {
                         dek_generation: k.dek_generation,
                         wrapped: k.wrapped.to_vec(),
-                        unknown_fields: a.shared_key_unknown.clone(),
+                        unknown_fields: leftovers
+                            .map(|l| l.shared_wal_key.clone())
+                            .unwrap_or_default(),
                     }),
-                    unknown_fields: a.shared_unknown.clone(),
+                    unknown_fields: leftovers.map(|l| l.shared_wal.clone()).unwrap_or_default(),
                 }),
-                unknown_fields: a.unknown.clone(),
+                unknown_fields: leftovers.map(|l| l.active_wal.clone()).unwrap_or_default(),
             }),
-            unknown_fields: fw.unknown.clone(),
+            unknown_fields: leftovers.map(|l| l.fast_wal.clone()).unwrap_or_default(),
         }),
-        unknown_fields: s.unknown.clone(),
+        unknown_fields: leftovers.map(|l| l.state.clone()).unwrap_or_default(),
     })
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn state_from_proto(format: u32, p: ProtoEpochState) -> Result<EpochState, Error> {
+    let mut fast_wal_unknown = prost::UnknownFieldList::new();
+    let mut active_wal_unknown = prost::UnknownFieldList::new();
+    let mut shared_wal_unknown = prost::UnknownFieldList::new();
+    let mut shared_wal_key_unknown = prost::UnknownFieldList::new();
     let fast_wal = match p.fast_wal {
         None => None,
         Some(fw) => {
+            fast_wal_unknown = fw.unknown_fields;
             let fsync = fsync_from_u32(fw.fsync)?;
             let active = match fw.active {
                 None => None,
                 Some(a) => {
-                    let mut shared_unknown = prost::UnknownFieldList::new();
-                    let mut shared_key_unknown = prost::UnknownFieldList::new();
+                    active_wal_unknown = a.unknown_fields;
                     let shared = match a.shared {
                         None => None,
                         Some(sh) => {
-                            shared_unknown = sh.unknown_fields;
+                            shared_wal_unknown = sh.unknown_fields;
                             let key = match sh.key {
                                 None => None,
                                 Some(k) => {
-                                    shared_key_unknown = k.unknown_fields;
+                                    shared_wal_key_unknown = k.unknown_fields;
                                     let wrapped: [u8; extent_keys::WRAPPED_LEN] =
                                         k.wrapped.try_into().map_err(|v: Vec<u8>| {
                                             corrupt(
@@ -543,17 +1327,10 @@ fn state_from_proto(format: u32, p: ProtoEpochState) -> Result<EpochState, Error
                             })
                         }
                     };
-                    Some(ActiveWal {
-                        epoch: a.epoch,
-                        bucket: a.bucket,
-                        shared,
-                        unknown: a.unknown_fields,
-                        shared_unknown,
-                        shared_key_unknown,
-                    })
+                    Some(ActiveWal { epoch: a.epoch, bucket: a.bucket, shared })
                 }
             };
-            Some(FastWal { fsync, active, unknown: fw.unknown_fields })
+            Some(FastWal { fsync, active })
         }
     };
     let (checkpoint, checkpoint_unknown) = match p.checkpoint {
@@ -584,9 +1361,15 @@ fn state_from_proto(format: u32, p: ProtoEpochState) -> Result<EpochState, Error
         versions,
         dropped: p.dropped,
         fast_wal,
-        unknown: p.unknown_fields,
-        checkpoint_unknown,
-        versions_unknown,
+        unknown: EpochStateLeftovers::from_parts(
+            p.unknown_fields,
+            checkpoint_unknown,
+            versions_unknown,
+            fast_wal_unknown,
+            active_wal_unknown,
+            shared_wal_unknown,
+            shared_wal_key_unknown,
+        ),
     };
     validate_epoch_state_collections(&state)?;
     Ok(state)
@@ -594,18 +1377,16 @@ fn state_from_proto(format: u32, p: ProtoEpochState) -> Result<EpochState, Error
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn validate_epoch_state_collections(s: &EpochState) -> Result<(), Error> {
-    check_unknown_tags("epoch state", &s.unknown, EPOCH_STATE_KNOWN_TAGS)?;
-    check_unknown_tags("checkpoint ref", &s.checkpoint_unknown, CHECKPOINT_REF_KNOWN_TAGS)?;
-    for u in s.versions_unknown.values() {
-        check_unknown_tags("version", u, VERSION_KNOWN_TAGS)?;
-    }
-    if let Some(fw) = &s.fast_wal {
-        check_unknown_tags("fast_wal", &fw.unknown, FAST_WAL_KNOWN_TAGS)?;
-        if let Some(a) = &fw.active {
-            check_unknown_tags("active_wal", &a.unknown, ACTIVE_WAL_KNOWN_TAGS)?;
-            check_unknown_tags("shared_wal", &a.shared_unknown, SHARED_WAL_KNOWN_TAGS)?;
-            check_unknown_tags("shared_wal_key", &a.shared_key_unknown, SHARED_WAL_KEY_KNOWN_TAGS)?;
+    if let Some(l) = s.unknown.0.as_deref() {
+        check_unknown_tags("epoch state", &l.state, EPOCH_STATE_KNOWN_TAGS)?;
+        check_unknown_tags("checkpoint ref", &l.checkpoint, CHECKPOINT_REF_KNOWN_TAGS)?;
+        for u in l.versions.values() {
+            check_unknown_tags("version", u, VERSION_KNOWN_TAGS)?;
         }
+        check_unknown_tags("fast_wal", &l.fast_wal, FAST_WAL_KNOWN_TAGS)?;
+        check_unknown_tags("active_wal", &l.active_wal, ACTIVE_WAL_KNOWN_TAGS)?;
+        check_unknown_tags("shared_wal", &l.shared_wal, SHARED_WAL_KNOWN_TAGS)?;
+        check_unknown_tags("shared_wal_key", &l.shared_wal_key, SHARED_WAL_KEY_KNOWN_TAGS)?;
     }
     if s.runs.len() > MAX_RUNS {
         return Err(corrupt("epoch state", format!("{} runs exceeds {MAX_RUNS}", s.runs.len())));
@@ -633,27 +1414,31 @@ pub(crate) fn validate_epoch_state_collections(s: &EpochState) -> Result<(), Err
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn validate_record_collections(r: &Record) -> Result<(), Error> {
-    check_unknown_tags("record", &r.unknown, RECORD_KNOWN_TAGS)?;
-    check_unknown_tags("made", &r.made_unknown, MADE_KNOWN_TAGS)?;
-    match r.made {
-        Made::Forking { .. } => {
-            check_unknown_tags("made forking", &r.made_variant_unknown, FORKING_KNOWN_TAGS)?;
-            check_unknown_tags("origin", &r.origin_unknown, ORIGIN_KNOWN_TAGS)?;
+    if let Some(l) = r.unknown.0.as_deref() {
+        check_unknown_tags("record", &l.record, RECORD_KNOWN_TAGS)?;
+        check_unknown_tags("made", &l.made, MADE_KNOWN_TAGS)?;
+        match r.made {
+            Made::Forking { .. } => {
+                check_unknown_tags("made forking", &l.made_variant, FORKING_KNOWN_TAGS)?;
+                check_unknown_tags("origin", &l.origin, ORIGIN_KNOWN_TAGS)?;
+            }
+            Made::Clone(_) => {
+                check_unknown_tags("origin", &l.origin, ORIGIN_KNOWN_TAGS)?;
+            }
+            Made::Root | Made::Own => {}
         }
-        Made::Clone(_) => {
-            check_unknown_tags("origin", &r.origin_unknown, ORIGIN_KNOWN_TAGS)?;
+        if r.wal_peer.is_some() {
+            check_unknown_tags("wal_peer", &l.wal_peer, WAL_PEER_KNOWN_TAGS)?;
         }
-        Made::Root | Made::Own => {}
-    }
-    if let Some(peer) = &r.wal_peer {
-        check_unknown_tags("wal_peer", &peer.unknown, WAL_PEER_KNOWN_TAGS)?;
     }
     if r.keks.len() > MAX_KEKS {
         return Err(corrupt("record", format!("{} keks exceeds {MAX_KEKS}", r.keks.len())));
     }
     let mut kek_gens = HashSet::with_capacity(r.keks.len());
     for k in &r.keks {
-        check_unknown_tags("kek", &k.unknown, KEK_KNOWN_TAGS)?;
+        if let Some(u) = k.unknown.as_list() {
+            check_unknown_tags("kek", u, KEK_KNOWN_TAGS)?;
+        }
         if !kek_gens.insert(k.generation) {
             return Err(corrupt("record", format!("duplicate KEK generation {}", k.generation)));
         }
@@ -663,7 +1448,9 @@ pub(crate) fn validate_record_collections(r: &Record) -> Result<(), Error> {
     }
     let mut dek_gens = HashSet::with_capacity(r.deks.len());
     for d in &r.deks {
-        check_unknown_tags("dek", &d.unknown, DEK_KNOWN_TAGS)?;
+        if let Some(u) = d.unknown.as_list() {
+            check_unknown_tags("dek", u, DEK_KNOWN_TAGS)?;
+        }
         if !dek_gens.insert(d.generation) {
             return Err(corrupt("record", format!("duplicate DEK generation {}", d.generation)));
         }
@@ -676,8 +1463,12 @@ pub(crate) fn validate_record_collections(r: &Record) -> Result<(), Error> {
     }
     let mut inh_keys = HashSet::with_capacity(r.inherited.len());
     for inh in &r.inherited {
-        check_unknown_tags("inherited dek", &inh.unknown, INHERITED_DEK_KNOWN_TAGS)?;
-        check_unknown_tags("inherited dek inner", &inh.dek.unknown, DEK_KNOWN_TAGS)?;
+        if let Some(u) = inh.unknown.as_list() {
+            check_unknown_tags("inherited dek", u, INHERITED_DEK_KNOWN_TAGS)?;
+        }
+        if let Some(u) = inh.dek.unknown.as_list() {
+            check_unknown_tags("inherited dek inner", u, DEK_KNOWN_TAGS)?;
+        }
         if !inh_keys.insert((inh.cell, inh.dek.generation)) {
             return Err(corrupt(
                 "record",
@@ -693,22 +1484,22 @@ pub(crate) fn validate_record_collections(r: &Record) -> Result<(), Error> {
 
 pub(crate) fn encode_record(r: &Record, format: u32) -> Result<Vec<u8>, Error> {
     validate_record_collections(r)?;
+    let leftovers = r.unknown.0.as_deref();
+    let empty_list = prost::UnknownFieldList::new();
+    let origin_u = leftovers.map_or(&empty_list, |l| &l.origin);
+    let made_var_u = leftovers.map(|l| l.made_variant.clone()).unwrap_or_default();
     let made = ProtoMade {
         kind: Some(match r.made {
-            Made::Root => {
-                ProtoMadeKind::Root(ProtoEmpty { unknown_fields: r.made_variant_unknown.clone() })
-            }
-            Made::Own => {
-                ProtoMadeKind::Own(ProtoEmpty { unknown_fields: r.made_variant_unknown.clone() })
-            }
+            Made::Root => ProtoMadeKind::Root(ProtoEmpty { unknown_fields: made_var_u }),
+            Made::Own => ProtoMadeKind::Own(ProtoEmpty { unknown_fields: made_var_u }),
             Made::Forking { origin, version } => ProtoMadeKind::Forking(ProtoForking {
-                origin: Some(origin_to_proto(origin, &r.origin_unknown)),
+                origin: Some(origin_to_proto(origin, origin_u)),
                 version,
-                unknown_fields: r.made_variant_unknown.clone(),
+                unknown_fields: made_var_u,
             }),
-            Made::Clone(origin) => ProtoMadeKind::Clone(origin_to_proto(origin, &r.origin_unknown)),
+            Made::Clone(origin) => ProtoMadeKind::Clone(origin_to_proto(origin, origin_u)),
         }),
-        unknown_fields: r.made_unknown.clone(),
+        unknown_fields: leftovers.map(|l| l.made.clone()).unwrap_or_default(),
     };
     let transfer_json = r.transfer.as_ref().map(Transfer::to_json).transpose()?;
     let legacy = r.legacy.as_ref().map(state_to_proto).transpose()?;
@@ -722,7 +1513,7 @@ pub(crate) fn encode_record(r: &Record, format: u32) -> Result<Vec<u8>, Error> {
             .map(|k| ProtoKek {
                 generation: k.generation,
                 wrapped: k.wrapped.0.clone(),
-                unknown_fields: k.unknown.clone(),
+                unknown_fields: k.unknown.to_list(),
             })
             .collect(),
         shredded: r.shredded,
@@ -733,7 +1524,7 @@ pub(crate) fn encode_record(r: &Record, format: u32) -> Result<Vec<u8>, Error> {
                 generation: d.generation,
                 kek: d.kek,
                 wrapped: d.wrapped.0.clone(),
-                unknown_fields: d.unknown.clone(),
+                unknown_fields: d.unknown.to_list(),
             })
             .collect(),
         inherited: r
@@ -746,9 +1537,9 @@ pub(crate) fn encode_record(r: &Record, format: u32) -> Result<Vec<u8>, Error> {
                     generation: inh.dek.generation,
                     kek: inh.dek.kek,
                     wrapped: inh.dek.wrapped.0.clone(),
-                    unknown_fields: inh.dek.unknown.clone(),
+                    unknown_fields: inh.dek.unknown.to_list(),
                 }),
-                unknown_fields: inh.unknown.clone(),
+                unknown_fields: inh.unknown.to_list(),
             })
             .collect(),
         epoch: r.epoch,
@@ -768,9 +1559,9 @@ pub(crate) fn encode_record(r: &Record, format: u32) -> Result<Vec<u8>, Error> {
             epoch: p.epoch,
             incarnation: p.incarnation.to_vec(),
             addr: p.addr.clone(),
-            unknown_fields: p.unknown.clone(),
+            unknown_fields: leftovers.map(|l| l.wal_peer.clone()).unwrap_or_default(),
         }),
-        unknown_fields: r.unknown.clone(),
+        unknown_fields: leftovers.map(|l| l.record.clone()).unwrap_or_default(),
     };
     finish_encode("record", format, &proto, MAX_RECORD_BYTES)
 }
@@ -818,18 +1609,15 @@ pub(crate) fn decode_record(format: u32, bytes: &[u8]) -> Result<Record, Error> 
         }
     };
     let transfer = p.transfer_json.as_deref().map(Transfer::from_json).transpose()?;
+    let mut wal_peer_unknown = prost::UnknownFieldList::new();
     let wal_peer = match p.wal_peer {
         None => None,
         Some(wp) => {
             let inc: [u8; 16] = wp.incarnation.try_into().map_err(|v: Vec<u8>| {
                 corrupt("record", format!("wal_peer incarnation length {}", v.len()))
             })?;
-            Some(WalPeer {
-                epoch: wp.epoch,
-                incarnation: inc,
-                addr: wp.addr,
-                unknown: wp.unknown_fields,
-            })
+            wal_peer_unknown = wp.unknown_fields;
+            Some(WalPeer { epoch: wp.epoch, incarnation: inc, addr: wp.addr })
         }
     };
     let legacy = p.legacy.map(|s| state_from_proto(format, s)).transpose()?;
@@ -842,9 +1630,9 @@ pub(crate) fn decode_record(format: u32, bytes: &[u8]) -> Result<Record, Error> 
                 generation: dek.generation,
                 kek: dek.kek,
                 wrapped: Wrapped(dek.wrapped),
-                unknown: dek.unknown_fields,
+                unknown: UnknownFields::from_list(dek.unknown_fields),
             },
-            unknown: inh.unknown_fields,
+            unknown: UnknownFields::from_list(inh.unknown_fields),
         });
     }
     let record = Record {
@@ -858,7 +1646,7 @@ pub(crate) fn decode_record(format: u32, bytes: &[u8]) -> Result<Record, Error> 
             .map(|k| Kek {
                 generation: k.generation,
                 wrapped: Wrapped(k.wrapped),
-                unknown: k.unknown_fields,
+                unknown: UnknownFields::from_list(k.unknown_fields),
             })
             .collect(),
         shredded: p.shredded,
@@ -869,7 +1657,7 @@ pub(crate) fn decode_record(format: u32, bytes: &[u8]) -> Result<Record, Error> 
                 generation: d.generation,
                 kek: d.kek,
                 wrapped: Wrapped(d.wrapped),
-                unknown: d.unknown_fields,
+                unknown: UnknownFields::from_list(d.unknown_fields),
             })
             .collect(),
         inherited,
@@ -887,10 +1675,13 @@ pub(crate) fn decode_record(format: u32, bytes: &[u8]) -> Result<Record, Error> 
         transfer,
         ephemeral_owner: p.ephemeral_owner,
         wal_peer,
-        unknown: p.unknown_fields,
-        made_unknown,
-        made_variant_unknown,
-        origin_unknown,
+        unknown: RecordLeftovers::from_parts(
+            p.unknown_fields,
+            made_unknown,
+            made_variant_unknown,
+            origin_unknown,
+            wal_peer_unknown,
+        ),
     };
     validate_record_collections(&record)?;
     Ok(record)
@@ -965,15 +1756,20 @@ const USAGE_KNOWN_TAGS: &[u32] = &[1, 2];
 const KIND_SUM_KNOWN_TAGS: &[u32] = &[1, 2, 3];
 
 pub(crate) fn encode_collector_lease(l: &CollectorLease, format: u32) -> Result<Vec<u8>, Error> {
-    check_unknown_tags("collector lease", &l.unknown, LEASE_KNOWN_TAGS)?;
+    let leftovers = l.unknown.0.as_deref();
+    if let Some(inner) = leftovers {
+        check_unknown_tags("collector lease", &inner.lease, LEASE_KNOWN_TAGS)?;
+        if l.passed.is_some() {
+            check_unknown_tags("collector lease passed", &inner.passed, PASSED_KNOWN_TAGS)?;
+            check_unknown_tags("collector lease usage", &inner.usage, USAGE_KNOWN_TAGS)?;
+            for u in inner.usage_kinds.values() {
+                check_unknown_tags("collector lease kind sum", u, KIND_SUM_KNOWN_TAGS)?;
+            }
+        }
+    }
     let passed = match &l.passed {
         None => None,
         Some(p) => {
-            check_unknown_tags("collector lease passed", &p.unknown, PASSED_KNOWN_TAGS)?;
-            check_unknown_tags("collector lease usage", &p.usage.unknown, USAGE_KNOWN_TAGS)?;
-            for u in p.usage.kind_unknown.values() {
-                check_unknown_tags("collector lease kind sum", u, KIND_SUM_KNOWN_TAGS)?;
-            }
             if p.usage.kinds.len() > MAX_USAGE_KINDS {
                 return Err(corrupt(
                     "collector lease",
@@ -992,17 +1788,15 @@ pub(crate) fn encode_collector_lease(l: &CollectorLease, format: u32) -> Result<
                             kind: k.clone(),
                             objects: s.objects,
                             bytes: s.bytes,
-                            unknown_fields: p
-                                .usage
-                                .kind_unknown
-                                .get(k)
+                            unknown_fields: leftovers
+                                .and_then(|inner| inner.usage_kinds.get(k))
                                 .cloned()
                                 .unwrap_or_default(),
                         })
                         .collect(),
-                    unknown_fields: p.usage.unknown.clone(),
+                    unknown_fields: leftovers.map(|i| i.usage.clone()).unwrap_or_default(),
                 }),
-                unknown_fields: p.unknown.clone(),
+                unknown_fields: leftovers.map(|i| i.passed.clone()).unwrap_or_default(),
             })
         }
     };
@@ -1012,7 +1806,7 @@ pub(crate) fn encode_collector_lease(l: &CollectorLease, format: u32) -> Result<
         until: l.until,
         ended: l.ended,
         passed,
-        unknown_fields: l.unknown.clone(),
+        unknown_fields: leftovers.map(|i| i.lease.clone()).unwrap_or_default(),
     };
     finish_encode("collector lease", format, &proto, MAX_LEASE_BYTES)
 }
@@ -1021,10 +1815,14 @@ pub(crate) fn encode_collector_lease(l: &CollectorLease, format: u32) -> Result<
 pub(crate) fn decode_collector_lease(format: u32, bytes: &[u8]) -> Result<CollectorLease, Error> {
     let p: ProtoCollectorLease = decode_body("collector lease", bytes, MAX_LEASE_BYTES)?;
     check_unknown_tags("collector lease", &p.unknown_fields, LEASE_KNOWN_TAGS)?;
+    let mut passed_unknown = prost::UnknownFieldList::new();
+    let mut usage_unknown = prost::UnknownFieldList::new();
+    let mut kind_unknown = BTreeMap::new();
     let passed = match p.passed {
         None => None,
         Some(pp) => {
             check_unknown_tags("collector lease passed", &pp.unknown_fields, PASSED_KNOWN_TAGS)?;
+            passed_unknown = pp.unknown_fields;
             let listing = match pp.listing {
                 None => None,
                 Some(v) => {
@@ -1036,6 +1834,7 @@ pub(crate) fn decode_collector_lease(format: u32, bytes: &[u8]) -> Result<Collec
             };
             let pu = pp.usage.unwrap_or_default();
             check_unknown_tags("collector lease usage", &pu.unknown_fields, USAGE_KNOWN_TAGS)?;
+            usage_unknown = pu.unknown_fields;
             if pu.kinds.len() > MAX_USAGE_KINDS {
                 return Err(corrupt(
                     "collector lease",
@@ -1043,7 +1842,6 @@ pub(crate) fn decode_collector_lease(format: u32, bytes: &[u8]) -> Result<Collec
                 ));
             }
             let mut kinds = BTreeMap::new();
-            let mut kind_unknown = BTreeMap::new();
             for ks in pu.kinds {
                 check_unknown_tags(
                     "collector lease kind sum",
@@ -1063,16 +1861,7 @@ pub(crate) fn decode_collector_lease(format: u32, bytes: &[u8]) -> Result<Collec
                     ));
                 }
             }
-            Some(Passed {
-                listing,
-                usage: Usage {
-                    measured: pu.measured,
-                    kinds,
-                    unknown: pu.unknown_fields,
-                    kind_unknown,
-                },
-                unknown: pp.unknown_fields,
-            })
+            Some(Passed { listing, usage: Usage { measured: pu.measured, kinds } })
         }
     };
     Ok(CollectorLease {
@@ -1082,7 +1871,12 @@ pub(crate) fn decode_collector_lease(format: u32, bytes: &[u8]) -> Result<Collec
         until: p.until,
         ended: p.ended,
         passed,
-        unknown: p.unknown_fields,
+        unknown: CollectorLeaseLeftovers::from_parts(
+            p.unknown_fields,
+            passed_unknown,
+            usage_unknown,
+            kind_unknown,
+        ),
     })
 }
 
@@ -1146,11 +1940,13 @@ const ENTRY_KNOWN_TAGS: &[u32] = &[1, 2, 3];
 const REGISTRY_KNOWN_TAGS: &[u32] = &[1, 2];
 
 pub(crate) fn encode_identity(id: &Identity, format: u32) -> Result<Vec<u8>, Error> {
-    check_unknown_tags("identity", &id.unknown, IDENTITY_KNOWN_TAGS)?;
+    if let Some(u) = id.unknown.as_list() {
+        check_unknown_tags("identity", u, IDENTITY_KNOWN_TAGS)?;
+    }
     let proto = ProtoIdentity {
         number: u32::from(id.number),
         id: id.id,
-        unknown_fields: id.unknown.clone(),
+        unknown_fields: id.unknown.to_list(),
     };
     finish_encode("identity", format, &proto, MAX_SMALL_BYTES)
 }
@@ -1161,11 +1957,18 @@ pub(crate) fn decode_identity(format: u32, bytes: &[u8]) -> Result<Identity, Err
     check_unknown_tags("identity", &p.unknown_fields, IDENTITY_KNOWN_TAGS)?;
     let number = u16::try_from(p.number)
         .map_err(|_| corrupt("identity", format!("bucket number {} past u16::MAX", p.number)))?;
-    Ok(Identity { format, number, id: p.id, unknown: p.unknown_fields })
+    Ok(Identity { format, number, id: p.id, unknown: UnknownFields::from_list(p.unknown_fields) })
 }
 
 pub(crate) fn encode_registry(reg: &Registry, format: u32) -> Result<Vec<u8>, Error> {
-    check_unknown_tags("registry", &reg.unknown, REGISTRY_KNOWN_TAGS)?;
+    let leftovers = reg.unknown.0.as_deref();
+    if let Some(inner) = leftovers {
+        check_unknown_tags("registry", &inner.registry, REGISTRY_KNOWN_TAGS)?;
+        for e in inner.entries.values() {
+            check_unknown_tags("registry entry", &e.entry, ENTRY_KNOWN_TAGS)?;
+            check_unknown_tags("registry details", &e.details, DETAILS_KNOWN_TAGS)?;
+        }
+    }
     if reg.buckets.len() > MAX_REGISTRY_BUCKETS {
         return Err(corrupt(
             "registry",
@@ -1178,8 +1981,7 @@ pub(crate) fn encode_registry(reg: &Registry, format: u32) -> Result<Vec<u8>, Er
         if !seen.insert(entry.number) {
             return Err(corrupt("registry", format!("duplicate bucket number {}", entry.number)));
         }
-        check_unknown_tags("registry entry", &entry.unknown, ENTRY_KNOWN_TAGS)?;
-        check_unknown_tags("registry details", &entry.details.unknown, DETAILS_KNOWN_TAGS)?;
+        let el = leftovers.and_then(|inner| inner.entries.get(&entry.number));
         buckets.push(ProtoRegistryEntry {
             number: u32::from(entry.number),
             id: entry.id,
@@ -1190,13 +1992,16 @@ pub(crate) fn encode_registry(reg: &Registry, format: u32) -> Result<Vec<u8>, Er
                 endpoint: entry.details.endpoint.clone(),
                 kms: entry.details.kms.clone(),
                 master_key_id: entry.details.master_key_id.clone(),
-                unknown_fields: entry.details.unknown.clone(),
+                unknown_fields: el.map(|e| e.details.clone()).unwrap_or_default(),
             }),
-            unknown_fields: entry.unknown.clone(),
+            unknown_fields: el.map(|e| e.entry.clone()).unwrap_or_default(),
         });
     }
-    let proto =
-        ProtoRegistry { version: reg.version, buckets, unknown_fields: reg.unknown.clone() };
+    let proto = ProtoRegistry {
+        version: reg.version,
+        buckets,
+        unknown_fields: leftovers.map(|i| i.registry.clone()).unwrap_or_default(),
+    };
     finish_encode("registry", format, &proto, MAX_REGISTRY_BYTES)
 }
 
@@ -1212,6 +2017,7 @@ pub(crate) fn decode_registry(format: u32, bytes: &[u8]) -> Result<Registry, Err
     }
     let mut seen = HashSet::with_capacity(p.buckets.len());
     let mut buckets = Vec::with_capacity(p.buckets.len());
+    let mut entries_unknown = BTreeMap::new();
     for entry in p.buckets {
         check_unknown_tags("registry entry", &entry.unknown_fields, ENTRY_KNOWN_TAGS)?;
         let number = u16::try_from(entry.number).map_err(|_| {
@@ -1222,6 +2028,12 @@ pub(crate) fn decode_registry(format: u32, bytes: &[u8]) -> Result<Registry, Err
         }
         let d = entry.details.unwrap_or_default();
         check_unknown_tags("registry details", &d.unknown_fields, DETAILS_KNOWN_TAGS)?;
+        if !entry.unknown_fields.is_empty() || !d.unknown_fields.is_empty() {
+            entries_unknown.insert(
+                number,
+                EntryLeftovers { entry: entry.unknown_fields, details: d.unknown_fields },
+            );
+        }
         buckets.push(Entry {
             number,
             id: entry.id,
@@ -1232,12 +2044,15 @@ pub(crate) fn decode_registry(format: u32, bytes: &[u8]) -> Result<Registry, Err
                 endpoint: d.endpoint,
                 kms: d.kms,
                 master_key_id: d.master_key_id,
-                unknown: d.unknown_fields,
             },
-            unknown: entry.unknown_fields,
         });
     }
-    Ok(Registry { format, version: p.version, buckets, unknown: p.unknown_fields })
+    Ok(Registry {
+        format,
+        version: p.version,
+        buckets,
+        unknown: RegistryLeftovers::from_parts(p.unknown_fields, entries_unknown),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1321,8 +2136,10 @@ struct ProtoEvidenceUnits {
 }
 
 pub(crate) fn encode_reference(r: &Reference, format: u32) -> Result<Vec<u8>, Error> {
-    check_unknown_tags("reference", &r.unknown, &[1])?;
-    let proto = ProtoReference { owner: r.owner, unknown_fields: r.unknown.clone() };
+    if let Some(u) = r.unknown.as_list() {
+        check_unknown_tags("reference", u, &[1])?;
+    }
+    let proto = ProtoReference { owner: r.owner, unknown_fields: r.unknown.to_list() };
     finish_encode("reference", format, &proto, MAX_SMALL_BYTES)
 }
 
@@ -1330,27 +2147,29 @@ pub(crate) fn encode_reference(r: &Reference, format: u32) -> Result<Vec<u8>, Er
 pub(crate) fn decode_reference(format: u32, bytes: &[u8]) -> Result<Reference, Error> {
     let p: ProtoReference = decode_body("reference", bytes, MAX_SMALL_BYTES)?;
     check_unknown_tags("reference", &p.unknown_fields, &[1])?;
-    Ok(Reference { format, owner: p.owner, unknown: p.unknown_fields })
+    Ok(Reference { format, owner: p.owner, unknown: UnknownFields::from_list(p.unknown_fields) })
 }
 
 pub(crate) fn encode_retired(r: &Retired, format: u32) -> Result<Vec<u8>, Error> {
-    let proto = ProtoRetired { unknown_fields: r.unknown.clone() };
+    let proto = ProtoRetired { unknown_fields: r.unknown.to_list() };
     finish_encode("retired", format, &proto, MAX_SMALL_BYTES)
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_retired(format: u32, bytes: &[u8]) -> Result<Retired, Error> {
     let p: ProtoRetired = decode_body("retired", bytes, MAX_SMALL_BYTES)?;
-    Ok(Retired { format, unknown: p.unknown_fields })
+    Ok(Retired { format, unknown: UnknownFields::from_list(p.unknown_fields) })
 }
 
 pub(crate) fn encode_mirror(m: &Mirror, format: u32) -> Result<Vec<u8>, Error> {
-    check_unknown_tags("mirror", &m.unknown, &[1, 2])?;
+    if let Some(u) = m.unknown.as_list() {
+        check_unknown_tags("mirror", u, &[1, 2])?;
+    }
     let (state_kind, owner) = match m.state {
         MirrorState::Copying { owner } => (0, Some(owner)),
         MirrorState::Marked => (1, None),
     };
-    let proto = ProtoMirror { state_kind, owner, unknown_fields: m.unknown.clone() };
+    let proto = ProtoMirror { state_kind, owner, unknown_fields: m.unknown.to_list() };
     finish_encode("mirror", format, &proto, MAX_SMALL_BYTES)
 }
 
@@ -1365,7 +2184,7 @@ pub(crate) fn decode_mirror(format: u32, bytes: &[u8]) -> Result<Mirror, Error> 
         (1, Some(_)) => return Err(corrupt("mirror", "Marked cannot carry owner")),
         (other, _) => return Err(corrupt("mirror", format!("unknown mirror state {other}"))),
     };
-    Ok(Mirror { format, state, unknown: p.unknown_fields })
+    Ok(Mirror { format, state, unknown: UnknownFields::from_list(p.unknown_fields) })
 }
 
 #[cfg(feature = "full")]
@@ -1373,8 +2192,10 @@ pub(crate) fn encode_block_taker(
     b: &crate::objectid::BlockTaker,
     format: u32,
 ) -> Result<Vec<u8>, Error> {
-    check_unknown_tags("block taker", &b.unknown, &[1])?;
-    let proto = ProtoBlockTaker { taker: b.taker, unknown_fields: b.unknown.clone() };
+    if let Some(u) = b.unknown.as_list() {
+        check_unknown_tags("block taker", u, &[1])?;
+    }
+    let proto = ProtoBlockTaker { taker: b.taker, unknown_fields: b.unknown.to_list() };
     finish_encode("block taker", format, &proto, MAX_SMALL_BYTES)
 }
 
@@ -1386,7 +2207,11 @@ pub(crate) fn decode_block_taker(
 ) -> Result<crate::objectid::BlockTaker, Error> {
     let p: ProtoBlockTaker = decode_body("block taker", bytes, MAX_SMALL_BYTES)?;
     check_unknown_tags("block taker", &p.unknown_fields, &[1])?;
-    Ok(crate::objectid::BlockTaker { format, taker: p.taker, unknown: p.unknown_fields })
+    Ok(crate::objectid::BlockTaker {
+        format,
+        taker: p.taker,
+        unknown: UnknownFields::from_list(p.unknown_fields),
+    })
 }
 
 pub(crate) fn encode_own_extent_footer(extent: ExtentId, format: u32) -> Vec<u8> {
@@ -1411,8 +2236,10 @@ pub(crate) fn encode_evidence_footer(
     f: &crate::evidence::Footer,
     format: u32,
 ) -> Result<Vec<u8>, Error> {
-    check_unknown_tags("evidence footer", &f.unknown, &[1])?;
-    let proto = ProtoEvidenceFooter { key: f.key.clone(), unknown_fields: f.unknown.clone() };
+    if let Some(u) = f.unknown.as_list() {
+        check_unknown_tags("evidence footer", u, &[1])?;
+    }
+    let proto = ProtoEvidenceFooter { key: f.key.clone(), unknown_fields: f.unknown.to_list() };
     finish_encode("evidence footer", format, &proto, MAX_SMALL_BYTES)
 }
 
@@ -1424,7 +2251,11 @@ pub(crate) fn decode_evidence_footer(
 ) -> Result<crate::evidence::Footer, Error> {
     let p: ProtoEvidenceFooter = decode_body("evidence footer", bytes, MAX_SMALL_BYTES)?;
     check_unknown_tags("evidence footer", &p.unknown_fields, &[1])?;
-    Ok(crate::evidence::Footer { format, key: p.key, unknown: p.unknown_fields })
+    Ok(crate::evidence::Footer {
+        format,
+        key: p.key,
+        unknown: UnknownFields::from_list(p.unknown_fields),
+    })
 }
 
 #[cfg(feature = "full")]
@@ -1534,7 +2365,13 @@ const BEGUN_KNOWN_TAGS: &[u32] = &[1, 2];
 
 #[cfg(any(feature = "full", test))]
 pub(crate) fn encode_recovery_state(state: &State, format: u32) -> Result<Vec<u8>, Error> {
-    check_unknown_tags("checkpoint state", &state.unknown, RECOVERY_STATE_KNOWN_TAGS)?;
+    let leftovers = state.unknown.0.as_deref();
+    if let Some(inner) = leftovers {
+        check_unknown_tags("checkpoint state", &inner.state, RECOVERY_STATE_KNOWN_TAGS)?;
+        if state.begun.is_some() {
+            check_unknown_tags("checkpoint begun", &inner.begun, BEGUN_KNOWN_TAGS)?;
+        }
+    }
     let run_count = state.spent.len();
     if run_count > MAX_SPENT_RUNS {
         return Err(corrupt(
@@ -1554,7 +2391,6 @@ pub(crate) fn encode_recovery_state(state: &State, format: u32) -> Result<Vec<u8
     let begun = match &state.begun {
         None => None,
         Some(b) => {
-            check_unknown_tags("checkpoint begun", &b.unknown, BEGUN_KNOWN_TAGS)?;
             if b.runs.len() > MAX_BEGUN_RUNS {
                 return Err(corrupt(
                     "checkpoint state",
@@ -1575,7 +2411,7 @@ pub(crate) fn encode_recovery_state(state: &State, format: u32) -> Result<Vec<u8
                         unknown_fields: prost::UnknownFieldList::new(),
                     })
                     .collect(),
-                unknown_fields: b.unknown.clone(),
+                unknown_fields: leftovers.map(|i| i.begun.clone()).unwrap_or_default(),
             })
         }
     };
@@ -1589,7 +2425,7 @@ pub(crate) fn encode_recovery_state(state: &State, format: u32) -> Result<Vec<u8
         spent_deltas,
         capacity: state.capacity,
         begun,
-        unknown_fields: state.unknown.clone(),
+        unknown_fields: leftovers.map(|i| i.state.clone()).unwrap_or_default(),
     };
     finish_encode("checkpoint state", format, &proto, MAX_CHECKPOINT_STATE_BYTES)
 }
@@ -1636,6 +2472,7 @@ pub(crate) fn decode_recovery_state(bytes: &[u8]) -> Result<State, Error> {
         spent.insert_run(start, end);
         prev_end = end;
     }
+    let mut begun_unknown = prost::UnknownFieldList::new();
     let begun = match p.begun {
         None => None,
         Some(b) => {
@@ -1654,7 +2491,8 @@ pub(crate) fn decode_recovery_state(bytes: &[u8]) -> Result<State, Error> {
                     Location { key: Arc::from(r.key), offset: r.offset, len: r.len },
                 ));
             }
-            Some(Begun { commit: b.commit, runs, unknown: b.unknown_fields })
+            begun_unknown = b.unknown_fields;
+            Some(Begun { commit: b.commit, runs })
         }
     };
     let mut state = State::new(CellId { tenant: p.cell_tenant, id: p.cell_id });
@@ -1665,7 +2503,7 @@ pub(crate) fn decode_recovery_state(bytes: &[u8]) -> Result<State, Error> {
     state.spent = spent;
     state.capacity = p.capacity;
     state.begun = begun;
-    state.unknown = p.unknown_fields;
+    state.unknown = StateLeftovers::from_state_parts(p.unknown_fields, begun_unknown);
     Ok(state)
 }
 

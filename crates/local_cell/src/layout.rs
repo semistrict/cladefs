@@ -141,6 +141,47 @@ pub struct Description {
     pub cell: CellId,
 }
 
+/// Boxed unknown `key value` lines from newer builds (v22+) carried on [`CellFile`]. Costs one
+/// pointer (`8` bytes) and allocates nothing in the common empty case; `Debug` renders as a map so
+/// golden snapshots match verbatim.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct UnknownKeys(Option<Box<BTreeMap<String, String>>>);
+
+const _: () = assert!(std::mem::size_of::<UnknownKeys>() == std::mem::size_of::<usize>());
+
+impl UnknownKeys {
+    pub(crate) const fn new() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.as_deref().map_or(0, BTreeMap::len)
+    }
+
+    pub(crate) fn insert(&mut self, key: String, value: String) -> Option<String> {
+        self.0.get_or_insert_with(|| Box::new(BTreeMap::new())).insert(key, value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self, key: &str) -> Option<&String> {
+        self.0.as_deref().and_then(|m| m.get(key))
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.0.as_deref().into_iter().flat_map(|m| m.iter())
+    }
+}
+
+impl std::fmt::Debug for UnknownKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
 /// The cell's description, its `store` file: its format, block size, and cell; and cladefs: the
 /// URL of the bucket its cell is kept in, which every cell in a host's directory names
 /// (`create_host`, TASK-165.6), and a cell of memory's need not; the capacity its cell has
@@ -178,7 +219,7 @@ pub(crate) struct CellFile {
     /// ([`crate::ephemeral`]).
     pub ephemeral: bool,
     /// Unknown `key value` lines from newer builds (v22+), preserved verbatim across rewrites.
-    pub unknown: BTreeMap<String, String>,
+    pub unknown: UnknownKeys,
 }
 
 /// The known keys of a description: versions before 22 refuse any key outside this set; version 22+
@@ -221,9 +262,9 @@ fn validate_unknown_line(key: &str, value: &str) -> Result<(), Error> {
 fn fields<'a>(
     format: u32,
     lines: impl Iterator<Item = &'a str>,
-) -> Result<(HashMap<String, String>, BTreeMap<String, String>), Error> {
+) -> Result<(HashMap<String, String>, UnknownKeys), Error> {
     let mut fields = HashMap::new();
-    let mut unknown = BTreeMap::new();
+    let mut unknown = UnknownKeys::new();
     for line in lines {
         let (key, value) = line.split_once(' ').ok_or_else(|| anyhow!("bad line {line:?}"))?;
         if KEYS.contains(&key) {
@@ -311,7 +352,7 @@ impl CellFile {
     /// `OLDEST_WRITABLE_STORAGE` (refusing unknown lines with `FormatGated`).
     pub(crate) fn text_for_storage(&self, storage: u32) -> Result<String, Error> {
         let format = format_for_storage(storage).map_err(bucket_cell::Error::from)?;
-        for (key, value) in &self.unknown {
+        for (key, value) in self.unknown.iter() {
             validate_unknown_line(key, value)?;
         }
         if format < crate::v22::PROTO_MIN_VERSION && !self.unknown.is_empty() {
@@ -373,7 +414,7 @@ impl CellFile {
         if *ephemeral {
             text += "ephemeral yes\n";
         }
-        for (key, value) in unknown {
+        for (key, value) in unknown.iter() {
             text += &format!("{key} {value}\n");
         }
         text
@@ -418,7 +459,7 @@ pub struct LocalPunchTail {
     pub punched_extents: BTreeSet<ExtentId>,
     /// Unknown Protobuf fields from newer builds (v22+), kept verbatim across rewrites.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: extent_frame::UnknownFields,
 }
 
 impl LocalPunchTail {

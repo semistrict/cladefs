@@ -895,7 +895,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 continued: Some(extent_frame::segment::Continued {
                     commit: last_tag,
                     extents: runs,
-                    unknown: prost::UnknownFieldList::new(),
                 }),
                 ..Default::default()
             };
@@ -923,8 +922,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             next_sequence: final_next_seq,
             versions,
             continued: None,
-            unknown: prost::UnknownFieldList::new(),
-            versions_unknown: std::collections::BTreeMap::new(),
+            ..Default::default()
         };
         let footer = chain.close(final_contents);
         let seg_key = paths.segment(cell_id, footer.segment, writer_epoch);

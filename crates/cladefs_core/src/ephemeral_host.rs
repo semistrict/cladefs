@@ -15,6 +15,7 @@
 //! continues rejecting unknown fields.
 
 use crate::CellId;
+use crate::cell_dir::JsonUnknown;
 use anyhow::{Context as _, Error, bail};
 use bucket_cell::layout::Origin;
 use host_fs::aio;
@@ -111,10 +112,10 @@ mod v2 {
         fn from(m: Migrating) -> Self {
             match m {
                 Migrating::Receiving { id, token } => {
-                    Self::Receiving { id, token, unknown: serde_json::Map::new() }
+                    Self::Receiving { id, token, unknown: super::JsonUnknown::new() }
                 }
                 Migrating::HandedOver { id, peer } => {
-                    Self::HandedOver { id, peer, unknown: serde_json::Map::new() }
+                    Self::HandedOver { id, peer, unknown: super::JsonUnknown::new() }
                 }
             }
         }
@@ -129,7 +130,7 @@ mod v2 {
                 bucket: e.bucket,
                 epoch: e.epoch,
                 migrating: e.migrating.map(Into::into),
-                unknown: serde_json::Map::new(),
+                unknown: super::JsonUnknown::new(),
             }
         }
     }
@@ -146,7 +147,7 @@ pub struct Entry {
     pub migrating: Option<Migrating>,
     /// Fields added by newer builds, preserved verbatim across v3 rewrites and copies.
     #[serde(flatten, default)]
-    pub unknown: serde_json::Map<String, serde_json::Value>,
+    pub unknown: JsonUnknown,
 }
 
 /// Legacy migration state schema (`formats/ephemeral-host/2..=3/`).
@@ -157,14 +158,14 @@ pub enum Migrating {
         token: u64,
         /// Fields added by newer builds, preserved verbatim across v3 rewrites and copies.
         #[serde(flatten, default)]
-        unknown: serde_json::Map<String, serde_json::Value>,
+        unknown: JsonUnknown,
     },
     HandedOver {
         id: u64,
         peer: String,
         /// Fields added by newer builds, preserved verbatim across v3 rewrites and copies.
         #[serde(flatten, default)]
-        unknown: serde_json::Map<String, serde_json::Value>,
+        unknown: JsonUnknown,
     },
 }
 
@@ -569,7 +570,7 @@ mod tests {
             bucket: "gs://cladefs-golden/cells".into(),
             epoch: 5,
             migrating,
-            unknown: serde_json::Map::new(),
+            unknown: JsonUnknown::new(),
         }
     }
 
@@ -578,11 +579,11 @@ mod tests {
 
         fn write() -> Vec<(&'static str, Vec<u8>)> {
             let receiving =
-                Migrating::Receiving { id: 0x51, token: u64::MAX, unknown: serde_json::Map::new() };
+                Migrating::Receiving { id: 0x51, token: u64::MAX, unknown: JsonUnknown::new() };
             let handed = Migrating::HandedOver {
                 id: 0x52,
                 peer: "10.0.0.7:7777".into(),
-                unknown: serde_json::Map::new(),
+                unknown: JsonUnknown::new(),
             };
             fn encoded(value: &impl Serialize) -> Vec<u8> {
                 encode(value).expect("encoding a corpus's file")
@@ -677,11 +678,11 @@ mod tests {
     fn entry_and_migrating_preserve_unknown_fields_across_rewrite() {
         for migrating in [
             None,
-            Some(Migrating::Receiving { id: 1, token: 2, unknown: serde_json::Map::new() }),
+            Some(Migrating::Receiving { id: 1, token: 2, unknown: JsonUnknown::new() }),
             Some(Migrating::HandedOver {
                 id: 3,
                 peer: "10.0.0.2:7777".into(),
-                unknown: serde_json::Map::new(),
+                unknown: JsonUnknown::new(),
             }),
         ] {
             let entry = golden_entry(migrating);
@@ -782,14 +783,14 @@ mod tests {
             );
         }
         for key in RECEIVING_KNOWN_FIELDS {
-            let mut unknown = serde_json::Map::new();
+            let mut unknown = JsonUnknown::new();
             unknown.insert(key.to_owned(), serde_json::json!(1));
             let mut bad = base.clone();
             bad.migrating = Some(Migrating::Receiving { id: 1, token: 2, unknown });
             assert!(encode_entry_for_storage(&bad, formats::gates::CURRENT_STORAGE).is_err());
         }
         for key in HANDED_OVER_KNOWN_FIELDS {
-            let mut unknown = serde_json::Map::new();
+            let mut unknown = JsonUnknown::new();
             unknown.insert(key.to_owned(), serde_json::json!(1));
             let mut bad = base.clone();
             bad.migrating = Some(Migrating::HandedOver { id: 1, peer: "p".into(), unknown });

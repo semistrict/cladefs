@@ -44,7 +44,7 @@ fn described() -> CellFile {
         kind: Some(Kind::Sqlite),
         version: Some(0x99),
         ephemeral: true,
-        unknown: std::collections::BTreeMap::new(),
+        unknown: crate::layout::UnknownKeys::new(),
     }
 }
 
@@ -56,9 +56,13 @@ fn strip_empty_unknown(debug: String) -> String {
     let mut i = 0;
     while i < lines.len() {
         let trimmed = lines[i].trim();
-        if trimmed.ends_with("unknown: UnknownFieldList {")
+        if (trimmed.ends_with("unknown: UnknownFieldList {")
             && lines.get(i + 1).is_some_and(|l| l.trim() == "fields: {},")
-            && lines.get(i + 2).is_some_and(|l| l.trim() == "},")
+            && lines.get(i + 2).is_some_and(|l| l.trim() == "},"))
+            || (trimmed.starts_with("unknown: ")
+                && trimmed.ends_with("Leftovers(")
+                && lines.get(i + 1).is_some_and(|l| l.trim() == "None,")
+                && lines.get(i + 2).is_some_and(|l| l.trim() == "),"))
         {
             i += 3;
             continue;
@@ -80,6 +84,50 @@ fn strip_empty_unknown(debug: String) -> String {
     out
 }
 
+/// Expands empty boxed `*Leftovers(None)` back to the committed v22 golden `.txt` layout without
+/// touching `formats/`. Non-empty leftovers stay unexpanded and fail the golden comparison.
+fn format_v22_golden(debug: String) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let lines: Vec<&str> = debug.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let indent_len = line.len() - line.trim_start().len();
+        let indent = &line[..indent_len];
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("unknown: ")
+            && let Some(kind) = rest.strip_suffix("Leftovers(")
+            && lines.get(i + 1).is_some_and(|l| l.trim() == "None,")
+            && lines.get(i + 2).is_some_and(|l| l.trim() == "),")
+        {
+            match kind {
+                "Contents" => {
+                    out.push(format!("{indent}unknown: UnknownFieldList {{"));
+                    out.push(format!("{indent}    fields: {{}},"));
+                    out.push(format!("{indent}}},"));
+                    out.push(format!("{indent}versions_unknown: {{}},"));
+                    i += 3;
+                    continue;
+                }
+                "Rest" => {
+                    out.push(format!("{indent}unknown: UnknownFieldList {{"));
+                    out.push(format!("{indent}    fields: {{}},"));
+                    out.push(format!("{indent}}},"));
+                    out.push(format!("{indent}parent_unknown: UnknownFieldList {{"));
+                    out.push(format!("{indent}    fields: {{}},"));
+                    out.push(format!("{indent}}},"));
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(line.to_owned());
+        i += 1;
+    }
+    out.join("\n")
+}
+
 impl formats::golden::Family for Files {
     const FORMAT: formats::Format = FORMAT;
 
@@ -99,7 +147,7 @@ impl formats::golden::Family for Files {
         let punch = LocalPunchTail {
             punched_through_commit: 12,
             punched_extents: BTreeSet::from([ExtentId::new(7, 3), ExtentId::new(7, 9)]),
-            unknown: prost::UnknownFieldList::new(),
+            unknown: extent_frame::UnknownFields::new(),
         };
         vec![
             ("description", described().text().into_bytes()),
@@ -124,7 +172,11 @@ impl formats::golden::Family for Files {
             return Err(format!("no decoder of version {version}"));
         }
         let said = Self::read_written(version, case, bytes)?;
-        Ok(if version < crate::v22::PROTO_MIN_VERSION { strip_empty_unknown(said) } else { said })
+        Ok(if version < crate::v22::PROTO_MIN_VERSION {
+            strip_empty_unknown(said)
+        } else {
+            format_v22_golden(said)
+        })
     }
 
     fn read(case: &str, bytes: &[u8]) -> Result<(), String> {
@@ -191,14 +243,14 @@ fn local_punch_tail_rejects_illegal_combinations_and_pre_ratchet() {
     let illegal = LocalPunchTail {
         punched_through_commit: 0,
         punched_extents: BTreeSet::from([ExtentId::new(1, 1)]),
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     };
     assert!(illegal.encode_for_storage(formats::gates::CURRENT_STORAGE).is_err());
 
     let valid = LocalPunchTail {
         punched_through_commit: 5,
         punched_extents: BTreeSet::from([ExtentId::new(1, 2)]),
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     };
     assert!(valid.encode_for_storage(8).is_err(), "must refuse pre-ratchet storage=8");
     let mut raw = crate::layout::versioned_as(&illegal, 21);
@@ -277,11 +329,11 @@ fn v21_files_convert_and_storage_gate_controls_v22_writes() {
     assert_eq!(parsed_curr, desc);
 
     // LocalPunchTail storage gating: floor writes v21 bincode and refuses unknown fields.
-    let extra = make_unknown_varint(200, 42);
+    let extra = extent_frame::UnknownFields::from_list(make_unknown_varint(200, 42));
     let mut punch = LocalPunchTail {
         punched_through_commit: 7,
         punched_extents: BTreeSet::from([ExtentId::new(1, 2)]),
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     };
     let p_floor = punch.encode_for_storage(floor).unwrap();
     assert_eq!(u32::from_le_bytes(p_floor[..4].try_into().unwrap()), 21);
@@ -349,11 +401,12 @@ fn unknown_fields_survive_cell_directory_rewrites() {
         extra_contents.clone(),
     )
     .unwrap();
-    assert_eq!(dec_log.unknown, extra_log);
-    assert_eq!(dec_log.contents.unknown, extra_contents);
+    assert_eq!(dec_log.unknown.as_list(), Some(&extra_log));
+    assert_eq!(dec_log.contents.unknown.contents_fields(), Some(&extra_contents));
 
     // 4. LocalPunchTail preserves unknown fields across decode -> mutate -> re-encode.
-    let extra_punch = make_unknown(104, "future-punch-meta");
+    let extra_punch =
+        extent_frame::UnknownFields::from_list(make_unknown(104, "future-punch-meta"));
     let punch = LocalPunchTail {
         punched_through_commit: 3,
         punched_extents: BTreeSet::from([ExtentId::new(1, 7)]),
@@ -369,11 +422,12 @@ fn unknown_fields_survive_cell_directory_rewrites() {
     assert_eq!(dec_p2.unknown, extra_punch);
 
     // 5. EphemeralKeys preserves unknown fields on top-level and nested Kek/Dek/InheritedDek.
-    let extra_keys = make_unknown(105, "future-keys-meta");
-    let extra_kek = make_unknown(106, "future-kek-meta");
-    let extra_dek = make_unknown(107, "future-dek-meta");
-    let extra_inh = make_unknown(108, "future-inh-meta");
-    let extra_inh_dek = make_unknown(109, "future-inh-dek-meta");
+    let extra_keys = extent_frame::UnknownFields::from_list(make_unknown(105, "future-keys-meta"));
+    let extra_kek = extent_frame::UnknownFields::from_list(make_unknown(106, "future-kek-meta"));
+    let extra_dek = extent_frame::UnknownFields::from_list(make_unknown(107, "future-dek-meta"));
+    let extra_inh = extent_frame::UnknownFields::from_list(make_unknown(108, "future-inh-meta"));
+    let extra_inh_dek =
+        extent_frame::UnknownFields::from_list(make_unknown(109, "future-inh-dek-meta"));
     let kek = bucket_cell::keys::Kek {
         generation: 1,
         wrapped: extent_keys::Wrapped(vec![0xc1; 40]),
@@ -444,9 +498,9 @@ fn unknown_fields_survive_cell_directory_rewrites() {
     .unwrap();
     let opened = crate::LocalCell::recover_unmade(cp_dir.clone()).unwrap();
     let loaded = opened.local_checkpoint().unwrap();
-    assert_eq!(loaded.unknown(), &extra_rest);
-    assert_eq!(loaded.parent_unknown(), &extra_parent);
-    assert_eq!(loaded.footer_unknown(), &extra_footer);
+    assert_eq!(loaded.unknown_fields(), Some(&extra_rest));
+    assert_eq!(loaded.parent_unknown_fields(), Some(&extra_parent));
+    assert_eq!(loaded.footer_unknown_fields(), Some(&extra_footer));
 
     let cell_opened = opened
         .open_ephemeral(
@@ -472,9 +526,9 @@ fn unknown_fields_survive_cell_directory_rewrites() {
     let reopened = crate::LocalCell::recover(cp_dir).unwrap();
     let rewritten_cp = reopened.local_checkpoint().unwrap();
     assert_eq!(rewritten_cp.root_bytes(), Some(b"r2".as_slice()));
-    assert_eq!(rewritten_cp.unknown(), &extra_rest);
-    assert_eq!(rewritten_cp.parent_unknown(), &extra_parent);
-    assert_eq!(rewritten_cp.footer_unknown(), &extra_footer);
+    assert_eq!(rewritten_cp.unknown_fields(), Some(&extra_rest));
+    assert_eq!(rewritten_cp.parent_unknown_fields(), Some(&extra_parent));
+    assert_eq!(rewritten_cp.footer_unknown_fields(), Some(&extra_footer));
 }
 
 #[test]
@@ -547,7 +601,7 @@ fn v22_decode_refuses_illegal_combinations_and_handles_edges() {
     assert!(crate::wal::golden::decode_log_record_payload(&bad_log_kind).is_err());
 
     // 3. LocalPunchTail: smuggled known tag, corrupt wire bytes, and amplification bomb refused.
-    let smuggled = make_unknown_varint(1, 99);
+    let smuggled = extent_frame::UnknownFields::from_list(make_unknown_varint(1, 99));
     let bad_punch = LocalPunchTail {
         punched_through_commit: 1,
         punched_extents: BTreeSet::new(),
@@ -578,7 +632,7 @@ fn v22_decode_refuses_illegal_combinations_and_handles_edges() {
             ExtentId::new(1, 1),
             ExtentId::new(u64::MAX, u64::MAX),
         ]),
-        unknown: make_unknown_varint(500, u64::MAX),
+        unknown: extent_frame::UnknownFields::from_list(make_unknown_varint(500, u64::MAX)),
     };
     let edge_bytes = edge_punch.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
     assert_eq!(LocalPunchTail::decode(&edge_bytes).unwrap(), edge_punch);
@@ -588,7 +642,7 @@ fn v22_decode_refuses_illegal_combinations_and_handles_edges() {
         generation: 1,
         kek: 1,
         wrapped: extent_keys::Wrapped(vec![1; 40]),
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     };
     assert!(
         crate::v22::encode_ephemeral_keys(
@@ -596,7 +650,7 @@ fn v22_decode_refuses_illegal_combinations_and_handles_edges() {
             None,
             &[dek.clone(), dek],
             &[],
-            &prost::UnknownFieldList::new(),
+            &extent_frame::UnknownFields::new(),
             FORMAT.current,
         )
         .is_err()

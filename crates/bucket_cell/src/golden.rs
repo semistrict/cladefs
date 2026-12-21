@@ -92,14 +92,14 @@ fn head_root() -> Head {
         keks: vec![Kek {
             generation: 1,
             wrapped: Wrapped(vec![1, 2, 3, 4]),
-            unknown: prost::UnknownFieldList::new(),
+            unknown: extent_frame::UnknownFields::new(),
         }],
         shredded: false,
         deks: vec![Dek {
             generation: 1,
             kek: 1,
             wrapped: Wrapped(vec![5, 6, 7, 8]),
-            unknown: prost::UnknownFieldList::new(),
+            unknown: extent_frame::UnknownFields::new(),
         }],
         inherited: vec![InheritedDek {
             cell: PARENT,
@@ -107,9 +107,9 @@ fn head_root() -> Head {
                 generation: 2,
                 kek: 1,
                 wrapped: Wrapped(vec![9, 10]),
-                unknown: prost::UnknownFieldList::new(),
+                unknown: extent_frame::UnknownFields::new(),
             },
-            unknown: prost::UnknownFieldList::new(),
+            unknown: extent_frame::UnknownFields::new(),
         }],
         epoch: 4,
         holder: 0x99,
@@ -143,11 +143,7 @@ fn head_fast_wal() -> Head {
                 epoch: 3,
                 bucket: "s3://cladefs-wal--use1-az4--x-s3".into(),
                 shared: None,
-                unknown: prost::UnknownFieldList::new(),
-                shared_unknown: prost::UnknownFieldList::new(),
-                shared_key_unknown: prost::UnknownFieldList::new(),
             }),
-            unknown: prost::UnknownFieldList::new(),
         }),
         ..Head::default()
     }
@@ -213,11 +209,7 @@ fn head_shared_fast_wal() -> Head {
                     start_seg: 7,
                     key: None,
                 }),
-                unknown: prost::UnknownFieldList::new(),
-                shared_unknown: prost::UnknownFieldList::new(),
-                shared_key_unknown: prost::UnknownFieldList::new(),
             }),
-            unknown: prost::UnknownFieldList::new(),
         }),
         ..Head::default()
     }
@@ -438,15 +430,9 @@ fn collector_lease() -> CollectorLease {
         ended: 1_700_000_000_000,
         passed: Some(Passed {
             listing: Some([0xaa; 32]),
-            usage: Usage {
-                measured: 1_700_000_000_000,
-                kinds,
-                unknown: prost::UnknownFieldList::new(),
-                kind_unknown: std::collections::BTreeMap::new(),
-            },
-            unknown: prost::UnknownFieldList::new(),
+            usage: Usage { measured: 1_700_000_000_000, kinds },
         }),
-        unknown: prost::UnknownFieldList::new(),
+        unknown: layout::v45::CollectorLeaseLeftovers::new(),
     }
 }
 
@@ -455,7 +441,7 @@ fn identity_obj() -> Identity {
         format: FORMAT.current,
         number: 3,
         id: 0xdead_beef_cafe_0003,
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     }
 }
 
@@ -474,9 +460,7 @@ fn registry_obj() -> Registry {
                     endpoint: None,
                     kms: Some("aws-kms://us-east-1?key=alias/cladefs-{tenant}".into()),
                     master_key_id: None,
-                    unknown: prost::UnknownFieldList::new(),
                 },
-                unknown: prost::UnknownFieldList::new(),
             },
             Entry {
                 number: 2,
@@ -488,12 +472,10 @@ fn registry_obj() -> Registry {
                     endpoint: Some("https://storage.googleapis.com".into()),
                     kms: None,
                     master_key_id: Some("0123456789abcdef".into()),
-                    unknown: prost::UnknownFieldList::new(),
                 },
-                unknown: prost::UnknownFieldList::new(),
             },
         ],
-        unknown: prost::UnknownFieldList::new(),
+        unknown: layout::v45::RegistryLeftovers::new(),
     }
 }
 
@@ -513,13 +495,11 @@ fn segment_footer() -> Footer {
             continued: Some(Continued {
                 commit: layout::tag(4, 13),
                 extents: vec![(ExtentId::new(CELL.id, 14), 4096, 8192)],
-                unknown: prost::UnknownFieldList::new(),
             }),
             versions: vec![NewVersion { id: 0xbe, keep_last: Some(3) }],
-            unknown: prost::UnknownFieldList::new(),
-            versions_unknown: std::collections::BTreeMap::new(),
+            unknown: extent_frame::segment::ContentsLeftovers::new(),
         },
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     }
 }
 
@@ -540,7 +520,6 @@ fn checkpoint_table_footer() -> TableFooter {
             ExtentId::new(CELL.id, 14),
             Location { key: layout::flat::segment(CELL, 9, 4).into(), offset: 4096, len: 8192 },
         )],
-        unknown: prost::UnknownFieldList::new(),
     });
     TableFooter {
         rest: checkpoint::encode_state_as(&state, FORMAT.current).expect("checkpoint state"),
@@ -553,15 +532,9 @@ fn checkpoint_table_footer() -> TableFooter {
             offset: 0,
             len: 36,
             crc: 0x1234_5678,
-            unknown: prost::UnknownFieldList::new(),
         }],
-        appendix: Appendix {
-            offset: 36,
-            len: 10,
-            crc: 0x8765_4321,
-            unknown: prost::UnknownFieldList::new(),
-        },
-        unknown: prost::UnknownFieldList::new(),
+        appendix: Appendix { offset: 36, len: 10, crc: 0x8765_4321 },
+        unknown: table::TableFooterLeftovers::new(),
     }
 }
 
@@ -573,7 +546,7 @@ fn evidence_footer() -> evidence::Footer {
     evidence::Footer {
         format: FORMAT.current,
         key: evidence_key(),
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     }
 }
 
@@ -685,10 +658,15 @@ impl formats::golden::Family for BucketLayout {
             let mut i = 0;
             while i < lines.len() {
                 let trimmed = lines[i].trim();
-                if trimmed.ends_with("unknown: UnknownFieldList {")
+                if (trimmed.ends_with("unknown: UnknownFieldList {")
                     && i + 2 < lines.len()
                     && lines[i + 1].trim() == "fields: {},"
-                    && lines[i + 2].trim() == "},"
+                    && lines[i + 2].trim() == "},")
+                    || (trimmed.starts_with("unknown: ")
+                        && trimmed.ends_with("Leftovers(")
+                        && i + 2 < lines.len()
+                        && lines[i + 1].trim() == "None,"
+                        && lines[i + 2].trim() == "),")
                 {
                     i += 3;
                     continue;
@@ -698,6 +676,101 @@ impl formats::golden::Family for BucketLayout {
                     continue;
                 }
                 out.push(lines[i]);
+                i += 1;
+            }
+            let trailing_nl = s.ends_with('\n');
+            let mut joined = out.join("\n");
+            if trailing_nl {
+                joined.push('\n');
+            }
+            joined
+        };
+        let format_v45_golden = |s: String| -> String {
+            // Match the committed v45 `.txt` snapshots (which predate boxing nested wire
+            // leftovers into single-pointer `*Leftovers` fields) without touching `formats/`.
+            // Only empty `*Leftovers(None)` expand; non-empty leftovers remain unexpanded and
+            // fail the golden comparison.
+            let push_empty_list = |out: &mut Vec<String>, indent: &str, name: &str| {
+                out.push(format!("{indent}{name}: UnknownFieldList {{"));
+                out.push(format!("{indent}    fields: {{}},"));
+                out.push(format!("{indent}}},"));
+            };
+            let mut out: Vec<String> = Vec::new();
+            let lines: Vec<&str> = s.lines().collect();
+            let mut structs: Vec<(usize, &str)> = Vec::new();
+            let mut i = 0;
+            while i < lines.len() {
+                let line = lines[i];
+                let indent_len = line.len() - line.trim_start().len();
+                let indent = &line[..indent_len];
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("unknown: ")
+                    && let Some(kind) = rest.strip_suffix("Leftovers(")
+                    && i + 2 < lines.len()
+                    && lines[i + 1].trim() == "None,"
+                    && lines[i + 2].trim() == "),"
+                {
+                    match kind {
+                        "Record" => {
+                            push_empty_list(&mut out, indent, "unknown");
+                            push_empty_list(&mut out, indent, "made_unknown");
+                            push_empty_list(&mut out, indent, "made_variant_unknown");
+                            push_empty_list(&mut out, indent, "origin_unknown");
+                        }
+                        "EpochState" => {
+                            push_empty_list(&mut out, indent, "unknown");
+                            push_empty_list(&mut out, indent, "checkpoint_unknown");
+                            out.push(format!("{indent}versions_unknown: {{}},"));
+                        }
+                        "Contents" => {
+                            push_empty_list(&mut out, indent, "unknown");
+                            out.push(format!("{indent}versions_unknown: {{}},"));
+                        }
+                        "State" => {
+                            push_empty_list(&mut out, indent, "unknown");
+                            push_empty_list(&mut out, indent, "footer_unknown");
+                            push_empty_list(&mut out, indent, "table_appendix_unknown");
+                            push_empty_list(&mut out, indent, "appendix_unknown");
+                        }
+                        "CollectorLease" | "Registry" | "TableFooter" => {
+                            push_empty_list(&mut out, indent, "unknown");
+                        }
+                        _ => {
+                            out.push(line.to_owned());
+                            out.push(lines[i + 1].to_owned());
+                            out.push(lines[i + 2].to_owned());
+                        }
+                    }
+                    i += 3;
+                    continue;
+                }
+                if (trimmed == "}," || trimmed == "}")
+                    && structs.last().is_some_and(|&(d, _)| d == indent_len)
+                {
+                    let (_, name) = structs.pop().unwrap();
+                    let field_indent = format!("{indent}    ");
+                    match name {
+                        "WalPeer" | "FastWal" | "Passed" | "Details" | "Entry" | "Continued"
+                        | "Block" | "Appendix" | "Begun" => {
+                            push_empty_list(&mut out, &field_indent, "unknown");
+                        }
+                        "ActiveWal" => {
+                            push_empty_list(&mut out, &field_indent, "unknown");
+                            push_empty_list(&mut out, &field_indent, "shared_unknown");
+                            push_empty_list(&mut out, &field_indent, "shared_key_unknown");
+                        }
+                        "Usage" => {
+                            push_empty_list(&mut out, &field_indent, "unknown");
+                            out.push(format!("{field_indent}kind_unknown: {{}},"));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(before_brace) = trimmed.strip_suffix(" {") {
+                    let name = before_brace.rsplit_once(": ").map_or(before_brace, |(_, n)| n);
+                    structs.push((indent_len, name));
+                }
+                out.push(line.to_owned());
                 i += 1;
             }
             let trailing_nl = s.ends_with('\n');
@@ -748,7 +821,7 @@ impl formats::golden::Family for BucketLayout {
                 Ok(strip_empty_unknown(format!("{record:#?}")))
             }
             40..=44 => Self::read_as(case, bytes, Some(version)).map(strip_empty_unknown),
-            45 => Self::read_as(case, bytes, Some(45)),
+            45 => Self::read_as(case, bytes, Some(45)).map(format_v45_golden),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -998,7 +1071,6 @@ fn head_peer_wal() -> Head {
             epoch: 1,
             incarnation: GOLDEN_WAL_UUID,
             addr: "10.0.1.42:9100".to_owned(),
-            unknown: prost::UnknownFieldList::new(),
         }),
         ..head_wal()
     }
@@ -1284,6 +1356,7 @@ fn v44_objects_convert_and_storage_gate_controls_v45_writes() {
     }
 
     let extra = make_unknown_varint(200, 0xfeed_face);
+    let extra_uf = extent_frame::UnknownFields::from_list(extra.clone());
     let floor = formats::gates::OLDEST_WRITABLE_STORAGE;
     let current = formats::gates::CURRENT_STORAGE;
 
@@ -1294,7 +1367,7 @@ fn v44_objects_convert_and_storage_gate_controls_v45_writes() {
     assert_eq!(Record::decode(CELL, &bytes_floor).unwrap().format, 44);
 
     let mut rec_with_unknown = plain_rec.clone();
-    rec_with_unknown.unknown = extra.clone();
+    rec_with_unknown.unknown = layout::RecordLeftovers::new().with_record(extra.clone());
     assert!(matches!(
         rec_with_unknown.encode_for_storage(floor),
         Err(crate::Error::FormatGated {
@@ -1313,63 +1386,74 @@ fn v44_objects_convert_and_storage_gate_controls_v45_writes() {
     assert_eq!(fmt_curr, 45);
     let decoded_curr = Record::decode(CELL, &bytes_curr).unwrap();
     assert_eq!(decoded_curr.format, 45);
-    assert_eq!(decoded_curr.unknown, extra);
+    assert_eq!(decoded_curr.unknown.record_fields(), Some(&extra));
 
     // Same gate check for EpochState, Registry, CollectorLease, Reference, Retired, Mirror.
     let mut state = EpochState::of(&head_root(), 4, 2);
-    state.unknown = extra.clone();
+    state.unknown = layout::EpochStateLeftovers::new().with_state(extra.clone());
     assert!(matches!(
         state.encode_for_storage(floor),
         Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
     ));
     let (sfmt, sbytes) = state.encode_for_storage(current).unwrap();
     assert_eq!(sfmt, 45);
-    assert_eq!(EpochState::decode(CELL, 4, 2, &sbytes).unwrap().unknown, extra);
+    assert_eq!(
+        EpochState::decode(CELL, 4, 2, &sbytes).unwrap().unknown.state_fields(),
+        Some(&extra)
+    );
 
-    let mut reg = Registry { format: 44, unknown: extra.clone(), ..registry_obj() };
+    let mut reg = Registry {
+        format: 44,
+        unknown: layout::v45::RegistryLeftovers::new().with_registry(extra.clone()),
+        ..registry_obj()
+    };
     assert!(matches!(
         reg.encode_bytes(),
         Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
     ));
     reg.format = 45;
     let rbytes = reg.encode_bytes().unwrap();
-    assert_eq!(identity::parse_registry(&rbytes).unwrap().unknown, extra);
+    assert_eq!(identity::parse_registry(&rbytes).unwrap().unknown.registry_fields(), Some(&extra));
 
-    let mut lease = CollectorLease { format: 44, unknown: extra.clone(), ..collector_lease() };
+    let mut lease = CollectorLease {
+        format: 44,
+        unknown: layout::v45::CollectorLeaseLeftovers::new().with_lease(extra.clone()),
+        ..collector_lease()
+    };
     assert!(matches!(
         lease.encode_bytes(),
         Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
     ));
     lease.format = 45;
     let lbytes = lease.encode_bytes().unwrap();
-    assert_eq!(CollectorLease::decode(CELL, &lbytes).unwrap().unknown, extra);
+    assert_eq!(CollectorLease::decode(CELL, &lbytes).unwrap().unknown.lease_fields(), Some(&extra));
 
-    let mut reference = Reference { format: 44, unknown: extra.clone(), ..Reference::of(0x77) };
+    let mut reference = Reference { format: 44, unknown: extra_uf.clone(), ..Reference::of(0x77) };
     assert!(matches!(
         reference.encode_bytes(),
         Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
     ));
     reference.format = 45;
     let ref_bytes = reference.encode_bytes().unwrap();
-    assert_eq!(Reference::decode(&ref_bytes).unwrap().unknown, extra);
+    assert_eq!(Reference::decode(&ref_bytes).unwrap().unknown, extra_uf);
 
-    let mut retired = Retired { format: 44, unknown: extra.clone(), ..Retired::now() };
+    let mut retired = Retired { format: 44, unknown: extra_uf.clone(), ..Retired::now() };
     assert!(matches!(
         retired.encode_bytes(),
         Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
     ));
     retired.format = 45;
     let ret_bytes = retired.encode_bytes().unwrap();
-    assert_eq!(Retired::decode(&ret_bytes).unwrap().unknown, extra);
+    assert_eq!(Retired::decode(&ret_bytes).unwrap().unknown, extra_uf);
 
-    let mut mirror = Mirror { format: 44, unknown: extra.clone(), ..Mirror::now() };
+    let mut mirror = Mirror { format: 44, unknown: extra_uf.clone(), ..Mirror::now() };
     assert!(matches!(
         mirror.encode_bytes(),
         Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
     ));
     mirror.format = 45;
     let mbytes = mirror.encode_bytes().unwrap();
-    assert_eq!(Mirror::decode(&mbytes).unwrap().unknown, extra);
+    assert_eq!(Mirror::decode(&mbytes).unwrap().unknown, extra_uf);
 }
 
 /// Class test: unknown Protobuf fields survive real rewrites and copies across every extensible
@@ -1427,24 +1511,25 @@ fn unknown_fields_survive_rewrite_and_copy() {
         fast_wal: head_keyed_shared_fast_wal().fast_wal,
         ..head_root()
     };
-    head.wal_peer.as_mut().unwrap().unknown = u_peer.clone();
-    head.unknown = u_rec.clone();
-    head.made_unknown = u_made.clone();
-    head.made_variant_unknown = u_made_var.clone();
-    head.origin_unknown = u_origin.clone();
-    head.keks[0].unknown = u_kek.clone();
-    head.deks[0].unknown = u_dek.clone();
-    head.inherited[0].unknown = u_inh.clone();
-    head.inherited[0].dek.unknown = u_inh_dek.clone();
-    head.state_unknown = u_state.clone();
-    head.checkpoint_unknown = u_ckpt_ref.clone();
-    head.versions_unknown.insert(head.versions[0].id, u_ver.clone());
-    let fw = head.fast_wal.as_mut().unwrap();
-    fw.unknown = u_fast_wal.clone();
-    let aw = fw.active.as_mut().unwrap();
-    aw.unknown = u_active_wal.clone();
-    aw.shared_unknown = u_shared_wal.clone();
-    aw.shared_key_unknown = u_shared_key.clone();
+    let rec_leftovers = layout::RecordLeftovers::new()
+        .with_record(u_rec.clone())
+        .with_made(u_made.clone())
+        .with_made_variant(u_made_var.clone())
+        .with_origin(u_origin.clone())
+        .with_wal_peer(u_peer.clone());
+    let state_leftovers = layout::EpochStateLeftovers::new()
+        .with_state(u_state.clone())
+        .with_checkpoint(u_ckpt_ref.clone())
+        .with_version(head.versions[0].id, u_ver.clone())
+        .with_fast_wal(u_fast_wal.clone())
+        .with_active_wal(u_active_wal.clone())
+        .with_shared_wal(u_shared_wal.clone())
+        .with_shared_wal_key(u_shared_key.clone());
+    head.unknown = layout::HeadLeftovers::from_parts(rec_leftovers, state_leftovers);
+    head.keks[0].unknown = extent_frame::UnknownFields::from_list(u_kek.clone());
+    head.deks[0].unknown = extent_frame::UnknownFields::from_list(u_dek.clone());
+    head.inherited[0].unknown = extent_frame::UnknownFields::from_list(u_inh.clone());
+    head.inherited[0].dek.unknown = extent_frame::UnknownFields::from_list(u_inh_dek.clone());
 
     let rec = Record::of(&head);
     // Write-floor v44 refuses nested unknown fields cleanly with FormatGated.
@@ -1468,36 +1553,34 @@ fn unknown_fields_survive_rewrite_and_copy() {
         .unwrap();
     let dec_rec2 = Record::decode(CELL, &rec_bytes2).unwrap();
     let dec_state2 = EpochState::decode(CELL, joined.epoch, 3, &state_bytes2).unwrap();
-    assert_eq!(dec_rec2.unknown, u_rec);
-    assert_eq!(dec_rec2.made_unknown, u_made);
-    assert_eq!(dec_rec2.made_variant_unknown, u_made_var);
-    assert_eq!(dec_rec2.origin_unknown, u_origin);
-    assert_eq!(dec_rec2.keks[0].unknown, u_kek);
-    assert_eq!(dec_rec2.deks[0].unknown, u_dek);
-    assert_eq!(dec_rec2.inherited[0].unknown, u_inh);
-    assert_eq!(dec_rec2.inherited[0].dek.unknown, u_inh_dek);
-    assert_eq!(dec_rec2.wal_peer.as_ref().unwrap().unknown, u_peer);
-    assert_eq!(dec_state2.unknown, u_state);
-    assert_eq!(dec_state2.checkpoint_unknown, u_ckpt_ref);
-    assert_eq!(dec_state2.versions_unknown.get(&head.versions[0].id), Some(&u_ver));
-    let fw2 = dec_state2.fast_wal.as_ref().unwrap();
-    assert_eq!(fw2.unknown, u_fast_wal);
-    let aw2 = fw2.active.as_ref().unwrap();
-    assert_eq!(aw2.unknown, u_active_wal);
-    assert_eq!(aw2.shared_unknown, u_shared_wal);
-    assert_eq!(aw2.shared_key_unknown, u_shared_key);
+    assert_eq!(dec_rec2.unknown.record_fields(), Some(&u_rec));
+    assert_eq!(dec_rec2.unknown.made_fields(), Some(&u_made));
+    assert_eq!(dec_rec2.unknown.made_variant_fields(), Some(&u_made_var));
+    assert_eq!(dec_rec2.unknown.origin_fields(), Some(&u_origin));
+    assert_eq!(dec_rec2.unknown.wal_peer_fields(), Some(&u_peer));
+    assert_eq!(dec_rec2.keks[0].unknown.as_list(), Some(&u_kek));
+    assert_eq!(dec_rec2.deks[0].unknown.as_list(), Some(&u_dek));
+    assert_eq!(dec_rec2.inherited[0].unknown.as_list(), Some(&u_inh));
+    assert_eq!(dec_rec2.inherited[0].dek.unknown.as_list(), Some(&u_inh_dek));
+    assert_eq!(dec_state2.unknown.state_fields(), Some(&u_state));
+    assert_eq!(dec_state2.unknown.checkpoint_fields(), Some(&u_ckpt_ref));
+    assert_eq!(dec_state2.unknown.version_fields(head.versions[0].id), Some(&u_ver));
+    assert_eq!(dec_state2.unknown.fast_wal_fields(), Some(&u_fast_wal));
+    assert_eq!(dec_state2.unknown.active_wal_fields(), Some(&u_active_wal));
+    assert_eq!(dec_state2.unknown.shared_wal_fields(), Some(&u_shared_wal));
+    assert_eq!(dec_state2.unknown.shared_wal_key_fields(), Some(&u_shared_key));
 
     // 2. CollectorLease + Passed + Usage + KindSum survive bucket rewrite.
     futures::executor::block_on(async {
         let bucket = Direct(SimBucket::new());
         crate::gates::ensure_formatted(&bucket).await.unwrap();
         let mut lease = collector_lease();
-        lease.unknown = u_lease.clone();
-        lease.passed.as_mut().unwrap().unknown = u_passed.clone();
-        let usage = &mut lease.passed.as_mut().unwrap().usage;
-        usage.unknown = u_usage.clone();
-        let first_kind = usage.kinds.keys().next().unwrap().clone();
-        usage.kind_unknown.insert(first_kind.clone(), u_kind_sum.clone());
+        let first_kind = lease.passed.as_ref().unwrap().usage.kinds.keys().next().unwrap().clone();
+        lease.unknown = layout::v45::CollectorLeaseLeftovers::new()
+            .with_lease(u_lease.clone())
+            .with_passed(u_passed.clone())
+            .with_usage(u_usage.clone())
+            .with_usage_kind(first_kind.clone(), u_kind_sum.clone());
         let lease_key = layout::collector_lease(CELL);
         bucket
             .put(&lease_key, lease.encode_bytes().unwrap().into(), PutMode::Overwrite)
@@ -1512,25 +1595,24 @@ fn unknown_fields_survive_rewrite_and_copy() {
             .unwrap();
         let raw_reread = crate::bucket::get(&bucket, &lease_key).await.unwrap().unwrap();
         let reread = CollectorLease::decode(CELL, &raw_reread.bytes).unwrap();
-        assert_eq!(reread.unknown, u_lease);
-        assert_eq!(reread.passed.as_ref().unwrap().unknown, u_passed);
-        assert_eq!(reread.passed.as_ref().unwrap().usage.unknown, u_usage);
-        assert_eq!(
-            reread.passed.as_ref().unwrap().usage.kind_unknown.get(&first_kind),
-            Some(&u_kind_sum)
-        );
+        assert_eq!(reread.unknown.lease_fields(), Some(&u_lease));
+        assert_eq!(reread.unknown.passed_fields(), Some(&u_passed));
+        assert_eq!(reread.unknown.usage_fields(), Some(&u_usage));
+        assert_eq!(reread.unknown.usage_kind_fields(&first_kind), Some(&u_kind_sum));
 
         // 3. Registry + Entry + Details survive `identity::record_master_key`.
         let mut reg = registry_obj();
-        reg.unknown = u_reg.clone();
-        reg.buckets[0].unknown = u_entry.clone();
+        let first_num = reg.buckets[0].number;
         reg.buckets[0].details.master_key_id = Some("kms://old-key".into());
-        reg.buckets[0].details.unknown = u_details.clone();
+        reg.unknown = layout::v45::RegistryLeftovers::new()
+            .with_registry(u_reg.clone())
+            .with_entry(first_num, u_entry.clone())
+            .with_entry_details(first_num, u_details.clone());
         let root_id = Identity {
             format: FORMAT.current,
             number: reg.buckets[0].number,
             id: reg.buckets[0].id,
-            unknown: u_id.clone(),
+            unknown: extent_frame::UnknownFields::from_list(u_id.clone()),
         };
         bucket
             .put(layout::IDENTITY, root_id.encode_bytes().unwrap().into(), PutMode::Overwrite)
@@ -1546,29 +1628,63 @@ fn unknown_fields_survive_rewrite_and_copy() {
             reread_reg.buckets[0].details.master_key_id.as_deref(),
             Some("kms://rotated-key")
         );
-        assert_eq!(reread_reg.unknown, u_reg);
-        assert_eq!(reread_reg.buckets[0].unknown, u_entry);
-        assert_eq!(reread_reg.buckets[0].details.unknown, u_details);
+        assert_eq!(reread_reg.unknown.registry_fields(), Some(&u_reg));
+        assert_eq!(reread_reg.unknown.entry_fields(first_num), Some(&u_entry));
+        assert_eq!(reread_reg.unknown.entry_details_fields(first_num), Some(&u_details));
     });
 
     // 4. Identity, Reference, Retired, Mirror, BlockTaker, evidence::Footer round-trip unknown.
-    let id = Identity { unknown: u_id.clone(), ..identity_obj() };
-    assert_eq!(identity::parse(&id.encode_bytes().unwrap()).unwrap().unknown, u_id);
+    let id = Identity {
+        unknown: extent_frame::UnknownFields::from_list(u_id.clone()),
+        ..identity_obj()
+    };
+    assert_eq!(
+        identity::parse(&id.encode_bytes().unwrap()).unwrap().unknown.as_list(),
+        Some(&u_id)
+    );
 
-    let rf = Reference { unknown: u_ref.clone(), ..Reference::of(0x77) };
-    assert_eq!(Reference::decode(&rf.encode_bytes().unwrap()).unwrap().unknown, u_ref);
+    let rf = Reference {
+        unknown: extent_frame::UnknownFields::from_list(u_ref.clone()),
+        ..Reference::of(0x77)
+    };
+    assert_eq!(
+        Reference::decode(&rf.encode_bytes().unwrap()).unwrap().unknown.as_list(),
+        Some(&u_ref)
+    );
 
-    let rt = Retired { unknown: u_ret.clone(), ..Retired::now() };
-    assert_eq!(Retired::decode(&rt.encode_bytes().unwrap()).unwrap().unknown, u_ret);
+    let rt = Retired {
+        unknown: extent_frame::UnknownFields::from_list(u_ret.clone()),
+        ..Retired::now()
+    };
+    assert_eq!(
+        Retired::decode(&rt.encode_bytes().unwrap()).unwrap().unknown.as_list(),
+        Some(&u_ret)
+    );
 
-    let mir = Mirror { unknown: u_mir.clone(), ..Mirror::now() };
-    assert_eq!(Mirror::decode(&mir.encode_bytes().unwrap()).unwrap().unknown, u_mir);
+    let mir =
+        Mirror { unknown: extent_frame::UnknownFields::from_list(u_mir.clone()), ..Mirror::now() };
+    assert_eq!(
+        Mirror::decode(&mir.encode_bytes().unwrap()).unwrap().unknown.as_list(),
+        Some(&u_mir)
+    );
 
-    let bt = BlockTaker { unknown: u_bt.clone(), ..BlockTaker::of(0xdead_beef) };
-    assert_eq!(BlockTaker::decode(&bt.encode_bytes().unwrap()).unwrap().unknown, u_bt);
+    let bt = BlockTaker {
+        unknown: extent_frame::UnknownFields::from_list(u_bt.clone()),
+        ..BlockTaker::of(0xdead_beef)
+    };
+    assert_eq!(
+        BlockTaker::decode(&bt.encode_bytes().unwrap()).unwrap().unknown.as_list(),
+        Some(&u_bt)
+    );
 
-    let ev = evidence::Footer { unknown: u_ev.clone(), ..evidence_footer() };
-    assert_eq!(evidence::Footer::decode(&ev.encode_bytes().unwrap()).unwrap().unknown, u_ev);
+    let ev = evidence::Footer {
+        unknown: extent_frame::UnknownFields::from_list(u_ev.clone()),
+        ..evidence_footer()
+    };
+    assert_eq!(
+        evidence::Footer::decode(&ev.encode_bytes().unwrap()).unwrap().unknown.as_list(),
+        Some(&u_ev)
+    );
 
     // 5. Bucket checkpoint preserves State.unknown, Begun.unknown, TableFooter.unknown,
     //    TableFooter::Appendix.unknown, and CheckpointAppendix.unknown.
@@ -1578,31 +1694,41 @@ fn unknown_fields_survive_rewrite_and_copy() {
         std::collections::HashMap::from([(key_id, extent_frame::Secret::from_bytes(&[0x55; 32]))]);
     let mut cp_state = State::new(CELL);
     cp_state.next_sequence = 42;
-    cp_state.unknown = u_cp_state.clone();
-    cp_state.footer_unknown = u_cp_footer.clone();
-    cp_state.table_appendix_unknown = u_cp_table_app.clone();
-    cp_state.appendix_unknown = u_cp_app.clone();
-    cp_state.begun =
-        Some(Begun { commit: layout::tag(4, 13), runs: Vec::new(), unknown: u_begun.clone() });
+    cp_state.unknown = layout::v45::StateLeftovers::new()
+        .with_state(u_cp_state.clone())
+        .with_begun(u_begun.clone())
+        .with_table_footer(
+            table::TableFooterLeftovers::new()
+                .with_footer(u_cp_footer.clone())
+                .with_appendix(u_cp_table_app.clone()),
+        )
+        .with_appendix(u_cp_app.clone());
+    cp_state.begun = Some(Begun { commit: layout::tag(4, 13), runs: Vec::new() });
     assert!(checkpoint::encode_kept_as(&cp_state, (&dek, key_id), 44).is_err());
     let (cp_bytes, _) =
         checkpoint::encode_kept_as(&cp_state, (&dek, key_id), FORMAT.current).unwrap();
     let (mut dec_cp, _) = checkpoint::decode_under_with_key(&cp_bytes, &keys, Paths::NEW).unwrap();
-    assert_eq!(dec_cp.unknown, u_cp_state);
-    assert_eq!(dec_cp.footer_unknown, u_cp_footer);
-    assert_eq!(dec_cp.table_appendix_unknown, u_cp_table_app);
-    assert_eq!(dec_cp.appendix_unknown, u_cp_app);
-    assert_eq!(dec_cp.begun.as_ref().unwrap().unknown, u_begun);
+    assert_eq!(dec_cp.unknown.state_fields(), Some(&u_cp_state));
+    assert_eq!(dec_cp.unknown.begun_fields(), Some(&u_begun));
+    assert_eq!(dec_cp.unknown.table_footer().and_then(|t| t.footer_fields()), Some(&u_cp_footer));
+    assert_eq!(
+        dec_cp.unknown.table_footer().and_then(|t| t.appendix_fields()),
+        Some(&u_cp_table_app)
+    );
+    assert_eq!(dec_cp.unknown.appendix_fields(), Some(&u_cp_app));
     dec_cp.next_sequence = 43;
     let (cp_bytes2, _) =
         checkpoint::encode_kept_as(&dec_cp, (&dek, key_id), FORMAT.current).unwrap();
     let (dec_cp2, _) = checkpoint::decode_under_with_key(&cp_bytes2, &keys, Paths::NEW).unwrap();
     assert_eq!(dec_cp2.next_sequence, 43);
-    assert_eq!(dec_cp2.unknown, u_cp_state);
-    assert_eq!(dec_cp2.footer_unknown, u_cp_footer);
-    assert_eq!(dec_cp2.table_appendix_unknown, u_cp_table_app);
-    assert_eq!(dec_cp2.appendix_unknown, u_cp_app);
-    assert_eq!(dec_cp2.begun.as_ref().unwrap().unknown, u_begun);
+    assert_eq!(dec_cp2.unknown.state_fields(), Some(&u_cp_state));
+    assert_eq!(dec_cp2.unknown.begun_fields(), Some(&u_begun));
+    assert_eq!(dec_cp2.unknown.table_footer().and_then(|t| t.footer_fields()), Some(&u_cp_footer));
+    assert_eq!(
+        dec_cp2.unknown.table_footer().and_then(|t| t.appendix_fields()),
+        Some(&u_cp_table_app)
+    );
+    assert_eq!(dec_cp2.unknown.appendix_fields(), Some(&u_cp_app));
 }
 
 /// Regression test (hotbed review #1592 finding 6599 & review #1596 finding 6615):
@@ -1728,7 +1854,8 @@ fn v45_decode_refuses_illegal_combinations_and_handles_edges() {
     edge_rec.holder = u64::MAX;
     edge_rec.token = u64::MAX;
     edge_rec.swaps = u64::MAX - 1;
-    edge_rec.unknown = make_unknown_varint(300, u64::MAX);
+    edge_rec.unknown =
+        layout::RecordLeftovers::new().with_record(make_unknown_varint(300, u64::MAX));
     let (_, raw_edge) = edge_rec.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
     assert_eq!(Record::decode(CELL, &raw_edge).unwrap(), edge_rec);
 
@@ -1743,12 +1870,12 @@ fn v45_decode_refuses_illegal_combinations_and_handles_edges() {
             Kek {
                 generation: 1,
                 wrapped: Wrapped(vec![1]),
-                unknown: prost::UnknownFieldList::new(),
+                unknown: extent_frame::UnknownFields::new(),
             },
             Kek {
                 generation: 1,
                 wrapped: Wrapped(vec![2]),
-                unknown: prost::UnknownFieldList::new(),
+                unknown: extent_frame::UnknownFields::new(),
             },
         ],
         ..edge_rec.clone()
@@ -1762,13 +1889,13 @@ fn v45_decode_refuses_illegal_combinations_and_handles_edges() {
                 generation: 2,
                 kek: 1,
                 wrapped: Wrapped(vec![1]),
-                unknown: prost::UnknownFieldList::new(),
+                unknown: extent_frame::UnknownFields::new(),
             },
             Dek {
                 generation: 2,
                 kek: 1,
                 wrapped: Wrapped(vec![2]),
-                unknown: prost::UnknownFieldList::new(),
+                unknown: extent_frame::UnknownFields::new(),
             },
         ],
         ..edge_rec.clone()
@@ -1789,7 +1916,7 @@ fn v45_decode_refuses_illegal_combinations_and_handles_edges() {
     assert!(dup_reg.encode_bytes().is_err());
 
     // Known tag smuggled in unknown_fields refused.
-    let smuggled = make_unknown_varint(1, 1);
+    let smuggled = extent_frame::UnknownFields::from_list(make_unknown_varint(1, 1));
     let bad_ref = Reference { unknown: smuggled, ..Reference::of(1) };
     assert!(bad_ref.encode_bytes().is_err());
 
@@ -1829,13 +1956,13 @@ proptest::proptest! {
         let extra = prost::UnknownFieldList::decode(buf.as_slice()).unwrap();
 
         let mut rec = Record::of(&Head { paths: Paths::NEW, opened: Some(1), ..head_root() });
-        rec.unknown = extra.clone();
+        rec.unknown = layout::RecordLeftovers::new().with_record(extra.clone());
         let (_, raw) = rec.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
         let dec = Record::decode(CELL, &raw).unwrap();
         proptest::prop_assert_eq!(dec, rec);
 
         let mut st = EpochState::of(&head_root(), 4, 2);
-        st.unknown = extra;
+        st.unknown = layout::EpochStateLeftovers::new().with_state(extra);
         let (_, raw_s) = st.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
         let dec_s = EpochState::decode(CELL, 4, 2, &raw_s).unwrap();
         proptest::prop_assert_eq!(dec_s, st);

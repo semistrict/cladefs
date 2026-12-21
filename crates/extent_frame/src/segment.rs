@@ -99,6 +99,9 @@ impl std::str::FromStr for CellId {
     }
 }
 
+use crate::UnknownFields;
+pub use crate::proto::ContentsLeftovers;
+
 /// What a segment holds after its data: its place in its writer's chain, and the commits it makes,
 /// its [`Contents`]. A segment with no data is a footer alone: commits that only free extents or
 /// set the root, or make versions.
@@ -113,7 +116,7 @@ pub struct Footer {
     pub contents: Contents,
     /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: UnknownFields,
 }
 
 impl Footer {
@@ -224,13 +227,9 @@ pub struct Contents {
     /// cladefs: the versions made at its end, which the acknowledgement naming it names in the
     /// head ([`NewVersion`], TASK-476).
     pub versions: Vec<NewVersion>,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    /// Boxed wire leftovers for `Contents` and its nested `Continued` / `NewVersion` sub-messages.
     #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
-    /// Unknown Protobuf fields carried by nested `NewVersion` entries (keyed by `NewVersion::id`),
-    /// kept verbatim across v45+ rewrites while keeping `NewVersion` `Copy`.
-    #[serde(skip)]
-    pub versions_unknown: std::collections::BTreeMap<u64, prost::UnknownFieldList>,
+    pub unknown: ContentsLeftovers,
 }
 
 /// cladefs: a version made at a segment's end (doc-18, doc-20): a name for its cell's state as of
@@ -276,9 +275,6 @@ pub struct NewVersion {
 pub struct Continued {
     pub commit: u64,
     pub extents: Vec<(ExtentId, u64, u64)>,
-    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
-    #[serde(skip)]
-    pub unknown: prost::UnknownFieldList,
 }
 
 impl Contents {
@@ -286,8 +282,6 @@ impl Contents {
     /// non-empty unknown Protobuf fields.
     pub fn has_unknown(&self) -> bool {
         !self.unknown.is_empty()
-            || self.continued.as_ref().is_some_and(|c| !c.unknown.is_empty())
-            || self.versions_unknown.values().any(|u| !u.is_empty())
     }
     /// Encodes `self` into raw Protobuf bytes (no version prefix) for reuse by `local_cell` v22
     /// segment logs.
@@ -458,7 +452,7 @@ impl Chain {
             segment: self.next_segment,
             epoch: self.epoch,
             contents: Contents { next_sequence, ..contents },
-            unknown: prost::UnknownFieldList::new(),
+            unknown: UnknownFields::new(),
         };
         self.follow(&footer)?;
         Ok(footer)

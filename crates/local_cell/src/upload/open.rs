@@ -266,7 +266,7 @@ pub(super) struct EphemeralKeys {
     pub(super) deks: Vec<keys::Dek>,
     pub(super) inherited: Vec<keys::InheritedDek>,
     #[serde(skip)]
-    pub(super) unknown: prost::UnknownFieldList,
+    pub(super) unknown: extent_frame::UnknownFields,
 }
 
 impl EphemeralKeys {
@@ -327,22 +327,22 @@ pub(crate) fn golden_keys() -> Vec<u8> {
         generation: 1,
         kek: 1,
         wrapped: wrapped(0xd1),
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     };
     let keys = EphemeralKeys {
         owner: 0xfedc_ba98,
         kek: Some(keys::Kek {
             generation: 1,
             wrapped: wrapped(0xc1),
-            unknown: prost::UnknownFieldList::new(),
+            unknown: extent_frame::UnknownFields::new(),
         }),
         deks: vec![dek.clone()],
         inherited: vec![keys::InheritedDek {
             cell: CellId { tenant: 0x2f, id: 3 },
             dek,
-            unknown: prost::UnknownFieldList::new(),
+            unknown: extent_frame::UnknownFields::new(),
         }],
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     };
     keys.encode_as(crate::layout::FORMAT.current).expect("encode golden ephemeral keys")
 }
@@ -384,7 +384,7 @@ pub async fn create_standalone_ephemeral(
         kek: Some(kek.clone()),
         deks: vec![dek.clone()],
         inherited: Vec::new(),
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     };
     let mut head = Head::of(bucket_cell::record::Made::Root, owner);
     head.epoch = 1;
@@ -693,7 +693,7 @@ pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> 
         kek: keys.kek.clone(),
         deks: keys.deks.clone(),
         inherited: keys.inherited.clone(),
-        unknown: prost::UnknownFieldList::new(),
+        unknown: extent_frame::UnknownFields::new(),
     };
     ephemeral_keys.encode_as(crate::layout::FORMAT.current).expect("encode test ephemeral keys")
 }

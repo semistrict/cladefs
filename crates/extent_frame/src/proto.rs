@@ -10,11 +10,281 @@ use crate::table::{Appendix, Block, MAX_KEY, TableFooter};
 use crate::{Corrupt, MAX_FOOTER_LEN};
 use extent_device::ExtentId;
 use prost::Message as _;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// First bucket layout version whose segment and table footers use Protobuf wire encoding so
 /// fields added by newer builds are preserved verbatim across rewrites and copies.
 pub const PROTO_MIN_VERSION: u32 = 45;
+
+/// Single-pointer (`Option<Box<prost::UnknownFieldList>>`) wrapper for wire leftovers on a domain
+/// message. Costs 8 bytes and performs zero heap allocation in the common empty case; `None` is
+/// the unique representation of an empty field list so derived `PartialEq`/`Eq` is exact.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct UnknownFields(Option<Box<prost::UnknownFieldList>>);
+
+const _: () = assert!(std::mem::size_of::<UnknownFields>() == std::mem::size_of::<usize>());
+
+impl UnknownFields {
+    /// Empty unknown-field list (zero heap allocation).
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    /// Normalizes `list`, returning `Self(None)` when empty.
+    pub fn from_list(list: prost::UnknownFieldList) -> Self {
+        if list.is_empty() { Self(None) } else { Self(Some(Box::new(list))) }
+    }
+
+    /// Whether no unknown fields are carried.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Borrows the underlying unknown-field list if non-empty.
+    pub fn as_list(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref()
+    }
+
+    /// Clones into a `prost::UnknownFieldList` (empty when `None`).
+    pub fn to_list(&self) -> prost::UnknownFieldList {
+        self.0.as_deref().cloned().unwrap_or_default()
+    }
+}
+
+impl From<prost::UnknownFieldList> for UnknownFields {
+    fn from(list: prost::UnknownFieldList) -> Self {
+        Self::from_list(list)
+    }
+}
+
+impl std::fmt::Debug for UnknownFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(list) => std::fmt::Debug::fmt(list, f),
+            None => std::fmt::Debug::fmt(&prost::UnknownFieldList::new(), f),
+        }
+    }
+}
+
+/// Boxed wire leftovers for [`Contents`] and its nested sub-messages (`Continued`, `NewVersion`).
+/// Costs one pointer (`Option<Box<...>>`) when empty.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ContentsLeftovers(Option<Box<ContentsLeftoversInner>>);
+
+const _: () = assert!(std::mem::size_of::<ContentsLeftovers>() == std::mem::size_of::<usize>());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ContentsLeftoversInner {
+    pub(crate) contents: prost::UnknownFieldList,
+    pub(crate) continued: prost::UnknownFieldList,
+    pub(crate) versions: BTreeMap<u64, prost::UnknownFieldList>,
+}
+
+impl ContentsLeftoversInner {
+    fn is_empty(&self) -> bool {
+        self.contents.is_empty() && self.continued.is_empty() && self.versions.is_empty()
+    }
+}
+
+impl ContentsLeftovers {
+    /// Empty leftovers (zero heap allocation).
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    /// Whether no unknown fields are carried on `Contents` or any nested sub-message.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(crate) fn from_parts(
+        contents: prost::UnknownFieldList,
+        continued: prost::UnknownFieldList,
+        mut versions: BTreeMap<u64, prost::UnknownFieldList>,
+    ) -> Self {
+        versions.retain(|_, u| !u.is_empty());
+        let inner = ContentsLeftoversInner { contents, continued, versions };
+        if inner.is_empty() { Self(None) } else { Self(Some(Box::new(inner))) }
+    }
+
+    fn normalize(&mut self) {
+        if self.0.as_ref().is_some_and(|i| i.is_empty()) {
+            self.0 = None;
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut ContentsLeftoversInner {
+        self.0.get_or_insert_with(|| Box::new(ContentsLeftoversInner::default()))
+    }
+
+    /// Sets unknown fields on `Contents` itself.
+    pub fn with_contents(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().contents = list;
+            self.normalize();
+        }
+        self
+    }
+
+    /// Sets unknown fields on the nested `Continued` sub-message.
+    pub fn with_continued(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().continued = list;
+            self.normalize();
+        }
+        self
+    }
+
+    /// Sets unknown fields on a nested `NewVersion` entry keyed by version `id`.
+    pub fn with_version(mut self, id: u64, list: prost::UnknownFieldList) -> Self {
+        if list.is_empty() {
+            if let Some(inner) = self.0.as_deref_mut() {
+                inner.versions.remove(&id);
+                self.normalize();
+            }
+        } else {
+            self.inner_mut().versions.insert(id, list);
+        }
+        self
+    }
+
+    /// Unknown fields on `Contents` itself, if any.
+    pub fn contents_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.contents).filter(|u| !u.is_empty())
+    }
+
+    /// Unknown fields on nested `Continued`, if any.
+    pub fn continued_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.continued).filter(|u| !u.is_empty())
+    }
+
+    /// Unknown fields on nested `NewVersion` of `id`, if any.
+    pub fn version_fields(&self, id: u64) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().and_then(|i| i.versions.get(&id))
+    }
+}
+
+impl std::fmt::Debug for ContentsLeftovers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ContentsLeftovers").field(&self.0).finish()
+    }
+}
+
+/// Boxed wire leftovers for [`TableFooter`] and its nested [`Appendix`] and [`Block`] entries.
+/// Costs one pointer (`Option<Box<...>>`) when empty.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TableFooterLeftovers(Option<Box<TableFooterLeftoversInner>>);
+
+const _: () = assert!(std::mem::size_of::<TableFooterLeftovers>() == std::mem::size_of::<usize>());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TableFooterLeftoversInner {
+    pub(crate) footer: prost::UnknownFieldList,
+    pub(crate) appendix: prost::UnknownFieldList,
+    pub(crate) blocks: BTreeMap<usize, prost::UnknownFieldList>,
+}
+
+impl TableFooterLeftoversInner {
+    fn is_empty(&self) -> bool {
+        self.footer.is_empty() && self.appendix.is_empty() && self.blocks.is_empty()
+    }
+}
+
+impl TableFooterLeftovers {
+    /// Empty leftovers (zero heap allocation).
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    /// Whether no unknown fields are carried on `TableFooter`, `Appendix`, or any `Block`.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(crate) fn from_parts(
+        footer: prost::UnknownFieldList,
+        appendix: prost::UnknownFieldList,
+        mut blocks: BTreeMap<usize, prost::UnknownFieldList>,
+    ) -> Self {
+        blocks.retain(|_, u| !u.is_empty());
+        let inner = TableFooterLeftoversInner { footer, appendix, blocks };
+        if inner.is_empty() { Self(None) } else { Self(Some(Box::new(inner))) }
+    }
+
+    fn normalize(&mut self) {
+        if self.0.as_ref().is_some_and(|i| i.is_empty()) {
+            self.0 = None;
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut TableFooterLeftoversInner {
+        self.0.get_or_insert_with(|| Box::new(TableFooterLeftoversInner::default()))
+    }
+
+    /// Sets unknown fields on `TableFooter` itself.
+    pub fn with_footer(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().footer = list;
+            self.normalize();
+        }
+        self
+    }
+
+    /// Sets unknown fields on the nested `Appendix` descriptor.
+    pub fn with_appendix(mut self, list: prost::UnknownFieldList) -> Self {
+        if !list.is_empty() || self.0.is_some() {
+            self.inner_mut().appendix = list;
+            self.normalize();
+        }
+        self
+    }
+
+    /// Sets unknown fields on nested `Block` at index `idx`.
+    pub fn with_block(mut self, idx: usize, list: prost::UnknownFieldList) -> Self {
+        if list.is_empty() {
+            if let Some(inner) = self.0.as_deref_mut() {
+                inner.blocks.remove(&idx);
+                self.normalize();
+            }
+        } else {
+            self.inner_mut().blocks.insert(idx, list);
+        }
+        self
+    }
+
+    /// Unknown fields on `TableFooter` itself, if any.
+    pub fn footer_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.footer).filter(|u| !u.is_empty())
+    }
+
+    /// Unknown fields on nested `Appendix`, if any.
+    pub fn appendix_fields(&self) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().map(|i| &i.appendix).filter(|u| !u.is_empty())
+    }
+
+    /// Unknown fields on nested `Block` at index `idx`, if any.
+    pub fn block_fields(&self, idx: usize) -> Option<&prost::UnknownFieldList> {
+        self.0.as_deref().and_then(|i| i.blocks.get(&idx))
+    }
+
+    /// Keeps `footer` and `appendix` leftovers while dropping per-block leftovers (used when
+    /// rewriting a table's blocks from scratch).
+    pub fn without_blocks(&self) -> Self {
+        match self.0.as_deref() {
+            None => Self(None),
+            Some(inner) => {
+                Self::from_parts(inner.footer.clone(), inner.appendix.clone(), BTreeMap::new())
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for TableFooterLeftovers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TableFooterLeftovers").field(&self.0).finish()
+    }
+}
 
 /// Verifies `unknown` contains no tag colliding with `known`.
 pub(crate) fn check_unknown_tags(
@@ -143,18 +413,18 @@ const CONTINUED_KNOWN_TAGS: &[u32] = &[1, 2];
 const NEW_VERSION_KNOWN_TAGS: &[u32] = &[1, 2];
 
 fn check_contents_unknown(c: &Contents) -> Result<(), Corrupt> {
-    check_unknown_tags("segment contents", &c.unknown, CONTENTS_KNOWN_TAGS)?;
-    if let Some(ct) = &c.continued {
-        check_unknown_tags("segment continued", &ct.unknown, CONTINUED_KNOWN_TAGS)?;
+    if let Some(inner) = c.unknown.0.as_deref() {
+        check_unknown_tags("segment contents", &inner.contents, CONTENTS_KNOWN_TAGS)?;
+        check_unknown_tags("segment continued", &inner.continued, CONTINUED_KNOWN_TAGS)?;
+        for u in inner.versions.values() {
+            check_unknown_tags("segment new_version", u, NEW_VERSION_KNOWN_TAGS)?;
+        }
     }
     let mut seen_versions = std::collections::HashSet::with_capacity(c.versions.len());
     for v in &c.versions {
         if !seen_versions.insert(v.id) {
             return Err(Corrupt(format!("segment contents: duplicate new_version id {}", v.id)));
         }
-    }
-    for u in c.versions_unknown.values() {
-        check_unknown_tags("segment new_version", u, NEW_VERSION_KNOWN_TAGS)?;
     }
     Ok(())
 }
@@ -210,6 +480,7 @@ pub(crate) fn decode_contents(bytes: &[u8]) -> Result<Contents, Corrupt> {
 }
 
 fn contents_to_proto(c: &Contents) -> ProtoContents {
+    let leftovers = c.unknown.0.as_deref();
     ProtoContents {
         commits: c.commits.clone(),
         extents: runs_to_proto(&c.extents),
@@ -237,7 +508,7 @@ fn contents_to_proto(c: &Contents) -> ProtoContents {
         continued: c.continued.as_ref().map(|ct| ProtoContinued {
             commit: ct.commit,
             extents: runs_to_proto(&ct.extents),
-            unknown_fields: ct.unknown.clone(),
+            unknown_fields: leftovers.map(|l| l.continued.clone()).unwrap_or_default(),
         }),
         versions: c
             .versions
@@ -245,10 +516,13 @@ fn contents_to_proto(c: &Contents) -> ProtoContents {
             .map(|v| ProtoNewVersion {
                 id: v.id,
                 keep_last: v.keep_last,
-                unknown_fields: c.versions_unknown.get(&v.id).cloned().unwrap_or_default(),
+                unknown_fields: leftovers
+                    .and_then(|l| l.versions.get(&v.id))
+                    .cloned()
+                    .unwrap_or_default(),
             })
             .collect(),
-        unknown_fields: c.unknown.clone(),
+        unknown_fields: leftovers.map(|l| l.contents.clone()).unwrap_or_default(),
     }
 }
 
@@ -265,17 +539,17 @@ fn contents_from_proto(c: ProtoContents) -> Result<Contents, Corrupt> {
         reject_tuple_unknown("segment free", &f.unknown_fields)?;
         frees.push(ExtentId::new(f.cell, f.sequence));
     }
+    let mut continued_unknown = prost::UnknownFieldList::new();
     let continued = match c.continued {
         None => None,
-        Some(ct) => Some(Continued {
-            commit: ct.commit,
-            extents: runs_from_proto(ct.extents)?,
-            unknown: ct.unknown_fields,
-        }),
+        Some(ct) => {
+            continued_unknown = ct.unknown_fields;
+            Some(Continued { commit: ct.commit, extents: runs_from_proto(ct.extents)? })
+        }
     };
     let mut versions = Vec::with_capacity(c.versions.len());
     let mut seen_versions = std::collections::HashSet::with_capacity(c.versions.len());
-    let mut versions_unknown = std::collections::BTreeMap::new();
+    let mut versions_unknown = BTreeMap::new();
     for v in c.versions {
         if !seen_versions.insert(v.id) {
             return Err(Corrupt(format!("segment contents: duplicate new_version id {}", v.id)));
@@ -295,14 +569,19 @@ fn contents_from_proto(c: ProtoContents) -> Result<Contents, Corrupt> {
         capacity: c.capacity,
         continued,
         versions,
-        unknown: c.unknown_fields,
-        versions_unknown,
+        unknown: ContentsLeftovers::from_parts(
+            c.unknown_fields,
+            continued_unknown,
+            versions_unknown,
+        ),
     })
 }
 
 /// Encodes a [`Footer`] into Protobuf bytes (without the 4-byte version prefix).
 pub(crate) fn encode_segment_footer(footer: &Footer) -> Result<Vec<u8>, Corrupt> {
-    check_unknown_tags("segment footer", &footer.unknown, FOOTER_KNOWN_TAGS)?;
+    if let Some(u) = footer.unknown.as_list() {
+        check_unknown_tags("segment footer", u, FOOTER_KNOWN_TAGS)?;
+    }
     check_contents_unknown(&footer.contents)?;
     let proto = ProtoFooter {
         cell_tenant: footer.cell.tenant,
@@ -310,7 +589,7 @@ pub(crate) fn encode_segment_footer(footer: &Footer) -> Result<Vec<u8>, Corrupt>
         segment: footer.segment,
         epoch: footer.epoch,
         contents: Some(contents_to_proto(&footer.contents)),
-        unknown_fields: footer.unknown.clone(),
+        unknown_fields: footer.unknown.to_list(),
     };
     let len = proto.encoded_len();
     if (len as u64).saturating_add(4) > MAX_FOOTER_LEN {
@@ -328,14 +607,14 @@ pub(crate) fn decode_segment_footer(rest: &[u8]) -> Result<Footer, Corrupt> {
     let proto = ProtoFooter::decode(rest)
         .map_err(|err| Corrupt(format!("a footer: protobuf decode: {err}")))?;
     let c = contents_from_proto(proto.contents.unwrap_or_default())?;
+    check_unknown_tags("segment footer", &proto.unknown_fields, FOOTER_KNOWN_TAGS)?;
     let footer = Footer {
         cell: CellId { tenant: proto.cell_tenant, id: proto.cell_id },
         segment: proto.segment,
         epoch: proto.epoch,
         contents: c,
-        unknown: proto.unknown_fields,
+        unknown: UnknownFields::from_list(proto.unknown_fields),
     };
-    check_unknown_tags("segment footer", &footer.unknown, FOOTER_KNOWN_TAGS)?;
     check_contents_unknown(&footer.contents)?;
     Ok(footer)
 }
@@ -403,10 +682,13 @@ fn shared_prefix(one: &str, other: &str) -> usize {
 
 /// Encodes a [`TableFooter`] into Protobuf bytes (without the 4-byte version prefix).
 pub(crate) fn encode_table_footer(footer: &TableFooter) -> Result<Vec<u8>, Corrupt> {
-    check_unknown_tags("table footer", &footer.unknown, TABLE_FOOTER_KNOWN_TAGS)?;
-    check_unknown_tags("table appendix", &footer.appendix.unknown, APPENDIX_KNOWN_TAGS)?;
-    for b in &footer.blocks {
-        check_unknown_tags("table block", &b.unknown, BLOCK_KNOWN_TAGS)?;
+    let leftovers = footer.unknown.0.as_deref();
+    if let Some(inner) = leftovers {
+        check_unknown_tags("table footer", &inner.footer, TABLE_FOOTER_KNOWN_TAGS)?;
+        check_unknown_tags("table appendix", &inner.appendix, APPENDIX_KNOWN_TAGS)?;
+        for u in inner.blocks.values() {
+            check_unknown_tags("table block", u, BLOCK_KNOWN_TAGS)?;
+        }
     }
     let mut keys = Vec::with_capacity(footer.keys.len());
     let mut before = "";
@@ -425,13 +707,14 @@ pub(crate) fn encode_table_footer(footer: &TableFooter) -> Result<Vec<u8>, Corru
     let blocks = footer
         .blocks
         .iter()
-        .map(|b| ProtoBlock {
+        .enumerate()
+        .map(|(idx, b)| ProtoBlock {
             first_cell: b.first.cell,
             first_sequence: b.first.sequence,
             offset: b.offset,
             len: b.len,
             crc: b.crc,
-            unknown_fields: b.unknown.clone(),
+            unknown_fields: leftovers.and_then(|l| l.blocks.get(&idx)).cloned().unwrap_or_default(),
         })
         .collect();
     let proto = ProtoTableFooter {
@@ -442,9 +725,9 @@ pub(crate) fn encode_table_footer(footer: &TableFooter) -> Result<Vec<u8>, Corru
             offset: footer.appendix.offset,
             len: footer.appendix.len,
             crc: footer.appendix.crc,
-            unknown_fields: footer.appendix.unknown.clone(),
+            unknown_fields: leftovers.map(|l| l.appendix.clone()).unwrap_or_default(),
         }),
-        unknown_fields: footer.unknown.clone(),
+        unknown_fields: leftovers.map(|l| l.footer.clone()).unwrap_or_default(),
     };
     let len = proto.encoded_len();
     if (len as u64).saturating_add(4) > MAX_FOOTER_LEN {
@@ -488,22 +771,26 @@ pub(crate) fn decode_table_footer(rest: &[u8]) -> Result<TableFooter, Corrupt> {
         keys.push(Arc::from(buf.as_str()));
     }
     let mut blocks = Vec::with_capacity(proto.blocks.len());
-    for b in proto.blocks {
+    let mut blocks_unknown = BTreeMap::new();
+    for (idx, b) in proto.blocks.into_iter().enumerate() {
         check_unknown_tags("table block", &b.unknown_fields, BLOCK_KNOWN_TAGS)?;
+        if !b.unknown_fields.is_empty() {
+            blocks_unknown.insert(idx, b.unknown_fields);
+        }
         blocks.push(Block {
             first: ExtentId::new(b.first_cell, b.first_sequence),
             offset: b.offset,
             len: b.len,
             crc: b.crc,
-            unknown: b.unknown_fields,
         });
     }
     let app = proto.appendix.unwrap_or_default();
     check_unknown_tags("table appendix", &app.unknown_fields, APPENDIX_KNOWN_TAGS)?;
-    let appendix =
-        Appendix { offset: app.offset, len: app.len, crc: app.crc, unknown: app.unknown_fields };
+    let appendix = Appendix { offset: app.offset, len: app.len, crc: app.crc };
     check_unknown_tags("table footer", &proto.unknown_fields, TABLE_FOOTER_KNOWN_TAGS)?;
-    Ok(TableFooter { rest: proto.rest, keys, blocks, appendix, unknown: proto.unknown_fields })
+    let unknown =
+        TableFooterLeftovers::from_parts(proto.unknown_fields, app.unknown_fields, blocks_unknown);
+    Ok(TableFooter { rest: proto.rest, keys, blocks, appendix, unknown })
 }
 
 #[cfg(test)]
@@ -545,27 +832,25 @@ mod tests {
                 continued: Some(Continued {
                     commit: u64::MAX,
                     extents: vec![(ExtentId::new(1, 2), 0, 1)],
-                    unknown: extra_continued.clone(),
                 }),
                 capacity: Some(u64::MAX),
                 versions: vec![NewVersion { id: u64::MAX, keep_last: Some(1) }],
-                unknown: extra_contents.clone(),
-                versions_unknown: std::collections::BTreeMap::from([(
-                    u64::MAX,
-                    extra_new_ver.clone(),
-                )]),
+                unknown: ContentsLeftovers::new()
+                    .with_contents(extra_contents.clone())
+                    .with_continued(extra_continued.clone())
+                    .with_version(u64::MAX, extra_new_ver.clone()),
             },
-            unknown: extra.clone(),
+            unknown: UnknownFields::from_list(extra.clone()),
         };
 
         let raw = footer.encode(PROTO_MIN_VERSION);
         let format = formats::Format::new("test", 31, 45);
         let decoded = Footer::decode(&raw, format).unwrap();
         assert_eq!(decoded, footer);
-        assert_eq!(decoded.unknown, extra);
-        assert_eq!(decoded.contents.unknown, extra_contents);
-        assert_eq!(decoded.contents.continued.as_ref().unwrap().unknown, extra_continued);
-        assert_eq!(decoded.contents.versions_unknown.get(&u64::MAX), Some(&extra_new_ver));
+        assert_eq!(decoded.unknown.as_list(), Some(&extra));
+        assert_eq!(decoded.contents.unknown.contents_fields(), Some(&extra_contents));
+        assert_eq!(decoded.contents.unknown.continued_fields(), Some(&extra_continued));
+        assert_eq!(decoded.contents.unknown.version_fields(u64::MAX), Some(&extra_new_ver));
 
         // Pre-v45 bincode refuses non-empty unknown on Footer, Contents, Continued, or NewVersion.
         assert!(footer.try_encode(PROTO_MIN_VERSION - 1).is_err());
@@ -580,22 +865,24 @@ mod tests {
                 offset: 0,
                 len: 32,
                 crc: u32::MAX,
-                unknown: extra_block.clone(),
             }],
-            appendix: Appendix { offset: 32, len: 1, crc: 0, unknown: extra_appendix.clone() },
-            unknown: extra.clone(),
+            appendix: Appendix { offset: 32, len: 1, crc: 0 },
+            unknown: TableFooterLeftovers::new()
+                .with_footer(extra.clone())
+                .with_appendix(extra_appendix.clone())
+                .with_block(0, extra_block.clone()),
         };
         let tf_raw = crate::table::try_encode_footer(&tf, PROTO_MIN_VERSION).unwrap();
         let tf_dec = TableFooter::decode(&tf_raw, format).unwrap();
         assert_eq!(tf_dec, tf);
-        assert_eq!(tf_dec.blocks[0].unknown, extra_block);
-        assert_eq!(tf_dec.appendix.unknown, extra_appendix);
+        assert_eq!(tf_dec.unknown.block_fields(0), Some(&extra_block));
+        assert_eq!(tf_dec.unknown.appendix_fields(), Some(&extra_appendix));
         assert!(crate::table::try_encode_footer(&tf, PROTO_MIN_VERSION - 1).is_err());
 
         // MAX_KEY + 1 refused on encode and decode.
         let over_key = TableFooter {
             keys: vec![Arc::from("x".repeat(MAX_KEY + 1))],
-            unknown: prost::UnknownFieldList::new(),
+            unknown: TableFooterLeftovers::new(),
             ..tf.clone()
         };
         assert!(crate::table::try_encode_footer(&over_key, PROTO_MIN_VERSION).is_err());
@@ -663,8 +950,47 @@ mod tests {
 
         // Known tag smuggled in unknown_fields is refused on encode.
         let smuggled = unknown_with(1, 99, 200, b"x");
-        let bad_tf = TableFooter { unknown: smuggled, ..tf };
+        let bad_tf =
+            TableFooter { unknown: TableFooterLeftovers::new().with_footer(smuggled), ..tf };
         assert!(crate::table::try_encode_footer(&bad_tf, PROTO_MIN_VERSION).is_err());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn footer_type_sizes_stay_bounded() {
+        // Bounds against main (8a31c2be9, 64-bit) sizes:
+        // Continued: 32 B (+0), Contents: 200 B (+8 -> 208), Footer: 232 B (+16 -> 248),
+        // Block: 32 B (+0), Appendix: 24 B (+0), TableFooter: 96 B (+8 -> 104).
+        assert!(
+            std::mem::size_of::<Continued>() <= 32,
+            "Continued grew to {}",
+            std::mem::size_of::<Continued>()
+        );
+        assert!(
+            std::mem::size_of::<Contents>() <= 208,
+            "Contents grew to {}",
+            std::mem::size_of::<Contents>()
+        );
+        assert!(
+            std::mem::size_of::<Footer>() <= 248,
+            "Footer grew to {}",
+            std::mem::size_of::<Footer>()
+        );
+        assert!(
+            std::mem::size_of::<Block>() <= 32,
+            "Block grew to {}",
+            std::mem::size_of::<Block>()
+        );
+        assert!(
+            std::mem::size_of::<Appendix>() <= 24,
+            "Appendix grew to {}",
+            std::mem::size_of::<Appendix>()
+        );
+        assert!(
+            std::mem::size_of::<TableFooter>() <= 104,
+            "TableFooter grew to {}",
+            std::mem::size_of::<TableFooter>()
+        );
     }
 
     proptest! {
@@ -679,7 +1005,7 @@ mod tests {
             let contents = Contents {
                 commits: vec![v1],
                 next_sequence: v1,
-                unknown: extra.clone(),
+                unknown: ContentsLeftovers::new().with_contents(extra),
                 ..Contents::default()
             };
             let encoded = contents.encode_proto().unwrap();

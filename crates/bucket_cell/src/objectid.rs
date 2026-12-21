@@ -77,7 +77,7 @@ mod alloc {
         pub taker: u64,
         /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
         #[serde(skip)]
-        pub unknown: prost::UnknownFieldList,
+        pub unknown: extent_frame::UnknownFields,
     }
 
     impl BlockTaker {
@@ -87,7 +87,7 @@ mod alloc {
         }
 
         pub(crate) fn of_format(taker: u64, format: u32) -> Self {
-            Self { format, taker, unknown: prost::UnknownFieldList::new() }
+            Self { format, taker, unknown: extent_frame::UnknownFields::new() }
         }
 
         pub(crate) fn encode_bytes(&self) -> Result<Vec<u8>, Error> {
@@ -339,7 +339,7 @@ mod tests {
                 format: layout::FORMAT.oldest - 1,
                 number: 3,
                 id: 1,
-                unknown: prost::UnknownFieldList::new(),
+                unknown: extent_frame::UnknownFields::new(),
             };
             bucket::create(&bucket, layout::IDENTITY, layout::encode(&other)).await.unwrap();
             let refused = Allocator::new().next(&bucket).await;

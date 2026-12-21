@@ -357,9 +357,13 @@ mod tests {
                 let mut i = 0;
                 while i < lines.len() {
                     let trimmed = lines[i].trim();
-                    if trimmed.ends_with("unknown: UnknownFieldList {")
+                    if (trimmed.ends_with("unknown: UnknownFieldList {")
                         && lines.get(i + 1).is_some_and(|l| l.trim() == "fields: {},")
-                        && lines.get(i + 2).is_some_and(|l| l.trim() == "},")
+                        && lines.get(i + 2).is_some_and(|l| l.trim() == "},"))
+                        || (trimmed.starts_with("unknown: ")
+                            && trimmed.ends_with("Leftovers(")
+                            && lines.get(i + 1).is_some_and(|l| l.trim() == "None,")
+                            && lines.get(i + 2).is_some_and(|l| l.trim() == "),"))
                     {
                         i += 3;
                         continue;

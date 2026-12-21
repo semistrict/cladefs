@@ -106,21 +106,23 @@ struct ProtoSlot {
 pub(crate) fn encode_slot(
     serial: u64,
     start: Option<u64>,
-    unknown: &prost::UnknownFieldList,
+    unknown: &extent_frame::UnknownFields,
     format: u32,
 ) -> Result<Vec<u8>, Error> {
-    check_unknown_tags("wal slot", unknown, &[1, 2])?;
-    let proto = ProtoSlot { serial, start, unknown_fields: unknown.clone() };
+    if let Some(u) = unknown.as_list() {
+        check_unknown_tags("wal slot", u, &[1, 2])?;
+    }
+    let proto = ProtoSlot { serial, start, unknown_fields: unknown.to_list() };
     finish_encode("wal slot", format, &proto, MAX_SLOT_PAYLOAD_BYTES)
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_slot(
     payload: &[u8],
-) -> Result<(u64, Option<u64>, prost::UnknownFieldList), Error> {
+) -> Result<(u64, Option<u64>, extent_frame::UnknownFields), Error> {
     let p: ProtoSlot = decode_payload("wal slot", payload, MAX_SLOT_PAYLOAD_BYTES)?;
     check_unknown_tags("wal slot", &p.unknown_fields, &[1, 2])?;
-    Ok((p.serial, p.start, p.unknown_fields))
+    Ok((p.serial, p.start, extent_frame::UnknownFields::from_list(p.unknown_fields)))
 }
 
 // ---------------------------------------------------------------------------
@@ -142,7 +144,9 @@ struct ProtoLogRecord {
 }
 
 pub(crate) fn encode_log_record(record: &LogRecord, format: u32) -> Result<Vec<u8>, Error> {
-    check_unknown_tags("log record", &record.unknown, &[1, 2, 3, 4])?;
+    if let Some(u) = record.unknown.as_list() {
+        check_unknown_tags("log record", u, &[1, 2, 3, 4])?;
+    }
     let contents = record.contents.encode_proto()?;
     let (runs_kind, checked_crcs, held_bytes) = match &record.runs {
         Runs::Synced => (0u32, Vec::new(), None),
@@ -154,7 +158,7 @@ pub(crate) fn encode_log_record(record: &LogRecord, format: u32) -> Result<Vec<u
         runs_kind,
         checked_crcs,
         held_bytes,
-        unknown_fields: record.unknown.clone(),
+        unknown_fields: record.unknown.to_list(),
     };
     finish_encode("log record", format, &proto, MAX_LOG_RECORD_BYTES)
 }
@@ -185,7 +189,11 @@ pub(crate) fn decode_log_record(payload: &[u8]) -> Result<LogRecord, Error> {
         }
         other => bail!("log record: unknown runs kind {other}"),
     };
-    Ok(LogRecord { contents, runs, unknown: p.unknown_fields })
+    Ok(LogRecord {
+        contents,
+        runs,
+        unknown: extent_frame::UnknownFields::from_list(p.unknown_fields),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -203,7 +211,9 @@ struct ProtoLocalPunchTail {
 }
 
 pub(crate) fn encode_local_punch(tail: &LocalPunchTail, format: u32) -> Result<Vec<u8>, Error> {
-    check_unknown_tags("local-punch", &tail.unknown, &[1, 2])?;
+    if let Some(u) = tail.unknown.as_list() {
+        check_unknown_tags("local-punch", u, &[1, 2])?;
+    }
     ensure!(
         tail.punched_extents.len() <= MAX_PUNCH_EXTENTS,
         "local-punch: {} extents exceeds {MAX_PUNCH_EXTENTS}",
@@ -220,7 +230,7 @@ pub(crate) fn encode_local_punch(tail: &LocalPunchTail, format: u32) -> Result<V
                 unknown_fields: prost::UnknownFieldList::new(),
             })
             .collect(),
-        unknown_fields: tail.unknown.clone(),
+        unknown_fields: tail.unknown.to_list(),
     };
     finish_encode("local-punch", format, &proto, MAX_LOCAL_PUNCH_BYTES)
 }
@@ -243,7 +253,7 @@ pub(crate) fn decode_local_punch(payload: &[u8]) -> Result<LocalPunchTail, Error
     Ok(LocalPunchTail {
         punched_through_commit: p.punched_through_commit,
         punched_extents,
-        unknown: p.unknown_fields,
+        unknown: extent_frame::UnknownFields::from_list(p.unknown_fields),
     })
 }
 
@@ -534,23 +544,29 @@ pub(crate) struct DecodedEphemeralKeys {
     pub kek: Option<Kek>,
     pub deks: Vec<Dek>,
     pub inherited: Vec<InheritedDek>,
-    pub unknown: prost::UnknownFieldList,
+    pub unknown: extent_frame::UnknownFields,
 }
 
 fn validate_ephemeral_keys(
     kek: Option<&Kek>,
     deks: &[Dek],
     inherited: &[InheritedDek],
-    unknown: &prost::UnknownFieldList,
+    unknown: &extent_frame::UnknownFields,
 ) -> Result<(), Error> {
-    check_unknown_tags("ephemeral keys", unknown, &[1, 2, 3, 4])?;
-    if let Some(k) = kek {
-        check_unknown_tags("ephemeral keys kek", &k.unknown, &[1, 2])?;
+    if let Some(u) = unknown.as_list() {
+        check_unknown_tags("ephemeral keys", u, &[1, 2, 3, 4])?;
+    }
+    if let Some(k) = kek
+        && let Some(u) = k.unknown.as_list()
+    {
+        check_unknown_tags("ephemeral keys kek", u, &[1, 2])?;
     }
     ensure!(deks.len() <= MAX_DEKS, "ephemeral keys: {} DEKs exceeds {MAX_DEKS}", deks.len());
     let mut dek_gens = HashSet::with_capacity(deks.len());
     for d in deks {
-        check_unknown_tags("ephemeral keys dek", &d.unknown, &[1, 2, 3])?;
+        if let Some(u) = d.unknown.as_list() {
+            check_unknown_tags("ephemeral keys dek", u, &[1, 2, 3])?;
+        }
         ensure!(
             dek_gens.insert(d.generation),
             "ephemeral keys: duplicate DEK gen {}",
@@ -564,8 +580,12 @@ fn validate_ephemeral_keys(
     );
     let mut inh_keys = HashSet::with_capacity(inherited.len());
     for inh in inherited {
-        check_unknown_tags("ephemeral keys inherited", &inh.unknown, &[1, 2, 3])?;
-        check_unknown_tags("ephemeral keys inherited dek", &inh.dek.unknown, &[1, 2, 3])?;
+        if let Some(u) = inh.unknown.as_list() {
+            check_unknown_tags("ephemeral keys inherited", u, &[1, 2, 3])?;
+        }
+        if let Some(u) = inh.dek.unknown.as_list() {
+            check_unknown_tags("ephemeral keys inherited dek", u, &[1, 2, 3])?;
+        }
         ensure!(
             inh_keys.insert((inh.cell, inh.dek.generation)),
             "ephemeral keys: duplicate inherited DEK ({}, gen {})",
@@ -581,7 +601,7 @@ pub(crate) fn encode_ephemeral_keys(
     kek: Option<&Kek>,
     deks: &[Dek],
     inherited: &[InheritedDek],
-    unknown: &prost::UnknownFieldList,
+    unknown: &extent_frame::UnknownFields,
     format: u32,
 ) -> Result<Vec<u8>, Error> {
     validate_ephemeral_keys(kek, deks, inherited, unknown)?;
@@ -590,7 +610,7 @@ pub(crate) fn encode_ephemeral_keys(
         kek: kek.map(|k| ProtoKek {
             generation: k.generation,
             wrapped: k.wrapped.0.clone(),
-            unknown_fields: k.unknown.clone(),
+            unknown_fields: k.unknown.to_list(),
         }),
         deks: deks
             .iter()
@@ -598,7 +618,7 @@ pub(crate) fn encode_ephemeral_keys(
                 generation: d.generation,
                 kek: d.kek,
                 wrapped: d.wrapped.0.clone(),
-                unknown_fields: d.unknown.clone(),
+                unknown_fields: d.unknown.to_list(),
             })
             .collect(),
         inherited: inherited
@@ -610,12 +630,12 @@ pub(crate) fn encode_ephemeral_keys(
                     generation: inh.dek.generation,
                     kek: inh.dek.kek,
                     wrapped: inh.dek.wrapped.0.clone(),
-                    unknown_fields: inh.dek.unknown.clone(),
+                    unknown_fields: inh.dek.unknown.to_list(),
                 }),
-                unknown_fields: inh.unknown.clone(),
+                unknown_fields: inh.unknown.to_list(),
             })
             .collect(),
-        unknown_fields: unknown.clone(),
+        unknown_fields: unknown.to_list(),
     };
     finish_encode("ephemeral keys", format, &proto, MAX_KEYS_BYTES)
 }
@@ -626,7 +646,7 @@ pub(crate) fn decode_ephemeral_keys(payload: &[u8]) -> Result<DecodedEphemeralKe
     let kek = p.kek.map(|k| Kek {
         generation: k.generation,
         wrapped: Wrapped(k.wrapped),
-        unknown: k.unknown_fields,
+        unknown: extent_frame::UnknownFields::from_list(k.unknown_fields),
     });
     let deks: Vec<Dek> = p
         .deks
@@ -635,7 +655,7 @@ pub(crate) fn decode_ephemeral_keys(payload: &[u8]) -> Result<DecodedEphemeralKe
             generation: d.generation,
             kek: d.kek,
             wrapped: Wrapped(d.wrapped),
-            unknown: d.unknown_fields,
+            unknown: extent_frame::UnknownFields::from_list(d.unknown_fields),
         })
         .collect();
     let mut inherited = Vec::with_capacity(p.inherited.len());
@@ -648,11 +668,12 @@ pub(crate) fn decode_ephemeral_keys(payload: &[u8]) -> Result<DecodedEphemeralKe
                 generation: dek.generation,
                 kek: dek.kek,
                 wrapped: Wrapped(dek.wrapped),
-                unknown: dek.unknown_fields,
+                unknown: extent_frame::UnknownFields::from_list(dek.unknown_fields),
             },
-            unknown: inh.unknown_fields,
+            unknown: extent_frame::UnknownFields::from_list(inh.unknown_fields),
         });
     }
-    validate_ephemeral_keys(kek.as_ref(), &deks, &inherited, &p.unknown_fields)?;
-    Ok(DecodedEphemeralKeys { owner: p.owner, kek, deks, inherited, unknown: p.unknown_fields })
+    let unknown = extent_frame::UnknownFields::from_list(p.unknown_fields);
+    validate_ephemeral_keys(kek.as_ref(), &deks, &inherited, &unknown)?;
+    Ok(DecodedEphemeralKeys { owner: p.owner, kek, deks, inherited, unknown })
 }

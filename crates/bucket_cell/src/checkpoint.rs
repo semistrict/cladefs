@@ -58,19 +58,24 @@ pub fn encode_kept_as(
             }
         })
         .collect();
-    let appendix = encode_appendix_with_unknown_as(&numbered, &state.appendix_unknown, format)?;
+    let empty_app = prost::UnknownFieldList::new();
+    let appendix = encode_appendix_with_unknown_as(
+        &numbered,
+        state.unknown.appendix_fields().unwrap_or(&empty_app),
+        format,
+    )?;
     let rest = State { extents: Default::default(), ..state.clone() };
     let rest_bytes = encode_state_as(&rest, format)?;
     let entries = (state.extents.iter())
         .map(|(extent, location)| (*extent, &*location.key, location.offset, location.len));
+    let empty_tf = table::TableFooterLeftovers::new();
     let bytes = table::try_encode_with_unknown(
         entries,
         rest_bytes,
         &appendix,
         encrypting,
         format,
-        &state.footer_unknown,
-        &state.table_appendix_unknown,
+        state.unknown.table_footer().unwrap_or(&empty_tf),
     )
     .map_err(|err| Error::Corrupt(err.to_string()))?;
     Ok((bytes, lengths))
@@ -211,8 +216,7 @@ pub(crate) fn decode_under_with_key(
     let (table::Decoded { footer, entries, appendix }, auth_key) =
         table::decode_with_key(bytes, keys, layout::DATA_FOOTER_FORMAT)?;
     let mut state: State = decode_state(&footer.rest)?;
-    state.footer_unknown = footer.unknown;
-    state.table_appendix_unknown = footer.appendix.unknown;
+    state.unknown.set_table_footer(footer.unknown.without_blocks());
     if state.through == Some(u64::MAX) {
         return Err(Error::Corrupt(format!(
             "{}: checkpoint through segment exhausted",
@@ -221,7 +225,7 @@ pub(crate) fn decode_under_with_key(
     }
     state.extents.extend(entries.into_iter().map(located));
     let (numbered, appendix_unknown) = decode_appendix_with_unknown(&appendix)?;
-    state.appendix_unknown = appendix_unknown;
+    state.unknown.set_appendix(appendix_unknown);
     // Reuse the footer's already-interned `Arc<str>` keys for `state.lengths` so one-extent
     // segments do not allocate a second copy of every segment key (review 494 #3107). cladefs: by
     // their places, as their keys name them, of whichever layout (doc-33, Keys): a segment's key
