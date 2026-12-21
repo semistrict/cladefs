@@ -1700,7 +1700,7 @@ async fn version_fork_and_open_recover_from_reader_pin_expiry() {
 ///    keeps running — retrying the open must still delete the expired pin on
 ///    `PinKeeper::release_arc` instead of leaking it until `PIN_STALE`.
 #[madsim::test]
-async fn version_open_holds_at_most_one_reader_pin() {
+async fn wrong_kind_and_expired_pin_retry_leave_no_extra_reader_pins() {
     use super::{Home, Kept, ROOTS, boot, control};
     use bucket_cell::layout::{self, Kind};
     use bucket_cell::object_bucket::ObjectBucket;
@@ -2060,6 +2060,11 @@ async fn version_open_holds_at_most_one_reader_pin() {
         .unwrap()
         .expect("fork whose PinKeeper hit remaining.is_zero() must retry and succeed")
         .into_inner();
+    assert_eq!(
+        hooked.pin_puts.load(Ordering::SeqCst),
+        3,
+        "host-pause expiry must retry with a second ReaderPin"
+    );
     let pause_child = CellId { tenant: forked_pause.tenant, id: forked_pause.cell };
     let pause_len = pause_expected.len() as u64;
     let got_pause = node(1)
@@ -2115,6 +2120,11 @@ async fn version_open_holds_at_most_one_reader_pin() {
         .unwrap()
         .expect("fork whose PinKeeper expired mid-recover must retry and succeed")
         .into_inner();
+    assert_eq!(
+        hooked.pin_puts.load(Ordering::SeqCst),
+        5,
+        "refresh-timeout expiry must retry with a second ReaderPin"
+    );
     let child = CellId { tenant: forked.tenant, id: forked.cell };
     let exp_len = exp_expected.len() as u64;
     let got = node(1)
