@@ -277,6 +277,9 @@ pub(crate) async fn serve_stream(
                                 let _ = tx.send(Err(peer_wal_err_to_status(err))).await;
                                 break;
                             }
+                            if bucket_cell::buggify!(0.15) {
+                                bucket_cell::buggify::hold(Duration::from_millis(200)).await;
+                            }
                             let ack = proto::PeerWalServerMsg {
                                 body: Some(proto::peer_wal_server_msg::Body::Ack(
                                     proto::PeerWalAck { commit_seq },
@@ -821,7 +824,13 @@ pub(crate) fn spawn_orphan_drainer(daemon: Arc<Daemon>, store: Arc<PeerWalStore>
                 return;
             }
             let draining = store.is_draining();
-            let grace = if draining { DRAIN_ORPHAN_GRACE } else { ORPHAN_GRACE };
+            let grace = if draining {
+                DRAIN_ORPHAN_GRACE
+            } else if bucket_cell::buggify!(0.25) {
+                DRAIN_ORPHAN_GRACE
+            } else {
+                ORPHAN_GRACE
+            };
             let orphans = store.orphaned_since(grace);
             for (cell, writer_epoch) in orphans {
                 drain_one_orphan(&daemon_bg, &store, cell, writer_epoch).await;
@@ -888,6 +897,9 @@ async fn drain_one_orphan(
     }
     // Re-check disconnect right before taking `<C>head` so a writer that reconnected while we read
     // the bucket is never fenced (review #1540 #6489).
+    if bucket_cell::buggify!(0.25) {
+        bucket_cell::buggify::hold(Duration::from_millis(500)).await;
+    }
     if !store.is_disconnected(cell, writer_epoch) {
         return;
     }
