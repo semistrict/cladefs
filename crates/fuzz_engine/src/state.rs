@@ -286,10 +286,8 @@ impl MaxFrontier {
         if value > best {
             return (true, true);
         }
-        let dominated = self
-            .skyline
-            .iter()
-            .any(|p| p.value >= value && p.at_step <= at_step.saturating_add(1));
+        let dominated =
+            self.skyline.iter().any(|p| p.value >= value && p.at_step <= at_step.saturating_add(1));
         if dominated {
             return (false, false);
         }

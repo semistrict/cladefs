@@ -153,11 +153,7 @@ impl Dictionary {
             return None;
         }
         let target = rng.below(count);
-        self.tokens
-            .iter()
-            .filter(|t| t.len() == exact_len)
-            .nth(target)
-            .map(Vec::as_slice)
+        self.tokens.iter().filter(|t| t.len() == exact_len).nth(target).map(Vec::as_slice)
     }
 }
 

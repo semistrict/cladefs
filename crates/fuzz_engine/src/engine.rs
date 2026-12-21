@@ -301,9 +301,7 @@ impl Found {
     /// single incidental async-runtime edges don't bloat the corpus with slow schedules.
     fn admits(&self, guided: bool, structured: bool, corpus_len: usize) -> bool {
         if guided
-            && (self.states > 0
-                || !self.max_admitted.is_empty()
-                || self.sometimes_step.is_some())
+            && (self.states > 0 || !self.max_admitted.is_empty() || self.sometimes_step.is_some())
         {
             return true;
         }
@@ -395,7 +393,12 @@ impl Feedback {
         )
     }
 
-    fn record_max_entry(&mut self, admitted: &[(u64, u64, usize)], entry_idx: usize, is_seed: bool) {
+    fn record_max_entry(
+        &mut self,
+        admitted: &[(u64, u64, usize)],
+        entry_idx: usize,
+        is_seed: bool,
+    ) {
         for &(key, value, step) in admitted {
             self.max_frontier.entry(key).or_default().insert(value, entry_idx, step, is_seed);
         }
@@ -570,13 +573,8 @@ where
             candidate = cand;
             true
         } else {
-            let sel = select_frontier_parent(
-                &mut corpus,
-                &mut feedback,
-                executions,
-                seed_runs,
-                &mut rng,
-            );
+            let sel =
+                select_frontier_parent(&mut corpus, &mut feedback, executions, seed_runs, &mut rng);
             let base_idx = sel.entry;
             chosen_parent = Some(base_idx);
             chosen_max_key = sel.max_key;
@@ -1333,7 +1331,10 @@ mod tests {
             }
         };
         let stats = explore(cfg, target, |_, _| {});
-        assert!(solved, "cold-start chain should be solved via MaxFrontier + prefix tail: {stats:?}");
+        assert!(
+            solved,
+            "cold-start chain should be solved via MaxFrontier + prefix tail: {stats:?}"
+        );
         assert!(stats.max_finds > 0, "expected MaxFrontier finds: {stats:?}");
         assert_eq!(stats.sometimes_passed, 2, "expected both sometimes goals hit: {stats:?}");
     }
