@@ -86,13 +86,13 @@ PATTERNS = {
         rf"tools/bazel/(unkernel|unkernel_kernel)\.bzl$|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "madsim": re.compile(
-        r"^(crates/(node_local|host_fs|bucket_cell|local_cell|cladefs_core|cladefs_fs|"
+        r"^(crates/(node_local|host_fs|bucket_cell|local_cell|peer_wal_fsm|cladefs_core|cladefs_fs|"
         r"cladefs_wire|cladefsd|cladefs|libcladefs|sqlite_cladefs|extent_frame|extent_keys|formats|"
         r"formats_macros|base32_id|extent_device|block_device|cladefs_config|cladefs_proto|"
         rf"gcs_proto|fault_injection|unkernel_host)/|scripts/madsim-seeds\.py$|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "shuttle": re.compile(
-        r"^(crates/(local_cell|cladefs_core|cladefsd|virtio_extent|host_fs|bucket_cell|"
+        r"^(crates/(local_cell|peer_wal_fsm|cladefs_core|cladefsd|virtio_extent|host_fs|bucket_cell|"
         rf"extent_frame|extent_keys|formats|formats_macros|base32_id|extent_device|block_device)/|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "guest": re.compile(

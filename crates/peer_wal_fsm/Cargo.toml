@@ -1,0 +1,11 @@
+# Pure Sans-I/O writer control state machine shared between `local_cell::peer_wal` and
+# `spec_models::peer_wal`.
+[package]
+name = "peer_wal_fsm"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

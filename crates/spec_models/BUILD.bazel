@@ -21,7 +21,7 @@ cladefs_rust_library(
     srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]),
     aliases = aliases(),
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    deps = all_crate_deps(normal = True),
+    deps = ["//crates/peer_wal_fsm"] + all_crate_deps(normal = True),
 )
 
 cladefs_rust_binary(

@@ -2836,6 +2836,7 @@ dependencies = [
  "madsim-tokio",
  "node_local",
  "object_store",
+ "peer_wal_fsm",
  "rand 0.10.3",
  "rapidhash",
  "serde",
@@ -3463,6 +3464,10 @@ dependencies = [
  "smallvec",
  "windows-link 0.2.1",
 ]
+
+[[package]]
+name = "peer_wal_fsm"
+version = "0.1.0"
 
 [[package]]
 name = "percent-encoding"
@@ -4633,6 +4638,7 @@ dependencies = [
 name = "spec_models"
 version = "0.1.0"
 dependencies = [
+ "peer_wal_fsm",
  "smallvec",
  "stateright",
 ]

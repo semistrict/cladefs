@@ -16,6 +16,7 @@
 use super::{PeerWalClient, PeerWalError, PeerWalStream, ReplicaRecord};
 use bucket_cell::layout::{CellId, WalPeer};
 use futures::future::BoxFuture;
+use peer_wal_fsm::{HandoffCasStep, PeerCtrl, ReplicateDecision, StrictPolicy, WriterCtrl};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,36 +139,6 @@ impl TrackedStream {
     }
 }
 
-/// Active control state of a writer's backup peer attachment (`spec_models::peer_wal::PeerCtrl`).
-#[derive(Clone)]
-enum Ctrl {
-    /// No backup attached (commits wait on S3 `Uploaded`).
-    Detached,
-    /// Steady state: `<C>head.wal_peer == Some(stream.peer())`.
-    Attached { stream: Arc<TrackedStream> },
-    /// Controlled backup drain handoff `old -> new_stream`:
-    /// - commits `>= watermark` whose segment `new_stream` can decode from its 4 KiB header tee to
-    ///   both `old` and `new_stream` (dual-acked until CAS lands),
-    /// - mid-segment continuations of a segment started before `new_stream` attached go to `old`
-    ///   alone (zero pause!) and extend `need_cold` so S3 holds that entire segment before CAS
-    ///   (review #1552 #6510),
-    /// - background S3 upload drains `<= need_cold`,
-    /// - once `cold >= need_cold`, CAS swaps `old -> new_stream` while dual-acking continues,
-    /// - after CAS lands, `old` is dropped (`drop_after_cas`).
-    Handoff {
-        old: Arc<TrackedStream>,
-        new_stream: Arc<TrackedStream>,
-        watermark: u64,
-        need_cold: u64,
-        cas_issued: bool,
-    },
-    /// Uncontrolled failure or drain fallback of `old`: waiting for S3 `cold >= max_peer_acked`
-    /// before clearing `old` from `<C>head` and dropping it. Keeps `old_stream` open while S3
-    /// catches up so a draining backup peer does not see an early disconnect and self-drain
-    /// (fencing the live writer) before `Drop` arrives (review #1550 #6509).
-    Failover { old: WalPeer, old_stream: Option<Arc<TrackedStream>> },
-}
-
 enum ReplicatePlan {
     NeedAttach,
     Attached(Arc<TrackedStream>),
@@ -177,13 +148,48 @@ enum ReplicatePlan {
 }
 
 struct Shared {
-    ctrl: Ctrl,
-    /// Highest commit number acknowledged to a guest via a backup peer.
-    max_peer_acked: u64,
-    /// Highest commit number submitted to `replicate`.
-    last_submitted: u64,
+    /// Pure Sans-I/O control state machine shared directly with `spec_models::peer_wal`.
+    fsm: WriterCtrl<WalPeer, u64>,
+    /// Live gRPC streams keyed by peer identity (at most two: `old` and `new_stream`).
+    streams: Vec<Arc<TrackedStream>>,
     /// True once `detach_and_close` has begun.
     closing: bool,
+}
+
+impl Shared {
+    fn stream_for(&self, peer: &WalPeer) -> Option<Arc<TrackedStream>> {
+        self.streams.iter().find(|s| s.peer() == peer).cloned()
+    }
+
+    fn insert_stream(&mut self, stream: Arc<TrackedStream>) {
+        self.streams.retain(|s| s.peer() != stream.peer());
+        self.streams.push(stream);
+    }
+
+    fn remove_stream(&mut self, peer: &WalPeer) -> Option<Arc<TrackedStream>> {
+        let pos = self.streams.iter().position(|s| s.peer() == peer)?;
+        Some(self.streams.swap_remove(pos))
+    }
+
+    fn active_trim_streams(&self) -> Vec<Arc<TrackedStream>> {
+        match &self.fsm.ctrl {
+            PeerCtrl::Attached { peer } => self.stream_for(peer).into_iter().collect(),
+            PeerCtrl::Handoff { old, new_peer, .. } => {
+                let mut out = Vec::with_capacity(2);
+                if let Some(s) = self.stream_for(old) {
+                    out.push(s);
+                }
+                if let Some(s) = self.stream_for(new_peer) {
+                    out.push(s);
+                }
+                out
+            }
+            PeerCtrl::Detached
+            | PeerCtrl::Attaching { .. }
+            | PeerCtrl::Failover { .. }
+            | PeerCtrl::Detaching { .. } => Vec::new(),
+        }
+    }
 }
 
 /// Monotonic `u64` watermark with deterministic waiter wakeup (avoids `tokio::sync::watch`'s
@@ -257,9 +263,8 @@ impl PeerWalReplicator {
             cold: Watermark::new(initial_cold),
             durable: Watermark::new(initial_cold),
             state: Mutex::new(Shared {
-                ctrl: Ctrl::Detached,
-                max_peer_acked: initial_cold,
-                last_submitted: initial_cold,
+                fsm: WriterCtrl::new(initial_cold),
+                streams: Vec::new(),
                 closing: false,
             }),
             transition_lock: tokio::sync::Mutex::new(()),
@@ -276,13 +281,7 @@ impl PeerWalReplicator {
         if let Some(seg) = through_segment {
             let streams = {
                 let g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                match &g.ctrl {
-                    Ctrl::Attached { stream } => vec![Arc::clone(stream)],
-                    Ctrl::Handoff { old, new_stream, .. } => {
-                        vec![Arc::clone(old), Arc::clone(new_stream)]
-                    }
-                    Ctrl::Detached | Ctrl::Failover { .. } => Vec::new(),
-                }
+                g.active_trim_streams()
             };
             for stream in streams {
                 stream.trim(seg);
@@ -312,9 +311,7 @@ impl PeerWalReplicator {
     pub fn start_recovery_cleanup(self: &Arc<Self>, old: WalPeer, recovered_commit: u64) {
         {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.max_peer_acked = g.max_peer_acked.max(recovered_commit);
-            g.last_submitted = g.last_submitted.max(recovered_commit);
-            g.ctrl = Ctrl::Failover { old: old.clone(), old_stream: None };
+            g.fsm.start_recovery_failover(old.clone(), recovered_commit);
         }
         (self.urge_upload)(recovered_commit);
         let this = Arc::clone(self);
@@ -326,12 +323,7 @@ impl PeerWalReplicator {
     /// Current attached backup peer (if steady-state `Attached`).
     pub fn attached_peer(&self) -> Option<WalPeer> {
         let g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &g.ctrl {
-            Ctrl::Attached { stream } => Some(stream.peer().clone()),
-            Ctrl::Handoff { old, .. } => Some(old.peer().clone()),
-            Ctrl::Failover { old, .. } => Some(old.clone()),
-            Ctrl::Detached => None,
-        }
+        g.fsm.head_peer().cloned()
     }
 
     /// Attaches an initial backup peer (if currently `Detached`), enforcing `cas_before_ack`:
@@ -346,8 +338,11 @@ impl PeerWalReplicator {
             if g.closing {
                 return Ok(false);
             }
-            if matches!(g.ctrl, Ctrl::Attached { .. } | Ctrl::Handoff { .. }) {
+            if g.fsm.is_attached_or_handoff() {
                 return Ok(true);
+            }
+            if !matches!(g.fsm.ctrl, PeerCtrl::Detached) {
+                return Ok(false);
             }
         }
         self.attach_locked(&[]).await
@@ -386,17 +381,41 @@ impl PeerWalReplicator {
                 }
             };
             let peer = stream.peer().clone();
+            let started = {
+                let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.closing || !g.fsm.start_attach(peer.clone()) {
+                    false
+                } else {
+                    let issued = g.fsm.issue_attach_cas();
+                    debug_assert!(issued);
+                    g.insert_stream(Arc::clone(&stream));
+                    true
+                }
+            };
+            if !started {
+                stream.close(true).await;
+                return Ok(false);
+            }
             // Rule `cas_before_ack`: publish `wal_peer` in `<C>head` BEFORE using `stream` to ACK.
-            if let Err(err) = self.head.set_wal_peer(Some(peer)).await {
+            if let Err(err) = self.head.set_wal_peer(Some(peer.clone())).await {
+                {
+                    let mut g =
+                        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.fsm.abort_attach();
+                    g.remove_stream(&peer);
+                }
                 stream.close(true).await;
                 return Err(err);
             }
             let closing = {
                 let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if g.closing {
+                    g.fsm.abort_attach();
+                    g.remove_stream(&peer);
                     true
                 } else {
-                    g.ctrl = Ctrl::Attached { stream: Arc::clone(&stream) };
+                    let attached = g.fsm.complete_attach_cas();
+                    debug_assert!(attached.is_some());
                     false
                 }
             };
@@ -425,45 +444,28 @@ impl PeerWalReplicator {
 
     fn plan_replicate(&self, record: &ReplicaRecord, allow_attach: bool) -> ReplicatePlan {
         let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.last_submitted = g.last_submitted.max(record.commit_seq);
-        match &mut g.ctrl {
-            Ctrl::Detached => {
-                if allow_attach {
-                    ReplicatePlan::NeedAttach
-                } else {
-                    ReplicatePlan::ColdOnly
+        let Shared { fsm, streams, .. } = &mut *g;
+        let find = |peer: &WalPeer| streams.iter().find(|s| s.peer() == peer);
+        match fsm.plan_replicate(record.commit_seq, allow_attach, |peer| {
+            find(peer).is_some_and(|s| s.can_accept(record))
+        }) {
+            ReplicateDecision::NeedAttach => ReplicatePlan::NeedAttach,
+            ReplicateDecision::Attached(peer) => match find(&peer) {
+                Some(s) => ReplicatePlan::Attached(Arc::clone(s)),
+                None => ReplicatePlan::ColdOnly,
+            },
+            ReplicateDecision::HandoffDual { old, new_peer } => match (find(&old), find(&new_peer))
+            {
+                (Some(o), Some(n)) => {
+                    ReplicatePlan::HandoffDual { old: Arc::clone(o), new_stream: Arc::clone(n) }
                 }
-            }
-            Ctrl::Failover { .. } => ReplicatePlan::ColdOnly,
-            Ctrl::Attached { stream } => {
-                if stream.can_accept(record) {
-                    ReplicatePlan::Attached(Arc::clone(stream))
-                } else {
-                    ReplicatePlan::ColdOnly
-                }
-            }
-            Ctrl::Handoff { old, new_stream, watermark, need_cold, cas_issued } => {
-                let seq = record.commit_seq;
-                if seq >= *watermark && new_stream.can_accept(record) {
-                    if old.can_accept(record) {
-                        ReplicatePlan::HandoffDual {
-                            old: Arc::clone(old),
-                            new_stream: Arc::clone(new_stream),
-                        }
-                    } else {
-                        ReplicatePlan::ColdOnly
-                    }
-                } else if old.can_accept(record) && !*cas_issued {
-                    // Mid-segment continuation of a segment started before `new_stream` attached
-                    // (or `seq < watermark`): replicate to `old` alone (zero pause!) and extend
-                    // `need_cold` atomically so S3 holds this entire segment before CAS swaps to
-                    // `new_stream` and drops `old` (review #1552 #6510).
-                    *need_cold = (*need_cold).max(seq);
-                    ReplicatePlan::HandoffOldOnly { old: Arc::clone(old), urge: seq >= *watermark }
-                } else {
-                    ReplicatePlan::ColdOnly
-                }
-            }
+                _ => ReplicatePlan::ColdOnly,
+            },
+            ReplicateDecision::HandoffOldOnly { old, urge_upload } => match find(&old) {
+                Some(o) => ReplicatePlan::HandoffOldOnly { old: Arc::clone(o), urge: urge_upload },
+                None => ReplicatePlan::ColdOnly,
+            },
+            ReplicateDecision::ColdOnly => ReplicatePlan::ColdOnly,
         }
     }
 
@@ -502,7 +504,7 @@ impl PeerWalReplicator {
                         Ok(()) => {
                             stream.note_appended(&record);
                             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            g.max_peer_acked = g.max_peer_acked.max(seq);
+                            g.fsm.note_peer_ack(seq);
                             drop(g);
                             if completes_commit {
                                 self.note_durable(seq);
@@ -542,7 +544,7 @@ impl PeerWalReplicator {
                             old.note_appended(&record);
                             new_stream.note_appended(&record);
                             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            g.max_peer_acked = g.max_peer_acked.max(seq);
+                            g.fsm.note_peer_ack(seq);
                             drop(g);
                             if completes_commit {
                                 self.note_durable(seq);
@@ -560,11 +562,7 @@ impl PeerWalReplicator {
                             if r2.is_err() {
                                 new_stream.invalidate_segment(record.segment);
                                 let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if let Ctrl::Handoff { need_cold, cas_issued, .. } = &mut g.ctrl
-                                    && !*cas_issued
-                                {
-                                    *need_cold = (*need_cold).max(seq);
-                                }
+                                g.fsm.note_handoff_new_append_failed(seq);
                             } else {
                                 new_stream.note_appended(&record);
                             }
@@ -593,7 +591,7 @@ impl PeerWalReplicator {
                         Ok(()) => {
                             old.note_appended(&record);
                             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            g.max_peer_acked = g.max_peer_acked.max(seq);
+                            g.fsm.note_peer_ack(seq);
                             drop(g);
                             if completes_commit {
                                 self.note_durable(seq);
@@ -634,8 +632,13 @@ impl PeerWalReplicator {
             if g.closing {
                 return;
             }
-            match &g.ctrl {
-                Ctrl::Attached { stream } if stream.peer() == &draining_peer => Arc::clone(stream),
+            match &g.fsm.ctrl {
+                PeerCtrl::Attached { peer } if peer == &draining_peer => {
+                    let Some(s) = g.stream_for(peer) else {
+                        return;
+                    };
+                    s
+                }
                 _ => return,
             }
         };
@@ -667,33 +670,24 @@ impl PeerWalReplicator {
             // No healthy replacement peer available: stop routing new commits to `old` BEFORE
             // snapshotting `target` so no concurrent `replicate()` can ACK a commit > `target` on
             // `old` while we wait for S3 to catch up and drop `old` (review #1540 #6486). Keep
-            // `old` stream open in `Ctrl::Failover` until `swap_wal_peer` clears the head so `B1`
-            // does not see an early disconnect (review #1550 #6509).
-            let target = {
+            // `old` stream open in `PeerCtrl::Failover` until `swap_wal_peer` clears the head so
+            // `B1` does not see an early disconnect (review #1550 #6509).
+            let Some(target) = ({
                 let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if g.closing {
-                    return;
-                }
-                if !matches!(&g.ctrl, Ctrl::Attached { stream } if stream.peer() == &draining_peer)
-                {
-                    return;
-                }
-                g.ctrl = Ctrl::Failover {
-                    old: draining_peer.clone(),
-                    old_stream: Some(Arc::clone(&old)),
-                };
-                g.last_submitted.max(g.max_peer_acked)
+                if g.closing { None } else { g.fsm.enter_failover_from_attached(&draining_peer) }
+            }) else {
+                return;
             };
             (self.urge_upload)(target);
             if !self.wait_cold_or_closing(target).await {
                 return;
             }
-            if self.head.swap_wal_peer(Some(draining_peer), None).await.is_ok() {
+            if self.head.swap_wal_peer(Some(draining_peer.clone()), None).await.is_ok() {
                 {
                     let mut g =
                         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if matches!(g.ctrl, Ctrl::Failover { .. }) {
-                        g.ctrl = Ctrl::Detached;
+                    if g.fsm.finish_failover(self.cold.current(), StrictPolicy).is_some() {
+                        g.remove_stream(&draining_peer);
                     }
                 }
                 old.close(true).await;
@@ -703,26 +697,17 @@ impl PeerWalReplicator {
 
         let new_peer = new_stream.peer().clone();
         // Enter `Handoff` and compute `watermark` / initial `need_cold` in the SAME lock section
-        // so every commit that snapshotted `Ctrl::Attached { old }` during `open_stream` has
+        // so every commit that snapshotted `Attached { old }` during `open_stream` has
         // `seq < watermark` and is guaranteed uploaded to S3 (`need_cold >= watermark - 1`) before
         // CAS swaps `B1 -> B2`, while commits `>= watermark` on segments `new_stream` holds from
         // their 4 KiB header dual-ack on both `old` and `new_stream` (review #1550 #6507, review
         // #1552 #6510).
         let entered = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if g.closing
-                || !matches!(&g.ctrl, Ctrl::Attached { stream } if stream.peer() == &draining_peer)
-            {
+            if g.closing || g.fsm.start_handoff(&draining_peer, new_peer.clone()).is_none() {
                 false
             } else {
-                let watermark = g.last_submitted.max(g.max_peer_acked).saturating_add(1);
-                g.ctrl = Ctrl::Handoff {
-                    old: Arc::clone(&old),
-                    new_stream: Arc::clone(&new_stream),
-                    watermark,
-                    need_cold: watermark.saturating_sub(1),
-                    cas_issued: false,
-                };
+                g.insert_stream(Arc::clone(&new_stream));
                 true
             }
         };
@@ -733,42 +718,31 @@ impl PeerWalReplicator {
 
         // Rule `handoff_waits_cold_watermark`: urge background S3 upload of `<= need_cold` while
         // commits keep flying at peer-RTT speed! Loop because mid-segment continuations routed to
-        // `old` only (review #1552 #6510) may advance `need_cold` before `cas_issued` becomes true.
-        // Check `self.cold.current() >= *need_cold` and set `*cas_issued = true` atomically under
+        // `old` only (review #1552 #6510) may advance `need_cold` before `cas_sent` becomes true.
+        // Check `self.cold.current() >= need_cold` and set `cas_sent = true` atomically under
         // `self.state` (rule `abort_only_before_cas`).
         loop {
-            enum WaitStep {
-                Ready,
-                Wait(u64),
-                Closing,
-                Aborted,
-            }
             let step = {
                 let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if g.closing {
-                    WaitStep::Closing
+                    None
                 } else {
-                    match &mut g.ctrl {
-                        Ctrl::Handoff { need_cold, cas_issued, .. } => {
-                            if self.cold.current() >= *need_cold {
-                                *cas_issued = true;
-                                WaitStep::Ready
-                            } else {
-                                WaitStep::Wait(*need_cold)
-                            }
-                        }
-                        _ => WaitStep::Aborted,
-                    }
+                    Some(g.fsm.handoff_cas_step(self.cold.current(), StrictPolicy))
                 }
             };
             match step {
-                WaitStep::Ready => break,
-                WaitStep::Closing => return,
-                WaitStep::Aborted => {
+                None => return,
+                Some(HandoffCasStep::IssueCas) => break,
+                Some(HandoffCasStep::NotReady) => {
+                    {
+                        let mut g =
+                            self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.remove_stream(&new_peer);
+                    }
                     new_stream.close(true).await;
                     return;
                 }
-                WaitStep::Wait(wait_target) => {
+                Some(HandoffCasStep::WaitCold(wait_target)) => {
                     (self.urge_upload)(wait_target);
                     if !self.wait_cold_or_closing(wait_target).await {
                         return;
@@ -783,7 +757,9 @@ impl PeerWalReplicator {
                 {
                     let mut g =
                         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    g.ctrl = Ctrl::Attached { stream: Arc::clone(&new_stream) };
+                    let completed = g.fsm.complete_handoff_cas();
+                    debug_assert!(completed.is_some());
+                    g.remove_stream(&draining_peer);
                 }
                 self.state_changed.notify_waiters();
                 // Rule `drop_after_cas`: only drop `old` AFTER the CAS succeeded!
@@ -794,37 +770,35 @@ impl PeerWalReplicator {
                 // Head changed under us: drop the unused `new_stream` and transition out of
                 // `Handoff` into `Failover` (keeping `old` stream open until S3 catches up and
                 // `old` is dropped; review #1540 #6490, review #1550 #6509).
-                new_stream.close(true).await;
-                self.abort_handoff_to_failover(draining_peer, old);
+                self.abort_handoff_to_failover(draining_peer, new_stream).await;
             }
             Err(err) => {
                 // Fenced or transient bucket failure: drop the unused `new_stream` and transition
                 // out of `Handoff` into `Failover` so commits don't stay stuck dual-acking while
                 // `old` stays open until S3 catches up (review #1540 #6490, review #1550 #6509).
                 log::warn!("peer WAL: handoff swap_wal_peer failed: {err}");
-                new_stream.close(true).await;
-                self.abort_handoff_to_failover(draining_peer, old);
+                self.abort_handoff_to_failover(draining_peer, new_stream).await;
             }
         }
     }
 
-    fn abort_handoff_to_failover(
+    async fn abort_handoff_to_failover(
         self: &Arc<Self>,
         draining_peer: WalPeer,
-        old_stream: Arc<TrackedStream>,
+        new_stream: Arc<TrackedStream>,
     ) {
         let should_spawn = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if g.closing {
                 false
-            } else if matches!(g.ctrl, Ctrl::Handoff { .. }) {
-                g.ctrl =
-                    Ctrl::Failover { old: draining_peer.clone(), old_stream: Some(old_stream) };
+            } else if let Some((_, discarded_new)) = g.fsm.enter_failover_from_handoff() {
+                g.remove_stream(&discarded_new);
                 true
             } else {
                 false
             }
         };
+        new_stream.close(true).await;
         if should_spawn {
             let this = Arc::clone(self);
             drop(tokio::spawn(async move {
@@ -834,21 +808,13 @@ impl PeerWalReplicator {
     }
 
     /// Transitions to `Failover` after uncontrolled failure of `failed_peer`, spawns background
-    /// S3 drain + re-attach (`failover_waits_cold_ack`). Keeps `old_stream` open in `Failover`
+    /// S3 drain + re-attach (`failover_waits_cold_ack`). Keeps `old` stream open in `Failover`
     /// until `<C>head.wal_peer` is cleared so a draining `B1` does not observe an early disconnect
     /// and fence the live writer (review #1550 #6509).
     fn enter_failover(self: &Arc<Self>, failed_peer: WalPeer, urge_seq: u64) {
         let should_spawn = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            match &g.ctrl {
-                Ctrl::Attached { stream } if stream.peer() == &failed_peer => {
-                    let old_stream = Arc::clone(stream);
-                    g.ctrl =
-                        Ctrl::Failover { old: failed_peer.clone(), old_stream: Some(old_stream) };
-                    true
-                }
-                _ => false,
-            }
+            g.fsm.enter_failover_from_attached(&failed_peer).is_some()
         };
         (self.urge_upload)(urge_seq);
         if should_spawn {
@@ -866,7 +832,7 @@ impl PeerWalReplicator {
             if g.closing {
                 return;
             }
-            g.max_peer_acked.max(g.last_submitted)
+            g.fsm.failover_cold_target()
         };
         // Rule `failover_waits_cold_ack` / `upload_before_clear`: wait until S3 holds everything
         // ever ACKed on `failed_peer` (aborting early if `detach_and_close` takes over shutdown).
@@ -880,14 +846,9 @@ impl PeerWalReplicator {
         }
         let old_stream = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            match &mut g.ctrl {
-                Ctrl::Failover { old_stream, .. } => {
-                    let s = old_stream.take();
-                    g.ctrl = Ctrl::Detached;
-                    s
-                }
-                _ => None,
-            }
+            g.fsm
+                .finish_failover(self.cold.current(), StrictPolicy)
+                .and_then(|old| g.remove_stream(&old))
         };
         // Best-effort drop on `failed_peer` AFTER CAS clears it (`drop_after_cas`).
         if let Some(stream) = old_stream {
@@ -916,7 +877,7 @@ impl PeerWalReplicator {
         let target = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             g.closing = true;
-            committed.max(g.max_peer_acked)
+            g.fsm.detach_cold_target(committed)
         };
         self.state_changed.notify_waiters();
         let _guard = self.transition_lock.lock().await;
@@ -926,12 +887,13 @@ impl PeerWalReplicator {
         }
         let (streams, failover_old) = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            match std::mem::replace(&mut g.ctrl, Ctrl::Detached) {
-                Ctrl::Attached { stream } => (vec![stream], None),
-                Ctrl::Handoff { old, new_stream, .. } => (vec![old, new_stream], None),
-                Ctrl::Failover { old, old_stream } => (old_stream.into_iter().collect(), Some(old)),
-                Ctrl::Detached => (Vec::new(), None),
-            }
+            let prev = g.fsm.take_for_shutdown();
+            let streams = std::mem::take(&mut g.streams);
+            let failover_old = match prev {
+                PeerCtrl::Failover { old } => Some(old),
+                _ => None,
+            };
+            (streams, failover_old)
         };
         let res = self.head.set_wal_peer(None).await;
         if res.is_ok() {

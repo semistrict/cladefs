@@ -19,6 +19,7 @@ _BASE_DEPS = [
     "//crates/formats",
     "//crates/host_fs",
     "//crates/node_local",
+    "//crates/peer_wal_fsm",
     "//crates/extent_device",
 ]
 

@@ -2365,6 +2365,7 @@ dependencies = [
  "log",
  "madsim-tokio",
  "node_local",
+ "peer_wal_fsm",
  "rand 0.10.3",
  "rapidhash",
  "serde",
@@ -2909,6 +2910,10 @@ dependencies = [
  "smallvec",
  "windows-link",
 ]
+
+[[package]]
+name = "peer_wal_fsm"
+version = "0.1.0"
 
 [[package]]
 name = "percent-encoding"

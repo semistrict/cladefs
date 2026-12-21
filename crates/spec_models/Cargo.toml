@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+peer_wal_fsm.workspace = true
 smallvec.workspace = true
 stateright.workspace = true
 
