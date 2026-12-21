@@ -8,7 +8,10 @@
 //! daemon/GC refusal of pre-39 buckets.
 
 use crate::cell::Kind;
-use crate::layout::{self, ActiveWal, CellId, FORMAT, FastWal, Fsync, Head, Mirror, MirrorState, Reference, Retired, SharedWal, Version};
+use crate::layout::{
+    self, ActiveWal, CellId, FORMAT, FastWal, Fsync, Head, Mirror, MirrorState, Reference, Retired,
+    SharedWal, Version,
+};
 use crate::passed::CollectorLease;
 use crate::{Error, identity, objectid};
 use serde::{Deserialize, Serialize};
@@ -39,11 +42,16 @@ pub(crate) fn leading_format(bytes: &[u8]) -> Option<u32> {
 /// Decodes `identity` across bucket layouts `31..=current`.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_identity(bytes: &[u8]) -> Result<identity::Identity, Error> {
-    let format = leading_format(bytes).ok_or_else(|| Error::Corrupt("identity: no format".into()))?;
+    let format =
+        leading_format(bytes).ok_or_else(|| Error::Corrupt("identity: no format".into()))?;
     check_legacy_or_current(format)?;
     let id: identity::Identity = layout::decode(bytes)?;
     if !identity::given(id.number) {
-        return Err(Error::Corrupt(format!("{}: invalid bucket number {}", layout::IDENTITY, id.number)));
+        return Err(Error::Corrupt(format!(
+            "{}: invalid bucket number {}",
+            layout::IDENTITY,
+            id.number
+        )));
     }
     Ok(id)
 }
@@ -51,7 +59,8 @@ pub(crate) fn decode_identity(bytes: &[u8]) -> Result<identity::Identity, Error>
 /// Decodes `buckets` across bucket layouts `31..=current`.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_registry(bytes: &[u8]) -> Result<identity::Registry, Error> {
-    let format = leading_format(bytes).ok_or_else(|| Error::Corrupt("buckets: no format".into()))?;
+    let format =
+        leading_format(bytes).ok_or_else(|| Error::Corrupt("buckets: no format".into()))?;
     check_legacy_or_current(format)?;
     let reg: identity::Registry = layout::decode(bytes)?;
     if reg.version == u64::MAX {
@@ -63,7 +72,8 @@ pub(crate) fn decode_registry(bytes: &[u8]) -> Result<identity::Registry, Error>
 /// Decodes `objectid/*` across bucket layouts `31..=current`.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_objectid(bytes: &[u8]) -> Result<objectid::BlockTaker, Error> {
-    let format = leading_format(bytes).ok_or_else(|| Error::Corrupt("objectid: no format".into()))?;
+    let format =
+        leading_format(bytes).ok_or_else(|| Error::Corrupt("objectid: no format".into()))?;
     check_legacy_or_current(format)?;
     layout::decode(bytes)
 }
@@ -86,7 +96,8 @@ pub(crate) fn decode_collector_lease(cell: CellId, bytes: &[u8]) -> Result<Colle
 /// Decodes `<C>refs/*` (`Reference`, `Pin`, `Hold`, `ReaderPin`) across bucket layouts `31..=current`.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_reference(bytes: &[u8]) -> Result<Reference, Error> {
-    let format = leading_format(bytes).ok_or_else(|| Error::Corrupt("reference: no format".into()))?;
+    let format =
+        leading_format(bytes).ok_or_else(|| Error::Corrupt("reference: no format".into()))?;
     check_legacy_or_current(format)?;
     layout::decode(bytes)
 }
@@ -94,7 +105,8 @@ pub(crate) fn decode_reference(bytes: &[u8]) -> Result<Reference, Error> {
 /// Decodes `<C>retired/*` across bucket layouts `31..=current`.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_retired(bytes: &[u8]) -> Result<Retired, Error> {
-    let format = leading_format(bytes).ok_or_else(|| Error::Corrupt("retired: no format".into()))?;
+    let format =
+        leading_format(bytes).ok_or_else(|| Error::Corrupt("retired: no format".into()))?;
     check_legacy_or_current(format)?;
     layout::decode(bytes)
 }
@@ -132,8 +144,8 @@ pub(crate) struct DecodedHead {
 /// untrusted wire invariants at the decode boundary.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_head(cell: CellId, bytes: &[u8]) -> Result<DecodedHead, Error> {
-    let format = leading_format(bytes)
-        .ok_or_else(|| Error::Corrupt(format!("{cell}'s head: no format")))?;
+    let format =
+        leading_format(bytes).ok_or_else(|| Error::Corrupt(format!("{cell}'s head: no format")))?;
     let decoded = match format {
         31 => layout::decode::<v31::Head>(bytes)?.into_decoded(cell),
         32..=34 => layout::decode::<v32::Head>(bytes)?.into_decoded(),
@@ -148,13 +160,12 @@ pub(crate) fn decode_head(cell: CellId, bytes: &[u8]) -> Result<DecodedHead, Err
     // Runs name every segment in 0..end, strictly ascending in both segment offset and writer epoch,
     // and every run's writer epoch is within 1..=head.epoch (for non-deleted heads).
     let from_zero = head.runs.first().is_none_or(|&(from, _)| from == 0);
-    let ascending = head
+    let ascending =
+        head.runs.windows(2).all(|pair| matches!(pair, [(a, e), (b, f)] if a < b && e < f));
+    let within = head
         .runs
-        .windows(2)
-        .all(|pair| matches!(pair, [(a, e), (b, f)] if a < b && e < f));
-    let within = head.runs.iter().all(|&(from, run)| {
-        from < head.end && run > 0 && (head.deleted() || run <= head.epoch)
-    });
+        .iter()
+        .all(|&(from, run)| from < head.end && run > 0 && (head.deleted() || run <= head.epoch));
     let named = head.end == 0 || !head.runs.is_empty();
     if !(from_zero && ascending && within && named) {
         return Err(Error::Corrupt(format!(
@@ -187,10 +198,7 @@ pub(crate) fn decode_head(cell: CellId, bytes: &[u8]) -> Result<DecodedHead, Err
         )));
     }
     if head.versions.iter().any(|v| v.at >= head.end) {
-        return Err(Error::Corrupt(format!(
-            "{cell}'s head: version past end {}",
-            head.end
-        )));
+        return Err(Error::Corrupt(format!("{cell}'s head: version past end {}", head.end)));
     }
     if head.origin().is_some_and(|origin| origin.parent == cell) {
         return Err(Error::Corrupt(format!("{cell}'s head names the cell itself as its origin")));
@@ -812,10 +820,7 @@ pub mod encode_legacy {
                     number: 1,
                     epoch: head.epoch,
                     f: 1,
-                    members: vec![Member {
-                        address: "10.0.0.1:9000".to_owned(),
-                        incarnation: 101,
-                    }],
+                    members: vec![Member { address: "10.0.0.1:9000".to_owned(), incarnation: 101 }],
                 }),
             }),
             fast_wal: None,
@@ -868,8 +873,8 @@ pub mod encode_legacy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{checkpoint, evidence};
     use crate::record::Made;
+    use crate::{checkpoint, evidence};
     use extent_frame::segment::Footer;
     use std::path::PathBuf;
 

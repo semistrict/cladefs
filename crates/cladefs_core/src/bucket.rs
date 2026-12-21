@@ -370,7 +370,9 @@ pub fn sweep_storage_on(
             || vars.get(extent_keys::kms::master::MASTER_KEY_FILE_VAR).is_some();
         if has_kms {
             let host_kms = bucket_cell::bucket_kms::from_vars(&vars, || Ok(bucket.clone()))
-                .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
+                .map_err(|why| {
+                    crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL))
+                })?;
             Some(keys::CachingKms::new(host_kms.shared()))
         } else {
             None

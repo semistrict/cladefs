@@ -595,9 +595,8 @@ fn sweep_storage_cli_upgrades_legacy_bucket_and_unlocks_open() {
 
     // Dry run via CLI (without KMS) lists objects per storage version and changes nothing.
     let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master_hex)] };
-    let dry_out = ctl
-        .run(&[Path::new("sweep-storage"), Path::new(&url), Path::new("--dry-run")])
-        .unwrap();
+    let dry_out =
+        ctl.run(&[Path::new("sweep-storage"), Path::new(&url), Path::new("--dry-run")]).unwrap();
     assert!(dry_out.contains("dry_run 1"), "{dry_out}");
     assert!(dry_out.contains("storage_version=3 format=37 kind=head"), "{dry_out}");
     assert!(dry_out.contains("storage_version=3 format=37 kind=segment"), "{dry_out}");

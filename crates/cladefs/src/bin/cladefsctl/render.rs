@@ -453,8 +453,10 @@ pub(super) fn sweep_storage_lines(report: &bucket_cell::upgrade::Report) -> Stri
     let _ = writeln!(out, "storage_from {}", report.storage_from);
     let _ = writeln!(out, "storage_to {}", report.storage_to);
     let _ = writeln!(out, "target_format {}", report.target_format);
-    let _ = writeln!(out, "storage_versions_before {}", join_versions(&report.storage_versions_before));
-    let _ = writeln!(out, "storage_versions_after {}", join_versions(&report.storage_versions_after));
+    let _ =
+        writeln!(out, "storage_versions_before {}", join_versions(&report.storage_versions_before));
+    let _ =
+        writeln!(out, "storage_versions_after {}", join_versions(&report.storage_versions_after));
     let _ = writeln!(out, "storage_versions_shrunk {}", u8::from(report.storage_versions_shrunk));
     let _ = writeln!(out, "objects_scanned {}", report.objects_scanned);
     let _ = writeln!(out, "objects_current {}", report.objects_current);
@@ -462,8 +464,7 @@ pub(super) fn sweep_storage_lines(report: &bucket_cell::upgrade::Report) -> Stri
     let _ = writeln!(out, "failed {}", report.failed.len());
     let _ = writeln!(out, "unknown {}", report.unknown_keys.len());
     for (&sv, summary) in &report.by_storage_version {
-        let kinds: Vec<String> =
-            summary.by_kind.iter().map(|(k, n)| format!("{k}={n}")).collect();
+        let kinds: Vec<String> = summary.by_kind.iter().map(|(k, n)| format!("{k}={n}")).collect();
         let _ = writeln!(
             out,
             "storage_version {sv} objects={} {}",

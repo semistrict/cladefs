@@ -140,7 +140,7 @@ impl Default for Options {
         Self {
             dry_run: false,
             concurrency: DEFAULT_CONCURRENCY,
-            settle_wait: std::time::Duration::ZERO,
+            settle_wait: DEFAULT_SETTLE_WAIT,
             shrink: true,
         }
     }
@@ -197,12 +197,7 @@ impl Report {
         self.objects_rewritten += 1;
         let summary = self.by_storage_version.entry(storage_version).or_default();
         *summary.by_kind.entry(kind.to_owned()).or_default() += 1;
-        summary.objects.push(ObjectEntry {
-            key,
-            kind: kind.to_owned(),
-            format,
-            storage_version,
-        });
+        summary.objects.push(ObjectEntry { key, kind: kind.to_owned(), format, storage_version });
     }
 
     fn record_failed(
@@ -592,19 +587,16 @@ async fn run_pass(
             continue;
         }
         if let Some(uuid) = wal_loss::uuid_of(key) {
-            simple_items.push(SimpleMetaItem {
-                key: meta.key,
-                kind: SimpleMetaKind::WalLoss(uuid),
-            });
+            simple_items
+                .push(SimpleMetaItem { key: meta.key, kind: SimpleMetaKind::WalLoss(uuid) });
             continue;
         }
         match layout::kind(key) {
             Kind::Identity => identity_meta = Some(meta),
             Kind::Buckets => buckets_meta = Some(meta),
-            Kind::ObjectIds { .. } => simple_items.push(SimpleMetaItem {
-                key: meta.key,
-                kind: SimpleMetaKind::ObjectId,
-            }),
+            Kind::ObjectIds { .. } => {
+                simple_items.push(SimpleMetaItem { key: meta.key, kind: SimpleMetaKind::ObjectId })
+            }
             Kind::Kek { tenant } => kek_metas.push((tenant, meta)),
             Kind::Ephemeral { .. } | Kind::EphemeralIndex { .. } | Kind::Decommissioned { .. } => {
                 verified_current.insert(meta.key, meta.version);
@@ -628,14 +620,12 @@ async fn run_pass(
                 key: meta.key,
                 kind: SimpleMetaKind::Reference { name: kind.name() },
             }),
-            Kind::Retired { .. } => simple_items.push(SimpleMetaItem {
-                key: meta.key,
-                kind: SimpleMetaKind::Retired,
-            }),
-            Kind::Mirror { .. } => simple_items.push(SimpleMetaItem {
-                key: meta.key,
-                kind: SimpleMetaKind::Mirror,
-            }),
+            Kind::Retired { .. } => {
+                simple_items.push(SimpleMetaItem { key: meta.key, kind: SimpleMetaKind::Retired })
+            }
+            Kind::Mirror { .. } => {
+                simple_items.push(SimpleMetaItem { key: meta.key, kind: SimpleMetaKind::Mirror })
+            }
             Kind::Segment { cell, .. } => framed_items.push(FramedItem {
                 key: meta.key,
                 cell,
@@ -1202,7 +1192,8 @@ async fn sweep_head(
                     });
                 }
             };
-            let legacy_old = record.legacy.as_ref().map(|l| l.format).filter(|&f| f < target_format);
+            let legacy_old =
+                record.legacy.as_ref().map(|l| l.format).filter(|&f| f < target_format);
             if record.format >= target_format && legacy_old.is_none() {
                 return Ok(HeadOutcome::Current {
                     cell,
@@ -1634,12 +1625,14 @@ async fn inspect_framed_tail(
     };
     let footer = tail.footer();
     let inspected = match item.kind {
-        FramedKind::Segment => extent_frame::segment::Footer::decode(footer, layout::DATA_FOOTER_FORMAT)
-            .map_err(Error::from)
-            .and_then(|_| {
-                legacy::leading_format(footer)
-                    .ok_or_else(|| Error::Corrupt("segment footer missing version".into()))
-            }),
+        FramedKind::Segment => {
+            extent_frame::segment::Footer::decode(footer, layout::DATA_FOOTER_FORMAT)
+                .map_err(Error::from)
+                .and_then(|_| {
+                    legacy::leading_format(footer)
+                        .ok_or_else(|| Error::Corrupt("segment footer missing version".into()))
+                })
+        }
         FramedKind::Extent => layout::decode_own_extent_footer(footer).and_then(|_| {
             legacy::leading_format(footer)
                 .ok_or_else(|| Error::Corrupt("own extent footer missing version".into()))
@@ -1655,9 +1648,7 @@ async fn inspect_framed_tail(
         }),
     };
     match inspected {
-        Ok(fmt) if fmt >= target_format => {
-            Ok(FramedInspect::Current(item.key, item.meta_version))
-        }
+        Ok(fmt) if fmt >= target_format => Ok(FramedInspect::Current(item.key, item.meta_version)),
         Ok(fmt) => Ok(FramedInspect::NeedsRewrite(item, fmt)),
         Err(err) => {
             let fmt = legacy::leading_format(footer);
@@ -1685,18 +1676,18 @@ async fn rewrite_framed_object(
             return Ok(ObjectOutcome::Gone);
         };
         let rewritten = match item.kind {
-            FramedKind::Segment => {
-                rewrite_segment_bytes(&object.bytes, &cell_keys, target_format)
-            }
-            FramedKind::Extent => {
-                rewrite_extent_bytes(&object.bytes, &cell_keys, target_format)
-            }
+            FramedKind::Segment => rewrite_segment_bytes(&object.bytes, &cell_keys, target_format),
+            FramedKind::Extent => rewrite_extent_bytes(&object.bytes, &cell_keys, target_format),
             FramedKind::Evidence => {
                 rewrite_evidence_bytes(&object.bytes, &cell_keys, target_format)
             }
-            FramedKind::Checkpoint => {
-                rewrite_checkpoint_bytes(&object.bytes, paths, sweep_keys, &cell_keys, target_format)
-            }
+            FramedKind::Checkpoint => rewrite_checkpoint_bytes(
+                &object.bytes,
+                paths,
+                sweep_keys,
+                &cell_keys,
+                target_format,
+            ),
         };
         let (old_format, new_bytes) = match rewritten {
             Ok(None) => return Ok(ObjectOutcome::Current(item.key, object.meta.version)),
@@ -1754,8 +1745,8 @@ fn rewrite_segment_bytes(
     let restamped = extent_frame::restamp(bytes, &new_footer, keys)
         .map_err(|e| (Some(old_format), Error::from(e)))?;
     // Self-check under the cell's keys before writing.
-    let check_footer = extent_frame::footer(&restamped, keys)
-        .map_err(|e| (Some(old_format), Error::from(e)))?;
+    let check_footer =
+        extent_frame::footer(&restamped, keys).map_err(|e| (Some(old_format), Error::from(e)))?;
     let checked = extent_frame::segment::Footer::decode(check_footer, layout::DATA_FOOTER_FORMAT)
         .map_err(|e| (Some(old_format), Error::from(e)))?;
     if checked != footer || legacy::leading_format(check_footer) != Some(target_format) {
@@ -1783,8 +1774,8 @@ fn rewrite_extent_bytes(
     let new_footer = layout::own_extent_footer_as(extent_id, target_format);
     let restamped = extent_frame::restamp(bytes, &new_footer, keys)
         .map_err(|e| (Some(old_format), Error::from(e)))?;
-    let check_footer = extent_frame::footer(&restamped, keys)
-        .map_err(|e| (Some(old_format), Error::from(e)))?;
+    let check_footer =
+        extent_frame::footer(&restamped, keys).map_err(|e| (Some(old_format), Error::from(e)))?;
     let checked =
         layout::decode_own_extent_footer(check_footer).map_err(|e| (Some(old_format), e))?;
     if checked != extent_id || legacy::leading_format(check_footer) != Some(target_format) {
@@ -1808,11 +1799,12 @@ fn rewrite_evidence_bytes(
     if old_format >= target_format {
         return Ok(None);
     }
-    let new_footer = layout::encode(&evidence::Footer { format: target_format, key: ef.key.clone() });
+    let new_footer =
+        layout::encode(&evidence::Footer { format: target_format, key: ef.key.clone() });
     let restamped = extent_frame::restamp(bytes, &new_footer, keys)
         .map_err(|e| (Some(old_format), Error::from(e)))?;
-    let check_footer = extent_frame::footer(&restamped, keys)
-        .map_err(|e| (Some(old_format), Error::from(e)))?;
+    let check_footer =
+        extent_frame::footer(&restamped, keys).map_err(|e| (Some(old_format), Error::from(e)))?;
     let checked = evidence::Footer::decode(check_footer).map_err(|e| (Some(old_format), e))?;
     if checked.format != target_format || checked.key != ef.key {
         return Err((
@@ -1830,13 +1822,15 @@ fn rewrite_checkpoint_bytes(
     cell_keys: &CellKeyView<'_>,
     target_format: u32,
 ) -> Result<Option<(u32, Vec<u8>)>, (Option<u32>, Error)> {
-    let footer_bytes = extent_frame::footer(bytes, cell_keys).map_err(|e| (None, Error::from(e)))?;
+    let footer_bytes =
+        extent_frame::footer(bytes, cell_keys).map_err(|e| (None, Error::from(e)))?;
     let table_fmt = legacy::leading_format(footer_bytes)
         .ok_or_else(|| (None, Error::Corrupt("checkpoint footer missing version".into())))?;
     let table = checkpoint::Table::decode(footer_bytes).map_err(|e| (Some(table_fmt), e))?;
     let (tf, _) = table.into_parts();
-    let state_fmt = legacy::leading_format(&tf.rest)
-        .ok_or_else(|| (Some(table_fmt), Error::Corrupt("checkpoint state missing version".into())))?;
+    let state_fmt = legacy::leading_format(&tf.rest).ok_or_else(|| {
+        (Some(table_fmt), Error::Corrupt("checkpoint state missing version".into()))
+    })?;
     let old_format = table_fmt.min(state_fmt);
     if old_format >= target_format {
         return Ok(None);
@@ -1844,16 +1838,16 @@ fn rewrite_checkpoint_bytes(
 
     let (state, auth_key) = checkpoint::decode_under_with_key(bytes, cell_keys, paths)
         .map_err(|e| (Some(old_format), e))?;
-    let dek = sweep_keys
-        .get_dek(auth_key)
-        .ok_or_else(|| (Some(old_format), Error::NoKey(auth_key)))?;
-    let (reencoded, _) = checkpoint::encode_kept_as(&state, (Arc::clone(dek), auth_key), target_format);
+    let dek =
+        sweep_keys.get_dek(auth_key).ok_or_else(|| (Some(old_format), Error::NoKey(auth_key)))?;
+    let (reencoded, _) =
+        checkpoint::encode_kept_as(&state, (Arc::clone(dek), auth_key), target_format);
 
     // Self-check full round-trip decode under the cell's keys before writing.
     let (checked_state, _) = checkpoint::decode_under_with_key(&reencoded, cell_keys, paths)
         .map_err(|e| (Some(old_format), e))?;
-    let check_footer =
-        extent_frame::footer(&reencoded, cell_keys).map_err(|e| (Some(old_format), Error::from(e)))?;
+    let check_footer = extent_frame::footer(&reencoded, cell_keys)
+        .map_err(|e| (Some(old_format), Error::from(e)))?;
     if checked_state != state || legacy::leading_format(check_footer) != Some(target_format) {
         return Err((
             Some(old_format),
@@ -1894,18 +1888,19 @@ async fn sweep_simple_meta(
                 (old_fmt, sv, encoded)
             }
             SimpleMetaKind::WalLoss(uuid) => {
-                let (old_fmt, maybe_bytes) = match wal_loss::inspect_and_reencode(uuid, &object.bytes) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return Ok(ObjectOutcome::Failed(FailedObject {
-                            key: item.key,
-                            kind: kind_name.to_owned(),
-                            format: None,
-                            storage_version: None,
-                            reason: err.to_string(),
-                        }));
-                    }
-                };
+                let (old_fmt, maybe_bytes) =
+                    match wal_loss::inspect_and_reencode(uuid, &object.bytes) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return Ok(ObjectOutcome::Failed(FailedObject {
+                                key: item.key,
+                                kind: kind_name.to_owned(),
+                                format: None,
+                                storage_version: None,
+                                reason: err.to_string(),
+                            }));
+                        }
+                    };
                 let Some(encoded) = maybe_bytes else {
                     return Ok(ObjectOutcome::Current(item.key, object.meta.version));
                 };
@@ -1988,7 +1983,8 @@ async fn sweep_simple_meta(
                 if old_fmt >= target_format {
                     return Ok(ObjectOutcome::Current(item.key, object.meta.version));
                 }
-                let encoded = layout::encode(&Mirror { format: target_format, state: mirror.state });
+                let encoded =
+                    layout::encode(&Mirror { format: target_format, state: mirror.state });
                 Mirror::decode(&encoded)?;
                 let sv = match require_storage_for_layout(&item.key, kind_name, old_fmt) {
                     Ok(sv) => sv,
@@ -2029,11 +2025,7 @@ async fn sweep_simple_meta(
     }))
 }
 
-fn require_storage_for_layout(
-    key: &str,
-    kind: &str,
-    format: u32,
-) -> Result<u32, ObjectOutcome> {
+fn require_storage_for_layout(key: &str, kind: &str, format: u32) -> Result<u32, ObjectOutcome> {
     storage_for_layout(format).ok_or_else(|| {
         ObjectOutcome::Failed(FailedObject {
             key: key.to_owned(),
@@ -2087,20 +2079,13 @@ mod tests {
         fn new(bucket: Arc<ObjectBucket>, ring: Arc<Ring>) -> Self {
             let memory = fetch::Memory::new();
             let hold = memory.keys().hold(ring);
-            let fetcher = Fetcher::new(
-                bucket,
-                fetch::Budget::new(fetch::Limits::UNBOUNDED),
-                memory,
-                None,
-            );
+            let fetcher =
+                Fetcher::new(bucket, fetch::Budget::new(fetch::Limits::UNBOUNDED), memory, None);
             Self { fetcher, _hold: hold }
         }
 
         async fn read_extent(&self, extent: ExtentId, loc: &layout::Location) -> Vec<u8> {
-            self.fetcher
-                .read(extent, loc, 0, loc.len, fetch::Priority::Demand)
-                .await
-                .unwrap()
+            self.fetcher.read(extent, loc, 0, loc.len, fetch::Priority::Demand).await.unwrap()
         }
 
         async fn lookup(&self, key: &str, extent: ExtentId) -> Option<layout::Location> {
@@ -2122,9 +2107,7 @@ mod tests {
             capacity: Some(1 << 20),
             ..batch::Commit::default()
         });
-        let seg = builder
-            .close(&mut w.chain())
-            .frame_as(w.keys().encrypting(), w.framing());
+        let seg = builder.close(&mut w.chain()).frame_as(w.keys().encrypting(), w.framing());
         let at = w.add_segment(seg).unwrap();
         w.upload(at).await.unwrap();
         w.acknowledge().await.unwrap();
@@ -2132,6 +2115,12 @@ mod tests {
 
     fn test_master_keys() -> MasterKeys {
         MasterKeys::parse(&"11".repeat(32), MASTER_KEY_VAR).unwrap()
+    }
+
+    /// Zero-settle options for offline in-memory tests (production `Options::default()` uses
+    /// `DEFAULT_SETTLE_WAIT` so live daemons observe the ratchet before shrinking).
+    fn fast_options() -> Options {
+        Options { settle_wait: std::time::Duration::ZERO, ..Options::default() }
     }
 
     fn make_kms(bucket: Arc<ObjectBucket>) -> Arc<CachingKms> {
@@ -2154,10 +2143,7 @@ mod tests {
 
     /// Asserts that EVERY object in `bucket` is encoded strictly at `CURRENT_STORAGE` /
     /// `layout::FORMAT.current` (simulating a future build that reads ONLY `CURRENT_STORAGE`).
-    async fn assert_bucket_strictly_current_only(
-        bucket: &ObjectBucket,
-        kms: &Arc<CachingKms>,
-    ) {
+    async fn assert_bucket_strictly_current_only(bucket: &ObjectBucket, kms: &Arc<CachingKms>) {
         let target = layout::FORMAT.current;
         let strict_format =
             formats::Format { name: "strict current", oldest: target, current: target };
@@ -2478,12 +2464,7 @@ mod tests {
                 swaps: 2,
                 runs: vec![(0, 1)],
                 checkpoint: Some((0, 1)),
-                versions: vec![layout::Version {
-                    id: version_a_id,
-                    at: 0,
-                    epoch: 1,
-                    shared: true,
-                }],
+                versions: vec![layout::Version { id: version_a_id, at: 0, epoch: 1, shared: true }],
                 ..Head::default()
             };
             bucket::create(
@@ -2737,7 +2718,7 @@ mod tests {
             let dry = sweep_bucket(
                 &*dry_bucket,
                 None,
-                Options { dry_run: true, concurrency: 4, ..Options::default() },
+                Options { dry_run: true, concurrency: 4, ..fast_options() },
             )
             .await
             .unwrap();
@@ -2759,9 +2740,10 @@ mod tests {
                 assert!(!dry.by_storage_version[&sv].objects.is_empty());
             }
             // Dry run wrote nothing.
-            let meta_still =
-                Metadata::decode(&bucket::get(&*dry_bucket, layout::METADATA).await.unwrap().unwrap().bytes)
-                    .unwrap();
+            let meta_still = Metadata::decode(
+                &bucket::get(&*dry_bucket, layout::METADATA).await.unwrap().unwrap().bytes,
+            )
+            .unwrap();
             assert_eq!(meta_still.storage, 9);
             assert_eq!(meta_still.storage_versions, BTreeSet::from([1, 2, 3, 4, 9]));
 
@@ -2771,7 +2753,7 @@ mod tests {
             let done = sweep_bucket(
                 &*sweep_b,
                 Some(&sweep_kms),
-                Options { dry_run: false, concurrency: 4, ..Options::default() },
+                Options { dry_run: false, concurrency: 4, ..fast_options() },
             )
             .await
             .unwrap();
@@ -2785,9 +2767,10 @@ mod tests {
             assert_eq!(done.objects_rewritten, dry.objects_rewritten);
 
             // Unknown metadata field preserved!
-            let meta_after =
-                Metadata::decode(&bucket::get(&*sweep_b, layout::METADATA).await.unwrap().unwrap().bytes)
-                    .unwrap();
+            let meta_after = Metadata::decode(
+                &bucket::get(&*sweep_b, layout::METADATA).await.unwrap().unwrap().bytes,
+            )
+            .unwrap();
             assert_eq!(meta_after.unknown.get("keep_me"), Some(&serde_json::json!({"ok": true})));
 
             // Strict CURRENT_STORAGE-only verification of EVERY object in the bucket.
@@ -2807,7 +2790,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let recovered_a = recovery::recover_under(&*sweep_b, cell_a, None, &ring_a).await.unwrap();
+            let recovered_a =
+                recovery::recover_under(&*sweep_b, cell_a, None, &ring_a).await.unwrap();
             assert_eq!(recovered_a.state.root, Some(b"root-a".to_vec()));
             let fetcher_a = TestFetcher::new(sweep_b.clone(), ring_a.clone());
             assert_eq!(
@@ -2876,7 +2860,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let recovered_d = recovery::recover_under(&*sweep_b, cell_d, None, &ring_d).await.unwrap();
+            let recovered_d =
+                recovery::recover_under(&*sweep_b, cell_d, None, &ring_d).await.unwrap();
             let fetcher_d = TestFetcher::new(sweep_b.clone(), ring_d);
             assert_eq!(
                 fetcher_d.read_extent(ext_d, &recovered_d.state.extents[&ext_d]).await,
@@ -2890,7 +2875,7 @@ mod tests {
             let second = sweep_bucket(
                 &*sweep_b,
                 Some(&sweep_kms),
-                Options { dry_run: false, concurrency: 4, ..Options::default() },
+                Options { dry_run: false, concurrency: 4, ..fast_options() },
             )
             .await
             .unwrap();
@@ -2909,11 +2894,13 @@ mod tests {
         block_on(async {
             let store = Arc::new(object_store::memory::InMemory::new());
             // Start at OLDEST_WRITABLE_STORAGE (11 / layout 43).
-            let ratchet = Arc::new(formats::Ratchet::from_gates(formats::Gates {
-                storage: OLDEST_WRITABLE_STORAGE,
-                removed_fxfs: CURRENT_REMOVED_FXFS,
-            })
-            .unwrap());
+            let ratchet = Arc::new(
+                formats::Ratchet::from_gates(formats::Gates {
+                    storage: OLDEST_WRITABLE_STORAGE,
+                    removed_fxfs: CURRENT_REMOVED_FXFS,
+                })
+                .unwrap(),
+            );
             let writer_bucket =
                 Arc::new(ObjectBucket::new(store.clone(), "").with_ratchet(ratchet.clone()));
             let kms = make_kms(writer_bucket.clone());
@@ -2951,7 +2938,8 @@ mod tests {
             assert!(fetcher.lookup(&ckpt_key, ext0).await.is_some());
 
             // Verify head is currently layout 43 before sweep.
-            let raw_head = bucket::get(&*writer_bucket, &layout::head(cell)).await.unwrap().unwrap();
+            let raw_head =
+                bucket::get(&*writer_bucket, &layout::head(cell)).await.unwrap().unwrap();
             assert_eq!(legacy::leading_format(&raw_head.bytes), Some(43));
 
             // Run sweep-storage (Pass 1 ratchets to CURRENT_STORAGE and upgrades head/segments/
@@ -2961,7 +2949,7 @@ mod tests {
             let swept = sweep_bucket(
                 &*sweeper_bucket,
                 Some(&sweeper_kms),
-                Options { dry_run: false, concurrency: 4, ..Options::default() },
+                Options { dry_run: false, concurrency: 4, ..fast_options() },
             )
             .await
             .unwrap();
@@ -3022,10 +3010,8 @@ mod tests {
             let kms = make_kms(bucket.clone());
             identity::format(&*bucket, &identity::Details::default()).await.unwrap();
             // Lower metadata.json to include storage 8.
-            let meta_v8 = Metadata::new(
-                formats::Gates::current(),
-                BTreeSet::from([8, CURRENT_STORAGE]),
-            );
+            let meta_v8 =
+                Metadata::new(formats::Gates::current(), BTreeSet::from([8, CURRENT_STORAGE]));
             bucket
                 .put(layout::METADATA, meta_v8.encode().into(), PutMode::Overwrite)
                 .await
@@ -3080,10 +3066,13 @@ mod tests {
             .await
             .unwrap();
 
-            let rep = sweep_bucket(&*bucket, Some(&kms), Options::default()).await.unwrap();
+            let rep = sweep_bucket(&*bucket, Some(&kms), fast_options()).await.unwrap();
             assert_eq!(rep.failed.len(), 1);
             assert_eq!(rep.failed[0].key, seg_key);
-            assert!(rep.storage_versions_after.contains(&8), "must keep storage 8 while v41 seg fails");
+            assert!(
+                rep.storage_versions_after.contains(&8),
+                "must keep storage 8 while v41 seg fails"
+            );
 
             // Now add a live child holding `InheritedDek` for `shredded_cell`: re-running the
             // sweep unwraps the inherited DEK, restamps `seg_key`, and shrinks storage_versions!
@@ -3091,9 +3080,15 @@ mod tests {
             let (child_kek_secret, child_wrapped_kek) = kms.new_kek(child).await.unwrap();
             let child_kek = Kek { generation: FIRST, wrapped: child_wrapped_kek };
             let child_dek_secret = Secret::random();
-            let child_dek = keys::wrap_dek((&child_kek_secret, FIRST), child, FIRST, &child_dek_secret);
-            let inherited: InheritedDek =
-                keys::wrap_inherited((&child_kek_secret, FIRST), child, shredded_cell, FIRST, &secret);
+            let child_dek =
+                keys::wrap_dek((&child_kek_secret, FIRST), child, FIRST, &child_dek_secret);
+            let inherited: InheritedDek = keys::wrap_inherited(
+                (&child_kek_secret, FIRST),
+                child,
+                shredded_cell,
+                FIRST,
+                &secret,
+            );
             let child_rec = Record {
                 format: layout::FORMAT.current,
                 owner: 6011,
@@ -3126,8 +3121,12 @@ mod tests {
             .await
             .unwrap();
 
-            let rep2 = sweep_bucket(&*bucket, Some(&kms), Options::default()).await.unwrap();
-            assert!(rep2.failed.is_empty(), "inherited DEK should restamp shredded parent: {:?}", rep2.failed);
+            let rep2 = sweep_bucket(&*bucket, Some(&kms), fast_options()).await.unwrap();
+            assert!(
+                rep2.failed.is_empty(),
+                "inherited DEK should restamp shredded parent: {:?}",
+                rep2.failed
+            );
             assert_eq!(rep2.storage_versions_after, BTreeSet::from([CURRENT_STORAGE]));
 
             // 2. Unknown key prevents shrinking storage_versions.
@@ -3142,7 +3141,7 @@ mod tests {
                 .await
                 .unwrap();
             bucket::create(&*bucket, "stray-unknown-file", b"hi".to_vec()).await.unwrap();
-            let rep_unk = sweep_bucket(&*bucket, Some(&kms), Options::default()).await.unwrap();
+            let rep_unk = sweep_bucket(&*bucket, Some(&kms), fast_options()).await.unwrap();
             assert_eq!(rep_unk.unknown_keys, vec!["stray-unknown-file".to_owned()]);
             assert!(!rep_unk.storage_versions_shrunk);
             assert!(rep_unk.storage_versions_after.contains(&8));
@@ -3155,7 +3154,7 @@ mod tests {
                 BTreeSet::from([CURRENT_STORAGE + 1]),
             );
             bucket::create(&future_bucket, layout::METADATA, future_meta.encode()).await.unwrap();
-            let err = sweep_bucket(&future_bucket, None, Options::default()).await.unwrap_err();
+            let err = sweep_bucket(&future_bucket, None, fast_options()).await.unwrap_err();
             assert!(matches!(err, Error::Gates(formats::GateError::IncompatibleGate { .. })));
 
             // 4. Pre-ratchet bucket (no `metadata.json` / `formats`) moves cleanly and shrinks to
@@ -3178,7 +3177,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let rep_pre = sweep_bucket(&pre_bucket, None, Options::default()).await.unwrap();
+            let rep_pre = sweep_bucket(&pre_bucket, None, fast_options()).await.unwrap();
             assert!(rep_pre.failed.is_empty(), "{:?}", rep_pre.failed);
             assert_eq!(rep_pre.storage_from, 1);
             assert_eq!(rep_pre.storage_to, CURRENT_STORAGE);
@@ -3210,7 +3209,7 @@ mod tests {
             };
             let repl_raw = legacy::encode_legacy::head_v37_with_replication(&repl_head);
             bucket::create(&repl_bucket, &layout::head(repl_cell), repl_raw.clone()).await.unwrap();
-            let rep_repl = sweep_bucket(&repl_bucket, None, Options::default()).await.unwrap();
+            let rep_repl = sweep_bucket(&repl_bucket, None, fast_options()).await.unwrap();
             assert_eq!(rep_repl.failed.len(), 1);
             assert!(
                 rep_repl.failed[0].reason.contains("peer replication"),
@@ -3241,13 +3240,10 @@ mod tests {
             )
             .await
             .unwrap();
-            let rep_ns = sweep_bucket(
-                &ns_bucket,
-                None,
-                Options { shrink: false, ..Options::default() },
-            )
-            .await
-            .unwrap();
+            let rep_ns =
+                sweep_bucket(&ns_bucket, None, Options { shrink: false, ..fast_options() })
+                    .await
+                    .unwrap();
             assert!(rep_ns.failed.is_empty());
             assert_eq!(rep_ns.objects_rewritten, 1);
             assert!(!rep_ns.storage_versions_shrunk);

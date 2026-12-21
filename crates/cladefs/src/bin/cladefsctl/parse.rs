@@ -897,8 +897,9 @@ fn parse_sweep_storage(url: &str, args: &[&str]) -> anyhow::Result<Command> {
                 tail
             }
             ["--concurrency", val, ref tail @ ..] => {
-                let parsed: usize =
-                    val.parse().with_context(|| format!("--concurrency must be a positive integer: {val:?}"))?;
+                let parsed: usize = val.parse().with_context(|| {
+                    format!("--concurrency must be a positive integer: {val:?}")
+                })?;
                 if parsed == 0 {
                     bail!("--concurrency must be >= 1");
                 }
@@ -906,14 +907,22 @@ fn parse_sweep_storage(url: &str, args: &[&str]) -> anyhow::Result<Command> {
                 tail
             }
             ["--settle-secs", val, ref tail @ ..] => {
-                settle_secs =
-                    val.parse().with_context(|| format!("--settle-secs must be a non-negative integer: {val:?}"))?;
+                settle_secs = val.parse().with_context(|| {
+                    format!("--settle-secs must be a non-negative integer: {val:?}")
+                })?;
                 tail
             }
             _ => bail!(usage()),
         };
     }
-    Ok(Command::SweepStorage { url: url.to_owned(), dry_run, concurrency, settle_secs, shrink, json })
+    Ok(Command::SweepStorage {
+        url: url.to_owned(),
+        dry_run,
+        concurrency,
+        settle_secs,
+        shrink,
+        json,
+    })
 }
 
 /// cladefs: the details `args` say of a bucket, `--region`, `--endpoint`, `--kms` and
