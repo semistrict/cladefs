@@ -35,7 +35,6 @@ use crate::cache::{CachedExtent, CachedIn};
 use crate::cell_dir;
 use crate::dax::{Dax, DaxMapping, DaxWindow, SecondStage, Source, WindowChangeKind};
 use crate::error::{Errno, Error, Result};
-use crate::faults::failpoint;
 use crate::halt::{CellRwLock, Halt};
 use crate::host_cell;
 #[cfg(not(madsim))]
@@ -204,7 +203,7 @@ pub struct OpenCell {
     local: Arc<LocalCell<HostDir>>,
     /// cladefs: the bucket the open cell's description names, which its cell is kept in
     /// (`host_cell::Opened`, TASK-165.6).
-    bucket: Arc<bucket_cell::object_bucket::RoutedBucket>,
+    bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
     /// cladefs: where it was opened: its directory, which keeps what it was forked from.
     path: std::path::PathBuf,
     window: WindowSlot,
@@ -538,15 +537,6 @@ impl OpenCell {
         }
         if let Err(err) = self.local.close().await {
             log::error!("cladefs: closing an extent store: {err:#}");
-            // Any cell's, at whatever level, as the drain stands now: an `Fsync::Wal` cell's close
-            // is the last of what keeps its commits not uploaded, and an `Fsync::Ordered` cell's
-            // failing is a drain's failing too (board 17370).
-            if self.host.local().wal_draining() {
-                self.host.local().record_wal_drain_failure(format!(
-                    "closing extent store for cell {} failed: {err:#}",
-                    self.cell()
-                ));
-            }
         }
         if self.is_ephemeral() {
             // Reclaim what is free now. No caller needs the reclaimed count.
@@ -728,15 +718,9 @@ impl OpenCell {
 
     /// cladefs: live storage format ratchet version governing this cell's owning bucket (doc-28).
     pub fn storage_version(&self) -> u32 {
-        let cell = self.local.description().cell;
-        let live = self.bucket.cached_storage_for(cell);
+        let live = bucket_cell::Bucket::ratchet(&*self.bucket).storage();
         let writer = self.uploader.as_ref().and_then(|u| u.storage());
-        match (live, writer) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => self.local.storage_version(),
-        }
+        writer.map_or(live, |w| live.max(w))
     }
 
     /// cladefs: quiesces an ephemeral cell for a host-local VM snapshot: verifies no extent is
@@ -765,7 +749,7 @@ impl OpenCell {
 
     /// cladefs: the bucket the open cell's description names, which its cell is kept in: what its
     /// daemon attaches it to (TASK-165.6).
-    pub fn bucket(&self) -> &Arc<bucket_cell::object_bucket::RoutedBucket> {
+    pub fn bucket(&self) -> &Arc<bucket_cell::object_bucket::ObjectBucket> {
         &self.bucket
     }
 
@@ -1386,19 +1370,10 @@ impl OpenCell {
         Ok(())
     }
 
-    /// Returns whether guest `fsync` commits on this open cell wait for durable EBS/PVC local
-    /// flush + `Record::wal` volume attachment (`Fsync::Wal`, boards 16717, 17308) rather than
-    /// completing asynchronously as `Ordered`.
+    /// Returns whether guest `fsync` commits on this open cell wait for the distributed Peer WAL
+    /// (`Fsync::Wal`) rather than completing asynchronously as `Ordered`.
     pub fn waits_for_wal(&self) -> bool {
         self.uploader.as_ref().is_some_and(|uploader| uploader.waits_for_wal())
-    }
-
-    /// Whether its host's `DrainMode::Wal` shutdown leaves what it hasn't uploaded on its durable
-    /// volume rather than upload it (`local_cell::upload::Uploader::wal_drains`, boards 17273,
-    /// 17370): an `Fsync::Wal` cell's, whose head's `Record::wal` fences another host's taking;
-    /// never an `Fsync::Ordered` cell's, which uploads before the drain is done.
-    pub fn wal_drains(&self) -> bool {
-        self.uploader.as_ref().is_some_and(|uploader| uploader.wal_drains())
     }
 
     /// The bucket taking behind this live connection, once it has a writer.
@@ -1406,9 +1381,9 @@ impl OpenCell {
         self.uploader.as_ref()?.writer_epoch()
     }
 
-    /// Returns the durable volume UUIDv7 currently recorded on this cell's bucket head, if any.
-    pub fn wal_id(&self) -> Option<[u8; 16]> {
-        self.uploader.as_ref().and_then(|uploader| uploader.wal_id())
+    /// Returns the backup peer currently attached to this cell's bucket head, if any.
+    pub fn wal_peer(&self) -> Option<bucket_cell::layout::WalPeer> {
+        self.uploader.as_ref().and_then(|uploader| uploader.wal_peer())
     }
 
     /// Makes the commits ordered so far uploaded, if the open cell has an uploader; local, if not.
@@ -1447,9 +1422,8 @@ impl OpenCell {
         }
     }
 
-    /// Synchronously clears `<C>head.wal = None` if cold object storage has already acknowledged
-    /// every WAL-durable commit, used by `SyncCell` so another host can immediately take the cell
-    /// without waiting for `Options::wal_detach_idle` (board 16921).
+    /// Synchronously clears `<C>head.wal_peer = None` and drops the backup peer once cold object
+    /// storage has acknowledged every WAL-durable commit (used by `SyncCell`).
     pub fn detach_wal_if_caught_up(
         &self,
     ) -> impl std::future::Future<Output = Result<()>> + Send + use<> {
@@ -1459,14 +1433,6 @@ impl OpenCell {
                 Some(detaching) => detaching.await.map_err(upload_errno),
                 None => Ok(()),
             }
-        }
-    }
-
-    /// Updates the idle grace window for background `<C>head.wal = None` detachment when a
-    /// foreground open adopts a drainer-parked cell (Medium #20).
-    pub fn set_wal_detach_idle(&self, idle: Option<std::time::Duration>) {
-        if let Some(uploader) = &self.uploader {
-            uploader.set_wal_detach_idle(idle);
         }
     }
 

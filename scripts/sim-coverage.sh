@@ -24,6 +24,8 @@
 # Needs a nightly toolchain with llvm-tools, guest/rust's dated one unless CLADEFS_COVERAGE_TOOLCHAIN
 # names another (`rustup toolchain install nightly-YYYY-MM-DD --component llvm-tools`; the one
 # nightly the repository pins, board 8603), and cargo-llvm-cov (MIT/Apache-2.0).
+# Note: intentionally uses Cargo because `cargo +nightly llvm-cov --branch` drives nightly LLVM
+# branch-coverage JSON export (`--branch`), which Bazel's stable rules_rust coverage does not emit.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -37,8 +39,7 @@ case "$which" in
 local)
     # Its profiles, test_holds! and the like; not its searches (test_needs!, test_leaks!), which
     # run with a rule off, reaching what the protocol never does.
-    profiles='test(/^sim::/) & not test(/_needs?_/) & not test(=sim::origins_are_kept_across_regions)'
-    profiles+=' & not test(=sim::references_hold_across_regions)'
+    profiles='test(/^sim::/) & not test(/_needs?_/)'
     export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}/coverage
     "${cov[@]}" clean --workspace
     "${cov[@]}" nextest --manifest-path "$root/Cargo.toml" --branch --cargo-profile sim \

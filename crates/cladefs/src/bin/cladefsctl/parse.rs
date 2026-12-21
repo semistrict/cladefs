@@ -175,8 +175,7 @@ fn usage() -> anyhow::Error {
      cladefsctl sync TENANT/CELL | \
      cladefsctl import [--fs xfs|ext4|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
      cladefsctl import-memory [--version] [--tenant TENANT] FILE | \
-     cladefsctl fork [--tenant TENANT] TENANT/CELL | \
-     cladefsctl fork-version [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
+     cladefsctl fork [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
      cladefsctl version TENANT/CELL | cladefsctl versions TENANT/CELL | \
      cladefsctl drop-versions TENANT/CELL VERSION... | \
      cladefsctl share TENANT/CELL VERSION | cladefsctl unshare TENANT/CELL VERSION | \
@@ -215,7 +214,7 @@ fn usage() -> anyhow::Error {
      cladefsctl serve-nfs [--ro] [--listen ADDR] TENANT/CELL [VERSION] | \
      cladefsctl stop-nfs [--force] TENANT/CELL [VERSION] | cladefsctl list-nfs [--json] | \
      cladefsctl mount-nfs [--ro] [--vers 4|4.0|4.1|4.2] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
-     cladefsctl format-bucket URL [DETAILS] | cladefsctl add-bucket ROOT URL [DETAILS] | \
+     cladefsctl format-bucket URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
      cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] [--fxfs N] | cladefsctl --version; \
      without CLADEFSD_GRPC, bucket administration alone; \
@@ -268,10 +267,6 @@ pub(super) enum Command {
         tenant: u64,
         file: PathBuf,
         make_version: bool,
-    },
-    Fork {
-        src: cladefs::CellId,
-        target_tenant: Option<u64>,
     },
     /// cladefs: a version made (doc-20).
     Version {
@@ -492,14 +487,8 @@ pub(super) enum Command {
         tls_dir: Option<PathBuf>,
         server_name: Option<String>,
     },
-    /// cladefs: a bucket formatted, a root of its own unless formatted or added (TASK-633.9).
+    /// cladefs: a bucket formatted, a root of its own unless formatted (TASK-633.9).
     FormatBucket {
-        url: String,
-        details: bucket_cell::identity::Details,
-    },
-    /// cladefs: a bucket added to a root bucket's (TASK-633.9).
-    AddBucket {
-        root: String,
         url: String,
         details: bucket_cell::identity::Details,
     },
@@ -685,10 +674,6 @@ impl Command {
                 let [file] = *r else { bail!(usage()) };
                 Self::ImportMemory { tenant: t, file: file.into(), make_version }
             }
-            ["fork", "--tenant", t, src] => {
-                Self::Fork { src: parse_cell(src)?, target_tenant: Some(tenant(t)?) }
-            }
-            ["fork", src] => Self::Fork { src: parse_cell(src)?, target_tenant: None },
             ["version", cell] => Self::Version { target: target(cell)? },
             ["versions", cell] => Self::Versions { target: target(cell)? },
             ["drop-versions", cell, ref ids @ ..] if !ids.is_empty() => Self::DropVersions {
@@ -701,7 +686,7 @@ impl Command {
             ["unshare", cell, id] => {
                 Self::Share { target: target(cell)?, version: version(id)?, shared: false }
             }
-            ["fork-version", ref rest @ ..] => {
+            ["fork" | "fork-version", ref rest @ ..] => {
                 let mut ephemeral = false;
                 let mut target_tenant = None;
                 let mut r = rest;
@@ -855,10 +840,6 @@ impl Command {
             ["mount-nfs", ref rest @ ..] => parse_mount(Protocol::Nfs, rest)?,
             ["format-bucket", url, ref rest @ ..] => {
                 Self::FormatBucket { url: url.to_owned(), details: details(rest)? }
-            }
-            ["add-bucket", root, url, ref rest @ ..] => {
-                let details = details(rest)?;
-                Self::AddBucket { root: root.to_owned(), url: url.to_owned(), details }
             }
             ["buckets", url] => Self::Buckets { url: url.to_owned() },
             ["declare-wal-lost", url, uuid, ref rest @ ..] if rest.len() <= 1 => {

@@ -738,7 +738,7 @@ type Tenancy = (KmsKey, u64);
 /// so that a refill going as its pool is dropped adds nothing to the next.
 #[derive(Default)]
 struct Pools {
-    pools: HashMap<Tenancy, Pool>,
+    pools: BTreeMap<Tenancy, Pool>,
     eras: HashMap<Tenancy, u64>,
 }
 
@@ -1877,7 +1877,10 @@ pub async fn shred(bucket: &impl Bucket, cell: CellId) -> Result<usize, Error> {
         Some(found) if found.shredded => Ok(Step::Stop(0)),
         Some(found) => {
             let removed = found.keks.len();
-            Ok(Step::Write(Head { keks: Vec::new(), shredded: true, wal: None, ..found }, removed))
+            Ok(Step::Write(
+                Head { keks: Vec::new(), shredded: true, wal: None, wal_peer: None, ..found },
+                removed,
+            ))
         }
     })
     .await

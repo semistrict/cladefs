@@ -161,7 +161,7 @@ _MEMBER_MANIFESTS = [
     "//crates/cladefs_wire:Cargo.toml",
     "//crates/cladefsd:Cargo.toml",
     "//crates/confine:Cargo.toml",
-    "//crates/cladefs-examples:Cargo.toml",
+    "//crates/cladefs_examples:Cargo.toml",
     "//crates/extent_device:Cargo.toml",
     "//crates/extent_frame:Cargo.toml",
     "//crates/extent_keys:Cargo.toml",
@@ -175,8 +175,8 @@ _MEMBER_MANIFESTS = [
     "//crates/host_fs:Cargo.toml",
     "//crates/libcladefs:Cargo.toml",
     "//crates/libmachine:Cargo.toml",
-    "//crates/libmachine-agent:Cargo.toml",
-    "//crates/libmachine-firecracker:Cargo.toml",
+    "//crates/libmachine_agent:Cargo.toml",
+    "//crates/libmachine_firecracker:Cargo.toml",
     "//crates/local_cell:Cargo.toml",
     "//crates/machine_net:Cargo.toml",
     "//crates/machined:Cargo.toml",
@@ -271,6 +271,17 @@ filegroup(name = "crate_compile_data", srcs = glob(["**"], exclude = ["**/* *", 
         ("madsim-tonic", "madsim_tonic_lib"),
     ]
 ]
+
+# Keep Tokio's `watch::BigNotify` and `context::thread_rng_n` deterministic under `--config=madsim`
+# (avoiding Tokio's OS-seeded thread-local `FastRand` across `MADSIM_TEST_CHECK_DETERMINISM=1`
+# replays, including inside third-party deps like `madsim`, `tonic`, and `hyper-util`). Omit
+# `version` so a future `tokio` bump still applies the patch (or fails loudly if it no longer fits).
+crate.annotation(
+    crate = "tokio",
+    patch_args = ["-p1"],
+    patches = ["//tools/bazel:patches/tokio-madsim-determinism.patch"],
+    repositories = ["crates"],
+)
 
 # Workspace feature unification enables `rand_core 0.9.5`'s `os_rng` -> `getrandom 0.3.4`, which
 # `imbl` reaches on wasm32 even though Cargo per-package builds omit `os_rng`. Enable getrandom

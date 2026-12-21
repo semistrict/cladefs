@@ -273,10 +273,14 @@ fn disconnected_failed_local_fork_retires_child() {
     let daemon = crate::Daemon::process();
     let dir = tempfile::tempdir().unwrap();
     let root = host_fs::canonicalize(dir.path()).unwrap();
-    let pool = crate::disks::DiskPool::from_roots(daemon.host.bucket_host(), &[root.join("disk")])
-        .unwrap();
+    let pool = futures::executor::block_on(crate::disks::DiskPool::from_roots(
+        daemon.host.bucket_host(),
+        &[root.join("disk")],
+    ))
+    .unwrap();
     let disk = pool.pick_disk().unwrap();
-    let children = crate::disks::DiskPool::ensure_tenant_dir(&disk, 0).unwrap();
+    let children =
+        futures::executor::block_on(crate::disks::DiskPool::ensure_tenant_dir(&disk, 0)).unwrap();
     let base = root.join("base");
     let (client, served) = connect(&base, 1 << 24);
     let parent = cladefs_core::CellId { tenant: 0, id: client.cell() };
@@ -484,6 +488,17 @@ fn raw_opening(
     flags: u32,
     capacity: u64,
 ) -> (crate::wire::Sender, crate::wire::Receiver, UnixStream, u64) {
+    raw_opening_version(socket, path, flags, capacity, 0)
+}
+
+/// Like [`raw_opening`], with an explicit `cell_version` in [`crate::wire::OpenBody`].
+fn raw_opening_version(
+    socket: &Path,
+    path: &Path,
+    flags: u32,
+    capacity: u64,
+    cell_version: u64,
+) -> (crate::wire::Sender, crate::wire::Receiver, UnixStream, u64) {
     use crate::wire::*;
     let stream = UnixStream::connect(socket).unwrap();
     let (sender, mut receiver) = (
@@ -491,7 +506,7 @@ fn raw_opening(
         Receiver::new(stream.try_clone().unwrap()),
     );
     let open = Header::new(OPEN, 1)
-        .with_body(&OpenBody { capacity, version: VERSION, ..Default::default() })
+        .with_body(&OpenBody { capacity, cell_version, version: VERSION, ..Default::default() })
         .with_flags(flags);
     let mut payload = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
     payload.push(0);
@@ -1066,11 +1081,21 @@ fn named_reader_survives_drop_and_collection() {
             assert!(refused.is_err());
             served.join().unwrap();
         }
+        let foreign_root = root.join("foreign");
+        std::fs::create_dir_all(&foreign_root).unwrap();
+        let foreign_grant = crate::server::Tenant::new(99, foreign_root).unwrap();
+        let (foreign_refused, served_foreign) = open(foreign_grant, Opening::DiskVersion(version));
+        assert_eq!(
+            foreign_refused.err().expect("foreign open must fail").errno(),
+            Some(Errno::EACCES)
+        );
+        served_foreign.join().unwrap();
+
         let (a, served_a) = open(scoped.clone(), Opening::DiskVersion(version));
         let (b, served_b) = open(default_tenant().unwrap(), Opening::DiskVersion(version));
         let (a, b) = (a.unwrap(), b.unwrap());
         #[cfg(target_os = "linux")]
-        let window = {
+        let (window, ro_base) = {
             use std::os::fd::AsFd;
             let window = scoped.memory_windows().test_disk("disk", 1 << 24);
             let listener = UnixListener::bind(root.join("guest")).unwrap();
@@ -1092,7 +1117,13 @@ fn named_reader_survives_drop_and_collection() {
             assert_eq!(error.errno(), Some(Errno::ENOTSUP));
             // SAFETY: this releases the entire unused mapping above.
             assert_eq!(unsafe { libc::munmap(base.as_ptr().cast(), page_size() as usize) }, 0);
-            window
+
+            // Grant socket (`b`) without a guest stream attaches a read-only DAX window
+            // (`copying = false`) over the shared `VersionReader` arena (cladefs-gofer path).
+            let ro_base = memory(1);
+            // SAFETY: the anonymous mapping belongs to the test and outlives `b`.
+            unsafe { b.create_dax_window_in_host_memory(ro_base, page_size(), None, 0) }.unwrap();
+            (window, ro_base)
         };
         assert_eq!(a.commit(None), Err(Errno::EROFS));
         assert_eq!(write(&b, extent, 0, &data), Err(Errno::EROFS));
@@ -1118,10 +1149,20 @@ fn named_reader_survives_drop_and_collection() {
         drop(reader);
         assert!(weak.upgrade().is_some(), "second VM still owns the shared reader");
         assert_eq!(read(&b, extent, 0, BLOCK).unwrap(), data);
+        #[cfg(target_os = "linux")]
+        {
+            b.map(extent, 0, BLOCK as u64, 0).unwrap();
+            // SAFETY: `ro_base` is a valid page-sized mapping filled by `b.map` above.
+            let mapped = unsafe { std::slice::from_raw_parts(ro_base.as_ptr(), BLOCK) };
+            assert_eq!(mapped, data.as_slice());
+        }
         weak.upgrade().unwrap().retire();
         assert_eq!(read(&b, extent, 0, BLOCK), Err(Errno::ESTALE));
         drop(b);
         served_b.join().unwrap();
+        #[cfg(target_os = "linux")]
+        // SAFETY: `b` has dropped, releasing the DAX window mapping.
+        assert_eq!(unsafe { libc::munmap(ro_base.as_ptr().cast(), page_size() as usize) }, 0);
         assert!(weak.upgrade().is_none());
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while !bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty() {
@@ -1488,15 +1529,7 @@ fn drain_ends_a_forks_wait_for_its_parents_take_mid_way() {
     let taking = bucket_cell::head::Taking {
         holder: 0x1848_2dead,
         token,
-        kind: None,
-        keys: None,
-        for_promotion: false,
-        wal: None,
-        force_drop_wal: false,
-        require_wal: None,
-        level: None,
-        ordered_recovery_epochs: Vec::new(),
-        require_ordered_lineage: false,
+        ..bucket_cell::head::Taking::default()
     };
     control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
     let parent = control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap();

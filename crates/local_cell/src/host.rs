@@ -259,13 +259,6 @@ pub struct Host {
     /// cladefs: what its cells' closed openings left, their takings, which their next openings
     /// here go on from.
     pub(crate) takings: crate::takings::Takings,
-    /// Set to `true` when `cladefsd` begins a `DrainMode::Wal` shutdown (board 17273): closing
-    /// uploaders stop immediately without waiting for object storage or detaching `Record::wal`.
-    pub(crate) wal_drain: tokio::sync::watch::Sender<bool>,
-    /// Records any final local durability barrier failure (`flush`/`close` `ENOSPC`/`EIO`) during
-    /// `DrainMode::Wal` shutdown so the daemon never reports a clean drain after losing dirty
-    /// writes (High #12).
-    wal_drain_failure: Mutex<Option<String>>,
     /// Host-wide upload lag-wait, segment framing, and commit-seal copy vs. new metrics (board 17254).
     pub(crate) upload_metrics: UploadHostMetrics,
 }
@@ -293,8 +286,6 @@ impl Host {
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
-            wal_drain: tokio::sync::watch::channel(false).0,
-            wal_drain_failure: Mutex::new(None),
             upload_metrics: UploadHostMetrics::default(),
         })
     }
@@ -305,41 +296,6 @@ impl Host {
         // Outside the simulation: single default host context for standalone CLIs and tests.
         static PROCESS: OnceLock<Arc<Host>> = OnceLock::new();
         PROCESS.get_or_init(|| Self::with_bucket(Arc::clone(bucket_cell::Host::process())))
-    }
-
-    /// Signals whether this host is executing a `DrainMode::Wal` shutdown (board 17273), waking
-    /// active uploaders so closing cells exit cleanly without waiting for object storage.
-    ///
-    /// Preserves any previously recorded `wal_drain_failure` across repeated drain attempts so a
-    /// failed final durability flush is never forgotten on retry (M-lossy durability failure).
-    pub fn set_wal_drain(&self, draining: bool) {
-        self.wal_drain.send_replace(draining);
-    }
-
-    /// Records a final local durability failure (`ENOSPC`/`EIO`) encountered during `DrainMode::Wal`
-    /// shutdown so `drain_daemon` reports an error rather than false success (High #12).
-    pub fn record_wal_drain_failure(&self, detail: String) {
-        let mut slot =
-            self.wal_drain_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = Some(detail);
-        }
-    }
-
-    /// Returns the first local durability failure recorded during `DrainMode::Wal` shutdown, if
-    /// any.
-    pub fn wal_drain_failure(&self) -> Option<String> {
-        self.wal_drain_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
-    }
-
-    /// Whether this host is currently in a `DrainMode::Wal` shutdown (board 17273).
-    pub fn wal_draining(&self) -> bool {
-        *self.wal_drain.borrow()
-    }
-
-    /// Subscribes to `DrainMode::Wal` shutdown transitions on this host (board 17273).
-    pub(crate) fn wal_drain_rx(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.wal_drain.subscribe()
     }
 
     /// The underlying `bucket_cell::Host`.
@@ -1187,7 +1143,8 @@ async fn delete_host_inner(
     use crate::upload::blocking;
     // A `stat` of its description that fails is no deletion part way: the cell's bucket side
     // would be left for good (board 14795).
-    let described = blocking(|| host_fs::exists(path.join(DESCRIPTION)))
+    let described = host_fs::aio::exists(path.join(DESCRIPTION))
+        .await
         .with_context(|| format!("a stat of {}'s description", path.display()))?;
     if !described {
         if !remove_if_undescribed {
@@ -1232,6 +1189,8 @@ async fn delete_host_inner(
                 flock_exclusive_nb(fd.as_raw_fd())?;
                 let (dev, ino, _) = fstat_dev_ino_nlink(fd.as_raw_fd())?;
                 let id = (dev, ino);
+                // sync host_fs: non-madsim fd-bound flock+fstat+lstat check before taking directory
+                // claim.
                 match host_fs::symlink_metadata(path) {
                     Ok(meta) if (meta.dev(), meta.ino()) == id => {}
                     Ok(_) => return Err(io_ebusy("directory was replaced before locking").into()),
@@ -1249,17 +1208,15 @@ async fn delete_host_inner(
     #[cfg(not(all(unix, not(madsim))))]
     let id = {
         use host_fs::MetadataExt as _;
-        let Some(id) = blocking(|| -> Result<Option<(u64, u64)>, Error> {
-            match host_fs::symlink_metadata(path) {
-                Ok(meta) => {
-                    let id = (meta.dev(), meta.ino());
-                    host.dirs.take_id(id);
-                    Ok(Some(id))
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(err.into()),
+        let Some(id) = (match host_fs::aio::symlink_metadata(path).await {
+            Ok(meta) => {
+                let id = (meta.dev(), meta.ino());
+                host.dirs.take_id(id);
+                Ok(Some(id))
             }
-        })?
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        } as Result<Option<(u64, u64)>, Error>)?
         else {
             return Ok(false);
         };
@@ -1340,19 +1297,24 @@ async fn delete_host_inner(
     };
 
     before(live_meta).await?;
-    blocking(|| -> Result<(), Error> {
+    {
         use host_fs::MetadataExt as _;
         failpoint!("delete::cell");
         // Verify `path` still names the exact claimed `(dev, ino)` immediately before removal so a
         // replacement directory at `path` can never be deleted (hotbed review 407 #2488).
-        match host_fs::symlink_metadata(path) {
+        match host_fs::aio::symlink_metadata(path).await {
             Ok(meta) if (meta.dev(), meta.ino()) == id => {}
             Ok(_) => return Err(io_ebusy("directory at path was replaced").into()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                drop(guard);
+                #[cfg(all(unix, not(madsim)))]
+                drop(fd);
+                return Ok(true);
+            }
             Err(err) => return Err(err.into()),
         }
-        remove_cell_dir_on(host, path)
-    })?;
+        host_fs::blocking_async(|| remove_cell_dir_on(host, path)).await?;
+    }
     drop(guard);
     #[cfg(all(unix, not(madsim)))]
     drop(fd);

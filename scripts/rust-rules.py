@@ -397,32 +397,10 @@ ASYNC_HOST_FS_ALLOWED_IMPORTS = frozenset({
 # — including any newly added file — is denied synchronous `host_fs` by default. Never add files
 # here (guarded by `scripts/test-weakening.py`); remove entries as each legacy file migrates.
 SYNC_HOST_FS_LEGACY_FILES = (
-    "/bucket_cell/src/direct.rs",
-    "/bucket_cell/src/gcs/mod.rs",
-    "/bucket_cell/src/gcs/write.rs",
-    "/bucket_cell/src/host_disk.rs",
-    "/bucket_cell/src/local.rs",
-    "/bucket_cell/src/object_bucket.rs",
-    "/cladefs_config/src/lib.rs",
-    "/cladefs_core/src/bucket/lifecycle.rs",
-    "/cladefs_core/src/cell_dir.rs",
-    "/cladefs_core/src/host_cell.rs",
-    "/cladefs_core/src/open_cell/opening.rs",
-    "/cladefs_fs/src/import.rs",
-    "/cladefs_fs/src/import/disk.rs",
-    "/cladefs_wire/src/memory_cell.rs",
-    "/cladefsd/src/boot.rs",
-    "/cladefsd/src/daemon.rs",
-    "/cladefsd/src/disks.rs",
-    "/cladefsd/src/run.rs",
-    "/cladefsd/src/server.rs",
-    "/cladefsd/src/telemetry.rs",
     "/local_cell/src/deferral.rs",
     "/local_cell/src/dir.rs",
     "/local_cell/src/footprint.rs",
     "/local_cell/src/host.rs",
-    "/local_cell/src/pages.rs",
-    "/local_cell/src/pool.rs",
 )
 
 
@@ -902,7 +880,8 @@ def unseeded_rand(path, text):
 
 
 MADSIM_TEMPFILE = re.compile(r"\btempfile::")
-MADSIM_TEMPFILE_OK = ("outside the simulation", "not(madsim)")
+UNBIASED_SELECT = re.compile(r"\b(?:(tokio|futures|futures_util)::)?select!")
+MADSIM_OK = ("outside the simulation", "not(madsim)")
 # Exclude unit/shuttle/loom test cfgs, while keeping `#[cfg(madsim)]` and `feature = "testing"`
 # code scanned because `madsim_test` links `*_testing` / `feature = "testing"` helpers.
 NON_MADSIM_TESTS = ("test", 'feature="shuttle"', 'feature="loom"')
@@ -911,12 +890,9 @@ MADSIM_TEST_SRCS = re.compile(
 )
 
 
-def madsim_tempfile(path, text):
-    """`tempfile` seeds `fastrand` from `Instant::now()` (simulated `0ns` under madsim) and
-    `ThreadId`, so concurrent madsim processes collide in `TMPDIR` and trigger `tempfile`'s
-    `getrandom::u64()` re-seed — which madsim interposes onto `GlobalRng`, breaking
-    `MADSIM_TEST_CHECK_DETERMINISM=1` (board 14617). Forbid `tempfile::` in madsim tests and in
-    non-test, `#[cfg(madsim)]`, and `feature = "testing"` code of simulated crates."""
+def _madsim_scanned(path, text):
+    """Lines of `path` that run under madsim (simulated crates' non-unit-test code plus madsim
+    tests), yielding `(number, code, lines)` with `//` comments stripped from `code`."""
     posix = path.as_posix()
     in_madsim_test = bool(MADSIM_TEST_SRCS.search(posix))
     crate = re.search(r"crates/([^/]+)/src/", posix)
@@ -934,8 +910,59 @@ def madsim_tempfile(path, text):
     lines = text.splitlines()
     scan = enumerate(lines, 1) if in_madsim_test else outside_tests(lines, NON_MADSIM_TESTS)
     for number, line in scan:
-        code = line.split("//", 1)[0]
-        if not MADSIM_TEMPFILE.search(code) or said_above(lines, number, MADSIM_TEMPFILE_OK):
+        yield number, line.split("//", 1)[0], lines
+
+
+def _select_is_biased(lines, number, after_bang):
+    """Whether a `select!` at 1-based `number`, column `after_bang` (just past `!`) opens a
+    block whose first non-comment token is `biased;`."""
+    opened = False
+    tail = [lines[number - 1][after_bang:]] + lines[number:]
+    for raw in tail:
+        code = re.sub(r"/\*.*?\*/", "", raw.split("//", 1)[0]).strip()
+        if not code:
+            continue
+        if not opened:
+            if code[0] not in "{([":
+                return True
+            opened = True
+            code = code[1:].strip()
+            if not code:
+                continue
+        return bool(re.match(r"biased\s*;", code))
+    return False
+
+
+def unbiased_select(path, text):
+    """Unbiased `tokio::select!` (and `futures::select!`) picks a random starting branch using
+    Tokio/futures' OS-seeded thread-local RNG instead of madsim's `GlobalRng` (board 16572). That
+    perturbs poll order and `madsim`'s `BinaryHeap` timer layout across replays of the same seed,
+    breaking `MADSIM_TEST_CHECK_DETERMINISM=1`. Require `biased;` (or `futures::select_biased!`)
+    in simulated crates and madsim tests, or explain why the call is outside the simulation."""
+    for number, code, lines in _madsim_scanned(path, text):
+        for match in UNBIASED_SELECT.finditer(code):
+            if said_above(lines, number, MADSIM_OK):
+                continue
+            if match.group(1) in ("futures", "futures_util"):
+                yield Match(path, number, "unbiased-select",
+                            f"`{match.group(1)}::select!` draws OS-seeded randomness outside "
+                            "madsim: use `select_biased!` instead (board 16572)")
+                continue
+            if not _select_is_biased(lines, number, match.end()):
+                yield Match(path, number, "unbiased-select",
+                            "unbiased `select!` draws OS-seeded RNG outside madsim, breaking "
+                            "deterministic replay: add `biased;` (or use `select_biased!` for "
+                            "futures), or explain why it is outside the simulation (board 16572)")
+
+
+def madsim_tempfile(path, text):
+    """`tempfile` seeds `fastrand` from `Instant::now()` (simulated `0ns` under madsim) and
+    `ThreadId`, so concurrent madsim processes collide in `TMPDIR` and trigger `tempfile`'s
+    `getrandom::u64()` re-seed — which madsim interposes onto `GlobalRng`, breaking
+    `MADSIM_TEST_CHECK_DETERMINISM=1` (board 14617). Forbid `tempfile::` in madsim tests and in
+    non-test, `#[cfg(madsim)]`, and `feature = "testing"` code of simulated crates."""
+    for number, code, lines in _madsim_scanned(path, text):
+        if not MADSIM_TEMPFILE.search(code) or said_above(lines, number, MADSIM_OK):
             continue
         yield Match(path, number, "madsim-tempfile",
                     "`tempfile::` under madsim collides across concurrent runs and calls "
@@ -996,10 +1023,10 @@ RULES = [
     (process_wide_static, []),
     (unseeded_rand, []),
     (madsim_tempfile, []),
+    (unbiased_select, []),
     (flat_refs_list, [
         "writer-cleanup-flat-lists-refs",
         "collector-stale-pin-relist-flat-lists-refs",
-        "collector-has-references-flat-lists-refs",
         "collector-needing-flat-lists-refs",
     ]),
     (unconfined_spawn, []),

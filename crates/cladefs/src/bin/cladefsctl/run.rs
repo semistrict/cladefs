@@ -152,17 +152,6 @@ impl Command {
                     println!("{cell}");
                 }
             }
-            Self::Fork { src, target_tenant, .. } => {
-                let cell = src;
-                let request = ForkCellRequest {
-                    tenant: cell.tenant,
-                    cell: cell.id,
-                    target_tenant,
-                    ..Default::default()
-                };
-                let made = call!(format!("forking cell {cell}"), fork_cell, request);
-                println!("{}", cladefs::CellId { tenant: made.tenant, id: made.cell });
-            }
             Self::Version { target } => {
                 let cell = target;
                 let request =
@@ -612,7 +601,6 @@ impl Command {
             },
             Self::Mount { .. } => unreachable!("handled above"),
             Self::FormatBucket { .. }
-            | Self::AddBucket { .. }
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
@@ -626,7 +614,6 @@ impl Command {
         matches!(
             self,
             Self::FormatBucket { .. }
-                | Self::AddBucket { .. }
                 | Self::Buckets { .. }
                 | Self::DeclareWalLost { .. }
                 | Self::Formats { .. }
@@ -651,19 +638,6 @@ impl Command {
                 )
                 .map_err(printable);
                 println!("{}", identity.with_context(|| format!("formatting {url}"))?.number);
-            }
-            Self::AddBucket { root, url, details } => {
-                let identity = cladefs::bucket::add_bucket_on(
-                    cladefs::Host::process(),
-                    &root,
-                    &url,
-                    details,
-                    true,
-                )
-                .map_err(printable);
-                let added =
-                    identity.with_context(|| format!("adding {url} to {root}'s buckets"))?;
-                println!("{}", added.number);
             }
             Self::Buckets { url } => {
                 let registry = cladefs::bucket::bucket_registry(&url).map_err(printable);
@@ -798,7 +772,6 @@ impl Command {
             | Self::Take { .. }
             | Self::Place { .. }
             | Self::Sync { .. }
-            | Self::Fork { .. }
             | Self::Version { .. }
             | Self::Versions { .. }
             | Self::DropVersions { .. }
@@ -811,7 +784,6 @@ impl Command {
             Self::Import { .. } | Self::ImportMemory { .. } => "its imports are",
             Self::Stat { .. } => "its cells' stats are",
             Self::FormatBucket { .. }
-            | Self::AddBucket { .. }
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }

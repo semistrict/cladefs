@@ -92,10 +92,6 @@ pub(crate) async fn hold_cell_alone_within(
     Ok(hold)
 }
 
-pub(super) async fn hold_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<AloneHold, Errno> {
-    hold_alone_within(daemon, path, CLOSING_WAIT).await
-}
-
 /// Holds `path` exclusively for a control operation (`DeleteCell`, `DropCell`, `PlaceCell`,
 /// `MakePublic`), waiting up to `wait` for a going connection's close or another daemon operation
 /// to finish (and for any lingering `Open::Closing` directory claim to release) while still
@@ -122,18 +118,6 @@ pub(crate) async fn blocking<T: Send + 'static>(
     })
 }
 
-/// Like [`blocking`], preserving a detailed [`CellError`] reason for control API status messages
-/// (board 14314, review 487 #3072).
-pub(super) async fn blocking_detailed<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, CellError> + Send + 'static,
-) -> Result<T, CellError> {
-    // Convert task failure into an error for the caller below.
-    crate::run::off_the_runtime(work).await.unwrap_or_else(|err| {
-        log::error!("cladefsd: a cell's blocking work: {err}");
-        Err(CellError { errno: Errno::EIO, reason: Some(err.to_string()) })
-    })
-}
-
 /// A cell the daemon works on, and what it lets go of once the cell is closed, if anything,
 /// dropped in that order (TASK-79.34): the daemon's hold of its path is let go only once the
 /// cell, one the daemon opened, is closed, whoever drops it last, a call or a blocking thread
@@ -148,6 +132,7 @@ pub(super) enum Then {
     /// The daemon's hold of its path.
     LetGo { _hold: Hold },
     /// cladefs: what says a cell kept open is closed, to what closes it ([`Kept`]).
+    #[cfg(not(madsim))]
     SayClosed { _closing: futures::channel::oneshot::Sender<std::convert::Infallible> },
 }
 
@@ -228,11 +213,6 @@ impl Here {
     /// `open_cell`, which `hold` holds, if anything does: one open for connections, or opened here.
     pub(super) fn of(daemon: &Arc<Daemon>, open_cell: Arc<OpenCell>, hold: Option<Hold>) -> Self {
         Self { daemon: Arc::clone(daemon), held: Some(Arc::new(HeldCell::new(open_cell, hold))) }
-    }
-
-    /// cladefs: `kept`, a cell kept open for forks ([`keep`]).
-    pub(super) fn kept(daemon: &Arc<Daemon>, kept: Arc<HeldCell>) -> Self {
-        Self { daemon: Arc::clone(daemon), held: Some(kept) }
     }
 
     pub(super) fn held(&self) -> &Arc<HeldCell> {
@@ -319,6 +299,7 @@ impl Here {
 /// kept cell's opening, attaching and closing, a second or more with object storage a region away,
 /// is paid once for them, rather than by each in turn, the last of them waiting for all those
 /// before it.
+#[cfg(not(madsim))]
 pub(super) const LINGER: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Identifies when a parked [`Kept`] `OpenCell` (freshly taken by `CreateCell(cell != 0)` or
@@ -400,6 +381,7 @@ pub(super) fn kept(daemon: &Daemon, key: &Path) -> Option<Arc<HeldCell>> {
 }
 
 /// Last use of this particular open cell at the path.
+#[cfg(not(madsim))]
 pub(super) fn forked(
     daemon: &Daemon,
     key: &Path,
@@ -407,11 +389,6 @@ pub(super) fn forked(
 ) -> Option<std::time::Instant> {
     let is_open = |kept: &mut Kept| std::ptr::eq(Arc::as_ptr(&kept.held), open.as_ptr());
     daemon.table.kept(key, |kept| is_open(kept).then_some(kept.forked)).flatten()
-}
-
-/// Park a live cell for subsequent forks.
-pub(super) fn keep(daemon: &Arc<Daemon>, hold: &Hold, open_cell: OpenCell) -> Arc<HeldCell> {
-    keep_inner(daemon, hold, open_cell, None, false, None)
 }
 
 #[cfg(not(madsim))]
@@ -424,48 +401,7 @@ pub(super) fn keep_with(
     keep_inner(daemon, hold, open_cell, adoptable, false, None)
 }
 
-/// Parks a recovered WAL cell in `daemon.table` for background cold uploading while allowing
-/// immediate foreground adoption or non-blocking displacement (board 17273).
-///
-/// Returns `(weak_handle, displaced_rx)` without keeping a strong `Arc<HeldCell>` on the caller
-/// so `Kept::try_adopt` can unwrap `Arc<HeldCell>` directly. Does not spawn `let_go_when_idle`
-/// because the drainer task owns the upload lifecycle.
-pub(super) fn keep_draining(
-    _daemon: &Arc<Daemon>,
-    hold: &Hold,
-    open_cell: OpenCell,
-    adoptable: Option<AdoptableFor>,
-) -> Result<(Weak<HeldCell>, futures::channel::oneshot::Receiver<()>), OpenCell> {
-    let (displaced_tx, displaced_rx) = futures::channel::oneshot::channel();
-    let (closing, closed) = futures::channel::oneshot::channel();
-    let held = Arc::new(HeldCell {
-        open_cell: Arc::new(open_cell),
-        _then: Some(Then::SayClosed { _closing: closing }),
-    });
-    let weak = Arc::downgrade(&held);
-    let kept = Kept {
-        held,
-        closed,
-        forked: std::time::Instant::now(),
-        adoptable,
-        cut_on_displace: true,
-        displaced: Some(displaced_tx),
-    };
-    match hold.keep(kept) {
-        Ok(()) => Ok((weak, displaced_rx)),
-        Err(kept) => {
-            // `hold.keep` failed (something else open there): extract `OpenCell` back to caller.
-            drop(kept.displaced);
-            let HeldCell { open_cell, _then } = Arc::try_unwrap(kept.held)
-                .unwrap_or_else(|_| unreachable!("sole ref to rejected kept cell"));
-            drop(_then);
-            drop(kept.closed);
-            Err(Arc::try_unwrap(open_cell)
-                .unwrap_or_else(|_| unreachable!("sole ref to rejected open_cell")))
-        }
-    }
-}
-
+#[cfg(not(madsim))]
 pub(super) fn keep_inner(
     daemon: &Arc<Daemon>,
     hold: &Hold,
@@ -490,6 +426,7 @@ pub(super) fn keep_inner(
     };
     match hold.keep(kept) {
         Ok(()) => {
+            #[cfg(not(madsim))]
             if !cut_on_displace {
                 let idle = let_go_when_idle(
                     Arc::downgrade(daemon),
@@ -513,8 +450,8 @@ pub(super) fn keep_inner(
 /// parked by `drain_recovered_wal_cells`, except during a daemon drain, which finishes uploading
 /// before exit (`DrainMode::Bucket`), but for an `Fsync::Wal` cell in a `DrainMode::Wal` drain,
 /// whose head's `Record::wal` fences what it leaves not uploaded (boards 17273, 17370).
-pub(super) fn should_cut_kept(daemon: &Daemon, held: &HeldCell, cut_on_displace: bool) -> bool {
-    cut_on_displace && (!crate::drain::draining(daemon) || held.open_cell.wal_drains())
+pub(super) fn should_cut_kept(daemon: &Daemon, _held: &HeldCell, cut_on_displace: bool) -> bool {
+    cut_on_displace && !crate::drain::draining(daemon)
 }
 
 /// cladefs: closes `kept`, if given, a cell kept open its holder took, and returns once it is
@@ -528,17 +465,6 @@ pub(crate) async fn close_kept(daemon: &Daemon, kept: Option<Kept>) {
     {
         cut();
     }
-    drop(release_held_behind(daemon, held));
-    // Its sender dropped: closed, as said.
-    let _ = closed.await;
-}
-
-/// Closes `kept` without cutting its uploader short (used by `drain_recovered_wal_cells` after
-/// cold uploads have finished so clean close checkpoints and detaches `Record::wal = None`;
-/// board 17273).
-pub(super) async fn close_kept_clean(daemon: &Daemon, kept: Option<Kept>) {
-    let Some(Kept { held, closed, displaced, .. }) = kept else { return };
-    drop(displaced);
     drop(release_held_behind(daemon, held));
     // Its sender dropped: closed, as said.
     let _ = closed.await;
@@ -637,6 +563,7 @@ pub(crate) async fn close_all_kept(daemon: &Arc<Daemon>) {
 /// cladefs: closes `kept`, kept open at `key`, once none has forked it for [`LINGER`], under the
 /// daemon's hold of its path, so that no fork opens it anew as it closes; unless something closed
 /// it before, as a connection's opening it does, which this then leaves to it.
+#[cfg(not(madsim))]
 pub(super) async fn let_go_when_idle(daemon: Weak<Daemon>, key: PathBuf, kept: Weak<HeldCell>) {
     loop {
         let Some(daemon) = daemon.upgrade() else { return };
@@ -657,17 +584,8 @@ pub(super) async fn let_go_when_idle(daemon: Weak<Daemon>, key: PathBuf, kept: W
     }
 }
 
-/// Close only the handle whose fork failed.
-pub(super) async fn let_go_failed(daemon: &Daemon, key: &Path, kept: Weak<HeldCell>) {
-    if forked(daemon, key, &kept).is_none() {
-        return;
-    }
-    let Ok(hold) = hold_to_fork(daemon, key).await else { return };
-    let _cleanup = daemon.cleanup_work.track();
-    close_kept(daemon, take_matching(&hold, &kept, |_| true)).await;
-}
-
 /// Match the handle and test idleness under the table lock.
+#[cfg(not(madsim))]
 pub(super) fn take_matching(
     hold: &Hold,
     open: &Weak<HeldCell>,

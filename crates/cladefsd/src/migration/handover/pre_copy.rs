@@ -62,13 +62,13 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
             Mode::Persistent { .. } => bucket_cell::layout::STORAGE_TRANSFER,
             Mode::Ephemeral { .. } => bucket_cell::layout::STORAGE_EPHEMERAL_HEAD,
         };
-        if b.storage_for(m.cell).await.map_err(failed)? < needed {
+        if b.ratchet().storage() < needed {
             return Err(errno(Errno::ENOTSUP));
         }
         let h = held(&b, m.cell).await?.head;
         let matches = match m.mode {
             Mode::Persistent { source_token, wal, .. } => {
-                h.token == source_token && (h.level == Some(Fsync::Wal)) == wal.is_some()
+                h.token == source_token && h.wal.is_none() && wal.is_none()
             }
             Mode::Ephemeral { source_inc, .. } => {
                 h.end == 0
@@ -279,11 +279,9 @@ pub(crate) async fn pre_copy(
                 let tmp = match scratch(d, m.cell, p.live) {
                     Some(tmp) => tmp,
                     None => {
-                        let tmp = host_fs::blocking_async(|| {
-                            DiskPool::staging_path(&install.disk, m.cell.tenant)
-                        })
-                        .await
-                        .map_err(errno)?;
+                        let tmp = DiskPool::staging_path(&install.disk, m.cell.tenant)
+                            .await
+                            .map_err(errno)?;
                         aio::create_dir(&tmp).await.map_err(failed)?;
                         state.scratch.lock().unwrap().insert(
                             m.cell,

@@ -37,32 +37,8 @@ pub(crate) async fn new_managed_cell(
     tenant: u64,
 ) -> Result<(PathBuf, CellId), Errno> {
     let cell = new_cell(daemon, tenant).await?;
-    let disk = Arc::clone(disk);
-    let path = blocking(move || {
-        drop(crate::disks::DiskPool::ensure_tenant_dir(&disk, cell.tenant)?);
-        Ok(crate::disks::DiskPool::cell_path(&disk, cell))
-    })
-    .await?;
-    Ok((path, cell))
-}
-
-/// cladefs: like [`new_managed_cell`], allocating the child ID from `bucket` (e.g. a live source
-/// cell's own routed bucket, TASK-165.6) and preserving typed [`CellError`] errnos such as
-/// `EACCES`/`ENOTSUP` instead of collapsing them to `EIO` (board 16541, review 897 #5265, #5266).
-pub(super) async fn new_managed_cell_in(
-    bucket: &Arc<bucket_cell::object_bucket::RoutedBucket>,
-    disk: &Arc<crate::disks::ManagedDisk>,
-    tenant: u64,
-) -> Result<(PathBuf, CellId), CellError> {
-    let cell = cladefs_core::host_cell::new_cell(&**bucket, tenant).await.map_err(|err| {
-        error_of(format_args!("allocating a new cell of tenant {tenant}"), err.into())
-    })?;
-    let disk = Arc::clone(disk);
-    let path = blocking_detailed(move || {
-        drop(crate::disks::DiskPool::ensure_tenant_dir(&disk, cell.tenant)?);
-        Ok(crate::disks::DiskPool::cell_path(&disk, cell))
-    })
-    .await?;
+    drop(crate::disks::DiskPool::ensure_tenant_dir(disk, cell.tenant).await?);
+    let path = crate::disks::DiskPool::cell_path(disk, cell);
     Ok((path, cell))
 }
 
@@ -79,8 +55,7 @@ pub(crate) async fn find_managed_cell(
     pool: &Arc<crate::disks::DiskPool>,
     cell: CellId,
 ) -> Result<Option<PathBuf>, Errno> {
-    let pool = Arc::clone(pool);
-    blocking(move || pool.find_cell(cell)).await
+    pool.find_cell(cell).await
 }
 
 #[cfg(madsim)]
@@ -285,12 +260,12 @@ pub(super) async fn attached<T>(
 /// How `daemon`'s cell at `path` keeps itself in its bucket for a brand-new import/staging path.
 pub(super) fn keeping_for(
     daemon: &Daemon,
-    path: &Path,
+    _path: &Path,
 ) -> Result<local_cell::upload::Options, Errno> {
     let token = daemon_token_on(daemon)?;
     let (cache, interval) = (part_cache(daemon)?, upload_interval_on(daemon));
     let held = Some(crate::memory::held_parts_on(daemon).clone());
-    let volume = daemon.wal_for_path(path).cloned();
+    let peer_wal = daemon.peer_wal_client();
     Ok(local_cell::upload::Options {
         cache,
         held,
@@ -299,8 +274,7 @@ pub(super) fn keeping_for(
         interval,
         upload_closed: upload_closed(),
         inline_cleanup: daemon.inline_cleanup(),
-        volume,
-        wal_detach_idle: daemon.wal_detach_idle(),
+        peer_wal,
         ..Default::default()
     })
 }

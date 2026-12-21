@@ -30,8 +30,11 @@ impl Control {
         let GrantRequest { tenant, uid, gid } = request.into_inner();
         let pool = Arc::clone(self.disk_pool()?);
         let grants = self.grants.clone();
+        let all_dirs = match pool.ensure_tenant_dirs(tenant).await {
+            Ok(dirs) => dirs,
+            Err(errno) => return reply(Err(errno)),
+        };
         let granted = cells::blocking(move || {
-            let all_dirs = pool.ensure_tenant_dirs(tenant)?;
             let socket = grants.grant_many(tenant, &all_dirs, (uid, gid))?;
             let socket = socket.into_os_string().into_string().map_err(|_| Errno::EINVAL)?;
             Ok(GrantResponse { socket })
@@ -129,7 +132,10 @@ impl Control {
             Ok(resolved) => resolved,
             Err(errno) => return reply(Err(errno)),
         };
-        reply(crate::peers::set_local_on(&self.daemon, resolved).map(|()| SetPeersResponse {}))
+        reply(
+            crate::peers::set_local_with_zones_on(&self.daemon, resolved)
+                .map(|()| SetPeersResponse {}),
+        )
     }
 
     pub(super) async fn set_peers_rpc(
@@ -146,9 +152,11 @@ impl Control {
             };
         if !publish_events {
             return reply(
-                crate::peers::set_local_on(&self.daemon, resolved).map(|()| SetPeersResponse {}),
+                crate::peers::set_local_with_zones_on(&self.daemon, resolved)
+                    .map(|()| SetPeersResponse {}),
             );
         }
+        let resolved: Vec<String> = resolved.into_iter().map(|(addr, _)| addr).collect();
         // Refuse legacy flat `SetPeers` on a daemon already switched to scoped governance before
         // touching the bucket-global `events` log (review 517 finding 3315).
         if crate::peers::is_scoped_governed(&self.daemon) {
@@ -160,23 +168,21 @@ impl Control {
         // daemons, publish `PeersUpdated` so other unscoped daemons sharing the bucket converge
         // without fan-out, then apply locally.
         let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-        let authority = cladefs_core::caller::until_gone(
-            bucket_cell::events::resolve_authority_writable(&bucket),
-        )
-        .await
-        .ok_or_else(|| status(Errno::ECONNABORTED))?;
-        let published = match authority {
-            Ok((auth, number)) => bucket_cell::events::publish(
-                &*auth,
+        let published = cladefs_core::caller::until_gone(async {
+            bucket_cell::gates::check_writable_or_reread(&*bucket).await?;
+            let number = bucket_cell::events::bucket_number(&*bucket).await?;
+            let log = bucket_cell::events::publish(
+                &*bucket,
                 bucket_cell::events::Publish::PeersUpdated {
                     bucket: number,
                     addresses: resolved.clone(),
                 },
             )
-            .await
-            .map(|log| (number, log)),
-            Err(err) => Err(err),
-        };
+            .await?;
+            Ok::<_, bucket_cell::Error>((number, log))
+        })
+        .await
+        .ok_or_else(|| status(Errno::ECONNABORTED))?;
         let (number, log) = match published {
             Ok(published) => published,
             Err(err) => {
