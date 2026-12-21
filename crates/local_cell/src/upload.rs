@@ -1718,6 +1718,33 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
     }
 
+    /// Runs the uploader of the cell `recovering` recovered, opening it first: returns once it
+    /// stopped, its keeper too, if it has one, so that nothing of it holds the cell open
+    /// (TASK-701).
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(crate) async fn run(
+        self: &Arc<Self>,
+        recovering: Recovering<D>,
+        options: crate::Options,
+        bucket: Arc<B>,
+        holder: u64,
+        started: futures::channel::oneshot::Sender<Result<Arc<LocalCell<D>>, Failure>>,
+        initial_head: Option<head::Read>,
+    ) {
+        let first = First::Read(initial_head);
+        self.run_cancellable(
+            recovering,
+            options,
+            bucket,
+            holder,
+            started,
+            first,
+            Cancel::none(),
+            None,
+        )
+        .await;
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_cancellable(
         self: &Arc<Self>,
@@ -2551,7 +2578,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 wal_lost,
             )?;
             if let Some(required_peer) = &self.options.require_wal_peer
-                && found.wal_peer.as_ref() != Some(required_peer)
+                && (found.wal_peer.as_ref() != Some(required_peer)
+                    || found.epoch != required_peer.epoch
+                    || found.transfer.is_some())
             {
                 return Err(Failure::from(bucket_cell::Error::Fenced));
             }

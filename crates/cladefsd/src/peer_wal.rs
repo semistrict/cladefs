@@ -895,6 +895,12 @@ async fn drain_one_orphan(
         let _ = store.drop_replica(cell, store.incarnation(), writer_epoch).await;
         return;
     }
+    if head.epoch != self_peer.epoch || head.transfer.is_some() {
+        // A replacement writer or handover already took or is taking `<C>head` while preserving
+        // `wal_peer` until it finishes recovering/uploading the tail. Never fence it, and keep our
+        // local replica intact until `<C>head.wal_peer` is cleared.
+        return;
+    }
     // Re-check disconnect right before taking `<C>head` so a writer that reconnected while we read
     // the bucket is never fenced (review #1540 #6489).
     if bucket_cell::buggify!(0.25) {
