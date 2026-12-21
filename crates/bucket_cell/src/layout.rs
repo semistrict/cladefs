@@ -729,7 +729,7 @@ impl Record {
             transfer: head.transfer.clone(),
             ephemeral_owner: head.ephemeral_owner,
             wal_peer: head.wal_peer.clone(),
-            unknown: head.unknown.record().with_wal_peer_if(head.wal_peer.is_some()),
+            unknown: head.unknown.record().pruned_for(head.made, head.wal_peer.as_ref()),
         }
     }
 
@@ -738,7 +738,7 @@ impl Record {
     }
 
     pub(crate) fn has_unknown(&self) -> bool {
-        self.unknown.has_for(self.wal_peer.is_some())
+        self.unknown.has_for(self.made, self.wal_peer.as_ref())
             || self.keks.iter().any(|k| !k.unknown.is_empty())
             || self.deks.iter().any(|d| !d.unknown.is_empty())
             || self.inherited.iter().any(|i| !i.unknown.is_empty() || !i.dek.unknown.is_empty())
@@ -1029,12 +1029,16 @@ impl EpochState {
             versions: head.versions.clone(),
             dropped: head.dropped.clone(),
             fast_wal: head.fast_wal.clone(),
-            unknown: head.unknown.state(),
+            unknown: head.unknown.state().pruned_for(
+                head.checkpoint,
+                &head.versions,
+                head.fast_wal.as_ref(),
+            ),
         }
     }
 
     pub(crate) fn has_unknown(&self) -> bool {
-        !self.unknown.is_empty()
+        self.unknown.has_for(self.checkpoint, &self.versions, self.fast_wal.as_ref())
     }
 
     /// The runs it names, those of `epoch`'s among them: every segment of `0..end`.
@@ -1356,6 +1360,17 @@ impl Head {
     /// cladefs: the version of ID `id` it names, if it does.
     pub fn version(&self, id: u64) -> Option<&Version> {
         self.versions.iter().find(|version| version.id == id)
+    }
+
+    /// Drops any nested sub-message wire leftovers whose owning field was cleared or replaced.
+    pub(crate) fn prune_unknown(&mut self) {
+        self.unknown.prune_for(
+            self.made,
+            self.wal_peer.as_ref(),
+            self.checkpoint,
+            &self.versions,
+            self.fast_wal.as_ref(),
+        );
     }
 
     /// cladefs: the head naming none of the versions `ids` names.
@@ -1782,8 +1797,8 @@ mod size_guards {
     /// - `layout::Record`: 656 B on main -> <= 672 B (+16 B)
     /// - `layout::EpochState`: 248 B on main -> <= 264 B (+16 B; actual 256 B)
     /// - `head::Held`: 992 B on main -> <= 1008 B (+16 B)
-    /// - `recovery::State`: 200 B on main -> <= 216 B (+16 B; actual 208 B)
-    /// - `passed::CollectorLease`: 112 B on main -> <= 128 B (+16 B; actual 120 B)
+    /// - `recovery::State`: 200 B on main -> <= 216 B (+16 B)
+    /// - `passed::CollectorLease`: 112 B on main -> <= 128 B (+16 B)
     /// - `identity::Registry`: 40 B on main -> <= 56 B (+16 B; actual 48 B)
     #[test]
     fn core_layout_types_stay_within_size_bounds() {

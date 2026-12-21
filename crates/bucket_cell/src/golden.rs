@@ -428,11 +428,8 @@ fn collector_lease() -> CollectorLease {
         holder: 0x42,
         until: 1_700_000_060_000,
         ended: 1_700_000_000_000,
-        passed: Some(Passed {
-            listing: Some([0xaa; 32]),
-            usage: Usage { measured: 1_700_000_000_000, kinds },
-        }),
-        unknown: layout::v45::CollectorLeaseLeftovers::new(),
+        passed: Some(Passed::new(Some([0xaa; 32]), Usage { measured: 1_700_000_000_000, kinds })),
+        unknown: extent_frame::UnknownFields::new(),
     }
 }
 
@@ -514,13 +511,13 @@ fn checkpoint_table_footer() -> TableFooter {
     state.through = Some(9);
     state.spent = spent;
     state.capacity = Some(2 << 30);
-    state.begun = Some(Begun {
-        commit: layout::tag(4, 13),
-        runs: vec![(
+    state.begun = Some(Begun::new(
+        layout::tag(4, 13),
+        vec![(
             ExtentId::new(CELL.id, 14),
             Location { key: layout::flat::segment(CELL, 9, 4).into(), offset: 4096, len: 8192 },
         )],
-    });
+    ));
     TableFooter {
         rest: checkpoint::encode_state_as(&state, FORMAT.current).expect("checkpoint state"),
         keys: vec![
@@ -732,7 +729,7 @@ impl formats::golden::Family for BucketLayout {
                             push_empty_list(&mut out, indent, "table_appendix_unknown");
                             push_empty_list(&mut out, indent, "appendix_unknown");
                         }
-                        "CollectorLease" | "Registry" | "TableFooter" => {
+                        "Passed" | "Registry" | "TableFooter" => {
                             push_empty_list(&mut out, indent, "unknown");
                         }
                         _ => {
@@ -750,8 +747,8 @@ impl formats::golden::Family for BucketLayout {
                     let (_, name) = structs.pop().unwrap();
                     let field_indent = format!("{indent}    ");
                     match name {
-                        "WalPeer" | "FastWal" | "Passed" | "Details" | "Entry" | "Continued"
-                        | "Block" | "Appendix" | "Begun" => {
+                        "WalPeer" | "FastWal" | "Details" | "Entry" | "Continued" | "Block"
+                        | "Appendix" => {
                             push_empty_list(&mut out, &field_indent, "unknown");
                         }
                         "ActiveWal" => {
@@ -1415,18 +1412,14 @@ fn v44_objects_convert_and_storage_gate_controls_v45_writes() {
     let rbytes = reg.encode_bytes().unwrap();
     assert_eq!(identity::parse_registry(&rbytes).unwrap().unknown.registry_fields(), Some(&extra));
 
-    let mut lease = CollectorLease {
-        format: 44,
-        unknown: layout::v45::CollectorLeaseLeftovers::new().with_lease(extra.clone()),
-        ..collector_lease()
-    };
+    let mut lease = CollectorLease { format: 44, unknown: extra_uf.clone(), ..collector_lease() };
     assert!(matches!(
         lease.encode_bytes(),
         Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
     ));
     lease.format = 45;
     let lbytes = lease.encode_bytes().unwrap();
-    assert_eq!(CollectorLease::decode(CELL, &lbytes).unwrap().unknown.lease_fields(), Some(&extra));
+    assert_eq!(CollectorLease::decode(CELL, &lbytes).unwrap().unknown, extra_uf);
 
     let mut reference = Reference { format: 44, unknown: extra_uf.clone(), ..Reference::of(0x77) };
     assert!(matches!(
@@ -1502,29 +1495,35 @@ fn unknown_fields_survive_rewrite_and_copy() {
 
     // 1. Record + all nested sub-messages + EpochState + all nested sub-messages survive
     //    Head::joined -> mutate -> re-encode.
+    let origin = Origin { parent: PARENT, at: 11, epoch: 2 };
+    let peer = head_peer_wal().wal_peer.unwrap();
+    let fast_wal = head_keyed_shared_fast_wal().fast_wal.unwrap();
+    let active_wal = fast_wal.active.as_ref().unwrap();
+    let shared_wal = active_wal.shared.as_ref().unwrap();
+    let shared_key = shared_wal.key.as_ref().unwrap();
     let mut head = Head {
         paths: Paths::NEW,
         opened: Some(1),
-        made: Made::Forking { origin: Origin { parent: PARENT, at: 11, epoch: 2 }, version: 0xcd },
+        made: Made::Forking { origin, version: 0xcd },
         origin_paths: Some(Paths::NEW),
-        wal_peer: head_peer_wal().wal_peer,
-        fast_wal: head_keyed_shared_fast_wal().fast_wal,
+        wal_peer: Some(peer.clone()),
+        fast_wal: Some(fast_wal.clone()),
         ..head_root()
     };
     let rec_leftovers = layout::RecordLeftovers::new()
         .with_record(u_rec.clone())
         .with_made(u_made.clone())
-        .with_made_variant(u_made_var.clone())
-        .with_origin(u_origin.clone())
-        .with_wal_peer(u_peer.clone());
+        .with_made_variant(head.made, u_made_var.clone())
+        .with_origin(origin, u_origin.clone())
+        .with_wal_peer(peer, u_peer.clone());
     let state_leftovers = layout::EpochStateLeftovers::new()
         .with_state(u_state.clone())
-        .with_checkpoint(u_ckpt_ref.clone())
+        .with_checkpoint(head.checkpoint.unwrap(), u_ckpt_ref.clone())
         .with_version(head.versions[0].id, u_ver.clone())
-        .with_fast_wal(u_fast_wal.clone())
-        .with_active_wal(u_active_wal.clone())
-        .with_shared_wal(u_shared_wal.clone())
-        .with_shared_wal_key(u_shared_key.clone());
+        .with_fast_wal(fast_wal.fsync, u_fast_wal.clone())
+        .with_active_wal(active_wal.epoch, active_wal.bucket.clone(), u_active_wal.clone())
+        .with_shared_wal(shared_wal, u_shared_wal.clone())
+        .with_shared_wal_key(shared_key, u_shared_key.clone());
     head.unknown = layout::HeadLeftovers::from_parts(rec_leftovers, state_leftovers);
     head.keks[0].unknown = extent_frame::UnknownFields::from_list(u_kek.clone());
     head.deks[0].unknown = extent_frame::UnknownFields::from_list(u_dek.clone());
@@ -1555,20 +1554,32 @@ fn unknown_fields_survive_rewrite_and_copy() {
     let dec_state2 = EpochState::decode(CELL, joined.epoch, 3, &state_bytes2).unwrap();
     assert_eq!(dec_rec2.unknown.record_fields(), Some(&u_rec));
     assert_eq!(dec_rec2.unknown.made_fields(), Some(&u_made));
-    assert_eq!(dec_rec2.unknown.made_variant_fields(), Some(&u_made_var));
-    assert_eq!(dec_rec2.unknown.origin_fields(), Some(&u_origin));
-    assert_eq!(dec_rec2.unknown.wal_peer_fields(), Some(&u_peer));
+    assert_eq!(dec_rec2.unknown.made_variant_fields_for(dec_rec2.made), Some(&u_made_var));
+    assert_eq!(dec_rec2.unknown.origin_fields_for(dec_rec2.made), Some(&u_origin));
+    assert_eq!(dec_rec2.unknown.wal_peer_fields_for(dec_rec2.wal_peer.as_ref()), Some(&u_peer));
     assert_eq!(dec_rec2.keks[0].unknown.as_list(), Some(&u_kek));
     assert_eq!(dec_rec2.deks[0].unknown.as_list(), Some(&u_dek));
     assert_eq!(dec_rec2.inherited[0].unknown.as_list(), Some(&u_inh));
     assert_eq!(dec_rec2.inherited[0].dek.unknown.as_list(), Some(&u_inh_dek));
     assert_eq!(dec_state2.unknown.state_fields(), Some(&u_state));
-    assert_eq!(dec_state2.unknown.checkpoint_fields(), Some(&u_ckpt_ref));
+    assert_eq!(dec_state2.unknown.checkpoint_fields_for(dec_state2.checkpoint), Some(&u_ckpt_ref));
     assert_eq!(dec_state2.unknown.version_fields(head.versions[0].id), Some(&u_ver));
-    assert_eq!(dec_state2.unknown.fast_wal_fields(), Some(&u_fast_wal));
-    assert_eq!(dec_state2.unknown.active_wal_fields(), Some(&u_active_wal));
-    assert_eq!(dec_state2.unknown.shared_wal_fields(), Some(&u_shared_wal));
-    assert_eq!(dec_state2.unknown.shared_wal_key_fields(), Some(&u_shared_key));
+    assert_eq!(
+        dec_state2.unknown.fast_wal_fields_for(dec_state2.fast_wal.as_ref()),
+        Some(&u_fast_wal)
+    );
+    assert_eq!(
+        dec_state2.unknown.active_wal_fields_for(dec_state2.fast_wal.as_ref()),
+        Some(&u_active_wal)
+    );
+    assert_eq!(
+        dec_state2.unknown.shared_wal_fields_for(dec_state2.fast_wal.as_ref()),
+        Some(&u_shared_wal)
+    );
+    assert_eq!(
+        dec_state2.unknown.shared_wal_key_fields_for(dec_state2.fast_wal.as_ref()),
+        Some(&u_shared_key)
+    );
 
     // 2. CollectorLease + Passed + Usage + KindSum survive bucket rewrite.
     futures::executor::block_on(async {
@@ -1576,8 +1587,8 @@ fn unknown_fields_survive_rewrite_and_copy() {
         crate::gates::ensure_formatted(&bucket).await.unwrap();
         let mut lease = collector_lease();
         let first_kind = lease.passed.as_ref().unwrap().usage.kinds.keys().next().unwrap().clone();
-        lease.unknown = layout::v45::CollectorLeaseLeftovers::new()
-            .with_lease(u_lease.clone())
+        lease.unknown = extent_frame::UnknownFields::from_list(u_lease.clone());
+        lease.passed.as_mut().unwrap().unknown = layout::v45::PassedLeftovers::new()
             .with_passed(u_passed.clone())
             .with_usage(u_usage.clone())
             .with_usage_kind(first_kind.clone(), u_kind_sum.clone());
@@ -1595,10 +1606,11 @@ fn unknown_fields_survive_rewrite_and_copy() {
             .unwrap();
         let raw_reread = crate::bucket::get(&bucket, &lease_key).await.unwrap().unwrap();
         let reread = CollectorLease::decode(CELL, &raw_reread.bytes).unwrap();
-        assert_eq!(reread.unknown.lease_fields(), Some(&u_lease));
-        assert_eq!(reread.unknown.passed_fields(), Some(&u_passed));
-        assert_eq!(reread.unknown.usage_fields(), Some(&u_usage));
-        assert_eq!(reread.unknown.usage_kind_fields(&first_kind), Some(&u_kind_sum));
+        assert_eq!(reread.unknown.as_list(), Some(&u_lease));
+        let reread_passed = reread.passed.as_ref().unwrap();
+        assert_eq!(reread_passed.unknown.passed_fields(), Some(&u_passed));
+        assert_eq!(reread_passed.unknown.usage_fields(), Some(&u_usage));
+        assert_eq!(reread_passed.unknown.usage_kind_fields(&first_kind), Some(&u_kind_sum));
 
         // 3. Registry + Entry + Details survive `identity::record_master_key`.
         let mut reg = registry_obj();
@@ -1696,20 +1708,23 @@ fn unknown_fields_survive_rewrite_and_copy() {
     cp_state.next_sequence = 42;
     cp_state.unknown = layout::v45::StateLeftovers::new()
         .with_state(u_cp_state.clone())
-        .with_begun(u_begun.clone())
         .with_table_footer(
             table::TableFooterLeftovers::new()
                 .with_footer(u_cp_footer.clone())
                 .with_appendix(u_cp_table_app.clone()),
         )
         .with_appendix(u_cp_app.clone());
-    cp_state.begun = Some(Begun { commit: layout::tag(4, 13), runs: Vec::new() });
+    cp_state.begun = Some(Begun {
+        commit: layout::tag(4, 13),
+        runs: Vec::new(),
+        unknown: extent_frame::UnknownFields::from_list(u_begun.clone()),
+    });
     assert!(checkpoint::encode_kept_as(&cp_state, (&dek, key_id), 44).is_err());
     let (cp_bytes, _) =
         checkpoint::encode_kept_as(&cp_state, (&dek, key_id), FORMAT.current).unwrap();
     let (mut dec_cp, _) = checkpoint::decode_under_with_key(&cp_bytes, &keys, Paths::NEW).unwrap();
     assert_eq!(dec_cp.unknown.state_fields(), Some(&u_cp_state));
-    assert_eq!(dec_cp.unknown.begun_fields(), Some(&u_begun));
+    assert_eq!(dec_cp.begun.as_ref().unwrap().unknown.as_list(), Some(&u_begun));
     assert_eq!(dec_cp.unknown.table_footer().and_then(|t| t.footer_fields()), Some(&u_cp_footer));
     assert_eq!(
         dec_cp.unknown.table_footer().and_then(|t| t.appendix_fields()),
@@ -1722,13 +1737,160 @@ fn unknown_fields_survive_rewrite_and_copy() {
     let (dec_cp2, _) = checkpoint::decode_under_with_key(&cp_bytes2, &keys, Paths::NEW).unwrap();
     assert_eq!(dec_cp2.next_sequence, 43);
     assert_eq!(dec_cp2.unknown.state_fields(), Some(&u_cp_state));
-    assert_eq!(dec_cp2.unknown.begun_fields(), Some(&u_begun));
+    assert_eq!(dec_cp2.begun.as_ref().unwrap().unknown.as_list(), Some(&u_begun));
     assert_eq!(dec_cp2.unknown.table_footer().and_then(|t| t.footer_fields()), Some(&u_cp_footer));
     assert_eq!(
         dec_cp2.unknown.table_footer().and_then(|t| t.appendix_fields()),
         Some(&u_cp_table_app)
     );
     assert_eq!(dec_cp2.unknown.appendix_fields(), Some(&u_cp_app));
+}
+
+/// Regression test (hotbed review #1611 finding 6648): replacing or clearing a nested sub-message
+/// (`WalPeer`, `Made`/`Origin`, `FastWal`/`ActiveWal`/`SharedWal`/`SharedWalKey`/`checkpoint`,
+/// `Passed`, `Begun`) drops its old unknown fields instead of leaking them onto a fresh replacement
+/// or blocking pre-v45 encoding with `FormatGated`.
+#[test]
+fn replaced_or_cleared_submessages_drop_stale_unknown_fields() {
+    use crate::testing::{Direct, SimBucket};
+
+    let floor = formats::gates::OLDEST_WRITABLE_STORAGE;
+    let current = formats::gates::CURRENT_STORAGE;
+    let u_peer = make_unknown(102, "peer-a-field");
+    let u_made_var = make_unknown(121, "forking-field");
+    let u_origin = make_unknown(122, "origin-field");
+    let u_ckpt = make_unknown(127, "ckpt-field");
+    let u_fw = make_unknown(129, "fw-field");
+    let u_aw = make_unknown(130, "aw-field");
+    let u_sh = make_unknown(131, "sh-field");
+    let u_sk = make_unknown(132, "sk-field");
+    let u_lease = make_unknown(104, "lease-field");
+    let u_passed = make_unknown(105, "passed-field");
+    let u_usage = make_unknown(106, "usage-field");
+    let u_kind = make_unknown(133, "kind-field");
+    let u_state = make_unknown(116, "state-field");
+    let u_begun = make_unknown(134, "begun-field");
+
+    // 1. WalPeer replaced (A -> B) and cleared then re-set (A -> None -> A through head::write).
+    let peer_a = head_peer_wal().wal_peer.unwrap();
+    let peer_b = layout::WalPeer { addr: "10.0.1.99:9100".to_owned(), ..peer_a.clone() };
+    let mut head_a = Head { paths: Paths::NEW, ..head_peer_wal() };
+    head_a.unknown = layout::HeadLeftovers::from_parts(
+        layout::RecordLeftovers::new().with_wal_peer(peer_a.clone(), u_peer.clone()),
+        layout::EpochStateLeftovers::new(),
+    );
+    // Replacing peer A with peer B drops peer A's unknown fields and allows v44 encode.
+    let head_b = Head { wal_peer: Some(peer_b), ..head_a.clone() };
+    let rec_b = Record::of(&head_b);
+    assert!(rec_b.unknown.is_empty());
+    assert!(rec_b.encode_for_storage(floor).is_ok());
+    let (_, raw_b) = rec_b.encode_for_storage(current).unwrap();
+    let dec_b = Record::decode(CELL, &raw_b).unwrap();
+    assert!(dec_b.unknown.is_empty());
+
+    // Clearing peer A via head::swap drops leftovers from Held.head so re-setting peer A later
+    // does not resurrect peer A's old unknown fields.
+    futures::executor::block_on(async {
+        let bucket = Direct(SimBucket::new());
+        crate::gates::ensure_formatted(&bucket).await.unwrap();
+        let held_a = crate::head::birth(&bucket, CELL, head_a.clone()).await.unwrap();
+        let cleared = Head { wal_peer: None, ..held_a.head.clone() };
+        let held_none = crate::head::swap(&bucket, CELL, &held_a, cleared).await.unwrap();
+        assert!(held_none.head.unknown.is_empty());
+        let reset = Head { wal_peer: Some(peer_a), ..held_none.head.clone() };
+        let held_reset = crate::head::swap(&bucket, CELL, &held_none, reset).await.unwrap();
+        assert!(held_reset.head.unknown.is_empty());
+        let rec_reset = Record::of(&held_reset.head);
+        assert!(rec_reset.encode_for_storage(floor).is_ok());
+    });
+
+    // 2. Made transition: Forking -> Clone keeps matching Origin leftovers, drops Forking variant;
+    //    Forking -> Root drops both and allows v44 encode.
+    let origin = Origin { parent: PARENT, at: 11, epoch: 2 };
+    let mut head_fork = Head {
+        paths: Paths::NEW,
+        opened: Some(1),
+        made: Made::Forking { origin, version: 0xcd },
+        origin_paths: Some(Paths::NEW),
+        ..head_root()
+    };
+    head_fork.unknown = layout::HeadLeftovers::from_parts(
+        layout::RecordLeftovers::new()
+            .with_made_variant(head_fork.made, u_made_var)
+            .with_origin(origin, u_origin.clone()),
+        layout::EpochStateLeftovers::new(),
+    );
+    let rec_clone = Record::of(&Head { made: Made::Clone(origin), ..head_fork.clone() });
+    assert_eq!(rec_clone.unknown.made_variant_fields_for(rec_clone.made), None);
+    assert_eq!(rec_clone.unknown.origin_fields_for(rec_clone.made), Some(&u_origin));
+    let rec_root = Record::of(&Head { made: Made::Root, origin_paths: None, ..head_fork });
+    assert!(rec_root.unknown.is_empty());
+    assert!(rec_root.encode_for_storage(floor).is_ok());
+
+    // 3. EpochState: replacing/clearing checkpoint or fast_wal drops stale leftovers and allows v44.
+    let fw = head_keyed_shared_fast_wal().fast_wal.unwrap();
+    let aw = fw.active.as_ref().unwrap();
+    let sh = aw.shared.as_ref().unwrap();
+    let sk = sh.key.as_ref().unwrap();
+    let mut head_st = Head { fast_wal: Some(fw.clone()), ..head_root() };
+    head_st.unknown = layout::HeadLeftovers::from_parts(
+        layout::RecordLeftovers::new(),
+        layout::EpochStateLeftovers::new()
+            .with_checkpoint(head_st.checkpoint.unwrap(), u_ckpt)
+            .with_fast_wal(fw.fsync, u_fw)
+            .with_active_wal(aw.epoch, aw.bucket.clone(), u_aw)
+            .with_shared_wal(sh, u_sh)
+            .with_shared_wal_key(sk, u_sk),
+    );
+    let replaced_st =
+        EpochState::of(&Head { checkpoint: Some((99, 4)), fast_wal: None, ..head_st }, 4, 3);
+    assert!(replaced_st.unknown.is_empty());
+    assert!(replaced_st.encode_for_storage(floor).is_ok());
+
+    // 4. CollectorLease: replacing Passed drops old Passed/Usage/KindSum leftovers while keeping
+    //    CollectorLease.unknown; with empty CollectorLease.unknown, v44 encode succeeds.
+    let mut lease = collector_lease();
+    let first_kind = lease.passed.as_ref().unwrap().usage.kinds.keys().next().unwrap().clone();
+    lease.unknown = extent_frame::UnknownFields::from_list(u_lease.clone());
+    lease.passed.as_mut().unwrap().unknown = layout::v45::PassedLeftovers::new()
+        .with_passed(u_passed)
+        .with_usage(u_usage)
+        .with_usage_kind(first_kind, u_kind);
+    let fresh_passed = Passed::new(None, Usage::default());
+    let updated_lease = CollectorLease { passed: Some(fresh_passed.clone()), ..lease };
+    let dec_lease = CollectorLease::decode(CELL, &updated_lease.encode_bytes().unwrap()).unwrap();
+    assert_eq!(dec_lease.unknown.as_list(), Some(&u_lease));
+    assert!(dec_lease.passed.as_ref().unwrap().unknown.is_empty());
+    let floor_lease = CollectorLease {
+        format: 44,
+        passed: Some(fresh_passed),
+        unknown: extent_frame::UnknownFields::new(),
+        ..updated_lease
+    };
+    assert!(floor_lease.encode_bytes().is_ok());
+
+    // 5. recovery::State: clearing or replacing Begun drops old Begun.unknown while keeping
+    //    State.unknown; with empty State.unknown, v44 checkpoint encode succeeds.
+    let dek = extent_frame::Secret::from_bytes(&[0x55; 32]);
+    let key_id = extent_frame::KeyId { cell: CELL.id, generation: 1 };
+    let keys =
+        std::collections::HashMap::from([(key_id, extent_frame::Secret::from_bytes(&[0x55; 32]))]);
+    let mut cp = State::new(CELL);
+    cp.unknown = layout::v45::StateLeftovers::new().with_state(u_state.clone());
+    cp.begun = Some(Begun {
+        commit: layout::tag(4, 13),
+        runs: Vec::new(),
+        unknown: extent_frame::UnknownFields::from_list(u_begun),
+    });
+    cp.begun = Some(Begun::new(layout::tag(4, 14), Vec::new()));
+    let (cp_bytes, _) = checkpoint::encode_kept_as(&cp, (&dek, key_id), FORMAT.current).unwrap();
+    let (dec_cp, _) = checkpoint::decode_under_with_key(&cp_bytes, &keys, Paths::NEW).unwrap();
+    assert_eq!(dec_cp.unknown.state_fields(), Some(&u_state));
+    assert!(dec_cp.begun.as_ref().unwrap().unknown.is_empty());
+
+    let mut cp_floor = State::new(CELL);
+    cp_floor.begun = Some(Begun::new(layout::tag(4, 14), Vec::new()));
+    assert!(checkpoint::encode_kept_as(&cp_floor, (&dek, key_id), 44).is_ok());
 }
 
 /// Regression test (hotbed review #1592 finding 6599 & review #1596 finding 6615):

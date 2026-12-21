@@ -117,6 +117,10 @@ impl JsonUnknown {
         self.0.as_deref().into_iter().flat_map(|m| m.iter())
     }
 
+    pub fn get(&self, key: &str) -> Option<&serde_json::Value> {
+        self.0.as_deref().and_then(|m| m.get(key))
+    }
+
     pub fn insert(&mut self, key: String, value: serde_json::Value) -> Option<serde_json::Value> {
         self.0.get_or_insert_with(|| Box::new(serde_json::Map::new())).insert(key, value)
     }
@@ -163,7 +167,7 @@ impl std::ops::Index<&str> for JsonUnknown {
     type Output = serde_json::Value;
 
     fn index(&self, key: &str) -> &Self::Output {
-        &self.0.as_deref().expect("key not found in empty JsonUnknown")[key]
+        self.get(key).expect("no entry found for key")
     }
 }
 

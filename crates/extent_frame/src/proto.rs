@@ -77,13 +77,15 @@ const _: () = assert!(std::mem::size_of::<ContentsLeftovers>() == std::mem::size
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ContentsLeftoversInner {
     pub(crate) contents: prost::UnknownFieldList,
-    pub(crate) continued: prost::UnknownFieldList,
+    /// Unknown fields for the nested `Continued` sub-message, bound to `Continued::commit` so
+    /// clearing or replacing `Contents::continued` never attaches stale leftovers.
+    pub(crate) continued: Option<(u64, prost::UnknownFieldList)>,
     pub(crate) versions: BTreeMap<u64, prost::UnknownFieldList>,
 }
 
 impl ContentsLeftoversInner {
     fn is_empty(&self) -> bool {
-        self.contents.is_empty() && self.continued.is_empty() && self.versions.is_empty()
+        self.contents.is_empty() && self.continued.is_none() && self.versions.is_empty()
     }
 }
 
@@ -98,11 +100,30 @@ impl ContentsLeftovers {
         self.0.is_none()
     }
 
+    /// Whether any unknown field applies to `contents` as it currently stands (ignoring orphaned
+    /// `continued` / `versions` entries whose owning sub-message was cleared or replaced).
+    pub(crate) fn has_for(&self, contents: &Contents) -> bool {
+        let Some(i) = self.0.as_deref() else {
+            return false;
+        };
+        if !i.contents.is_empty() {
+            return true;
+        }
+        if let Some((commit, u)) = &i.continued
+            && !u.is_empty()
+            && contents.continued.as_ref().is_some_and(|ct| ct.commit == *commit)
+        {
+            return true;
+        }
+        contents.versions.iter().any(|v| i.versions.contains_key(&v.id))
+    }
+
     pub(crate) fn from_parts(
         contents: prost::UnknownFieldList,
-        continued: prost::UnknownFieldList,
+        continued: Option<(u64, prost::UnknownFieldList)>,
         mut versions: BTreeMap<u64, prost::UnknownFieldList>,
     ) -> Self {
+        let continued = continued.filter(|(_, u)| !u.is_empty());
         versions.retain(|_, u| !u.is_empty());
         let inner = ContentsLeftoversInner { contents, continued, versions };
         if inner.is_empty() { Self(None) } else { Self(Some(Box::new(inner))) }
@@ -127,11 +148,15 @@ impl ContentsLeftovers {
         self
     }
 
-    /// Sets unknown fields on the nested `Continued` sub-message.
-    pub fn with_continued(mut self, list: prost::UnknownFieldList) -> Self {
-        if !list.is_empty() || self.0.is_some() {
-            self.inner_mut().continued = list;
-            self.normalize();
+    /// Sets unknown fields on the nested `Continued` sub-message for `commit`.
+    pub fn with_continued(mut self, commit: u64, list: prost::UnknownFieldList) -> Self {
+        if list.is_empty() {
+            if let Some(inner) = self.0.as_deref_mut() {
+                inner.continued = None;
+                self.normalize();
+            }
+        } else {
+            self.inner_mut().continued = Some((commit, list));
         }
         self
     }
@@ -154,9 +179,13 @@ impl ContentsLeftovers {
         self.0.as_deref().map(|i| &i.contents).filter(|u| !u.is_empty())
     }
 
-    /// Unknown fields on nested `Continued`, if any.
-    pub fn continued_fields(&self) -> Option<&prost::UnknownFieldList> {
-        self.0.as_deref().map(|i| &i.continued).filter(|u| !u.is_empty())
+    /// Unknown fields on nested `Continued` for `commit`, if any.
+    pub fn continued_fields(&self, commit: u64) -> Option<&prost::UnknownFieldList> {
+        self.0
+            .as_deref()
+            .and_then(|i| i.continued.as_ref())
+            .filter(|(c, u)| *c == commit && !u.is_empty())
+            .map(|(_, u)| u)
     }
 
     /// Unknown fields on nested `NewVersion` of `id`, if any.
@@ -413,17 +442,21 @@ const CONTINUED_KNOWN_TAGS: &[u32] = &[1, 2];
 const NEW_VERSION_KNOWN_TAGS: &[u32] = &[1, 2];
 
 fn check_contents_unknown(c: &Contents) -> Result<(), Corrupt> {
-    if let Some(inner) = c.unknown.0.as_deref() {
-        check_unknown_tags("segment contents", &inner.contents, CONTENTS_KNOWN_TAGS)?;
-        check_unknown_tags("segment continued", &inner.continued, CONTINUED_KNOWN_TAGS)?;
-        for u in inner.versions.values() {
-            check_unknown_tags("segment new_version", u, NEW_VERSION_KNOWN_TAGS)?;
-        }
+    if let Some(u) = c.unknown.contents_fields() {
+        check_unknown_tags("segment contents", u, CONTENTS_KNOWN_TAGS)?;
+    }
+    if let Some(ct) = &c.continued
+        && let Some(u) = c.unknown.continued_fields(ct.commit)
+    {
+        check_unknown_tags("segment continued", u, CONTINUED_KNOWN_TAGS)?;
     }
     let mut seen_versions = std::collections::HashSet::with_capacity(c.versions.len());
     for v in &c.versions {
         if !seen_versions.insert(v.id) {
             return Err(Corrupt(format!("segment contents: duplicate new_version id {}", v.id)));
+        }
+        if let Some(u) = c.unknown.version_fields(v.id) {
+            check_unknown_tags("segment new_version", u, NEW_VERSION_KNOWN_TAGS)?;
         }
     }
     Ok(())
@@ -508,7 +541,7 @@ fn contents_to_proto(c: &Contents) -> ProtoContents {
         continued: c.continued.as_ref().map(|ct| ProtoContinued {
             commit: ct.commit,
             extents: runs_to_proto(&ct.extents),
-            unknown_fields: leftovers.map(|l| l.continued.clone()).unwrap_or_default(),
+            unknown_fields: c.unknown.continued_fields(ct.commit).cloned().unwrap_or_default(),
         }),
         versions: c
             .versions
@@ -539,11 +572,13 @@ fn contents_from_proto(c: ProtoContents) -> Result<Contents, Corrupt> {
         reject_tuple_unknown("segment free", &f.unknown_fields)?;
         frees.push(ExtentId::new(f.cell, f.sequence));
     }
-    let mut continued_unknown = prost::UnknownFieldList::new();
+    let mut continued_unknown = None;
     let continued = match c.continued {
         None => None,
         Some(ct) => {
-            continued_unknown = ct.unknown_fields;
+            if !ct.unknown_fields.is_empty() {
+                continued_unknown = Some((ct.commit, ct.unknown_fields));
+            }
             Some(Continued { commit: ct.commit, extents: runs_from_proto(ct.extents)? })
         }
     };
@@ -837,7 +872,7 @@ mod tests {
                 versions: vec![NewVersion { id: u64::MAX, keep_last: Some(1) }],
                 unknown: ContentsLeftovers::new()
                     .with_contents(extra_contents.clone())
-                    .with_continued(extra_continued.clone())
+                    .with_continued(u64::MAX, extra_continued.clone())
                     .with_version(u64::MAX, extra_new_ver.clone()),
             },
             unknown: UnknownFields::from_list(extra.clone()),
@@ -849,8 +884,21 @@ mod tests {
         assert_eq!(decoded, footer);
         assert_eq!(decoded.unknown.as_list(), Some(&extra));
         assert_eq!(decoded.contents.unknown.contents_fields(), Some(&extra_contents));
-        assert_eq!(decoded.contents.unknown.continued_fields(), Some(&extra_continued));
+        assert_eq!(decoded.contents.unknown.continued_fields(u64::MAX), Some(&extra_continued));
         assert_eq!(decoded.contents.unknown.version_fields(u64::MAX), Some(&extra_new_ver));
+
+        // Replacing or clearing `continued` drops the old commit's leftovers and does not block
+        // pre-v45 encoding when no other leftovers remain.
+        let mut replaced_ct = Contents {
+            continued: Some(Continued { commit: 1, extents: Vec::new() }),
+            unknown: ContentsLeftovers::new().with_continued(1, extra_continued.clone()),
+            ..Contents::default()
+        };
+        assert!(replaced_ct.has_unknown());
+        replaced_ct.continued = Some(Continued { commit: 2, extents: Vec::new() });
+        assert!(!replaced_ct.has_unknown());
+        let rt_ct = Contents::decode_proto(&replaced_ct.encode_proto().unwrap()).unwrap();
+        assert!(rt_ct.unknown.is_empty());
 
         // Pre-v45 bincode refuses non-empty unknown on Footer, Contents, Continued, or NewVersion.
         assert!(footer.try_encode(PROTO_MIN_VERSION - 1).is_err());

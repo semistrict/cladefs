@@ -984,6 +984,7 @@ async fn write_record(
             "{cell}: a record naming no paths of its epochs (doc-33, Keys)"
         ))));
     }
+    next.prune_unknown();
     let (format, bytes) =
         Record::of(&next).encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
     next.format = format;

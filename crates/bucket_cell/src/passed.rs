@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// starving no other's sweeps nor holding its cells past their time. A pass taking a cell early,
 /// as one whose clock is ahead would, fences the pass holding it, which then deletes nothing:
 /// never wrong, only late.
-pub use crate::layout::v45::CollectorLeaseLeftovers;
+pub use crate::layout::v45::PassedLeftovers;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct CollectorLease {
@@ -59,15 +59,14 @@ pub struct CollectorLease {
     /// that began before leaves the cell to it ([`Left::Swept`]). 0 if none did.
     pub ended: u64,
     pub passed: Option<Passed>,
-    /// Boxed wire leftovers for `CollectorLease` and its nested `Passed`/`Usage`/`KindSum`
-    /// sub-messages.
+    /// Unknown Protobuf fields from newer builds on `CollectorLease` itself (v45+).
     #[serde(skip)]
-    pub unknown: CollectorLeaseLeftovers,
+    pub unknown: extent_frame::UnknownFields,
 }
 
 impl CollectorLease {
     fn has_unknown(&self) -> bool {
-        !self.unknown.is_empty()
+        !self.unknown.is_empty() || self.passed.as_ref().is_some_and(Passed::has_unknown)
     }
 
     /// Encodes `self` using its `format` (v45+ Protobuf, <= 44 bincode refusing unknown fields).
@@ -143,9 +142,20 @@ pub struct Passed {
     pub listing: Option<[u8; 32]>,
     /// The cell's objects and bytes, as of its listing, less what it deleted.
     pub usage: Usage,
+    /// Boxed wire leftovers for `Passed` and its nested `Usage` / `ProtoKindSum` sub-messages.
+    #[serde(skip)]
+    pub unknown: PassedLeftovers,
 }
 
 impl Passed {
+    pub fn new(listing: Option<[u8; 32]>, usage: Usage) -> Self {
+        Self { listing, usage, unknown: PassedLeftovers::new() }
+    }
+
+    pub(crate) fn has_unknown(&self) -> bool {
+        self.unknown.has_for(&self.usage)
+    }
+
     /// Whether a pass that listed the cell as `listed` decides as this one did.
     pub(crate) fn holds_for(&self, listed: &Listed) -> bool {
         self.listing == Some(listed.digest)
@@ -398,7 +408,7 @@ pub(crate) async fn take(
         // the read found it.
         let now = bucket.now();
         let (epoch, ended, passed, unknown) = match found {
-            None => (1, 0, None, CollectorLeaseLeftovers::new()),
+            None => (1, 0, None, extent_frame::UnknownFields::new()),
             Some(lease) => match lease.leaves(holder, holding, now) {
                 Some(left) => return Err(Error::Left(left)),
                 None => {
@@ -539,7 +549,7 @@ mod tests {
     fn leases_count_themselves() {
         let mut usage = Usage { measured: 3, ..Usage::default() };
         usage.add(&layout::head(CellId { tenant: TEST_CELL.tenant, id: 1 }), 40);
-        let passed = Some(Passed { listing: Some([7; 32]), usage });
+        let passed = Some(Passed::new(Some([7; 32]), usage));
         let lease = CollectorLease {
             format: FORMAT.current,
             epoch: 2,
@@ -547,7 +557,7 @@ mod tests {
             until: 4,
             ended: 5,
             passed,
-            unknown: CollectorLeaseLeftovers::new(),
+            unknown: extent_frame::UnknownFields::new(),
         };
         let lease = lease.counting_itself().unwrap();
         let encoded = lease.encode_bytes().unwrap();
@@ -569,7 +579,7 @@ mod tests {
                 until: 0,
                 ended: 0,
                 passed: None,
-                unknown: CollectorLeaseLeftovers::new(),
+                unknown: extent_frame::UnknownFields::new(),
             };
             let refused = Error::Format { cell: TEST_CELL, format };
             assert_eq!(CollectorLease::decode(TEST_CELL, &layout::encode(&lease)), Err(refused));
@@ -595,7 +605,7 @@ mod tests {
             until: 0,
             ended: 0,
             passed: None,
-            unknown: CollectorLeaseLeftovers::new(),
+            unknown: extent_frame::UnknownFields::new(),
         };
         block_on(async {
             bucket

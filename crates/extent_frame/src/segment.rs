@@ -281,7 +281,7 @@ impl Contents {
     /// Returns `true` if `self` or any nested sub-message (`continued`, `versions`) carries
     /// non-empty unknown Protobuf fields.
     pub fn has_unknown(&self) -> bool {
-        !self.unknown.is_empty()
+        self.unknown.has_for(self)
     }
     /// Encodes `self` into raw Protobuf bytes (no version prefix) for reuse by `local_cell` v22
     /// segment logs.

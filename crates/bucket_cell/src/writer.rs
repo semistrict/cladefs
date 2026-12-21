@@ -1653,6 +1653,7 @@ impl<B: Bucket> Writer<B> {
             false => Vec::new(),
         };
         next.state = held.head.state;
+        next.prune_unknown();
         Ok(Prepared { next, named, removed_named, retire_through, extents })
     }
 

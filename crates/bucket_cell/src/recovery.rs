@@ -86,6 +86,15 @@ pub type Lengths = imbl::OrdMap<Arc<str>, u64>;
 pub struct Begun {
     pub commit: u64,
     pub runs: Vec<(ExtentId, Location)>,
+    /// Unknown Protobuf fields from newer builds on `Begun` itself (v45+).
+    #[serde(skip)]
+    pub unknown: extent_frame::UnknownFields,
+}
+
+impl Begun {
+    pub fn new(commit: u64, runs: Vec<(ExtentId, Location)>) -> Self {
+        Self { commit, runs, unknown: extent_frame::UnknownFields::new() }
+    }
 }
 
 impl TypeFingerprint for State {
@@ -213,10 +222,11 @@ impl<P> State<P> {
         }
     }
 
-    /// Returns `true` if `self.unknown` carries unknown fields on `State` or `Begun`.
+    /// Returns `true` if `self` carries unknown fields on `State` or `Begun`.
     #[cfg(feature = "full")]
     pub(crate) fn has_state_unknown(&self) -> bool {
         self.unknown.has_state_unknown()
+            || self.begun.as_ref().is_some_and(|b| !b.unknown.is_empty())
     }
 
     /// The state of `child`, forked from this one, before its first segment, its extents placed
@@ -352,7 +362,7 @@ impl<P: Places> State<P> {
                 Some(begun) => begun.runs.extend(runs),
                 None => {
                     let runs = runs.collect();
-                    self.begun = Some(Begun { commit: continued.commit, runs });
+                    self.begun = Some(Begun::new(continued.commit, runs));
                 }
             }
         }

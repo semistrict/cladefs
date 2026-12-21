@@ -864,7 +864,7 @@ pub(crate) fn framed_as(
         crate::v22::encode_log_record(record, format).expect("log record encodes")
     } else {
         assert!(
-            record.unknown.is_empty() && record.contents.unknown.is_empty(),
+            record.unknown.is_empty() && !record.contents.has_unknown(),
             "unknown fields require cell directory >= {}",
             crate::v22::PROTO_MIN_VERSION
         );
