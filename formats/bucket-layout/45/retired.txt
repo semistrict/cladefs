@@ -1,0 +1,6 @@
+Retired {
+    format: 45,
+    unknown: UnknownFieldList {
+        fields: {},
+    },
+}

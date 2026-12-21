@@ -210,8 +210,8 @@ pub struct OpenCell {
     /// cladefs: the arenas of physical memory its extents' pages are of (TASK-43).
     arenas: Arenas,
     /// cladefs: the open cells it was forked from, nearest first, as of the forks
-    /// ([`cell_dir::ancestry`]).
-    forked_from: Arc<Vec<(u64, std::path::PathBuf)>>,
+    /// ([`cell_dir::ancestry_record`]), carrying any unknown fields from newer builds.
+    forked_from: Arc<cell_dir::Ancestry>,
     /// cladefs: the uploader of the cell to object storage, which opened it, taking its
     /// head, or holds its version: what doc-4's `COMMIT_UPLOADED` commits wait for (TASK-165.9);
     /// none once its close took it.
@@ -1810,7 +1810,7 @@ impl OpenCell {
 
     /// cladefs: the cell, and those it inherited from, nearest first.
     pub fn ancestry(&self) -> Vec<u64> {
-        let inherited = self.forked_from.iter().map(|(cell, _)| *cell);
+        let inherited = self.forked_from.entries.iter().map(|entry| entry.cell);
         std::iter::once(self.cell().id).chain(inherited).collect()
     }
 

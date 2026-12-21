@@ -55,6 +55,10 @@ impl From<Record> for super::Record {
             transfer: None,
             ephemeral_owner: None,
             wal_peer: None,
+            unknown: prost::UnknownFieldList::new(),
+            made_unknown: prost::UnknownFieldList::new(),
+            made_variant_unknown: prost::UnknownFieldList::new(),
+            origin_unknown: prost::UnknownFieldList::new(),
         }
     }
 }

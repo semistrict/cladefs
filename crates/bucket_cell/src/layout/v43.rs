@@ -57,34 +57,10 @@ impl From<Record> for super::Record {
             transfer: r.transfer,
             ephemeral_owner: r.ephemeral_owner,
             wal_peer: None,
-        }
-    }
-}
-
-impl Record {
-    pub(super) fn for_storage(r: &super::Record, format: u32) -> Self {
-        Self {
-            format,
-            owner: r.owner,
-            made: r.made,
-            kind: r.kind,
-            keks: r.keks.clone(),
-            shredded: r.shredded,
-            deks: r.deks.clone(),
-            inherited: r.inherited.clone(),
-            epoch: r.epoch,
-            holder: r.holder,
-            token: r.token,
-            swaps: r.swaps,
-            promoting: r.promoting,
-            opened: r.opened,
-            legacy: r.legacy.clone(),
-            paths_from: r.paths_from,
-            origin_paths_from: r.origin_paths_from,
-            level: r.level,
-            wal: r.wal,
-            transfer: r.transfer.clone(),
-            ephemeral_owner: r.ephemeral_owner,
+            unknown: prost::UnknownFieldList::new(),
+            made_unknown: prost::UnknownFieldList::new(),
+            made_variant_unknown: prost::UnknownFieldList::new(),
+            origin_unknown: prost::UnknownFieldList::new(),
         }
     }
 }

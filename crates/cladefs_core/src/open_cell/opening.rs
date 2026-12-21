@@ -577,7 +577,7 @@ impl OpenCell {
             {
                 return Err(Errno::EACCES.into());
             }
-            let forked_from = Arc::new(cell_dir::ancestry_async(path).await?);
+            let forked_from = Arc::new(cell_dir::ancestry_record_async(path).await?);
             let cache = opening.keeping.cache.clone();
             let fetcher = host_fs::blocking_async(|| {
                 crate::bucket::HostFetcher::new_for_origin_on(

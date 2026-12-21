@@ -641,6 +641,7 @@ impl<D: Dir> LocalCell<D> {
                 let encoded = crate::layout::LocalPunchTail {
                     punched_through_commit: merged_through,
                     punched_extents: merged_extents,
+                    unknown: prost::UnknownFieldList::new(),
                 }
                 .encode_for_storage(storage)?;
                 if encoded.len() > crate::layout::MAX_LOCAL_PUNCH_BYTES {

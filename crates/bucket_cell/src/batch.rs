@@ -241,7 +241,11 @@ impl SegmentBuilder {
         }
         let contents = Contents {
             next_sequence,
-            continued: Some(Continued { commit, extents: runs }),
+            continued: Some(Continued {
+                commit,
+                extents: runs,
+                unknown: prost::UnknownFieldList::new(),
+            }),
             ..Contents::default()
         };
         let footer = chain.close(contents);

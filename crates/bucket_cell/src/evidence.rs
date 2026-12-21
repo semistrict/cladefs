@@ -122,16 +122,35 @@ impl Of {
 pub(crate) struct Footer {
     pub(crate) format: u32,
     pub(crate) key: String,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
+    #[serde(skip)]
+    pub(crate) unknown: prost::UnknownFieldList,
 }
 
 #[cfg(feature = "full")]
 impl Footer {
+    pub(crate) fn encode_bytes(&self) -> Result<Vec<u8>, Error> {
+        if self.format >= layout::v45::PROTO_MIN_VERSION {
+            layout::v45::encode_evidence_footer(self, self.format)
+        } else {
+            if !self.unknown.is_empty() {
+                return Err(Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: layout::storage_for_format(self.format),
+                });
+            }
+            Ok(layout::encode(self))
+        }
+    }
+
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
         let format =
             layout::DATA_FOOTER_FORMAT.check(format).map_err(|_| Error::EvidenceFormat(format))?;
         match format {
-            31.. => layout::decode(bytes),
+            31..=44 => layout::decode(bytes),
+            45 => layout::v45::decode_evidence_footer(format, bytes),
             _ => unreachable!("DATA_FOOTER_FORMAT.check enforces oldest..=current"),
         }
     }
@@ -151,8 +170,14 @@ pub fn encode_as(
     encrypting: impl layout::KeyArg,
     format: u32,
 ) -> Vec<u8> {
-    let footer = Footer { format, key: key.to_owned() };
-    layout::with_footer(&layout::encode(&units), &footer, encrypting.as_key())
+    let footer = Footer { format, key: key.to_owned(), unknown: prost::UnknownFieldList::new() };
+    let footer_bytes = footer.encode_bytes().expect("evidence footer encodes");
+    let data_bytes = if format >= layout::v45::PROTO_MIN_VERSION {
+        layout::v45::encode_evidence_units(units)
+    } else {
+        layout::encode(&units)
+    };
+    extent_frame::framed(&data_bytes, &footer_bytes, encrypting.as_key())
 }
 
 /// The units of the recording at `key` whose object is `bytes`, by a reader holding `keys`: refused
@@ -165,7 +190,12 @@ pub fn decode(key: &str, bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<
     if footer.key != key {
         return Err(Error::Corrupt(format!("{key}: read evidence written at {}", footer.key)));
     }
-    let units: Vec<Unit> = layout::decode(&layout::data_under(bytes, keys)?)?;
+    let data = layout::data_under(bytes, keys)?;
+    let units: Vec<Unit> = if footer.format >= layout::v45::PROTO_MIN_VERSION {
+        layout::v45::decode_evidence_units(&data)?
+    } else {
+        layout::decode(&data)?
+    };
     if units.len() > MOST_UNITS {
         return Err(Error::Corrupt(format!(
             "{key}: {} read evidence units exceeds limit of {MOST_UNITS}",
@@ -411,7 +441,11 @@ mod tests {
         assert!(matches!(copied, Err(Error::Corrupt(ref why)) if why.contains("written at")));
         let other = testing::ring([test_cell(4)]);
         assert!(decode(&key, &bytes, &other.of(cell.id)).is_err());
-        let footer = Footer { format: layout::FORMAT.current + 1, key: key.clone() };
+        let footer = Footer {
+            format: layout::FORMAT.current + 1,
+            key: key.clone(),
+            unknown: prost::UnknownFieldList::new(),
+        };
         let newer =
             layout::with_footer(&layout::encode(&units(1)), &footer, testing::encrypting(cell));
         assert_eq!(

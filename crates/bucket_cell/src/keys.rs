@@ -101,7 +101,7 @@ pub fn wrap_dek(
     dek: &Secret,
 ) -> Dek {
     let wrapped = wrapping_key(kek, cell, generation).wrap(dek);
-    Dek { generation, kek: kek_generation, wrapped }
+    Dek { generation, kek: kek_generation, wrapped, unknown: prost::UnknownFieldList::new() }
 }
 
 /// The DEK `dek` of `cell` holds, unwrapped under `kek`, the generation of its cell's KEK it
@@ -136,7 +136,16 @@ pub fn wrap_inherited(
     dek: &Secret,
 ) -> InheritedDek {
     let wrapped = inherited_key(kek, holder, of, generation).wrap(dek);
-    InheritedDek { cell: of, dek: Dek { generation, kek: kek_generation, wrapped } }
+    InheritedDek {
+        cell: of,
+        dek: Dek {
+            generation,
+            kek: kek_generation,
+            wrapped,
+            unknown: prost::UnknownFieldList::new(),
+        },
+        unknown: prost::UnknownFieldList::new(),
+    }
 }
 
 /// The DEK `inherited`, of `holder`'s record, unwrapped under `kek`, the generation of `holder`'s
@@ -146,7 +155,7 @@ pub fn unwrap_inherited(
     holder: CellId,
     inherited: &InheritedDek,
 ) -> Result<Secret, Error> {
-    let InheritedDek { cell, dek } = inherited;
+    let InheritedDek { cell, dek, .. } = inherited;
     let key = inherited_key(kek, holder, *cell, dek.generation);
     key.unwrap(&dek.wrapped).map_err(|err| {
         Error::Corrupt(format!(
@@ -1904,7 +1913,12 @@ async fn take_cell_kek(
     cell: CellId,
 ) -> Result<(Arc<Secret>, Kek, Tenancy, Epoch), Error> {
     let (secret, wrapped, tenancy, epoch) = kms.take_kek(cell).await?;
-    Ok((secret, Kek { generation: FIRST, wrapped }, tenancy, epoch))
+    Ok((
+        secret,
+        Kek { generation: FIRST, wrapped, unknown: prost::UnknownFieldList::new() },
+        tenancy,
+        epoch,
+    ))
 }
 
 /// cladefs: makes `cell`, a root of `owner`'s, never taken, its KEK from `kms`'s pool, the host's
@@ -2154,7 +2168,7 @@ pub async fn rotate(
     let inherited = found.inherited.iter().map(|had| &had.dek);
     let keks = old.keks(found.deks.iter().chain(inherited).map(|dek| dek.kek)).await?;
     let (wrapped, tenancy, asked) = kms.wrap(cell, &secret).await?;
-    let kek = Kek { generation, wrapped };
+    let kek = Kek { generation, wrapped, unknown: prost::UnknownFieldList::new() };
     let kek_of = |dek: &Dek| {
         keks.get(&dek.kek)
             .ok_or_else(|| Error::Corrupt(format!("cell {cell}'s DEK under a KEK not read")))

@@ -30,7 +30,7 @@ pub const NONE: u16 = u16::MAX;
 pub const ROOT: u16 = 1;
 
 /// What a bucket's identity object holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Identity {
     /// The format of the bucket's objects ([`layout::FORMAT`]), first, so that a reader of any
     /// format reads it.
@@ -39,6 +39,27 @@ pub struct Identity {
     pub number: u16,
     /// A random number its formatting or its addition chose: which bucket of that number this is.
     pub id: u64,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
+}
+
+impl Identity {
+    /// Encodes `self` using its `format` (v45+ Protobuf, <= 44 bincode refusing unknown fields).
+    pub fn encode_bytes(&self) -> Result<Vec<u8>, Error> {
+        if self.format >= layout::v45::PROTO_MIN_VERSION {
+            layout::v45::encode_identity(self, self.format)
+        } else {
+            if !self.unknown.is_empty() {
+                return Err(Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: layout::storage_for_format(self.format),
+                });
+            }
+            Ok(layout::encode(self))
+        }
+    }
 }
 
 /// What the registry says of a bucket, as its formatting or its addition was told: none of it a
@@ -57,6 +78,9 @@ pub struct Details {
     pub kms: Option<String>,
     /// Under the bucket KMS, the ID of the master key that wraps its tenants' KEKs.
     pub master_key_id: Option<String>,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 /// A bucket, as the registry records it.
@@ -66,6 +90,9 @@ pub struct Entry {
     /// Its identity's random ID ([`Identity::id`]).
     pub id: u64,
     pub details: Details,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 /// The record of the bucket ([`layout::BUCKETS`]).
@@ -77,6 +104,9 @@ pub struct Registry {
     pub version: u64,
     /// Recorded bucket entries, by number.
     pub buckets: Vec<Entry>,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 impl Registry {
@@ -84,17 +114,26 @@ impl Registry {
     pub fn bucket(&self, number: u16) -> Option<&Entry> {
         self.buckets.iter().find(|entry| entry.number == number)
     }
-}
 
-/// Decodes an identity or a registry, checking its version against [`layout::FORMAT`] and refusing
-/// trailing bytes (doc-28, board 10038).
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-    let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
-    let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
-    match format {
-        39.. => layout::decode(bytes),
-        _ => unreachable!("FORMAT.check enforces oldest..=current"),
+    fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty()
+            || self.buckets.iter().any(|e| !e.unknown.is_empty() || !e.details.unknown.is_empty())
+    }
+
+    /// Encodes `self` using its `format` (v45+ Protobuf, <= 44 bincode refusing unknown fields).
+    pub fn encode_bytes(&self) -> Result<Vec<u8>, Error> {
+        if self.format >= layout::v45::PROTO_MIN_VERSION {
+            layout::v45::encode_registry(self, self.format)
+        } else {
+            if self.has_unknown() {
+                return Err(Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: layout::storage_for_format(self.format),
+                });
+            }
+            Ok(layout::encode(self))
+        }
     }
 }
 
@@ -102,7 +141,13 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
 /// reserved bucket number (`NAMED` / `NONE`; Wave 8 watch-list).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn parse(bytes: &[u8]) -> Result<Identity, Error> {
-    let identity: Identity = decode(bytes)?;
+    let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
+    let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
+    let identity: Identity = match format {
+        39..=44 => layout::decode(bytes)?,
+        45 => layout::v45::decode_identity(format, bytes)?,
+        _ => unreachable!("FORMAT.check enforces oldest..=current"),
+    };
     if !given(identity.number) {
         return Err(Error::Corrupt(format!(
             "{}: invalid bucket number {}",
@@ -117,7 +162,13 @@ pub fn parse(bytes: &[u8]) -> Result<Identity, Error> {
 /// exhausted version counter (board 15310).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn parse_registry(bytes: &[u8]) -> Result<Registry, Error> {
-    let registry: Registry = decode(bytes)?;
+    let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
+    let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
+    let registry: Registry = match format {
+        39..=44 => layout::decode(bytes)?,
+        45 => layout::v45::decode_registry(format, bytes)?,
+        _ => unreachable!("FORMAT.check enforces oldest..=current"),
+    };
     if registry.version == u64::MAX {
         return Err(Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS)));
     }
@@ -234,8 +285,13 @@ pub(crate) async fn format_with_gates(
                 if crate::buggify!(0.3) {
                     crate::buggify::hold(FORMAT_HOLD).await;
                 }
-                let made = Identity { format: write_format, number: ROOT, id };
-                match bucket::create(bucket, layout::IDENTITY, layout::encode(&made)).await? {
+                let made = Identity {
+                    format: write_format,
+                    number: ROOT,
+                    id,
+                    unknown: prost::UnknownFieldList::new(),
+                };
+                match bucket::create(bucket, layout::IDENTITY, made.encode_bytes()?).await? {
                     Created::Created(_) => made,
                     // Another formatting's, or an addition's, first.
                     Created::Exists(object) => parse(&object.bytes)?,
@@ -245,7 +301,7 @@ pub(crate) async fn format_with_gates(
         },
     };
     if identity.number == ROOT {
-        follow(bucket, identity, details, write_format).await?;
+        follow(bucket, identity.clone(), details, write_format).await?;
     }
     Ok((identity, gates))
 }
@@ -279,9 +335,19 @@ async fn recorded(
             Some((found, _)) => found,
             None => {
                 let id = bucket.random_u64();
-                let entry = Entry { number: ROOT, id, details: details.clone() };
-                let made = Registry { format: write_format, version: 1, buckets: vec![entry] };
-                match bucket::create(bucket, layout::BUCKETS, layout::encode(&made)).await? {
+                let entry = Entry {
+                    number: ROOT,
+                    id,
+                    details: details.clone(),
+                    unknown: prost::UnknownFieldList::new(),
+                };
+                let made = Registry {
+                    format: write_format,
+                    version: 1,
+                    buckets: vec![entry],
+                    unknown: prost::UnknownFieldList::new(),
+                };
+                match bucket::create(bucket, layout::BUCKETS, made.encode_bytes()?).await? {
                     Created::Created(_) => return Ok(Recorded::Formatting(id)),
                     // Another formatting's, first.
                     Created::Exists(_) => continue,
@@ -327,9 +393,19 @@ async fn follow(
     loop {
         match registry_versioned(bucket).await? {
             None => {
-                let entry = Entry { number: ROOT, id: identity.id, details: details.clone() };
-                let made = Registry { format: write_format, version: 1, buckets: vec![entry] };
-                match bucket::create(bucket, layout::BUCKETS, layout::encode(&made)).await? {
+                let entry = Entry {
+                    number: ROOT,
+                    id: identity.id,
+                    details: details.clone(),
+                    unknown: prost::UnknownFieldList::new(),
+                };
+                let made = Registry {
+                    format: write_format,
+                    version: 1,
+                    buckets: vec![entry],
+                    unknown: prost::UnknownFieldList::new(),
+                };
+                match bucket::create(bucket, layout::BUCKETS, made.encode_bytes()?).await? {
                     Created::Created(_) => return Ok(()),
                     Created::Exists(_) => {}
                 }
@@ -352,7 +428,7 @@ async fn follow(
                 for entry in changed.buckets.iter_mut().filter(|entry| entry.number == ROOT) {
                     entry.id = identity.id;
                 }
-                let bytes = layout::encode(&changed);
+                let bytes = changed.encode_bytes()?;
                 match bucket::update(bucket, layout::BUCKETS, bytes, &version).await? {
                     Updated::Updated(_) => return Ok(()),
                     Updated::Changed => {}
@@ -403,7 +479,7 @@ pub async fn record_master_key(
         for entry in changed.buckets.iter_mut().filter(|entry| entry.number == ours.number) {
             entry.details.master_key_id = Some(master_key_id.to_owned());
         }
-        let bytes = layout::encode(&changed);
+        let bytes = changed.encode_bytes()?;
         match bucket::update(bucket, layout::BUCKETS, bytes, &version).await? {
             Updated::Updated(_) => return Ok(Some(changed)),
             // Another's change, first: read again, and recorded on it.

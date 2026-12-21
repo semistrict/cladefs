@@ -73,8 +73,15 @@ pub(super) fn formats_lines(gates: formats::Gates) -> String {
 pub(super) fn buckets_lines(registry: &bucket_cell::identity::Registry) -> String {
     let mut lines = format!("version {}\n", registry.version);
     for entry in &registry.buckets {
-        let bucket_cell::identity::Details { provider, region, url, endpoint, kms, master_key_id } =
-            &entry.details;
+        let bucket_cell::identity::Details {
+            provider,
+            region,
+            url,
+            endpoint,
+            kms,
+            master_key_id,
+            unknown: _,
+        } = &entry.details;
         let named = [
             ("provider", provider),
             ("region", region),

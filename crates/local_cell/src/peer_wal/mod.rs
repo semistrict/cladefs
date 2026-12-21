@@ -1177,7 +1177,12 @@ impl PeerWalClient for InProcessPeerWalClient {
         let addr = addr.to_owned();
         Box::pin(async move {
             let drain_rx = store.open_replica(cell, writer_epoch, base_commit).await?;
-            let peer = WalPeer { epoch: writer_epoch, incarnation: store.incarnation(), addr };
+            let peer = WalPeer {
+                epoch: writer_epoch,
+                incarnation: store.incarnation(),
+                addr,
+                ..WalPeer::default()
+            };
             Ok(Arc::new(InProcessStream { cell, peer, store, drain_rx }) as Arc<dyn PeerWalStream>)
         })
     }

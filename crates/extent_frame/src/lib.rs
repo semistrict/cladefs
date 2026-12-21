@@ -65,6 +65,7 @@
 #[cfg(all(not(feature = "crypto"), not(feature = "pure-zstd")))]
 compile_error!("extent_frame requires either the `crypto` or `pure-zstd` feature");
 
+pub(crate) mod proto;
 pub mod segment;
 pub mod spent;
 pub mod table;

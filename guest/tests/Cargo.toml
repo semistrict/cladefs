@@ -1,3 +1,7 @@
 [workspace]
 members = ["runner", "guest-agent", "macros", "test_cases"]
 resolver = "2"
+
+[patch.crates-io]
+prost = { path = "../../vendor/prost/prost" }
+prost-derive = { path = "../../vendor/prost/prost-derive" }

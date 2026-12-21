@@ -56,8 +56,8 @@ use crate::dir::{Dir, File, not_found, read_file};
 use crate::framed::{read_frame, read_whole};
 use crate::layout::{
     FORMAT, FRAMING, LOGS, OPEN_SEGMENTS, SEGMENTS, SegmentId, cell_dir, decode_with, extent_path,
-    format_for_dir, frame_salted, list_numbers, log_path, open_segment_path, read_versioned,
-    segment_path, versioned_as,
+    format_for_dir, frame_salted, list_numbers, log_path, open_segment_path, segment_path,
+    versioned_as,
 };
 use crate::raw::{RawEncryption, SECTOR};
 use crate::segments::{fold, footer_last, segment_footer};
@@ -83,6 +83,8 @@ const SLOT: u64 = 4096;
 struct Slot {
     serial: u64,
     start: Option<u64>,
+    #[serde(skip)]
+    unknown: prost::UnknownFieldList,
 }
 
 /// The whole slots of `bytes`, the start file's. A slot whole, of a version this build doesn't
@@ -90,11 +92,22 @@ struct Slot {
 /// Rejects an exhausted `serial == u64::MAX` at the untrusted decode boundary (board 15309).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn slots(bytes: &[u8]) -> Result<Vec<Slot>, Error> {
+    use bincode::Options as _;
     let mut slots = Vec::new();
     for slot in bytes.chunks(SLOT as usize) {
         let (whole, _) = decode_with(slot, 0, |_, payload| Some(payload.to_vec()));
         if let Some(payload) = whole.first() {
-            let slot = read_versioned::<Slot>(payload)?;
+            let slot = crate::layout::read_versioned_with(payload, |version, body| {
+                if version >= crate::v22::PROTO_MIN_VERSION {
+                    let (serial, start, unknown) = crate::v22::decode_slot(body)?;
+                    Ok(Slot { serial, start, unknown })
+                } else {
+                    let options = bincode::DefaultOptions::new()
+                        .with_fixint_encoding()
+                        .reject_trailing_bytes();
+                    Ok(options.deserialize(body)?)
+                }
+            })?;
             ensure!(slot.serial < u64::MAX, "WAL start slot serial exhausted");
             slots.push(slot);
         }
@@ -110,6 +123,7 @@ fn slots(bytes: &[u8]) -> Result<Vec<Slot>, Error> {
 pub(crate) struct StartFile {
     made: bool,
     serial: u64,
+    unknown: prost::UnknownFieldList,
 }
 
 impl StartFile {
@@ -117,14 +131,22 @@ impl StartFile {
     pub fn read<D: Dir>(dir: &D) -> Result<(Self, Option<u64>), Error> {
         let file = match dir.open(START, false) {
             Ok(file) => file,
-            Err(err) if not_found(&err) => return Ok((Self { made: false, serial: 0 }, None)),
+            Err(err) if not_found(&err) => {
+                return Ok((
+                    Self { made: false, serial: 0, unknown: prost::UnknownFieldList::new() },
+                    None,
+                ));
+            }
             Err(err) => return Err(Error::new(err).context("opening the WAL's start")),
         };
         let bytes = read_file(&file, crate::MAX_START_BYTES).context("reading the WAL's start")?;
         let slots = slots(&bytes).context("reading the WAL's start")?;
         let latest = slots.into_iter().max_by_key(|slot| slot.serial);
-        let (serial, start) = latest.map_or((0, None), |slot| (slot.serial, slot.start));
-        Ok((Self { made: true, serial }, start))
+        let (serial, start, unknown) = latest
+            .map_or((0, None, prost::UnknownFieldList::new()), |slot| {
+                (slot.serial, slot.start, slot.unknown)
+            });
+        Ok((Self { made: true, serial, unknown }, start))
     }
 
     /// Writes `start`, durably, in `dir`: the file made, and its entry made durable, first if it
@@ -148,8 +170,22 @@ impl StartFile {
                 .context("writing the WAL's start"))
         });
         let serial = self.serial.checked_add(1).context("WAL start serial overflow")?;
-        let record = frame_salted(&versioned_as(&Slot { serial, start }, format_for_dir(dir)?), 0);
-        assert!(record.len() as u64 <= SLOT, "a start's record fits its slot");
+        let format = format_for_dir(dir)?;
+        let payload = if format >= crate::v22::PROTO_MIN_VERSION {
+            crate::v22::encode_slot(serial, start, &self.unknown, format)?
+        } else {
+            if !self.unknown.is_empty() {
+                return Err(bucket_cell::Error::FormatGated {
+                    family: "storage",
+                    needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: crate::layout::storage_for_dir(dir),
+                }
+                .into());
+            }
+            versioned_as(&Slot { serial, start, unknown: prost::UnknownFieldList::new() }, format)
+        };
+        let record = frame_salted(&payload, 0);
+        ensure!(record.len() as u64 <= SLOT, "a start's record exceeds its slot");
         let offset = (serial & 1).checked_mul(SLOT).context("WAL start slot offset overflow")?;
         file.write_at(&record, offset).context("writing the WAL's start")?;
         crate::written::wrote(crate::written::Kind::Log, record.len());
@@ -183,8 +219,16 @@ pub(crate) mod golden {
             ..Contents::default()
         };
         let records = [
-            LogRecord { contents: contents(1, 1), runs: Runs::Checked(vec![0xc0ffee]) },
-            LogRecord { contents: contents(2, 2), runs: Runs::Held(Bytes(vec![0xab; 16])) },
+            LogRecord {
+                contents: contents(1, 1),
+                runs: Runs::Checked(vec![0xc0ffee]),
+                unknown: prost::UnknownFieldList::new(),
+            },
+            LogRecord {
+                contents: contents(2, 2),
+                runs: Runs::Held(Bytes(vec![0xab; 16])),
+                unknown: prost::UnknownFieldList::new(),
+            },
         ];
         for record in &records {
             let end = log.len() as u64;
@@ -220,6 +264,48 @@ pub(crate) mod golden {
         [<Slot as TypeFingerprint>::fingerprint(), <LogRecord as TypeFingerprint>::fingerprint()]
             .join("\n")
     }
+
+    /// Builds a v22 `StartFile` containing one slot with `unknown` fields.
+    pub(crate) fn start_file_with_unknown(
+        serial: u64,
+        start: Option<u64>,
+        unknown: prost::UnknownFieldList,
+    ) -> Vec<u8> {
+        let dir = crate::MemDir::new();
+        let mut file = StartFile { made: false, serial: serial.saturating_sub(1), unknown };
+        file.write(&dir, start).expect("write start slot with unknown");
+        read_file(&dir.open(START, false).expect("open start"), crate::MAX_START_BYTES)
+            .expect("read start")
+    }
+
+    /// Decodes a raw `StartFile` into its slots' unknown field lists for verification.
+    pub(crate) fn start_file_unknowns(bytes: &[u8]) -> Result<Vec<prost::UnknownFieldList>, Error> {
+        Ok(slots(bytes)?.into_iter().map(|s| s.unknown).collect())
+    }
+
+    /// Encodes and decodes a v22 `LogRecord` directly from a raw Protobuf payload (after the 4-byte version).
+    pub(crate) fn decode_log_record_payload(payload: &[u8]) -> Result<LogRecord, Error> {
+        crate::v22::decode_log_record(payload)
+    }
+
+    /// Round-trips a `LogRecord` through v22 Protobuf encoding and decoding.
+    pub(crate) fn roundtrip_log_record_with_unknown(
+        unknown: prost::UnknownFieldList,
+        contents_unknown: prost::UnknownFieldList,
+    ) -> Result<LogRecord, Error> {
+        let record = LogRecord {
+            contents: Contents {
+                commits: vec![1],
+                next_sequence: 2,
+                unknown: contents_unknown,
+                ..Contents::default()
+            },
+            runs: Runs::Checked(vec![0x1234]),
+            unknown,
+        };
+        let raw = crate::v22::encode_log_record(&record, FORMAT.current)?;
+        crate::v22::decode_log_record(&raw[4..])
+    }
 }
 
 /// cladefs: a commit's record in its segment's log: its contents, and what makes the runs its
@@ -232,6 +318,8 @@ pub(crate) mod golden {
 pub(crate) struct LogRecord {
     pub contents: Contents,
     pub runs: Runs,
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 /// What a [`LogRecord`] holds of the runs its commit sealed, in the order its contents name them
@@ -302,7 +390,11 @@ impl LogRecord {
                 raw.read_at(&mut bytes[start..], offset)
                     .with_context(|| format!("reading {extent:?}'s run back"))?;
             }
-            return Ok(Self { contents, runs: Runs::Held(Bytes(bytes)) });
+            return Ok(Self {
+                contents,
+                runs: Runs::Held(Bytes(bytes)),
+                unknown: prost::UnknownFieldList::new(),
+            });
         }
         let mut crcs = Vec::with_capacity(contents.extents.len());
         for &(extent, offset, len) in contents.runs() {
@@ -314,7 +406,7 @@ impl LogRecord {
                 .with_context(|| format!("reading {extent:?}'s run back"))?;
             crcs.push(extent_frame::crc(&scratch[..len]));
         }
-        Ok(Self { contents, runs: Runs::Checked(crcs) })
+        Ok(Self { contents, runs: Runs::Checked(crcs), unknown: prost::UnknownFieldList::new() })
     }
 
     /// The bytes of the runs `contents` names.
@@ -440,7 +532,18 @@ impl LogRecord {
             // Hashed whole, and authentic where it is checked: a record of another form or of a
             // version this build doesn't read, never read as one, nor taken for the log's torn end
             // (board 10062, doc-28).
-            match read_versioned::<Self>(payload) {
+            let decoded = crate::layout::read_versioned_with(payload, |version, body| {
+                if version >= crate::v22::PROTO_MIN_VERSION {
+                    crate::v22::decode_log_record(body)
+                } else {
+                    use bincode::Options as _;
+                    let options = bincode::DefaultOptions::new()
+                        .with_fixint_encoding()
+                        .reject_trailing_bytes();
+                    Ok(options.deserialize::<Self>(body)?)
+                }
+            });
+            match decoded {
                 Ok(record) => match record.contents.validate_sequences_and_totals() {
                     Ok(()) => Some(record),
                     Err(err) => {
@@ -745,7 +848,16 @@ pub(crate) fn framed_as(
     encryption: &RawEncryption,
     format: u32,
 ) -> Vec<u8> {
-    let mut payload = versioned_as(record, format);
+    let mut payload = if format >= crate::v22::PROTO_MIN_VERSION {
+        crate::v22::encode_log_record(record, format).expect("log record encodes")
+    } else {
+        assert!(
+            record.unknown.is_empty() && record.contents.unknown.is_empty(),
+            "unknown fields require cell directory >= {}",
+            crate::v22::PROTO_MIN_VERSION
+        );
+        versioned_as(record, format)
+    };
     let mac = encryption.mac(at, &payload);
     payload.extend_from_slice(&mac);
     frame_salted(&payload, salt)

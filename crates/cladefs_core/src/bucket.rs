@@ -202,7 +202,7 @@ fn pin_settled(
     let found = on_buckets(identity::get(bucket))?;
     let registry = on_buckets(identity::registry(bucket))?;
     let has_root_entry = registry.as_ref().is_some_and(|r| r.bucket(ROOT).is_some());
-    if found.is_some_and(|id| id.number != ROOT) || (found.is_some() && has_root_entry) {
+    if found.as_ref().is_some_and(|id| id.number != ROOT) || (found.is_some() && has_root_entry) {
         return Ok(true);
     }
     let Some(begun) = registry.as_ref().and_then(identity::formatting).filter(|_| found.is_none())
@@ -2228,6 +2228,7 @@ mod tests {
                     epoch: writer_epoch,
                     incarnation: self.0,
                     addr: addr.to_owned(),
+                    ..bucket_cell::layout::WalPeer::default()
                 };
                 Box::pin(async move { Ok(Arc::new(StubStream(peer)) as Arc<dyn PeerWalStream>) })
             }

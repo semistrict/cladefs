@@ -1,0 +1,20 @@
+[
+    Slot {
+        serial: 2,
+        start: Some(
+            9,
+        ),
+        unknown: UnknownFieldList {
+            fields: {},
+        },
+    },
+    Slot {
+        serial: 1,
+        start: Some(
+            5,
+        ),
+        unknown: UnknownFieldList {
+            fields: {},
+        },
+    },
+]

@@ -14,7 +14,8 @@
 //! - Orphaned replica self-drain on backup controlled shutdown after writer loss.
 //! - Double-node loss refusal (`WalHeld`) until operator `declare-wal-lost`.
 //! - Cross-AZ failure-domain preference (`[peers].zone`).
-//! - `storage` v12 ratchet gating (refused at v11, ungated after live ratchet to v12).
+//! - Live `storage` ratchet from v12 (`bucket layout` v44) to v13 (`bucket layout` v45) while
+//!   Peer WAL cells are created and committed without restarting hosts.
 
 use super::device::MadsimGuestDevice;
 use super::{
@@ -885,10 +886,12 @@ async fn peer_wal_prefers_cross_zone_backup_peer() {
 }
 
 #[madsim::test]
-async fn peer_wal_gated_by_storage_v12_ratchet() {
+async fn peer_wal_live_ratchets_from_storage_v12_to_v13() {
+    use bucket_cell::Bucket as _;
+
     let (bucket, faults) = world();
     faults.set(Odds::NONE);
-    format_at_storage(&bucket, 11).await;
+    format_at_storage(&bucket, 12).await;
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peer_wal(2));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let mgr = manager();
@@ -899,11 +902,11 @@ async fn peer_wal_gated_by_storage_v12_ratchet() {
     .await
     .unwrap();
 
-    // At storage v11, creating a cell with FsyncLevel::Wal must be refused as format-gated.
-    let err = mgr
+    // At storage v12 (the write floor), Peer WAL is enabled and writes bucket layout v44.
+    let cell_v12 = mgr
         .spawn(async {
-            connect(1)
-                .await
+            let mut c = connect(1).await;
+            let cell = c
                 .create_cell(CreateCellRequest {
                     tenant: 0,
                     cell: 0,
@@ -914,57 +917,102 @@ async fn peer_wal_gated_by_storage_v12_ratchet() {
                     ..Default::default()
                 })
                 .await
-                .unwrap_err()
+                .unwrap()
+                .into_inner()
+                .cell;
+            c.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+            cell
         })
         .await
         .unwrap();
-    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
-
-    // Live ratchet to storage v12 ungates Peer WAL without restarting hosts once the daemon's
-    // background gate poller reloads `metadata.json`.
-    ratchet_live(&bucket, 12).await;
-    let cell = mgr
-        .spawn(async {
-            let mut c = connect(1).await;
-            let deadline = madsim::time::Instant::now() + Duration::from_secs(15);
-            loop {
-                match c
-                    .create_cell(CreateCellRequest {
-                        tenant: 0,
-                        cell: 0,
-                        capacity: 64 << 20,
-                        kind: CellKind::Disk as i32,
-                        token: Some(1),
-                        fsync: FsyncLevel::Wal as i32,
-                        ..Default::default()
-                    })
-                    .await
-                {
-                    Ok(resp) => {
-                        let cell = resp.into_inner().cell;
-                        c.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
-                        break cell;
-                    }
-                    Err(status)
-                        if status.code() == tonic::Code::FailedPrecondition
-                            && madsim::time::Instant::now() < deadline =>
-                    {
-                        madsim::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    Err(status) => panic!("CreateCell after ratchet to v12 failed: {status}"),
-                }
-            }
-        })
+    let head_v12 = bucket
+        .get(&bucket_cell::layout::head(cladefs::CellId { tenant: 0, id: cell_v12 }))
         .await
-        .unwrap();
+        .expect("v12 cell head exists");
+    assert_eq!(
+        u32::from_le_bytes(head_v12.bytes[..4].try_into().unwrap()),
+        44,
+        "storage v12 must write bucket layout v44"
+    );
     nodes[0]
         .spawn(async move {
             let g = guest().await;
-            assert!(open_cell_retrying(&g, cell).await);
+            assert!(open_cell_retrying(&g, cell_v12).await);
             let s1 = g.next_sequence().await.unwrap();
-            g.write(cladefs::ExtentId { cell, sequence: s1 }, 0, &wal_block(801, s1, 4096))
+            g.write(
+                cladefs::ExtentId { cell: cell_v12, sequence: s1 },
+                0,
+                &wal_block(801, s1, 4096),
+            )
+            .await
+            .unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            g.close();
+        })
+        .await
+        .unwrap();
+
+    // Live ratchet to storage v13 advances writers to bucket layout v45 (Protobuf) without
+    // restarting hosts once the daemon's background gate poller reloads `metadata.json`
+    // (`DEFAULT_POLL` is 20 s, so allow 3 poll cycles to absorb any buggify GET delay).
+    ratchet_live(&bucket, 13).await;
+    let deadline = madsim::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let storage =
+            daemon_on(nodes[0].id()).and_then(|d| d.home_bucket()).map(|b| b.ratchet().storage());
+        if storage == Some(13) {
+            break;
+        }
+        assert!(
+            madsim::time::Instant::now() < deadline,
+            "host 1 never observed live ratchet to storage v13 (got {storage:?})"
+        );
+        madsim::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let cell_v13 = mgr
+        .spawn(async {
+            let mut c = connect(1).await;
+            let cell = c
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: 0,
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Wal as i32,
+                    ..Default::default()
+                })
                 .await
-                .unwrap();
+                .unwrap()
+                .into_inner()
+                .cell;
+            c.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+            cell
+        })
+        .await
+        .unwrap();
+    let head_v13 = bucket
+        .get(&bucket_cell::layout::head(cladefs::CellId { tenant: 0, id: cell_v13 }))
+        .await
+        .expect("v13 cell head exists");
+    assert_eq!(
+        u32::from_le_bytes(head_v13.bytes[..4].try_into().unwrap()),
+        45,
+        "storage v13 must write bucket layout v45"
+    );
+    nodes[0]
+        .spawn(async move {
+            let g = guest().await;
+            assert!(open_cell_retrying(&g, cell_v13).await);
+            let s1 = g.next_sequence().await.unwrap();
+            g.write(
+                cladefs::ExtentId { cell: cell_v13, sequence: s1 },
+                0,
+                &wal_block(802, s1, 4096),
+            )
+            .await
+            .unwrap();
             g.commit(cladefs::Commit::Ordered).await.unwrap();
             g.close();
         })

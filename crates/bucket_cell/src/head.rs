@@ -1180,30 +1180,32 @@ mod tests {
         ));
         ratchet.advance(Gates { storage: OLDEST_WRITABLE_STORAGE, ..below }).unwrap();
         lifecycle::create(&bucket, cell, 1).await.unwrap();
-        assert!(matches!(
-            take(
-                &bucket,
-                cell,
-                read(&bucket, cell).await.unwrap(),
-                &Taking {
-                    holder: 1,
-                    token: 8,
-                    wal: Some(wal),
-                    kind: Some(Kind::Disk),
-                    level: Some(layout::Fsync::Wal),
-                    ..Taking::default()
-                },
-            )
-            .await,
-            Err(Error::FormatGated { needed: layout::STORAGE_PEER_WAL, .. })
-        ));
+        // At the write floor (`OLDEST_WRITABLE_STORAGE == STORAGE_PEER_WAL`), WAL-backed takes
+        // succeed and write frozen v44 bincode; advancing to `CURRENT_STORAGE` writes v45.
+        let floor_held = take(
+            &bucket,
+            cell,
+            read(&bucket, cell).await.unwrap(),
+            &Taking {
+                holder: 1,
+                token: 7,
+                wal: Some(wal),
+                kind: Some(Kind::Disk),
+                level: Some(layout::Fsync::Wal),
+                ..Taking::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(get(&bucket, cell).await.unwrap().unwrap().format, 44);
+        drop(floor_held);
         ratchet.advance(Gates::current()).unwrap();
         let held = take(
             &bucket,
             cell,
             read(&bucket, cell).await.unwrap(),
             &Taking {
-                holder: 1,
+                holder: 2,
                 token: 8,
                 wal: Some(wal),
                 kind: Some(Kind::Disk),
@@ -1215,11 +1217,11 @@ mod tests {
         .unwrap();
         let attached =
             swap(&bucket, cell, &held, Head { wal: Some(wal), ..held.head.clone() }).await.unwrap();
-        assert_eq!(get(&bucket, cell).await.unwrap().unwrap().format, 44);
+        assert_eq!(get(&bucket, cell).await.unwrap().unwrap().format, 45);
         let pending = layout::Transfer::new(
             [3; 16],
             vec![(cell.id, attached.head.swaps)],
-            2,
+            attached.head.epoch + 1,
             9,
             Some(target),
         );

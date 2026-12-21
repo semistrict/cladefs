@@ -63,6 +63,9 @@ pub struct EventLog {
     /// Durable peer membership per bucket number, sorted by `bucket`.
     #[prost(message, repeated, tag = "6")]
     pub bucket_peers: Vec<BucketPeers>,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across `publish()`.
+    #[prost(unknown_fields)]
+    pub unknown_fields: prost::UnknownFieldList,
 }
 
 /// Durable peer list for one bucket.
@@ -77,6 +80,9 @@ pub struct BucketPeers {
     /// Peer `HOST:PORT` addresses.
     #[prost(string, repeated, tag = "3")]
     pub addresses: Vec<String>,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across updates.
+    #[prost(unknown_fields)]
+    pub unknown_fields: prost::UnknownFieldList,
 }
 
 /// One control-plane event in [`EventLog::events`].
@@ -88,6 +94,10 @@ pub struct Event {
     pub unix_ms: u64,
     #[prost(oneof = "EventKind", tags = "10, 11, 12, 13")]
     pub kind: Option<EventKind>,
+    /// Unknown Protobuf fields (including unknown `EventKind` oneof variants from newer builds),
+    /// kept verbatim across `publish()`.
+    #[prost(unknown_fields)]
+    pub unknown_fields: prost::UnknownFieldList,
 }
 
 /// Payload of a control-plane [`Event`].
@@ -107,6 +117,8 @@ pub enum EventKind {
 pub struct TenantShredded {
     #[prost(uint64, tag = "1")]
     pub tenant: u64,
+    #[prost(unknown_fields)]
+    pub unknown_fields: prost::UnknownFieldList,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -115,6 +127,8 @@ pub struct CellShredded {
     pub tenant: u64,
     #[prost(uint64, tag = "2")]
     pub cell: u64,
+    #[prost(unknown_fields)]
+    pub unknown_fields: prost::UnknownFieldList,
 }
 
 impl CellShredded {
@@ -127,6 +141,8 @@ impl CellShredded {
 pub struct HostDecommissioned {
     #[prost(uint64, tag = "1")]
     pub incarnation: u64,
+    #[prost(unknown_fields)]
+    pub unknown_fields: prost::UnknownFieldList,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -137,6 +153,8 @@ pub struct PeersUpdated {
     pub generation: u64,
     #[prost(string, repeated, tag = "3")]
     pub addresses: Vec<String>,
+    #[prost(unknown_fields)]
+    pub unknown_fields: prost::UnknownFieldList,
 }
 
 /// What a caller asks [`publish`] to record in [`EventLog`].
@@ -186,18 +204,23 @@ impl EventLog {
                 } else {
                     return Ok(false);
                 }
-                EventKind::TenantShredded(TenantShredded { tenant: *tenant })
+                EventKind::TenantShredded(TenantShredded { tenant: *tenant, ..Default::default() })
             }
-            Publish::CellShredded(cell) => {
-                EventKind::CellShredded(CellShredded { tenant: cell.tenant, cell: cell.id })
-            }
+            Publish::CellShredded(cell) => EventKind::CellShredded(CellShredded {
+                tenant: cell.tenant,
+                cell: cell.id,
+                ..Default::default()
+            }),
             Publish::HostDecommissioned(incarnation) => {
                 if let Err(pos) = self.decommissioned_hosts.binary_search(incarnation) {
                     self.decommissioned_hosts.insert(pos, *incarnation);
                 } else {
                     return Ok(false);
                 }
-                EventKind::HostDecommissioned(HostDecommissioned { incarnation: *incarnation })
+                EventKind::HostDecommissioned(HostDecommissioned {
+                    incarnation: *incarnation,
+                    ..Default::default()
+                })
             }
             Publish::PeersUpdated { bucket, addresses } => {
                 let generation =
@@ -230,6 +253,7 @@ impl EventLog {
                                     bucket: *bucket,
                                     generation: 1,
                                     addresses: addresses.clone(),
+                                    ..Default::default()
                                 },
                             );
                             1
@@ -239,12 +263,18 @@ impl EventLog {
                     bucket: *bucket,
                     generation,
                     addresses: addresses.clone(),
+                    ..Default::default()
                 })
             }
         };
 
         self.latest_seq = next_seq;
-        self.events.push(Event { seq: next_seq, unix_ms: now_ms, kind: Some(kind) });
+        self.events.push(Event {
+            seq: next_seq,
+            unix_ms: now_ms,
+            kind: Some(kind),
+            ..Default::default()
+        });
         self.trim(now_ms);
         Ok(true)
     }
@@ -332,8 +362,25 @@ pub fn decode(bytes: &[u8]) -> Result<EventLog, crate::Error> {
     Ok(log)
 }
 
+fn check_unknown_tags(
+    what: &str,
+    unknown: &prost::UnknownFieldList,
+    known: &[u32],
+) -> Result<(), crate::Error> {
+    for (tag, _) in unknown.iter() {
+        if known.contains(&tag) {
+            return Err(crate::Error::Corrupt(format!(
+                "{}: {what} unknown_fields collides with known tag {tag}",
+                layout::EVENTS
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn validate(log: &EventLog) -> Result<(), crate::Error> {
+    check_unknown_tags("EventLog", &log.unknown_fields, &[1, 2, 3, 4, 5, 6])?;
     if log.latest_seq == u64::MAX {
         return Err(crate::Error::Corrupt(format!(
             "{}: latest_seq {} exhausted",
@@ -351,6 +398,23 @@ fn validate(log: &EventLog) -> Result<(), crate::Error> {
     }
     let mut prev_seq = 0u64;
     for ev in &log.events {
+        check_unknown_tags("Event", &ev.unknown_fields, &[1, 2, 10, 11, 12, 13])?;
+        if let Some(kind) = &ev.kind {
+            match kind {
+                EventKind::TenantShredded(v) => {
+                    check_unknown_tags("TenantShredded", &v.unknown_fields, &[1])?;
+                }
+                EventKind::CellShredded(v) => {
+                    check_unknown_tags("CellShredded", &v.unknown_fields, &[1, 2])?;
+                }
+                EventKind::HostDecommissioned(v) => {
+                    check_unknown_tags("HostDecommissioned", &v.unknown_fields, &[1])?;
+                }
+                EventKind::PeersUpdated(v) => {
+                    check_unknown_tags("PeersUpdated", &v.unknown_fields, &[1, 2, 3])?;
+                }
+            }
+        }
         if ev.seq == 0 || ev.seq <= prev_seq || ev.seq > log.latest_seq {
             return Err(crate::Error::Corrupt(format!(
                 "{}: out-of-order or invalid event seq {}",
@@ -367,6 +431,9 @@ fn validate(log: &EventLog) -> Result<(), crate::Error> {
             )));
         }
         prev_seq = ev.seq;
+    }
+    for entry in &log.bucket_peers {
+        check_unknown_tags("BucketPeers", &entry.unknown_fields, &[1, 2, 3])?;
     }
     // Durable sets are queried with `binary_search`; require strict ascending order (board 15307).
     if !log.shredded_tenants.windows(2).all(|pair| matches!(pair, [a, b] if a < b)) {
@@ -490,6 +557,81 @@ mod tests {
     use object_store::memory::InMemory;
     use std::sync::Arc;
 
+    /// Frozen v1 prost schema (without `unknown_fields`) matching `formats/bucket-events/1/*.txt`
+    /// and modeling an older reader that ignores fields added by newer builds.
+    mod v1 {
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        pub struct EventLog {
+            #[prost(uint64, tag = "1")]
+            pub latest_seq: u64,
+            #[prost(uint64, tag = "2")]
+            pub oldest_seq: u64,
+            #[prost(message, repeated, tag = "3")]
+            pub events: Vec<Event>,
+            #[prost(uint64, repeated, tag = "4")]
+            pub shredded_tenants: Vec<u64>,
+            #[prost(uint64, repeated, tag = "5")]
+            pub decommissioned_hosts: Vec<u64>,
+            #[prost(message, repeated, tag = "6")]
+            pub bucket_peers: Vec<BucketPeers>,
+        }
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        pub struct BucketPeers {
+            #[prost(uint32, tag = "1")]
+            pub bucket: u32,
+            #[prost(uint64, tag = "2")]
+            pub generation: u64,
+            #[prost(string, repeated, tag = "3")]
+            pub addresses: Vec<String>,
+        }
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        pub struct Event {
+            #[prost(uint64, tag = "1")]
+            pub seq: u64,
+            #[prost(uint64, tag = "2")]
+            pub unix_ms: u64,
+            #[prost(oneof = "EventKind", tags = "10, 11, 12, 13")]
+            pub kind: Option<EventKind>,
+        }
+        #[derive(Clone, PartialEq, Eq, prost::Oneof)]
+        pub enum EventKind {
+            #[prost(message, tag = "10")]
+            TenantShredded(TenantShredded),
+            #[prost(message, tag = "11")]
+            CellShredded(CellShredded),
+            #[prost(message, tag = "12")]
+            HostDecommissioned(HostDecommissioned),
+            #[prost(message, tag = "13")]
+            PeersUpdated(PeersUpdated),
+        }
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        pub struct TenantShredded {
+            #[prost(uint64, tag = "1")]
+            pub tenant: u64,
+        }
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        pub struct CellShredded {
+            #[prost(uint64, tag = "1")]
+            pub tenant: u64,
+            #[prost(uint64, tag = "2")]
+            pub cell: u64,
+        }
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        pub struct HostDecommissioned {
+            #[prost(uint64, tag = "1")]
+            pub incarnation: u64,
+        }
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        pub struct PeersUpdated {
+            #[prost(uint32, tag = "1")]
+            pub bucket: u32,
+            #[prost(uint64, tag = "2")]
+            pub generation: u64,
+            #[prost(string, repeated, tag = "3")]
+            pub addresses: Vec<String>,
+        }
+    }
+
     struct BucketEvents;
 
     fn sample_populated() -> EventLog {
@@ -500,7 +642,11 @@ mod tests {
                 Event {
                     seq: 1,
                     unix_ms: 1_700_000_000_000,
-                    kind: Some(EventKind::TenantShredded(TenantShredded { tenant: 7 })),
+                    kind: Some(EventKind::TenantShredded(TenantShredded {
+                        tenant: 7,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
                 },
                 Event {
                     seq: 2,
@@ -508,14 +654,18 @@ mod tests {
                     kind: Some(EventKind::CellShredded(CellShredded {
                         tenant: 9,
                         cell: (1 << 48) | 0x2a,
+                        ..Default::default()
                     })),
+                    ..Default::default()
                 },
                 Event {
                     seq: 3,
                     unix_ms: 1_700_000_002_000,
                     kind: Some(EventKind::HostDecommissioned(HostDecommissioned {
                         incarnation: 0x55,
+                        ..Default::default()
                     })),
+                    ..Default::default()
                 },
                 Event {
                     seq: 4,
@@ -524,7 +674,9 @@ mod tests {
                         bucket: 1,
                         generation: 2,
                         addresses: vec!["10.0.0.1:9000".into(), "10.0.0.2:9000".into()],
+                        ..Default::default()
                     })),
+                    ..Default::default()
                 },
             ],
             shredded_tenants: vec![7],
@@ -533,7 +685,9 @@ mod tests {
                 bucket: 1,
                 generation: 2,
                 addresses: vec!["10.0.0.1:9000".into(), "10.0.0.2:9000".into()],
+                ..Default::default()
             }],
+            ..Default::default()
         }
     }
 
@@ -549,8 +703,9 @@ mod tests {
 
         fn written(version: u32, _case: &str, bytes: &[u8]) -> Result<String, String> {
             assert_eq!(version, 1);
-            let decoded = decode(bytes).map_err(|err| err.to_string())?;
-            Ok(format!("{decoded:#?}"))
+            let _ = decode(bytes).map_err(|err| err.to_string())?;
+            let legacy = v1::EventLog::decode(&bytes[8..]).map_err(|err| err.to_string())?;
+            Ok(format!("{legacy:#?}"))
         }
 
         fn read(_case: &str, bytes: &[u8]) -> Result<(), String> {
@@ -729,6 +884,7 @@ mod tests {
                         bucket: 1,
                         generation: if sequence { 1 } else { u64::MAX - 1 },
                         addresses: vec![],
+                        ..Default::default()
                     }],
                     ..Default::default()
                 };
@@ -751,19 +907,21 @@ mod tests {
                 events: vec![Event {
                     seq: u64::MAX,
                     unix_ms: now,
-                    kind: Some(EventKind::TenantShredded(TenantShredded { tenant: 1 })),
+                    kind: Some(EventKind::TenantShredded(TenantShredded {
+                        tenant: 1,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
                 }],
                 shredded_tenants: vec![1],
                 decommissioned_hosts: Vec::new(),
                 bucket_peers: Vec::new(),
+                ..Default::default()
             };
             bucket::create(&bucket, layout::EVENTS, encode(&crafted)).await.unwrap();
 
             // Either `events::decode` / `events::publish` refuses the exhausted sequence counter,
             // or publishing must leave `layout::EVENTS` decodable and deliverable to pollers.
-            // Currently `EventLog::apply` saturates `next_seq = u64::MAX`, pushes a duplicate
-            // `seq == u64::MAX` event, commits the corrupt `EventLog`, and permanently bricks
-            // `events::get`, `Poller::poll`, and every subsequent `events::publish` cluster-wide.
             if publish(&bucket, Publish::TenantShredded(42)).await.is_ok() {
                 let got = get(&bucket).await.expect(
                     "events::publish wrote an undecodable layout::EVENTS object that permanently \
@@ -783,11 +941,21 @@ mod tests {
             events: vec![Event {
                 seq: 1,
                 unix_ms: 100,
-                kind: Some(EventKind::TenantShredded(TenantShredded { tenant: 2 })),
+                kind: Some(EventKind::TenantShredded(TenantShredded {
+                    tenant: 2,
+                    ..Default::default()
+                })),
+                ..Default::default()
             }],
             shredded_tenants: vec![2],
             decommissioned_hosts: vec![10],
-            bucket_peers: vec![BucketPeers { bucket: 1, generation: 1, addresses: vec![] }],
+            bucket_peers: vec![BucketPeers {
+                bucket: 1,
+                generation: 1,
+                addresses: vec![],
+                ..Default::default()
+            }],
+            ..Default::default()
         };
         assert!(decode(&encode(&base)).is_ok());
 
@@ -798,15 +966,35 @@ mod tests {
             EventLog { decommissioned_hosts: vec![10, 10], ..base.clone() },
             EventLog {
                 bucket_peers: vec![
-                    BucketPeers { bucket: 2, generation: 1, addresses: vec![] },
-                    BucketPeers { bucket: 1, generation: 1, addresses: vec![] },
+                    BucketPeers {
+                        bucket: 2,
+                        generation: 1,
+                        addresses: vec![],
+                        ..Default::default()
+                    },
+                    BucketPeers {
+                        bucket: 1,
+                        generation: 1,
+                        addresses: vec![],
+                        ..Default::default()
+                    },
                 ],
                 ..base.clone()
             },
             EventLog {
                 bucket_peers: vec![
-                    BucketPeers { bucket: 1, generation: 1, addresses: vec![] },
-                    BucketPeers { bucket: 1, generation: 2, addresses: vec![] },
+                    BucketPeers {
+                        bucket: 1,
+                        generation: 1,
+                        addresses: vec![],
+                        ..Default::default()
+                    },
+                    BucketPeers {
+                        bucket: 1,
+                        generation: 2,
+                        addresses: vec![],
+                        ..Default::default()
+                    },
                 ],
                 ..base.clone()
             },
@@ -815,6 +1003,7 @@ mod tests {
                     bucket: 1,
                     generation: u64::MAX,
                     addresses: vec![],
+                    ..Default::default()
                 }],
                 ..base.clone()
             },
@@ -830,14 +1019,7 @@ mod tests {
         formats::adversarial::assert_decoder_survives("bucket-events", &valid, decode);
 
         for seq in formats::adversarial::boundary_u64s(u64::MAX) {
-            let log = EventLog {
-                latest_seq: seq,
-                oldest_seq: seq,
-                events: Vec::new(),
-                shredded_tenants: Vec::new(),
-                decommissioned_hosts: Vec::new(),
-                bucket_peers: Vec::new(),
-            };
+            let log = EventLog { latest_seq: seq, oldest_seq: seq, ..EventLog::default() };
             let res = decode(&encode(&log));
             if seq == u64::MAX {
                 assert!(matches!(res, Err(crate::Error::Corrupt(_))), "latest_seq=u64::MAX");
@@ -858,11 +1040,198 @@ mod tests {
             let log = EventLog {
                 bucket_peers: bad_peers
                     .into_iter()
-                    .map(|bucket| BucketPeers { bucket, generation: 1, addresses: Vec::new() })
+                    .map(|bucket| BucketPeers {
+                        bucket,
+                        generation: 1,
+                        addresses: Vec::new(),
+                        ..Default::default()
+                    })
                     .collect(),
                 ..EventLog::default()
             };
             assert!(matches!(decode(&encode(&log)), Err(crate::Error::Corrupt(_))));
+        }
+    }
+
+    /// Class test: `publish()` preserves unknown top-level fields, unknown `EventKind` oneof
+    /// variants, unknown fields on `Event` / `EventKind` payloads / `BucketPeers`, and remains
+    /// decodable by a frozen `v1` reader.
+    #[test]
+    fn publish_preserves_unknown_fields_and_unknown_event_kinds() {
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        struct FutureFields {
+            #[prost(uint64, tag = "50")]
+            flag: u64,
+            #[prost(string, tag = "51")]
+            note: String,
+        }
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        struct FutureEventKind {
+            #[prost(bytes, tag = "20")]
+            future_variant: Vec<u8>,
+        }
+        let make_unknown =
+            |bytes: Vec<u8>| prost::UnknownFieldList::decode(bytes.as_slice()).unwrap();
+
+        block_on(async {
+            let bucket = Direct(SimBucket::new());
+            let top_unknown = make_unknown(
+                FutureFields { flag: 0xfeed_beef, note: "top-future".into() }.encode_to_vec(),
+            );
+            let shred_unknown =
+                make_unknown(FutureFields { flag: 7, note: "shred-future".into() }.encode_to_vec());
+            let ev_unknown = make_unknown(
+                FutureEventKind { future_variant: b"brand-new-event-kind".to_vec() }
+                    .encode_to_vec(),
+            );
+            let peers_unknown = make_unknown(
+                FutureFields { flag: 99, note: "peers-future".into() }.encode_to_vec(),
+            );
+
+            let initial = EventLog {
+                latest_seq: 2,
+                oldest_seq: 1,
+                events: vec![
+                    Event {
+                        seq: 1,
+                        unix_ms: bucket.now(),
+                        kind: Some(EventKind::TenantShredded(TenantShredded {
+                            tenant: 7,
+                            unknown_fields: shred_unknown.clone(),
+                        })),
+                        ..Default::default()
+                    },
+                    Event {
+                        seq: 2,
+                        unix_ms: bucket.now(),
+                        kind: None,
+                        unknown_fields: ev_unknown.clone(),
+                    },
+                ],
+                shredded_tenants: vec![7],
+                decommissioned_hosts: vec![],
+                bucket_peers: vec![BucketPeers {
+                    bucket: 1,
+                    generation: 1,
+                    addresses: vec!["10.0.0.1:9000".into()],
+                    unknown_fields: peers_unknown.clone(),
+                }],
+                unknown_fields: top_unknown.clone(),
+            };
+            bucket::create(&bucket, layout::EVENTS, encode(&initial)).await.unwrap();
+
+            publish(&bucket, Publish::HostDecommissioned(0x42)).await.unwrap();
+            publish(
+                &bucket,
+                Publish::PeersUpdated {
+                    bucket: 1,
+                    addresses: vec!["10.0.0.1:9000".into(), "10.0.0.2:9000".into()],
+                },
+            )
+            .await
+            .unwrap();
+
+            let raw = bucket::get(&bucket, layout::EVENTS).await.unwrap().unwrap().bytes;
+            let after = decode(&raw).unwrap();
+            assert_eq!(after.latest_seq, 4);
+            assert_eq!(after.unknown_fields, top_unknown);
+            assert_eq!(after.events[1].seq, 2);
+            assert_eq!(after.events[1].kind, None);
+            assert_eq!(after.events[1].unknown_fields, ev_unknown);
+            match &after.events[0].kind {
+                Some(EventKind::TenantShredded(ts)) => assert_eq!(ts.unknown_fields, shred_unknown),
+                other => panic!("unexpected event 0: {other:?}"),
+            }
+            let bp = after.peers_for(1).unwrap();
+            assert_eq!(bp.generation, 2);
+            assert_eq!(bp.unknown_fields, peers_unknown);
+
+            // Prove an older prost reader without unknown_fields still decodes cleanly.
+            let old_view = v1::EventLog::decode(&raw[8..]).unwrap();
+            assert_eq!(old_view.latest_seq, 4);
+            assert_eq!(old_view.decommissioned_hosts, vec![0x42]);
+        });
+    }
+
+    /// Trust-boundary & edge tests: 0/1/many unknown fields, duplicate unknown tags, known tag
+    /// smuggled into `unknown_fields`, size limits `MAX_BYTES` and `MAX_BYTES + 1`, and corrupt
+    /// Protobuf wire bytes.
+    #[test]
+    fn unknown_fields_edge_sizes_duplicates_and_corrupt_inputs() {
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        struct RawU64 {
+            #[prost(uint64, tag = "77")]
+            dup: u64,
+        }
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        struct RawPayload {
+            #[prost(bytes, tag = "99")]
+            data: Vec<u8>,
+        }
+        #[derive(Clone, PartialEq, Eq, prost::Message)]
+        struct SmuggledKnown {
+            #[prost(uint64, tag = "1")]
+            latest_seq: u64,
+        }
+
+        // 0, 1, and duplicate unknown tags roundtrip verbatim.
+        for count in [0usize, 1, 2, 16] {
+            let mut raw = Vec::new();
+            for i in 0..count {
+                if i < 2 {
+                    RawU64 { dup: i as u64 + 1 }.encode(&mut raw).unwrap();
+                } else {
+                    let tag = 77 + i as u32;
+                    prost::encoding::uint64::encode(tag, &(i as u64 + 1), &mut raw);
+                }
+            }
+            let log = EventLog {
+                unknown_fields: prost::UnknownFieldList::decode(raw.as_slice()).unwrap(),
+                ..Default::default()
+            };
+            let decoded = decode(&encode(&log)).unwrap();
+            assert_eq!(decoded, log);
+        }
+
+        // Known tag smuggled into `unknown_fields` is rejected by `validate` / `Encoded::new`.
+        let smuggled = SmuggledKnown { latest_seq: 42 }.encode_to_vec();
+        let bad_log = EventLog {
+            unknown_fields: prost::UnknownFieldList::decode(smuggled.as_slice()).unwrap(),
+            ..Default::default()
+        };
+        assert!(Encoded::new(&bad_log).is_err());
+
+        // Exact size limit boundary with unknown field bytes: MAX_BYTES succeeds, MAX_BYTES + 1 fails.
+        let make_sized = |total_len: usize| -> Vec<u8> {
+            // Tag 99 bytes: key is 2 bytes; varint length is 4 bytes for ~4 MiB (> 2^21).
+            let payload_len = total_len - 8 - 2 - 4;
+            let body = RawPayload { data: vec![b'u'; payload_len] }.encode_to_vec();
+            let mut out = Vec::with_capacity(total_len);
+            out.extend_from_slice(&MAGIC);
+            out.extend_from_slice(&FORMAT.current.to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        let at_limit = make_sized(MAX_BYTES);
+        assert_eq!(at_limit.len(), MAX_BYTES);
+        assert!(decode(&at_limit).is_ok());
+        let over_limit = make_sized(MAX_BYTES + 1);
+        assert_eq!(over_limit.len(), MAX_BYTES + 1);
+        assert!(decode(&over_limit).is_err());
+
+        // Corrupt Protobuf wire bytes in unknown section are refused.
+        for bad_wire in [
+            vec![0x00],                      // field number 0
+            vec![(99u8 << 3) | 6],           // invalid wire type 6
+            vec![(99u8 << 3) | 7],           // invalid wire type 7
+            vec![(99u8 << 3) | 2, 10, 1, 2], // truncated bytes field
+            vec![(99u8 << 3) | 4],           // unexpected end group
+        ] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&MAGIC);
+            bytes.extend_from_slice(&FORMAT.current.to_le_bytes());
+            bytes.extend_from_slice(&bad_wire);
+            assert!(decode(&bytes).is_err(), "must refuse corrupt wire bytes {bad_wire:?}");
         }
     }
 }

@@ -15,6 +15,7 @@ extent_keys = { path = "../extent_keys", default-features = false }
 formats.workspace = true
 # cladefs: the zstd level an embedder gives, over the process's (`node_local::env`, board 13471).
 node_local = { workspace = true, optional = true }
+prost.workspace = true
 ruzstd = { workspace = true, optional = true }
 serde.workspace = true
 extent_device = { path = "../extent_device", default-features = false }

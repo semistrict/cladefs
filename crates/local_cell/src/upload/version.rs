@@ -261,6 +261,7 @@ impl VersionSource {
             kek: head.keks.first().cloned(),
             deks: head.deks.clone(),
             inherited: head.inherited.clone(),
+            unknown: prost::UnknownFieldList::new(),
         };
         inheriting.made();
         let cell_keys = CellKeys::fresh(child.cell, &head, self.keys.kms.clone());
@@ -273,11 +274,10 @@ impl VersionSource {
         };
         let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage())
             .map_err(bucket_cell::Error::from)?;
-        let checkpoint = crate::LocalCheckpoint::fork(
-            parent,
-            &at.state,
-            crate::layout::versioned_as(&keys, dir_format),
-        );
+        let encoded_keys = keys
+            .encode_as(dir_format)
+            .map_err(|err| Failure::msg(format!("encoding ephemeral keys: {err:#}")))?;
+        let checkpoint = crate::LocalCheckpoint::fork(parent, &at.state, encoded_keys);
         Ok((checkpoint, ring))
     }
 

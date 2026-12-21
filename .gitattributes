@@ -1,0 +1,3 @@
+# Golden format wire vectors are exact byte sequences (Protobuf encodings can
+# omit NUL bytes and otherwise trip git's text-diff heuristic).
+formats/**/*.bin binary

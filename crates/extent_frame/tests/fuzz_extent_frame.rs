@@ -276,8 +276,11 @@ fn build_footer_seeds() -> Vec<Vec<u8>> {
         continued: Some(Continued {
             commit: chain.tag(3),
             extents: vec![(ExtentId::new(7, 12), 4096, 4096)],
+            unknown: prost::UnknownFieldList::new(),
         }),
         versions: vec![NewVersion { id: 99, keep_last: Some(4) }],
+        unknown: prost::UnknownFieldList::new(),
+        versions_unknown: std::collections::BTreeMap::new(),
     });
 
     let tbl_footer = TableFooter {
@@ -286,8 +289,15 @@ fn build_footer_seeds() -> Vec<Vec<u8>> {
             Arc::from("tenants/0000000000001/cells/0000000000007/segments/0000000000000"),
             Arc::from("tenants/0000000000001/cells/0000000000007/segments/0000000000001"),
         ],
-        blocks: vec![Block { first: ExtentId::new(7, 1), offset: 0, len: 36, crc: 0 }],
-        appendix: Appendix { offset: 36, len: 4, crc: 0 },
+        blocks: vec![Block {
+            first: ExtentId::new(7, 1),
+            offset: 0,
+            len: 36,
+            crc: 0,
+            unknown: prost::UnknownFieldList::new(),
+        }],
+        appendix: Appendix { offset: 36, len: 4, crc: 0, unknown: prost::UnknownFieldList::new() },
+        unknown: prost::UnknownFieldList::new(),
     };
 
     vec![

@@ -34,7 +34,11 @@ pub(crate) struct FastWal {
 
 impl FastWal {
     pub(crate) fn into_current(self) -> super::FastWal {
-        super::FastWal { fsync: self.fsync.into_current(), active: self.active }
+        super::FastWal {
+            fsync: self.fsync.into_current(),
+            active: self.active,
+            unknown: prost::UnknownFieldList::new(),
+        }
     }
 }
 
@@ -65,6 +69,9 @@ impl EpochState {
             versions: self.versions,
             dropped: self.dropped,
             fast_wal: self.fast_wal.map(FastWal::into_current),
+            unknown: prost::UnknownFieldList::new(),
+            checkpoint_unknown: prost::UnknownFieldList::new(),
+            versions_unknown: std::collections::BTreeMap::new(),
         }
     }
 }

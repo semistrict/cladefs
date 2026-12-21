@@ -89,12 +89,27 @@ fn head_root() -> Head {
         owner: 0x1234_5678,
         made: Made::Root,
         kind: Some(CellKind::RemovedFxfs),
-        keks: vec![Kek { generation: 1, wrapped: Wrapped(vec![1, 2, 3, 4]) }],
+        keks: vec![Kek {
+            generation: 1,
+            wrapped: Wrapped(vec![1, 2, 3, 4]),
+            unknown: prost::UnknownFieldList::new(),
+        }],
         shredded: false,
-        deks: vec![Dek { generation: 1, kek: 1, wrapped: Wrapped(vec![5, 6, 7, 8]) }],
+        deks: vec![Dek {
+            generation: 1,
+            kek: 1,
+            wrapped: Wrapped(vec![5, 6, 7, 8]),
+            unknown: prost::UnknownFieldList::new(),
+        }],
         inherited: vec![InheritedDek {
             cell: PARENT,
-            dek: Dek { generation: 2, kek: 1, wrapped: Wrapped(vec![9, 10]) },
+            dek: Dek {
+                generation: 2,
+                kek: 1,
+                wrapped: Wrapped(vec![9, 10]),
+                unknown: prost::UnknownFieldList::new(),
+            },
+            unknown: prost::UnknownFieldList::new(),
         }],
         epoch: 4,
         holder: 0x99,
@@ -128,7 +143,11 @@ fn head_fast_wal() -> Head {
                 epoch: 3,
                 bucket: "s3://cladefs-wal--use1-az4--x-s3".into(),
                 shared: None,
+                unknown: prost::UnknownFieldList::new(),
+                shared_unknown: prost::UnknownFieldList::new(),
+                shared_key_unknown: prost::UnknownFieldList::new(),
             }),
+            unknown: prost::UnknownFieldList::new(),
         }),
         ..Head::default()
     }
@@ -194,7 +213,11 @@ fn head_shared_fast_wal() -> Head {
                     start_seg: 7,
                     key: None,
                 }),
+                unknown: prost::UnknownFieldList::new(),
+                shared_unknown: prost::UnknownFieldList::new(),
+                shared_key_unknown: prost::UnknownFieldList::new(),
             }),
+            unknown: prost::UnknownFieldList::new(),
         }),
         ..Head::default()
     }
@@ -318,7 +341,7 @@ fn v39_records_convert_and_encode_enforces_write_floor() {
         ));
     }
     for (writable, expected_fmt) in [
-        (formats::gates::OLDEST_WRITABLE_STORAGE, 43u32),
+        (formats::gates::OLDEST_WRITABLE_STORAGE, 44u32),
         (formats::gates::CURRENT_STORAGE, FORMAT.current),
     ] {
         let (fmt, bytes) = wal_rec.encode_for_storage(writable).unwrap();
@@ -353,8 +376,8 @@ fn v40_records_convert_and_reader_pins_work_at_write_floor() {
     let wal_rec = Record::of(&Head { paths: Paths::NEW, ..head_wal() });
     let (fmt_floor, bytes_floor) =
         wal_rec.encode_for_storage(formats::gates::OLDEST_WRITABLE_STORAGE).unwrap();
-    assert_eq!(fmt_floor, 43);
-    assert_eq!(Record::decode(CELL, &bytes_floor).unwrap().format, 43);
+    assert_eq!(fmt_floor, 44);
+    assert_eq!(Record::decode(CELL, &bytes_floor).unwrap().format, 44);
 
     futures::executor::block_on(async {
         let base = crate::testing::SimBucket::new();
@@ -415,13 +438,25 @@ fn collector_lease() -> CollectorLease {
         ended: 1_700_000_000_000,
         passed: Some(Passed {
             listing: Some([0xaa; 32]),
-            usage: Usage { measured: 1_700_000_000_000, kinds },
+            usage: Usage {
+                measured: 1_700_000_000_000,
+                kinds,
+                unknown: prost::UnknownFieldList::new(),
+                kind_unknown: std::collections::BTreeMap::new(),
+            },
+            unknown: prost::UnknownFieldList::new(),
         }),
+        unknown: prost::UnknownFieldList::new(),
     }
 }
 
 fn identity_obj() -> Identity {
-    Identity { format: FORMAT.current, number: 3, id: 0xdead_beef_cafe_0003 }
+    Identity {
+        format: FORMAT.current,
+        number: 3,
+        id: 0xdead_beef_cafe_0003,
+        unknown: prost::UnknownFieldList::new(),
+    }
 }
 
 fn registry_obj() -> Registry {
@@ -439,7 +474,9 @@ fn registry_obj() -> Registry {
                     endpoint: None,
                     kms: Some("aws-kms://us-east-1?key=alias/cladefs-{tenant}".into()),
                     master_key_id: None,
+                    unknown: prost::UnknownFieldList::new(),
                 },
+                unknown: prost::UnknownFieldList::new(),
             },
             Entry {
                 number: 2,
@@ -451,9 +488,12 @@ fn registry_obj() -> Registry {
                     endpoint: Some("https://storage.googleapis.com".into()),
                     kms: None,
                     master_key_id: Some("0123456789abcdef".into()),
+                    unknown: prost::UnknownFieldList::new(),
                 },
+                unknown: prost::UnknownFieldList::new(),
             },
         ],
+        unknown: prost::UnknownFieldList::new(),
     }
 }
 
@@ -473,9 +513,13 @@ fn segment_footer() -> Footer {
             continued: Some(Continued {
                 commit: layout::tag(4, 13),
                 extents: vec![(ExtentId::new(CELL.id, 14), 4096, 8192)],
+                unknown: prost::UnknownFieldList::new(),
             }),
             versions: vec![NewVersion { id: 0xbe, keep_last: Some(3) }],
+            unknown: prost::UnknownFieldList::new(),
+            versions_unknown: std::collections::BTreeMap::new(),
         },
+        unknown: prost::UnknownFieldList::new(),
     }
 }
 
@@ -496,9 +540,10 @@ fn checkpoint_table_footer() -> TableFooter {
             ExtentId::new(CELL.id, 14),
             Location { key: layout::flat::segment(CELL, 9, 4).into(), offset: 4096, len: 8192 },
         )],
+        unknown: prost::UnknownFieldList::new(),
     });
     TableFooter {
-        rest: layout::encode_versioned(&state),
+        rest: checkpoint::encode_state_as(&state, FORMAT.current).expect("checkpoint state"),
         keys: vec![
             layout::flat::segment(CELL, 8, 4).into(),
             layout::flat::segment(CELL, 9, 4).into(),
@@ -508,8 +553,15 @@ fn checkpoint_table_footer() -> TableFooter {
             offset: 0,
             len: 36,
             crc: 0x1234_5678,
+            unknown: prost::UnknownFieldList::new(),
         }],
-        appendix: Appendix { offset: 36, len: 10, crc: 0x8765_4321 },
+        appendix: Appendix {
+            offset: 36,
+            len: 10,
+            crc: 0x8765_4321,
+            unknown: prost::UnknownFieldList::new(),
+        },
+        unknown: prost::UnknownFieldList::new(),
     }
 }
 
@@ -518,7 +570,11 @@ fn evidence_key() -> String {
 }
 
 fn evidence_footer() -> evidence::Footer {
-    evidence::Footer { format: FORMAT.current, key: evidence_key() }
+    evidence::Footer {
+        format: FORMAT.current,
+        key: evidence_key(),
+        unknown: prost::UnknownFieldList::new(),
+    }
 }
 
 fn evidence_units() -> Vec<Unit> {
@@ -601,25 +657,56 @@ impl formats::golden::Family for BucketLayout {
                 "state-keyed-shared-fast-wal",
                 EpochState::of(&head_keyed_shared_fast_wal(), 4, 1).encode(),
             ),
-            ("collector-lease", layout::encode(&collector_lease())),
-            ("identity", layout::encode(&identity_obj())),
-            ("registry", layout::encode(&registry_obj())),
-            ("reference", layout::encode(&Reference::of(0x77))),
-            ("retired", layout::encode(&Retired::NOW)),
-            ("mirror", layout::encode(&Mirror::NOW)),
-            ("mirror-copying", layout::encode(&Mirror::copying(0x42))),
-            ("objectid", layout::encode(&BlockTaker::of(0x88))),
+            ("collector-lease", collector_lease().encode_bytes().unwrap()),
+            ("identity", identity_obj().encode_bytes().unwrap()),
+            ("registry", registry_obj().encode_bytes().unwrap()),
+            ("reference", Reference::of(0x77).encode_bytes().unwrap()),
+            ("retired", Retired::now().encode_bytes().unwrap()),
+            ("mirror", Mirror::now().encode_bytes().unwrap()),
+            ("mirror-copying", Mirror::copying(0x42).encode_bytes().unwrap()),
+            ("objectid", BlockTaker::of(0x88).encode_bytes().unwrap()),
             ("segment-footer", layout::encode_segment_footer(&segment_footer())),
             ("own-extent-footer", layout::own_extent_footer(ExtentId::new(CELL.id, 42))),
             ("checkpoint-footer", table::encode_footer(&checkpoint_table_footer(), FORMAT.current)),
             ("checkpoint-appendix", checkpoint::encode_appendix(&[(8, 4, 4096), (9, 4, 8192)])),
-            ("evidence-footer", layout::encode(&evidence_footer())),
-            ("evidence-units", layout::encode(&evidence_units())),
+            ("evidence-footer", evidence_footer().encode_bytes().unwrap()),
+            ("evidence-units", layout::v45::encode_evidence_units(&evidence_units())),
             ("keys", grammar_keys().join("\n").into_bytes()),
         ]
     }
 
     fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
+        let strip_empty_unknown = |s: String| -> String {
+            // Frozen bincode versions (39..=44) predate `#[serde(skip)] *unknown` fields.
+            // Strip only empty `unknown`/`*_unknown` fields for <= 44 so frozen `.txt` golden
+            // snapshots remain untouched.
+            let mut out = Vec::new();
+            let lines: Vec<&str> = s.lines().collect();
+            let mut i = 0;
+            while i < lines.len() {
+                let trimmed = lines[i].trim();
+                if trimmed.ends_with("unknown: UnknownFieldList {")
+                    && i + 2 < lines.len()
+                    && lines[i + 1].trim() == "fields: {},"
+                    && lines[i + 2].trim() == "},"
+                {
+                    i += 3;
+                    continue;
+                }
+                if trimmed.ends_with("_unknown: {},") {
+                    i += 1;
+                    continue;
+                }
+                out.push(lines[i]);
+                i += 1;
+            }
+            let trailing_nl = s.ends_with('\n');
+            let mut joined = out.join("\n");
+            if trailing_nl {
+                joined.push('\n');
+            }
+            joined
+        };
         match version {
             39 => match case {
                 "head-root" | "head-forking" | "head-clone" | "head-promoting" | "head-disk"
@@ -629,7 +716,7 @@ impl formats::golden::Family for BucketLayout {
                     if record.format != 39 {
                         return Err(format!("expected format 39 record, got {}", record.format));
                     }
-                    Ok(format!("{record:#?}"))
+                    Ok(strip_empty_unknown(format!("{record:#?}")))
                 }
                 "state-root"
                 | "state-first"
@@ -641,26 +728,27 @@ impl formats::golden::Family for BucketLayout {
                     if state.format != 39 {
                         return Err(format!("expected format 39 state, got {}", state.format));
                     }
-                    Ok(format!("{state:#?}"))
+                    Ok(strip_empty_unknown(format!("{state:#?}")))
                 }
-                _ => Self::read_as(case, bytes, Some(39)),
+                _ => Self::read_as(case, bytes, Some(39)).map(strip_empty_unknown),
             },
             40 | 41 if case.starts_with("head-") => {
                 let record: layout::v41::Record =
                     layout::decode(bytes).map_err(|e| e.to_string())?;
-                Ok(format!("{record:#?}"))
+                Ok(strip_empty_unknown(format!("{record:#?}")))
             }
             42 if case.starts_with("head-") => {
                 let record: layout::v42::Record =
                     layout::decode(bytes).map_err(|e| e.to_string())?;
-                Ok(format!("{record:#?}"))
+                Ok(strip_empty_unknown(format!("{record:#?}")))
             }
             43 if case.starts_with("head-") => {
                 let record: layout::v43::Record =
                     layout::decode(bytes).map_err(|e| e.to_string())?;
-                Ok(format!("{record:#?}"))
+                Ok(strip_empty_unknown(format!("{record:#?}")))
             }
-            40..=44 => Self::read_as(case, bytes, Some(version)),
+            40..=44 => Self::read_as(case, bytes, Some(version)).map(strip_empty_unknown),
+            45 => Self::read_as(case, bytes, Some(45)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -676,6 +764,7 @@ impl formats::golden::Family for BucketLayout {
             42 => layout::v42::Record::fingerprint(),
             43 => layout::v43::Record::fingerprint(),
             44 => Record::fingerprint(),
+            // v45+ uses self-describing Protobuf wire encoding, not bincode.
             _ => return None,
         };
         let mirror = match version {
@@ -684,7 +773,7 @@ impl formats::golden::Family for BucketLayout {
         };
         let states = match version {
             39 => vec![format!("EpochState = {}", layout::v39::EpochState::fingerprint())],
-            40.. => vec![format!("EpochState = {}", EpochState::fingerprint())],
+            40..=44 => vec![format!("EpochState = {}", EpochState::fingerprint())],
             _ => Vec::new(),
         };
         Some(
@@ -741,9 +830,18 @@ impl BucketLayout {
             | "state-fast-wal"
             | "state-shared-fast-wal"
             | "state-keyed-shared-fast-wal" => {
-                let state: EpochState = layout::decode(bytes).map_err(|err| err.to_string())?;
-                fmt(EpochState::decode(CELL, state.epoch, state.n, bytes)
-                    .map(|state| format!("{state:#?}")))
+                let fmt_ver: u32 =
+                    layout::decode(bytes.get(..4).unwrap_or(bytes)).map_err(|e| e.to_string())?;
+                let fmt_ver = FORMAT.check(fmt_ver).map_err(|e| e.to_string())?;
+                let (epoch, n) = if fmt_ver >= layout::v45::PROTO_MIN_VERSION {
+                    let s = layout::v45::decode_epoch_state(fmt_ver, bytes)
+                        .map_err(|e| e.to_string())?;
+                    (s.epoch, s.n)
+                } else {
+                    let s: EpochState = layout::decode(bytes).map_err(|e| e.to_string())?;
+                    (s.epoch, s.n)
+                };
+                fmt(EpochState::decode(CELL, epoch, n, bytes).map(|state| format!("{state:#?}")))
             }
             "collector-lease" => {
                 fmt(CollectorLease::decode(CELL, bytes).map(|lease| format!("{lease:#?}")))
@@ -768,7 +866,15 @@ impl BucketLayout {
             }
             "evidence-footer" => fmt(evidence::Footer::decode(bytes).map(|f| format!("{f:#?}"))),
             "evidence-units" => {
-                fmt(layout::decode::<Vec<Unit>>(bytes).map(|units| format!("{units:#?}")))
+                let res = if version.is_some_and(|v| v >= layout::v45::PROTO_MIN_VERSION) {
+                    layout::v45::decode_evidence_units(bytes)
+                } else if version.is_some() {
+                    layout::decode::<Vec<Unit>>(bytes)
+                } else {
+                    layout::decode::<Vec<Unit>>(bytes)
+                        .or_else(|_| layout::v45::decode_evidence_units(bytes))
+                };
+                fmt(res.map(|units| format!("{units:#?}")))
             }
             "keys" => {
                 let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
@@ -892,13 +998,14 @@ fn head_peer_wal() -> Head {
             epoch: 1,
             incarnation: GOLDEN_WAL_UUID,
             addr: "10.0.1.42:9100".to_owned(),
+            unknown: prost::UnknownFieldList::new(),
         }),
         ..head_wal()
     }
 }
 
 #[test]
-fn wal_peer_rejects_illegal_combinations_and_gates_until_storage_v12() {
+fn wal_peer_rejects_illegal_combinations_and_gates_at_write_floor() {
     let base = Record::of(&Head { paths: Paths::NEW, ..head_peer_wal() });
     for storage in 1..formats::gates::OLDEST_STORAGE {
         assert!(matches!(
@@ -913,21 +1020,15 @@ fn wal_peer_rejects_illegal_combinations_and_gates_until_storage_v12() {
                 if gated == storage && floor == formats::gates::OLDEST_WRITABLE_STORAGE
         ));
     }
-    assert!(matches!(
-        base.encode_for_storage(layout::STORAGE_EPHEMERAL_HEAD),
-        Err(crate::Error::FormatGated { needed: layout::STORAGE_PEER_WAL, .. })
-    ));
-    let (fmt, bytes) = base.encode_for_storage(layout::STORAGE_PEER_WAL).unwrap();
-    assert_eq!(fmt, 44);
-    assert_eq!(Record::decode(CELL, &bytes).unwrap(), base);
+    let (fmt12, bytes12) = base.encode_for_storage(layout::STORAGE_PEER_WAL).unwrap();
+    assert_eq!(fmt12, 44);
+    assert_eq!(Record::decode(CELL, &bytes12).unwrap(), Record { format: 44, ..base.clone() });
 
-    // Downlevel v11 encoder still writes format 43 when `wal_peer` is absent.
-    let plain = Record { wal_peer: None, ..base.clone() };
-    let (fmt11, bytes11) = plain.encode_for_storage(layout::STORAGE_EPHEMERAL_HEAD).unwrap();
-    assert_eq!(fmt11, 43);
-    assert_eq!(Record::decode(CELL, &bytes11).unwrap(), Record { format: 43, ..plain });
+    let (fmt13, bytes13) = base.encode_for_storage(layout::STORAGE_KEEP_UNKNOWN_FIELDS).unwrap();
+    assert_eq!(fmt13, 45);
+    assert_eq!(Record::decode(CELL, &bytes13).unwrap(), base);
 
-    // Illegal combinations must be rejected at decode.
+    // Illegal combinations must be rejected at decode (both v44 bincode and v45 Protobuf).
     let peer = base.wal_peer.clone().unwrap();
     let mut bad_uuid = GOLDEN_WAL_UUID;
     bad_uuid[6] = 0x40; // UUIDv4, not UUIDv7
@@ -964,12 +1065,16 @@ fn wal_peer_rejects_illegal_combinations_and_gates_until_storage_v12() {
         },
     ];
     for bad in bad_records {
-        assert!(Record::decode(CELL, &layout::encode(&bad)).is_err(), "accepted {bad:?}");
+        assert!(
+            Record::decode(CELL, &layout::encode(&Record { format: 44, ..bad.clone() })).is_err(),
+            "accepted v44 {bad:?}"
+        );
+        assert!(Record::decode(CELL, &bad.encode()).is_err(), "accepted v45 {bad:?}");
     }
 }
 
 #[test]
-fn ephemeral_owner_rejects_illegal_combinations_and_gates_until_storage_v11() {
+fn ephemeral_owner_rejects_illegal_combinations_and_gates_at_write_floor() {
     let base = Record::of(&Head { paths: Paths::NEW, ..head_ephemeral() });
     for storage in 1..formats::gates::OLDEST_STORAGE {
         assert!(matches!(
@@ -984,14 +1089,14 @@ fn ephemeral_owner_rejects_illegal_combinations_and_gates_until_storage_v11() {
                 if gated == storage && floor == formats::gates::OLDEST_WRITABLE_STORAGE
         ));
     }
-    let (fmt, bytes) = base.encode_for_storage(layout::STORAGE_EPHEMERAL_HEAD).unwrap();
-    assert_eq!(fmt, 43);
-    assert_eq!(Record::decode(CELL, &bytes).unwrap(), Record { format: 43, ..base.clone() });
+    let (fmt, bytes) = base.encode_for_storage(layout::STORAGE_PEER_WAL).unwrap();
+    assert_eq!(fmt, 44);
+    assert_eq!(Record::decode(CELL, &bytes).unwrap(), Record { format: 44, ..base.clone() });
 
     let xfer = Record::of(&Head { paths: Paths::NEW, ..head_ephemeral_transfer() });
-    let (fmt, bytes) = xfer.encode_for_storage(layout::STORAGE_EPHEMERAL_HEAD).unwrap();
-    assert_eq!(fmt, 43);
-    assert_eq!(Record::decode(CELL, &bytes).unwrap(), Record { format: 43, ..xfer.clone() });
+    let (fmt, bytes) = xfer.encode_for_storage(layout::STORAGE_KEEP_UNKNOWN_FIELDS).unwrap();
+    assert_eq!(fmt, 45);
+    assert_eq!(Record::decode(CELL, &bytes).unwrap(), xfer);
 
     // Illegal combinations must be rejected at decode.
     let bad_records = [
@@ -1004,7 +1109,6 @@ fn ephemeral_owner_rejects_illegal_combinations_and_gates_until_storage_v11() {
         Record { holder: 1, ..base.clone() },
         Record { token: 1, ..base.clone() },
         Record { made: Made::Own, ..base.clone() },
-        // Ephemeral transfer targeting the same incarnation or with non-zero token / WAL.
         Record {
             transfer: Some(layout::Transfer::new(
                 [9; 16],
@@ -1040,9 +1144,12 @@ fn ephemeral_owner_rejects_illegal_combinations_and_gates_until_storage_v11() {
         },
     ];
     for bad in bad_records {
-        assert!(Record::decode(CELL, &layout::encode(&bad)).is_err(), "accepted {bad:?}");
+        assert!(
+            Record::decode(CELL, &layout::encode(&Record { format: 44, ..bad.clone() })).is_err(),
+            "accepted v44 {bad:?}"
+        );
+        assert!(Record::decode(CELL, &bad.encode()).is_err(), "accepted v45 {bad:?}");
     }
-    // Non-zero end with ephemeral_owner must be rejected in Head::joined.
     let state = EpochState { epoch: 0, end: 1, ..EpochState::default() };
     assert!(Head::joined(CELL, base, Some(state)).is_err());
 }
@@ -1064,12 +1171,12 @@ fn transfer_rejects_illegal_owners_and_downlevel_encoders() {
                 if gated == storage && floor == formats::gates::OLDEST_WRITABLE_STORAGE
         ));
     }
-    let (fmt11, bytes11) = record.encode_for_storage(11).unwrap();
-    assert_eq!(fmt11, 43);
-    assert_eq!(Record::decode(CELL, &bytes11).unwrap(), Record { format: 43, ..record.clone() });
     let (fmt12, bytes12) = record.encode_for_storage(12).unwrap();
     assert_eq!(fmt12, 44);
-    assert_eq!(Record::decode(CELL, &bytes12).unwrap(), record);
+    assert_eq!(Record::decode(CELL, &bytes12).unwrap(), Record { format: 44, ..record.clone() });
+    let (fmt13, bytes13) = record.encode_for_storage(13).unwrap();
+    assert_eq!(fmt13, 45);
+    assert_eq!(Record::decode(CELL, &bytes13).unwrap(), record);
     for invalid in [
         layout::Transfer::new([0; 16], vec![(CELL.id, 1)], 22, 4, Some(layout::new_wal_uuid_v7())),
         layout::Transfer::new(
@@ -1091,9 +1198,9 @@ fn transfer_rejects_illegal_owners_and_downlevel_encoders() {
         layout::Transfer::new([1; 16], vec![(CELL.id, 1)], 22, 4, None),
     ] {
         let bad = Record { transfer: Some(invalid), ..record.clone() };
-        assert!(bad.encode_for_storage(11).is_err());
         assert!(bad.encode_for_storage(12).is_err());
-        assert!(Record::decode(CELL, &layout::encode(&bad)).is_err());
+        assert!(bad.encode_for_storage(13).is_err());
+        assert!(Record::decode(CELL, &bad.encode()).is_err());
     }
 }
 
@@ -1105,8 +1212,6 @@ fn transfer_reserves_room_for_either_decision_with_unknown_fields() {
     let mut fields: serde_json::Value = serde_json::from_str(encoded.as_str().unwrap()).unwrap();
     fields["extension"] = "".into();
     let base = serde_json::to_string(&fields).unwrap().len();
-    // "Accept" takes four bytes more than null. Include both edges of
-    // the input limit and every size in between the two decision limits.
     for len in 4091..=4097 {
         fields["extension"] = "x".repeat(len - base).into();
         let wire = layout::encode(&fields.to_string());
@@ -1117,31 +1222,724 @@ fn transfer_reserves_room_for_either_decision_with_unknown_fields() {
         };
         let pending = Record { transfer: Some(transfer.clone()), ..record.clone() };
         if len > 4092 {
-            assert!(pending.encode_for_storage(11).is_err(), "accepted {len} bytes");
-            assert!(Record::decode(CELL, &layout::encode(&pending)).is_err());
+            assert!(pending.encode_for_storage(12).is_err(), "accepted {len} bytes");
+            assert!(pending.encode_for_storage(13).is_err(), "accepted {len} bytes");
+            assert!(Record::decode(CELL, &pending.encode()).is_err());
         } else {
-            let (_, bytes11) = pending.encode_for_storage(11).unwrap();
-            assert_eq!(
-                Record::decode(CELL, &bytes11).unwrap(),
-                Record { format: 43, ..pending.clone() }
-            );
             let (_, bytes12) = pending.encode_for_storage(12).unwrap();
-            assert_eq!(Record::decode(CELL, &bytes12).unwrap(), pending);
+            assert_eq!(
+                Record::decode(CELL, &bytes12).unwrap(),
+                Record { format: 44, ..pending.clone() }
+            );
+            let (_, bytes13) = pending.encode_for_storage(13).unwrap();
+            assert_eq!(Record::decode(CELL, &bytes13).unwrap(), pending);
         }
         for (decision, extra) in [(layout::Decision::Accept, 4), (layout::Decision::Abort, 3)] {
             let decided = Record { transfer: Some(transfer.decided(decision)), ..record.clone() };
             if len + extra > 4096 {
-                assert!(decided.encode_for_storage(11).is_err());
                 assert!(decided.encode_for_storage(12).is_err());
+                assert!(decided.encode_for_storage(13).is_err());
             } else {
-                let (_, bytes11) = decided.encode_for_storage(11).unwrap();
-                assert_eq!(
-                    Record::decode(CELL, &bytes11).unwrap(),
-                    Record { format: 43, ..decided.clone() }
-                );
                 let (_, bytes12) = decided.encode_for_storage(12).unwrap();
-                assert_eq!(Record::decode(CELL, &bytes12).unwrap(), decided);
+                assert_eq!(
+                    Record::decode(CELL, &bytes12).unwrap(),
+                    Record { format: 44, ..decided.clone() }
+                );
+                let (_, bytes13) = decided.encode_for_storage(13).unwrap();
+                assert_eq!(Record::decode(CELL, &bytes13).unwrap(), decided);
             }
+        }
+    }
+}
+
+fn make_unknown(tag: u32, label: &str) -> prost::UnknownFieldList {
+    use prost::Message as _;
+    let mut buf = Vec::new();
+    prost::encoding::bytes::encode(tag, &label.as_bytes().to_vec(), &mut buf);
+    prost::UnknownFieldList::decode(buf.as_slice()).unwrap()
+}
+
+fn make_unknown_varint(tag: u32, val: u64) -> prost::UnknownFieldList {
+    use prost::Message as _;
+    let mut buf = Vec::new();
+    prost::encoding::encode_key(tag, prost::encoding::WireType::Varint, &mut buf);
+    prost::encoding::encode_varint(val, &mut buf);
+    prost::UnknownFieldList::decode(buf.as_slice()).unwrap()
+}
+
+#[test]
+fn v44_objects_convert_and_storage_gate_controls_v45_writes() {
+    let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 44);
+    for (name, bytes) in cases {
+        if name.starts_with("head-") {
+            let decoded = Record::decode(CELL, &bytes).unwrap();
+            assert_eq!(decoded.format, 44, "{name}");
+            assert!(decoded.unknown.is_empty(), "{name}");
+        } else if name.starts_with("state-") {
+            let raw: EpochState = layout::decode(&bytes).unwrap();
+            let decoded = EpochState::decode(CELL, raw.epoch, raw.n, &bytes).unwrap();
+            assert_eq!(decoded.format, 44, "{name}");
+            assert!(decoded.unknown.is_empty(), "{name}");
+        }
+    }
+
+    let extra = make_unknown_varint(200, 0xfeed_face);
+    let floor = formats::gates::OLDEST_WRITABLE_STORAGE;
+    let current = formats::gates::CURRENT_STORAGE;
+
+    // Storage 12 (write floor) writes frozen v44 bincode and refuses unknown fields.
+    let plain_rec = Record::of(&Head { paths: Paths::NEW, opened: Some(1), ..head_root() });
+    let (fmt_floor, bytes_floor) = plain_rec.encode_for_storage(floor).unwrap();
+    assert_eq!(fmt_floor, 44);
+    assert_eq!(Record::decode(CELL, &bytes_floor).unwrap().format, 44);
+
+    let mut rec_with_unknown = plain_rec.clone();
+    rec_with_unknown.unknown = extra.clone();
+    assert!(matches!(
+        rec_with_unknown.encode_for_storage(floor),
+        Err(crate::Error::FormatGated {
+            family: "storage",
+            needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+            gated,
+        }) if gated == floor
+    ));
+    assert!(matches!(
+        rec_with_unknown.encode_for_storage(floor - 1),
+        Err(crate::Error::Gates(formats::GateError::BelowWriteFloor { .. }))
+    ));
+
+    // Storage 13 writes v45 Protobuf and round-trips unknown fields verbatim.
+    let (fmt_curr, bytes_curr) = rec_with_unknown.encode_for_storage(current).unwrap();
+    assert_eq!(fmt_curr, 45);
+    let decoded_curr = Record::decode(CELL, &bytes_curr).unwrap();
+    assert_eq!(decoded_curr.format, 45);
+    assert_eq!(decoded_curr.unknown, extra);
+
+    // Same gate check for EpochState, Registry, CollectorLease, Reference, Retired, Mirror.
+    let mut state = EpochState::of(&head_root(), 4, 2);
+    state.unknown = extra.clone();
+    assert!(matches!(
+        state.encode_for_storage(floor),
+        Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
+    ));
+    let (sfmt, sbytes) = state.encode_for_storage(current).unwrap();
+    assert_eq!(sfmt, 45);
+    assert_eq!(EpochState::decode(CELL, 4, 2, &sbytes).unwrap().unknown, extra);
+
+    let mut reg = Registry { format: 44, unknown: extra.clone(), ..registry_obj() };
+    assert!(matches!(
+        reg.encode_bytes(),
+        Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
+    ));
+    reg.format = 45;
+    let rbytes = reg.encode_bytes().unwrap();
+    assert_eq!(identity::parse_registry(&rbytes).unwrap().unknown, extra);
+
+    let mut lease = CollectorLease { format: 44, unknown: extra.clone(), ..collector_lease() };
+    assert!(matches!(
+        lease.encode_bytes(),
+        Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
+    ));
+    lease.format = 45;
+    let lbytes = lease.encode_bytes().unwrap();
+    assert_eq!(CollectorLease::decode(CELL, &lbytes).unwrap().unknown, extra);
+
+    let mut reference = Reference { format: 44, unknown: extra.clone(), ..Reference::of(0x77) };
+    assert!(matches!(
+        reference.encode_bytes(),
+        Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
+    ));
+    reference.format = 45;
+    let ref_bytes = reference.encode_bytes().unwrap();
+    assert_eq!(Reference::decode(&ref_bytes).unwrap().unknown, extra);
+
+    let mut retired = Retired { format: 44, unknown: extra.clone(), ..Retired::now() };
+    assert!(matches!(
+        retired.encode_bytes(),
+        Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
+    ));
+    retired.format = 45;
+    let ret_bytes = retired.encode_bytes().unwrap();
+    assert_eq!(Retired::decode(&ret_bytes).unwrap().unknown, extra);
+
+    let mut mirror = Mirror { format: 44, unknown: extra.clone(), ..Mirror::now() };
+    assert!(matches!(
+        mirror.encode_bytes(),
+        Err(crate::Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
+    ));
+    mirror.format = 45;
+    let mbytes = mirror.encode_bytes().unwrap();
+    assert_eq!(Mirror::decode(&mbytes).unwrap().unknown, extra);
+}
+
+/// Class test: unknown Protobuf fields survive real rewrites and copies across every extensible
+/// `bucket layout` v45 object family (`Record` + `WalPeer`, `EpochState`, `CollectorLease` +
+/// `Passed` + `Usage`, `Identity`, `Registry` + `Entry` + `Details`, `Reference`, `Retired`,
+/// `Mirror`, `BlockTaker`, `evidence::Footer`, `checkpoint::State` + `TableFooter`).
+#[test]
+fn unknown_fields_survive_rewrite_and_copy() {
+    use crate::bucket::{Bucket as _, PutMode};
+    use crate::testing::{Direct, SimBucket};
+
+    let u_rec = make_unknown(101, "future-record");
+    let u_peer = make_unknown(102, "future-wal-peer");
+    let u_state = make_unknown(103, "future-epoch-state");
+    let u_lease = make_unknown(104, "future-lease");
+    let u_passed = make_unknown(105, "future-passed");
+    let u_usage = make_unknown(106, "future-usage");
+    let u_id = make_unknown(107, "future-identity");
+    let u_reg = make_unknown(108, "future-registry");
+    let u_entry = make_unknown(109, "future-entry");
+    let u_details = make_unknown(110, "future-details");
+    let u_ref = make_unknown(111, "future-reference");
+    let u_ret = make_unknown(112, "future-retired");
+    let u_mir = make_unknown(113, "future-mirror");
+    let u_bt = make_unknown(114, "future-block-taker");
+    let u_ev = make_unknown(115, "future-evidence-footer");
+    let u_cp_state = make_unknown(116, "future-cp-state");
+    let u_cp_footer = make_unknown(117, "future-cp-footer");
+    let u_cp_table_app = make_unknown(118, "future-cp-table-appendix");
+    let u_cp_app = make_unknown(119, "future-cp-appendix");
+    let u_made = make_unknown(120, "future-made");
+    let u_made_var = make_unknown(121, "future-made-forking");
+    let u_origin = make_unknown(122, "future-origin");
+    let u_kek = make_unknown(123, "future-kek");
+    let u_dek = make_unknown(124, "future-dek");
+    let u_inh = make_unknown(125, "future-inherited");
+    let u_inh_dek = make_unknown(126, "future-inherited-dek");
+    let u_ckpt_ref = make_unknown(127, "future-ckpt-ref");
+    let u_ver = make_unknown(128, "future-version");
+    let u_fast_wal = make_unknown(129, "future-fast-wal");
+    let u_active_wal = make_unknown(130, "future-active-wal");
+    let u_shared_wal = make_unknown(131, "future-shared-wal");
+    let u_shared_key = make_unknown(132, "future-shared-wal-key");
+    let u_kind_sum = make_unknown(133, "future-kind-sum");
+    let u_begun = make_unknown(134, "future-begun");
+
+    // 1. Record + all nested sub-messages + EpochState + all nested sub-messages survive
+    //    Head::joined -> mutate -> re-encode.
+    let mut head = Head {
+        paths: Paths::NEW,
+        opened: Some(1),
+        made: Made::Forking { origin: Origin { parent: PARENT, at: 11, epoch: 2 }, version: 0xcd },
+        origin_paths: Some(Paths::NEW),
+        wal_peer: head_peer_wal().wal_peer,
+        fast_wal: head_keyed_shared_fast_wal().fast_wal,
+        ..head_root()
+    };
+    head.wal_peer.as_mut().unwrap().unknown = u_peer.clone();
+    head.unknown = u_rec.clone();
+    head.made_unknown = u_made.clone();
+    head.made_variant_unknown = u_made_var.clone();
+    head.origin_unknown = u_origin.clone();
+    head.keks[0].unknown = u_kek.clone();
+    head.deks[0].unknown = u_dek.clone();
+    head.inherited[0].unknown = u_inh.clone();
+    head.inherited[0].dek.unknown = u_inh_dek.clone();
+    head.state_unknown = u_state.clone();
+    head.checkpoint_unknown = u_ckpt_ref.clone();
+    head.versions_unknown.insert(head.versions[0].id, u_ver.clone());
+    let fw = head.fast_wal.as_mut().unwrap();
+    fw.unknown = u_fast_wal.clone();
+    let aw = fw.active.as_mut().unwrap();
+    aw.unknown = u_active_wal.clone();
+    aw.shared_unknown = u_shared_wal.clone();
+    aw.shared_key_unknown = u_shared_key.clone();
+
+    let rec = Record::of(&head);
+    // Write-floor v44 refuses nested unknown fields cleanly with FormatGated.
+    assert!(rec.encode_for_storage(formats::gates::OLDEST_WRITABLE_STORAGE).is_err());
+    let (_, rec_bytes) = rec.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+    let dec_rec = Record::decode(CELL, &rec_bytes).unwrap();
+    let state = EpochState::of(&head, head.epoch, 2);
+    assert!(state.encode_for_storage(formats::gates::OLDEST_WRITABLE_STORAGE).is_err());
+    let (_, state_bytes) = state.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+    let dec_state = EpochState::decode(CELL, head.epoch, 2, &state_bytes).unwrap();
+    let layout::Joined::Head(mut joined) = Head::joined(CELL, dec_rec, Some(dec_state)).unwrap()
+    else {
+        panic!("expected Joined::Head");
+    };
+    joined.swaps += 1;
+    joined.end += 1;
+    let (_, rec_bytes2) =
+        Record::of(&joined).encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+    let (_, state_bytes2) = EpochState::of(&joined, joined.epoch, 3)
+        .encode_for_storage(formats::gates::CURRENT_STORAGE)
+        .unwrap();
+    let dec_rec2 = Record::decode(CELL, &rec_bytes2).unwrap();
+    let dec_state2 = EpochState::decode(CELL, joined.epoch, 3, &state_bytes2).unwrap();
+    assert_eq!(dec_rec2.unknown, u_rec);
+    assert_eq!(dec_rec2.made_unknown, u_made);
+    assert_eq!(dec_rec2.made_variant_unknown, u_made_var);
+    assert_eq!(dec_rec2.origin_unknown, u_origin);
+    assert_eq!(dec_rec2.keks[0].unknown, u_kek);
+    assert_eq!(dec_rec2.deks[0].unknown, u_dek);
+    assert_eq!(dec_rec2.inherited[0].unknown, u_inh);
+    assert_eq!(dec_rec2.inherited[0].dek.unknown, u_inh_dek);
+    assert_eq!(dec_rec2.wal_peer.as_ref().unwrap().unknown, u_peer);
+    assert_eq!(dec_state2.unknown, u_state);
+    assert_eq!(dec_state2.checkpoint_unknown, u_ckpt_ref);
+    assert_eq!(dec_state2.versions_unknown.get(&head.versions[0].id), Some(&u_ver));
+    let fw2 = dec_state2.fast_wal.as_ref().unwrap();
+    assert_eq!(fw2.unknown, u_fast_wal);
+    let aw2 = fw2.active.as_ref().unwrap();
+    assert_eq!(aw2.unknown, u_active_wal);
+    assert_eq!(aw2.shared_unknown, u_shared_wal);
+    assert_eq!(aw2.shared_key_unknown, u_shared_key);
+
+    // 2. CollectorLease + Passed + Usage + KindSum survive bucket rewrite.
+    futures::executor::block_on(async {
+        let bucket = Direct(SimBucket::new());
+        crate::gates::ensure_formatted(&bucket).await.unwrap();
+        let mut lease = collector_lease();
+        lease.unknown = u_lease.clone();
+        lease.passed.as_mut().unwrap().unknown = u_passed.clone();
+        let usage = &mut lease.passed.as_mut().unwrap().usage;
+        usage.unknown = u_usage.clone();
+        let first_kind = usage.kinds.keys().next().unwrap().clone();
+        usage.kind_unknown.insert(first_kind.clone(), u_kind_sum.clone());
+        let lease_key = layout::collector_lease(CELL);
+        bucket
+            .put(&lease_key, lease.encode_bytes().unwrap().into(), PutMode::Overwrite)
+            .await
+            .unwrap();
+        let raw_loaded = crate::bucket::get(&bucket, &lease_key).await.unwrap().unwrap();
+        let loaded = CollectorLease::decode(CELL, &raw_loaded.bytes).unwrap();
+        let updated = CollectorLease { epoch: loaded.epoch + 1, ..loaded };
+        bucket
+            .put(&lease_key, updated.encode_bytes().unwrap().into(), PutMode::Overwrite)
+            .await
+            .unwrap();
+        let raw_reread = crate::bucket::get(&bucket, &lease_key).await.unwrap().unwrap();
+        let reread = CollectorLease::decode(CELL, &raw_reread.bytes).unwrap();
+        assert_eq!(reread.unknown, u_lease);
+        assert_eq!(reread.passed.as_ref().unwrap().unknown, u_passed);
+        assert_eq!(reread.passed.as_ref().unwrap().usage.unknown, u_usage);
+        assert_eq!(
+            reread.passed.as_ref().unwrap().usage.kind_unknown.get(&first_kind),
+            Some(&u_kind_sum)
+        );
+
+        // 3. Registry + Entry + Details survive `identity::record_master_key`.
+        let mut reg = registry_obj();
+        reg.unknown = u_reg.clone();
+        reg.buckets[0].unknown = u_entry.clone();
+        reg.buckets[0].details.master_key_id = Some("kms://old-key".into());
+        reg.buckets[0].details.unknown = u_details.clone();
+        let root_id = Identity {
+            format: FORMAT.current,
+            number: reg.buckets[0].number,
+            id: reg.buckets[0].id,
+            unknown: u_id.clone(),
+        };
+        bucket
+            .put(layout::IDENTITY, root_id.encode_bytes().unwrap().into(), PutMode::Overwrite)
+            .await
+            .unwrap();
+        bucket
+            .put(layout::BUCKETS, reg.encode_bytes().unwrap().into(), PutMode::Overwrite)
+            .await
+            .unwrap();
+        let reread_reg =
+            identity::record_master_key(&bucket, "kms://rotated-key").await.unwrap().unwrap();
+        assert_eq!(
+            reread_reg.buckets[0].details.master_key_id.as_deref(),
+            Some("kms://rotated-key")
+        );
+        assert_eq!(reread_reg.unknown, u_reg);
+        assert_eq!(reread_reg.buckets[0].unknown, u_entry);
+        assert_eq!(reread_reg.buckets[0].details.unknown, u_details);
+    });
+
+    // 4. Identity, Reference, Retired, Mirror, BlockTaker, evidence::Footer round-trip unknown.
+    let id = Identity { unknown: u_id.clone(), ..identity_obj() };
+    assert_eq!(identity::parse(&id.encode_bytes().unwrap()).unwrap().unknown, u_id);
+
+    let rf = Reference { unknown: u_ref.clone(), ..Reference::of(0x77) };
+    assert_eq!(Reference::decode(&rf.encode_bytes().unwrap()).unwrap().unknown, u_ref);
+
+    let rt = Retired { unknown: u_ret.clone(), ..Retired::now() };
+    assert_eq!(Retired::decode(&rt.encode_bytes().unwrap()).unwrap().unknown, u_ret);
+
+    let mir = Mirror { unknown: u_mir.clone(), ..Mirror::now() };
+    assert_eq!(Mirror::decode(&mir.encode_bytes().unwrap()).unwrap().unknown, u_mir);
+
+    let bt = BlockTaker { unknown: u_bt.clone(), ..BlockTaker::of(0xdead_beef) };
+    assert_eq!(BlockTaker::decode(&bt.encode_bytes().unwrap()).unwrap().unknown, u_bt);
+
+    let ev = evidence::Footer { unknown: u_ev.clone(), ..evidence_footer() };
+    assert_eq!(evidence::Footer::decode(&ev.encode_bytes().unwrap()).unwrap().unknown, u_ev);
+
+    // 5. Bucket checkpoint preserves State.unknown, Begun.unknown, TableFooter.unknown,
+    //    TableFooter::Appendix.unknown, and CheckpointAppendix.unknown.
+    let dek = extent_frame::Secret::from_bytes(&[0x55; 32]);
+    let key_id = extent_frame::KeyId { cell: CELL.id, generation: 1 };
+    let keys =
+        std::collections::HashMap::from([(key_id, extent_frame::Secret::from_bytes(&[0x55; 32]))]);
+    let mut cp_state = State::new(CELL);
+    cp_state.next_sequence = 42;
+    cp_state.unknown = u_cp_state.clone();
+    cp_state.footer_unknown = u_cp_footer.clone();
+    cp_state.table_appendix_unknown = u_cp_table_app.clone();
+    cp_state.appendix_unknown = u_cp_app.clone();
+    cp_state.begun =
+        Some(Begun { commit: layout::tag(4, 13), runs: Vec::new(), unknown: u_begun.clone() });
+    assert!(checkpoint::encode_kept_as(&cp_state, (&dek, key_id), 44).is_err());
+    let (cp_bytes, _) =
+        checkpoint::encode_kept_as(&cp_state, (&dek, key_id), FORMAT.current).unwrap();
+    let (mut dec_cp, _) = checkpoint::decode_under_with_key(&cp_bytes, &keys, Paths::NEW).unwrap();
+    assert_eq!(dec_cp.unknown, u_cp_state);
+    assert_eq!(dec_cp.footer_unknown, u_cp_footer);
+    assert_eq!(dec_cp.table_appendix_unknown, u_cp_table_app);
+    assert_eq!(dec_cp.appendix_unknown, u_cp_app);
+    assert_eq!(dec_cp.begun.as_ref().unwrap().unknown, u_begun);
+    dec_cp.next_sequence = 43;
+    let (cp_bytes2, _) =
+        checkpoint::encode_kept_as(&dec_cp, (&dek, key_id), FORMAT.current).unwrap();
+    let (dec_cp2, _) = checkpoint::decode_under_with_key(&cp_bytes2, &keys, Paths::NEW).unwrap();
+    assert_eq!(dec_cp2.next_sequence, 43);
+    assert_eq!(dec_cp2.unknown, u_cp_state);
+    assert_eq!(dec_cp2.footer_unknown, u_cp_footer);
+    assert_eq!(dec_cp2.table_appendix_unknown, u_cp_table_app);
+    assert_eq!(dec_cp2.appendix_unknown, u_cp_app);
+    assert_eq!(dec_cp2.begun.as_ref().unwrap().unknown, u_begun);
+}
+
+/// Regression test (hotbed review #1592 finding 6599 & review #1596 finding 6615):
+/// 1. A fragmented cell with a near-`MAX_FOOTER_LEN` (64 MiB) `Spent` set at v44 — even with
+///    worst-case sequence spread across `0..u64::MAX` — encodes strictly smaller at v45 (packed
+///    delta varints) and round-trips identically without panicking or hitting the 64 MiB cap.
+/// 2. A checkpoint appendix with more than `1 << 20` (1,048,577) live segments encodes and decodes
+///    cleanly at v45 with no artificial entry cap.
+#[test]
+fn large_v44_checkpoint_state_encodes_at_v45() {
+    // Full encrypted checkpoint roundtrip at 300k high-sequence runs.
+    let mut state = State::new(CELL);
+    let base = 1u64 << 50;
+    state.next_sequence = base + 1_000_000;
+    state.through = Some(50);
+    for i in 0..300_000u64 {
+        state.spent.insert_run(base + i * 2, base + i * 2 + 1);
+    }
+    let dek = extent_frame::Secret::from_bytes(&[0x33; 32]);
+    let key_id = extent_frame::KeyId { cell: CELL.id, generation: 1 };
+    let keys =
+        std::collections::HashMap::from([(key_id, extent_frame::Secret::from_bytes(&[0x33; 32]))]);
+
+    let (cp44, _) = checkpoint::encode_kept_as(&state, (&dek, key_id), 44).unwrap();
+    let (dec44, _) = checkpoint::decode_under_with_key(&cp44, &keys, Paths::NEW).unwrap();
+    assert_eq!(dec44.spent, state.spent);
+
+    let (cp45, _) = checkpoint::encode_kept_as(&state, (&dek, key_id), 45).unwrap();
+    assert!(
+        cp45.len() < cp44.len(),
+        "expected delta-encoded v45 ({}) smaller than v44 ({})",
+        cp45.len(),
+        cp44.len()
+    );
+    let (dec45, _) = checkpoint::decode_under_with_key(&cp45, &keys, Paths::NEW).unwrap();
+    assert_eq!(dec45.spent, state.spent);
+
+    // Near-64-MiB v44 state with worst-case spread across 0..u64::MAX (4,000,000 runs = > 61 MiB
+    // in v44 fixint bincode, <= 50 MiB in v45 packed delta varints).
+    let mut near_cap = State::new(CELL);
+    let n: u64 = 4_000_000;
+    let step: u64 = u64::MAX / (n * 2);
+    near_cap.next_sequence = u64::MAX - 1;
+    near_cap.through = Some(51);
+    for i in 0..n {
+        let start = i * (step * 2);
+        near_cap.spent.insert_run(start, start + step);
+    }
+    let raw44 = checkpoint::encode_state_as(&near_cap, 44).unwrap();
+    assert!(
+        raw44.len() > (60 << 20) && (raw44.len() as u64) <= extent_frame::MAX_FOOTER_LEN,
+        "expected v44 state near 64 MiB cap, got {}",
+        raw44.len()
+    );
+    let raw45 = checkpoint::encode_state_as(&near_cap, 45).unwrap();
+    assert!(
+        raw45.len() < raw44.len() && (raw45.len() as u64) <= extent_frame::MAX_FOOTER_LEN,
+        "expected v45 ({}) < v44 ({}) <= MAX_FOOTER_LEN",
+        raw45.len(),
+        raw44.len()
+    );
+    let dec_near = checkpoint::decode_state(&raw45).unwrap();
+    assert_eq!(dec_near.spent.len(), near_cap.spent.len());
+    assert_eq!(dec_near.spent, near_cap.spent);
+
+    // Checkpoint appendix past 1 << 20 live segments (no artificial 1Mi-entry cap).
+    let big_appendix: Vec<(u64, u64, u64)> =
+        (0..((1u64 << 20) + 1)).map(|i| (i, 1, 4096)).collect();
+    let app45 = checkpoint::encode_appendix_as(&big_appendix, 45).unwrap();
+    let dec_app = checkpoint::decode_appendix(&app45).unwrap();
+    assert_eq!(dec_app.len(), big_appendix.len());
+    assert_eq!(dec_app[0], big_appendix[0]);
+    assert_eq!(dec_app.last(), big_appendix.last());
+}
+
+#[test]
+fn crash_recovery_mid_upgrade_from_v44_to_v45() {
+    use crate::testing::{Direct, SimBucket, ratchet_at};
+
+    futures::executor::block_on(async {
+        let base = SimBucket::new();
+        let floor = formats::gates::OLDEST_WRITABLE_STORAGE;
+        let current = formats::gates::CURRENT_STORAGE;
+
+        // Create and take a cell under storage 12 (v44 bincode).
+        let b12 = Direct(base.with_ratchet(ratchet_at(floor)));
+        crate::lifecycle::create(&b12, CELL, 1).await.unwrap();
+        let held12 = crate::head::take(
+            &b12,
+            CELL,
+            crate::head::read(&b12, CELL).await.unwrap(),
+            &crate::head::Taking { holder: 1, token: 1, ..crate::head::Taking::default() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(crate::head::get(&b12, CELL).await.unwrap().unwrap().format, 44);
+        drop(held12);
+
+        // Simulate crash + ratchet to storage 13 (v45 Protobuf): read v44, take writes v45.
+        let b13 = Direct(base.with_ratchet(ratchet_at(current)));
+        let read_after = crate::head::read(&b13, CELL).await.unwrap();
+        assert_eq!(read_after.head().unwrap().unwrap().format, 44);
+        let held13 = crate::head::take(
+            &b13,
+            CELL,
+            read_after,
+            &crate::head::Taking { holder: 2, token: 2, ..crate::head::Taking::default() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(crate::head::get(&b13, CELL).await.unwrap().unwrap().format, 45);
+        assert_eq!(held13.head.token, 2);
+    });
+}
+
+#[test]
+fn v45_decode_refuses_illegal_combinations_and_handles_edges() {
+    // Edge values (0, 1, max live epoch/swaps, u64::MAX) round-trip cleanly on Record & EpochState.
+    let mut edge_rec =
+        Record::of(&Head { paths: Paths::NEW, opened: Some(u64::MAX - 2), ..head_root() });
+    edge_rec.owner = u64::MAX;
+    edge_rec.epoch = u64::MAX - 2;
+    edge_rec.holder = u64::MAX;
+    edge_rec.token = u64::MAX;
+    edge_rec.swaps = u64::MAX - 1;
+    edge_rec.unknown = make_unknown_varint(300, u64::MAX);
+    let (_, raw_edge) = edge_rec.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+    assert_eq!(Record::decode(CELL, &raw_edge).unwrap(), edge_rec);
+
+    // Exhausted swaps counter (u64::MAX) is refused at decode.
+    let exhausted = Record { swaps: u64::MAX, ..edge_rec.clone() };
+    let (_, raw_exhausted) = exhausted.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+    assert!(Record::decode(CELL, &raw_exhausted).is_err());
+
+    // Duplicate KEK generation refused.
+    let dup_kek = Record {
+        keks: vec![
+            Kek {
+                generation: 1,
+                wrapped: Wrapped(vec![1]),
+                unknown: prost::UnknownFieldList::new(),
+            },
+            Kek {
+                generation: 1,
+                wrapped: Wrapped(vec![2]),
+                unknown: prost::UnknownFieldList::new(),
+            },
+        ],
+        ..edge_rec.clone()
+    };
+    assert!(dup_kek.encode_for_storage(formats::gates::CURRENT_STORAGE).is_err());
+
+    // Duplicate DEK generation refused.
+    let dup_dek = Record {
+        deks: vec![
+            Dek {
+                generation: 2,
+                kek: 1,
+                wrapped: Wrapped(vec![1]),
+                unknown: prost::UnknownFieldList::new(),
+            },
+            Dek {
+                generation: 2,
+                kek: 1,
+                wrapped: Wrapped(vec![2]),
+                unknown: prost::UnknownFieldList::new(),
+            },
+        ],
+        ..edge_rec.clone()
+    };
+    assert!(dup_dek.encode_for_storage(formats::gates::CURRENT_STORAGE).is_err());
+
+    // Duplicate Version ID in EpochState refused.
+    let mut dup_ver = EpochState::of(&head_root(), 4, 2);
+    dup_ver.versions = vec![
+        Version { id: 7, at: 1, epoch: 1, shared: false },
+        Version { id: 7, at: 2, epoch: 2, shared: true },
+    ];
+    assert!(dup_ver.encode_for_storage(formats::gates::CURRENT_STORAGE).is_err());
+
+    // Duplicate bucket number in Registry refused.
+    let mut dup_reg = registry_obj();
+    dup_reg.buckets.push(dup_reg.buckets[0].clone());
+    assert!(dup_reg.encode_bytes().is_err());
+
+    // Known tag smuggled in unknown_fields refused.
+    let smuggled = make_unknown_varint(1, 1);
+    let bad_ref = Reference { unknown: smuggled, ..Reference::of(1) };
+    assert!(bad_ref.encode_bytes().is_err());
+
+    // Corrupt Protobuf tails refused on Reference/Record/EpochState.
+    for bad_tail in [
+        &[0x00u8][..],       // tag 0
+        &[0x80u8][..],       // truncated varint
+        &[0x0au8, 0xff][..], // truncated length-delimited
+        &[0x0cu8][..],       // stray end-group
+    ] {
+        let mut raw = 45u32.to_le_bytes().to_vec();
+        raw.extend_from_slice(bad_tail);
+        assert!(Reference::decode(&raw).is_err(), "corrupt tail {bad_tail:?} accepted");
+        assert!(Record::decode(CELL, &raw).is_err(), "corrupt tail {bad_tail:?} accepted");
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn proptest_v45_unknown_fields_roundtrip(
+        tag1 in 100u32..5000u32,
+        v1 in proptest::prop_oneof![
+            proptest::strategy::Just(0u64),
+            proptest::strategy::Just(1),
+            proptest::strategy::Just(u64::MAX - 1),
+            proptest::strategy::Just(u64::MAX),
+            proptest::prelude::any::<u64>(),
+        ],
+        tag2 in 5001u32..10000u32,
+        bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..128),
+    ) {
+        use prost::Message as _;
+        let mut buf = Vec::new();
+        prost::encoding::encode_key(tag1, prost::encoding::WireType::Varint, &mut buf);
+        prost::encoding::encode_varint(v1, &mut buf);
+        prost::encoding::bytes::encode(tag2, &bytes, &mut buf);
+        let extra = prost::UnknownFieldList::decode(buf.as_slice()).unwrap();
+
+        let mut rec = Record::of(&Head { paths: Paths::NEW, opened: Some(1), ..head_root() });
+        rec.unknown = extra.clone();
+        let (_, raw) = rec.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+        let dec = Record::decode(CELL, &raw).unwrap();
+        proptest::prop_assert_eq!(dec, rec);
+
+        let mut st = EpochState::of(&head_root(), 4, 2);
+        st.unknown = extra;
+        let (_, raw_s) = st.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+        let dec_s = EpochState::decode(CELL, 4, 2, &raw_s).unwrap();
+        proptest::prop_assert_eq!(dec_s, st);
+    }
+}
+
+/// Microbenchmark comparing frozen v44 bincode vs v45 prost Protobuf size and encode/decode time.
+/// Run with:
+/// `bazel build --config=sim //crates/bucket_cell:bucket_cell_test_bin && ./bazel-bin/crates/bucket_cell/bucket_cell_test_bin golden::bench_v44_vs_v45_prost --exact --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_v44_vs_v45_prost() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const WARMUP: usize = 5_000;
+    const ITERS: usize = 50_000;
+
+    fn summarize(mut samples: Vec<u128>) -> (f64, u128, u128) {
+        samples.sort_unstable();
+        let sum: u128 = samples.iter().sum();
+        let mean = sum as f64 / samples.len() as f64;
+        let p50 = samples[samples.len() / 2];
+        let p99 = samples[(samples.len() * 99) / 100];
+        (mean, p50, p99)
+    }
+
+    let floor = formats::gates::OLDEST_WRITABLE_STORAGE;
+    let current = formats::gates::CURRENT_STORAGE;
+
+    let records = [
+        (
+            "record/head-root",
+            Record::of(&Head { paths: Paths::NEW, opened: Some(1), ..head_root() }),
+        ),
+        (
+            "record/head-disk",
+            Record::of(&Head { paths: Paths::NEW, opened: Some(1), ..head_disk() }),
+        ),
+        (
+            "record/head-peer-wal",
+            Record::of(&Head { paths: Paths::NEW, opened: Some(1), ..head_peer_wal() }),
+        ),
+    ];
+    for (name, rec) in &records {
+        for (label, storage) in [("v44-bincode", floor), ("v45-prost", current)] {
+            let (_, encoded) = rec.encode_for_storage(storage).unwrap();
+            for _ in 0..WARMUP {
+                black_box(rec.encode_for_storage(storage).unwrap());
+                black_box(Record::decode(CELL, &encoded).unwrap());
+            }
+            let mut enc_ns = Vec::with_capacity(ITERS);
+            for _ in 0..ITERS {
+                let t = Instant::now();
+                black_box(rec.encode_for_storage(storage).unwrap());
+                enc_ns.push(t.elapsed().as_nanos());
+            }
+            let mut dec_ns = Vec::with_capacity(ITERS);
+            for _ in 0..ITERS {
+                let t = Instant::now();
+                black_box(Record::decode(CELL, &encoded).unwrap());
+                dec_ns.push(t.elapsed().as_nanos());
+            }
+            let (em, ep50, ep99) = summarize(enc_ns);
+            let (dm, dp50, dp99) = summarize(dec_ns);
+            println!(
+                "{name}/{label}: bytes={} enc_mean={em:.1}ns enc_p50={ep50}ns enc_p99={ep99}ns dec_mean={dm:.1}ns dec_p50={dp50}ns dec_p99={dp99}ns",
+                encoded.len()
+            );
+        }
+    }
+
+    let states = [
+        ("epoch-state/state-root", EpochState::of(&head_root(), 4, 2)),
+        (
+            "epoch-state/state-keyed-shared-fast-wal",
+            EpochState::of(&head_keyed_shared_fast_wal(), 4, 2),
+        ),
+    ];
+    for (name, st) in &states {
+        for (label, storage) in [("v44-bincode", floor), ("v45-prost", current)] {
+            let (_, encoded) = st.encode_for_storage(storage).unwrap();
+            for _ in 0..WARMUP {
+                black_box(st.encode_for_storage(storage).unwrap());
+                black_box(EpochState::decode(CELL, st.epoch, st.n, &encoded).unwrap());
+            }
+            let mut enc_ns = Vec::with_capacity(ITERS);
+            for _ in 0..ITERS {
+                let t = Instant::now();
+                black_box(st.encode_for_storage(storage).unwrap());
+                enc_ns.push(t.elapsed().as_nanos());
+            }
+            let mut dec_ns = Vec::with_capacity(ITERS);
+            for _ in 0..ITERS {
+                let t = Instant::now();
+                black_box(EpochState::decode(CELL, st.epoch, st.n, &encoded).unwrap());
+                dec_ns.push(t.elapsed().as_nanos());
+            }
+            let (em, ep50, ep99) = summarize(enc_ns);
+            let (dm, dp50, dp99) = summarize(dec_ns);
+            println!(
+                "{name}/{label}: bytes={} enc_mean={em:.1}ns enc_p50={ep50}ns enc_p99={ep99}ns dec_mean={dm:.1}ns dec_p50={dp50}ns dec_p99={dp99}ns",
+                encoded.len()
+            );
         }
     }
 }

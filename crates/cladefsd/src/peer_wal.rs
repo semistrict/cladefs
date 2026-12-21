@@ -704,7 +704,8 @@ impl PeerWalClient for GrpcPeerWalClient {
             };
             let incarnation =
                 parse_incarnation(&opened.incarnation).map_err(status_to_peer_wal_err)?;
-            let wal_peer = WalPeer { epoch: writer_epoch, incarnation, addr };
+            let wal_peer =
+                WalPeer { epoch: writer_epoch, incarnation, addr, unknown: Default::default() };
 
             let pending_acks: Arc<
                 Mutex<VecDeque<(u64, oneshot::Sender<Result<(), PeerWalError>>)>>,
@@ -862,8 +863,12 @@ async fn drain_one_orphan(
     let Some(self_addr) = peers::address_on(daemon).map(str::to_owned) else {
         return;
     };
-    let self_peer =
-        WalPeer { epoch: writer_epoch, incarnation: store.incarnation(), addr: self_addr };
+    let self_peer = WalPeer {
+        epoch: writer_epoch,
+        incarnation: store.incarnation(),
+        addr: self_addr,
+        unknown: Default::default(),
+    };
     let bucket = match crate::storage::daemon_bucket_on(daemon) {
         Ok(b) => b,
         Err(err) => {

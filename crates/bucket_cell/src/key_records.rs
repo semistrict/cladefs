@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 pub struct Kek {
     pub generation: u32,
     pub wrapped: Wrapped,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 /// A generation of a cell's DEK, wrapped by its cell's KEK of generation `kek`: what its record
@@ -24,6 +27,9 @@ pub struct Dek {
     pub generation: u32,
     pub kek: u32,
     pub wrapped: Wrapped,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 /// The first generation of a key.
@@ -36,4 +42,7 @@ pub const FIRST: u32 = 1;
 pub struct InheritedDek {
     pub cell: CellId,
     pub dek: Dek,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }

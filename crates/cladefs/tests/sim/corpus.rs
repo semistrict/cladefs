@@ -238,13 +238,15 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(104, cfg, ops)));
     }
 
-    // 5. Storage v11 rolling-upgrade floor: Peer WAL refused pre-ratchet, ungated after RatchetBucket!
+    // 5. Rolling-upgrade write floor (storage v12 / bucket layout v44): create and commit cells
+    //    pre-ratchet, live-ratchet to CURRENT_STORAGE (v13 / bucket layout v45), create and commit
+    //    a post-ratchet cell, and verify both cells read back cleanly.
     {
         let mut cfg = ClusterConfig::standard_3host();
         cfg.initial_storage = Some(formats::gates::OLDEST_WRITABLE_STORAGE);
         cfg.ratchet_policy = RatchetPolicy::Manual;
         let ops = vec![
-            // Must fail on storage v11.
+            // Peer WAL cell at storage v12 (write floor, bucket layout v44).
             Op::CreateCell {
                 host: 1,
                 tenant: 0,
@@ -254,7 +256,7 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
                 large_cap: false,
                 short_upload_interval: false,
             },
-            // Ordered cell works on v11.
+            // Ordered cell at storage v12.
             Op::CreateCell {
                 host: 1,
                 tenant: 0,
@@ -271,9 +273,9 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
                 burst_len: 1,
                 salt: 41,
             },
-            // Live ratchet v11 -> v12!
+            // Live ratchet v12 -> v13!
             Op::RatchetBucket,
-            // Now Peer WAL succeeds!
+            // Post-ratchet cell at storage v13 (bucket layout v45).
             Op::CreateCell {
                 host: 1,
                 tenant: 0,
@@ -284,13 +286,14 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
                 short_upload_interval: false,
             },
             Op::GuestWriteCommit {
-                cell_idx: 1,
+                cell_idx: 2,
                 commit: SimCommit::Ordered,
                 size: WriteSize::Block4K,
                 burst_len: 2,
                 salt: 42,
             },
-            Op::GuestReadVerify { cell_idx: 1 },
+            Op::GuestReadVerify { cell_idx: 0 },
+            Op::GuestReadVerify { cell_idx: 2 },
         ];
         out.push(tape::encode_schedule(&base_schedule(105, cfg, ops)));
     }
@@ -400,11 +403,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 target_host: 1,
                 action: HandoverAction::PreCopyAndCancel,
             },
-            Op::HandoverCell {
-                cell_idx: 0,
-                target_host: 1,
-                action: HandoverAction::StartAndAbort,
-            },
+            Op::HandoverCell { cell_idx: 0, target_host: 1, action: HandoverAction::StartAndAbort },
             Op::HandoverCell {
                 cell_idx: 0,
                 target_host: 1,

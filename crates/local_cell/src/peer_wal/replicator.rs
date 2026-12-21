@@ -1116,6 +1116,7 @@ mod tests {
                     epoch: writer_epoch,
                     incarnation: bucket_cell::layout::new_wal_uuid_v7(),
                     addr: addr.to_owned(),
+                    ..WalPeer::default()
                 },
                 appended: Mutex::new(Vec::new()),
                 dropped: AtomicBool::new(false),

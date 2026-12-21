@@ -111,14 +111,34 @@ pub struct Footer {
     pub epoch: u64,
     /// What its commits made.
     pub contents: Contents,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 impl Footer {
+    /// Encodes the footer prefixed with its bucket layout `version` (doc-28, board 10038):
+    /// Protobuf at `version >= PROTO_MIN_VERSION` (45+), frozen bincode below (refusing non-empty
+    /// unknown fields).
+    pub fn try_encode(&self, version: u32) -> Result<Vec<u8>, Corrupt> {
+        let mut bytes = version.to_le_bytes().to_vec();
+        if version >= crate::proto::PROTO_MIN_VERSION {
+            bytes.extend_from_slice(&crate::proto::encode_segment_footer(self)?);
+        } else {
+            if !self.unknown.is_empty() || self.contents.has_unknown() {
+                return Err(Corrupt(format!(
+                    "a footer: unknown fields require bucket layout >= {}",
+                    crate::proto::PROTO_MIN_VERSION
+                )));
+            }
+            bincode::serialize_into(&mut bytes, self).expect("footers serialize");
+        }
+        Ok(bytes)
+    }
+
     /// Encodes the footer prefixed with its bucket layout `version` (doc-28, board 10038).
     pub fn encode(&self, version: u32) -> Vec<u8> {
-        let mut bytes = version.to_le_bytes().to_vec();
-        bincode::serialize_into(&mut bytes, self).expect("footers serialize");
-        bytes
+        self.try_encode(version).expect("footers serialize")
     }
 
     /// Decodes a version-prefixed footer, checking its version against `format` and refusing
@@ -128,11 +148,14 @@ impl Footer {
         let (version, rest) =
             bytes.split_first_chunk::<4>().ok_or_else(|| Corrupt("a footer: no version".into()))?;
         let version = format.check(u32::from_le_bytes(*version))?;
-        let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-        let footer: Self = match version {
-            _ => options
+        let footer: Self = if version >= crate::proto::PROTO_MIN_VERSION {
+            crate::proto::decode_segment_footer(rest)?
+        } else {
+            let options =
+                bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+            options
                 .deserialize(rest)
-                .map_err(|err| Error::Corrupt(Corrupt(format!("a footer: {err}"))))?,
+                .map_err(|err| Error::Corrupt(Corrupt(format!("a footer: {err}"))))?
         };
         if footer.segment == u64::MAX {
             return Err(Error::Corrupt(Corrupt(
@@ -201,6 +224,13 @@ pub struct Contents {
     /// cladefs: the versions made at its end, which the acknowledgement naming it names in the
     /// head ([`NewVersion`], TASK-476).
     pub versions: Vec<NewVersion>,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by nested `NewVersion` entries (keyed by `NewVersion::id`),
+    /// kept verbatim across v45+ rewrites while keeping `NewVersion` `Copy`.
+    #[serde(skip)]
+    pub versions_unknown: std::collections::BTreeMap<u64, prost::UnknownFieldList>,
 }
 
 /// cladefs: a version made at a segment's end (doc-18, doc-20): a name for its cell's state as of
@@ -246,9 +276,30 @@ pub struct NewVersion {
 pub struct Continued {
     pub commit: u64,
     pub extents: Vec<(ExtentId, u64, u64)>,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 impl Contents {
+    /// Returns `true` if `self` or any nested sub-message (`continued`, `versions`) carries
+    /// non-empty unknown Protobuf fields.
+    pub fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty()
+            || self.continued.as_ref().is_some_and(|c| !c.unknown.is_empty())
+            || self.versions_unknown.values().any(|u| !u.is_empty())
+    }
+    /// Encodes `self` into raw Protobuf bytes (no version prefix) for reuse by `local_cell` v22
+    /// segment logs.
+    pub fn encode_proto(&self) -> Result<Vec<u8>, Corrupt> {
+        crate::proto::encode_contents(self)
+    }
+
+    /// Decodes a `Contents` value from raw Protobuf bytes (no version prefix).
+    pub fn decode_proto(bytes: &[u8]) -> Result<Self, Corrupt> {
+        crate::proto::decode_contents(bytes)
+    }
+
     /// Validates decoded contents against protocol invariants: no extent or free of the last
     /// sequence (`u64::MAX`), no run whose `offset + len` overflows `u64`, and no summed extent
     /// length across runs and own extents overflowing `u64` (boards 14713, 14727).
@@ -407,6 +458,7 @@ impl Chain {
             segment: self.next_segment,
             epoch: self.epoch,
             contents: Contents { next_sequence, ..contents },
+            unknown: prost::UnknownFieldList::new(),
         };
         self.follow(&footer)?;
         Ok(footer)

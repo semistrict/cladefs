@@ -62,6 +62,9 @@ pub struct TableFooter {
     pub blocks: Vec<Block>,
     /// cladefs: where its appendix is.
     pub appendix: Appendix,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 /// cladefs: where in a table's data its appendix is, after its blocks, and its CRC32C: what its
@@ -73,6 +76,9 @@ pub struct Appendix {
     pub offset: u64,
     pub len: u64,
     pub crc: u32,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 /// A table read whole ([`decode`]): its footer, its entries and its appendix.
@@ -90,13 +96,35 @@ pub struct Block {
     pub offset: u64,
     pub len: u32,
     pub crc: u32,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
+}
+
+/// Encodes `footer` prefixed with its bucket layout `version` (doc-28, board 10038): Protobuf at
+/// `version >= PROTO_MIN_VERSION` (45+), frozen bincode below (refusing non-empty unknown fields).
+pub fn try_encode_footer(footer: &TableFooter, version: u32) -> Result<Vec<u8>, Corrupt> {
+    let mut bytes = version.to_le_bytes().to_vec();
+    if version >= crate::proto::PROTO_MIN_VERSION {
+        bytes.extend_from_slice(&crate::proto::encode_table_footer(footer)?);
+    } else {
+        if !footer.unknown.is_empty()
+            || !footer.appendix.unknown.is_empty()
+            || footer.blocks.iter().any(|b| !b.unknown.is_empty())
+        {
+            return Err(Corrupt(format!(
+                "a table's footer: unknown fields require bucket layout >= {}",
+                crate::proto::PROTO_MIN_VERSION
+            )));
+        }
+        bincode::serialize_into(&mut bytes, footer).expect("footers serialize");
+    }
+    Ok(bytes)
 }
 
 /// Encodes `footer` prefixed with its bucket layout `version` (doc-28, board 10038).
 pub fn encode_footer(footer: &TableFooter, version: u32) -> Vec<u8> {
-    let mut bytes = version.to_le_bytes().to_vec();
-    bincode::serialize_into(&mut bytes, footer).expect("footers serialize");
-    bytes
+    try_encode_footer(footer, version).expect("footers serialize")
 }
 
 /// The table of `entries`, which are in their IDs' order ([`ExtentId`]'s: by sequence number, then
@@ -112,8 +140,24 @@ pub fn try_encode<'a>(
     entries: impl IntoIterator<Item = (ExtentId, &'a str, u64, u64)>,
     rest: Vec<u8>,
     appendix: &[u8],
+    key: (&Secret, KeyId),
+    version: u32,
+) -> Result<Vec<u8>, Corrupt> {
+    let empty = prost::UnknownFieldList::new();
+    try_encode_with_unknown(entries, rest, appendix, key, version, &empty, &empty)
+}
+
+/// Like [`try_encode`], carrying `unknown` Protobuf fields on the outer [`TableFooter`] and
+/// `appendix_unknown` on its nested [`Appendix`] (v45+).
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
+pub fn try_encode_with_unknown<'a>(
+    entries: impl IntoIterator<Item = (ExtentId, &'a str, u64, u64)>,
+    rest: Vec<u8>,
+    appendix: &[u8],
     (dek, id): (&Secret, KeyId),
     version: u32,
+    unknown: &prost::UnknownFieldList,
+    appendix_unknown: &prost::UnknownFieldList,
 ) -> Result<Vec<u8>, Corrupt> {
     let mut keys = Vec::new();
     let mut indexes = std::collections::HashMap::new();
@@ -124,7 +168,13 @@ pub fn try_encode<'a>(
     let mut flush = |block: &mut Vec<u8>, first: &mut Option<ExtentId>, data: &mut Vec<u8>| {
         if let Some(first) = first.take() {
             let len = block.len() as u32;
-            blocks.push(Block { first, offset: data.len() as u64, len, crc: crc(block) });
+            blocks.push(Block {
+                first,
+                offset: data.len() as u64,
+                len,
+                crc: crc(block),
+                unknown: prost::UnknownFieldList::new(),
+            });
             data.append(block);
         }
     };
@@ -146,9 +196,14 @@ pub fn try_encode<'a>(
     flush(&mut block, &mut first, &mut data);
     let at = data.len() as u64;
     data.extend_from_slice(appendix);
-    let appendix = Appendix { offset: at, len: appendix.len() as u64, crc: crc(appendix) };
-    let footer = TableFooter { rest, keys, blocks, appendix };
-    let footer = encode_footer(&footer, version);
+    let appendix = Appendix {
+        offset: at,
+        len: appendix.len() as u64,
+        crc: crc(appendix),
+        unknown: appendix_unknown.clone(),
+    };
+    let footer = TableFooter { rest, keys, blocks, appendix, unknown: unknown.clone() };
+    let footer = try_encode_footer(&footer, version)?;
     let footer_len = footer.len() as u64;
     let parts = (data.len() as u64).div_ceil(crate::PART);
     if footer_len > crate::MAX_FOOTER_LEN || parts > crate::MAX_PARTS {
@@ -248,9 +303,12 @@ impl TableFooter {
         let (version, rest) =
             bytes.split_first_chunk::<4>().ok_or_else(|| corrupt("footer: no version"))?;
         let version = format.check(u32::from_le_bytes(*version))?;
-        let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-        let footer: Self = match version {
-            _ => options.deserialize(rest).map_err(|err| corrupt(&format!("footer: {err}")))?,
+        let footer: Self = if version >= crate::proto::PROTO_MIN_VERSION {
+            crate::proto::decode_table_footer(rest)?
+        } else {
+            let options =
+                bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+            options.deserialize(rest).map_err(|err| corrupt(&format!("footer: {err}")))?
         };
         let mut end = 0u64;
         let mut first = None;
@@ -377,7 +435,7 @@ pub fn decode_with_key(
             range.and_then(|range| data.get(range)).ok_or_else(|| corrupt("block's place"))?;
         entries.extend(footer.entries(block, index)?);
     }
-    let Appendix { offset, len, crc: expected } = footer.appendix;
+    let Appendix { offset, len, crc: expected, .. } = footer.appendix;
     // Past what this host addresses: no range, refused below as corrupt.
     let range = usize::try_from(offset).ok().zip(usize::try_from(len).ok());
     let range = range.and_then(|(offset, len)| Some(offset..offset.checked_add(len)?));
@@ -510,6 +568,7 @@ mod tests {
             keys: keys.iter().map(|k| Arc::from(k.as_str())).collect(),
             blocks: Vec::new(),
             appendix: Appendix::default(),
+            unknown: prost::UnknownFieldList::new(),
         };
         let bytes = encode_footer(&footer, TEST_FORMAT.current);
         assert_eq!(TableFooter::decode(&bytes, TEST_FORMAT), Ok(footer));

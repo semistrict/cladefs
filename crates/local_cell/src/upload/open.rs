@@ -259,12 +259,63 @@ pub async fn open_first_cancellable<D: Dir>(
 /// owner, and what its fork gave it, wrapped, as a fork's head holds them: its cell's KEK under its
 /// tenant's, its first DEK and the keys it inherits under its cell's KEK. cladefs: they say the
 /// cell directory's version, of their own (doc-28, hotbed review 87).
-#[derive(Debug, serde::Serialize, serde::Deserialize, TypeFingerprint)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, TypeFingerprint)]
 pub(super) struct EphemeralKeys {
     pub(super) owner: u64,
     pub(super) kek: Option<keys::Kek>,
     pub(super) deks: Vec<keys::Dek>,
     pub(super) inherited: Vec<keys::InheritedDek>,
+    #[serde(skip)]
+    pub(super) unknown: prost::UnknownFieldList,
+}
+
+impl EphemeralKeys {
+    pub(super) fn encode_as(&self, format: u32) -> Result<Vec<u8>, anyhow::Error> {
+        if format >= crate::v22::PROTO_MIN_VERSION {
+            crate::v22::encode_ephemeral_keys(
+                self.owner,
+                self.kek.as_ref(),
+                &self.deks,
+                &self.inherited,
+                &self.unknown,
+                format,
+            )
+        } else {
+            let has_unknown = !self.unknown.is_empty()
+                || self.kek.as_ref().is_some_and(|k| !k.unknown.is_empty())
+                || self.deks.iter().any(|d| !d.unknown.is_empty())
+                || self
+                    .inherited
+                    .iter()
+                    .any(|i| !i.unknown.is_empty() || !i.dek.unknown.is_empty());
+            anyhow::ensure!(
+                !has_unknown,
+                "ephemeral keys with unknown fields require cell directory format {}",
+                crate::v22::PROTO_MIN_VERSION
+            );
+            Ok(crate::layout::versioned_as(self, format))
+        }
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self, anyhow::Error> {
+        use bincode::Options as _;
+        crate::layout::read_versioned_with(bytes, |version, payload| {
+            if version >= crate::v22::PROTO_MIN_VERSION {
+                let d = crate::v22::decode_ephemeral_keys(payload)?;
+                Ok(Self {
+                    owner: d.owner,
+                    kek: d.kek,
+                    deks: d.deks,
+                    inherited: d.inherited,
+                    unknown: d.unknown,
+                })
+            } else {
+                let options =
+                    bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+                Ok(options.deserialize(payload)?)
+            }
+        })
+    }
 }
 
 /// cladefs: the corpus's ephemeral keys (doc-28): a KEK, a DEK and a DEK inherited, wrapped bytes
@@ -272,20 +323,34 @@ pub(super) struct EphemeralKeys {
 #[cfg(test)]
 pub(crate) fn golden_keys() -> Vec<u8> {
     let wrapped = |byte: u8| extent_keys::Wrapped(vec![byte; 40]);
-    let dek = keys::Dek { generation: 1, kek: 1, wrapped: wrapped(0xd1) };
+    let dek = keys::Dek {
+        generation: 1,
+        kek: 1,
+        wrapped: wrapped(0xd1),
+        unknown: prost::UnknownFieldList::new(),
+    };
     let keys = EphemeralKeys {
         owner: 0xfedc_ba98,
-        kek: Some(keys::Kek { generation: 1, wrapped: wrapped(0xc1) }),
+        kek: Some(keys::Kek {
+            generation: 1,
+            wrapped: wrapped(0xc1),
+            unknown: prost::UnknownFieldList::new(),
+        }),
         deks: vec![dek.clone()],
-        inherited: vec![keys::InheritedDek { cell: CellId { tenant: 0x2f, id: 3 }, dek }],
+        inherited: vec![keys::InheritedDek {
+            cell: CellId { tenant: 0x2f, id: 3 },
+            dek,
+            unknown: prost::UnknownFieldList::new(),
+        }],
+        unknown: prost::UnknownFieldList::new(),
     };
-    crate::layout::versioned(&keys)
+    keys.encode_as(crate::layout::FORMAT.current).expect("encode golden ephemeral keys")
 }
 
 /// cladefs: an ephemeral cell's keys, `bytes`, as this build reads them, as their `{:#?}`.
 #[cfg(test)]
 pub(crate) fn keys_said(bytes: &[u8]) -> Result<String, anyhow::Error> {
-    crate::layout::read_versioned::<EphemeralKeys>(bytes).map(|keys| format!("{keys:#?}"))
+    EphemeralKeys::decode(bytes).map(|keys| format!("{keys:#?}"))
 }
 
 /// cladefs: the layout of an ephemeral cell's keys' types.
@@ -319,6 +384,7 @@ pub async fn create_standalone_ephemeral(
         kek: Some(kek.clone()),
         deks: vec![dek.clone()],
         inherited: Vec::new(),
+        unknown: prost::UnknownFieldList::new(),
     };
     let mut head = Head::of(bucket_cell::record::Made::Root, owner);
     head.epoch = 1;
@@ -338,10 +404,10 @@ pub async fn create_standalone_ephemeral(
     let holding = runtime.keys.ring.hold(ring.clone());
     let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage())
         .map_err(bucket_cell::Error::from)?;
-    let checkpoint = crate::LocalCheckpoint::root(
-        capacity,
-        crate::layout::versioned_as(&ephemeral_keys, dir_format),
-    );
+    let encoded_keys = ephemeral_keys
+        .encode_as(dir_format)
+        .map_err(|err| Failure::msg(format!("encoding ephemeral keys: {err:#}")))?;
+    let checkpoint = crate::LocalCheckpoint::root(capacity, encoded_keys);
     Ok((checkpoint, ring, holding))
 }
 
@@ -565,8 +631,8 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
     let mut cancel = Cancel::new(cancel);
     let checkpoint = host_fs::blocking_async(|| recovering.local_checkpoint()).await?;
     let (parent, cell) = (checkpoint.parent(), recovering.cell());
-    let EphemeralKeys { owner, kek, deks, inherited } =
-        crate::layout::read_versioned(checkpoint.keys())
+    let EphemeralKeys { owner, kek, deks, inherited, unknown: _ } =
+        EphemeralKeys::decode(checkpoint.keys())
             .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
     let origin =
         parent.map(|parent| Origin { parent: parent.cell, at: parent.at, epoch: parent.epoch });
@@ -612,8 +678,8 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
 pub fn ephemeral_promote_keys(
     checkpoint: &crate::LocalCheckpoint,
 ) -> Result<lifecycle::PromoteKeys, Failure> {
-    let EphemeralKeys { owner, kek, deks, inherited } =
-        crate::layout::read_versioned(checkpoint.keys())
+    let EphemeralKeys { owner, kek, deks, inherited, unknown: _ } =
+        EphemeralKeys::decode(checkpoint.keys())
             .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
     Ok(lifecycle::PromoteKeys { owner, kek, deks, inherited })
 }
@@ -627,8 +693,9 @@ pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> 
         kek: keys.kek.clone(),
         deks: keys.deks.clone(),
         inherited: keys.inherited.clone(),
+        unknown: prost::UnknownFieldList::new(),
     };
-    crate::layout::versioned_as(&ephemeral_keys, crate::layout::FORMAT.current)
+    ephemeral_keys.encode_as(crate::layout::FORMAT.current).expect("encode test ephemeral keys")
 }
 
 /// cladefs: unwraps an ephemeral cell's [`lifecycle::PromoteKeys`] through `runtime.keys.kms` into

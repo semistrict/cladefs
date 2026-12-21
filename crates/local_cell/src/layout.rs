@@ -12,7 +12,7 @@ use extent_device::ExtentId;
 use extent_frame::segment::CellId;
 use extent_frame::segment::Location;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The first line of a cell's description: its format. cladefs: 6 names the bucket a host's cell
 /// keeps its cells in (TASK-165.6); 7 places an extent whose data is in the bucket by its
@@ -45,23 +45,49 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// 21 (board 17310, ungated at `storage` v9): bucket-backed cell directories may frame closed
 /// local segments in place as `Encryption::Sectors` and maintain an authenticated `local-punch`
 /// file recording dead extents punched via `FALLOC_FL_PUNCH_HOLE` prior to coalesced upload.
-pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 21);
+/// 22 (ungated at `storage` v13): `store` preserves validated unknown `key value` lines, and
+/// binary metadata files (`wal`, `log`, `local-checkpoint`, `ephemeral-keys`, `local-punch`)
+/// use Protobuf (`prost::Message` with `#[prost(unknown_fields)]`) so fields added by newer
+/// builds survive rewrites and copies.
+pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 22);
 
 /// Returns the cell directory format version to write for a bucket gated at `storage` (doc-28),
 /// refusing any level outside `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` via
 /// [`formats::gates::check_writable_storage`].
 ///
-/// Both writable storage levels (`OLDEST_WRITABLE_STORAGE` = 11 and `CURRENT_STORAGE` = 12) write
-/// cell directory format 21 (`FORMAT.current`).
+/// Writes cell directory format 22 (`FORMAT.current`) at `CURRENT_STORAGE` (13) and frozen
+/// format 21 at `OLDEST_WRITABLE_STORAGE` (12).
 pub fn format_for_storage(storage: u32) -> Result<u32, formats::gates::GateError> {
     const _: () = assert!(
-        formats::gates::OLDEST_WRITABLE_STORAGE == bucket_cell::layout::STORAGE_EPHEMERAL_HEAD
-            && formats::gates::CURRENT_STORAGE == bucket_cell::layout::STORAGE_PEER_WAL,
+        formats::gates::OLDEST_WRITABLE_STORAGE == bucket_cell::layout::STORAGE_PEER_WAL
+            && formats::gates::CURRENT_STORAGE == bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
         "storage ratchet floor/current moved: update local_cell::layout::format_for_storage arms \
          and drop pre-floor encoders"
     );
     formats::gates::check_writable_storage(storage)?;
-    Ok(FORMAT.current)
+    if storage >= bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS {
+        Ok(FORMAT.current)
+    } else {
+        Ok(21)
+    }
+}
+
+/// Maps a cell directory format version back to the corresponding storage ratchet level for
+/// `FormatGated` error reporting. Exhaustive over `FORMAT.oldest..=FORMAT.current`; returns `0`
+/// for an out-of-range format version.
+pub const fn storage_for_format(format: u32) -> u32 {
+    const _: () = assert!(
+        FORMAT.oldest == 18 && FORMAT.current == 22,
+        "cell directory format range moved: update local_cell::layout::storage_for_format"
+    );
+    match format {
+        22 => bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+        21 => bucket_cell::layout::STORAGE_PEER_WAL,
+        20 => 9,
+        19 => 8,
+        18 => 6,
+        _ => 0,
+    }
 }
 
 /// A routed bucket's gate takes precedence. Look up the host only if needed.
@@ -151,10 +177,12 @@ pub(crate) struct CellFile {
     /// never uploaded, its closed segments raw, recovered from its local checkpoint
     /// ([`crate::ephemeral`]).
     pub ephemeral: bool,
+    /// Unknown `key value` lines from newer builds (v22+), preserved verbatim across rewrites.
+    pub unknown: BTreeMap<String, String>,
 }
 
-/// The keys a description may name: any other is refused, as a frozen format grows by a version,
-/// never by a key an older build would pass over (doc-28).
+/// The known keys of a description: versions before 22 refuse any key outside this set; version 22+
+/// accepts and preserves validated unknown `key value` lines.
 const KEYS: [&str; 11] = [
     "block_size",
     "cell",
@@ -169,15 +197,49 @@ const KEYS: [&str; 11] = [
     "ephemeral",
 ];
 
-/// The fields of a description's lines of `key value`, after its first: each of [`KEYS`], once.
-fn fields<'a>(lines: impl Iterator<Item = &'a str>) -> Result<HashMap<String, String>, Error> {
+const MAX_UNKNOWN_LINES: usize = 256;
+const MAX_UNKNOWN_KEY_LEN: usize = 64;
+const MAX_UNKNOWN_VALUE_LEN: usize = 4096;
+
+fn validate_unknown_line(key: &str, value: &str) -> Result<(), Error> {
+    let valid_key = !key.is_empty()
+        && key.len() <= MAX_UNKNOWN_KEY_LEN
+        && key.as_bytes()[0].is_ascii_lowercase()
+        && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    ensure!(valid_key, "invalid unknown description key {key:?}");
+    ensure!(!KEYS.contains(&key), "unknown description key collides with known key {key:?}");
+    ensure!(
+        !value.is_empty()
+            && value.len() <= MAX_UNKNOWN_VALUE_LEN
+            && !value.bytes().any(|b| b.is_ascii_control()),
+        "invalid unknown description value for {key:?}"
+    );
+    Ok(())
+}
+
+/// The fields of a description's lines of `key value`, after its first.
+fn fields<'a>(
+    format: u32,
+    lines: impl Iterator<Item = &'a str>,
+) -> Result<(HashMap<String, String>, BTreeMap<String, String>), Error> {
     let mut fields = HashMap::new();
+    let mut unknown = BTreeMap::new();
     for line in lines {
         let (key, value) = line.split_once(' ').ok_or_else(|| anyhow!("bad line {line:?}"))?;
-        ensure!(KEYS.contains(&key), "a key of no description: {key:?}");
-        ensure!(fields.insert(key.to_owned(), value.to_owned()).is_none(), "{key} twice");
+        if KEYS.contains(&key) {
+            ensure!(fields.insert(key.to_owned(), value.to_owned()).is_none(), "{key} twice");
+        } else if format >= crate::v22::PROTO_MIN_VERSION {
+            validate_unknown_line(key, value)?;
+            ensure!(
+                unknown.len() < MAX_UNKNOWN_LINES,
+                "too many unknown description keys (limit {MAX_UNKNOWN_LINES})"
+            );
+            ensure!(unknown.insert(key.to_owned(), value.to_owned()).is_none(), "{key} twice");
+        } else {
+            anyhow::bail!("a key of no description: {key:?}");
+        }
     }
-    Ok(fields)
+    Ok((fields, unknown))
 }
 
 fn number(fields: &HashMap<String, String>, key: &str) -> Result<u64, Error> {
@@ -195,7 +257,7 @@ impl CellFile {
     pub(crate) fn parse_with_version(text: &str) -> Result<(u32, Self), Error> {
         let mut lines = text.lines();
         let format = version_of(lines.next().unwrap_or_default())?;
-        let fields = fields(lines)?;
+        let (fields, unknown) = fields(format, lines)?;
         let token = fields.contains_key("token").then(|| number(&fields, "token")).transpose()?;
         let forced =
             fields.contains_key("forced").then(|| number(&fields, "forced")).transpose()?;
@@ -239,20 +301,33 @@ impl CellFile {
                 kind,
                 version,
                 ephemeral,
+                unknown,
             },
         ))
     }
 
-    /// Formats `self` for a bucket gated at `storage` (doc-28): enforces the storage write floor
-    /// and writes v21 for every writable storage level (`OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE`).
+    /// Formats `self` for a bucket gated at `storage` (doc-28): enforces the storage write floor,
+    /// writes v22 at `CURRENT_STORAGE` (preserving unknown lines) or frozen v21 at
+    /// `OLDEST_WRITABLE_STORAGE` (refusing unknown lines with `FormatGated`).
     pub(crate) fn text_for_storage(&self, storage: u32) -> Result<String, Error> {
         let format = format_for_storage(storage).map_err(bucket_cell::Error::from)?;
+        for (key, value) in &self.unknown {
+            validate_unknown_line(key, value)?;
+        }
+        if format < crate::v22::PROTO_MIN_VERSION && !self.unknown.is_empty() {
+            return Err(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                gated: storage,
+            }
+            .into());
+        }
         Ok(self.text_as(format))
     }
 
     #[cfg(test)]
     pub(crate) fn text(&self) -> String {
-        self.text_as(FORMAT.current)
+        self.text_for_storage(formats::gates::CURRENT_STORAGE).expect("description formats")
     }
 
     fn text_as(&self, format: u32) -> String {
@@ -268,6 +343,7 @@ impl CellFile {
             kind,
             version,
             ephemeral,
+            unknown,
         } = self;
         let mut text =
             format!("{DESCRIPTION_HEADER}{format}\nblock_size {block_size}\ncell {cell}\n");
@@ -296,6 +372,9 @@ impl CellFile {
         }
         if *ephemeral {
             text += "ephemeral yes\n";
+        }
+        for (key, value) in unknown {
+            text += &format!("{key} {value}\n");
         }
         text
     }
@@ -337,29 +416,51 @@ pub struct LocalPunchTail {
     /// Extents sealed in closed un-uploaded segments and freed at or before
     /// `punched_through_commit` whose 4 KiB-aligned sectors have been (or are being) punched.
     pub punched_extents: BTreeSet<ExtentId>,
+    /// Unknown Protobuf fields from newer builds (v22+), kept verbatim across rewrites.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 impl LocalPunchTail {
-    /// Encodes `self` as a v21 cell-directory record with a trailing CRC32C checksum, enforcing
-    /// the storage write floor (`OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE`).
+    /// Encodes `self` as a cell-directory record with a trailing CRC32C checksum, enforcing
+    /// the storage write floor (`OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE`): v22 Protobuf at
+    /// `CURRENT_STORAGE` or frozen v21 bincode at `OLDEST_WRITABLE_STORAGE` (refusing unknown
+    /// fields with `FormatGated`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<Vec<u8>, Error> {
         let format = format_for_storage(storage).map_err(bucket_cell::Error::from)?;
         ensure!(
             self.punched_extents.is_empty() || self.punched_through_commit > 0,
             "local-punch tail has punched extents with punched_through_commit == 0"
         );
-        let mut bytes = versioned_as(self, format);
+        let mut bytes = if format >= crate::v22::PROTO_MIN_VERSION {
+            crate::v22::encode_local_punch(self, format)?
+        } else {
+            if !self.unknown.is_empty() {
+                return Err(bucket_cell::Error::FormatGated {
+                    family: "storage",
+                    needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: storage,
+                }
+                .into());
+            }
+            versioned_as(self, format)
+        };
         let crc = extent_frame::crc(&bytes);
         bytes.extend_from_slice(&crc.to_le_bytes());
         Ok(bytes)
     }
 
-    /// Decodes and validates a v21 `local-punch` file, refusing versions below 21, bad CRCs,
+    /// Decodes and validates a v21+ `local-punch` file, refusing versions below 21, bad CRCs,
     /// trailing bytes, or illegal field combinations (`punched_through_commit == 0` with non-empty
     /// `punched_extents`).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         use bincode::Options as _;
+        ensure!(
+            bytes.len() <= MAX_LOCAL_PUNCH_BYTES.saturating_add(4),
+            "local-punch of {} bytes exceeds limit",
+            bytes.len()
+        );
         let payload_len =
             bytes.len().checked_sub(4).ok_or_else(|| anyhow!("local-punch truncated"))?;
         let (payload, crc_slice) =
@@ -376,9 +477,13 @@ impl LocalPunchTail {
                 version >= 21,
                 "local-punch requires cell directory version >= 21, got {version}"
             );
-            let options =
-                bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-            let parsed: Self = options.deserialize(record)?;
+            let parsed: Self = if version >= crate::v22::PROTO_MIN_VERSION {
+                crate::v22::decode_local_punch(record)?
+            } else {
+                let options =
+                    bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+                options.deserialize(record)?
+            };
             ensure!(
                 parsed.punched_extents.is_empty() || parsed.punched_through_commit > 0,
                 "local-punch illegal combination: non-empty punched_extents with \
@@ -660,26 +765,7 @@ pub(crate) fn versioned_as<R: Serialize>(record: &R, format: u32) -> Vec<u8> {
     bytes
 }
 
-/// cladefs: `record` tagged with [`FORMAT`]'s current version (tests only: production callers
-/// must use [`versioned_as`] with the directory's storage-gated format, doc-28).
-#[cfg(test)]
-pub(crate) fn versioned<R: Serialize>(record: &R) -> Vec<u8> {
-    versioned_as(record, FORMAT.current)
-}
-
-/// cladefs: the record `bytes` hold, as [`versioned`] wrote it: refused if its version is one this
-/// build doesn't read, or if it doesn't decode, as that version's, whole, with no bytes past it.
-/// What says the version is read first, whatever follows, so that a record of another version is
-/// named, never taken for one torn.
-pub(crate) fn read_versioned<R: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<R, Error> {
-    use bincode::Options as _;
-    read_versioned_with(bytes, |_, record| {
-        let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-        Ok(options.deserialize(record)?)
-    })
-}
-
-/// cladefs: as [`read_versioned`], handing the checked cell-directory version and trailing bincode
+/// cladefs: as [`read_versioned_with`], handing the checked cell-directory version and trailing
 /// payload to `decode` for types whose schema changed across frozen versions (doc-28).
 pub(crate) fn read_versioned_with<R>(
     bytes: &[u8],

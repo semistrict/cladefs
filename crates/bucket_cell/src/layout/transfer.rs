@@ -144,12 +144,24 @@ impl Transfer {
         Ok(())
     }
 
-    fn check_size(&self) -> Result<(), Error> {
+    pub(super) fn to_json(&self) -> Result<String, Error> {
         let json = serde_json::to_string(&self.0).map_err(|e| Error::Corrupt(e.to_string()))?;
         if json.len() > MAX_BYTES {
             return Err(Error::Corrupt("oversized hand-over".into()));
         }
-        Ok(())
+        Ok(json)
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub(super) fn from_json(json: &str) -> Result<Self, Error> {
+        if json.len() > MAX_BYTES {
+            return Err(Error::Corrupt("oversized hand-over".into()));
+        }
+        serde_json::from_str(json).map(Self).map_err(|e| Error::Corrupt(e.to_string()))
+    }
+
+    fn check_size(&self) -> Result<(), Error> {
+        self.to_json().map(|_| ())
     }
 }
 

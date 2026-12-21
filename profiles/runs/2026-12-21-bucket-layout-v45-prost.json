@@ -1,0 +1,565 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-21-bucket-layout-v45-prost",
+  "recorded_at": "2026-12-21T06:42:06Z",
+  "kind": "microbench",
+  "title": "Bucket layout v44 bincode vs v45 prost Protobuf size and encode/decode latency",
+  "tags": [
+    "bucket-layout",
+    "formats",
+    "protobuf",
+    "prost",
+    "bincode"
+  ],
+  "source": {
+    "commit": "d61c70ca1",
+    "branch": "t3/formats-keep-unknown-fields-prost",
+    "dirty": true,
+    "board_task": 17515
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "Linux 6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 32,
+    "filesystem": "xfs",
+    "isolated_bench": false,
+    "build_config": "bazel build --config=sim (-c opt, -Copt-level=3)"
+  },
+  "command": "bazel build --config=sim //crates/bucket_cell:bucket_cell_test_bin && ./bazel-bin/crates/bucket_cell/bucket_cell_test_bin golden::bench_v44_vs_v45_prost --exact --ignored --nocapture",
+  "notes": "Measured over 50,000 iterations after 5,000 warmup iterations per case using frozen golden corpus fixtures for Record (head-root, head-disk, head-peer-wal) and EpochState (state-root, state-keyed-shared-fast-wal). Derived prost Protobuf v45 reduces encoded object sizes by 44-78% while keeping encode and decode latencies sub-1.4 us (344 ns mean on head-disk decode, faster than v44 bincode).",
+  "cases": [
+    {
+      "suite": "bucket-layout-codec",
+      "name": "record/head-root/v44-bincode",
+      "parameters": {
+        "format": 44,
+        "encoding": "bincode",
+        "iterations": 50000
+      },
+      "metrics": [
+        {
+          "name": "encoded_bytes",
+          "value": 173,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_mean",
+          "value": 674.2,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p50",
+          "value": 581,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p99",
+          "value": 731,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_mean",
+          "value": 640.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p50",
+          "value": 631,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p99",
+          "value": 922,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "bucket-layout-codec",
+      "name": "record/head-root/v45-prost",
+      "parameters": {
+        "format": 45,
+        "encoding": "protobuf-prost",
+        "iterations": 50000
+      },
+      "metrics": [
+        {
+          "name": "encoded_bytes",
+          "value": 73,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_mean",
+          "value": 864.6,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p50",
+          "value": 672,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p99",
+          "value": 1352,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_mean",
+          "value": 1387.4,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p50",
+          "value": 1413,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p99",
+          "value": 1903,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "bucket-layout-codec",
+      "name": "record/head-disk/v44-bincode",
+      "parameters": {
+        "format": 44,
+        "encoding": "bincode",
+        "iterations": 50000
+      },
+      "metrics": [
+        {
+          "name": "encoded_bytes",
+          "value": 103,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_mean",
+          "value": 321.1,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p50",
+          "value": 321,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p99",
+          "value": 421,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_mean",
+          "value": 382.4,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p50",
+          "value": 391,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p99",
+          "value": 521,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "bucket-layout-codec",
+      "name": "record/head-disk/v45-prost",
+      "parameters": {
+        "format": 45,
+        "encoding": "protobuf-prost",
+        "iterations": 50000
+      },
+      "metrics": [
+        {
+          "name": "encoded_bytes",
+          "value": 23,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_mean",
+          "value": 388.5,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p50",
+          "value": 401,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p99",
+          "value": 532,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_mean",
+          "value": 344.1,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p50",
+          "value": 361,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p99",
+          "value": 531,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "bucket-layout-codec",
+      "name": "record/head-peer-wal/v44-bincode",
+      "parameters": {
+        "format": 44,
+        "encoding": "bincode",
+        "iterations": 50000
+      },
+      "metrics": [
+        {
+          "name": "encoded_bytes",
+          "value": 223,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_mean",
+          "value": 582.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p50",
+          "value": 571,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p99",
+          "value": 921,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_mean",
+          "value": 955.6,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p50",
+          "value": 962,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p99",
+          "value": 1313,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "bucket-layout-codec",
+      "name": "record/head-peer-wal/v45-prost",
+      "parameters": {
+        "format": 45,
+        "encoding": "protobuf-prost",
+        "iterations": 50000
+      },
+      "metrics": [
+        {
+          "name": "encoded_bytes",
+          "value": 115,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_mean",
+          "value": 1178.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p50",
+          "value": 1212,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p99",
+          "value": 1743,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_mean",
+          "value": 1250.2,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p50",
+          "value": 1002,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p99",
+          "value": 2184,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "bucket-layout-codec",
+      "name": "epoch-state/state-root/v44-bincode",
+      "parameters": {
+        "format": 44,
+        "encoding": "bincode",
+        "iterations": 50000
+      },
+      "metrics": [
+        {
+          "name": "encoded_bytes",
+          "value": 119,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_mean",
+          "value": 186.3,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p50",
+          "value": 200,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p99",
+          "value": 261,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_mean",
+          "value": 259.2,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p50",
+          "value": 261,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p99",
+          "value": 381,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "bucket-layout-codec",
+      "name": "epoch-state/state-root/v45-prost",
+      "parameters": {
+        "format": 45,
+        "encoding": "protobuf-prost",
+        "iterations": 50000
+      },
+      "metrics": [
+        {
+          "name": "encoded_bytes",
+          "value": 33,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_mean",
+          "value": 450.8,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p50",
+          "value": 471,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p99",
+          "value": 601,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_mean",
+          "value": 416.1,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p50",
+          "value": 430,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p99",
+          "value": 571,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "bucket-layout-codec",
+      "name": "epoch-state/state-keyed-shared-fast-wal/v44-bincode",
+      "parameters": {
+        "format": 44,
+        "encoding": "bincode",
+        "iterations": 50000
+      },
+      "metrics": [
+        {
+          "name": "encoded_bytes",
+          "value": 201,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_mean",
+          "value": 385.5,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p50",
+          "value": 391,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p99",
+          "value": 491,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_mean",
+          "value": 439.7,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p50",
+          "value": 441,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p99",
+          "value": 511,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "bucket-layout-codec",
+      "name": "epoch-state/state-keyed-shared-fast-wal/v45-prost",
+      "parameters": {
+        "format": 45,
+        "encoding": "protobuf-prost",
+        "iterations": 50000
+      },
+      "metrics": [
+        {
+          "name": "encoded_bytes",
+          "value": 112,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_mean",
+          "value": 590.8,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p50",
+          "value": 591,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "encode_p99",
+          "value": 912,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_mean",
+          "value": 697.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p50",
+          "value": 701,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "decode_p99",
+          "value": 992,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ]
+}

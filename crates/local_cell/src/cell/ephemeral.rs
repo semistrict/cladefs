@@ -109,6 +109,10 @@ struct Rest {
     punch: Vec<(u64, u64, u64)>,
     through: Option<u64>,
     keys: Vec<u8>,
+    #[serde(skip)]
+    unknown: prost::UnknownFieldList,
+    #[serde(skip)]
+    parent_unknown: prost::UnknownFieldList,
 }
 
 impl From<v18::Rest> for Rest {
@@ -124,17 +128,68 @@ impl From<v18::Rest> for Rest {
             punch: v18.punch,
             through: v18.through,
             keys: v18.keys,
+            unknown: prost::UnknownFieldList::new(),
+            parent_unknown: prost::UnknownFieldList::new(),
         }
     }
 }
 
-/// Decodes a versioned [`Rest`] from `bytes` (cell-directory v18..=v20).
+impl Rest {
+    fn encode_as(&self, format: u32) -> Result<Vec<u8>, Error> {
+        if format >= crate::v22::PROTO_MIN_VERSION {
+            crate::v22::encode_local_checkpoint_rest(
+                self.parent,
+                &self.freed,
+                self.root.as_deref(),
+                self.next_sequence,
+                self.last_commit,
+                &self.spent,
+                self.capacity,
+                &self.punch,
+                self.through,
+                &self.keys,
+                &self.unknown,
+                &self.parent_unknown,
+                format,
+            )
+        } else {
+            if !self.unknown.is_empty() || !self.parent_unknown.is_empty() {
+                return Err(bucket_cell::Error::FormatGated {
+                    family: "storage",
+                    needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: crate::layout::storage_for_format(format),
+                }
+                .into());
+            }
+            Ok(crate::layout::versioned_as(self, format))
+        }
+    }
+}
+
+/// Decodes a versioned [`Rest`] from `bytes` (cell-directory v18..=v22).
 fn decode_rest(bytes: &[u8]) -> Result<Rest, Error> {
     use bincode::Options as _;
     let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
     crate::layout::read_versioned_with(bytes, |version, payload| match version {
         18 => Ok(Rest::from(options.deserialize::<v18::Rest>(payload)?)),
-        19.. => Ok(options.deserialize::<Rest>(payload)?),
+        19..=21 => Ok(options.deserialize::<Rest>(payload)?),
+        22 => {
+            let d = crate::v22::decode_local_checkpoint_rest(payload)?;
+            Ok(Rest {
+                parent: d.parent,
+                freed: d.freed,
+                root: d.root,
+                next_sequence: d.next_sequence,
+                last_commit: d.last_commit,
+                spent: d.spent,
+                capacity: d.capacity,
+                punch: d.punch,
+                through: d.through,
+                keys: d.keys,
+                unknown: d.unknown,
+                parent_unknown: d.parent_unknown,
+            })
+        }
         _ => unreachable!("FORMAT.check admitted unknown cell directory version {version}"),
     })
 }
@@ -163,8 +218,10 @@ pub(crate) fn golden_rest() -> Vec<u8> {
         punch: vec![(1, 4096, 8192)],
         through: Some(5),
         keys: crate::upload::golden_keys(),
+        unknown: prost::UnknownFieldList::new(),
+        parent_unknown: prost::UnknownFieldList::new(),
     };
-    crate::layout::versioned(&rest)
+    rest.encode_as(crate::layout::FORMAT.current).expect("golden rest encodes")
 }
 
 /// cladefs: the corpus's local checkpoint's rest for a standalone (parentless) ephemeral cell
@@ -182,8 +239,10 @@ pub(crate) fn golden_rest_root() -> Vec<u8> {
         punch: Vec::new(),
         through: Some(1),
         keys: crate::upload::golden_keys(),
+        unknown: prost::UnknownFieldList::new(),
+        parent_unknown: prost::UnknownFieldList::new(),
     };
-    crate::layout::versioned(&rest)
+    rest.encode_as(crate::layout::FORMAT.current).expect("golden rest root encodes")
 }
 
 /// cladefs: a local checkpoint's rest, `bytes`, decoded as the version `version` wrote it, as its
@@ -196,7 +255,8 @@ pub(crate) fn rest_written(version: u32, bytes: &[u8]) -> Result<String, Error> 
         ensure!(found == version, "expected version {version}, found {found}");
         match version {
             18 => Ok(format!("{:#?}", options.deserialize::<v18::Rest>(payload)?)),
-            19 | 20 | 21 => Ok(format!("{:#?}", options.deserialize::<Rest>(payload)?)),
+            19..=21 => Ok(format!("{:#?}", options.deserialize::<Rest>(payload)?)),
+            22 => Ok(format!("{:#?}", decode_rest(bytes)?)),
             _ => bail!("no local checkpoint rest decoder for version {version}"),
         }
     })
@@ -213,7 +273,7 @@ pub(crate) fn rest_read(bytes: &[u8]) -> Result<(), Error> {
 pub(crate) fn rest_fingerprint(version: u32) -> Option<String> {
     match version {
         18 => Some(<v18::Rest as TypeFingerprint>::fingerprint()),
-        19 | 20 | 21 => Some(<Rest as TypeFingerprint>::fingerprint()),
+        19..=21 => Some(<Rest as TypeFingerprint>::fingerprint()),
         _ => None,
     }
 }
@@ -238,6 +298,14 @@ pub struct LocalCheckpoint {
     through: Option<u64>,
     /// Its keys, as its caller keeps them, wrapped.
     keys: Vec<u8>,
+    /// Unknown Protobuf fields carried in `Rest` (v22+), preserved verbatim across rewrites.
+    unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried in `Rest.parent` (v22+), preserved verbatim across rewrites.
+    parent_unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried on the outer `TableFooter` (v45+), preserved across rewrites.
+    footer_unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried on `TableFooter::appendix` (v45+), preserved across rewrites.
+    table_appendix_unknown: prost::UnknownFieldList,
 }
 
 impl LocalCheckpoint {
@@ -259,6 +327,10 @@ impl LocalCheckpoint {
             punch: Vec::new(),
             through: None,
             keys,
+            unknown: prost::UnknownFieldList::new(),
+            parent_unknown: prost::UnknownFieldList::new(),
+            footer_unknown: prost::UnknownFieldList::new(),
+            table_appendix_unknown: prost::UnknownFieldList::new(),
         }
     }
 
@@ -277,6 +349,10 @@ impl LocalCheckpoint {
             punch: Vec::new(),
             through: None,
             keys,
+            unknown: prost::UnknownFieldList::new(),
+            parent_unknown: prost::UnknownFieldList::new(),
+            footer_unknown: prost::UnknownFieldList::new(),
+            table_appendix_unknown: prost::UnknownFieldList::new(),
         }
     }
 
@@ -288,6 +364,44 @@ impl LocalCheckpoint {
     /// Its keys, wrapped, as its caller gave them.
     pub fn keys(&self) -> &[u8] {
         &self.keys
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_bytes(&self) -> Option<&[u8]> {
+        self.root.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unknown(&self) -> &prost::UnknownFieldList {
+        &self.unknown
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parent_unknown(&self) -> &prost::UnknownFieldList {
+        &self.parent_unknown
+    }
+
+    #[cfg(test)]
+    pub(crate) fn footer_unknown(&self) -> &prost::UnknownFieldList {
+        &self.footer_unknown
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_unknown(mut self, unknown: prost::UnknownFieldList) -> Self {
+        self.unknown = unknown;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_parent_unknown(mut self, unknown: prost::UnknownFieldList) -> Self {
+        self.parent_unknown = unknown;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_footer_unknown(mut self, unknown: prost::UnknownFieldList) -> Self {
+        self.footer_unknown = unknown;
+        self
     }
 
     fn try_encode_as(
@@ -309,8 +423,10 @@ impl LocalCheckpoint {
             punch: self.punch.clone(),
             through: self.through,
             keys: self.keys.clone(),
+            unknown: self.unknown.clone(),
+            parent_unknown: self.parent_unknown.clone(),
         };
-        let rest_bytes = crate::layout::versioned_as(&rest, dir_format);
+        let rest_bytes = rest.encode_as(dir_format)?;
         ensure!(
             rest_bytes.len() as u64 <= crate::MAX_LOCAL_CHECKPOINT_BYTES,
             "local checkpoint state size {} exceeds limit {}",
@@ -321,12 +437,14 @@ impl LocalCheckpoint {
         // Its rest says the cell directory's version (doc-28): the table around it is the bucket
         // layout's checkpoints', tagged with the bucket's storage-gated format (board 15048,
         // review 241 finding 1241), and its frame the extent frames'.
-        let encoded = extent_frame::table::try_encode(
+        let encoded = extent_frame::table::try_encode_with_unknown(
             entries,
             rest_bytes,
             &[],
             encrypting.as_key(),
             bucket_format,
+            &self.footer_unknown,
+            &self.table_appendix_unknown,
         )
         .context("encoding an ephemeral cell's local checkpoint")?;
         ensure!(
@@ -354,6 +472,8 @@ impl LocalCheckpoint {
             punch,
             through,
             keys,
+            unknown,
+            parent_unknown,
         } = decode_rest(&footer.rest)
             .context("decoding an ephemeral cell's local checkpoint state")?;
         let own = entries
@@ -374,6 +494,10 @@ impl LocalCheckpoint {
             punch,
             through,
             keys,
+            unknown,
+            parent_unknown,
+            footer_unknown: footer.unknown,
+            table_appendix_unknown: footer.appendix.unknown,
         })
     }
 
@@ -613,6 +737,10 @@ pub(crate) struct Ephemeral {
     /// Reaped segment numbers whose `dir.remove` failed transiently and must be retried on later
     /// checkpoints (review 460 #2926).
     pending_unlinks: std::collections::BTreeSet<u64>,
+    unknown: prost::UnknownFieldList,
+    parent_unknown: prost::UnknownFieldList,
+    footer_unknown: prost::UnknownFieldList,
+    table_appendix_unknown: prost::UnknownFieldList,
 }
 
 impl Ephemeral {
@@ -641,6 +769,10 @@ impl Ephemeral {
             keys: checkpoint.keys.clone(),
             unpunched,
             pending_unlinks,
+            unknown: checkpoint.unknown.clone(),
+            parent_unknown: checkpoint.parent_unknown.clone(),
+            footer_unknown: checkpoint.footer_unknown.clone(),
+            table_appendix_unknown: checkpoint.table_appendix_unknown.clone(),
         }
     }
 
@@ -659,6 +791,10 @@ impl Ephemeral {
             punch,
             through: self.through,
             keys: self.keys.clone(),
+            unknown: self.unknown.clone(),
+            parent_unknown: self.parent_unknown.clone(),
+            footer_unknown: self.footer_unknown.clone(),
+            table_appendix_unknown: self.table_appendix_unknown.clone(),
         }
     }
 }

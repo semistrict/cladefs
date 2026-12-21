@@ -814,10 +814,7 @@ fn test_path(module: &str, name: &str) -> String {
 }
 
 fn active_seed() -> u64 {
-    std::env::var("MADSIM_TEST_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1)
+    std::env::var("MADSIM_TEST_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1)
 }
 
 fn run_seed_profile(profile: sim::SeedProfile) {
@@ -843,7 +840,7 @@ fn run_seed_profile_nvme(profile: sim::SeedProfile) {
 /// (`Ordered`, `Wal`), cell kind (`Disk`, `Memory`, `Sqlite`), bucket backend (`InMemory`,
 /// `InMemorySpaced`, `GcsRegional`, `GcsZonal`), Peer WAL lifecycle milestone (cross-AZ attach,
 /// 96 KiB multi-part under bucket BlackHole, backup drain, writer NVMe loss remote recovery,
-/// double-loss `WalHeld` + `declare-wal-lost`, v11->v12 live ratchet), ephemeral migration &
+/// double-loss `WalHeld` + `declare-wal-lost`, v12->v13 live ratchet), ephemeral migration &
 /// promotion, persistent handover, pinned `VersionReader`, GC, shred, and live SanCov edges.
 #[test]
 fn sim_corpus_reaches_all_modes_and_buggify_sites() {
@@ -886,7 +883,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "wal_remote_recovered",
         "wal_held_refused_naming_incarnation",
         "wal_declared_lost",
-        "wal_refused_pre_ratchet",
+        "cell_created_pre_ratchet",
         "bucket_ratcheted_to_current",
         "ephemeral_created",
         "ephemeral_migration_started",
@@ -1438,7 +1435,6 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
         assert_eq!(head.ephemeral_owner, None);
     }
 }
-
 
 #[test]
 fn ephemeral_cells_survive_disk_faults() {

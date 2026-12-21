@@ -1,0 +1,54 @@
+EpochState {
+    format: 45,
+    epoch: 4,
+    n: 1,
+    end: 2,
+    runs: [
+        (
+            0,
+            1,
+        ),
+    ],
+    closed_end: 1,
+    checkpoint: None,
+    versions: [],
+    dropped: [],
+    fast_wal: Some(
+        FastWal {
+            fsync: FastWal,
+            active: Some(
+                ActiveWal {
+                    epoch: 4,
+                    bucket: "s3://cladefs-wal--use1-az4--x-s3",
+                    shared: Some(
+                        SharedWal {
+                            host_incarnation: 66,
+                            stream_epoch: 3,
+                            start_seg: 7,
+                            key: None,
+                        },
+                    ),
+                    unknown: UnknownFieldList {
+                        fields: {},
+                    },
+                    shared_unknown: UnknownFieldList {
+                        fields: {},
+                    },
+                    shared_key_unknown: UnknownFieldList {
+                        fields: {},
+                    },
+                },
+            ),
+            unknown: UnknownFieldList {
+                fields: {},
+            },
+        },
+    ),
+    unknown: UnknownFieldList {
+        fields: {},
+    },
+    checkpoint_unknown: UnknownFieldList {
+        fields: {},
+    },
+    versions_unknown: {},
+}

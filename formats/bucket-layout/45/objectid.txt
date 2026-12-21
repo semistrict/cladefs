@@ -1,0 +1,7 @@
+BlockTaker {
+    format: 45,
+    taker: 136,
+    unknown: UnknownFieldList {
+        fields: {},
+    },
+}

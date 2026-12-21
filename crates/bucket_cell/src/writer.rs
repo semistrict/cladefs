@@ -1800,7 +1800,7 @@ impl<B: Bucket> Writer<B> {
             }
             debug_assert!(state.begun.is_none(), "a checkpoint of a commit begun");
             let (checkpoint_bytes, _kept) =
-                crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
+                crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format)?;
             (state, checkpoint_bytes)
         };
         let key = self.paths.checkpoint(self.cell, through, self.epoch);
@@ -1994,7 +1994,7 @@ impl<B: Bucket> Writer<B> {
         self.storage.store(storage, std::sync::atomic::Ordering::Release);
         self.format.store(format, std::sync::atomic::Ordering::Release);
         let (checkpoint, kept) =
-            crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
+            crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format)?;
         self.put_object(&key, checkpoint).await?;
         {
             let mut inner = self.inner();

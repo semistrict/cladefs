@@ -71,10 +71,13 @@ mod alloc {
     /// What a block's object holds: the bucket layout version first (doc-28, board 10038), then its
     /// taker, a random number its allocator chose, so that the taking's create, landed though its
     /// answer was lost, is its own when tried again ([`bucket::create`]).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
     pub(crate) struct BlockTaker {
         pub format: u32,
         pub taker: u64,
+        /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
+        #[serde(skip)]
+        pub unknown: prost::UnknownFieldList,
     }
 
     impl BlockTaker {
@@ -84,7 +87,22 @@ mod alloc {
         }
 
         pub(crate) fn of_format(taker: u64, format: u32) -> Self {
-            Self { format, taker }
+            Self { format, taker, unknown: prost::UnknownFieldList::new() }
+        }
+
+        pub(crate) fn encode_bytes(&self) -> Result<Vec<u8>, Error> {
+            if self.format >= layout::v45::PROTO_MIN_VERSION {
+                layout::v45::encode_block_taker(self, self.format)
+            } else {
+                if !self.unknown.is_empty() {
+                    return Err(Error::FormatGated {
+                        family: "storage",
+                        needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                        gated: layout::storage_for_format(self.format),
+                    });
+                }
+                Ok(layout::encode(self))
+            }
         }
 
         #[cfg(test)]
@@ -92,7 +110,8 @@ mod alloc {
             let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
             let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
             match format {
-                31.. => layout::decode(bytes),
+                39..=44 => layout::decode(bytes),
+                45 => layout::v45::decode_block_taker(format, bytes),
                 _ => unreachable!("FORMAT.check enforces oldest..=current"),
             }
         }
@@ -224,7 +243,7 @@ mod alloc {
     ) -> Result<u64, Error> {
         assert!(identity::given(number), "bucket number {number} is no bucket's");
         let format = layout::format_for_storage(storage)?;
-        let bytes = layout::encode(&BlockTaker::of_format(bucket.random_u64(), format));
+        let bytes = BlockTaker::of_format(bucket.random_u64(), format).encode_bytes()?;
         loop {
             let block = u64::from(number) * BUCKET_BLOCKS + bucket.random_u64() % BUCKET_BLOCKS;
             match bucket::create(bucket, &layout::objectid_block(block), bytes.clone()).await? {
@@ -245,7 +264,7 @@ mod alloc {
 
 #[cfg(feature = "full")]
 pub use alloc::Allocator;
-#[cfg(all(test, feature = "full"))]
+#[cfg(feature = "full")]
 pub(crate) use alloc::BlockTaker;
 
 #[cfg(all(test, feature = "full"))]
@@ -316,7 +335,12 @@ mod tests {
         futures::executor::block_on(async {
             let bucket = memory();
             crate::gates::ensure_formatted(&bucket).await.unwrap();
-            let other = identity::Identity { format: layout::FORMAT.oldest - 1, number: 3, id: 1 };
+            let other = identity::Identity {
+                format: layout::FORMAT.oldest - 1,
+                number: 3,
+                id: 1,
+                unknown: prost::UnknownFieldList::new(),
+            };
             bucket::create(&bucket, layout::IDENTITY, layout::encode(&other)).await.unwrap();
             let refused = Allocator::new().next(&bucket).await;
             assert_eq!(refused, Err(Error::BucketFormat(layout::FORMAT.oldest - 1)));

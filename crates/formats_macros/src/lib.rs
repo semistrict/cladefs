@@ -29,9 +29,10 @@ pub fn derive_type_fingerprint(input: proc_macro::TokenStream) -> proc_macro::To
     }
 }
 
-/// Extracts `module` from `#[serde(with = "module")]` while ignoring other serde attributes.
-fn serde_with_module(attrs: &[Attribute]) -> syn::Result<Option<Path>> {
+/// Extracts `module` from `#[serde(with = "module")]` and whether `#[serde(skip)]` is present.
+fn serde_attrs(attrs: &[Attribute]) -> syn::Result<(Option<Path>, bool)> {
     let mut module = None;
+    let mut skip = false;
     for attr in attrs {
         if !attr.path().is_ident("serde") {
             continue;
@@ -40,6 +41,8 @@ fn serde_with_module(attrs: &[Attribute]) -> syn::Result<Option<Path>> {
             if meta.path.is_ident("with") {
                 let lit: LitStr = meta.value()?.parse()?;
                 module = Some(lit.parse::<Path>()?);
+            } else if meta.path.is_ident("skip") {
+                skip = true;
             } else if meta.input.peek(Token![=]) {
                 let _: Expr = meta.value()?.parse()?;
             } else if meta.input.peek(syn::token::Paren) {
@@ -50,15 +53,19 @@ fn serde_with_module(attrs: &[Attribute]) -> syn::Result<Option<Path>> {
             Ok(())
         })?;
     }
-    Ok(module)
+    Ok((module, skip))
 }
 
-fn field_fingerprint(field: &Field) -> syn::Result<TokenStream> {
+fn field_fingerprint(field: &Field) -> syn::Result<Option<TokenStream>> {
+    let (module, skip) = serde_attrs(&field.attrs)?;
+    if skip {
+        return Ok(None);
+    }
     let ty = &field.ty;
-    if let Some(module) = serde_with_module(&field.attrs)? {
-        Ok(quote! { #module::fingerprint::<#ty>() })
+    if let Some(module) = module {
+        Ok(Some(quote! { #module::fingerprint::<#ty>() }))
     } else {
-        Ok(quote! { <#ty as ::formats::TypeFingerprint>::fingerprint() })
+        Ok(Some(quote! { <#ty as ::formats::TypeFingerprint>::fingerprint() }))
     }
 }
 
@@ -76,27 +83,31 @@ fn join_comma(parts: Vec<TokenStream>) -> TokenStream {
 fn encode_fields(fields: &Fields) -> syn::Result<Vec<TokenStream>> {
     match fields {
         Fields::Unit => Ok(Vec::new()),
-        Fields::Named(named) => named
-            .named
-            .iter()
-            .map(|field| {
-                let expr = field_fingerprint(field)?;
+        Fields::Named(named) => {
+            let mut out = Vec::new();
+            for field in &named.named {
+                let Some(expr) = field_fingerprint(field)? else {
+                    continue;
+                };
                 if let Some(ident) = &field.ident {
                     let name = ident.to_string();
-                    Ok(quote! { #name + ":" + &(#expr) })
+                    out.push(quote! { #name + ":" + &(#expr) });
                 } else {
-                    Ok(quote! { &(#expr) })
+                    out.push(quote! { &(#expr) });
                 }
-            })
-            .collect(),
-        Fields::Unnamed(unnamed) => unnamed
-            .unnamed
-            .iter()
-            .map(|field| {
-                let expr = field_fingerprint(field)?;
-                Ok(quote! { &(#expr) })
-            })
-            .collect(),
+            }
+            Ok(out)
+        }
+        Fields::Unnamed(unnamed) => {
+            let mut out = Vec::new();
+            for field in &unnamed.unnamed {
+                let Some(expr) = field_fingerprint(field)? else {
+                    continue;
+                };
+                out.push(quote! { &(#expr) });
+            }
+            Ok(out)
+        }
     }
 }
 

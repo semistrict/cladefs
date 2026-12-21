@@ -477,47 +477,40 @@ mod tests {
         assert!(source.head.wal_peer.is_none());
 
         let group = [0x44; 16];
-        // Direct encode_for_storage(11) must refuse rather than emitting a corrupt format-43 head.
+        // A storage=11 host is below the write floor, which is `STORAGE_PEER_WAL`: every write of
+        // its refuses there, before it could emit a format-43 head that decode refuses.
+        const _: () = assert!(formats::gates::OLDEST_WRITABLE_STORAGE == layout::STORAGE_PEER_WAL);
+        fn below_floor<T>(result: &Result<T, Error>) -> bool {
+            matches!(
+                result,
+                Err(Error::Gates(formats::gates::GateError::BelowWriteFloor { gated, floor }))
+                    if *gated == layout::STORAGE_EPHEMERAL_HEAD
+                        && *floor == formats::gates::OLDEST_WRITABLE_STORAGE
+            )
+        }
         let plan = Transfer::new(group, vec![(cell.id, source.head.swaps)], 20, 2, None);
         let candidate = Head { transfer: Some(plan), ..source.head.clone() };
-        assert!(matches!(
-            Record::of(&candidate).encode_for_storage(layout::STORAGE_EPHEMERAL_HEAD),
-            Err(Error::FormatGated {
-                needed: layout::STORAGE_PEER_WAL,
-                gated: layout::STORAGE_EPHEMERAL_HEAD,
-                ..
-            })
+        assert!(below_floor(
+            &Record::of(&candidate).encode_for_storage(layout::STORAGE_EPHEMERAL_HEAD)
         ));
 
-        // 1. Stale storage=11 host calling `prepare` must fail FormatGated and leave head intact.
-        assert!(matches!(
-            prepare(
+        // 1. Stale storage=11 host calling `prepare` must refuse and leave head intact.
+        assert!(below_floor(
+            &prepare(
                 &stale_v11_bucket,
                 group,
                 &[Member { cell, source: source.clone(), holder: 20, token: 2, wal: None }],
             )
-            .await,
-            Err(Error::FormatGated {
-                needed: layout::STORAGE_PEER_WAL,
-                gated: layout::STORAGE_EPHEMERAL_HEAD,
-                ..
-            })
+            .await
         ));
         assert!(held(&v12_bucket, cell).await.unwrap().head.transfer.is_none());
 
         // 2. A storage=12 host prepares the Peer WAL handover; a stale storage=11 host attempting
-        //    `publish` must fail FormatGated instead of downgrading the pending head to format 43.
+        //    `publish` must refuse instead of downgrading the pending head to format 43.
         prepare(&v12_bucket, group, &[Member { cell, source, holder: 20, token: 2, wal: None }])
             .await
             .unwrap();
-        assert!(matches!(
-            publish(&stale_v11_bucket, cell, group, Decision::Accept).await,
-            Err(Error::FormatGated {
-                needed: layout::STORAGE_PEER_WAL,
-                gated: layout::STORAGE_EPHEMERAL_HEAD,
-                ..
-            })
-        ));
+        assert!(below_floor(&publish(&stale_v11_bucket, cell, group, Decision::Accept).await));
         // Head remains readable and valid; storage=12 host can still publish and settle cleanly.
         publish(&v12_bucket, cell, group, Decision::Accept).await.unwrap();
         assert_eq!(recover(&v12_bucket, cell, group).await.unwrap(), Decision::Accept);

@@ -117,13 +117,16 @@ pub struct Child {
 ///   so ephemeral cells, promotions, and live migrations are fenced by `<C>head` + `Transfer` CAS.
 /// - 44, ungated at `storage` v12 ([`STORAGE_PEER_WAL`]), adds [`Record::wal_peer`] for
 ///   process-scoped NVMe Peer WAL (`f = 1`), replacing attached `WalVolume`s.
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 39, 44);
+/// - 45, ungated at `storage` v13 ([`STORAGE_KEEP_UNKNOWN_FIELDS`]), switches bucket objects to
+///   self-describing Protobuf (`prost::Message` with `#[prost(unknown_fields)]`) so fields added
+///   by newer builds are preserved verbatim across rewrites and copies.
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 39, 45);
 
 /// Format version range accepted on read for unchanged immutable framed-object footers and
 /// checkpoint appendices (`segment-footer`, `checkpoint-footer`, `checkpoint-appendix`,
-/// `own-extent-footer`), whose wire layout did not change between bucket layouts 31 and 44.
-/// Keeps pre-39 framed data objects readable in place without copying data after a metadata-only
-/// migration to layout 39+ (hotbed question 738).
+/// `own-extent-footer`, `evidence-footer`), whose bincode layout was unchanged across 31..=44
+/// and whose Protobuf layout begins at 45. Keeps pre-39 framed data objects readable in place
+/// without copying data after a metadata-only migration to layout 39+ (hotbed question 738).
 pub const DATA_FOOTER_FORMAT: formats::Format =
     formats::Format { name: FORMAT.name, oldest: 31, current: FORMAT.current };
 /// Bucket `storage` ratchet version that ungates `cell directory` v21: in-place `Encryption::Sectors`
@@ -142,24 +145,48 @@ pub const STORAGE_EPHEMERAL_HEAD: u32 = 11;
 /// process-scoped NVMe Peer WAL).
 pub const STORAGE_PEER_WAL: u32 = 12;
 
+/// Bucket `storage` ratchet version that ungates unknown-field preservation across extensible
+/// stored formats (`bucket layout` v45, `cell directory` v22, `cell records` v2, `ephemeral host`
+/// v3, and `bucket events` v1).
+pub const STORAGE_KEEP_UNKNOWN_FIELDS: u32 = 13;
+
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28),
 /// refusing any level outside `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` via
 /// [`formats::gates::check_writable_storage`].
 ///
-/// Writes bucket layout 44 (`FORMAT.current`) at `CURRENT_STORAGE` (`STORAGE_PEER_WAL` = 12)
-/// and layout 43 at `OLDEST_WRITABLE_STORAGE` (`STORAGE_EPHEMERAL_HEAD` = 11). When a future
-/// storage version introduces a new bucket layout format, add the new arm for `CURRENT_STORAGE`,
-/// keep the previous arm for `OLDEST_WRITABLE_STORAGE`, drop any older arm, and update the `const`
-/// assertion below so a bump that forgets to drop the pre-floor arm does not compile.
+/// Writes bucket layout 45 (`FORMAT.current`) at `CURRENT_STORAGE` (`STORAGE_KEEP_UNKNOWN_FIELDS`
+/// = 13) and layout 44 at `OLDEST_WRITABLE_STORAGE` (`STORAGE_PEER_WAL` = 12).
 pub fn format_for_storage(storage: u32) -> Result<u32, formats::gates::GateError> {
     const _: () = assert!(
-        formats::gates::OLDEST_WRITABLE_STORAGE == STORAGE_EPHEMERAL_HEAD
-            && formats::gates::CURRENT_STORAGE == STORAGE_PEER_WAL,
+        formats::gates::OLDEST_WRITABLE_STORAGE == STORAGE_PEER_WAL
+            && formats::gates::CURRENT_STORAGE == STORAGE_KEEP_UNKNOWN_FIELDS,
         "storage ratchet floor/current moved: update bucket_cell::layout::format_for_storage arms \
          and drop pre-floor encoders"
     );
     formats::gates::check_writable_storage(storage)?;
-    if storage >= STORAGE_PEER_WAL { Ok(FORMAT.current) } else { Ok(43) }
+    if storage >= STORAGE_KEEP_UNKNOWN_FIELDS { Ok(FORMAT.current) } else { Ok(44) }
+}
+
+/// Maps a bucket layout format version back to the corresponding storage ratchet level for
+/// `FormatGated` error reporting. Exhaustive over `DATA_FOOTER_FORMAT.oldest..=FORMAT.current`;
+/// returns `0` for an out-of-range format version.
+pub const fn storage_for_format(format: u32) -> u32 {
+    const _: () = assert!(
+        FORMAT.oldest == 39 && FORMAT.current == 45 && DATA_FOOTER_FORMAT.oldest == 31,
+        "bucket layout format range moved: update bucket_cell::layout::storage_for_format"
+    );
+    match format {
+        45 => STORAGE_KEEP_UNKNOWN_FIELDS,
+        44 => STORAGE_PEER_WAL,
+        43 => STORAGE_EPHEMERAL_HEAD,
+        42 => STORAGE_TRANSFER,
+        41 => 8,
+        40 => 7,
+        39 => 6,
+        // Pre-39 framed data footers (31..=38) predate storage v6 (bucket layout 39).
+        31..=38 => 5,
+        _ => 0,
+    }
 }
 
 /// Returns whether `uuid` carries RFC 9562 UUIDv7 version (`0x7`) and variant (`0b10`) bits.
@@ -412,6 +439,21 @@ pub struct Head {
     /// commits (`docs/design/peer-wal.md`). Mutually exclusive with legacy `wal`, `ephemeral_owner`,
     /// `promoting`, deleted, shredded, and unclaimed (`epoch == 0`) records.
     pub wal_peer: Option<WalPeer>,
+    /// Unknown Protobuf fields from the cell's taking [`Record`], kept verbatim across rewrites.
+    pub unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields from the cell's newest [`EpochState`], kept verbatim across state
+    /// writes.
+    pub state_unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by nested `ProtoMade` on the taking [`Record`].
+    pub made_unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by the active `ProtoMade` variant (`Root`/`Own`/`Forking`).
+    pub made_variant_unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by nested `ProtoOrigin` (inside `Forking` or `Clone`).
+    pub origin_unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by nested `ProtoCheckpointRef` on [`EpochState`].
+    pub checkpoint_unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by nested `ProtoVersion` entries (keyed by `Version::id`).
+    pub versions_unknown: std::collections::BTreeMap<u64, prost::UnknownFieldList>,
 }
 
 /// Process-scoped backup peer holding un-uploaded `Fsync::Wal` commits (`storage` v12 / `bucket
@@ -424,6 +466,9 @@ pub struct WalPeer {
     pub incarnation: [u8; 16],
     /// Peer gRPC endpoint (`host:port`) for direct recovery contact.
     pub addr: String,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 /// Maximum byte length of [`WalPeer::addr`].
@@ -530,6 +575,15 @@ pub struct ActiveWal {
     pub epoch: u64,
     pub bucket: String,
     pub shared: Option<SharedWal>,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by nested `ProtoSharedWal`.
+    #[serde(skip)]
+    pub shared_unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by nested `ProtoSharedWalKey`.
+    #[serde(skip)]
+    pub shared_key_unknown: prost::UnknownFieldList,
 }
 
 /// cladefs: a cell's fast WAL configuration in [`Head::fast_wal`] (doc-29).
@@ -541,6 +595,9 @@ pub struct FastWal {
     /// the cold bucket head. None until the writer activates its WAL (or after recovery completes
     /// when disabling fast WAL).
     pub active: Option<ActiveWal>,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 /// cladefs: what a guest's fsync waits for in a cell (doc-12, doc-21, doc-29, board 16717): its
@@ -568,6 +625,7 @@ pub(crate) mod v39;
 pub(crate) mod v41;
 pub(crate) mod v42;
 pub(crate) mod v43;
+pub(crate) mod v45;
 pub use transfer::{Decision, Transfer};
 
 /// cladefs: a cell's taking record, format 39+ (doc-33, board 16319; format 40 adds `wal`, board
@@ -630,6 +688,18 @@ pub struct Record {
     /// commits (`docs/design/peer-wal.md`). Mutually exclusive with legacy `wal`, `ephemeral_owner`,
     /// `promoting`, deleted, shredded, and unclaimed (`epoch == 0`) records.
     pub wal_peer: Option<WalPeer>,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by nested `ProtoMade`.
+    #[serde(skip)]
+    pub made_unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by the active `ProtoMade` variant (`Root`/`Own`/`Forking`).
+    #[serde(skip)]
+    pub made_variant_unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by nested `ProtoOrigin` (inside `Forking` or `Clone`).
+    #[serde(skip)]
+    pub origin_unknown: prost::UnknownFieldList,
 }
 
 /// cladefs: the taking record of format 39 as its first writers wrote it, before it named its
@@ -663,10 +733,19 @@ pub struct EpochState {
     pub dropped: Vec<u64>,
     /// The cell's fast WAL, its active one among it (doc-29).
     pub fast_wal: Option<FastWal>,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by nested `ProtoCheckpointRef`.
+    #[serde(skip)]
+    pub checkpoint_unknown: prost::UnknownFieldList,
+    /// Unknown Protobuf fields carried by nested `ProtoVersion` entries (keyed by `Version::id`).
+    #[serde(skip)]
+    pub versions_unknown: std::collections::BTreeMap<u64, prost::UnknownFieldList>,
 }
 
 impl Record {
-    /// `head`'s record: what its taking holds, its progress none of. Of this format, 40.
+    /// `head`'s record: what its taking holds, its progress none of.
     pub fn of(head: &Head) -> Self {
         Self {
             format: FORMAT.current,
@@ -691,11 +770,27 @@ impl Record {
             transfer: head.transfer.clone(),
             ephemeral_owner: head.ephemeral_owner,
             wal_peer: head.wal_peer.clone(),
+            unknown: head.unknown.clone(),
+            made_unknown: head.made_unknown.clone(),
+            made_variant_unknown: head.made_variant_unknown.clone(),
+            origin_unknown: head.origin_unknown.clone(),
         }
     }
 
     pub fn deleted(&self) -> bool {
         self.epoch == Head::FINAL
+    }
+
+    pub(crate) fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty()
+            || !self.made_unknown.is_empty()
+            || !self.made_variant_unknown.is_empty()
+            || !self.origin_unknown.is_empty()
+            || self.keks.iter().any(|k| !k.unknown.is_empty())
+            || self.deks.iter().any(|d| !d.unknown.is_empty())
+            || self.inherited.iter().any(|i| !i.unknown.is_empty() || !i.dek.unknown.is_empty())
+            || self.wal_peer.as_ref().is_some_and(|p| !p.unknown.is_empty())
+            || self.legacy.as_ref().is_some_and(EpochState::has_unknown)
     }
 
     /// The record of `cell` that `bytes` encode, of format 39 or later: refused as corrupt if what
@@ -710,6 +805,7 @@ impl Record {
             42 => decode::<v42::Record>(bytes)?.into(),
             43 => decode::<v43::Record>(bytes)?.into(),
             44 => decode::<Self>(bytes)?,
+            45 => v45::decode_record(format, bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         let corrupt = |what: String| Err(crate::Error::Corrupt(format!("{cell}'s record: {what}")));
@@ -891,19 +987,12 @@ impl Record {
     }
 
     /// Encodes `self` for a bucket gated at `storage` (doc-28, board 18791): refuses buckets below
-    /// [`formats::gates::OLDEST_WRITABLE_STORAGE`], writes format 44 when
-    /// `storage >= STORAGE_PEER_WAL`, or frozen format 43 ([`v43::Record`]) at the write floor
-    /// (`storage == STORAGE_EPHEMERAL_HEAD`).
+    /// [`formats::gates::OLDEST_WRITABLE_STORAGE`], writes format 45 Protobuf when
+    /// `storage >= STORAGE_KEEP_UNKNOWN_FIELDS`, or frozen format 44 bincode at the write floor
+    /// (`storage == STORAGE_PEER_WAL`, refusing unknown fields with `FormatGated`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
         let format = format_for_storage(storage)?;
         if let Some(peer) = &self.wal_peer {
-            if storage < STORAGE_PEER_WAL {
-                return Err(crate::Error::FormatGated {
-                    family: "storage",
-                    needed: STORAGE_PEER_WAL,
-                    gated: storage,
-                });
-            }
             if self.deleted()
                 || self.shredded
                 || self.epoch == 0
@@ -917,55 +1006,43 @@ impl Record {
             }
             peer.check(self.epoch).map_err(crate::Error::Corrupt)?;
         }
-        if self.ephemeral_owner.is_some() || (self.promoting.is_some() && self.transfer.is_some()) {
-            if storage < STORAGE_EPHEMERAL_HEAD {
-                return Err(crate::Error::FormatGated {
-                    family: "storage",
-                    needed: STORAGE_EPHEMERAL_HEAD,
-                    gated: storage,
-                });
-            }
-            if let Some(ephemeral_owner) = self.ephemeral_owner
-                && (ephemeral_owner == 0
-                    || self.epoch != 0
-                    || self.deleted()
-                    || self.shredded
-                    || self.promoting.is_some()
-                    || self.wal.is_some()
-                    || self.wal_peer.is_some()
-                    || self.holder != 0
-                    || self.token != 0
-                    || self.opened.is_some()
-                    || self.legacy.is_some()
-                    || self.level.is_some()
-                    || self.made == crate::record::Made::Own)
-            {
-                return Err(crate::Error::Corrupt(format!(
-                    "invalid ephemeral_owner {ephemeral_owner}"
-                )));
-            }
+        if let Some(ephemeral_owner) = self.ephemeral_owner
+            && (ephemeral_owner == 0
+                || self.epoch != 0
+                || self.deleted()
+                || self.shredded
+                || self.promoting.is_some()
+                || self.wal.is_some()
+                || self.wal_peer.is_some()
+                || self.holder != 0
+                || self.token != 0
+                || self.opened.is_some()
+                || self.legacy.is_some()
+                || self.level.is_some()
+                || self.made == crate::record::Made::Own)
+        {
+            return Err(crate::Error::Corrupt(format!(
+                "invalid ephemeral_owner {ephemeral_owner}"
+            )));
         }
-        if let Some(transfer) = &self.transfer {
-            if self.level == Some(Fsync::Wal)
-                && self.wal.is_none()
-                && transfer.target().2.is_none()
-                && storage < STORAGE_PEER_WAL
-            {
-                return Err(crate::Error::FormatGated {
-                    family: "storage",
-                    needed: STORAGE_PEER_WAL,
-                    gated: storage,
-                });
-            }
-        }
+        // Check the transfer against the format actually written, never `self.format`, so that
+        // this never emits a `Transfer` that `Record::decode` refuses (#352). A Peer WAL transfer
+        // needs `STORAGE_PEER_WAL`, which the write floor (`format_for_storage`) already ensures.
         let encoded = Self { format, ..self.clone() };
         if let Some(transfer) = &encoded.transfer {
             transfer.check(&encoded)?;
         }
-        if storage >= STORAGE_PEER_WAL {
-            Ok((format, encode(&encoded)))
+        if format >= v45::PROTO_MIN_VERSION {
+            Ok((format, v45::encode_record(&encoded, format)?))
         } else {
-            Ok((format, encode(&v43::Record::for_storage(&encoded, format))))
+            if encoded.has_unknown() {
+                return Err(crate::Error::FormatGated {
+                    family: "storage",
+                    needed: STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: storage,
+                });
+            }
+            Ok((format, encode(&encoded)))
         }
     }
 
@@ -973,7 +1050,7 @@ impl Record {
     /// call [`Self::encode_for_storage`] with the bucket's storage gate, doc-28).
     #[cfg(any(test, feature = "testing"))]
     pub fn encode(&self) -> Vec<u8> {
-        encode(&Self { format: FORMAT.current, ..self.clone() })
+        v45::encode_record(self, FORMAT.current).expect("record encodes")
     }
 }
 
@@ -1000,7 +1077,24 @@ impl EpochState {
             versions: head.versions.clone(),
             dropped: head.dropped.clone(),
             fast_wal: head.fast_wal.clone(),
+            unknown: head.state_unknown.clone(),
+            checkpoint_unknown: head.checkpoint_unknown.clone(),
+            versions_unknown: head.versions_unknown.clone(),
         }
+    }
+
+    pub(crate) fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty()
+            || !self.checkpoint_unknown.is_empty()
+            || self.versions_unknown.values().any(|u| !u.is_empty())
+            || self.fast_wal.as_ref().is_some_and(|fw| {
+                !fw.unknown.is_empty()
+                    || fw.active.as_ref().is_some_and(|a| {
+                        !a.unknown.is_empty()
+                            || !a.shared_unknown.is_empty()
+                            || !a.shared_key_unknown.is_empty()
+                    })
+            })
     }
 
     /// The runs it names, those of `epoch`'s among them: every segment of `0..end`.
@@ -1021,6 +1115,7 @@ impl EpochState {
         let state: Self = match format {
             39 => decode::<v39::EpochState>(bytes)?.into_current(),
             40..=44 => decode(bytes)?,
+            45 => v45::decode_epoch_state(format, bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         if (state.epoch, state.n) != (epoch, n) {
@@ -1036,17 +1131,30 @@ impl EpochState {
     }
 
     /// Encodes `self` for a bucket gated at `storage` (doc-28, board 18791): refuses buckets below
-    /// [`formats::gates::OLDEST_WRITABLE_STORAGE`] and encodes at [`format_for_storage`].
+    /// [`formats::gates::OLDEST_WRITABLE_STORAGE`], writes format 45 Protobuf at
+    /// `CURRENT_STORAGE`, or frozen format 44 bincode at `OLDEST_WRITABLE_STORAGE` (refusing
+    /// unknown fields with `FormatGated`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
         let format = format_for_storage(storage)?;
-        Ok((format, encode(&Self { format, ..self.clone() })))
+        if format >= v45::PROTO_MIN_VERSION {
+            Ok((format, v45::encode_epoch_state(self, format)?))
+        } else {
+            if self.has_unknown() {
+                return Err(crate::Error::FormatGated {
+                    family: "storage",
+                    needed: STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: storage,
+                });
+            }
+            Ok((format, encode(&Self { format, ..self.clone() })))
+        }
     }
 
     /// Encodes `self` at [`FORMAT.current`] (test/testing helper only; production writers must
     /// call [`Self::encode_for_storage`], doc-28).
     #[cfg(any(test, feature = "testing"))]
     pub fn encode(&self) -> Vec<u8> {
-        encode(&Self { format: FORMAT.current, ..self.clone() })
+        v45::encode_epoch_state(self, FORMAT.current).expect("epoch state encodes")
     }
 
     /// Whether what it says can be: its runs name every segment of `0..closed_end`, in order, of
@@ -1205,6 +1313,17 @@ impl Head {
             transfer: record.transfer,
             ephemeral_owner: record.ephemeral_owner,
             wal_peer: record.wal_peer,
+            unknown: record.unknown,
+            state_unknown: progress.unknown,
+            made_unknown: record.made_unknown,
+            made_variant_unknown: record.made_variant_unknown,
+            origin_unknown: record.origin_unknown,
+            checkpoint_unknown: progress.checkpoint_unknown,
+            versions_unknown: if deleted {
+                std::collections::BTreeMap::new()
+            } else {
+                progress.versions_unknown
+            },
         }))
     }
 
@@ -1290,7 +1409,9 @@ impl Head {
             if let Some(keep) = keep_last {
                 let keep = usize::try_from(keep).unwrap_or(usize::MAX).max(1);
                 let dropped = self.versions.len().saturating_sub(keep);
-                self.versions.drain(..dropped);
+                for v in self.versions.drain(..dropped) {
+                    self.versions_unknown.remove(&v.id);
+                }
             }
         }
         self
@@ -1304,6 +1425,7 @@ impl Head {
     /// cladefs: the head naming none of the versions `ids` names.
     pub fn without(mut self, ids: &BTreeSet<u64>) -> Self {
         self.versions.retain(|version| !ids.contains(&version.id));
+        self.versions_unknown.retain(|id, _| !ids.contains(id));
         self
     }
 
@@ -1322,10 +1444,13 @@ impl Head {
 /// to the fork, so that every writer of it writes the same, a writable fork's host, its parent's
 /// writers and its parent's deletion alike, and a create landed though its answer was lost is taken
 /// for its own (TASK-395.3). What the collector keeps by is the key alone; nothing reads them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Reference {
     pub format: u32,
     pub owner: u64,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 impl Reference {
@@ -1337,8 +1462,24 @@ impl Reference {
     }
 
     /// The reference of `owner` tagged with bucket layout version `format`.
-    pub const fn of_format(owner: u64, format: u32) -> Self {
-        Self { format, owner }
+    pub fn of_format(owner: u64, format: u32) -> Self {
+        Self { format, owner, unknown: prost::UnknownFieldList::new() }
+    }
+
+    /// Encodes `self` using its `format` (v45+ Protobuf, <= 44 bincode).
+    pub fn encode_bytes(&self) -> Result<Vec<u8>, crate::Error> {
+        if self.format >= v45::PROTO_MIN_VERSION {
+            v45::encode_reference(self, self.format)
+        } else {
+            if !self.unknown.is_empty() {
+                return Err(crate::Error::FormatGated {
+                    family: "storage",
+                    needed: STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: storage_for_format(self.format),
+                });
+            }
+            Ok(encode(self))
+        }
     }
 
     /// Decodes a reference object, checking its format version against [`FORMAT`] (doc-28, board
@@ -1348,7 +1489,8 @@ impl Reference {
         let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
         let format = FORMAT.check(format).map_err(|_| crate::Error::BucketFormat(format))?;
         match format {
-            39.. => decode(bytes),
+            39..=44 => decode(bytes),
+            45 => v45::decode_reference(format, bytes),
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
         }
     }
@@ -1366,31 +1508,56 @@ pub enum MirrorState {
 
 /// cladefs: a mirror's object's bytes ([`mirror`], TASK-633.8, board 6017, board 9498): its format
 /// version and [`MirrorState`]; the checkpoint epoch is carried directly in `Origin`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Mirror {
     pub format: u32,
     pub state: MirrorState,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 impl Mirror {
     #[cfg(any(test, feature = "testing"))]
-    pub const NOW: Self = Self { format: FORMAT.current, state: MirrorState::Marked };
+    pub fn now() -> Self {
+        Self::marked_as(FORMAT.current)
+    }
 
-    pub const fn marked_as(format: u32) -> Self {
-        Self { format, state: MirrorState::Marked }
+    pub fn marked_as(format: u32) -> Self {
+        Self { format, state: MirrorState::Marked, unknown: prost::UnknownFieldList::new() }
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub const fn copying(owner: u64) -> Self {
+    pub fn copying(owner: u64) -> Self {
         Self::copying_as(owner, FORMAT.current)
     }
 
-    pub const fn copying_as(owner: u64, format: u32) -> Self {
-        Self { format, state: MirrorState::Copying { owner } }
+    pub fn copying_as(owner: u64, format: u32) -> Self {
+        Self {
+            format,
+            state: MirrorState::Copying { owner },
+            unknown: prost::UnknownFieldList::new(),
+        }
     }
 
     pub const fn is_marked(&self) -> bool {
         matches!(self.state, MirrorState::Marked)
+    }
+
+    /// Encodes `self` using its `format` (v45+ Protobuf, <= 44 bincode).
+    pub fn encode_bytes(&self) -> Result<Vec<u8>, crate::Error> {
+        if self.format >= v45::PROTO_MIN_VERSION {
+            v45::encode_mirror(self, self.format)
+        } else {
+            if !self.unknown.is_empty() {
+                return Err(crate::Error::FormatGated {
+                    family: "storage",
+                    needed: STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: storage_for_format(self.format),
+                });
+            }
+            Ok(encode(self))
+        }
     }
 
     /// Decodes a mirror object, checking its format version against [`FORMAT`] (doc-28,
@@ -1400,7 +1567,8 @@ impl Mirror {
         let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
         let format = FORMAT.check(format).map_err(|_| crate::Error::BucketFormat(format))?;
         match format {
-            39.. => decode(bytes),
+            39..=44 => decode(bytes),
+            45 => v45::decode_mirror(format, bytes),
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
         }
     }
@@ -1408,17 +1576,38 @@ impl Mirror {
 
 /// cladefs: a reference's mark's bytes ([`retired`]): the format of the bucket's objects alone, the
 /// same whoever writes it. What a pass deletes by is its key alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Retired {
     pub format: u32,
+    /// Unknown Protobuf fields from newer builds, kept verbatim across v45+ rewrites and copies.
+    #[serde(skip)]
+    pub unknown: prost::UnknownFieldList,
 }
 
 impl Retired {
     #[cfg(any(test, feature = "testing"))]
-    pub const NOW: Self = Self { format: FORMAT.current };
+    pub fn now() -> Self {
+        Self::of_format(FORMAT.current)
+    }
 
-    pub const fn of_format(format: u32) -> Self {
-        Self { format }
+    pub fn of_format(format: u32) -> Self {
+        Self { format, unknown: prost::UnknownFieldList::new() }
+    }
+
+    /// Encodes `self` using its `format` (v45+ Protobuf, <= 44 bincode).
+    pub fn encode_bytes(&self) -> Result<Vec<u8>, crate::Error> {
+        if self.format >= v45::PROTO_MIN_VERSION {
+            v45::encode_retired(self, self.format)
+        } else {
+            if !self.unknown.is_empty() {
+                return Err(crate::Error::FormatGated {
+                    family: "storage",
+                    needed: STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: storage_for_format(self.format),
+                });
+            }
+            Ok(encode(self))
+        }
     }
 
     /// Decodes a retired-reference mark, checking its format version against [`FORMAT`] (doc-28,
@@ -1428,7 +1617,8 @@ impl Retired {
         let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
         let format = FORMAT.check(format).map_err(|_| crate::Error::BucketFormat(format))?;
         match format {
-            39.. => decode(bytes),
+            39..=44 => decode(bytes),
+            45 => v45::decode_retired(format, bytes),
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
         }
     }
@@ -1557,14 +1747,23 @@ pub fn own_extent_footer(extent: ExtentId) -> Vec<u8> {
 
 /// cladefs: the versioned footer of an extent stored on its own tagged with `format`.
 pub fn own_extent_footer_as(extent: ExtentId, format: u32) -> Vec<u8> {
-    encode_versioned_as(&extent, format)
+    if format >= v45::PROTO_MIN_VERSION {
+        v45::encode_own_extent_footer(extent, format)
+    } else {
+        encode_versioned_as(&extent, format)
+    }
 }
 
 /// cladefs: decodes the versioned footer of an extent stored on its own, checking its version
-/// against [`FORMAT`] (doc-28, board 10038).
+/// against [`DATA_FOOTER_FORMAT`] (doc-28, board 10038).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode_own_extent_footer(bytes: &[u8]) -> Result<ExtentId, crate::Error> {
-    let extent: ExtentId = decode_versioned(bytes)?;
+    let (version, rest) = check_version(bytes)?;
+    let extent: ExtentId = if version >= v45::PROTO_MIN_VERSION {
+        v45::decode_own_extent_footer(bytes)?
+    } else {
+        decode(rest)?
+    };
     if extent.sequence == u64::MAX {
         return Err(crate::Error::Corrupt(format!(
             "own extent footer names last sequence {extent:?}"

@@ -42,6 +42,7 @@ cladefs_rust_library(
         "//crates/formats",
         "//crates/extent_device",
         "@crates//:bincode",
+        "@crates//:prost",
         "@crates//:ruzstd",
         "@crates//:serde",
         "@crates//:thiserror",

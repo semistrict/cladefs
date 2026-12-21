@@ -351,6 +351,28 @@ mod tests {
             if record.storage < STORAGE_PEER_WAL {
                 text = text.replace("\n    wal_peer: None,", "");
             }
+            if record.storage < bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS {
+                let lines: Vec<&str> = text.lines().collect();
+                let mut out = Vec::with_capacity(lines.len());
+                let mut i = 0;
+                while i < lines.len() {
+                    let trimmed = lines[i].trim();
+                    if trimmed.ends_with("unknown: UnknownFieldList {")
+                        && lines.get(i + 1).is_some_and(|l| l.trim() == "fields: {},")
+                        && lines.get(i + 2).is_some_and(|l| l.trim() == "},")
+                    {
+                        i += 3;
+                        continue;
+                    }
+                    if trimmed.ends_with("_unknown: {},") {
+                        i += 1;
+                        continue;
+                    }
+                    out.push(lines[i]);
+                    i += 1;
+                }
+                text = out.join("\n");
+            }
             Ok(text)
         }
 

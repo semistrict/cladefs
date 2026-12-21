@@ -893,13 +893,17 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
     for storage in [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::CURRENT_STORAGE] {
         let (written_small, unwritten_small) = measure(64, storage).await;
         let (written_large, unwritten_large) = measure(512, storage).await;
-        assert_eq!(
-            written_small, written_large,
+        // Protobuf v45 varint-encodes random u64 IDs (owner/holder/version) so two independent
+        // runs can differ by a few varint bytes; bincode is fixed-width.
+        let slack =
+            if storage >= bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS { 16 } else { 0 };
+        assert!(
+            written_small.abs_diff(written_large) <= slack,
             "TASK-451: written-fork delete download bytes must not grow with base extent count \
              (storage {storage}: 64={written_small}, 512={written_large})"
         );
-        assert_eq!(
-            unwritten_small, unwritten_large,
+        assert!(
+            unwritten_small.abs_diff(unwritten_large) <= slack,
             "TASK-451: unwritten-fork delete download bytes must not grow with base extent count \
              (storage {storage}: 64={unwritten_small}, 512={unwritten_large})"
         );
