@@ -211,6 +211,9 @@ static void expect_write(struct file_expect *e, size_t off, size_t len,
 	}
 }
 
+/* Set once a case that counts its bad rounds has described enough of them. */
+static int g_quiet_diffs = 0;
+
 /* Compare every byte of e->path with @e and report the first difference. */
 static int expect_check(const struct file_expect *e)
 {
@@ -261,9 +264,10 @@ static int expect_check(const struct file_expect *e)
 				bad++;
 			}
 		}
-		printf("FAIL [%s]: %s differs in %zu bytes, first at %zu (page %zu): got 0x%02x exp 0x%02x\n",
-		       e->name, e->path, bad, first, first / PAGE_SZ,
-		       got[first], exp[first]);
+		if (!g_quiet_diffs)
+			printf("FAIL [%s]: %s differs in %zu bytes, first at %zu (page %zu): got 0x%02x exp 0x%02x\n",
+			       e->name, e->path, bad, first, first / PAGE_SZ,
+			       got[first], exp[first]);
 		failed = 1;
 	}
 	free(exp);
@@ -2122,11 +2126,13 @@ struct pwrite_ctx {
 	uint8_t val;
 	pthread_barrier_t *bar;
 	atomic_int *errors;
+	long took_ns;		/* set to how long the pwrite took */
 };
 
 static void *concurrent_pwrite_thread(void *arg)
 {
 	struct pwrite_ctx *ctx = arg;
+	struct timespec t0, t1;
 	uint8_t *buf = malloc(ctx->len);
 	if (!buf) {
 		atomic_fetch_add(ctx->errors, 1);
@@ -2135,7 +2141,11 @@ static void *concurrent_pwrite_thread(void *arg)
 	}
 	memset(buf, ctx->val, ctx->len);
 	pthread_barrier_wait(ctx->bar);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	ssize_t n = pwrite(ctx->fd, buf, ctx->len, ctx->off);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	ctx->took_ns = (t1.tv_sec - t0.tv_sec) * 1000000000L +
+		       (t1.tv_nsec - t0.tv_nsec);
 	if (n != (ssize_t)ctx->len)
 		atomic_fetch_add(ctx->errors, 1);
 	free(buf);
@@ -2168,15 +2178,6 @@ static int run_cow_pmd_concurrent_write2_test(const char *dir)
 		volatile uint8_t *v1 = mmap_pmd_aligned(fd1, PMD_SZ, PROT_READ | PROT_WRITE);
 		volatile uint8_t b0 = v1[0];
 		(void)b0;
-		/*
-		 * Unmap v1 before starting pwrite(2): the shared PMD entry
-		 * remains in mapping->i_pages, while avoiding a pre-existing
-		 * WARN_ON_ONCE in dax_iomap_iter() -> invalidate_inode_pages2_range()
-		 * which calls dax_invalidate_mapping_entry_sync() without
-		 * unmapping active VMAs first.
-		 */
-		munmap((void *)v1, PMD_SZ);
-
 		unsigned int pg = offsets[r % (sizeof(offsets) / sizeof(offsets[0]))];
 		uint8_t val_w = (uint8_t)(0xa5U ^ (uint8_t)r);
 		uint8_t val_m = (uint8_t)(0x3cU ^ (uint8_t)r);
@@ -2221,7 +2222,6 @@ static int run_cow_pmd_concurrent_write2_test(const char *dir)
 		munmap((void *)vc, PAGE_SZ);
 		fsync(fd1);
 
-		v1 = mmap_pmd_aligned(fd1, PMD_SZ, PROT_READ);
 		if (atomic_load(&errors) > 0) {
 			printf("FAIL [cow_pmd_concurrent_write2]: round %d errors=%d\n",
 			       r, atomic_load(&errors));
@@ -2999,6 +2999,551 @@ static int run_cow_write2_invalidate_race_test(const char *dir)
 }
 
 /*
+ * pwrite(2) into a reflinked file that is mapped, against a page fault on the
+ * range it is writing.  The fault may land before or after pwrite's copy of
+ * the page, but not in the middle of the write's CoW: xfs_file_dax_write()
+ * must hold the fault out from its iomap_begin (which allocates the CoW
+ * extent) to its iomap_end (which remaps the file to it).
+ */
+enum write2_race {
+	/* A store inside the written range: its CoW copied the old page over
+	 * what pwrite had written. */
+	LOST_PWRITE,
+	/* A store beside an unaligned write's first byte: pwrite's own copy of
+	 * the old page's edge overwrote it. */
+	LOST_STORE,
+	/* A read inside the written range: it mapped the old block, which the
+	 * mapping went on showing after pwrite had returned. */
+	STALE_READ,
+	NR_WRITE2_RACES,
+};
+
+static const char *const write2_race_names[NR_WRITE2_RACES] = {
+	"lost_pwrite", "lost_store", "stale_read",
+};
+
+struct race_faulter_ctx {
+	volatile uint8_t *vma;	/* the byte to store to, or the range to read */
+	size_t len;		/* 0: store val; else read a byte a page */
+	uint8_t val;
+	long delay_ns;
+	atomic_int *done;
+	pthread_barrier_t *bar;
+	atomic_int *errors;
+};
+
+static void *race_faulter(void *arg)
+{
+	struct race_faulter_ctx *ctx = arg;
+	struct timespec t0, t1;
+
+	pthread_barrier_wait(ctx->bar);
+	if (ctx->len) {
+		do {
+			for (size_t off = 0; off < ctx->len; off += PAGE_SZ) {
+				uint8_t b;
+				if (safe_read_byte(ctx->vma + off, &b) < 0)
+					atomic_fetch_add(ctx->errors, 1);
+			}
+		} while (!atomic_load(ctx->done));
+		return NULL;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	do {
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+	} while ((t1.tv_sec - t0.tv_sec) * 1000000000L +
+		 (t1.tv_nsec - t0.tv_nsec) < ctx->delay_ns);
+	if (safe_write_byte(ctx->vma, ctx->val) < 0)
+		atomic_fetch_add(ctx->errors, 1);
+	return NULL;
+}
+
+static int g_race_rounds = 200;
+
+/*
+ * Each race's rounds, half through a PMD mapping and half through PTEs, all
+ * counted, so that the program measures a kernel's rate as well as failing on
+ * it.  The store comes at a random point of the time the round before's pwrite
+ * took (of its first quarter, for a store its first copy is to overwrite), so
+ * that a slow kernel, such as KASAN's, is raced as well as a fast one.
+ */
+static int run_cow_write2_fault_race_test(const char *dir)
+{
+	int bad[NR_WRITE2_RACES] = { 0 };
+	int failed = 0;
+
+	srand(1);
+	for (int kind = 0; kind < NR_WRITE2_RACES; kind++) {
+		long took_ns = 400000;
+		for (int r = 0; r < g_race_rounds; r++) {
+			char p1[256], p2[256];
+			snprintf(p1, sizeof(p1), "%s/w2race_%d_%d_a", dir, kind, r);
+			snprintf(p2, sizeof(p2), "%s/w2race_%d_%d_b", dir, kind, r);
+
+			uint8_t salt = (uint8_t)(0x60 + r);
+			unsigned int pg = 1 + (unsigned int)rand() % 8;
+			int fd1 = create_file(p1, PMD_SZ, salt);
+			int fd2 = clone_file(p2, fd1);
+
+			/* From page 1 a 2 MiB entry can't map: PTEs. */
+			size_t first = r % 2 ? PAGE_SZ : 0;
+			size_t len = PMD_SZ - first;
+			volatile uint8_t *vm = first ?
+				mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED,
+				     fd1, (off_t)first) :
+				mmap_pmd_aligned(fd1, len, PROT_READ | PROT_WRITE);
+			if (vm == MAP_FAILED) {
+				perror("mmap w2race");
+				exit(1);
+			}
+			for (size_t off = 0; off < len; off += PAGE_SZ)
+				(void)vm[off];
+
+			size_t pg_off = (size_t)pg * PAGE_SZ;
+			size_t w_off = kind == LOST_STORE ? pg_off + 64 : first;
+			atomic_int errors = 0, done = 0;
+			pthread_barrier_t bar;
+			pthread_barrier_init(&bar, NULL, 2);
+			struct pwrite_ctx pw = {
+				.fd = fd1,
+				.off = (off_t)w_off,
+				.len = PMD_SZ - w_off,
+				.val = (uint8_t)(0x91U ^ (uint8_t)r),
+				.bar = &bar,
+				.errors = &errors,
+			};
+			struct race_faulter_ctx mf = {
+				.vma = kind == STALE_READ ? vm : &vm[pg_off - first],
+				.len = kind == STALE_READ ? len : 0,
+				.val = (uint8_t)(0x2dU ^ (uint8_t)r),
+				.delay_ns = rand() % (kind == LOST_STORE ? took_ns / 4 : took_ns),
+				.done = &done,
+				.bar = &bar,
+				.errors = &errors,
+			};
+			pthread_t tw, tm;
+			pthread_create(&tw, NULL, concurrent_pwrite_thread, &pw);
+			pthread_create(&tm, NULL, race_faulter, &mf);
+			pthread_join(tw, NULL);
+			atomic_store(&done, 1);
+			pthread_join(tm, NULL);
+			if (pw.took_ns >= 1000)
+				took_ns = pw.took_ns;
+			pthread_barrier_destroy(&bar);
+			if (atomic_load(&errors)) {
+				printf("FAIL [cow_write2_fault_race]: %s round %d: %d errors\n",
+				       write2_race_names[kind], r, atomic_load(&errors));
+				failed = 1;
+			}
+
+			/* pwrite's and the store's order over one byte is open;
+			 * a store beside the range is nobody's to lose. */
+			uint8_t raced = mf.val;
+			if (kind == LOST_PWRITE &&
+			    (pread(fd1, &raced, 1, (off_t)pg_off) != 1 ||
+			     (raced != pw.val && raced != mf.val)))
+				raced = mf.val;
+
+			struct file_expect ex[2];
+			expect_init(&ex[0], "cow_write2_fault_race", p1, PMD_SZ, salt);
+			expect_write(&ex[0], w_off, pw.len, pw.val);
+			if (kind != STALE_READ)
+				expect_write(&ex[0], pg_off, 1, raced);
+			expect_init(&ex[1], "cow_write2_fault_race", p2, PMD_SZ, salt);
+
+			/* The mapping, never remapped, shows what the file holds. */
+			int round_bad = 0;
+			g_quiet_diffs = bad[kind] >= 3;
+			for (size_t p = first / PAGE_SZ; p < PMD_PAGES && !round_bad; p++) {
+				uint8_t byte = 0, mapped = vm[p * PAGE_SZ - first];
+				if (pread(fd1, &byte, 1, (off_t)(p * PAGE_SZ)) != 1 ||
+				    byte != mapped) {
+					if (!g_quiet_diffs)
+						printf("FAIL [cow_write2_fault_race]: %s round %d page %zu: the mapping shows 0x%02x, pread 0x%02x\n",
+						       write2_race_names[kind], r, p, mapped, byte);
+					round_bad = 1;
+				}
+			}
+			munmap((void *)vm, len);
+			fsync(fd1);
+			close(fd1);
+			close(fd2);
+			round_bad = settle_files(round_bad, r == g_race_rounds - 1, ex, 2);
+			bad[kind] += round_bad;
+			failed |= round_bad;
+		}
+		g_quiet_diffs = 0;
+		printf("[cow_write2_fault_race] %s: %d of %d rounds bad\n",
+		       write2_race_names[kind], bad[kind], g_race_rounds);
+	}
+	return case_result("cow_write2_fault_race", failed);
+}
+
+/*
+ * No race: pwrite(2) into part of a reflinked file's PMD mapping, which stays
+ * mapped, as does one of its pages the write doesn't touch, through another
+ * VMA.  The write must unmap the whole 2 MiB folio before it drops its entry:
+ * dropped mapped, the folio is split under its mapping, dax_folio_put() warns,
+ * and the mapcount it leaves wrong makes evicting the inode spin for good.
+ */
+static int run_cow_write2_mapped_pmd_test(const char *dir)
+{
+	char p1[256], p2[256];
+	snprintf(p1, sizeof(p1), "%s/w2mapped_a", dir);
+	snprintf(p2, sizeof(p2), "%s/w2mapped_b", dir);
+
+	const uint8_t salt = 0xb4, val = 0x6e;
+	const size_t off = 100 * PAGE_SZ + 200, len = 16 * PAGE_SZ;
+	int failed = 0;
+	int fd1 = create_file(p1, PMD_SZ, salt);
+	int fd2 = clone_file(p2, fd1);
+	volatile uint8_t *vm = mmap_pmd_aligned(fd1, PMD_SZ, PROT_READ);
+	volatile uint8_t *other = mmap(NULL, PAGE_SZ, PROT_READ, MAP_SHARED, fd1,
+				       (off_t)(300 * PAGE_SZ));
+	uint8_t buf[16 * PAGE_SZ];
+
+	if (other == MAP_FAILED) {
+		perror("mmap w2mapped");
+		exit(1);
+	}
+	(void)vm[0];
+	(void)other[0];
+	memset(buf, val, sizeof(buf));
+	if (pwrite(fd1, buf, len, (off_t)off) != (ssize_t)len) {
+		perror("pwrite w2mapped");
+		failed = 1;
+	}
+	for (size_t p = 0; p < PMD_PAGES && !failed; p++) {
+		uint8_t exp = expected_byte((unsigned int)p, salt);
+		if (vm[p * PAGE_SZ] != (p > 100 && p <= 116 ? val : exp) ||
+		    (p == 300 && other[0] != exp)) {
+			printf("FAIL [cow_write2_mapped_pmd]: page %zu maps 0x%02x\n",
+			       p, vm[p * PAGE_SZ]);
+			failed = 1;
+		}
+	}
+	munmap((void *)vm, PMD_SZ);
+	munmap((void *)other, PAGE_SZ);
+	fsync(fd1);
+	close(fd1);
+	close(fd2);
+
+	struct file_expect ex[2];
+	expect_init(&ex[0], "cow_write2_mapped_pmd", p1, PMD_SZ, salt);
+	expect_write(&ex[0], off, len, val);
+	expect_init(&ex[1], "cow_write2_mapped_pmd", p2, PMD_SZ, salt);
+	failed = settle_files(failed, 1, ex, 2);
+	return case_result("cow_write2_mapped_pmd", failed);
+}
+
+/*
+ * pwrite(2) past the end of a reflinked file that ends inside its last page,
+ * mapped by a PMD: zeroing the rest of that page is a CoW of it, which must
+ * unmap the folio before it drops its entry, as run_cow_write2_mapped_pmd_test()
+ * says.
+ */
+static int run_cow_write2_past_eof_test(const char *dir)
+{
+	char p1[256], p2[256];
+	snprintf(p1, sizeof(p1), "%s/w2eof_a", dir);
+	snprintf(p2, sizeof(p2), "%s/w2eof_b", dir);
+
+	const uint8_t salt = 0x71, val = 0x33;
+	const size_t eof = PMD_SZ - 100, off = PMD_SZ + PAGE_SZ;
+	int failed = 0;
+	int fd1 = create_file(p1, PMD_SZ, salt);
+	if (ftruncate(fd1, (off_t)eof) || fsync(fd1)) {
+		perror("ftruncate w2eof");
+		exit(1);
+	}
+	int fd2 = clone_file(p2, fd1);
+	volatile uint8_t *vm = mmap_pmd_aligned(fd1, PMD_SZ, PROT_READ);
+	uint8_t buf[PAGE_SZ];
+
+	(void)vm[0];
+	memset(buf, val, sizeof(buf));
+	if (pwrite(fd1, buf, sizeof(buf), (off_t)off) != (ssize_t)sizeof(buf)) {
+		perror("pwrite w2eof");
+		failed = 1;
+	}
+	if (vm[0] != expected_byte(0, salt) || vm[eof] != 0 ||
+	    vm[eof - 1] != expected_byte(PMD_PAGES - 1, salt)) {
+		printf("FAIL [cow_write2_past_eof]: the mapping shows 0x%02x, 0x%02x, then 0x%02x past the old end\n",
+		       vm[0], vm[eof - 1], vm[eof]);
+		failed = 1;
+	}
+	munmap((void *)vm, PMD_SZ);
+	fsync(fd1);
+	/* The twin back to a whole number of pages, zeros past its old end. */
+	if (ftruncate(fd2, PMD_SZ) || fsync(fd2)) {
+		perror("ftruncate w2eof twin");
+		exit(1);
+	}
+	close(fd1);
+	close(fd2);
+
+	struct file_expect ex[2];
+	expect_init(&ex[0], "cow_write2_past_eof", p1, off + PAGE_SZ, salt);
+	expect_write(&ex[0], eof, off - eof, 0);
+	expect_write(&ex[0], off, PAGE_SZ, val);
+	expect_init(&ex[1], "cow_write2_past_eof", p2, PMD_SZ, salt);
+	expect_write(&ex[1], eof, PMD_SZ - eof, 0);
+	failed = settle_files(failed, 1, ex, 2);
+	return case_result("cow_write2_past_eof", failed);
+}
+
+/*
+ * pwrite(2) whose buffer ends early, in the middle of a page: it writes what
+ * it could read, and the rest of that page, which it has CoWed, must keep the
+ * file's data, not what the new block held before.
+ */
+static int run_cow_write2_short_copy_test(const char *dir)
+{
+	char p1[256], p2[256];
+	snprintf(p1, sizeof(p1), "%s/w2short_a", dir);
+	snprintf(p2, sizeof(p2), "%s/w2short_b", dir);
+
+	const uint8_t salt = 0x3b, val = 0x7d;
+	const size_t off = 3 * PAGE_SZ + 10, readable = 5 * PAGE_SZ - 100;
+	int failed = 0;
+	int fd1 = create_file(p1, PMD_SZ, salt);
+	int fd2 = clone_file(p2, fd1);
+	uint8_t *buf = mmap(NULL, 6 * PAGE_SZ, PROT_READ | PROT_WRITE,
+			    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (buf == MAP_FAILED || mprotect(buf + 5 * PAGE_SZ, PAGE_SZ, PROT_NONE)) {
+		perror("mmap w2short");
+		exit(1);
+	}
+	memset(buf, val, 5 * PAGE_SZ);
+	ssize_t n = pwrite(fd1, buf + 100, 6 * PAGE_SZ - 100, (off_t)off);
+	if (n <= 0 || (size_t)n > readable) {
+		printf("FAIL [cow_write2_short_copy]: pwrite returned %zd of %zu readable\n",
+		       n, readable);
+		failed = 1;
+		n = 1;
+	}
+	munmap(buf, 6 * PAGE_SZ);
+	fsync(fd1);
+	close(fd1);
+	close(fd2);
+	printf("[cow_write2_short_copy] wrote %zd of %zu readable\n", n, readable);
+
+	struct file_expect ex[2];
+	expect_init(&ex[0], "cow_write2_short_copy", p1, PMD_SZ, salt);
+	expect_write(&ex[0], off, (size_t)n, val);
+	expect_init(&ex[1], "cow_write2_short_copy", p2, PMD_SZ, salt);
+	failed = settle_files(failed, 1, ex, 2);
+	return case_result("cow_write2_short_copy", failed);
+}
+
+struct cross_write_ctx {
+	int fd;
+	uint8_t *src;	/* the other file's mapping */
+	size_t len;
+	atomic_int *errors;
+	atomic_int *done;
+};
+
+static void *cross_writer(void *arg)
+{
+	struct cross_write_ctx *ctx = arg;
+
+	for (int i = 0; i < 300; i++) {
+		/* Not mapped, so that pwrite faults on it as it copies. */
+		if (madvise(ctx->src, ctx->len, MADV_DONTNEED) ||
+		    pwrite(ctx->fd, ctx->src, ctx->len, 0) != (ssize_t)ctx->len)
+			atomic_fetch_add(ctx->errors, 1);
+	}
+	return NULL;
+}
+
+static void *mmap_lock_writer(void *arg)
+{
+	struct cross_write_ctx *ctx = arg;
+
+	while (!atomic_load(ctx->done)) {
+		void *p = mmap(NULL, PAGE_SZ, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (p == MAP_FAILED || munmap(p, PAGE_SZ))
+			atomic_fetch_add(ctx->errors, 1);
+	}
+	return NULL;
+}
+
+/*
+ * pwrite(2) from a mapping of a DAX file: of the very range it writes, which
+ * its CoW unmaps, of another range of the file, and of a second file whose
+ * writer reads the first's, with another thread taking mmap_lock for writing.
+ * Copying from the mapping faults, and a fault takes the locks a write's CoW
+ * holds faults out with: a write copying under them would never return.
+ */
+static int run_cow_write2_mapped_source_test(const char *dir)
+{
+	char p1[256], p2[256], p3[256], p4[256];
+	snprintf(p1, sizeof(p1), "%s/w2source_a", dir);
+	snprintf(p2, sizeof(p2), "%s/w2source_b", dir);
+	snprintf(p3, sizeof(p3), "%s/w2source_a_twin", dir);
+	snprintf(p4, sizeof(p4), "%s/w2source_b_twin", dir);
+
+	const uint8_t salt1 = 0x1c, salt2 = 0xe3;
+	const size_t len = 3 * PAGE_SZ, src_off = 256 * PAGE_SZ;
+	atomic_int errors = 0, done = 0;
+	int failed = 0;
+	int fd1 = create_file(p1, PMD_SZ, salt1);
+	int fd2 = create_file(p2, PMD_SZ, salt2);
+	int fd3 = clone_file(p3, fd1);
+	int fd4 = clone_file(p4, fd2);
+	uint8_t *m1 = mmap_pmd_aligned(fd1, PMD_SZ, PROT_READ | PROT_WRITE);
+	uint8_t *m2 = mmap_pmd_aligned(fd2, PMD_SZ, PROT_READ | PROT_WRITE);
+
+	/* The whole file over itself: nothing changes. */
+	if (pwrite(fd1, m1, PMD_SZ, 0) != (ssize_t)PMD_SZ) {
+		perror("pwrite w2source over itself");
+		failed = 1;
+	}
+
+	struct cross_write_ctx c1 = { fd1, m2 + src_off, len, &errors, &done };
+	struct cross_write_ctx c2 = { fd2, m1 + src_off, len, &errors, &done };
+	pthread_t t1, t2, tm;
+	pthread_create(&tm, NULL, mmap_lock_writer, &c1);
+	pthread_create(&t1, NULL, cross_writer, &c1);
+	pthread_create(&t2, NULL, cross_writer, &c2);
+	pthread_join(t1, NULL);
+	pthread_join(t2, NULL);
+	atomic_store(&done, 1);
+	pthread_join(tm, NULL);
+	if (atomic_load(&errors)) {
+		printf("FAIL [cow_write2_mapped_source]: %d errors\n", atomic_load(&errors));
+		failed = 1;
+	}
+	munmap(m1, PMD_SZ);
+	munmap(m2, PMD_SZ);
+	fsync(fd1);
+	fsync(fd2);
+	close(fd1);
+	close(fd2);
+	close(fd3);
+	close(fd4);
+
+	struct file_expect ex[4];
+	expect_init(&ex[0], "cow_write2_mapped_source", p1, PMD_SZ, salt1);
+	expect_init(&ex[1], "cow_write2_mapped_source", p2, PMD_SZ, salt2);
+	expect_init(&ex[2], "cow_write2_mapped_source", p3, PMD_SZ, salt1);
+	expect_init(&ex[3], "cow_write2_mapped_source", p4, PMD_SZ, salt2);
+	for (unsigned int p = 0; p < len / PAGE_SZ; p++) {
+		expect_write(&ex[0], p * PAGE_SZ, PAGE_SZ, expected_byte(256 + p, salt2));
+		expect_write(&ex[1], p * PAGE_SZ, PAGE_SZ, expected_byte(256 + p, salt1));
+	}
+	failed = settle_files(failed, 1, ex, 4);
+	return case_result("cow_write2_mapped_source", failed);
+}
+
+/*
+ * pwrite(2) into a PMD-mapped reflinked file, a page of which a pipe pins
+ * (vmsplice): the write waits for the pipe to be drained before it takes the
+ * folio's entry down, rather than splitting the folio under the pin, and the
+ * pipe reads what the page held.
+ */
+static int run_cow_write2_pinned_test(const char *dir)
+{
+	char p1[256], p2[256];
+	snprintf(p1, sizeof(p1), "%s/w2pinned_a", dir);
+	snprintf(p2, sizeof(p2), "%s/w2pinned_b", dir);
+
+	const uint8_t salt = 0x97, val = 0x52;
+	int failed = 0;
+	int fd1 = create_file(p1, PMD_SZ, salt);
+	int fd2 = clone_file(p2, fd1);
+	volatile uint8_t *vm = mmap_pmd_aligned(fd1, PMD_SZ, PROT_READ);
+	int pfd[2];
+
+	(void)vm[0];
+	if (pipe(pfd) < 0) {
+		perror("pipe w2pinned");
+		exit(1);
+	}
+	struct iovec iov = { .iov_base = (void *)(vm + PAGE_SZ), .iov_len = PAGE_SZ };
+	if (vmsplice(pfd[1], &iov, 1, 0) != (ssize_t)PAGE_SZ) {
+		perror("vmsplice w2pinned");
+		exit(1);
+	}
+
+	pthread_barrier_t bar;
+	pthread_barrier_init(&bar, NULL, 2);
+	atomic_int errors = 0;
+	struct pipe_drain_ctx pctx = {
+		.rfd = pfd[0],
+		.wfd = pfd[1],
+		.exp_byte = expected_byte(1, salt),
+		.delay_ms = 60,
+		.bar = &bar,
+		.errors = &errors,
+	};
+	uint8_t buf[2 * PAGE_SZ];
+	pthread_t th;
+	struct timespec t0, t1;
+	memset(buf, val, sizeof(buf));
+	pthread_create(&th, NULL, pipe_drain_thread, &pctx);
+	pthread_barrier_wait(&bar);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	ssize_t n = pwrite(fd1, buf, sizeof(buf), 0);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	pthread_join(th, NULL);
+	pthread_barrier_destroy(&bar);
+	if (n != (ssize_t)sizeof(buf) || atomic_load(&errors) ||
+	    elapsed_ms(t0, t1) < 40.0) {
+		printf("FAIL [cow_write2_pinned]: pwrite=%zd after %.1f ms, pipe errors=%d\n",
+		       n, elapsed_ms(t0, t1), atomic_load(&errors));
+		failed = 1;
+	}
+	munmap((void *)vm, PMD_SZ);
+	fsync(fd1);
+	close(fd1);
+	close(fd2);
+
+	struct file_expect ex[2];
+	expect_init(&ex[0], "cow_write2_pinned", p1, PMD_SZ, salt);
+	expect_write(&ex[0], 0, sizeof(buf), val);
+	expect_init(&ex[1], "cow_write2_pinned", p2, PMD_SZ, salt);
+	failed = settle_files(failed, 1, ex, 2);
+	return case_result("cow_write2_pinned", failed);
+}
+
+/*
+ * Must run with /sys/fs/xfs/debug/always_cow=1: a store dirties a PMD entry,
+ * and pwrite(2) into other pages of it takes the entry down before anything
+ * has flushed the store.  Its cache lines must be flushed then: the fsync
+ * finds no dirty entry left to flush them for (--check-kept, from the disk).
+ */
+static int run_cow_write2_dirty_pmd_test(const char *dir)
+{
+	char p1[256];
+	snprintf(p1, sizeof(p1), "%s/w2dirty", dir);
+
+	const uint8_t salt = 0x4a, stored = 0xc7, val = 0x29;
+	int failed = 0;
+	int fd = create_file(p1, PMD_SZ, salt);
+	volatile uint8_t *vm = mmap_pmd_aligned(fd, PMD_SZ, PROT_READ | PROT_WRITE);
+	uint8_t buf[4 * PAGE_SZ];
+
+	vm[5 * PAGE_SZ] = stored;
+	memset(buf, val, sizeof(buf));
+	if (pwrite(fd, buf, sizeof(buf), 100 * PAGE_SZ) != (ssize_t)sizeof(buf)) {
+		perror("pwrite w2dirty");
+		failed = 1;
+	}
+	fsync(fd);
+	munmap((void *)vm, PMD_SZ);
+	close(fd);
+
+	struct file_expect ex;
+	expect_init(&ex, "cow_write2_dirty_pmd", p1, PMD_SZ, salt);
+	expect_write(&ex, 5 * PAGE_SZ, 1, stored);
+	expect_write(&ex, 100 * PAGE_SZ, sizeof(buf), val);
+	failed = settle_files(failed, 1, &ex, 1);
+	return case_result("cow_write2_dirty_pmd", failed);
+}
+
+/*
  * Must run with /sys/fs/xfs/debug/always_cow=1: dirty an existing order-0
  * DAX entry via VMA1, then trigger a failed CoW write fault (VM_FAULT_OOM in
  * vmf_insert_page_mkwrite()) via a second VMA2, exercising dax_revert_cow_entry()
@@ -3303,12 +3848,15 @@ int main(int argc, char **argv)
 			only_both_mapped = 1;
 		else if (strcmp(argv[i], "--only-invrace") == 0)
 			only_invrace = 1;
+		else if (strcmp(argv[i], "--rounds") == 0 && i + 1 < argc &&
+			 atoi(argv[i + 1]) > 0)
+			g_race_rounds = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--keep") == 0)
 			g_keep = 1;
 		else if (strcmp(argv[i], "--check-kept") == 0)
 			check_kept = 1;
 		else if (strncmp(argv[i], "--", 2) == 0) {
-			fprintf(stderr, "usage: %s [--both-mapped|--dirty-pmd|--only-both-mapped|--only-invrace] [--keep] [DIR]\n"
+			fprintf(stderr, "usage: %s [--both-mapped|--dirty-pmd|--only-both-mapped|--only-invrace [--rounds N]] [--keep] [DIR]\n"
 				"       %s --check-kept [DIR] < KEEP-lines\n",
 				argv[0], argv[0]);
 			return 2;
@@ -3319,6 +3867,9 @@ int main(int argc, char **argv)
 	}
 	if (check_kept)
 		return run_check_kept(dir_given ? dir : NULL);
+
+	/* So that a case that hangs is the one after the last reported. */
+	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));
@@ -3331,10 +3882,12 @@ int main(int argc, char **argv)
 	if (only_dirty_pmd) {
 		failures += run_dirty_pmd_always_cow_test(dir);
 		failures += run_cow_pte_oom_dirty_old_entry_test(dir);
+		failures += run_cow_write2_dirty_pmd_test(dir);
 	} else if (only_both_mapped) {
 		failures += run_cow_in_pmd_test("cow_pmd_both_mapped", dir, 0, 1);
 	} else if (only_invrace) {
 		failures += run_cow_write2_invalidate_race_test(dir);
+		failures += run_cow_write2_fault_race_test(dir);
 	} else {
 		failures += run_cow_in_pmd_test("cow_pmd_off0", dir, 0, 0);
 		failures += run_cow_in_pmd_test("cow_pmd_mid", dir, 1, 0);
@@ -3350,6 +3903,11 @@ int main(int argc, char **argv)
 		failures += run_cow_pmd_pinned_killable_test(dir);
 		failures += run_cow_pmd_pinned_uaccess_signal_test(dir);
 		failures += run_cow_pmd_concurrent_write2_test(dir);
+		failures += run_cow_write2_mapped_pmd_test(dir);
+		failures += run_cow_write2_past_eof_test(dir);
+		failures += run_cow_write2_short_copy_test(dir);
+		failures += run_cow_write2_mapped_source_test(dir);
+		failures += run_cow_write2_pinned_test(dir);
 		failures += run_cow_pmd_edge_offsets_and_hi_pmd_test(dir);
 		failures += run_cow_pmd_fatal_oom_rollback_test(dir);
 		failures += run_cow_pte_oom_stale_entry_test(dir);
