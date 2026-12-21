@@ -333,12 +333,24 @@ impl<'a> Ops<'a> {
         Ok(())
     }
 
+    /// Maximum messages drained in one non-blocking sweep before yielding back to the retry loop
+    /// so a hostile VMM flooding `UFFD_EVENT_REMOVE`/`REMAP` cannot hold the backend thread past
+    /// `self.deadline` or ignore daemon drain / peer-gone.
+    const MAX_DRAIN_PER_SWEEP: usize = 256;
+
     /// Non-blockingly drains queued messages from `self.uffd`, preserving page faults in
     /// `self.pending_faults` so no vCPU is lost and returning `true` if at least one non-fault
     /// event (`UFFD_EVENT_REMAP`, etc.) was acknowledged.
     fn drain_events(&mut self) -> Result<bool, Error> {
         let mut saw_event = false;
-        loop {
+        for _ in 0..Self::MAX_DRAIN_PER_SWEEP {
+            (self.check_stop)()?;
+            if Instant::now() >= self.deadline {
+                return Err(Error::io(
+                    "userfaultfd EAGAIN timed out",
+                    io::Error::from_raw_os_error(libc::EAGAIN),
+                ));
+            }
             match self
                 .uffd
                 .next(0, None)

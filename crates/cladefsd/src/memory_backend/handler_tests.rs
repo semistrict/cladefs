@@ -1092,6 +1092,9 @@ mod uffd_eagain_tests {
         wakes: Vec<(u64, u64)>,
         /// Recorded writeprotect calls `(start, len, protected)`.
         wps: Vec<(u64, u64, bool)>,
+        /// When true, `next()` endlessly returns `Next::Event` without clearing `mmap_changing`,
+        /// modeling an adversarial VMM flooding non-cooperative events.
+        flood_events: bool,
     }
 
     struct FakeUffd(Mutex<FakeUffdState>);
@@ -1111,6 +1114,7 @@ mod uffd_eagain_tests {
                 calls: Vec::new(),
                 wakes: Vec::new(),
                 wps: Vec::new(),
+                flood_events: false,
             }))
         }
 
@@ -1192,6 +1196,9 @@ mod uffd_eagain_tests {
     impl uffd::Userfaultfd for FakeUffd {
         fn next(&self, _timeout_ms: i32, _also: Option<BorrowedFd<'_>>) -> std::io::Result<Next> {
             let mut st = self.state();
+            if st.flood_events {
+                return Ok(Next::Event);
+            }
             let Some(msg) = st.queue.pop_front() else {
                 return Ok(Next::Nothing);
             };
@@ -1408,14 +1415,51 @@ mod uffd_eagain_tests {
         let stuck = FakeUffd::new(ps);
         stuck.state().mmap_changing = 1;
         let mut stuck_pending = VecDeque::new();
-        let mut ops = uffd::Ops::new(
-            &stuck,
-            &mut stuck_pending,
-            Instant::now() + Duration::from_millis(15),
-            &mut never_stop,
-        );
-        let err = ops.zero(base, ps, "stuck zero").unwrap_err();
-        assert!(err.to_string().contains("EAGAIN timed out"), "{err}");
+        {
+            let mut ops = uffd::Ops::new(
+                &stuck,
+                &mut stuck_pending,
+                Instant::now() + Duration::from_millis(15),
+                &mut never_stop,
+            );
+            let err = ops.zero(base, ps, "stuck zero").unwrap_err();
+            assert!(err.to_string().contains("EAGAIN timed out"), "{err}");
+        }
+
+        // An endless stream of non-fault events during `drain_events` must also respect
+        // `check_stop` and `deadline` without spinning forever.
+        let flood = FakeUffd::new(ps);
+        {
+            let mut st = flood.state();
+            st.mmap_changing = 1;
+            st.flood_events = true;
+        }
+        let mut flood_pending = VecDeque::new();
+        {
+            let mut ops = uffd::Ops::new(
+                &flood,
+                &mut flood_pending,
+                Instant::now() + Duration::from_millis(15),
+                &mut never_stop,
+            );
+            let err = ops.zero(base, ps, "flood deadline").unwrap_err();
+            assert!(err.to_string().contains("EAGAIN timed out"), "{err}");
+        }
+        let mut stop_after = 0usize;
+        let mut stop_soon = || {
+            stop_after += 1;
+            if stop_after >= 5 { Err(Error::peer_gone("VM stopped during flood")) } else { Ok(()) }
+        };
+        {
+            let mut ops = uffd::Ops::new(
+                &flood,
+                &mut flood_pending,
+                Instant::now() + Duration::from_secs(5),
+                &mut stop_soon,
+            );
+            let err = ops.zero(base, ps, "flood stop").unwrap_err();
+            assert!(err.to_string().contains("VM stopped during flood"), "{err}");
+        }
     }
 
     #[test]
@@ -1572,6 +1616,56 @@ mod uffd_eagain_tests {
                 Some(&FakePage::Bytes(payload[2 * ps_usize..3 * ps_usize].to_vec()))
             );
         }
+
+        // 3. Multi-page `UFFDIO_CONTINUE` crossing a VMA split (`ENOENT`) must fall back to
+        //    single-page CONTINUE, while a single unmapped page must still fail hard.
+        let fake_split = FakeUffd::new(ps);
+        fake_split.state().vma_split = Some(base + 2 * ps);
+        let mut pending_split = VecDeque::new();
+        let missing = faults::install_inner_on(
+            &regions,
+            daemon.runtime().handle(),
+            &fake_split,
+            &mut pending_split,
+            &mut never_stop,
+            0,
+            0,
+            4 * ps,
+            InstallOptions {
+                refetch: RefetchPolicy::PresentOnly,
+                wake: WakePolicy::DontWake,
+                write_protect: false,
+                stale_fallback: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(missing, None);
+        for p in 0..4u64 {
+            assert_eq!(
+                fake_split.state().pages.get(&(base + p * ps)),
+                Some(&FakePage::Continued { protected: false })
+            );
+        }
+        let fake_unmapped = FakeUffd::new(ps);
+        fake_unmapped.state().unmapped.insert(base);
+        let err = faults::install_inner_on(
+            &regions,
+            daemon.runtime().handle(),
+            &fake_unmapped,
+            &mut pending_split,
+            &mut never_stop,
+            0,
+            0,
+            2 * ps,
+            InstallOptions {
+                refetch: RefetchPolicy::PresentOnly,
+                wake: WakePolicy::DontWake,
+                write_protect: false,
+                stale_fallback: false,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("installing"), "{err}");
 
         cached.unplace(0..pages_total);
         drop(regions);

@@ -507,10 +507,12 @@ impl Vm {
         len: u64,
         wp: bool,
     ) -> Result<Option<(u64, u64)>, Error> {
-        let Filling::Faults(uffd) = &self.filling else {
-            return Ok(None);
+        let uffd = match &self.filling {
+            Filling::Faults(uffd) => &**uffd,
+            Filling::Closed => return Err(Error::peer_gone("userfaultfd closed (VM gone)")),
+            // Already paged in before `send_map` by `page_in_pieces`.
+            Filling::Eager => return Ok(None),
         };
-        let uffd = &**uffd;
         let daemon = self.tenant.daemon();
         let gone = &self.gone;
         let mut check_stop = || Self::check_uffd_retry_stop(daemon, gone);
@@ -597,10 +599,12 @@ impl Vm {
         offset: u64,
         len: u64,
     ) -> Result<Option<(u64, u64)>, Error> {
-        let Filling::Faults(uffd) = &self.filling else {
-            return Ok(None);
+        let uffd = match &self.filling {
+            Filling::Faults(uffd) => &**uffd,
+            Filling::Closed => return Err(Error::peer_gone("userfaultfd closed (VM gone)")),
+            // Already paged in before `send_map` by `page_in_pieces`.
+            Filling::Eager => return Ok(None),
         };
-        let uffd = &**uffd;
         let daemon = self.tenant.daemon();
         let gone = &self.gone;
         let mut check_stop = || Self::check_uffd_retry_stop(daemon, gone);
@@ -636,10 +640,15 @@ impl Vm {
         dontwake: bool,
         wp: bool,
     ) -> Result<(), Error> {
-        let Filling::Faults(uffd) = &self.filling else {
-            return Ok(());
+        let uffd = match &self.filling {
+            Filling::Faults(uffd) => &**uffd,
+            Filling::Closed => return Err(Error::peer_gone("userfaultfd closed (VM gone)")),
+            Filling::Eager => {
+                return Err(Error::internal(
+                    "install_with_wp called on eager VM without userfaultfd",
+                ));
+            }
         };
-        let uffd = &**uffd;
         let daemon = self.tenant.daemon();
         let gone = &self.gone;
         let mut check_stop = || Self::check_uffd_retry_stop(daemon, gone);
@@ -707,6 +716,7 @@ pub(super) fn install_inner_on(
         Advance(u64),
         Exists(u64),
         RetryAfterEvents,
+        RetrySinglePage,
     }
 
     let allow_sync_refetch = matches!(opts.refetch, RefetchPolicy::SyncRefetch);
@@ -747,6 +757,7 @@ pub(super) fn install_inner_on(
         let expected =
             PhysLocation { arena: piece.at.arena, offset: piece.at.offset + (at - piece_offset) };
         let mut zero_progress_retries = 0u32;
+        let mut single_page = false;
         let deadline = Instant::now() + ANSWER;
         let advanced = loop {
             let mut step: Option<Result<Step, std::io::Error>> = None;
@@ -755,7 +766,7 @@ pub(super) fn install_inner_on(
                     return;
                 }
                 let address = base + at;
-                let run_pages = present.count.min(pages_left);
+                let run_pages = if single_page { 1 } else { present.count.min(pages_left) };
                 let run_bytes = run_pages * ps;
                 step = Some(
                     if let Some(slab) = present.slab
@@ -763,22 +774,26 @@ pub(super) fn install_inner_on(
                     {
                         // In the VM's page tables from now on: punched as it is freed.
                         slab.list();
-                        uffd.continue_once(address, run_bytes, install).and_then(|outcome| {
-                            match outcome {
-                                uffd::FillOutcome::Done => Ok(Step::Advance(run_bytes)),
-                                uffd::FillOutcome::Again { copied } if copied > 0 => {
-                                    if copied > run_bytes || !copied.is_multiple_of(ps) {
-                                        Err(std::io::Error::other(format!(
-                                            "invalid partial continue count {copied} of {run_bytes}"
-                                        )))
-                                    } else {
-                                        Ok(Step::Advance(copied))
-                                    }
+                        match uffd.continue_once(address, run_bytes, install) {
+                            Ok(uffd::FillOutcome::Done) => Ok(Step::Advance(run_bytes)),
+                            Ok(uffd::FillOutcome::Again { copied }) if copied > 0 => {
+                                if copied > run_bytes || !copied.is_multiple_of(ps) {
+                                    Err(std::io::Error::other(format!(
+                                        "invalid partial continue count {copied} of {run_bytes}"
+                                    )))
+                                } else {
+                                    Ok(Step::Advance(copied))
                                 }
-                                uffd::FillOutcome::Again { .. } => Ok(Step::RetryAfterEvents),
-                                uffd::FillOutcome::Exists => Ok(Step::Exists(address)),
                             }
-                        })
+                            Ok(uffd::FillOutcome::Again { .. }) => Ok(Step::RetryAfterEvents),
+                            Ok(uffd::FillOutcome::Exists) => Ok(Step::Exists(address)),
+                            Err(err)
+                                if err.raw_os_error() == Some(libc::ENOENT) && run_bytes > ps =>
+                            {
+                                Ok(Step::RetrySinglePage)
+                            }
+                            Err(err) => Err(err),
+                        }
                     } else {
                         let mut bytes = vec![0; ps as usize];
                         present
@@ -823,6 +838,9 @@ pub(super) fn install_inner_on(
                     // events (preserving faults in `pending_faults`) before retrying.
                     let mut ops = uffd::Ops::new(uffd, pending_faults, deadline, check_stop);
                     ops.wait_for_eagain_clear(&mut zero_progress_retries)?;
+                }
+                Some(Ok(Step::RetrySinglePage)) => {
+                    single_page = true;
                 }
                 Some(Err(err)) => {
                     return Err(Error::io(format!("installing {:#x}", base + at), err));
