@@ -302,8 +302,8 @@ impl TightMemoryCgroup {
             .map_err(|e| format!("reading {}/cgroup.subtree_control: {e}", parent.display()))?;
         if !subtree.split_whitespace().any(|c| c == "memory") {
             let _ = std::fs::write(parent.join("cgroup.subtree_control"), "+memory");
-            let updated = std::fs::read_to_string(parent.join("cgroup.subtree_control"))
-                .unwrap_or_default();
+            let updated =
+                std::fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap_or_default();
             if !updated.split_whitespace().any(|c| c == "memory") {
                 return Err(format!(
                     "memory controller not enabled in {}/cgroup.subtree_control ({updated:?})",
@@ -315,7 +315,9 @@ impl TightMemoryCgroup {
         let _ = std::fs::remove_dir(&leaf);
         std::fs::create_dir(&leaf).map_err(|e| format!("mkdir {}: {e}", leaf.display()))?;
         if let Err(err) = std::fs::write(leaf.join("memory.high"), memory_high_bytes.to_string())
-            .and_then(|()| std::fs::write(leaf.join("cgroup.procs"), std::process::id().to_string()))
+            .and_then(|()| {
+                std::fs::write(leaf.join("cgroup.procs"), std::process::id().to_string())
+            })
         {
             let _ = std::fs::remove_dir(&leaf);
             return Err(format!("configuring {}: {err}", leaf.display()));
