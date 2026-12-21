@@ -435,7 +435,7 @@ impl SimulatedVm {
 /// Child-process entrypoint representing one independent `F_DISK` VM process (distinct PID for
 /// `ServeMemory` peer ownership). Invoked by `many_fdisk_vms_fsyncing_stay_within_tight_memory_budget`.
 #[test]
-#[ignore]
+#[ignore = "child-process helper invoked via --ignored by many_fdisk_vms_fsyncing_stay_within_tight_memory_budget"]
 fn vm_worker_helper() {
     let id: usize = std::env::var("FDISK_DENSITY_VM_ID").unwrap().parse().unwrap();
     let disk_id: u64 = std::env::var("FDISK_DENSITY_DISK_CELL").unwrap().parse().unwrap();

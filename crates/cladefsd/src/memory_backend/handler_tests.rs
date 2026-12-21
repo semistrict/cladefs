@@ -954,8 +954,8 @@ fn disk_commit_memory_governs_active_pooled_and_wakes_waiters_on_release() {
     let block_buffers = Arc::new(block_device::MemoryTracker::new());
     let mem = DiskCommitMemory::new(Arc::clone(&block_buffers));
 
-    // Set a tight 2 MiB active limit and 0 idle pool target.
-    mem.govern(2 << 20, 0);
+    // Set a tight 2 MiB active limit, 2 MiB combined limit, and 0 idle pool target.
+    mem.govern(2 << 20, 2 << 20, 0);
     assert_eq!(mem.limit(), 2 << 20);
     assert_eq!(mem.async_chunk_cap(), 1 << 20);
     assert_eq!(mem.sync_stage_cap(), 1 << 20);
@@ -1018,8 +1018,27 @@ fn disk_commit_memory_governs_active_pooled_and_wakes_waiters_on_release() {
     drop(second);
     assert_eq!(mem.active_bytes(), 0);
 
+    // With `active_limit = commit_limit / 2` and `combined_limit = commit_limit`, retained
+    // `BlockDevice` buffers up to `commit_limit / 2` must NOT serialize concurrent F_DISK commits.
+    mem.govern(4 << 20, 8 << 20, 4 << 20);
+    block_buffers.evict_to(4 << 20);
+    bd.write(0, &vec![0xcdu8; 3 << 20]).unwrap();
+    assert!(block_buffers.held() >= 3 << 20);
+    let c1 = mem.try_reserve_active(2 << 20).expect("first concurrent commit fits");
+    let c2 = mem
+        .try_reserve_active(2 << 20)
+        .expect("second concurrent commit fits alongside retained block_buffers");
+    assert!(
+        mem.try_reserve_active(1 << 20).is_none(),
+        "third commit must stall once active reaches active_limit"
+    );
+    drop(c1);
+    drop(c2);
+    bd.flush().unwrap();
+    block_buffers.evict_to(0);
+
     // Pooled idle buffers are counted and trimmed immediately by `govern()`.
-    mem.govern(8 << 20, 8 << 20);
+    mem.govern(8 << 20, 16 << 20, 8 << 20);
     let flush = Arc::new(FlushShared::<()>::with_memory_for_test(Arc::clone(&mem), bell));
     let queue_ref: Arc<dyn commit_memory::DiskCommitQueue> = flush.clone();
     mem.register_queue(&queue_ref);
@@ -1029,6 +1048,6 @@ fn disk_commit_memory_governs_active_pooled_and_wakes_waiters_on_release() {
     assert_eq!(mem.active_bytes(), 0);
     assert!(mem.pooled_bytes() >= 1 << 20);
 
-    mem.govern(2 << 20, 0);
+    mem.govern(2 << 20, 4 << 20, 0);
     assert_eq!(mem.pooled_bytes(), 0, "govern(..., 0) must drain idle per-VM buffer pools");
 }

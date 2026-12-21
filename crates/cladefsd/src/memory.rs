@@ -111,11 +111,16 @@ impl State {
         }
     }
 
-    pub(super) fn govern_disk_commits(&self, active_limit: u64, idle_target: u64) {
+    pub(super) fn govern_disk_commits(
+        &self,
+        active_limit: u64,
+        combined_limit: u64,
+        idle_target: u64,
+    ) {
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-        self.disk_commits.govern(active_limit, idle_target);
+        self.disk_commits.govern(active_limit, combined_limit, idle_target);
         #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
-        let _ = (active_limit, idle_target);
+        let _ = (active_limit, combined_limit, idle_target);
     }
 }
 
@@ -427,14 +432,18 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> u64 {
         .saturating_sub(daemon.versions.bytes(daemon));
     // Shed idle F_DISK commit pools/scratch and BlockDevice reusable buffers before evicting
     // cached data pages, and bound active F_DISK commit queues + BlockDevice dirty buffers within
-    // `commit_limit`. Give `disk_commits` half of `commit_limit` so concurrent in-flight snapshots
-    // plus the ~2x `BlockDevice` dirty/planning amplification during flush still fit inside
-    // `commit_limit`, and share `disk_buf_target` across both holders.
+    // `commit_limit`. Give `disk_commits` half of `commit_limit` for in-flight snapshots and the
+    // full `commit_limit` as the combined (`active + block_buffers`) admission ceiling, while
+    // keeping idle retained `BlockDevice` buffers and FUSE dirty ceiling within the other half so
+    // retained buffers never starve or serialize `F_DISK` admission.
     let disk_buf_target = room.min(commit_limit);
     let disk_commit_limit = (commit_limit / 2).max(1 << 20);
-    daemon.memory.block_buffers.set_dirty_limit(commit_limit.max(SLAB));
-    daemon.memory.govern_disk_commits(disk_commit_limit, disk_buf_target / 2);
-    let block_target = disk_buf_target.saturating_sub(daemon.memory.disk_commits_total());
+    let combined_limit = commit_limit.max(disk_commit_limit);
+    let block_cap = disk_buf_target / 2;
+    daemon.memory.block_buffers.set_dirty_limit((commit_limit / 2).max(SLAB));
+    daemon.memory.govern_disk_commits(disk_commit_limit, combined_limit, disk_buf_target / 2);
+    let block_target =
+        block_cap.min(disk_buf_target.saturating_sub(daemon.memory.disk_commits_total()));
     daemon.memory.block_buffers.evict_to(block_target);
     let disk_and_block =
         daemon.memory.disk_commits_total().saturating_add(daemon.memory.block_buffers.held());

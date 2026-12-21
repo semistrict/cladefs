@@ -6,11 +6,12 @@
 //! asynchronous commit queues, per-VM buffer pools, and shared copy/flush worker scratch buffers.
 
 use super::*;
-use std::sync::atomic::AtomicUsize;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicUsize, fence};
 
-/// Default daemon-wide cap on active `F_DISK` commit queues + `BlockDevice` dirty/plan buffers
-/// when no tighter governor allowance is set. Allows 8 concurrent VMs at full 32 MiB queue depth
-/// while preventing hundreds of VMs from accumulating gigabytes of ungoverned daemon heap.
+/// Default daemon-wide cap on active `F_DISK` commit queues when no tighter governor allowance is
+/// set. Allows 8 concurrent VMs at full 32 MiB queue depth while preventing hundreds of VMs from
+/// accumulating gigabytes of ungoverned daemon heap.
 pub(crate) const DEFAULT_TOTAL_DISK_COMMIT_BYTES: u64 = 256 << 20;
 
 /// Default daemon-wide cap on idle pooled `F_DISK` snapshot buffers across all VMs.
@@ -37,30 +38,44 @@ pub(crate) struct DiskCommitMemory {
     peak_bytes: AtomicU64,
     limit: AtomicU64,
     #[cfg(target_os = "linux")]
+    combined_limit: AtomicU64,
+    #[cfg(target_os = "linux")]
     pool_limit: AtomicU64,
+    #[cfg(target_os = "linux")]
     pressured: AtomicBool,
+    #[cfg(target_os = "linux")]
     block_buffers: Arc<block_device::MemoryTracker>,
     #[cfg(target_os = "linux")]
     waiting: AtomicUsize,
     #[cfg(target_os = "linux")]
-    waiters: Mutex<Vec<std::sync::Weak<Bell>>>,
+    next_waiter_id: AtomicU64,
+    #[cfg(target_os = "linux")]
+    waiters: Mutex<Vec<(u64, std::sync::Weak<Bell>)>>,
     #[cfg(target_os = "linux")]
     workers: Mutex<Vec<std::sync::Weak<dyn DiskCommitQueue>>>,
 }
 
 impl DiskCommitMemory {
     pub(crate) fn new(block_buffers: Arc<block_device::MemoryTracker>) -> Arc<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = block_buffers;
         let memory = Arc::new(Self {
             active_bytes: AtomicU64::new(0),
             pooled_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
             limit: AtomicU64::new(DEFAULT_TOTAL_DISK_COMMIT_BYTES),
             #[cfg(target_os = "linux")]
+            combined_limit: AtomicU64::new(DEFAULT_TOTAL_DISK_COMMIT_BYTES.saturating_mul(2)),
+            #[cfg(target_os = "linux")]
             pool_limit: AtomicU64::new(DEFAULT_TOTAL_POOL_BYTES),
+            #[cfg(target_os = "linux")]
             pressured: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
             block_buffers,
             #[cfg(target_os = "linux")]
             waiting: AtomicUsize::new(0),
+            #[cfg(target_os = "linux")]
+            next_waiter_id: AtomicU64::new(1),
             #[cfg(target_os = "linux")]
             waiters: Mutex::new(Vec::new()),
             #[cfg(target_os = "linux")]
@@ -141,14 +156,17 @@ impl DiskCommitMemory {
         self.async_chunk_cap()
     }
 
-    /// Applies the governor's active commit limit and idle buffer target, shrinking idle per-VM
-    /// buffer pools and worker scratch buffers and urging lingering queues when under pressure.
-    pub(crate) fn govern(&self, active_limit: u64, idle_target: u64) {
+    /// Applies the governor's active commit limit, combined (`active + block_buffers`) ceiling, and
+    /// idle buffer target, shrinking idle per-VM buffer pools and worker scratch buffers and urging
+    /// lingering queues when under pressure.
+    pub(crate) fn govern(&self, active_limit: u64, combined_limit: u64, idle_target: u64) {
         let active_limit = active_limit.max(MIN_GOVERNED_DISK_COMMIT_BYTES);
+        let combined_limit = combined_limit.max(active_limit);
         let prev = self.limit.swap(active_limit, Ordering::Relaxed);
         #[cfg(target_os = "linux")]
         {
-            if active_limit > prev {
+            let prev_combined = self.combined_limit.swap(combined_limit, Ordering::Relaxed);
+            if active_limit > prev || combined_limit > prev_combined {
                 self.wake_waiters();
             }
             let total = self.total_bytes();
@@ -168,23 +186,25 @@ impl DiskCommitMemory {
                     worker.shrink_pool();
                 }
             }
-            let active_plus_block = self.active_bytes().saturating_add(self.block_buffers.held());
+            let active = self.active_bytes();
+            let active_plus_block = active.saturating_add(self.block_buffers.held());
             if self.scratch_bytes() > 0
-                && (self.total_bytes() > idle_target || active_plus_block >= active_limit)
+                && (self.total_bytes() > idle_target || active_plus_block >= combined_limit)
             {
                 DiskFlushPool::shrink_scratch();
                 DiskCopyPool::shrink_scratch();
             }
-            let pressured =
-                active_plus_block >= active_limit / 2 || self.total_bytes() > idle_target;
+            let pressured = active >= active_limit / 2
+                || active_plus_block >= combined_limit.saturating_mul(3) / 4
+                || self.total_bytes() > idle_target;
             self.pressured.store(pressured, Ordering::Relaxed);
-            if pressured && self.active_bytes() > 0 {
+            if pressured && active > 0 {
                 self.urge_all();
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (prev, idle_target);
+            let _ = (prev, combined_limit, idle_target);
         }
     }
 
@@ -226,27 +246,31 @@ impl DiskCommitMemory {
     }
 
     /// Registers `bell` to be rung whenever active commit or `BlockDevice` memory decreases (or
-    /// the governed limit rises). Drops its waiting count automatically when dropped.
+    /// the governed limit rises). Removes the registration and drops its waiting count
+    /// automatically when dropped so only actively blocked VMs are woken.
     #[cfg(target_os = "linux")]
     pub(super) fn register_waiter<'a>(&'a self, bell: &Arc<Bell>) -> CommitWaitGuard<'a> {
+        let id = self.next_waiter_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
-            waiters.retain(|w| w.strong_count() > 0);
-            if !waiters.iter().any(|w| w.ptr_eq(&Arc::downgrade(bell))) {
-                waiters.push(Arc::downgrade(bell));
-            }
+            waiters.retain(|(_, w)| w.strong_count() > 0);
+            waiters.push((id, Arc::downgrade(bell)));
         }
-        self.waiting.fetch_add(1, Ordering::AcqRel);
-        CommitWaitGuard { memory: self }
+        // Pairs with the `SeqCst` fence + `waiting.load(SeqCst)` in `wake_waiters()` so neither a
+        // waiter nor a concurrent releaser can both observe stale values (Dekker store-load order).
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        CommitWaitGuard { memory: self, id }
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn wake_waiters(&self) {
-        if self.waiting.load(Ordering::Acquire) == 0 {
+        fence(Ordering::SeqCst);
+        if self.waiting.load(Ordering::SeqCst) == 0 {
             return;
         }
         let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
-        waiters.retain(|w| match w.upgrade() {
+        waiters.retain(|(_, w)| match w.upgrade() {
             Some(bell) => {
                 bell.ring();
                 true
@@ -255,21 +279,24 @@ impl DiskCommitMemory {
         });
     }
 
-    /// Non-blocking attempt to reserve `bytes` of active commit memory against the daemon's
-    /// governed `limit` (counting both active `F_DISK` commit buffers and live `BlockDevice`
-    /// dirty/plan buffers). Always succeeds when `active_bytes == 0` so at least one commit can
-    /// always make progress.
+    /// Non-blocking attempt to reserve `bytes` of active commit memory against both `limit`
+    /// (active `F_DISK` snapshots) and `combined_limit` (`active + BlockDevice` dirty/plan
+    /// buffers). Always succeeds when `active_bytes == 0` so at least one commit can always make
+    /// progress.
     #[cfg(target_os = "linux")]
     pub(super) fn try_reserve_active(self: &Arc<Self>, bytes: usize) -> Option<CommitReservation> {
         if bytes == 0 {
             return Some(CommitReservation { bytes: 0, memory: Arc::clone(self) });
         }
         let want = bytes as u64;
-        let limit = self.limit.load(Ordering::Relaxed);
+        let active_limit = self.limit.load(Ordering::Relaxed);
+        let combined_limit = self.combined_limit.load(Ordering::Relaxed).max(active_limit);
         let block_held = self.block_buffers.held();
         let mut cur = self.active_bytes.load(Ordering::Acquire);
         loop {
-            let fits = cur == 0 || cur.saturating_add(block_held).saturating_add(want) <= limit;
+            let fits = cur == 0
+                || (cur.saturating_add(want) <= active_limit
+                    && cur.saturating_add(block_held).saturating_add(want) <= combined_limit);
             if !fits {
                 return None;
             }
@@ -352,16 +379,20 @@ impl DiskCommitMemory {
     }
 }
 
-/// Scoped guard decrementing `DiskCommitMemory::waiting` when a blocked VM finishes waiting.
+/// Scoped guard unregistering a blocked VM's bell and decrementing `DiskCommitMemory::waiting`
+/// when it finishes waiting.
 #[cfg(target_os = "linux")]
 pub(super) struct CommitWaitGuard<'a> {
     memory: &'a DiskCommitMemory,
+    id: u64,
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for CommitWaitGuard<'_> {
     fn drop(&mut self) {
-        self.memory.waiting.fetch_sub(1, Ordering::AcqRel);
+        self.memory.waiting.fetch_sub(1, Ordering::SeqCst);
+        let mut waiters = self.memory.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+        waiters.retain(|(id, w)| *id != self.id && w.strong_count() > 0);
     }
 }
 
