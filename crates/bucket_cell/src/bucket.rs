@@ -459,6 +459,11 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
     /// `Watched`) must explicitly delegate or load their ratchet rather than silently falling back
     /// to `Ratchet::default_current()`.
     fn ratchet(&self) -> &formats::Ratchet;
+
+    /// cladefs: a shared handle to this bucket's live storage-version ratchet so long-lived
+    /// handles (such as an open `LocalCell`) observe monotonic ratchet advances without closing
+    /// and reopening. Required on every `Bucket` implementation alongside [`Self::ratchet`].
+    fn ratchet_shared(&self) -> std::sync::Arc<formats::Ratchet>;
 }
 
 /// The object at `key`, if any, its reads retried while they fail; refused, [`Refused`].

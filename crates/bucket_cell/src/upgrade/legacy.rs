@@ -647,23 +647,23 @@ mod v38 {
     use super::*;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct SharedWalV38 {
-        host_incarnation: u64,
-        stream_epoch: u64,
-        start_seg: u64,
+    pub(super) struct SharedWalV38 {
+        pub(super) host_incarnation: u64,
+        pub(super) stream_epoch: u64,
+        pub(super) start_seg: u64,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct ActiveWalV38 {
-        epoch: u64,
-        bucket: String,
-        shared: Option<SharedWalV38>,
+    pub(super) struct ActiveWalV38 {
+        pub(super) epoch: u64,
+        pub(super) bucket: String,
+        pub(super) shared: Option<SharedWalV38>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct FastWalV38 {
-        fsync: FsyncV39,
-        active: Option<ActiveWalV38>,
+    pub(super) struct FastWalV38 {
+        pub(super) fsync: FsyncV39,
+        pub(super) active: Option<ActiveWalV38>,
     }
 
     impl FastWalV38 {
@@ -702,8 +702,8 @@ mod v38 {
         pub(super) runs: Vec<(u64, u64)>,
         pub(super) checkpoint: Option<(u64, u64)>,
         pub(super) versions: Vec<Version>,
-        replication: Option<ReplicationV39>,
-        fast_wal: Option<FastWalV38>,
+        pub(super) replication: Option<ReplicationV39>,
+        pub(super) fast_wal: Option<FastWalV38>,
         pub(super) promoting: Option<u64>,
     }
 
@@ -1063,5 +1063,321 @@ mod tests {
             }
         }
         assert_eq!(total_checked, 151, "expected all 151 historical 31..=38 golden .bin files");
+    }
+
+    fn edge_u64() -> proptest::prelude::BoxedStrategy<u64> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => prop_oneof![
+                Just(0u64),
+                Just(1),
+                Just(2),
+                Just(3),
+                Just(Head::FINAL - 2),
+                Just(Head::FINAL - 1),
+                Just(Head::FINAL),
+                Just(u64::MAX),
+            ],
+            2 => 0u64..16,
+            1 => any::<u64>(),
+        ]
+        .boxed()
+    }
+
+    fn edge_format_u32() -> proptest::prelude::BoxedStrategy<u32> {
+        use proptest::prelude::*;
+        prop_oneof![
+            3 => prop_oneof![
+                Just(0u32),
+                Just(1),
+                Just(30),
+                Just(31),
+                Just(32),
+                Just(33),
+                Just(34),
+                Just(35),
+                Just(36),
+                Just(37),
+                Just(38),
+                Just(39),
+                Just(layout::FORMAT.current),
+                Just(layout::FORMAT.current + 1),
+                Just(u32::MAX),
+            ],
+            1 => any::<u32>(),
+        ]
+        .boxed()
+    }
+
+    /// Hostile corpus mutation check: every historical `31..=38` metadata/head fixture refuses
+    /// trailing bytes, truncated prefixes, and out-of-range format headers without panicking.
+    #[test]
+    fn hostile_golden_mutations_refused_without_panic() {
+        let root = corpus_dir();
+        for version in 31u32..=38 {
+            let dir = root.join(version.to_string());
+            let mut entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|r| r.unwrap())
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "bin"))
+                .collect();
+            entries.sort_by_key(|e| e.file_name());
+
+            for entry in entries {
+                let path = entry.path();
+                let stem = path.file_stem().unwrap().to_str().unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+
+                let check_refused = |input: &[u8], label: &str| match stem {
+                    "head-root"
+                    | "head-clone"
+                    | "head-forking"
+                    | "head-disk"
+                    | "head-promoting"
+                    | "head-fast-wal"
+                    | "head-shared-fast-wal" => {
+                        assert!(
+                            decode_head(CELL, input).is_err(),
+                            "v{version}/{stem} ({label}) should be refused"
+                        );
+                    }
+                    "identity" => {
+                        assert!(
+                            decode_identity(input).is_err(),
+                            "v{version}/{stem} ({label}) should be refused"
+                        );
+                    }
+                    "registry" => {
+                        assert!(
+                            decode_registry(input).is_err(),
+                            "v{version}/{stem} ({label}) should be refused"
+                        );
+                    }
+                    "objectid" => {
+                        assert!(
+                            decode_objectid(input).is_err(),
+                            "v{version}/{stem} ({label}) should be refused"
+                        );
+                    }
+                    "collector-lease" => {
+                        assert!(
+                            decode_collector_lease(CELL, input).is_err(),
+                            "v{version}/{stem} ({label}) should be refused"
+                        );
+                    }
+                    "reference" => {
+                        assert!(
+                            decode_reference(input).is_err(),
+                            "v{version}/{stem} ({label}) should be refused"
+                        );
+                    }
+                    "retired" => {
+                        assert!(
+                            decode_retired(input).is_err(),
+                            "v{version}/{stem} ({label}) should be refused"
+                        );
+                    }
+                    "mirror" | "mirror-copying" => {
+                        assert!(
+                            decode_mirror(input).is_err(),
+                            "v{version}/{stem} ({label}) should be refused"
+                        );
+                    }
+                    _ => {}
+                };
+
+                // Trailing bytes must always be rejected.
+                let mut with_trailing = bytes.clone();
+                with_trailing.push(0);
+                check_refused(&with_trailing, "trailing 0x00");
+                let mut with_trailing_ff = bytes.clone();
+                with_trailing_ff.push(0xff);
+                check_refused(&with_trailing_ff, "trailing 0xff");
+
+                // Truncation at boundary offsets must always be rejected.
+                for cut in [0usize, 1, 2, 3, bytes.len() / 2, bytes.len().saturating_sub(1)] {
+                    if cut < bytes.len() {
+                        check_refused(&bytes[..cut], &format!("truncated@{cut}"));
+                    }
+                }
+
+                // Out-of-range leading format headers must be rejected.
+                if bytes.len() >= 4 {
+                    for bad_fmt in [0u32, 30, layout::FORMAT.current + 1, u32::MAX] {
+                        let mut mutated = bytes.clone();
+                        mutated[..4].copy_from_slice(&bad_fmt.to_le_bytes());
+                        check_refused(&mutated, &format!("bad_fmt={bad_fmt}"));
+                    }
+                    if stem.starts_with("head-") {
+                        let mut mutated = bytes.clone();
+                        mutated[..4].copy_from_slice(&39u32.to_le_bytes());
+                        check_refused(&mutated, "head bad_fmt=39");
+                    }
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// Hostile arbitrary-byte fuzzer across all 8 untrusted-boundary legacy decoders:
+        /// never panics, never overflows, and every accepted value satisfies its post-decode
+        /// format & invariant contract.
+        #[test]
+        fn hostile_arbitrary_bytes_never_panic_all_legacy_decoders(
+            fmt in edge_format_u32(),
+            body in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..256),
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..128),
+        ) {
+            let mut prefixed = Vec::with_capacity(4 + body.len());
+            prefixed.extend_from_slice(&fmt.to_le_bytes());
+            prefixed.extend_from_slice(&body);
+
+            for buf in [&prefixed[..], &raw[..]] {
+                let expected_fmt = leading_format(buf);
+                if let Ok(decoded) = decode_head(CELL, buf) {
+                    proptest::prop_assert!((31..=38).contains(&decoded.head.format));
+                    proptest::prop_assert_eq!(Some(decoded.head.format), expected_fmt);
+                    proptest::prop_assert_ne!(decoded.head.epoch, Head::FINAL - 1);
+                    proptest::prop_assert_ne!(decoded.head.swaps, u64::MAX);
+                    proptest::prop_assert_ne!(decoded.head.end, u64::MAX);
+                    proptest::prop_assert!(decoded.head.origin().is_none_or(|o| o.parent != CELL));
+                }
+                if let Ok(id) = decode_identity(buf) {
+                    proptest::prop_assert!((31..=layout::FORMAT.current).contains(&id.format));
+                }
+                if let Ok(reg) = decode_registry(buf) {
+                    proptest::prop_assert!((31..=layout::FORMAT.current).contains(&reg.format));
+                }
+                if let Ok(taker) = decode_objectid(buf) {
+                    proptest::prop_assert!((31..=layout::FORMAT.current).contains(&taker.format));
+                }
+                if let Ok(lease) = decode_collector_lease(CELL, buf) {
+                    proptest::prop_assert!((31..=layout::FORMAT.current).contains(&lease.format));
+                }
+                if let Ok(r) = decode_reference(buf) {
+                    proptest::prop_assert!((31..=layout::FORMAT.current).contains(&r.format));
+                }
+                if let Ok(r) = decode_retired(buf) {
+                    proptest::prop_assert!((31..=layout::FORMAT.current).contains(&r.format));
+                }
+                if let Ok((on_disk, m)) = decode_mirror(buf) {
+                    proptest::prop_assert!((31..=layout::FORMAT.current).contains(&on_disk));
+                    proptest::prop_assert_eq!(m.format, on_disk);
+                }
+            }
+        }
+
+        /// Edge-heavy structured fuzzer for `decode_head` (`v37` & `v38` wire shapes): draws
+        /// boundary values (`0`, `1`, `FINAL-1`, `FINAL`, `u64::MAX`) and verifies the exact
+        /// acceptance/refusal oracle on every head invariant.
+        #[test]
+        fn hostile_structured_pre39_head_invariants_enforced(
+            epoch in edge_u64(),
+            end in edge_u64(),
+            swaps in edge_u64(),
+            runs in proptest::collection::vec((edge_u64(), edge_u64()), 0..4),
+            checkpoint in proptest::option::of((edge_u64(), edge_u64())),
+            version_at in proptest::option::of(edge_u64()),
+            promoting in proptest::option::of(edge_u64()),
+            self_origin in proptest::prelude::any::<bool>(),
+            with_replication in proptest::prelude::any::<bool>(),
+            shared_wal in proptest::option::of((edge_u64(), edge_u64(), edge_u64())),
+        ) {
+            let made = if self_origin {
+                Made::Clone(layout::Origin { parent: CELL, at: 0, epoch: 1 })
+            } else {
+                Made::Root
+            };
+            let versions = version_at
+                .map(|at| vec![Version { id: 1, at, epoch: 1, shared: false }])
+                .unwrap_or_default();
+            let deleted = epoch == Head::FINAL;
+
+            let from_zero = runs.first().is_none_or(|&(from, _)| from == 0);
+            let ascending = runs
+                .windows(2)
+                .all(|pair| matches!(pair, [(a, e), (b, f)] if a < b && e < f));
+            let within = runs.iter().all(|&(from, run)| {
+                from < end && run > 0 && (deleted || run <= epoch)
+            });
+            let named = end == 0 || !runs.is_empty();
+            let promoting_ok = !(promoting.is_some() && (end > 0 || deleted));
+            let epoch_ok = epoch != Head::FINAL - 1;
+            let swaps_ok = swaps != u64::MAX;
+            let end_ok = end != u64::MAX;
+            let cp_ok = !checkpoint.is_some_and(|(seg, _)| seg >= end);
+            let ver_ok = !versions.iter().any(|v| v.at >= end);
+            let origin_ok = !self_origin;
+            let shared_ok = !shared_wal.is_some_and(|(inc, se, ss)| {
+                inc == 0 || se == 0 || ss == u64::MAX
+            });
+            let expected_ok = from_zero
+                && ascending
+                && within
+                && named
+                && promoting_ok
+                && epoch_ok
+                && swaps_ok
+                && end_ok
+                && cp_ok
+                && ver_ok
+                && origin_ok
+                && shared_ok;
+
+            let wire = v38::Head {
+                format: 38,
+                owner: 1,
+                made,
+                kind: Some(Kind::Disk),
+                keks: Vec::new(),
+                shredded: false,
+                deks: Vec::new(),
+                inherited: Vec::new(),
+                epoch,
+                holder: 1,
+                token: 1,
+                end,
+                swaps,
+                runs: runs.clone(),
+                checkpoint,
+                versions,
+                replication: with_replication.then(|| ReplicationV39 {
+                    wish: WishV39 { f: 1, fsync: FsyncV39::Replicated },
+                    configuration: None,
+                }),
+                fast_wal: shared_wal.map(|(host_incarnation, stream_epoch, start_seg)| {
+                    v38::FastWalV38 {
+                        fsync: FsyncV39::FastWal,
+                        active: Some(v38::ActiveWalV38 {
+                            epoch: 1,
+                            bucket: "s3://wal".to_owned(),
+                            shared: Some(v38::SharedWalV38 {
+                                host_incarnation,
+                                stream_epoch,
+                                start_seg,
+                            }),
+                        }),
+                    }
+                }),
+                promoting,
+            };
+            let bytes = layout::encode(&wire);
+            let res = decode_head(CELL, &bytes);
+            proptest::prop_assert_eq!(
+                res.is_ok(),
+                expected_ok,
+                "decode_head oracle mismatch for wire={:?}, res={:?}",
+                wire,
+                res
+            );
+            if let Ok(decoded) = res {
+                proptest::prop_assert_eq!(decoded.has_peer_replication, with_replication);
+                proptest::prop_assert_eq!(decoded.head.format, 38);
+                proptest::prop_assert_eq!(decoded.head.epoch, epoch);
+                proptest::prop_assert_eq!(decoded.head.end, end);
+            }
+        }
     }
 }

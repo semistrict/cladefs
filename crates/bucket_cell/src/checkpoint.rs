@@ -433,6 +433,10 @@ mod tests {
         fn ratchet(&self) -> &formats::Ratchet {
             self.bucket.ratchet()
         }
+
+        fn ratchet_shared(&self) -> std::sync::Arc<formats::Ratchet> {
+            self.bucket.ratchet_shared()
+        }
     }
 
     const EXTENTS: u64 = 2_000_000;

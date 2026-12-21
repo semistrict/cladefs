@@ -586,6 +586,15 @@ async fn run_pass(
             events_meta = Some(meta);
             continue;
         }
+        if bucket::probe(key) {
+            // Ephemeral conditional-write capability probe (`probe/<nonce>`, reaped by
+            // `bucket::reap_probes`), never storage-versioned.
+            verified_current.insert(meta.key, meta.version);
+            if first_round {
+                report.objects_current += 1;
+            }
+            continue;
+        }
         if let Some(uuid) = wal_loss::uuid_of(key) {
             simple_items
                 .push(SimpleMetaItem { key: meta.key, kind: SimpleMetaKind::WalLoss(uuid) });
