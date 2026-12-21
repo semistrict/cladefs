@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! The guest kernel's fs/dax copy-on-write series (patches 0018-0023) on XFS `dax=always`,
+//! The guest kernel's fs/dax copy-on-write series (patches 0018-0024) on XFS `dax=always`,
 //! `reflink=1`, over `/dev/vext0`, `F_DISK`: copy-on-write faults into 2 MiB DAX entries, the
 //! rollback of failed ones, and shared read faults that leave each other's mappings alone
 //! (TASK-152).
@@ -26,7 +26,8 @@
 //!    `--only-invrace` races pwrite(2) into a reflinked file with page faults on what it writes
 //!    (0023): neither pwrite's bytes nor a store beside them may be lost, nor the mapping stale.
 //!    The default run writes over live PMD mappings, past a mapped last block, from the file's
-//!    own mapping, and from a buffer that ends midway (0023, too).
+//!    own mapping, and from a buffer that ends midway (0023, too), and has writes, a truncate
+//!    and a store wait for a pin of a folio another process keeps mapping (0024).
 //! 2. `verify`: a second VM on the same cell mounts it and checks the kept files again, every
 //!    byte, from the host's copy: what a fault path dropped of `F_DISK`'s dirty tracking the
 //!    host never got, and this VM reads the old bytes.

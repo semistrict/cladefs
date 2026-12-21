@@ -57,8 +57,10 @@ Last, copy the rest of the page a short copy stops in from the source:
 iomap_end remaps that whole page, and showed what the new block held.
 
 A write whose own task pins the range, by vmsplice(2) of its mapping, waits
-until the pipe is drained or a signal comes.  An inode that never shared an
-extent takes none of this, only the test for it.
+until the pipe is drained or a signal interrupts it.  splice(2) of that very
+pipe into the range holds the pipe's lock meanwhile, so nothing can drain it:
+only a signal that doesn't restart the call ends that.  An inode that never
+shared an extent takes none of this, only the test for it.
 
 The alternative, to have the fault copy the write's data around its store
 instead of the old block's, can't work: the fault can't tell which bytes of

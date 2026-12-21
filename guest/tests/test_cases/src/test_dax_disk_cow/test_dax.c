@@ -3508,6 +3508,167 @@ static int run_cow_write2_pinned_test(const char *dir)
 	return case_result("cow_write2_pinned", failed);
 }
 
+/* What waits for a pinned folio in run_pinned_and_touched_test(). */
+enum pin_waiter {
+	WAIT_PWRITE,	/* pwrite(2) into the folio */
+	WAIT_PAST_EOF,	/* pwrite(2) past the end of the file, inside the folio */
+	WAIT_TRUNCATE,	/* ftruncate(2) to half the folio */
+	WAIT_STORE,	/* a write fault */
+};
+
+struct pin_waiter_ctx {
+	enum pin_waiter kind;
+	int fd;
+	volatile uint8_t *store;
+	uint8_t val;
+	int error;
+};
+
+static void *pin_waiter_thread(void *arg)
+{
+	struct pin_waiter_ctx *c = arg;
+	uint8_t buf[PAGE_SZ];
+
+	memset(buf, c->val, sizeof(buf));
+	switch (c->kind) {
+	case WAIT_PWRITE:
+		c->error = pwrite(c->fd, buf, sizeof(buf), 0) != (ssize_t)sizeof(buf);
+		break;
+	case WAIT_PAST_EOF:
+		c->error = pwrite(c->fd, buf, sizeof(buf), PMD_SZ) != (ssize_t)sizeof(buf);
+		break;
+	case WAIT_TRUNCATE:
+		c->error = ftruncate(c->fd, PMD_SZ / 2) != 0;
+		break;
+	case WAIT_STORE:
+		*c->store = c->val;
+		break;
+	}
+	return NULL;
+}
+
+/*
+ * What waits for a pinned folio must go on once the pin is gone, though
+ * another process keeps reading its own mapping of the folio.  A mapping holds
+ * a reference too, so that the last pin's put is not the folio's last, and
+ * wakes nobody: a waiter that only sleeps until the folio is free sleeps for as
+ * long as the other process runs, with the file's iolock held.
+ */
+static int run_pinned_and_touched_test(const char *dir, enum pin_waiter kind)
+{
+	static const char *const names[] = {
+		"pinned_touched_pwrite", "pinned_touched_past_eof",
+		"pinned_touched_truncate", "pinned_touched_store",
+	};
+	const char *name = names[kind];
+	char p1[256], p2[256];
+	snprintf(p1, sizeof(p1), "%s/%s_a", dir, name);
+	snprintf(p2, sizeof(p2), "%s/%s_b", dir, name);
+
+	const uint8_t salt = 0xb3, val = 0x6d;
+	const size_t eof = PMD_SZ - 100;
+	const size_t size = kind == WAIT_PAST_EOF ? eof : PMD_SZ;
+	int failed = 0;
+	int fd1 = create_file(p1, PMD_SZ, salt);
+	if (ftruncate(fd1, (off_t)size) || fsync(fd1)) {
+		perror(name);
+		exit(1);
+	}
+	int fd2 = clone_file(p2, fd1);
+
+	/* A process of its own: it can be killed while the waiter holds mmap_lock. */
+	pid_t toucher = fork();
+	if (toucher < 0) {
+		perror("fork");
+		exit(1);
+	}
+	if (toucher == 0) {
+		volatile uint8_t *v = mmap_pmd_aligned(fd1, PMD_SZ, PROT_READ);
+		for (;;)
+			(void)v[0];
+	}
+
+	volatile uint8_t *vm = mmap_pmd_aligned(fd1, PMD_SZ, PROT_READ);
+	volatile uint8_t *store = mmap(NULL, PAGE_SZ, PROT_READ | PROT_WRITE,
+				       MAP_SHARED, fd1, 0);
+	int pfd[2];
+	uint8_t page[PAGE_SZ];
+	if (store == MAP_FAILED || pipe(pfd) < 0) {
+		perror(name);
+		exit(1);
+	}
+	(void)vm[0];
+	struct iovec iov = { .iov_base = (void *)(vm + PAGE_SZ), .iov_len = PAGE_SZ };
+	if (vmsplice(pfd[1], &iov, 1, 0) != (ssize_t)PAGE_SZ) {
+		perror("vmsplice");
+		exit(1);
+	}
+
+	struct pin_waiter_ctx ctx = { .kind = kind, .fd = fd1, .store = store, .val = val };
+	const struct timespec pinned = { .tv_nsec = 100 * 1000000L };
+	struct timespec limit;
+	pthread_t th;
+	pthread_create(&th, NULL, pin_waiter_thread, &ctx);
+	nanosleep(&pinned, NULL);
+	if (pthread_tryjoin_np(th, NULL) == 0) {
+		printf("FAIL [%s]: didn't wait for the pin\n", name);
+		exit(1);
+	}
+	if (read(pfd[0], page, sizeof(page)) != (ssize_t)sizeof(page) ||
+	    page[0] != expected_byte(1, salt)) {
+		printf("FAIL [%s]: the pipe read 0x%02x\n", name, page[0]);
+		failed = 1;
+	}
+	clock_gettime(CLOCK_REALTIME, &limit);
+	limit.tv_sec += 5;
+	int stuck = pthread_timedjoin_np(th, NULL, &limit);
+	kill(toucher, SIGKILL);
+	waitpid(toucher, NULL, 0);
+	if (stuck) {
+		printf("FAIL [%s]: still waiting 5 s after the pin went\n", name);
+		failed = 1;
+		pthread_join(th, NULL);
+	}
+	if (ctx.error) {
+		printf("FAIL [%s]: the waiter's call failed\n", name);
+		failed = 1;
+	}
+	close(pfd[0]);
+	close(pfd[1]);
+	munmap((void *)store, PAGE_SZ);
+	munmap((void *)vm, PMD_SZ);
+	fsync(fd1);
+	if (kind == WAIT_PAST_EOF && (ftruncate(fd2, PMD_SZ) || fsync(fd2))) {
+		perror(name);
+		exit(1);
+	}
+	close(fd1);
+	close(fd2);
+
+	struct file_expect ex[2];
+	expect_init(&ex[0], name, p1,
+		    kind == WAIT_PAST_EOF ? PMD_SZ + PAGE_SZ :
+		    kind == WAIT_TRUNCATE ? PMD_SZ / 2 : PMD_SZ, salt);
+	expect_init(&ex[1], name, p2, PMD_SZ, salt);
+	switch (kind) {
+	case WAIT_PWRITE:
+		expect_write(&ex[0], 0, PAGE_SZ, val);
+		break;
+	case WAIT_PAST_EOF:
+		expect_write(&ex[0], eof, PMD_SZ - eof, 0);
+		expect_write(&ex[0], PMD_SZ, PAGE_SZ, val);
+		expect_write(&ex[1], eof, PMD_SZ - eof, 0);
+		break;
+	case WAIT_TRUNCATE:
+		break;
+	case WAIT_STORE:
+		expect_write(&ex[0], 0, 1, val);
+		break;
+	}
+	failed = settle_files(failed, 1, ex, 2);
+	return case_result(name, failed);
+}
+
 /*
  * Must run with /sys/fs/xfs/debug/always_cow=1: a store dirties a PMD entry,
  * and pwrite(2) into other pages of it takes the entry down before anything
@@ -3908,6 +4069,10 @@ int main(int argc, char **argv)
 		failures += run_cow_write2_short_copy_test(dir);
 		failures += run_cow_write2_mapped_source_test(dir);
 		failures += run_cow_write2_pinned_test(dir);
+		failures += run_pinned_and_touched_test(dir, WAIT_PWRITE);
+		failures += run_pinned_and_touched_test(dir, WAIT_PAST_EOF);
+		failures += run_pinned_and_touched_test(dir, WAIT_TRUNCATE);
+		failures += run_pinned_and_touched_test(dir, WAIT_STORE);
 		failures += run_cow_pmd_edge_offsets_and_hi_pmd_test(dir);
 		failures += run_cow_pmd_fatal_oom_rollback_test(dir);
 		failures += run_cow_pte_oom_stale_entry_test(dir);
