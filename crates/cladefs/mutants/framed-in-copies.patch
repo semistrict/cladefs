@@ -11,9 +11,9 @@
 # Killer: scripts/sandboxes.sh short
 --- a/crates/local_cell/src/cell/commit.rs
 +++ b/crates/local_cell/src/cell/commit.rs
-@@ -1081,10 +1081,6 @@ impl<D: Dir> LocalCell<D> {
+@@ -1061,10 +1061,6 @@ impl<D: Dir> LocalCell<D> {
              let packed = packer.push_with(buf, |first, parts, key| {
-                 crate::framing::pack_parts(first, parts, key, concurrent)
+                 crate::framing::pack_parts(host, first, parts, key, concurrent)
              });
 -            // As they are, where they are, as those before.
 -            if framed.is_none() && in_place && packer.stored_raw() {
@@ -24,11 +24,11 @@
                  // Its raw parts before are no parts of a cell at a version's, encrypted with
 --- a/crates/local_cell/src/segments.rs
 +++ b/crates/local_cell/src/segments.rs
-@@ -2201,6 +2201,7 @@ fn frame_segment<D: Dir>(
+@@ -2226,6 +2226,7 @@ fn frame_segment<D: Dir>(
      // cladefs: in a copy, its parts encrypted with AES-GCM (TASK-411.2, TASK-411.3).
      let mut packer = extent_frame::Packer::new(encrypting);
      let in_place_maybe = quiet && len > 0 && len.is_multiple_of(SECTOR);
 +    let in_place_maybe = false && in_place_maybe;
-     let mut parts = framing::read(&**raw, len, in_place_maybe, ahead)?;
+     let mut read_parts = framing::read(&**raw, len, in_place_maybe, ahead)?;
      // cladefs: in place at once if a look at its parts says compressing them saves too little,
      // compressing no more of them: compressing every part to tell was most of what framings took
