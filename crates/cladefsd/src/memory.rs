@@ -482,7 +482,15 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> u64 {
     if cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host) > room {
         cladefs_core::host_cell::evict_decoded_on(&daemon.host, room);
     }
-    (allowance.saturating_sub(disk_and_block) / SLAB * SLAB).max(SLAB)
+    // Deduct un-evictable non-slab cache holders (active F_DISK commits, BlockDevice buffers,
+    // pinned held-parts, versions, and any dirty-page overshoot past the page cache's dirty budget)
+    // from the slab allowance so total sustained caches remain within `allowance + dirty`.
+    let dirty_slack = (allowance / 5).max(8 << 20);
+    let pinned_non_slab = disk_and_block
+        .saturating_add(parts.bytes())
+        .saturating_add(daemon.versions.bytes(daemon))
+        .saturating_add(pages.usage().dirty.saturating_sub(dirty_slack));
+    (allowance.saturating_sub(pinned_non_slab) / SLAB * SLAB).max(SLAB)
 }
 
 fn weighted_tenants(daemon: &Daemon) -> Vec<(u64, u64)> {
