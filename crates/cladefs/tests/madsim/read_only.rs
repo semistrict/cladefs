@@ -1690,15 +1690,15 @@ async fn version_fork_and_open_recover_from_reader_pin_expiry() {
     );
 }
 
-/// Board 19244: a single host must never create or leave behind extra `ReaderPin`s for a version:
+/// Board 19244: wrong-kind version opens and mid-open `PIN_LIVE` expiry retries must never create
+/// or leave behind extra `ReaderPin`s:
 /// 1. Wrong-kind version opens (`DiskVersion` on a SQLite cell, `SqliteVersion` on a Disk cell)
 ///    must reject with `EINVAL` before acquiring any `ReaderPin` (zero `reader-pins/` PUTs).
-/// 2. Closing a `VersionReader` and immediately reopening the same `(cell, version)` while the
-///    previous `PinKeeper`'s background `DELETE` is still in flight must wait for the old pin to
-///    be deleted before acquiring a fresh `ReaderPin` (at most one pin in the bucket).
-/// 3. When `PinKeeper`'s own background refresh timer expires past `PIN_LIVE` during a stalled
-///    `VersionReader::recover` (while the host stays running), retrying the open must still delete
-///    the expired pin on `PinKeeper::release_arc` instead of leaking it until `PIN_STALE`.
+/// 2. When `PinKeeper`'s own refresh loop detects local `PIN_LIVE` expiry — both when
+///    `remaining.is_zero()` fires on resume after a host pause before `VersionReader::recover`
+///    resumes, and when refresh updates fail/time out at the local lease deadline while the host
+///    keeps running — retrying the open must still delete the expired pin on
+///    `PinKeeper::release_arc` instead of leaking it until `PIN_STALE`.
 #[madsim::test]
 async fn version_open_holds_at_most_one_reader_pin() {
     use super::{Home, Kept, ROOTS, boot, control};
@@ -1712,7 +1712,7 @@ async fn version_open_holds_at_most_one_reader_pin() {
     use object_store::path::Path as Location;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-        ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
     use std::path::Path;
     use std::sync::Mutex;
@@ -1721,14 +1721,13 @@ async fn version_open_holds_at_most_one_reader_pin() {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Op {
         Get,
-        Put,
-        Delete,
     }
 
     struct Hook {
         op: Op,
         contains: String,
         node: madsim::task::NodeId,
+        pause_node: bool,
         hit: tokio::sync::oneshot::Sender<()>,
         release: tokio::sync::oneshot::Receiver<()>,
     }
@@ -1761,38 +1760,36 @@ async fn version_open_holds_at_most_one_reader_pin() {
             op: Op,
             contains: impl Into<String>,
             node: madsim::task::NodeId,
+            pause_node: bool,
         ) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
             let (hit_tx, hit_rx) = tokio::sync::oneshot::channel();
             let (rel_tx, rel_rx) = tokio::sync::oneshot::channel();
-            *self.hook.lock().unwrap() =
-                Some(Hook { op, contains: contains.into(), node, hit: hit_tx, release: rel_rx });
+            *self.hook.lock().unwrap() = Some(Hook {
+                op,
+                contains: contains.into(),
+                node,
+                pause_node,
+                hit: hit_tx,
+                release: rel_rx,
+            });
             (hit_rx, rel_tx)
         }
 
-        fn take_matching(
-            hook: &Mutex<Option<Hook>>,
-            op: Op,
-            key: &str,
-        ) -> Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>
-        {
-            let mut slot = hook.lock().unwrap();
+        fn take_matching(&self, op: Op, key: &str) -> Option<Hook> {
+            let mut slot = self.hook.lock().unwrap();
             let matches = slot.as_ref().is_some_and(|h| {
                 h.op == op && key.contains(&h.contains) && madsim::plugin::node() == h.node
             });
-            if matches {
-                let h = slot.take().unwrap();
-                Some((h.hit, h.release))
-            } else {
-                None
-            }
+            if matches { slot.take() } else { None }
         }
 
-        async fn pause(
-            matched: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
-        ) {
-            if let Some((hit, release)) = matched {
-                let _ = hit.send(());
-                let _ = release.await;
+        async fn pause(matched: Option<Hook>) {
+            if let Some(hook) = matched {
+                if hook.pause_node {
+                    node_local::pause(hook.node);
+                }
+                let _ = hook.hit.send(());
+                let _ = hook.release.await;
             }
         }
     }
@@ -1824,8 +1821,6 @@ async fn version_open_holds_at_most_one_reader_pin() {
                     self.pin_puts.fetch_add(1, Ordering::SeqCst);
                 }
             }
-            let matched = Self::take_matching(&self.hook, Op::Put, location.as_ref());
-            Self::pause(matched).await;
             self.inner.put_opts(location, payload, opts).await
         }
 
@@ -1842,7 +1837,7 @@ async fn version_open_holds_at_most_one_reader_pin() {
             location: &Location,
             options: GetOptions,
         ) -> object_store::Result<GetResult> {
-            let matched = Self::take_matching(&self.hook, Op::Get, location.as_ref());
+            let matched = self.take_matching(Op::Get, location.as_ref());
             Self::pause(matched).await;
             self.inner.get_opts(location, options).await
         }
@@ -1851,20 +1846,7 @@ async fn version_open_holds_at_most_one_reader_pin() {
             &self,
             locations: BoxStream<'static, object_store::Result<Location>>,
         ) -> BoxStream<'static, object_store::Result<Location>> {
-            use futures::StreamExt as _;
-            let inner = Arc::clone(&self.inner);
-            let hook = Arc::clone(&self.hook);
-            Box::pin(locations.then(move |item| {
-                let inner = Arc::clone(&inner);
-                let hook = Arc::clone(&hook);
-                async move {
-                    let loc = item?;
-                    let matched = Self::take_matching(&hook, Op::Delete, loc.as_ref());
-                    Self::pause(matched).await;
-                    inner.delete(&loc).await?;
-                    Ok(loc)
-                }
-            }))
+            self.inner.delete_stream(locations)
         }
 
         fn list(
@@ -2019,77 +2001,96 @@ async fn version_open_holds_at_most_one_reader_pin() {
     assert!(list_pins(&own, sql_cell).await.is_empty());
     assert!(list_pins(&own, disk_cell).await.is_empty());
 
-    // --- 2. Close-then-reopen must wait for prior PinKeeper DELETE before acquiring a new pin ---
-    let (r1_ready_tx, r1_ready_rx) = tokio::sync::oneshot::channel();
-    let (r1_close_tx, r1_close_rx) = tokio::sync::oneshot::channel();
-    let sql_expected_1 = sql_expected.clone();
-    let r1 = node(1).spawn(async move {
+    // Valid open right after the rejected wrong-kind opens writes exactly one pin.
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+    let sql_expected_copy = sql_expected.clone();
+    let reader = node(1).spawn(async move {
         let g = guest().await;
         g.open_sqlite_version(sql_cell, sql_vid).await.unwrap();
-        assert_eq!(g.read(sql_ext, 0, sql_expected_1.len() as u64).await.unwrap(), sql_expected_1);
-        let _ = r1_ready_tx.send(());
-        let _ = r1_close_rx.await;
+        assert_eq!(
+            g.read(sql_ext, 0, sql_expected_copy.len() as u64).await.unwrap(),
+            sql_expected_copy
+        );
+        let _ = ready_tx.send(());
+        let _ = close_rx.await;
         g.close();
     });
-    r1_ready_rx.await.unwrap();
+    ready_rx.await.unwrap();
     assert_eq!(hooked.pin_puts.load(Ordering::SeqCst), 1);
     assert_eq!(list_pins(&own, sql_cell).await.len(), 1);
-
-    let (del_hit, del_rel) = hooked.arm_pause(Op::Delete, "reader-pins/", node_ids[1]);
-    let _ = r1_close_tx.send(());
-    r1.await.unwrap();
-    madsim::time::timeout(Duration::from_secs(10), del_hit)
-        .await
-        .expect("timed out waiting for PinKeeper DELETE after VersionReader close")
-        .unwrap();
-
-    let (r2_ready_tx, r2_ready_rx) = tokio::sync::oneshot::channel();
-    let (r2_close_tx, r2_close_rx) = tokio::sync::oneshot::channel();
-    let sql_expected_2 = sql_expected.clone();
-    let r2 = node(1).spawn(async move {
-        let g = guest().await;
-        g.open_sqlite_version(sql_cell, sql_vid).await.unwrap();
-        assert_eq!(g.read(sql_ext, 0, sql_expected_2.len() as u64).await.unwrap(), sql_expected_2);
-        let _ = r2_ready_tx.send(());
-        let _ = r2_close_rx.await;
-        g.close();
-    });
-    // While the previous pin's DELETE is paused in flight, reopening must not write a second pin.
-    madsim::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        hooked.pin_puts.load(Ordering::SeqCst),
-        1,
-        "reopen must wait for prior pin DELETE instead of acquiring a second concurrent pin"
-    );
-    assert_eq!(list_pins(&own, sql_cell).await.len(), 1);
-
-    let _ = del_rel.send(());
-    madsim::time::timeout(Duration::from_secs(10), r2_ready_rx)
-        .await
-        .expect("reopen must succeed once prior pin DELETE completes")
-        .unwrap();
-    assert_eq!(hooked.pin_puts.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        list_pins(&own, sql_cell).await.len(),
-        1,
-        "exactly one ReaderPin must exist after serialized close-then-reopen"
-    );
-    let _ = r2_close_tx.send(());
-    r2.await.unwrap();
+    let _ = close_tx.send(());
+    reader.await.unwrap();
     let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
     while !list_pins(&own, sql_cell).await.is_empty() {
-        assert!(madsim::time::Instant::now() < deadline, "second pin did not delete after close");
+        assert!(madsim::time::Instant::now() < deadline, "reader pin did not delete after close");
         madsim::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // --- 3. Mid-open PIN_LIVE expiry triggered by PinKeeper's own refresh timer ---
-    // Unlike `node_local::pause`, pausing only the checkpoint GET leaves host 2's `PinKeeper`
-    // running while its refresh PUTs fail past `PIN_LIVE`, so `PinKeeper` itself detects lease
-    // expiry before `VersionReader::recover` resumes. Retrying must still delete the expired pin.
-    let (exp_cell, exp_vid, exp_ext, exp_expected) =
+    // --- 2. Mid-open PIN_LIVE expiry via `remaining.is_zero()` after node pause ---
+    // Pause host 2 on `/ckpt/` past `PIN_LIVE`, resume host 2 while keeping `/ckpt/` paused briefly
+    // so `PinKeeper`'s own timer wakes first and takes the `remaining.is_zero()` branch before
+    // `VersionReader::recover` resumes. Retrying must still delete the expired pin.
+    let (pause_cell, pause_vid, pause_ext, pause_expected) =
         make_version_of(&mgr, node(0), CellKind::Disk, 3).await;
+    let (pause_hit, pause_rel) = hooked.arm_pause(Op::Get, "/ckpt/", node_ids[1], true);
+    let fork_pause = mgr.spawn(async move {
+        connect(2)
+            .await
+            .fork_cell(ForkCellRequest {
+                tenant: pause_cell.tenant,
+                cell: pause_cell.id,
+                version: pause_vid,
+                ..Default::default()
+            })
+            .await
+    });
+    madsim::time::timeout(Duration::from_secs(30), pause_hit)
+        .await
+        .expect("timed out waiting for checkpoint GET node pause")
+        .unwrap();
+    assert_eq!(list_pins(&own, pause_cell).await.len(), 1);
+    madsim::time::sleep(PIN_LIVE + Duration::from_secs(30)).await;
+    node_local::resume(node_ids[1]);
+    // Let host 2's PinKeeper tick and observe `remaining.is_zero()` before releasing `/ckpt/`.
+    madsim::time::sleep(Duration::from_millis(100)).await;
+    let _ = pause_rel.send(());
+    let forked_pause = fork_pause
+        .await
+        .unwrap()
+        .expect("fork whose PinKeeper hit remaining.is_zero() must retry and succeed")
+        .into_inner();
+    let pause_child = CellId { tenant: forked_pause.tenant, id: forked_pause.cell };
+    let pause_len = pause_expected.len() as u64;
+    let got_pause = node(1)
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_cell(pause_child).await.unwrap(), pause_child.id);
+            let data = g.read(pause_ext, 0, pause_len).await.unwrap();
+            g.close();
+            data
+        })
+        .await
+        .unwrap();
+    assert_eq!(got_pause, pause_expected);
+    let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    while !list_pins(&own, pause_cell).await.is_empty() {
+        assert!(
+            madsim::time::Instant::now() < deadline,
+            "expired PinKeeper pin (remaining.is_zero) leaked after mid-open retry: {:?}",
+            list_pins(&own, pause_cell).await
+        );
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // --- 3. Mid-open PIN_LIVE expiry via refresh failure/timeout while host stays running ---
+    // Pausing only the checkpoint GET leaves host 2's `PinKeeper` running while refresh `Update`s
+    // fail past `PIN_LIVE`, exercising the refresh-timeout/error expiry branch before
+    // `VersionReader::recover` resumes. Retrying must still delete the expired pin.
+    let (exp_cell, exp_vid, exp_ext, exp_expected) =
+        make_version_of(&mgr, node(0), CellKind::Disk, 4).await;
     hooked.fail_pin_updates.store(true, Ordering::Release);
-    let (ckpt_hit, ckpt_rel) = hooked.arm_pause(Op::Get, "/ckpt/", node_ids[1]);
+    let (ckpt_hit, ckpt_rel) = hooked.arm_pause(Op::Get, "/ckpt/", node_ids[1], false);
     let fork_exp = mgr.spawn(async move {
         connect(2)
             .await

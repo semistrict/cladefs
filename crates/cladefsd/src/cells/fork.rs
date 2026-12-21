@@ -134,6 +134,7 @@ pub(crate) async fn upload_pending(
     Ok(())
 }
 
+#[cfg(any(test, madsim))]
 pub(crate) async fn pin_version(
     daemon: &Arc<Daemon>,
     key: (CellId, u64),

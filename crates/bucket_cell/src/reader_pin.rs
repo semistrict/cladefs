@@ -453,12 +453,6 @@ impl PinKeeper {
         &self.status
     }
 
-    /// Completion signal of this keeper's background release task (`true` once the pin object has
-    /// been deleted or confirmed reaped). Cloning this receiver does not keep the pin alive.
-    pub fn done(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.done.clone()
-    }
-
     /// Stops refreshing and waits for the background task to delete the pin object (bounded by
     /// [`PIN_RELEASE_TIMEOUT`]).
     pub async fn close(self) {
