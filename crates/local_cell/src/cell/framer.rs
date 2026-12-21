@@ -194,7 +194,7 @@ impl<D: Dir> Framer<D> {
         let (seen, data) = framing::look_ahead(raw, part, look)?;
         let held = data.map(|data| {
             let (held, pending) = self.held.pend();
-            framing::pack_ahead(part, data, pending);
+            framing::pack_ahead(self.dir.host().map(Arc::as_ref), part, data, pending);
             held
         });
         Ok((seen, held))

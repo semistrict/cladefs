@@ -1057,8 +1057,9 @@ impl<D: Dir> LocalCell<D> {
             }
             let end = packer.end();
             let concurrent = self.dir.concurrent();
+            let host = self.dir.host().map(Arc::as_ref);
             let packed = packer.push_with(buf, |first, parts, key| {
-                crate::framing::pack_parts(first, parts, key, concurrent)
+                crate::framing::pack_parts(host, first, parts, key, concurrent)
             });
             // As they are, where they are, as those before.
             if framed.is_none() && in_place && packer.stored_raw() {
@@ -1172,8 +1173,9 @@ impl<D: Dir> LocalCell<D> {
                 read(at, buf)?;
                 let end = packer.end();
                 let concurrent = self.dir.concurrent();
+                let host = self.dir.host().map(Arc::as_ref);
                 let packed = packer.push_with(buf, |first, parts, key| {
-                    crate::framing::pack_parts(first, parts, key, concurrent)
+                    crate::framing::pack_parts(host, first, parts, key, concurrent)
                 });
                 file.write_at(&packed, end)?;
                 written::wrote(written::Kind::Own, packed.len());
