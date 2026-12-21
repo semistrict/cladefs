@@ -283,6 +283,20 @@ impl Tree {
     /// `rebuilt` during a large cold discard's `scan_liveness`, board 18707) never evicts all
     /// non-`keep` internal and leaf nodes to zero on every lookup batch.
     pub(super) fn trim_keeping(&mut self, keep: &BTreeSet<Place>) {
+        self.trim_keeping_with(keep, None);
+    }
+
+    pub(super) fn trim_collecting(&mut self, evicted: &mut Vec<Arc<Node>>) {
+        if self.nodes.len() > self.max_nodes {
+            self.trim_keeping_with(&BTreeSet::new(), Some(evicted));
+        }
+    }
+
+    fn trim_keeping_with(
+        &mut self,
+        keep: &BTreeSet<Place>,
+        mut evicted: Option<&mut Vec<Arc<Node>>>,
+    ) {
         let kept_in_cache = if keep.is_empty() {
             0
         } else {
@@ -320,7 +334,11 @@ impl Tree {
         }
         for (_, _, place) in evictable {
             if let Some((_, old)) = self.nodes.remove(&place) {
-                self.recycle(old);
+                if let Some(out) = evicted.as_deref_mut() {
+                    out.push(old);
+                } else {
+                    self.recycle(old);
+                }
             }
         }
     }
@@ -328,6 +346,67 @@ impl Tree {
     pub(super) fn trim(&mut self) {
         if self.nodes.len() > self.max_nodes {
             self.trim_keeping(&BTreeSet::new());
+        }
+    }
+
+    /// Resolves `chunks` from cached nodes + `journal` overlay without I/O, touching LRU recency.
+    pub(super) fn try_runs_cached(
+        &mut self,
+        journal: &BTreeMap<u64, Ref>,
+        chunks: Range<u64>,
+    ) -> Option<Extents> {
+        let committed = self.counts[0];
+        let known = chunks.start.min(committed)..chunks.end.min(committed);
+        if !known.is_empty() && !journal_covers(journal, &known) {
+            let nodes = self.leaves(&known);
+            let now = self.next_tick();
+            for index in nodes {
+                let mut place = (1, index);
+                while place.0 >= 1 && self.has(place) {
+                    let (used, _) = self.nodes.get_mut(&place)?;
+                    if *used == now {
+                        break;
+                    }
+                    *used = now;
+                    place = self.parent(place);
+                }
+            }
+        }
+        Some(runs_from_tree(self, journal, chunks))
+    }
+
+    /// Snapshots this tree's root, `journal` overlay, and cached nodes along the paths to `chunks`
+    /// (zero-copy via `Arc<Node>`) for unlocked node loading.
+    pub(super) fn snapshot_for(
+        &self,
+        journal: &Arc<BTreeMap<u64, Ref>>,
+        chunks: Range<u64>,
+        epoch: u64,
+    ) -> TreeSnapshot {
+        let committed = self.counts[0];
+        let known = chunks.start.min(committed)..chunks.end.min(committed);
+        let mut nodes = HashMap::new();
+        let mut preloaded = BTreeSet::new();
+        if !known.is_empty() {
+            let leaves = self.leaves(&known);
+            for index in leaves {
+                let mut place = (1, index);
+                while place.0 >= 1 && self.has(place) {
+                    if !preloaded.contains(&place)
+                        && let Some((_, node)) = self.nodes.get(&place)
+                    {
+                        nodes.insert(place, (0, Arc::clone(node)));
+                        preloaded.insert(place);
+                    }
+                    place = self.parent(place);
+                }
+            }
+        }
+        TreeSnapshot {
+            tree: self.detached(nodes, usize::MAX),
+            journal: Arc::clone(journal),
+            preloaded,
+            epoch,
         }
     }
 
@@ -814,52 +893,11 @@ impl CommittedTree {
     }
 
     pub(crate) fn try_runs_cached(&mut self, chunks: Range<u64>) -> Option<Extents> {
-        let committed = self.tree.counts[0];
-        let known = chunks.start.min(committed)..chunks.end.min(committed);
-        if !known.is_empty() && !journal_covers(&self.journal, &known) {
-            let nodes = self.tree.leaves(&known);
-            let now = self.tree.next_tick();
-            for index in nodes {
-                let mut place = (1, index);
-                while place.0 >= 1 && self.tree.has(place) {
-                    let (used, _) = self.tree.nodes.get_mut(&place)?;
-                    if *used == now {
-                        break;
-                    }
-                    *used = now;
-                    place = self.tree.parent(place);
-                }
-            }
-        }
-        Some(runs_from_tree(&self.tree, &self.journal, chunks))
+        self.tree.try_runs_cached(&self.journal, chunks)
     }
 
     pub(crate) fn snapshot_tree_for(&self, chunks: Range<u64>, epoch: u64) -> TreeSnapshot {
-        let committed = self.tree.counts[0];
-        let known = chunks.start.min(committed)..chunks.end.min(committed);
-        let mut nodes = HashMap::new();
-        let mut preloaded = BTreeSet::new();
-        if !known.is_empty() {
-            let leaves = self.tree.leaves(&known);
-            for index in leaves {
-                let mut place = (1, index);
-                while place.0 >= 1 && self.tree.has(place) {
-                    if !preloaded.contains(&place)
-                        && let Some((_, node)) = self.tree.nodes.get(&place)
-                    {
-                        nodes.insert(place, (0, Arc::clone(node)));
-                        preloaded.insert(place);
-                    }
-                    place = self.tree.parent(place);
-                }
-            }
-        }
-        TreeSnapshot {
-            tree: self.tree.detached(nodes, usize::MAX),
-            journal: Arc::clone(&self.journal),
-            preloaded,
-            epoch,
-        }
+        self.tree.snapshot_for(&self.journal, chunks, epoch)
     }
 
     pub(crate) fn snapshot_tree_root(&self, epoch: u64) -> TreeSnapshot {
@@ -902,49 +940,68 @@ impl CommittedTree {
         self.journal = overlay;
     }
 
+    /// Applies `delta` from `Pages::apply` onto the committed view, absorbs any newly loaded nodes
+    /// from `pages.tree` so both stay bounded by a single `max_nodes` budget (sharing identical
+    /// `Arc<Node>` entries), and returns replaced/evicted nodes so the caller can recycle their
+    /// 4 KiB buffers back into `pages.tree.node_pool` once the committed lock is released.
     pub(crate) fn apply_tree_delta(
         &mut self,
-        top: Option<Ref>,
-        counts: &[u64],
+        pages: &mut Pages,
         delta: &TreeDelta,
-        overlay: Arc<BTreeMap<u64, Ref>>,
-    ) {
+    ) -> RetiredNodes {
+        let counts = &pages.tree.counts;
         let n = counts[0];
         let old_n = self.tree.counts[0];
         let height = counts.len() as u32 - 1;
         let now = self.tree.next_tick();
+        let mut retired = Vec::with_capacity(delta.0.len());
         if height < self.tree.height() || n < old_n {
-            self.tree.nodes.retain(|(level, index), _| {
-                *level <= height && *index < counts.get(*level as usize).copied().unwrap_or(0)
+            self.tree.nodes.retain(|(level, index), (_, node)| {
+                let keep =
+                    *level <= height && *index < counts.get(*level as usize).copied().unwrap_or(0);
+                if !keep {
+                    retired.push(Arc::clone(node));
+                }
+                keep
             });
         }
         for (place, node) in &delta.0 {
-            match node {
-                Some(node) => {
-                    self.tree.nodes.insert(*place, (now, Arc::clone(node)));
-                }
-                None => {
-                    self.tree.nodes.remove(place);
-                }
+            let old = match node {
+                Some(node) => self.tree.nodes.insert(*place, (now, Arc::clone(node))),
+                None => self.tree.nodes.remove(place),
+            };
+            if let Some((_, old)) = old {
+                retired.push(old);
             }
         }
-        self.tree.top = top;
-        self.tree.counts.clear();
-        self.tree.counts.extend_from_slice(counts);
-        self.tree.trim();
-        self.journal = overlay;
+        self.tree.top = pages.tree.top;
+        self.tree.counts.clone_from(counts);
+        for (&place, (_, node)) in &pages.tree.nodes {
+            if self.tree.has(place) && !self.tree.nodes.contains_key(&place) {
+                self.tree.nodes.insert(place, (now, Arc::clone(node)));
+            }
+        }
+        self.tree.trim_collecting(&mut retired);
+        pages.tree.nodes.retain(|place, _| self.tree.nodes.contains_key(place));
+        self.journal = Arc::clone(&pages.journal.overlay);
+        RetiredNodes(retired)
     }
 
-    pub(crate) fn replace_from_pages(&mut self, pages: &Pages) {
+    /// Replaces the committed view from `pages` (when sealing a `stage()` batch), keeping both
+    /// caches unified under one `max_nodes` budget and returning replaced nodes for recycling.
+    pub(crate) fn replace_from_pages(&mut self, pages: &mut Pages) -> RetiredNodes {
+        let mut retired: Vec<Arc<Node>> =
+            self.tree.nodes.drain().map(|(_, (_, node))| node).collect();
         self.tree.top = pages.tree.top;
         self.tree.counts.clone_from(&pages.tree.counts);
-        self.tree.nodes.clear();
         let now = self.tree.next_tick();
         for (&place, (_, node)) in &pages.tree.nodes {
             self.tree.nodes.insert(place, (now, Arc::clone(node)));
         }
-        self.tree.trim();
+        self.tree.trim_collecting(&mut retired);
+        pages.tree.nodes.retain(|place, _| self.tree.nodes.contains_key(place));
         self.journal = Arc::clone(&pages.journal.overlay);
+        RetiredNodes(retired)
     }
 
     /// Seeds `pages.tree` with any newly warmed `Arc<Node>`s cached by unlocked readers when both
@@ -966,6 +1023,10 @@ impl CommittedTree {
         }
     }
 }
+
+/// Opaque batch of replaced/evicted committed-view nodes handed back to [`Pages::recycle_nodes`]
+/// so the final unique `Arc<Node>` owner can return its 4 KiB buffer to `Tree::node_pool`.
+pub(crate) struct RetiredNodes(pub(super) Vec<Arc<Node>>);
 
 impl TreeSnapshot {
     pub(super) fn into_loaded(self) -> LoadedNodes {

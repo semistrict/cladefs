@@ -369,8 +369,10 @@ impl Pages {
         let overflow_sparse =
             if sparse.len() > SPARSE_KEPT { sparse.split_off(SPARSE_KEPT) } else { Vec::new() };
         // Verify decoded journal extents are disjoint from `scratch.touched`, `tree.top`,
-        // `sparse`, and resident radix-tree nodes before marking them dead (same-cell tree
-        // aliasing is already refused at decode via monotonic sequence ordering against `tree.top`).
+        // `sparse`, and resident radix-tree nodes before retiring them. Same-cell tree aliasing is
+        // refused at decode via monotonic sequence ordering against `tree.top`; cross-cell
+        // unverified entries are omitted from `dead` so a crafted root naming an ancestor extent in
+        // a cold leaf can never free live radix-tree storage.
         if !self.journal.entries.is_empty() {
             self.check_unverified_journal_resident(self.journal.entries.iter().map(|e| e.extent))?;
             for entry in &self.journal.entries {
@@ -401,7 +403,9 @@ impl Pages {
                     "corrupt root: delta-journal extent {:?} aliases tree.sparse",
                     entry.extent
                 );
-                dead.push(entry.extent);
+                if !self.is_unverified_cross_cell_journal(entry.extent) {
+                    dead.push(entry.extent);
+                }
             }
         }
         Ok(Classified { dead, sparse, overflow_sparse, live_updates })

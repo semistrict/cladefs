@@ -1866,6 +1866,16 @@ impl BlockDevice {
         stats
     }
 
+    /// Non-blocking variant of [`BlockDevice::flush_stats`]: returns `None` if `self.inner` is
+    /// currently held by another thread (e.g. an active flush on a shared `BlockDevice`), avoiding
+    /// blocking `Drop` paths solely to log telemetry.
+    pub fn try_flush_stats(&self) -> Option<FlushStats> {
+        let mut stats = self.inner.try_lock()?.flush_stats;
+        let async_free_ns = self.reclaim().async_free_ns;
+        stats.free_ns = stats.free_ns.saturating_add(async_free_ns);
+        Some(stats)
+    }
+
     /// Sets the sparse-extent compaction denominator: an extent is scheduled for compaction on the
     /// next commit when `live * denom < blocks` (default 2 = < 50% live; F_DISK raises this to 8 =
     /// < 12.5% live to cut compaction read-back churn, board 15418).
@@ -2048,7 +2058,9 @@ impl BlockDevice {
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
             inner.pages.set_memory_tracker(inner.memory.clone());
-            let _committed = self.committed();
+            let committed = self.committed();
+            committed.tree.seed_into_pages(&mut inner.pages);
+            inner.synced_merge_gen = committed.tree.merge_gen();
             self.tree_epoch.fetch_add(1, Ordering::Release);
         } else if inner.pages.changed() {
             let base_root = inner.pages.root();
@@ -2058,7 +2070,9 @@ impl BlockDevice {
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
             inner.pages.set_memory_tracker(inner.memory.clone());
-            let _committed = self.committed();
+            let committed = self.committed();
+            committed.tree.seed_into_pages(&mut inner.pages);
+            inner.synced_merge_gen = committed.tree.merge_gen();
             self.tree_epoch.fetch_add(1, Ordering::Release);
         }
         Ok(())
@@ -2265,30 +2279,31 @@ impl BlockDevice {
             if changed || !inner.pages.journal_entries().is_empty() {
                 let t_apply = crate::Timer::start();
                 let delta = inner.pages.apply(plan);
-                {
+                let retired = {
                     let mut committed = self.committed();
-                    if staged.is_some() {
-                        committed.tree.replace_from_pages(&inner.pages);
+                    let retired = if staged.is_some() {
+                        committed.tree.replace_from_pages(&mut inner.pages)
                     } else {
-                        committed.tree.apply_tree_delta(
-                            inner.pages.tree_top(),
-                            inner.pages.tree_counts(),
-                            &delta,
-                            inner.pages.journal_overlay(),
-                        );
-                    }
+                        committed.tree.apply_tree_delta(&mut inner.pages, &delta)
+                    };
                     inner.synced_merge_gen = committed.tree.merge_gen();
                     self.tree_epoch.fetch_add(1, Ordering::Release);
-                }
+                    retired
+                };
+                inner.pages.recycle_nodes(retired);
                 inner.flush_stats.apply_ns += t_apply.elapsed_ns();
             } else if staged.is_some() {
                 // `committed` just transitioned from the pre-stage tree to the newly sealed
                 // `inner.pages`; update `committed` and bump `tree_epoch` before exposing dying
                 // extents to reclamation.
-                let mut committed = self.committed();
-                committed.tree.replace_from_pages(&inner.pages);
-                inner.synced_merge_gen = committed.tree.merge_gen();
-                self.tree_epoch.fetch_add(1, Ordering::Release);
+                let retired = {
+                    let mut committed = self.committed();
+                    let retired = committed.tree.replace_from_pages(&mut inner.pages);
+                    inner.synced_merge_gen = committed.tree.merge_gen();
+                    self.tree_epoch.fetch_add(1, Ordering::Release);
+                    retired
+                };
+                inner.pages.recycle_nodes(retired);
             }
             self.install_pending_dying(inner, pending);
         }
@@ -3044,9 +3059,39 @@ mod tests {
         assert_eq!(hot_runs, warm_runs);
 
         // 2. Cold `runs_async_pinned` on uncached leaf 0 must also complete immediately without
-        // blocking behind `flush()`.
-        let (cold_runs, cold_epoch, cold_lease) =
-            block_on(bd.runs_async_pinned(0, BS as u64)).unwrap();
+        // blocking behind `flush()`. Run on a helper thread with a bounded timeout so any
+        // regression fails cleanly instead of hanging until test timeout.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bd_cold = Arc::clone(&bd);
+        let cold_handle = std::thread::spawn(move || {
+            let res = block_on(bd_cold.runs_async_pinned(0, BS as u64));
+            let _ = tx.send(res);
+        });
+        let cold_res = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let (cold_runs, cold_epoch, cold_lease) = match cold_res {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(err)) => {
+                let (lock, cv) = &*stall_state;
+                let mut guard = lock.lock().unwrap();
+                guard.1 = true;
+                cv.notify_all();
+                drop(guard);
+                let _ = flush_handle.join();
+                let _ = cold_handle.join();
+                panic!("runs_async_pinned failed during cold flush: {err:#}");
+            }
+            Err(timeout) => {
+                let (lock, cv) = &*stall_state;
+                let mut guard = lock.lock().unwrap();
+                guard.1 = true;
+                cv.notify_all();
+                drop(guard);
+                let _ = flush_handle.join();
+                let _ = cold_handle.join();
+                panic!("runs_async_pinned blocked during cold flush: {timeout}");
+            }
+        };
+        cold_handle.join().unwrap();
         assert_eq!(cold_epoch, epoch_before);
         assert_eq!(cold_runs.len(), 1);
         assert_eq!(bd.tree_epoch(), epoch_before);
@@ -3085,5 +3130,94 @@ mod tests {
         let mut verify = vec![0u8; 20 * BS];
         assert_eq!(bd.read(0, &mut verify).unwrap(), verify.len());
         assert!(verify.iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn cross_cell_aliased_journal_extent_is_never_freed() {
+        const BS: usize = 4096;
+        const FANOUT: usize = 170;
+        const COLD_CHUNK: u64 = FANOUT as u64; // leaf 1, distinct from chunk 0 (leaf 0)
+        let options = Options { max_extent_blocks: 64 };
+
+        // Step 1: Build a 2-level tree in cell 1 (`COLD_CHUNK` in leaf 1, chunk 0 in leaf 0).
+        let dev1 = FakeDevice::new(1 << 16, BS as u32);
+        let bd1 = BlockDevice::open(DeviceHolder::new(dev1), options).unwrap();
+        let leaf0_orig = vec![0x11u8; 20 * BS];
+        let cold_orig = vec![0x77u8; BS];
+        bd1.write(0, &leaf0_orig).unwrap();
+        bd1.flush().unwrap();
+        bd1.write(COLD_CHUNK * BS as u64, &cold_orig).unwrap();
+        bd1.flush().unwrap();
+        // Force a checkpoint so `COLD_CHUNK` lives in a radix-tree leaf in cell 1.
+        bd1.write(BS as u64, &vec![0x12u8; 20 * BS]).unwrap();
+        bd1.flush().unwrap();
+
+        // Find the cell-1 extent backing `COLD_CHUNK`.
+        let runs = bd1.runs(COLD_CHUNK * BS as u64, BS as u64).unwrap();
+        let Some((_, Some(crate::window::Contents::Extent { extent: cold_ext, .. }))) =
+            runs.first()
+        else {
+            panic!("expected extent for cold leaf chunk, got {runs:?}");
+        };
+        let cold_ext = *cold_ext;
+
+        // Step 2: Fork into cell 2 and update leaf 0 so `tree.top` lives in cell 2 while leaf 1
+        // still points to ancestor `cold_ext` in cell 1.
+        let dev2 = bd1.device().fork(2).unwrap();
+        drop(bd1);
+        let next2 = dev2.take_when_dropped();
+        let bd2 = BlockDevice::open(dev2, options).unwrap();
+        bd2.write(0, &vec![0x22u8; 20 * BS]).unwrap();
+        bd2.flush().unwrap();
+        drop(bd2);
+        let dev = block_on(next2);
+
+        // Craft a corrupt v3 root whose `tree.top` is in cell 2 while `journal` aliases `cold_ext`
+        // (cell 1 != cell 2) on chunk 0. Test both journal overwrite cancellation AND checkpoint!
+        let mut crafted = Root::decode(&block_on(dev.root()).unwrap()).unwrap().unwrap();
+        assert_eq!(crafted.tree.top.unwrap().extent.cell, 2);
+        assert_ne!(cold_ext.cell, 2);
+        crafted.journal = vec![JournalEntry {
+            extent: cold_ext,
+            runs: vec![format::JournalRun { chunk_start: 0, blocks: 1 }],
+        }];
+        let crafted_bytes = crafted.encode_checked().unwrap();
+
+        // Subtest A: Overwriting chunk 0 cancels the aliased cross-cell journal entry in
+        // `plan_journal` without queuing `cold_ext` in `dying` or freeing it on `close()`.
+        block_on(dev.commit_root(&crafted_bytes)).unwrap();
+        let next3 = dev.take_when_dropped();
+        let bd = BlockDevice::open(dev, options).unwrap();
+        bd.write(0, &vec![0xAAu8; BS]).unwrap();
+        bd.flush().unwrap();
+        bd.close().unwrap();
+        drop(bd);
+        let dev = block_on(next3);
+        dev.reopen(false);
+        {
+            let mut check_cold = block_on(dev.allocate_buffer(BS));
+            block_on(dev.read(cold_ext, 0, check_cold.as_mut()))
+                .expect("journal overwrite cancellation must never free aliased cross-cell extent");
+        }
+
+        // Subtest B: Checkpointing the aliased cross-cell journal entry in `Pages::plan` /
+        // `classify` also must never queue `cold_ext` in `dying` or free it on `close()`, and cold
+        // leaf reads after reopen must stay intact.
+        block_on(dev.commit_root(&crafted_bytes)).unwrap();
+        let next4 = dev.take_when_dropped();
+        let bd = BlockDevice::open(dev, options).unwrap();
+        bd.write(0, &vec![0xBBu8; 20 * BS]).unwrap();
+        bd.flush().unwrap();
+        bd.close().unwrap();
+        drop(bd);
+        let dev = block_on(next4);
+        dev.reopen(false);
+        let bd = BlockDevice::open(dev, options).unwrap();
+        let mut got_cold = vec![0u8; BS];
+        assert_eq!(bd.read(COLD_CHUNK * BS as u64, &mut got_cold).unwrap(), BS);
+        assert_eq!(
+            got_cold, cold_orig,
+            "cold leaf data must survive cross-cell journal retirement"
+        );
     }
 }

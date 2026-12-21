@@ -176,11 +176,21 @@ pub(super) fn overlay_populated(
 }
 
 impl Pages {
+    /// Whether `extent` is an unverified decoded journal entry from a different cell than
+    /// `tree.top`: decode-time sequence ordering (`extent.sequence > top.sequence`) only proves
+    /// disjointness for `tree.top`'s cell, so cross-cell decoded entries are never freed on
+    /// retirement/cancellation (dropped from `Root::journal` instead) to prevent a crafted root
+    /// from freeing a live extent referenced by a cold ancestor leaf without walking `0..u64::MAX`.
+    pub(super) fn is_unverified_cross_cell_journal(&self, extent: ExtentId) -> bool {
+        self.unverified_journal.contains(&extent)
+            && self.tree.top.is_some_and(|top| top.extent.cell != extent.cell)
+    }
+
     /// Checks in O(resident nodes) with zero device I/O that none of `extents` (decoded from an
     /// untrusted on-disk `Root::journal`) aliases `tree.top`, `sparse`, or any already-resident
-    /// radix-tree node. Same-cell radix-tree aliasing is already rejected at decode time via
-    /// monotonic sequence ordering against `tree.top`, avoiding a full `0..u64::MAX` cold tree
-    /// scan on every reopen or fork.
+    /// radix-tree node. Same-cell radix-tree aliasing is rejected at decode time via monotonic
+    /// sequence ordering against `tree.top`; cross-cell unverified entries are additionally never
+    /// passed to `free_extents` (see [`Self::is_unverified_cross_cell_journal`]).
     pub(super) fn check_unverified_journal_resident(
         &self,
         extents: impl IntoIterator<Item = ExtentId>,
@@ -297,6 +307,7 @@ impl Pages {
         } else {
             let mut cancelled_mask = 0u64;
             let mut kept_entries = 0usize;
+            let mut cancelled_extents = Vec::new();
             let mut dead = Vec::new();
             let mut next_blocks: u32 = n as u32;
             let mut next_bytes: usize = 4 + candidate_entry_bytes;
@@ -304,7 +315,13 @@ impl Pages {
                 let dec = decrements[idx];
                 if self.journal.live[idx] == dec {
                     cancelled_mask |= 1u64 << idx;
-                    dead.push(entry.extent);
+                    cancelled_extents.push(entry.extent);
+                    // Unverified cross-cell decoded entries are dropped from `Root::journal`
+                    // without freeing them, so a crafted root naming an ancestor extent in a cold
+                    // leaf cannot cause data loss.
+                    if !self.is_unverified_cross_cell_journal(entry.extent) {
+                        dead.push(entry.extent);
+                    }
                 } else {
                     kept_entries += 1;
                     next_blocks += entry.total_blocks();
@@ -318,7 +335,7 @@ impl Pages {
                 return Ok(None);
             }
             if !self.unverified_journal.is_empty() {
-                self.check_unverified_journal_resident(dead.iter().copied())?;
+                self.check_unverified_journal_resident(cancelled_extents)?;
             }
             (cancelled_mask, dead)
         };
@@ -404,6 +421,10 @@ impl Pages {
             self.journal_owned.insert(extent);
         }
         self.journal.append(entry, cancelled_mask);
+        if cancelled_mask != 0 && !self.unverified_journal.is_empty() {
+            self.unverified_journal
+                .retain(|ext| self.journal.entries.iter().any(|e| e.extent == *ext));
+        }
 
         let bs = self.tree.block_size;
         let dirty = std::mem::take(&mut self.dirty);
