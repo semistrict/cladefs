@@ -17,10 +17,41 @@ use fuser::{
     LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
     ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, SessionACL, WriteFlags,
 };
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+/// Linux `prctl(2)` option marking a thread as a block/filesystem I/O flusher (`PF_MEMALLOC_NOFS |
+/// PF_LOCAL_THROTTLE`), preventing kernel direct reclaim on FUSE worker threads from recursing
+/// back into a loop-mounted filesystem backed by this FUSE mount.
+const PR_SET_IO_FLUSHER: libc::c_int = 57;
+
+/// Marks the calling FUSE worker thread as an I/O flusher once per thread.
+fn ensure_io_flusher() {
+    thread_local! {
+        // Per thread, outside the simulation: records whether this Linux OS FUSE worker thread
+        // has already invoked prctl(PR_SET_IO_FLUSHER, 1).
+        static IO_FLUSHER_SET: Cell<bool> = const { Cell::new(false) };
+    }
+    IO_FLUSHER_SET.with(|done| {
+        if done.replace(true) {
+            return;
+        }
+        // SAFETY: `PR_SET_IO_FLUSHER` takes only integer arguments and configures the calling
+        // thread's memory-reclaim flags.
+        let rc = unsafe { libc::prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            // Unprivileged fusermount3 mounts lack CAP_SYS_RESOURCE (`EPERM`), and older kernels
+            // (< 5.6) return `EINVAL`.
+            if !matches!(err.raw_os_error(), Some(libc::EPERM | libc::EINVAL)) {
+                log::warn!("cladefsd: FUSE worker prctl(PR_SET_IO_FLUSHER, 1) failed: {err}");
+            }
+        }
+    });
+}
 
 /// How long the kernel keeps what a lookup or `stat(2)` said: a cell's size changes only as the
 /// control API resizes it, refused while its image is open here.
@@ -109,6 +140,7 @@ fn file_attr(daemon: &Daemon, attr: Attr) -> FileAttr {
 impl Files {
     /// Runs `serve` with the daemon, or fails `EIO` if it is gone.
     fn with<T>(&self, serve: impl FnOnce(&Arc<Daemon>) -> Result<T, Errno>) -> Result<T, Errno> {
+        ensure_io_flusher();
         serve(&self.daemon.upgrade().ok_or(Errno::EIO)?)
     }
 }

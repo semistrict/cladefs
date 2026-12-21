@@ -2700,3 +2700,172 @@ fn fdisk_shadow_fuzz_syscall_stalls_and_enospc() {
     assert_eq!(open_maps_refused(), 0, "ORACLE 2 VIOLATION: open_maps_refused > 0");
     eprintln!("fdisk_shadow_fuzz_syscall_stalls_and_enospc PASSED (seed={seed:#x})");
 }
+
+// ============================================================================
+// Test 4: Host MM Gremlin (MADV_COLD / MADV_PAGEOUT / MADV_COLLAPSE / VMA Split)
+// ============================================================================
+
+/// Linux `madvise(2)` advice values (from `include/uapi/asm-generic/mman-common.h`).
+const MADV_COLD: libc::c_int = 20;
+const MADV_PAGEOUT: libc::c_int = 21;
+const MADV_POPULATE_READ: libc::c_int = 22;
+const MADV_COLLAPSE: libc::c_int = 25;
+
+#[derive(Default)]
+struct GremlinStats {
+    cold_ok: AtomicU64,
+    pageout_ok: AtomicU64,
+    collapse_ok: AtomicU64,
+    vma_toggle_ok: AtomicU64,
+    populate_ok: AtomicU64,
+    transient_err: AtomicU64,
+}
+
+/// Continuously disturbs the live `F_DISK` DAX window with kernel MM operations that happen on
+/// production hosts (`MADV_COLD`, `MADV_PAGEOUT`, `MADV_COLLAPSE`, `MADV_HUGEPAGE`/`NOHUGEPAGE`
+/// VMA splitting, and `MADV_POPULATE_READ`) while concurrent guest workers read, write, commit,
+/// discard, resize, and trigger private-page reclaim.
+///
+/// Every disturbance must remain invisible to the existing live-coherence and cold-restore shadow
+/// oracles — targeting lost `UFFD-WP` markers across pageout/swap, `PAGEMAP_SCAN` over reclaimed
+/// private pages, and THP collapse/VMA splits racing reclaim's compare-then-drop.
+#[test]
+fn fdisk_shadow_fuzz_mm_gremlin() {
+    cladefs::userfaultfd_accessible().expect("/dev/userfaultfd must be accessible on Linux");
+    let _bucket = BucketEnv::start();
+    let seed = env_u64("CLADEFS_FDISK_FUZZ_SEED", 0x5eed_99e3_11a0_0004);
+    let ops_per_worker = env_u64("CLADEFS_FDISK_FUZZ_OPS", 55) as usize;
+    let workers = env_u64("CLADEFS_FDISK_FUZZ_WORKERS", 4).clamp(2, 8) as usize;
+    let root = tempfile::tempdir().unwrap();
+    let stats = Arc::new(FuzzStats::default());
+    let gremlin_stats = Arc::new(GremlinStats::default());
+    let shadow = Arc::new(ShadowDisk::new(INITIAL_DISK_SIZE));
+
+    let daemon = TestDaemon::start_cold(root.path(), "gremlin-a");
+    let disk_cell = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
+    let sess_dir = root.path().join("sess-gremlin");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    // Tight 1 MiB reclaim budget forces constant compare-then-drop reclaim alongside MM disturbances.
+    let session = AttachedSession::attach(&daemon, disk_cell, 1 << 20, &sess_dir, None);
+    assert_eq!(session.attached_size, INITIAL_DISK_SIZE);
+
+    let pmem_base = session.peer.pmem_base();
+    let ps = shadow.ps;
+    let stop_gremlin = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_gremlin);
+    let gstats = Arc::clone(&gremlin_stats);
+    let shadow_for_gremlin = Arc::clone(&shadow);
+
+    std::thread::scope(|outer| {
+        outer.spawn(move || {
+            let mut rng = Rng::new(seed ^ 0x6772_656d_6c69_6e01u64);
+            while !stop_flag.load(Ordering::Acquire) {
+                let disk_size = shadow_for_gremlin.size().min(WINDOW_LEN);
+                let (off, len, advice, counter) = match rng.usize(5) {
+                    0 => {
+                        let span = (rng.range(1, 33) * ps).min(disk_size);
+                        let at = rng.range(0, (disk_size - span) / ps + 1) * ps;
+                        (at, span, MADV_COLD, &gstats.cold_ok)
+                    }
+                    1 => {
+                        let span = (rng.range(1, 33) * ps).min(disk_size);
+                        let at = rng.range(0, (disk_size - span) / ps + 1) * ps;
+                        (at, span, MADV_PAGEOUT, &gstats.pageout_ok)
+                    }
+                    2 => {
+                        // 2 MiB-aligned range for synchronous THP collapse across live VMAs.
+                        let aligned_max = (disk_size / THP_BYTES) * THP_BYTES;
+                        let span = THP_BYTES.min(aligned_max.max(ps));
+                        let at = if aligned_max >= THP_BYTES {
+                            rng.range(0, aligned_max / THP_BYTES) * THP_BYTES
+                        } else {
+                            0
+                        };
+                        (at, span, MADV_COLLAPSE, &gstats.collapse_ok)
+                    }
+                    3 => {
+                        // Split/merge VMAs under live userfaultfd + mremap + PAGEMAP_SCAN.
+                        let span = (rng.range(1, 65) * ps).min(disk_size);
+                        let at = rng.range(0, (disk_size - span) / ps + 1) * ps;
+                        let adv = if rng.usize(2) == 0 {
+                            libc::MADV_HUGEPAGE
+                        } else {
+                            libc::MADV_NOHUGEPAGE
+                        };
+                        (at, span, adv, &gstats.vma_toggle_ok)
+                    }
+                    _ => {
+                        let span = (rng.range(1, 17) * ps).min(disk_size);
+                        let at = rng.range(0, (disk_size - span) / ps + 1) * ps;
+                        (at, span, MADV_POPULATE_READ, &gstats.populate_ok)
+                    }
+                };
+                // SAFETY: `[pmem_base + off, pmem_base + off + len)` is page-aligned and stays
+                // inside the process's live `WINDOW_LEN` reservation for the lifetime of `session`,
+                // which outlives this scoped thread.
+                let rc = unsafe { libc::madvise((pmem_base + off as usize) as *mut libc::c_void, len as usize, advice) };
+                if rc == 0 {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    gstats.transient_err.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::yield_now();
+            }
+        });
+        let _stop_guard = StopOnDrop(Arc::clone(&stop_gremlin));
+
+        run_concurrent_phase(
+            seed,
+            3,
+            ops_per_worker,
+            workers,
+            &shadow,
+            &session,
+            &daemon,
+            disk_cell,
+            &stats,
+            None,
+            true,
+        );
+        stop_gremlin.store(true, Ordering::Release);
+    });
+
+    let cold_ok = gremlin_stats.cold_ok.load(Ordering::Relaxed);
+    let pageout_ok = gremlin_stats.pageout_ok.load(Ordering::Relaxed);
+    let collapse_ok = gremlin_stats.collapse_ok.load(Ordering::Relaxed);
+    let vma_toggle_ok = gremlin_stats.vma_toggle_ok.load(Ordering::Relaxed);
+    let populate_ok = gremlin_stats.populate_ok.load(Ordering::Relaxed);
+    let transient_err = gremlin_stats.transient_err.load(Ordering::Relaxed);
+    eprintln!(
+        "fdisk_shadow_fuzz_mm_gremlin: disturbances cold={cold_ok} pageout={pageout_ok} \
+         collapse={collapse_ok} vma_toggle={vma_toggle_ok} populate={populate_ok} \
+         transient_err={transient_err}"
+    );
+    // Require real kernel MM disturbances so the test cannot silently pass as a no-op.
+    assert!(cold_ok > 0, "MM gremlin expected at least one MADV_COLD success");
+    assert!(pageout_ok > 0, "MM gremlin expected at least one MADV_PAGEOUT success");
+    assert!(vma_toggle_ok > 0, "MM gremlin expected at least one MADV_(NO)HUGEPAGE success");
+
+    // Durable commit + cold-restore onto a fresh daemon to prove no dirty state was lost to
+    // pageout, THP collapse, or VMA splitting.
+    shadow
+        .commit_full(|| session.stream.lock().unwrap().commit_full(true))
+        .expect("ORACLE 3: Durable commit failed after MM gremlin phase");
+    session.detach_and_verify(&daemon, disk_cell);
+    drop(daemon);
+
+    let cold = TestDaemon::start_cold(root.path(), "gremlin-cold");
+    let taken = cold.create_cell(disk_cell.id, shadow.size(), CellKind::Disk, Some(2));
+    assert_eq!(taken, disk_cell);
+    let cold_dir = root.path().join("sess-gremlin-cold");
+    std::fs::create_dir_all(&cold_dir).unwrap();
+    let cold_session = AttachedSession::attach(&cold, disk_cell, 1 << 20, &cold_dir, None);
+    shadow.verify_cold_restored(
+        cold_session.peer.pmem_base(),
+        cold_session.attached_size,
+        "mm-gremlin-cold-restore",
+    );
+    cold_session.detach_and_verify(&cold, disk_cell);
+    assert_eq!(open_maps_refused(), 0, "ORACLE 2 VIOLATION: open_maps_refused > 0");
+    eprintln!("fdisk_shadow_fuzz_mm_gremlin PASSED (seed={seed:#x})");
+}

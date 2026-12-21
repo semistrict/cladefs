@@ -286,7 +286,7 @@ void uk_park_install(void);
 /* End the VM (the first call says how), and wake every CPU to leave. */
 void uk_vm_end(struct kw_w2c_vm *vm, enum uk_end end, int code);
 static inline bool uk_vm_ending(const struct kw_w2c_vm *vm) {
-	return atomic_load_explicit(&vm->ending, memory_order_acquire) != 0;
+	return atomic_load_explicit(&vm->ending, memory_order_seq_cst) != 0;
 }
 /* Leave this CPU's guest code: to kw_w2c_run() on CPU 0, to its thread's end elsewhere. */
 _Noreturn void uk_cpu_leave(struct uk_cpu *cpu);

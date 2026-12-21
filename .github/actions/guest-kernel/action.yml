@@ -14,7 +14,7 @@ name: Guest kernel
 description: The guest kernel, from the cache or built
 inputs:
   kind:
-    description: The kernel's kind, release or kasan
+    description: The kernel's kind, release, kasan, or debug
     default: release
 outputs:
   vmlinux:
@@ -34,7 +34,8 @@ runs:
         case $KIND in
           release) key=$(scripts/guest-kernel-key.sh) ;;
           kasan) key=kasan-$(scripts/guest-kernel-key.sh) ;;
-          *) echo "a guest kernel is release or kasan, not $KIND" >&2; exit 2 ;;
+          debug) key=debug-$(scripts/guest-kernel-key.sh) ;;
+          *) echo "a guest kernel is release, kasan or debug, not $KIND" >&2; exit 2 ;;
         esac
         echo "key=$key" >> "$GITHUB_OUTPUT"
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -47,6 +48,7 @@ runs:
       shell: bash
       env:
         CLADEFS_GUEST_KERNEL_KASAN: ${{ inputs.kind == 'kasan' && '1' || '' }}
+        CLADEFS_GUEST_KERNEL_DEBUG: ${{ inputs.kind == 'debug' && '1' || '' }}
       run: |
         CLADEFS_GUEST_KERNEL_WORK=~/guest-kernel-work scripts/build-guest-kernel.sh x86_64
         mkdir -p ~/guest-kernel

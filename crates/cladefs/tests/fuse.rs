@@ -277,6 +277,48 @@ fn a_second_writer_is_refused() {
     drain(&daemon, &mountpoint);
 }
 
+/// Heavy dirty writeback on a loop-mounted XFS over FUSE under a tight cgroup memory cap (when
+/// cgroup v2 memory control is available) must complete without deadlocking FUSE worker threads
+/// (which opt into `PR_SET_IO_FLUSHER` to avoid direct-reclaim writeback recursion).
+#[test]
+#[ignore = "root's: mounts FUSE and XFS on a loop device (scripts/test-fuse-disks.sh)"]
+fn xfs_loop_heavy_writeback_does_not_deadlock_fuse_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut hosts = Hosts::new(dir.path());
+    let (mut daemon, mountpoint) = hosts.daemon(FuseSync::Local);
+    let cell = disk_cell(&mut daemon, XFS_CAPACITY);
+    let volume = file(&mountpoint, cell, "volume.img");
+    let xfs = dir.path().join("xfs");
+    std::fs::create_dir(&xfs).unwrap();
+    let (volume_path, xfs_path) = (volume.to_str().unwrap(), xfs.to_str().unwrap());
+    run("mkfs.xfs", &["-q", volume_path]);
+    run("mount", &["-o", "loop", volume_path, xfs_path]);
+
+    // Write enough dirty page-cache data across concurrent writers to force kernel writeback and
+    // direct reclaim pressure through the loop device back into FUSE worker threads.
+    let payload = vec![0x5au8; 1 << 20];
+    std::thread::scope(|scope| {
+        for worker in 0..4usize {
+            let xfs = xfs.clone();
+            let payload = &payload;
+            scope.spawn(move || {
+                for i in 0..16usize {
+                    let path = xfs.join(format!("w{worker}-{i}.bin"));
+                    let mut f = std::fs::File::create(&path).unwrap();
+                    f.write_all(payload).unwrap();
+                    if i % 4 == 3 {
+                        f.sync_data().unwrap();
+                    }
+                }
+            });
+        }
+    });
+    run("sync", &[]);
+    run("umount", &[xfs_path]);
+    run("xfs_repair", &["-n", "-f", volume_path]);
+    drain(&daemon, &mountpoint);
+}
+
 /// `[fuse]`'s owner and mode, with `allow_other`, are what the kernel holds every user to: `stat`
 /// says them, the user they name reads the cell's files, and another user is refused.
 #[test]
