@@ -351,9 +351,11 @@ impl PinKeeper {
                             );
                             crate::buggify::probe("read_only_pin_lease_expired");
                             task_status.mark_lost();
-                            // Receiver may already be dropped if the owner dropped without closing.
-                            let _ = done_tx.send(true);
-                            return;
+                            // Halt refreshes immediately (never resurrecting an expired pin), then
+                            // wait until the owner closes/drops before deleting our own pin object
+                            // so retries and closes do not leave expired pins behind.
+                            wait_stopped(&mut stop_rx).await;
+                            break;
                         }
                         let refresh = async {
                             crate::buggify::maybe_yield("read_only::before_refresh").await;
@@ -407,9 +409,8 @@ impl PinKeeper {
                                     );
                                     crate::buggify::probe("read_only_pin_lease_expired");
                                     task_status.mark_lost();
-                                    // Receiver may already be dropped if the owner dropped without closing.
-                                    let _ = done_tx.send(true);
-                                    return;
+                                    wait_stopped(&mut stop_rx).await;
+                                    break;
                                 }
                                 log::warn!(
                                     "cladefs: refreshing reader pin {} for cell {}: {err}",
@@ -428,9 +429,8 @@ impl PinKeeper {
                                 );
                                 crate::buggify::probe("read_only_pin_lease_expired");
                                 task_status.mark_lost();
-                                // Receiver may already be dropped if the owner dropped without closing.
-                                let _ = done_tx.send(true);
-                                return;
+                                wait_stopped(&mut stop_rx).await;
+                                break;
                             }
                         }
                     }
@@ -451,6 +451,12 @@ impl PinKeeper {
     /// Shared liveness status updated by the refresh loop and checked on reads.
     pub fn status(&self) -> &Arc<PinStatus> {
         &self.status
+    }
+
+    /// Completion signal of this keeper's background release task (`true` once the pin object has
+    /// been deleted or confirmed reaped). Cloning this receiver does not keep the pin alive.
+    pub fn done(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.done.clone()
     }
 
     /// Stops refreshing and waits for the background task to delete the pin object (bounded by

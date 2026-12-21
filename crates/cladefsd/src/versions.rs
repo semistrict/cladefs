@@ -15,6 +15,7 @@
 use crate::Daemon;
 use crate::cells::{CellError, error_of};
 use crate::storage::{daemon_bucket_on, part_cache};
+use bucket_cell::cell::Kind;
 use bucket_cell::layout::{self, Head, Origin};
 use bucket_cell::object_bucket::ObjectBucket;
 use bucket_cell::reader_pin::{PinKeeper, PinLease, ReaderPin};
@@ -26,7 +27,24 @@ use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
 type Key = (CellId, u64);
-type Slot = Arc<AsyncMutex<Weak<VersionReader>>>;
+
+#[derive(Default)]
+struct SlotState {
+    reader: Weak<VersionReader>,
+    /// Completion signal of `reader`'s [`PinKeeper`]; awaited once `reader` has dropped
+    /// (`strong_count == 0`) before acquiring a fresh [`ReaderPin`].
+    reader_pin_done: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Completion signal of a cancelled open attempt's [`PinGuard`] or [`PinKeeper`] cleanup,
+    /// which has already been signalled to stop and is always safe to await before acquiring a
+    /// fresh [`ReaderPin`].
+    cancelled_pin_done: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+type Slot = Arc<AsyncMutex<SlotState>>;
+
+fn pin_in_flight(done: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    done.as_ref().is_some_and(|rx| !*rx.borrow() && rx.has_changed().is_ok())
+}
 
 /// Maximum open/retry attempts when a [`ReaderPin`] lease expires mid-open or a shared cached
 /// [`VersionReader`] halts before a one-shot operation runs (matching `ReadOnlyCell::open`,
@@ -69,7 +87,11 @@ impl Versions {
         }
         slots.retain(|_, slot| {
             Arc::strong_count(slot) > 1
-                || slot.try_lock().map_or(true, |reader| reader.strong_count() != 0)
+                || slot.try_lock().map_or(true, |state| {
+                    state.reader.strong_count() != 0
+                        || pin_in_flight(&state.reader_pin_done)
+                        || pin_in_flight(&state.cancelled_pin_done)
+                })
         });
         if slots.len() >= 4096 {
             return Err(Errno::EBUSY.into());
@@ -83,7 +105,19 @@ impl Versions {
         key: Key,
         tenant: Option<u64>,
     ) -> Result<Arc<VersionReader>, CellError> {
-        self.open_inner(daemon, key, tenant, true).await
+        self.open_inner(daemon, key, tenant, true, None).await
+    }
+
+    /// Opens a named version after validating its cell kind against `expected_kind` before
+    /// acquiring any [`ReaderPin`] (board 19244).
+    pub(super) async fn open_kind(
+        &self,
+        daemon: &Arc<Daemon>,
+        key: Key,
+        tenant: Option<u64>,
+        expected_kind: Kind,
+    ) -> Result<Arc<VersionReader>, CellError> {
+        self.open_inner(daemon, key, tenant, true, Some(expected_kind)).await
     }
 
     /// Runs a one-shot operation against a live [`VersionReader`], transparently reopening with a
@@ -119,13 +153,15 @@ impl Versions {
         unreachable!()
     }
 
-    /// VM requests name uploaded versions only. A miss cannot force a writer to sync.
+    /// VM requests name uploaded versions only and specify their expected cell kind. A miss cannot
+    /// force a writer to sync, and a wrong kind is refused before acquiring any [`ReaderPin`].
     pub(super) async fn open_uploaded(
         &self,
         daemon: &Arc<Daemon>,
         key: Key,
+        expected_kind: Kind,
     ) -> Result<Arc<VersionReader>, CellError> {
-        self.open_inner(daemon, key, None, false).await
+        self.open_inner(daemon, key, None, false, Some(expected_kind)).await
     }
 
     async fn open_inner(
@@ -134,19 +170,26 @@ impl Versions {
         key: Key,
         tenant: Option<u64>,
         sync_local: bool,
+        expected_kind: Option<Kind>,
     ) -> Result<Arc<VersionReader>, CellError> {
         let (cell, version) = key;
         let slot = self.slot(key)?;
-        let mut weak = slot.lock().await;
+        let mut state = slot.lock().await;
         for attempt in 0..MAX_OPEN_RETRIES {
             // A halted reader (revoked KMS ring, expired/reaped pin, or retired) cannot be revived:
             // fall through to acquire a fresh ReaderPin and recover cleanly.
-            let existing = weak.upgrade().filter(|reader| !reader.is_halted());
+            let existing = state.reader.upgrade().filter(|reader| !reader.is_halted());
             let (head, origin) =
                 admitted(daemon, key, tenant, attempt == 0 && sync_local && existing.is_none())
                     .await?;
+            let kind = head.kind.ok_or(Errno::ENOENT)?;
+            if let Some(expected) = expected_kind
+                && kind != expected
+            {
+                return Err(Errno::EINVAL.into());
+            }
             if let Some(reader) = existing {
-                if reader.origin() != origin || Some(reader.kind()) != head.kind {
+                if reader.origin() != origin || reader.kind() != kind {
                     return Err(Errno::ESTALE.into());
                 }
                 match reader.info() {
@@ -156,6 +199,21 @@ impl Versions {
                     Err(Errno::ESTALE) => {}
                     Err(errno) => return Err(errno.into()),
                 }
+            }
+            // Wait for any retiring pin for this slot (a cancelled open attempt, or a dropped
+            // previous VersionReader whose PinKeeper::drop already signalled stop) to finish its
+            // bounded DELETE before acquiring a fresh ReaderPin (board 19244).
+            if let Some(done) = state.cancelled_pin_done.as_mut() {
+                // Sender closing (host killed or cleanup task exited) also ends the wait.
+                let _ = done.wait_for(|&finished| finished).await;
+                state.cancelled_pin_done = None;
+            }
+            if state.reader.strong_count() == 0
+                && let Some(done) = state.reader_pin_done.as_mut()
+            {
+                // Last Arc<VersionReader> already dropped, so PinKeeper::drop already signalled stop.
+                let _ = done.wait_for(|&finished| finished).await;
+                state.reader_pin_done = None;
             }
             let bucket = daemon_bucket_on(daemon)?;
             let cache = part_cache(daemon)?;
@@ -173,7 +231,8 @@ impl Versions {
                         cladefs_core::Error::new(err),
                     )
                 })?;
-            let pin_guard = PinGuard::new(runtime.handle.clone(), bucket.clone(), pin);
+            let (pin_guard, pin_done) = PinGuard::new(runtime.handle.clone(), bucket.clone(), pin);
+            state.cancelled_pin_done = Some(pin_done);
             // BUGGIFY: widen the pin -> post-pin trusted-head check window so concurrent version
             // drops and collector passes exercise post-pin verification and cleanup.
             bucket_cell::buggify::maybe_yield("versions::after_pin").await;
@@ -186,19 +245,23 @@ impl Versions {
                 Ok(admitted) => admitted,
                 Err(err) => {
                     pin_guard.release().await;
+                    state.cancelled_pin_done = None;
                     return Err(err);
                 }
             };
             let lease = PinLease::new(acquired_at);
             if origin != current
-                || checked.kind != head.kind
+                || checked.kind != Some(kind)
                 || lease.is_expired_at(PinLease::now())
             {
                 pin_guard.release().await;
+                state.cancelled_pin_done = None;
                 continue;
             }
             let pin = pin_guard.take();
             let keeper = Arc::new(PinKeeper::start(&runtime.handle, bucket.clone(), pin, lease));
+            let keeper_done = keeper.done();
+            state.cancelled_pin_done = Some(keeper_done.clone());
             let status = Arc::clone(keeper.status());
             let hold = local_cell::upload::VersionHold::pin(Arc::clone(&keeper));
             let reader = match VersionReader::recover(
@@ -216,6 +279,7 @@ impl Versions {
                 Err(err) => {
                     let pin_lost = !status.is_live();
                     PinKeeper::release_arc(keeper).await;
+                    state.cancelled_pin_done = None;
                     // If our ReaderPin expired/halted during recovery (e.g. a host pause past
                     // `PIN_LIVE`), re-verify `admitted()` on the next attempt: a deleted/dropped
                     // version surfaces `ENOENT`/`EACCES`, while a live version acquires a fresh
@@ -237,7 +301,9 @@ impl Versions {
                 crate::memory::register_version(daemon, cell.tenant, arena);
             }
             let reader = Arc::new(reader);
-            *weak = Arc::downgrade(&reader);
+            state.reader = Arc::downgrade(&reader);
+            state.reader_pin_done = Some(keeper_done);
+            state.cancelled_pin_done = None;
             return Ok(reader);
         }
         Err(Errno::ESTALE.into())
@@ -249,21 +315,45 @@ struct PinGuard {
     runtime: tokio::runtime::Handle,
     bucket: Arc<ObjectBucket>,
     pin: Option<ReaderPin>,
+    done: Option<tokio::sync::watch::Sender<bool>>,
     incarnation: node_local::Incarnation,
 }
 
 impl PinGuard {
-    fn new(runtime: tokio::runtime::Handle, bucket: Arc<ObjectBucket>, pin: ReaderPin) -> Self {
-        Self { runtime, bucket, pin: Some(pin), incarnation: node_local::Incarnation::now() }
+    fn new(
+        runtime: tokio::runtime::Handle,
+        bucket: Arc<ObjectBucket>,
+        pin: ReaderPin,
+    ) -> (Self, tokio::sync::watch::Receiver<bool>) {
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        (
+            Self {
+                runtime,
+                bucket,
+                pin: Some(pin),
+                done: Some(done_tx),
+                incarnation: node_local::Incarnation::now(),
+            },
+            done_rx,
+        )
     }
 
     fn take(mut self) -> ReaderPin {
-        self.pin.take().expect("pin guard taken once")
+        let pin = self.pin.take().expect("pin guard taken once");
+        if let Some(done) = self.done.take() {
+            // Receiver is immediately replaced by PinKeeper's done handle.
+            let _ = done.send(true);
+        }
+        pin
     }
 
     async fn release(mut self) {
         if let Some(pin) = self.pin.take() {
             pin.release_best_effort(&*self.bucket).await;
+        }
+        if let Some(done) = self.done.take() {
+            // Receiver may already be dropped if no caller awaits it.
+            let _ = done.send(true);
         }
     }
 }
@@ -275,8 +365,13 @@ impl Drop for PinGuard {
         }
         if let Some(pin) = self.pin.take() {
             let bucket = self.bucket.clone();
+            let done = self.done.take();
             drop(self.runtime.spawn(async move {
                 pin.release_best_effort(&*bucket).await;
+                if let Some(done) = done {
+                    // Receiver may already be dropped if no caller awaits it.
+                    let _ = done.send(true);
+                }
             }));
         }
     }
