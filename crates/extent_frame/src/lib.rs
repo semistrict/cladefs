@@ -1116,10 +1116,14 @@ mod packing {
 
     /// A part, packed: compressed, or raw if compressing does not shrink it.
     #[cfg(feature = "crypto")]
-    fn pack_part(data: &[u8], compressor: &mut zstd::bulk::Compressor<'_>) -> Option<Vec<u8>> {
+    fn pack_part(
+        data: &[u8],
+        level: i32,
+        compressor: &mut zstd::zstd_safe::CCtx<'_>,
+    ) -> Option<Vec<u8>> {
         // Room for no more than the raw part: compressing what will not fit fails.
         let mut packed = Vec::with_capacity(data.len().saturating_sub(1));
-        match compressor.compress_to_buffer(data, &mut packed) {
+        match compressor.compress(&mut packed, data, level) {
             Ok(_) if !packed.is_empty() && packed.len() < data.len() => Some(packed),
             _ => None,
         }
@@ -1222,7 +1226,7 @@ mod packing {
         level: i32,
         /// None at level 0, which stores parts raw.
         #[cfg(feature = "crypto")]
-        compressor: Option<zstd::bulk::Compressor<'static>>,
+        compressor: Option<zstd::zstd_safe::CCtx<'static>>,
     }
 
     impl Default for PartPacker {
@@ -1230,8 +1234,7 @@ mod packing {
             #[cfg(feature = "crypto")]
             {
                 let lvl = level();
-                let compressor = (lvl != 0)
-                    .then(|| zstd::bulk::Compressor::new(lvl).expect("zstd makes a compressor"));
+                let compressor = (lvl != 0).then(zstd::zstd_safe::CCtx::create);
                 Self { level: lvl, compressor }
             }
             #[cfg(not(feature = "crypto"))]
@@ -1246,6 +1249,18 @@ mod packing {
             Self::default()
         }
 
+        /// Approximate C heap bytes currently held by this packer's zstd compression context.
+        pub fn heap_bytes(&self) -> usize {
+            #[cfg(feature = "crypto")]
+            {
+                self.compressor.as_ref().map_or(0, zstd::zstd_safe::CCtx::sizeof)
+            }
+            #[cfg(not(feature = "crypto"))]
+            {
+                0
+            }
+        }
+
         /// Rebuilds the cached zstd compressor if this node's configured zstd level changed
         /// (review 424 #2646: pooled packers must track per-node compression settings).
         #[cfg(feature = "crypto")]
@@ -1253,8 +1268,7 @@ mod packing {
             let target = level();
             if self.level != target {
                 self.level = target;
-                self.compressor = (target != 0)
-                    .then(|| zstd::bulk::Compressor::new(target).expect("zstd makes a compressor"));
+                self.compressor = (target != 0).then(zstd::zstd_safe::CCtx::create);
             }
         }
 
@@ -1296,8 +1310,11 @@ mod packing {
             #[cfg(feature = "crypto")]
             {
                 self.sync_level();
-                let compressed =
-                    self.compressor.as_mut().and_then(|compressor| pack_part(part, compressor));
+                let level = self.level;
+                let compressed = self
+                    .compressor
+                    .as_mut()
+                    .and_then(|compressor| pack_part(part, level, compressor));
                 let encoding = if compressed.is_some() { Encoding::Zstd } else { Encoding::Raw };
                 (encoding, compressed)
             }
@@ -1315,8 +1332,9 @@ mod packing {
             #[cfg(feature = "crypto")]
             {
                 self.sync_level();
+                let level = self.level;
                 let compressor = self.compressor.as_mut();
-                let packed = compressor.and_then(|compressor| pack_part(part, compressor));
+                let packed = compressor.and_then(|compressor| pack_part(part, level, compressor));
                 packed.map_or(part.len(), |packed| packed.len()) as u64
             }
             #[cfg(not(feature = "crypto"))]
@@ -1475,6 +1493,27 @@ mod packing {
             self.push_stored(bytes, part.len() as u64, packed.stored(part), packed);
         }
 
+        /// Records a packed part's metadata and aligned file offset in the packer table without
+        /// copying its bytes into an intermediate contiguous buffer, returning the offset where
+        /// `stored` must be written.
+        pub fn record_stored(&mut self, len: u64, stored: &[u8], packed: &PackedPart) -> u64 {
+            assert!(self.data_len.is_multiple_of(PART), "parts follow a part cut short");
+            assert_eq!(packed.index, self.next_part(), "a part packed as the object's next");
+            assert_eq!(packed.keyed, Some(self.key.keyed), "a part encrypted as its object is");
+            match &packed.stored {
+                Some(packed) => debug_assert!(packed[..] == *stored, "a part packed, stored so"),
+                None => assert_eq!(stored.len() as u64, len, "a raw part, stored as it is"),
+            }
+            let offset = self.end.next_multiple_of(ALIGN);
+            let stored_len = stored.len() as u64;
+            let encoding = packed.encoding;
+            self.stored.push(Stored { offset, len: stored_len, crc: packed.crc, encoding });
+            self.tags.push(packed.tag);
+            self.data_len += len;
+            self.end = offset + stored_len;
+            offset
+        }
+
         /// cladefs: [`Packer::push_part`], of a part of `len` bytes of data given by its bytes as
         /// stored, `stored`: compressed or encrypted if `packed` is, else the part's own. So that a
         /// cell packs a part as its segment fills, and holds it compressed, its data gone, until the
@@ -1486,22 +1525,10 @@ mod packing {
             stored: &[u8],
             packed: &PackedPart,
         ) {
-            assert!(self.data_len.is_multiple_of(PART), "parts follow a part cut short");
-            assert_eq!(packed.index, self.next_part(), "a part packed as the object's next");
-            assert_eq!(packed.keyed, Some(self.key.keyed), "a part encrypted as its object is");
-            match &packed.stored {
-                Some(packed) => debug_assert!(packed[..] == *stored, "a part packed, stored so"),
-                None => assert_eq!(stored.len() as u64, len, "a raw part, stored as it is"),
-            }
-            let offset = self.end.next_multiple_of(ALIGN);
-            bytes.resize(bytes.len() + (offset - self.end) as usize, 0);
+            let prev_end = self.end;
+            let offset = self.record_stored(len, stored, packed);
+            bytes.resize(bytes.len() + (offset - prev_end) as usize, 0);
             bytes.extend_from_slice(stored);
-            let stored_len = stored.len() as u64;
-            let encoding = packed.encoding;
-            self.stored.push(Stored { offset, len: stored_len, crc: packed.crc, encoding });
-            self.tags.push(packed.tag);
-            self.data_len += len;
-            self.end = offset + stored_len;
         }
 
         /// The object's last bytes, which follow those [`Packer::push`] returned: `footer`, the table,

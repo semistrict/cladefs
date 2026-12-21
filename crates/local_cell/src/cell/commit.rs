@@ -1057,8 +1057,9 @@ impl<D: Dir> LocalCell<D> {
             }
             let end = packer.end();
             let concurrent = self.dir.concurrent();
+            let host = self.dir.host().map(Arc::as_ref);
             let packed = packer.push_with(buf, |first, parts, key| {
-                crate::framing::pack_parts(first, parts, key, concurrent)
+                crate::framing::pack_parts(host, first, parts, key, concurrent)
             });
             // As they are, where they are, as those before.
             if framed.is_none() && in_place && packer.stored_raw() {
@@ -1099,7 +1100,7 @@ impl<D: Dir> LocalCell<D> {
         match framed {
             Some(file) => {
                 let end = packer.end();
-                let footer = own_footer(extent, self.dir.host(), self.bucket_storage)?;
+                let footer = own_footer(extent, self.dir.host(), self.bucket_ratchet.as_deref())?;
                 let (tail, _parts) = packer.finish_parts(&footer);
                 let size = end + tail.len() as u64;
                 if let Err(err) = file.write_at(&tail, end).and_then(|()| file.write_back(0, size))
@@ -1118,7 +1119,7 @@ impl<D: Dir> LocalCell<D> {
                 let mut in_place = extent_frame::Packer::in_place(raw.sectors().clone());
                 in_place.push_raw_parts(raw_parts);
                 let end = in_place.end();
-                let footer = own_footer(extent, self.dir.host(), self.bucket_storage)?;
+                let footer = own_footer(extent, self.dir.host(), self.bucket_ratchet.as_deref())?;
                 let (tail, parts) = in_place.finish_parts(&footer);
                 Ok((0, StagedOwn::InPlaceFromRaw { extent, raw, parts, tail, end, raw_path, path }))
             }
@@ -1172,14 +1173,15 @@ impl<D: Dir> LocalCell<D> {
                 read(at, buf)?;
                 let end = packer.end();
                 let concurrent = self.dir.concurrent();
+                let host = self.dir.host().map(Arc::as_ref);
                 let packed = packer.push_with(buf, |first, parts, key| {
-                    crate::framing::pack_parts(first, parts, key, concurrent)
+                    crate::framing::pack_parts(host, first, parts, key, concurrent)
                 });
                 file.write_at(&packed, end)?;
                 written::wrote(written::Kind::Own, packed.len());
             }
             let end = packer.end();
-            let footer = own_footer(extent, self.dir.host(), self.bucket_storage)?;
+            let footer = own_footer(extent, self.dir.host(), self.bucket_ratchet.as_deref())?;
             let (tail, _parts) = packer.finish_parts(&footer);
             let size = end + tail.len() as u64;
             file.write_at(&tail, end)?;

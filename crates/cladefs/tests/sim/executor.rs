@@ -2359,6 +2359,41 @@ impl ExecCtx {
                 Outcome::Done
             }
 
+            Op::SweepStorage { dry_run, shrink } => {
+                // In virtual MadSim time, a 25 s settle wait exercises live daemons' ~20 s
+                // `GatesPoller` loop while costing milliseconds of wall clock. Under active bucket
+                // faults, sweep may return a transient error without corrupting live cells.
+                let settle_wait =
+                    if !dry_run && shrink { Duration::from_secs(25) } else { Duration::ZERO };
+                let timeout =
+                    if settle_wait.is_zero() { STEP_RPC_TIMEOUT } else { Duration::from_secs(90) };
+                match madsim::time::timeout(
+                    timeout,
+                    self.cluster.sweep_storage_live(dry_run, shrink, settle_wait),
+                )
+                .await
+                {
+                    Ok(Ok(report)) => {
+                        assert!(
+                            report.unknown_keys.is_empty(),
+                            "SweepStorage observed unexpected unknown bucket keys: {:?}",
+                            report.unknown_keys
+                        );
+                        if dry_run {
+                            self.observer().milestone("sweep_storage_dry_run");
+                        } else {
+                            self.model.bucket_ratcheted = true;
+                            self.observer().milestone("sweep_storage_live");
+                            if report.storage_versions_shrunk {
+                                self.observer().milestone("sweep_storage_shrunk");
+                            }
+                        }
+                        Outcome::Done
+                    }
+                    Ok(Err(_)) | Err(_) => Outcome::GaveUp,
+                }
+            }
+
             Op::CheckReopenEquivalence { host } => {
                 let h = self.pick_host(host);
                 if self.is_host_down(h) || self.bucket_fault_level != BucketFaultLevel::Healthy {

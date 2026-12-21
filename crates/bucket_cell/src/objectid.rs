@@ -105,7 +105,6 @@ mod alloc {
             }
         }
 
-        #[cfg(test)]
         pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
             let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
             let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;

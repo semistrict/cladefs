@@ -2468,7 +2468,7 @@ pub(crate) fn encode_block_taker(
     finish_encode("block taker", format, &proto, MAX_SMALL_BYTES)
 }
 
-#[cfg(all(test, feature = "full"))]
+#[cfg(feature = "full")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_block_taker(
     format: u32,
@@ -2484,20 +2484,36 @@ pub(crate) fn decode_block_taker(
 }
 
 pub(crate) fn encode_own_extent_footer(extent: ExtentId, format: u32) -> Vec<u8> {
+    encode_own_extent_footer_with_unknown(extent, &prost::UnknownFieldList::new(), format)
+        .expect("own extent footer within limit")
+}
+
+pub(crate) fn encode_own_extent_footer_with_unknown(
+    extent: ExtentId,
+    unknown: &prost::UnknownFieldList,
+    format: u32,
+) -> Result<Vec<u8>, Error> {
+    check_unknown_tags("own extent footer", unknown, &[1, 2])?;
     let proto = ProtoOwnExtent {
         cell: extent.cell,
         sequence: extent.sequence,
-        unknown_fields: prost::UnknownFieldList::new(),
+        unknown_fields: unknown.clone(),
     };
     finish_encode("own extent footer", format, &proto, MAX_SMALL_BYTES)
-        .expect("own extent footer within limit")
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_own_extent_footer(bytes: &[u8]) -> Result<ExtentId, Error> {
+    decode_own_extent_footer_with_unknown(bytes).map(|(extent, _)| extent)
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn decode_own_extent_footer_with_unknown(
+    bytes: &[u8],
+) -> Result<(ExtentId, prost::UnknownFieldList), Error> {
     let p: ProtoOwnExtent = decode_body("own extent footer", bytes, MAX_SMALL_BYTES)?;
     check_unknown_tags("own extent footer", &p.unknown_fields, &[1, 2])?;
-    Ok(ExtentId::new(p.cell, p.sequence))
+    Ok((ExtentId::new(p.cell, p.sequence), p.unknown_fields))
 }
 
 #[cfg(feature = "full")]
