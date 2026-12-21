@@ -44,6 +44,7 @@ _SYNTHETIC_EXTRA_DEPS = [
     ("futures-util", "futures-util", "0.3.", True, []),
     ("getrandom03", "getrandom", "0.3.", True, []),
     ("getrandom04", "getrandom", "0.4.", True, ["wasm_js"]),
+    ("itertools014", "itertools", "0.14.", True, []),
     ("lazy_static", "lazy_static", "1.5.", True, []),
     ("loom", "loom", "0.7.", True, []),
     ("madsim-macros", "madsim-macros", "0.2.", True, []),
@@ -449,7 +450,25 @@ def _parse_toml(text):
 # Cargo.lock parsing & canonical filtering
 # -----------------------------------------------------------------------------
 
-def _parse_cargo_lock(lock_text):
+# Crates patched in-tree via `[patch.crates-io]` in root `Cargo.toml` whose Bazel targets are
+# overridden via `crate.annotation(override_target_*)` in `MODULE.bazel` (pointing directly at
+# `//vendor/...`). Synthesizing their upstream crates.io registry source/checksum in
+# `@cladefs_cargo_manifests//:Cargo.lock` keeps `crate_universe` 100% hermetic (avoiding
+# `rules_rust`'s non-hermetic `local_crate_mirror` absolute host paths in `MODULE.bazel.lock`)
+# while every Bazel target builds strictly from the in-tree `//vendor/...` source.
+_PATCHED_CRATES_IO_REGISTRY = {
+    ("prost", "0.14.4"): (
+        "registry+https://github.com/rust-lang/crates.io-index",
+        "528ac67416ff8646872a3c02cad9cc4ee5dc9f9540c9b10771855c95cb2e5ae1",
+    ),
+    ("prost-derive", "0.14.4"): (
+        "registry+https://github.com/rust-lang/crates.io-index",
+        "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf",
+    ),
+}
+
+def _parse_cargo_lock(lock_text, patched_names = None):
+    patched_names = patched_names or {}
     parts = lock_text.split("[[package]]\n")
     header = parts[0]
     ext_blocks = []
@@ -485,6 +504,23 @@ def _parse_cargo_lock(lock_text):
         if has_source:
             ext_versions.setdefault(pkg_name, []).append(pkg_ver)
             ext_blocks.append((pkg_name, pkg_ver, "[[package]]\n" + block))
+        elif pkg_name in patched_names:
+            reg = _PATCHED_CRATES_IO_REGISTRY.get((pkg_name, pkg_ver))
+            if reg == None:
+                fail("cargo_manifests: patched crate '{} {}' missing from _PATCHED_CRATES_IO_REGISTRY".format(
+                    pkg_name,
+                    pkg_ver,
+                ))
+            source_url, checksum = reg
+            lines = block.splitlines()
+            out_lines = []
+            for line in lines:
+                out_lines.append(line)
+                if line.startswith('version = "'):
+                    out_lines.append('source = "{}"'.format(source_url))
+                    out_lines.append('checksum = "{}"'.format(checksum))
+            ext_versions.setdefault(pkg_name, []).append(pkg_ver)
+            ext_blocks.append((pkg_name, pkg_ver, "[[package]]\n" + "\n".join(out_lines)))
         else:
             internal_names[pkg_name] = True
             dmap = {}
@@ -768,8 +804,16 @@ def _synthesize_canonical_workspace(
     ws = parsed_root.get("workspace") or {}
     ws_deps = ws.get("dependencies") or {}
     ws_edition = (ws.get("package") or {}).get("edition", "2024")
+    patch_crates_io = (parsed_root.get("patch") or {}).get("crates-io") or {}
+    patched_names = {}
+    for patch_key, patch_spec in patch_crates_io.items():
+        pkg_name = patch_spec.get("package", patch_key) if type(patch_spec) == "dict" else patch_key
+        patched_names[pkg_name] = True
 
-    lock_header, ext_blocks, ext_versions, internal_names, member_lock_deps = _parse_cargo_lock(lock_text)
+    lock_header, ext_blocks, ext_versions, internal_names, member_lock_deps = _parse_cargo_lock(
+        lock_text,
+        patched_names = patched_names,
+    )
 
     # Ensure every member package name is recognized as internal even if absent from lockfile.
     parsed_members = {}

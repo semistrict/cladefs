@@ -147,7 +147,7 @@ fi
 if part workspace; then
     source "$root/scripts/lib/bazel-test.sh"
     bazel_check_test_args "scripts/test.sh (workspace)" "$@"
-    workspace_targets=(//crates/...)
+    workspace_targets=(//crates/... //vendor/prost/...)
     if [[ -n ${CLADEFS_WORKSPACE_TARGETS:-} ]]; then
         read -ra workspace_targets <<< "$CLADEFS_WORKSPACE_TARGETS"
     fi
@@ -156,7 +156,7 @@ fi
 if part unit; then
     source "$root/scripts/lib/bazel-test.sh"
     bazel_check_test_args "scripts/test.sh (unit)" "$@"
-    unit_targets=(//crates/...)
+    unit_targets=(//crates/... //vendor/prost/...)
     if [[ -n ${CLADEFS_UNIT_TARGETS:-} ]]; then
         read -ra unit_targets <<< "$CLADEFS_UNIT_TARGETS"
     fi

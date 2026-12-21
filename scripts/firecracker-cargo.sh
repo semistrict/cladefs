@@ -44,7 +44,7 @@ tree=${CLADEFS_FIRECRACKER_TREE:-$root/target/firecracker}
 lock=$root/vendor/firecracker.lock
 
 [[ $# -gt 0 ]] || { echo "Usage: $0 CARGO_ARGS... | --lock | --check | --tree" >&2; exit 2; }
-[[ -f $src/src/vmm/Cargo.toml ]] || { echo "$src: no Firecracker (git submodule update --init vendor/firecracker)" >&2; exit 1; }
+[[ -f $src/Cargo.toml && -f $src/src/vmm/Cargo.toml ]] || { echo "$src: no Firecracker (git submodule update --init vendor/firecracker)" >&2; exit 1; }
 case "$tree/" in
     "$root"/*) ;;
     *) echo "CLADEFS_FIRECRACKER_TREE $tree is not in $root, whose .cargo/config.toml it needs" >&2; exit 2 ;;
@@ -66,10 +66,19 @@ config=${series_config/$'rustflags = [\n  "-Ccodegen-units=1",\n]\n'/}
 
 mkdir -p "$tree/.cargo"
 rsync -rlpD --checksum --delete --exclude /.git --exclude /build --exclude /Cargo.lock \
-    --exclude /src/vmm/Cargo.toml --exclude /.cargo/config.toml "$src/" "$tree/"
+    --exclude /Cargo.toml --exclude /src/vmm/Cargo.toml --exclude /.cargo/config.toml "$src/" "$tree/"
+root_manifest=$(mktemp)
 manifest=$(mktemp)
 cargo_config=$(mktemp)
-trap 'rm -f "$manifest" "$cargo_config"' EXIT
+trap 'rm -f "$root_manifest" "$manifest" "$cargo_config"' EXIT
+{
+    cat "$src/Cargo.toml"
+    printf '\n# cladefs: prost 0.14.4 + tokio-rs/prost#1340 (scripts/firecracker-cargo.sh).\n'
+    printf '[patch.crates-io]\n'
+    printf 'prost = { path = "%s" }\n' "$root/vendor/prost/prost"
+    printf 'prost-derive = { path = "%s" }\n' "$root/vendor/prost/prost-derive"
+} > "$root_manifest"
+put "$root_manifest" "$tree/Cargo.toml"
 {
     cat "$src/src/vmm/Cargo.toml"
     printf '\n# cladefs: its crates, which the cladefs feature builds against (scripts/firecracker-cargo.sh).\n'

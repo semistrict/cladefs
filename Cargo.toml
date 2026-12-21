@@ -212,3 +212,9 @@ opt-level = 2
 
 [profile.madsim.package.extent_device]
 opt-level = 2
+
+# cladefs: prost 0.14.4 + tokio-rs/prost#1340 (preserve unknown protobuf fields).
+# Drop this patch and vendor/prost/ once upstream prost releases #1340.
+[patch.crates-io]
+prost = { path = "vendor/prost/prost" }
+prost-derive = { path = "vendor/prost/prost-derive" }

@@ -54,7 +54,7 @@ TEST_RUNTIME_PACKAGES = "elfutils sqlite3"
 # measurement in the same VM after the whole suite and its disk traffic.
 LATENCY_TARGET = "//crates/cladefs:latency_budget_test"
 # One Bazel invocation shares dependency builds and saves one workspace archive.
-SUITE_TARGETS = f"//crates/... -{LATENCY_TARGET}"
+SUITE_TARGETS = f"//crates/... //vendor/prost/... -{LATENCY_TARGET}"
 
 # Files under crates/ that do not affect Bazel or Cargo builds (docs and hand-mutants only;
 # BUILD.bazel and *.bzl DO affect Bazel CI jobs).
@@ -74,7 +74,7 @@ BAZEL_SCOPED_TOOLS = (
 # Path patterns that trigger each subsystem on pull_request.
 # Always include .github/workflows/ci.yml and scripts/ci-matrix.py so CI changes self-test.
 CI_SELF = r"(\.github/workflows/ci\.yml$|scripts/ci-matrix\.py$|scripts/ci-linux-test\.sh$)"
-RUST_CORE = r"(Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|\.config/nextest\.toml$|scripts/(test\.sh|lib/bazel-test\.sh)$)"
+RUST_CORE = r"(Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|\.config/nextest\.toml$|vendor/prost/|scripts/(test\.sh|lib/bazel-test\.sh)$)"
 BAZEL_CORE = (
     rf"(\.bazelrc$|\.bazelversion$|MODULE\.bazel(\.lock)?$|^BUILD\.bazel$|"
     rf"tools/platforms/|tools/bazel/(?!({BAZEL_SCOPED_TOOLS})$)|\.github/actions/bazel/)"
@@ -104,12 +104,12 @@ PATTERNS = {
         rf"^(go/|crates/cladefs_proto/|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
     "firecracker": re.compile(
-        r"^(vendor/(firecracker|BUILD\.bazel)|crates/(virtio_extent|cladefs_wire)/|"
+        r"^(vendor/(firecracker|prost/|BUILD\.bazel)|crates/(virtio_extent|cladefs_wire)/|"
         r"tools/bazel/(firecracker_seccomp_build\.rs|opt_binary\.bzl)$|"
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/(firecracker-cargo\.sh|test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
     "worker": re.compile(
-        r"^(workers/|crates/gc_wasm/|tools/bazel/(wasm\.bzl|run_worker_check\.sh)$|"
+        r"^(workers/|crates/gc_wasm/|vendor/prost/|tools/bazel/(wasm\.bzl|run_worker_check\.sh)$|"
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
     "cocci": re.compile(
@@ -120,11 +120,13 @@ PATTERNS = {
         rf"tools/bazel/(run_py_with_rust\.sh|run_spec_model\.sh)$|{CI_SELF})"
     ),
     "firecracker_lock": re.compile(
-        r"^(Cargo\.(toml|lock)$|crates/[^/]+/Cargo\.toml$|vendor/firecracker($|\.lock$)|"
+        r"^(Cargo\.(toml|lock)$|crates/[^/]+/Cargo\.toml$|vendor/prost/[^/]+/Cargo\.toml$|"
+        r"vendor/firecracker($|\.lock$)|"
         rf"scripts/firecracker-cargo\.sh$|{CI_SELF})"
     ),
     "deny": re.compile(
-        r"^(Cargo\.(toml|lock)$|crates/[^/]+/Cargo\.toml$|guest/tests/(?:.*/)?Cargo\.(toml|lock)$|"
+        r"^(Cargo\.(toml|lock)$|crates/[^/]+/Cargo\.toml$|vendor/prost/[^/]+/Cargo\.toml$|"
+        r"guest/tests/(?:.*/)?Cargo\.(toml|lock)$|"
         r"vendor/firecracker($|\.lock$)|deny\.toml$|rust-toolchain\.toml$|"
         rf"scripts/(audit|firecracker-cargo)\.sh$|{CI_SELF})"
     ),

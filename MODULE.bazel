@@ -283,6 +283,21 @@ crate.annotation(
     repositories = ["crates"],
 )
 
+# Route every user of prost 0.14.4 / prost-derive 0.14.4 to our in-tree vendored fork under
+# vendor/prost/ (prost 0.14.4 + tokio-rs/prost#1340 unknown-field preservation).
+crate.annotation(
+    crate = "prost",
+    override_target_lib = "//vendor/prost:prost",
+    repositories = ["crates"],
+    version = "=0.14.4",
+)
+crate.annotation(
+    crate = "prost-derive",
+    override_target_proc_macro = "//vendor/prost:prost_derive",
+    repositories = ["crates"],
+    version = "=0.14.4",
+)
+
 # Workspace feature unification enables `rand_core 0.9.5`'s `os_rng` -> `getrandom 0.3.4`, which
 # `imbl` reaches on wasm32 even though Cargo per-package builds omit `os_rng`. Enable getrandom
 # 0.3's `wasm_js` backend on wasm32 so wasm32 builds cleanly under the unified `@crates` repo.

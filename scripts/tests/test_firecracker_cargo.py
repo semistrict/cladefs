@@ -17,6 +17,7 @@ from pathlib import Path
 from script import SCRIPTS
 from pylib.git_repo_case import GitRepoCase
 
+ROOT_MANIFEST = '[workspace]\nmembers = ["src/*"]\n'
 VMM_MANIFEST = '[package]\nname = "vmm"\n\n[features]\ncladefs = []\n\n[dependencies]\nlibc = "0.2"\n'
 # As vendor/firecracker's: one codegen unit for every crate in every profile.
 SERIES_CONFIG = ('[build]\ntarget-dir = "build/cargo_target"\nrustflags = [\n  "-Ccodegen-units=1",\n]\n'
@@ -32,6 +33,7 @@ class FirecrackerCargoTest(unittest.TestCase):
         shutil.copy(SCRIPTS / "firecracker-cargo.sh", self.root / "scripts")
         self.src = self.root / "vendor/firecracker"
         (self.src / "src/vmm").mkdir(parents=True)
+        (self.src / "Cargo.toml").write_text(ROOT_MANIFEST)
         (self.src / "src/vmm/Cargo.toml").write_text(VMM_MANIFEST)
         (self.src / "Cargo.lock").write_text("the series' lock\n")
         (self.src / ".cargo").mkdir()
@@ -64,6 +66,13 @@ class FirecrackerCargoTest(unittest.TestCase):
     def test_builds_in_a_copy_with_cladefss_crates_and_lock(self):
         done = self.run_script("build", "-p", "firecracker", "--features", "cladefs")
         self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(
+            (self.tree / "Cargo.toml").read_text(),
+            ROOT_MANIFEST + "\n# cladefs: prost 0.14.4 + tokio-rs/prost#1340 "
+            "(scripts/firecracker-cargo.sh).\n"
+            "[patch.crates-io]\n"
+            f'prost = {{ path = "{self.root}/vendor/prost/prost" }}\n'
+            f'prost-derive = {{ path = "{self.root}/vendor/prost/prost-derive" }}\n')
         self.assertEqual(
             (self.tree / "src/vmm/Cargo.toml").read_text(),
             VMM_MANIFEST + "\n# cladefs: its crates, which the cladefs feature builds against "

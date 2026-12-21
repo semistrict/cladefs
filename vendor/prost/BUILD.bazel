@@ -1,0 +1,85 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Bazel targets for the vendored prost 0.14.4 + tokio-rs/prost#1340 fork.
+
+Wired into `@crates` via `override_target_lib` / `override_target_proc_macro` in
+`MODULE.bazel` (and `[patch.crates-io]` in root `Cargo.toml`) so every consumer of
+`prost` 0.14.4 compiles against this in-tree fork hermetically without non-hermetic
+`local_crate_mirror` absolute paths in `MODULE.bazel.lock`.
+"""
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_proc_macro", "rust_test")
+load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_proc_macro(
+    name = "prost_derive",
+    srcs = glob(["prost-derive/src/**/*.rs"]),
+    aliases = {
+        "@crates//:itertools014": "itertools",
+    },
+    crate_name = "prost_derive",
+    crate_root = "prost-derive/src/lib.rs",
+    edition = "2021",
+    rustc_flags = ["--cap-lints=allow"],
+    tags = ["noclippy"],
+    version = "0.14.4",
+    deps = [
+        "@crates//:anyhow",
+        "@crates//:itertools014",
+        "@crates//:proc-macro2",
+        "@crates//:quote",
+        "@crates//:syn",
+    ],
+)
+
+rust_library(
+    name = "prost",
+    srcs = glob(["prost/src/**/*.rs"]),
+    compile_data = ["prost/README.md"],
+    crate_features = [
+        "default",
+        "derive",
+        "std",
+    ],
+    crate_name = "prost",
+    crate_root = "prost/src/lib.rs",
+    edition = "2021",
+    proc_macro_deps = [":prost_derive"],
+    rustc_flags = ["--cap-lints=allow"],
+    tags = ["noclippy"],
+    version = "0.14.4",
+    deps = [
+        "@crates//:bytes",
+    ],
+)
+
+rust_test(
+    name = "prost_derive_test",
+    crate = ":prost_derive",
+    edition = "2021",
+    link_deps = LINUX_LLD_LINK_DEPS,
+    rustc_flags = ["--cap-lints=allow"],
+    tags = ["noclippy"],
+)
+
+rust_test(
+    name = "prost_test",
+    crate = ":prost",
+    crate_features = [
+        "default",
+        "derive",
+        "std",
+    ],
+    edition = "2021",
+    link_deps = LINUX_LLD_LINK_DEPS,
+    rustc_flags = ["--cap-lints=allow"],
+    tags = ["noclippy"],
+    deps = [
+        "@crates//:proptest",
+        "@crates//:rand",
+    ],
+)
