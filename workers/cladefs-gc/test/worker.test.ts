@@ -224,10 +224,10 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(refused.error).toContain("below this build's write floor");
 		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
 
-		// Ratchet the bucket's metadata to storage 11 so writing collection can proceed.
+		// Ratchet the bucket's metadata to storage 12, this build's write floor, so writing collection can proceed.
 		await env.BUCKET.put(
 			"metadata.json",
-			`${JSON.stringify({ format: 1, storage: 11, fxfs: 66, storage_versions: [7, 11] })}\n`,
+			`${JSON.stringify({ format: 1, storage: 12, fxfs: 66, storage_versions: [7, 12] })}\n`,
 		);
 
 		// Queue consumer collects cell 0/1 and deletes the stray segment.
