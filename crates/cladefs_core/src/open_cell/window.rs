@@ -176,10 +176,17 @@ impl OpenCell {
         // Held still, as of the window's lock, which a free takes after its cell lets the extent
         // go: one freed since it was looked up maps not (board 14723).
         self.held_sealed(extent)?;
-        if within > 0 {
+        if within > 0 && len > within {
             let cached = cached.current();
             let source: Arc<dyn Source> = cached.clone();
-            dax.map(window_offset, &source, offset, within);
+            dax.map_many_atomic(&[
+                DaxMapping {
+                    offset: window_offset,
+                    len: within,
+                    source: Some((source.clone(), offset)),
+                },
+                DaxMapping { offset: window_offset + within, len: len - within, source: None },
+            ])?;
             // If `cached` was promoted to the default arena concurrently after `current()` and
             // after the promoter snapshotted `from.windows()`, rebind immediately so no stale
             // tenant source stays installed past promotion (hotbed review 408 #2496).
@@ -187,9 +194,16 @@ impl OpenCell {
                 let promoted_source: Arc<dyn Source> = promoted;
                 dax.rebind(&source, promoted_source);
             }
-        }
-        if len > within {
-            dax.map_zeros(window_offset + within, len - within);
+        } else if within > 0 {
+            let cached = cached.current();
+            let source: Arc<dyn Source> = cached.clone();
+            dax.map(window_offset, &source, offset, within)?;
+            if let Some(promoted) = cached.promoted_to() {
+                let promoted_source: Arc<dyn Source> = promoted;
+                dax.rebind(&source, promoted_source);
+            }
+        } else if len > within {
+            dax.map_zeros(window_offset + within, len - within)?;
         }
         Ok(())
     }
@@ -506,11 +520,16 @@ impl OpenCell {
                             }
                         }
                     }
-                    if !pieces.is_empty() {
+                    let map_res = if !pieces.is_empty() {
                         match private {
                             crate::dax::Private::End => dax.map_many(&pieces),
                             crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces),
                         }
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(errno) = map_res {
+                        failed = Some((looked_up.saturating_sub(1), errno));
                     }
                     // If any kept piece's source was promoted concurrently after `promoted_to()`
                     // above and after the promoter snapshotted `from.windows()`, rebind
@@ -520,18 +539,20 @@ impl OpenCell {
                     // before returning (hotbed review 414 #2554).
                     let mut rebound: Option<std::collections::BTreeSet<usize>> = None;
                     let mut post_warm: Vec<(Arc<CachedExtent>, u64, u64)> = Vec::new();
-                    for (_, _, cached, offset, within) in &piece_extents {
-                        if let Some(promoted) = cached.promoted_to() {
-                            if rebound
-                                .get_or_insert_with(std::collections::BTreeSet::new)
-                                .insert(Arc::as_ptr(cached) as usize)
-                            {
-                                let from_source: Arc<dyn Source> = cached.clone();
-                                let to_source: Arc<dyn Source> = promoted.clone();
-                                dax.rebind(&from_source, to_source);
-                            }
-                            if warm {
-                                post_warm.push((promoted, *offset, *within));
+                    if !(atomic && map_res.is_err()) {
+                        for (_, _, cached, offset, within) in &piece_extents {
+                            if let Some(promoted) = cached.promoted_to() {
+                                if rebound
+                                    .get_or_insert_with(std::collections::BTreeSet::new)
+                                    .insert(Arc::as_ptr(cached) as usize)
+                                {
+                                    let from_source: Arc<dyn Source> = cached.clone();
+                                    let to_source: Arc<dyn Source> = promoted.clone();
+                                    dax.rebind(&from_source, to_source);
+                                }
+                                if warm {
+                                    post_warm.push((promoted, *offset, *within));
+                                }
                             }
                         }
                     }

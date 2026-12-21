@@ -604,17 +604,35 @@ impl ReadOnlyCell {
             self.check_live()?;
             let mut dax = self.window.dax.lock(&self.halt)?;
             let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
-            if within > 0 {
+            if within > 0 && len > within {
                 let cached = cached.current();
                 let source: Arc<dyn Source> = cached.clone();
-                dax.map(window_offset, &source, offset, within);
+                dax.map_many_atomic(&[
+                    crate::dax::DaxMapping {
+                        offset: window_offset,
+                        len: within,
+                        source: Some((source.clone(), offset)),
+                    },
+                    crate::dax::DaxMapping {
+                        offset: window_offset + within,
+                        len: len - within,
+                        source: None,
+                    },
+                ])?;
                 if let Some(promoted) = cached.promoted_to() {
                     let promoted_source: Arc<dyn Source> = promoted;
                     dax.rebind(&source, promoted_source);
                 }
-            }
-            if len > within {
-                dax.map_zeros(window_offset + within, len - within);
+            } else if within > 0 {
+                let cached = cached.current();
+                let source: Arc<dyn Source> = cached.clone();
+                dax.map(window_offset, &source, offset, within)?;
+                if let Some(promoted) = cached.promoted_to() {
+                    let promoted_source: Arc<dyn Source> = promoted;
+                    dax.rebind(&source, promoted_source);
+                }
+            } else if len > within {
+                dax.map_zeros(window_offset + within, len - within)?;
             }
             Ok(())
         }
@@ -699,7 +717,9 @@ impl ReadOnlyCell {
             self.check_live()?;
             let mut dax = self.window.dax.lock(&self.halt)?;
             let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
-            dax.map_many(&pieces);
+            if let Err(errno) = dax.map_many(&pieces) {
+                failed = Some(errno);
+            }
             for (_, cached, _, _) in &piece_extents {
                 if let Some(promoted) = cached.promoted_to() {
                     let from: Arc<dyn Source> = cached.clone();
