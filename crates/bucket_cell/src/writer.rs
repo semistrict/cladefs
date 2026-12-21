@@ -634,16 +634,37 @@ impl<B: Bucket> Writer<B> {
         layout::Framing { format: self.bucket_format(), paths: self.paths }
     }
 
+    fn sync_ratchet(&self) -> (u32, u32) {
+        let live = self.bucket.ratchet().storage();
+        let cached = self.storage.load(std::sync::atomic::Ordering::Acquire);
+        if live > cached {
+            // Monotonically pick up live `metadata.json` ratchet advances so already-open writers
+            // immediately frame new segments at the ratcheted format without waiting for the next
+            // checkpoint; keep the cached pair if a test ratchet is below the write floor.
+            match layout::format_for_storage(live) {
+                Ok(format) => {
+                    self.format.store(format, std::sync::atomic::Ordering::Release);
+                    self.storage.store(live, std::sync::atomic::Ordering::Release);
+                    return (live, format);
+                }
+                // `Ratchet::advance` rejects invalid versions; keep the cached pair only if a test
+                // ratchet sits below the writable floor (non-failable getter).
+                Err(_) => {}
+            }
+        }
+        (cached, self.format.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// The active storage format ratchet version for this writer's cell's owning bucket
     /// (board 15200).
     pub fn storage(&self) -> u32 {
-        self.storage.load(std::sync::atomic::Ordering::Acquire)
+        self.sync_ratchet().0
     }
 
     /// The bucket layout format version gated by this writer's cell's owning bucket ratchet
     /// (doc-28, board 15048, board 15200).
     pub fn bucket_format(&self) -> u32 {
-        self.format.load(std::sync::atomic::Ordering::Acquire)
+        self.sync_ratchet().1
     }
 
     /// Highest segment replayed past the starting checkpoint during takeover that freed extents
@@ -751,6 +772,77 @@ impl<B: Bucket> Writer<B> {
         Ok(())
     }
 
+    /// Refreshes `held` after a `head::swap` ETag mismatch if the remote `<C>head` is STILL this
+    /// writer's exact taking (e.g. an orthogonal same-epoch rewrite like `sweep-storage` or key
+    /// rotation bumped `format`/`swaps` without changing ownership, WAL, promotion, or transfer
+    /// state). Returns `Ok(true)` if `held` was refreshed and the caller may retry `head::swap`,
+    /// or `Ok(false)` if this writer was genuinely fenced or an ownership field changed.
+    async fn refresh_if_same_taking(&self, held: &mut head::Held) -> Result<bool, Error> {
+        let read = head::read_record(&*self.bucket, self.cell).await?;
+        let Some(refreshed) = read.into_held()? else {
+            return Ok(false);
+        };
+        let same_taking = refreshed.head.epoch == self.epoch
+            && refreshed.head.holder == self.holder
+            && !refreshed.head.deleted()
+            && !refreshed.head.shredded
+            && refreshed.head.token == held.head.token
+            && refreshed.head.wal == held.head.wal
+            && refreshed.head.wal_peer == held.head.wal_peer
+            && refreshed.head.promoting == held.head.promoting
+            && refreshed.head.transfer == held.head.transfer
+            && refreshed.version() != held.version();
+        if !same_taking {
+            return Ok(false);
+        }
+        let opens_later = held.opens_later;
+        let take_leftovers = std::mem::take(&mut held.take_leftovers);
+        let ordered_recovery_origin = held.ordered_recovery_origin;
+        let prior_level = held.prior_level;
+        *held = refreshed;
+        held.opens_later = opens_later;
+        held.take_leftovers = take_leftovers;
+        held.ordered_recovery_origin = ordered_recovery_origin;
+        held.prior_level = prior_level;
+        Ok(true)
+    }
+
+    /// Executes a same-taking `head::swap`, tolerating bounded orthogonal ETag advances (such as
+    /// `sweep-storage` or key rotation) that leave this writer's taking untouched.
+    async fn swap_held(
+        &self,
+        held: &mut head::Held,
+        mutate: impl Fn(&mut layout::Head),
+    ) -> Result<(), Error> {
+        const ORTHOGONAL_RETRIES: usize = 4;
+        for attempt in 0..=ORTHOGONAL_RETRIES {
+            let mut next = held.head.clone();
+            mutate(&mut next);
+            match head::swap(&*self.bucket, self.cell, held, next).await {
+                Ok(swapped) => {
+                    let opens_later = held.opens_later;
+                    let take_leftovers = std::mem::take(&mut held.take_leftovers);
+                    let ordered_recovery_origin = held.ordered_recovery_origin;
+                    let prior_level = held.prior_level;
+                    *held = swapped;
+                    held.opens_later = opens_later;
+                    held.take_leftovers = take_leftovers;
+                    held.ordered_recovery_origin = ordered_recovery_origin;
+                    held.prior_level = prior_level;
+                    return Ok(());
+                }
+                Err(Error::Fenced) if attempt < ORTHOGONAL_RETRIES => {
+                    if self.refresh_if_same_taking(held).await? {
+                        continue;
+                    }
+                    return Err(Error::Fenced);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::Fenced)
+    }
+
     /// The `Record::wal_peer` currently recorded on `<C>head` for this writer's taking.
     pub fn wal_peer(&self) -> Option<layout::WalPeer> {
         self.inner().wal_peer.clone()
@@ -783,11 +875,7 @@ impl<B: Bucket> Writer<B> {
         }
         if let Some(peer) = &wal_peer {
             peer.check(self.epoch).map_err(Error::Corrupt)?;
-            let mut storage = self.storage();
-            if storage < layout::STORAGE_PEER_WAL {
-                storage = self.bucket.ratchet().storage();
-                self.storage.store(storage, std::sync::atomic::Ordering::Release);
-            }
+            let storage = self.storage();
             if storage < layout::STORAGE_PEER_WAL {
                 return Err(Error::FormatGated {
                     family: "storage",
@@ -818,8 +906,6 @@ impl<B: Bucket> Writer<B> {
             self.inner().wal_peer = wal_peer;
             return Ok(false);
         }
-        let mut next = held.head.clone();
-        next.wal_peer = wal_peer.clone();
         struct UncertainGuard<'a, B: Bucket> {
             writer: &'a Writer<B>,
             armed: bool,
@@ -832,11 +918,14 @@ impl<B: Bucket> Writer<B> {
             }
         }
         let mut guard = UncertainGuard { writer: self, armed: true };
-        let swapped = head::swap(&*self.bucket, self.cell, &held, next).await;
+        let swapped = self
+            .swap_held(&mut held, |head| {
+                head.wal_peer = wal_peer.clone();
+            })
+            .await;
         guard.armed = false;
         match swapped {
-            Ok(swapped) => {
-                *held = swapped;
+            Ok(()) => {
                 let mut inner = self.inner();
                 inner.wal_peer = wal_peer;
                 inner.wal_uncertain = false;
@@ -885,8 +974,6 @@ impl<B: Bucket> Writer<B> {
             self.inner().wal = wal;
             return Ok(false);
         }
-        let mut next = held.head.clone();
-        next.wal = wal;
         struct UncertainGuard<'a, B: Bucket> {
             writer: &'a Writer<B>,
             armed: bool,
@@ -899,11 +986,14 @@ impl<B: Bucket> Writer<B> {
             }
         }
         let mut guard = UncertainGuard { writer: self, armed: true };
-        let swapped = head::swap(&*self.bucket, self.cell, &held, next).await;
+        let swapped = self
+            .swap_held(&mut held, |head| {
+                head.wal = wal;
+            })
+            .await;
         guard.armed = false;
         match swapped {
-            Ok(swapped) => {
-                *held = swapped;
+            Ok(()) => {
                 let mut inner = self.inner();
                 inner.wal = wal;
                 inner.wal_uncertain = false;
@@ -1846,10 +1936,14 @@ impl<B: Bucket> Writer<B> {
         self.write_state(true, |head| head).await?;
         let mut held = self.held.lock().await;
         self.reconcile_wal_if_uncertain(&mut held).await?;
-        let next = layout::Head { token: final_token, promoting: None, ..held.head.clone() };
-        match head::swap(&*self.bucket, self.cell, &held, next).await {
-            Ok(swapped) => *held = swapped,
-            Err(error) => return Err(self.stop(error)),
+        if let Err(error) = self
+            .swap_held(&mut held, |head| {
+                head.token = final_token;
+                head.promoting = None;
+            })
+            .await
+        {
+            return Err(self.stop(error));
         }
         drop(held);
         failpoint!("writer::acknowledged");
