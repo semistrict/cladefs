@@ -6,8 +6,8 @@
 # Killer: cladefsd::tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound
 --- a/crates/bucket_cell/src/bucket.rs
 +++ b/crates/bucket_cell/src/bucket.rs
-@@ -819,7 +819,7 @@ pub(crate) async fn create_refreshing(
- ) -> Result<Created, Refused> {
+@@ -822,7 +822,7 @@ pub(crate) async fn create_refreshing<E>(
+ {
      let mut failures = 0;
      loop {
 -        match bucket.put(key, bytes.clone(), PutMode::Create).await {
@@ -15,7 +15,7 @@
              Ok(version) => return Ok(Created::Created(version)),
              // Perhaps this one's own write, which landed though its answer was lost; deleted
              // since, tried again.
-@@ -893,7 +893,7 @@ pub(crate) async fn update(
+@@ -904,7 +904,7 @@ pub(crate) async fn update(
      let bytes = Bytes::from(bytes);
      let mut failures = 0;
      loop {
