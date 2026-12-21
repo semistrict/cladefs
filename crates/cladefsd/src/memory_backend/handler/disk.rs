@@ -342,8 +342,8 @@ impl Drop for Disk {
                 s.install_ns as f64 / 1e6,
             );
         }
-        if s.commits > 0 {
-            let f = self.blocks.flush_stats();
+        let f = self.blocks.flush_stats();
+        if s.commits > 0 || f.flushes > 0 || s.reclaimed_nodes > 0 {
             log::info!(
                 "cladefsd: disk {} commits, {} pages ({} wp faults, reclaimed {} nodes / {} pages in {:.1}ms): \
                  wp {:.1}ms, read {:.1}ms, write {:.1}ms, flush {:.1}ms \

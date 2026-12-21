@@ -176,29 +176,50 @@ pub(super) fn overlay_populated(
 }
 
 impl Pages {
-    /// Verifies that no extent in `self.unverified_journal` is referenced anywhere in the
-    /// committed radix tree (`self.tree`), using bounded batched reads on a temporary `Tree` so
-    /// `self.tree.nodes` is neither evicted nor polluted (review 458 #2918).
-    pub(super) async fn verify_unverified_journal_disjoint(
+    /// Checks in O(resident nodes) with zero device I/O that none of `extents` (decoded from an
+    /// untrusted on-disk `Root::journal`) aliases `tree.top`, `sparse`, or any already-resident
+    /// radix-tree node. Same-cell radix-tree aliasing is already rejected at decode time via
+    /// monotonic sequence ordering against `tree.top`, avoiding a full `0..u64::MAX` cold tree
+    /// scan on every reopen or fork.
+    pub(super) fn check_unverified_journal_resident(
         &self,
-        device: &dyn Device,
-        cancel: Option<&AtomicBool>,
+        extents: impl IntoIterator<Item = ExtentId>,
     ) -> Result<(), Error> {
         if self.unverified_journal.is_empty() || self.tree.top.is_none() {
             return Ok(());
         }
-        let mut tree = self.tree.detached(HashMap::new(), self.tree.max_nodes);
-        let mut aliased = None;
-        tree.visit_cancellable(device, 0..u64::MAX, cancel, |_, at| {
-            if aliased.is_none() && self.unverified_journal.contains(&at.extent) {
-                aliased = Some(at.extent);
+        let mut check = BTreeSet::new();
+        for extent in extents {
+            if self.unverified_journal.contains(&extent) {
+                check.insert(extent);
             }
-        })
-        .await?;
-        if let Some(extent) = aliased {
-            anyhow::bail!(
-                "corrupt root: delta-journal extent {extent:?} aliases a live radix-tree extent"
+        }
+        if check.is_empty() {
+            return Ok(());
+        }
+        for &extent in &check {
+            ensure!(
+                self.tree.top.is_none_or(|top| top.extent != extent),
+                "corrupt root: delta-journal extent {extent:?} aliases tree.top"
             );
+            ensure!(
+                !self.committed.sparse.iter().any(|&(e, _)| e == extent)
+                    && !self.pending_sparse.iter().any(|&(e, _)| e == extent),
+                "corrupt root: delta-journal extent {extent:?} aliases tree.sparse"
+            );
+        }
+        let fanout = self.tree.fanout as usize;
+        for (_, node) in self.tree.nodes.values() {
+            for slot in 0..fanout {
+                if let Some(r) = node.get(slot)
+                    && check.contains(&r.extent)
+                {
+                    anyhow::bail!(
+                        "corrupt root: delta-journal extent {:?} aliases a live radix-tree extent",
+                        r.extent
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -282,11 +303,6 @@ impl Pages {
             for (idx, entry) in self.journal.entries.iter().enumerate() {
                 let dec = decrements[idx];
                 if self.journal.live[idx] == dec {
-                    // Never retire an unverified decoded journal extent without checking
-                    // disjointness in `Pages::plan` (review 453 #2897).
-                    if self.unverified_journal.contains(&entry.extent) {
-                        return Ok(None);
-                    }
                     cancelled_mask |= 1u64 << idx;
                     dead.push(entry.extent);
                 } else {
@@ -300,6 +316,9 @@ impl Pages {
                 || next_bytes > MAX_JOURNAL_BYTES
             {
                 return Ok(None);
+            }
+            if !self.unverified_journal.is_empty() {
+                self.check_unverified_journal_resident(dead.iter().copied())?;
             }
             (cancelled_mask, dead)
         };
@@ -378,6 +397,7 @@ impl Pages {
         self.plan_data = data;
         for dead_ext in &dead {
             self.journal_owned.remove(dead_ext);
+            self.unverified_journal.remove(dead_ext);
             self.owners.remove(dead_ext);
         }
         if has_owners {
