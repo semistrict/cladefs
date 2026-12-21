@@ -2301,11 +2301,9 @@ fn frame_segment<D: Dir>(
                 // go, avoiding a second contiguous segment-sized copy in memory.
                 let mut cursor = 0u64;
                 for (part, offset) in read_parts.into_iter().zip(offsets) {
-                    while cursor < offset {
-                        const ZEROS: [u8; 64] = [0; 64];
-                        let pad = ((offset - cursor) as usize).min(ZEROS.len());
-                        write_framed(&file, &ZEROS[..pad], cursor)?;
-                        cursor += pad as u64;
+                    let pad = crate::framing::write_zero_pad(&file, cursor, offset)?;
+                    if pad > 0 {
+                        crate::written::wrote(crate::written::Kind::Framed, pad);
                     }
                     let (stored, _) = part.stored();
                     write_framed(&file, stored, offset)?;

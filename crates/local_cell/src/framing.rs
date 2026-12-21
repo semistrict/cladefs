@@ -243,6 +243,10 @@ impl FramingBudget {
     }
 
     /// Whether speculative background `pack_ahead` should queue another 1 MiB part buffer.
+    ///
+    /// Note: checks the process-wide `IN_USE` counter against this host's limit because the
+    /// speculative `AHEAD` queue and `BUFFERS`/`PACKERS` pools are process-wide (production runs
+    /// one `Host` per `cladefsd` process, and `pack_ahead` is disabled under `madsim`).
     #[cfg(not(madsim))]
     pub(crate) fn allow_pack_ahead(&self) -> bool {
         let limit = self.limit_atomic.load(Ordering::Relaxed);
@@ -250,6 +254,24 @@ impl FramingBudget {
             || (self.reserved_atomic.load(Ordering::Relaxed) < limit
                 && buffers_in_use_bytes() < limit / 2)
     }
+}
+
+/// Zero-pads `file` from `cursor` to `offset` in `extent_frame::ALIGN`-sized chunks so each
+/// part-alignment pad takes a single `write_at` call, returning the number of zero bytes written.
+pub(crate) fn write_zero_pad<F: crate::dir::File>(
+    file: &F,
+    mut cursor: u64,
+    offset: u64,
+) -> io::Result<usize> {
+    const ZEROS: [u8; extent_frame::ALIGN as usize] = [0; extent_frame::ALIGN as usize];
+    let mut written = 0usize;
+    while cursor < offset {
+        let pad = ((offset - cursor) as usize).min(ZEROS.len());
+        file.write_at(&ZEROS[..pad], cursor)?;
+        cursor += pad as u64;
+        written += pad;
+    }
+    Ok(written)
 }
 
 /// RAII reservation held for the duration of one `frame_segment`.
