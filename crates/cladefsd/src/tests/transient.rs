@@ -1325,8 +1325,8 @@ fn concurrent_take_cell_returns_ebusy_not_already_exists_while_in_flight() {
         .block_on(client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }))
         .unwrap();
 
+    let cell_id = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
     bucket.proxy.set_mode(Mode::Stall);
-    let before_requests = bucket.proxy.counts().requests;
     let take_req = CreateCellRequest {
         capacity: 4 << 20,
         token: Some(2),
@@ -1339,13 +1339,22 @@ fn concurrent_take_cell_returns_ebusy_not_already_exists_while_in_flight() {
     let first_req = take_req.clone();
     let first_take = runtime.spawn(async move { first_client.create_cell(first_req).await });
     eventually(Duration::from_secs(5), Poll::Sleep(10), || {
-        daemon.calls_work.count() == 1 && bucket.proxy.counts().requests > before_requests
+        daemon.disk_pool().is_some_and(|pool| pool.is_cell_reserved(cell_id))
     });
-    assert_eq!(daemon.calls_work.count(), 1, "first TakeCell must be in flight");
+    assert!(
+        daemon.disk_pool().is_some_and(|pool| pool.is_cell_reserved(cell_id)),
+        "first TakeCell must hold pool.reserve_cell before the concurrent TakeCell runs"
+    );
 
     // A concurrent TakeCell while the first holds `pool.reserve_cell` must report `EBUSY`
     // (`FailedPrecondition`), never `AlreadyExists`, matching `DropCell`'s `NotFound` (`ENOENT`).
-    let second_err = runtime.block_on(client.create_cell(take_req.clone())).unwrap_err();
+    let second_err = runtime
+        .block_on(tokio::time::timeout(
+            Duration::from_secs(5),
+            client.create_cell(take_req.clone()),
+        ))
+        .expect("concurrent TakeCell must fail fast with EBUSY rather than stall")
+        .unwrap_err();
     assert_eq!(
         second_err.code(),
         tonic::Code::FailedPrecondition,
@@ -1357,7 +1366,11 @@ fn concurrent_take_cell_returns_ebusy_not_already_exists_while_in_flight() {
         "in-flight TakeCell errno must be EBUSY, got {second_err:?}"
     );
     let drop_err = runtime
-        .block_on(client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }))
+        .block_on(tokio::time::timeout(
+            Duration::from_secs(5),
+            client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }),
+        ))
+        .expect("DropCell of unpublished in-flight cell must answer promptly")
         .unwrap_err();
     assert_eq!(
         drop_err.code(),

@@ -13,9 +13,10 @@ use super::*;
 /// the date the backend gave the object as it was updated, as a read of it says, so that no window
 /// measured against the backend's dates closes early by more ([`crate::clock::checked`]). A step
 /// failing as a bucket out of reach does, `Unavailable`, says nothing of what the backend honours:
-/// the probe begins again, with an object of its own anew, as a conditional write that failed so
-/// may or may not have landed, backing off via [`Bucket::pause`] as the bucket's requests do
-/// (TASK-699). A refusal fails it
+/// the probe retries on a fresh probe key (as a conditional write that failed so may or may not
+/// have landed), carrying forward any Wave-2 checks already proven on earlier attempts (each
+/// checks a property of the store or clock rather than a specific probe object) and backing off
+/// via [`Bucket::pause`] as the bucket's requests do (TASK-699). A refusal fails it
 /// at once, so that a bucket's opening and a tool's do, rather than hanging; credentials expired,
 /// it goes again once a cheap request refreshed them, and fails if that one finds them expired
 /// still (board 5736).

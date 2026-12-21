@@ -578,6 +578,12 @@ impl DiskPool {
         Ok(CellReservation { pool: Arc::clone(self), cell })
     }
 
+    /// Whether `cell` currently holds an active in-flight reservation in this pool.
+    #[cfg(test)]
+    pub(crate) fn is_cell_reserved(&self, cell: CellId) -> bool {
+        self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&cell)
+    }
+
     /// Finds the host directory of `cell` across the disk pool, checking the in-memory index first
     /// and falling back to probing `<disk.cells_dir>/<TENANT_PADDED>/<CELL_PADDED>`.
     /// A `stat` that fails is `EIO`, never taken for no cell there: a cell taken for absent would
