@@ -1846,7 +1846,7 @@ proptest::proptest! {
 /// Run with:
 /// `bazel build --config=sim //crates/bucket_cell:bucket_cell_test_bin && ./bazel-bin/crates/bucket_cell/bucket_cell_test_bin golden::bench_v44_vs_v45_prost --exact --ignored --nocapture`
 #[test]
-#[ignore]
+#[ignore = "a microbenchmark, run by hand to record profiles/runs; not a check"]
 fn bench_v44_vs_v45_prost() {
     use std::hint::black_box;
     use std::time::Instant;

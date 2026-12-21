@@ -201,7 +201,8 @@ class Ci(unittest.TestCase):
         self.assertTrue(linux_by_name["unit"]["use_bazel"])
         self.assertTrue(linux_by_name["unit"]["skip_fuse"])
         latency = "//crates/cladefs:latency_budget_test"
-        self.assertEqual(linux_by_name["unit"]["unit_targets"], f"//crates/... -{latency}")
+        suite = f"//crates/... //vendor/prost/... -{latency}"
+        self.assertEqual(linux_by_name["unit"]["unit_targets"], suite)
         self.assertEqual(linux_by_name["RPC latency"]["parts"], "unit")
         self.assertEqual(linux_by_name["RPC latency"]["unit_targets"], latency)
         self.assertNotIn("workspace", [e["parts"] for e in rust_pr["linux"]])
@@ -269,7 +270,7 @@ class Ci(unittest.TestCase):
         self.assertEqual(
             [(e["name"], e["workspace_targets"], e["cache_key"]) for e in main_push["linux"]
              if e["parts"] == "workspace" or e["cache_key"] == "workspace"],
-            [("workspace", f"//crates/... -{latency}", "workspace"), ("RPC latency", latency, "latency")],
+            [("workspace", suite, "workspace"), ("RPC latency", latency, "latency")],
         )
         self.assertTrue(main_by_name["workspace"]["use_bazel"])
         self.assertFalse(main_by_name["workspace"]["skip_fuse"])
