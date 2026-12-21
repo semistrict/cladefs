@@ -118,21 +118,32 @@ pub(crate) fn decode_mirror(bytes: &[u8]) -> Result<(u32, Mirror), Error> {
     }
 }
 
-/// Decodes a pre-39 `<C>head` (`format` in `31..=38`) into [`Head`], validating all untrusted
-/// wire invariants at the decode boundary.
+/// Decoded pre-39 head plus retired fields that the upgrade sweeper must refuse to silently drop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DecodedHead {
+    pub(crate) head: Head,
+    /// True when the pre-39 head carried a retired peer-replication (`doc-21`) configuration.
+    /// Before layout 39, `head::take` refused any non-deleted head with `replication.is_some()`
+    /// because acknowledged commits could sit on peers alone; the sweeper preserves that refusal.
+    pub(crate) has_peer_replication: bool,
+}
+
+/// Decodes a pre-39 `<C>head` (`format` in `31..=38`) into [`DecodedHead`], validating all
+/// untrusted wire invariants at the decode boundary.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub(crate) fn decode_head(cell: CellId, bytes: &[u8]) -> Result<Head, Error> {
+pub(crate) fn decode_head(cell: CellId, bytes: &[u8]) -> Result<DecodedHead, Error> {
     let format = leading_format(bytes)
         .ok_or_else(|| Error::Corrupt(format!("{cell}'s head: no format")))?;
-    let head = match format {
-        31 => layout::decode::<v31::Head>(bytes)?.into_head(cell),
-        32..=34 => layout::decode::<v32::Head>(bytes)?.into_head(),
-        35 => layout::decode::<v35::Head>(bytes)?.into_head(),
-        36 => layout::decode::<v36::Head>(bytes)?.into_head(),
-        37 => layout::decode::<v37::Head>(bytes)?.into_head(),
-        38 => layout::decode::<v38::Head>(bytes)?.into_head(),
+    let decoded = match format {
+        31 => layout::decode::<v31::Head>(bytes)?.into_decoded(cell),
+        32..=34 => layout::decode::<v32::Head>(bytes)?.into_decoded(),
+        35 => layout::decode::<v35::Head>(bytes)?.into_decoded(),
+        36 => layout::decode::<v36::Head>(bytes)?.into_decoded(),
+        37 => layout::decode::<v37::Head>(bytes)?.into_decoded(),
+        38 => layout::decode::<v38::Head>(bytes)?.into_decoded(),
         _ => return Err(Error::Format { cell, format }),
     };
+    let head = &decoded.head;
 
     // Runs name every segment in 0..end, strictly ascending in both segment offset and writer epoch,
     // and every run's writer epoch is within 1..=head.epoch (for non-deleted heads).
@@ -194,7 +205,7 @@ pub(crate) fn decode_head(cell: CellId, bytes: &[u8]) -> Result<Head, Error> {
             "{cell}'s head has invalid shared fast WAL coordinates {shared:?}"
         )));
     }
-    Ok(head)
+    Ok(decoded)
 }
 
 /// Frozen `Kind` enum as serialized in `bucket layout` v31..=v36 heads (before `Kind::Disk` was
@@ -315,31 +326,35 @@ mod v31 {
     }
 
     impl Head {
-        pub(super) fn into_head(self, cell: CellId) -> layout::Head {
+        pub(super) fn into_decoded(self, cell: CellId) -> DecodedHead {
             if self.replication.as_ref().is_some_and(|r| r.wish.fsync == FsyncV31::Local) {
                 log::warn!(
                     "cladefs: cell {cell}'s format 31 head uses removed Fsync::Local; \
                      treating as Fsync::Ordered"
                 );
             }
-            layout::Head {
-                format: self.format,
-                owner: self.owner,
-                made: self.made,
-                kind: self.kind.map(KindV1::into_current),
-                keks: self.keks,
-                shredded: self.shredded,
-                deks: self.deks,
-                inherited: self.inherited,
-                epoch: self.epoch,
-                holder: self.holder,
-                token: self.token,
-                end: self.end,
-                swaps: self.swaps,
-                runs: self.runs,
-                checkpoint: self.checkpoint,
-                versions: self.versions,
-                ..layout::Head::default()
+            let has_peer_replication = self.replication.is_some();
+            DecodedHead {
+                head: layout::Head {
+                    format: self.format,
+                    owner: self.owner,
+                    made: self.made,
+                    kind: self.kind.map(KindV1::into_current),
+                    keks: self.keks,
+                    shredded: self.shredded,
+                    deks: self.deks,
+                    inherited: self.inherited,
+                    epoch: self.epoch,
+                    holder: self.holder,
+                    token: self.token,
+                    end: self.end,
+                    swaps: self.swaps,
+                    runs: self.runs,
+                    checkpoint: self.checkpoint,
+                    versions: self.versions,
+                    ..layout::Head::default()
+                },
+                has_peer_replication,
             }
         }
     }
@@ -388,25 +403,29 @@ mod v32 {
     }
 
     impl Head {
-        pub(super) fn into_head(self) -> layout::Head {
-            layout::Head {
-                format: self.format,
-                owner: self.owner,
-                made: self.made,
-                kind: self.kind.map(KindV1::into_current),
-                keks: self.keks,
-                shredded: self.shredded,
-                deks: self.deks,
-                inherited: self.inherited,
-                epoch: self.epoch,
-                holder: self.holder,
-                token: self.token,
-                end: self.end,
-                swaps: self.swaps,
-                runs: self.runs,
-                checkpoint: self.checkpoint,
-                versions: self.versions,
-                ..layout::Head::default()
+        pub(super) fn into_decoded(self) -> DecodedHead {
+            let has_peer_replication = self.replication.is_some();
+            DecodedHead {
+                head: layout::Head {
+                    format: self.format,
+                    owner: self.owner,
+                    made: self.made,
+                    kind: self.kind.map(KindV1::into_current),
+                    keks: self.keks,
+                    shredded: self.shredded,
+                    deks: self.deks,
+                    inherited: self.inherited,
+                    epoch: self.epoch,
+                    holder: self.holder,
+                    token: self.token,
+                    end: self.end,
+                    swaps: self.swaps,
+                    runs: self.runs,
+                    checkpoint: self.checkpoint,
+                    versions: self.versions,
+                    ..layout::Head::default()
+                },
+                has_peer_replication,
             }
         }
     }
@@ -473,27 +492,31 @@ mod v37 {
     }
 
     impl Head {
-        pub(super) fn into_head(self) -> layout::Head {
-            layout::Head {
-                format: self.format,
-                owner: self.owner,
-                made: self.made,
-                kind: self.kind,
-                keks: self.keks,
-                shredded: self.shredded,
-                deks: self.deks,
-                inherited: self.inherited,
-                epoch: self.epoch,
-                holder: self.holder,
-                token: self.token,
-                end: self.end,
-                swaps: self.swaps,
-                runs: self.runs,
-                checkpoint: self.checkpoint,
-                versions: self.versions,
-                fast_wal: self.fast_wal.map(FastWal::into_current),
-                promoting: self.promoting,
-                ..layout::Head::default()
+        pub(super) fn into_decoded(self) -> DecodedHead {
+            let has_peer_replication = self.replication.is_some();
+            DecodedHead {
+                head: layout::Head {
+                    format: self.format,
+                    owner: self.owner,
+                    made: self.made,
+                    kind: self.kind,
+                    keks: self.keks,
+                    shredded: self.shredded,
+                    deks: self.deks,
+                    inherited: self.inherited,
+                    epoch: self.epoch,
+                    holder: self.holder,
+                    token: self.token,
+                    end: self.end,
+                    swaps: self.swaps,
+                    runs: self.runs,
+                    checkpoint: self.checkpoint,
+                    versions: self.versions,
+                    fast_wal: self.fast_wal.map(FastWal::into_current),
+                    promoting: self.promoting,
+                    ..layout::Head::default()
+                },
+                has_peer_replication,
             }
         }
     }
@@ -525,27 +548,31 @@ mod v35 {
     }
 
     impl Head {
-        pub(super) fn into_head(self) -> layout::Head {
-            layout::Head {
-                format: self.format,
-                owner: self.owner,
-                made: self.made,
-                kind: self.kind.map(KindV1::into_current),
-                keks: self.keks,
-                shredded: self.shredded,
-                deks: self.deks,
-                inherited: self.inherited,
-                epoch: self.epoch,
-                holder: self.holder,
-                token: self.token,
-                end: self.end,
-                swaps: self.swaps,
-                runs: self.runs,
-                checkpoint: self.checkpoint,
-                versions: self.versions,
-                fast_wal: self.fast_wal.map(v37::FastWal::into_current),
-                promoting: None,
-                ..layout::Head::default()
+        pub(super) fn into_decoded(self) -> DecodedHead {
+            let has_peer_replication = self.replication.is_some();
+            DecodedHead {
+                head: layout::Head {
+                    format: self.format,
+                    owner: self.owner,
+                    made: self.made,
+                    kind: self.kind.map(KindV1::into_current),
+                    keks: self.keks,
+                    shredded: self.shredded,
+                    deks: self.deks,
+                    inherited: self.inherited,
+                    epoch: self.epoch,
+                    holder: self.holder,
+                    token: self.token,
+                    end: self.end,
+                    swaps: self.swaps,
+                    runs: self.runs,
+                    checkpoint: self.checkpoint,
+                    versions: self.versions,
+                    fast_wal: self.fast_wal.map(v37::FastWal::into_current),
+                    promoting: None,
+                    ..layout::Head::default()
+                },
+                has_peer_replication,
             }
         }
     }
@@ -578,27 +605,31 @@ mod v36 {
     }
 
     impl Head {
-        pub(super) fn into_head(self) -> layout::Head {
-            layout::Head {
-                format: self.format,
-                owner: self.owner,
-                made: self.made,
-                kind: self.kind.map(KindV1::into_current),
-                keks: self.keks,
-                shredded: self.shredded,
-                deks: self.deks,
-                inherited: self.inherited,
-                epoch: self.epoch,
-                holder: self.holder,
-                token: self.token,
-                end: self.end,
-                swaps: self.swaps,
-                runs: self.runs,
-                checkpoint: self.checkpoint,
-                versions: self.versions,
-                fast_wal: self.fast_wal.map(v37::FastWal::into_current),
-                promoting: self.promoting,
-                ..layout::Head::default()
+        pub(super) fn into_decoded(self) -> DecodedHead {
+            let has_peer_replication = self.replication.is_some();
+            DecodedHead {
+                head: layout::Head {
+                    format: self.format,
+                    owner: self.owner,
+                    made: self.made,
+                    kind: self.kind.map(KindV1::into_current),
+                    keks: self.keks,
+                    shredded: self.shredded,
+                    deks: self.deks,
+                    inherited: self.inherited,
+                    epoch: self.epoch,
+                    holder: self.holder,
+                    token: self.token,
+                    end: self.end,
+                    swaps: self.swaps,
+                    runs: self.runs,
+                    checkpoint: self.checkpoint,
+                    versions: self.versions,
+                    fast_wal: self.fast_wal.map(v37::FastWal::into_current),
+                    promoting: self.promoting,
+                    ..layout::Head::default()
+                },
+                has_peer_replication,
             }
         }
     }
@@ -669,27 +700,31 @@ mod v38 {
     }
 
     impl Head {
-        pub(super) fn into_head(self) -> layout::Head {
-            layout::Head {
-                format: self.format,
-                owner: self.owner,
-                made: self.made,
-                kind: self.kind,
-                keks: self.keks,
-                shredded: self.shredded,
-                deks: self.deks,
-                inherited: self.inherited,
-                epoch: self.epoch,
-                holder: self.holder,
-                token: self.token,
-                end: self.end,
-                swaps: self.swaps,
-                runs: self.runs,
-                checkpoint: self.checkpoint,
-                versions: self.versions,
-                fast_wal: self.fast_wal.map(FastWalV38::into_current),
-                promoting: self.promoting,
-                ..layout::Head::default()
+        pub(super) fn into_decoded(self) -> DecodedHead {
+            let has_peer_replication = self.replication.is_some();
+            DecodedHead {
+                head: layout::Head {
+                    format: self.format,
+                    owner: self.owner,
+                    made: self.made,
+                    kind: self.kind,
+                    keks: self.keks,
+                    shredded: self.shredded,
+                    deks: self.deks,
+                    inherited: self.inherited,
+                    epoch: self.epoch,
+                    holder: self.holder,
+                    token: self.token,
+                    end: self.end,
+                    swaps: self.swaps,
+                    runs: self.runs,
+                    checkpoint: self.checkpoint,
+                    versions: self.versions,
+                    fast_wal: self.fast_wal.map(FastWalV38::into_current),
+                    promoting: self.promoting,
+                    ..layout::Head::default()
+                },
+                has_peer_replication,
             }
         }
     }
@@ -751,6 +786,43 @@ pub mod encode_legacy {
         })
     }
 
+    /// Encodes `head` as a layout 37 (`storage` v3) head carrying retired peer replication so tests
+    /// can verify the upgrade sweeper refuses to drop the replication guard.
+    pub fn head_v37_with_replication(head: &layout::Head) -> Vec<u8> {
+        layout::encode(&v37::Head {
+            format: 37,
+            owner: head.owner,
+            made: head.made,
+            kind: head.kind,
+            keks: head.keks.clone(),
+            shredded: head.shredded,
+            deks: head.deks.clone(),
+            inherited: head.inherited.clone(),
+            epoch: head.epoch,
+            holder: head.holder,
+            token: head.token,
+            end: head.end,
+            swaps: head.swaps,
+            runs: head.runs.clone(),
+            checkpoint: head.checkpoint,
+            versions: head.versions.clone(),
+            replication: Some(ReplicationV39 {
+                wish: WishV39 { f: 1, fsync: FsyncV39::Replicated },
+                configuration: Some(Configuration {
+                    number: 1,
+                    epoch: head.epoch,
+                    f: 1,
+                    members: vec![Member {
+                        address: "10.0.0.1:9000".to_owned(),
+                        incarnation: 101,
+                    }],
+                }),
+            }),
+            fast_wal: None,
+            promoting: head.promoting,
+        })
+    }
+
     /// Encodes a layout 31..=33 4-byte legacy mirror marker.
     pub fn mirror_v31(format: u32) -> Vec<u8> {
         assert!((31..=33).contains(&format));
@@ -790,5 +862,201 @@ pub mod encode_legacy {
     /// Encodes a layout 41 (`storage` v8/v9) `EpochState`.
     pub fn state_v41(state: &layout::EpochState) -> Vec<u8> {
         layout::encode(&layout::EpochState { format: 41, ..state.clone() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{checkpoint, evidence};
+    use crate::record::Made;
+    use extent_frame::segment::Footer;
+    use std::path::PathBuf;
+
+    /// Same golden `CellId` used by the historical `formats/bucket-layout/31..=38` corpus.
+    const CELL: CellId = CellId { tenant: 0x2f, id: (3 << 48) | 7 };
+
+    fn corpus_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/legacy_corpus")
+    }
+
+    /// Verifies that every single historical `.bin` golden case from `formats/bucket-layout/31..=38`
+    /// decodes through the upgrade sweeper's legacy decoders with exact expected field values.
+    #[test]
+    fn every_historical_pre_39_golden_case_decodes() {
+        let root = corpus_dir();
+        let mut total_checked = 0usize;
+        for version in 31u32..=38 {
+            let dir = root.join(version.to_string());
+            let mut entries: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("missing legacy corpus dir {}: {e}", dir.display()))
+                .map(|r| r.unwrap())
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "bin"))
+                .collect();
+            entries.sort_by_key(|e| e.file_name());
+            assert!(!entries.is_empty(), "empty legacy corpus dir {}", dir.display());
+
+            for entry in entries {
+                let path = entry.path();
+                let stem = path.file_stem().unwrap().to_str().unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                total_checked += 1;
+
+                match stem {
+                    "head-root" => {
+                        let d = decode_head(CELL, &bytes).unwrap_or_else(|e| {
+                            panic!("v{version}/{stem}: {e}");
+                        });
+                        assert_eq!(d.head.format, version, "v{version}/{stem}");
+                        assert_eq!(d.head.owner, 0x1234_5678, "v{version}/{stem}");
+                        assert_eq!(d.head.made, Made::Root, "v{version}/{stem}");
+                        assert_eq!(d.head.kind, Some(Kind::RemovedFxfs), "v{version}/{stem}");
+                        assert_eq!(d.head.epoch, 4, "v{version}/{stem}");
+                        assert_eq!(d.head.holder, 153, "v{version}/{stem}");
+                        assert_eq!(d.head.token, 12, "v{version}/{stem}");
+                        assert_eq!(d.head.end, 5, "v{version}/{stem}");
+                        assert_eq!(d.head.swaps, 7, "v{version}/{stem}");
+                        assert_eq!(d.head.runs, vec![(0, 1), (3, 4)], "v{version}/{stem}");
+                        assert_eq!(d.head.checkpoint, Some((3, 4)), "v{version}/{stem}");
+                        assert_eq!(d.head.versions.len(), 1, "v{version}/{stem}");
+                        assert_eq!(d.head.keks.len(), 1, "v{version}/{stem}");
+                        assert_eq!(d.head.deks.len(), 1, "v{version}/{stem}");
+                        assert_eq!(d.head.inherited.len(), 1, "v{version}/{stem}");
+                        assert!(d.has_peer_replication, "v{version}/{stem} has replication");
+                        assert!(d.head.fast_wal.is_none(), "v{version}/{stem}");
+                        assert!(d.head.promoting.is_none(), "v{version}/{stem}");
+                    }
+                    "head-clone" => {
+                        let d = decode_head(CELL, &bytes).unwrap_or_else(|e| {
+                            panic!("v{version}/{stem}: {e}");
+                        });
+                        assert_eq!(d.head.format, version);
+                        assert!(matches!(d.head.made, Made::Clone(_)));
+                        assert!(!d.has_peer_replication);
+                    }
+                    "head-forking" => {
+                        let d = decode_head(CELL, &bytes).unwrap_or_else(|e| {
+                            panic!("v{version}/{stem}: {e}");
+                        });
+                        assert_eq!(d.head.format, version);
+                        assert!(matches!(d.head.made, Made::Forking { .. }));
+                        assert!(!d.has_peer_replication);
+                    }
+                    "head-disk" => {
+                        let d = decode_head(CELL, &bytes).unwrap_or_else(|e| {
+                            panic!("v{version}/{stem}: {e}");
+                        });
+                        assert_eq!(d.head.format, version);
+                        assert_eq!(d.head.kind, Some(Kind::Disk));
+                    }
+                    "head-promoting" => {
+                        let d = decode_head(CELL, &bytes).unwrap_or_else(|e| {
+                            panic!("v{version}/{stem}: {e}");
+                        });
+                        assert_eq!(d.head.format, version);
+                        assert!(d.head.promoting.is_some());
+                        assert_eq!(d.head.end, 0);
+                    }
+                    "head-fast-wal" => {
+                        let d = decode_head(CELL, &bytes).unwrap_or_else(|e| {
+                            panic!("v{version}/{stem}: {e}");
+                        });
+                        assert_eq!(d.head.format, version);
+                        assert!(d.head.fast_wal.is_some());
+                        assert!(!d.has_peer_replication);
+                    }
+                    "head-shared-fast-wal" => {
+                        let d = decode_head(CELL, &bytes).unwrap_or_else(|e| {
+                            panic!("v{version}/{stem}: {e}");
+                        });
+                        assert_eq!(d.head.format, version);
+                        let shared = d
+                            .head
+                            .fast_wal
+                            .as_ref()
+                            .and_then(|fw| fw.active.as_ref())
+                            .and_then(|a| a.shared)
+                            .expect("shared fast WAL");
+                        assert_eq!(shared.host_incarnation, 66);
+                        assert_eq!(shared.stream_epoch, 3);
+                        assert_eq!(shared.start_seg, 7);
+                        assert_eq!(shared.key, None);
+                    }
+                    "identity" => {
+                        let id = decode_identity(&bytes).unwrap();
+                        assert_eq!(id.format, version);
+                        assert_eq!(id.number, 3);
+                        assert_eq!(id.id, 0xdead_beef_cafe_0003);
+                    }
+                    "registry" => {
+                        let reg = decode_registry(&bytes).unwrap();
+                        assert_eq!(reg.format, version);
+                        assert!(!reg.buckets.is_empty());
+                    }
+                    "objectid" => {
+                        let taker = decode_objectid(&bytes).unwrap();
+                        assert_eq!(taker.format, version);
+                    }
+                    "collector-lease" => {
+                        let lease = decode_collector_lease(CELL, &bytes).unwrap();
+                        assert_eq!(lease.format, version);
+                    }
+                    "reference" => {
+                        let r = decode_reference(&bytes).unwrap();
+                        assert_eq!(r.format, version);
+                    }
+                    "retired" => {
+                        let r = decode_retired(&bytes).unwrap();
+                        assert_eq!(r.format, version);
+                    }
+                    "mirror" => {
+                        let (fmt, m) = decode_mirror(&bytes).unwrap();
+                        assert_eq!(fmt, version);
+                        assert_eq!(m.format, version);
+                        assert_eq!(m.state, MirrorState::Marked);
+                    }
+                    "mirror-copying" => {
+                        let (fmt, m) = decode_mirror(&bytes).unwrap();
+                        assert_eq!(fmt, version);
+                        assert!(matches!(m.state, MirrorState::Copying { .. }));
+                    }
+                    "segment-footer" => {
+                        let f = Footer::decode(&bytes, layout::DATA_FOOTER_FORMAT).unwrap();
+                        assert_eq!(f.cell, CELL);
+                        assert_eq!(leading_format(&bytes), Some(version));
+                    }
+                    "own-extent-footer" => {
+                        assert_eq!(leading_format(&bytes), Some(version));
+                        layout::decode_own_extent_footer(&bytes).unwrap();
+                    }
+                    "evidence-footer" => {
+                        let ef = evidence::Footer::decode(&bytes).unwrap();
+                        assert_eq!(ef.format, version);
+                    }
+                    "checkpoint-footer" => {
+                        assert_eq!(leading_format(&bytes), Some(version));
+                        checkpoint::Table::decode(&bytes).unwrap();
+                    }
+                    "checkpoint-appendix" => {
+                        assert_eq!(leading_format(&bytes), Some(version));
+                        let lengths = checkpoint::decode_appendix(&bytes).unwrap();
+                        assert!(!lengths.is_empty());
+                    }
+                    "evidence-units" => {
+                        let units: Vec<evidence::Unit> = layout::decode(&bytes).unwrap();
+                        assert!(!units.is_empty());
+                    }
+                    "keys" => {
+                        let text = std::str::from_utf8(&bytes).unwrap();
+                        assert!(text.lines().count() > 10);
+                        for line in text.lines() {
+                            let _ = layout::kind(line);
+                        }
+                    }
+                    other => panic!("unhandled legacy golden fixture v{version}/{other}"),
+                }
+            }
+        }
+        assert_eq!(total_checked, 151, "expected all 151 historical 31..=38 golden .bin files");
     }
 }

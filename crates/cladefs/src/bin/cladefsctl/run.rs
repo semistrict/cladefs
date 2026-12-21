@@ -678,8 +678,13 @@ impl Command {
                 print!("{}", formats_lines(gates));
                 println!("changed {}", u8::from(changed));
             }
-            Self::SweepStorage { url, dry_run, concurrency, json } => {
-                let options = bucket_cell::upgrade::Options { dry_run, concurrency };
+            Self::SweepStorage { url, dry_run, concurrency, settle_secs, shrink, json } => {
+                let options = bucket_cell::upgrade::Options {
+                    dry_run,
+                    concurrency,
+                    settle_wait: std::time::Duration::from_secs(settle_secs),
+                    shrink,
+                };
                 let report =
                     cladefs::bucket::sweep_storage_on(cladefs::Host::process(), &url, options)
                         .map_err(printable)

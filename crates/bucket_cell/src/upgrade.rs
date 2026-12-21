@@ -61,6 +61,12 @@ const VERIFY_ROUNDS: usize = 2;
 /// Default maximum concurrent per-object inspections and rewrites.
 pub const DEFAULT_CONCURRENCY: usize = 16;
 
+/// Default settle window waited after ratcheting or rewriting before the final verification pass
+/// shrinks `metadata.json`'s `storage_versions`. `cladefsd`'s `GatesPoller` polls `metadata.json`
+/// every ~20 s (with a 2 s timeout), so 60 s gives live daemons three poll cycles to adopt
+/// `CURRENT_STORAGE` before verification confirms no old-format objects continue landing.
+pub const DEFAULT_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 // Keep `storage_for_layout` and `storage_versions_for_layout` synchronized whenever
 // `CURRENT_STORAGE` or `layout::FORMAT.current` bumps.
 const _: () = assert!(
@@ -118,11 +124,25 @@ pub struct Options {
     pub dry_run: bool,
     /// Maximum concurrent per-object inspections and rewrites (clamped to `>= 1`).
     pub concurrency: usize,
+    /// How long to wait after ratcheting or rewriting before running the post-sweep verification
+    /// pass that authorizes shrinking `metadata.json`'s `storage_versions` (giving live daemons
+    /// time to poll the ratcheted gates and stop writing old formats). Set to `Duration::ZERO` for
+    /// offline buckets or tests.
+    pub settle_wait: std::time::Duration,
+    /// Whether to shrink `metadata.json`'s `storage_versions` once verification finds zero
+    /// remaining older-version objects (defaults to `true`; pass `false` / `--no-shrink` to
+    /// ratchet and rewrite first and shrink in a later pass).
+    pub shrink: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dry_run: false, concurrency: DEFAULT_CONCURRENCY }
+        Self {
+            dry_run: false,
+            concurrency: DEFAULT_CONCURRENCY,
+            settle_wait: std::time::Duration::ZERO,
+            shrink: true,
+        }
     }
 }
 
@@ -392,8 +412,10 @@ pub async fn sweep_bucket(
     let mut unwrap_errors: HashMap<CellId, String> = HashMap::new();
 
     // Main pass (round 0), plus up to VERIFY_ROUNDS post-sweep verification passes in live mode
-    // checking only newly appeared or changed object versions.
-    let max_rounds = if options.dry_run { 1 } else { 1 + VERIFY_ROUNDS };
+    // checking only newly appeared or changed object versions. When `settle_wait > 0`, we wait
+    // before each verification round after ratcheting or rewriting so live daemons' ~20 s gates
+    // poller observes `CURRENT_STORAGE` before we verify zero old-format objects continue landing.
+    let max_rounds = if options.dry_run || !options.shrink { 1 } else { 1 + VERIFY_ROUNDS };
     for round in 0..max_rounds {
         let listed = bucket::list(bucket, "").await?;
         let mut pending: Vec<Meta> = Vec::new();
@@ -427,7 +449,7 @@ pub async fn sweep_bucket(
         )
         .await?;
 
-        if options.dry_run {
+        if options.dry_run || !options.shrink {
             break;
         }
         // If anything failed or unknown objects exist, don't loop further.
@@ -439,7 +461,8 @@ pub async fn sweep_bucket(
         if round == 0 && report.storage_from == CURRENT_STORAGE && report.objects_rewritten == 0 {
             break;
         }
-        // On verification rounds: stop once a verification listing finds zero new old objects.
+        // On verification rounds: stop once a post-settle verification listing finds zero new old
+        // objects.
         if round > 0 && report.objects_rewritten == prev_rewritten {
             break;
         }
@@ -454,6 +477,10 @@ pub async fn sweep_bucket(
                 "old-version objects kept appearing during verification passes; an older daemon \
                  may still be writing to this bucket",
             );
+            break;
+        }
+        if !options.settle_wait.is_zero() {
+            tokio::time::sleep(options.settle_wait).await;
         }
     }
 
@@ -474,11 +501,15 @@ pub async fn sweep_bucket(
                     .filter(|v| *v == CURRENT_STORAGE || must_keep.contains(v))
                     .collect();
                 predicted.insert(CURRENT_STORAGE);
-                report.storage_versions_shrunk = predicted != report.storage_versions_before;
-                report.storage_versions_after = predicted;
+                report.storage_versions_shrunk =
+                    options.shrink && predicted != report.storage_versions_before;
+                report.storage_versions_after =
+                    if options.shrink { predicted } else { report.storage_versions_before.clone() };
             }
         }
-    } else if let Some(must_keep) = keep {
+    } else if options.shrink
+        && let Some(must_keep) = keep
+    {
         let (after, shrunk) = gates::shrink_storage_versions(bucket, &must_keep).await?;
         report.storage_versions_after = after;
         report.storage_versions_shrunk = shrunk;
@@ -786,7 +817,16 @@ async fn run_pass(
                 }
             }
             FramedInspect::NeedsRewrite(item, old_format) => {
-                let sv = storage_for_layout(old_format).unwrap_or(1);
+                let Some(sv) = storage_for_layout(old_format) else {
+                    report.record_failed(
+                        item.key,
+                        item.kind.name(),
+                        Some(old_format),
+                        None,
+                        format!("unmapped bucket layout format version {old_format}"),
+                    );
+                    continue;
+                };
                 if options.dry_run {
                     report.record_rewritten(item.key, item.kind.name(), old_format, sv);
                 } else {
@@ -1016,7 +1056,10 @@ async fn sweep_identity(
             return Ok(ObjectOutcome::Current(layout::IDENTITY.to_owned(), object.meta.version));
         }
         let old_format = id.format;
-        let sv = storage_for_layout(old_format).unwrap_or(1);
+        let sv = match require_storage_for_layout(layout::IDENTITY, "identity", old_format) {
+            Ok(sv) => sv,
+            Err(failed) => return Ok(failed),
+        };
         if dry_run {
             return Ok(ObjectOutcome::Rewritten {
                 key: layout::IDENTITY.to_owned(),
@@ -1077,7 +1120,10 @@ async fn sweep_registry(
             return Ok(ObjectOutcome::Current(layout::BUCKETS.to_owned(), object.meta.version));
         }
         let old_format = reg.format;
-        let sv = storage_for_layout(old_format).unwrap_or(1);
+        let sv = match require_storage_for_layout(layout::BUCKETS, "buckets", old_format) {
+            Ok(sv) => sv,
+            Err(failed) => return Ok(failed),
+        };
         if dry_run {
             return Ok(ObjectOutcome::Rewritten {
                 key: layout::BUCKETS.to_owned(),
@@ -1166,7 +1212,19 @@ async fn sweep_head(
                 });
             }
             let old_format = legacy_old.map_or(record.format, |lf| record.format.min(lf));
-            let old_storage = storage_for_layout(old_format).unwrap_or(6);
+            let Some(old_storage) = storage_for_layout(old_format) else {
+                return Ok(HeadOutcome::Failed {
+                    cell,
+                    record: Some(record),
+                    failed: FailedObject {
+                        key,
+                        kind: "head".to_owned(),
+                        format: Some(old_format),
+                        storage_version: None,
+                        reason: format!("unmapped bucket layout format version {old_format}"),
+                    },
+                });
+            };
 
             if dry_run {
                 return Ok(HeadOutcome::Rewritten {
@@ -1258,8 +1316,8 @@ async fn sweep_head(
         }
 
         // Branch 2: Pre-39 legacy `Head` (layouts 31..=38).
-        let head = match legacy::decode_head(cell, &object.bytes) {
-            Ok(head) => head,
+        let decoded = match legacy::decode_head(cell, &object.bytes) {
+            Ok(decoded) => decoded,
             Err(err) => {
                 return Ok(HeadOutcome::Failed {
                     cell,
@@ -1274,8 +1332,36 @@ async fn sweep_head(
                 });
             }
         };
+        let legacy::DecodedHead { head, has_peer_replication } = decoded;
         let old_format = head.format;
-        let old_storage = storage_for_layout(old_format).unwrap_or(1);
+        let Some(old_storage) = storage_for_layout(old_format) else {
+            return Ok(HeadOutcome::Failed {
+                cell,
+                record: None,
+                failed: FailedObject {
+                    key,
+                    kind: "head".to_owned(),
+                    format: Some(old_format),
+                    storage_version: None,
+                    reason: format!("unmapped bucket layout format version {old_format}"),
+                },
+            });
+        };
+        if !head.deleted() && has_peer_replication {
+            return Ok(HeadOutcome::Failed {
+                cell,
+                record: None,
+                failed: FailedObject {
+                    key,
+                    kind: "head".to_owned(),
+                    format: Some(old_format),
+                    storage_version: Some(old_storage),
+                    reason: "cell head names retired peer replication (doc-21); refusing to drop \
+                             replication guard because acknowledged commits may exist only on peers"
+                        .to_owned(),
+                },
+            });
+        }
         let Some(swaps) = head.swaps.checked_add(1).filter(|&s| s < u64::MAX) else {
             return Ok(HeadOutcome::Failed {
                 cell,
@@ -1625,7 +1711,10 @@ async fn rewrite_framed_object(
                 }));
             }
         };
-        let sv = storage_for_layout(old_format).unwrap_or(1);
+        let sv = match require_storage_for_layout(&item.key, item.kind.name(), old_format) {
+            Ok(sv) => sv,
+            Err(failed) => return Ok(failed),
+        };
         match bucket::update(bucket, &item.key, new_bytes, &object.meta.version).await? {
             Updated::Updated(new_ver) => {
                 return Ok(ObjectOutcome::Rewritten {
@@ -1798,7 +1887,11 @@ async fn sweep_simple_meta(
                 taker.format = target_format;
                 let encoded = layout::encode(&taker);
                 legacy::decode_objectid(&encoded)?;
-                (old_fmt, storage_for_layout(old_fmt).unwrap_or(1), encoded)
+                let sv = match require_storage_for_layout(&item.key, kind_name, old_fmt) {
+                    Ok(sv) => sv,
+                    Err(failed) => return Ok(failed),
+                };
+                (old_fmt, sv, encoded)
             }
             SimpleMetaKind::WalLoss(uuid) => {
                 let (old_fmt, maybe_bytes) = match wal_loss::inspect_and_reencode(uuid, &object.bytes) {
@@ -1829,7 +1922,11 @@ async fn sweep_simple_meta(
                 }
                 let (_, encoded) = state.encode_for_storage(CURRENT_STORAGE)?;
                 EpochState::decode(cell, epoch, n, &encoded)?;
-                (old_fmt, storage_for_layout(old_fmt).unwrap_or(6), encoded)
+                let sv = match require_storage_for_layout(&item.key, kind_name, old_fmt) {
+                    Ok(sv) => sv,
+                    Err(failed) => return Ok(failed),
+                };
+                (old_fmt, sv, encoded)
             }
             SimpleMetaKind::CollectorLease { cell } => {
                 let mut lease = match legacy::decode_collector_lease(cell, &object.bytes) {
@@ -1843,7 +1940,11 @@ async fn sweep_simple_meta(
                 lease.format = target_format;
                 let encoded = layout::encode(&lease);
                 crate::passed::CollectorLease::decode(cell, &encoded)?;
-                (old_fmt, storage_for_layout(old_fmt).unwrap_or(1), encoded)
+                let sv = match require_storage_for_layout(&item.key, kind_name, old_fmt) {
+                    Ok(sv) => sv,
+                    Err(failed) => return Ok(failed),
+                };
+                (old_fmt, sv, encoded)
             }
             SimpleMetaKind::Reference { .. } => {
                 let reference = match legacy::decode_reference(&object.bytes) {
@@ -1856,7 +1957,11 @@ async fn sweep_simple_meta(
                 let old_fmt = reference.format;
                 let encoded = layout::encode(&Reference::of_format(reference.owner, target_format));
                 Reference::decode(&encoded)?;
-                (old_fmt, storage_for_layout(old_fmt).unwrap_or(1), encoded)
+                let sv = match require_storage_for_layout(&item.key, kind_name, old_fmt) {
+                    Ok(sv) => sv,
+                    Err(failed) => return Ok(failed),
+                };
+                (old_fmt, sv, encoded)
             }
             SimpleMetaKind::Retired => {
                 let retired = match legacy::decode_retired(&object.bytes) {
@@ -1869,7 +1974,11 @@ async fn sweep_simple_meta(
                 let old_fmt = retired.format;
                 let encoded = layout::encode(&Retired::of_format(target_format));
                 Retired::decode(&encoded)?;
-                (old_fmt, storage_for_layout(old_fmt).unwrap_or(1), encoded)
+                let sv = match require_storage_for_layout(&item.key, kind_name, old_fmt) {
+                    Ok(sv) => sv,
+                    Err(failed) => return Ok(failed),
+                };
+                (old_fmt, sv, encoded)
             }
             SimpleMetaKind::Mirror => {
                 let (old_fmt, mirror) = match legacy::decode_mirror(&object.bytes) {
@@ -1881,7 +1990,11 @@ async fn sweep_simple_meta(
                 }
                 let encoded = layout::encode(&Mirror { format: target_format, state: mirror.state });
                 Mirror::decode(&encoded)?;
-                (old_fmt, storage_for_layout(old_fmt).unwrap_or(1), encoded)
+                let sv = match require_storage_for_layout(&item.key, kind_name, old_fmt) {
+                    Ok(sv) => sv,
+                    Err(failed) => return Ok(failed),
+                };
+                (old_fmt, sv, encoded)
             }
         };
 
@@ -1914,6 +2027,22 @@ async fn sweep_simple_meta(
         storage_version: None,
         reason: "CAS retries exhausted".to_owned(),
     }))
+}
+
+fn require_storage_for_layout(
+    key: &str,
+    kind: &str,
+    format: u32,
+) -> Result<u32, ObjectOutcome> {
+    storage_for_layout(format).ok_or_else(|| {
+        ObjectOutcome::Failed(FailedObject {
+            key: key.to_owned(),
+            kind: kind.to_owned(),
+            format: Some(format),
+            storage_version: None,
+            reason: format!("unmapped bucket layout format version {format}"),
+        })
+    })
 }
 
 fn failed_meta(key: String, kind: &str, bytes: &[u8], err: Error) -> ObjectOutcome {
@@ -2608,7 +2737,7 @@ mod tests {
             let dry = sweep_bucket(
                 &*dry_bucket,
                 None,
-                Options { dry_run: true, concurrency: 4 },
+                Options { dry_run: true, concurrency: 4, ..Options::default() },
             )
             .await
             .unwrap();
@@ -2642,7 +2771,7 @@ mod tests {
             let done = sweep_bucket(
                 &*sweep_b,
                 Some(&sweep_kms),
-                Options { dry_run: false, concurrency: 4 },
+                Options { dry_run: false, concurrency: 4, ..Options::default() },
             )
             .await
             .unwrap();
@@ -2761,7 +2890,7 @@ mod tests {
             let second = sweep_bucket(
                 &*sweep_b,
                 Some(&sweep_kms),
-                Options { dry_run: false, concurrency: 4 },
+                Options { dry_run: false, concurrency: 4, ..Options::default() },
             )
             .await
             .unwrap();
@@ -2832,7 +2961,7 @@ mod tests {
             let swept = sweep_bucket(
                 &*sweeper_bucket,
                 Some(&sweeper_kms),
-                Options { dry_run: false, concurrency: 4 },
+                Options { dry_run: false, concurrency: 4, ..Options::default() },
             )
             .await
             .unwrap();
@@ -3058,6 +3187,141 @@ mod tests {
                 head::get(&pre_bucket, pre_cell).await.unwrap().unwrap().format,
                 layout::FORMAT.current
             );
+
+            // 5. Non-deleted pre-39 head carrying retired peer replication is refused (preserving
+            //    the head untouched and keeping storage versions 3 & 4 in `metadata.json`).
+            let repl_store = Arc::new(object_store::memory::InMemory::new());
+            let repl_bucket = ObjectBucket::new(repl_store, "");
+            let repl_meta = Metadata::new(
+                formats::Gates { storage: 9, removed_fxfs: CURRENT_REMOVED_FXFS },
+                BTreeSet::from([3, 4, 9]),
+            );
+            bucket::create(&repl_bucket, layout::METADATA, repl_meta.encode()).await.unwrap();
+            let repl_cell = layout::test_cell(710);
+            let repl_head = Head {
+                format: 37,
+                owner: 7101,
+                made: Made::Root,
+                kind: Some(CellKind::Disk),
+                epoch: 2,
+                holder: 1,
+                token: 1,
+                ..Head::default()
+            };
+            let repl_raw = legacy::encode_legacy::head_v37_with_replication(&repl_head);
+            bucket::create(&repl_bucket, &layout::head(repl_cell), repl_raw.clone()).await.unwrap();
+            let rep_repl = sweep_bucket(&repl_bucket, None, Options::default()).await.unwrap();
+            assert_eq!(rep_repl.failed.len(), 1);
+            assert!(
+                rep_repl.failed[0].reason.contains("peer replication"),
+                "unexpected failure reason: {:?}",
+                rep_repl.failed[0]
+            );
+            assert!(rep_repl.storage_versions_after.contains(&3));
+            assert!(rep_repl.storage_versions_after.contains(&4));
+            assert_eq!(
+                bucket::get(&repl_bucket, &layout::head(repl_cell)).await.unwrap().unwrap().bytes,
+                repl_raw,
+                "replicated pre-39 head must be left untouched"
+            );
+
+            // 6. `shrink: false` ratchets and rewrites objects without shrinking `storage_versions`.
+            let ns_store = Arc::new(object_store::memory::InMemory::new());
+            let ns_bucket = ObjectBucket::new(ns_store, "");
+            let ns_meta = Metadata::new(
+                formats::Gates { storage: 11, removed_fxfs: CURRENT_REMOVED_FXFS },
+                BTreeSet::from([1, 11]),
+            );
+            bucket::create(&ns_bucket, layout::METADATA, ns_meta.encode()).await.unwrap();
+            let ns_cell = layout::test_cell(720);
+            bucket::create(
+                &ns_bucket,
+                &layout::head(ns_cell),
+                legacy::encode_legacy::head_v35(&pre_head),
+            )
+            .await
+            .unwrap();
+            let rep_ns = sweep_bucket(
+                &ns_bucket,
+                None,
+                Options { shrink: false, ..Options::default() },
+            )
+            .await
+            .unwrap();
+            assert!(rep_ns.failed.is_empty());
+            assert_eq!(rep_ns.objects_rewritten, 1);
+            assert!(!rep_ns.storage_versions_shrunk);
+            assert!(rep_ns.storage_versions_after.contains(&1));
+            assert!(rep_ns.storage_versions_after.contains(&CURRENT_STORAGE));
+        });
+    }
+
+    /// Verifies that `settle_wait` pauses before verification so a late old-format object uploaded
+    /// while a live daemon has not yet observed the ratcheted `metadata.json` is caught and
+    /// rewritten before `storage_versions` shrinks.
+    #[test]
+    fn settle_wait_catches_late_old_format_write_before_shrinking() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let store = Arc::new(object_store::memory::InMemory::new());
+            let bucket = Arc::new(ObjectBucket::new(store.clone(), ""));
+            let meta = Metadata::new(
+                formats::Gates { storage: 11, removed_fxfs: CURRENT_REMOVED_FXFS },
+                BTreeSet::from([8, 11]),
+            );
+            bucket::create(&*bucket, layout::METADATA, meta.encode()).await.unwrap();
+            let cell = layout::test_cell(800);
+            let rec = Record {
+                format: 41,
+                owner: 8001,
+                made: Made::Own,
+                kind: Some(CellKind::Disk),
+                epoch: 1,
+                holder: 1,
+                token: 1,
+                swaps: 1,
+                opened: Some(1),
+                paths_from: 1,
+                level: Some(layout::Fsync::Ordered),
+                ..Record::default()
+            };
+            bucket::create(&*bucket, &layout::head(cell), legacy::encode_legacy::record_v41(&rec))
+                .await
+                .unwrap();
+
+            // Simulate a live daemon writing a layout-41 state shortly after round 0 ratchets
+            // metadata.json (during the settle window).
+            let late_bucket = bucket.clone();
+            let late_key = layout::state(cell, 1, 0);
+            let late_writer = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                let st = EpochState { format: 41, epoch: 1, n: 0, ..EpochState::default() };
+                bucket::create(&*late_bucket, &late_key, legacy::encode_legacy::state_v41(&st))
+                    .await
+                    .unwrap();
+            });
+
+            let report = sweep_bucket(
+                &*bucket,
+                None,
+                Options {
+                    dry_run: false,
+                    concurrency: 4,
+                    settle_wait: std::time::Duration::from_millis(120),
+                    shrink: true,
+                },
+            )
+            .await
+            .unwrap();
+            late_writer.await.unwrap();
+
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+            assert_eq!(report.objects_rewritten, 2, "must rewrite both head and late state");
+            assert_eq!(report.storage_versions_after, BTreeSet::from([CURRENT_STORAGE]));
+            assert!(report.storage_versions_shrunk);
+            let st_bytes =
+                bucket::get(&*bucket, &layout::state(cell, 1, 0)).await.unwrap().unwrap().bytes;
+            assert_eq!(legacy::leading_format(&st_bytes), Some(layout::FORMAT.current));
         });
     }
 }

@@ -217,7 +217,7 @@ fn usage() -> anyhow::Error {
      cladefsctl format-bucket URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
      cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] [--fxfs N] | \
-     cladefsctl sweep-storage URL [--dry-run] [--concurrency N] [--json] | cladefsctl --version; \
+     cladefsctl sweep-storage URL [--dry-run] [--concurrency N] [--settle-secs N] [--no-shrink] [--json] | cladefsctl --version; \
      without CLADEFSD_GRPC, bucket administration alone; \
      global flags: [--config PATH] [--timeout SECONDS]"
     )
@@ -518,6 +518,8 @@ pub(super) enum Command {
         url: String,
         dry_run: bool,
         concurrency: usize,
+        settle_secs: u64,
+        shrink: bool,
         json: bool,
     },
 }
@@ -871,16 +873,23 @@ impl Command {
     }
 }
 
-/// Parse `[--dry-run] [--concurrency N] [--json]` for `sweep-storage URL`.
+/// Parse `[--dry-run] [--concurrency N] [--settle-secs N] [--no-shrink] [--json]` for
+/// `sweep-storage URL`.
 fn parse_sweep_storage(url: &str, args: &[&str]) -> anyhow::Result<Command> {
     let mut dry_run = false;
     let mut concurrency = bucket_cell::upgrade::DEFAULT_CONCURRENCY;
+    let mut settle_secs = bucket_cell::upgrade::DEFAULT_SETTLE_WAIT.as_secs();
+    let mut shrink = true;
     let mut json = false;
     let mut rest = args;
     while !rest.is_empty() {
         rest = match *rest {
             ["--dry-run", ref tail @ ..] => {
                 dry_run = true;
+                tail
+            }
+            ["--no-shrink", ref tail @ ..] => {
+                shrink = false;
                 tail
             }
             ["--json", ref tail @ ..] => {
@@ -896,10 +905,15 @@ fn parse_sweep_storage(url: &str, args: &[&str]) -> anyhow::Result<Command> {
                 concurrency = parsed;
                 tail
             }
+            ["--settle-secs", val, ref tail @ ..] => {
+                settle_secs =
+                    val.parse().with_context(|| format!("--settle-secs must be a non-negative integer: {val:?}"))?;
+                tail
+            }
             _ => bail!(usage()),
         };
     }
-    Ok(Command::SweepStorage { url: url.to_owned(), dry_run, concurrency, json })
+    Ok(Command::SweepStorage { url: url.to_owned(), dry_run, concurrency, settle_secs, shrink, json })
 }
 
 /// cladefs: the details `args` say of a bucket, `--region`, `--endpoint`, `--kms` and

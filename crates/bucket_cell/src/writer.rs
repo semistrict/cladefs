@@ -638,19 +638,14 @@ impl<B: Bucket> Writer<B> {
         let live = self.bucket.ratchet().storage();
         let cached = self.storage.load(std::sync::atomic::Ordering::Acquire);
         if live > cached {
-            // Monotonically pick up live `metadata.json` ratchet advances so already-open writers
-            // immediately frame new segments at the ratcheted format without waiting for the next
-            // checkpoint; keep the cached pair if a test ratchet is below the write floor.
-            match layout::format_for_storage(live) {
-                Ok(format) => {
-                    self.format.store(format, std::sync::atomic::Ordering::Release);
-                    self.storage.store(live, std::sync::atomic::Ordering::Release);
-                    return (live, format);
-                }
-                // `Ratchet::advance` rejects invalid versions; keep the cached pair only if a test
-                // ratchet sits below the writable floor (non-failable getter).
-                Err(_) => {}
-            }
+            // `Writer::holding` checked `cached >= OLDEST_WRITABLE_STORAGE` and `Ratchet::advance`
+            // rejects values above `CURRENT_STORAGE`, so any `live > cached` lies strictly inside
+            // this build's writable storage range.
+            let format = layout::format_for_storage(live)
+                .expect("live ratchet advance above writable cached storage is always writable");
+            self.format.store(format, std::sync::atomic::Ordering::Release);
+            self.storage.store(live, std::sync::atomic::Ordering::Release);
+            return (live, format);
         }
         (cached, self.format.load(std::sync::atomic::Ordering::Acquire))
     }

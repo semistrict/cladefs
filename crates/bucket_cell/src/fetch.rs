@@ -1310,9 +1310,12 @@ impl<B: Bucket> Fetcher<B> {
             };
             match res {
                 // An in-place format upgrade sweep re-encodes checkpoint parts/salt while keeping
-                // the same key. Evict a stale cached tail and retry once with a freshly fetched
-                // DEK-authenticated tail; genuine corruption still fails on the second attempt.
-                Err(Error::Corrupt(_)) if attempt == 0 => {
+                // the same key, and the re-encoded object can differ in length (causing a range
+                // computed from a stale cached tail to return `Gone` / `Error::Lost` or fail CRC /
+                // AEAD as `Error::Corrupt`). Evict the stale cached tail and retry once with a
+                // freshly fetched DEK-authenticated tail; genuine corruption or absence still
+                // fails on the second attempt.
+                Err(Error::Corrupt(_) | Error::Lost(_)) if attempt == 0 => {
                     self.shared.memory.tails.lock().unwrap().remove(key, None);
                     if let Some(cache) = &self.shared.cache {
                         cache.invalidate_object(key).await;

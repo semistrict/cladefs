@@ -604,9 +604,16 @@ fn sweep_storage_cli_upgrades_legacy_bucket_and_unlocks_open() {
     assert!(dry_out.contains("storage_version=8 format=41 kind=head"), "{dry_out}");
     assert!(dry_out.contains("storage_version=8 format=41 kind=state"), "{dry_out}");
 
-    // Live sweep via CLI with `--json`.
-    let json_out =
-        ctl.run(&[Path::new("sweep-storage"), Path::new(&url), Path::new("--json")]).unwrap();
+    // Live sweep via CLI with `--json` (`--settle-secs 0` for offline test bucket).
+    let json_out = ctl
+        .run(&[
+            Path::new("sweep-storage"),
+            Path::new(&url),
+            Path::new("--settle-secs"),
+            Path::new("0"),
+            Path::new("--json"),
+        ])
+        .unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
     assert_eq!(parsed["dry_run"], false);
     assert_eq!(parsed["storage_to"], CURRENT_STORAGE);
