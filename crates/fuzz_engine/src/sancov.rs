@@ -171,11 +171,25 @@ const fn bucket_bit(hits: u8) -> u8 {
     }
 }
 
+/// How SanCov 8-bit edge counters are bucketed into coverage features (from Falsum).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EdgeBuckets {
+    /// Full 8-bit AFL hit-count buckets (`1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128+`): ideal for
+    /// stateless parsers and decoders.
+    #[default]
+    Afl,
+    /// Presence-only 1-bit edge discovery (`0` vs `>= 1`), preventing background polling and
+    /// retry-loop hit-count jitter in distributed simulators from bloating the corpus while
+    /// explicit `StateTrace::observe_probe` calls keep full 8-bit AFL hit-count buckets.
+    Presence,
+}
+
 /// Coverage feedback tracker over all registered LLVM SanCov 8-bit counter regions.
 pub struct CoverageMap {
     regions: Vec<(*mut u8, usize)>,
     /// Cumulative bitmask of hit-count buckets observed at each edge.
     seen: Vec<u8>,
+    edge_buckets: EdgeBuckets,
     /// Number of unique edges executed at least once (`seen[i] != 0`).
     covered_edges: usize,
     /// Number of unique `(edge, hit_bucket)` features observed.
@@ -191,10 +205,20 @@ impl Default for CoverageMap {
 impl CoverageMap {
     /// Snapshots all currently registered SanCov regions and zeroes their live counters.
     pub fn new() -> Self {
+        Self::with_edge_buckets(EdgeBuckets::Afl)
+    }
+
+    /// Snapshots all currently registered SanCov regions with the chosen [`EdgeBuckets`] mode.
+    pub fn with_edge_buckets(edge_buckets: EdgeBuckets) -> Self {
         let regions = unique_regions();
         let total: usize = regions.iter().map(|&(_, len)| len).sum();
-        let mut map =
-            Self { regions, seen: vec![0u8; total], covered_edges: 0, covered_features: 0 };
+        let mut map = Self {
+            regions,
+            seen: vec![0u8; total],
+            edge_buckets,
+            covered_edges: 0,
+            covered_features: 0,
+        };
         map.clear_live_counters();
         map
     }
@@ -239,6 +263,7 @@ impl CoverageMap {
             let slice = unsafe { std::slice::from_raw_parts_mut(start, len) };
             let seen_slice = &mut self.seen[offset..offset + len];
 
+            let presence = self.edge_buckets == EdgeBuckets::Presence;
             // Fast path: scan 8 counters per iteration; skip untouched zero words without dirtying.
             let mut i = 0usize;
             while i + 8 <= len {
@@ -257,7 +282,7 @@ impl CoverageMap {
                         let hits = slice[i + j];
                         if hits != 0 {
                             slice[i + j] = 0;
-                            let bit = bucket_bit(hits);
+                            let bit = if presence { 1 } else { bucket_bit(hits) };
                             let prev = seen_slice[i + j];
                             if prev & bit == 0 {
                                 if prev == 0 {
@@ -275,7 +300,7 @@ impl CoverageMap {
                 let hits = slice[i];
                 if hits != 0 {
                     slice[i] = 0;
-                    let bit = bucket_bit(hits);
+                    let bit = if presence { 1 } else { bucket_bit(hits) };
                     let prev = seen_slice[i];
                     if prev & bit == 0 {
                         if prev == 0 {
