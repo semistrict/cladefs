@@ -289,13 +289,13 @@ def xfs_crc32c(data: bytes, crc_off: int) -> int:
 
 
 # Known XFS v5 on-disk metadata headers: (magic, size, crc_off, protected_ranges)
-# Protected ranges keep magic/UUID/CRC intact so mutations bypass the CRC verifier and reach
-# deeper XFS structural verifiers, btree walkers, and reflink/inode code.
+# Protected ranges keep magic/UUID/CRC intact so mutations bypass the CRC and UUID verifiers and
+# reach deeper XFS structural verifiers, btree walkers, and reflink/inode code.
 V5_SECTOR_HEADERS = {
-    b"XFSB": (512, 0xE0, [(0, 4), (0x20, 0x30), (0xE0, 0xE4), (0x108, 0x118)]),
+    b"XFSB": (512, 0xE0, [(0, 4), (0x20, 0x30), (0xE0, 0xE4), (0xF8, 0x108)]),
     b"XAGF": (512, 0xD8, [(0, 4), (0x40, 0x60), (0xD8, 0xDC)]),
     b"XAGI": (512, 0x138, [(0, 4), (0x128, 0x138), (0x138, 0x13C)]),
-    b"XAFL": (512, 0x20, [(0, 4), (0x10, 0x20), (0x20, 0x24)]),
+    b"XAFL": (512, 0x20, [(0, 4), (0x08, 0x18), (0x20, 0x24)]),
 }
 V5_BLOCK_HEADERS = {
     b"AB3B": (4096, 0x34, [(0, 4), (0x20, 0x30), (0x34, 0x38)]),
@@ -307,8 +307,7 @@ V5_BLOCK_HEADERS = {
     b"BMA3": (4096, 0x40, [(0, 4), (0x28, 0x38), (0x40, 0x44)]),
     b"XDB3": (4096, 0x04, [(0, 4), (0x04, 0x08), (0x18, 0x28)]),
     b"XDD3": (4096, 0x04, [(0, 4), (0x04, 0x08), (0x18, 0x28)]),
-    b"XDA3": (4096, 0x04, [(0, 4), (0x04, 0x08), (0x18, 0x28)]),
-    b"XDN3": (4096, 0x04, [(0, 4), (0x04, 0x08), (0x18, 0x28)]),
+    b"XDF3": (4096, 0x04, [(0, 4), (0x04, 0x08), (0x18, 0x28)]),
 }
 
 # Target XFS metadata regions (superblock, AGF/AGI/AGFL, root/btree/refcountbt blocks, AG1+,
@@ -322,7 +321,7 @@ hot_offsets = [
 
 def discover_crc_verified(f):
     candidates = []
-    # Scan sector-aligned AG headers & v3 inodes across the first 2 MiB of AG0 and AG1.
+    # Scan sector-aligned AG headers & v3 inodes across the first 256 KiB of AG0 and AG1.
     scan_bases = [0, size // 4]
     for base in scan_bases:
         limit = min(size, base + 262144)
@@ -340,7 +339,7 @@ def discover_crc_verified(f):
                     candidates.append((off, blen, crc_off, prot, magic4))
             elif head[:2] == b"IN" and head[4] == 3:
                 blen, crc_off = 512, 0x64
-                prot = [(0, 5), (0x64, 0x68), (0x90, 0xA0)]
+                prot = [(0, 5), (0x64, 0x68), (0xA0, 0xB0)]
                 f.seek(off)
                 buf = f.read(blen)
                 if len(buf) == blen and struct.unpack_from("<I", buf, crc_off)[0] == xfs_crc32c(buf, crc_off):

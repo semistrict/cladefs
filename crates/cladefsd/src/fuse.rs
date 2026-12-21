@@ -400,6 +400,12 @@ pub(crate) struct State {
     /// The kernel's mount, while there is one.
     #[cfg(all(target_os = "linux", not(madsim)))]
     session: Mutex<Option<kernel::Session>>,
+    /// Number of FUSE worker threads that confirmed `PR_SET_IO_FLUSHER` (`PR_GET_IO_FLUSHER == 1`).
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    pub(crate) io_flusher_threads: std::sync::atomic::AtomicUsize,
+    /// Ensures a failed `PR_SET_IO_FLUSHER` logs at most once per mount.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    pub(crate) io_flusher_warned: AtomicBool,
 }
 
 impl State {
@@ -539,6 +545,14 @@ impl Daemon {
         return self.fuse.session.lock().unwrap_or_else(PoisonError::into_inner).is_some();
         #[cfg(not(all(target_os = "linux", not(madsim))))]
         false
+    }
+
+    /// Number of Linux FUSE worker threads that confirmed `PR_SET_IO_FLUSHER`.
+    pub fn fuse_io_flusher_threads(&self) -> usize {
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        return self.fuse.io_flusher_threads.load(Ordering::Relaxed);
+        #[cfg(not(all(target_os = "linux", not(madsim))))]
+        0
     }
 }
 

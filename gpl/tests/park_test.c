@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 // Copyright 2026 The cladefs Authors. All rights reserved.
 
-// Concurrency and edge-case tests for gpl/host/park.c's wait/notify parking slots:
+// Concurrency and edge-case tests for gpl/host/park.c's wait/notify parking slots (compiled
+// directly against the real gpl/host/host.h):
 //   1. Two uk_unpark(count=1) calls cannot claim the same parked CPU and strand a second waiter.
 //   2. A waiter whose deadline expires as uk_unpark(count=1) arrives cannot absorb the wakeup and
 //      return timed-out (2) while another waiter remains asleep.
@@ -24,65 +25,23 @@
 #include <string.h>
 #include <time.h>
 
-// Suppress gpl/host/host.h so park.c compiles standalone without the unkernel/wabt submodules.
-#define CLADEFS_UK_HOST_INTERNAL_H
+// Include the real gpl/host/host.h so struct layouts and uk_vm_ending() stay in lockstep with
+// production code.
+#include "gpl/host/host.h"
 
-#define KW_W2C_MAX_CPUS 32
-#define UK_NOT_PARKED UINT64_MAX
-#define WASM_RT_TRAP_UNREACHABLE 1
+_Thread_local struct uk_cpu *uk_this_cpu;
 
-typedef struct {
-	uint8_t *data;
-} wasm_rt_shared_memory_t;
-
-typedef uint32_t (*det_wait32_fn)(wasm_rt_shared_memory_t *, uint64_t, uint32_t, int64_t);
-typedef uint32_t (*det_wait64_fn)(wasm_rt_shared_memory_t *, uint64_t, uint64_t, int64_t);
-typedef uint32_t (*det_notify_fn)(wasm_rt_shared_memory_t *, uint64_t, uint32_t);
-
-struct kw_w2c_vm;
-struct uk_cpu;
-
-struct w2c_env {
-	wasm_rt_shared_memory_t mem;
-	struct kw_w2c_vm *vm;
-};
-
-struct uk_cpu {
-	struct kw_w2c_vm *vm;
-	uint32_t id;
-	_Atomic uint64_t park_addr;
-	_Atomic uint32_t park_seq;
-	sigjmp_buf leave;
-};
-
-struct kw_w2c_vm {
-	struct w2c_env env;
-	uint32_t num_cpus;
-	struct uk_cpu *cpus[KW_W2C_MAX_CPUS];
-	_Atomic int ending;
-};
-
-static _Thread_local struct uk_cpu *uk_this_cpu;
-
-static inline bool uk_vm_ending(const struct kw_w2c_vm *vm) {
-	return atomic_load_explicit(&vm->ending, memory_order_seq_cst) != 0;
-}
-
-static _Noreturn void uk_cpu_leave(struct uk_cpu *cpu) {
+_Noreturn void uk_cpu_leave(struct uk_cpu *cpu) {
 	siglongjmp(cpu->leave, 1);
 }
 
-static inline void uk_cpu_check_end(struct uk_cpu *cpu) {
-	if (uk_vm_ending(cpu->vm))
-		uk_cpu_leave(cpu);
-}
-
-static _Noreturn void wasm_rt_trap(int code) {
+void wasm_rt_trap(wasm_rt_trap_t code) {
 	(void)code;
 	abort();
 }
 
-static void wasm_rt_set_det_atomic_hooks(det_wait32_fn w32, det_wait64_fn w64, det_notify_fn n) {
+void wasm_rt_set_det_atomic_hooks(wasm_rt_det_wait32_fn w32, wasm_rt_det_wait64_fn w64,
+                                  wasm_rt_det_notify_fn n) {
 	(void)w32;
 	(void)w64;
 	(void)n;
@@ -131,17 +90,18 @@ static void init_vm(struct kw_w2c_vm *vm, uint8_t *mem, struct uk_cpu *cpus, uin
 // while stranding CPU 1.
 static int test_distinct_unpark_claims(void) {
 	uint8_t mem[64] = {0};
-	struct kw_w2c_vm vm;
-	struct uk_cpu cpus[2];
-	init_vm(&vm, mem, cpus, 2);
+	struct kw_w2c_vm *vm = calloc(1, sizeof(*vm));
+	struct uk_cpu *cpus = calloc(2, sizeof(*cpus));
+	CHECK(vm && cpus);
+	init_vm(vm, mem, cpus, 2);
 
 	const uint64_t addr = 0;
 	atomic_store(&cpus[0].park_addr, addr);
 	atomic_store(&cpus[1].park_addr, addr);
 
-	uint32_t w1 = uk_unpark(&vm, addr, 1);
-	uint32_t w2 = uk_unpark(&vm, addr, 1);
-	uint32_t w3 = uk_unpark(&vm, addr, 1);
+	uint32_t w1 = uk_unpark(vm, addr, 1);
+	uint32_t w2 = uk_unpark(vm, addr, 1);
+	uint32_t w3 = uk_unpark(vm, addr, 1);
 
 	CHECK(w1 == 1);
 	CHECK(w2 == 1);
@@ -150,6 +110,8 @@ static int test_distinct_unpark_claims(void) {
 	CHECK(atomic_load(&cpus[1].park_seq) == 1);
 	CHECK(atomic_load(&cpus[0].park_addr) == UK_NOT_PARKED);
 	CHECK(atomic_load(&cpus[1].park_addr) == UK_NOT_PARKED);
+	free(cpus);
+	free(vm);
 	return 0;
 }
 
@@ -178,15 +140,16 @@ static void timeout_race_clock_hook(struct timespec *ts) {
 
 static int test_timeout_cannot_absorb_notify(void) {
 	uint8_t mem[64] = {0};
-	struct kw_w2c_vm vm;
-	struct uk_cpu cpus[2];
-	init_vm(&vm, mem, cpus, 2);
+	struct kw_w2c_vm *vm = calloc(1, sizeof(*vm));
+	struct uk_cpu *cpus = calloc(2, sizeof(*cpus));
+	CHECK(vm && cpus);
+	init_vm(vm, mem, cpus, 2);
 
 	const uint64_t addr = 8;
 	// CPU 1 is already parked on addr; CPU 0 enters uk_park with a 100us timeout.
 	atomic_store(&cpus[1].park_addr, addr);
 
-	g_race_vm = &vm;
+	g_race_vm = vm;
 	g_race_addr = addr;
 	g_race_clock_calls = 0;
 	g_race_woken = 0;
@@ -203,6 +166,8 @@ static int test_timeout_cannot_absorb_notify(void) {
 	CHECK(cpu0_notified || cpu1_notified);
 	CHECK(!(cpu0_notified && cpu1_notified));
 	CHECK(atomic_load(&cpus[0].park_addr) == UK_NOT_PARKED);
+	free(cpus);
+	free(vm);
 	return 0;
 }
 
@@ -276,30 +241,30 @@ static void *notifier_thread(void *arg) {
 
 static int test_concurrent_notifiers_wake_both(void) {
 	uint8_t mem[64] = {0};
-	struct kw_w2c_vm vm;
-	struct uk_cpu cpus[2];
-	init_vm(&vm, mem, cpus, 2);
+	struct kw_w2c_vm *vm = calloc(1, sizeof(*vm));
+	struct uk_cpu *cpus = calloc(2, sizeof(*cpus));
+	CHECK(vm && cpus);
+	init_vm(vm, mem, cpus, 2);
 	const uint64_t addr = 16;
 
 	TEST_BARRIER_T bar;
 	TEST_BARRIER_INIT(&bar, 2);
 
 	for (int round = 0; round < 100; round++) {
-		struct stress_ctx w0 = {.vm = &vm, .cpu = &cpus[0], .addr = addr, .result = 99};
-		struct stress_ctx w1 = {.vm = &vm, .cpu = &cpus[1], .addr = addr, .result = 99};
+		struct stress_ctx w0 = {.vm = vm, .cpu = &cpus[0], .addr = addr, .result = 99};
+		struct stress_ctx w1 = {.vm = vm, .cpu = &cpus[1], .addr = addr, .result = 99};
 		pthread_t tw0, tw1, tn0, tn1;
 		CHECK(pthread_create(&tw0, NULL, waiter_thread, &w0) == 0);
 		CHECK(pthread_create(&tw1, NULL, waiter_thread, &w1) == 0);
 
-		// Wait until both CPUs have published park_addr == addr.
 		while (atomic_load(&cpus[0].park_addr) != addr ||
 		       atomic_load(&cpus[1].park_addr) != addr) {
 			struct timespec tiny = {.tv_sec = 0, .tv_nsec = 10000};
 			nanosleep(&tiny, NULL);
 		}
 
-		struct notify_arg n0 = {.vm = &vm, .addr = addr, .bar = &bar, .woken = 0};
-		struct notify_arg n1 = {.vm = &vm, .addr = addr, .bar = &bar, .woken = 0};
+		struct notify_arg n0 = {.vm = vm, .addr = addr, .bar = &bar, .woken = 0};
+		struct notify_arg n1 = {.vm = vm, .addr = addr, .bar = &bar, .woken = 0};
 		CHECK(pthread_create(&tn0, NULL, notifier_thread, &n0) == 0);
 		CHECK(pthread_create(&tn1, NULL, notifier_thread, &n1) == 0);
 
@@ -314,6 +279,8 @@ static int test_concurrent_notifiers_wake_both(void) {
 	}
 
 	TEST_BARRIER_DESTROY(&bar);
+	free(cpus);
+	free(vm);
 	return 0;
 }
 
@@ -321,35 +288,56 @@ static int test_concurrent_notifiers_wake_both(void) {
 struct delayed_wake_arg {
 	struct uk_cpu *cpu;
 	uint64_t addr;
+	_Atomic bool waiter_done;
+	_Atomic bool wake_fired;
 };
 
 static void *stale_seq_wake_thread(void *arg) {
 	struct delayed_wake_arg *d = arg;
-	while (atomic_load(&d->cpu->park_addr) != d->addr) {
+	while (atomic_load(&d->cpu->park_addr) != d->addr && !atomic_load(&d->waiter_done)) {
 		struct timespec tiny = {.tv_sec = 0, .tv_nsec = 10000};
 		nanosleep(&tiny, NULL);
 	}
-	// Simulate a delayed seq_wake from an earlier call: park_seq bumps without clearing park_addr.
-	seq_wake(&d->cpu->park_seq);
+	if (!atomic_load(&d->waiter_done)) {
+		// Simulate a delayed seq_wake from an earlier call: park_seq bumps without clearing
+		// park_addr.
+		seq_wake(&d->cpu->park_seq);
+		atomic_store(&d->wake_fired, true);
+	}
 	return NULL;
 }
 
 static int test_stale_seq_wake_does_not_spuriously_wake(void) {
 	uint8_t mem[64] = {0};
-	struct kw_w2c_vm vm;
-	struct uk_cpu cpus[1];
-	init_vm(&vm, mem, cpus, 1);
+	struct kw_w2c_vm *vm = calloc(1, sizeof(*vm));
+	struct uk_cpu *cpus = calloc(1, sizeof(*cpus));
+	CHECK(vm && cpus);
+	init_vm(vm, mem, cpus, 1);
 	const uint64_t addr = 24;
 
-	struct delayed_wake_arg d = {.cpu = &cpus[0], .addr = addr};
-	pthread_t th;
-	CHECK(pthread_create(&th, NULL, stale_seq_wake_thread, &d) == 0);
+	// Retry up to 5 times in case a heavily loaded CI host delays the helper thread past the
+	// waiter's timeout; the waiter_done flag guarantees the helper never hangs.
+	bool observed = false;
+	for (int attempt = 0; attempt < 5 && !observed; attempt++) {
+		struct delayed_wake_arg d = {
+			.cpu = &cpus[0],
+			.addr = addr,
+			.waiter_done = false,
+			.wake_fired = false,
+		};
+		pthread_t th;
+		CHECK(pthread_create(&th, NULL, stale_seq_wake_thread, &d) == 0);
 
-	// 15ms timeout: stale seq_wake must NOT make uk_park return 0; it must time out cleanly (2).
-	uint32_t res = uk_park(&cpus[0], addr, 0, false, 15000000LL);
-	CHECK(pthread_join(th, NULL) == 0);
-	CHECK(res == 2);
-	CHECK(atomic_load(&cpus[0].park_addr) == UK_NOT_PARKED);
+		uint32_t res = uk_park(&cpus[0], addr, 0, false, 50000000LL);
+		atomic_store(&d.waiter_done, true);
+		CHECK(pthread_join(th, NULL) == 0);
+		CHECK(res == 2);
+		CHECK(atomic_load(&cpus[0].park_addr) == UK_NOT_PARKED);
+		observed = atomic_load(&d.wake_fired);
+	}
+	CHECK(observed);
+	free(cpus);
+	free(vm);
 	return 0;
 }
 
@@ -367,12 +355,13 @@ static void *ending_waiter_thread(void *arg) {
 
 static int test_unpark_all_on_vm_end(void) {
 	uint8_t mem[64] = {0};
-	struct kw_w2c_vm vm;
-	struct uk_cpu cpus[1];
-	init_vm(&vm, mem, cpus, 1);
+	struct kw_w2c_vm *vm = calloc(1, sizeof(*vm));
+	struct uk_cpu *cpus = calloc(1, sizeof(*cpus));
+	CHECK(vm && cpus);
+	init_vm(vm, mem, cpus, 1);
 	const uint64_t addr = 32;
 
-	struct stress_ctx w = {.vm = &vm, .cpu = &cpus[0], .addr = addr, .result = 0};
+	struct stress_ctx w = {.vm = vm, .cpu = &cpus[0], .addr = addr, .result = 0};
 	pthread_t tw;
 	CHECK(pthread_create(&tw, NULL, ending_waiter_thread, &w) == 0);
 
@@ -380,12 +369,14 @@ static int test_unpark_all_on_vm_end(void) {
 		struct timespec tiny = {.tv_sec = 0, .tv_nsec = 10000};
 		nanosleep(&tiny, NULL);
 	}
-	atomic_store_explicit(&vm.ending, 1, memory_order_seq_cst);
-	uk_unpark_all(&vm);
+	atomic_store_explicit(&vm->ending, 1, memory_order_seq_cst);
+	uk_unpark_all(vm);
 
 	CHECK(pthread_join(tw, NULL) == 0);
 	CHECK(w.result == 42);
 	CHECK(atomic_load(&cpus[0].park_addr) == UK_NOT_PARKED);
+	free(cpus);
+	free(vm);
 	return 0;
 }
 

@@ -20,16 +20,14 @@ use fuser::{
 use std::cell::Cell;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-/// Linux `prctl(2)` option marking a thread as a block/filesystem I/O flusher (`PF_MEMALLOC_NOFS |
-/// PF_LOCAL_THROTTLE`), preventing kernel direct reclaim on FUSE worker threads from recursing
+/// Marks the calling FUSE worker thread with `PR_SET_IO_FLUSHER` (`PF_MEMALLOC_NOIO |
+/// PF_LOCAL_THROTTLE`) once per OS thread so kernel direct reclaim on FUSE workers cannot recurse
 /// back into a loop-mounted filesystem backed by this FUSE mount.
-const PR_SET_IO_FLUSHER: libc::c_int = 57;
-
-/// Marks the calling FUSE worker thread as an I/O flusher once per thread.
-fn ensure_io_flusher() {
+fn ensure_io_flusher(daemon: &Daemon) {
     thread_local! {
         // Per thread, outside the simulation: records whether this Linux OS FUSE worker thread
         // has already invoked prctl(PR_SET_IO_FLUSHER, 1).
@@ -39,15 +37,18 @@ fn ensure_io_flusher() {
         if done.replace(true) {
             return;
         }
-        // SAFETY: `PR_SET_IO_FLUSHER` takes only integer arguments and configures the calling
-        // thread's memory-reclaim flags.
-        let rc = unsafe { libc::prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            // Unprivileged fusermount3 mounts lack CAP_SYS_RESOURCE (`EPERM`), and older kernels
-            // (< 5.6) return `EINVAL`.
-            if !matches!(err.raw_os_error(), Some(libc::EPERM | libc::EINVAL)) {
-                log::warn!("cladefsd: FUSE worker prctl(PR_SET_IO_FLUSHER, 1) failed: {err}");
+        match local_cell::pages::enable_thread_io_flusher() {
+            Ok(()) => {
+                daemon.fuse.io_flusher_threads.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                if !daemon.fuse.io_flusher_warned.swap(true, Ordering::Relaxed) {
+                    log::warn!(
+                        "cladefsd: FUSE worker prctl(PR_SET_IO_FLUSHER, 1) did not activate \
+                         ({err}); loop-mounted FUSE writeback lacks reclaim-recursion protection \
+                         without CAP_SYS_RESOURCE"
+                    );
+                }
             }
         }
     });
@@ -140,8 +141,9 @@ fn file_attr(daemon: &Daemon, attr: Attr) -> FileAttr {
 impl Files {
     /// Runs `serve` with the daemon, or fails `EIO` if it is gone.
     fn with<T>(&self, serve: impl FnOnce(&Arc<Daemon>) -> Result<T, Errno>) -> Result<T, Errno> {
-        ensure_io_flusher();
-        serve(&self.daemon.upgrade().ok_or(Errno::EIO)?)
+        let daemon = self.daemon.upgrade().ok_or(Errno::EIO)?;
+        ensure_io_flusher(&daemon);
+        serve(&daemon)
     }
 }
 

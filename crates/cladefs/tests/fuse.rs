@@ -277,9 +277,51 @@ fn a_second_writer_is_refused() {
     drain(&daemon, &mountpoint);
 }
 
-/// Heavy dirty writeback on a loop-mounted XFS over FUSE under a tight cgroup memory cap (when
-/// cgroup v2 memory control is available) must complete without deadlocking FUSE worker threads
-/// (which opt into `PR_SET_IO_FLUSHER` to avoid direct-reclaim writeback recursion).
+/// RAII guard that creates a sibling cgroup v2 leaf with `memory.max` set, moves the current
+/// process into it so both the FUSE daemon (workers + page-cache flushers) and writers experience
+/// real kernel direct reclaim, and restores the original cgroup on drop.
+struct TightMemoryCgroup {
+    parent_procs: PathBuf,
+    leaf: PathBuf,
+}
+
+impl TightMemoryCgroup {
+    fn enter(memory_max_bytes: u64) -> Option<Self> {
+        let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let rel = cgroups.lines().find_map(|line| line.strip_prefix("0::"))?;
+        let current = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+        let parent = current.parent()?;
+        let controllers = std::fs::read_to_string(parent.join("cgroup.controllers")).ok()?;
+        if !controllers.split_whitespace().any(|c| c == "memory") {
+            return None;
+        }
+        let leaf = parent.join(format!("cladefs-fuse-reclaim-{}", std::process::id()));
+        let _ = std::fs::remove_dir(&leaf);
+        std::fs::create_dir(&leaf).ok()?;
+        if std::fs::write(leaf.join("memory.max"), memory_max_bytes.to_string()).is_err()
+            || std::fs::write(leaf.join("cgroup.procs"), std::process::id().to_string()).is_err()
+        {
+            let _ = std::fs::remove_dir(&leaf);
+            return None;
+        }
+        Some(Self { parent_procs: current.join("cgroup.procs"), leaf })
+    }
+
+    fn memory_events(&self) -> String {
+        std::fs::read_to_string(self.leaf.join("memory.events")).unwrap_or_default()
+    }
+}
+
+impl Drop for TightMemoryCgroup {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.parent_procs, std::process::id().to_string());
+        let _ = std::fs::remove_dir(&self.leaf);
+    }
+}
+
+/// Heavy dirty writeback on a loop-mounted XFS over FUSE under a tight cgroup v2 `memory.max` cap
+/// (when available) must complete without deadlocking FUSE worker or `local_cell::pages` flusher
+/// threads, and verifies both thread pools activated `PR_SET_IO_FLUSHER` (`PR_GET_IO_FLUSHER == 1`).
 #[test]
 #[ignore = "root's: mounts FUSE and XFS on a loop device (scripts/test-fuse-disks.sh)"]
 fn xfs_loop_heavy_writeback_does_not_deadlock_fuse_workers() {
@@ -294,19 +336,20 @@ fn xfs_loop_heavy_writeback_does_not_deadlock_fuse_workers() {
     run("mkfs.xfs", &["-q", volume_path]);
     run("mount", &["-o", "loop", volume_path, xfs_path]);
 
-    // Write enough dirty page-cache data across concurrent writers to force kernel writeback and
-    // direct reclaim pressure through the loop device back into FUSE worker threads.
+    // Cap the test + daemon process under a tight 64 MiB cgroup v2 memory limit while writing
+    // 128 MiB of dirty XFS page-cache data so kernel direct reclaim actually triggers.
+    let cgroup = TightMemoryCgroup::enter(64 << 20);
     let payload = vec![0x5au8; 1 << 20];
     std::thread::scope(|scope| {
         for worker in 0..4usize {
             let xfs = xfs.clone();
             let payload = &payload;
             scope.spawn(move || {
-                for i in 0..16usize {
+                for i in 0..32usize {
                     let path = xfs.join(format!("w{worker}-{i}.bin"));
                     let mut f = std::fs::File::create(&path).unwrap();
                     f.write_all(payload).unwrap();
-                    if i % 4 == 3 {
+                    if i % 8 == 7 {
                         f.sync_data().unwrap();
                     }
                 }
@@ -314,6 +357,23 @@ fn xfs_loop_heavy_writeback_does_not_deadlock_fuse_workers() {
         }
     });
     run("sync", &[]);
+    if let Some(cg) = &cgroup {
+        let events = cg.memory_events();
+        eprintln!("fuse writeback cgroup memory.events:\n{events}");
+    }
+    drop(cgroup);
+
+    // Root mounts must activate PR_SET_IO_FLUSHER on both FUSE worker threads and page-cache
+    // flusher threads (verified via PR_GET_IO_FLUSHER == 1 inside each thread).
+    assert!(
+        daemon.inner.fuse_io_flusher_threads() > 0,
+        "expected FUSE worker threads to activate PR_SET_IO_FLUSHER under root"
+    );
+    assert!(
+        local_cell::pages::shared().io_flusher_threads() > 0,
+        "expected local_cell page-cache flusher threads to activate PR_SET_IO_FLUSHER under root"
+    );
+
     run("umount", &[xfs_path]);
     run("xfs_repair", &["-n", "-f", volume_path]);
     drain(&daemon, &mountpoint);

@@ -2702,7 +2702,7 @@ fn fdisk_shadow_fuzz_syscall_stalls_and_enospc() {
 }
 
 // ============================================================================
-// Test 4: Host MM Gremlin (MADV_COLD / MADV_PAGEOUT / MADV_COLLAPSE / VMA Split)
+// Test 4: Host MM Gremlin (MADV_COLD / MADV_PAGEOUT / MADV_COLLAPSE / WILLNEED)
 // ============================================================================
 
 /// Linux `madvise(2)` advice values (from `include/uapi/asm-generic/mman-common.h`).
@@ -2715,20 +2715,52 @@ const MADV_COLLAPSE: libc::c_int = 25;
 struct GremlinStats {
     cold_ok: AtomicU64,
     pageout_ok: AtomicU64,
+    /// Resident pages that actually transitioned resident -> non-resident across `MADV_PAGEOUT`
+    /// (`mincore(2)` before=1, after=0).
+    evicted_pages: AtomicU64,
+    /// Pages observed with Linux pagemap bit 62 (`PAGE_SWAPPED`) immediately after `MADV_PAGEOUT`.
+    swapped_pages: AtomicU64,
+    /// Non-resident pages that actually transitioned `0 -> 1` across `MADV_POPULATE_READ`
+    /// (`mincore(2)` before=0, after=1), proving real kernel-driven fault-in over `userfaultfd`.
+    populated_pages: AtomicU64,
     collapse_ok: AtomicU64,
-    vma_toggle_ok: AtomicU64,
+    willneed_ok: AtomicU64,
     populate_ok: AtomicU64,
     transient_err: AtomicU64,
 }
 
-/// Continuously disturbs the live `F_DISK` DAX window with kernel MM operations that happen on
-/// production hosts (`MADV_COLD`, `MADV_PAGEOUT`, `MADV_COLLAPSE`, `MADV_HUGEPAGE`/`NOHUGEPAGE`
-/// VMA splitting, and `MADV_POPULATE_READ`) while concurrent guest workers read, write, commit,
-/// discard, resize, and trigger private-page reclaim.
+fn host_has_active_swap() -> bool {
+    std::fs::read_to_string("/proc/swaps")
+        .map(|s| s.lines().skip(1).any(|line| !line.trim().is_empty()))
+        .unwrap_or(false)
+}
+
+/// Counts pages in `[addr, addr + pages * ps)` that have the Linux `/proc/self/pagemap` swapped
+/// bit (bit 62) set.
+fn count_swapped_pagemap(pagemap: &File, addr: usize, pages: usize, ps: usize) -> u64 {
+    use std::os::unix::fs::FileExt as _;
+    let mut raw = vec![0u8; pages * 8];
+    let byte_off = ((addr / ps) as u64) * 8;
+    if pagemap.read_exact_at(&mut raw, byte_off).is_err() {
+        return 0;
+    }
+    raw.chunks_exact(8)
+        .filter(|chunk| {
+            let entry = u64::from_ne_bytes(chunk[..8].try_into().unwrap());
+            (entry & (1u64 << 62)) != 0
+        })
+        .count() as u64
+}
+
+/// Continuously disturbs the live `F_DISK` DAX window with host-side `process_madvise`-able MM
+/// operations (`MADV_COLD`, `MADV_PAGEOUT`, `MADV_COLLAPSE`, `MADV_WILLNEED`, `MADV_POPULATE_READ`)
+/// while concurrent guest workers read, write, commit, discard, resize, and trigger private-page
+/// reclaim.
 ///
-/// Every disturbance must remain invisible to the existing live-coherence and cold-restore shadow
-/// oracles — targeting lost `UFFD-WP` markers across pageout/swap, `PAGEMAP_SCAN` over reclaimed
-/// private pages, and THP collapse/VMA splits racing reclaim's compare-then-drop.
+/// Measures real kernel MM state transitions (`mincore` residency drops and `/proc/self/pagemap`
+/// swap entries after `MADV_PAGEOUT`), asserting real evictions (and real swap-outs whenever the
+/// host has active swap) rather than merely counting `madvise() == 0`. Every disturbance must
+/// remain invisible to the existing live-coherence and cold-restore shadow oracles.
 #[test]
 fn fdisk_shadow_fuzz_mm_gremlin() {
     cladefs::userfaultfd_accessible().expect("/dev/userfaultfd must be accessible on Linux");
@@ -2751,6 +2783,9 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
 
     let pmem_base = session.peer.pmem_base();
     let ps = shadow.ps;
+    let ps_usize = ps as usize;
+    let has_swap = host_has_active_swap();
+    let pagemap = File::open("/proc/self/pagemap").ok();
     let stop_gremlin = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop_gremlin);
     let gstats = Arc::clone(&gremlin_stats);
@@ -2759,21 +2794,24 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
     std::thread::scope(|outer| {
         outer.spawn(move || {
             let mut rng = Rng::new(seed ^ 0x6772_656d_6c69_6e01u64);
+            let mut before = vec![0u8; 64];
+            let mut after = vec![0u8; 64];
             while !stop_flag.load(Ordering::Acquire) {
                 let disk_size = shadow_for_gremlin.size().min(WINDOW_LEN);
-                let (off, len, advice, counter) = match rng.usize(5) {
+                let kind = rng.usize(6);
+                let (off, len, advice, counter) = match kind {
                     0 => {
                         let span = (rng.range(1, 33) * ps).min(disk_size);
                         let at = rng.range(0, (disk_size - span) / ps + 1) * ps;
                         (at, span, MADV_COLD, &gstats.cold_ok)
                     }
-                    1 => {
+                    1 | 2 => {
                         let span = (rng.range(1, 33) * ps).min(disk_size);
                         let at = rng.range(0, (disk_size - span) / ps + 1) * ps;
                         (at, span, MADV_PAGEOUT, &gstats.pageout_ok)
                     }
-                    2 => {
-                        // 2 MiB-aligned range for synchronous THP collapse across live VMAs.
+                    3 => {
+                        // 2 MiB-aligned range for synchronous THP collapse attempts.
                         let aligned_max = (disk_size / THP_BYTES) * THP_BYTES;
                         let span = THP_BYTES.min(aligned_max.max(ps));
                         let at = if aligned_max >= THP_BYTES {
@@ -2783,16 +2821,10 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
                         };
                         (at, span, MADV_COLLAPSE, &gstats.collapse_ok)
                     }
-                    3 => {
-                        // Split/merge VMAs under live userfaultfd + mremap + PAGEMAP_SCAN.
-                        let span = (rng.range(1, 65) * ps).min(disk_size);
+                    4 => {
+                        let span = (rng.range(1, 33) * ps).min(disk_size);
                         let at = rng.range(0, (disk_size - span) / ps + 1) * ps;
-                        let adv = if rng.usize(2) == 0 {
-                            libc::MADV_HUGEPAGE
-                        } else {
-                            libc::MADV_NOHUGEPAGE
-                        };
-                        (at, span, adv, &gstats.vma_toggle_ok)
+                        (at, span, libc::MADV_WILLNEED, &gstats.willneed_ok)
                     }
                     _ => {
                         let span = (rng.range(1, 17) * ps).min(disk_size);
@@ -2800,12 +2832,71 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
                         (at, span, MADV_POPULATE_READ, &gstats.populate_ok)
                     }
                 };
-                // SAFETY: `[pmem_base + off, pmem_base + off + len)` is page-aligned and stays
-                // inside the process's live `WINDOW_LEN` reservation for the lifetime of `session`,
+                let target_addr = pmem_base + off as usize;
+                let pages = (len as usize) / ps_usize;
+                let measure_residency =
+                    matches!(advice, MADV_PAGEOUT | MADV_POPULATE_READ) && pages <= before.len();
+                let had_before = if measure_residency {
+                    // SAFETY: `[target_addr, target_addr + len)` is page-aligned and stays inside
+                    // the process's live `WINDOW_LEN` reservation while `session` is alive.
+                    let rc = unsafe {
+                        libc::mincore(
+                            target_addr as *mut libc::c_void,
+                            len as usize,
+                            before.as_mut_ptr(),
+                        )
+                    };
+                    rc == 0
+                } else {
+                    false
+                };
+                // SAFETY: `[target_addr, target_addr + len)` is page-aligned and stays inside
+                // the process's live `WINDOW_LEN` reservation for the lifetime of `session`,
                 // which outlives this scoped thread.
-                let rc = unsafe { libc::madvise((pmem_base + off as usize) as *mut libc::c_void, len as usize, advice) };
+                let rc = unsafe {
+                    libc::madvise(target_addr as *mut libc::c_void, len as usize, advice)
+                };
                 if rc == 0 {
                     counter.fetch_add(1, Ordering::Relaxed);
+                    if had_before {
+                        // SAFETY: Same live page-aligned range as above.
+                        let after_rc = unsafe {
+                            libc::mincore(
+                                target_addr as *mut libc::c_void,
+                                len as usize,
+                                after.as_mut_ptr(),
+                            )
+                        };
+                        if after_rc == 0 {
+                            if advice == MADV_PAGEOUT {
+                                let evicted = before[..pages]
+                                    .iter()
+                                    .zip(&after[..pages])
+                                    .filter(|&(&b, &a)| (b & 1) == 1 && (a & 1) == 0)
+                                    .count() as u64;
+                                if evicted > 0 {
+                                    gstats.evicted_pages.fetch_add(evicted, Ordering::Relaxed);
+                                }
+                            } else if advice == MADV_POPULATE_READ {
+                                let populated = before[..pages]
+                                    .iter()
+                                    .zip(&after[..pages])
+                                    .filter(|&(&b, &a)| (b & 1) == 0 && (a & 1) == 1)
+                                    .count() as u64;
+                                if populated > 0 {
+                                    gstats.populated_pages.fetch_add(populated, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        if advice == MADV_PAGEOUT
+                            && let Some(pm) = &pagemap
+                        {
+                            let swapped = count_swapped_pagemap(pm, target_addr, pages, ps_usize);
+                            if swapped > 0 {
+                                gstats.swapped_pages.fetch_add(swapped, Ordering::Relaxed);
+                            }
+                        }
+                    }
                 } else {
                     gstats.transient_err.fetch_add(1, Ordering::Relaxed);
                 }
@@ -2832,22 +2923,47 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
 
     let cold_ok = gremlin_stats.cold_ok.load(Ordering::Relaxed);
     let pageout_ok = gremlin_stats.pageout_ok.load(Ordering::Relaxed);
+    let evicted_pages = gremlin_stats.evicted_pages.load(Ordering::Relaxed);
+    let swapped_pages = gremlin_stats.swapped_pages.load(Ordering::Relaxed);
+    let populated_pages = gremlin_stats.populated_pages.load(Ordering::Relaxed);
     let collapse_ok = gremlin_stats.collapse_ok.load(Ordering::Relaxed);
-    let vma_toggle_ok = gremlin_stats.vma_toggle_ok.load(Ordering::Relaxed);
+    let willneed_ok = gremlin_stats.willneed_ok.load(Ordering::Relaxed);
     let populate_ok = gremlin_stats.populate_ok.load(Ordering::Relaxed);
     let transient_err = gremlin_stats.transient_err.load(Ordering::Relaxed);
     eprintln!(
-        "fdisk_shadow_fuzz_mm_gremlin: disturbances cold={cold_ok} pageout={pageout_ok} \
-         collapse={collapse_ok} vma_toggle={vma_toggle_ok} populate={populate_ok} \
-         transient_err={transient_err}"
+        "fdisk_shadow_fuzz_mm_gremlin: has_swap={has_swap} evicted_pages={evicted_pages} \
+         swapped_pages={swapped_pages} populated_pages={populated_pages} cold={cold_ok} \
+         pageout={pageout_ok} collapse={collapse_ok} willneed={willneed_ok} \
+         populate={populate_ok} transient_err={transient_err}"
     );
-    // Require real kernel MM disturbances so the test cannot silently pass as a no-op.
-    assert!(cold_ok > 0, "MM gremlin expected at least one MADV_COLD success");
-    assert!(pageout_ok > 0, "MM gremlin expected at least one MADV_PAGEOUT success");
-    assert!(vma_toggle_ok > 0, "MM gremlin expected at least one MADV_(NO)HUGEPAGE success");
+    // Measure actual kernel MM transitions (not just `madvise == 0`) so the test cannot silently
+    // pass without disturbing live window pages.
+    assert!(
+        populated_pages > 0,
+        "MM gremlin observed 0 mincore page fault-ins across {populate_ok} MADV_POPULATE_READ calls"
+    );
+    if has_swap {
+        assert!(
+            evicted_pages > 0,
+            "host has active swap (/proc/swaps), but MM gremlin observed 0 mincore page evictions \
+             across {pageout_ok} MADV_PAGEOUT calls"
+        );
+        if pagemap.is_some() {
+            assert!(
+                swapped_pages > 0,
+                "host has active swap (/proc/swaps), but MM gremlin observed 0 swapped window \
+                 pages in /proc/self/pagemap across {pageout_ok} MADV_PAGEOUT calls"
+            );
+        }
+    } else {
+        eprintln!(
+            "fdisk_shadow_fuzz_mm_gremlin: /proc/swaps has no active swap; swap-backed \
+             MADV_PAGEOUT eviction assertions skipped on this host"
+        );
+    }
 
     // Durable commit + cold-restore onto a fresh daemon to prove no dirty state was lost to
-    // pageout, THP collapse, or VMA splitting.
+    // pageout/swap or kernel MM disturbances.
     shadow
         .commit_full(|| session.stream.lock().unwrap().commit_full(true))
         .expect("ORACLE 3: Durable commit failed after MM gremlin phase");
