@@ -805,7 +805,18 @@ pub enum Created {
 /// Writes `bytes` at `key` unless an object is there: held once, however often it is tried
 /// (TASK-317).
 pub async fn create(bucket: &impl Bucket, key: &str, bytes: Vec<u8>) -> Result<Created, Refused> {
-    let bytes = Bytes::from(bytes);
+    create_refreshing(bucket, key, Bytes::from(bytes), |_| None).await
+}
+
+/// Like [`create`], invoking `refresh(&bytes)` after a transient failure before retrying so a
+/// writer whose bucket ratchet advanced during backoff upgrades the payload in place instead of
+/// retrying stale pre-ratchet bytes.
+pub(crate) async fn create_refreshing(
+    bucket: &impl Bucket,
+    key: &str,
+    mut bytes: Bytes,
+    mut refresh: impl FnMut(&Bytes) -> Option<Bytes>,
+) -> Result<Created, Refused> {
     let mut failures = 0;
     loop {
         match bucket.put(key, bytes.clone(), PutMode::Create).await {
@@ -817,7 +828,12 @@ pub async fn create(bucket: &impl Bucket, key: &str, bytes: Vec<u8>) -> Result<C
                     return Ok(found);
                 }
             }
-            Err(error) => failed(bucket, &mut failures, error, key).await?,
+            Err(error) => {
+                failed(bucket, &mut failures, error, key).await?;
+                if let Some(refreshed) = refresh(&bytes) {
+                    bytes = refreshed;
+                }
+            }
         }
     }
 }

@@ -451,9 +451,16 @@ pub async fn sweep_bucket(
         if !report.failed.is_empty() || !report.unknown_keys.is_empty() {
             break;
         }
-        // On round 0: if we neither ratcheted the bucket nor rewrote anything, every listed object
-        // is already verified current; no extra listing pass needed.
-        if round == 0 && report.storage_from == CURRENT_STORAGE && report.objects_rewritten == 0 {
+        // On round 0: only skip the settle + verification pass if `storage_versions` already
+        // contains nothing older than `CURRENT_STORAGE` (nothing to shrink) and we neither
+        // ratcheted nor rewrote anything. A bucket ratcheted earlier whose `storage_versions`
+        // still lists older versions MUST still settle and verify before shrinking.
+        let has_old_versions = report.storage_versions_before.iter().any(|&v| v < CURRENT_STORAGE);
+        if round == 0
+            && report.storage_from == CURRENT_STORAGE
+            && report.objects_rewritten == 0
+            && !has_old_versions
+        {
             break;
         }
         // On verification rounds: stop once a post-settle verification listing finds zero new old
@@ -3327,6 +3334,357 @@ mod tests {
             let st_bytes =
                 bucket::get(&*bucket, &layout::state(cell, 1, 0)).await.unwrap().unwrap().bytes;
             assert_eq!(legacy::leading_format(&st_bytes), Some(layout::FORMAT.current));
+        });
+    }
+
+    /// Review #1604 #6627: refreshing `Writer::held` after an orthogonal same-taking CAS (e.g.
+    /// `sweep-storage` upgrading a layout-43 head to layout 44) must preserve all in-memory
+    /// counted epoch progress (prior-epoch runs, named versions, checkpoints, dropped versions,
+    /// and state number) so subsequent `set_wal_peer` + periodic state publications never lose
+    /// prior-epoch segments or named versions.
+    #[test]
+    fn same_taking_refresh_preserves_prior_epoch_runs_and_versions() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let store = Arc::new(object_store::memory::InMemory::new());
+            let bucket = Arc::new(
+                ObjectBucket::new(store.clone(), "").with_ratchet(Arc::new(
+                    formats::Ratchet::from_gates(formats::Gates {
+                        storage: formats::gates::OLDEST_WRITABLE_STORAGE,
+                        removed_fxfs: CURRENT_REMOVED_FXFS,
+                    })
+                    .unwrap(),
+                )),
+            );
+            let meta = Metadata::new(
+                formats::Gates {
+                    storage: formats::gates::OLDEST_WRITABLE_STORAGE,
+                    removed_fxfs: CURRENT_REMOVED_FXFS,
+                },
+                BTreeSet::from([formats::gates::OLDEST_WRITABLE_STORAGE]),
+            );
+            bucket::create(&*bucket, layout::METADATA, meta.encode()).await.unwrap();
+            let kms = make_kms(bucket.clone());
+            let cell = layout::test_cell(801);
+            crate::lifecycle::create(&*bucket, cell, 8010).await.unwrap();
+
+            // Epoch 1: write two segments and cut a named version at segment 0.
+            let w1 = crate::Writer::open_under(bucket.clone(), cell, (1, 1), &kms).await.unwrap();
+            let seg0 = crate::batch::SegmentBuilder::from(crate::batch::Commit {
+                extents: vec![(ExtentId::new(cell.id, 0), vec![0xAA; 4096])],
+                ..crate::batch::Commit::default()
+            })
+            .cut(layout::NewVersion { id: 42, keep_last: None }, &mut w1.chain())
+            .frame_as(w1.keys().encrypting(), w1.framing());
+            let s0 = w1.add_segment(seg0).unwrap();
+            w1.upload(s0).await.unwrap();
+            let seg1 = crate::batch::SegmentBuilder::from(crate::batch::Commit {
+                extents: vec![(ExtentId::new(cell.id, 1), vec![0xBB; 4096])],
+                ..crate::batch::Commit::default()
+            })
+            .close(&mut w1.chain())
+            .frame_as(w1.keys().encrypting(), w1.framing());
+            let s1 = w1.add_segment(seg1).unwrap();
+            w1.upload(s1).await.unwrap();
+            w1.acknowledge().await.unwrap();
+            w1.checkpoint().await.unwrap();
+            drop(w1);
+
+            // Epoch 2: take over at storage 11 (head is layout 43), write a segment and publish a
+            // counted state so epoch 2 has both prior-epoch runs (epoch 1) and current-epoch runs.
+            let w2 = crate::Writer::open_under(bucket.clone(), cell, (2, 2), &kms).await.unwrap();
+            let seg2 = crate::batch::SegmentBuilder::from(crate::batch::Commit {
+                extents: vec![(ExtentId::new(cell.id, 2), vec![0xCC; 4096])],
+                ..crate::batch::Commit::default()
+            })
+            .close(&mut w2.chain())
+            .frame_as(w2.keys().encrypting(), w2.framing());
+            let s2 = w2.add_segment(seg2).unwrap();
+            w2.upload(s2).await.unwrap();
+            w2.acknowledge().await.unwrap();
+            w2.checkpoint().await.unwrap();
+
+            // Sweep the bucket to CURRENT_STORAGE (bumps <C>head from layout 43 to 44 & swaps+1).
+            let report = sweep_bucket(
+                &*bucket,
+                Some(&kms),
+                Options {
+                    dry_run: false,
+                    concurrency: 4,
+                    settle_wait: std::time::Duration::ZERO,
+                    shrink: true,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+
+            // Simulate the live daemon observing the ratchet and calling `set_wal_peer`, which
+            // hits an ETag mismatch on the swept head and runs `refresh_if_same_taking`.
+            bucket.ratchet().advance(formats::Gates::current()).unwrap();
+            let peer = layout::WalPeer {
+                epoch: w2.epoch(),
+                addr: "127.0.0.1:9000".to_owned(),
+                incarnation: [
+                    0x01, 0x9b, 0x76, 0xda, 0xa8, 0x00, 0x70, 0x01, 0x80, 0x01, 0x02, 0x03, 0x04,
+                    0x05, 0x06, 0x07,
+                ],
+            };
+            w2.set_wal_peer(Some(peer)).await.unwrap();
+
+            // Publish another segment + state on w2.
+            let seg3 = crate::batch::SegmentBuilder::from(crate::batch::Commit {
+                extents: vec![(ExtentId::new(cell.id, 3), vec![0xDD; 4096])],
+                ..crate::batch::Commit::default()
+            })
+            .close(&mut w2.chain())
+            .frame_as(w2.keys().encrypting(), w2.framing());
+            let s3 = w2.add_segment(seg3).unwrap();
+            w2.upload(s3).await.unwrap();
+            w2.acknowledge().await.unwrap();
+            w2.checkpoint().await.unwrap();
+            drop(w2);
+
+            // Verify head::read and takeover recovery still see BOTH epoch-1 and epoch-2 runs,
+            // named version 42, and every single extent across all 4 segments.
+            let head = head::read(&*bucket, cell).await.unwrap().head().unwrap().unwrap();
+            assert_eq!(head.end, 4);
+            assert!(
+                head.runs.len() >= 2 && head.runs[0] == (0, 1) && head.runs[1] == (2, 2),
+                "prior-epoch runs were corrupted or dropped: {:?}",
+                head.runs
+            );
+            assert!(
+                head.versions.iter().any(|v| v.id == 42),
+                "named version 42 was dropped: {:?}",
+                head.versions
+            );
+            let w3 = crate::Writer::open_under(bucket.clone(), cell, (3, 3), &kms).await.unwrap();
+            let state = w3.state();
+            for seq in 0..4u64 {
+                assert!(
+                    state.extents.contains_key(&ExtentId::new(cell.id, seq)),
+                    "extent {seq} missing after recovery"
+                );
+            }
+        });
+    }
+
+    /// Review #1604 #6629: when a layout-43 object (epoch state, segment, or own extent) lands and
+    /// `sweep-storage` upgrades it in place to layout 44 before a lost-response retry arrives,
+    /// `states::create` and `Writer::upload` must accept the upgraded copy rather than stopping
+    /// the writer with `Error::Corrupt`, while still rejecting genuinely different/corrupt bytes.
+    #[test]
+    fn lost_response_retry_survives_in_place_sweep_and_still_rejects_corrupt() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let store = Arc::new(object_store::memory::InMemory::new());
+            let bucket = Arc::new(
+                ObjectBucket::new(store.clone(), "").with_ratchet(Arc::new(
+                    formats::Ratchet::from_gates(formats::Gates {
+                        storage: formats::gates::OLDEST_WRITABLE_STORAGE,
+                        removed_fxfs: CURRENT_REMOVED_FXFS,
+                    })
+                    .unwrap(),
+                )),
+            );
+            let kms = make_kms(bucket.clone());
+            let cell = layout::test_cell(802);
+            crate::lifecycle::create(&*bucket, cell, 8020).await.unwrap();
+            let writer =
+                crate::Writer::open_under(bucket.clone(), cell, (1, 1), &kms).await.unwrap();
+
+            // 1. State create retry after in-place sweep from layout 43 -> 44.
+            let st = EpochState { format: 43, epoch: 1, n: 7, end: 1, ..EpochState::default() };
+            let st_key = layout::state(cell, 1, 7);
+            let (_, st_v44) = st.encode_for_storage(CURRENT_STORAGE).unwrap();
+            bucket::create(&*bucket, &st_key, st_v44).await.unwrap();
+            // Writer's bucket is still at storage 11 (layout 43); retrying `states::create` sees
+            // the swept layout-44 state with identical semantic fields and succeeds.
+            crate::states::create(&*bucket, cell, &st).await.unwrap();
+            // A state with DIFFERENT fields at another slot must still fail with `Error::Corrupt`.
+            let bad_key = layout::state(cell, 1, 8);
+            let other_st =
+                EpochState { format: 44, epoch: 1, n: 8, end: 99, ..EpochState::default() };
+            let (_, other_bytes) = other_st.encode_for_storage(CURRENT_STORAGE).unwrap();
+            bucket::create(&*bucket, &bad_key, other_bytes).await.unwrap();
+            let want_st =
+                EpochState { format: 43, epoch: 1, n: 8, end: 2, ..EpochState::default() };
+            assert!(matches!(
+                crate::states::create(&*bucket, cell, &want_st).await,
+                Err(Error::Corrupt(_))
+            ));
+
+            // 2. Segment + own-extent upload retry after in-place sweep from layout 43 -> 44.
+            let own_ext = ExtentId::new(cell.id, 0);
+            let mut chain = writer.chain();
+            let framing_v43 = layout::Framing { format: 43, paths: writer.paths() };
+            let objs_v43 = crate::batch::SegmentBuilder::from(crate::batch::Commit {
+                extents: vec![(ExtentId::new(cell.id, 1), vec![0xA5; 4096])],
+                own: vec![(own_ext.sequence, vec![0x5Au8; 4096])],
+                ..crate::batch::Commit::default()
+            })
+            .close(&mut chain)
+            .frame_as(writer.keys().encrypting(), framing_v43);
+            let seg_num = objs_v43.footer.segment;
+            let (own_key, own_v43_body) = objs_v43.own[0].clone();
+            let own_v43 = own_v43_body.read().await.unwrap();
+            let seg_v43 = objs_v43.segment.read().await.unwrap();
+            let seg_key = writer.paths().segment(cell, seg_num, 1);
+
+            // Pre-populate S3 with in-place restamped layout-44 copies of both own extent & seg.
+            let cell_keys = writer.keys().of(cell.id);
+            let own_v44 = extent_frame::restamp(
+                &own_v43,
+                &layout::own_extent_footer_as(own_ext, 44),
+                &cell_keys,
+            )
+            .unwrap();
+            let seg_v44 = extent_frame::restamp(
+                &seg_v43,
+                &layout::encode_segment_footer_as(&objs_v43.footer, 44),
+                &cell_keys,
+            )
+            .unwrap();
+            bucket::create(&*bucket, &own_key, own_v44).await.unwrap();
+            bucket::create(&*bucket, &seg_key, seg_v44).await.unwrap();
+
+            // Admitting and uploading the layout-43 bodies sees `AlreadyExists`, verifies identical
+            // encrypted payload + footer, and succeeds without stopping the writer.
+            writer.add_segment(objs_v43).unwrap();
+            writer.upload(seg_num).await.unwrap();
+
+            // 3. A different segment payload at the next slot must still be rejected as Corrupt.
+            let seg2_objs = crate::batch::SegmentBuilder::from(crate::batch::Commit {
+                extents: vec![(ExtentId::new(cell.id, 2), vec![0x11; 4096])],
+                ..crate::batch::Commit::default()
+            })
+            .close(&mut chain)
+            .frame_as(writer.keys().encrypting(), writer.framing());
+            let seg2_num = seg2_objs.footer.segment;
+            let seg2_key = writer.paths().segment(cell, seg2_num, 1);
+            let bogus_seg =
+                layout::Segment { data: vec![0x22u8; 4096], footer: seg2_objs.footer.clone() }
+                    .encode_as(writer.keys().encrypting(), 44);
+            bucket::create(&*bucket, &seg2_key, bogus_seg).await.unwrap();
+            writer.add_segment(seg2_objs).unwrap();
+            assert!(matches!(writer.upload(seg2_num).await, Err(Error::Corrupt(_))));
+        });
+    }
+
+    /// Review #1604 #6628:
+    /// 1. A bucket already ratcheted to `CURRENT_STORAGE` whose `storage_versions` still lists
+    ///    older versions must NOT skip `settle_wait` on round 0 even when round 0 finds 0 old
+    ///    objects — catching an old object that arrives during the settle window.
+    /// 2. `Writer::upload` must upgrade pre-ratchet layout-43 segments/own extents in place before
+    ///    PUTting once `bucket.ratchet()` has advanced to `CURRENT_STORAGE`.
+    #[test]
+    fn rerun_after_prior_ratchet_still_settles_and_writer_upgrades_pre_ratchet_payloads() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // Part 1: bucket already at CURRENT_STORAGE, storage_versions still has [11, 12],
+            // 0 old objects initially listed; an old object arrives 30ms later during settle_wait.
+            let store = Arc::new(object_store::memory::InMemory::new());
+            let bucket = Arc::new(ObjectBucket::new(store.clone(), ""));
+            let meta = Metadata::new(
+                formats::Gates::current(),
+                BTreeSet::from([formats::gates::OLDEST_WRITABLE_STORAGE, CURRENT_STORAGE]),
+            );
+            bucket::create(&*bucket, layout::METADATA, meta.encode()).await.unwrap();
+            let cell = layout::test_cell(803);
+            let rec = Record {
+                format: layout::FORMAT.current,
+                owner: 8030,
+                made: Made::Own,
+                kind: Some(CellKind::Disk),
+                epoch: 1,
+                holder: 1,
+                token: 1,
+                swaps: 1,
+                opened: Some(1),
+                paths_from: 1,
+                level: Some(layout::Fsync::Ordered),
+                ..Record::default()
+            };
+            let (_, head_bytes) = rec.encode_for_storage(CURRENT_STORAGE).unwrap();
+            bucket::create(&*bucket, &layout::head(cell), head_bytes).await.unwrap();
+
+            let late_bucket = bucket.clone();
+            let late_key = layout::state(cell, 1, 0);
+            let late_task = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                let st = EpochState { format: 43, epoch: 1, n: 0, ..EpochState::default() };
+                let (_, st_v43) =
+                    st.encode_for_storage(formats::gates::OLDEST_WRITABLE_STORAGE).unwrap();
+                bucket::create(&*late_bucket, &late_key, st_v43).await.unwrap();
+            });
+
+            let report = sweep_bucket(
+                &*bucket,
+                None,
+                Options {
+                    dry_run: false,
+                    concurrency: 4,
+                    settle_wait: std::time::Duration::from_millis(120),
+                    shrink: true,
+                },
+            )
+            .await
+            .unwrap();
+            late_task.await.unwrap();
+
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+            assert_eq!(report.objects_rewritten, 1, "must catch late layout-43 state after settle");
+            assert!(report.storage_versions_shrunk);
+            let st_bytes =
+                bucket::get(&*bucket, &layout::state(cell, 1, 0)).await.unwrap().unwrap().bytes;
+            assert_eq!(legacy::leading_format(&st_bytes), Some(layout::FORMAT.current));
+
+            // Part 2: Writer opened at storage 11, segment + own extent framed at layout 43 before
+            // ratchet advances; once ratchet advances to CURRENT_STORAGE, Writer::upload upgrades
+            // both to layout 44 before PUTting.
+            let store2 = Arc::new(object_store::memory::InMemory::new());
+            let bucket2 = Arc::new(
+                ObjectBucket::new(store2, "").with_ratchet(Arc::new(
+                    formats::Ratchet::from_gates(formats::Gates {
+                        storage: formats::gates::OLDEST_WRITABLE_STORAGE,
+                        removed_fxfs: CURRENT_REMOVED_FXFS,
+                    })
+                    .unwrap(),
+                )),
+            );
+            let kms = make_kms(bucket2.clone());
+            let cell2 = layout::test_cell(804);
+            crate::lifecycle::create(&*bucket2, cell2, 8040).await.unwrap();
+            let w = crate::Writer::open_under(bucket2.clone(), cell2, (1, 1), &kms).await.unwrap();
+            let own_ext = ExtentId::new(cell2.id, 0);
+            let mut chain = w.chain();
+            let framing_v43 = layout::Framing { format: 43, paths: w.paths() };
+            let objs_v43 = crate::batch::SegmentBuilder::from(crate::batch::Commit {
+                extents: vec![(ExtentId::new(cell2.id, 1), vec![0x44; 4096])],
+                own: vec![(own_ext.sequence, vec![0x33u8; 4096])],
+                ..crate::batch::Commit::default()
+            })
+            .close(&mut chain)
+            .frame_as(w.keys().encrypting(), framing_v43);
+            let seg_num = objs_v43.footer.segment;
+            let own_key = objs_v43.own[0].0.clone();
+            let seg_key = w.paths().segment(cell2, seg_num, 1);
+
+            // Ratchet advances BEFORE upload runs!
+            bucket2.ratchet().advance(formats::Gates::current()).unwrap();
+            w.add_segment(objs_v43).unwrap();
+            w.upload(seg_num).await.unwrap();
+
+            // Verify both landed objects in S3 are ALREADY at layout::FORMAT.current (44)!
+            let cell_keys = w.keys().of(cell2.id);
+            let landed_own = bucket::get(&*bucket2, &own_key).await.unwrap().unwrap().bytes;
+            let own_footer = extent_frame::footer(&landed_own, &cell_keys).unwrap();
+            assert_eq!(legacy::leading_format(own_footer), Some(layout::FORMAT.current));
+
+            let landed_seg = bucket::get(&*bucket2, &seg_key).await.unwrap().unwrap().bytes;
+            let seg_footer = extent_frame::footer(&landed_seg, &cell_keys).unwrap();
+            assert_eq!(legacy::leading_format(seg_footer), Some(layout::FORMAT.current));
         });
     }
 }

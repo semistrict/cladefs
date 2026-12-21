@@ -1489,9 +1489,11 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
   `CURRENT_STORAGE` (including legacy pre-v39 layouts) via conditional puts, waits `--settle-secs`
   (default `60`, ~3× the daemon gates poll interval; pass `--settle-secs 0` for offline buckets)
   before running its post-sweep verification pass, and shrinks `metadata.json`'s `storage_versions`
-  only once a post-settle verification pass confirms zero older-version objects remain. Provide KMS
-  environment variables if the bucket contains legacy checkpoints or framed data objects that need
-  rewriting.
+  only once a post-settle verification pass confirms zero older-version objects remain. If any live
+  daemon on a bucket at `CURRENT_STORAGE - 1` may be partitioned or paused longer than
+  `--settle-secs`, run with `--no-shrink` first and shrink once all daemons have observed
+  `CURRENT_STORAGE` (or restarted). Provide KMS environment variables if the bucket contains legacy
+  checkpoints or framed data objects that need rewriting.
 - **New versions wait for the ratchet, with a two-version write floor (`CURRENT_STORAGE - 1..=CURRENT_STORAGE`):**
   each bucket stores a monotonic ratchet in its `metadata.json` (`storage` version `6..=11`, the
   frozen retired `fxfs` 66, and `storage_versions`: every storage version the bucket may hold
