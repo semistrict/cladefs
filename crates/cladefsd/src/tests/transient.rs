@@ -1286,6 +1286,40 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
     bucket.proxy.set_mode(Mode::Serve);
 }
 
+/// Board 17395: a drain fails when an uploader stops for a failure of the host's own, commits it
+/// acknowledged not uploaded: a host whose disk goes with it (an instance's NVMe) is ended once
+/// its daemon exits cleanly, and those commits with it. The bucket is out as they are made, so
+/// that they wait for the uploader as the drain begins, and answers again by then: only the
+/// uploader's own failure, reading what it uploads next, keeps them here.
+#[test]
+#[ignore = "board 17395: a drain whose uploader fails with commits not uploaded says it is clean"]
+fn a_drain_fails_when_an_uploader_stops_with_commits_not_uploaded() {
+    let bucket = Bucket::host();
+    // No system call fails here: the rig wants an injector.
+    let injector = Injector::install([&Rule::no_space()], fault_injection::seed());
+    injector.exempt();
+    let mut rig = Rig::start(injector);
+    rig.commit().unwrap();
+
+    bucket.proxy.set_mode(Mode::Failing(bucket_cell::faults::Failing::Unavailable));
+    // Two, acknowledged as an `Fsync::Ordered` cell's are: one the uploader may have in hand.
+    for _ in 0..2 {
+        let extent = rig.extent();
+        write(&rig.cell, extent, 0, &pattern(extent.sequence as u8, 2 * BLOCK)).unwrap();
+        rig.cell.commit_ordered(None).unwrap();
+    }
+    fail::cfg("upload::gather", "return").unwrap();
+    bucket.proxy.set_mode(Mode::Serve);
+
+    let daemon = crate::Daemon::process();
+    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(60)));
+    fail::remove("upload::gather");
+    assert!(
+        drained.is_err(),
+        "a clean drain, its uploader stopped by a failure with acknowledged commits not uploaded"
+    );
+}
+
 /// While a `CreateCell(cell != 0)` is in flight (before publishing the canonical directory on disk),
 /// a concurrent `CreateCell` for the same cell must receive `FailedPrecondition` (`Errno::EBUSY`),
 /// never `AlreadyExists` (`Errno::EEXIST`), because `DropCell` only sees published on-disk cells
