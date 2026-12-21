@@ -84,6 +84,21 @@ pub trait CtrlPolicy: Copy {
         true
     }
 
+    /// Mid-segment continuations routed to `old` alone during handoff (and failed `new_peer`
+    /// appends before CAS is issued) must extend `need_cold` so S3 covers them before CAS swaps
+    /// `old -> new_peer`.
+    #[inline]
+    fn extend_need_cold_on_old_only(self) -> bool {
+        true
+    }
+
+    /// Routing a handoff commit to `old` alone (`HandoffOldOnly`) is allowed only before the
+    /// handoff CAS is issued (`!cas_sent`).
+    #[inline]
+    fn handoff_old_only_before_cas(self) -> bool {
+        true
+    }
+
     /// Uncontrolled failover must wait for `cold >= max_peer_acked` before clearing `old`.
     #[inline]
     fn failover_waits_cold_ack(self) -> bool {
@@ -292,11 +307,12 @@ impl<P, S: Seq> WriterCtrl<P, S> {
 
     /// Plans how to replicate commit `seq`, advancing `committed` and (during handoff mid-segment
     /// continuations before CAS is issued) extending `need_cold`.
-    pub fn plan_replicate(
+    pub fn plan_replicate<Pol: CtrlPolicy>(
         &mut self,
         seq: S,
         allow_attach: bool,
         mut can_accept: impl FnMut(&P) -> bool,
+        policy: Pol,
     ) -> ReplicateDecision<P>
     where
         P: Clone,
@@ -330,8 +346,8 @@ impl<P, S: Seq> WriterCtrl<P, S> {
                     } else {
                         ReplicateDecision::ColdOnly
                     }
-                } else if can_accept(old) && !*cas_sent {
-                    if seq > *need_cold {
+                } else if can_accept(old) && (!*cas_sent || !policy.handoff_old_only_before_cas()) {
+                    if policy.extend_need_cold_on_old_only() && seq > *need_cold {
                         *need_cold = seq;
                     }
                     ReplicateDecision::HandoffOldOnly {
@@ -347,6 +363,11 @@ impl<P, S: Seq> WriterCtrl<P, S> {
 
     /// Returns whether commit `seq` may be acknowledged to the guest via backup peer(s) given
     /// `holds(peer)` indicating whether `peer` durably holds `seq`.
+    ///
+    /// During `Handoff`, commits `<= need_cold` (covering both `< watermark` and any mid-segment
+    /// `HandoffOldOnly` continuations that extended `need_cold`) are guaranteed to reach S3 before
+    /// CAS swaps `old -> new_peer`, so `old` alone suffices; commits `> need_cold` must dual-ack
+    /// on both `old` and `new_peer`.
     pub fn can_ack_via_peer<Pol: CtrlPolicy>(
         &self,
         seq: S,
@@ -357,9 +378,9 @@ impl<P, S: Seq> WriterCtrl<P, S> {
             PeerCtrl::Detached | PeerCtrl::Failover { .. } | PeerCtrl::Detaching { .. } => false,
             PeerCtrl::Attaching { target, .. } => !policy.cas_before_ack() && holds(target),
             PeerCtrl::Attached { peer } => holds(peer),
-            PeerCtrl::Handoff { old, new_peer, watermark, .. } => {
+            PeerCtrl::Handoff { old, new_peer, watermark, need_cold, .. } => {
                 let old_ok = holds(old);
-                let new_ok = seq < *watermark || holds(new_peer);
+                let new_ok = seq <= *need_cold || holds(new_peer);
                 if policy.dual_ack_until_cas_done() {
                     old_ok && new_ok
                 } else {
@@ -371,9 +392,10 @@ impl<P, S: Seq> WriterCtrl<P, S> {
 
     /// Records that `new_peer`'s append failed during a `HandoffDual` commit before CAS was
     /// issued, extending `need_cold` so S3 must cover `seq` before swapping to `new_peer`.
-    pub fn note_handoff_new_append_failed(&mut self, seq: S) {
+    pub fn note_handoff_new_append_failed<Pol: CtrlPolicy>(&mut self, seq: S, policy: Pol) {
         if let PeerCtrl::Handoff { need_cold, cas_sent, .. } = &mut self.ctrl
             && !*cas_sent
+            && policy.extend_need_cold_on_old_only()
             && seq > *need_cold
         {
             *need_cold = seq;

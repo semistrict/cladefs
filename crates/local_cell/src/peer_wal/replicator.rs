@@ -446,9 +446,12 @@ impl PeerWalReplicator {
         let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Shared { fsm, streams, .. } = &mut *g;
         let find = |peer: &WalPeer| streams.iter().find(|s| s.peer() == peer);
-        match fsm.plan_replicate(record.commit_seq, allow_attach, |peer| {
-            find(peer).is_some_and(|s| s.can_accept(record))
-        }) {
+        match fsm.plan_replicate(
+            record.commit_seq,
+            allow_attach,
+            |peer| find(peer).is_some_and(|s| s.can_accept(record)),
+            StrictPolicy,
+        ) {
             ReplicateDecision::NeedAttach => ReplicatePlan::NeedAttach,
             ReplicateDecision::Attached(peer) => match find(&peer) {
                 Some(s) => ReplicatePlan::Attached(Arc::clone(s)),
@@ -562,7 +565,7 @@ impl PeerWalReplicator {
                             if r2.is_err() {
                                 new_stream.invalidate_segment(record.segment);
                                 let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                g.fsm.note_handoff_new_append_failed(seq);
+                                g.fsm.note_handoff_new_append_failed(seq, StrictPolicy);
                             } else {
                                 new_stream.note_appended(&record);
                             }
