@@ -2786,6 +2786,7 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
     let ps_usize = ps as usize;
     let has_swap = host_has_active_swap();
     let pagemap = File::open("/proc/self/pagemap").ok();
+    let has_pagemap = pagemap.is_some();
     let stop_gremlin = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop_gremlin);
     let gstats = Arc::clone(&gremlin_stats);
@@ -2948,7 +2949,7 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
             "host has active swap (/proc/swaps), but MM gremlin observed 0 mincore page evictions \
              across {pageout_ok} MADV_PAGEOUT calls"
         );
-        if pagemap.is_some() {
+        if has_pagemap {
             assert!(
                 swapped_pages > 0,
                 "host has active swap (/proc/swaps), but MM gremlin observed 0 swapped window \
