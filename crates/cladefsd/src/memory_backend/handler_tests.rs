@@ -1870,4 +1870,58 @@ mod uffd_eagain_tests {
         let slice8 = unsafe { std::slice::from_raw_parts((mapping as *const u8).add(8 * ps), ps) };
         assert!(slice8.iter().all(|&b| b == 0x55));
     }
+
+    #[test]
+    fn pending_write_and_discard_overlay_separates_queued_discards_from_writes() {
+        let mut s = FlushState::<()>::default();
+        let disk_id = 42u64;
+        // 1. Queued write [0..6 MiB]
+        s.queue.push_back((
+            QueuedCommit {
+                disk_id,
+                blocks: (),
+                discards: Vec::new(),
+                slices: vec![(0, 6 << 20)],
+                bytes: CommitBuf::empty(),
+                flush: true,
+                abort_staged: false,
+            },
+            Instant::now(),
+            1,
+            false,
+        ));
+        // 2. Queued discard-only commit [2 MiB..10 MiB]
+        s.queue.push_back((
+            QueuedCommit {
+                disk_id,
+                blocks: (),
+                discards: vec![(2 << 20)..(10 << 20)],
+                slices: Vec::new(),
+                bytes: CommitBuf::empty(),
+                flush: true,
+                abort_staged: false,
+            },
+            Instant::now(),
+            2,
+            false,
+        ));
+        // 3. Queued follow-up write [8 MiB..9 MiB]
+        s.queue.push_back((
+            QueuedCommit {
+                disk_id,
+                blocks: (),
+                discards: Vec::new(),
+                slices: vec![(8 << 20, 1 << 20)],
+                bytes: CommitBuf::empty(),
+                flush: true,
+                abort_staged: false,
+            },
+            Instant::now(),
+            3,
+            false,
+        ));
+        let (writes, discards) = s.pending_write_and_discard_overlay(disk_id);
+        assert_eq!(writes, vec![0..(2 << 20), (8 << 20)..(9 << 20)]);
+        assert_eq!(discards, vec![(2 << 20)..(8 << 20), (9 << 20)..(10 << 20)]);
+    }
 }

@@ -863,28 +863,36 @@ impl Vm {
                     let t0 = Instant::now();
                     let pagemap =
                         self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
-                    let extra_non_hole = self.pending_disk_commit_ranges(index);
+                    let (mut extra_non_hole, mut effective_discards) = self
+                        .committer
+                        .as_ref()
+                        .map(|w| w.pending_write_and_discard_overlay(disk_id))
+                        .unwrap_or_default();
+                    if !pending_discards.is_empty() {
+                        subtract_ranges_bulk(&mut extra_non_hole, &pending_discards);
+                        union_ranges_bulk(&mut effective_discards, &pending_discards);
+                    }
                     let mut filtered: Vec<Range<u64>> = Vec::new();
                     for r in runs.drain(..) {
                         let scanned = pagemap
                             .scan_non_file(base + r.start, base + r.end)
                             .map_err(|err| Error::io("filtering claimed dirty runs", err))?;
-                        let priv_rel = shift_va_runs(scanned.private, base, r.clone());
+                        let mut local = shift_va_runs(scanned.private, base, r.clone());
                         let zero_rel = shift_va_runs(scanned.zero, base, r.clone());
-                        let anon_spans =
-                            anon_spans_in(r.clone(), &self.regions[index].file_ranges_in(r.clone()));
+                        let unregistered_zeros =
+                            self.regions[index].layout.unregistered_zeros_in(r.clone());
                         let zero_check = non_private_zero_candidates(
                             r,
-                            &priv_rel,
+                            &local,
                             &zero_rel,
-                            &anon_spans,
+                            &unregistered_zeros,
                             &blocks,
                             0,
                             &extra_non_hole,
-                            &pending_discards,
+                            &effective_discards,
                         )?;
-                        union_ranges_bulk(&mut filtered, &priv_rel);
-                        union_ranges_bulk(&mut filtered, &zero_check);
+                        union_ranges_bulk(&mut local, &zero_check);
+                        append_sorted_runs(&mut filtered, &local);
                     }
                     runs = filtered;
                     t0.elapsed().as_nanos() as u64
@@ -1763,100 +1771,154 @@ impl Vm {
                 &format!("protecting collapse {:#x}", base + r.start),
             )?;
         }
-        let pagemap = self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
-        let mut effective_discards = self.effective_pending_discards(index).to_vec();
-        add_range(&mut effective_discards, discard.clone());
+        // Snapshot surviving dirty pages off the UFFD-serving thread (`DiskCopyPool`) while
+        // `self.reclaim.collapse_wp` defers concurrent vCPU WP faults and resolves any
+        // missing-page fault (e.g. `PTE_MARKER_UFFD_WP` after `MADV_DONTNEED` on unprivileged
+        // hosts where `pagemap` masks swap types) via `fault_sync` without self-deadlocking or
+        // clobbering another disk's active background `self.reclaim.wp`.
+        self.ensure_committer()?;
+        debug_assert!(self.reclaim.collapse_wp.is_none());
+        self.reclaim.collapse_wp =
+            Some(ReclaimWpState { base, protect_ranges, deferred_wp: Vec::new() });
+        let snapshot_result: Result<_, Error> = (|| {
+            let pagemap =
+                self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
+            let mut effective_discards = self.effective_pending_discards(index).to_vec();
+            add_range(&mut effective_discards, discard.clone());
 
-        struct DirtyNode {
-            node: u64,
-            start: u64,
-            end: u64,
-            bytes: Vec<u8>,
-        }
-
-        let mut clean_nodes: Vec<(u64, u64, u64)> = Vec::new();
-        let mut dirty_nodes: Vec<DirtyNode> = Vec::new();
-        let mut lazy_entries: Vec<Entry> = Vec::new();
-        let mut lazy_ranges: Vec<Range<u64>> = Vec::new();
-
-        for &node in &collapse_nodes {
-            let start = node * node_bytes;
-            let end = ((node + 1) * node_bytes).min(disk_size);
-            if start >= end {
-                continue;
+            struct DirtyNode {
+                node: u64,
+                start: u64,
+                end: u64,
+                bytes: Vec<u8>,
             }
-            match lazy_entries.last_mut() {
-                Some(Entry::Lazy { offset, len }) if *offset + *len == start => {
-                    *len += end - start;
-                    lazy_ranges.last_mut().expect("lazy_ranges mirrors lazy_entries").end = end;
+
+            let mut clean_nodes: Vec<(u64, u64, u64)> = Vec::new();
+            let mut dirty_nodes: Vec<DirtyNode> = Vec::new();
+            let mut lazy_entries: Vec<Entry> = Vec::new();
+            let mut lazy_ranges: Vec<Range<u64>> = Vec::new();
+
+            for &node in &collapse_nodes {
+                let start = node * node_bytes;
+                let end = ((node + 1) * node_bytes).min(disk_size);
+                if start >= end {
+                    continue;
                 }
-                _ => {
-                    lazy_entries.push(Entry::Lazy { offset: start, len: end - start });
-                    lazy_ranges.push(start..end);
-                }
-            }
-            let mut surviving_dirty: std::collections::BTreeSet<u64> = self.regions[index]
-                .disk()
-                .expect("disk checked by caller")
-                .dirty
-                .range(start..end)
-                .copied()
-                .filter(|p| !discard.contains(p))
-                .collect();
-            let scanned = pagemap
-                .scan_non_file(base + start, base + end)
-                .map_err(|err| Error::io(format!("scanning collapse node {node}"), err))?;
-            let priv_rel = shift_va_runs(scanned.private, base, start..end);
-            let zero_rel = shift_va_runs(scanned.zero, base, start..end);
-            let anon_spans =
-                anon_spans_in(start..end, &self.regions[index].file_ranges_in(start..end));
-            let zero_check = non_private_zero_candidates(
-                start..end,
-                &priv_rel,
-                &zero_rel,
-                &anon_spans,
-                &blocks,
-                0,
-                &[],
-                &effective_discards,
-            )?;
-            for pr in priv_rel.into_iter().chain(zero_check) {
-                for off in (pr.start..pr.end).step_by(ps as usize) {
-                    if !discard.contains(&off) {
-                        surviving_dirty.insert(off);
+                match lazy_entries.last_mut() {
+                    Some(Entry::Lazy { offset, len }) if *offset + *len == start => {
+                        *len += end - start;
+                        lazy_ranges.last_mut().expect("lazy_ranges mirrors lazy_entries").end = end;
+                    }
+                    _ => {
+                        lazy_entries.push(Entry::Lazy { offset: start, len: end - start });
+                        lazy_ranges.push(start..end);
                     }
                 }
+                let mut surviving_dirty: std::collections::BTreeSet<u64> = self.regions[index]
+                    .disk()
+                    .expect("disk checked by caller")
+                    .dirty
+                    .range(start..end)
+                    .copied()
+                    .filter(|p| !discard.contains(p))
+                    .collect();
+                let scanned = pagemap
+                    .scan_non_file(base + start, base + end)
+                    .map_err(|err| Error::io(format!("scanning collapse node {node}"), err))?;
+                let priv_rel = shift_va_runs(scanned.private, base, start..end);
+                let zero_rel = shift_va_runs(scanned.zero, base, start..end);
+                let unregistered_zeros =
+                    self.regions[index].layout.unregistered_zeros_in(start..end);
+                let zero_check = non_private_zero_candidates(
+                    start..end,
+                    &priv_rel,
+                    &zero_rel,
+                    &unregistered_zeros,
+                    &blocks,
+                    0,
+                    &[],
+                    &effective_discards,
+                )?;
+                for pr in priv_rel {
+                    for off in (pr.start..pr.end).step_by(ps as usize) {
+                        if !discard.contains(&off) {
+                            surviving_dirty.insert(off);
+                        }
+                    }
+                }
+                let mut surviving_zeros: Vec<u64> = Vec::new();
+                for zr in zero_check {
+                    for off in (zr.start..zr.end).step_by(ps as usize) {
+                        if !discard.contains(&off) && !surviving_dirty.contains(&off) {
+                            surviving_zeros.push(off);
+                        }
+                    }
+                }
+                if surviving_dirty.is_empty() && surviving_zeros.is_empty() {
+                    clean_nodes.push((node, start, end));
+                    continue;
+                }
+                let len = (end - start) as usize;
+                let mut bytes = vec![0u8; len];
+                let read = blocks.read(start, &mut bytes).map_err(|err| {
+                    Error::Storage(err.context(format!("reading disk node at {start:#x}")))
+                })?;
+                if read != len {
+                    return Err(Error::internal(format!(
+                        "{read} bytes of disk node at {start:#x}, of {len}"
+                    )));
+                }
+                let pending_discards = self.effective_pending_discards(index);
+                if !pending_discards.is_empty() {
+                    zero_discarded_bytes(start, &mut bytes, &pending_discards);
+                }
+                zero_discarded_bytes(start, &mut bytes, std::slice::from_ref(&discard));
+                // Under the UFFD-WP write freeze, `surviving_zeros` pages (`PAGE_IS_PFNZERO` or
+                // unpopulated `UnregisteredZeros`) are guaranteed all-zeros; fill directly without
+                // reading guest memory.
+                for page in surviving_zeros {
+                    let within = (page - start) as usize;
+                    bytes[within..within + ps as usize].fill(0);
+                }
+                if !surviving_dirty.is_empty() {
+                    let mut dirty_runs: Vec<Range<u64>> = Vec::new();
+                    for page in surviving_dirty {
+                        match dirty_runs.last_mut() {
+                            Some(last) if last.end == page => last.end = page + ps,
+                            _ => dirty_runs.push(page..page + ps),
+                        }
+                    }
+                    let done = self.run_copy_task(CopyTask::Snapshot {
+                        base,
+                        runs: dirty_runs,
+                        buf: CommitBuf::empty(),
+                    })?;
+                    let (slices, snap_buf, _) = match done {
+                        Some((CopyOutcome::Snapshot(res), _)) => res?,
+                        Some((_, _)) => {
+                            unreachable!("snapshot task returned unexpected outcome")
+                        }
+                        None => return Err(Error::internal("collapse snapshot worker exited")),
+                    };
+                    let mut src_off = 0usize;
+                    for (off, slen) in slices {
+                        let within = (off - start) as usize;
+                        bytes[within..within + slen]
+                            .copy_from_slice(&snap_buf[src_off..src_off + slen]);
+                        src_off += slen;
+                    }
+                }
+                dirty_nodes.push(DirtyNode { node, start, end, bytes });
             }
-            if surviving_dirty.is_empty() {
-                clean_nodes.push((node, start, end));
-                continue;
-            }
-            let len = (end - start) as usize;
-            let mut bytes = vec![0u8; len];
-            let read = blocks.read(start, &mut bytes).map_err(|err| {
-                Error::Storage(err.context(format!("reading disk node at {start:#x}")))
-            })?;
-            if read != len {
-                return Err(Error::internal(format!(
-                    "{read} bytes of disk node at {start:#x}, of {len}"
-                )));
-            }
-            let pending_discards = self.effective_pending_discards(index);
-            if !pending_discards.is_empty() {
-                zero_discarded_bytes(start, &mut bytes, &pending_discards);
-            }
-            zero_discarded_bytes(start, &mut bytes, std::slice::from_ref(&discard));
-            for &page in &surviving_dirty {
-                let within = (page - start) as usize;
-                let addr = base + page;
-                self.guest
-                    .read(addr, &mut bytes[within..within + ps as usize])
-                    .map_err(|err| Error::io(format!("reading its memory at {addr:#x}"), err))?;
-            }
-            dirty_nodes.push(DirtyNode { node, start, end, bytes });
-        }
+            Ok((clean_nodes, dirty_nodes, lazy_entries, lazy_ranges))
+        })();
+        let wp = self.reclaim.collapse_wp.take().expect("collapse wp set above");
+        let (clean_nodes, dirty_nodes, lazy_entries, lazy_ranges) = snapshot_result?;
 
         if lazy_entries.is_empty() {
+            for fault in wp.deferred_wp.into_iter().rev() {
+                self.window_dispatch.pending_faults.push_front(fault);
+            }
             return Ok(());
         }
         drop(self.lay_out(index, &lazy_entries));
@@ -1887,8 +1949,11 @@ impl Vm {
             }
         }
 
-        // Drop stale pre-`mremap` WP faults and wake any vCPUs sleeping in `fault_wqh` on the
-        // replaced ranges so they retry on the new `Entry::Lazy` VMA.
+        // Re-enqueue deferred WP faults, drop stale pre-`mremap` WP faults on the replaced ranges,
+        // and wake any vCPUs sleeping in `fault_wqh` so they retry on the new `Entry::Lazy` VMA.
+        for fault in wp.deferred_wp.into_iter().rev() {
+            self.window_dispatch.pending_faults.push_front(fault);
+        }
         self.window_dispatch.pending_faults.retain(|fault| {
             if !fault.wp {
                 return true;
@@ -2143,22 +2208,22 @@ impl Vm {
             let scanned = pagemap
                 .scan_non_file(base + span.start, base + span.end)
                 .map_err(|err| Error::io("scanning disk commit pages", err))?;
-            let priv_rel = shift_va_runs(scanned.private, base, span.clone());
+            let mut local = shift_va_runs(scanned.private, base, span.clone());
             let zero_rel = shift_va_runs(scanned.zero, base, span.clone());
-            let anon_spans =
-                anon_spans_in(span.clone(), &self.regions[index].file_ranges_in(span.clone()));
+            let unregistered_zeros =
+                self.regions[index].layout.unregistered_zeros_in(span.clone());
             let zero_check = non_private_zero_candidates(
                 span,
-                &priv_rel,
+                &local,
                 &zero_rel,
-                &anon_spans,
+                &unregistered_zeros,
                 blocks,
                 0,
                 &[],
                 pending_discards,
             )?;
-            union_ranges_bulk(&mut out, &priv_rel);
-            union_ranges_bulk(&mut out, &zero_check);
+            union_ranges_bulk(&mut local, &zero_check);
+            append_sorted_runs(&mut out, &local);
         }
         Ok(out)
     }

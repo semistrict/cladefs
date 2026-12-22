@@ -863,33 +863,6 @@ impl Region {
         self.described.pmem_id.is_some()
     }
 
-    /// Returns sorted, disjoint region-relative ranges inside `span` currently backed by
-    /// `Entry::File` arena mappings (`self.pieces`).
-    #[cfg(target_os = "linux")]
-    fn file_ranges_in(&self, span: Range<u64>) -> Vec<Range<u64>> {
-        if span.is_empty() || self.pieces.is_empty() {
-            return Vec::new();
-        }
-        let mut out: Vec<Range<u64>> = Vec::new();
-        let mut push = |start: u64, end: u64| {
-            let s = start.max(span.start);
-            let e = end.min(span.end);
-            if s < e {
-                match out.last_mut() {
-                    Some(last) if last.end == s => last.end = e,
-                    _ => out.push(s..e),
-                }
-            }
-        };
-        if let Some((&start, piece)) = self.pieces.range(..span.start).next_back() {
-            push(start, start.saturating_add(piece.len));
-        }
-        for (&start, piece) in self.pieces.range(span.start..span.end) {
-            push(start, start.saturating_add(piece.len));
-        }
-        out
-    }
-
     /// Whether its pages are an image's, served a node at a time: guest memory's, or a disk's.
     fn of_an_image(&self) -> bool {
         matches!(self.kind, RegionKind::GuestRam { .. } | RegionKind::Disk(_))
@@ -1187,6 +1160,11 @@ struct ReclaimController {
     /// by [`Vm::fault`] and [`Vm::fault_sync`] (review 842 #4936, board 16661).
     #[cfg(target_os = "linux")]
     wp: Option<ReclaimWpState>,
+    /// Active UFFD-WP write-freeze ranges while `collapse_discarded_nodes` snapshots surviving
+    /// dirty pages off-thread on `DiskCopyPool`, kept separate from `wp` so an over-budget discard
+    /// on one disk cannot clobber an unrelated disk's active background reclaim freeze.
+    #[cfg(target_os = "linux")]
+    collapse_wp: Option<ReclaimWpState>,
     /// Consecutive busy `Vm::run` turns since checking background disk reclaim eligibility
     /// (board 16619).
     #[cfg(target_os = "linux")]
@@ -1545,6 +1523,8 @@ impl Vm {
                 active: None,
                 #[cfg(target_os = "linux")]
                 wp: None,
+                #[cfg(target_os = "linux")]
+                collapse_wp: None,
                 #[cfg(target_os = "linux")]
                 turns_since_check: 0,
                 #[cfg(target_os = "linux")]

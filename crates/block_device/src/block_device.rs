@@ -1314,6 +1314,40 @@ impl BlockDevice {
         block_on(self.runs_async(offset, len))
     }
 
+    /// Sparse committed non-hole byte ranges overlapping `byte_ranges` (sorted, disjoint).
+    ///
+    /// Snapshots `self.committed` via [`Self::pinned_root`] and performs a top-down DFS that skips
+    /// empty subtrees and gaps between `byte_ranges` without allocating empty leaf buffers or
+    /// filling `ExtentCache` slabs (`no_fill = true`). Empty images return `Ok(Vec::new())` in
+    /// O(1).
+    pub fn committed_non_hole_runs_in(
+        &self,
+        byte_ranges: &[Range<u64>],
+    ) -> Result<Vec<Range<u64>>, Error> {
+        if byte_ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bs = self.block_size();
+        let mut chunk_ranges: Vec<Range<u64>> = Vec::with_capacity(byte_ranges.len());
+        for r in byte_ranges {
+            if r.start >= r.end {
+                continue;
+            }
+            let c_start = r.start / bs;
+            let c_end = r.end.div_ceil(bs);
+            match chunk_ranges.last_mut() {
+                Some(last) if c_start <= last.end => last.end = last.end.max(c_end),
+                _ => chunk_ranges.push(c_start..c_end),
+            }
+        }
+        if chunk_ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (snapshot, _pin) = self.pinned_root()?;
+        let chunks = block_on(snapshot.non_hole_runs(&**self.device, &chunk_ranges))?;
+        Ok(chunks.into_iter().map(|c| c.start * bs..c.end * bs).collect())
+    }
+
     /// Non-blocking fast path of [`BlockDevice::runs`]: uses `try_lock` on `self.committed` so it
     /// never blocks behind concurrent cold device I/O or flushes (review 387 finding 2329),
     /// returning `Ok(Some(extents))` only when `self.committed` is immediately available and every
@@ -3513,6 +3547,72 @@ mod tests {
         assert_eq!(
             second_reads, 1,
             "second read must reuse warm committed tree cache (1 data read), got {second_reads}"
+        );
+    }
+
+    #[test]
+    fn committed_non_hole_runs_in_skips_empty_subtrees_and_gaps() {
+        const BS: usize = 4096;
+        const HUGE_SIZE: u64 = 64 << 30;
+        let options = Options { max_extent_blocks: 64 };
+        let trips = Arc::new(RoundTrips::default());
+        let holder = DeviceHolder::new(
+            FakeDevice::new(1 << 20, BS as u32).with_round_trips(trips.clone()),
+        );
+        let next = holder.take_when_dropped();
+        let bd = BlockDevice::open(holder, options).unwrap();
+
+        // 1. Fresh empty 64 GiB query must do zero device reads and return empty.
+        let r0 = trips.reads.count();
+        assert_eq!(bd.committed_non_hole_runs_in(&[0..HUGE_SIZE]).unwrap(), Vec::<Range<u64>>::new());
+        assert_eq!(trips.reads.count() - r0, 0);
+
+        // 2. Write one 64 KiB island at 32 GiB and a second 16 KiB island at 0, flush, and reopen
+        //    cold so no tree nodes are cached.
+        let island_a = 0u64;
+        let island_b = 32u64 << 30;
+        bd.write(island_a, &vec![0x11u8; 4 * BS]).unwrap();
+        bd.write(island_b, &vec![0x22u8; 16 * BS]).unwrap();
+        bd.flush().unwrap();
+        drop(bd);
+
+        let bd = BlockDevice::open(block_on(next), options).unwrap();
+        let r1 = trips.reads.count();
+        // Query the entire 64 GiB span: sparse DFS must find both islands reading only the small
+        // handful of present ancestor/leaf nodes (never the empty 64 GiB subtrees).
+        let all = bd.committed_non_hole_runs_in(&[0..HUGE_SIZE]).unwrap();
+        let full_reads = trips.reads.count() - r1;
+        assert_eq!(
+            all,
+            vec![island_a..island_a + 4 * BS as u64, island_b..island_b + 16 * BS as u64]
+        );
+        assert!(
+            full_reads <= 8,
+            "sparse 64 GiB traversal read too many blocks ({full_reads}); expected <= 8"
+        );
+
+        // 3. Querying a 30 GiB gap straddling both root subtrees reads only the root + 2 internal
+        //    nodes (3 reads total, zero leaves) and returns empty.
+        let r2 = trips.reads.count();
+        let gap = bd.committed_non_hole_runs_in(&[(1u64 << 30)..(31u64 << 30)]).unwrap();
+        let gap_reads = trips.reads.count() - r2;
+        assert!(gap.is_empty());
+        assert!(gap_reads <= 4, "30 GiB gap query read too many blocks ({gap_reads}); expected <= 4");
+
+        // 4. Querying two tiny disjoint ranges overlapping parts of each island returns only the
+        //    overlapping blocks.
+        let partial = bd
+            .committed_non_hole_runs_in(&[
+                island_a + BS as u64..island_a + 3 * BS as u64,
+                island_b + 15 * BS as u64..island_b + 20 * BS as u64,
+            ])
+            .unwrap();
+        assert_eq!(
+            partial,
+            vec![
+                island_a + BS as u64..island_a + 3 * BS as u64,
+                island_b + 15 * BS as u64..island_b + 16 * BS as u64,
+            ]
         );
     }
 }

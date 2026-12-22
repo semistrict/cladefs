@@ -3137,6 +3137,40 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
         let excl = ((e >> 56) & 1) != 0;
         present && !swap && !file && !excl
     };
+    // Deterministically transition an all-zero `Entry::Zeros` span `[va, va + len)` into shared
+    // `ZERO_PAGE` (`PAGE_IS_PFNZERO`) PTEs:
+    // - First attempts the real Linux 6.12+ THP split path (`MADV_COLD(va, ps)`).
+    // - If best-effort THP allocation did not occur (e.g. THP disabled, memory fragmented, or
+    //   kernel < 6.12 without `try_to_map_unused_to_zeropage`), falls back to `MADV_DONTNEED` +
+    //   volatile read of every page in `[va, va + len)`, which produces the exact same
+    //   `PAGE_IS_PFNZERO` PTEs on every Linux kernel.
+    // Returns `true` when the real `MADV_COLD` THP split path itself produced `ZERO_PAGE`.
+    let force_shared_zero_pages = |va: u64, len: u64, label: &str| -> bool {
+        // SAFETY: Page-aligned address inside the live `WINDOW_LEN` mapping.
+        let rc = unsafe { libc::madvise(va as *mut libc::c_void, ps_usize, MADV_COLD) };
+        assert_eq!(rc, 0, "MADV_COLD ({label}) failed: {}", io::Error::last_os_error());
+        if is_shared_zero_page(va) {
+            return true;
+        }
+        // SAFETY: Page-aligned `Entry::Zeros` subrange inside the live `WINDOW_LEN` mapping;
+        // dropping all-zero private pages and faulting them read-only installs `ZERO_PAGE`.
+        unsafe {
+            let dn = libc::madvise(va as *mut libc::c_void, len as usize, libc::MADV_DONTNEED);
+            assert_eq!(dn, 0, "MADV_DONTNEED ({label}) failed: {}", io::Error::last_os_error());
+            let mut off = 0u64;
+            while off < len {
+                let b = std::ptr::read_volatile((va + off) as *const u8);
+                assert_eq!(b, 0, "expected zero byte after MADV_DONTNEED ({label})");
+                off += ps;
+            }
+        }
+        assert!(
+            is_shared_zero_page(va),
+            "expected shared ZERO_PAGE PTE after fallback ({label}): {}",
+            describe_vma_and_pagemap(va)
+        );
+        false
+    };
 
     // --- Part 1: Reclaim (ORACLE 1) + VerifyDiskDax + Full PAGEMAP_SCAN commit (ORACLE 3) ---
     // 1. Write `0xBB` across the entire 2 MiB THP (`thp_off..thp_off + 2 MiB`) and pick a full
@@ -3144,9 +3178,9 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
     // 2. Commit `[node_start..sentinel_off]`, leaving only the last 4 KiB page (`sentinel_off`)
     //    uncommitted so `budget = 0` reclaim sees a modified page and keeps the 2 MiB THP intact
     //    in `Entry::Zeros`.
-    // 3. Overwrite `[node_start..sentinel_off]` with all zeros (uncommitted) and split the 2 MiB
-    //    THP via `MADV_COLD(node_start, ps)` so Linux remaps `[node_start..sentinel_off]` to the
-    //    shared `ZERO_PAGE` (`PAGE_IS_PFNZERO`), leaving `sentinel_off` private (`0xBB`).
+    // 3. Overwrite `[node_start..sentinel_off]` with all zeros (uncommitted) and transition
+    //    `[node_start..sentinel_off]` to the shared `ZERO_PAGE` (`PAGE_IS_PFNZERO`), leaving
+    //    `sentinel_off` private (`0xBB`).
     // 4. Commit only `[sentinel_off..node_end]` so `sentinel_off` matches `BlockDevice` and
     //    synchronous `budget = 0` reclaim immediately verifies `first_full_node`.
     let nonzero_2m = vec![0xBBu8; THP_BYTES as usize];
@@ -3172,22 +3206,11 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
     let zeros = vec![0u8; zero_len as usize];
     shadow.write_live(pmem_base, node_start, &zeros);
 
-    // Split the 2 MiB THP with `MADV_COLD` on one 4 KiB page inside `node_start..sentinel_off`.
-    // SAFETY: Page-aligned range inside the live `WINDOW_LEN` mapping.
-    let rc = unsafe {
-        libc::madvise(((pmem_base as u64) + node_start) as *mut libc::c_void, ps_usize, MADV_COLD)
-    };
-    assert_eq!(rc, 0, "MADV_COLD failed: {}", io::Error::last_os_error());
-    let became_pfnzero = is_shared_zero_page((pmem_base as u64) + node_start);
+    let via_thp_split =
+        force_shared_zero_pages((pmem_base as u64) + node_start, zero_len, "part1-reclaim");
     eprintln!(
         "fdisk_thp_split_zero_page: node={first_full_node} {node_start:#x}..{node_end:#x} \
-         became_pfnzero={became_pfnzero}"
-    );
-    assert!(
-        became_pfnzero,
-        "expected MADV_COLD on 2 MiB THP to remap all-zero subpage to shared ZERO_PAGE \
-         (Linux 6.12+ try_to_map_unused_to_zeropage): {}",
-        describe_vma_and_pagemap((pmem_base as u64) + node_start)
+         via_thp_split={via_thp_split}"
     );
 
     // Commit ONLY `sentinel_off` so `sentinel_off` matches `BlockDevice` and synchronous
@@ -3202,15 +3225,19 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
     // to stale committed `0xBB`)!
     shadow.read_and_verify_live(pmem_base, node_start, NODE_BYTES, "thp-zero-after-reclaim");
 
-    // Verify `VerifyDiskDax` detects the uncommitted zero-overwrite mismatch on `PAGE_IS_PFNZERO`.
+    // Verify `VerifyDiskDax` detects the exact uncommitted mismatch count: all `THP_BYTES / ps`
+    // pages minus the 1 committed `sentinel_off` page (342 surrounding uncommitted `0xBB` pages
+    // plus all 169 `PAGE_IS_PFNZERO` zero-overwrite pages = 511 on 4 KiB hosts). Asserting the
+    // exact total ensures surrounding private pages cannot mask missed `PAGE_IS_PFNZERO` pages.
+    let expected_mismatched = (THP_BYTES / ps) - 1;
     let report = daemon
         .verify_disk_dax(disk_cell, true)
         .expect("verify_disk_dax(allow_mismatch=true) RPC failed");
-    assert!(
-        report.mismatched_pages >= zero_len / ps,
-        "VerifyDiskDax missed PAGE_IS_PFNZERO divergence: expected >= {} mismatched pages, got {:?}",
+    assert_eq!(
+        report.mismatched_pages, expected_mismatched,
+        "VerifyDiskDax missed PAGE_IS_PFNZERO divergence: expected exact {expected_mismatched} \
+         mismatched pages (including {} PAGE_IS_PFNZERO pages), got {report:?}",
         zero_len / ps,
-        report
     );
 
     // Full `PAGEMAP_SCAN` commit (`guest_runs: None`) must durably commit the `PAGE_IS_PFNZERO`
@@ -3250,18 +3277,12 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
         })
         .expect("initial 6 MiB non-zero commit failed");
 
-    // Overwrite all 6 MiB with zeros and split each 2 MiB THP via `MADV_COLD`.
+    // Overwrite all 6 MiB with zeros and transition each 2 MiB THP to `PAGE_IS_PFNZERO`.
     let zeros_6m = vec![0u8; large_len as usize];
     shadow2.write_live(pmem_base2, thp_off2, &zeros_6m);
     for t in 0..3u64 {
         let va = thp_va2 + t * THP_BYTES;
-        // SAFETY: Page-aligned address inside the live `WINDOW_LEN` mapping.
-        let rc = unsafe { libc::madvise(va as *mut libc::c_void, ps_usize, MADV_COLD) };
-        assert_eq!(rc, 0, "MADV_COLD on THP {t} failed: {}", io::Error::last_os_error());
-        assert!(
-            is_shared_zero_page(va),
-            "expected THP {t} page to become shared ZERO_PAGE after MADV_COLD"
-        );
+        force_shared_zero_pages(va, THP_BYTES, &format!("part2-thp-{t}"));
     }
 
     // Commit the 6 MiB range via `commit_dirty` (> LARGE_DIRTY_CLAIM_BYTES), then flush durable
@@ -3305,20 +3326,26 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
         })
         .expect("collapse setup commit failed");
     shadow3.write_live(pmem_base3, c_start, &vec![0u8; c_zero_len as usize]);
-    // SAFETY: Page-aligned address inside the live `WINDOW_LEN` mapping.
-    let rc = unsafe {
-        libc::madvise(((pmem_base3 as u64) + c_start) as *mut libc::c_void, ps_usize, MADV_COLD)
-    };
-    assert_eq!(rc, 0, "MADV_COLD for collapse failed: {}", io::Error::last_os_error());
-    assert!(
-        is_shared_zero_page((pmem_base3 as u64) + c_start),
-        "expected collapse test page to become shared ZERO_PAGE after MADV_COLD"
-    );
+    force_shared_zero_pages((pmem_base3 as u64) + c_start, c_zero_len, "part3-collapse");
     // Discard only the last page of `c_node`, forcing `collapse_discarded_nodes` on `c_node`.
     shadow3
         .discard(c_end - ps, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
         .expect("over-budget discard triggering collapse_discarded_nodes failed");
     shadow3.read_and_verify_live(pmem_base3, c_start, NODE_BYTES, "thp-zero-after-collapse");
+    // Also verify Finding #6713: after `collapse_discarded_nodes` installed `c_node` into a
+    // UFFD-registered `Entry::Lazy` anonymous VMA, dropping a clean page via `MADV_DONTNEED`
+    // and issuing another over-budget discard in the same node must NOT self-deadlock calling
+    // `guest.read` on the missing UFFD page, and must still reload the dropped page from storage.
+    let drop_off = c_start + c_zero_len;
+    // SAFETY: Page-aligned address inside the materialized `c_node` in `WINDOW_LEN`.
+    let dn = unsafe {
+        libc::madvise(((pmem_base3 as u64) + drop_off) as *mut libc::c_void, ps_usize, libc::MADV_DONTNEED)
+    };
+    assert_eq!(dn, 0, "MADV_DONTNEED on materialized Entry::Lazy failed: {}", io::Error::last_os_error());
+    shadow3
+        .discard(c_end - 2 * ps, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
+        .expect("second over-budget discard after MADV_DONTNEED must not deadlock");
+    shadow3.read_and_verify_live(pmem_base3, c_start, NODE_BYTES, "lazy-madv-dontneed-after-collapse");
     session3.detach_and_verify(&daemon, disk_cell3);
     drop(daemon);
 

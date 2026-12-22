@@ -158,7 +158,7 @@ pub(super) fn verify_disk_dax_incremental(
     base: u64,
     disk_size: u64,
     lazy_ranges: &[Range<u64>],
-    file_ranges: &[Range<u64>],
+    unregistered_zeros: &[Range<u64>],
     pending_discards: &[Range<u64>],
     abort: &AtomicBool,
 ) -> Result<window::DaxVerifyReport, Error> {
@@ -192,12 +192,13 @@ pub(super) fn verify_disk_dax_incremental(
                         report.scanned_private_pages.saturating_add((end - start) / ps);
                 }
             }
-            let anon_spans = anon_spans_in(span.clone(), file_ranges);
+            let span_zeros =
+                intersect_ranges_bulk(unregistered_zeros, std::slice::from_ref(&span));
             let zero_check = non_private_zero_candidates(
                 span,
                 &priv_rel,
                 &zero_rel,
-                &anon_spans,
+                &span_zeros,
                 blocks,
                 0,
                 &[],
@@ -382,7 +383,7 @@ impl Vm {
             )
         };
         let base = self.regions[index].described.base_host_virt_addr;
-        let file_ranges = self.regions[index].file_ranges_in(0..disk_size);
+        let unregistered_zeros = self.regions[index].layout.unregistered_zeros_in(0..disk_size);
         let ps = page_size();
         let abort = AtomicBool::new(false);
         let worker_result: Result<window::DaxVerifyReport, Error> =
@@ -400,7 +401,7 @@ impl Vm {
                     let guest = &*self.guest;
                     let blocks_ref = &blocks;
                     let lazy_ref = &lazy_ranges[..];
-                    let file_ref = &file_ranges[..];
+                    let zeros_ref = &unregistered_zeros[..];
                     let discards_ref = &pending_discards[..];
                     let abort_ref = &abort;
                     let verifying = scope.spawn(move || {
@@ -410,7 +411,7 @@ impl Vm {
                             base,
                             disk_size,
                             lazy_ref,
-                            file_ref,
+                            zeros_ref,
                             discards_ref,
                             abort_ref,
                         )
@@ -518,7 +519,7 @@ impl Vm {
                     base,
                     disk_size,
                     &lazy_ranges,
-                    &file_ranges,
+                    &unregistered_zeros,
                     &pending_discards,
                     &abort,
                 )

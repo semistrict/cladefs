@@ -246,16 +246,29 @@ pub(super) fn subtract_ranges_bulk(dst: &mut Vec<Range<u64>>, sub: &[Range<u64>]
     *dst = out;
 }
 
-/// Returns sorted, disjoint subranges of `span` that are NOT covered by `file_ranges` (i.e.
-/// materialized anonymous spans inside `span`).
+/// Appends sorted, disjoint `add` runs known to start at or after `dst.last().end` in
+/// `O(add.len())`, coalescing only across the boundary (avoiding `O(N^2)` repeated copies when
+/// accumulating across many ascending spans). Falls back to `union_ranges_bulk` if out of order.
 #[cfg(target_os = "linux")]
-pub(super) fn anon_spans_in(span: Range<u64>, file_ranges: &[Range<u64>]) -> Vec<Range<u64>> {
-    if span.is_empty() {
-        return Vec::new();
+pub(super) fn append_sorted_runs(dst: &mut Vec<Range<u64>>, add: &[Range<u64>]) {
+    if add.is_empty() {
+        return;
     }
-    let mut anon = Vec::from([span]);
-    subtract_ranges_bulk(&mut anon, file_ranges);
-    anon
+    if let (Some(last), Some(first)) = (dst.last(), add.first())
+        && first.start < last.end
+    {
+        union_ranges_bulk(dst, add);
+        return;
+    }
+    for r in add {
+        if r.start >= r.end {
+            continue;
+        }
+        match dst.last_mut() {
+            Some(last) if last.end == r.start => last.end = r.end,
+            _ => dst.push(r.clone()),
+        }
+    }
 }
 
 /// Returns the sorted, disjoint intersection of two sorted, disjoint range slices in
@@ -304,47 +317,54 @@ pub(super) fn shift_va_runs(runs: Vec<Range<u64>>, base: u64, span: Range<u64>) 
     out
 }
 
-/// Returns sorted, disjoint region-relative byte ranges inside `span` where `blocks` (starting at
-/// `image_offset`) holds a committed non-hole data extent (`Some(Contents::Extent { .. })`).
+/// Returns sorted, disjoint region-relative byte ranges overlapping `rel_ranges` where `blocks`
+/// (starting at `image_offset`) holds a committed non-hole data extent.
+///
+/// Uses [`BlockDevice::committed_non_hole_runs_in`] (top-down sparse DFS over `self.committed`
+/// with `no_fill = true`) so untouched sparse images return `Ok(Vec::new())` in O(1) without
+/// allocating empty leaf buffers, and gaps between disjoint `rel_ranges` are skipped.
 #[cfg(target_os = "linux")]
-pub(super) fn blocks_non_hole_runs(
+pub(super) fn blocks_non_hole_runs_in(
     blocks: &BlockDevice,
     image_offset: u64,
-    span: Range<u64>,
+    rel_ranges: &[Range<u64>],
 ) -> Result<Vec<Range<u64>>, Error> {
-    if span.is_empty() {
+    if rel_ranges.is_empty() {
         return Ok(Vec::new());
     }
-    let bs = blocks.block_size();
-    let abs_start = image_offset.checked_add(span.start).ok_or_else(|| {
-        Error::internal(format!(
-            "blocks_non_hole_runs start overflow: {image_offset:#x} + {:#x}",
-            span.start
-        ))
-    })?;
-    let abs_end = image_offset.checked_add(span.end).ok_or_else(|| {
-        Error::internal(format!(
-            "blocks_non_hole_runs end overflow: {image_offset:#x} + {:#x}",
-            span.end
-        ))
-    })?;
-    let query_start = (abs_start / bs) * bs;
-    let query_end = abs_end.checked_next_multiple_of(bs).ok_or_else(|| {
-        Error::internal(format!("blocks_non_hole_runs align overflow: {abs_end:#x}"))
-    })?;
-    let extents = blocks.runs(query_start, query_end - query_start).map_err(|err| {
-        Error::Storage(err.context(format!("reading block runs at {query_start:#x}")))
-    })?;
-    let mut out: Vec<Range<u64>> = Vec::new();
-    for (run, contents) in extents {
-        if !matches!(contents, Some(Contents::Extent { .. })) {
+    let mut abs_ranges: Vec<Range<u64>> = Vec::with_capacity(rel_ranges.len());
+    for r in rel_ranges {
+        if r.start >= r.end {
             continue;
         }
-        let s = run.start.max(abs_start);
-        let e = run.end.min(abs_end);
-        if s < e {
-            let rel_s = s - image_offset;
-            let rel_e = e - image_offset;
+        let abs_s = image_offset.checked_add(r.start).ok_or_else(|| {
+            Error::internal(format!(
+                "blocks_non_hole_runs_in start overflow: {image_offset:#x} + {:#x}",
+                r.start
+            ))
+        })?;
+        let abs_e = image_offset.checked_add(r.end).ok_or_else(|| {
+            Error::internal(format!(
+                "blocks_non_hole_runs_in end overflow: {image_offset:#x} + {:#x}",
+                r.end
+            ))
+        })?;
+        abs_ranges.push(abs_s..abs_e);
+    }
+    if abs_ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let extents = blocks.committed_non_hole_runs_in(&abs_ranges).map_err(|err| {
+        Error::Storage(err.context(format!(
+            "reading sparse non-hole runs at {:#x}",
+            abs_ranges[0].start
+        )))
+    })?;
+    let mut out: Vec<Range<u64>> = Vec::with_capacity(extents.len());
+    for run in extents {
+        let Some(rel_s) = run.start.checked_sub(image_offset) else { continue };
+        let Some(rel_e) = run.end.checked_sub(image_offset) else { continue };
+        if rel_s < rel_e {
             match out.last_mut() {
                 Some(last) if last.end == rel_s => last.end = rel_e,
                 _ => out.push(rel_s..rel_e),
@@ -356,36 +376,34 @@ pub(super) fn blocks_non_hole_runs(
 
 /// Returns sorted, disjoint region-relative page runs inside `span` where the guest page is NOT
 /// private (`!private_rel`), reads as all zeros (either `PAGE_IS_PFNZERO` in `zero_rel`, or
-/// unpopulated inside a materialized anonymous VMA in `anon_spans`), AND `blocks` (at
-/// `image_offset`, net of `pending_discards`) or `extra_non_hole` (in-flight async commits) holds
-/// a non-hole extent.
+/// unpopulated inside an unregistered anonymous zero VMA in `unregistered_zeros`), AND `blocks`
+/// (at `image_offset`, net of `pending_discards`) or `extra_non_hole` (net in-flight async writes)
+/// holds a non-hole extent.
 ///
-/// On Linux 6.12+ (`try_to_map_unused_to_zeropage`, commit `b1f202060afe`), splitting a 2 MiB
-/// anonymous THP remaps all-zero subpages to the shared kernel `ZERO_PAGE` (`PAGE_IS_PFNZERO`),
-/// and KSM (`merge_zero_pages`) can do the same on any `MAP_PRIVATE` mapping. Intersecting those
-/// zero-backed guest pages with `BlockDevice`'s non-hole extents catches every stale backing
-/// mismatch with zero overhead on untouched zero regions (whose `BlockDevice` runs are holes).
+/// Only `VmaKind::UnregisteredZeros` (`layout.unregistered_zeros_in(...)`) has implicit
+/// unpopulated zero gaps; `VmaKind::Uffd` mappings (`Entry::File` and materialized `Entry::Lazy`)
+/// fault unpopulated pages back to `BlockDevice` and only read as zero on explicit
+/// `PAGE_IS_PFNZERO` PTEs.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn non_private_zero_candidates(
     span: Range<u64>,
     private_rel: &[Range<u64>],
     zero_rel: &[Range<u64>],
-    anon_spans: &[Range<u64>],
+    unregistered_zeros: &[Range<u64>],
     blocks: &BlockDevice,
     image_offset: u64,
     extra_non_hole: &[Range<u64>],
     pending_discards: &[Range<u64>],
 ) -> Result<Vec<Range<u64>>, Error> {
-    let mut candidates = anon_spans.to_vec();
+    let mut candidates = unregistered_zeros.to_vec();
     subtract_ranges_bulk(&mut candidates, private_rel);
     union_ranges_bulk(&mut candidates, zero_rel);
     let candidates = intersect_ranges_bulk(&candidates, std::slice::from_ref(&span));
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let query = candidates.first().unwrap().start..candidates.last().unwrap().end;
-    let mut non_hole = blocks_non_hole_runs(blocks, image_offset, query)?;
+    let mut non_hole = blocks_non_hole_runs_in(blocks, image_offset, &candidates)?;
     if !pending_discards.is_empty() {
         subtract_ranges_bulk(&mut non_hole, pending_discards);
     }

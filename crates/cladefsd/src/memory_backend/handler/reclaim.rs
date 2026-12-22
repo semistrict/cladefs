@@ -578,7 +578,7 @@ pub(super) struct ReclaimVerifyJob {
     pub(super) blocks: CellBlocks,
     pub(super) base: u64,
     pub(super) chosen: Vec<(u64, u64, u64, u64)>,
-    pub(super) file_ranges: Vec<Range<u64>>,
+    pub(super) unregistered_zeros: Vec<Range<u64>>,
     pub(super) pending_discards: Vec<Range<u64>>,
 }
 
@@ -615,7 +615,14 @@ impl ReclaimWorker {
         job: ReclaimVerifyJob,
         notify_bell: Arc<Bell>,
     ) -> Receiver<Result<ReclaimVerified, Error>> {
-        let ReclaimVerifyJob { guest, blocks, base, chosen, file_ranges, pending_discards } = job;
+        let ReclaimVerifyJob {
+            guest,
+            blocks,
+            base,
+            chosen,
+            unregistered_zeros,
+            pending_discards,
+        } = job;
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         struct InFlightGuard(Arc<(Mutex<usize>, Condvar)>);
         impl Drop for InFlightGuard {
@@ -644,7 +651,7 @@ impl ReclaimWorker {
                     &blocks,
                     base,
                     chosen,
-                    &file_ranges,
+                    &unregistered_zeros,
                     &pending_discards,
                     live_buf,
                     committed_buf,
@@ -829,7 +836,7 @@ pub(super) fn verify_reclaim_candidates(
     blocks: &CellBlocks,
     base: u64,
     chosen: Vec<(u64, u64, u64, u64)>,
-    file_ranges: &[Range<u64>],
+    unregistered_zeros: &[Range<u64>],
     pending_discards: &[Range<u64>],
     live_buf: &mut Vec<u8>,
     committed_buf: &mut Vec<u8>,
@@ -918,17 +925,20 @@ pub(super) fn verify_reclaim_candidates(
             }
         }
         // Also verify `PAGE_IS_PFNZERO` pages (e.g. all-zero subpages remapped to the shared
-        // `ZERO_PAGE` on THP split) and unpopulated gaps in materialized anonymous VMAs against
-        // non-hole committed extents in `blocks`: under the active UFFD-WP write freeze, those
-        // guest pages are guaranteed all-zeros, so any non-zero committed byte proves the node
-        // is modified and must not be reclaimed to `Entry::Lazy`.
+        // `ZERO_PAGE` on THP split) and unpopulated gaps in `VmaKind::UnregisteredZeros` VMAs
+        // against non-hole committed extents in `blocks`: under the active UFFD-WP write freeze,
+        // those guest pages are guaranteed all-zeros, so any non-zero committed byte proves the
+        // node is modified and must not be reclaimed to `Entry::Lazy`.
         if node_modified.iter().any(|&m| !m) {
-            let anon_spans = anon_spans_in(span_start..span_end, file_ranges);
+            let span_zeros = intersect_ranges_bulk(
+                unregistered_zeros,
+                std::slice::from_ref(&(span_start..span_end)),
+            );
             let zero_candidates = non_private_zero_candidates(
                 span_start..span_end,
                 &priv_rel,
                 &zero_rel,
-                &anon_spans,
+                &span_zeros,
                 blocks,
                 0,
                 &[],
@@ -1008,14 +1018,14 @@ impl Vm {
         blocks: CellBlocks,
         base: u64,
         chosen: Vec<(u64, u64, u64, u64)>,
-        file_ranges: Vec<Range<u64>>,
+        unregistered_zeros: Vec<Range<u64>>,
         pending_discards: Vec<Range<u64>>,
     ) -> Result<Option<Result<ReclaimVerified, Error>>, Error> {
         let guest = self.guest.clone();
         let (bell, done_rx) = self.reclaim.worker.submit(
             pool,
             permit,
-            ReclaimVerifyJob { guest, blocks, base, chosen, file_ranges, pending_discards },
+            ReclaimVerifyJob { guest, blocks, base, chosen, unregistered_zeros, pending_discards },
         )?;
         loop {
             while let Some(fault) = self.window_dispatch.pending_faults.pop_front() {
@@ -1199,9 +1209,12 @@ impl Vm {
                 &format!("protecting reclaim {:#x}", base + r.start),
             )?;
         }
-        let mut file_ranges = Vec::new();
+        let mut unregistered_zeros = Vec::new();
         for r in &protect_ranges {
-            union_ranges_bulk(&mut file_ranges, &self.regions[index].file_ranges_in(r.clone()));
+            append_sorted_runs(
+                &mut unregistered_zeros,
+                &self.regions[index].layout.unregistered_zeros_in(r.clone()),
+            );
         }
         self.reclaim.wp = Some(ReclaimWpState { base, protect_ranges, deferred_wp: Vec::new() });
         let verify_result = self.run_reclaim_verify_task(
@@ -1210,7 +1223,7 @@ impl Vm {
             blocks,
             base,
             chosen,
-            file_ranges,
+            unregistered_zeros,
             pending_discards,
         );
         let wp = self.reclaim.wp.take().expect("reclaim_wp set above");
@@ -2463,16 +2476,19 @@ impl Vm {
             }
             armed += 1;
         }
-        let mut file_ranges = Vec::new();
+        let mut unregistered_zeros = Vec::new();
         for r in &protect_ranges {
-            union_ranges_bulk(&mut file_ranges, &self.regions[index].file_ranges_in(r.clone()));
+            append_sorted_runs(
+                &mut unregistered_zeros,
+                &self.regions[index].layout.unregistered_zeros_in(r.clone()),
+            );
         }
         self.reclaim.wp = Some(ReclaimWpState { base, protect_ranges, deferred_wp: Vec::new() });
         let guest = self.guest.clone();
         let done_rx = self.reclaim.worker.submit_with_bell(
             &pool,
             permit,
-            ReclaimVerifyJob { guest, blocks, base, chosen, file_ranges, pending_discards },
+            ReclaimVerifyJob { guest, blocks, base, chosen, unregistered_zeros, pending_discards },
             self.window_dispatch.bell.clone(),
         );
         self.reclaim.active = Some(ActiveReclaimVerify {
@@ -2505,29 +2521,33 @@ impl Vm {
         Ok(())
     }
 
-    /// Checks `fault` against any active `self.reclaim_wp` UFFD-WP write freeze:
+    /// Checks `fault` against any active `self.reclaim.wp` or `self.reclaim.collapse_wp` UFFD-WP
+    /// write freeze:
     /// - Returns `Some(None)` if `fault` is a `WP` fault inside `protect_ranges` (deferring it to
-    ///   `reclaim_wp.deferred_wp` until the reclaim batch finishes `send_map(Entry::Lazy)` or
-    ///   unprotects skipped ranges).
+    ///   `wp.deferred_wp` until the reclaim batch or discard collapse finishes `send_map(Entry::Lazy)`
+    ///   or unprotects skipped ranges).
     /// - Returns `Some(Some(true))` if `fault` is a `MISSING`/`MINOR` fault inside
     ///   `protect_ranges` so the caller resolves it synchronously with `force_wp = true`.
     /// - Returns `None` if `fault` lies outside `protect_ranges` (or no freeze is active).
     #[cfg(target_os = "linux")]
     pub(super) fn check_reclaim_wp(&mut self, fault: &Fault) -> Option<Option<bool>> {
-        let in_protected = self.reclaim.wp.as_ref().is_some_and(|wp| {
-            fault
+        for slot in [&mut self.reclaim.wp, &mut self.reclaim.collapse_wp] {
+            let Some(wp) = slot.as_mut() else {
+                continue;
+            };
+            let in_protected = fault
                 .address
                 .checked_sub(wp.base)
-                .is_some_and(|off| ranges_overlap(&wp.protect_ranges, off..off.saturating_add(1)))
-        });
-        if !in_protected {
-            return None;
+                .is_some_and(|off| ranges_overlap(&wp.protect_ranges, off..off.saturating_add(1)));
+            if !in_protected {
+                continue;
+            }
+            if fault.wp {
+                wp.deferred_wp.push(*fault);
+                return Some(None);
+            }
+            return Some(Some(true));
         }
-        if fault.wp {
-            self.reclaim.wp.as_mut().expect("checked Some above").deferred_wp.push(*fault);
-            Some(None)
-        } else {
-            Some(Some(true))
-        }
+        None
     }
 }

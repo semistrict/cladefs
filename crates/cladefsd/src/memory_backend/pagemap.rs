@@ -87,6 +87,7 @@ fn probe_pte_marker_swap_type() -> Option<u64> {
         (3 << 30) | ((size_of::<UffdWriteProtect>() as u64) << 16) | (0xaa << 8) | 0x06;
     const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
     const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
+    const UFFD_USER_MODE_ONLY: libc::c_long = 1;
 
     let ps = page_size() as usize;
     // SAFETY: Creates a private 1-page memfd, maps it `MAP_PRIVATE`, arms UFFD-WP on its
@@ -107,10 +108,12 @@ fn probe_pte_marker_swap_type() -> Option<u64> {
                 0,
             );
             if ptr != libc::MAP_FAILED {
-                let uffd = libc::syscall(
-                    libc::SYS_userfaultfd,
-                    (libc::O_CLOEXEC | libc::O_NONBLOCK) as libc::c_long,
-                ) as libc::c_int;
+                let base_flags = (libc::O_CLOEXEC | libc::O_NONBLOCK) as libc::c_long;
+                let mut uffd = libc::syscall(libc::SYS_userfaultfd, base_flags) as libc::c_int;
+                if uffd < 0 {
+                    uffd = libc::syscall(libc::SYS_userfaultfd, base_flags | UFFD_USER_MODE_ONLY)
+                        as libc::c_int;
+                }
                 if uffd >= 0 {
                     let mut api = UffdApi { api: UFFD_API, features: 0, ioctls: 0 };
                     if libc::ioctl(uffd, UFFDIO_API as _, &mut api) == 0 {
@@ -204,11 +207,32 @@ const PREAD_ENTRIES: usize = 4096;
 static PAGEMAP_SCAN_SUPPORTED: AtomicBool = AtomicBool::new(true);
 
 // This process reads one host kernel page table.
-static KPAGEFLAGS: OnceLock<Option<File>> = OnceLock::new();
+static KPAGEFLAGS: OnceLock<File> = OnceLock::new();
+// This process reads one host kernel page table.
+static KPAGEFLAGS_DENIED: AtomicBool = AtomicBool::new(false);
 
-fn kpageflags() -> Option<&'static File> {
-    // Without a complete kernel sample the page cannot be classified.
-    KPAGEFLAGS.get_or_init(|| File::open("/proc/kpageflags").ok()).as_ref()
+fn kpageflags() -> io::Result<Option<&'static File>> {
+    if let Some(file) = KPAGEFLAGS.get() {
+        return Ok(Some(file));
+    }
+    if KPAGEFLAGS_DENIED.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    match File::open("/proc/kpageflags") {
+        Ok(file) => {
+            // Another thread may have initialized `KPAGEFLAGS` concurrently.
+            let _ = KPAGEFLAGS.set(file);
+            Ok(KPAGEFLAGS.get())
+        }
+        Err(err)
+            if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::ENOENT)) =>
+        {
+            KPAGEFLAGS_DENIED.store(true, Ordering::Release);
+            Ok(None)
+        }
+        // Transient open errors (e.g. EMFILE/ENFILE) must not permanently poison future scans.
+        Err(err) => Err(err),
+    }
 }
 
 /// Non-file resident/swapped pages in a scanned range, split between private anonymous pages
@@ -397,7 +421,7 @@ fn scan_runs_pread(
     let mut out = ScannedPages::default();
     let mut raw = vec![0u8; PREAD_ENTRIES * size_of::<u64>()];
     let mut zero_pfns: HashSet<u64> = HashSet::new();
-    let kpf = kpageflags();
+    let mut kpf_loaded: Option<Option<&'static File>> = None;
     let marker_type = pte_marker_swap_type();
     let mut at = start;
     while at < end {
@@ -422,12 +446,24 @@ fn scan_runs_pread(
             } else {
                 // Present, non-file, non-exclusive: shared zero page (`ZERO_PAGE` /
                 // `huge_zero_page`) or a CoW-shared/KSM private page. Check `/proc/kpageflags`
-                // (`KPF_ZERO_PAGE`) when `CAP_SYS_ADMIN` exposes PFNs; otherwise non-exclusive
-                // present anonymous pages in a VM process are shared zero pages.
+                // (`KPF_ZERO_PAGE`) when `CAP_SYS_ADMIN` exposes PFNs; propagate transient open or
+                // read failures instead of silently treating an unknown page as zero.
                 let pfn = entry & PM_PFN_MASK;
-                match (pfn, kpf) {
-                    (pfn, Some(kpf)) if pfn != 0 => !is_zero_pfn(kpf, pfn, &mut zero_pfns),
-                    _ => false,
+                if pfn != 0 {
+                    let kpf = match kpf_loaded {
+                        Some(cached) => cached,
+                        None => {
+                            let opened = kpageflags()?;
+                            kpf_loaded = Some(opened);
+                            opened
+                        }
+                    };
+                    match kpf {
+                        Some(kpf) => !is_zero_pfn(kpf, pfn, &mut zero_pfns)?,
+                        None => false,
+                    }
+                } else {
+                    false
                 }
             };
             let page_start = at + (i as u64) * ps;
@@ -445,24 +481,27 @@ fn scan_runs_pread(
     Ok(out)
 }
 
-fn is_zero_pfn(kpf: &File, pfn: u64, zero_pfns: &mut HashSet<u64>) -> bool {
+fn is_zero_pfn(kpf: &File, pfn: u64, zero_pfns: &mut HashSet<u64>) -> io::Result<bool> {
     if zero_pfns.contains(&pfn) {
-        return true;
+        return Ok(true);
     }
-    let Some(off) = pfn.checked_mul(size_of::<u64>() as u64) else {
-        return false;
-    };
+    let off = pfn
+        .checked_mul(size_of::<u64>() as u64)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
     let mut raw = [0u8; size_of::<u64>()];
-    // Without a complete kernel sample the page cannot be classified.
-    if read_at_to_eof(kpf, off, &mut raw).ok() != Some(size_of::<u64>()) {
-        return false;
+    let got = read_at_to_eof(kpf, off, &mut raw)?;
+    if got != size_of::<u64>() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("short /proc/kpageflags read for pfn {pfn:#x} ({got} bytes)"),
+        ));
     }
     let flags = u64::from_ne_bytes(raw);
     if (flags & KPF_ZERO_PAGE) != 0 {
         zero_pfns.insert(pfn);
-        true
+        Ok(true)
     } else {
-        false
+        Ok(false)
     }
 }
 
@@ -494,6 +533,22 @@ fn push_run(runs: &mut Vec<Range<u64>>, start: u64, end: u64) {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    fn assert_ioctl_matches(
+        res: io::Result<ScannedPages>,
+        expected: &ScannedPages,
+        context: &str,
+    ) {
+        match res {
+            Ok(got) => assert_eq!(&got, expected, "{context}"),
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOTTY | libc::ENOSYS | libc::EOPNOTSUPP)
+                ) => {}
+            Err(err) => panic!("{context}: unexpected PAGEMAP_SCAN error: {err}"),
+        }
+    }
 
     /// board 15517: `private_runs_pread` must match `PAGEMAP_SCAN` across untouched pages,
     /// read-only shared zero pages, written anonymous pages, clean file-backed `MAP_PRIVATE`
@@ -585,22 +640,21 @@ mod tests {
         assert!(got_file_pread.zero.is_empty());
 
         // If this host supports `PAGEMAP_SCAN`, confirm exact parity for both private and zero runs.
-        if let Ok(ioctl_anon) =
-            scan_runs_ioctl(&pagemap, anon_base, anon_base + anon_len as u64, true)
-        {
-            assert_eq!(ioctl_anon, got_anon_pread);
-        }
-        if let Ok(ioctl_anon_priv) =
-            scan_runs_ioctl(&pagemap, anon_base, anon_base + anon_len as u64, false)
-        {
-            assert_eq!(ioctl_anon_priv.private, expected_anon_private);
-            assert!(ioctl_anon_priv.zero.is_empty());
-        }
-        if let Ok(ioctl_file) =
-            scan_runs_ioctl(&pagemap, file_base, file_base + file_len as u64, true)
-        {
-            assert_eq!(ioctl_file, got_file_pread);
-        }
+        assert_ioctl_matches(
+            scan_runs_ioctl(&pagemap, anon_base, anon_base + anon_len as u64, true),
+            &got_anon_pread,
+            "anon collect_zero parity",
+        );
+        assert_ioctl_matches(
+            scan_runs_ioctl(&pagemap, anon_base, anon_base + anon_len as u64, false),
+            &ScannedPages { private: expected_anon_private, zero: Vec::new() },
+            "anon private-only parity",
+        );
+        assert_ioctl_matches(
+            scan_runs_ioctl(&pagemap, file_base, file_base + file_len as u64, true),
+            &got_file_pread,
+            "file CoW parity",
+        );
 
         // SAFETY: Unmapping the two regions mapped above.
         unsafe {
@@ -739,13 +793,11 @@ mod tests {
                     pread_scanned.zero.is_empty(),
                     "pread fallback must not report PTE_MARKER_UFFD_WP as zero pages"
                 );
-                if let Ok(ioctl_scanned) = scan_runs_ioctl(&pagemap, base, base + len as u64, true)
-                {
-                    assert_eq!(
-                        ioctl_scanned, pread_scanned,
-                        "PAGEMAP_SCAN must match pread fallback on PTE_MARKER_UFFD_WP entries"
-                    );
-                }
+                assert_ioctl_matches(
+                    scan_runs_ioctl(&pagemap, base, base + len as u64, true),
+                    &pread_scanned,
+                    "PAGEMAP_SCAN must match pread fallback on PTE_MARKER_UFFD_WP entries",
+                );
                 libc::close(uffd);
             }
             libc::munmap(ptr, len);
@@ -789,19 +841,28 @@ mod tests {
         let start = aligned as u64;
         let end = start + (3 * ps) as u64;
         let pread_res = scan_runs_pread(&pagemap, start, end, true).unwrap();
-        // Page 2 must always be private; pages 0..2 are either `zero` (Linux 6.12+ THP split
-        // zero-page dedup) or `private` (kernels without THP allocation / pre-6.12), and both
-        // scanners must agree identically.
+        // Page 2 must always be private; pages 0..2 must be classified in `zero` (Linux 6.12+
+        // THP split zero-page dedup) or `private` (kernels without THP allocation / pre-6.12),
+        // never omitted from both, and both scanners must agree identically.
         assert!(
             pread_res.private.iter().any(|r| r.contains(&(start + (2 * ps) as u64))),
             "non-zero page 2 must be classified as private: {pread_res:?}"
         );
-        if let Ok(ioctl_res) = scan_runs_ioctl(&pagemap, start, end, true) {
-            assert_eq!(
-                ioctl_res, pread_res,
-                "PAGEMAP_SCAN and pread fallback must agree after THP split"
+        for page_idx in 0..2u64 {
+            let addr = start + page_idx * ps as u64;
+            let in_priv = pread_res.private.iter().any(|r| r.contains(&addr));
+            let in_zero = pread_res.zero.iter().any(|r| r.contains(&addr));
+            assert!(
+                in_priv ^ in_zero,
+                "overwritten zero page {page_idx} must be in exactly one of private/zero: \
+                 {pread_res:?}"
             );
         }
+        assert_ioctl_matches(
+            scan_runs_ioctl(&pagemap, start, end, true),
+            &pread_res,
+            "PAGEMAP_SCAN and pread fallback must agree after THP split",
+        );
 
         // SAFETY: Unmapping the region mapped above.
         unsafe {
