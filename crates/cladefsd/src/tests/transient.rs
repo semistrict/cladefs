@@ -868,7 +868,7 @@ fn commits_wait_for_a_stalled_disk_and_are_acknowledged_once_it_answers() {
 /// own, as long as they live.
 struct Bucket {
     proxy: FaultProxy,
-    _server: bucket_cell::s3_server::S3Server,
+    server: bucket_cell::s3_server::S3Server,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -903,7 +903,18 @@ impl Bucket {
             }
             std::env::set_var("AWS_ENDPOINT", endpoint(&proxy));
         }
-        Self { proxy, _server: server, _runtime: runtime }
+        Self { proxy, server, _runtime: runtime }
+    }
+
+    /// The keys of the segments it holds.
+    fn segments(&self) -> Vec<String> {
+        let bucket = self.server.bucket("cells");
+        let listed = self._runtime.block_on(bucket_cell::bucket::list(&*bucket, "")).unwrap();
+        listed
+            .into_iter()
+            .map(|meta| meta.key)
+            .filter(|key| key.contains(bucket_cell::layout::SEGMENTS))
+            .collect()
     }
 }
 
@@ -1284,6 +1295,45 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
     let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(5)));
     assert_eq!(drained, Ok(()), "drain must not wedge on abandoned TakeCell calls");
     bucket.proxy.set_mode(Mode::Serve);
+}
+
+/// Board 17395: a drain fails when an uploader stops for a failure of the host's own, commits it
+/// acknowledged not uploaded: a host whose disk goes with it (an instance's NVMe) is ended once
+/// its daemon exits cleanly, and those commits with it. One cell alone is open, its commits in the
+/// segment it fills, which its uploader closes as the drain stops it: that gathering fails.
+#[test]
+#[ignore = "board 17395: a drain whose uploader fails with commits not uploaded says it is clean"]
+fn a_drain_fails_when_an_uploader_stops_with_commits_not_uploaded() {
+    const WITHIN: Duration = Duration::from_secs(60);
+    let bucket = Bucket::host();
+    let daemon = crate::Daemon::process();
+    // No uploader's timer closes the segment before the drain does.
+    daemon.default_upload_interval.set(Duration::from_secs(3600)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || crate::server::serve(listener));
+    let (cell, _port) = vm(&socket, dir.path(), "cell");
+    let extent = |sequence| ExtentId { cell: cell.cell(), sequence };
+    write(&cell, extent(1), 0, &pattern(1, BLOCK)).unwrap();
+    cell.commit(None).unwrap();
+    let uploaded = bucket.segments();
+    assert!(!uploaded.is_empty(), "no segment uploaded by a commit that waits for one");
+
+    // Acknowledged as an `Fsync::Ordered` cell's are.
+    write(&cell, extent(2), 0, &pattern(2, BLOCK)).unwrap();
+    cell.commit_ordered(None).unwrap();
+    fail::cfg("upload::gather", "return").unwrap();
+    let began = Instant::now();
+    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, WITHIN));
+    let took = began.elapsed();
+    fail::remove("upload::gather");
+    assert_eq!(bucket.segments(), uploaded, "the commit was uploaded before its uploader failed");
+    let left = drained.expect_err("a clean drain, an acknowledged commit not uploaded");
+    assert!(
+        !left.health && took < WITHIN,
+        "the drain failed for another reason than its uploader's: {left}"
+    );
 }
 
 /// While a `CreateCell(cell != 0)` is in flight (before publishing the canonical directory on disk),

@@ -24,8 +24,8 @@ use super::{
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::control::proto::{
-    CellKind, CreateCellRequest, DropCellRequest, FsyncLevel, GetStatsRequest, StatCellRequest,
-    SyncCellRequest,
+    CellKind, CreateCellRequest, DropCellRequest, FsyncLevel, GetStatsRequest, ResizeCellRequest,
+    StatCellRequest, SyncCellRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -334,6 +334,84 @@ async fn peer_wal_steady_state_commits_without_bucket_writes() {
     wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(20)).await.unwrap();
     mgr.spawn(async move { take_wal_cell(2, cell, 10, false).await.unwrap() }).await.unwrap();
     verify_blocks(nodes[1].clone(), cell, expected).await;
+}
+
+/// Board 17394: a resize of an `Fsync::Wal` cell that was answered outlives its host, as the
+/// cell's commits do: made of a cell a guest has open, its commits uploaded and its backup peer
+/// let go, while the bucket is out, it is on a peer, or it is not answered.
+/// Else the host lost with its disk takes the capacity its guest was told it has.
+#[madsim::test]
+#[ignore = "board 17394: a resize of a cell with no peer attached is answered from this host alone"]
+async fn peer_wal_resize_answered_survives_losing_its_host() {
+    const UPLOADED: u64 = 96 << 20;
+    const ANSWERED: u64 = 128 << 20;
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peer_wal(2));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let mgr = manager();
+    mgr.spawn(async {
+        let _ = connect(1).await;
+        let _ = connect(2).await;
+    })
+    .await
+    .unwrap();
+    let cell = create_wal_disk(&mgr).await;
+    let resize = |capacity| {
+        mgr.spawn(async move {
+            let mut client = connect(1).await;
+            let request = ResizeCellRequest { capacity, tenant: 0, cell };
+            madsim::time::timeout(Duration::from_secs(10), client.resize_cell(request)).await
+        })
+    };
+    let (opened_tx, opened_rx) = futures::channel::oneshot::channel();
+    nodes[0].spawn(async move {
+        let g = guest().await;
+        assert!(open_cell_retrying(&g, cell).await);
+        opened_tx.send(()).unwrap();
+        // Open until its host is lost.
+        std::future::pending::<()>().await;
+        g.close();
+    });
+    opened_rx.await.unwrap();
+    // One the bucket has, which the take below finds, whatever capacity it asks for.
+    resize(UPLOADED).await.unwrap().unwrap().unwrap();
+    mgr.spawn(async move {
+        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+    })
+    .await
+    .unwrap();
+    wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(10)).await.unwrap();
+
+    faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
+    let resized = resize(ANSWERED).await.unwrap();
+    kill_down(nodes[0].id()).await;
+    host_fs::lose(nodes[0].id());
+    faults.set(Odds::NONE);
+    let capacity = mgr
+        .spawn(async move {
+            take_wal_cell(2, cell, 10, false).await.unwrap();
+            let stat = StatCellRequest { tenant: 0, cell };
+            connect(2).await.stat_cell(stat).await.unwrap().into_inner().capacity
+        })
+        .await
+        .unwrap();
+    match resized {
+        Ok(Ok(_)) => assert_eq!(capacity, ANSWERED, "the resize answered went with its host"),
+        // Waiting for the bucket still, or refused as it is out: nothing was promised but the
+        // resize before.
+        Err(_) => assert!([UPLOADED, ANSWERED].contains(&capacity), "{capacity}"),
+        Ok(Err(status)) => {
+            use cladefs::Errno;
+            let errno = cladefs::cladefsd::control::errno(&status);
+            assert!(
+                matches!(errno, Some(Errno::EAGAIN | Errno::EIO | Errno::ETIMEDOUT)),
+                "refused for another reason than the bucket's outage: {errno:?}, {status}"
+            );
+            assert!([UPLOADED, ANSWERED].contains(&capacity), "{capacity}");
+        }
+    }
 }
 
 #[madsim::test]

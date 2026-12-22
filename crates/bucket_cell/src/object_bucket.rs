@@ -1478,6 +1478,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// Board 2080: a bucket of files whose directory is gone refuses for good what takes its lock,
+    /// as nothing makes the directory again: taken for a bucket out of reach for a moment, the
+    /// request is retried for ever, and whoever waits for it, a process closing an image whose
+    /// collector's pass is in flight, never ends.
+    #[cfg(not(madsim))]
+    #[test]
+    #[ignore = "board 2080: requests of a bucket of files whose directory is gone retry for ever"]
+    fn a_file_bucket_whose_directory_is_gone_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = ObjectBucket::from_url(&format!("file://{}", dir.path().display())).unwrap();
+        runtime().block_on(async {
+            let version =
+                crate::bucket::overwrite(&bucket, "a/key", crate::Bytes::from_static(b"1"))
+                    .await
+                    .unwrap();
+            dir.close().unwrap();
+            // Past the longest pause between two tries, several times over.
+            let bound = std::time::Duration::from_secs(20);
+            let update = crate::bucket::update(&bucket, "a/key", b"2".to_vec(), &version);
+            // Nothing being there to delete is an answer too.
+            let delete = crate::bucket::delete(&bucket, "b/key");
+            let (updated, deleted) = tokio::join!(
+                tokio::time::timeout(bound, update),
+                tokio::time::timeout(bound, delete)
+            );
+            assert!(deleted.is_ok(), "a delete still retrying after {bound:?}");
+            match updated {
+                Ok(Err(_)) => {}
+                Ok(Ok(_)) => panic!("updated in a directory that is gone"),
+                Err(_) => panic!("an update still retrying after {bound:?}"),
+            }
+        });
+    }
+
     /// Probes the bucket at `url`'s conditional writes, and runs cells' lifecycle there.
     fn over_a_real_bucket(url: &str) {
         let runtime = tokio::runtime::Runtime::new().unwrap();

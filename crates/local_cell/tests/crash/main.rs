@@ -20,7 +20,7 @@ mod kept;
 mod rounds;
 
 use kept::{
-    CUT_ROUNDS, KEPT_ROUNDS, cut, kept, kept_crashing,
+    CUT_ROUNDS, KEPT_ROUNDS, an_unsynced_start_survives_a_cut_reopening, cut, kept, kept_crashing,
     reused_segment_number_after_unsynced_unlink_survives_power_loss,
     stale_acknowledged_framed_segment_does_not_shadow_newer_log,
 };
@@ -153,4 +153,10 @@ async fn reused_segment_number_survives_power_loss() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_acknowledged_framed_segment_does_not_shadow_log() {
     stale_acknowledged_framed_segment_does_not_shadow_newer_log().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 18396: a recovery trusts a start of the write-ahead log that no sync made durable"]
+async fn unsynced_start_survives_a_cut_reopening() {
+    an_unsynced_start_survives_a_cut_reopening().await;
 }

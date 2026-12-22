@@ -73,6 +73,9 @@ struct State {
     /// cladefs: the thread whose operation the file system failed first since the budget was last
     /// set, if any.
     failed_on: Option<thread::ThreadId>,
+    /// The file whose syncs fail, what was written to it left unsynced, if any
+    /// ([`MemDir::fail_syncs_of`]), and how many failed.
+    failing_syncs: Option<(String, u64)>,
     /// The bytes read and written since it was made, or crashed, and the files opened.
     io: Io,
     /// cladefs: the most it holds, if limited ([`MemDisk::with_capacity`]).
@@ -127,6 +130,17 @@ impl State {
             }
             None => Ok(()),
         }
+    }
+
+    /// Fails a sync of `inode` if it is the file's whose syncs fail ([`MemDisk::fail_syncs_of`]).
+    fn fails_sync(&mut self, inode: u64) -> io::Result<()> {
+        if let Some((path, failed)) = &mut self.failing_syncs
+            && self.fs.lookup(Path::new(path)).is_ok_and(|found| found == inode)
+        {
+            *failed += 1;
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        Ok(())
     }
 
     fn lookup(&self, path: &str) -> io::Result<u64> {
@@ -210,6 +224,18 @@ impl MemDisk {
         (state.limited_on, state.failed_on) = (Some(thread::current().id()), None);
     }
 
+    /// Makes every sync of the file at `path` fail with `EIO` from now on, as a disk failing for a
+    /// while fails one: what was written before it stays written, read back by whoever opens the
+    /// file while the host is up, and at a power loss's mercy; or none, if `None`.
+    pub fn fail_syncs_of(&self, path: Option<&str>) {
+        self.state.lock().unwrap().failing_syncs = path.map(|path| (path.to_owned(), 0));
+    }
+
+    /// How many syncs failed since [`MemDisk::fail_syncs_of`] was last called.
+    pub fn failed_syncs(&self) -> u64 {
+        self.state.lock().unwrap().failing_syncs.as_ref().map_or(0, |&(_, failed)| failed)
+    }
+
     /// The bytes its files were read and written so far.
     pub fn io(&self) -> Io {
         self.state.lock().unwrap().io
@@ -249,6 +275,7 @@ impl MemDisk {
     pub fn killed(&self) -> MemDisk {
         let mut state = self.state.lock().unwrap().clone();
         (state.budget, state.limited_on, state.failed_on) = (None, None, None);
+        state.failing_syncs = None;
         Self::over(state, self.serial)
     }
 
@@ -332,6 +359,16 @@ impl MemDir {
     /// As [`MemDisk::fail_after`].
     pub fn fail_after(&self, operations: Option<u64>) {
         self.disk().fail_after(operations)
+    }
+
+    /// As [`MemDisk::fail_syncs_of`].
+    pub fn fail_syncs_of(&self, path: Option<&str>) {
+        self.disk().fail_syncs_of(path)
+    }
+
+    /// As [`MemDisk::failed_syncs`].
+    pub fn failed_syncs(&self) -> u64 {
+        self.disk().failed_syncs()
     }
 
     /// As [`MemDisk::io`]: what reached the directory under the page cache.
@@ -539,6 +576,7 @@ impl File for MemDiskFile {
     fn sync(&self) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.spend()?;
+        state.fails_sync(self.inode)?;
         state.fs.sync(self.inode)?;
         let unwritten = state.unwritten.remove(&self.inode).unwrap_or(0);
         state.io.synced_files += 1;

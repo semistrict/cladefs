@@ -87,7 +87,13 @@ impl Host {
     /// going on, a segment put after the listing and a state written before it was read left a
     /// copy whose state named a segment it lacked (TASK-432).
     fn crash(&self) {
-        let copy = Arc::new(self.memory.borrow().fork());
+        let copy = self.memory.borrow().fork();
+        self.reach(copy);
+    }
+
+    /// What opens on it from now on reaches a bucket holding `objects`.
+    fn reach(&self, objects: InMemory) {
+        let copy = Arc::new(objects);
         *self.bucket.borrow_mut() = Arc::new(ObjectBucket::new(copy.clone(), ""));
         *self.memory.borrow_mut() = copy;
     }
@@ -100,8 +106,19 @@ impl Host {
         holder: u64,
         interval: Duration,
     ) -> Result<(Arc<LocalCell<MemDir>>, Uploader<MemDir>), upload::Failure> {
+        self.open_on(&self.runtime, recovering, holder, interval).await
+    }
+
+    /// As [`Host::open`], the uploader's tasks on `tasks`, which a test stops as a daemon killed.
+    async fn open_on(
+        &self,
+        tasks: &HostRuntime,
+        recovering: Recovering<MemDir>,
+        holder: u64,
+        interval: Duration,
+    ) -> Result<(Arc<LocalCell<MemDir>>, Uploader<MemDir>), upload::Failure> {
         let runtime = Runtime {
-            handle: self.runtime.handle().clone(),
+            handle: tasks.handle().clone(),
             uploads: Budget::new(Limits::UNBOUNDED),
             keys: bucket_cell::keys::testing::host(),
         };
@@ -850,4 +867,103 @@ pub async fn stale_acknowledged_framed_segment_does_not_shadow_newer_log() {
     host.crash();
     drop(uploader);
     drop(reopened);
+}
+
+/// Board 18396: the start of the write-ahead log written but not synced, as the disk fails its
+/// sync (`EIO`) while the uploader records an acknowledgement, is read by whoever opens the cell
+/// again on the same host, which removes the segments it says are acknowledged. The host losing
+/// power before that opening writes a start of its own loses the start, never synced, and may keep
+/// the removals: the log then goes on from past the bucket's end, its start before it, and the
+/// cell refuses to open (`Diverged`), its durable commits unread for good.
+///
+/// Each write of the opening is cut in turn, by a power loss then, as [`cut`]'s are; what differs
+/// is that the opening before it read what no sync made durable.
+pub async fn an_unsynced_start_survives_a_cut_reopening() {
+    use extent_device::ExtentId;
+
+    /// The start of the cell's write-ahead log, in its directory.
+    const START: &str = "wal";
+    /// How many power losses, each keeping other writes, end each cut opening.
+    const LOSSES: u64 = 16;
+
+    let host = Host::new();
+    let dir = MemDir::new();
+    LocalCell::make(&dir, DESCRIPTION, Some(URL), None).unwrap();
+    bucket_cell::lifecycle::create(&*host.bucket(), CELL, 1).await.unwrap();
+    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let tasks = HostRuntime::new();
+    let (cell, uploader) = host.open_on(&tasks, recovering, 1, HOUR).await.unwrap();
+    cell.made().unwrap();
+
+    // A commit uploaded, its acknowledgement written to the start and never synced; then, the
+    // uploader stopped, one durable here alone.
+    let extents: Vec<(ExtentId, Vec<u8>)> = (0..2)
+        .map(|at| {
+            let sequence = cell.info().unwrap().next_sequence + at;
+            (ExtentId::new(CELL.id, sequence), vec![0x51 + at as u8; BLOCK])
+        })
+        .collect();
+    dir.fail_syncs_of(Some(START));
+    cell.write(extents[0].0, 0, &extents[0].1).await.unwrap();
+    cell.commit(Some(b"uploaded")).await.unwrap();
+    uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
+    let acknowledging = async {
+        while dir.failed_syncs() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let failed = tokio::time::timeout(Duration::from_secs(60), acknowledging).await;
+    failed.expect("the start of the log is synced as an acknowledgement is recorded");
+    tasks.stop();
+    host.crash();
+    cell.write(extents[1].0, 0, &extents[1].1).await.unwrap();
+    cell.commit(Some(b"local")).await.unwrap();
+    let durable = cell.last_commit().unwrap();
+    // The daemon is killed, its host up: what it wrote is there, synced or not. The bucket is as
+    // it was then for each opening: one before, let go on, would have uploaded what is local.
+    let killed = dir.killed();
+    let bucket = host.memory.borrow().fork();
+    drop(uploader);
+    drop(cell);
+
+    let mut holder = 2;
+    for writes in 0.. {
+        host.reach(bucket.fork());
+        let cut = killed.killed();
+        cut.fail_after(Some(writes));
+        let opened = match LocalCell::recover(cut.clone()) {
+            Ok(recovering) => host.open(recovering, holder, HOUR).await,
+            Err(err) => Err(err.into()),
+        };
+        if let (Err(err), false) = (&opened, cut.has_failed()) {
+            panic!("the cell doesn't open on a host that lost nothing: {err}");
+        }
+        let whole = !cut.has_failed();
+        let bucket = host.memory.borrow().fork();
+        drop(opened);
+        holder += 1;
+        if whole {
+            assert!(writes > 0, "the opening wrote nothing");
+            return;
+        }
+        for loss in 0..LOSSES {
+            let at = format!("cut at write {writes}, power loss {loss}");
+            host.reach(bucket.fork());
+            let recovering = LocalCell::recover(cut.crash(loss))
+                .unwrap_or_else(|err| panic!("{at}: the cell doesn't recover: {err:#}"));
+            let (cell, uploader) = host
+                .open(recovering, holder, HOUR)
+                .await
+                .unwrap_or_else(|err| panic!("{at}: the cell doesn't open: {err}"));
+            holder += 1;
+            assert_eq!(cell.last_commit().unwrap(), durable, "{at}: a durable commit lost");
+            let model = host.contents(&cell).await;
+            for (extent, data) in &extents {
+                assert_eq!(model.extents.get(extent), Some(data), "{at}: {extent:?}");
+            }
+            assert_eq!(model.root, b"local", "{at}");
+            drop(uploader);
+            drop(cell);
+        }
+    }
 }
