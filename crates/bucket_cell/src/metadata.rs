@@ -42,6 +42,12 @@ pub struct Metadata {
     pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What every version of a bucket's metadata says: which it is.
+#[derive(Deserialize)]
+struct Versioned {
+    format: u32,
+}
+
 impl Metadata {
     /// That of a bucket at `storage`, holding objects of no other version.
     pub fn at(storage: u32) -> Self {
@@ -82,9 +88,11 @@ impl Metadata {
         if bytes.len() > MAX_BYTES {
             return Err(Refusal::TooLarge(bytes.len()));
         }
-        let metadata: Self =
-            serde_json::from_slice(bytes).map_err(|err| Refusal::Corrupt(err.to_string()))?;
-        FORMAT.check(metadata.format)?;
+        let corrupt = |err: serde_json::Error| Refusal::Corrupt(err.to_string());
+        // By itself first: another version's other fields may be any, and its refusal names it.
+        let Versioned { format } = serde_json::from_slice(bytes).map_err(corrupt)?;
+        FORMAT.check(format)?;
+        let metadata: Self = serde_json::from_slice(bytes).map_err(corrupt)?;
         if !metadata.storage_versions.contains(&metadata.storage) {
             return Err(Refusal::Corrupt(format!(
                 "at storage version {}, which it holds no objects of",
@@ -235,9 +243,12 @@ mod tests {
         ] {
             assert!(Metadata::decode(bad.as_bytes()).is_err(), "should refuse {bad:?}");
         }
-        let unread = Metadata::decode(json(&newer, "1", "[1]").as_bytes()).unwrap_err();
+        // Another version's is refused by that version's name, whatever else it holds.
         let named = format!("bucket metadata version {newer}");
-        assert!(unread.to_string().contains(&named), "{unread}");
+        for newer in [json(&newer, "1", "[1]"), format!(r#"{{"format":{newer},"at":[]}}"#)] {
+            let unread = Metadata::decode(newer.as_bytes()).unwrap_err();
+            assert!(unread.to_string().contains(&named), "{unread}");
+        }
         let oversized = vec![b' '; MAX_BYTES + 1];
         assert_eq!(Metadata::decode(&oversized), Err(Refusal::TooLarge(MAX_BYTES + 1)));
         formats::adversarial::assert_decoder_survives(
