@@ -192,8 +192,7 @@ impl Cache {
     /// The cache in `dir` on `host`, keeping at most `budget` bytes of objects (`u64::MAX`, none),
     /// and what the disk governor leaves it, once it says ([`Cache::set_limit`]): what an earlier
     /// one kept, read from its files, those that fail their checks removed, then evicted, those
-    /// read least recently first, as far as `budget` needs; and its directory of cells at versions
-    /// emptied (legacy cleanup). Fails while another cache has the directory.
+    /// read least recently first, as far as `budget` needs. Fails while another cache has the directory.
     pub async fn open_on(host: &crate::Host, dir: &Path, budget: u64) -> io::Result<Self> {
         Self::open_all_on(host, &[dir.to_owned()], budget).await
     }

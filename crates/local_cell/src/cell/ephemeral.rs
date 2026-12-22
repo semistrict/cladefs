@@ -36,7 +36,6 @@ use crate::layout::{LOCAL_CHECKPOINT, OPEN_SEGMENTS};
 use crate::raw::{RawEncryption, RawFile};
 use extent_frame::Keys as _;
 use extent_frame::spent::Spent;
-use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 
 /// cladefs: marker file written in an ephemeral cell's directory while its local files are being
@@ -60,7 +59,7 @@ pub const PROMOTED_MARKER: &str = "promoted";
 
 /// The version of a cell kept in the bucket an ephemeral cell was forked from: what its opener
 /// reads its parent's state of ([`EphemeralOpening::parent`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parent {
     pub cell: CellId,
     pub version: u64,
@@ -70,34 +69,10 @@ pub struct Parent {
     pub epoch: u64,
 }
 
-/// Frozen cell-directory v18 layout of `TableFooter::rest` in a [`LocalCheckpoint`] (doc-28,
-/// board 10044): every v18 ephemeral cell was forked from a bucket version (`parent: Parent`).
-/// Kept in its own module so its type name stays `Rest` (matching its frozen golden debug output)
-/// and never edited; v18 checkpoints decode into it and convert into [`Rest`].
-mod v18 {
-    use super::{ExtentId, Parent, Spent};
-    use formats::TypeFingerprint;
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-    pub(super) struct Rest {
-        pub(super) parent: Parent,
-        pub(super) freed: Vec<ExtentId>,
-        pub(super) root: Option<Vec<u8>>,
-        pub(super) next_sequence: u64,
-        pub(super) last_commit: Option<u64>,
-        pub(super) spent: Spent,
-        pub(super) capacity: Option<u64>,
-        pub(super) punch: Vec<(u64, u64, u64)>,
-        pub(super) through: Option<u64>,
-        pub(super) keys: Vec<u8>,
-    }
-}
-
-/// The non-extent state stored in `TableFooter::rest` of a [`LocalCheckpoint`] (cell-directory v19):
+/// The non-extent state stored in `TableFooter::rest` of a [`LocalCheckpoint`]:
 /// `parent` is `None` for a standalone host-local ephemeral cell (such as an ephemeral memory cell)
 /// with no parent version in a bucket.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Rest {
     parent: Option<Parent>,
     freed: Vec<ExtentId>,
@@ -109,34 +84,6 @@ struct Rest {
     punch: Vec<(u64, u64, u64)>,
     through: Option<u64>,
     keys: Vec<u8>,
-}
-
-impl From<v18::Rest> for Rest {
-    fn from(v18: v18::Rest) -> Self {
-        Self {
-            parent: Some(v18.parent),
-            freed: v18.freed,
-            root: v18.root,
-            next_sequence: v18.next_sequence,
-            last_commit: v18.last_commit,
-            spent: v18.spent,
-            capacity: v18.capacity,
-            punch: v18.punch,
-            through: v18.through,
-            keys: v18.keys,
-        }
-    }
-}
-
-/// Decodes a versioned [`Rest`] from `bytes` (cell-directory v18..=v20).
-fn decode_rest(bytes: &[u8]) -> Result<Rest, Error> {
-    use bincode::Options as _;
-    let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-    crate::layout::read_versioned_with(bytes, |version, payload| match version {
-        18 => Ok(Rest::from(options.deserialize::<v18::Rest>(payload)?)),
-        19.. => Ok(options.deserialize::<Rest>(payload)?),
-        _ => unreachable!("FORMAT.check admitted unknown cell directory version {version}"),
-    })
 }
 
 /// cladefs: the corpus's local checkpoint's rest for a forked ephemeral cell, as its file holds it
@@ -167,8 +114,7 @@ pub(crate) fn golden_rest() -> Vec<u8> {
     crate::layout::versioned(&rest)
 }
 
-/// cladefs: the corpus's local checkpoint's rest for a standalone (parentless) ephemeral cell
-/// (cell-directory v19).
+/// cladefs: the corpus's local checkpoint's rest for a standalone (parentless) ephemeral cell.
 #[cfg(test)]
 pub(crate) fn golden_rest_root() -> Vec<u8> {
     let rest = Rest {
@@ -186,36 +132,16 @@ pub(crate) fn golden_rest_root() -> Vec<u8> {
     crate::layout::versioned(&rest)
 }
 
-/// cladefs: a local checkpoint's rest, `bytes`, decoded as the version `version` wrote it, as its
-/// `{:#?}`.
+/// cladefs: a local checkpoint's rest, `bytes`, as its `{:#?}`.
 #[cfg(test)]
-pub(crate) fn rest_written(version: u32, bytes: &[u8]) -> Result<String, Error> {
-    use bincode::Options as _;
-    let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-    crate::layout::read_versioned_with(bytes, |found, payload| {
-        ensure!(found == version, "expected version {version}, found {found}");
-        match version {
-            18 => Ok(format!("{:#?}", options.deserialize::<v18::Rest>(payload)?)),
-            19 | 20 | 21 => Ok(format!("{:#?}", options.deserialize::<Rest>(payload)?)),
-            _ => bail!("no local checkpoint rest decoder for version {version}"),
-        }
-    })
+pub(crate) fn rest_said(bytes: &[u8]) -> Result<String, Error> {
+    crate::layout::read_versioned::<Rest>(bytes).map(|rest| format!("{rest:#?}"))
 }
 
-/// cladefs: a local checkpoint's rest, `bytes`, read by this build's current reader.
+/// cladefs: the layout of a local checkpoint's rest's types.
 #[cfg(test)]
-pub(crate) fn rest_read(bytes: &[u8]) -> Result<(), Error> {
-    decode_rest(bytes).map(drop)
-}
-
-/// cladefs: the layout of a local checkpoint's rest's types for `version`.
-#[cfg(test)]
-pub(crate) fn rest_fingerprint(version: u32) -> Option<String> {
-    match version {
-        18 => Some(<v18::Rest as TypeFingerprint>::fingerprint()),
-        19 | 20 | 21 => Some(<Rest as TypeFingerprint>::fingerprint()),
-        _ => None,
-    }
+pub(crate) fn rest_fingerprint() -> String {
+    <Rest as TypeFingerprint>::fingerprint()
 }
 
 /// An ephemeral cell's local checkpoint (see the module's docs): its state, as of the last segment
@@ -341,7 +267,7 @@ impl LocalCheckpoint {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn decode(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<Self, Error> {
         let extent_frame::table::Decoded { footer, entries, .. } =
-            extent_frame::table::decode(bytes, keys, bucket_cell::layout::DATA_FOOTER_FORMAT)
+            extent_frame::table::decode(bytes, keys, bucket_cell::layout::FORMAT)
                 .context("decoding an ephemeral cell's local checkpoint")?;
         let Rest {
             parent,
@@ -354,7 +280,7 @@ impl LocalCheckpoint {
             punch,
             through,
             keys,
-        } = decode_rest(&footer.rest)
+        } = crate::layout::read_versioned(&footer.rest)
             .context("decoding an ephemeral cell's local checkpoint state")?;
         let own = entries
             .into_iter()

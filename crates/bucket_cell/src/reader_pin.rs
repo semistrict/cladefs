@@ -90,19 +90,13 @@ pub struct ReaderPin {
 #[cfg(feature = "full")]
 impl ReaderPin {
     /// Creates a disjoint expiring GC pin keeping `cell`'s state at `at` alive in `bucket`.
-    ///
-    /// Fails with [`Error::Gates`] (`BelowWriteFloor`) if `cell`'s bucket is below
-    /// [`formats::gates::OLDEST_WRITABLE_STORAGE`], so older collectors never encounter un-reapable
-    /// pins.
     pub async fn acquire(bucket: &impl Bucket, cell: CellId, at: u64) -> Result<Self, Error> {
-        let storage = bucket.ratchet().storage();
-        let format = layout::format_for_storage(storage)?;
         for _ in 0..4 {
             #[cfg(feature = "full")]
             crate::buggify::maybe_yield("reader_pin::acquire").await;
             let run = bucket.random_u64();
             let key = layout::reader_pin(cell, at, run);
-            let bytes = layout::encode(&Reference::of_format(run, format));
+            let bytes = layout::encode(&Reference::of(run));
             if let Created::Created(version) = bucket::create(bucket, &key, bytes.clone()).await? {
                 #[cfg(feature = "full")]
                 crate::buggify::probe("reader_pin_acquired");

@@ -72,10 +72,7 @@ cladefs_rust_test(
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     crate = ":extent_frame",
     crate_features = ["crypto"],
-    data = [
-        "//:Cargo.lock",
-        "//formats:all",
-    ],
+    data = ["//:Cargo.lock"],
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
@@ -86,7 +83,6 @@ cladefs_rust_fuzz_test(
     srcs = ["tests/fuzz_extent_frame.rs"],
     aliases = aliases(normal = True, normal_dev = True),
     args = ["--test-threads=1"],
-    data = ["//formats:all"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     deps = [
         ":extent_frame",

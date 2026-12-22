@@ -18,7 +18,6 @@ pub struct Member {
     pub source: Held,
     pub holder: u64,
     pub token: u64,
-    pub wal: Option<[u8; 16]>,
 }
 
 /// Reserve before cutover. The caller owns the source writers exclusively
@@ -36,31 +35,15 @@ pub async fn prepare(
     }
     let roster: Vec<_> = members.iter().map(|m| (m.cell.id, m.source.head.swaps)).collect();
     let mut plans = Vec::with_capacity(members.len());
-    // Preflight every home bucket. A mixed-ratchet group must change nothing.
+    // Preflight every member. A refused group must change nothing.
     for member in members {
         let head = &member.source.head;
         if member.cell.tenant != first.cell.tenant || head.transfer.is_some() {
             return Err(Error::Stale);
         }
-        let storage = bucket.ratchet().storage();
-        layout::format_for_storage(storage)?;
-        let needed = if head.wal_peer.is_some()
-            || (head.level == Some(layout::Fsync::Wal)
-                && head.wal.is_none()
-                && member.wal.is_none())
-        {
-            layout::STORAGE_PEER_WAL
-        } else if head.ephemeral_owner.is_some() || head.promoting.is_some() {
-            layout::STORAGE_EPHEMERAL_HEAD
-        } else {
-            layout::STORAGE_TRANSFER
-        };
-        if storage < needed {
-            return Err(Error::FormatGated { family: "storage", needed, gated: storage });
-        }
-        let plan = Transfer::new(group, roster.clone(), member.holder, member.token, member.wal);
+        let plan = Transfer::new(group, roster.clone(), member.holder, member.token);
         let next = Head { transfer: Some(plan), ..head.clone() };
-        Record::of(&next).encode_for_storage(storage)?;
+        Record::of(&next).encode()?;
         plans.push(next);
     }
     let mut reserved = Vec::with_capacity(members.len());
@@ -146,7 +129,7 @@ pub async fn recover(
 
 /// Atomically decides and settles a single-member handover in one `<C>head` CAS:
 /// - On `Decision::Accept`, moves `ephemeral_owner` or `promoting` to `target_incarnation` (or
-///   advances persistent `(epoch, holder, token, wal)`) and clears `transfer = None`.
+///   advances persistent `(epoch, holder, token)`) and clears `transfer = None`.
 /// - On `Decision::Abort`, clears `transfer = None` while leaving ownership unchanged.
 ///
 /// If a competing CAS already resolved the transfer, re-reads `<C>head` and reports the winning
@@ -226,17 +209,13 @@ async fn settle(
             next.promoting = Some(transfer.target_incarnation());
             next.token = 0;
         } else {
-            let (holder, token, wal) = transfer.target();
+            let (holder, token) = transfer.target();
             next.epoch = next.epoch.checked_add(1).ok_or(Error::Stale)?;
             next.holder = holder;
             next.token = token;
-            next.wal = wal;
             // Preserve `next.wal_peer` across handover Accept (review #1540 #6492) so the backup
             // peer continues protecting un-uploaded commits until the destination uploads and
             // clears `wal_peer` (`upload_before_clear`).
-            if next.state.is_some() {
-                next.legacy = None;
-            }
         }
     }
     write_record(bucket, cell, &old.read(), next, true).await.map_err(swap_error)?;
@@ -254,13 +233,8 @@ mod tests {
         for decision in [Decision::Abort, Decision::Accept] {
             for prefix in 0..=2 {
                 let store = Arc::new(object_store::memory::InMemory::new());
-                let open = || {
-                    ObjectBucket::new(store.clone(), "")
-                        .with_ratchet(Arc::new(formats::Ratchet::current()))
-                };
+                let open = || ObjectBucket::new(store.clone(), "");
                 let bucket = open();
-                let source_wal = layout::new_wal_uuid_v7();
-                let target_wal = layout::new_wal_uuid_v7();
                 let mut members = Vec::new();
                 for (n, kind) in [(1, Kind::Disk), (2, Kind::Memory), (3, Kind::Sqlite)] {
                     let cell = layout::test_cell(n);
@@ -279,23 +253,22 @@ mod tests {
                             } else {
                                 layout::Fsync::Ordered
                             }),
-                            wal: durable.then_some(source_wal),
+                            peer_wal_enabled: durable,
                             ..Taking::default()
                         },
                     )
                     .await
                     .unwrap();
                     if durable {
-                        let attached = Head { wal: Some(source_wal), ..source.head.clone() };
+                        let peer = layout::WalPeer {
+                            epoch: source.head.epoch,
+                            incarnation: layout::new_wal_uuid_v7(),
+                            addr: "127.0.0.1:7070".into(),
+                        };
+                        let attached = Head { wal_peer: Some(peer), ..source.head.clone() };
                         source = swap(&bucket, cell, &source, attached).await.unwrap();
                     }
-                    members.push(Member {
-                        cell,
-                        source,
-                        holder: 100 + n,
-                        token: 21,
-                        wal: durable.then_some(target_wal),
-                    });
+                    members.push(Member { cell, source, holder: 100 + n, token: 21 });
                 }
                 let group = [7; 16];
                 let first = members[0].cell;
@@ -350,23 +323,15 @@ mod tests {
                     assert!(now.transfer.is_none());
                     let old = member.source.head;
                     let expected = match decision {
-                        Decision::Accept => {
-                            (old.epoch + 1, member.holder, member.token, member.wal)
-                        }
-                        Decision::Abort => (old.epoch, old.holder, old.token, old.wal),
+                        Decision::Accept => (old.epoch + 1, member.holder, member.token),
+                        Decision::Abort => (old.epoch, old.holder, old.token),
                     };
-                    assert_eq!((now.epoch, now.holder, now.token, now.wal), expected);
+                    assert_eq!((now.epoch, now.holder, now.token), expected);
+                    // Its backup peer kept, till the destination uploads what it holds.
+                    assert_eq!(now.wal_peer, old.wal_peer);
                     if decision == Decision::Accept {
                         assert!(matches!(
-                            check_takeable_for(
-                                member.cell,
-                                &now,
-                                old.token,
-                                None,
-                                false,
-                                old.wal,
-                                true
-                            ),
+                            check_takeable(member.cell, &now, old.token, None, false),
                             Err(Error::Stale)
                         ));
                     }
@@ -380,8 +345,7 @@ mod tests {
         for decision in [Decision::Abort, Decision::Accept] {
             for promoting in [false, true] {
                 let store = Arc::new(object_store::memory::InMemory::new());
-                let bucket = ObjectBucket::new(store, "")
-                    .with_ratchet(Arc::new(formats::Ratchet::current()));
+                let bucket = ObjectBucket::new(store, "");
                 let cell = layout::test_cell(9);
                 crate::lifecycle::create_ephemeral(&bucket, cell, 7, Kind::Disk, 101, None)
                     .await
@@ -406,13 +370,9 @@ mod tests {
                 }
                 let source = held(&bucket, cell).await.unwrap();
                 let group = [0xab; 16];
-                prepare(
-                    &bucket,
-                    group,
-                    &[Member { cell, source, holder: 202, token: 0, wal: None }],
-                )
-                .await
-                .unwrap();
+                prepare(&bucket, group, &[Member { cell, source, holder: 202, token: 0 }])
+                    .await
+                    .unwrap();
                 // Cannot promote or delete while handover is pending.
                 assert!(matches!(
                     crate::lifecycle::delete_ephemeral(&bucket, cell, 101, 7).await,
@@ -436,93 +396,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[tokio::test]
-    async fn peer_wal_handover_refuses_stale_storage_11_ratchet_without_corrupting_head() {
-        use formats::gates::{CURRENT_REMOVED_FXFS, Gates};
-
-        let store = Arc::new(object_store::memory::InMemory::new());
-        let v12_bucket = ObjectBucket::new(store.clone(), "")
-            .with_ratchet(Arc::new(formats::Ratchet::current()));
-        let stale_v11_ratchet = Arc::new(
-            formats::Ratchet::from_gates(Gates {
-                storage: layout::STORAGE_EPHEMERAL_HEAD,
-                removed_fxfs: CURRENT_REMOVED_FXFS,
-            })
-            .unwrap(),
-        );
-        let stale_v11_bucket = ObjectBucket::new(store.clone(), "").with_ratchet(stale_v11_ratchet);
-
-        let cell = layout::test_cell(44);
-        crate::lifecycle::create(&v12_bucket, cell, 10).await.unwrap();
-        let found = read(&v12_bucket, cell).await.unwrap();
-        let source = take(
-            &v12_bucket,
-            cell,
-            found,
-            &Taking {
-                holder: 10,
-                token: 1,
-                kind: Some(Kind::Disk),
-                level: Some(layout::Fsync::Wal),
-                peer_wal_enabled: true,
-                ..Taking::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(source.head.level, Some(layout::Fsync::Wal));
-        assert!(source.head.wal.is_none());
-        assert!(source.head.wal_peer.is_none());
-
-        let group = [0x44; 16];
-        // Direct encode_for_storage(11) must refuse rather than emitting a corrupt format-43 head.
-        let plan = Transfer::new(group, vec![(cell.id, source.head.swaps)], 20, 2, None);
-        let candidate = Head { transfer: Some(plan), ..source.head.clone() };
-        assert!(matches!(
-            Record::of(&candidate).encode_for_storage(layout::STORAGE_EPHEMERAL_HEAD),
-            Err(Error::FormatGated {
-                needed: layout::STORAGE_PEER_WAL,
-                gated: layout::STORAGE_EPHEMERAL_HEAD,
-                ..
-            })
-        ));
-
-        // 1. Stale storage=11 host calling `prepare` must fail FormatGated and leave head intact.
-        assert!(matches!(
-            prepare(
-                &stale_v11_bucket,
-                group,
-                &[Member { cell, source: source.clone(), holder: 20, token: 2, wal: None }],
-            )
-            .await,
-            Err(Error::FormatGated {
-                needed: layout::STORAGE_PEER_WAL,
-                gated: layout::STORAGE_EPHEMERAL_HEAD,
-                ..
-            })
-        ));
-        assert!(held(&v12_bucket, cell).await.unwrap().head.transfer.is_none());
-
-        // 2. A storage=12 host prepares the Peer WAL handover; a stale storage=11 host attempting
-        //    `publish` must fail FormatGated instead of downgrading the pending head to format 43.
-        prepare(&v12_bucket, group, &[Member { cell, source, holder: 20, token: 2, wal: None }])
-            .await
-            .unwrap();
-        assert!(matches!(
-            publish(&stale_v11_bucket, cell, group, Decision::Accept).await,
-            Err(Error::FormatGated {
-                needed: layout::STORAGE_PEER_WAL,
-                gated: layout::STORAGE_EPHEMERAL_HEAD,
-                ..
-            })
-        ));
-        // Head remains readable and valid; storage=12 host can still publish and settle cleanly.
-        publish(&v12_bucket, cell, group, Decision::Accept).await.unwrap();
-        assert_eq!(recover(&v12_bucket, cell, group).await.unwrap(), Decision::Accept);
-        let final_head = held(&v12_bucket, cell).await.unwrap().head;
-        assert!(final_head.transfer.is_none());
-        assert_eq!((final_head.holder, final_head.token), (20, 2));
     }
 }

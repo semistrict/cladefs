@@ -4,9 +4,6 @@
 
 //! Tier 2 persistent on-disk format fuzzers and Tier 3A stateful crash-recovery reference-model
 //! fuzzer for `local_cell`:
-//! - POSIX WAL formats (`Superblock`, `SegmentHeader`, `BatchHeader`, `decode_batch_frame`,
-//!   `scan_batch_frame_meta`, `EntryWire`, `WalCommitPayload`) seeded from `formats/local-wal`
-//!   with CRC-repairing fixup.
 //! - Cell directory, WAL start/log, local checkpoint, and framed file formats seeded from
 //!   `formats/cell-directory`, `formats/cell-records`, and `formats/extent-frame`, with
 //!   hash/CRC-repairing fixup.
@@ -22,29 +19,15 @@ use base32_id::Padded;
 use bucket_cell::layout::{CellId, NewVersion, test_cell};
 use extent_device::{ExtentId, SealedExtent};
 use extent_frame::NoKeys;
-use extent_keys::{KeyId, MAC_LEN, SALT_LEN, Salt, Secret};
+use extent_keys::{MAC_LEN, SALT_LEN};
 use fuzz_engine::mutator::Rng;
 use fuzz_engine::{FuzzConfig, InputCursor};
-use local_cell::posix_wal::format::{
-    BATCH_HEADER_LEN, BATCH_MAGIC, BatchHeader, ChunkKind, EntryWire, MIN_SEGMENT_BYTES,
-    PredecessorInfo, SECTOR_SIZE, SEGMENT_MAGIC, SUPERBLOCK_MAGIC, SegmentHeader, Superblock,
-    WalCommitPayload, align_up_sector, decode_batch_frame, encode_batch_frame, open_entry_chunk,
-    parse_segment_filename, scan_batch_frame_meta, seal_entry_chunks, seal_reset_entry,
-    seal_stream_entry,
-};
-use local_cell::untrusted::Cursor;
 use local_cell::{
     Description, Dir as _, File as _, LocalCell, LocalCheckpoint, MemDir, NotQuiescent, Options,
 };
 
 #[global_allocator]
 static ALLOCATOR: fuzz_engine::BoundedAlloc = fuzz_engine::BoundedAlloc;
-
-const GOLDEN_UUID: [u8; 16] = [
-    0x01, 0x95, 0xa3, 0xb2, 0xc4, 0xd5, 0x7a, 0xbc, 0x91, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
-];
-const GOLDEN_CELL: CellId = CellId { tenant: 0x2f, id: (3 << 48) | 7 };
-const GOLDEN_DEK: [u8; 32] = [0x42; 32];
 
 // Mirrors `local_cell::layout::SEED` and `local_cell::wal::LOG_HEADER` for hash-aware mutation.
 const RECORD_HASH_SEED: u64 = 0x6678_6461_7832_0001;
@@ -55,192 +38,6 @@ const LOG_RECORDS_OFF: usize = 4096;
 
 fn formats_seed_dir(family: &str) -> PathBuf {
     PathBuf::from("formats").join(family)
-}
-
-/// Repairs CRC32C checksums (and optionally zero padding) on candidate POSIX WAL sectors/frames
-/// ~50% of the time so SanCov+CmpLog explores deep past CRC checks while still fuzzing corrupt
-/// checksums on the other half.
-fn repair_posix_wal_crcs(buf: &mut Vec<u8>, rng: &mut Rng) {
-    if !rng.bool() {
-        return;
-    }
-    if buf.len() == SECTOR_SIZE && buf.starts_with(&SUPERBLOCK_MAGIC) {
-        if rng.bool() {
-            buf[48..].fill(0);
-        }
-        let crc = extent_frame::crc(&buf[0..44]);
-        buf[44..48].copy_from_slice(&crc.to_le_bytes());
-        return;
-    }
-    if buf.len() == SECTOR_SIZE && buf.starts_with(&SEGMENT_MAGIC) {
-        if rng.bool() {
-            buf[76..].fill(0);
-        }
-        let crc = extent_frame::crc(&buf[0..72]);
-        buf[72..76].copy_from_slice(&crc.to_le_bytes());
-        return;
-    }
-    if buf.len() >= BATCH_HEADER_LEN && buf.starts_with(&BATCH_MAGIC) {
-        let payload_len = u32::from_le_bytes(buf[52..56].try_into().expect("4 bytes")) as usize;
-        if let Some(payload_end) = BATCH_HEADER_LEN.checked_add(payload_len)
-            && payload_end <= buf.len()
-        {
-            let payload_crc = extent_frame::crc(&buf[BATCH_HEADER_LEN..payload_end]);
-            buf[56..60].copy_from_slice(&payload_crc.to_le_bytes());
-            if let Ok(aligned) = align_up_sector(payload_end)
-                && aligned <= buf.len()
-                && rng.bool()
-            {
-                buf[payload_end..aligned].fill(0);
-            }
-        }
-        let header_crc = extent_frame::crc(&buf[0..60]);
-        buf[60..64].copy_from_slice(&header_crc.to_le_bytes());
-    }
-}
-
-fn build_posix_wal_seeds() -> Vec<Vec<u8>> {
-    let mut seeds = Vec::new();
-    let sb = Superblock::new(GOLDEN_UUID, MIN_SEGMENT_BYTES).expect("valid superblock");
-    seeds.push(sb.encode().to_vec());
-
-    let seg = SegmentHeader {
-        version: local_cell::posix_wal::FORMAT.current,
-        sector_size: SECTOR_SIZE as u32,
-        wal_id: GOLDEN_UUID,
-        segment_seq: 2,
-        segment_bytes: MIN_SEGMENT_BYTES,
-        predecessor: PredecessorInfo { seq: 1, end_sector: 3, last_crc: 0xdead_beef },
-        flags: 0,
-    };
-    seeds.push(seg.encode().to_vec());
-
-    let dek = Secret::from_bytes(&GOLDEN_DEK);
-    let key_id = KeyId { cell: GOLDEN_CELL.id, generation: 1 };
-    let payloads = [
-        WalCommitPayload::Data {
-            extents: vec![(ExtentId::new(GOLDEN_CELL.id, 1), vec![0xaa; 32])],
-            frees: vec![ExtentId::new(GOLDEN_CELL.id, 0)],
-            root: Some(b"root".to_vec()),
-            capacity: Some(1 << 20),
-            next_sequence: 2,
-        },
-        WalCommitPayload::Version {
-            cut: NewVersion { id: 7, keep_last: Some(2) },
-            capacity: None,
-            next_sequence: 3,
-        },
-        WalCommitPayload::ExtentSlice {
-            extent: ExtentId::new(GOLDEN_CELL.id, 4),
-            offset: 0,
-            data: vec![0xbb; 16],
-        },
-        WalCommitPayload::CommitTail {
-            frees: vec![],
-            root: Some(b"tail".to_vec()),
-            capacity: Some(2 << 20),
-            next_sequence: 5,
-        },
-        WalCommitPayload::FreeSlice { frees: vec![ExtentId::new(GOLDEN_CELL.id, 1)] },
-    ];
-    for payload in &payloads {
-        if let Ok(encoded) = payload.encode() {
-            seeds.push(encoded);
-        }
-    }
-
-    let data_bytes = payloads[0].encode().expect("encodes");
-    let entries = seal_entry_chunks(
-        GOLDEN_UUID,
-        GOLDEN_CELL,
-        1,
-        1,
-        (&dek, key_id),
-        Salt([0x11; SALT_LEN]),
-        &data_bytes,
-        4096,
-    )
-    .expect("seals");
-    let mut entry_wire = Vec::new();
-    entries[0].encode_into(&mut entry_wire).expect("encodes entry");
-    seeds.push(entry_wire);
-    let (batch, _) = encode_batch_frame(GOLDEN_UUID, 1, 1, &entries).expect("encodes batch");
-    seeds.push(batch);
-
-    let reset = seal_reset_entry(GOLDEN_UUID, GOLDEN_CELL, 2, 1, (&dek, key_id), Salt([0x22; 32]))
-        .expect("seals reset");
-    let (reset_batch, _) = encode_batch_frame(GOLDEN_UUID, 1, 2, &[reset]).expect("encodes reset");
-    seeds.push(reset_batch);
-
-    let stream = seal_stream_entry(
-        GOLDEN_UUID,
-        GOLDEN_CELL,
-        2,
-        2,
-        (&dek, key_id),
-        Salt([0x33; 32]),
-        ChunkKind::StreamPart,
-        0,
-        &payloads[2].encode().expect("encodes slice"),
-        4096,
-    )
-    .expect("seals stream");
-    let (stream_batch, _) =
-        encode_batch_frame(GOLDEN_UUID, 1, 3, &[stream]).expect("encodes stream");
-    seeds.push(stream_batch);
-    seeds
-}
-
-#[test]
-fn fuzz_posix_wal_formats() {
-    let dek = Secret::from_bytes(&GOLDEN_DEK);
-    let cfg = FuzzConfig::new("local_cell_posix_wal")
-        .max_len(16 * 1024)
-        .seed_dir(formats_seed_dir("local-wal"))
-        .seeds(build_posix_wal_seeds())
-        .dictionary([
-            SUPERBLOCK_MAGIC.to_vec(),
-            SEGMENT_MAGIC.to_vec(),
-            BATCH_MAGIC.to_vec(),
-            GOLDEN_UUID.to_vec(),
-            1u32.to_le_bytes().to_vec(),
-            (SECTOR_SIZE as u32).to_le_bytes().to_vec(),
-        ]);
-
-    let stats = fuzz_engine::run_with_fixup(
-        cfg,
-        |input| {
-            let _ = Superblock::decode(input);
-            let _ = SegmentHeader::decode(input);
-            let _ = BatchHeader::decode(input);
-
-            if let Ok((header, entries, consumed)) = decode_batch_frame(input) {
-                assert!(consumed <= input.len());
-                for entry in &entries {
-                    if let Ok(plain) = open_entry_chunk(header.wal_id, entry, &dek) {
-                        let _ = WalCommitPayload::decode(&plain);
-                    }
-                }
-            }
-            let _ = scan_batch_frame_meta(input);
-
-            let mut cur = Cursor::new(input);
-            if let Ok(entry) = EntryWire::decode_from(&mut cur) {
-                let _ = open_entry_chunk(GOLDEN_UUID, &entry, &dek);
-            }
-            let mut cur_meta = Cursor::new(input);
-            let _ = EntryWire::decode_meta_from(&mut cur_meta, 0);
-
-            let _ = WalCommitPayload::decode(input);
-            if let Ok(s) = std::str::from_utf8(input) {
-                let _ = parse_segment_filename(s);
-            }
-        },
-        repair_posix_wal_crcs,
-    );
-
-    assert!(stats.seeds_loaded >= 10, "expected golden seeds from formats/local-wal");
-    assert!(stats.executions > 0);
 }
 
 fn repair_salted_records(slice: &mut [u8], salt: u64) {
@@ -293,7 +90,7 @@ fn fuzz_cell_directory_and_framed_formats() {
     let valid_store = format!(
         "{}{}\nblock_size 4096\ncell {}/{}\ncapacity 1048576\n",
         local_cell::DESCRIPTION_HEADER,
-        local_cell::FORMAT.current,
+        local_cell::FORMAT.version,
         base32_id::Short(0x2f),
         base32_id::Short(7),
     );

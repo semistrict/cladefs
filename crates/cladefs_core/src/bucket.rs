@@ -277,14 +277,13 @@ fn root_pinned(
 }
 
 /// cladefs: the registry of buckets in the root of the bucket at `url`, if it has one
-/// (`cladefsctl buckets`, TASK-633.9). Uses an admin handle and checks only active gate bounds
-/// so inspecting a bucket below the write floor or with unreadable `storage_versions` keeps
-/// working, while pre-ratchet and `< OLDEST_STORAGE` buckets are still refused.
+/// (`cladefsctl buckets`, TASK-633.9). Uses an admin handle, so that a bucket below the write floor
+/// is inspected too; one ungated, or of a newer build's gates, is refused.
 #[cfg(not(madsim))]
 pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
     let bucket = crate::host_cell::bucket_admin(url).map_err(crate::Error::new)?;
     on_buckets(async {
-        bucket_cell::gates::check_supported(&*bucket).await?;
+        bucket_cell::gates::metadata(&*bucket).await?;
         bucket_cell::identity::registry(&*bucket).await
     })
 }
@@ -310,16 +309,12 @@ pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), cra
 
 /// cladefs: the metadata of the bucket at `url`, its storage-version ratchet's gates and the
 /// storage versions it holds objects of, if any (`cladefsctl formats`, doc-28, board 17383).
-/// Uses an admin handle and checks only active gate bounds so operators can inspect buckets
-/// refused for being below the write floor or holding unreadable `storage_versions`, while
-/// pre-ratchet and `< OLDEST_STORAGE` buckets are still refused.
+/// Uses an admin handle, so that a bucket below the write floor is inspected too; one ungated, or
+/// of a newer build's gates, is refused.
 #[cfg(not(madsim))]
 pub fn bucket_formats(url: &str) -> Result<Option<bucket_cell::gates::Metadata>, crate::Error> {
     let bucket = crate::host_cell::bucket_admin(url).map_err(crate::Error::new)?;
-    on_buckets(async {
-        bucket_cell::gates::check_supported(&*bucket).await?;
-        bucket_cell::gates::metadata(&*bucket).await
-    })
+    on_buckets(bucket_cell::gates::metadata(&*bucket))
 }
 
 /// cladefs: monotonically advances the storage-version ratchet gates in the bucket at `url`
@@ -328,11 +323,10 @@ pub fn bucket_formats(url: &str) -> Result<Option<bucket_cell::gates::Metadata>,
 #[cfg(not(madsim))]
 pub fn ratchet_bucket(
     url: &str,
-    storage: Option<u32>,
-    removed_fxfs: Option<u32>,
+    storage: u32,
 ) -> Result<(formats::Gates, bool), crate::Error> {
     let bucket = crate::host_cell::bucket_admin(url).map_err(crate::Error::new)?;
-    let ratcheted = on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, removed_fxfs))?;
+    let ratcheted = on_buckets(bucket_cell::gates::ratchet(&*bucket, storage))?;
     let gates = ratcheted.to;
     // Advance this process's cached ratchet for `url` immediately too (review 288 finding 1653).
     crate::host_cell::advance_cached_ratchet_on(crate::Host::process(), url, gates)
@@ -391,7 +385,7 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
             formats::GateError::UnsupportedHeader(_)
             | formats::GateError::IncompatibleGate { .. }
             | formats::GateError::BelowWriteFloor { .. }
-            | formats::GateError::UnreadableStorageVersions { .. }
+            | formats::GateError::Ungated
             | formats::GateError::BeyondBuild { .. } => Errno::ENOTSUP,
             formats::GateError::CannotDowngrade { .. }
             | formats::GateError::Corrupt(_)
@@ -1209,7 +1203,7 @@ async fn publish_peers_on(
     bucket_cell::gates::check_writable_or_reread(bucket).await?;
     let number = bucket_cell::events::bucket_number(bucket).await?;
     // Write the bucket's gates first before any other object (board 16149): `events` alone in a
-    // new bucket, set up before its first daemon, would make the bucket look pre-ratchet and be
+    // new bucket, set up before its first daemon, would make the bucket look ungated and be
     // refused by that daemon.
     bucket_cell::gates::ensure_formatted(bucket).await?;
     let log = bucket_cell::events::publish(

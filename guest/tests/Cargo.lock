@@ -1433,7 +1433,6 @@ dependencies = [
  "async-trait",
  "bitflags 2.13.2",
  "event-listener",
- "formats",
  "futures",
  "rand 0.10.3",
  "serde",
@@ -1589,17 +1588,7 @@ dependencies = [
 name = "formats"
 version = "0.1.0"
 dependencies = [
- "formats_macros",
  "thiserror",
-]
-
-[[package]]
-name = "formats_macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -2368,7 +2357,6 @@ dependencies = [
  "rand 0.10.3",
  "rapidhash",
  "serde",
- "serde_json",
  "thiserror",
 ]
 

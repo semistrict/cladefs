@@ -159,7 +159,7 @@ pub async fn create_taken(
     head::birth(bucket, cell, head).await.map_err(|unwritten| match unwritten {
         head::Unwritten::Changed => Error::IdTaken(cell),
         head::Unwritten::Refused(refused) => refused.into(),
-        head::Unwritten::FormatGated(err) => err,
+        head::Unwritten::Invalid(err) => err,
     })
 }
 
@@ -175,8 +175,7 @@ async fn refer(
     owner: u64,
 ) -> Result<(), Error> {
     let key = layout::reference(origin.parent, origin.at, child);
-    let format = layout::format_for_storage(bucket.ratchet().storage())?;
-    let bytes = layout::encode(&layout::Reference::of_format(owner, format));
+    let bytes = layout::encode(&layout::Reference::of(owner));
     bucket::create(bucket, &key, bytes).await?;
     Ok(())
 }
@@ -188,13 +187,11 @@ async fn refer(
 /// deleted alone.
 pub(crate) async fn retire(bucket: &impl Bucket, keys: &[&str]) -> Result<(), Error> {
     if rules().retirements_marked {
-        let format = layout::format_for_storage(bucket.ratchet().storage())?;
         let marks: Vec<String> = keys.iter().filter_map(|key| layout::retired_of(key)).collect();
         // The creates' futures made first, as `bucket::delete_all`'s batches are: a stream mapping
         // them in holds the closure in its type, which a future awaiting this one is then not seen
         // to be `Send` with.
-        let marking: Vec<_> =
-            marks.iter().map(|mark| mark_retired_as(bucket, mark, format)).collect();
+        let marking: Vec<_> = marks.iter().map(|mark| mark_retired(bucket, mark)).collect();
         let marked: Vec<Result<(), bucket::Refused>> =
             futures::stream::iter(marking).buffer_unordered(MARKS_AT_ONCE).collect().await;
         marked.into_iter().collect::<Result<(), _>>()?;
@@ -206,14 +203,9 @@ pub(crate) async fn retire(bucket: &impl Bucket, keys: &[&str]) -> Result<(), Er
 /// How many references' marks [`retire`] writes at once.
 const MARKS_AT_ONCE: usize = 16;
 
-/// Writes the mark `key` ([`layout::retired`]) encoded at `format`: there already, it stands, its
-/// bytes everyone's.
-async fn mark_retired_as(
-    bucket: &impl Bucket,
-    key: &str,
-    format: u32,
-) -> Result<(), bucket::Refused> {
-    bucket::create(bucket, key, layout::encode(&layout::Retired::of_format(format))).await.map(drop)
+/// Writes the mark `key` ([`layout::retired`]): there already, it stands, its bytes everyone's.
+async fn mark_retired(bucket: &impl Bucket, key: &str) -> Result<(), bucket::Refused> {
+    bucket::create(bucket, key, layout::encode(&layout::Retired::NOW)).await.map(drop)
 }
 
 /// [`retire`]s the reference at `key` alone, a request a step, with no stream of batches, so that a
@@ -223,17 +215,15 @@ async fn retire_one(bucket: &impl Bucket, key: &str) -> Result<(), Error> {
     if rules().retirements_marked
         && let Some(mark) = layout::retired_of(key)
     {
-        let format = layout::format_for_storage(bucket.ratchet().storage())?;
-        mark_retired_as(bucket, &mark, format).await?;
+        mark_retired(bucket, &mark).await?;
     }
     bucket::delete(bucket, key).await?;
     Ok(())
 }
 
 /// cladefs: whether the host of incarnation `incarnation` was decommissioned, as the bucket of
-/// `parent`, where its ephemeral cells forked from `parent` have their references, says: its
-/// tombstone there ([`layout::decommissioned`], board 8519). Its decommissioning writes one in
-/// every bucket before it retires anything, and buckets added later copy the root's tombstones
+/// `parent` says: its tombstone there ([`layout::decommissioned`], board 8519). Its decommissioning writes one in
+/// every bucket, and buckets added later copy the root's tombstones
 /// before their identity is written (board 9966, hotbed question 543).
 pub async fn decommissioned(
     bucket: &impl Bucket,
@@ -264,17 +254,6 @@ mod full_ops {
         Ok(())
     }
 
-    /// cladefs: a fork of the version `version` of the cell `origin` names, at the segment it names, to
-    /// `child`, an ephemeral cell kept on the host of incarnation `incarnation` alone (doc-25,
-    /// TASK-698.3; spec_models::ephemeral): its reference's index entry, then its reference, written before
-    /// the cell's head is read (`forksReferFirst`), which must name the version there
-    /// ([`Error::Deleted`] otherwise), shared if `child` is another tenant's ([`Error::NotShared`]);
-    /// refused, or the head not to be read, its reference goes again. Then the cell's checkpoint at the
-    /// version's segment, made if none is there, sealed under `keys`, as a fork into another cell's is
-    /// (`recovery::checkpoint_at`): the child's openings recover its parent's state from there, one
-    /// decoded state for all of them (TASK-698.8), not from an earlier one, replaying the segments
-    /// between each time. No head of the child's: its host keeps its state. A host crashing part way
-    /// leaves the reference, which it retires starting again, or its decommissioning does.
     /// Caller hint for [`recovery::checkpoint_at_with`] during version forks (board 15702).
     #[derive(Clone, Copy)]
     pub enum CheckpointHint<'a> {
@@ -309,8 +288,7 @@ mod full_ops {
     }
 
     /// Creates a standalone ephemeral cell `<child>head` (`PutMode::Create`, `Made::Root`,
-    /// `ephemeral_owner: Some(incarnation)`, `end: 0`), gated on `storage >= 11`
-    /// (`STORAGE_EPHEMERAL_HEAD`), with a Dekker barrier against `decommission`.
+    /// `ephemeral_owner: Some(incarnation)`, `end: 0`), with a Dekker barrier against `decommission`.
     /// When `given` is supplied, embeds the cell's wrapped KEK and initial DEK(s) in `<child>head`
     /// so bucket encryption audits and subsequent operations see the tenant's keys from birth
     /// (board 19189).
@@ -327,15 +305,6 @@ mod full_ops {
                 "cell {child}: ephemeral_owner incarnation must be non-zero"
             )));
         }
-        let storage = bucket.ratchet().storage();
-        layout::format_for_storage(storage)?;
-        if storage < layout::STORAGE_EPHEMERAL_HEAD {
-            return Err(Error::FormatGated {
-                family: "storage",
-                needed: layout::STORAGE_EPHEMERAL_HEAD,
-                gated: storage,
-            });
-        }
         if decommissioned(bucket, incarnation, child).await? {
             return Err(Error::Decommissioned(incarnation));
         }
@@ -349,7 +318,7 @@ mod full_ops {
         let held = head::birth(bucket, child, head).await.map_err(|unwritten| match unwritten {
             head::Unwritten::Changed => Error::IdTaken(child),
             head::Unwritten::Refused(refused) => refused.into(),
-            head::Unwritten::FormatGated(err) => err,
+            head::Unwritten::Invalid(err) => err,
         })?;
         if decommissioned(bucket, incarnation, child).await? {
             if let Err(err) = delete_ephemeral(bucket, child, incarnation, owner).await {
@@ -382,8 +351,7 @@ mod full_ops {
         .await
     }
 
-    /// Forks version `version` of `origin` into an ephemeral child cell owned by `incarnation`
-    /// (`storage` v11 / `bucket layout` v43):
+    /// Forks version `version` of `origin` into an ephemeral child cell owned by `incarnation`:
     /// 1. Create `<child>head` with `Made::Forking`, `ephemeral_owner: Some(incarnation)`, and
     ///    the child's wrapped KEK, DEK, and inherited parent DEKs from `inheriting` when supplied
     ///    (board 19189).
@@ -408,15 +376,6 @@ mod full_ops {
             return Err(Error::Corrupt(format!(
                 "cell {child}: ephemeral_owner incarnation must be non-zero"
             )));
-        }
-        check_child_writable(bucket, child, Some(origin)).await?;
-        let storage = bucket.ratchet().storage();
-        if storage < layout::STORAGE_EPHEMERAL_HEAD {
-            return Err(Error::FormatGated {
-                family: "storage",
-                needed: layout::STORAGE_EPHEMERAL_HEAD,
-                gated: storage,
-            });
         }
         if incarnation_decommissioned(bucket, incarnation, child, Some(origin)).await? {
             return Err(Error::Decommissioned(incarnation));
@@ -538,7 +497,6 @@ mod full_ops {
             }
             return Err(error);
         }
-        let origin_paths = parent_head.as_ref().map(|head| head.paths);
         if !making {
             return left.head()?.ok_or(Error::NoCell);
         }
@@ -548,7 +506,7 @@ mod full_ops {
             Some(found @ Head { made: Made::Forking { origin, .. }, .. })
                 if found.ephemeral_owner == Some(incarnation) =>
             {
-                let clone = Head { made: Made::Clone(origin), origin_paths, ..found };
+                let clone = Head { made: Made::Clone(origin), ..found };
                 Ok(Step::Write(clone, ()))
             }
             Some(found) if found.ephemeral_owner == Some(incarnation) => Ok(Step::Stop(())),
@@ -569,7 +527,7 @@ mod full_ops {
     }
 
     /// cladefs: outcome of preparing an ephemeral cell's bucket [`Head`] for promotion
-    /// ([`promote_ephemeral`], storage v11).
+    /// ([`promote_ephemeral`]).
     #[derive(Clone, Debug)]
     pub enum Promoted {
         /// The cell's taking record carries `promoting: Some(incarnation)` at `end == 0`; a
@@ -578,17 +536,6 @@ mod full_ops {
         /// A prior promotion attempt already completed cutover past `end == 0`; the caller only
         /// needs to finish flipping the local cell directory.
         AlreadyUploaded(Head),
-    }
-
-    /// Refuses the making of `child` in the bucket before anything of it is written there or on
-    /// its host, if the bucket is below this build's write floor ([`layout::format_for_storage`]).
-    pub async fn check_child_writable(
-        bucket: &impl Bucket,
-        _child: CellId,
-        _origin: Option<Origin>,
-    ) -> Result<(), Error> {
-        layout::format_for_storage(bucket.ratchet().storage())?;
-        Ok(())
     }
 
     /// Transitions an ephemeral cell's `<child>head` in ONE CAS from
@@ -610,26 +557,15 @@ mod full_ops {
                 "cell {child}: promote_ephemeral incarnation must be non-zero"
             )));
         }
-        let storage = bucket.ratchet().storage();
-        layout::format_for_storage(storage)?;
-        if storage < layout::STORAGE_EPHEMERAL_HEAD {
-            return Err(Error::FormatGated {
-                family: "storage",
-                needed: layout::STORAGE_EPHEMERAL_HEAD,
-                gated: storage,
-            });
-        }
         if incarnation_decommissioned(bucket, incarnation, child, origin).await? {
             return Err(Error::Decommissioned(incarnation));
         }
-        let mut fallback_origin_paths = None;
         if let Some(origin) = origin
             && let Some(parent) = head::get(bucket, origin.parent).await?
         {
             if parent.shredded {
                 return Err(crate::keys::shredded(origin.parent));
             }
-            fallback_origin_paths = Some(parent.paths);
         }
         let promoted = change(bucket, child, Start::Read, |found| match found {
             None => Err(Error::NoCell),
@@ -667,9 +603,6 @@ mod full_ops {
                 if found.inherited.is_empty() {
                     found.inherited = keys.inherited.clone();
                 }
-                if found.origin_paths.is_none() {
-                    found.origin_paths = fallback_origin_paths;
-                }
                 Ok(Step::Write(found.clone(), Promoted::Ready(found)))
             }
             Some(_) => Err(Error::Stale),
@@ -697,15 +630,6 @@ mod full_ops {
                 "cell {child}: delete_ephemeral incarnation must be non-zero"
             )));
         }
-        let storage = bucket.ratchet().storage();
-        layout::format_for_storage(storage)?;
-        if storage < layout::STORAGE_EPHEMERAL_HEAD {
-            return Err(Error::FormatGated {
-                family: "storage",
-                needed: layout::STORAGE_EPHEMERAL_HEAD,
-                gated: storage,
-            });
-        }
         let deleted = change(bucket, child, Start::Read, |found| match found {
             None => Ok(Step::Stop(false)),
             Some(found) if found.deleted() => Ok(Step::Stop(true)),
@@ -725,128 +649,48 @@ mod full_ops {
         Ok(deleted)
     }
 
-    /// Legacy ephemeral reference deletion retained while `cladefsd/src/versions.rs` (Delegate 2)
-    /// still retires reader references.
-    pub async fn unrefer_ephemeral(
-        bucket: &impl Bucket,
-        origin: Origin,
-        incarnation: u64,
-        child: CellId,
-    ) -> Result<(), bucket::Refused> {
-        let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
-        bucket::delete(bucket, &reference).await?;
-        let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
-        bucket::delete(bucket, &index).await
-    }
-
-    /// cladefs: the numbers of the buckets an ephemeral cell's reference may be in: this bucket's
-    /// own identity number (if formatted) and [`crate::identity::NAMED`].
+    /// cladefs: the numbers of the buckets whose tombstones tell of an ephemeral cell's host
+    /// ([`layout::ephemeral_bucket`]): this bucket's own identity number (if formatted) and
+    /// [`crate::identity::NAMED`].
     pub async fn ephemeral_buckets(bucket: &impl Bucket) -> Result<BTreeSet<u16>, Error> {
         let mut numbers = BTreeSet::from([crate::identity::NAMED]);
         numbers.extend(crate::identity::get(bucket).await?.map(|identity| identity.number));
         Ok(numbers)
     }
 
-    /// cladefs: the references of the ephemeral cells of the host of incarnation `incarnation`, by
-    /// their index in each of the buckets numbered `buckets` (doc-25, board 8517): each child, with
-    /// its origin. One listing a bucket.
-    /// cladefs: refused, [`bucket::Refused`] (board 5861).
-    pub async fn ephemeral_references(
+    /// cladefs: every incarnation of a host decommissioned in the buckets numbered `buckets`, by
+    /// their tombstones ([`layout::decommissioned`], board 8521). One listing a bucket.
+    pub async fn decommissioned_hosts(
         bucket: &impl Bucket,
         buckets: &BTreeSet<u16>,
-        incarnation: u64,
-    ) -> Result<Vec<(Origin, CellId)>, bucket::Refused> {
-        let mut references = Vec::new();
+    ) -> Result<BTreeSet<u64>, bucket::Refused> {
+        let mut hosts = BTreeSet::new();
         for &number in buckets {
-            let listed =
-                bucket::list(bucket, &layout::ephemeral_indexes(number, incarnation)).await?;
-            references.extend(
+            let listed = bucket::list(bucket, &layout::ephemeral_hosts(number)).await?;
+            hosts.extend(
                 (listed.iter())
-                    .filter_map(|meta| layout::ephemeral_indexed(&meta.key))
-                    .filter(|&(of, ..)| of == incarnation)
-                    .map(|(_, parent, at, child)| (Origin { parent, at, epoch: 0 }, child)),
+                    .filter_map(|meta| layout::decommissioned_of(&meta.key))
+                    .map(|(_, incarnation)| incarnation),
             );
-        }
-        Ok(references)
-    }
-
-    /// cladefs: what the buckets numbered `buckets` hold of a host's ephemeral cells (board 8521).
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct EphemeralHost {
-        /// How many references of its ephemeral cells their index names.
-        pub references: usize,
-        /// Whether it was decommissioned, as any of those buckets' tombstones says.
-        pub decommissioned: bool,
-    }
-
-    /// cladefs: every incarnation of a host whose ephemeral cells have references in the buckets
-    /// numbered `buckets`, or that was decommissioned there, by their index and tombstones (board
-    /// 8521): for its operator, without the host's disk or log, to find the incarnation of a host lost
-    /// and decommission it. One listing a bucket.
-    pub async fn ephemeral_hosts(
-        bucket: &impl Bucket,
-        buckets: &BTreeSet<u16>,
-    ) -> Result<std::collections::BTreeMap<u64, EphemeralHost>, bucket::Refused> {
-        let mut hosts = std::collections::BTreeMap::<u64, EphemeralHost>::new();
-        for &number in buckets {
-            for meta in bucket::list(bucket, &layout::ephemeral_hosts(number)).await? {
-                if let Some((incarnation, ..)) = layout::ephemeral_indexed(&meta.key) {
-                    hosts.entry(incarnation).or_default().references += 1;
-                } else if let Some((_, incarnation)) = layout::decommissioned_of(&meta.key) {
-                    hosts.entry(incarnation).or_default().decommissioned = true;
-                }
-            }
         }
         Ok(hosts)
     }
 
-    /// cladefs: what a call of [`decommission`] did, and left.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct Decommissioned {
-        /// The references it retired, each with its index entry.
-        pub retired: usize,
-        /// The references it found and left, past the most it was asked to retire: a call again
-        /// retires them.
-        pub left: usize,
-    }
-
     /// cladefs: decommissions the host of incarnation `incarnation`, gone for good, its disk lost
     /// (doc-25, TASK-698.3; spec_models::ephemeral), in `buckets` ([`ephemeral_buckets`], board
-    /// 8517): its tombstone written first ([`layout::decommissioned`], board 8519), so that no
-    /// host of it refers to anything there from then on; then the references of its ephemeral
-    /// cells, `most` of them at most, deleted in batches ([`bucket::delete_all`], board 8523),
-    /// then their index entries.
+    /// 8517): its tombstone written in each ([`layout::decommissioned`], board 8519), so that no
+    /// host of it makes a cell there from then on, and the collector ends the heads of its
+    /// ephemeral cells and unfinished promotions (board 15005).
     pub async fn decommission(
         bucket: &impl Bucket,
         buckets: &BTreeSet<u16>,
         incarnation: u64,
-        most: usize,
-    ) -> Result<Decommissioned, Error> {
+    ) -> Result<(), Error> {
         for &number in buckets {
             bucket::create(bucket, &layout::decommissioned(number, incarnation), Vec::new())
                 .await?;
         }
-        let references = ephemeral_references(bucket, buckets, incarnation).await?;
-        let (retiring, left) = references.split_at(most.min(references.len()));
-        // Stranded unpromoted promotion heads (`head.promoting == Some(incarnation)`) are reaped
-        // directly by the collector once the tombstone above is written (board 15005, review 236
-        // findings 1217-1219), so `decommission` needs no per-cell head GETs and works for forks
-        // (even if parent GC deletes the ephemeral index first) and standalone cells alike.
-        let referred: Vec<String> = (retiring.iter())
-            .map(|(origin, child)| {
-                layout::ephemeral_reference(origin.parent, origin.at, incarnation, *child)
-            })
-            .collect();
-        bucket::delete_all(bucket, &referred.iter().map(String::as_str).collect::<Vec<_>>())
-            .await?;
-        failpoint!("ephemeral::decommission_unreferred");
-        let indexed: Vec<String> = (retiring.iter())
-            .map(|(origin, child)| {
-                layout::ephemeral_index(incarnation, origin.parent, origin.at, *child)
-            })
-            .collect();
-        bucket::delete_all(bucket, &indexed.iter().map(String::as_str).collect::<Vec<_>>()).await?;
-        Ok(Decommissioned { retired: retiring.len(), left: left.len() })
+        Ok(())
     }
 
     /// cladefs: the longest a fork's record is held back by BUGGIFY ([`fork_version_keyed`]): past
@@ -955,8 +799,8 @@ mod full_ops {
                     // an unclaimed head (`epoch == 0`). For a foreign holder (`epoch > 0 &&
                     // !same`), use takeover semantics: advance `epoch` by 1 and rotate `holder`
                     // while leaving `opened` unchanged so both the fenced writer's GET-only
-                    // `acknowledge()` fails with `Fenced` (review 862 finding 5062) AND layout-39
-                    // readers see `mid_take() == true` (`trusted() == false`), never acting on
+                    // `acknowledge()` fails with `Fenced` (review 862 finding 5062) AND readers
+                    // see `mid_take() == true` (`trusted() == false`), never acting on
                     // any late state written by the fenced writer until the next claim opens its
                     // epoch (review 866 finding 5090).
                     let same = expected == Some((found.epoch, found.holder));
@@ -965,8 +809,7 @@ mod full_ops {
                     } else {
                         if found.opened_epoch().is_none() {
                             if record_only {
-                                // A cell whose record has `opened == None` and `legacy == None`
-                                // after an external epoch state landed needs a state-aware
+                                // A cell whose record has `opened == None` after an external epoch state landed needs a state-aware
                                 // `Start::Read` before declaring the record corrupt (review 869
                                 // finding 5099).
                                 return Ok(Step::Stop(Outcome::NeedStateRead));
@@ -1052,7 +895,6 @@ mod full_ops {
                 return Err(Error::NotShared(origin.parent));
             }
         }
-        check_child_writable(bucket, child, Some(origin)).await?;
         // The child's head, with its keys, before anything of the fork is made: a refusal of them
         // makes nothing (board 14744).
         if let Some(inheriting) = &inheriting {
@@ -1207,11 +1049,6 @@ mod full_ops {
             }
         }
         failpoint!("version::checked");
-        // cladefs: the keys its parent's record gives its epochs, as read for the version, which
-        // the child's names, so that its recovery reads nothing of its parent's but the version's
-        // checkpoint (doc-33, Keys; hotbed question 694). Read none (rules off), none known: its
-        // recovery tries either layout's key.
-        let origin_paths = parent_head.as_ref().map(|head| head.paths);
         let parent_kind = parent_head.as_ref().and_then(|head| head.kind);
         // Conditional, against its being deleted, or given up on ([`abandon`]). A head's bytes
         // repeat only for the same change, which is then made.
@@ -1220,7 +1057,7 @@ mod full_ops {
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found @ Head { made: Made::Forking { origin, .. }, .. }) => {
                 let kind = found.kind.or(parent_kind);
-                let clone = Head { made: Made::Clone(origin), origin_paths, kind, ..found };
+                let clone = Head { made: Made::Clone(origin), kind, ..found };
                 Ok(Step::Write(clone, true))
             }
             Some(_) => Ok(Step::Stop(false)),
@@ -1241,10 +1078,9 @@ mod full_ops {
 
 #[cfg(feature = "full")]
 pub use full_ops::{
-    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, check_child_writable,
-    create_ephemeral, decommission, delete_ephemeral, ephemeral_buckets, ephemeral_hosts,
-    ephemeral_references, fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed,
-    fork_version_keyed_with, place_token, promote_ephemeral, unrefer_ephemeral,
+    CheckpointHint, PromoteKeys, Promoted, create_ephemeral, decommission, decommissioned_hosts,
+    delete_ephemeral, ephemeral_buckets, fork_ephemeral, fork_ephemeral_with, fork_version,
+    fork_version_keyed, fork_version_keyed_with, place_token, promote_ephemeral,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -1308,7 +1144,6 @@ fn ended(mut head: Head, holder: u64) -> Head {
         promoting: None,
         ephemeral_owner: None,
         transfer: None,
-        wal: None,
         wal_peer: None,
         ..head
     }
@@ -1356,7 +1191,7 @@ pub async fn force_delete(bucket: &impl Bucket, cell: CellId, holder: u64) -> Re
 pub enum UnmadeHead {
     /// Newly minted root or forked child whose creator published an untaken head (`epoch == 0`)
     /// and has not yet taken it: refuses any head taken by any writer (`epoch > 0`), committed to
-    /// (`end > 0`), checkpointed, versioned, or using Fast WAL.
+    /// (`end > 0`), checkpointed, versioned, or naming a WAL's backup peer.
     Untaken,
     /// Newly created head (root or fork) that is either still untaken (`epoch == 0, end == 0`) or
     /// taken solely by this creator's pre-persisted `holder` (`epoch == 1, head.holder == holder`),
@@ -1370,8 +1205,6 @@ fn unmade_head_matches(found: &Head, expected: UnmadeHead) -> bool {
         && found.end == 0
         && found.checkpoint.is_none()
         && found.versions.is_empty()
-        && found.fast_wal.is_none()
-        && found.wal.is_none()
         && found.wal_peer.is_none();
     match expected {
         UnmadeHead::Untaken => untaken,
@@ -1480,104 +1313,4 @@ pub async fn delete_fork(
     let ours = |found: &Head| found.is_child_of(owner);
     let none = ended(Head::of(Made::Own, owner), holder);
     delete_if(bucket, child, (holder, token), none, ours).await
-}
-#[cfg(all(test, feature = "full"))]
-mod tests {
-    use super::*;
-    use crate::object_bucket::ObjectBucket;
-    use formats::gates::{CURRENT_REMOVED_FXFS, GateError, Gates, OLDEST_WRITABLE_STORAGE};
-    use futures::executor::block_on;
-    use std::sync::Arc;
-
-    async fn bucket_at(storage: u32) -> (Arc<ObjectBucket>, Arc<crate::keys::Ring>, Origin) {
-        let bucket =
-            Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), ""));
-        crate::identity::format(&*bucket, &crate::identity::Details::default()).await.unwrap();
-        let parent_cell = layout::test_cell((1u64 << 48) | 1);
-        create(&*bucket, parent_cell, 100).await.unwrap();
-        let found = head::read(&*bucket, parent_cell).await.unwrap();
-        let held = head::take(
-            &*bucket,
-            parent_cell,
-            found,
-            &head::Taking {
-                holder: 10,
-                token: 1,
-                kind: Some(crate::cell::Kind::Disk),
-                ..head::Taking::default()
-            },
-        )
-        .await
-        .unwrap();
-        let ring = crate::keys::Ring::writing_under(
-            parent_cell,
-            extent_keys::Secret::from_bytes(&[7u8; 32]),
-        );
-        let writer =
-            crate::writer::Writer::holding(bucket.clone(), parent_cell, held, None, ring.clone())
-                .await
-                .unwrap();
-        let ext = extent_device::ExtentId::new(parent_cell.id, 1);
-        let builder = crate::batch::SegmentBuilder::from(crate::batch::Commit {
-            tag: 1,
-            extents: vec![(ext, b"parent-v1".to_vec())],
-            ..crate::batch::Commit::default()
-        });
-        let seg = builder
-            .cut(layout::NewVersion { id: 1, keep_last: None }, &mut writer.chain())
-            .frame_as(writer.keys().encrypting(), writer.framing());
-        let at = writer.add_segment(seg).unwrap();
-        writer.upload(at).await.unwrap();
-        writer.acknowledge().await.unwrap();
-        writer.state_now().await.unwrap();
-
-        let gates = Gates { storage, removed_fxfs: CURRENT_REMOVED_FXFS };
-        let meta = crate::metadata::Metadata::new(
-            gates,
-            (formats::gates::OLDEST_STORAGE..=storage).collect(),
-        );
-        bucket::overwrite(&*bucket, layout::METADATA, meta.encode().into()).await.unwrap();
-        bucket.ratchet().load(gates).unwrap();
-
-        let version = writer.versions()[0];
-        let origin = Origin { parent: parent_cell, at: version.at, epoch: version.epoch };
-        (bucket, ring, origin)
-    }
-
-    async fn object_keys(bucket: &ObjectBucket) -> Vec<String> {
-        let mut keys: Vec<String> =
-            bucket.list("").await.unwrap().into_iter().map(|m| m.key).collect();
-        keys.sort();
-        keys
-    }
-
-    #[test]
-    fn promote_ephemeral_refuses_below_floor_and_before_v11() {
-        block_on(async {
-            let (below_bucket, _ring, origin) = bucket_at(OLDEST_WRITABLE_STORAGE - 1).await;
-            let before = object_keys(&below_bucket).await;
-            let child = layout::test_cell((1u64 << 48) | 3);
-            let keys =
-                PromoteKeys { owner: 300, kek: None, deks: Vec::new(), inherited: Vec::new() };
-            let err = promote_ephemeral(
-                &*below_bucket,
-                child,
-                crate::cell::Kind::Disk,
-                Some(origin),
-                42,
-                &keys,
-            )
-            .await
-            .expect_err("promotion below write floor must refuse");
-            assert!(
-                matches!(
-                    err,
-                    Error::Gates(GateError::BelowWriteFloor { gated, floor })
-                        if gated == OLDEST_WRITABLE_STORAGE - 1 && floor == OLDEST_WRITABLE_STORAGE
-                ),
-                "expected BelowWriteFloor, got {err:?}"
-            );
-            assert_eq!(object_keys(&below_bucket).await, before);
-        });
-    }
 }

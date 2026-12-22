@@ -2163,7 +2163,7 @@ async fn ephemeral_reopens_after_base_retirement() {
         }
     }
     let epoch_cp =
-        bucket::get(&*bucket, &head.paths.checkpoint(base, at, epoch)).await.unwrap().unwrap();
+        bucket::get(&*bucket, &layout::checkpoint(base, at, epoch)).await.unwrap().unwrap();
     let mut state =
         bucket_cell::checkpoint::decode_under(&epoch_cp.bytes, &ring.of(base.id), head.paths)
             .unwrap();

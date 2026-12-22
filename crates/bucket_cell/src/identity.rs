@@ -17,7 +17,6 @@ use crate::bucket::{self, Bucket};
 #[cfg(feature = "full")]
 use crate::bucket::{Created, Updated};
 use crate::{Error, layout};
-use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 
 /// The number no bucket has, whose cells' IDs tests name, as no allocator gives them.
@@ -30,7 +29,7 @@ pub const NONE: u16 = u16::MAX;
 pub const ROOT: u16 = 1;
 
 /// What a bucket's identity object holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     /// The format of the bucket's objects ([`layout::FORMAT`]), first, so that a reader of any
     /// format reads it.
@@ -43,7 +42,7 @@ pub struct Identity {
 
 /// What the registry says of a bucket, as its formatting or its addition was told: none of it a
 /// key or a credential, which each host keeps.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Details {
     /// Its provider: `s3`, `gcs`, `azure`, `file` or `memory`.
     pub provider: Option<String>,
@@ -60,7 +59,7 @@ pub struct Details {
 }
 
 /// A bucket, as the registry records it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub number: u16,
     /// Its identity's random ID ([`Identity::id`]).
@@ -69,7 +68,7 @@ pub struct Entry {
 }
 
 /// The record of the bucket ([`layout::BUCKETS`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registry {
     /// The format of the bucket's objects, first, as an identity's.
     pub format: u32,
@@ -86,16 +85,20 @@ impl Registry {
     }
 }
 
-/// Decodes an identity or a registry, checking its version against [`layout::FORMAT`] and refusing
-/// trailing bytes (doc-28, board 10038).
+/// The versions of [`layout::FORMAT`] an identity and a registry are read at: their fields have been
+/// the same since version 31, and a bucket has the ones its formatting wrote, whichever build that
+/// was. So a bucket formatted by an older build opens, for the cells made in it since (hotbed
+/// question 742).
+const READ: std::ops::RangeInclusive<u32> = 31..=layout::FORMAT.version;
+
+/// Decodes an identity or a registry, of a version of [`READ`], refusing trailing bytes.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
-    let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
-    match format {
-        39.. => layout::decode(bytes),
-        _ => unreachable!("FORMAT.check enforces oldest..=current"),
+    if !READ.contains(&format) {
+        return Err(Error::BucketFormat(format));
     }
+    layout::decode(bytes)
 }
 
 /// The identity an identity object's `bytes` hold, refused if of an unsupported format or naming a
@@ -165,7 +168,6 @@ pub fn unreached(err: &Error) -> bool {
     read("lost-wal-volumes/")
         || read(layout::IDENTITY)
         || read(layout::BUCKETS)
-        || read(layout::FORMATS)
         || read(layout::METADATA)
 }
 
@@ -208,25 +210,10 @@ async fn registry_versioned(
 /// identity, written first, landed first) is made to record the identity's.
 #[cfg(feature = "full")]
 pub async fn format(bucket: &impl Bucket, details: &Details) -> Result<Identity, Error> {
-    format_with_gates(bucket, details).await.map(|(identity, _)| identity)
-}
-
-/// Like [`format`], also returning the validated [`crate::gates::Gates`] read or created during
-/// formatting so callers such as `objectid::Allocator` avoid a redundant `formats` GET (board
-/// 16544).
-#[cfg(feature = "full")]
-pub(crate) async fn format_with_gates(
-    bucket: &impl Bucket,
-    details: &Details,
-) -> Result<(Identity, crate::gates::Gates), Error> {
-    // Its gates made, or found to be ones this build reads: encode identity and registry at the
-    // bucket's own gate version rather than the CLI handle's default (board 15048, review 241
-    // finding 1244).
-    let gates = crate::gates::ensure_formatted(bucket).await?;
-    let write_format = layout::format_for_storage(gates.storage)?;
+    crate::metadata::ensure_formatted(bucket).await?;
     let identity = match get(bucket).await? {
         Some(found) => found,
-        None => match recorded(bucket, details, write_format).await? {
+        None => match recorded(bucket, details).await? {
             Recorded::Formatting(id) => {
                 // cladefs: BUGGIFY (board 16149): the identity written long after the registry, as
                 // a slow network or a paused process writes it, so that hosts booting, formatting
@@ -234,7 +221,7 @@ pub(crate) async fn format_with_gates(
                 if crate::buggify!(0.3) {
                     crate::buggify::hold(FORMAT_HOLD).await;
                 }
-                let made = Identity { format: write_format, number: ROOT, id };
+                let made = Identity { format: layout::FORMAT.version, number: ROOT, id };
                 match bucket::create(bucket, layout::IDENTITY, layout::encode(&made)).await? {
                     Created::Created(_) => made,
                     // Another formatting's, or an addition's, first.
@@ -245,9 +232,9 @@ pub(crate) async fn format_with_gates(
         },
     };
     if identity.number == ROOT {
-        follow(bucket, identity, details, write_format).await?;
+        follow(bucket, identity, details).await?;
     }
-    Ok((identity, gates))
+    Ok(identity)
 }
 
 /// The most [`format`]'s BUGGIFY site holds its identity back.
@@ -269,18 +256,15 @@ enum Recorded {
 /// read again, as it may have landed since, and the registry refused if it did not, as an
 /// identity of that root's ID would make the bucket pass for it.
 #[cfg(feature = "full")]
-async fn recorded(
-    bucket: &impl Bucket,
-    details: &Details,
-    write_format: u32,
-) -> Result<Recorded, Error> {
+async fn recorded(bucket: &impl Bucket, details: &Details) -> Result<Recorded, Error> {
     loop {
         let registry = match registry_versioned(bucket).await? {
             Some((found, _)) => found,
             None => {
                 let id = bucket.random_u64();
                 let entry = Entry { number: ROOT, id, details: details.clone() };
-                let made = Registry { format: write_format, version: 1, buckets: vec![entry] };
+                let made =
+                    Registry { format: layout::FORMAT.version, version: 1, buckets: vec![entry] };
                 match bucket::create(bucket, layout::BUCKETS, layout::encode(&made)).await? {
                     Created::Created(_) => return Ok(Recorded::Formatting(id)),
                     // Another formatting's, first.
@@ -318,17 +302,13 @@ fn next_registry_version(version: u64) -> Result<u64, Error> {
 /// `add-bucket` appended a member before `follow` ran; board 16303, review 675 #4250) updated to
 /// record `identity.id` while preserving its details and any member entries.
 #[cfg(feature = "full")]
-async fn follow(
-    bucket: &impl Bucket,
-    identity: Identity,
-    details: &Details,
-    write_format: u32,
-) -> Result<(), Error> {
+async fn follow(bucket: &impl Bucket, identity: Identity, details: &Details) -> Result<(), Error> {
     loop {
         match registry_versioned(bucket).await? {
             None => {
                 let entry = Entry { number: ROOT, id: identity.id, details: details.clone() };
-                let made = Registry { format: write_format, version: 1, buckets: vec![entry] };
+                let made =
+                    Registry { format: layout::FORMAT.version, version: 1, buckets: vec![entry] };
                 match bucket::create(bucket, layout::BUCKETS, layout::encode(&made)).await? {
                     Created::Created(_) => return Ok(()),
                     Created::Exists(_) => {}
@@ -347,7 +327,7 @@ async fn follow(
                     identity.id
                 );
                 let mut changed = registry.clone();
-                changed.format = write_format;
+                changed.format = layout::FORMAT.version;
                 changed.version = next_registry_version(changed.version)?;
                 for entry in changed.buckets.iter_mut().filter(|entry| entry.number == ROOT) {
                     entry.id = identity.id;
@@ -382,9 +362,7 @@ pub async fn record_master_key(
     let Some(ours) = get(bucket).await? else {
         return Ok(None);
     };
-    let probe = crate::gates::Ratchet::current();
-    crate::gates::load_for_writer(bucket, &probe).await?;
-    let write_format = layout::format_for_storage(probe.storage())?;
+    crate::metadata::ensure_formatted(bucket).await?;
     loop {
         let (registry, version) = registry_versioned(bucket)
             .await?
@@ -398,7 +376,7 @@ pub async fn record_master_key(
             Some(_) => {}
         }
         let mut changed = registry.clone();
-        changed.format = write_format;
+        changed.format = layout::FORMAT.version;
         changed.version = next_registry_version(changed.version)?;
         for entry in changed.buckets.iter_mut().filter(|entry| entry.number == ours.number) {
             entry.details.master_key_id = Some(master_key_id.to_owned());

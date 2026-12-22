@@ -5,7 +5,7 @@
 //! cladefs: the daemon's core boot sequence (`boot_with_config` / `boot_embedded`, doc-24,
 //! board 15645): boots an extent daemon exclusively from a validated [`cladefs_config::Config`],
 //! plumbing typed sub-configs directly to every subsystem without mutating the process
-//! environment, loading and enforcing the home bucket's `formats` ratchet (doc-28) and bucket
+//! environment, loading and enforcing the home bucket's `metadata.json` ratchet (doc-28) and bucket
 //! registry KMS pin (board 15645) before serving any cell.
 
 use crate::Daemon;
@@ -153,7 +153,7 @@ pub(super) async fn boot_embedded_with_vars(
         );
     }
 
-    // cladefs: load and validate the home bucket's storage-version ratchet (`formats`, doc-28)
+    // cladefs: load and validate the home bucket's storage-version ratchet (`metadata.json`, doc-28)
     // and its bucket-registry KMS pin (board 15645) before opening disks, ephemeral state, peers,
     // or serving any cell so a host never writes a newer format than the bucket's gate or wraps
     // keys under a different KMS than the bucket recorded at format/add time.
@@ -457,13 +457,13 @@ pub(super) async fn boot_embedded_with_vars(
     Ok(())
 }
 
-/// Wall-clock cap for startup home-bucket formatting / warm-up (`format_for_host`, `probed`,
+/// Wall-clock cap for startup home-bucket formatting / warm-up (`load_or_format_empty`, `probed`,
 /// `warm_objectid`) so transient bucket write outages (503/Unavailable) never hang daemon startup
 /// indefinitely while leaving enough room for concurrent GCS hosts pacing at 1 write/s
 /// (review 826 #4878/#4880, board 16705).
 const STARTUP_WARM_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Bounded retry delays for startup home-bucket metadata GETs (`formats`, `identity`, `buckets`,
+/// Bounded retry delays for startup home-bucket metadata GETs (`metadata.json`, `identity`, `buckets`,
 /// board 16705): rides out transient 503/Unavailable glitches and brief 500ms outages (8 attempts
 /// over ~1.15s) while still failing fast (< 2s) on a permanently unreachable endpoint and
 /// short-circuiting immediately on corrupt or refused metadata (review 826 #4878).
@@ -565,12 +565,10 @@ struct HomeMetadata {
     /// Its number and registry, verified: a cluster's bucket, ready for startup probe + object-ID
     /// warm-up (board 16544) and, under `[bucket] ratchet = "latest"`, spreading (board 17383).
     cluster: Option<(u16, bucket_cell::identity::Registry)>,
-    /// Whether its gates are in `metadata.json` already (board 17383).
-    moved: bool,
 }
 
 /// Loads and validates the home bucket's gates (doc-28), writing nothing but an empty bucket's,
-/// formatted first (board 16149): a bucket not yet checked to be this host's is never moved or
+/// formatted first (board 16149): a bucket not yet checked to be this host's is never
 /// ratcheted here ([`settle_home_gates`] does, once it is; board 17383, review 1153). Reads and
 /// verifies its identity and registry (board 15645).
 async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeMetadata> {
@@ -583,11 +581,10 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
     // Fetch `metadata.json`, `identity`, and `buckets` concurrently with bounded transient retries
     // so transient 503s and brief outages succeed while unreachable endpoints fail fast and corrupt
     // metadata short-circuits immediately (board 16544, review 826 #4878, board 16705). A bucket
-    // with no `metadata.json` has its gates read where it keeps them, formatted if empty (board
-    // 17383).
-    let (moved, mut identity, mut registry) = futures::future::try_join3(
+    // with no `metadata.json` is formatted if empty (board 16149), and refused if not.
+    let (gates, mut identity, mut registry) = futures::future::try_join3(
         startup_meta_read(
-            || bucket_cell::gates::moved_once(&*home_own),
+            || bucket_cell::gates::get_once(&*home_own),
             "loading home bucket format gates",
         ),
         startup_meta_read(
@@ -601,15 +598,12 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
     )
     .await?;
     let probe = formats::Ratchet::current();
-    let moved = match moved {
-        Some(gates) => {
-            probe
-                .load(gates)
-                .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
-            true
-        }
+    match gates {
+        Some(gates) => probe
+            .load(gates)
+            .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?,
         None => {
-            let moved = tokio::time::timeout(
+            tokio::time::timeout(
                 STARTUP_WARM_TIMEOUT,
                 bucket_cell::gates::load_or_format_empty(&*home_own, &probe),
             )
@@ -621,8 +615,8 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
                 )
             })?
             .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
-            // A concurrent formatter may have written `formats`, `buckets`, and `identity` between
-            // our preliminary reads and `format_for_host` completing: reconcile any missing metadata
+            // A concurrent formatter may have written `metadata.json`, `buckets`, and `identity`
+            // between our preliminary reads and `load_or_format_empty` completing: reconcile any missing metadata
             // before deciding there is no KMS pin (review 826 #4879).
             if identity.is_none() || registry.is_none() {
                 let (id_after, reg_after) = futures::future::try_join(
@@ -657,9 +651,8 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
                     registry = reg_after;
                 }
             }
-            moved
         }
-    };
+    }
     drop(home_own);
     let (home_bucket, _) = cladefs_core::host_cell::install_home_bucket_on(
         &daemon.host,
@@ -691,8 +684,7 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
         .await?;
     }
     let bucket = Arc::clone(&home_bucket);
-    let unclustered =
-        |entry| HomeMetadata { bucket, entry, identified: None, cluster: None, moved };
+    let unclustered = |entry| HomeMetadata { bucket, entry, identified: None, cluster: None };
     let identity = match (identity, &registry) {
         (Some(identity), _) => identity,
         (None, None) => return Ok(unclustered(None)),
@@ -743,14 +735,13 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
         entry: Some(entry.clone()),
         identified: Some(identity.id),
         cluster: Some((identity.number, registry)),
-        moved,
     })
 }
 
 /// Settles the home bucket's gates once the boot checked the bucket is this host's (board 17383,
-/// review 1153), before the daemon writes anything else to it: moved to `metadata.json` if
-/// [`load_home_bucket_metadata`] found them elsewhere, ratcheted to this build's latest under
-/// `ratchet` [`Latest`](cladefs_config::RatchetPolicy::Latest), then installed into the host's
+/// review 1153), before the daemon writes anything else to it: ratcheted to this build's latest under
+/// `ratchet` [`Latest`](cladefs_config::RatchetPolicy::Latest), however old the build that left
+/// them, or held to this build's write floor; then installed into the host's
 /// ratchet and seeded into its object-ID cache so that startup warm-up and the first RPC never
 /// re-read its gates, identity or registry (board 16544). Returns the bucket to warm up: one
 /// carrying validated gates, identity and registry, so that boot never writes `probes/` or
@@ -766,44 +757,10 @@ async fn settle_home_gates(
     let bucket = Arc::clone(&home.bucket);
     let held = bucket_cell::Bucket::ratchet(&*bucket).snapshot();
     let gates = match ratchet {
-        Manual if home.moved => {
-            held.check_writable()
-                .map_err(|err| anyhow::anyhow!("home bucket format gates: {err}"))?;
-            held
-        }
-        Latest if home.moved && held == formats::Gates::current() => held,
-        Manual => {
-            // Check the write floor BEFORE moving `formats` -> `metadata.json` so a bucket below
-            // the floor is refused untouched (board 18791).
-            held.check_writable()
-                .map_err(|err| anyhow::anyhow!("home bucket format gates: {err}"))?;
-            let moved = tokio::time::timeout(
-                STARTUP_WARM_TIMEOUT,
-                bucket_cell::gates::ensure_formatted(&*bucket),
-            )
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "moving home bucket format gates to metadata.json: timed out after {}s",
-                    STARTUP_WARM_TIMEOUT.as_secs()
-                )
-            })?
-            .map_err(|err| {
-                anyhow::anyhow!("moving home bucket format gates to metadata.json: {err}")
-            })?;
-            moved
-                .check_writable()
-                .map_err(|err| anyhow::anyhow!("home bucket format gates: {err}"))?;
-            moved
-        }
-        Latest => {
-            let ratcheted = ratchet_to_latest(&bucket).await?;
-            ratcheted
-                .check_writable()
-                .map_err(|err| anyhow::anyhow!("home bucket format gates: {err}"))?;
-            ratcheted
-        }
+        Latest if held != formats::Gates::current() => ratchet_to_latest(&bucket).await?,
+        Manual | Latest => held,
     };
+    gates.check_writable().map_err(|err| anyhow::anyhow!("home bucket format gates: {err}"))?;
     let (bucket, gates) = cladefs_core::host_cell::install_home_bucket_on(
         &daemon.host,
         &host_cfg.bucket,
@@ -812,9 +769,8 @@ async fn settle_home_gates(
     )
     .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
     log::info!(
-        "cladefsd: loaded home bucket format gates (storage={}, fxfs={})",
-        gates.storage,
-        gates.removed_fxfs
+        "cladefsd: loaded home bucket format gates (storage={})",
+        gates.storage
     );
     let Some((number, _)) = &home.cluster else { return Ok(None) };
     bucket.seed_objectid_metadata(*number, gates.storage);
@@ -822,20 +778,14 @@ async fn settle_home_gates(
 }
 
 /// `[bucket] ratchet = "latest"` (board 17383): ratchets the home bucket `home`'s gates to this
-/// build's latest. An empty bucket's gates are written, a supported `formats`-only bucket moved to
-/// `metadata.json`; gates another host's boot or `cladefsctl ratchet` moves meanwhile are ratcheted
-/// from what they wrote (CAS), never lowered. Refuses pre-ratchet or storage < 6 buckets. Returns
-/// them.
+/// build's latest; gates another host's boot or `cladefsctl ratchet` moves meanwhile are ratcheted
+/// from what they wrote (CAS), never lowered. Returns them.
 async fn ratchet_to_latest(
     home: &bucket_cell::object_bucket::ObjectBucket,
 ) -> anyhow::Result<formats::Gates> {
     let ratcheted = tokio::time::timeout(
         STARTUP_WARM_TIMEOUT,
-        bucket_cell::gates::ratchet(
-            home,
-            Some(formats::gates::CURRENT_STORAGE),
-            Some(formats::gates::CURRENT_REMOVED_FXFS),
-        ),
+        bucket_cell::gates::ratchet(home, formats::gates::CURRENT_STORAGE),
     )
     .await
     .map_err(|_| {
@@ -1011,11 +961,11 @@ fn start_bucket_warm(
 }
 
 /// Best-effort home-bucket warm-up for embedded/test daemons that serve the control API directly
-/// without calling `boot_embedded` (board 16544): uses single-shot reads of `formats`, `identity`,
+/// without calling `boot_embedded` (board 16544): uses single-shot reads of `metadata.json`, `identity`,
 /// and `buckets` concurrently; if the home bucket is already formatted and reachable, installs
 /// its gates monotonically, seeds routing/allocator metadata, and awaits `probed()` +
 /// `warm_objectid()` concurrently within [`STARTUP_WARM_TIMEOUT`] before the daemon serves its
-/// first RPC. Leaves empty, pre-ratchet, or unreachable buckets untouched (review 826 #4880/#4881).
+/// first RPC. Leaves empty, ungated, or unreachable buckets untouched (review 826 #4880/#4881).
 #[cfg(not(madsim))]
 pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
     let Ok(host_cfg) = cladefs_core::bucket::Host::from_host(&daemon.host) else {

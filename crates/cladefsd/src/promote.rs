@@ -372,34 +372,22 @@ fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64,
 }
 
 /// Refuses a promotion of `cell` BEFORE any local prepare marker or token is written, if
-/// `cell`'s owning bucket is below this build's write floor (`GateError::BelowWriteFloor`) or
-/// below `STORAGE_EPHEMERAL_HEAD` (`Error::FormatGated`; board 15048, review 241 finding 1248,
-/// board 15200, storage v11, review 1488).
+/// `cell`'s owning bucket is below this build's write floor (`GateError::BelowWriteFloor`; board
+/// 15048, review 241 finding 1248, board 15200, review 1488).
 async fn check_storage_gate(
     bucket: &ObjectBucket,
     _cell: CellId,
     _origin: Option<Origin>,
     context: &str,
 ) -> Result<(), Status> {
-    let storage = bucket.ratchet().storage();
-    bucket_cell::layout::format_for_storage(storage)
+    bucket_cell::layout::format_for_storage(bucket.ratchet().storage())
         .map_err(|err| bucket_err_status(context, bucket_cell::Error::from(err)))?;
-    if storage < bucket_cell::layout::STORAGE_EPHEMERAL_HEAD {
-        return Err(bucket_err_status(
-            context,
-            bucket_cell::Error::FormatGated {
-                family: "storage",
-                needed: bucket_cell::layout::STORAGE_EPHEMERAL_HEAD,
-                gated: storage,
-            },
-        ));
-    }
     Ok(())
 }
 
 /// Wraps `objects.segment` so that when `Writer::upload_pregranted` reads the framed segment body
 /// (under its pregranted upload budget slot, and off async workers via `read_body_for_upload`), it
-/// best-effort seeds `cache` at the exact bucket segment key (`writer.paths().segment(...)`).
+/// best-effort seeds `cache` at the exact bucket segment key (`layout::segment(...)`).
 /// Matches `local_cell::upload::gather` so `DropCell` + `ForkVersion` on the same host hits
 /// `PartCache` instead of re-fetching promoted segments from object storage.
 fn seed_segment_in_cache(
@@ -410,7 +398,7 @@ fn seed_segment_in_cache(
     let Some(cache) = cache else {
         return objects;
     };
-    let seg_key = writer.paths().segment(writer.cell(), objects.footer.segment, writer.epoch());
+    let seg_key = layout::segment(writer.cell(), objects.footer.segment, writer.epoch());
     let inner = objects.segment;
     objects.segment = bucket_cell::writer::Body::new_async(inner.len(), move || {
         let inner = inner.clone();

@@ -6,7 +6,6 @@
 //! helpers.
 
 use super::*;
-use formats::TypeFingerprint;
 
 /// Opens the cell `recovering` recovered, keeping its cell in `bucket` (see the module's
 /// docs): as `holder` of the cell's head, which must differ from every other taking's, with
@@ -259,7 +258,7 @@ pub async fn open_first_cancellable<D: Dir>(
 /// owner, and what its fork gave it, wrapped, as a fork's head holds them: its cell's KEK under its
 /// tenant's, its first DEK and the keys it inherits under its cell's KEK. cladefs: they say the
 /// cell directory's version, of their own (doc-28, hotbed review 87).
-#[derive(Debug, serde::Serialize, serde::Deserialize, TypeFingerprint)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct EphemeralKeys {
     pub(super) owner: u64,
     pub(super) kek: Option<keys::Kek>,
@@ -520,7 +519,7 @@ pub async fn inspect_for_read_on<D: Dir>(
             continue;
         }
         // If `recover_under_from` restarted from a newer cold head, restart from that head so the
-        // cold state shares a consistent head (review 724 #4456). Of a record of 39, the head it
+        // cold state shares a consistent head (review 724 #4456). Of a record, the head it
         // recovered is the one read walked past its newest state's end, the same head still while
         // its taking and newest state are (`head::unchanged`): never equal to the read whenever
         // segments past that end are uploaded, which every stat of the closed cell then refused,
@@ -628,7 +627,7 @@ pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> 
         deks: keys.deks.clone(),
         inherited: keys.inherited.clone(),
     };
-    crate::layout::versioned_as(&ephemeral_keys, crate::layout::FORMAT.current)
+    crate::layout::versioned_as(&ephemeral_keys, crate::layout::FORMAT.version)
 }
 
 /// cladefs: unwraps an ephemeral cell's [`lifecycle::PromoteKeys`] through `runtime.keys.kms` into

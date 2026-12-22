@@ -410,7 +410,7 @@ impl<D: Dir> LocalCell<D> {
                                     state.release_kept(queued.last_commit);
                                 }
                                 for queued in whole {
-                                    let key = self.paths.segment(
+                                    let key = layout::segment(
                                         self.cell,
                                         queued.bucket_segment,
                                         queued.bucket_epoch,
@@ -503,7 +503,7 @@ impl<D: Dir> LocalCell<D> {
                         state.release_kept(queued.last_commit);
                     }
                     for queued in whole {
-                        let key = self.paths.segment(
+                        let key = layout::segment(
                             self.cell,
                             queued.bucket_segment,
                             queued.bucket_epoch,

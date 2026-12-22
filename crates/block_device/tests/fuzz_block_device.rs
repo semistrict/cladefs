@@ -4,13 +4,11 @@
 
 //! Tier 2 persistent on-disk format fuzzer and Tier 3A stateful reference-model fuzzer for
 //! `block_device`:
-//! - Root (v2 & v3 delta-journal), radix-tree node, extent owners list, and dying-list decoding
-//!   seeded from `formats/block-device`.
+//! - Root, radix-tree node, extent owners list, and dying-list decoding.
 //! - Stateful write/read/discard/zero/resize/stage/abort_staged/flush/crash+reopen sequences
 //!   (both unmapped and mapped with `CopyingWindow`) verified byte-for-byte against an exact
 //!   in-memory byte vector model.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use block_device::testing::CopyingWindow;
@@ -26,26 +24,21 @@ static ALLOCATOR: fuzz_engine::BoundedAlloc = fuzz_engine::BoundedAlloc;
 const ROOT_MAGIC: &[u8; 8] = b"CLADEBLK";
 const NODE_MAGIC: [u8; 4] = *b"FXSN";
 const NODE_TRAILER_LEN: usize = 16;
-
-fn formats_seed_dir(family: &str) -> PathBuf {
-    PathBuf::from("formats").join(family)
-}
+const VERSION: u32 = 3;
 
 /// Occasionally restores `CLADEBLK` root magic or `FXSN` node trailer magic on candidate buffers
-/// so heavily mutated inputs continue reaching deeper v2/v3 root and node validation logic.
+/// so heavily mutated inputs continue reaching deeper root and node validation logic.
 fn repair_block_device_headers(buf: &mut Vec<u8>, rng: &mut Rng) {
     if !rng.bool() {
         return;
     }
     if buf.len() >= 12 && !buf.starts_with(ROOT_MAGIC) && rng.below(4) == 0 {
         buf[0..8].copy_from_slice(ROOT_MAGIC);
-        let ver = if rng.bool() { 3u32 } else { 2u32 };
-        buf[8..12].copy_from_slice(&ver.to_le_bytes());
+        buf[8..12].copy_from_slice(&VERSION.to_le_bytes());
     } else if matches!(buf.len(), 512 | 4096) && rng.below(4) == 0 {
         let at = buf.len() - NODE_TRAILER_LEN;
         buf[at..at + 4].copy_from_slice(&NODE_MAGIC);
-        let ver = if rng.bool() { 3u32 } else { 2u32 };
-        buf[at + 4..at + 8].copy_from_slice(&ver.to_le_bytes());
+        buf[at + 4..at + 8].copy_from_slice(&VERSION.to_le_bytes());
     }
 }
 
@@ -59,9 +52,12 @@ fn build_format_seeds() -> Vec<Vec<u8>> {
     bd.flush().expect("flush 1");
     bd.write(512, &[0x33; 512]).expect("write 2");
     bd.flush().expect("flush 2");
+    // More than a delta-journal entry holds: a flush that writes the tree's nodes.
+    bd.write(8192, &[0x44; 64 * 512]).expect("write 3");
+    bd.flush().expect("flush 3");
     let root = futures::executor::block_on(bd.device().root()).expect("seed root");
     seeds.push(root);
-    for extent in bd.device().extents().into_iter().take(4) {
+    for extent in bd.device().extents() {
         if let Some(len) = bd.device().extent_len(extent) {
             let mut buf = futures::executor::block_on(bd.device().allocate_buffer(len as usize));
             if futures::executor::block_on(bd.device().read(extent, 0, buf.as_mut())).is_ok() {
@@ -72,9 +68,9 @@ fn build_format_seeds() -> Vec<Vec<u8>> {
     seeds
 }
 
-/// Encodes a minimal valid v3 root referencing `(top, dying_list, sparse)` so fuzz inputs can be
+/// Encodes a minimal valid root referencing `(top, dying_list, sparse)` so fuzz inputs can be
 /// fed directly into node, owners-list, and dying-list decoders via `BlockDevice::open`.
-fn synthetic_v3_root(
+fn synthetic_root(
     minted: u64,
     dying_list: Option<(ExtentId, u64)>,
     size: u64,
@@ -84,7 +80,7 @@ fn synthetic_v3_root(
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(ROOT_MAGIC);
-    out.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&minted.to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes()); // dying.len()
     let (dl_ext, dl_cnt) = dying_list.unwrap_or((ExtentId::new(0, 0), 0));
@@ -119,13 +115,11 @@ fn pad_to_block(bytes: &[u8], block_size: usize) -> Vec<u8> {
 fn fuzz_block_device_formats() {
     let cfg = FuzzConfig::new("block_device_formats")
         .max_len(16 * 1024)
-        .seed_dir(formats_seed_dir("block-device"))
         .seeds(build_format_seeds())
         .dictionary([
             ROOT_MAGIC.to_vec(),
             NODE_MAGIC.to_vec(),
-            2u32.to_le_bytes().to_vec(),
-            3u32.to_le_bytes().to_vec(),
+            VERSION.to_le_bytes().to_vec(),
         ]);
 
     let opts = Options { max_extent_blocks: 16 };
@@ -136,7 +130,7 @@ fn fuzz_block_device_formats() {
             let _ = block_device::root_image_size(input);
 
             // 2. Untrusted root opened read-only and read-write (exercises Root::decode
-            //    and journal validation across v2 and v3).
+            //    and journal validation).
             let dev_ro = FakeDevice::new(4096, 512);
             dev_ro.corrupt(|_, root| *root = input.to_vec());
             if let Ok(bd) = BlockDevice::open_read_only(DeviceHolder::new(dev_ro), opts) {
@@ -161,7 +155,7 @@ fn fuzz_block_device_formats() {
             let mut node_block = vec![0u8; 512];
             let copy_len = input.len().min(512);
             node_block[..copy_len].copy_from_slice(&input[..copy_len]);
-            let node_root = synthetic_v3_root(10, None, 512, 1, Some((node_ext, 0, 1)), &[]);
+            let node_root = synthetic_root(10, None, 512, 1, Some((node_ext, 0, 1)), &[]);
             let dev_node = FakeDevice::new(4096, 512);
             dev_node.corrupt(|extents, root| {
                 extents.insert(node_ext, node_block);
@@ -176,7 +170,7 @@ fn fuzz_block_device_formats() {
             // 4. Untrusted dying-list extent (`decode_list`) via `BlockDevice::open`.
             let list_ext = ExtentId::new(1, 2);
             let list_count = ((input.len() / 16) as u64).clamp(1, 64);
-            let list_root = synthetic_v3_root(10, Some((list_ext, list_count)), 0, 0, None, &[]);
+            let list_root = synthetic_root(10, Some((list_ext, list_count)), 0, 0, None, &[]);
             let dev_list = FakeDevice::new(4096, 512);
             dev_list.corrupt(|extents, root| {
                 extents.insert(list_ext, pad_to_block(input, 512));
@@ -188,7 +182,7 @@ fn fuzz_block_device_formats() {
             let owners_ext = ExtentId::new(1, 3);
             let mut extent_bytes = vec![0u8; 512];
             extent_bytes.extend_from_slice(&pad_to_block(input, 512));
-            let owners_root = synthetic_v3_root(10, None, 0, 0, None, &[(owners_ext, 1)]);
+            let owners_root = synthetic_root(10, None, 0, 0, None, &[(owners_ext, 1)]);
             let dev_owners = FakeDevice::new(4096, 512);
             dev_owners.corrupt(|extents, root| {
                 extents.insert(owners_ext, extent_bytes);
@@ -202,7 +196,7 @@ fn fuzz_block_device_formats() {
         repair_block_device_headers,
     );
 
-    assert!(stats.seeds_loaded >= 10, "expected golden seeds from formats/block-device");
+    assert!(stats.seeds_loaded >= 3, "a root, a journal's extent and a node's at least");
     assert!(stats.executions > 0);
 }
 

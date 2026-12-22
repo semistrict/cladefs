@@ -56,15 +56,12 @@ pub(super) fn reloaded_lines(
 /// cladefs: what `formats` and `ratchet` print of a bucket's ratchet gates (doc-28).
 pub(super) fn formats_lines(gates: formats::Gates) -> String {
     format!(
-        "storage {} (build reads {}..={}, writes {}..={})\nfxfs {} (build {}..={})\n",
+        "storage {} (build reads {}..={}, writes {}..={})\n",
         gates.storage,
         formats::gates::OLDEST_STORAGE,
         formats::gates::CURRENT_STORAGE,
         formats::gates::OLDEST_WRITABLE_STORAGE,
         formats::gates::CURRENT_STORAGE,
-        gates.removed_fxfs,
-        formats::gates::OLDEST_REMOVED_FXFS,
-        formats::gates::CURRENT_REMOVED_FXFS,
     )
 }
 

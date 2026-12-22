@@ -241,7 +241,7 @@ impl<D: Dir> Recovering<D> {
         });
         let mut named_own = BTreeSet::new();
         for (footer, number) in wal.segments() {
-            let key = paths.segment(cell, footer.segment, footer.epoch);
+            let key = layout::segment(cell, footer.segment, footer.epoch);
             replay.extents.segments.insert(key, SegmentId { cell: cell.id, number: *number });
             replay.apply_contents(footer.segment, footer.epoch, &footer.contents, paths);
             named_own.extend(footer.own_extents());
@@ -302,9 +302,7 @@ impl<D: Dir> Recovering<D> {
         let opened = (epoch, recovered.next, chain);
         let files = (options.open_files, keys.clone());
         let mut segments = Segments::open(&*dir, (cell.id, tracked), opened, files, false)?;
-        let local_punch_enabled = bucket_storage
-            .is_some_and(|s| s >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL)
-            && crate::layout::format_for_dir(&*dir)? >= 21;
+        let local_punch_enabled = bucket_storage.is_some();
         if local_punch_enabled && wal.segments().len() >= crate::upload::IN_FLIGHT {
             segments.set_sector_in_place(true);
         }

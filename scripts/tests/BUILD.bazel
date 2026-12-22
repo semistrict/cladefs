@@ -67,7 +67,6 @@ _MEMBER_CARGO_MANIFESTS = [
     "//crates/extent_keys:Cargo.toml",
     "//crates/fault_injection:Cargo.toml",
     "//crates/formats:Cargo.toml",
-    "//crates/formats_macros:Cargo.toml",
     "//crates/fused_guest:Cargo.toml",
     "//crates/fuzz_engine:Cargo.toml",
     "//crates/gc_wasm:Cargo.toml",

@@ -498,7 +498,7 @@ pub(crate) async fn delete_result(daemon: &Arc<Daemon>, path: PathBuf) -> Delete
 }
 
 /// The bucket the cell at `path`, or the fork whose handle it is, keeps its branch in (loading
-/// the target bucket's `formats` gate asynchronously so simulated deletes never write above the
+/// the target bucket's `metadata.json` gate asynchronously so simulated deletes never write above the
 /// bucket gate; review 290 finding 1672).
 pub(crate) async fn bucket_of(
     daemon: &Arc<Daemon>,

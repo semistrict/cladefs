@@ -453,32 +453,15 @@ impl Merge for CellCounts {
     }
 }
 
-/// Bucket-level storage-version ratchet snapshot included in [`FormatStats`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BucketGates {
-    pub storage: u32,
-    #[serde(rename = "fxfs")]
-    pub removed_fxfs: u32,
-}
-
-impl From<formats::Gates> for BucketGates {
-    fn from(gates: formats::Gates) -> Self {
-        Self { storage: gates.storage, removed_fxfs: gates.removed_fxfs }
-    }
-}
-
 /// Format version inventory gathered during GC sweeps (for upgrade & migration visibility).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormatStats {
-    /// Bucket's `formats` ratchet (`storage` + `fxfs`), when present and read by the sweep.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bucket_gates: Option<BucketGates>,
     /// Count of observed cells by `Head::format` (from full passes that read `head`).
     pub head_versions: GroupBy<u32, u64>,
     /// Count of observed cells by `CollectorLease::format` (includes skipped cells).
     pub lease_versions: GroupBy<u32, u64>,
     /// Up to [`MAX_LAGGING_SAMPLES`] sample cell IDs per `Head::format` strictly older than
-    /// `layout::FORMAT.current`, so operators or migration workers know which cells lag.
+    /// `layout::FORMAT.version`, so operators or migration workers know which cells lag.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lagging_heads: BTreeMap<u32, Vec<String>>,
 }
@@ -496,7 +479,7 @@ impl FormatStats {
     fn observe(&mut self, cell: &CellSample<'_>) {
         if let Some(version) = cell.head_format {
             self.head_versions.observe_key(version, |n| *n = n.saturating_add(1));
-            if version < layout::FORMAT.current {
+            if version < layout::FORMAT.version {
                 let list = self.lagging_heads.entry(version).or_default();
                 if list.len() < MAX_LAGGING_SAMPLES {
                     list.push(cell.cell.to_string());
@@ -511,9 +494,6 @@ impl FormatStats {
 
 impl Merge for FormatStats {
     fn merge(&mut self, other: Self) {
-        if self.bucket_gates.is_none() {
-            self.bucket_gates = other.bucket_gates;
-        }
         self.head_versions.merge(other.head_versions);
         self.lease_versions.merge(other.lease_versions);
         for (version, samples) in other.lagging_heads {
@@ -726,19 +706,6 @@ impl SweepReport {
     /// cardinality; use the JSON report (`cladefs-gc --report`) for per-tenant billing data.
     pub fn to_prometheus(&self) -> String {
         let mut out = String::new();
-        if self.cells.total == 0 && self.formats.bucket_gates.is_none() {
-            return out;
-        }
-        if let Some(gates) = self.formats.bucket_gates {
-            let _ = writeln!(
-                out,
-                "# HELP cladefs_gc_bucket_gate_version Active bucket format ratchet version.\n\
-                 # TYPE cladefs_gc_bucket_gate_version gauge\n\
-                 cladefs_gc_bucket_gate_version{{knob=\"storage\"}} {}\n\
-                 cladefs_gc_bucket_gate_version{{knob=\"fxfs\"}} {}",
-                gates.storage, gates.removed_fxfs
-            );
-        }
         if self.cells.total == 0 {
             return out;
         }
@@ -782,7 +749,7 @@ impl SweepReport {
                 "# HELP cladefs_gc_lagging_format_cells Observed cell heads older than this build's current format.\n\
                  # TYPE cladefs_gc_lagging_format_cells gauge\n\
                  cladefs_gc_lagging_format_cells {}",
-                self.formats.heads_older_than(layout::FORMAT.current)
+                self.formats.heads_older_than(layout::FORMAT.version)
             );
         }
         if !self.kinds.is_empty() {

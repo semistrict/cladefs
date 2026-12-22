@@ -66,10 +66,7 @@ cladefs_rust_test(
         "crypto",
         "testing",
     ],
-    data = [
-        "//:Cargo.lock",
-        "//formats:all",
-    ],
+    data = ["//:Cargo.lock"],
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
 )

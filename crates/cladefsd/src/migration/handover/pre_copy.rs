@@ -57,14 +57,10 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     let b = daemon_bucket_on(d).map_err(errno)?;
     use bucket_cell::Bucket as _;
     let mut grants = Vec::new();
+    if b.ratchet().check_writable().is_err() {
+        return Err(errno(Errno::ENOTSUP));
+    }
     for m in &p.cells {
-        let needed = match m.mode {
-            Mode::Persistent { .. } => bucket_cell::layout::STORAGE_TRANSFER,
-            Mode::Ephemeral { .. } => bucket_cell::layout::STORAGE_EPHEMERAL_HEAD,
-        };
-        if b.ratchet().storage() < needed {
-            return Err(errno(Errno::ENOTSUP));
-        }
         let h = held(&b, m.cell).await?.head;
         let matches = match m.mode {
             Mode::Persistent { source_token, wal, .. } => {

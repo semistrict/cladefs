@@ -8,11 +8,11 @@
 //! number, the block's index in it, and how many blocks the extent holds, which no ref to an
 //! extent says otherwise; none, a ref of zeros, is a hole.
 //!
-//! **Versions.** The family is frozen (doc-28): every later build reads every version of
-//! [`FORMAT`]'s range. Each object an extent holds says its version, as it outlives the root
-//! that wrote it: a commit leaves the blocks it doesn't rewrite where they are, under a root of
-//! a newer version, and a fork reads its parent's. The root, a node's trailer and an owners'
-//! list each say theirs; a list of dying extents is read by its root's, which alone names it.
+//! **Versions.** A build reads and writes one version, [`FORMAT`]'s, and refuses any other by
+//! name. Each object an extent holds says its version, as it outlives the root that wrote it: a
+//! commit leaves the blocks it doesn't rewrite where they are, and a fork reads its parent's. The
+//! root, a node's trailer and an owners' list each say theirs; a list of dying extents is read by
+//! its root's, which alone names it.
 //!
 //! **Nodes.** A node is a block of refs, `fanout` of them, then a trailer: [`NODE_MAGIC`], its
 //! version, and its place, its level and its index at that level, packed as an [`Owner`], which
@@ -47,22 +47,10 @@ const NODE_MAGIC: u32 = u32::from_le_bytes(*b"FXSN");
 /// What a block device's root starts with.
 const ROOT_MAGIC: &[u8; 8] = b"CLADEBLK";
 
-/// The family, frozen at 2 (doc-28, board 10052): 1, one tree (board 5790); 2, nodes and owners'
-/// lists saying their version (read-only since board 18791); 3, root-indexed delta journal
-/// (`Root::journal`, written unconditionally since the storage write floor is above v4).
-pub(crate) const FORMAT: formats::Format = formats::Format::new("block device", 2, 3);
+/// The format of the root, the nodes and the owners' lists.
+pub(crate) const FORMAT: formats::Format = formats::Format::new("block device", 3);
 
-// Every writable storage level (`OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE`) writes block device
-// format 3. Updating this assertion when a future storage level introduces format 4 ensures any
-// new writer gate stays tied to the write floor.
-const _: () = assert!(
-    formats::gates::OLDEST_WRITABLE_STORAGE == 11
-        && formats::gates::CURRENT_STORAGE == 12
-        && FORMAT.current == 3,
-    "storage ratchet floor/current moved: review block_device writer format version"
-);
-
-/// The most delta-journal entries a v3 root holds before checkpointing into the radix tree.
+/// The most delta-journal entries a root holds before checkpointing into the radix tree.
 pub(crate) const MAX_JOURNAL_ENTRIES: usize = 64;
 
 /// The most contiguous chunk runs a single delta-journal entry may hold.
@@ -79,12 +67,12 @@ pub(crate) const MAX_JOURNAL_BLOCKS_PER_ENTRY: u32 = 16;
 /// extents are still promoted zero-copy into the radix tree at checkpoint).
 pub(crate) const MAX_JOURNAL_TOTAL_BLOCKS: u32 = 512;
 
-/// Hard decode cap on total blocks across all journal entries in an untrusted v3 root, bounding
+/// Hard decode cap on total blocks across all journal entries in an untrusted root, bounding
 /// recovery memory while permitting future writer-side tuning of `MAX_JOURNAL_TOTAL_BLOCKS`.
 pub(crate) const MAX_JOURNAL_DECODE_BLOCKS: u32 = 4096;
 
-/// Maximum serialized byte size of the v3 delta-journal section in `Root` (including its 4-byte
-/// entry count). Chosen so `MAX_ROOT_BYTES_V2 + MAX_JOURNAL_BYTES <= extent_device::MAX_ROOT`.
+/// Maximum serialized byte size of the delta-journal section in `Root` (including its 4-byte
+/// entry count). Chosen so that `MAX_ROOT_BYTES <= extent_device::MAX_ROOT`.
 pub(crate) const MAX_JOURNAL_BYTES: usize = 2048;
 
 /// The bytes before an extent's owners: their version, and how many follow.
@@ -114,8 +102,9 @@ pub(crate) const MAX_EXTENT_BLOCKS: u32 = 1 << 20;
 /// (16 MiB, matching [`MAX_LISTED`]; board 15079).
 pub(crate) const MAX_OWNERS_BYTES: usize = 16 << 20;
 
-/// The bytes of the largest v2 root: [`DYING_KEPT`] dying extents and [`SPARSE_KEPT`] to compact.
-pub(crate) const MAX_ROOT_BYTES_V2: usize = ROOT_MAGIC.len()
+/// The bytes of the largest root before its delta journal: [`DYING_KEPT`] dying extents and
+/// [`SPARSE_KEPT`] to compact.
+const MAX_TREE_BYTES: usize = ROOT_MAGIC.len()
     + 4
     + 8
     + 8
@@ -123,8 +112,8 @@ pub(crate) const MAX_ROOT_BYTES_V2: usize = ROOT_MAGIC.len()
     + 24
     + (8 + 4 + REF_BYTES + 8 + SPARSE_KEPT * 20);
 
-/// The bytes of the largest v3 root, including the bounded delta-journal section.
-pub(crate) const MAX_ROOT_BYTES: usize = MAX_ROOT_BYTES_V2 + MAX_JOURNAL_BYTES;
+/// The bytes of the largest root, including the bounded delta-journal section.
+pub(crate) const MAX_ROOT_BYTES: usize = MAX_TREE_BYTES + MAX_JOURNAL_BYTES;
 
 /// The bytes of a block's owner in an extent's list of them.
 pub(crate) const OWNER_BYTES: usize = 8;
@@ -133,7 +122,7 @@ pub(crate) const OWNER_BYTES: usize = 8;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Owner(u64);
 
-/// By its level and index, as the corpus's cases say it (doc-28): never otherwise.
+/// By its level and index.
 impl std::fmt::Debug for Owner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Owner").field("level", &self.level()).field("index", &self.index()).finish()
@@ -181,11 +170,11 @@ pub(crate) fn owner_bytes(blocks: u32, block_size: usize) -> Option<usize> {
     (bytes <= MAX_OWNERS_BYTES).then_some(bytes)
 }
 
-/// `owners`' list, padded to whole blocks of `block_size`, stamped with `FORMAT.current`.
+/// `owners`' list, padded to whole blocks of `block_size`, stamped with `FORMAT.version`.
 pub(crate) fn encode_owners(owners: &[Owner], block_size: usize) -> Vec<u8> {
     let count = u32::try_from(owners.len()).expect("an extent's blocks number a u32");
     let mut out = Vec::with_capacity(owner_blocks(count, block_size) as usize * block_size);
-    out.extend_from_slice(&FORMAT.current.to_le_bytes());
+    out.extend_from_slice(&FORMAT.version.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
     out.extend(owners.iter().flat_map(|owner| owner.0.to_le_bytes()));
     out.resize(owner_blocks(count, block_size) as usize * block_size, 0);
@@ -193,7 +182,7 @@ pub(crate) fn encode_owners(owners: &[Owner], block_size: usize) -> Vec<u8> {
 }
 
 /// Appends level-0 chunk owners for `chunks`, padded to whole blocks of `block_size` and stamped
-/// with `FORMAT.current`, directly into `out` without an intermediate allocation.
+/// with `FORMAT.version`, directly into `out` without an intermediate allocation.
 pub(crate) fn encode_chunk_owners_into(
     chunks: impl ExactSizeIterator<Item = u64>,
     block_size: usize,
@@ -203,7 +192,7 @@ pub(crate) fn encode_chunk_owners_into(
     let trailer_bytes = owner_blocks(count, block_size) as usize * block_size;
     let start = out.len();
     out.reserve(trailer_bytes);
-    out.extend_from_slice(&FORMAT.current.to_le_bytes());
+    out.extend_from_slice(&FORMAT.version.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
     for chunk in chunks {
         out.extend_from_slice(&Owner::new(0, chunk).0.to_le_bytes());
@@ -266,22 +255,14 @@ pub(crate) fn encode_node(block: &mut [u8], level: u32, index: u64, refs: &[Opti
     }
 }
 
-/// Zeroes `block` and writes the node trailer for `(level, index)` stamped with `FORMAT.current`.
+/// Zeroes `block` and writes the node trailer for `(level, index)` stamped with `FORMAT.version`.
 pub(crate) fn init_node_block(block: &mut [u8], level: u32, index: u64) {
     block.fill(0);
     let len = block.len();
     let trailer = &mut block[len - TRAILER_BYTES..];
     trailer[0..4].copy_from_slice(&NODE_MAGIC.to_le_bytes());
-    trailer[4..8].copy_from_slice(&FORMAT.current.to_le_bytes());
+    trailer[4..8].copy_from_slice(&FORMAT.version.to_le_bytes());
     trailer[8..16].copy_from_slice(&Owner::new(level, index).0.to_le_bytes());
-}
-
-/// Stamps `FORMAT.current` into an already-initialized node `block`'s trailer before persisting it
-/// (upgrading legacy v2 nodes patched in place).
-#[inline]
-pub(crate) fn stamp_node_version(block: &mut [u8]) {
-    let trailer_at = block.len() - TRAILER_BYTES;
-    block[trailer_at + 4..trailer_at + 8].copy_from_slice(&FORMAT.current.to_le_bytes());
 }
 
 /// Writes `at` into `slot` of an already-initialized node `block` (board 15419).
@@ -315,8 +296,8 @@ pub(crate) fn read_ref_slot(block: &[u8], slot: usize) -> Option<Ref> {
     Some(Ref { extent: ExtentId::new(cell, sequence), block: block_idx, blocks })
 }
 
-/// Validates untrusted `block` as node `(level, index)` holding `count` children, normalizes
-/// unused padding and trailer version to `FORMAT.current`, and returns the count of non-hole refs.
+/// Validates untrusted `block` as node `(level, index)` holding `count` children, zeroes its
+/// unused padding, and returns the count of non-hole refs.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn validate_node_block(
     block: &mut [u8],
@@ -349,8 +330,7 @@ pub(crate) fn validate_node_block(
         }
     }
     // Zero any slots past `count` (and inter-slot padding before the trailer) so in-place patching
-    // never leaks old bytes. Trailer version is normalized to `FORMAT.current` by
-    // `stamp_node_version` at commit time.
+    // never leaks old bytes.
     let used_end = count.checked_mul(REF_BYTES).context("node used_end overflow")?;
     if let Some(pad) = block.get_mut(used_end..trailer_at) {
         pad.fill(0);
@@ -359,7 +339,7 @@ pub(crate) fn validate_node_block(
 }
 
 /// The first `count` refs of node `index` of `level`, read as `block` via the production
-/// [`validate_node_block`] + [`read_ref_slot`] path so corpus and malformed-node tests exercise
+/// [`validate_node_block`] + [`read_ref_slot`] path so round-trip and malformed-node tests exercise
 /// production decoding directly (review 299).
 #[cfg(test)]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -430,8 +410,7 @@ pub(crate) struct JournalRun {
     pub blocks: u16,
 }
 
-/// One committed delta-journal extent carrying raw data blocks without radix-tree updates
-/// (block device format v3, storage ratchet >= 4).
+/// One committed delta-journal extent carrying raw data blocks without radix-tree updates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct JournalEntry {
     pub extent: ExtentId,
@@ -453,7 +432,7 @@ impl JournalEntry {
     }
 }
 
-/// Serialized byte length of a v3 delta-journal section (`4` bytes count + all entries).
+/// Serialized byte length of a delta-journal section (`4` bytes count + all entries).
 pub(crate) fn journal_section_bytes(journal: &[JournalEntry]) -> usize {
     4 + journal.iter().map(JournalEntry::encoded_bytes).sum::<usize>()
 }
@@ -469,7 +448,7 @@ pub(crate) struct Root {
     /// An extent listing more of them, and how many ([`encode_list`]).
     pub dying_list: Option<(ExtentId, u64)>,
     pub tree: TreeRoot,
-    /// Ordered (oldest to newest) delta-journal extents layered over `tree` (v3+; empty in v2).
+    /// Ordered (oldest to newest) delta-journal extents layered over `tree`.
     pub journal: Vec<JournalEntry>,
 }
 
@@ -498,7 +477,7 @@ pub(crate) fn decode_list(bytes: &[u8], count: u64) -> Result<Vec<ExtentId>, Err
 }
 
 impl Root {
-    /// Encodes the root at `FORMAT.current` (v3).
+    /// Encodes the root.
     ///
     /// Fails hard if `minted == u64::MAX`, or if `dying`, `sparse`, or `journal` violates the
     /// root size/entry/run bounds.
@@ -514,7 +493,7 @@ impl Root {
         )
     }
 
-    /// Encodes a v3 root directly from borrowed parts (plus an optional newly appended
+    /// Encodes a root directly from borrowed parts (plus an optional newly appended
     /// delta-journal entry and `journal_skip_mask` bitmask of cancelled entries in `journal`)
     /// without cloning `TreeRoot`, `dying`, or `journal` on every flush.
     #[allow(clippy::too_many_arguments)]
@@ -575,7 +554,7 @@ impl Root {
             + jbytes;
         let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(ROOT_MAGIC);
-        out.extend_from_slice(&FORMAT.current.to_le_bytes());
+        out.extend_from_slice(&FORMAT.version.to_le_bytes());
         out.extend_from_slice(&minted.to_le_bytes());
         out.extend_from_slice(&(dying.len() as u64).to_le_bytes());
         for extent in dying {
@@ -641,24 +620,6 @@ impl Root {
     /// came from.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8]) -> Result<Option<Self>, Error> {
-        Ok(Self::decode_with_version(bytes)?.map(|(_, root)| root))
-    }
-
-    /// Decodes only the persisted logical size (in bytes) from a committed `BlockDevice` root
-    /// buffer, returning `Ok(None)` when `bytes` is empty (uninitialized image) or does not hold a
-    /// `CLADEBLK` root (board 15947).
-    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    pub fn image_size(bytes: &[u8]) -> Result<Option<u64>, Error> {
-        if !bytes.starts_with(ROOT_MAGIC) {
-            return Ok(None);
-        }
-        Ok(Self::decode(bytes)?.map(|root| root.tree.size))
-    }
-
-    /// Like [`Root::decode`], also returning the persisted root format version (`2` or `3`) so
-    /// writable opens never downgrade a v3 image back to a v2 root header (review 453 #2894).
-    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    pub fn decode_with_version(bytes: &[u8]) -> Result<Option<(u32, Self)>, Error> {
         if bytes.is_empty() {
             return Ok(None);
         }
@@ -673,7 +634,7 @@ impl Root {
             reader.take(ROOT_MAGIC.len()).is_ok_and(|magic| magic == ROOT_MAGIC),
             "the device holds no block device"
         );
-        let version = FORMAT.check(reader.u32()?)?;
+        FORMAT.check(reader.u32()?)?;
         let minted = reader.u64()?;
         // Refuse an exhausted sequence counter at decode so flush/stage cannot panic or wrap to
         // extent sequence 0 (board 15311).
@@ -703,95 +664,97 @@ impl Root {
                 Ok((extent, blocks))
             })
             .collect::<Result<_, Error>>()?;
-        let journal = if version >= 3 {
+        ensure!(
+            reader.0.len() <= MAX_JOURNAL_BYTES,
+            "delta-journal section of {} bytes exceeds {MAX_JOURNAL_BYTES}",
+            reader.0.len()
+        );
+        let entry_count = reader.u32()?;
+        let entry_count_usize = usize::try_from(entry_count).context("journal entry count")?;
+        ensure!(
+            entry_count_usize <= MAX_JOURNAL_ENTRIES,
+            "a root naming {entry_count} delta-journal entries, past {MAX_JOURNAL_ENTRIES}"
+        );
+        let mut journal = Vec::with_capacity(entry_count_usize);
+        let mut seen_extents: Vec<ExtentId> = Vec::with_capacity(entry_count_usize);
+        let mut total_blocks: u32 = 0;
+        for _ in 0..entry_count_usize {
+            let extent = reader.extent()?;
             ensure!(
-                reader.0.len() <= MAX_JOURNAL_BYTES,
-                "delta-journal section of {} bytes exceeds {MAX_JOURNAL_BYTES}",
-                reader.0.len()
+                extent.sequence < u64::MAX,
+                "journal entry {extent:?} with exhausted extent sequence"
             );
-            let entry_count = reader.u32()?;
-            let entry_count_usize = usize::try_from(entry_count).context("journal entry count")?;
+            ensure!(!seen_extents.contains(&extent), "duplicate delta-journal extent {extent:?}");
             ensure!(
-                entry_count_usize <= MAX_JOURNAL_ENTRIES,
-                "a root naming {entry_count} delta-journal entries, past {MAX_JOURNAL_ENTRIES}"
+                !dying.contains(&extent),
+                "delta-journal extent {extent:?} also named in dying"
             );
-            let mut journal = Vec::with_capacity(entry_count_usize);
-            let mut seen_extents: Vec<ExtentId> = Vec::with_capacity(entry_count_usize);
-            let mut total_blocks: u32 = 0;
-            for _ in 0..entry_count_usize {
-                let extent = reader.extent()?;
-                ensure!(
-                    extent.sequence < u64::MAX,
-                    "journal entry {extent:?} with exhausted extent sequence"
-                );
-                ensure!(
-                    !seen_extents.contains(&extent),
-                    "duplicate delta-journal extent {extent:?}"
-                );
-                ensure!(
-                    !dying.contains(&extent),
-                    "delta-journal extent {extent:?} also named in dying"
-                );
-                ensure!(
-                    dying_list.is_none_or(|(list_ext, _)| list_ext != extent),
-                    "delta-journal extent {extent:?} aliases dying_list"
-                );
-                ensure!(
-                    top.is_none_or(|top_ref| top_ref.extent != extent),
-                    "delta-journal extent {extent:?} aliases tree.top"
-                );
-                ensure!(
-                    top.is_none_or(|top_ref| {
-                        top_ref.extent.cell != extent.cell
-                            || extent.sequence > top_ref.extent.sequence
-                    }),
-                    "delta-journal extent {extent:?} does not postdate same-cell tree.top"
-                );
-                ensure!(
-                    !sparse.iter().any(|&(sparse_ext, _)| sparse_ext == extent),
-                    "delta-journal extent {extent:?} aliases tree.sparse"
-                );
-                seen_extents.push(extent);
-                let run_count = reader.u16()?;
-                let run_count_usize = usize::from(run_count);
-                ensure!(
-                    run_count >= 1 && run_count_usize <= MAX_JOURNAL_RUNS_PER_ENTRY,
-                    "journal entry {extent:?} with invalid {run_count} runs"
-                );
-                let mut runs = Vec::with_capacity(run_count_usize);
-                let mut prev_end: Option<u64> = None;
-                for _ in 0..run_count_usize {
-                    let chunk_start = reader.u64()?;
-                    let blocks = reader.u16()?;
-                    ensure!(blocks >= 1, "journal run of 0 blocks in {extent:?}");
-                    let run_end = chunk_start
-                        .checked_add(u64::from(blocks))
-                        .context("journal run end overflow")?;
-                    if let Some(prev) = prev_end {
-                        ensure!(
-                            chunk_start > prev,
-                            "journal runs in {extent:?} not strictly ascending and disjoint"
-                        );
-                    }
-                    prev_end = Some(run_end);
-                    total_blocks = total_blocks
-                        .checked_add(u32::from(blocks))
-                        .context("journal total blocks overflow")?;
+            ensure!(
+                dying_list.is_none_or(|(list_ext, _)| list_ext != extent),
+                "delta-journal extent {extent:?} aliases dying_list"
+            );
+            ensure!(
+                top.is_none_or(|top_ref| top_ref.extent != extent),
+                "delta-journal extent {extent:?} aliases tree.top"
+            );
+            ensure!(
+                top.is_none_or(|top_ref| {
+                    top_ref.extent.cell != extent.cell || extent.sequence > top_ref.extent.sequence
+                }),
+                "delta-journal extent {extent:?} does not postdate same-cell tree.top"
+            );
+            ensure!(
+                !sparse.iter().any(|&(sparse_ext, _)| sparse_ext == extent),
+                "delta-journal extent {extent:?} aliases tree.sparse"
+            );
+            seen_extents.push(extent);
+            let run_count = reader.u16()?;
+            let run_count_usize = usize::from(run_count);
+            ensure!(
+                run_count >= 1 && run_count_usize <= MAX_JOURNAL_RUNS_PER_ENTRY,
+                "journal entry {extent:?} with invalid {run_count} runs"
+            );
+            let mut runs = Vec::with_capacity(run_count_usize);
+            let mut prev_end: Option<u64> = None;
+            for _ in 0..run_count_usize {
+                let chunk_start = reader.u64()?;
+                let blocks = reader.u16()?;
+                ensure!(blocks >= 1, "journal run of 0 blocks in {extent:?}");
+                let run_end = chunk_start
+                    .checked_add(u64::from(blocks))
+                    .context("journal run end overflow")?;
+                if let Some(prev) = prev_end {
                     ensure!(
-                        total_blocks <= MAX_JOURNAL_DECODE_BLOCKS,
-                        "delta journal names {total_blocks} blocks, past {MAX_JOURNAL_DECODE_BLOCKS}"
+                        chunk_start > prev,
+                        "journal runs in {extent:?} not strictly ascending and disjoint"
                     );
-                    runs.push(JournalRun { chunk_start, blocks });
                 }
-                journal.push(JournalEntry { extent, runs });
+                prev_end = Some(run_end);
+                total_blocks = total_blocks
+                    .checked_add(u32::from(blocks))
+                    .context("journal total blocks overflow")?;
+                ensure!(
+                    total_blocks <= MAX_JOURNAL_DECODE_BLOCKS,
+                    "delta journal names {total_blocks} blocks, past {MAX_JOURNAL_DECODE_BLOCKS}"
+                );
+                runs.push(JournalRun { chunk_start, blocks });
             }
-            journal
-        } else {
-            Vec::new()
-        };
+            journal.push(JournalEntry { extent, runs });
+        }
         ensure!(reader.0.is_empty(), "{} bytes past the root", reader.0.len());
         let tree = TreeRoot { size, height, top, sparse };
-        Ok(Some((version, Self { minted, dying, dying_list, tree, journal })))
+        Ok(Some(Self { minted, dying, dying_list, tree, journal }))
+    }
+
+    /// Decodes only the persisted logical size (in bytes) from a committed `BlockDevice` root
+    /// buffer, returning `Ok(None)` when `bytes` is empty (uninitialized image) or does not hold a
+    /// `CLADEBLK` root (board 15947).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn image_size(bytes: &[u8]) -> Result<Option<u64>, Error> {
+        if !bytes.starts_with(ROOT_MAGIC) {
+            return Ok(None);
+        }
+        Ok(Self::decode(bytes)?.map(|root| root.tree.size))
     }
 }
 
@@ -854,8 +817,7 @@ mod tests {
     }
 
     /// Each object saying a version: the root, a node, an owners' list, each refused at a
-    /// version outside the family's range, by name, as a build rolled back past a change is
-    /// (doc-28). The version is the four bytes after a root's magic, after a node's, and an
+    /// version other than the build's, by name. The version is the four bytes after a root's magic, after a node's, and an
     /// owners' list's first four.
     #[test]
     fn objects_of_a_version_not_read_are_refused() {
@@ -863,9 +825,9 @@ mod tests {
             bytes[at..at + 4].copy_from_slice(&version.to_le_bytes());
         };
         let refusal = |version: u32| {
-            format!("block device version {version}: this build reads versions 2 to 3")
+            format!("block device version {version}: this build reads version 3 alone")
         };
-        for version in [0, 1, 4, u32::MAX] {
+        for version in [0, 2, 4, u32::MAX] {
             let mut root = Root::default().encode();
             say(&mut root, ROOT_MAGIC.len(), version);
             assert_eq!(format!("{:#}", Root::decode(&root).unwrap_err()), refusal(version));
@@ -880,18 +842,6 @@ mod tests {
             say(&mut owners, 0, version);
             assert_eq!(format!("{:#}", decode_owners(&owners, 1).unwrap_err()), refusal(version));
         }
-        // Frozen v2 corpus roots, nodes, and owners still decode cleanly alongside v3 writes.
-        let v2_cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 2);
-        let v2_case =
-            |name: &str| &v2_cases.iter().find(|(n, _)| n == name).expect("v2 corpus case").1;
-        assert_eq!(
-            Root::decode(v2_case("root-made")).unwrap(),
-            Some(Root { minted: 1, ..Root::default() })
-        );
-        assert!(decode_node(v2_case("node"), CORPUS_NODE.0, CORPUS_NODE.1, 3).is_ok());
-        assert_eq!(decode_owners(v2_case("owners"), CORPUS_LISTED).unwrap().len(), 3);
-
-        // v3 roots, nodes, and owners round-trip cleanly.
         let encoded = Root::default().encode();
         assert_eq!(Root::decode(&encoded).unwrap(), Some(Root::default()));
         let mut node = vec![0; 512];
@@ -901,7 +851,7 @@ mod tests {
         assert_eq!(decode_owners(&owners, 1).unwrap(), vec![Owner::new(0, 7)]);
         let error = decode_owners(&encode_owners(&[Owner::new(0, 7)], 512), 2).unwrap_err();
         assert_eq!(error.to_string(), "a list of 1 owners where 2 were looked for");
-        let error = decode_owners(&[2, 0, 0, 0, 1, 0], 1).unwrap_err();
+        let error = decode_owners(&[3, 0, 0, 0, 1, 0], 1).unwrap_err();
         assert_eq!(error.to_string(), "the owners' list ends early");
     }
 
@@ -1008,141 +958,19 @@ mod tests {
             },
             journal: Vec::new(),
         };
-        assert_eq!(root.encode_checked().unwrap().len(), MAX_ROOT_BYTES_V2 + 4);
-        // Fill the v3 journal up to MAX_JOURNAL_ENTRIES (64 entries * 28 B + 4 B = 1796 <= 2048 B)
+        assert_eq!(root.encode_checked().unwrap().len(), MAX_TREE_BYTES + 4);
+        // Fill the journal up to MAX_JOURNAL_ENTRIES (64 entries * 28 B + 4 B = 1796 <= 2048 B)
         // and verify it fits well within MAX_ROOT_BYTES <= extent_device::MAX_ROOT.
-        let mut root_v3 = root;
-        root_v3.journal = (0..MAX_JOURNAL_ENTRIES as u64)
+        let mut journaled = root;
+        journaled.journal = (0..MAX_JOURNAL_ENTRIES as u64)
             .map(|i| JournalEntry {
                 extent: ExtentId::new(u64::MAX, i),
                 runs: vec![JournalRun { chunk_start: i, blocks: 1 }],
             })
             .collect();
-        let encoded_v3 = root_v3.encode_checked().unwrap();
-        assert!(encoded_v3.len() <= MAX_ROOT_BYTES);
-        assert!(encoded_v3.len() <= extent_device::MAX_ROOT);
-    }
-
-    /// Frozen v2 `Root` shape used solely to verify the frozen v2 golden corpus `.txt` snapshots
-    /// without altering any v2 corpus file (doc-28).
-    mod v2 {
-        use super::{ExtentId, TreeRoot};
-
-        #[allow(dead_code)]
-        #[derive(Debug)]
-        pub(super) struct Root {
-            pub minted: u64,
-            pub dying: Vec<ExtentId>,
-            pub dying_list: Option<(ExtentId, u64)>,
-            pub tree: TreeRoot,
-        }
-    }
-
-    #[test]
-    fn every_frozen_version_is_read() {
-        formats::golden::check::<Objects>(env!("CARGO_MANIFEST_DIR"));
-    }
-
-    /// The family's objects, in blocks of [`CORPUS_BLOCK`].
-    struct Objects;
-
-    const CORPUS_BLOCK: usize = 512;
-
-    /// The node of the corpus's: node 4 of level 1.
-    const CORPUS_NODE: (u32, u64) = (1, 4);
-
-    /// The extents the corpus's list of dying extents and its owners' list name.
-    const CORPUS_LISTED: u32 = 3;
-
-    impl formats::golden::Family for Objects {
-        const FORMAT: formats::Format = FORMAT;
-
-        fn write() -> Vec<(&'static str, Vec<u8>)> {
-            let root = Root {
-                minted: 1 << 33,
-                dying: vec![ExtentId::new(0x2f, 2), ExtentId::new(0x2f, 5)],
-                dying_list: Some((ExtentId::new(0x2f, 9), 300)),
-                tree: TreeRoot {
-                    size: 1 << 30,
-                    height: 5,
-                    top: Some(Ref { extent: ExtentId::new(0x2f, 7), block: 2, blocks: 9 }),
-                    sparse: vec![(ExtentId::new(0x1e, 4), 12), (ExtentId::new(0x2f, 6), 1)],
-                },
-                journal: vec![
-                    JournalEntry {
-                        extent: ExtentId::new(0x2f, 10),
-                        runs: vec![JournalRun { chunk_start: 0, blocks: 2 }],
-                    },
-                    JournalEntry {
-                        extent: ExtentId::new(0x2f, 11),
-                        runs: vec![
-                            JournalRun { chunk_start: 1, blocks: 1 },
-                            JournalRun { chunk_start: 8, blocks: 4 },
-                        ],
-                    },
-                ],
-            };
-            let made = Root { minted: 1, ..Root::default() };
-            let mut node = vec![0xaa; CORPUS_BLOCK];
-            let refs = [Some(at(1, 0)), None, Some(at(1 << 40, 8))];
-            encode_node(&mut node, CORPUS_NODE.0, CORPUS_NODE.1, &refs);
-            let owners = [Owner::new(0, 7), Owner::new(1, 4), Owner::new(3, 1 << 40)];
-            assert_eq!(owners.len(), CORPUS_LISTED as usize);
-            let listed: Vec<_> =
-                (0..CORPUS_LISTED as u64).map(|n| ExtentId::new(0x2f, n)).collect();
-            vec![
-                ("root", root.encode()),
-                ("root-made", made.encode()),
-                ("node", node),
-                ("owners", encode_owners(&owners, CORPUS_BLOCK)),
-                ("dying-list", encode_list(&listed, CORPUS_BLOCK)),
-            ]
-        }
-
-        fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
-            match version {
-                2 => match case {
-                    "root" | "root-made" => Root::decode(bytes)
-                        .map(|opt| {
-                            opt.map(|r| {
-                                assert!(r.journal.is_empty(), "v2 root decoded non-empty journal");
-                                v2::Root {
-                                    minted: r.minted,
-                                    dying: r.dying,
-                                    dying_list: r.dying_list,
-                                    tree: r.tree,
-                                }
-                            })
-                        })
-                        .map(|v| format!("{v:#?}"))
-                        .map_err(|e| format!("{e:#}")),
-                    _ => Self::read_as(case, bytes),
-                },
-                3 => Self::read_as(case, bytes),
-                _ => Err(format!("no decoder of version {version}")),
-            }
-        }
-
-        fn read(case: &str, bytes: &[u8]) -> Result<(), String> {
-            Self::read_as(case, bytes).map(drop)
-        }
-    }
-
-    impl Objects {
-        /// `bytes` decoded as the object `case` names, by this build's decoders.
-        fn read_as(case: &str, bytes: &[u8]) -> Result<String, String> {
-            fn said<T: std::fmt::Debug>(decoded: Result<T, Error>) -> Result<String, String> {
-                decoded.map(|value| format!("{value:#?}")).map_err(|err| format!("{err:#}"))
-            }
-            let (level, index) = CORPUS_NODE;
-            match case {
-                "root" | "root-made" => said(Root::decode(bytes)),
-                "node" => said(decode_node(bytes, level, index, fanout(bytes.len()))),
-                "owners" => said(decode_owners(bytes, CORPUS_LISTED)),
-                "dying-list" => said(decode_list(bytes, CORPUS_LISTED as u64)),
-                _ => Err(format!("no object {case}")),
-            }
-        }
+        let encoded = journaled.encode_checked().unwrap();
+        assert!(encoded.len() <= MAX_ROOT_BYTES);
+        assert!(encoded.len() <= extent_device::MAX_ROOT);
     }
 
     #[test]
@@ -1187,26 +1015,18 @@ mod tests {
     }
 
     #[test]
-    fn v3_journal_decode_refuses_illegal_combinations() {
-        // Frozen v2 root with trailing journal bytes must be rejected.
-        let v2_cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 2);
-        let (_, v2_made) =
-            v2_cases.iter().find(|(n, _)| n == "root-made").expect("v2 root-made corpus case");
-        let mut v2_trailing = v2_made.clone();
-        v2_trailing.extend_from_slice(&0u32.to_le_bytes());
-        assert!(Root::decode(&v2_trailing).is_err(), "v2 root must reject trailing journal bytes");
-
-        // Strip the trailing 4-byte empty journal count from a v3 root so we can append raw
+    fn journal_decode_refuses_illegal_combinations() {
+        // Strip the trailing 4-byte empty journal count from a root so we can append raw
         // journal payloads directly.
-        let base_v3 = Root {
+        let base = Root {
             minted: 100,
             tree: TreeRoot { size: 4096 * 100, height: 1, top: None, sparse: Vec::new() },
             ..Root::default()
         };
-        let mut v3_prefix = base_v3.encode();
-        v3_prefix.truncate(v3_prefix.len() - 4);
+        let mut prefix = base.encode();
+        prefix.truncate(prefix.len() - 4);
         let with_journal = |raw: &[u8]| {
-            let mut out = v3_prefix.clone();
+            let mut out = prefix.clone();
             out.extend_from_slice(raw);
             out
         };
@@ -1310,21 +1130,21 @@ mod tests {
             extent: alias,
             runs: vec![JournalRun { chunk_start: 0, blocks: 1 }],
         }];
-        let mut with_dying = base_v3.clone();
+        let mut with_dying = base.clone();
         with_dying.dying = vec![alias];
         with_dying.journal = jentry.clone();
         assert!(
             Root::decode(&with_dying.encode_checked().unwrap()).is_err(),
             "journal aliasing dying must be refused"
         );
-        let mut with_dying_list = base_v3.clone();
+        let mut with_dying_list = base.clone();
         with_dying_list.dying_list = Some((alias, 1));
         with_dying_list.journal = jentry.clone();
         assert!(
             Root::decode(&with_dying_list.encode_checked().unwrap()).is_err(),
             "journal aliasing dying_list must be refused"
         );
-        let mut with_top = base_v3.clone();
+        let mut with_top = base.clone();
         with_top.tree.top = Some(Ref { extent: alias, block: 0, blocks: 1 });
         with_top.journal = jentry.clone();
         assert!(
@@ -1332,7 +1152,7 @@ mod tests {
             "journal aliasing tree.top must be refused"
         );
         // Same-cell journal extent predating tree.top must be refused (monotonic sequence guard).
-        let mut predates_top = base_v3.clone();
+        let mut predates_top = base.clone();
         predates_top.tree.top = Some(Ref { extent: ExtentId::new(1, 20), block: 0, blocks: 1 });
         predates_top.journal = jentry.clone(); // sequence 10 < 20 in cell 1
         assert!(
@@ -1341,14 +1161,14 @@ mod tests {
         );
         // Cross-cell journal extent (e.g. fork writing a journal entry over an ancestor base's
         // tree.top) is valid even with a smaller sequence number than the ancestor's top.
-        let mut cross_cell_top = base_v3.clone();
+        let mut cross_cell_top = base.clone();
         cross_cell_top.tree.top = Some(Ref { extent: ExtentId::new(2, 20), block: 0, blocks: 1 });
         cross_cell_top.journal = jentry.clone(); // cell 1 != cell 2
         assert!(
             Root::decode(&cross_cell_top.encode_checked().unwrap()).is_ok(),
             "cross-cell journal extent must be accepted"
         );
-        let mut with_sparse = base_v3.clone();
+        let mut with_sparse = base.clone();
         with_sparse.tree.sparse = vec![(alias, 4)];
         with_sparse.journal = jentry;
         assert!(
@@ -1356,23 +1176,8 @@ mod tests {
             "journal aliasing tree.sparse must be refused"
         );
 
-        // 12. v3 corpus root must open cleanly in `Pages::open(CORPUS_BLOCK, ...)`.
-        let corpus_v3_root = <Objects as formats::golden::Family>::write()
-            .into_iter()
-            .find(|(k, _)| *k == "root")
-            .expect("corpus root")
-            .1;
-        let decoded_corpus = Root::decode(&corpus_v3_root).unwrap().unwrap();
-        crate::pages::Pages::open(
-            CORPUS_BLOCK,
-            &decoded_corpus.tree,
-            &decoded_corpus.journal,
-            None,
-        )
-        .expect("v3 corpus root must pass Pages::open");
-
-        // 13. Adversarial byte mutation survival on a valid v3 root with journal entries.
-        let valid_v3 = Root {
+        // 12. Adversarial byte mutation survival on a valid root with journal entries.
+        let valid = Root {
             journal: vec![JournalEntry {
                 extent: ExtentId::new(1, 10),
                 runs: vec![
@@ -1380,14 +1185,10 @@ mod tests {
                     JournalRun { chunk_start: 10, blocks: 3 },
                 ],
             }],
-            ..base_v3
+            ..base
         }
         .encode_checked()
         .unwrap();
-        formats::adversarial::assert_decoder_survives(
-            "block-device-v3-root",
-            &valid_v3,
-            Root::decode,
-        );
+        formats::adversarial::assert_decoder_survives("block-device-root", &valid, Root::decode);
     }
 }

@@ -21,28 +21,15 @@ use extent_frame::table::{self, Entry, TableFooter};
 
 pub use extent_frame::table::TABLE_BLOCK;
 
-/// The checkpoint of `state` (tests only: production callers must use [`encode_kept_as`] with the
-/// bucket's storage-gated format, board 15048).
+/// The checkpoint of `state`.
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub fn encode(state: &State, encrypting: impl layout::KeyArg) -> Vec<u8> {
     encode_kept(state, encrypting.as_key()).0
 }
 
-/// The checkpoint of `state`, as [`encode`] makes it, and the lengths it keeps (tests only:
-/// production callers must use [`encode_kept_as`] with the bucket's storage-gated format, board
-/// 15048).
-#[cfg(all(feature = "full", any(test, feature = "testing")))]
-pub fn encode_kept(state: &State, encrypting: impl layout::KeyArg) -> (Vec<u8>, Lengths) {
-    encode_kept_as(state, encrypting, layout::FORMAT.current)
-}
-
-/// Encodes a checkpoint tagged with bucket layout version `format` (doc-28).
+/// The checkpoint of `state`, and the lengths it keeps.
 #[cfg(feature = "full")]
-pub fn encode_kept_as(
-    state: &State,
-    encrypting: impl layout::KeyArg,
-    format: u32,
-) -> (Vec<u8>, Lengths) {
+pub fn encode_kept(state: &State, encrypting: impl layout::KeyArg) -> (Vec<u8>, Lengths) {
     let encrypting = encrypting.as_key();
     let lengths = state.named_lengths();
     let numbered: Vec<(u64, u64, u64)> = (lengths.iter())
@@ -56,48 +43,39 @@ pub fn encode_kept_as(
             }
         })
         .collect();
-    let appendix = encode_appendix_as(&numbered, format);
+    let appendix = encode_appendix(&numbered);
     let rest = State { extents: Default::default(), ..state.clone() };
     let entries = (state.extents.iter())
         .map(|(extent, location)| (*extent, &*location.key, location.offset, location.len));
     (
         table::encode(
             entries,
-            layout::encode_versioned_as(&rest, format),
+            layout::encode_versioned(&rest),
             &appendix,
             encrypting,
-            format,
+            layout::FORMAT.version,
         ),
         lengths,
     )
 }
 
-/// Encodes a checkpoint's appendix of segment lengths prefixed with the current bucket layout
-/// version (doc-28, board 10038).
-#[cfg(all(test, feature = "full"))]
-pub(crate) fn encode_appendix(numbered: &[(u64, u64, u64)]) -> Vec<u8> {
-    encode_appendix_as(numbered, layout::FORMAT.current)
-}
-
+/// Encodes a checkpoint's appendix of segment lengths, prefixed with [`layout::FORMAT`]'s version.
 #[cfg(feature = "full")]
-pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> Vec<u8> {
-    let mut bytes = format.to_le_bytes().to_vec();
+pub(crate) fn encode_appendix(numbered: &[(u64, u64, u64)]) -> Vec<u8> {
+    let mut bytes = layout::FORMAT.version.to_le_bytes().to_vec();
     varint().serialize_into(&mut bytes, numbered).expect("objects serialize");
     bytes
 }
 
 /// Decodes a checkpoint's versioned appendix, checking its version against
-/// [`layout::DATA_FOOTER_FORMAT`] and refusing trailing bytes (doc-28, board 10038).
+/// [`layout::FORMAT`] and refusing trailing bytes.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_appendix(bytes: &[u8]) -> Result<Vec<(u64, u64, u64)>, Error> {
-    let (version, rest) = layout::check_version(bytes)?;
-    match version {
-        31.. => varint()
-            .with_limit(rest.len() as u64)
-            .deserialize(rest)
-            .map_err(|err| Error::Corrupt(err.to_string())),
-        _ => unreachable!("DATA_FOOTER_FORMAT.check enforces oldest..=current"),
-    }
+    let rest = layout::check_version(bytes)?;
+    varint()
+        .with_limit(rest.len() as u64)
+        .deserialize(rest)
+        .map_err(|err| Error::Corrupt(err.to_string()))
 }
 
 /// Decodes a checkpoint footer's versioned [`State`] through `BTreeMap` rather than
@@ -123,22 +101,17 @@ fn located(entry: Entry) -> (ExtentId, Location) {
 }
 
 /// The state a checkpoint holds: read by a reader holding no key, which reads an authenticated
-/// one's, checking its CRCs alone, as the collector does (TASK-411.3). cladefs: its segments at the
-/// keys `paths`, its cell's, give their epochs (doc-33, Keys).
-pub fn decode(bytes: &[u8], paths: layout::Paths) -> Result<State, Error> {
-    decode_under(bytes, &extent_frame::NoKeys, paths)
+/// one's, checking its CRCs alone, as the collector does (TASK-411.3).
+pub fn decode(bytes: &[u8]) -> Result<State, Error> {
+    decode_under(bytes, &extent_frame::NoKeys)
 }
 
 /// cladefs: the state a checkpoint holds, read by a reader holding `keys`: checked against its tags
 /// and MACs if they hold its key, and refused if they hold its cell encrypted and not its key
 /// (TASK-411.3). Rejects exhausted `through == Some(u64::MAX)` at decode (board 15303).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn decode_under(
-    bytes: &[u8],
-    keys: &dyn extent_frame::Keys,
-    paths: layout::Paths,
-) -> Result<State, Error> {
-    decode_under_with_key(bytes, keys, paths).map(|(state, _)| state)
+pub fn decode_under(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<State, Error> {
+    decode_under_with_key(bytes, keys).map(|(state, _)| state)
 }
 
 /// Like [`decode_under`], also returning the signing [`extent_frame::KeyId`] recorded in the
@@ -147,10 +120,9 @@ pub fn decode_under(
 pub(crate) fn decode_under_with_key(
     bytes: &[u8],
     keys: &dyn extent_frame::Keys,
-    paths: layout::Paths,
 ) -> Result<(State, extent_frame::KeyId), Error> {
     let (table::Decoded { footer, entries, appendix }, auth_key) =
-        table::decode_with_key(bytes, keys, layout::DATA_FOOTER_FORMAT)?;
+        table::decode_with_key(bytes, keys, layout::FORMAT)?;
     let mut state: State = decode_state(&footer.rest)?;
     if state.through == Some(u64::MAX) {
         return Err(Error::Corrupt(format!(
@@ -161,10 +133,9 @@ pub(crate) fn decode_under_with_key(
     state.extents.extend(entries.into_iter().map(located));
     let numbered = decode_appendix(&appendix)?;
     // Reuse the footer's already-interned `Arc<str>` keys for `state.lengths` so one-extent
-    // segments do not allocate a second copy of every segment key (review 494 #3107). cladefs: by
-    // their places, as their keys name them, of whichever layout (doc-33, Keys): a segment's key
-    // stored is where it is, whatever `paths` say; one built only for a segment the checkpoint
-    // names no extent in (review 721).
+    // segments do not allocate a second copy of every segment key (review 494 #3107): by their
+    // places, as their keys name them; one built only for a segment the checkpoint names no extent
+    // in (review 721).
     let cell = state.cell;
     let by_place: std::collections::HashMap<(u64, u64), &std::sync::Arc<str>> =
         (footer.keys.iter())
@@ -179,7 +150,7 @@ pub(crate) fn decode_under_with_key(
         .map(|(segment, epoch, len)| {
             let key = match by_place.get(&(segment, epoch)) {
                 Some(&key) => std::sync::Arc::clone(key),
-                None => std::sync::Arc::from(paths.segment(cell, segment, epoch)),
+                None => std::sync::Arc::from(layout::segment(cell, segment, epoch)),
             };
             (key, len)
         })
@@ -202,7 +173,7 @@ impl Table {
     /// at decode (board 15303).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn decode(footer: &[u8]) -> Result<Self, Error> {
-        let footer = TableFooter::decode(footer, layout::DATA_FOOTER_FORMAT)?;
+        let footer = TableFooter::decode(footer, layout::FORMAT)?;
         let state: State = decode_state(&footer.rest)?;
         if state.through == Some(u64::MAX) {
             return Err(Error::Corrupt(format!(
@@ -267,17 +238,14 @@ mod tests {
     fn state_in(extents: u64, per_object: u64) -> State {
         let mut state = State::new(test_cell(3));
         for sequence in 0..extents {
-            let key: std::sync::Arc<str> = std::sync::Arc::from(crate::testing::paths().segment(
-                test_cell(3),
-                sequence / per_object,
-                1,
-            ));
+            let key: std::sync::Arc<str> =
+                std::sync::Arc::from(layout::segment(test_cell(3), sequence / per_object, 1));
             let location = Location { key, offset: sequence * 4096, len: 4096 };
             state.extents.insert(ExtentId::new(3, sequence), location);
         }
         for object in 0..extents.div_ceil(per_object) {
             state.lengths.insert(
-                std::sync::Arc::from(crate::testing::paths().segment(test_cell(3), object, 1)),
+                std::sync::Arc::from(layout::segment(test_cell(3), object, 1)),
                 per_object * 4096,
             );
         }
@@ -291,7 +259,7 @@ mod tests {
     fn checkpoints_hold_states() {
         for extents in [0, 1, 1819, 1820, 1821, 10_000] {
             let state = state(extents);
-            let decoded = decode(&encode(&state, encrypting()), crate::testing::paths()).unwrap();
+            let decoded = decode(&encode(&state, encrypting())).unwrap();
             assert_eq!(decoded, state);
             // Board 2272 (TASK-472, review 494 #3107): extents in the same segment share one
             // interned `Arc<str>`, and `state.lengths` reuses that same allocation.
@@ -304,25 +272,19 @@ mod tests {
             }
             // cladefs: and the length of a segment it holds nothing in, freed, goes (doc-27).
             let mut freed = state.clone();
-            freed.lengths.insert(
-                std::sync::Arc::from(crate::testing::paths().segment(test_cell(3), 99, 1)),
-                4096,
-            );
-            assert_eq!(
-                decode(&encode(&freed, encrypting()), crate::testing::paths()).unwrap(),
-                state
-            );
+            freed.lengths.insert(std::sync::Arc::from(layout::segment(test_cell(3), 99, 1)), 4096);
+            assert_eq!(decode(&encode(&freed, encrypting())).unwrap(), state);
         }
         let mut bytes = encode(&state(3000), encrypting());
         bytes[100] ^= 1;
-        assert!(decode(&bytes, crate::testing::paths()).is_err());
+        assert!(decode(&bytes).is_err());
 
         // Review 494 #3107: worst-case 1 live extent per segment (distinct segment keys plus
         // `state.lengths` entries) must still fit within `ENTRY_BYTES` per extent.
         let one_per_seg = state_in(2048, 1);
         let encoded = encode(&one_per_seg, encrypting());
         let before = crate::heap::held();
-        let decoded = decode(&encoded, crate::testing::paths()).unwrap();
+        let decoded = decode(&encoded).unwrap();
         let held = (crate::heap::held() - before) as u64;
         let bound = decoded.extents.len() as u64 * crate::recovery::ENTRY_BYTES;
         assert!(
@@ -429,10 +391,6 @@ mod tests {
         fn stopping(&self) -> impl Future<Output = ()> + Send {
             self.bucket.stopping()
         }
-
-        fn ratchet(&self) -> &formats::Ratchet {
-            self.bucket.ratchet()
-        }
     }
 
     const EXTENTS: u64 = 2_000_000;
@@ -442,22 +400,19 @@ mod tests {
     // map and formatting a key per extent can exhaust the timeout before the first lookup.
     fn lookup_checkpoint() -> Vec<u8> {
         let segments = 0..EXTENTS / PER_OBJECT;
-        let keys: Vec<_> = segments
-            .clone()
-            .map(|segment| crate::testing::paths().segment(test_cell(3), segment, 1))
-            .collect();
+        let keys: Vec<_> =
+            segments.clone().map(|segment| layout::segment(test_cell(3), segment, 1)).collect();
         let entries = (0..EXTENTS).map(|sequence| {
             let key = &keys[(sequence / PER_OBJECT) as usize];
             (ExtentId::new(3, sequence), key.as_str(), sequence * 4096, 4096)
         });
         let lengths: Vec<_> = segments.map(|segment| (segment, 1, PER_OBJECT * 4096)).collect();
-        let format = layout::FORMAT.current;
         table::encode(
             entries,
-            layout::encode_versioned_as(&state(0), format),
+            layout::encode_versioned(&state(0)),
             &encode_appendix(&lengths),
             encrypting(),
-            format,
+            layout::FORMAT.version,
         )
     }
 
@@ -473,11 +428,11 @@ mod tests {
         use crate::object::TAIL;
         let bytes = lookup_checkpoint();
         let expected = |sequence| Location {
-            key: crate::testing::paths().segment(test_cell(3), sequence / PER_OBJECT, 1).into(),
+            key: layout::segment(test_cell(3), sequence / PER_OBJECT, 1).into(),
             offset: sequence * 4096,
             len: 4096,
         };
-        let key = crate::testing::paths().checkpoint(test_cell(3), 7, 1);
+        let key = layout::checkpoint(test_cell(3), 7, 1);
         let bucket = Counting {
             bucket: Direct(SimBucket::new()),
             requests: AtomicU64::new(0),

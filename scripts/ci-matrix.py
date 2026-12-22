@@ -33,7 +33,7 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
   preserving 100% of test coverage.
 - Top-level auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
   `firecracker-series`) are path-filtered via `changes` outputs rather than running on every PR,
-  and lightweight git-only checks (`test-weakening`, `format-freeze`, `firecracker-forward`) run
+  and lightweight git-only checks (`test-weakening`, `firecracker-forward`) run
   directly inside `changes`.
 - `guest`, `go`, `firecracker`, `worker`, `shuttle`, `madsim`, `clippy`, and `unit` are
   path-filtered on PRs, ignoring Markdown docs and hand-mutants under `crates/`, and routing

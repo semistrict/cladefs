@@ -257,7 +257,6 @@ impl<B: Bucket> BucketKms<B> {
         if !make {
             return Err(Error::Destroyed { tenant });
         }
-        check_writable_refused(&*self.bucket, &key).await.map_err(refused)?;
         let kek = TenantKek::random();
         // Held until its create is answered: no reload removes its key meanwhile.
         let _sealing = self.shared.sealing.read().await;
@@ -337,36 +336,8 @@ fn refused_kms(tenant: u64, refused: bucket::Refused) -> Error {
         bucket::Refusal::Denied => std::io::ErrorKind::PermissionDenied,
         bucket::Refusal::Request => std::io::ErrorKind::InvalidInput,
         bucket::Refusal::Unreadable => std::io::ErrorKind::InvalidData,
-        bucket::Refusal::BelowWriteFloor { .. } => std::io::ErrorKind::Unsupported,
     };
     Error::Io { tenant, source: std::io::Error::new(kind, refused) }
-}
-
-/// Holds `bucket` to this build's write floor before a bucket-KMS write, a level below it
-/// answered as [`bucket::Refusal::BelowWriteFloor`]. A bucket below the floor when its gates were
-/// last read has them read again first ([`crate::gates::check_writable_or_reread`]): a bucket
-/// ratcheted since is written with no restart (review 1457 #6289). At or above the floor nothing
-/// is asked of the bucket: a level only rises.
-async fn check_writable_refused(bucket: &impl Bucket, key: &str) -> Result<(), bucket::Refused> {
-    use ::formats::GateError;
-    let refuse = |refusal| bucket::Refused::of(key, refusal);
-    match crate::gates::check_writable_or_reread(bucket).await {
-        Ok(()) => Ok(()),
-        Err(crate::Error::Gates(GateError::BelowWriteFloor { gated, floor })) => {
-            Err(refuse(bucket::Refusal::BelowWriteFloor { gated, floor }))
-        }
-        Err(crate::Error::Refused(refused)) => Err(refused),
-        Err(crate::Error::Gates(_)) => Err(refuse(bucket::Refusal::Unreadable)),
-        // Its gates unread this time: the bucket is below the floor as they were last read, and
-        // the write is refused as that; the next write asks again.
-        Err(err) => {
-            log::warn!("bucket: reading its gates again, for {key}: {err}");
-            Err(refuse(bucket::Refusal::BelowWriteFloor {
-                gated: bucket.ratchet().storage(),
-                floor: ::formats::gates::OLDEST_WRITABLE_STORAGE,
-            }))
-        }
-    }
 }
 
 /// What [`destroy`] did.
@@ -387,7 +358,6 @@ pub enum Destroyed {
 /// (board 5861).
 pub async fn destroy(bucket: &impl Bucket, tenant: u64) -> Result<Destroyed, bucket::Refused> {
     let key = layout::kek(tenant);
-    check_writable_refused(bucket, &key).await?;
     loop {
         let Some(object) = bucket::get(bucket, &key).await? else {
             match bucket::create(bucket, &key, KekObject::tombstone(tenant)).await? {
@@ -512,19 +482,13 @@ async fn shred_bucket_inner(
             shredded.named.push((own_num, url));
             false
         }
-        Ok(None) => match crate::gates::load_for_writer(home, home.ratchet()).await {
-            Ok(_) => true,
-            Err(err) => {
-                shredded.failed.push((own_num, format!("its format gates: {err}")));
-                false
-            }
-        },
+        Ok(None) => true,
     };
 
     if home_ready {
-        match crate::gates::ensure_formatted(home).await {
+        match crate::metadata::ensure_formatted(home).await {
             Ok(_) => shredded.destroying(own_num, destroy(home, tenant).await),
-            Err(err) => shredded.failed.push((own_num, format!("its format gates: {err}"))),
+            Err(err) => shredded.failed.push((own_num, format!("its metadata: {err}"))),
         }
     }
 
@@ -571,7 +535,6 @@ pub struct Rotated {
 /// are listed a page at a time; done again, it rewraps nothing more. cladefs: refused by the bucket,
 /// [`bucket::Refused`] (board 5861), what it rewrapped before rewrapped.
 pub async fn rotate<B: Bucket>(bucket: &B, keys: &MasterKeys) -> Result<Rotated, bucket::Refused> {
-    check_writable_refused(bucket, layout::TENANTS).await?;
     let mut rotated = Rotated::default();
     let mut tenants = std::pin::pin!(bucket::prefixes(bucket, layout::TENANTS.to_owned()));
     while let Some(prefix) = tenants.next().await {
@@ -1179,64 +1142,5 @@ impl Kmses for HostKmses {
     fn of(&self, _bucket: u16) -> BoxFuture<'_, Result<(KmsKey, kms::Shared), Unfound>> {
         let own = self.own();
         Box::pin(std::future::ready(Ok(own)))
-    }
-}
-
-#[cfg(all(test, feature = "full"))]
-mod tests {
-    use super::*;
-    use crate::bucket::PutMode;
-    use crate::object_bucket::ObjectBucket;
-    use ::formats::gates::{CURRENT_REMOVED_FXFS, Gates, OLDEST_WRITABLE_STORAGE};
-    use object_store::memory::InMemory;
-    use std::collections::BTreeSet;
-
-    /// `bucket`'s metadata written at `storage`, as a build of that level left it.
-    async fn gated_at(bucket: &ObjectBucket, storage: u32) {
-        let metadata = crate::metadata::Metadata::new(
-            Gates { storage, removed_fxfs: CURRENT_REMOVED_FXFS },
-            BTreeSet::from([storage]),
-        )
-        .encode();
-        bucket
-            .put(layout::METADATA, bytes::Bytes::from(metadata), PutMode::Overwrite)
-            .await
-            .unwrap();
-    }
-
-    /// A `BucketKms` kept over a bucket below the write floor makes a tenant's first KEK once the
-    /// bucket is ratcheted, with no restart (review 1457 #6289): the bucket's gates are read again
-    /// before the refusal, which went by the level cached when the bucket was opened.
-    #[test]
-    fn a_kept_bucket_kms_makes_a_kek_once_its_bucket_is_ratcheted() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
-            gated_at(&bucket, OLDEST_WRITABLE_STORAGE - 1).await;
-            crate::gates::load_for_host(&*bucket, bucket.ratchet()).await.unwrap();
-            assert_eq!(bucket.ratchet().storage(), OLDEST_WRITABLE_STORAGE - 1);
-
-            let keys = MasterKeys::parse(&"11".repeat(32), MASTER_KEY_VAR).unwrap();
-            let kms = BucketKms::new(bucket.clone(), keys);
-            let dek = Secret::from_bytes(&[0x42u8; 32]);
-            let kek_key = layout::kek(7);
-            let refused = kms.wrap(7, &dek).await.unwrap_err();
-            assert!(
-                matches!(
-                    &refused,
-                    Error::Io { source, .. } if source.kind() == std::io::ErrorKind::Unsupported
-                ),
-                "below the floor, no KEK is made: {refused:?}"
-            );
-            assert!(matches!(bucket.get(&kek_key).await, Err(crate::bucket::Error::NotFound)));
-
-            // Another process ratchets the bucket; this one's handle still holds the old level.
-            gated_at(&bucket, OLDEST_WRITABLE_STORAGE).await;
-            assert_eq!(bucket.ratchet().storage(), OLDEST_WRITABLE_STORAGE - 1);
-
-            kms.wrap(7, &dek).await.expect("the KEK is made once the bucket is at the floor");
-            assert!(bucket.get(&kek_key).await.is_ok());
-            assert_eq!(bucket.ratchet().storage(), OLDEST_WRITABLE_STORAGE);
-        });
     }
 }

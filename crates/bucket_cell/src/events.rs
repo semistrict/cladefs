@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 
 /// Frozen format family of the `events` object (doc-28): every later build reads every version
 /// from `oldest` through `current`.
-pub const FORMAT: formats::Format = formats::Format::new("bucket events", 1, 1);
+pub const FORMAT: formats::Format = formats::Format::new("bucket events", 1);
 
 /// 4-byte magic prefix of an `events` object.
 const MAGIC: [u8; 4] = *b"fxev";
@@ -275,7 +275,7 @@ impl EventLog {
 pub fn encode(log: &EventLog) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + log.encoded_len());
     out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&FORMAT.current.to_le_bytes());
+    out.extend_from_slice(&FORMAT.version.to_le_bytes());
     log.encode(&mut out).expect("Vec<u8> has unbounded capacity");
     out
 }
@@ -418,7 +418,6 @@ pub async fn get_authoritative(bucket: &impl Bucket) -> Result<Option<EventLog>,
 /// Publishes `change` to [`layout::EVENTS`] in `bucket` using CAS create/update.
 /// Returns the updated [`EventLog`].
 pub async fn publish(bucket: &impl Bucket, change: Publish) -> Result<EventLog, crate::Error> {
-    formats::gates::check_writable_storage(bucket.ratchet().storage())?;
     loop {
         let now = bucket.now();
         let current = bucket::get(bucket, layout::EVENTS).await?;
@@ -490,8 +489,6 @@ mod tests {
     use object_store::memory::InMemory;
     use std::sync::Arc;
 
-    struct BucketEvents;
-
     fn sample_populated() -> EventLog {
         EventLog {
             latest_seq: 4,
@@ -537,32 +534,6 @@ mod tests {
         }
     }
 
-    impl formats::golden::Family for BucketEvents {
-        const FORMAT: formats::Format = FORMAT;
-
-        fn write() -> Vec<(&'static str, Vec<u8>)> {
-            vec![
-                ("empty", encode(&EventLog::default())),
-                ("populated", encode(&sample_populated())),
-            ]
-        }
-
-        fn written(version: u32, _case: &str, bytes: &[u8]) -> Result<String, String> {
-            assert_eq!(version, 1);
-            let decoded = decode(bytes).map_err(|err| err.to_string())?;
-            Ok(format!("{decoded:#?}"))
-        }
-
-        fn read(_case: &str, bytes: &[u8]) -> Result<(), String> {
-            decode(bytes).map(drop).map_err(|err| err.to_string())
-        }
-    }
-
-    #[test]
-    fn every_frozen_version_is_read() {
-        formats::golden::check::<BucketEvents>(env!("CARGO_MANIFEST_DIR"));
-    }
-
     #[test]
     fn decode_refuses_malformed_and_unsupported_versions() {
         let valid = encode(&sample_populated());
@@ -579,7 +550,7 @@ mod tests {
         assert!(decode(&bad_magic).is_err());
 
         // Unsupported versions.
-        for wrong in [FORMAT.oldest - 1, FORMAT.current + 1] {
+        for wrong in [FORMAT.version - 1, FORMAT.version + 1] {
             let mut bad_ver = valid.clone();
             bad_ver[4..8].copy_from_slice(&wrong.to_le_bytes());
             let err = decode(&bad_ver).unwrap_err().to_string();

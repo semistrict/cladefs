@@ -41,7 +41,7 @@ impl State {
 /// The frozen family of legacy ephemeral host files (doc-28, board 10048), whose first line is
 /// [`HEADER`] and the version. Kept read-only for `formats/ephemeral-host/` corpus compatibility
 /// and for reading/writing `incarnation`.
-pub const FORMAT: formats::Format = formats::Format::new("ephemeral host", 2, 2);
+pub const FORMAT: formats::Format = formats::Format::new("ephemeral host", 2);
 
 /// What each file's first line says before its version.
 const HEADER: &str = "cladefs ephemeral host ";
@@ -161,7 +161,7 @@ const MAX_HEADER_LINE_BYTES: u64 = 128;
 
 /// Encodes `value` with the frozen [`FORMAT`] header line followed by JSON.
 pub fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
-    let mut bytes = format!("{HEADER}{}\n", FORMAT.current).into_bytes();
+    let mut bytes = format!("{HEADER}{}\n", FORMAT.version).into_bytes();
     serde_json::to_writer(&mut bytes, value)?;
     Ok(bytes)
 }

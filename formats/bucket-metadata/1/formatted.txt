@@ -1,9 +1,0 @@
-Metadata {
-    format: 1,
-    storage: 1,
-    fxfs: 66,
-    storage_versions: {
-        1,
-    },
-    unknown: {},
-}

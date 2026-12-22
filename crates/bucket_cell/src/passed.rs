@@ -28,7 +28,6 @@ use crate::bucket::{self, Bucket, Meta};
 use crate::collector::Holding;
 use crate::layout::{self, CellId, FORMAT};
 use crate::{Error, Left, lifecycle};
-use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,7 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// starving no other's sweeps nor holding its cells past their time. A pass taking a cell early,
 /// as one whose clock is ahead would, fences the pass holding it, which then deletes nothing:
 /// never wrong, only late.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectorLease {
     pub format: u32,
     pub epoch: u64,
@@ -65,11 +64,8 @@ impl CollectorLease {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(cell: CellId, bytes: &[u8]) -> Result<Self, Error> {
         let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
-        let format = FORMAT.check(format).map_err(|_| Error::Format { cell, format })?;
-        let lease: Self = match format {
-            31.. => layout::decode(bytes)?,
-            _ => unreachable!("FORMAT.check enforces oldest..=current"),
-        };
+        FORMAT.check(format).map_err(|_| Error::Format { cell, format })?;
+        let lease: Self = layout::decode(bytes)?;
         if lease.epoch == u64::MAX {
             return Err(Error::Corrupt(format!("{cell}'s collector lease: epoch exhausted")));
         }
@@ -107,7 +103,7 @@ impl CollectorLease {
 const GC_LEASE: &str = "gc-lease";
 
 /// What a pass over a cell that ran to its end recorded ([`CollectorLease::passed`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Passed {
     /// The digest of the listing of the cell it decided by, but the collector's lease
     /// ([`Listed::digest`]): what a pass listing the same decides as it did. None if it decided
@@ -128,7 +124,7 @@ impl Passed {
 
 /// What a cell takes in the bucket, as a pass's listing found it ([`Passed::usage`],
 /// TASK-395.8).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     /// When the listing it is of began, by the backend's clock: milliseconds since the Unix epoch
     /// on a real backend.
@@ -167,7 +163,7 @@ impl Usage {
 }
 
 /// Objects, and their bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sum {
     pub objects: u64,
     pub bytes: u64,
@@ -239,16 +235,13 @@ pub(crate) async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Listed, b
                 | layout::Keeper::MirrorPin { .. }
                 | layout::Keeper::MirrorHold { .. },
             ) => references.push(meta.key),
-            layout::Role::Keeper(
-                layout::Keeper::Ephemeral { .. } | layout::Keeper::ReaderPin { .. },
-            )
+            layout::Role::Keeper(layout::Keeper::ReaderPin { .. })
             | layout::Role::CellData(_)
             | layout::Role::Head { .. }
             | layout::Role::Evidence { .. }
             | layout::Role::Retired { .. }
             | layout::Role::Mirror { .. }
             | layout::Role::CollectorLease { .. }
-            | layout::Role::Former { .. }
             | layout::Role::External
             | layout::Role::Unknown => drop(objects.insert(meta.key.clone(), meta)),
         }
@@ -312,7 +305,6 @@ fn digest_of(digest: &mut Sha256, meta: &Meta) {
         }
         layout::Role::Keeper(
             layout::Keeper::Fork { .. }
-            | layout::Keeper::Ephemeral { .. }
             | layout::Keeper::MirrorHold { .. }
             | layout::Keeper::MirrorPin { .. },
         )
@@ -322,7 +314,6 @@ fn digest_of(digest: &mut Sha256, meta: &Meta) {
         | layout::Role::Retired { .. }
         | layout::Role::Mirror { .. }
         | layout::Role::CollectorLease { .. }
-        | layout::Role::Former { .. }
         | layout::Role::External
         | layout::Role::Unknown => {}
     }
@@ -365,7 +356,6 @@ pub(crate) async fn take(
 ) -> Result<LeaseTaking, Error> {
     let start = lifecycle::Start::Found(found);
     let decode = |bytes: &[u8]| CollectorLease::decode(cell, bytes);
-    let lease_format = crate::layout::format_for_storage(bucket.ratchet().storage())?;
     lifecycle::transition(bucket, &layout::collector_lease(cell), start, decode, |found| {
         // The time as it decides, after its read: a lease's expiry is never taken for later than
         // the read found it.
@@ -389,7 +379,7 @@ pub(crate) async fn take(
             lease => now.saturating_add(lease),
         };
         let lease = CollectorLease {
-            format: lease_format,
+            format: FORMAT.version,
             epoch,
             holder,
             until,
@@ -511,7 +501,7 @@ mod tests {
         usage.add(&layout::head(CellId { tenant: TEST_CELL.tenant, id: 1 }), 40);
         let passed = Some(Passed { listing: Some([7; 32]), usage });
         let lease = CollectorLease {
-            format: FORMAT.current,
+            format: FORMAT.version,
             epoch: 2,
             holder: 3,
             until: 4,
@@ -529,7 +519,7 @@ mod tests {
     /// A lease of another format is refused by name, before the rest of it is read.
     #[test]
     fn leases_of_other_formats_are_refused() {
-        for format in [FORMAT.current + 1, FORMAT.oldest - 1, 8] {
+        for format in [FORMAT.version + 1, FORMAT.version - 1, 8] {
             let lease =
                 CollectorLease { format, epoch: 1, holder: 2, until: 0, ended: 0, passed: None };
             let refused = Error::Format { cell: TEST_CELL, format };
@@ -550,7 +540,7 @@ mod tests {
         let bucket = Direct(SimBucket::new());
         let cell = layout::test_cell(7);
         let crafted = CollectorLease {
-            format: FORMAT.current,
+            format: FORMAT.version,
             epoch: u64::MAX,
             holder: 1,
             until: 0,

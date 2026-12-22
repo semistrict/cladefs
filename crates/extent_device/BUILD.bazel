@@ -20,9 +20,7 @@ cladefs_rust_library(
     aliases = aliases(),
     crate_features = ["fake-device"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    deps = [
-        "//crates/formats",
-    ] + all_crate_deps(normal = True),
+    deps = all_crate_deps(normal = True),
 )
 
 cladefs_rust_test(

@@ -18,7 +18,6 @@ use crate::{Corrupt, Error, Keys, crc};
 use crate::{KeyId, Keyed, Secret};
 use bincode::Options as _;
 use extent_device::ExtentId;
-use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -48,7 +47,7 @@ pub struct Entry {
 }
 
 /// What follows a table's blocks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableFooter {
     /// The rest of the state, as its writer encoded it.
     pub rest: Vec<u8>,
@@ -68,7 +67,7 @@ pub struct TableFooter {
 /// writer keeps that a reader of the table whole reads, and one after a single extent never does,
 /// so that the footer that one reads stays as small as the entries' index (doc-27: a checkpoint's
 /// lengths of its segments' data).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Appendix {
     pub offset: u64,
     pub len: u64,
@@ -84,7 +83,7 @@ pub struct Decoded {
 }
 
 /// Where a block is, the first extent it holds, and its CRC32C.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Block {
     pub first: ExtentId,
     pub offset: u64,
@@ -92,7 +91,7 @@ pub struct Block {
     pub crc: u32,
 }
 
-/// Encodes `footer` prefixed with its bucket layout `version` (doc-28, board 10038).
+/// Encodes `footer` prefixed with its bucket layout `version`.
 pub fn encode_footer(footer: &TableFooter, version: u32) -> Vec<u8> {
     let mut bytes = version.to_le_bytes().to_vec();
     bincode::serialize_into(&mut bytes, footer).expect("footers serialize");
@@ -102,7 +101,7 @@ pub fn encode_footer(footer: &TableFooter, version: u32) -> Vec<u8> {
 /// The table of `entries`, which are in their IDs' order ([`ExtentId`]'s: by sequence number, then
 /// cell, the order [`TableFooter::block`] finds them by), `rest`, and cladefs: `appendix`
 /// ([`Appendix`]); authenticated under the DEK `key` gives, and which it is
-/// ([`crate::Packer::keyed`], TASK-411.3), its footer stamped with `version` (doc-28, board 10038).
+/// ([`crate::Packer::keyed`], TASK-411.3), its footer stamped with `version`.
 ///
 /// Fallible variant of [`encode`] that returns `Err` instead of panicking if the encoded footer or
 /// part count exceeds `extent_frame` limits (`MAX_FOOTER_LEN`, `MAX_PARTS`, `MAX_TAIL_LEN`;
@@ -162,7 +161,7 @@ pub fn try_encode<'a>(
 /// The table of `entries`, which are in their IDs' order ([`ExtentId`]'s: by sequence number, then
 /// cell, the order [`TableFooter::block`] finds them by), `rest`, and cladefs: `appendix`
 /// ([`Appendix`]); authenticated under the DEK `key` gives, and which it is
-/// ([`crate::Packer::keyed`], TASK-411.3), its footer stamped with `version` (doc-28, board 10038).
+/// ([`crate::Packer::keyed`], TASK-411.3), its footer stamped with `version`.
 #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub fn encode<'a>(
     entries: impl IntoIterator<Item = (ExtentId, &'a str, u64, u64)>,
@@ -179,10 +178,6 @@ pub fn encode<'a>(
 mod front_coded {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::sync::Arc;
-
-    pub fn fingerprint<T>() -> String {
-        "front_coded<Vec<(u32,String)>>".to_owned()
-    }
 
     pub fn serialize<S: Serializer>(keys: &[Arc<str>], serializer: S) -> Result<S::Ok, S::Error> {
         let mut before = "";
@@ -238,7 +233,7 @@ fn corrupt(what: &str) -> Corrupt {
 
 impl TableFooter {
     /// The footer whose bytes are `bytes`, checking its leading version against `format` and
-    /// refusing trailing bytes (doc-28, board 10038). cladefs: refused unless its blocks are as its
+    /// refusing trailing bytes. cladefs: refused unless its blocks are as its
     /// encoder lays them (board 8545): one after another from the data's start, none overlapping
     /// another, none past [`TABLE_BLOCK`], their first extents ascending, its appendix right after
     /// them; so that a table decodes each byte of its data at most once, and a forged footer can't
@@ -339,7 +334,7 @@ impl TableFooter {
 }
 
 /// The table whose bytes are `bytes` whole: its footer, its entries and its appendix, read by a
-/// reader holding `keys`, checking its footer version against `format` (doc-28, board 10038).
+/// reader holding `keys`, checking its footer version against `format`.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode(bytes: &[u8], keys: &dyn Keys, format: formats::Format) -> Result<Decoded, Error> {
     decode_with_key(bytes, keys, format).map(|(decoded, _)| decoded)
@@ -415,18 +410,17 @@ mod tests {
         encrypted(entries, (&dek(), ID))
     }
 
-    /// The format used by this module's tests (struct literal, not a frozen family).
-    const TEST_FORMAT: formats::Format =
-        formats::Format { name: "test table", oldest: 31, current: 31 };
+    /// The format used by this module's tests.
+    const TEST_FORMAT: formats::Format = formats::Format::new("test table", 31);
 
     /// The table of `entries`, authenticated under `key`.
     fn encrypted(entries: &[Entry], key: (&Secret, KeyId)) -> Vec<u8> {
         let rows = entries.iter().map(|entry| (entry.id, &*entry.key, entry.offset, entry.len));
-        encode(rows, b"rest".to_vec(), b"appendix", key, TEST_FORMAT.current)
+        encode(rows, b"rest".to_vec(), b"appendix", key, TEST_FORMAT.version)
     }
 
     fn versioned_raw<T: Serialize>(value: &T) -> Vec<u8> {
-        let mut bytes = TEST_FORMAT.current.to_le_bytes().to_vec();
+        let mut bytes = TEST_FORMAT.version.to_le_bytes().to_vec();
         bincode::serialize_into(&mut bytes, value).unwrap();
         bytes
     }
@@ -511,18 +505,18 @@ mod tests {
             blocks: Vec::new(),
             appendix: Appendix::default(),
         };
-        let bytes = encode_footer(&footer, TEST_FORMAT.current);
+        let bytes = encode_footer(&footer, TEST_FORMAT.version);
         assert_eq!(TableFooter::decode(&bytes, TEST_FORMAT), Ok(footer));
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(matches!(TableFooter::decode(&trailing, TEST_FORMAT), Err(Error::Corrupt(_))));
         let mut newer = bytes.clone();
-        newer[..4].copy_from_slice(&(TEST_FORMAT.current + 1).to_le_bytes());
+        newer[..4].copy_from_slice(&(TEST_FORMAT.version + 1).to_le_bytes());
         assert_eq!(
             TableFooter::decode(&newer, TEST_FORMAT),
             Err(Error::Format(formats::Refused {
                 format: TEST_FORMAT,
-                found: TEST_FORMAT.current + 1
+                found: TEST_FORMAT.version + 1
             }))
         );
         let plain: usize = keys.iter().map(String::len).sum();
@@ -627,7 +621,7 @@ mod tests {
                 appendix: Appendix { offset: appendix, ..footer.appendix.clone() },
                 ..footer.clone()
             };
-            TableFooter::decode(&encode_footer(&forged, TEST_FORMAT.current), TEST_FORMAT)
+            TableFooter::decode(&encode_footer(&forged, TEST_FORMAT.version), TEST_FORMAT)
         };
         let end = u64::from(one.len) + u64::from(two.len);
         assert_eq!(forged(vec![one.clone(), two.clone()], end), Ok(footer.clone()));
@@ -763,7 +757,7 @@ mod tests {
                 let key_id = KeyId { cell: cell_id, generation };
                 let dek = Secret::from_bytes(&dek_bytes);
                 let rows = entries.iter().map(|e| (e.id, &*e.key, e.offset, e.len));
-                let bytes = encode(rows, rest.clone(), &appendix, (&dek, key_id), TEST_FORMAT.current);
+                let bytes = encode(rows, rest.clone(), &appendix, (&dek, key_id), TEST_FORMAT.version);
 
                 let keys = std::collections::HashMap::from([(key_id, Secret::from_bytes(&dek_bytes))]);
                 let (decoded, auth_key) = decode_with_key(&bytes, &Holding(&keys), TEST_FORMAT).unwrap();

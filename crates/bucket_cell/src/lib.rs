@@ -95,14 +95,11 @@ pub mod fault_proxy;
 pub mod faults;
 #[cfg(feature = "full")]
 pub mod fetch;
-pub mod gates;
 pub mod gc_metrics;
 #[cfg(feature = "full")]
 pub(crate) mod gcs;
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub mod gcs_server;
-#[cfg(all(test, feature = "full"))]
-mod golden;
 pub mod head;
 #[cfg(all(test, feature = "full"))]
 mod heap;
@@ -190,6 +187,8 @@ pub mod recovery;
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
 #[cfg(not(madsim))]
 pub mod s3_server;
+#[cfg(all(feature = "full", any(test, feature = "testing")))]
+pub mod samples;
 #[cfg(feature = "full")]
 pub mod sweep;
 #[cfg(feature = "full")]
@@ -273,21 +272,19 @@ pub enum Error {
     /// `cladefsctl take` drops the log (doc-14, Opening a cell).
     #[error("another writer's commits moved the cell on from the write-ahead log's")]
     Diverged,
-    /// cladefs: the cell's head names a POSIX WAL UUIDv7 that may still hold acknowledged commits
-    /// not yet uploaded to object storage (board 16717). A host that does not hold that WAL
-    /// refuses to take the cell over unless explicitly told to drop the WAL (`force_drop_wal`).
+    /// cladefs: the cell's head names a backup peer that may still hold acknowledged commits not
+    /// yet uploaded to object storage (`docs/design/peer-wal.md`). A host that can't recover them
+    /// from it refuses to take the cell over unless told to drop them (`force_drop_wal`).
     #[error(
-        "cell {cell} has un-uploaded commits in WAL {}; wait for that WAL to drain, \
-         reattach its volume, or pass force_drop_wal to drop un-uploaded WAL commits",
+        "cell {cell} has un-uploaded commits on backup peer {}; wait for that peer to come back, \
+         or pass force_drop_wal to drop them",
         layout::format_wal_uuid(*.wal)
     )]
     WalHeld { cell: layout::CellId, wal: [u8; 16] },
-    /// cladefs: the cell requires a durable managed volume (`Fsync::Wal`) but the taking host has
-    /// none configured (board 16717, review 899 #5292). Refused before taking the head so
-    /// a non-WAL host never fences an active writer or clears `Record::wal`.
-    #[error(
-        "cell {cell} requires a durable volume ([[disks]].durable = true or [disk].shared_volume_dir)"
-    )]
+    /// cladefs: the cell's commits are kept by a backup peer (`Fsync::Wal`) but the taking host has
+    /// none configured (review 899 #5292). Refused before taking the head, so that such a host never
+    /// fences an active writer or clears `Record::wal_peer`.
+    #[error("cell {cell} requires a backup peer, which this host has none of")]
     WalUnavailable { cell: layout::CellId },
     /// cladefs: the cell is of another kind, this one: a cell has one (doc-20).
     #[error("the cell is of kind {0}")]
@@ -326,17 +323,10 @@ pub enum Error {
     /// ([`layout::FORMAT`], TASK-633.9, doc-28).
     #[error("the bucket: {}", formats::Refused { format: layout::FORMAT, found: *.0 })]
     BucketFormat(u32),
-    /// cladefs: a requested feature requires a newer storage format version than this bucket's
-    /// active ratchet gate allows (doc-28): ratchet the bucket to enable it.
-    #[error(
-        "bucket {family} format gate is {gated}, but this operation requires version {needed}; \
-         run `cladefsctl ratchet URL` once all nodes are upgraded"
-    )]
-    FormatGated { family: &'static str, needed: u32, gated: u32 },
-    /// cladefs: the bucket's `formats` ratchet object is corrupt, incompatible with this build, or
-    /// rejected a requested ratchet update (doc-28).
+    /// cladefs: the bucket's metadata, or the bucket for want of any, is refused
+    /// ([`metadata::check`]).
     #[error(transparent)]
-    Gates(#[from] formats::GateError),
+    Metadata(#[from] metadata::Refusal),
     /// cladefs: the bucket the registry records as this number's is another: of the number found
     /// in its identity, or none (TASK-633.3).
     #[error("the bucket recorded as bucket {number} is {}", match found {
@@ -521,9 +511,7 @@ rules! {
     states_trusted,
     /// cladefs: a trusted read reads the record again after the states, and starts again if it
     /// changed ([`states::trusted`], doc-33): without it, a take landing between the record and the
-    /// states, then a late state of the epoch taken over, is read as the cell's. A pass that read
-    /// a cell's head of 38 gives up on it if the head it recovers from, read again, is a record of
-    /// 39 (`recovery::recover_keys`, review 909 #5328): the conversion is such a take.
+    /// states, then a late state of the epoch taken over, is read as the cell's.
     /// Spec: `bucket/NoCollectorReread` (`crates/spec_models/src/bucket.rs`).
     collector_reread,
     /// cladefs: a trusted read's second read of the record is sent once the listing that placed
@@ -560,30 +548,13 @@ rules! {
     /// The collector's pass, which `states_trusted` stops whole mid-take, keeps the cell's extents
     /// of their own by this rule alone where that one is off.
     trusted_cleanup,
-    /// cladefs (board 16717): `head::take` refuses takeover from a host not holding `<C>head.wal`
-    /// unless `force_drop_wal` is set.
-    /// Spec: `wal/NoRefuseForeignWal` (`crates/spec_models/src/wal.rs`).
-    wal_refuse_foreign,
-    /// cladefs (board 16717): same-WAL `head::take` preserves `<C>head.wal` until replayed commits
-    /// are acknowledged in cold storage.
-    /// Spec: `wal/NoPreserveWalOnTake` (`crates/spec_models/src/wal.rs`).
+    /// cladefs: `head::take` keeps `<C>head.wal_peer` until the commits its peer holds are recovered
+    /// from it and acknowledged in cold storage.
+    /// Spec: `peer-wal/NoPreservePeerOnTake` (`crates/spec_models/src/peer_wal.rs`).
     wal_preserve_on_take,
-    /// cladefs (board 16717): `Fsync::Wal` CAS-attaches `<C>head.wal = Some(wal_id)` before
-    /// acknowledging the commit to the guest.
-    /// Spec: `wal/NoCasBeforeAck` (`crates/spec_models/src/wal.rs`).
-    wal_cas_before_ack,
-    /// cladefs (board 16717): `VolumeHeadAttachment::detach_if_caught_up` never clears `<C>head.wal`
-    /// while an `Fsync::Wal` commit barrier is in flight.
-    /// Spec: `wal/NoDetachWaitsInFlight` (`crates/spec_models/src/wal.rs`).
-    wal_detach_waits_in_flight,
     /// cladefs (board 17310): pre-upload coalescing never uploads a segment with punched dead runs
     /// (`local-punch`) without covering its freeing commit `punched_through_commit`.
-    /// Spec: `wal/NoCoalesceCoversPunched` (`crates/spec_models/src/wal.rs`).
     wal_coalesce_covers_punched,
-    /// cladefs (board 17308): `DropCell` refuses to remove a local cell directory while
-    /// `wal-attached` indicates un-uploaded durable WAL commits on this volume.
-    /// Spec: `wal/NoKeepDirWhileAttached` (`crates/spec_models/src/wal.rs`).
-    wal_drop_refuses_attached,
     /// cladefs (board 18874): inline writer cleanup decides only from a state that has been both
     /// written and counted by a `states::count` GET of the taking record.
     /// Spec: `bucket/NoWriterCounts` (`crates/spec_models/src/bucket.rs`).

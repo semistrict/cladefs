@@ -27,7 +27,7 @@
 //! cell reading under it, and encrypts its fences and authenticates its checkpoints under its
 //! cell's newest DEK; the segments it is given come encrypted by their cell.
 //!
-//! cladefs: a writer whose taking is a record of bucket layout 39 (doc-33, board 16319;
+//! cladefs: a writer whose taking is a record (doc-33, board 16319;
 //! [`crate::states`]) swaps no head. It opens its taking itself ([`Writer::holding`]): it freezes
 //! where the epoch it goes on from ends, recovers to there, writes its first state and reads the
 //! record. It acknowledges its segments, once they and every one before them are uploaded, by a
@@ -57,7 +57,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// on their lag (GCE r353, pgbench's checkpoint at shutdown: TASK-142).
 const OWN_AT_ONCE: usize = 32;
 
-/// cladefs: how many segments a writer of layout 39 acknowledges before it writes a state naming
+/// cladefs: how many segments a writer acknowledges before it writes a state naming
 /// them, with nothing else to name (doc-33): so that a take's walk past the newest state's end
 /// stays short.
 const STATE_EVERY: u64 = 256;
@@ -74,7 +74,7 @@ struct Prepared {
     extents: Option<(u64, crate::recovery::Extents)>,
 }
 
-/// Monotonic floor of a layout-39 state whose `states::create` was initiated but not yet counted
+/// Monotonic floor of a state whose `states::create` was initiated but not yet counted
 /// by `states::count` (review 850 #4978): if the caller's future is cancelled between `PUT state`
 /// and `GET head`, any subsequent state publication builds on `head` instead of rolling back to
 /// `held.head`.
@@ -160,7 +160,7 @@ impl Drop for HeldGuard<'_> {
     }
 }
 
-/// RAII guard tracking an active layout-39 state publication under `Writer::held` (board 16672).
+/// RAII guard tracking an active state publication under `Writer::held` (board 16672).
 struct InFlightStateGuard<'a, B: Bucket>(&'a Writer<B>);
 
 impl<B: Bucket> Drop for InFlightStateGuard<'_, B> {
@@ -258,13 +258,8 @@ pub struct Writer<B: Bucket> {
     /// Highest segment past the starting checkpoint that freed extents during recovery
     /// (board 14284).
     recovered_freed: Option<u64>,
-    /// Active storage gate version for `cell`'s owning bucket (board 15200).
-    storage: std::sync::atomic::AtomicU32,
-    format: std::sync::atomic::AtomicU32,
     /// cladefs: its taking's holder, which a GET counting its writes must find the record's.
     holder: u64,
-    /// cladefs: the keys of its cell's epochs (doc-33, Keys), its own's among them.
-    paths: layout::Paths,
     /// Count of in-flight offloaded `spawn_blocking` [`Body::read`] closures (incremented before
     /// submission and decremented only after `body`, `res`, and `grant` have all dropped), so
     /// uploader teardown can wait for detached blocking reads to drain before releasing
@@ -305,49 +300,45 @@ struct Inner {
     /// cladefs: the versions dropped, which no acknowledgement names, local ones among them, cut
     /// by segments not yet acknowledged (TASK-476).
     dropped: BTreeSet<u64>,
-    /// cladefs (layout 39): dropped IDs inherited from `held.head.dropped` across takes or
+    /// cladefs: dropped IDs inherited from `held.head.dropped` across takes or
     /// same-epoch continuations so cuts not yet uploaded to the bucket stay suppressed when local
     /// WAL replays on a new epoch, while fresh retries of already-gone IDs are omitted (review 853
     /// #5000, review 855 #5003).
     inherited_dropped: BTreeSet<u64>,
-    /// cladefs (layout 39): what its next state is numbered: past every number it handed out
+    /// cladefs: what its next state is numbered: past every number it handed out
     /// ([`Writer::numbered`]), whether or not that state landed or counted.
     next_state: u64,
-    /// cladefs (layout 39): the versions cut by segments acknowledged, each with its segment,
+    /// cladefs: the versions cut by segments acknowledged, each with its segment,
     /// that no state counted names yet.
     cuts: Vec<(u64, layout::NewVersion)>,
-    /// cladefs (layout 39): the segments acknowledged since the newest state counted.
+    /// cladefs: the segments acknowledged since the newest state counted.
     since_state: u64,
-    /// cladefs (layout 39): the segment cutting each version, as its writer took it: which of
+    /// cladefs: the segment cutting each version, as its writer took it: which of
     /// those dropped a state's `end` covers, so that it names them dropped no more.
     cut_at: BTreeMap<u64, u64>,
-    /// cladefs (layout 39): any state whose `PUT` was initiated but not yet counted (review 850
+    /// cladefs: any state whose `PUT` was initiated but not yet counted (review 850
     /// #4978), preventing a cancelled `acknowledge` or `write_state` from rolling back published
     /// bucket state.
     uncounted_pub: Option<UncountedPub>,
-    /// Whether a layout-39 state publication (`write_state` or fused `acknowledge_by_get`) is
+    /// Whether a state publication (`write_state` or fused `acknowledge_by_get`) is
     /// currently executing under `self.held`, so concurrent non-version-cutting `acknowledge_by_get`
     /// calls do not mistake its in-flight `uncounted_pub` for a cancelled publication and stall on
     /// `self.held` (board 16672).
     in_flight_state: bool,
-    /// Mirror of `held.head.wal` for lock-free/sync reads (`Writer::wal`).
-    wal: Option<[u8; 16]>,
     /// Mirror of `held.head.wal_peer` for lock-free/sync reads (`Writer::wal_peer`).
     wal_peer: Option<layout::WalPeer>,
-    /// True after a `Writer::set_wal` future was dropped while its `head::swap` was in flight
-    /// (review 899 #5288): the next `set_wal` must reconcile against `head::read` before
+    /// True after a `Writer::set_wal_peer` future was dropped while its `head::swap` was in flight
+    /// (review 899 #5288): the next one must reconcile against `head::read` before
     /// short-circuiting or swapping, and `held_for_handoff` returns `None`.
     wal_uncertain: bool,
-    /// `head.level` observed before this writer's `head::take` (board 17308).
-    prior_level: Option<layout::Fsync>,
     /// Whether this writer tracks in-memory inline cleanup candidates and counted state
     /// (review 1430 #6255). Disabled when `[bucket].inline_cleanup` is false so production writers
     /// do not retain uploaded keys unboundedly.
     track_cleanup: bool,
-    /// Exact snapshot of the last layout-39 state both written and counted by `states::count`
+    /// Exact snapshot of the last state both written and counted by `states::count`
     /// (board 18874, rule `writer_counts`).
     counted_state: Option<crate::cleanup::CountedState>,
-    /// Own-cell [`layout::CellData`] keys known in memory to this layout-39 writer (from initial
+    /// Own-cell [`layout::CellData`] keys known in memory to this writer (from initial
     /// recovery, `states::freeze` predecessor leftovers, and this epoch's writes) not yet deleted
     /// by inline cleanup (board 18874). Bounded by [`MAX_TRACKED_DATA`] during sustained outages.
     known_data: BTreeSet<String>,
@@ -429,7 +420,7 @@ impl<B: Bucket> Writer<B> {
     /// recovery of it made before the taking ([`recovery::recover_on`]), which reads only what came
     /// since (TASK-165.11).
     ///
-    /// cladefs: of a claim of a record of layout 39 (doc-33, Take steps 2-5), it opens the taking
+    /// cladefs: of a claim of a record (doc-33, Take steps 2-5), it opens the taking
     /// first: freezes where the epoch it goes on from ends ([`states::freeze`]), recovers to there,
     /// writes its first state, carrying what it froze, and reads the record, which must be its
     /// claim still; it acknowledges nothing before. A first claim, which opened the cell at once,
@@ -468,13 +459,6 @@ impl<B: Bucket> Writer<B> {
         if opens_later {
             let states::Frozen { head: mut frozen, footers, leftovers } =
                 Box::pin(states::freeze(&*bucket, cell, &held, &keys, track_cleanup)).await?;
-            if frozen.fast_wal.is_some() || frozen.level == Some(layout::Fsync::FastWal) {
-                return Err(Error::Corrupt(format!(
-                    "{cell}: cell state names Fast WAL (doc-29, hotbed question 711), which has \
-                     been removed; refusing to open as a Standard cell because acknowledged \
-                     commits may sit in a fast WAL bucket alone"
-                )));
-            }
             // cladefs: naming what it named, its versions among them (rule `versions_carried`).
             if !rules().versions_carried {
                 frozen.versions.clear();
@@ -500,16 +484,12 @@ impl<B: Bucket> Writer<B> {
         let Recovered { state, layer, freed: recovered_freed, touched, .. } = recovered?;
         let chain = chain_of(cell, epoch, held.head.end, &state);
         let taken = TakenCell::of(held.head.clone(), &state, chain);
-        let storage = bucket.ratchet().storage();
-        let format = layout::format_for_storage(storage)?;
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
-        let (holder, paths) = (held.head.holder, held.head.paths);
+        let holder = held.head.holder;
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
         let inherited_dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
         let dropped = inherited_dropped.clone();
-        let initial_wal = held.head.wal;
         let initial_wal_peer = held.head.wal_peer.clone();
-        let prior_level = held.prior_level;
         let mut known_data = BTreeSet::new();
         let mut take_leftovers_pending = false;
         let mut initial_counted = None;
@@ -585,10 +565,8 @@ impl<B: Bucket> Writer<B> {
                 cut_at: BTreeMap::new(),
                 uncounted_pub: None,
                 in_flight_state: false,
-                wal: initial_wal,
                 wal_peer: initial_wal_peer,
                 wal_uncertain: false,
-                prior_level,
                 track_cleanup,
                 counted_state: initial_counted,
                 known_data,
@@ -597,10 +575,7 @@ impl<B: Bucket> Writer<B> {
             keys,
             layer,
             recovered_freed,
-            storage: std::sync::atomic::AtomicU32::new(storage),
-            format: std::sync::atomic::AtomicU32::new(format),
             holder,
-            paths,
             blocking_reads: Arc::new(tokio::sync::watch::channel(0usize).0),
         };
         if opens_later {
@@ -617,33 +592,9 @@ impl<B: Bucket> Writer<B> {
         Self { budget, ..self }
     }
 
-    /// The upload memory budget shared by this writer and its fast WAL path (doc-29).
+    /// The memory budget its uploads share.
     pub fn budget(&self) -> &Arc<Budget> {
         &self.budget
-    }
-
-    /// cladefs: the keys of its cell's epochs (doc-33, Keys): where its own objects go, and its
-    /// cell's earlier ones are.
-    pub fn paths(&self) -> layout::Paths {
-        self.paths
-    }
-
-    /// cladefs: how it frames its segments' objects: its bucket's format and its cell's paths
-    /// ([`layout::Framing`]).
-    pub fn framing(&self) -> layout::Framing {
-        layout::Framing { format: self.bucket_format(), paths: self.paths }
-    }
-
-    /// The active storage format ratchet version for this writer's cell's owning bucket
-    /// (board 15200).
-    pub fn storage(&self) -> u32 {
-        self.storage.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// The bucket layout format version gated by this writer's cell's owning bucket ratchet
-    /// (doc-28, board 15048, board 15200).
-    pub fn bucket_format(&self) -> u32 {
-        self.format.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Highest segment replayed past the starting checkpoint during takeover that freed extents
@@ -708,18 +659,8 @@ impl<B: Bucket> Writer<B> {
         self.inner().stopped.clone()
     }
 
-    /// The durable volume UUIDv7 currently recorded on this writer's cell head, if any (boards 16717, 17308).
-    pub fn wal(&self) -> Option<[u8; 16]> {
-        self.inner().wal
-    }
-
-    /// The cell's `Fsync` level recorded on `<C>head` before this writer's `head::take`, if any.
-    pub fn prior_level(&self) -> Option<layout::Fsync> {
-        self.inner().prior_level
-    }
-
-    /// Reconciles `held` ETag and `Record::wal` against object storage after an earlier
-    /// cancelled `set_wal` swap whose remote outcome was unknown (review 899 #5288).
+    /// Reconciles `held` ETag and `Record::wal_peer` against object storage after an earlier
+    /// cancelled `set_wal_peer` swap whose remote outcome was unknown (review 899 #5288).
     async fn reconcile_wal_if_uncertain(&self, held: &mut head::Held) -> Result<(), Error> {
         if !self.inner().wal_uncertain {
             return Ok(());
@@ -740,12 +681,10 @@ impl<B: Bucket> Writer<B> {
             Err(error) => return Err(self.stop(error)),
         };
         let opens_later = held.opens_later;
-        let remote_wal = refreshed.head.wal;
         let remote_wal_peer = refreshed.head.wal_peer.clone();
         *held = refreshed;
         held.opens_later = opens_later;
         let mut inner = self.inner();
-        inner.wal = remote_wal;
         inner.wal_peer = remote_wal_peer;
         inner.wal_uncertain = false;
         Ok(())
@@ -756,8 +695,8 @@ impl<B: Bucket> Writer<B> {
         self.inner().wal_peer.clone()
     }
 
-    /// Conditionally updates `Record::wal_peer` on `<C>head` to `wal_peer` (`storage` v12 /
-    /// `bucket layout` v44, `docs/design/peer-wal.md`), respecting `STORAGE_PEER_WAL`.
+    /// Conditionally updates `Record::wal_peer` on `<C>head` to `wal_peer`
+    /// (`docs/design/peer-wal.md`).
     pub async fn set_wal_peer(&self, wal_peer: Option<layout::WalPeer>) -> Result<bool, Error> {
         self.swap_wal_peer_inner(None, wal_peer).await
     }
@@ -783,18 +722,6 @@ impl<B: Bucket> Writer<B> {
         }
         if let Some(peer) = &wal_peer {
             peer.check(self.epoch).map_err(Error::Corrupt)?;
-            let mut storage = self.storage();
-            if storage < layout::STORAGE_PEER_WAL {
-                storage = self.bucket.ratchet().storage();
-                self.storage.store(storage, std::sync::atomic::Ordering::Release);
-            }
-            if storage < layout::STORAGE_PEER_WAL {
-                return Err(Error::FormatGated {
-                    family: "storage",
-                    needed: layout::STORAGE_PEER_WAL,
-                    gated: storage,
-                });
-            }
         }
         if expected.is_none() {
             let inner = self.inner();
@@ -842,74 +769,6 @@ impl<B: Bucket> Writer<B> {
                 inner.wal_uncertain = false;
                 Ok(true)
             }
-            Err(err @ Error::FormatGated { .. }) => Err(err),
-            Err(error) => Err(self.stop(error)),
-        }
-    }
-
-    /// Conditionally updates `Record::wal` on `<C>head` to `wal` (board 16717).
-    ///
-    /// Returns `Ok(true)` if the head object was swapped, `Ok(false)` if `Record::wal` already
-    /// equaled `wal`, or `Err(Error::Fenced)` (stopping the writer) if another writer took the
-    /// cell over.
-    pub async fn set_wal(&self, wal: Option<[u8; 16]>) -> Result<bool, Error> {
-        if let Some(error) = &self.inner().stopped {
-            return Err(error.clone());
-        }
-        if let Some(uuid) = wal
-            && !layout::is_valid_wal_uuid(uuid)
-        {
-            return Err(Error::Corrupt(format!(
-                "{}: invalid WAL UUIDv7 {}",
-                self.cell,
-                layout::format_wal_uuid(uuid)
-            )));
-        }
-        {
-            let inner = self.inner();
-            if !inner.wal_uncertain && inner.wal == wal {
-                return Ok(false);
-            }
-        }
-        failpoint!("writer::set_wal");
-        let mut held = self.held.lock().await;
-        if let Some(error) = &self.inner().stopped {
-            return Err(error.clone());
-        }
-        let was_uncertain = self.inner().wal_uncertain;
-        self.reconcile_wal_if_uncertain(&mut held).await?;
-        // When an earlier `set_wal` was cancelled (`was_uncertain`), its delayed conditional PUT
-        // could still land against the old ETag even if our GET saw `held.head.wal == wal`: always
-        // execute a fencing `head::swap` to advance the ETag before acknowledging (review 916 #5345).
-        if !was_uncertain && held.head.wal == wal {
-            self.inner().wal = wal;
-            return Ok(false);
-        }
-        let mut next = held.head.clone();
-        next.wal = wal;
-        struct UncertainGuard<'a, B: Bucket> {
-            writer: &'a Writer<B>,
-            armed: bool,
-        }
-        impl<B: Bucket> Drop for UncertainGuard<'_, B> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.writer.inner().wal_uncertain = true;
-                }
-            }
-        }
-        let mut guard = UncertainGuard { writer: self, armed: true };
-        let swapped = head::swap(&*self.bucket, self.cell, &held, next).await;
-        guard.armed = false;
-        match swapped {
-            Ok(swapped) => {
-                *held = swapped;
-                let mut inner = self.inner();
-                inner.wal = wal;
-                inner.wal_uncertain = false;
-                Ok(true)
-            }
-            Err(err @ Error::FormatGated { .. }) => Err(err),
             Err(error) => Err(self.stop(error)),
         }
     }
@@ -938,7 +797,7 @@ impl<B: Bucket> Writer<B> {
         }
         let chain = inner.chain.admit(&footer)?;
         let keys: BTreeSet<&str> = own.iter().map(|(key, _)| key.as_str()).collect();
-        for (extent, location) in footer.own(self.paths) {
+        for (extent, location) in footer.own() {
             if !keys.contains(&*location.key) {
                 return Err(Error::Corrupt(format!("{extent:?} is stored at {}", location.key)));
             }
@@ -1028,7 +887,7 @@ impl<B: Bucket> Writer<B> {
         if let Err(error) = creates.buffer_unordered(at_once).try_collect::<()>().await {
             return Err(self.stop(error));
         }
-        let key = self.paths.segment(self.cell, segment, self.epoch);
+        let key = layout::segment(self.cell, segment, self.epoch);
         let taken = |bytes: &[u8]| {
             let keys = self.keys.of(self.cell.id);
             match layout::Segment::footer_under(bytes, &keys)? == footer {
@@ -1277,13 +1136,13 @@ impl<B: Bucket> Writer<B> {
                 break;
             }
             let Pending { footer, data_len, .. } = entry.remove();
-            inner.state.apply(&footer, data_len, self.paths);
+            inner.state.apply(&footer, data_len);
             inner.since_state = inner.since_state.saturating_add(1);
         }
         Ok(())
     }
 
-    /// cladefs: [`Writer::acknowledge`] of a writer of layout 39 (doc-33, Acknowledge): the
+    /// cladefs: [`Writer::acknowledge`] of a writer (doc-33, Acknowledge): the
     /// segments uploaded with every one before them, to the last ending a commit, fixed before
     /// (rule `prefix_before_get`), then one GET of the record, which must find it this writer's
     /// taking still ([`states::count`]), with no lock nor spacing: a GET may be in flight while
@@ -1432,7 +1291,7 @@ impl<B: Bucket> Writer<B> {
         })
     }
 
-    /// Marks a layout-39 state write in flight under `self.held` and clears the flag on drop.
+    /// Marks a state write in flight under `self.held` and clears the flag on drop.
     fn enter_in_flight_state(&self) -> InFlightStateGuard<'_, B> {
         self.inner().in_flight_state = true;
         InFlightStateGuard(self)
@@ -1489,7 +1348,7 @@ impl<B: Bucket> Writer<B> {
         self.write_state_if(false, true, |head| head).await
     }
 
-    /// cladefs: writes the writer's next state (layout 39, doc-33): what `change` makes of its
+    /// cladefs: writes the writer's next state (doc-33): what `change` makes of its
     /// head as its newest state counted names it, with the segments acknowledged since, the
     /// versions they cut but those dropped, its newest checkpoint landed, and its fast WAL switch
     /// if acknowledged past, unless it changes nothing (or `force`, its taking's first): one at a
@@ -1564,10 +1423,9 @@ impl<B: Bucket> Writer<B> {
             }
             let base_head = inner.uncounted_pub.as_ref().map_or(&held.head, |p| &p.head);
             let mut next = base_head.clone();
-            // `Record::wal` is owned by the head record (`held.head`), never by `EpochState`;
-            // always carry `held.head.wal` so a concurrent `set_wal` is never reverted by an
-            // uncounted state publication retry.
-            next.wal = held.head.wal;
+            // `Record::wal_peer` is owned by the head record (`held.head`), never by `EpochState`;
+            // always carry it so a concurrent `set_wal_peer` is never reverted by an uncounted
+            // state publication retry.
             next.wal_peer = held.head.wal_peer.clone();
             let prev_named: BTreeSet<u64> = base_head.versions.iter().map(|v| v.id).collect();
             let prior_named: BTreeSet<u64> =
@@ -1784,26 +1642,21 @@ impl<B: Bucket> Writer<B> {
                 .saturating_mul(3)
                 .max(1)
         };
-        let storage = self.bucket.ratchet().storage();
-        let format = layout::format_for_storage(storage)?;
-        self.storage.store(storage, std::sync::atomic::Ordering::Release);
-        self.format.store(format, std::sync::atomic::Ordering::Release);
         let _checkpoint_grant = self.budget.hold(Priority::Demand, est_bytes).await;
         let (state, checkpoint_bytes) = {
             let inner = self.inner();
             let mut state = inner.state.clone();
             for pending in inner.pending.range(..=through).map(|(_, p)| p) {
-                state.apply(&pending.footer, pending.data_len, self.paths);
+                state.apply(&pending.footer, pending.data_len);
             }
             for (start, end) in extra_spent.runs() {
                 state.spent.insert_run(start, end);
             }
             debug_assert!(state.begun.is_none(), "a checkpoint of a commit begun");
-            let (checkpoint_bytes, _kept) =
-                crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
+            let checkpoint_bytes = crate::checkpoint::encode(&state, self.keys.try_encrypting()?);
             (state, checkpoint_bytes)
         };
-        let key = self.paths.checkpoint(self.cell, through, self.epoch);
+        let key = layout::checkpoint(self.cell, through, self.epoch);
         match self.put_object(&key, checkpoint_bytes).await {
             Err(error) => return Err(self.stop(error)),
             Ok(Created::Created(_)) => {}
@@ -1986,15 +1839,11 @@ impl<B: Bucket> Writer<B> {
         span.set_count(trace::SEGMENT, segment);
         span.set_count(trace::EXTENTS, state.extents.len() as u64);
         failpoint!("writer::checkpoint");
-        let key = self.paths.checkpoint(self.cell, segment, self.epoch);
+        let key = layout::checkpoint(self.cell, segment, self.epoch);
         // One this writer wrote before, of the same segment, holds the same extents, perhaps
         // elsewhere: it stands, at its key, written once.
-        let storage = self.bucket.ratchet().storage();
-        let format = layout::format_for_storage(storage)?;
-        self.storage.store(storage, std::sync::atomic::Ordering::Release);
-        self.format.store(format, std::sync::atomic::Ordering::Release);
         let (checkpoint, kept) =
-            crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
+            crate::checkpoint::encode_kept(&state, self.keys.try_encrypting()?);
         self.put_object(&key, checkpoint).await?;
         {
             let mut inner = self.inner();
@@ -2043,7 +1892,7 @@ impl<B: Bucket> Writer<B> {
         self.inner().take_leftovers_pending = false;
     }
 
-    /// Snapshots this writer's last counted layout-39 state together with the in-memory candidate
+    /// Snapshots this writer's last counted state together with the in-memory candidate
     /// [`layout::CellData`] keys already covered by that state (board 18874).
     ///
     /// Returns `None` while stopped, before a state of this epoch has been written and counted
@@ -2112,7 +1961,6 @@ fn is_covered_candidate(
         | layout::Role::Retired { .. }
         | layout::Role::Mirror { .. }
         | layout::Role::CollectorLease { .. }
-        | layout::Role::Former { .. }
         | layout::Role::External
         | layout::Role::Unknown => false,
     }

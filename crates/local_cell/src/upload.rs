@@ -2095,7 +2095,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let writer = writer.clone();
             state.slots.ack_work = Some(async move { writer.acknowledge().await }.boxed());
         }
-        // Write periodic layout-39 states (every `STATE_EVERY` segments) asynchronously off
+        // Write periodic states (every `STATE_EVERY` segments) asynchronously off
         // the commit acknowledgement reply path, serialized one at a time under `writer.held`
         // (board 16672). Runs on clean stop too (`stop && cut` already exited above) so a
         // closing cell with >= `STATE_EVERY` unstated segments still publishes its state.
@@ -2633,7 +2633,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 false => {
                     let keys = CellKeys::to_take(cell, &found, kms.clone(), holder);
                     let ring = keys::ring(&**bucket, &keys, cell, &found, true).await?;
-                    // Of a record of 39, walked past its newest state's end only for a log here to
+                    // Of a record, walked past its newest state's end only for a log here to
                     // check against what the take will freeze; else its freeze walks once (doc-33, Take
                     // step 2), and the writer recovers on from the state's end.
                     let (origin, named) = (found.origin(), Some(found.clone()));
@@ -3380,7 +3380,7 @@ enum Happened {
     Acknowledged(Result<Option<u64>, bucket_cell::Error>),
     /// The background checkpoint upload finished.
     Checkpointed,
-    /// A background periodic layout-39 state write finished (board 16672).
+    /// A background periodic state write finished (board 16672).
     StateWritten(Result<(), bucket_cell::Error>),
     /// The head-swap coalescing window elapsed (hotbed question 535).
     AckDue,

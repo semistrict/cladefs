@@ -411,9 +411,6 @@ mod wasm_api {
             std::future::pending::<()>().await;
         }
 
-        fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
-            &self.ratchet
-        }
     }
 
     fn err_to_js(err: impl std::fmt::Display) -> JsValue {

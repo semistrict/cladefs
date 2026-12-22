@@ -12,10 +12,9 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-const FORMAT: formats::Format = formats::Format::new("wal loss", 1, 2);
+const FORMAT: formats::Format = formats::Format::new("wal loss", 2);
 const MAX_REASON: usize = 512;
 const MAX_BYTES: usize = 64 << 10;
-const LEGACY_MAC_LEN: usize = 32;
 
 fn path(id: [u8; 16]) -> String {
     format!("lost-wal-volumes/{}", layout::format_wal_uuid(id))
@@ -28,9 +27,6 @@ struct Declaration {
     volume: String,
     at: u64,
     reason: String,
-    /// Fields written by newer builds are read past and preserved.
-    #[serde(flatten)]
-    unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 fn encode(id: [u8; 16], at: u64, reason: &str) -> Result<Vec<u8>, Error> {
@@ -43,11 +39,10 @@ fn encode(id: [u8; 16], at: u64, reason: &str) -> Result<Vec<u8>, Error> {
         ));
     }
     let decl = Declaration {
-        format: FORMAT.current,
+        format: FORMAT.version,
         volume: layout::format_wal_uuid(id),
         at,
         reason: reason.to_owned(),
-        unknown: serde_json::Map::new(),
     };
     let mut bytes = serde_json::to_vec_pretty(&decl)
         .map_err(|e| Error::Corrupt(format!("encoding WAL loss declaration: {e}")))?;
@@ -63,50 +58,19 @@ fn decode(id: [u8; 16], bytes: &[u8]) -> Result<Declaration, Error> {
     if !layout::is_valid_wal_uuid(id) || bytes.len() > MAX_BYTES {
         return Err(invalid());
     }
-    if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
-        let decl: Declaration = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        FORMAT.check(decl.format).map_err(|e| Error::Corrupt(e.to_string()))?;
-        if decl.format != 2
-            || decl.volume != layout::format_wal_uuid(id)
-            || decl.reason.len() > MAX_REASON
-            || decl.reason.chars().any(char::is_control)
-        {
-            return Err(invalid());
-        }
-        return Ok(decl);
-    }
-
-    // Frozen v1 binary format (trailing 32-byte legacy MAC ignored).
-    let (body, _legacy_mac) = bytes
-        .split_at_checked(bytes.len().checked_sub(LEGACY_MAC_LEN).ok_or_else(invalid)?)
-        .ok_or_else(invalid)?;
-    if body.len() > 28 + MAX_REASON {
+    let decl: Declaration = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    FORMAT.check(decl.format).map_err(|e| Error::Corrupt(e.to_string()))?;
+    if decl.volume != layout::format_wal_uuid(id)
+        || decl.reason.len() > MAX_REASON
+        || decl.reason.chars().any(char::is_control)
+    {
         return Err(invalid());
     }
-    let (version, rest) = body.split_first_chunk::<4>().ok_or_else(invalid)?;
-    let version = u32::from_le_bytes(*version);
-    FORMAT.check(version).map_err(|e| Error::Corrupt(e.to_string()))?;
-    if version != 1 {
-        return Err(invalid());
-    }
-    let (volume, rest) = rest.split_first_chunk::<16>().ok_or_else(invalid)?;
-    let (at, reason) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
-    let reason = std::str::from_utf8(reason).map_err(|_| invalid())?;
-    if *volume != id || reason.chars().any(char::is_control) {
-        return Err(invalid());
-    }
-    Ok(Declaration {
-        format: 1,
-        volume: layout::format_wal_uuid(id),
-        at: u64::from_le_bytes(*at),
-        reason: reason.to_owned(),
-        unknown: serde_json::Map::new(),
-    })
+    Ok(decl)
 }
 
 /// The first declaration wins, including its timestamp and reason.
 pub async fn declare(root: &impl Bucket, id: [u8; 16], reason: &str) -> Result<(), Error> {
-    formats::gates::check_writable_storage(root.ratchet().storage())?;
     let bytes = bytes::Bytes::from(encode(id, root.now(), reason)?);
     let name = path(id);
     let mut failures = 0;
@@ -145,40 +109,6 @@ pub(crate) async fn declared(root: &impl Bucket, id: [u8; 16]) -> Result<bool, E
 mod tests {
     use super::*;
     const ID: [u8; 16] = [1, 2, 3, 4, 5, 6, 0x70, 8, 0x80, 10, 11, 12, 13, 14, 15, 16];
-    struct Loss;
-    impl formats::golden::Family for Loss {
-        const FORMAT: formats::Format = FORMAT;
-        fn write() -> Vec<(&'static str, Vec<u8>)> {
-            vec![("lost", encode(ID, 123, "volume destroyed").unwrap())]
-        }
-        fn written(version: u32, _: &str, bytes: &[u8]) -> Result<String, String> {
-            let decl = decode(ID, bytes).map_err(|e| e.to_string())?;
-            if version == 1 {
-                Ok(format!("{:?}", (decl.at, decl.reason.as_str())))
-            } else {
-                Ok(format!("{decl:#?}"))
-            }
-        }
-        fn read(_case: &str, bytes: &[u8]) -> Result<(), String> {
-            decode(ID, bytes).map(drop).map_err(|e| e.to_string())
-        }
-    }
-    #[test]
-    fn frozen_loss_declarations() {
-        formats::golden::check::<Loss>(env!("CARGO_MANIFEST_DIR"));
-    }
-
-    #[test]
-    fn unknown_json_fields_are_preserved() {
-        let newer = format!(
-            r#"{{"format":2,"volume":"{}","at":123,"reason":"destroyed","operator":"ops","ticket":42}}"#,
-            layout::format_wal_uuid(ID)
-        );
-        let decl = decode(ID, newer.as_bytes()).unwrap();
-        assert_eq!(decl.at, 123);
-        assert_eq!(decl.reason, "destroyed");
-        assert_eq!(decl.unknown.len(), 2);
-    }
 
     #[test]
     fn only_an_intact_declaration_for_this_volume_authorizes_loss() {

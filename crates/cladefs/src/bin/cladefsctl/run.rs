@@ -662,15 +662,8 @@ impl Command {
                     metadata.storage_versions.iter().map(u32::to_string).collect();
                 println!("storage_versions {}", versions.join(" "));
             }
-            Self::Ratchet { url, storage, removed_fxfs } => {
-                let (storage, removed_fxfs) = match (storage, removed_fxfs) {
-                    (None, None) => (
-                        Some(formats::gates::CURRENT_STORAGE),
-                        Some(formats::gates::CURRENT_REMOVED_FXFS),
-                    ),
-                    explicit => explicit,
-                };
-                let (gates, changed) = cladefs::bucket::ratchet_bucket(&url, storage, removed_fxfs)
+            Self::Ratchet { url, storage } => {
+                let (gates, changed) = cladefs::bucket::ratchet_bucket(&url, storage)
                     .map_err(printable)
                     .with_context(|| format!("ratcheting {url}'s format gates"))?;
                 print!("{}", formats_lines(gates));

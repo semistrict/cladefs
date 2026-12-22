@@ -51,11 +51,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A single bucket's objects under a prefix.
 ///
 /// [`Clone`] and [`ObjectBucket::for_host`] share backend, counters, decoded checkpoint cache,
-/// object-ID allocator, and ratchet within one host while allowing distinct drain [`Stopping`]
+/// and object-ID allocator within one host while allowing distinct drain [`Stopping`]
 /// signals ([`ObjectBucket::with_stopping`]). Distinct simulated hosts sharing one underlying
 /// store must use [`ObjectBucket::isolated_for_host`] so per-host client state (`Turns` backoff
-/// windows, failure counters, rate-limit cooldowns, decoded cache, object-ID allocator, and
-/// ratchet) never leaks across hosts (board 19236).
+/// windows, failure counters, rate-limit cooldowns, decoded cache, object-ID allocator) never leaks across hosts (board 19236).
 #[derive(Clone)]
 pub struct ObjectBucket {
     inner: Arc<Inner>,
@@ -84,8 +83,6 @@ struct Inner {
     rewrites: Rewrites,
     /// cladefs: its backend's clock, as it dates objects ([`Bucket::now`], board 8467).
     clock: Clock,
-    /// cladefs: active storage-version ratchet shared with the owning host (doc-28).
-    ratchet: Arc<formats::Ratchet>,
     /// cladefs: whether it lists as S3 Express One Zone's and GCS Rapid's directory buckets do
     /// (doc-33, Keys; [`ObjectBucket::as_directory`]): tests' alone.
     directory: bool,
@@ -295,22 +292,6 @@ fn scrambled(key: &str) -> u64 {
     })
 }
 
-/// cladefs: the ratchet a bucket made here holds until given its host's
-/// ([`ObjectBucket::with_ratchet`]): this build's current; in this crate's own tests, the storage
-/// version `CLADEFS_TEST_STORAGE` names, if set, so that they run over older supported layouts too
-/// (doc-33, board 16342).
-pub(crate) fn default_ratchet() -> formats::Ratchet {
-    #[cfg(test)]
-    if let Some(storage) = std::env::var_os("CLADEFS_TEST_STORAGE") {
-        let storage = storage.to_str().and_then(|storage| storage.parse().ok());
-        let storage = storage.expect("CLADEFS_TEST_STORAGE: a storage version");
-        let gates =
-            formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-        return formats::Ratchet::from_gates(gates).expect("a storage version this build reads");
-    }
-    formats::Ratchet::current()
-}
-
 impl ObjectBucket {
     /// The objects of `backend` under `prefix`, a path of segments separated by `/`, or empty.
     /// cladefs: it lists a level of keys whole, as files and memory do, cutting pages out of it;
@@ -344,20 +325,11 @@ impl ObjectBucket {
                 objectids,
                 rewrites,
                 clock: Clock::Host,
-                ratchet: Arc::new(default_ratchet()),
                 directory: false,
                 file_create: FileCreate::Standard,
             }),
             stopping: Stopping::default(),
         }
-    }
-
-    /// Attaches a shared host [`formats::Ratchet`] to this bucket (doc-28).
-    pub fn with_ratchet(mut self, ratchet: Arc<formats::Ratchet>) -> Self {
-        Arc::get_mut(&mut self.inner)
-            .expect("ObjectBucket::with_ratchet called on shared handle")
-            .ratchet = ratchet;
-        self
     }
 
     /// Attaches a host drain [`Stopping`] signal to this handle ([`Bucket::stopping`], board
@@ -377,7 +349,7 @@ impl ObjectBucket {
     /// `directory`, `file_create`, and rate-limit cooldown duration) with fresh per-host client
     /// state: independent `Counts` (`Turns` write-failure throttle and failure stats),
     /// conditional-write probe state, decoded checkpoint cache, object-ID allocator, reactive
-    /// rewrite cooldown map, `ratchet`, and `stopping` signal (board 19236).
+    /// rewrite cooldown map, and `stopping` signal (board 19236).
     ///
     /// `clock` is intentionally shared with the underlying `backend` (`Clock::Served` is updated
     /// in-place by `Gcs`/HTTP responses on that shared backend handle).
@@ -385,7 +357,7 @@ impl ObjectBucket {
     /// Simulated multi-host worlds (`madsim`) must use this when handing a shared in-memory or
     /// simulated-GCS store to distinct hosts so one host's network partition or failures cannot
     /// throttle or mutate another host's bucket client.
-    pub fn isolated_for_host(&self, ratchet: Arc<formats::Ratchet>, stopping: Stopping) -> Self {
+    pub fn isolated_for_host(&self, stopping: Stopping) -> Self {
         Self {
             inner: Arc::new(Inner {
                 backend: Arc::clone(&self.inner.backend),
@@ -401,7 +373,6 @@ impl ObjectBucket {
                     ..Rewrites::default()
                 },
                 clock: self.inner.clock.clone(),
-                ratchet,
                 directory: self.inner.directory,
                 file_create: self.inner.file_create.clone(),
             }),
@@ -434,7 +405,7 @@ impl ObjectBucket {
     /// cladefs: it, listing as a directory bucket does (S3 Express One Zone, GCS Rapid; doc-33,
     /// Keys): a prefix it lists ends with `/` (or is the root), refused else; what it lists comes
     /// in no order of their keys; a level by delimiter comes whole, and a page after a key (S3's
-    /// StartAfter) is refused. So that tests of layout 39's cells find any reliance on what these
+    /// StartAfter) is refused. So that tests's cells find any reliance on what these
     /// buckets don't give: its files' and memory's own listings are sorted.
     #[cfg(any(test, feature = "testing"))]
     pub fn as_directory(mut self) -> Self {
@@ -467,11 +438,10 @@ impl ObjectBucket {
         self.inner.objectids.next(self).await
     }
 
-    /// Seeds the already-validated `(bucket_number, storage_gate)` learned during daemon boot so
-    /// [`Self::warm_objectid`] and [`Self::new_objectid`] avoid redundant `formats`, `identity`,
-    /// and `buckets` reads (board 16544).
-    pub fn seed_objectid_metadata(&self, number: u16, storage: u32) {
-        self.inner.objectids.seed_number_and_storage(number, storage);
+    /// Seeds the bucket's number, learned during daemon boot, so that [`Self::warm_objectid`] and
+    /// [`Self::new_objectid`] read no `metadata.json`, `identity` nor `buckets` again (board 16544).
+    pub fn seed_objectid_number(&self, number: u16) {
+        self.inner.objectids.seed_number(number);
     }
 
     /// Returns the bucket number cached in this bucket's object-ID allocator, if already learned
@@ -1272,10 +1242,6 @@ impl Bucket for ObjectBucket {
     fn stopping(&self) -> impl Future<Output = ()> + Send {
         self.stopping.stopped()
     }
-
-    fn ratchet(&self) -> &formats::Ratchet {
-        &self.inner.ratchet
-    }
 }
 
 /// How long a request that failed `failures` times in a row waits before it goes again: from 50 ms,
@@ -1301,7 +1267,7 @@ pub(crate) mod tests {
             .add_segment(
                 SegmentBuilder::from(commit)
                     .close(&mut writer.chain())
-                    .frame_as(writer.keys().encrypting(), writer.framing()),
+                    .frame(writer.keys().encrypting()),
             )
             .unwrap()
     }
@@ -1322,9 +1288,7 @@ pub(crate) mod tests {
         first.upload(segment).await.unwrap();
         assert_eq!(first.acknowledge().await, Ok(Some(segment)));
         let forking = SegmentBuilder::default().close(&mut first.chain());
-        let fork = first
-            .add_segment(forking.frame_as(first.keys().encrypting(), first.framing()))
-            .unwrap();
+        let fork = first.add_segment(forking.frame(first.keys().encrypting())).unwrap();
         first.upload(fork).await.unwrap();
         first.acknowledge().await.unwrap();
         let origin = Origin { parent: test_cell(root), at: fork, epoch: first.epoch() };
@@ -1334,7 +1298,7 @@ pub(crate) mod tests {
         first.acknowledge().await.unwrap();
         assert_eq!(first.checkpoint().await, Ok(Some(segment)));
         // Looked up a block at a time, by ranged reads, by a host's fetcher.
-        let checkpoint = crate::testing::paths().checkpoint(test_cell(root), segment, 1);
+        let checkpoint = layout::checkpoint(test_cell(root), segment, 1);
         let tail = crate::object::tail(&*bucket, &checkpoint).await.unwrap().unwrap();
         let table = crate::checkpoint::Table::decode(tail.footer()).unwrap();
         assert_eq!(table.state().last_commit, Some(2));
@@ -1429,8 +1393,8 @@ pub(crate) mod tests {
 
     /// cladefs: a bucket outlives the runtime of its first call (board 17608). What a backend opens
     /// for its calls, a channel and its tasks or a pool of connections, its first call may open on
-    /// a runtime of that call's own, as `cladefs_core::host_cell`'s load of a bucket's format gates
-    /// makes it, on a thread of its own: once that runtime has ended, the bucket still answers
+    /// a runtime of that call's own, made on a
+    /// thread of its own: once that runtime has ended, the bucket still answers
     /// calls, on whichever runtime makes them. Each backend: S3 over HTTP, and GCS over gRPC,
     /// regional and zonal.
     #[cfg(not(madsim))]
@@ -1513,9 +1477,8 @@ pub(crate) mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let bucket = Arc::new(ObjectBucket::from_url(url).unwrap());
-            // Format an empty test bucket with current gates so `cladefs-gc` accepts it after
-            // `over_a_real_bucket` writes objects under it (hotbed question 738).
-            crate::gates::ensure_formatted(&*bucket).await.unwrap();
+            // Formatted, so that `cladefs-gc` takes it once objects are written under it.
+            crate::metadata::ensure_formatted(&*bucket).await.unwrap();
             probe(&*bucket, std::process::id().into()).await.unwrap();
             // Each run its own cells, and objects: of IDs no allocator gives, so that a collector
             // over the bucket finds them its own, not a bucket's of another number that it can't

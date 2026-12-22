@@ -9,7 +9,7 @@
 //! CLI client defaults, and garbage collection. Unknown fields are rejected at load time
 //! (`#[serde(deny_unknown_fields)]`) so typos fail hard on boot rather than being ignored.
 //!
-//! Bucket-level invariants (bucket identity, KMS URI or `master_key_id` pin, and `formats`
+//! Bucket-level invariants (bucket identity, KMS URI or `master_key_id` pin, and `metadata.json`
 //! storage-version upgrade ratchets) live in the bucket at format time. Environment variables are
 //! reserved for external ecosystem conventions (`AWS_*`, `GOOGLE_*`, `AZURE_*`, `OTEL_*`,
 //! `SSL_CERT_FILE`), secret material (`CLADEFS_MASTER_KEY*`, `CLADEFS_KMS_*_TOKEN*`), bootstrap
@@ -243,7 +243,7 @@ pub struct BucketConfig {
     /// finishes before any conditional write). Default `false`.
     #[serde(default)]
     pub defer_warm: bool,
-    /// How this host's boot treats the storage-version ratchet (`formats`, doc-28) of its home
+    /// How this host's boot treats the storage-version ratchet (`metadata.json`, doc-28) of its home
     /// bucket and the buckets its registry records (board 17383): left to `cladefsctl ratchet`
     /// (`"manual"`, the default), or advanced to this build's latest (`"latest"`).
     #[serde(default)]

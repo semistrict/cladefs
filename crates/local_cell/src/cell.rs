@@ -236,7 +236,6 @@ pub struct LocalCell<D: Dir> {
     /// cladefs: the keys its cell's epochs have in the bucket (doc-33, Keys), its writer's
     /// taking's: what its segments and extents stored on their own upload and are acknowledged
     /// at. Format 38's flat for an ephemeral cell's local keys, which are never the bucket's.
-    paths: bucket_cell::layout::Paths,
     block_size: u32,
     cell: CellId,
     /// cladefs: its cell's kind, if its description names one (TASK-364, doc-20).
@@ -300,13 +299,12 @@ pub struct LocalCell<D: Dir> {
     /// since the last checkpoint reconciled them, so deferred punches stay in every subsequent
     /// `LocalCheckpoint::punch` until punched (board 5432).
     ephemeral_punched: std::sync::Mutex<BTreeSet<(u64, u64, u64)>>,
-    /// Per-segment active read pins for ephemeral cells and v21 punched bucket-backed cells so
+    /// Per-segment active read pins for ephemeral cells and punched bucket-backed cells so
     /// hole punches defer on segments with in-flight located reads (board 15828, board 17310).
     punch_pins: Arc<PunchPins>,
-    /// True when this bucket-backed cell is at v21 (`format_for_dir >= 21` and `storage >= 9`),
-    /// enabling local `Encryption::Sectors` framing + `local-punch` EBS hole-punching (board 17310).
+    /// True when this cell is bucket-backed, enabling local `Encryption::Sectors` framing + `local-punch` EBS hole-punching (board 17310).
     local_punch_enabled: bool,
-    /// Persistent v21 `local-punch` state tracking dead extents punched out of closed un-uploaded
+    /// Persistent `local-punch` state tracking dead extents punched out of closed un-uploaded
     /// `Encryption::Sectors` segments before S3 upload (board 17310).
     local_punch: std::sync::Mutex<LocalPunchState>,
     /// cladefs: the simulated host incarnation this cell was opened on, so dropping it as its
@@ -947,7 +945,6 @@ struct Assembled<D: Dir> {
     checkpoint_bytes: u64,
     bucket_storage: Option<u32>,
     /// cladefs: its cell's paths ([`LocalCell::paths`]).
-    paths: bucket_cell::layout::Paths,
     local_punch_enabled: bool,
     local_punch: LocalPunchState,
 }

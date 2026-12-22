@@ -151,8 +151,8 @@ struct Inner {
 /// The runtime a [`Gcs`]'s channel runs on: its own, for as long as it lives. A channel's tasks
 /// are spawned on a runtime and die with it, the channel then refusing every call ("Service was
 /// not ready"), for good: on a caller's runtime they would die with whatever runtime made the
-/// bucket's first call, which may be one made for that call alone (board 17608: a format gates'
-/// load, on a runtime of a thread of its own, left every later call of the bucket failing).
+/// bucket's first call, which may be one made for that call alone (board 17608: a read of a
+/// bucket's metadata, on a runtime of a thread of its own, left every later call of it failing).
 ///
 /// Under madsim the simulated network's channel spawns no task: it needs none.
 #[cfg(not(madsim))]
@@ -462,8 +462,8 @@ impl Gcs {
         let answer = answer.map_err(|status| failed(status, &Path::from(prefix)))?;
         self.hear(answer.metadata());
         // Its own staging area none of the bucket's keys (`write::STAGING`): a bucket listed
-        // whole, its prefix "", never finds it, as a new bucket's formatting, which takes any
-        // object for a bucket of an older build, must not (`gates::found`).
+        // whole, its prefix "", never finds it, as a new bucket's formatting, which refuses a
+        // bucket of objects but no metadata, must not (`metadata::found`).
         let mut page = answer.into_inner();
         let staging = format!("{}/", write::STAGING);
         page.objects.retain(|object| !object.name.starts_with(&staging));

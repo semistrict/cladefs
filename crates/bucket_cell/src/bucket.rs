@@ -225,14 +225,6 @@ pub enum Refusal {
     /// another build's (board 5534). Asking again reads the same.
     #[error("its answer is not one this build reads")]
     Unreadable,
-    /// cladefs: the destination bucket is ratcheted below this build's write floor. Retrying
-    /// will not raise it; fail immediately naming the level, floor, and `cladefsctl ratchet`.
-    #[error(
-        "bucket storage version {gated} is below this build's write floor \
-         ({floor}..={}); run `cladefsctl ratchet` to raise it",
-        formats::gates::CURRENT_STORAGE
-    )]
-    BelowWriteFloor { gated: u32, floor: u32 },
 }
 
 /// cladefs: a request of `key` that the bucket refuses for good ([`Error::Refused`]): what a call
@@ -252,12 +244,7 @@ impl Refused {
 
 impl From<Refused> for crate::Error {
     fn from(refused: Refused) -> Self {
-        match refused.refusal {
-            Refusal::BelowWriteFloor { gated, floor } => {
-                Self::Gates(formats::GateError::BelowWriteFloor { gated, floor })
-            }
-            _ => Self::Refused(refused),
-        }
+        Self::Refused(refused)
     }
 }
 
@@ -453,12 +440,6 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         // overrides this with its own deterministic PRNG).
         node_local::sim_random_u64().unwrap_or_else(rand::random)
     }
-
-    /// cladefs: the active storage-version ratchet for writes through this bucket (doc-28, board
-    /// 15048). Required on every `Bucket` implementation so wrappers (e.g. `Counted`, `JsBucket`,
-    /// `Watched`) must explicitly delegate or load their ratchet rather than silently falling back
-    /// to `Ratchet::default_current()`.
-    fn ratchet(&self) -> &formats::Ratchet;
 }
 
 /// The object at `key`, if any, its reads retried while they fail; refused, [`Refused`].
@@ -914,11 +895,9 @@ pub const PROBES: &str = "probe/";
 pub const PROBE_KEPT: u64 = 60 * 60 * 1000;
 
 /// cladefs: whether `key` is a probe's own object's: under [`PROBES`], its nonce alone, as
-/// `base32_id::Padded` spells it (keeping `append-` recognition so sweeps still reap legacy
-/// Fast WAL probe objects).
+/// `base32_id::Padded` spells it.
 pub fn probe(key: &str) -> bool {
-    let Some(name) = key.strip_prefix(PROBES) else { return false };
-    let nonce = name.strip_prefix("append-").unwrap_or(name);
+    let Some(nonce) = key.strip_prefix(PROBES) else { return false };
     !nonce.is_empty() && nonce.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 

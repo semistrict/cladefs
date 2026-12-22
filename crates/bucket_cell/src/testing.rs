@@ -80,26 +80,14 @@ pub enum Fault {
 }
 
 /// Simulated in-memory bucket whose requests take effect in any order the test chooses.
+#[derive(Default)]
 pub struct SimBucket {
     inner: Arc<Mutex<Inner>>,
-    /// cladefs: per-host storage-version ratchet (doc-28).
-    ratchet: Arc<formats::Ratchet>,
-}
-
-impl Default for SimBucket {
-    fn default() -> Self {
-        Self { inner: Arc::default(), ratchet: Arc::new(crate::object_bucket::default_ratchet()) }
-    }
 }
 
 impl SimBucket {
     pub fn new() -> Arc<Self> {
         Arc::default()
-    }
-
-    /// cladefs: the same bucket, with a custom storage-version ratchet (doc-28).
-    pub fn with_ratchet(&self, ratchet: Arc<formats::Ratchet>) -> Arc<Self> {
-        Arc::new(Self { inner: self.inner.clone(), ratchet })
     }
 
     fn request(&self, op: Op) -> impl Future<Output = Result<Reply, Error>> + Send + use<> {
@@ -114,9 +102,8 @@ impl SimBucket {
         self.inner.lock().unwrap().queue.len()
     }
 
-    /// Holds the creates of segments of `cell` by its writers of epoch `epoch` and before, cladefs:
-    /// of fast WAL segments too,
-    /// those waiting and those to come, each until a delete of an object at its key takes effect,
+    /// Holds the creates of segments of `cell` by its writers of epoch `epoch` and before, those
+    /// waiting and those to come, each until a delete of an object at its key takes effect,
     /// when it waits again: a writer taken over, whose creates are in flight while the next one's
     /// segments take their places, which the collector deletes, landing then
     /// (TASK-79.18).
@@ -449,10 +436,6 @@ impl Bucket for SimBucket {
     fn stopping(&self) -> impl Future<Output = ()> + Send {
         std::future::pending()
     }
-
-    fn ratchet(&self) -> &formats::Ratchet {
-        &self.ratchet
-    }
 }
 
 /// The same bucket, its requests taking effect at once and never failing: the simulation's view,
@@ -520,17 +503,6 @@ impl Bucket for Direct {
     fn stopping(&self) -> impl Future<Output = ()> + Send {
         self.0.stopping()
     }
-
-    fn ratchet(&self) -> &formats::Ratchet {
-        self.0.ratchet()
-    }
-}
-
-/// cladefs: the keys of the epochs of a cell: every epoch's under its own path (doc-33, Keys).
-/// Tests of a cell their writer or head names key it by that's paths instead
-/// ([`crate::Writer::paths`], [`layout::Head::paths`]).
-pub fn paths() -> layout::Paths {
-    layout::Paths::NEW
 }
 
 /// cladefs: the objects of every state of `cell`'s, of every epoch's path, sorted by their epochs
@@ -547,15 +519,13 @@ pub async fn states(bucket: &impl Bucket, cell: CellId) -> Vec<crate::bucket::Me
 }
 
 /// cladefs: the objects of `cell` of the kind `name` names ([`layout::Kind::name`]): `segment`,
-/// `checkpoint`, `extent`, `state`, `wal`; listed by the cell's prefix, both layouts' keys (doc-33,
-/// Keys), sorted by their epochs, then their numbers.
+/// `checkpoint`, `extent`, `state`; listed by the cell's prefix, sorted by their epochs, then their numbers.
 pub async fn objects(bucket: &impl Bucket, cell: CellId, name: &str) -> Vec<crate::bucket::Meta> {
     let listed = crate::bucket::list(bucket, &cell.prefix()).await.unwrap();
     crate::epochs::sorted(listed, |kind| match kind {
         Kind::Segment { cell: of, segment, epoch }
         | Kind::Checkpoint { cell: of, segment, epoch }
         | Kind::Extent { cell: of, epoch, segment, .. }
-        | Kind::Wal { cell: of, epoch, segment }
         | Kind::State { cell: of, epoch, n: segment }
             if of == cell && kind.name() == name =>
         {
@@ -563,13 +533,6 @@ pub async fn objects(bucket: &impl Bucket, cell: CellId, name: &str) -> Vec<crat
         }
         _ => None,
     })
-}
-
-/// cladefs: a ratchet at `storage`, for a bucket gated at a supported version (`OLDEST_STORAGE..=CURRENT_STORAGE`, doc-28).
-pub fn ratchet_at(storage: u32) -> Arc<formats::Ratchet> {
-    let gates =
-        formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-    Arc::new(formats::Ratchet::from_gates(gates).expect("a storage version this build reads"))
 }
 
 /// cladefs: the ID of the version [`versioned`] names.
@@ -600,9 +563,8 @@ pub async fn versioned_by<B: Bucket + 'static>(
     use crate::batch::{Commit, SegmentBuilder};
     let cut = layout::NewVersion { id, keep_last: None };
     let batch = SegmentBuilder::from(Commit { tag: id, extents, ..Commit::default() });
-    // Framed at the format its bucket's gate writes, as a writer's own segments are (review 706).
     let cutting = batch.cut(cut, &mut writer.chain());
-    let framed = cutting.frame_as(writer.keys().encrypting(), writer.framing());
+    let framed = cutting.frame(writer.keys().encrypting());
     let at = writer.add_segment(framed).unwrap();
     writer.upload(at).await.unwrap();
     writer.acknowledge().await.unwrap();
@@ -816,7 +778,7 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             continue;
         }
         let origin = record.origin();
-        // cladefs: of a record of 39, recover to its newest state's end (doc-33,
+        // cladefs: of a record, recover to its newest state's end (doc-33,
         // `collectorToStateEnd`, board 18984), matching what a collector pass must keep rather than
         // walking uncheckpointed tail segments past `record.end`.
         let Ok(recovered) = crate::recovery::recover_under_named(
@@ -928,10 +890,7 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             Kind::Reference { .. } => !retirable.contains(key) && !unnamed.contains(key),
             Kind::Evidence { .. } => !doomed.contains(key.as_str()),
             Kind::Unknown => {
-                key == layout::EVENTS
-                    || key == layout::FORMATS
-                    || key == layout::METADATA
-                    || probing.contains(key.as_str())
+                key == layout::EVENTS || key == layout::METADATA || probing.contains(key.as_str())
             }
             _ => false,
         };

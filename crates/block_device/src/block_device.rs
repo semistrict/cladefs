@@ -696,9 +696,6 @@ impl BlockDevice {
     /// What `device` holds, its root's dying extents and what a crash left freed, and the root
     /// made if it was empty.
     async fn recover(device: &dyn Device) -> Result<(Inner, ReclaimState), Error> {
-        if let Some(storage) = device.storage_version() {
-            formats::gates::check_writable_storage(storage)?;
-        }
         let block_size = device.block_size() as usize;
         format::check_block_size(block_size)?;
         let decoded = Root::decode(&device.root().await.context("reading the root")?)?;
@@ -2713,52 +2710,7 @@ impl std::fmt::Debug for BlockDevice {
 mod tests {
     use super::*;
     use extent_device::fake_device::{FakeDevice, Op, RoundTrips};
-    use formats::gates::{GateError, OLDEST_WRITABLE_STORAGE};
     use std::sync::atomic::AtomicUsize;
-
-    #[test]
-    fn writable_open_refuses_below_write_floor_without_committing_root() {
-        let below = OLDEST_WRITABLE_STORAGE - 1;
-        let flushes = Arc::new(AtomicUsize::new(0));
-        let flushes_cb = flushes.clone();
-        let mut dev = FakeDevice::new(64, 4096).calm().with_storage_version(below);
-        dev.set_op_callback(move |op| {
-            if matches!(op, Op::Flush | Op::Write) {
-                flushes_cb.fetch_add(1, Ordering::SeqCst);
-            }
-            Ok(())
-        });
-        let err = BlockDevice::open(DeviceHolder::new(dev), Options::default())
-            .expect_err("writable open below write floor must refuse");
-        assert!(
-            matches!(
-                err.downcast_ref::<GateError>(),
-                Some(GateError::BelowWriteFloor { gated, floor })
-                    if *gated == below && *floor == OLDEST_WRITABLE_STORAGE
-            ),
-            "expected BelowWriteFloor({below}), got {err:#}"
-        );
-        assert_eq!(
-            flushes.load(Ordering::SeqCst),
-            0,
-            "refused open must not call commit_root or write anything"
-        );
-
-        let ro_dev = FakeDevice::new(64, 4096).calm().with_storage_version(below);
-        BlockDevice::open_read_only(DeviceHolder::new(ro_dev), Options::default())
-            .expect("read-only open below write floor must still succeed");
-
-        let old_dev = FakeDevice::new(64, 4096).calm().with_storage_version(3);
-        let old_err = BlockDevice::open(DeviceHolder::new(old_dev), Options::default())
-            .expect_err("writable open below OLDEST_STORAGE must refuse");
-        assert!(
-            matches!(
-                old_err.downcast_ref::<GateError>(),
-                Some(GateError::IncompatibleGate { knob: "storage", gated: 3, .. })
-            ),
-            "expected IncompatibleGate(3), got {old_err:#}"
-        );
-    }
 
     #[test]
     fn cold_full_extent_discard_skips_owner_reads() {

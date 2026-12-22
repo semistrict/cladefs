@@ -282,6 +282,9 @@ pub enum Outcome {
     Collected(Report),
     /// It left its cell to another pass, writing nothing.
     Left(Left),
+    /// It left its cell whole, writing nothing: one of a format this build doesn't read, this one,
+    /// which only an older build, or a newer one, left there ([`crate::metadata`]).
+    Unread(u32),
     /// It failed: nothing it could not read it deleted, and the next sweep tries again.
     Failed(Error),
 }
@@ -312,6 +315,8 @@ pub struct Swept {
     /// cladefs: the cells it left to the next sweep, their records changing as their passes read
     /// them (doc-33, [`Left::Reread`]): their passes deleted nothing.
     pub reread: usize,
+    /// The cells it left whole, of formats this build doesn't read.
+    pub unread: usize,
     /// The passes that failed.
     pub failed: usize,
     /// cladefs: the passes that left what they would delete to a later sweep, past its bounds
@@ -332,7 +337,7 @@ pub struct Swept {
 
 impl Swept {
     /// cladefs: whether it did all it was to: went over every cell, no pass failing, none left past
-    /// its bounds (board 8509).
+    /// its bounds (board 8509). Cells of formats this build doesn't read are none of its to do.
     pub fn complete(&self) -> bool {
         self.failed == 0 && self.capped == 0 && self.stopped.is_none()
     }
@@ -356,6 +361,10 @@ impl Swept {
             }
             Outcome::Left(Left::Reread) => {
                 self.reread += 1;
+                false
+            }
+            Outcome::Unread(_) => {
+                self.unread += 1;
                 false
             }
             Outcome::Failed(_) => {
@@ -544,6 +553,7 @@ impl Outcome {
     fn failed(error: Error) -> Self {
         match error {
             Error::Left(left) => Self::Left(left),
+            Error::Format { format, .. } => Self::Unread(format),
             error => Self::Failed(error),
         }
     }
@@ -688,9 +698,5 @@ impl<B: Bucket> Bucket for Counted<B> {
 
     fn stopping(&self) -> impl Future<Output = ()> + Send {
         self.bucket.stopping()
-    }
-
-    fn ratchet(&self) -> &formats::Ratchet {
-        self.bucket.ratchet()
     }
 }

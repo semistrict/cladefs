@@ -154,10 +154,7 @@ cladefs_rust_test(
         "full",
         "testing",
     ],
-    data = [
-        "//:Cargo.lock",
-        "//formats:all",
-    ],
+    data = ["//:Cargo.lock"],
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     shard_count = 4,
@@ -200,7 +197,6 @@ cladefs_rust_fuzz_test(
     srcs = ["tests/fuzz_bucket_cell.rs"],
     aliases = _ALIASES,
     args = ["--test-threads=1"],
-    data = ["//formats:all"],
     deps = [
         ":bucket_cell_testing",
         "//crates/extent_device",

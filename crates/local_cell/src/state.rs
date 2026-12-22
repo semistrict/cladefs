@@ -879,7 +879,6 @@ impl<F: File> State<F> {
     pub fn closed(
         &mut self,
         footer: &extent_frame::segment::Footer,
-        paths: bucket_cell::layout::Paths,
     ) {
         self.replay.apply_contents(footer.segment, footer.epoch, &footer.contents, paths);
         // cladefs: nor a commit begun in the footers, which the open segment's ends (TASK-92.41).

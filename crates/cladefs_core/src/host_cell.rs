@@ -232,7 +232,7 @@ pub fn bucket_readonly_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<O
     bucket_opened_in(host.host_cells(), url, |resolve, url| resolve.open_url(url), false)
 }
 
-/// Async version of [`bucket_on`] for writing: awaits the target bucket's `formats` gate load
+/// Async version of [`bucket_on`] for writing: awaits the target bucket's `metadata.json` gate load
 /// directly on the caller's executor without blocking threads or deadlocking `madsim`'s scheduler
 /// (board 15226, review 288 finding 1650), enforcing readable `storage_versions` and the write
 /// floor.
@@ -317,7 +317,7 @@ fn check_bucket_writable(bucket: &ObjectBucket, url: &str) -> anyhow::Result<()>
     })
 }
 
-/// Async loader for `state`'s bucket at `url`: probes `formats` into a fresh local `Ratchet`
+/// Async loader for `state`'s bucket at `url`: probes `metadata.json` into a fresh local `Ratchet`
 /// BEFORE touching `state.ratchet` or inserting into `state.buckets`, so losing concurrent opens
 /// never roll back the live ratchet (review 288 #1652) and typed `bucket_cell::Error`s remain in
 /// the error chain for errno mapping (review 288 #1654). When `for_write` is true, also enforces
@@ -466,7 +466,7 @@ async fn bucket_loaded_in(
 }
 
 /// `state`'s bucket at `url`, `open` opening it if it has none yet. Outside `madsim`, loads the
-/// target bucket's own `formats` gate synchronously via [`bucket_loaded_in`]; under `madsim`,
+/// target bucket's own `metadata.json` gate synchronously via [`bucket_loaded_in`]; under `madsim`,
 /// avoids blocking the single-threaded simulator scheduler (home gates are loaded asynchronously
 /// by `boot::load_format_gates`, and async callers use [`bucket_loaded_on`]; review 288 #1650).
 fn bucket_opened_in(
@@ -512,8 +512,8 @@ fn bucket_opened_in(
 }
 
 /// cladefs: returns `host`'s cached home bucket at `url`, or opens a fresh handle wired to
-/// `host`'s home [`formats::Ratchet`] WITHOUT running a synchronous `formats` probe or inserting
-/// it into `host`'s bucket map yet (board 16544): daemon boot uses this to fetch `formats`,
+/// `host`'s home [`formats::Ratchet`] WITHOUT running a synchronous `metadata.json` probe or inserting
+/// it into `host`'s bucket map yet (board 16544): daemon boot uses this to fetch `metadata.json`,
 /// `identity`, and `buckets` concurrently in one async wave before registering the validated
 /// handle via [`install_home_bucket_on`].
 pub fn open_home_bucket_handle_on(
@@ -574,7 +574,7 @@ pub fn mark_home_gates_loaded_on(host: &crate::Host, url: &str) {
     guard.gates_loaded.insert(url.to_owned());
 }
 
-/// Shared wall-clock budget for single-shot foreign `formats` polling so stalled foreign endpoints
+/// Shared wall-clock budget for single-shot foreign `metadata.json` polling so stalled foreign endpoints
 /// cannot accumulate delays ahead of root `events` polling (review 290 #1663, review 291 #1681).
 const FOREIGN_GATES_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -582,7 +582,7 @@ const FOREIGN_GATES_POLL_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// so stalled endpoints cannot starve healthy URLs behind them (review 291 finding 1681).
 const FOREIGN_GATES_POLL_BATCH: usize = 16;
 
-/// cladefs: polls non-home cached buckets' `formats` objects concurrently within one shared
+/// cladefs: polls non-home cached buckets' `metadata.json` objects concurrently within one shared
 /// bounded time budget (rotating fairly when more than [`FOREIGN_GATES_POLL_BATCH`] foreign URLs
 /// are cached) and advances each bucket's independent [`formats::Ratchet`] so live operator
 /// ratchets take effect without daemon restarts or stalling root `events` (review 288 #1653,
@@ -627,9 +627,8 @@ pub async fn poll_cached_gates_on(host: &crate::Host) {
             Ok(Some(gates)) => match bucket_cell::Bucket::ratchet(&*bucket).advance(gates) {
                 Ok(true) => {
                     log::info!(
-                        "cladefs: advanced format gates for {url} (storage={}, fxfs={})",
-                        gates.storage,
-                        gates.removed_fxfs
+                        "cladefs: advanced format gates for {url} (storage={})",
+                        gates.storage
                     );
                 }
                 Ok(false) => {}
@@ -699,7 +698,7 @@ pub fn evict_decoded_on(host: &crate::Host, target: u64) -> u64 {
 
 /// Makes `bucket` `host`'s of `url`, before any cell naming it opens. For the host's configured
 /// home bucket, leaves `gates_loaded` unset until daemon boot (`load_format_gates`) or an async
-/// loader probes/syncs its `formats` ratchet (review 290 finding 1673).
+/// loader probes/syncs its `metadata.json` ratchet (review 290 finding 1673).
 #[cfg(any(test, feature = "testing", madsim))]
 pub fn use_bucket_on(host: &crate::Host, url: &str, bucket: Arc<ObjectBucket>) {
     let mut guard = host.host_cells().buckets.lock().unwrap();
@@ -923,7 +922,7 @@ pub fn bucket_at_on(host: &crate::Host, path: &Path) -> anyhow::Result<Option<Ar
 }
 
 /// Async version of [`bucket_at_on`] that awaits [`bucket_loaded_on`] so writer entry points such
-/// as `delete_on` always observe the destination bucket's `formats` gate even under `madsim`
+/// as `delete_on` always observe the destination bucket's `metadata.json` gate even under `madsim`
 /// (review 290 finding 1672).
 pub async fn bucket_at_loaded_on(
     host: &crate::Host,

@@ -2084,7 +2084,7 @@ mod tests {
     fn a_whole_hydration_held_behind_reads_fetches_only_what_they_left() {
         let data = compressible_parts(3);
         let bucket = bucket(&data);
-        let other = crate::testing::paths().segment(test_cell(1), 98, 1);
+        let other = layout::segment(test_cell(1), 98, 1);
         block_on(Direct(bucket.clone()).put(&other, whole(&data).into(), PutMode::Create)).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(block_on(Cache::open(dir.path(), 32 * PART)).unwrap());

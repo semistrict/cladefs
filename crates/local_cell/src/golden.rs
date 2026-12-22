@@ -18,16 +18,6 @@ fn every_frozen_version_is_read() {
     formats::golden::check::<Files>(env!("CARGO_MANIFEST_DIR"));
 }
 
-#[test]
-fn v18_local_checkpoint_rest_converts_to_forked_v19() {
-    let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 18);
-    let (_, bytes) = cases
-        .iter()
-        .find(|(name, _)| name == "local-checkpoint-rest")
-        .expect("v18 corpus has local-checkpoint-rest");
-    crate::cell::ephemeral::rest_read(bytes).expect("v18 local-checkpoint-rest decodes into v19");
-}
-
 struct Files;
 
 /// A description naming everything a description names.
@@ -86,31 +76,30 @@ impl formats::golden::Family for Files {
     }
 
     fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
-        if !matches!(version, 18 | 19 | 20 | 21) {
+        if version != 21 {
             return Err(format!("no decoder of version {version}"));
         }
-        Self::read_written(version, case, bytes)
+        Self::said(case, bytes)
     }
 
     fn read(case: &str, bytes: &[u8]) -> Result<(), String> {
-        Self::read_current(case, bytes)
+        Self::said(case, bytes).map(drop)
     }
 
     fn fingerprint(version: u32) -> Option<String> {
-        let rest = crate::cell::ephemeral::rest_fingerprint(version)?;
-        let keys = crate::upload::keys_fingerprint();
-        if version >= 21 {
-            let punch = <LocalPunchTail as formats::TypeFingerprint>::fingerprint();
-            Some(format!("{}\n{rest}\n{keys}\n{punch}\n", crate::wal::golden::fingerprint()))
-        } else {
-            Some(format!("{}\n{rest}\n{keys}\n", crate::wal::golden::fingerprint()))
+        if version != 21 {
+            return None;
         }
+        let rest = crate::cell::ephemeral::rest_fingerprint();
+        let keys = crate::upload::keys_fingerprint();
+        let punch = <LocalPunchTail as formats::TypeFingerprint>::fingerprint();
+        Some(format!("{}\n{rest}\n{keys}\n{punch}\n", crate::wal::golden::fingerprint()))
     }
 }
 
 impl Files {
-    /// `bytes` decoded as `version` wrote `case`, as its `{:#?}`.
-    fn read_written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
+    /// `bytes` read by this build's reader for `case`, as its `{:#?}`.
+    fn said(case: &str, bytes: &[u8]) -> Result<String, String> {
         let said = match case {
             "description" | "description-least" | "description-disk" => {
                 let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
@@ -119,7 +108,7 @@ impl Files {
             "wal" => crate::wal::golden::start_said(bytes),
             "log" => crate::wal::golden::log_said(bytes),
             "local-checkpoint-rest" | "local-checkpoint-rest-root" => {
-                crate::cell::ephemeral::rest_written(version, bytes)
+                crate::cell::ephemeral::rest_said(bytes)
             }
             "ephemeral-keys" => crate::upload::keys_said(bytes),
             "local-punch" => LocalPunchTail::decode(bytes).map(|tail| format!("{tail:#?}")),
@@ -128,28 +117,10 @@ impl Files {
         said.map_err(|err| format!("{err:#}"))
     }
 
-    /// `bytes` read by this build's current reader for `case`.
-    fn read_current(case: &str, bytes: &[u8]) -> Result<(), String> {
-        let res = match case {
-            "description" | "description-least" | "description-disk" => {
-                let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
-                CellFile::parse(text).map(drop)
-            }
-            "wal" => crate::wal::golden::start_said(bytes).map(drop),
-            "log" => crate::wal::golden::log_said(bytes).map(drop),
-            "local-checkpoint-rest" | "local-checkpoint-rest-root" => {
-                crate::cell::ephemeral::rest_read(bytes)
-            }
-            "ephemeral-keys" => crate::upload::keys_said(bytes).map(drop),
-            "local-punch" => LocalPunchTail::decode(bytes).map(drop),
-            _ => return Err(format!("no file {case}")),
-        };
-        res.map_err(|err| format!("{err:#}"))
-    }
 }
 
 #[test]
-fn local_punch_tail_rejects_illegal_combinations_and_pre_ratchet() {
+fn local_punch_tail_rejects_illegal_combinations_and_old_versions() {
     let illegal = LocalPunchTail {
         punched_through_commit: 0,
         punched_extents: BTreeSet::from([ExtentId::new(1, 1)]),
@@ -160,7 +131,8 @@ fn local_punch_tail_rejects_illegal_combinations_and_pre_ratchet() {
         punched_through_commit: 5,
         punched_extents: BTreeSet::from([ExtentId::new(1, 2)]),
     };
-    assert!(valid.encode_for_storage(8).is_err(), "must refuse pre-ratchet storage=8");
+    let below = formats::gates::OLDEST_WRITABLE_STORAGE - 1;
+    assert!(valid.encode_for_storage(below).is_err(), "must refuse storage={below}");
     let mut raw = crate::layout::versioned_as(&illegal, 21);
     let crc = extent_frame::crc(&raw);
     raw.extend_from_slice(&crc.to_le_bytes());
@@ -176,7 +148,10 @@ fn local_punch_tail_rejects_illegal_combinations_and_pre_ratchet() {
         "decode must refuse cell directory version < 21"
     );
 
-    // Cell descriptions honor the storage write floor (10..=11 -> v21, <10 -> BelowWriteFloor).
+    // Cell descriptions honor the storage write floor, and other versions are refused by name.
+    let older = described().text().replacen("directory 21", "directory 20", 1);
+    let refused = CellFile::parse(&older).unwrap_err().to_string();
+    assert!(refused.contains("cladefs cell directory 20"), "{refused}");
     let disk = CellFile { kind: Some(Kind::Disk), ephemeral: false, ..described() };
     assert!(
         disk.text_for_storage(formats::gates::OLDEST_WRITABLE_STORAGE - 1).is_err(),

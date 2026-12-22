@@ -457,10 +457,9 @@ impl Made {
         // The host the base is made on, and its version: another's than the one measured.
         let elsewhere = gated(objects, storage);
         // Format the bucket's gates before writing base objects so `host()`'s `new_cell` sees a
-        // bucket gated at `storage` rather than an unformatted pre-ratchet bucket.
+        // bucket gated at `storage` rather than an ungated one.
         let initial = formats::gates::Gates {
             storage: storage.unwrap_or(formats::gates::CURRENT_STORAGE),
-            ..formats::gates::Gates::current()
         };
         let meta = bucket_cell::metadata::Metadata::new(
             initial,

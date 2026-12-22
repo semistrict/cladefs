@@ -408,12 +408,12 @@ pub(crate) struct Segments<F> {
     /// frame in place as `Encryption::Sectors` without compression and are read sector-by-sector
     /// so freed runs can be punched in place once covered by a local checkpoint.
     ephemeral: bool,
-    /// When `true` on a v21 (`storage >= 9`) bucket-backed cell (board 17310), newly closed
+    /// When `true` on a bucket-backed cell (board 17310), newly closed
     /// segments frame in place as `Encryption::Sectors` so dead 4 KiB sectors can be punched out
-    /// locally before S3 upload while still reading pre-upgrade compressed segments cleanly.
+    /// locally before S3 upload, while compressed segments closed before are read as ever.
     sector_in_place: bool,
     /// Closed bucket-backed `Encryption::Sectors` segments that have had dead sectors punched out
-    /// via v21 `local-punch`, requiring sector-by-sector `Source::Raw` reads for surviving sibling
+    /// via `local-punch`, requiring sector-by-sector `Source::Raw` reads for surviving sibling
     /// extents (board 17310).
     punched: BTreeSet<SegmentId>,
     /// cladefs: the runs of acknowledged ephemeral segments let go of, to give back
@@ -549,14 +549,14 @@ impl<F: File> Segments<F> {
     }
 
     /// Whether segment `number` was framed as `Encryption::Sectors` without compression sampling
-    /// (v21 `sector_in_place` backlog framing or crash-recovered `Encryption::Sectors` segment on
+    /// (`sector_in_place` backlog framing or crash-recovered `Encryption::Sectors` segment on
     /// a bucket-backed cell; board 19224).
     pub fn is_unchecked_sectors(&self, number: SegmentId) -> bool {
         self.tracked.get(&number).is_some_and(|s| s.unchecked_sectors)
     }
 
-    /// Toggles in-place `Encryption::Sectors` framing for newly closed segments on v21
-    /// (`storage >= 9`) bucket-backed cells during upload backlogs (board 17310).
+    /// Toggles in-place `Encryption::Sectors` framing for newly closed segments on
+    /// bucket-backed cells during upload backlogs (board 17310).
     pub fn set_sector_in_place(&mut self, enabled: bool) {
         self.sector_in_place = self.ephemeral || enabled;
     }
@@ -2714,8 +2714,7 @@ pub(crate) fn segment_footer(bytes: &[u8]) -> Result<Option<Footer>, Error> {
         return Ok(None);
     }
     Ok(Some(
-        Footer::decode(bytes, bucket_cell::layout::DATA_FOOTER_FORMAT)
-            .context("a segment's footer")?,
+        Footer::decode(bytes, bucket_cell::layout::FORMAT).context("a segment's footer")?,
     ))
 }
 

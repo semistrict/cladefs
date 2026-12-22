@@ -30,7 +30,6 @@ use crate::{Error, head, object};
 use extent_device::ExtentId;
 use extent_frame::spent::Spent;
 use extent_frame::table::TableFooter;
-use formats::TypeFingerprint;
 use futures::future::{FutureExt as _, Shared};
 use futures::{StreamExt as _, TryStreamExt as _};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -78,66 +77,10 @@ pub type Lengths = imbl::OrdMap<Arc<str>, u64>;
 /// cladefs: the runs a commit sealed in segments applied that a later segment ends
 /// (`extent_frame::segment::Continued`, TASK-92.41): sealed with it, where they are, once it does;
 /// or never, if the next segment applied neither goes on with it nor ends it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Begun {
     pub commit: u64,
     pub runs: Vec<(ExtentId, Location)>,
-}
-
-impl TypeFingerprint for State {
-    fn fingerprint() -> String {
-        // Exhaustive destructure so adding, removing, or renaming any field fails to compile.
-        let _fields = |s: &State| {
-            let State {
-                cell,
-                extents,
-                next_sequence,
-                root,
-                last_commit,
-                through,
-                spent,
-                capacity,
-                begun,
-                lengths,
-            } = s;
-            let _: (
-                &CellId,
-                &Extents,
-                &u64,
-                &Option<Vec<u8>>,
-                &Option<u64>,
-                &Option<u64>,
-                &Spent,
-                &Option<u64>,
-                &Option<Begun>,
-                &Lengths,
-            ) = (
-                cell,
-                extents,
-                next_sequence,
-                root,
-                last_commit,
-                through,
-                spent,
-                capacity,
-                begun,
-                lengths,
-            );
-        };
-        format!(
-            "struct {{cell:{},extents:OrdMap<{},{}>,next_sequence:{},root:{},last_commit:{},through:{},spent:{},capacity:{},begun:{}}}",
-            CellId::fingerprint(),
-            ExtentId::fingerprint(),
-            Location::fingerprint(),
-            u64::fingerprint(),
-            Option::<Vec<u8>>::fingerprint(),
-            Option::<u64>::fingerprint(),
-            Option::<u64>::fingerprint(),
-            Spent::fingerprint(),
-            Option::<u64>::fingerprint(),
-            Option::<Begun>::fingerprint(),
-        )
-    }
 }
 
 /// Where a cell's extents are in the bucket.
@@ -259,12 +202,10 @@ impl State {
 }
 
 impl<P: Places> State<P> {
-    /// Applies `footer`'s segment, the next its head names, its data `len` bytes long, at the keys
-    /// `paths`, its cell's, give it (doc-33, Keys).
-    pub fn apply(&mut self, footer: &Footer, len: u64, paths: layout::Paths) {
+    /// Applies `footer`'s segment, the next its head names, its data `len` bytes long.
+    pub fn apply(&mut self, footer: &Footer, len: u64) {
         self.through = Some(footer.segment);
-        let key =
-            self.apply_contents_interned(footer.segment, footer.epoch, &footer.contents, paths);
+        let key = self.apply_contents_interned(footer.segment, footer.epoch, &footer.contents);
         if P::TRACK_METADATA {
             self.lengths.insert(key, len);
         }
@@ -279,16 +220,9 @@ impl<P: Places> State<P> {
     /// runs of a commit the segments before began ([`Begun`]), if this one ends it, or holding them
     /// on if it goes on with it; then, after its own, holding those of the commit it goes on with,
     /// if any (TASK-92.41).
-    /// cladefs: its objects at the keys `paths`, its cell's, give its epoch (doc-33, Keys).
-    pub fn apply_contents(
-        &mut self,
-        segment: u64,
-        epoch: u64,
-        contents: &Contents,
-        paths: layout::Paths,
-    ) {
+    pub fn apply_contents(&mut self, segment: u64, epoch: u64, contents: &Contents) {
         // The segment's key, interned, is for the callers that keep it; no error.
-        let _ = self.apply_contents_interned(segment, epoch, contents, paths);
+        let _ = self.apply_contents_interned(segment, epoch, contents);
     }
 
     fn apply_contents_interned(
@@ -296,9 +230,8 @@ impl<P: Places> State<P> {
         segment: u64,
         epoch: u64,
         contents: &Contents,
-        paths: layout::Paths,
     ) -> Arc<str> {
-        let key: Arc<str> = Arc::from(paths.segment(self.cell, segment, epoch));
+        let key: Arc<str> = Arc::from(layout::segment(self.cell, segment, epoch));
         match self.begun.take() {
             Some(begun) if contents.ends(begun.commit) => {
                 for (extent, location) in begun.runs {
@@ -311,7 +244,7 @@ impl<P: Places> State<P> {
             Some(_) | None => {}
         }
         self.extents.seal_segment(&key, &contents.extents);
-        for (extent, location) in contents.own_at(self.cell, epoch, segment, paths) {
+        for (extent, location) in contents.own_at(self.cell, epoch, segment) {
             self.extents.seal(extent, Seal::Own(location));
         }
         for &extent in &contents.frees {
@@ -527,7 +460,7 @@ pub async fn recover_under_from(
     head: Option<Head>,
     ring: &Ring,
 ) -> Result<Recovered, Error> {
-    // cladefs: of a record of 39, past its newest state's end as a reader finds it (doc-33): what a
+    // cladefs: of a record, past its newest state's end as a reader finds it (doc-33): what a
     // take of it would freeze, which a host's log is put after.
     let head = match head {
         Some(head) => Some(crate::states::walked(bucket, cell, head, ring).await?),
@@ -537,7 +470,7 @@ pub async fn recover_under_from(
 }
 
 /// cladefs: [`recover_under_from`], not walked: the state of `cell` as `head`, read before, names
-/// it, of a record of 39 to its newest state's end. What a taker whose host holds no log of the
+/// it, of a record to its newest state's end. What a taker whose host holds no log of the
 /// cell recovers before its claim, no log to put after what the take will freeze: its freeze walks
 /// the epoch it goes on from once, after the claim (doc-33, Take step 2), and its writer recovers
 /// on from this to there.
@@ -790,14 +723,8 @@ impl<'a, B: Bucket> Checkpoints<'a, B> {
     /// cladefs: the checkpoints of `cell`, in the order of their keys, for a recovery of it, or of
     /// the state of it as of its segment `at` a pass keeps: as the listing of its cell shows them,
     /// the first time one of that is asked, if it has one; listed now otherwise.
-    /// cladefs: of both layouts `paths`, the cell's, give its epochs (doc-33, Keys), sorted by
-    /// their places, not by their keys ([`crate::epochs::checkpoints`]).
-    async fn list(
-        &self,
-        cell: CellId,
-        paths: layout::Paths,
-        at: Option<u64>,
-    ) -> Result<Vec<Meta>, bucket::Refused> {
+    /// Sorted by their places, not by their keys ([`crate::epochs::checkpoints`]).
+    async fn list(&self, cell: CellId, at: Option<u64>) -> Result<Vec<Meta>, bucket::Refused> {
         match self.listed {
             Some(listed) if self.served.lock().unwrap().insert((cell, at)) => {
                 // Its checkpoints alone cloned out of the cell's listing, not the whole cell's
@@ -819,31 +746,20 @@ impl<'a, B: Bucket> Checkpoints<'a, B> {
                 placed.sort_by(|(a, _), (b, _)| a.cmp(b));
                 Ok(placed.into_iter().map(|(_, meta)| meta).collect())
             }
-            _ => crate::epochs::checkpoints(self.bucket, cell, paths).await,
+            _ => crate::epochs::checkpoints(self.bucket, cell).await,
         }
     }
 
     /// The state the checkpoint `listed` of `cell` holds, if it is there
     /// ([`Checkpoints::read_key`]).
-    async fn read(
-        &self,
-        listed: &Meta,
-        cell: CellId,
-        paths: layout::Paths,
-    ) -> Result<Option<Arc<State>>, Error> {
-        self.read_key(&listed.key, cell, paths).await
+    async fn read(&self, listed: &Meta, cell: CellId) -> Result<Option<Arc<State>>, Error> {
+        self.read_key(&listed.key, cell).await
     }
 
     /// The state the checkpoint at `key` of `cell` holds, if it is there: read now, or by the read
     /// of it in flight or kept, or as the bucket decoded it before ([`Bucket::decoded`]), by its
     /// key alone, written once (TASK-407). One gone, or that failed, is read anew the next time.
-    /// cladefs: its segments at the keys `paths`, its cell's, give them (doc-33, Keys).
-    async fn read_key(
-        &self,
-        key: &str,
-        cell: CellId,
-        paths: layout::Paths,
-    ) -> Result<Option<Arc<State>>, Error> {
+    async fn read_key(&self, key: &str, cell: CellId) -> Result<Option<Arc<State>>, Error> {
         let flight = {
             let mut read = self.read.lock().unwrap();
             match read.flights.get(key) {
@@ -867,7 +783,7 @@ impl<'a, B: Bucket> Checkpoints<'a, B> {
                         let Some(object) = bucket::get(bucket, &key).await? else {
                             return Ok(None);
                         };
-                        let (state, auth_key) = checkpoint(&key, &object.bytes, cell, keys, paths)?;
+                        let (state, auth_key) = checkpoint(&key, &object.bytes, cell, keys)?;
                         let auth = CachedAuth::from_decode(cell, &reader, auth_key);
                         Ok(Some(match decoded {
                             Some(decoded) => decoded.keep(&key, state, cell, &reader, auth),
@@ -1550,13 +1466,9 @@ pub async fn recover_on_with(
 /// cladefs: whether the segments `was` names are named by `head` too, each of the same epoch's:
 /// its end not past `head`'s, each of its runs' first segments and its last of their epochs as
 /// `head` says (board 16447).
-///
-/// And keyed alike: an epoch moved since to its own path changes the keys of what `was` named
-/// (doc-33, Keys; review 728).
 fn names_prefix(was: &Head, head: &Head) -> bool {
     let last = was.end.checked_sub(1);
-    (was.paths, was.origin_paths) == (head.paths, head.origin_paths)
-        && was.end <= head.end
+    was.end <= head.end
         && was
             .runs
             .iter()
@@ -1576,11 +1488,10 @@ async fn attempt<B: Bucket>(
     let bucket = checkpoints.bucket;
     let mut touched = BTreeSet::new();
     let checkpoint = head.as_ref().and_then(|head| head.checkpoint(cell));
-    let paths = head.as_ref().map_or(layout::Paths::FLAT, |head| head.paths);
     let mut layer = None;
     let state = match checkpoint {
         Some(key) => {
-            let Some(state) = checkpoints.read_key(&key, cell, paths).await? else {
+            let Some(state) = checkpoints.read_key(&key, cell).await? else {
                 return Err(moved(bucket, cell, head.as_ref()).await);
             };
             touched.insert(key.clone());
@@ -1594,8 +1505,7 @@ async fn attempt<B: Bucket>(
         None => match origin {
             None => Layered::of(State::new(cell)),
             Some(origin) => {
-                let paths = head.as_ref().and_then(|head| head.origin_paths);
-                let at = state_of_origin(checkpoints, (origin, paths), cell, &mut touched).await;
+                let at = state_of_origin(checkpoints, origin, cell, &mut touched).await;
                 match at {
                     Ok(at) => {
                         layer = Some(at.clone());
@@ -1637,13 +1547,13 @@ async fn follow<B: Bucket>(
 ) -> Result<(), Attempt> {
     let Recovered { state, head, touched, freed, .. } = recovered;
     let Some(named) = head.as_ref() else { return Ok(()) };
-    let (cell, paths) = (state.cell, named.paths);
+    let cell = state.cell;
     let mut footers = futures::stream::iter(named.segments(from))
         .map(|(segment, epoch)| async move {
-            let key = paths.segment(cell, segment, epoch);
+            let key = layout::segment(cell, segment, epoch);
             let footer = match known.get(&key) {
                 Some(footer) => Some(footer.clone()),
-                None => segment_footer((bucket, keys), cell, (segment, epoch), paths).await?,
+                None => segment_footer((bucket, keys), cell, (segment, epoch)).await?,
             };
             Ok::<_, Error>((key, footer))
         })
@@ -1656,7 +1566,7 @@ async fn follow<B: Bucket>(
         if !footer.contents.frees.is_empty() {
             *freed = (*freed).max(Some(footer.segment));
         }
-        state.apply(&footer, len, paths);
+        state.apply(&footer, len);
         touched.insert(key);
     }
     Ok(())
@@ -1680,9 +1590,8 @@ pub(crate) async fn segment_footer(
     (bucket, keys): (&impl Bucket, &Ring),
     cell: CellId,
     (segment, epoch): (u64, u64),
-    paths: layout::Paths,
 ) -> Result<Option<(Footer, u64)>, Error> {
-    let key = paths.segment(cell, segment, epoch);
+    let key = layout::segment(cell, segment, epoch);
     let Some(tail) = object::tail(bucket, &key).await? else { return Ok(None) };
     if !keys.is_empty() {
         tail.open(&keys.of(cell.id))?;
@@ -1722,10 +1631,8 @@ fn checkpoint(
     bytes: &[u8],
     cell: CellId,
     keys: &Ring,
-    paths: layout::Paths,
 ) -> Result<(State, extent_frame::KeyId), Error> {
-    let (state, auth_key) =
-        crate::checkpoint::decode_under_with_key(bytes, &keys.of(cell.id), paths)?;
+    let (state, auth_key) = crate::checkpoint::decode_under_with_key(bytes, &keys.of(cell.id))?;
     if state.cell != cell {
         return Err(Error::Corrupt(format!("{key} holds a checkpoint of {}", state.cell)));
     }
@@ -1762,23 +1669,19 @@ fn newest_to<'a>(listed: &'a [Meta], head: &Head, at: u64) -> Option<&'a Meta> {
 /// cladefs: recovers the state of `origin` for a child `from`: when crossing cells
 /// (`origin.parent != from`), GETs `checkpoint(origin.parent, origin.at, origin.epoch)` directly
 /// without touching `origin.parent`'s head (board 6017).
-///
-/// cladefs: at the keys `paths`, those its child's record says its parent's epochs have
-/// ([`at_origin`]).
 async fn state_of_origin<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
-    (origin, paths): (Origin, Option<layout::Paths>),
+    origin: Origin,
     from: CellId,
     touched: &mut BTreeSet<String>,
 ) -> Result<Arc<State>, Attempt> {
-    let (key, state) = read_origin(checkpoints, origin, paths, from).await?;
+    let (key, state) = read_origin(checkpoints, origin, from).await?;
     touched.insert(key);
     Ok(state)
 }
 
-/// An ephemeral fork keeps its origin in its local checkpoint. A retired parent's
-/// record can still name the paths without retaining the runs that once named
-/// this segment (board 18970). Use the epoch the fork pinned at creation.
+/// The state an ephemeral cell inherits: that of the origin its local checkpoint keeps, by the epoch
+/// its fork pinned at creation, whatever its parent's record still names (board 18970).
 #[cfg(feature = "full")]
 pub async fn recover_ephemeral_origin(
     bucket: &impl Bucket,
@@ -1786,9 +1689,8 @@ pub async fn recover_ephemeral_origin(
     origin: Origin,
     ring: &Ring,
 ) -> Result<Arc<State>, Error> {
-    let paths = head::paths(bucket, origin.parent).await?;
     let checkpoints = Checkpoints::new(bucket, 0).holding(ring);
-    let (_, state) = read_origin(&checkpoints, origin, Some(paths), child).await?;
+    let (_, state) = read_origin(&checkpoints, origin, child).await?;
     Ok(state)
 }
 
@@ -1796,61 +1698,18 @@ pub async fn recover_ephemeral_origin(
 async fn read_origin<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     origin: Origin,
-    paths: Option<layout::Paths>,
     child: CellId,
 ) -> Result<(String, Arc<State>), Error> {
     if origin.parent == child {
         return Err(own_origin(child));
     }
-    let read =
-        |key: String, paths| async move { checkpoints.read_key(&key, origin.parent, paths).await };
-    match at_origin(checkpoints.bucket, origin, paths, read).await? {
-        (key, Some(state)) if state.through != Some(origin.at) => {
+    let key = layout::checkpoint(origin.parent, origin.at, origin.epoch);
+    match checkpoints.read_key(&key, origin.parent).await? {
+        Some(state) if state.through != Some(origin.at) => {
             Err(Error::Corrupt(format!("{key} holds another state")))
         }
-        (key, Some(state)) => Ok((key, state)),
-        (key, None) => Err(Error::Lost(key)),
-    }
-}
-
-/// cladefs: the key of the checkpoint of `origin`'s version, and what `read` finds there (doc-33,
-/// Keys; hotbed question 694): at the keys `paths`, those its child's record says its parent's
-/// epochs have; if none known, tries the flat key then the version's epoch's own path. Read with no
-/// read of the parent's bucket, so that a child of a version mirrored here opens with nothing of
-/// it. Finding nothing, its parent's record is read again, whose `paths_from` an offline move of
-/// the version's epoch may have lowered since the fork (board 16396), and the key it gives is read,
-/// if not tried yet. A parent of no record leaves the first key: nothing else names one. A miss at
-/// the first of two keys tried, its version mirrored here, is read on from its parent's bucket
-/// (board 16424).
-async fn at_origin<T, Read, Found>(
-    bucket: &impl Bucket,
-    origin: Origin,
-    paths: Option<layout::Paths>,
-    read: Read,
-) -> Result<(String, Option<T>), Error>
-where
-    Read: Fn(String, layout::Paths) -> Found,
-    Found: std::future::Future<Output = Result<Option<T>, Error>>,
-{
-    let key_at = |paths: layout::Paths| paths.checkpoint(origin.parent, origin.at, origin.epoch);
-    let tried = match paths {
-        Some(paths) => vec![paths],
-        None => vec![layout::Paths::FLAT, layout::Paths { from: origin.epoch }],
-    };
-    for &paths in &tried {
-        if let Some(found) = read(key_at(paths), paths).await? {
-            return Ok((key_at(paths), Some(found)));
-        }
-    }
-    let first = key_at(paths.unwrap_or(layout::Paths::FLAT));
-    match crate::head::paths(bucket, origin.parent).await {
-        Ok(now) if tried.iter().all(|&paths| key_at(paths) != key_at(now)) => {
-            let found = read(key_at(now), now).await?;
-            Ok((key_at(now), found))
-        }
-        // Its record naming a key tried, or gone: the first key, not there.
-        Ok(_) | Err(Error::Lost(_)) => Ok((first, None)),
-        Err(error) => Err(error),
+        Some(state) => Ok((key, state)),
+        None => Err(Error::Lost(key)),
     }
 }
 
@@ -1907,8 +1766,8 @@ fn state_at_with_head<'a, B: Bucket>(
                     at = base32_id::Short(at)
                 ))));
             };
-            let key = head.paths.checkpoint(cell, at, epoch);
-            match checkpoints.read_key(&key, cell, head.paths).await? {
+            let key = layout::checkpoint(cell, at, epoch);
+            match checkpoints.read_key(&key, cell).await? {
                 Some(state) if state.through != Some(at) => {
                     let corrupt = Error::Corrupt(format!("{key} holds another state"));
                     return Err(Attempt::Failed(corrupt));
@@ -1922,7 +1781,7 @@ fn state_at_with_head<'a, B: Bucket>(
         } else {
             None
         };
-        let listed = checkpoints.list(cell, head.paths, kept.then_some(at)).await?;
+        let listed = checkpoints.list(cell, kept.then_some(at)).await?;
         let state =
             walk(checkpoints, cell, head, newest_to(&listed, head, at), at, touched).await?;
         let exact_checkpoint =
@@ -1944,7 +1803,7 @@ async fn walk<B: Bucket>(
     let bucket = checkpoints.bucket;
     let mut state = match start {
         Some(meta) => {
-            let Some(state) = checkpoints.read(meta, cell, head.paths).await? else {
+            let Some(state) = checkpoints.read(meta, cell).await? else {
                 return Err(Attempt::Restart);
             };
             touched.insert(meta.key.clone());
@@ -1958,10 +1817,7 @@ async fn walk<B: Bucket>(
             touched.insert(layout::head(cell));
             let inherited = match head.origin() {
                 None => Ok(None),
-                Some(origin) => {
-                    let origin = (origin, head.origin_paths);
-                    state_of_origin(checkpoints, origin, cell, touched).await.map(Some)
-                }
+                Some(origin) => state_of_origin(checkpoints, origin, cell, touched).await.map(Some),
             };
             match inherited {
                 Ok(None) => Layered::of(State::new(cell)),
@@ -1976,22 +1832,20 @@ async fn walk<B: Bucket>(
             Attempt::Failed(Error::Corrupt(format!("{cell}: checkpoint through segment overflow")))
         })?,
     };
-    let paths = head.paths;
     let mut footers =
         futures::stream::iter(head.segments(from).take_while(|&(segment, _)| segment <= at))
             .map(|(segment, epoch)| async move {
-                let key = paths.segment(cell, segment, epoch);
+                let key = layout::segment(cell, segment, epoch);
                 Ok::<_, Error>((
                     key,
-                    segment_footer((bucket, checkpoints.keys), cell, (segment, epoch), paths)
-                        .await?,
+                    segment_footer((bucket, checkpoints.keys), cell, (segment, epoch)).await?,
                 ))
             })
             .buffered(AT_ONCE);
     while let Some((key, footer)) = footers.try_next().await? {
         // A segment the head names goes only once a checkpoint covers it.
         let Some((footer, len)) = footer else { return Err(Attempt::Restart) };
-        state.apply(&footer, len, paths);
+        state.apply(&footer, len);
         touched.insert(key);
     }
     drop(footers);
@@ -2052,7 +1906,7 @@ pub(crate) async fn checkpoint_at_with(
     let Some(epoch) = head.epoch_of(at) else {
         return Err(Error::Lost(format!("segment {at} of {cell}", at = base32_id::Short(at))));
     };
-    let key = head.paths.checkpoint(cell, at, epoch);
+    let key = layout::checkpoint(cell, at, epoch);
     if bucket::head(bucket, &key).await?.is_some() {
         return Ok(());
     }
@@ -2095,8 +1949,7 @@ pub(crate) async fn checkpoint_at_with(
     // meanwhile, revoked in place (board 14744).
     let encrypting = keys.try_encrypting()?;
     debug_assert_eq!(encrypting.1.cell, cell.id);
-    let format = layout::format_for_storage(bucket.ratchet().storage())?;
-    let (checkpoint, _) = crate::checkpoint::encode_kept_as(&state, encrypting, format);
+    let checkpoint = crate::checkpoint::encode(&state, encrypting);
     bucket::create(bucket, &key, checkpoint).await?;
     Ok(())
 }
@@ -2121,7 +1974,7 @@ async fn unless_checkpointed(
     }) else {
         return failed;
     };
-    let listed = match crate::epochs::checkpoints(bucket, cell, head.paths).await {
+    let listed = match crate::epochs::checkpoints(bucket, cell).await {
         Ok(listed) => listed,
         Err(refused) => return Attempt::Failed(refused.into()),
     };
@@ -2545,11 +2398,8 @@ async fn attempt_keys<B: Bucket>(
         (None, None) => {}
         (None, Some(origin)) if origin.parent == cell => return Err(own_origin(cell).into()),
         (None, Some(origin)) => {
-            let paths = head.as_ref().and_then(|head| head.origin_paths);
-            let read =
-                |key: String, _| async move { checkpoint_tail(bucket, &key, origin.parent).await };
-            let (key, tail) = at_origin(bucket, origin, paths, read).await?;
-            match tail {
+            let key = layout::checkpoint(origin.parent, origin.at, origin.epoch);
+            match checkpoint_tail(bucket, &key, origin.parent).await? {
                 Some((tail, footer, cp_state)) if cp_state.through == Some(origin.at) => {
                     touched.insert(key.clone());
                     replay_state = State::of(cell, KeyReplay::new(cell, true));
@@ -2571,13 +2421,11 @@ async fn attempt_keys<B: Bucket>(
     }
 
     if let Some(named_head) = head.as_ref() {
-        let paths = named_head.paths;
         let mut footers = futures::stream::iter(named_head.segments(from))
             .map(|(segment, epoch)| async move {
-                let key = paths.segment(cell, segment, epoch);
+                let key = layout::segment(cell, segment, epoch);
                 let footer =
-                    segment_footer((bucket, checkpoints.keys), cell, (segment, epoch), paths)
-                        .await?;
+                    segment_footer((bucket, checkpoints.keys), cell, (segment, epoch)).await?;
                 Ok::<_, Error>((key, footer))
             })
             .buffered(AT_ONCE);
@@ -2586,7 +2434,7 @@ async fn attempt_keys<B: Bucket>(
                 drop(footers);
                 return Err(moved(bucket, cell, head.as_ref()).await);
             };
-            replay_state.apply(&footer, len, paths);
+            replay_state.apply(&footer, len);
             touched.insert(key);
         }
     }
@@ -2612,7 +2460,7 @@ async fn attempt_keys<B: Bucket>(
 /// objects holding the extents any of them names, read in one walk where they share a checkpoint,
 /// and what reading them read, as [`recover_at`] has each. [`Error::Lost`] if any is.
 ///
-/// cladefs: of a record of 39, by `view`, the head the pass read trusted (doc-33), never one read
+/// cladefs: of a record, by `view`, the head the pass read trusted (doc-33), never one read
 /// anew, which may be a late state of a writer taken over since, its runs another taker's.
 pub(crate) async fn keys_at<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
@@ -2658,7 +2506,7 @@ async fn attempt_keys_at<B: Bucket>(
                 at = base32_id::Short(at)
             ))));
         };
-        keys.push((at, head.paths.checkpoint(cell, at, epoch)));
+        keys.push((at, layout::checkpoint(cell, at, epoch)));
     }
     let mut reads = futures::stream::iter(keys)
         .map(|(at, key)| async move {
@@ -2681,7 +2529,7 @@ async fn attempt_keys_at<B: Bucket>(
     }
 
     let Some(&first) = unread.first() else { return Ok(named) };
-    let listed = checkpoints.list(cell, head.paths, Some(first)).await?;
+    let listed = checkpoints.list(cell, Some(first)).await?;
     // The states sharing their newest checkpoint up to them, in order: the newest only grows.
     let mut walks: Vec<(Option<&Meta>, Vec<u64>)> = Vec::new();
     for at in unread {
@@ -2767,11 +2615,8 @@ async fn walk_keys<B: Bucket>(
                 None => {}
                 Some(origin) if origin.parent == cell => return Err(own_origin(cell).into()),
                 Some(origin) => {
-                    let read = |key: String, _| async move {
-                        checkpoint_tail(bucket, &key, origin.parent).await
-                    };
-                    let (key, tail) = at_origin(bucket, origin, head.origin_paths, read).await?;
-                    match tail {
+                    let key = layout::checkpoint(origin.parent, origin.at, origin.epoch);
+                    match checkpoint_tail(bucket, &key, origin.parent).await? {
                         Some((tail, footer, cp_state)) if cp_state.through == Some(origin.at) => {
                             touched.insert(key.clone());
                             replay_state = State::of(cell, KeyReplay::new(cell, true));
@@ -2792,22 +2637,20 @@ async fn walk_keys<B: Bucket>(
         }
     }
 
-    let paths = head.paths;
     let mut footers =
         futures::stream::iter(head.segments(from).take_while(|&(segment, _)| segment <= last))
             .map(|(segment, epoch)| async move {
-                let key = paths.segment(cell, segment, epoch);
+                let key = layout::segment(cell, segment, epoch);
                 Ok::<_, Error>((
                     key,
-                    segment_footer((bucket, checkpoints.keys), cell, (segment, epoch), paths)
-                        .await?,
+                    segment_footer((bucket, checkpoints.keys), cell, (segment, epoch)).await?,
                 ))
             })
             .buffered(AT_ONCE);
 
     while let Some((key, footer)) = footers.try_next().await? {
         let Some((footer, len)) = footer else { return Err(Attempt::Restart) };
-        replay_state.apply(&footer, len, paths);
+        replay_state.apply(&footer, len);
         touched.insert(key);
         if ats_iter.next_if_eq(&footer.segment).is_some() {
             replay_state.extents.extend_named(named);

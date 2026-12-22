@@ -32,7 +32,7 @@ const RECONCILE_CELL_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONCILE_CELL_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Bounded timeout for root authority resolution and root `events` polling so an unavailable root
-/// bucket cannot block home/foreign `formats` polling, ephemeral pruning, or deferred scrub
+/// bucket cannot block home/foreign `metadata.json` polling, ephemeral pruning, or deferred scrub
 /// retries (review 293 finding 1708).
 #[cfg(not(test))]
 const ROOT_POLL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -88,7 +88,7 @@ async fn run(
     }
 }
 
-/// Stateful runner for the background `events` and home-bucket `formats` ratchet polling loop.
+/// Stateful runner for the background `events` and home-bucket `metadata.json` ratchet polling loop.
 struct EventsRunner {
     poller: Poller,
     gates_poller: bucket_cell::gates::Poller,
@@ -153,7 +153,7 @@ impl EventsRunner {
                 }
             }
         }
-        // cladefs: poll the home bucket's `formats` ratchet via single-shot `If-None-Match` with a
+        // cladefs: poll the home bucket's ratchet via single-shot `If-None-Match` with a
         // bounded timeout so live ratchets take effect without daemon restarts (doc-28, review 290
         // #1663/#1673, review 291 #1681).
         match tokio::time::timeout(Duration::from_secs(2), self.gates_poller.poll_once(bucket))
@@ -164,9 +164,8 @@ impl EventsRunner {
                 match host_ratchet.advance(gates) {
                     Ok(true) => {
                         log::info!(
-                            "cladefsd: advanced storage-version ratchet (storage={}, fxfs={})",
-                            gates.storage,
-                            gates.removed_fxfs
+                            "cladefsd: advanced storage-version ratchet (storage={})",
+                            gates.storage
                         );
                     }
                     Ok(false) => {}

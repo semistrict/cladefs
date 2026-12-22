@@ -465,9 +465,6 @@ impl bucket_cell::Bucket for AheadBucket {
         self.inner.stopping()
     }
 
-    fn ratchet(&self) -> &formats::Ratchet {
-        self.inner.ratchet()
-    }
 }
 
 /// Board 18895: multi-host madsim verification for `OpenCell::create_at_version_with_on` (the

@@ -349,12 +349,8 @@ pub const fn audit_bucket_rules(rules: bucket_cell::Rules) -> usize {
         collector_to_state_end,
         record_before_upload,
         trusted_cleanup,
-        wal_refuse_foreign,
         wal_preserve_on_take,
-        wal_cas_before_ack,
-        wal_detach_waits_in_flight,
         wal_coalesce_covers_punched,
-        wal_drop_refuses_attached,
         writer_counts,
         writer_lists_after,
         writer_keeps_recovery,
@@ -389,12 +385,8 @@ pub const fn audit_bucket_rules(rules: bucket_cell::Rules) -> usize {
         + collector_to_state_end as usize
         + record_before_upload as usize
         + trusted_cleanup as usize
-        + wal_refuse_foreign as usize
         + wal_preserve_on_take as usize
-        + wal_cas_before_ack as usize
-        + wal_detach_waits_in_flight as usize
         + wal_coalesce_covers_punched as usize
-        + wal_drop_refuses_attached as usize
         + writer_counts as usize
         + writer_lists_after as usize
         + writer_keeps_recovery as usize

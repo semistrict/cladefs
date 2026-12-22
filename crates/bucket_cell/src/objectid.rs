@@ -33,7 +33,6 @@ use crate::bucket::{self, Bucket, Created};
 #[cfg(feature = "full")]
 use crate::{Error, identity, layout};
 #[cfg(feature = "full")]
-use formats::TypeFingerprint;
 #[cfg(feature = "full")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "full")]
@@ -71,38 +70,30 @@ mod alloc {
     /// What a block's object holds: the bucket layout version first (doc-28, board 10038), then its
     /// taker, a random number its allocator chose, so that the taking's create, landed though its
     /// answer was lost, is its own when tried again ([`bucket::create`]).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub(crate) struct BlockTaker {
         pub format: u32,
         pub taker: u64,
     }
 
     impl BlockTaker {
-        #[cfg(test)]
         pub(crate) fn of(taker: u64) -> Self {
-            Self::of_format(taker, layout::FORMAT.current)
-        }
-
-        pub(crate) fn of_format(taker: u64, format: u32) -> Self {
-            Self { format, taker }
+            Self { format: layout::FORMAT.version, taker }
         }
 
         #[cfg(test)]
         pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
             let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
-            let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
-            match format {
-                31.. => layout::decode(bytes),
-                _ => unreachable!("FORMAT.check enforces oldest..=current"),
-            }
+            layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
+            layout::decode(bytes)
         }
     }
 
     /// Gives object IDs out of blocks it takes in its bucket, each once. One a process has for each
     /// bucket, as every one it makes, at once, takes a block of its own.
     pub struct Allocator {
-        /// Its bucket's number and validated storage gate, once learned.
-        number: Mutex<Option<(u16, u32)>>,
+        /// Its bucket's number, once learned.
+        number: Mutex<Option<u16>>,
         /// Its block, if it took one, and the number in it of the next ID it gives.
         pub(super) block: Mutex<Option<(u64, u64)>>,
         /// Single-flight gate for refilling a block so concurrent callers or daemon boot warm-up
@@ -126,22 +117,21 @@ mod alloc {
             }
         }
 
-        /// Seeds the already-validated `(bucket_number, storage_gate)` learned during daemon boot
-        /// so `warm()` and `next()` do not re-read `formats`, `identity`, and `buckets` (board
-        /// 16544).
-        pub fn seed_number_and_storage(&self, number: u16, storage: u32) {
+        /// Seeds the bucket's number, learned during daemon boot, so that `warm()` and `next()` do
+        /// not re-read `metadata.json`, `identity`, and `buckets` (board 16544).
+        pub fn seed_number(&self, number: u16) {
             if !identity::given(number) {
                 return;
             }
             let mut guard = self.number.lock().unwrap();
             if guard.is_none() {
-                *guard = Some((number, storage));
+                *guard = Some(number);
             }
         }
 
         /// Returns the bucket number cached in this allocator, if already learned (board 16544).
         pub fn cached_number(&self) -> Option<u16> {
-            self.number.lock().unwrap().map(|(number, _)| number)
+            *self.number.lock().unwrap()
         }
 
         /// Ensures this allocator holds an ID block with at least one unused ID without consuming
@@ -154,8 +144,8 @@ mod alloc {
             if self.has_room() {
                 return Ok(());
             }
-            let (number, storage) = self.number_and_storage(bucket).await?;
-            let taken = take_for_storage(bucket, number, storage).await?;
+            let number = self.number(bucket).await?;
+            let taken = take(bucket, number).await?;
             let mut block = self.block.lock().unwrap();
             if block.is_none_or(|(_, next)| next == ID_BLOCK) {
                 *block = Some((taken, 0));
@@ -174,8 +164,8 @@ mod alloc {
                 if let Some(id) = self.given() {
                     return Ok(id);
                 }
-                let (number, storage) = self.number_and_storage(bucket).await?;
-                let taken = take_for_storage(bucket, number, storage).await?;
+                let number = self.number(bucket).await?;
+                let taken = take(bucket, number).await?;
                 let mut block = self.block.lock().unwrap();
                 // Another call's taking may have come first, its block given out by now or not: this
                 // one's is given out next, its own wasted otherwise, which no ID of is given.
@@ -189,19 +179,15 @@ mod alloc {
             self.block.lock().unwrap().is_some_and(|(_, next)| next < ID_BLOCK)
         }
 
-        /// Its bucket's number and validated storage gate: learned once, formatting a new root (or
-        /// finishing an interrupted root format's missing registry) and validating any persisted
-        /// `formats` gate without silently ratcheting a pre-ratchet bucket (board 15127 #1267,
-        /// board 15163 / review 246 findings 1321-1322).
-        async fn number_and_storage(&self, bucket: &impl Bucket) -> Result<(u16, u32), Error> {
-            if let Some(pair) = *self.number.lock().unwrap() {
-                return Ok(pair);
+        /// Its bucket's number: learned once, formatting a new root, or finishing an interrupted
+        /// root format's missing registry (review 246 findings 1321-1322).
+        async fn number(&self, bucket: &impl Bucket) -> Result<u16, Error> {
+            if let Some(number) = *self.number.lock().unwrap() {
+                return Ok(number);
             }
-            let details = identity::Details::default();
-            let (identity, gates) = identity::format_with_gates(bucket, &details).await?;
-            let pair = (identity.number, gates.storage);
-            *self.number.lock().unwrap() = Some(pair);
-            Ok(pair)
+            let identity = identity::format(bucket, &identity::Details::default()).await?;
+            *self.number.lock().unwrap() = Some(identity.number);
+            Ok(identity.number)
         }
 
         /// The next ID of its block, if it has one with any left.
@@ -215,16 +201,11 @@ mod alloc {
         }
     }
 
-    /// Takes a block of the bucket numbered `number`, `bucket`, encoded for `storage`, that no
-    /// allocator took, at random, and returns it.
-    pub(super) async fn take_for_storage(
-        bucket: &impl Bucket,
-        number: u16,
-        storage: u32,
-    ) -> Result<u64, Error> {
+    /// Takes a block of the bucket numbered `number`, `bucket`, that no allocator took, at random,
+    /// and returns it.
+    pub(super) async fn take(bucket: &impl Bucket, number: u16) -> Result<u64, Error> {
         assert!(identity::given(number), "bucket number {number} is no bucket's");
-        let format = layout::format_for_storage(storage)?;
-        let bytes = layout::encode(&BlockTaker::of_format(bucket.random_u64(), format));
+        let bytes = layout::encode(&BlockTaker::of(bucket.random_u64()));
         loop {
             let block = u64::from(number) * BUCKET_BLOCKS + bucket.random_u64() % BUCKET_BLOCKS;
             match bucket::create(bucket, &layout::objectid_block(block), bytes.clone()).await? {
@@ -233,13 +214,6 @@ mod alloc {
                 Created::Exists(_) => {}
             }
         }
-    }
-
-    /// Takes a block of the bucket numbered `number`, `bucket`, that no allocator took, at random, and
-    /// returns it.
-    #[cfg(test)]
-    pub(super) async fn take(bucket: &impl Bucket, number: u16) -> Result<u64, Error> {
-        take_for_storage(bucket, number, bucket.ratchet().storage()).await
     }
 }
 
@@ -315,11 +289,11 @@ mod tests {
     fn a_bucket_of_another_format_gives_no_id() {
         futures::executor::block_on(async {
             let bucket = memory();
-            crate::gates::ensure_formatted(&bucket).await.unwrap();
-            let other = identity::Identity { format: layout::FORMAT.oldest - 1, number: 3, id: 1 };
+            crate::metadata::ensure_formatted(&bucket).await.unwrap();
+            let other = identity::Identity { format: layout::FORMAT.version + 1, number: 3, id: 1 };
             bucket::create(&bucket, layout::IDENTITY, layout::encode(&other)).await.unwrap();
             let refused = Allocator::new().next(&bucket).await;
-            assert_eq!(refused, Err(Error::BucketFormat(layout::FORMAT.oldest - 1)));
+            assert_eq!(refused, Err(Error::BucketFormat(layout::FORMAT.version + 1)));
             assert_eq!(bucket::list(&bucket, "objectid/").await.unwrap().len(), 0);
         });
     }

@@ -4,7 +4,7 @@
 
 //! Inline writer cleanup (board 18874; `docs/design/writer-inline-cleanup.md`).
 //!
-//! A layout-39+ writer deletes its own cell's dead [`layout::CellData`] objects (segments, own
+//! A writer deletes its own cell's dead [`layout::CellData`] objects (segments, own
 //! extents, checkpoints, and superseded per-epoch states) inline during its uploader's checkpoint
 //! round, and clears predecessor-epoch leftovers already listed by [`crate::states::freeze`] once
 //! its first state is counted.
@@ -92,7 +92,7 @@ pub async fn recover_origin<B: Bucket, W: Bucket>(
     })
 }
 
-/// Exact snapshot of a layout-39+ writer's counted state (`head` and the extent map at `head.end`).
+/// Exact snapshot of a writer's counted state (`head` and the extent map at `head.end`).
 #[derive(Clone)]
 pub struct CountedState {
     pub head: Head,
@@ -143,13 +143,13 @@ fn counted_sets(cell: CellId, counted: &CountedState) -> (FxHashSet<String>, BTr
         let head = &counted.head;
         let from = match head.checkpoint {
             Some((cp_seg, cp_epoch)) => {
-                touched.insert(head.paths.checkpoint(cell, cp_seg, cp_epoch));
+                touched.insert(layout::checkpoint(cell, cp_seg, cp_epoch));
                 cp_seg.saturating_add(1)
             }
             None => 0,
         };
         for (seg, seg_epoch) in head.segments(from) {
-            touched.insert(head.paths.segment(cell, seg, seg_epoch));
+            touched.insert(layout::segment(cell, seg, seg_epoch));
         }
     }
     (named, touched)
@@ -172,7 +172,7 @@ pub fn decide_doomed<'a>(
             // Also keep the exact checkpoint at `at` even if it was written (by this writer or a
             // fork's `recovery::checkpoint_at`) after `origin` was first cached (review 1430 #6254).
             if let Some(seg_epoch) = head.epoch_of(at) {
-                touched.insert(head.paths.checkpoint(cell, at, seg_epoch));
+                touched.insert(layout::checkpoint(cell, at, seg_epoch));
             }
         }
     }
@@ -265,7 +265,7 @@ async fn delete_batch_bounded(bucket: &impl Bucket, keys: &[&str]) -> Result<(),
 mod tests {
     use super::*;
     use crate::bucket::{Listing, Meta, Version};
-    use crate::layout::{self, CellId, Head, Paths};
+    use crate::layout::{self, CellId, Head};
 
     const CELL: CellId = layout::test_cell(42);
     const OTHER: CellId = layout::test_cell(99);
@@ -277,7 +277,6 @@ mod tests {
     fn counted_head(epoch: u64, end: u64, checkpoint: Option<u64>, state_n: u64) -> Head {
         let mut head = Head::of(crate::record::Made::Root, 1);
         head.epoch = epoch;
-        head.paths = Paths { from: 1 };
         head.state = Some((epoch, state_n));
         if end > 0 {
             head = head.holding(epoch, end);
@@ -336,7 +335,7 @@ mod tests {
         let child = layout::test_cell(7);
         let keys = [
             layout::reference(CELL, 0, child),
-            layout::ephemeral_reference(CELL, 1, 55, child),
+            layout::reader_pin(CELL, 1, 55),
             layout::reader_pin(CELL, 2, 77),
             layout::hold(CELL, 3, 2, 88),
             layout::pin(CELL, 4, 99),
@@ -381,19 +380,18 @@ mod tests {
 
     #[test]
     fn decide_doomed_never_touches_non_cell_data_foreign_cell_or_ahead_objects() {
-        let paths = Paths { from: 1 };
         let head = counted_head(2, 5, Some(4), 3);
-        let dead_seg = paths.segment(CELL, 0, 2);
-        let ahead_seg = paths.segment(CELL, 5, 2);
-        let ahead_ext = paths.extent(CELL, 2, 5, extent_device::ExtentId::new(CELL.id, 1));
-        let live_ckpt = paths.checkpoint(CELL, 4, 2);
-        let dead_ckpt = paths.checkpoint(CELL, 2, 2);
-        let ahead_ckpt = paths.checkpoint(CELL, 5, 2);
+        let dead_seg = layout::segment(CELL, 0, 2);
+        let ahead_seg = layout::segment(CELL, 5, 2);
+        let ahead_ext = layout::extent_key(CELL, 2, 5, extent_device::ExtentId::new(CELL.id, 1));
+        let live_ckpt = layout::checkpoint(CELL, 4, 2);
+        let dead_ckpt = layout::checkpoint(CELL, 2, 2);
+        let ahead_ckpt = layout::checkpoint(CELL, 5, 2);
         let dead_state = layout::state(CELL, 2, 2);
         let live_state = layout::state(CELL, 2, 3);
         let ahead_state = layout::state(CELL, 2, 4);
         let prev_state = layout::state(CELL, 1, 9);
-        let foreign_seg = paths.segment(OTHER, 0, 1);
+        let foreign_seg = layout::segment(OTHER, 0, 1);
         let head_key = layout::head(CELL);
         let ref_key = layout::reference(CELL, 0, OTHER);
         let retired_key = layout::retired(CELL, 0, OTHER);
@@ -473,8 +471,7 @@ mod tests {
     ) -> u64 {
         use crate::batch::{Commit, SegmentBuilder};
         let batch = SegmentBuilder::from(Commit { extents, frees, ..Commit::default() });
-        let framed =
-            batch.close(&mut writer.chain()).frame_as(writer.keys().encrypting(), writer.framing());
+        let framed = batch.close(&mut writer.chain()).frame(writer.keys().encrypting());
         let at = writer.add_segment(framed).unwrap();
         writer.upload(at).await.unwrap();
         writer.acknowledge().await.unwrap();
@@ -517,9 +514,9 @@ mod tests {
         w1.checkpoint().await.unwrap();
         let s1 = write_commit(&w1, vec![(e2, b2.clone())], vec![]).await;
         w1.checkpoint().await.unwrap();
-        let s0_key = w1.paths().segment(CELL, s0, w1.epoch());
-        let s1_key = w1.paths().segment(CELL, s1, w1.epoch());
-        let ckpt1_key = w1.paths().checkpoint(CELL, s1, w1.epoch());
+        let s0_key = layout::segment(CELL, s0, w1.epoch());
+        let s1_key = layout::segment(CELL, s1, w1.epoch());
+        let ckpt1_key = layout::checkpoint(CELL, s1, w1.epoch());
         let old_states: Vec<String> =
             crate::testing::states(&*bucket, CELL).await.into_iter().map(|m| m.key).collect();
         assert!(!old_states.is_empty());
@@ -576,12 +573,12 @@ mod tests {
         // s0 holds e1, checkpoint at s0.
         let s0 = write_commit(&writer, vec![(e1, b1)], vec![]).await;
         writer.checkpoint().await.unwrap();
-        let ckpt0_key = writer.paths().checkpoint(CELL, s0, writer.epoch());
+        let ckpt0_key = layout::checkpoint(CELL, s0, writer.epoch());
 
         // s1 only frees e1 (NO new extents in s1!), NO checkpoint at s1: recovering origin `s1`
         // MUST read both `ckpt0` and `s1` (`touched`), even though `origin.named` is empty!
         let s1 = write_commit(&writer, vec![], vec![e1]).await;
-        let s1_key = writer.paths().segment(CELL, s1, writer.epoch());
+        let s1_key = layout::segment(CELL, s1, writer.epoch());
 
         // Pin origin `s1` with a fork reference.
         let child = layout::test_cell(88);
@@ -705,13 +702,12 @@ mod tests {
         let b3 = vec![0x33; 4096];
         write_commit(&w1, vec![(e1, b1)], vec![]).await;
         w1.checkpoint().await.unwrap();
-        let paths = w1.paths();
         drop(w1);
 
         let cap = crate::states::MAX_CLEANUP_CANDIDATES;
         let overflow_count = 32usize;
         let keys_all: Vec<String> =
-            (0..cap + overflow_count).map(|n| paths.segment(CELL, n as u64, 0)).collect();
+            (0..cap + overflow_count).map(|n| layout::segment(CELL, n as u64, 0)).collect();
         // Seed real dead epoch-0 segment objects at both ends of the sorted key set: the first 32
         // fall inside the tracked cap, and the last 32 overflow past `MAX_CLEANUP_CANDIDATES`.
         let tracked_sample: Vec<String> = keys_all[..overflow_count].to_vec();
@@ -797,7 +793,7 @@ mod tests {
         let b2 = vec![0xbb; 4096];
         let s0 = write_commit(&writer, vec![(e1, b1.clone())], vec![]).await;
         writer.checkpoint().await.unwrap();
-        let s0_key = writer.paths().segment(CELL, s0, writer.epoch());
+        let s0_key = layout::segment(CELL, s0, writer.epoch());
 
         // Free e1 and checkpoint at s1 so s0 would normally be dead.
         write_commit(&writer, vec![(e2, b2.clone())], vec![e1]).await;

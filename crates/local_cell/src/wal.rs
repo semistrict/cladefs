@@ -66,7 +66,6 @@ use anyhow::{Context as _, Error, ensure};
 use extent_frame::segment::{CellId, Chain, Contents, Footer, epoch_of, writer_of};
 use extent_frame::{KeyId, Salt};
 use extent_keys::{MAC_LEN, SALT_LEN};
-use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -79,7 +78,7 @@ const SLOT: u64 = 4096;
 
 /// A slot of the start file: the start, and the serial number of its writing, which the later
 /// writing's exceeds.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Slot {
     serial: u64,
     start: Option<u64>,
@@ -228,7 +227,7 @@ pub(crate) mod golden {
 /// CRC32C of each, which recovery checks against the segment's raw data, for one whose data it
 /// syncs beside its records. cladefs: a record authentic and whole that doesn't decode as one is
 /// refused, never read in another form (board 10062).
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LogRecord {
     pub contents: Contents,
     pub runs: Runs,
@@ -236,7 +235,7 @@ pub(crate) struct LogRecord {
 
 /// What a [`LogRecord`] holds of the runs its commit sealed, in the order its contents name them
 /// (`Contents::runs`: cladefs: those of the commit it goes on with too, TASK-92.41).
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Runs {
     /// Nothing: its data was synced before it.
     Synced,
@@ -492,9 +491,9 @@ pub(crate) const fn log_magic_for(format: u32) -> [u8; 8] {
     [b'F', b'X', b'L', b'G', version[0], version[1], version[2], version[3]]
 }
 
-pub(crate) const LOG_MAGIC: &[u8; 8] = &log_magic_for(FORMAT.current);
+pub(crate) const LOG_MAGIC: &[u8; 8] = &log_magic_for(FORMAT.version);
 
-/// What a log of 18 on begins with, its version after it.
+/// What a log begins with, its version after it.
 const LOG_KIND: &[u8; 4] = b"FXLG";
 
 /// cladefs: whether `log` begins as a log of a format this build doesn't read does: an older
@@ -559,7 +558,7 @@ pub(crate) fn log_header_as(
 /// callers must use [`log_header_as`] with the directory's storage-gated format, doc-28).
 #[cfg(test)]
 pub(crate) fn log_header(salt: u64, segment: SegmentId, encryption: &RawEncryption) -> Vec<u8> {
-    log_header_as(salt, segment, encryption, FORMAT.current)
+    log_header_as(salt, segment, encryption, FORMAT.version)
 }
 
 /// cladefs: a segment's log's header, as its bytes say ([`LogHeader::of`]): the salt of its
@@ -759,7 +758,7 @@ pub(crate) fn framed(
     salt: u64,
     encryption: &RawEncryption,
 ) -> Vec<u8> {
-    framed_as(record, at, salt, encryption, FORMAT.current)
+    framed_as(record, at, salt, encryption, FORMAT.version)
 }
 
 /// A cell's WAL as its directory holds it, recovered ([`recover`]): its start; its segments,
@@ -1883,13 +1882,12 @@ impl Queued {
     pub fn own_locations(
         &self,
         cell: CellId,
-        paths: bucket_cell::layout::Paths,
     ) -> Vec<(extent_device::ExtentId, extent_frame::segment::Location)> {
         self.own
             .iter()
             .map(|&(sequence, len)| {
                 let extent = extent_device::ExtentId::new(cell.id, sequence);
-                let key = paths.extent(cell, self.bucket_epoch, self.bucket_segment, extent);
+                let key = layout::extent_key(cell, self.bucket_epoch, self.bucket_segment, extent);
                 (extent, extent_frame::segment::Location { key: key.into(), offset: 0, len })
             })
             .collect()

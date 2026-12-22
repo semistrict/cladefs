@@ -300,7 +300,6 @@ fn record_runs(
 struct Batch<'a> {
     cell_id: CellId,
     writer_epoch: u64,
-    paths: layout::Paths,
     cache: &'a Option<Arc<Cache>>,
     cross_device_cache: bool,
     next_seg: u64,
@@ -569,7 +568,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 } else {
                     None
                 };
-            let seg_key = paths.segment(cell_id, batch.next_seg, writer_epoch);
+            let seg_key = layout::segment(cell_id, batch.next_seg, writer_epoch);
             batch.next_seg += 1;
             // Derive own-extent keys from the FINAL stamped footer so renumbered dense
             // segments never retain stale pre-shift segment numbers in `own.key` (High #10).
@@ -900,7 +899,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 ..Default::default()
             };
             let footer = chain.close(contents);
-            let seg_key = paths.segment(cell_id, footer.segment, writer_epoch);
+            let seg_key = layout::segment(cell_id, footer.segment, writer_epoch);
             record_runs(&mut overrides, &footer, &seg_key);
             sizes.push((seg_key.clone(), chunk_data_len));
             batch.data = batch.data.saturating_add(chunk_data_len);
@@ -925,7 +924,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             continued: None,
         };
         let footer = chain.close(final_contents);
-        let seg_key = paths.segment(cell_id, footer.segment, writer_epoch);
+        let seg_key = layout::segment(cell_id, footer.segment, writer_epoch);
         record_runs(&mut overrides, &footer, &seg_key);
         let own_locs: Vec<(extent_device::ExtentId, extent_frame::segment::Location)> =
             footer.own(paths).collect();

@@ -216,7 +216,7 @@ fn usage() -> anyhow::Error {
      cladefsctl mount-nfs [--ro] [--vers 4|4.0|4.1|4.2] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
      cladefsctl format-bucket URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
-     cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] [--fxfs N] | cladefsctl --version; \
+     cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] | cladefsctl --version; \
      without CLADEFSD_GRPC, bucket administration alone; \
      global flags: [--config PATH] [--timeout SECONDS]"
     )
@@ -508,8 +508,7 @@ pub(super) enum Command {
     /// cladefs: monotonically advance a bucket's storage-version ratchet (doc-28).
     Ratchet {
         url: String,
-        storage: Option<u32>,
-        removed_fxfs: Option<u32>,
+        storage: u32,
     },
 }
 
@@ -853,8 +852,7 @@ impl Command {
             }
             ["formats", url] => Self::Formats { url: url.to_owned() },
             ["ratchet", url, ref rest @ ..] => {
-                let (storage, removed_fxfs) = parse_ratchet(rest)?;
-                Self::Ratchet { url: url.to_owned(), storage, removed_fxfs }
+                Self::Ratchet { url: url.to_owned(), storage: parse_ratchet(rest)? }
             }
             _ => bail!(usage()),
         })
@@ -977,18 +975,15 @@ fn parse_mount(protocol: Protocol, args: &[&str]) -> anyhow::Result<Command> {
     })
 }
 
-/// cladefs: parses `[--storage N] [--fxfs N]` for `cladefsctl ratchet` (doc-28).
-fn parse_ratchet(args: &[&str]) -> anyhow::Result<(Option<u32>, Option<u32>)> {
-    let (mut storage, mut fxfs) = (None, None);
-    let mut iter = args.iter();
-    while let Some(&flag) = iter.next() {
-        let raw = iter.next().with_context(|| format!("{flag} takes a version number"))?;
-        let val: u32 = raw.parse().with_context(|| format!("bad version {raw:?} for {flag}"))?;
-        match flag {
-            "--storage" => storage = Some(val),
-            "--fxfs" => fxfs = Some(val),
-            _ => bail!(usage()),
+/// cladefs: parses `[--storage N]` for `cladefsctl ratchet` (doc-28): this build's latest version
+/// if not given.
+fn parse_ratchet(args: &[&str]) -> anyhow::Result<u32> {
+    match args {
+        [] => Ok(formats::gates::CURRENT_STORAGE),
+        ["--storage"] => bail!("--storage takes a version number"),
+        ["--storage", raw] => {
+            raw.parse().with_context(|| format!("bad version {raw:?} for --storage"))
         }
+        _ => bail!(usage()),
     }
-    Ok((storage, fxfs))
 }

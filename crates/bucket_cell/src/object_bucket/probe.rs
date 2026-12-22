@@ -423,9 +423,6 @@ mod tests {
             self.inner.stopping()
         }
 
-        fn ratchet(&self) -> &formats::Ratchet {
-            self.inner.ratchet()
-        }
     }
 
     #[tokio::test]

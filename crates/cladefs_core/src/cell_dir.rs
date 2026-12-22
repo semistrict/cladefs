@@ -35,14 +35,14 @@ const ANCESTRY: &str = "ancestry";
 const PUBLIC: &str = "public-";
 
 /// cladefs's records in a cell directory, beside the cell's own (`local_cell::FORMAT`).
-pub const FORMAT: formats::Format = formats::Format::new("cell records", 1, 1);
+pub const FORMAT: formats::Format = formats::Format::new("cell records", 1);
 
 /// What a record of lines starts with, its version after it.
 const HEADER: &str = "cladefs cell records ";
 
 /// The first line of a record of lines this build writes.
 fn header() -> String {
-    format!("{HEADER}{}\n", FORMAT.current)
+    format!("{HEADER}{}\n", FORMAT.version)
 }
 
 /// The version `line`, a record's first, says, if this build reads it.
@@ -318,7 +318,7 @@ impl Marker {
     /// Its file's bytes.
     pub fn bytes(&self) -> Vec<u8> {
         let Marker { migration, ref peer, incarnation, token } = *self;
-        let version = FORMAT.current;
+        let version = FORMAT.version;
         let file = MarkerFile { version, migration, peer: peer.clone(), incarnation, token };
         serde_json::to_vec(&file).expect("a marker serializes")
     }

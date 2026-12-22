@@ -231,7 +231,6 @@ crate formats production
 hostile //crates/formats:formats_test formats/src/gates.rs malformed_and_hostile_gates_are_refused
   adversarial.rs fingerprint.rs gates.rs golden.rs lib.rs
 
-crate formats_macros production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   lib.rs
 

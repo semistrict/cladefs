@@ -325,7 +325,6 @@ impl Trace {
                 | Role::Retired { .. }
                 | Role::Mirror { .. }
                 | Role::CollectorLease { .. }
-                | Role::Former { .. }
                 | Role::External
                 | Role::Unknown => continue,
             };
@@ -454,12 +453,6 @@ impl Collector {
                 .into_iter()
                 .map(|meta| (meta.key.clone(), meta))
                 .collect();
-            let retiring: BTreeSet<_> = self
-                .retired_ephemeral(bucket, parent, &listed, None)
-                .await?
-                .into_iter()
-                .map(|(key, _)| key)
-                .collect();
             let mut active = BTreeSet::new();
             for meta in listed.values() {
                 let Some(at) = layout::referenced_at_key(&prefix, &meta.key) else { continue };
@@ -489,16 +482,6 @@ impl Collector {
                             pending.insert(child);
                         }
                     }
-                    Role::Keeper(Keeper::Ephemeral { child, incarnation, .. }) => {
-                        reference.kind = "ephemeral";
-                        reference.child = Some(visible(parent, child));
-                        if child.tenant == parent.tenant {
-                            reference.incarnation = Some(base32_id::Short(incarnation).to_string());
-                        }
-                        if retiring.contains(meta.key.as_str()) {
-                            reference.status = "retiring, host decommissioned or tenant shredded";
-                        }
-                    }
                     Role::Keeper(Keeper::MirrorHold { bucket, .. }) => {
                         reference.kind = "mirror_hold";
                         reference.mirror_bucket = Some(bucket);
@@ -521,7 +504,6 @@ impl Collector {
                             reference.status = "expired";
                         }
                     }
-                    Role::Former { cell, format } => return Err(Error::Format { cell, format }),
                     Role::CellData(_)
                     | Role::Head { .. }
                     | Role::Evidence { .. }
@@ -560,10 +542,7 @@ async fn check_cut(
                 reader_pin::stale(bucket, meta) != pass.reapable_reader_pins.contains(&meta.key)
             }
             Role::Keeper(
-                Keeper::Fork { .. }
-                | Keeper::Ephemeral { .. }
-                | Keeper::MirrorHold { .. }
-                | Keeper::MirrorPin { .. },
+                Keeper::Fork { .. } | Keeper::MirrorHold { .. } | Keeper::MirrorPin { .. },
             )
             | Role::CellData(_)
             | Role::Head { .. }
@@ -571,7 +550,6 @@ async fn check_cut(
             | Role::Retired { .. }
             | Role::Mirror { .. }
             | Role::CollectorLease { .. }
-            | Role::Former { .. }
             | Role::External
             | Role::Unknown => false,
         })

@@ -337,9 +337,6 @@ impl<D: Dir> LocalCell<D> {
         let Some(storage) = self.bucket_storage else {
             return Ok(0);
         };
-        if storage < bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
-            return Ok(0);
-        }
         crate::upload::blocking(|| -> Result<u64, Error> {
             let local_durable = self.durability.with(Mutex::lock).local();
             // Step 0: Retry any previously deferred/failed punch ranges outside `self.state()`.

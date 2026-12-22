@@ -704,7 +704,7 @@ class Ci(unittest.TestCase):
 
     def test_firecracker_lock_and_fast_checks_do_not_stall_unrelated_jobs(self):
         """Board 10216 + CI latency fix: `changes` runs fast checks (source inventory, test-weakening,
-        format-freeze, firecracker-forward) in one checkout, while heavy auxiliary checks
+        firecracker-forward) in one checkout, while heavy auxiliary checks
         (firecracker-lock, deny, formats, ops-examples, firecracker-series) are gated on `changes`
         outputs and never serialize unrelated `test` jobs on the critical path."""
         text = CI.read_text()
@@ -712,7 +712,6 @@ class Ci(unittest.TestCase):
         self.assertIn("run: scripts/check-subsystem-verification.py --inventory-only", changes)
         self.assertRegex(TEST_SH.read_text(), r'(?m)^ +"\$root/scripts/check-subsystem-verification.py"$')
         self.assertIn('scripts/test-weakening.py "$BEFORE..$AFTER"', changes)
-        self.assertIn('scripts/format-freeze.py "$BEFORE..$AFTER"', changes)
         self.assertIn('scripts/firecracker-forward.sh "$BEFORE" "$GITHUB_SHA"', changes)
         self.assertIn('git rev-parse "$GITHUB_SHA:vendor/firecracker"', changes)
         self.assertIn('AFTER=$PR_HEAD', changes)

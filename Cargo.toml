@@ -106,7 +106,6 @@ base32_id = { path = "crates/base32_id" }
 sqlite_workloads = { path = "crates/sqlite_workloads" }
 confine = { path = "crates/confine" }
 formats = { path = "crates/formats" }
-formats_macros = { path = "crates/formats_macros" }
 fuzz_engine = { path = "crates/fuzz_engine" }
 node_local = { path = "crates/node_local" }
 fault_injection = { path = "crates/fault_injection" }

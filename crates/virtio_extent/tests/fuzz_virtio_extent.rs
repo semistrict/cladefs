@@ -3,8 +3,7 @@
 // found in the LICENSE file.
 
 //! Coverage-guided fuzz tests for `virtio_extent`:
-//! - Frozen VM snapshot extent state (`persist::State::decode` / `encode` / `encode_bounded`),
-//!   seeded from `formats/snapshot-extent-state`
+//! - VM snapshot extent state (`persist::State::decode` / `encode` / `encode_bounded`)
 //! - Untrusted VMM configuration JSON (`Config::validate`, `private_max`, `features`) and DAX
 //!   window placement (`validate_window_placement`, `ConfigSpace::read`, `Bounds`)
 //! - Virtio extent guest request framing and interpreter (`handle` with `Guest` dialect)
@@ -19,7 +18,9 @@ use cladefs::{
     WriteBarriers,
 };
 use fuzz_engine::{FuzzConfig, InputCursor};
-use virtio_extent::persist::{MAX_STATE_BYTES, Snapshot, State};
+use virtio_extent::persist::{
+    ConfigState, MAX_STATE_BYTES, MappingContentsState, MappingState, Snapshot, State,
+};
 use virtio_extent::protocol::{
     Bounds, CommitArgs, ConfigSpace, DAX_WINDOW_ALIGNMENT, DirtyRun, ExtentIdLe, IoArgs, MapArgs,
     MapEntry, RequestHeader, ReserveArgs, ResizedArgs, Response, StatsArgs, UnmapArgs,
@@ -33,7 +34,7 @@ use virtio_extent::protocol::{
     ordered_only, write_barriers,
 };
 use virtio_extent::{
-    Backend, Buffers, Config, Guest, GuestBackend, GuestNotices, handle, private_max,
+    Backend, Buffers, CacheType, Config, Guest, GuestBackend, GuestNotices, handle, private_max,
     validate_window_placement,
 };
 use zerocopy::{FromZeros, IntoBytes};
@@ -187,14 +188,58 @@ impl GuestBackend for MockBackend {
     }
 }
 
+/// A device's state with every field held, and the least one.
+fn snapshot_state_seeds() -> Vec<Vec<u8>> {
+    let config = Config {
+        id: "extents".into(),
+        tag: "data".into(),
+        path_on_host: "/store".into(),
+        capacity: 1 << 30,
+        dax_window_size: Some(64 << 20),
+        dax_private_max_bytes: Some(1 << 20),
+        cladefsd_socket: "/cladefsd.sock".into(),
+        cache_type: CacheType::Unsafe,
+        stream: None,
+        disk: false,
+    };
+    let full = State {
+        config: ConfigState::from(&config),
+        window_addr: Some(1 << 40),
+        target: cladefs::CellSnapshot::Version(cladefs::CellVersion {
+            tenant: 2,
+            cell: 77,
+            version: 5,
+        }),
+        mappings: vec![
+            MappingState {
+                window_offset: 4096,
+                len: 8192,
+                contents: MappingContentsState::Extent { cell: 3, sequence: 9, offset: 0 },
+            },
+            MappingState {
+                window_offset: 1 << 21,
+                len: 4096,
+                contents: MappingContentsState::Zeros,
+            },
+        ],
+        frozen: true,
+    };
+    let least = State {
+        window_addr: None,
+        target: cladefs::CellSnapshot::LocalEphemeral { tenant: 2, cell: 88, committed: 42 },
+        mappings: Vec::new(),
+        ..full.clone()
+    };
+    vec![full.encode(), least.encode()]
+}
+
 #[test]
 fn fuzz_snapshot_extent_state() {
     let cfg = FuzzConfig::new("virtio_extent::persist_state")
         .max_len(16 * 1024)
         .max_duration(Duration::from_secs(2))
-        .seed_dir("formats/snapshot-extent-state")
+        .seeds(snapshot_state_seeds())
         .dictionary(vec![
-            2u32.to_le_bytes().to_vec(),
             3u32.to_le_bytes().to_vec(),
             0u32.to_le_bytes().to_vec(),
             u32::MAX.to_le_bytes().to_vec(),

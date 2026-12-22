@@ -264,9 +264,6 @@ impl bucket_cell::Bucket for Cut {
         self.bucket.stopping()
     }
 
-    fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
-        self.bucket.ratchet()
-    }
 }
 
 /// Passes of the collector over `cut`, one every `interval` (or sooner when woken after an upload

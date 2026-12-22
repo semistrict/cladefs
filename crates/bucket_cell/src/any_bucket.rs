@@ -51,7 +51,6 @@ trait Erased: Send + Sync + 'static {
     fn pause(&self, failures: u32) -> BoxFuture<'_, ()>;
     fn stopping(&self) -> BoxFuture<'_, ()>;
     fn random_u64(&self) -> u64;
-    fn ratchet(&self) -> &formats::Ratchet;
 }
 
 impl<B: Bucket> Erased for B {
@@ -133,10 +132,6 @@ impl<B: Bucket> Erased for B {
 
     fn random_u64(&self) -> u64 {
         Bucket::random_u64(self)
-    }
-
-    fn ratchet(&self) -> &formats::Ratchet {
-        Bucket::ratchet(self)
     }
 }
 
@@ -232,9 +227,5 @@ impl Bucket for AnyBucket {
 
     fn stopping(&self) -> impl Future<Output = ()> + Send {
         self.0.stopping()
-    }
-
-    fn ratchet(&self) -> &formats::Ratchet {
-        self.0.ratchet()
     }
 }

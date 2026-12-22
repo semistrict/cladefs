@@ -4,9 +4,9 @@
 
 # What a pull request lands on main is one squash commit: its whole change, with its title and
 # description for message (the repository merges by squash alone, its message the request's
-# body). The commit gates (scripts/test-weakening.py, scripts/format-freeze.py) check each commit
+# body). The commit gate (scripts/test-weakening.py) checks each commit
 # of the request in ci.yml, and main's push again; this checks the squash itself, so that a
-# `Weakens-tests:` or `Breaks-format:` line a commit carried but the description dropped fails here,
+# `Weakens-tests:` line a commit carried but the description dropped fails here,
 # where it can be fixed, not on main after the fact (board 19010). It runs again when the
 # description is edited, which reruns nothing else.
 name: Squash message
@@ -36,7 +36,7 @@ jobs:
           fetch-depth: 2
       # The title and description through the environment, never into the script's text: a
       # request's description is anyone's.
-      - name: The squash commit says why it weakens checks or breaks a frozen format
+      - name: The squash commit says why it weakens checks
         env:
           TITLE: ${{ github.event.pull_request.title }}
           BODY: ${{ github.event.pull_request.body }}
@@ -46,7 +46,6 @@ jobs:
           printf '%s\n\n%s\n' "$TITLE" "$BODY" > "$message"
           status=0
           scripts/test-weakening.py --squash HEAD^1...HEAD --message "$message" || status=1
-          scripts/format-freeze.py --squash HEAD^1...HEAD --message "$message" || status=1
           if (( status )); then
             echo "::error::Put the line in the pull request's description: its squash commit's message is the description, not its commits'."
           fi

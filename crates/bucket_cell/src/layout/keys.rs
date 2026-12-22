@@ -12,8 +12,6 @@ pub const TENANTS: &str = "tenants/";
 /// the cell keep there; never a pass's candidate (TASK-395.2).
 pub(super) const GC: &str = "gc/";
 pub(super) const GC_LEASE: &str = "gc/lease";
-/// Under a cell's prefix, in formats before 29, the slots of its head ([`Kind::Former`]).
-pub(super) const HEAD_SLOTS: &str = "head/";
 /// cladefs: under a cell's prefix, the references of forks of its cells ([`reference`]).
 pub(super) const REFS: &str = "refs/";
 /// cladefs: under a cell's prefix, the marks of the references retired or taken back ([`retired`]).
@@ -21,38 +19,26 @@ pub(super) const RETIRED: &str = "retired/";
 /// cladefs: under a cell's prefix in another bucket, the markers of its versions mirrored there
 /// ([`mirror`], TASK-633.8).
 pub(super) const MIRRORS: &str = "mirrors/";
-/// cladefs: the legacy v31/v32 name of a mirror's pin key and hold prefix ([`legacy_pin`]).
-pub(super) const PIN: &str = "mirror";
-/// cladefs: v33 `/`-terminated prefix of per-run mirror pins under `refs/<at>/` ([`pins`]).
+/// cladefs: `/`-terminated prefix of per-run mirror pins under `refs/<at>/` ([`pins`]).
 pub(super) const MIRROR_PINS: &str = "mirror-pins/";
-/// cladefs: v41 `/`-terminated prefix of per-reader expiring GC pins under `refs/<at>/`
+/// cladefs: `/`-terminated prefix of per-reader expiring GC pins under `refs/<at>/`
 /// ([`reader_pins`], board 16957).
 pub(super) const READER_PINS: &str = "reader-pins/";
-/// cladefs: v33 `/`-terminated prefix of per-run mirror holds under `refs/<at>/` ([`holds`]).
+/// cladefs: `/`-terminated prefix of per-run mirror holds under `refs/<at>/` ([`holds`]).
 pub(super) const MIRROR_HOLDS: &str = "mirror-holds/";
-/// cladefs: where an ephemeral cell's reference names its host's incarnation, before its child
-/// ([`ephemeral_reference`], doc-25); and, at the bucket's root, the prefix of the index of those
-/// references by bucket and incarnation ([`ephemeral_index`]) and of incarnations' tombstones
+/// cladefs: at the bucket's root, the prefix of the hosts' incarnations' tombstones
 /// ([`decommissioned`]).
 pub(super) const EPHEMERAL: &str = "ephemeral";
 /// cladefs: the last word of an incarnation's tombstone ([`decommissioned`], board 8519).
 pub(super) const DECOMMISSIONED: &str = "decommissioned";
 /// cladefs: under a cell's prefix, the read evidence of its versions ([`evidence`], TASK-702.2).
 pub(super) const READS: &str = "reads/";
-/// cladefs: under a cell's prefix, fast WAL segments in an appendable zonal bucket ([`wal`],
-/// doc-29).
-pub(super) const WAL: &str = "wal/";
 /// cladefs: under an epoch's path, its states ([`state`], doc-33).
 pub const STATES: &str = "state/";
-/// cladefs: under an epoch's path, its segments ([`Keys::segment`], doc-33).
+/// cladefs: under an epoch's path, its segments ([`segment`], doc-33).
 pub const SEGMENTS: &str = "seg/";
-/// cladefs: under an epoch's path, its checkpoints ([`Keys::checkpoint`], doc-33).
+/// cladefs: under an epoch's path, its checkpoints ([`checkpoint`], doc-33).
 pub const CHECKPOINTS: &str = "ckpt/";
-/// cladefs: under a cell's prefix in a zonal bucket, its zonal made record ([`made`], doc-33).
-pub(super) const MADE: &str = "made";
-/// cladefs: prefix of host-shared multi-cell fast WAL streams in an appendable zonal bucket
-/// ([`shared_wal`], `storage` v5).
-pub(super) const HOSTS: &str = "hosts/";
 /// cladefs: the prefix of the blocks of object IDs taken ([`objectid_block`]).
 pub(super) const OBJECTIDS: &str = "objectid/";
 /// cladefs: the bucket's identity object: its format and its number, written once by its formatting
@@ -65,14 +51,8 @@ pub const BUCKETS: &str = "buckets";
 /// ([`crate::events`]): a single protobuf object polled via `If-None-Match` by extent daemons and
 /// read by the collector. No cell's, and no candidate of any pass.
 pub const EVENTS: &str = "events";
-/// cladefs: the bucket's monotonic storage-version upgrade ratchet as builds before [`METADATA`]
-/// kept it ([`crate::gates`], doc-28), and, once the bucket moved to [`METADATA`], what makes those
-/// builds refuse it (format gates v2, board 17383). No cell's, and no candidate of any pass.
-pub const FORMATS: &str = "formats";
-/// cladefs: the bucket's metadata ([`crate::metadata`], board 17383): its storage-version ratchet's
-/// gates and the storage versions it holds objects of, written at format time in each bucket
-/// (`identity::format`, `identity::add`) and advanced monotonically ([`crate::gates`]). No cell's,
-/// and no candidate of any pass.
+/// cladefs: the bucket's metadata ([`crate::metadata`], board 17383): the storage versions it may
+/// hold objects of, which a writer adds its own to. No cell's, and no candidate of any pass.
 pub const METADATA: &str = "metadata.json";
 
 /// The epoch a key names: its writer's (rule `epoch_keys`); without the rule, none, every writer's
@@ -81,74 +61,45 @@ pub(super) fn keyed(epoch: u64) -> u64 {
     if crate::rules().epoch_keys { epoch } else { 0 }
 }
 
-/// cladefs: flat keys of a cell's objects: used by local ephemeral cells and epochs before
-/// [`Paths::from`] (doc-33, Keys). Read bucket objects through [`Keys`] using the cell's paths.
-pub mod flat {
-    use super::*;
+pub use extent_frame::segment::{epoch_path, epochs_path, extent_key};
 
-    pub fn segments(cell: CellId) -> String {
-        format!("{}segments/", cell.prefix())
-    }
+/// The path of `cell`'s segments by the writer of epoch `epoch`: `<C>e/<E>/seg/`.
+pub fn segments(cell: CellId, epoch: u64) -> String {
+    format!("{}{SEGMENTS}", epoch_path(cell, keyed(epoch)))
+}
 
-    /// Segment `segment` of `cell` by the writer of epoch `epoch`: `segment` counts from 0 without
-    /// gaps, and a writer writes each of its numbers once, so that no key is written twice; the segment
-    /// is the cell's once its head names it ([`Head`], TASK-407). The epoch first, as an extent's
-    /// key has it: a writer's keys share all but their numbers, which a checkpoint's table, keeping
-    /// keys front-coded, stores once.
-    pub fn segment(cell: CellId, segment: u64, epoch: u64) -> String {
-        format!("{}{}.{}", segments(cell), Padded(keyed(epoch)), Padded(segment))
-    }
+/// Segment `segment` of `cell` by the writer of epoch `epoch`, `<C>e/<E>/seg/<segment>`: `segment`
+/// counts from 0 without gaps, and a writer writes each of its numbers once, so that no key is
+/// written twice; the segment is the cell's once its head names it ([`Head`], TASK-407). The epoch
+/// first, as an extent's key has it: a writer's keys share all but their numbers, which a
+/// checkpoint's table, keeping keys front-coded, stores once.
+pub fn segment(cell: CellId, segment: u64, epoch: u64) -> String {
+    format!("{}{}", segments(cell, epoch), Padded(segment))
+}
 
-    pub fn extents(cell: CellId) -> String {
-        format!("{}extents/", cell.prefix())
-    }
+/// The path of `cell`'s checkpoints by the writer of epoch `epoch`: `<C>e/<E>/ckpt/`.
+pub fn checkpoints(cell: CellId, epoch: u64) -> String {
+    format!("{}{CHECKPOINTS}", epoch_path(cell, keyed(epoch)))
+}
 
-    /// The object of an extent of `cell`'s stored on its own, uploaded by the writer of epoch `epoch`
-    /// before its segment `segment`, which names it.
-    pub fn extent(cell: CellId, epoch: u64, segment: u64, extent: ExtentId) -> String {
-        extent_frame::segment::extent_key(cell, epoch, segment, extent)
-    }
-
-    pub fn checkpoints(cell: CellId) -> String {
-        format!("{}checkpoints/", cell.prefix())
-    }
-
-    /// The checkpoint of `cell` as of its segment `segment`, by the writer of epoch `epoch`: the
-    /// cell's newest once its head names it ([`Head::checkpoint`], TASK-407).
-    pub fn checkpoint(cell: CellId, segment: u64, epoch: u64) -> String {
-        format!("{}{}.{}", checkpoints(cell), Padded(keyed(epoch)), Padded(segment))
-    }
-
-    /// cladefs: the prefix of `cell`'s fast WAL objects in its appendable zonal bucket (doc-29).
-    pub fn wal_prefix(cell: CellId) -> String {
-        format!("{}{WAL}", cell.prefix())
-    }
-
-    /// cladefs: the prefix of `cell`'s fast WAL segments for writer epoch `epoch` (doc-29).
-    pub fn wal_epoch_prefix(cell: CellId, epoch: u64) -> String {
-        format!("{}{}/", wal_prefix(cell), Padded(epoch))
-    }
-
-    /// cladefs: fast WAL segment `segment` of `cell` for writer epoch `epoch` (doc-29):
-    /// `tenants/<T>/cells/<C>/wal/<epoch>/<segment>`, created at byte offset 0 and appended to via
-    /// offset-checked appends until rolled or fenced.
-    pub fn wal(cell: CellId, epoch: u64, segment: u64) -> String {
-        format!("{}{}", wal_epoch_prefix(cell, epoch), Padded(segment))
-    }
+/// The checkpoint of `cell` as of its segment `segment` by the writer of epoch `epoch`,
+/// `<C>e/<E>/ckpt/<segment>`: the cell's newest once its head names it ([`Head::checkpoint`],
+/// TASK-407).
+pub fn checkpoint(cell: CellId, segment: u64, epoch: u64) -> String {
+    format!("{}{}", checkpoints(cell, epoch), Padded(segment))
 }
 
 /// The taking record of `cell` ([`Record`]): what made the cell, its keys, its writer's taking
-/// (epoch, holder, token), and optional WAL volume attachment — one object updated conditionally
-/// on a take, deletion, or WAL volume attach/detach (doc-33).
+/// (epoch, holder, token), and its WAL's backup peer — one object updated conditionally on a take,
+/// a deletion, or the peer's change (doc-33).
 pub fn head(cell: CellId) -> String {
     format!("{}head", cell.prefix())
 }
 
 /// cladefs: the path of the states of `cell`'s writer of epoch `epoch` ([`state`]):
-/// `<C>e/<E>/state/`. A state is of an epoch of format 39, at or past [`Paths::from`], so always
-/// under its epoch's path.
+/// `<C>e/<E>/state/`.
 pub fn states_of(cell: CellId, epoch: u64) -> String {
-    format!("{}{STATES}", Paths::epoch(cell, epoch))
+    format!("{}{STATES}", epoch_path(cell, epoch))
 }
 
 /// cladefs: state `n` of `cell`'s writer of epoch `epoch` ([`EpochState`], doc-33):
@@ -157,104 +108,6 @@ pub fn states_of(cell: CellId, epoch: u64) -> String {
 /// finds the record that writer's taking still ([`crate::states`]).
 pub fn state(cell: CellId, epoch: u64, n: u64) -> String {
     format!("{}{}", states_of(cell, epoch), Padded(n))
-}
-
-pub use extent_frame::segment::Paths;
-
-/// cladefs: how a writer frames a segment's objects: the format its bucket's gate writes (doc-28),
-/// and its cell's paths, which key its extents stored on their own (doc-33, Keys).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Framing {
-    pub format: u32,
-    pub paths: Paths,
-}
-
-impl Framing {
-    /// This build's format with per-epoch paths: what tests frame with unless their writer's
-    /// framing says other ([`crate::Writer::framing`]).
-    #[cfg(any(test, feature = "testing"))]
-    pub fn current() -> Self {
-        Self { format: FORMAT.current, paths: Paths::NEW }
-    }
-}
-
-/// cladefs: the keys of a cell's objects of each epoch as its [`Paths`] give them (doc-33, Keys):
-/// flat keys before [`Paths::from`] ([`flat`]), and under
-/// `<C>e/<E>/` from it. Every writer and reader of a cell's segments, checkpoints and fast WAL
-/// builds their keys here, of the paths its record names.
-pub trait Keys {
-    /// Segment `segment` of `cell` by the writer of epoch `epoch`: `<C>e/<E>/seg/<segment>`.
-    fn segment(self, cell: CellId, segment: u64, epoch: u64) -> String;
-    /// The checkpoint of `cell` as of its segment `segment` by the writer of epoch `epoch`:
-    /// `<C>e/<E>/ckpt/<segment>`.
-    fn checkpoint(self, cell: CellId, segment: u64, epoch: u64) -> String;
-    /// The path of `cell`'s fast WAL segments of writer epoch `epoch` in its zonal bucket:
-    /// `<C>e/<E>/wal/`.
-    fn wal_epoch(self, cell: CellId, epoch: u64) -> String;
-    /// Fast WAL segment `segment` of `cell` of writer epoch `epoch` (doc-29):
-    /// `<C>e/<E>/wal/<segment>`.
-    fn wal(self, cell: CellId, epoch: u64, segment: u64) -> String;
-    /// The path a listing of `cell`'s segments of epoch `epoch` lists: `<C>e/<E>/seg/`; format
-    /// 38's flat `segments/`, every flat epoch's, else.
-    fn segments(self, cell: CellId, epoch: u64) -> String;
-}
-
-impl Keys for Paths {
-    fn segment(self, cell: CellId, at: u64, epoch: u64) -> String {
-        match self.per_epoch(epoch) {
-            false => flat::segment(cell, at, epoch),
-            true => format!("{}{SEGMENTS}{}", Paths::epoch(cell, keyed(epoch)), Padded(at)),
-        }
-    }
-
-    fn checkpoint(self, cell: CellId, at: u64, epoch: u64) -> String {
-        match self.per_epoch(epoch) {
-            false => flat::checkpoint(cell, at, epoch),
-            true => format!("{}{CHECKPOINTS}{}", Paths::epoch(cell, keyed(epoch)), Padded(at)),
-        }
-    }
-
-    fn wal_epoch(self, cell: CellId, epoch: u64) -> String {
-        match self.per_epoch(epoch) {
-            false => flat::wal_epoch_prefix(cell, epoch),
-            true => format!("{}{WAL}", Paths::epoch(cell, epoch)),
-        }
-    }
-
-    fn wal(self, cell: CellId, epoch: u64, segment: u64) -> String {
-        format!("{}{}", self.wal_epoch(cell, epoch), Padded(segment))
-    }
-
-    fn segments(self, cell: CellId, epoch: u64) -> String {
-        match self.per_epoch(epoch) {
-            false => flat::segments(cell),
-            true => format!("{}{SEGMENTS}", Paths::epoch(cell, keyed(epoch))),
-        }
-    }
-}
-
-/// cladefs: root prefix of host-shared multi-cell fast WAL streams (`hosts/`, `storage` v5).
-pub const SHARED_WAL_HOSTS_PREFIX: &str = HOSTS;
-
-/// cladefs: `cell`'s zonal made record (doc-33, "Cells made off the bucket path", board 16305): in
-/// the appendable zonal bucket of its maker's fast WAL, created once, before its cold record, holding
-/// its taking record's bytes unchanged ([`Record::encode`]), so that a cell made at the Fast WAL
-/// level outlives its host; its epoch's WAL is the per-cell one of that bucket ([`Keys::wal`]). Deleted
-/// once its cold record and a state naming that WAL exist.
-pub fn made(cell: CellId) -> String {
-    format!("{}{MADE}", cell.prefix())
-}
-
-/// cladefs: prefix of a host's shared multi-cell fast WAL stream (`hosts/<incarnation>/wal/<stream_epoch>/`,
-/// `storage` v5).
-pub fn shared_wal_prefix(host_incarnation: u64, stream_epoch: u64) -> String {
-    format!("{HOSTS}{}/{WAL}{}/", Padded(host_incarnation), Padded(stream_epoch))
-}
-
-/// cladefs: host-shared multi-cell fast WAL segment `segment` of host `host_incarnation` in stream
-/// epoch `stream_epoch`: `hosts/<incarnation>/wal/<stream_epoch>/<segment>` (`fast wal` v2).
-pub fn shared_wal(host_incarnation: u64, stream_epoch: u64, segment: u64) -> String {
-    format!("{}{}", shared_wal_prefix(host_incarnation, stream_epoch), Padded(segment))
 }
 
 /// cladefs: the block of object IDs `block` taken, by one allocator of one process's
@@ -301,7 +154,7 @@ pub fn cell_of(key: &str) -> Option<CellId> {
 
 /// cladefs: the number of the bucket a request of `key`, a key or a prefix, goes to (TASK-633.4):
 /// that of the bucket its cell's ID carries ([`crate::objectid::bucket_of`]), or, for a key of the
-/// ephemeral cells' index, the bucket it names, its references' (board 8517, [`ephemeral_index`]);
+/// tombstones of hosts' incarnations, the bucket it names (board 8517, [`decommissioned`]);
 /// none for a key of no cell, or of a cell tests name (number [`crate::identity::NAMED`]), whose
 /// requests stay in the bucket asked. What a routed bucket routes by, and the simulation's buckets
 /// of regions.
@@ -352,84 +205,33 @@ pub fn reference(parent: CellId, at: u64, child: CellId) -> String {
     format!("{}{}", origin(parent, at), child_name(child))
 }
 
-/// cladefs: the reference of an ephemeral cell, `child`, kept on the host of incarnation
-/// `incarnation` alone, forked from `parent`'s version at the end of its segment `at` (doc-25,
-/// TASK-698.3): among the version's children's references, keeping the parent's state at the
-/// origin while it stands, as theirs do. No pass retires it, nor deletes it: no record of its
-/// child's is ever in a bucket. Its host deletes it, its cell gone, or, the host gone for good,
-/// its decommissioning ([`crate::lifecycle::decommission`]), by its index ([`ephemeral_index`]).
-pub fn ephemeral_reference(parent: CellId, at: u64, incarnation: u64, child: CellId) -> String {
-    format!("{}{EPHEMERAL}.{}.{}", origin(parent, at), Padded(incarnation), child_name(child))
+/// cladefs: the number of the bucket whose tombstones ([`decommissioned`]) tell of the host an
+/// ephemeral cell `cell`, or a child forked from it, is on: the one the cell's ID carries.
+pub fn ephemeral_bucket(cell: CellId) -> u16 {
+    crate::objectid::bucket_of(cell.id)
 }
 
-/// cladefs: the number of the bucket an ephemeral cell forked from `parent` has its reference and
-/// its index entry in: `parent`'s, the bucket the parent's ID carries.
-pub fn ephemeral_bucket(parent: CellId) -> u16 {
-    crate::objectid::bucket_of(parent.id)
-}
-
-/// cladefs: the prefix of the index of the ephemeral cells' references in the bucket numbered
-/// `bucket`, every incarnation's, and of its incarnations' tombstones ([`decommissioned`]):
-/// listed, every host's with ephemeral cells forked from cells of that bucket.
+/// cladefs: the prefix of the tombstones of hosts' incarnations in the bucket numbered `bucket`
+/// ([`decommissioned`]).
 pub fn ephemeral_hosts(bucket: u16) -> String {
     format!("{EPHEMERAL}/{}/", Padded(u64::from(bucket)))
 }
 
-/// cladefs: the prefix of the index of the ephemeral cells' references in the bucket numbered
-/// `bucket` whose host is of incarnation `incarnation` ([`ephemeral_index`]).
-pub fn ephemeral_indexes(bucket: u16, incarnation: u64) -> String {
-    format!("{}{}/", ephemeral_hosts(bucket), Padded(incarnation))
-}
-
-/// cladefs: the index entry of the reference of the ephemeral cell `child` of incarnation
-/// `incarnation`'s host, forked from `parent`'s version at the end of its segment `at`
-/// ([`ephemeral_reference`]): at the bucket's root, by the bucket of its reference
-/// ([`ephemeral_bucket`]), then the incarnation, so that it is kept, and routed
-/// ([`routed_to`]), in the bucket its reference is in, whichever host wrote it and whichever's
-/// bucket it went through, and decommissioning the incarnation finds it listing that prefix in
-/// each bucket (board 8517, hotbed question 479; [`crate::lifecycle::decommission`]). Written
-/// before the reference, and deleted after it.
-pub fn ephemeral_index(incarnation: u64, parent: CellId, at: u64, child: CellId) -> String {
-    format!(
-        "{}{}.{}.{}",
-        ephemeral_indexes(ephemeral_bucket(parent), incarnation),
-        child_name(parent),
-        Padded(at),
-        child_name(child)
-    )
-}
-
 /// cladefs: the tombstone of incarnation `incarnation` in the bucket numbered `bucket` (board
-/// 8519): there once its decommissioning began, for good, in every bucket. A host's reference of
-/// that incarnation written in that bucket is taken back and refused once it is seen there
-/// ([`crate::lifecycle::refer_ephemeral`]); beside its index entries' prefix, never under it, so
-/// that listing them lists not it.
+/// 8519): there once its decommissioning began, for good, in every bucket.
 pub fn decommissioned(bucket: u16, incarnation: u64) -> String {
     format!("{}{}.{DECOMMISSIONED}", ephemeral_hosts(bucket), Padded(incarnation))
 }
 
-/// cladefs: of a key or a prefix under the ephemeral cells' index, the bucket it names and the
+/// cladefs: of a key or a prefix under [`ephemeral_hosts`], the bucket it names and the
 /// rest after it: none for any other. The bucket's number written as [`ephemeral_hosts`] writes
 /// it, fixed-width base 32 ([`Padded`]), alone.
 pub(super) fn ephemeral_under(key: &str) -> Option<(u16, &str)> {
     let rest = key.strip_prefix(EPHEMERAL)?.strip_prefix('/')?;
     let (bucket, rest) = rest.split_once('/')?;
-    // Not a bucket's number: no key of the index.
+    // Not a bucket's number: no tombstone's key.
     let number = u16::try_from(number(bucket)?).ok()?;
     Some((number, rest))
-}
-
-/// cladefs: the parent, origin and child an ephemeral cell's index entry names, and its
-/// incarnation, by its key ([`ephemeral_index`]), if it is one: in the bucket of its parent's.
-pub fn ephemeral_indexed(key: &str) -> Option<(u64, CellId, u64, CellId)> {
-    let (bucket, rest) = ephemeral_under(key)?;
-    let (incarnation, rest) = rest.split_once('/')?;
-    let words: Vec<&str> = rest.split('.').collect();
-    let [parent_tenant, parent, at, tenant, child] = words[..] else { return None };
-    let parent = CellId { tenant: number(parent_tenant)?, id: number(parent)? };
-    let child = CellId { tenant: number(tenant)?, id: number(child)? };
-    let indexed = (number(incarnation)?, parent, number(at)?, child);
-    (ephemeral_bucket(parent) == bucket).then_some(indexed)
 }
 
 /// cladefs: the bucket and incarnation an incarnation's tombstone names, by its key
@@ -440,13 +242,7 @@ pub fn decommissioned_of(key: &str) -> Option<(u16, u64)> {
     Some((bucket, number(incarnation)?))
 }
 
-/// cladefs: the legacy v31/v32 single-key mirror pin of `parent`'s version at `at` in another
-/// bucket (`refs/<at>/mirror`), retained for backwards-compatible decoding and GC cleanup.
-pub fn legacy_pin(parent: CellId, at: u64) -> String {
-    format!("{}{PIN}", origin(parent, at))
-}
-
-/// cladefs: the `/`-terminated prefix of every v33 per-run mirror pin of `parent`'s version at
+/// cladefs: the `/`-terminated prefix of every per-run mirror pin of `parent`'s version at
 /// the end of its segment `at` in another bucket (`refs/<at>/mirror-pins/`, board 11699).
 pub fn pins(parent: CellId, at: u64) -> String {
     format!("{}{MIRROR_PINS}", origin(parent, at))
@@ -461,7 +257,7 @@ pub fn pin(parent: CellId, at: u64, run: u64) -> String {
     format!("{}{}", pins(parent, at), Padded(run))
 }
 
-/// cladefs: the `/`-terminated prefix of every v41 expiring per-reader GC pin of `parent` at the
+/// cladefs: the `/`-terminated prefix of every expiring per-reader GC pin of `parent` at the
 /// end of its segment `at` (`refs/<at>/reader-pins/`, board 16957).
 pub fn reader_pins(parent: CellId, at: u64) -> String {
     format!("{}{READER_PINS}", origin(parent, at))
@@ -475,14 +271,7 @@ pub fn reader_pin(parent: CellId, at: u64, run: u64) -> String {
     format!("{}{}", reader_pins(parent, at), Padded(run))
 }
 
-/// cladefs: the legacy v31/v32 single-key mirror hold of `parent`'s version at `at` for `bucket`
-/// in the parent's bucket (`refs/<at>/mirror.<B>`), retained for backwards-compatible decoding and
-/// GC cleanup.
-pub fn legacy_hold(parent: CellId, at: u64, bucket: u16) -> String {
-    format!("{}{PIN}.{}", origin(parent, at), Padded(u64::from(bucket)))
-}
-
-/// cladefs: the `/`-terminated prefix of every v33 per-run mirror hold of `parent`'s version at
+/// cladefs: the `/`-terminated prefix of every per-run mirror hold of `parent`'s version at
 /// the end of its segment `at` for the bucket numbered `bucket`, in the parent's bucket
 /// (`refs/<at>/mirror-holds/<B>/`, board 11699).
 pub fn holds(parent: CellId, at: u64, bucket: u16) -> String {
@@ -495,24 +284,20 @@ pub fn holds(parent: CellId, at: u64, bucket: u16) -> String {
 /// children there, which keeps the version's state there whole, and the parent's cell from being
 /// removed, with what the version inherits from other cells, while the copy stands. Disjoint per
 /// run so plain unconditional DELETE letting go never removes another run's hold; the mirror's
-/// bucket's collector lists [`holds`] (and checks [`legacy_hold`]) and deletes all holds for
-/// `bucket` as the copy goes.
+/// bucket's collector lists [`holds`] and deletes all of them as the
+/// copy goes.
 pub fn hold(parent: CellId, at: u64, bucket: u16, run: u64) -> String {
     format!("{}{}", holds(parent, at, bucket), Padded(run))
 }
 
 /// cladefs: the hold key in the parent's bucket corresponding to pin key `key` in `bucket`
-/// (board 11699): maps a v33 per-run pin (`refs/<at>/mirror-pins/<run>`) to its matching per-run
-/// hold (`refs/<at>/mirror-holds/<B>/<run>`) and a legacy v31/v32 pin (`refs/<at>/mirror`) to its
-/// legacy hold (`refs/<at>/mirror.<B>`). None if `key` is not a pin.
+/// (board 11699): maps a run's pin (`refs/<at>/mirror-pins/<run>`) to its hold
+/// (`refs/<at>/mirror-holds/<B>/<run>`). None if `key` is not a pin.
 pub fn hold_of_pin(key: &str, bucket: u16) -> Option<String> {
     let (cell, rest) = in_cell(key)?;
     let rest = rest.strip_prefix(REFS)?;
     let (at, name) = rest.split_once('/')?;
     let at = number(at)?;
-    if name == PIN {
-        return Some(legacy_hold(cell, at, bucket));
-    }
     let run = name.strip_prefix(MIRROR_PINS)?;
     Some(hold(cell, at, bucket, number(run)?))
 }
@@ -629,13 +414,6 @@ pub enum Kind {
     CollectorLease {
         cell: CellId,
     },
-    /// cladefs: a key of the cell's of a format before this one that nothing of this one makes or
-    /// reads (doc-27): the slots of a head kept in many objects (28's), of `format`, the newest
-    /// that wrote such a key. Refused ([`crate::Error::Format`]) where found.
-    Former {
-        cell: CellId,
-        format: u32,
-    },
     /// cladefs: the reference of the fork of `parent`, of the cell it is under, at the end of its
     /// segment `at`, to `child` ([`reference`]): never a candidate.
     Reference {
@@ -676,19 +454,6 @@ pub enum Kind {
         cell: CellId,
         at: u64,
     },
-    /// cladefs: an ephemeral cell's reference ([`ephemeral_reference`], doc-25): never a candidate,
-    /// its host's to delete.
-    Ephemeral {
-        parent: CellId,
-        at: u64,
-        incarnation: u64,
-        child: CellId,
-    },
-    /// cladefs: the index entry of an ephemeral cell's reference ([`ephemeral_index`]): no cell's,
-    /// never a candidate, its host's or its decommissioning's to delete.
-    EphemeralIndex {
-        incarnation: u64,
-    },
     /// cladefs: the tombstone of a host's incarnation decommissioned ([`decommissioned`], board
     /// 8519): no cell's, never a candidate, kept for good.
     Decommissioned {
@@ -702,33 +467,11 @@ pub enum Kind {
         at: u64,
         tenant: u64,
     },
-    /// cladefs: a fast WAL segment in an appendable zonal bucket ([`wal`], doc-29): never deleted
-    /// by the cold-bucket collector (managed by fast-WAL rollover and epoch sweep using 36-byte
-    /// authenticated tombstones).
-    Wal {
-        cell: CellId,
-        epoch: u64,
-        segment: u64,
-    },
-    /// cladefs: a host-shared multi-cell fast WAL segment in an appendable zonal bucket
-    /// ([`shared_wal`], `storage` v5): managed by shared fast-WAL rollover tombstones and the
-    /// fast-bucket collector sweep once no live cell head names `(host_incarnation, stream_epoch)`
-    /// (board 16165, review 624 #3940).
-    SharedWal {
-        host_incarnation: u64,
-        stream_epoch: u64,
-        segment: u64,
-    },
     /// cladefs: a per-epoch state of a cell's writer of `epoch`, its `n`th ([`state`], doc-33).
     State {
         cell: CellId,
         epoch: u64,
         n: u64,
-    },
-    /// cladefs: a cell's zonal made record, in a zonal bucket ([`made`], doc-33): never the cold
-    /// collector's, its maker's or its taker's to delete.
-    Made {
-        cell: CellId,
     },
     Unknown,
 }
@@ -744,7 +487,7 @@ pub enum Role {
     Keeper(Keeper),
     /// A cell-owned data or writer-state object evaluated against recovered states and epochs.
     CellData(CellData),
-    /// The cell's head/taking record (retained until whole-cell removal; legacy mirror payload).
+    /// The cell's head/taking record (retained until whole-cell removal).
     Head { cell: CellId },
     /// Per-tenant read evidence trimmed by `evidence::doomed`.
     Evidence { parent: CellId, at: u64, tenant: u64 },
@@ -754,9 +497,7 @@ pub enum Role {
     Mirror { cell: CellId, at: u64 },
     /// The collector's own lease (`<C>gc/lease`).
     CollectorLease { cell: CellId },
-    /// A key from an unsupported older format: stops the pass with [`crate::Error::Format`].
-    Former { cell: CellId, format: u32 },
-    /// Global, host-owned, or zonal metadata never deleted by a cell's cold-bucket GC pass.
+    /// Global or host-owned metadata never deleted by a cell's cold-bucket GC pass.
     External,
     /// Unrecognized key: fail-safe (never deleted; treated as a live keeper when under `refs/`).
     Unknown,
@@ -767,8 +508,6 @@ pub enum Role {
 pub enum Keeper {
     /// A durable fork's reference (`refs/<at>/<child>`).
     Fork { parent: CellId, at: u64, child: CellId },
-    /// A host-ephemeral fork's reference (`refs/<at>/ephemeral/<incarnation>/<child>`).
-    Ephemeral { parent: CellId, at: u64, incarnation: u64, child: CellId },
     /// An expiring read-only open pin (`refs/<at>/reader-pins/<run>`).
     ReaderPin { parent: CellId, at: u64 },
     /// A cross-bucket mirror hold in the parent's home bucket (`refs/<at>/mirror-holds/<B>/<run>`).
@@ -783,7 +522,6 @@ impl Keeper {
     pub const fn origin(self) -> (CellId, u64) {
         match self {
             Self::Fork { parent, at, .. }
-            | Self::Ephemeral { parent, at, .. }
             | Self::ReaderPin { parent, at }
             | Self::MirrorHold { parent, at, .. }
             | Self::MirrorPin { parent, at } => (parent, at),
@@ -820,12 +558,8 @@ impl Kind {
             Self::Retired { parent, at, child } => Role::Retired { parent, at, child },
             Self::Mirror { cell, at } => Role::Mirror { cell, at },
             Self::CollectorLease { cell } => Role::CollectorLease { cell },
-            Self::Former { cell, format } => Role::Former { cell, format },
             Self::Reference { parent, at, child } => {
                 Role::Keeper(Keeper::Fork { parent, at, child })
-            }
-            Self::Ephemeral { parent, at, incarnation, child } => {
-                Role::Keeper(Keeper::Ephemeral { parent, at, incarnation, child })
             }
             Self::ReaderPin { parent, at } => Role::Keeper(Keeper::ReaderPin { parent, at }),
             Self::Hold { parent, at, bucket } => {
@@ -836,11 +570,7 @@ impl Kind {
             | Self::Identity
             | Self::Buckets
             | Self::Kek { .. }
-            | Self::EphemeralIndex { .. }
-            | Self::Decommissioned { .. }
-            | Self::Wal { .. }
-            | Self::SharedWal { .. }
-            | Self::Made { .. } => Role::External,
+            | Self::Decommissioned { .. } => Role::External,
             Self::Unknown => Role::Unknown,
         }
     }
@@ -857,21 +587,15 @@ impl Kind {
             Self::Buckets => "buckets",
             Self::Kek { .. } => "kek",
             Self::CollectorLease { .. } => "gc-lease",
-            Self::Former { .. } => "former",
             Self::Reference { .. } => "reference",
             Self::Retired { .. } => "retired",
             Self::Pin { .. } => "pin",
             Self::ReaderPin { .. } => "reader-pin",
             Self::Hold { .. } => "hold",
             Self::Mirror { .. } => "mirror",
-            Self::Ephemeral { .. } => "ephemeral",
-            Self::EphemeralIndex { .. } => "ephemeral-index",
             Self::Decommissioned { .. } => "decommissioned",
             Self::Evidence { .. } => "evidence",
-            Self::Wal { .. } => "wal",
-            Self::SharedWal { .. } => "shared-wal",
             Self::State { .. } => "state",
-            Self::Made { .. } => "made",
             Self::Unknown => "unknown",
         }
     }
@@ -886,26 +610,20 @@ pub fn owner(key: &str) -> Option<CellId> {
         | Kind::Extent { cell, .. }
         | Kind::Checkpoint { cell, .. }
         | Kind::Head { cell, .. }
-        | Kind::Wal { cell, .. }
         | Kind::State { cell, .. }
-        | Kind::Made { cell }
         | Kind::Reference { parent: cell, .. }
         | Kind::Retired { parent: cell, .. }
         | Kind::Pin { parent: cell, .. }
         | Kind::ReaderPin { parent: cell, .. }
         | Kind::Hold { parent: cell, .. }
-        | Kind::Ephemeral { parent: cell, .. }
         | Kind::Evidence { parent: cell, .. }
         | Kind::Mirror { cell, .. } => Some(cell),
         Kind::CollectorLease { cell } => Some(cell),
-        Kind::Former { cell, .. } => Some(cell),
         Kind::ObjectIds { .. }
-        | Kind::EphemeralIndex { .. }
         | Kind::Decommissioned { .. }
         | Kind::Identity
         | Kind::Buckets
         | Kind::Kek { .. }
-        | Kind::SharedWal { .. }
         | Kind::Unknown => None,
     }
 }
@@ -926,23 +644,8 @@ pub fn kind(key: &str) -> Kind {
         if let Some(block) = key.strip_prefix(OBJECTIDS) {
             return Some(Kind::ObjectIds { block: number(block)? });
         }
-        if let Some((incarnation, ..)) = ephemeral_indexed(key) {
-            return Some(Kind::EphemeralIndex { incarnation });
-        }
         if let Some((_, incarnation)) = decommissioned_of(key) {
             return Some(Kind::Decommissioned { incarnation });
-        }
-        if let Some(rest) = key.strip_prefix(HOSTS)
-            && let Some((incarnation, rest)) = rest.split_once('/')
-            && let Some(rest) = rest.strip_prefix(WAL)
-            && let Some((stream_epoch, segment)) = rest.split_once('/')
-            && !segment.contains('/')
-        {
-            return Some(Kind::SharedWal {
-                host_incarnation: number(incarnation)?,
-                stream_epoch: number(stream_epoch)?,
-                segment: number(segment)?,
-            });
         }
         if let Some(tenant) =
             (key.strip_prefix(TENANTS)).and_then(|rest| rest.strip_suffix(KEK)?.strip_suffix('/'))
@@ -950,9 +653,6 @@ pub fn kind(key: &str) -> Kind {
             return Some(Kind::Kek { tenant: number(tenant)? });
         }
         let (cell, rest) = in_cell(key)?;
-        if rest.starts_with(HEAD_SLOTS) {
-            return Some(Kind::Former { cell, format: 28 });
-        }
         if let Some(rest) = rest.strip_prefix(GC) {
             if rest == GC_LEASE.strip_prefix(GC)? {
                 return Some(Kind::CollectorLease { cell });
@@ -969,9 +669,6 @@ pub fn kind(key: &str) -> Kind {
         };
         if let Some(rest) = rest.strip_prefix(REFS) {
             if let Some((at, name)) = rest.split_once('/') {
-                if name == PIN {
-                    return Some(Kind::Pin { parent: cell, at: number(at)? });
-                }
                 if let Some(run) = name.strip_prefix(MIRROR_PINS) {
                     number(run)?;
                     return Some(Kind::Pin { parent: cell, at: number(at)? });
@@ -986,19 +683,6 @@ pub fn kind(key: &str) -> Kind {
                     // Not a bucket's number: no hold's key.
                     let bucket = u16::try_from(number(bucket)?).ok()?;
                     return Some(Kind::Hold { parent: cell, at: number(at)?, bucket });
-                }
-                if let Some(bucket) = name.strip_prefix(PIN).and_then(|rest| rest.strip_prefix('.'))
-                {
-                    // Legacy v31/v32 single-key hold (`refs/<at>/mirror.<B>`).
-                    let bucket = u16::try_from(number(bucket)?).ok()?;
-                    return Some(Kind::Hold { parent: cell, at: number(at)?, bucket });
-                }
-                if let Some(rest) = name.strip_prefix(EPHEMERAL).and_then(|r| r.strip_prefix('.')) {
-                    let (incarnation, child) = rest.split_once('.')?;
-                    let (tenant, child) = child.split_once('.')?;
-                    let child = CellId { tenant: number(tenant)?, id: number(child)? };
-                    let (at, incarnation) = (number(at)?, number(incarnation)?);
-                    return Some(Kind::Ephemeral { parent: cell, at, incarnation, child });
                 }
             }
             let (parent, at, child) = fork(rest)?;
@@ -1019,35 +703,7 @@ pub fn kind(key: &str) -> Kind {
         if rest == "head" {
             return Some(Kind::Head { cell });
         }
-        if rest == MADE {
-            return Some(Kind::Made { cell });
-        }
-        // A segment's or a checkpoint's key: its writer's epoch, then its number.
-        let numbered = |rest: &str| -> Option<(u64, u64)> {
-            let (epoch, segment) = rest.split_once('.')?;
-            Some((number(segment)?, number(epoch)?))
-        };
-        if let Some(rest) = rest.strip_prefix("segments/") {
-            let (segment, epoch) = numbered(rest)?;
-            return Some(Kind::Segment { cell, segment, epoch });
-        }
-        if let Some(rest) = rest.strip_prefix("checkpoints/") {
-            let (segment, epoch) = numbered(rest)?;
-            return Some(Kind::Checkpoint { cell, segment, epoch });
-        }
-        if let Some(rest) = rest.strip_prefix("extents/") {
-            let [epoch, segment, sequence] = rest.split('.').collect::<Vec<_>>()[..] else {
-                return None;
-            };
-            let (epoch, segment, sequence) = (number(epoch)?, number(segment)?, number(sequence)?);
-            return Some(Kind::Extent { cell, epoch, segment, sequence });
-        }
-        if let Some(rest) = rest.strip_prefix(WAL) {
-            let (epoch, segment) = rest.split_once('/')?;
-            return Some(Kind::Wal { cell, epoch: number(epoch)?, segment: number(segment)? });
-        }
-        // cladefs: an object of an epoch at or past its cell's paths' `from`, under its path
-        // (doc-33, Keys).
+        // cladefs: an object of an epoch, under its path (doc-33, Keys).
         if let Some(rest) = rest.strip_prefix(extent_frame::segment::EPOCHS) {
             let (epoch, rest) = rest.split_once('/')?;
             let epoch = number(epoch)?;
@@ -1064,9 +720,6 @@ pub fn kind(key: &str) -> Kind {
                 let (segment, sequence) = rest.split_once('/')?;
                 let (segment, sequence) = (number(segment)?, number(sequence)?);
                 return Some(Kind::Extent { cell, epoch, segment, sequence });
-            }
-            if let Some(segment) = rest.strip_prefix(WAL) {
-                return Some(Kind::Wal { cell, epoch, segment: number(segment)? });
             }
         }
         None
