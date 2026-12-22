@@ -253,7 +253,132 @@ for r in $(seq 1 "$crash_rounds"); do
     rm -f "$cimg"
 done
 
-# ---- Part 4: Corrupted / hostile XFS image fuzzing (host safety & bounded failure) ----
+# ---- Part 4a: Targeted CRC-valid AG header verifier regression checks ----
+# Verify that XFS structural verifiers (not just CRC32C) actively reject crafted AG headers
+# (AGI seqno/level, AGF seqno, AGFL seqno) with EFSCORRUPTED/EUCLEAN and zero guest panics.
+# This catches broken verifier return tokens (e.g. __this_address == NULL) even in non-debug builds.
+if [[ "$corrupt_cases" -gt 0 ]]; then
+    for spec in "agi_seqno:ro" "agi_level:ro" "agf_seqno:rw" "agfl_seqno:rw"; do
+        kind="${spec%%:*}"
+        mode="${spec#*:}"
+        bad="$work/targeted-${kind}.img"
+        cp --sparse=auto "$base_img" "$bad"
+        python3 - "$bad" "$kind" <<'PY'
+import struct, sys
+
+path, kind = sys.argv[1], sys.argv[2]
+
+CRC32C_TABLE = []
+for i in range(256):
+    c = i
+    for _ in range(8):
+        c = (c >> 1) ^ 0x82F63B78 if (c & 1) else (c >> 1)
+    CRC32C_TABLE.append(c)
+
+
+def xfs_crc32c(data: bytes, crc_off: int) -> int:
+    crc = 0xFFFFFFFF
+    end = crc_off + 4
+    for idx, b in enumerate(data):
+        if crc_off <= idx < end:
+            b = 0
+        crc = CRC32C_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+# (sector_index, magic, crc_off, field_off, value_fn)
+TARGETS = {
+    "agi_seqno":  (2, b"XAGI", 0x138, 0x08, lambda agno, agcount: (agno + 1) % max(agcount, 2)),
+    "agi_level":  (2, b"XAGI", 0x138, 0x18, lambda agno, agcount: 99),
+    "agf_seqno":  (1, b"XAGF", 0xD8,  0x08, lambda agno, agcount: (agno + 1) % max(agcount, 2)),
+    "agfl_seqno": (3, b"XAFL", 0x20,  0x04, lambda agno, agcount: (agno + 1) % max(agcount, 2)),
+}
+sec_idx, magic, crc_off, field_off, val_fn = TARGETS[kind]
+
+with open(path, "r+b") as f:
+    sb = f.read(512)
+    if sb[:4] != b"XFSB":
+        raise SystemExit("targeted mutator: missing XFSB superblock")
+    blocksize = struct.unpack_from(">I", sb, 0x04)[0]
+    agblocks = struct.unpack_from(">I", sb, 0x54)[0]
+    agcount = struct.unpack_from(">I", sb, 0x58)[0]
+    sectsize = struct.unpack_from(">H", sb, 0x66)[0]
+    if agcount < 1 or sectsize < 512:
+        raise SystemExit(f"targeted mutator: unexpected geometry agcount={agcount} sectsize={sectsize}")
+
+    mutated = 0
+    for agno in range(agcount):
+        off = agno * agblocks * blocksize + sec_idx * sectsize
+        f.seek(off)
+        buf = bytearray(f.read(sectsize))
+        if len(buf) != sectsize or buf[:4] != magic:
+            raise SystemExit(f"targeted mutator: AG {agno} offset {off:#x} lacked {magic!r}")
+        if struct.unpack_from("<I", buf, crc_off)[0] != xfs_crc32c(buf, crc_off):
+            raise SystemExit(f"targeted mutator: AG {agno} {magic!r} had invalid CRC before mutation")
+        struct.pack_into(">I", buf, field_off, val_fn(agno, agcount))
+        struct.pack_into("<I", buf, crc_off, xfs_crc32c(buf, crc_off))
+        f.seek(off)
+        f.write(buf)
+        mutated += 1
+    if mutated != agcount:
+        raise SystemExit(f"targeted mutator: mutated {mutated}/{agcount} AGs for {kind}")
+PY
+
+        mout="$work/targeted-${kind}.out"
+        merr="$work/targeted-${kind}.err"
+        if [[ "$mode" == "ro" ]]; then
+            disk_arg="$bad:ro"
+            guest_arg="--xfs-corrupt"
+        else
+            disk_arg="$bad"
+            guest_arg="--xfs-corrupt-rw"
+        fi
+        set +e
+        timeout 25 "$fused_bin" --mem 256 --cpus 2 --watchdog 15 "${sandbox_flag[@]}" \
+            --disk "$disk_arg" -- "$guest_arg" /dev/wda >"$mout" 2>"$merr"
+        rc=$?
+        set -e
+        rm -f "$bad"
+
+        if [[ "$rc" -eq 124 ]]; then
+            echo "FAILED: targeted CRC-valid $kind hung past watchdog!" >&2
+            cat "$merr" >&2
+            tail -40 "$mout" >&2
+            exit 1
+        fi
+        if grep -qE "ERROR: (Address|Thread|UndefinedBehavior)Sanitizer" "$merr"; then
+            echo "FAILED: targeted CRC-valid $kind triggered host sanitizer!" >&2
+            cat "$merr" >&2
+            exit 1
+        fi
+        if [[ "$rc" -eq 253 ]]; then
+            echo "FAILED: targeted CRC-valid $kind panicked guest kernel (rc=253)!" >&2
+            cat "$merr" >&2
+            tail -40 "$mout" >&2
+            exit 1
+        fi
+        if [[ "$rc" -ne 0 ]]; then
+            echo "FAILED: targeted CRC-valid $kind exited rc=$rc (expected clean EFSCORRUPTED rejection)!" >&2
+            cat "$merr" >&2
+            tail -40 "$mout" >&2
+            exit 1
+        fi
+        if ! tr -d '\r' <"$mout" | grep -q "Metadata corruption detected"; then
+            echo "FAILED: targeted CRC-valid $kind did not trigger an XFS metadata verifier!" >&2
+            cat "$merr" >&2
+            tail -40 "$mout" >&2
+            exit 1
+        fi
+        if ! tr -d '\r' <"$mout" | grep -qE "^XFS-CORRUPT-REJECTED |euclean=[1-9]|rw_err=[1-9]"; then
+            echo "FAILED: targeted CRC-valid $kind was not rejected to userspace!" >&2
+            cat "$merr" >&2
+            tail -40 "$mout" >&2
+            exit 1
+        fi
+    done
+fi
+
+# ---- Part 4b: Corrupted / hostile XFS image fuzzing (host safety & bounded failure) ----
 rejected=0
 survived=0
 trapped=0
@@ -517,6 +642,12 @@ PY
     if grep -qE "ERROR: (Address|Thread|UndefinedBehavior)Sanitizer" "$merr"; then
         echo "FAILED: corrupt XFS case=$idx triggered host sanitizer!" >&2
         cat "$merr" >&2
+        exit 1
+    fi
+    if [[ "$rc" -eq 253 ]]; then
+        echo "FAILED: corrupt XFS case=$idx panicked guest kernel (rc=253)!" >&2
+        cat "$merr" >&2
+        tail -40 "$mout" >&2
         exit 1
     fi
     if [[ "$rc" -gt 128 && "$rc" -ne 254 ]]; then
