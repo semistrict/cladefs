@@ -14,8 +14,9 @@ mod common;
 use common::process::SpawnedDaemon;
 
 use cladefs::cladefsd::control::proto::{
-    AbortEphemeralMigrationRequest, ForkCellRequest, HandOverEphemeralCellRequest,
-    MakeVersionRequest, MigrateEphemeralCellRequest, StatCellRequest, SyncCellRequest,
+    AbortEphemeralMigrationRequest, DecommissionHostRequest, EphemeralHost, ForkCellRequest,
+    HandOverEphemeralCellRequest, ListEphemeralHostsRequest, MakeVersionRequest,
+    MigrateEphemeralCellRequest, StatCellRequest, SyncCellRequest,
 };
 use cladefs::testing::Control;
 use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
@@ -141,6 +142,17 @@ impl Daemon {
     fn abort_migration(&self, cell: CellId) -> Result<(), cladefs::Error> {
         let request = AbortEphemeralMigrationRequest { tenant: cell.tenant, cell: cell.id };
         self.control.call(async |client| client.abort_ephemeral_migration(request).await).map(drop)
+    }
+
+    fn decommission(&self, incarnation: u64, none_ok: bool) -> Result<(), cladefs::Error> {
+        let request = DecommissionHostRequest { incarnation, none_ok };
+        self.control.call(async |client| client.decommission_host(request).await).map(drop)
+    }
+
+    fn ephemeral_hosts(&self) -> Vec<EphemeralHost> {
+        let request = ListEphemeralHostsRequest {};
+        let listed = self.control.call(async |client| client.list_ephemeral_hosts(request).await);
+        listed.unwrap().hosts
     }
 
     /// Reads the host's persisted ephemeral incarnation (`cladefs ephemeral host 2`).
@@ -507,4 +519,37 @@ fn hand_overs_refused_leave_the_source_serving() {
     let aborted = forked.source.abort_migration(forked.child).unwrap_err();
     assert_eq!(aborted.errno(), Some(cladefs::Errno::EAGAIN));
     forked.assert_served_again(4);
+}
+
+/// Board 8521: an operator finds a lost host's incarnation by the cells whose heads name it, and
+/// decommissions that one alone: a mistyped one, which no cell's head names, is refused before its
+/// tombstone, which is for good, is written, unless said to be a host that kept none.
+#[test]
+fn a_lost_host_is_decommissioned_by_its_own_incarnation() {
+    let mut forked = forked(1);
+    let lost = forked.source.incarnation();
+    let host =
+        |incarnation, cells, decommissioned| EphemeralHost { incarnation, cells, decommissioned };
+    forked.source.kill();
+    let operator = &forked.target;
+    assert_eq!(operator.ephemeral_hosts(), [host(lost, 1, false)]);
+
+    let mistyped = lost ^ 2;
+    let refused = operator.decommission(mistyped, false).unwrap_err();
+    assert_eq!(refused.errno(), Some(cladefs::Errno::ENOENT), "{refused}");
+    assert_eq!(operator.ephemeral_hosts(), [host(lost, 1, false)], "a tombstone was written");
+    // Its own, and one no host makes, are refused whatever is said of them.
+    for wrong in [operator.incarnation(), lost ^ 1] {
+        let refused = operator.decommission(wrong, true).unwrap_err();
+        assert_eq!(refused.errno(), Some(cladefs::Errno::EINVAL), "{refused}");
+    }
+
+    operator.decommission(lost, false).unwrap();
+    assert_eq!(operator.ephemeral_hosts(), [host(lost, 1, true)]);
+    // Asked again, as a call cut off is, and of a host that kept no cell.
+    operator.decommission(lost, false).unwrap();
+    operator.decommission(mistyped, true).unwrap();
+    let mut both = [host(lost, 1, true), host(mistyped, 0, true)];
+    both.sort_by_key(|host| host.incarnation);
+    assert_eq!(operator.ephemeral_hosts(), both);
 }

@@ -886,6 +886,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "wal_remote_recovered",
         "wal_held_refused_naming_incarnation",
         "wal_declared_lost",
+        "bucket_ratcheted",
         "ephemeral_created",
         "ephemeral_migration_started",
         "ephemeral_handed_over",
@@ -1007,7 +1008,7 @@ async fn gcs_bucket_calls(layout: bucket_cell::gcs_server::Layout) {
 }
 
 /// cladefs: board 19236: each simulated host owns its own [`ObjectBucket`] client state (`Turns`
-/// backoff window, failure counters, decoded cache, object-ID allocator), just as real
+/// backoff window, failure counters, ratchet, decoded cache, object-ID allocator), just as real
 /// hosts in separate processes do. Cutting one host off GCS so its writes fail repeatedly must not
 /// poison another, unpartitioned host's `Turns` throttle or failure counters.
 #[madsim::test]
@@ -1097,6 +1098,17 @@ async fn partitioned_host_bucket_failures_do_not_throttle_healthy_host() {
         .expect("healthy host 1 was stalled by partitioned host 2")
         .unwrap();
     h2_keep_failing.abort();
+
+    // Nor do hosts share a ratchet, with each other or the harness.
+    let h1_bucket = daemon_on(h1_node).unwrap().home_bucket().unwrap();
+    let h2_bucket = daemon_on(h2_node).unwrap().home_bucket().unwrap();
+    assert!(
+        !std::ptr::eq(
+            bucket_cell::Bucket::ratchet(&*h1_bucket),
+            bucket_cell::Bucket::ratchet(&*h2_bucket),
+        ),
+        "host 1 and host 2 must not share one ObjectBucket Ratchet"
+    );
 }
 
 #[test]

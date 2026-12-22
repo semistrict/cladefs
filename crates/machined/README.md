@@ -172,7 +172,8 @@ the clients VM managers have for Firecracker work as they are, nothing frames ea
 connection lives apart from any call, and its access is the API socket's (mode 0600 in a mode-0700
 directory, peer credentials checked).
 
-Errors are gRPC statuses (the .proto's header says which).
+Errors are gRPC statuses (the .proto's header says which); the API only grows (`go/compat.sh`
+holds it to the last build's with `buf breaking`).
 
 ## Clients
 

@@ -165,7 +165,7 @@ pub fn refused(suffix: &[u8]) -> Option<formats::Refused> {
 
 /// The frames this crate writes and reads: a frame says its version, a number before its
 /// [`MAGIC`], and a reader of another names it rather than call it corrupt.
-pub const FORMAT: formats::Format = formats::Format::new("extent frame", 3);
+pub const FORMAT: formats::Format = formats::Format::new("extent frame", 3, 3);
 
 /// An object's last bytes, whatever its version.
 const MAGIC: [u8; 8] = *b"cladefs3";
@@ -1568,7 +1568,7 @@ mod packing {
         bytes.extend_from_slice(&key.mac.mac(footer));
         // The table's MAC covers the trailer before it, the footer's MAC, the encryption, the lengths,
         // and the version, which is after it: so that no version is read as another.
-        let version = FORMAT.version.to_le_bytes();
+        let version = FORMAT.current.to_le_bytes();
         let mac = key.mac.mac_of(&[&bytes[start..], &version]);
         bytes.extend_from_slice(&mac);
         // And its CRC, the MAC too.
@@ -2727,25 +2727,80 @@ mod tests {
         }
     }
 
-    /// A frame of each encryption and encoding, under [`dek`], each of a salt of its own.
-    fn frames() -> Vec<(&'static str, Vec<u8>)> {
-        let keyed = |salt: u8, keyed: Keyed, data: &[u8]| {
-            let salt = Salt([salt; SALT_LEN]);
-            let mut packer = Packer::with(Arc::new(ObjectKey::new(&dek(), ID, salt, keyed)));
-            let mut bytes = packer.push(data);
-            bytes.extend(packer.finish(b"footer"));
-            bytes
-        };
-        let zeros = vec![0; 8192];
-        let sectors =
-            sectors_of(&random(2 * SECTOR as u64), b"footer", &raw_file_key(Salt([5; SALT_LEN])));
-        vec![
-            ("encrypted-zstd", keyed(1, Keyed::Encrypted, &zeros)),
-            ("encrypted-raw", keyed(2, Keyed::Encrypted, &random(512))),
-            ("encrypted-empty", keyed(3, Keyed::Encrypted, &[])),
-            ("authenticated", keyed(4, Keyed::Authenticated, &zeros)),
-            ("sectors", sectors),
-        ]
+    #[test]
+    fn every_frozen_version_is_read() {
+        formats::golden::check::<Frames>(env!("CARGO_MANIFEST_DIR"));
+    }
+
+    /// Frames of each encryption and encoding, under [`dek`], each of a salt of its own.
+    struct Frames;
+
+    /// What a frame decodes into: its trailer, its table, its footer, and its data, by its length
+    /// and CRC.
+    #[derive(Debug)]
+    #[allow(dead_code, reason = "read by its Debug alone")]
+    struct Decoded {
+        frame: Frame,
+        stored: Vec<Stored>,
+        footer: String,
+        data: String,
+    }
+
+    impl formats::golden::Family for Frames {
+        const FORMAT: formats::Format = FORMAT;
+
+        fn write() -> Vec<(&'static str, Vec<u8>)> {
+            let keyed = |salt: u8, keyed: Keyed, data: &[u8]| {
+                let salt = Salt([salt; SALT_LEN]);
+                let mut packer = Packer::with(Arc::new(ObjectKey::new(&dek(), ID, salt, keyed)));
+                let mut bytes = packer.push(data);
+                bytes.extend(packer.finish(b"footer"));
+                bytes
+            };
+            // Zeros compress, as zstd's RLE blocks: what a zstd of another release writes alike.
+            let zeros = vec![0; 8192];
+            let sectors = sectors_of(
+                &random(2 * SECTOR as u64),
+                b"footer",
+                &raw_file_key(Salt([5; SALT_LEN])),
+            );
+            vec![
+                ("encrypted-zstd", keyed(1, Keyed::Encrypted, &zeros)),
+                ("encrypted-raw", keyed(2, Keyed::Encrypted, &random(512))),
+                ("encrypted-empty", keyed(3, Keyed::Encrypted, &[])),
+                ("authenticated", keyed(4, Keyed::Authenticated, &zeros)),
+                ("sectors", sectors),
+            ]
+        }
+
+        fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
+            // Version 3's decoder is this build's.
+            if version != 3 {
+                return Err(format!("no decoder of version {version}"));
+            }
+            Self::decoded(case, bytes).map(|decoded| format!("{decoded:#?}"))
+        }
+
+        fn read(case: &str, bytes: &[u8]) -> Result<(), String> {
+            Self::decoded(case, bytes).map(drop)
+        }
+    }
+
+    impl Frames {
+        /// `bytes` read by this build's reader holding [`dek`], and checked by one holding none.
+        fn decoded(_: &str, bytes: &[u8]) -> Result<Decoded, String> {
+            let keys = holding(dek());
+            let parts = Parts::of(bytes, &keys).map_err(|err| err.to_string())?;
+            let footer = super::footer(bytes, &keys).map_err(|err| err.to_string())?;
+            let data = super::data(bytes, &keys).map_err(|err| err.to_string())?;
+            check(bytes).map_err(|err| err.to_string())?;
+            Ok(Decoded {
+                frame: parts.frame,
+                stored: parts.stored,
+                footer: footer.escape_ascii().to_string(),
+                data: format!("{} bytes, CRC32C {:#010x}", data.len(), crc(&data)),
+            })
+        }
     }
 
     /// board 12313: the per-thread zstd decompressor recovers cleanly after a corrupt frame and
@@ -2815,8 +2870,10 @@ mod tests {
 
     #[test]
     fn adversarial_frame_trailer_boundaries_and_tamper_rejection() {
+        use formats::golden::Family as _;
+
         let keys = holding(dek());
-        for (name, bytes) in frames() {
+        for (name, bytes) in Frames::write() {
             formats::adversarial::assert_tamper_rejected(name, &bytes, |b| {
                 Parts::of(b, &keys)?;
                 super::footer(b, &keys)?;
@@ -2827,7 +2884,7 @@ mod tests {
 
         // Sweep boundary u64 values (0, 1, limit ± 1, multi-GiB/TiB, u64::MAX) across every
         // length field in the trailer (data_len, stored_len, footer_len).
-        let base = frames().into_iter().next().unwrap().1;
+        let base = Frames::write().into_iter().next().unwrap().1;
         let trailer_start = base.len() - TRAILER as usize;
         let base_trailer = &base[trailer_start..];
         for field_offset in [at::DATA_LEN, at::STORED_LEN, at::FOOTER_LEN] {

@@ -693,6 +693,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let last_tag = group.last().expect("non-empty group").tag();
         let versions = group.last().expect("non-empty group").footer.contents.versions.clone();
         let (enc_secret, enc_key_id) = writer.keys().try_encrypting().map_err(Failure::from)?;
+        let framing = writer.framing();
 
         // Partition surviving extent metadata (ZERO payload reads yet!) into bounded chunks.
         let mut chunks: Vec<Vec<ChunkRun>> = Vec::new();
@@ -745,6 +746,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let ring = Arc::clone(&group_keys);
             let secret = Arc::clone(&enc_secret);
             let seed_cache = cache.clone();
+            let format = framing.format;
             let stop_token = self.stop_token.get().cloned();
             // Reserve full peak RAM without pre-budget allocation (H5):
             // - allocation-free upper bound on `Footer::encode` (256B fixed headers/lens +
@@ -864,7 +866,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             data: payload,
                             footer: footer.clone(),
                         }
-                        .encode((&*secret, enc_key_id)))
+                        .encode_as((&*secret, enc_key_id), format))
                     })
                     .await?;
                     if let Some(cache) = &seed_cache

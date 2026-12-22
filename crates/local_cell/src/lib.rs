@@ -166,6 +166,8 @@ pub use extents::{OWN_ENTRY_BYTES, Own, Sparse, own_held};
 mod framed;
 mod frames;
 mod framing;
+#[cfg(test)]
+mod golden;
 mod held;
 pub use held::{HeldCounts, HeldParts};
 mod cell;

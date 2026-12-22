@@ -14,7 +14,7 @@ use extent_frame::segment::Location;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// The first line of a cell's description: its format.
+/// The first line of a cell's description: its format, frozen (doc-28).
 ///
 /// Every file of a cell directory says its version: the description its first line
 /// ([`DESCRIPTION_HEADER`] and the version), the write-ahead log's start each slot, each
@@ -23,15 +23,50 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// bucket layout's; its markers (`unmade`) are names alone. Any other version is refused by name.
 ///
 /// 22: ephemeral cells use per-epoch segment keys at epoch 0 (`bucket_cell::layout::segment`).
-pub const FORMAT: formats::Format = formats::Format::new("cell directory", 22);
+pub const FORMAT: formats::Format = formats::Format::new("cell directory", 22, 22);
+
+/// The cell directory's version that a bucket at `storage`, one this build writes, has its cells'
+/// directories written at (doc-28).
+pub fn format_for_storage(storage: u32) -> Result<u32, formats::GateError> {
+    // One arm for each storage version this build writes.
+    const _: () = assert!(
+        formats::gates::OLDEST_WRITABLE_STORAGE == 13 && formats::gates::CURRENT_STORAGE == 13,
+        "the writable storage versions moved: which cell directory version does each write?"
+    );
+    formats::gates::check_writable_storage(storage)?;
+    Ok(FORMAT.current)
+}
+
+/// The storage version a cell's bucket is at: `bucket_ratchet`'s, a routed bucket's own, or its
+/// host's bucket's.
+pub(crate) fn storage_for<'a>(
+    host: impl FnOnce() -> Option<&'a std::sync::Arc<crate::Host>>,
+    bucket_ratchet: Option<&formats::Ratchet>,
+) -> u32 {
+    bucket_ratchet
+        .map(formats::Ratchet::storage)
+        .or_else(|| host().map(|host| host.bucket().ratchet().storage()))
+        .unwrap_or(formats::gates::CURRENT_STORAGE)
+}
+
+/// The storage version `dir`'s host's bucket is at: this build's current for a directory of no
+/// host's, a test's.
+pub(crate) fn storage_for_dir<D: Dir>(dir: &D) -> u32 {
+    storage_for(|| dir.host(), None)
+}
+
+/// The version `dir`'s files are written at: its bucket's storage version's.
+pub(crate) fn format_for_dir<D: Dir>(dir: &D) -> Result<u32, formats::GateError> {
+    format_for_storage(storage_for_dir(dir))
+}
 
 /// What a cell's description starts with, its version after it.
 pub const DESCRIPTION_HEADER: &str = "cladefs cell directory ";
 
 /// cladefs: the error of a cell whose description says a version this build doesn't read, or no
-/// version of [`FORMAT`] at all: refused, as nothing reads it.
+/// version of [`FORMAT`] at all,: refused, as nothing reads it.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("a cell directory saying {found:?}: this build reads {DESCRIPTION_HEADER}{}", FORMAT.version)]
+#[error("a cell directory saying {found:?}: this build reads {DESCRIPTION_HEADER}{} to {}", FORMAT.oldest, FORMAT.current)]
 pub struct Format {
     /// The description's first line.
     pub found: String,
@@ -92,7 +127,8 @@ pub(crate) struct CellFile {
     pub ephemeral: bool,
 }
 
-/// The keys a description may name: any other is refused.
+/// The keys a description may name: any other is refused, as a frozen format grows by a version,
+/// never by a key an older build would pass over (doc-28).
 const KEYS: [&str; 11] = [
     "block_size",
     "cell",
@@ -169,7 +205,18 @@ impl CellFile {
         })
     }
 
+    /// The description, at the version a bucket at `storage`, one this build writes, has.
+    pub(crate) fn text_for_storage(&self, storage: u32) -> Result<String, Error> {
+        let format = format_for_storage(storage).map_err(bucket_cell::Error::from)?;
+        Ok(self.text_as(format))
+    }
+
+    #[cfg(test)]
     pub(crate) fn text(&self) -> String {
+        self.text_as(FORMAT.current)
+    }
+
+    fn text_as(&self, format: u32) -> String {
         let Self {
             block_size,
             cell,
@@ -183,7 +230,6 @@ impl CellFile {
             version,
             ephemeral,
         } = self;
-        let format = FORMAT.version;
         let mut text =
             format!("{DESCRIPTION_HEADER}{format}\nblock_size {block_size}\ncell {cell}\n");
         text += &format!("capacity {capacity}\n");
@@ -241,7 +287,9 @@ pub const MAX_LOCAL_PUNCH_BYTES: usize = 16 << 20;
 /// Authenticated record (board 17310) of dead extents whose
 /// sectors were punched via `FALLOC_FL_PUNCH_HOLE` in closed un-uploaded local segments prior to
 /// coalesced upload.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint,
+)]
 pub struct LocalPunchTail {
     /// Highest durably synced local commit that freed one or more extents in `punched_extents`.
     /// Any coalesced upload group covering a segment with punched extents must include at least
@@ -253,13 +301,15 @@ pub struct LocalPunchTail {
 }
 
 impl LocalPunchTail {
-    /// Encodes `self` as a cell-directory record with a trailing CRC32C checksum.
-    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+    /// Encodes `self` as a cell-directory record with a trailing CRC32C checksum, at the version a
+    /// bucket at `storage` has, one this build writes.
+    pub fn encode_for_storage(&self, storage: u32) -> Result<Vec<u8>, Error> {
+        let format = format_for_storage(storage).map_err(bucket_cell::Error::from)?;
         ensure!(
             self.punched_extents.is_empty() || self.punched_through_commit > 0,
             "local-punch tail has punched extents with punched_through_commit == 0"
         );
-        let mut bytes = versioned(self);
+        let mut bytes = versioned_as(self, format);
         let crc = extent_frame::crc(&bytes);
         bytes.extend_from_slice(&crc.to_le_bytes());
         Ok(bytes)
@@ -554,19 +604,19 @@ fn hash(payload: &[u8]) -> u64 {
     rapidhash::rapidhash_seeded(payload, SEED ^ payload.len() as u64)
 }
 
-/// cladefs: `record` as a file of a cell directory holds it: [`FORMAT`]'s version, then its
-/// bincode: what [`read_versioned`] reads.
-pub(crate) fn versioned<R: Serialize>(record: &R) -> Vec<u8> {
-    let mut bytes = FORMAT.version.to_le_bytes().to_vec();
+/// cladefs: `record` as a file of a cell directory holds it: the version it is of (`format`),
+/// then its bincode (doc-28): what [`read_versioned`] reads.
+pub(crate) fn versioned_as<R: Serialize>(record: &R, format: u32) -> Vec<u8> {
+    let mut bytes = format.to_le_bytes().to_vec();
     bincode::serialize_into(&mut bytes, record).expect("records serialize");
     bytes
 }
 
+/// cladefs: `record` tagged with [`FORMAT`]'s current version (tests only: production callers
+/// must use [`versioned_as`] with the directory's storage-gated format, doc-28).
 #[cfg(test)]
-fn versioned_with<R: Serialize>(record: &R, format: u32) -> Vec<u8> {
-    let mut bytes = format.to_le_bytes().to_vec();
-    bincode::serialize_into(&mut bytes, record).expect("records serialize");
-    bytes
+pub(crate) fn versioned<R: Serialize>(record: &R) -> Vec<u8> {
+    versioned_as(record, FORMAT.current)
 }
 
 /// cladefs: the record `bytes` hold, as [`versioned`] wrote it: refused if its version is one this
@@ -625,6 +675,7 @@ pub(crate) fn decode_with<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE};
 
     fn described() -> CellFile {
         CellFile {
@@ -648,9 +699,9 @@ mod tests {
             punched_through_commit: 0,
             punched_extents: BTreeSet::from([ExtentId::new(1, 1)]),
         };
-        assert!(illegal.encode().is_err());
+        assert!(illegal.encode_for_storage(CURRENT_STORAGE).is_err());
 
-        let mut raw = versioned_with(&illegal, FORMAT.version);
+        let mut raw = versioned_as(&illegal, FORMAT.current);
         let crc = extent_frame::crc(&raw);
         raw.extend_from_slice(&crc.to_le_bytes());
         assert!(
@@ -662,11 +713,11 @@ mod tests {
             punched_through_commit: 5,
             punched_extents: BTreeSet::from([ExtentId::new(1, 2)]),
         };
-        let encoded = valid.encode().unwrap();
+        let encoded = valid.encode_for_storage(CURRENT_STORAGE).unwrap();
         assert_eq!(LocalPunchTail::decode(&encoded).unwrap(), valid);
 
-        for other in [FORMAT.version - 1, FORMAT.version + 1] {
-            let mut wrong = versioned_with(&valid, other);
+        for other in [FORMAT.current - 1, FORMAT.current + 1] {
+            let mut wrong = versioned_as(&valid, other);
             let crc = extent_frame::crc(&wrong);
             wrong.extend_from_slice(&crc.to_le_bytes());
             assert!(
@@ -679,16 +730,19 @@ mod tests {
     #[test]
     fn cell_file_roundtrips_and_refuses_other_versions_and_unknown_keys() {
         let full = described();
+        for refused in [OLDEST_WRITABLE_STORAGE - 1, CURRENT_STORAGE + 1] {
+            assert!(full.text_for_storage(refused).is_err(), "storage version {refused}");
+        }
         let text = full.text();
-        assert!(text.starts_with(&format!("{DESCRIPTION_HEADER}{}\n", FORMAT.version)), "{text}");
+        assert!(text.starts_with(&format!("{DESCRIPTION_HEADER}{}\n", FORMAT.current)), "{text}");
         assert_eq!(CellFile::parse(&text).unwrap(), full);
 
         let disk = CellFile { kind: Some(Kind::Disk), ephemeral: false, ..described() };
         assert_eq!(CellFile::parse(&disk.text()).unwrap(), disk);
 
-        for other in [FORMAT.version - 1, FORMAT.version + 1] {
+        for other in [FORMAT.current - 1, FORMAT.current + 1] {
             let wrong = text.replacen(
-                &format!("directory {}", FORMAT.version),
+                &format!("directory {}", FORMAT.current),
                 &format!("directory {other}"),
                 1,
             );

@@ -43,7 +43,7 @@ pub async fn prepare(
         }
         let plan = Transfer::new(group, roster.clone(), member.holder, member.token);
         let next = Head { transfer: Some(plan), ..head.clone() };
-        Record::of(&next).encode()?;
+        Record::of(&next).encode_for_storage(bucket.ratchet().storage())?;
         plans.push(next);
     }
     let mut reserved = Vec::with_capacity(members.len());

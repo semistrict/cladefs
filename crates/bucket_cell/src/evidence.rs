@@ -39,6 +39,7 @@ use crate::bucket::{self, Bucket, PutMode};
 use crate::layout::Origin;
 use crate::layout::{self, CellId};
 use extent_device::ExtentId;
+use formats::TypeFingerprint;
 #[cfg(feature = "full")]
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
@@ -70,7 +71,7 @@ pub const DISK_CHUNK: u64 = 64 << 10;
 
 /// A unit of a version a fork read: a MiB of one of its extents, and when the fork first read it,
 /// in milliseconds after it opened.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TypeFingerprint)]
 pub struct Unit {
     pub extent: ExtentId,
     /// Which MiB of the extent: its offset over [`UNIT`].
@@ -117,7 +118,7 @@ impl Of {
 /// A recording's footer: its bucket layout version first ([`layout::FORMAT`], doc-28, board
 /// 10038), then the key it was written at.
 #[cfg(feature = "full")]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub(crate) struct Footer {
     pub(crate) format: u32,
     pub(crate) key: String,
@@ -132,10 +133,21 @@ impl Footer {
     }
 }
 
-/// The object of the recording of `units` at `key`.
-#[cfg(feature = "full")]
+/// [`encode_as`], of [`layout::FORMAT`]'s current version.
+#[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub fn encode(key: &str, units: &[Unit], encrypting: impl layout::KeyArg) -> Vec<u8> {
-    let footer = Footer { format: layout::FORMAT.version, key: key.to_owned() };
+    encode_as(key, units, encrypting, layout::FORMAT.current)
+}
+
+/// The object of the recording of `units` at `key`, of version `format` of [`layout::FORMAT`].
+#[cfg(feature = "full")]
+pub fn encode_as(
+    key: &str,
+    units: &[Unit],
+    encrypting: impl layout::KeyArg,
+    format: u32,
+) -> Vec<u8> {
+    let footer = Footer { format, key: key.to_owned() };
     layout::with_footer(&layout::encode(&units), &footer, encrypting.as_key())
 }
 
@@ -215,8 +227,9 @@ impl Recording {
         units: &[Unit],
         encrypting: impl layout::KeyArg,
     ) -> Result<(), Error> {
+        let format = layout::format_for_storage(bucket.ratchet().storage())?;
         let units = &units[..units.len().min(MOST_UNITS)];
-        let bytes = encode(&self.key, units, encrypting.as_key());
+        let bytes = encode_as(&self.key, units, encrypting.as_key(), format);
         let mode = match &self.written {
             None => PutMode::Create,
             Some(version) => PutMode::Update(version.clone()),
@@ -386,12 +399,12 @@ mod tests {
         assert!(matches!(copied, Err(Error::Corrupt(ref why)) if why.contains("written at")));
         let other = testing::ring([test_cell(4)]);
         assert!(decode(&key, &bytes, &other.of(cell.id)).is_err());
-        let footer = Footer { format: layout::FORMAT.version + 1, key: key.clone() };
+        let footer = Footer { format: layout::FORMAT.current + 1, key: key.clone() };
         let newer =
             layout::with_footer(&layout::encode(&units(1)), &footer, testing::encrypting(cell));
         assert_eq!(
             decode(&key, &newer, &ring.of(cell.id)),
-            Err(Error::EvidenceFormat(layout::FORMAT.version + 1))
+            Err(Error::EvidenceFormat(layout::FORMAT.current + 1))
         );
     }
 

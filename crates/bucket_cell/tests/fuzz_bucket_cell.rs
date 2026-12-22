@@ -200,7 +200,7 @@ fn fuzz_object_tail() {
     // Every kind of footer, wrapped into a valid framed tail.
     let id = extent_frame::KeyId { cell: cell.id, generation: 0 };
     let dek = extent_frame::Secret::from_bytes(&[7; 32]);
-    for (kind, bytes) in samples::objects() {
+    for samples::Sample { kind, bytes, .. } in samples::objects() {
         if matches!(
             kind,
             Object::SegmentFooter
@@ -271,7 +271,7 @@ fn fuzz_checkpoint() {
         FuzzConfig::new("bucket_cell_checkpoint").max_len(32 * 1024).seeds(seeds).dictionary([
             b"cladefs3".to_vec(),
             3u32.to_le_bytes().to_vec(),
-            layout::FORMAT.version.to_le_bytes().to_vec(),
+            layout::FORMAT.current.to_le_bytes().to_vec(),
         ]);
 
     let stats = run_with_fixup(
@@ -299,6 +299,7 @@ fn fuzz_small_objects() {
     };
     let seeds: Vec<Vec<u8>> = samples::objects()
         .into_iter()
+        .map(|sample| (sample.kind, sample.bytes))
         .chain(Object::ALL.map(|kind| (kind, Vec::new())))
         .map(|(kind, bytes)| [&[selector(kind)], &bytes[..]].concat())
         .collect();
@@ -307,8 +308,8 @@ fn fuzz_small_objects() {
         FuzzConfig::new("bucket_cell_small_objects").max_len(16 * 1024).seeds(seeds).dictionary([
             b"fxev".to_vec(),
             b"\"storage_versions\"".to_vec(),
-            layout::FORMAT.version.to_le_bytes().to_vec(),
-            bucket_cell::events::FORMAT.version.to_le_bytes().to_vec(),
+            layout::FORMAT.current.to_le_bytes().to_vec(),
+            bucket_cell::events::FORMAT.current.to_le_bytes().to_vec(),
         ]);
 
     let stats = run(cfg, |input| {

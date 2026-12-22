@@ -82,6 +82,7 @@ fn build_daemon_config(
                     cfg.peers.tls_dir = Some(common::peer_tls_dir());
                 }
             }
+            "CLADEFSD_PEER_SITE" => cfg.peers.site = Some(value.to_owned()),
             "CLADEFS_LOG_FORMAT" => cfg.telemetry.log_format = Some(value.to_owned()),
             "CLADEFS_KMS" => cfg.kms.url = Some(value.to_owned()),
             "CLADEFSD_KMS_LOCAL" => cfg.kms.allow_local = Some(value == "1"),
@@ -153,6 +154,24 @@ fn versions_are_shared_and_unshared_through_the_daemon() {
     assert_eq!(listed(), format!("{version} uploaded\n"));
     cladefsctl.run(&[Path::new("drop-versions"), base, id]).unwrap();
     assert_eq!(listed(), "");
+}
+
+/// `cladefsctl set-peers` names addresses alone: they are of the site of the daemon it asks, whichever
+/// that is, never dropped as another's (review 1631).
+#[test]
+fn peers_set_by_address_are_of_the_daemons_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("daemon.log");
+    let env = [("CLADEFSD_PEER_ADDRESS", "127.0.0.1:0"), ("CLADEFSD_PEER_SITE", "site-a")];
+    let stderr = std::fs::File::create(&log).unwrap();
+    let daemon = daemon(dir.path(), &env, stderr.into());
+    let cladefsctl = Cladefsctl { daemon: Some(daemon), env: Vec::new() };
+    let peers = ["127.0.0.1:7001", "127.0.0.1:7002"];
+    cladefsctl.run(&[Path::new("set-peers"), Path::new(peers[0]), Path::new(peers[1])]).unwrap();
+    // Logged before the call is answered: what the daemon keeps of those it was given.
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let kept = format!("peers (site \"site-a\"): {}", peers.join(","));
+    assert!(logged.contains(&kept), "{logged}");
 }
 
 /// cladefsctl changes no cell another process has open: through the daemon, it refuses (`EBUSY`).
@@ -246,6 +265,7 @@ fn older_build_bucket_boots_serves_new_cells_and_refuses_old_cell() {
     use bucket_cell::object_bucket::ObjectBucket;
     use bucket_cell::{collector::Collector, layout, samples};
     use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
+    use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE};
     use std::collections::BTreeSet;
 
     let dir = tempfile::tempdir().unwrap();
@@ -253,17 +273,14 @@ fn older_build_bucket_boots_serves_new_cells_and_refuses_old_cell() {
     std::fs::create_dir_all(&root).unwrap();
     let url = format!("file://{}/", root.display());
 
-    let old_storage = formats::STORAGE - 1;
-    let old_format = layout::FORMAT.version - 1;
+    let old_storage = OLDEST_WRITABLE_STORAGE - 1;
+    let old_format = layout::FORMAT.current - 1;
     let bucket_id = 0x0102_0304_0506_0708_u64;
 
     // 1. Hand-craft a bucket from an older build: metadata.json with [12], identity + registry at
     //    format 44, and an old cell's head (format 44) plus a segment object.
-    let old_meta = Metadata {
-        format: bucket_cell::metadata::FORMAT.version,
-        storage_versions: BTreeSet::from([old_storage]),
-    };
-    std::fs::write(root.join(layout::METADATA), old_meta.encode()).unwrap();
+    let old_meta = Metadata::at(old_storage).encode().unwrap();
+    std::fs::write(root.join(layout::METADATA), old_meta).unwrap();
 
     let identity = Identity { format: old_format, number: ROOT, id: bucket_id };
     let registry = Registry {
@@ -277,7 +294,7 @@ fn older_build_bucket_boots_serves_new_cells_and_refuses_old_cell() {
     let old_cell = CellId { tenant: 0, id: (u64::from(ROOT) << 48) | 0xcafe_0007 };
     let mut old_head = samples::objects()
         .into_iter()
-        .find_map(|(kind, bytes)| (kind == samples::Object::Record).then_some(bytes))
+        .find_map(|sample| (sample.kind == samples::Object::Record).then_some(sample.bytes))
         .expect("Record sample");
     old_head[..4].copy_from_slice(&old_format.to_le_bytes());
 
@@ -358,17 +375,62 @@ fn older_build_bucket_boots_serves_new_cells_and_refuses_old_cell() {
     assert!(old_head_path.exists(), "collector must not delete old cell head");
     assert!(old_seg_path.exists(), "collector must not delete old cell segment");
 
-    // 6. metadata.json records both the old storage version and this build's, and `cladefsctl
-    //    formats` reports both.
+    // 6. The daemon raised the bucket to this build's storage version, and `metadata.json` still
+    //    says that it may hold objects of the old one's. So does `cladefsctl formats`.
     let raw_meta = std::fs::read(root.join(layout::METADATA)).unwrap();
     let meta = Metadata::decode(&raw_meta).unwrap();
-    assert_eq!(meta.storage_versions, BTreeSet::from([old_storage, formats::STORAGE]));
+    assert_eq!(meta.storage, CURRENT_STORAGE);
+    assert_eq!(meta.storage_versions, BTreeSet::from([old_storage, CURRENT_STORAGE]));
     let shown = ctl.run(&[Path::new("formats"), Path::new(&url)]).unwrap();
     assert!(
-        shown.contains(&format!("build_storage {}", formats::STORAGE))
-            && shown.contains(&format!("storage_versions {old_storage} {}", formats::STORAGE)),
+        shown.starts_with(&format!(
+            "storage {CURRENT_STORAGE}\nstorage_versions {old_storage} {CURRENT_STORAGE}\n"
+        )),
         "{shown}"
     );
+}
+
+/// `[bucket] ratchet = "manual"`: a daemon refuses to boot on a bucket an older build left, naming
+/// what an operator is to run, and boots once they did; `cladefsctl ratchet` never lowers a bucket,
+/// nor raises it past this build's own storage version.
+#[test]
+fn a_daemon_told_not_to_ratchet_leaves_it_to_an_operator() {
+    use bucket_cell::metadata::Metadata;
+    use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (disk, root) = (dir.path().join("disk"), dir.path().join("bucket"));
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let url = format!("file://{}/", root.display());
+    let (mut config, _) = build_daemon_config(dir.path(), &disk, &[]);
+    config.bucket.url = Some(url.clone());
+    config.bucket.ratchet = cladefs_core::config::RatchetPolicy::Manual;
+    let config = common::write_config(&dir.path().join("cladefs.toml"), &config);
+    let master = "ab".repeat(32);
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.clone())] };
+    let run = |args: &[&str]| ctl.run(&args.iter().map(Path::new).collect::<Vec<_>>());
+
+    run(&["format-bucket", &url]).unwrap();
+    let older = OLDEST_WRITABLE_STORAGE - 1;
+    let left = Metadata::at(older).encode().unwrap();
+    std::fs::write(root.join(bucket_cell::layout::METADATA), left).unwrap();
+
+    let refused = boot_refusal(dir.path(), &config, &master);
+    assert!(refused.contains("cladefsctl ratchet"), "{refused}");
+    let shown = run(&["formats", &url]).unwrap();
+    assert!(shown.starts_with(&format!("storage {older}\nstorage_versions {older}\n")), "{shown}");
+    for wrong in [older - 1, older, CURRENT_STORAGE + 1] {
+        let refused = run(&["ratchet", &url, "--storage", &wrong.to_string()]);
+        assert!(refused.is_err(), "ratcheted to {wrong}: {refused:?}");
+    }
+    let ratcheted = format!("storage_from {older}\nstorage {CURRENT_STORAGE}\n");
+    assert_eq!(run(&["ratchet", &url]).unwrap(), ratcheted);
+    let again = format!("storage_from {CURRENT_STORAGE}\nstorage {CURRENT_STORAGE}\n");
+    assert_eq!(run(&["ratchet", &url]).unwrap(), again);
+    let shown = run(&["formats", &url]).unwrap();
+    let raised = format!("storage {CURRENT_STORAGE}\nstorage_versions {older} {CURRENT_STORAGE}\n");
+    assert!(shown.starts_with(&raised), "{shown}");
 }
 
 /// A non-empty bucket with neither `metadata.json` nor `identity` is refused as foreign, and a
@@ -400,10 +462,10 @@ fn foreign_and_corrupt_metadata_buckets_are_refused() {
     // 2. Unsupported `metadata.json` format version is refused by name.
     let bad_dir = dir.path().join("bucket-bad-meta");
     std::fs::create_dir_all(&bad_dir).unwrap();
-    let bad_format = bucket_cell::metadata::FORMAT.version + 1;
+    let bad_format = bucket_cell::metadata::FORMAT.current + 1;
     std::fs::write(
         bad_dir.join(bucket_cell::layout::METADATA),
-        format!(r#"{{"format":{bad_format},"storage_versions":[{}]}}"#, formats::STORAGE),
+        format!(r#"{{"format":{bad_format},"storage":1,"storage_versions":[1]}}"#),
     )
     .unwrap();
     let bad_url = format!("file://{}", bad_dir.display());

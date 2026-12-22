@@ -7,11 +7,13 @@
 //! Each seed is authored in readable Rust [`Schedule`]s and encoded into the canonical fixed-width
 //! byte tape (`tape::encode_schedule`) so the coverage-guided fuzzer starts from deep, valid,
 //! multi-subsystem protocol states (Peer WAL, ephemeral migration/promotion, persistent handover,
-//! versions/forks/pinned `VersionReader`s/GC, multi-tenant, GCS regional/zonal,
-//! multi-disk JBOD, zombies/stale managers, reopen equivalence) on iteration 0.
+//! versions/forks/pinned `VersionReader`s/GC, multi-tenant, GCS regional/zonal, a
+//! bucket an older build left, multi-disk JBOD, zombies/stale managers, reopen equivalence) on iteration 0.
 
 use super::config::{BucketFaultLevel, ClusterConfig};
-use super::coverage_guards::{BucketBackend, SimCellKind, SimCommit, SimFsync};
+use super::coverage_guards::{
+    BucketBackend, INITIAL_STORAGE_VERSIONS, RATCHET_POLICIES, SimCellKind, SimCommit, SimFsync,
+};
 use super::ops::{
     DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk, WriteSize,
 };
@@ -235,6 +237,46 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
             Op::GuestReadVerify { cell_idx: 0 },
         ];
         out.push(tape::encode_schedule(&base_schedule(104, cfg, ops)));
+    }
+
+    // 5. A bucket an older build left, under each `[bucket] ratchet`: raised by the hosts' boot, or
+    //    by an operator while they refuse to; then written, by them and after a crash.
+    for (seed, (&policy, storage)) in (105..).zip(
+        (RATCHET_POLICIES.iter())
+            .flat_map(|policy| INITIAL_STORAGE_VERSIONS.map(|storage| (policy, storage))),
+    ) {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.initial_storage = Some(storage);
+        cfg.ratchet_policy = policy;
+        let ops = vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Wal,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Uploaded,
+                size: WriteSize::Block4K,
+                burst_len: 2,
+                salt: 41,
+            },
+            Op::RatchetBucket,
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Uploaded,
+                size: WriteSize::Block4K,
+                burst_len: 1,
+                salt: 42,
+            },
+            Op::CrashHost { host: 1, lose_disk: false, restart_now: true },
+            Op::GuestReadVerify { cell_idx: 0 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 
     out
@@ -688,6 +730,7 @@ pub fn op_dictionary() -> Vec<Vec<u8>> {
         Op::RivalTake { cell_idx: 0, rival_host: 2 },
         Op::AdvanceTime { millis: 500 },
         Op::AdvanceTime { millis: 1500 },
+        Op::RatchetBucket,
         // Versions, forks, GC, ephemeral, handover
         Op::MakeVersion { cell_idx: 0, keep_last: 2 },
         Op::ForkCell {

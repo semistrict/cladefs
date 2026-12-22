@@ -578,6 +578,7 @@ impl ExecCtx {
             Op::CollectPass { cell_idx: _, one_cell: _, kill_midway } => {
                 self.op_collect_pass(kill_midway)
             }
+            Op::RatchetBucket => self.op_ratchet_bucket(),
             Op::CheckReopenEquivalence { host } => self.op_check_reopen_equivalence(host),
             Op::CrashHost { host, lose_disk, restart_now } => {
                 self.op_crash_host(host, lose_disk, restart_now)
@@ -2052,12 +2053,17 @@ impl ExecCtx {
             let Ok(mut cli) = self.connect_on_manager(h).await else {
                 return Outcome::GaveUp;
             };
-            match madsim::time::timeout(
-                STEP_RPC_TIMEOUT,
-                cli.decommission_host(DecommissionHostRequest { incarnation: inc }),
-            )
-            .await
-            {
+            let mut decommission = async |none_ok| {
+                let request = DecommissionHostRequest { incarnation: inc, none_ok };
+                madsim::time::timeout(STEP_RPC_TIMEOUT, cli.decommission_host(request)).await
+            };
+            let mut decommissioned = decommission(false).await;
+            // A host lost before any cell's head named it, which an operator says it was.
+            if matches!(&decommissioned, Ok(Err(st)) if st.code() == tonic::Code::NotFound) {
+                self.observer().milestone("host_decommission_refused_unnamed");
+                decommissioned = decommission(true).await;
+            }
+            match decommissioned {
                 Ok(Ok(_)) => {
                     self.observer().milestone("host_decommissioned");
                     Outcome::Done
@@ -2550,6 +2556,20 @@ impl ExecCtx {
                 self.observer().milestone("collector_pass");
             }
             Outcome::Done
+        })
+    }
+
+    fn op_ratchet_bucket(&mut self) -> OpFuture<'_> {
+        Box::pin(async move {
+            let ratcheting = self.cluster.ratchet_live(formats::gates::CURRENT_STORAGE);
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, ratcheting).await {
+                Ok(Ok(())) => {
+                    self.observer().milestone("bucket_ratcheted");
+                    Outcome::Done
+                }
+                // A bucket out of reach, or one that fails every request, for as long as that.
+                Ok(Err(_)) | Err(_) => Outcome::GaveUp,
+            }
         })
     }
 

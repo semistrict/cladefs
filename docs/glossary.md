@@ -255,8 +255,16 @@ _Avoid_: local bucket, own bucket for the root bucket
 **Formatting** (a bucket):
 Making a bucket never formatted the root bucket, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial `metadata.json`.
 
+**Storage version**:
+The one number for every stored format of a build (`formats::gates`, doc-28), raised by one with any change of one. A build reads from its oldest to its current, and writes its current and the one before.
+_Avoid_: format version for it (a family's own, a **Format**'s)
+
+**Ratchet**:
+The storage version a bucket's hosts write (`storage` in its `metadata.json`), which only rises; and, on a host, its copy, which every writer asks (`formats::Ratchet`). A host raises its home bucket's to its build's current as it boots (`[bucket] ratchet = "latest"`, the default); under `"manual"` the operator alone does, with `cladefsctl ratchet`, once every host runs a build that reads it.
+_Avoid_: gate, format gate (the text object `formats`, retired)
+
 **Bucket metadata** (`metadata.json`):
-A bucket's JSON root object (`bucket_cell::metadata`): records `storage_versions`, the storage versions that have written to the bucket. Startup warns if a bucket lists versions other than this build's `formats::STORAGE` and still opens the bucket; old cells fail hard when read.
+A bucket's JSON root object (`bucket_cell::metadata`): its **ratchet** (`storage`) and `storage_versions`, every storage version it may hold objects of. Readers keep fields they don't know, so a field is added with no version bump. A bucket listing versions this build doesn't read opens with a warning, and its old cells are refused as they are read.
 
 **Bucket's clock**:
 The time by the bucket's backend, which dates its objects, as a host reads it: from the dates of the backend's responses, never the host's own clock (a bucket of files or memory dates by the host's, its own). Never ahead of the backend's, so that a window measured from an object's date closes late, never early; every collector lease and grace period is by it.
@@ -499,7 +507,10 @@ The suffix of changes recovery can lose. Ordered alone gives no fixed time guara
 The daemon's bounded shutdown on SIGTERM. It stops new work, closes open cells and waits for bucket-backed uploads. It reports failure on timeout. Ephemeral changes stay local.
 
 **Format**:
-The single version an on-disk, bucket or wire format family declares (`formats::Format`, doc-28). A build reads and writes that version alone and refuses every other by name (`Format::check`).
+The version an on-disk, bucket or wire format names. A **frozen** family's (doc-28) every later build reads from its oldest on, converting on read; one not frozen, its reader refuses every other.
+
+**Frozen** (a format family):
+One whose golden corpus is under `formats/` (doc-28): every later build reads every version of it from its oldest on, and a change is a new version, never an edit of an old one. Each family's oldest is its version of 2026-12-22, or the one it froze at since.
 
 ### Encryption
 

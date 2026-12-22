@@ -53,7 +53,7 @@
 //! cladefsctl forget-tenant-keys TENANT
 //! cladefsctl shred-tenant [--bucket URL] TENANT
 //! cladefsctl kms reload
-//! cladefsctl decommission-host INCARNATION
+//! cladefsctl decommission-host [--none-ok] INCARNATION
 //! cladefsctl ephemeral-hosts
 //! cladefsctl serve-9p [--ro] [--listen ADDR] TENANT/CELL [VERSION]
 //! cladefsctl stop-9p [--force] TENANT/CELL [VERSION]
@@ -75,6 +75,7 @@
 //! cladefsctl format-bucket URL [DETAILS]
 //! cladefsctl buckets URL
 //! cladefsctl formats URL
+//! cladefsctl ratchet URL [--storage N]
 //! cladefsctl declare-wal-lost ROOT UUID [REASON]
 //!
 //! cladefsctl --version
@@ -176,7 +177,8 @@
 //! with its bucket's under `object_storage`. `disks` lists the host's managed disks and their
 //! governance (`ListDisks`); `set-disk` changes disk ID's, at least one flag given
 //! (`SetDiskGovernance`). `set-peers` has the hosts sharing the daemon's bucket be those at the
-//! ADDRESSes, each `HOST:PORT`, none without any (`SetPeers`); with `--bucket URL`, with or without
+//! ADDRESSes, each `HOST:PORT`, none without any, all of the daemon's
+//! own site (`SetScopedPeers`); with `--bucket URL`, with or without
 //! the daemon, it publishes them to the bucket at URL instead, for every daemon on it to take, and
 //! prints `generation N`, the peer list's new generation. `migrate-ephemeral` begins the live
 //! migration of the ephemeral cell TENANT/CELL to the daemon whose peer address is PEER, and prints
@@ -236,8 +238,10 @@
 //! `decommission-host` decommissions the host of incarnation INCARNATION (base 32, as the daemon's
 //! log, `stats` and `ephemeral-hosts` print it), gone for good, its disk lost: no host of it forks
 //! an ephemeral cell, or starts, from then on, so that the collector reclaims what it left. The
-//! daemon refuses its own incarnation (`EINVAL`). `ephemeral-hosts` prints every decommissioned
-//! host incarnation, one per line.
+//! daemon refuses its own incarnation (`EINVAL`), and one that no cell's head names, as a mistyped
+//! one's (`ENOENT`), unless `--none-ok`: a host that kept no ephemeral cell. `ephemeral-hosts`
+//! prints `INCARNATION CELLS` for each a cell's head names, and how many do, then `decommissioned`
+//! after one that was, which it prints though none names it. Both read every cell's head once.
 //!
 //! `format-bucket` and `buckets` act on buckets themselves, with or without the
 //! daemon (TASK-633.9). `format-bucket` makes the bucket at URL, unless it

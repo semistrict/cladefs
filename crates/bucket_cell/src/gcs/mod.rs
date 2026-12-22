@@ -463,7 +463,7 @@ impl Gcs {
         self.hear(answer.metadata());
         // Its own staging area none of the bucket's keys (`write::STAGING`): a bucket listed
         // whole, its prefix "", never finds it, as a new bucket's formatting, which refuses a
-        // bucket of objects but no metadata, must not (`metadata::found`).
+        // bucket of objects but no metadata, must not (`gates::found`).
         let mut page = answer.into_inner();
         let staging = format!("{}/", write::STAGING);
         page.objects.retain(|object| !object.name.starts_with(&staging));

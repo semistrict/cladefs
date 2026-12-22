@@ -57,6 +57,14 @@
 // 4 MiB, which the Rust client (cladefs::cladefsd::control) and the Go client (go/cladefsd/v1)
 // raise to it, failed GetStats at some hundreds of VMs. Requests are 4 MiB at most.
 //
+// Compatibility (TASK-50.5, doc-28): v1 only grows from what it was on 2026-12-22, checked against
+// the last build's by go/compat.sh (board 10056). Calls and fields are added; none is removed,
+// renamed, renumbered or given another meaning or type, and no field number is used twice (a field
+// that goes is `reserved`). A field a daemon doesn't know of is zero, empty or false, which each
+// says it means; a caller ignores fields it doesn't know of. A call an older daemon lacks fails
+// with UNIMPLEMENTED. Errnos keep their codes. A change that breaks a caller is v2, served beside
+// v1 until callers move.
+//
 // Cells (TASK-364, doc-20): a tenant's cell has one kind, kept under the cell's prefix in the
 // bucket, and a host takes a cell whole, its head with it. A cell is named by its tenant and its
 // ID: `tenant` and `cell` beside one another.
@@ -2194,7 +2202,9 @@ func (x *WaitEphemeralHandOverResponse) GetCell() uint64 {
 type DecommissionHostRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The incarnation of the host's ephemeral cells' directory (CLADEFSD_EPHEMERAL).
-	Incarnation   uint64 `protobuf:"varint,1,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	Incarnation uint64 `protobuf:"varint,1,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	// Whether to decommission it though no cell's head names it: a host that kept no ephemeral cell.
+	NoneOk        bool `protobuf:"varint,2,opt,name=none_ok,json=noneOk,proto3" json:"none_ok,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2236,6 +2246,13 @@ func (x *DecommissionHostRequest) GetIncarnation() uint64 {
 	return 0
 }
 
+func (x *DecommissionHostRequest) GetNoneOk() bool {
+	if x != nil {
+		return x.NoneOk
+	}
+	return false
+}
+
 // The host incarnation has been decommissioned.
 type DecommissionHostResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -2273,7 +2290,7 @@ func (*DecommissionHostResponse) Descriptor() ([]byte, []int) {
 	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{28}
 }
 
-// Asks for the incarnations of hosts decommissioned in the buckets.
+// Asks for the incarnations of hosts of ephemeral cells, and of those decommissioned.
 type ListEphemeralHostsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -2310,7 +2327,7 @@ func (*ListEphemeralHostsRequest) Descriptor() ([]byte, []int) {
 	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{29}
 }
 
-// The incarnations of hosts decommissioned in the buckets, in order.
+// The incarnations of hosts of ephemeral cells, and of those decommissioned, in order.
 type ListEphemeralHostsResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Each incarnation, by its number.
@@ -2356,11 +2373,14 @@ func (x *ListEphemeralHostsResponse) GetHosts() []*EphemeralHost {
 	return nil
 }
 
-// A decommissioned host's incarnation, as the buckets hold it.
+// A host's incarnation, as the buckets hold it.
 type EphemeralHost struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Its incarnation (DecommissionHostRequest's).
 	Incarnation uint64 `protobuf:"varint,1,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	// How many cells' heads name it: the ephemeral cells it holds, those it promotes, and those
+	// being handed over to it.
+	Cells uint64 `protobuf:"varint,2,opt,name=cells,proto3" json:"cells,omitempty"`
 	// Whether it was decommissioned (DecommissionHost).
 	Decommissioned bool `protobuf:"varint,3,opt,name=decommissioned,proto3" json:"decommissioned,omitempty"`
 	unknownFields  protoimpl.UnknownFields
@@ -2400,6 +2420,13 @@ func (*EphemeralHost) Descriptor() ([]byte, []int) {
 func (x *EphemeralHost) GetIncarnation() uint64 {
 	if x != nil {
 		return x.Incarnation
+	}
+	return 0
+}
+
+func (x *EphemeralHost) GetCells() uint64 {
+	if x != nil {
+		return x.Cells
 	}
 	return 0
 }
@@ -6462,8 +6489,9 @@ type PeerEndpoint struct {
 	// `HOST:PORT`, as the daemon serves its peers (`[peers].address`).
 	Address string `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
 	// Locality / datacenter / private-network site identifier matching `[peers].site` (e.g.
-	// `"home-lan"`, `"vultr-cdg"`). Empty for the default unscoped site.
-	Site string `protobuf:"bytes,2,opt,name=site,proto3" json:"site,omitempty"`
+	// `"home-lan"`, `"vultr-cdg"`), empty for the default unscoped site; absent for the site of the
+	// daemon asked, whichever that is.
+	Site *string `protobuf:"bytes,2,opt,name=site,proto3,oneof" json:"site,omitempty"`
 	// Optional failure-domain / availability-zone label (e.g. `"us-east-1a"`) matching
 	// `[peers].zone`. Peer WAL prefers a backup peer in a distinct zone when available.
 	Zone          string `protobuf:"bytes,3,opt,name=zone,proto3" json:"zone,omitempty"`
@@ -6509,8 +6537,8 @@ func (x *PeerEndpoint) GetAddress() string {
 }
 
 func (x *PeerEndpoint) GetSite() string {
-	if x != nil {
-		return x.Site
+	if x != nil && x.Site != nil {
+		return *x.Site
 	}
 	return ""
 }
@@ -6526,8 +6554,8 @@ func (x *PeerEndpoint) GetZone() string {
 type SetScopedPeersRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Topology-aware peer endpoints (`address` + `site`). The daemon keeps only entries whose `site`
-	// matches its own `[peers].site` (or `""` if unset) and applies them locally. An empty list
-	// clears all remote peers on this daemon.
+	// matches its own `[peers].site` (or `""` if unset), or is absent, and applies them locally. An
+	// empty list clears all remote peers on this daemon.
 	Peers         []*PeerEndpoint `protobuf:"bytes,1,rep,name=peers,proto3" json:"peers,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -9744,15 +9772,17 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x1dWaitEphemeralHandOverResponse\x12\x1c\n" +
 	"\tmigration\x18\x01 \x01(\x04R\tmigration\x12\x16\n" +
 	"\x06tenant\x18\x02 \x01(\x04R\x06tenant\x12\x12\n" +
-	"\x04cell\x18\x03 \x01(\x04R\x04cell\";\n" +
+	"\x04cell\x18\x03 \x01(\x04R\x04cell\"T\n" +
 	"\x17DecommissionHostRequest\x12 \n" +
-	"\vincarnation\x18\x01 \x01(\x04R\vincarnation\"\x1a\n" +
+	"\vincarnation\x18\x01 \x01(\x04R\vincarnation\x12\x17\n" +
+	"\anone_ok\x18\x02 \x01(\bR\x06noneOk\"\x1a\n" +
 	"\x18DecommissionHostResponse\"\x1b\n" +
 	"\x19ListEphemeralHostsRequest\"V\n" +
 	"\x1aListEphemeralHostsResponse\x128\n" +
-	"\x05hosts\x18\x01 \x03(\v2\".cladefs.cladefsd.v1.EphemeralHostR\x05hosts\"Y\n" +
+	"\x05hosts\x18\x01 \x03(\v2\".cladefs.cladefsd.v1.EphemeralHostR\x05hosts\"o\n" +
 	"\rEphemeralHost\x12 \n" +
-	"\vincarnation\x18\x01 \x01(\x04R\vincarnation\x12&\n" +
+	"\vincarnation\x18\x01 \x01(\x04R\vincarnation\x12\x14\n" +
+	"\x05cells\x18\x02 \x01(\x04R\x05cells\x12&\n" +
 	"\x0edecommissioned\x18\x03 \x01(\bR\x0edecommissioned\"\xf8\x02\n" +
 	"\x11CreateCellRequest\x12\x1a\n" +
 	"\bcapacity\x18\x02 \x01(\x04R\bcapacity\x12\x19\n" +
@@ -10073,11 +10103,12 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x14SetDiskWeightRequest\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x16\n" +
 	"\x06weight\x18\x02 \x01(\x04R\x06weight\"\x17\n" +
-	"\x15SetDiskWeightResponse\"P\n" +
+	"\x15SetDiskWeightResponse\"^\n" +
 	"\fPeerEndpoint\x12\x18\n" +
-	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x12\n" +
-	"\x04site\x18\x02 \x01(\tR\x04site\x12\x12\n" +
-	"\x04zone\x18\x03 \x01(\tR\x04zone\"P\n" +
+	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x17\n" +
+	"\x04site\x18\x02 \x01(\tH\x00R\x04site\x88\x01\x01\x12\x12\n" +
+	"\x04zone\x18\x03 \x01(\tR\x04zoneB\a\n" +
+	"\x05_site\"P\n" +
 	"\x15SetScopedPeersRequest\x127\n" +
 	"\x05peers\x18\x01 \x03(\v2!.cladefs.cladefsd.v1.PeerEndpointR\x05peers\"\x12\n" +
 	"\x10SetPeersResponse\">\n" +
@@ -10746,6 +10777,7 @@ func file_cladefs_cladefsd_v1_cladefsd_proto_init() {
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[86].OneofWrappers = []any{}
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[88].OneofWrappers = []any{}
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[90].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[94].OneofWrappers = []any{}
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[97].OneofWrappers = []any{}
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[98].OneofWrappers = []any{}
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[116].OneofWrappers = []any{}

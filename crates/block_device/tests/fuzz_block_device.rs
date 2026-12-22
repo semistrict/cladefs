@@ -4,11 +4,13 @@
 
 //! Tier 2 persistent on-disk format fuzzer and Tier 3A stateful reference-model fuzzer for
 //! `block_device`:
-//! - Root, radix-tree node, extent owners list, and dying-list decoding.
+//! - Root, radix-tree node, extent owners list, and dying-list decoding, seeded
+//!   from `formats/block-device`.
 //! - Stateful write/read/discard/zero/resize/stage/abort_staged/flush/crash+reopen sequences
 //!   (both unmapped and mapped with `CopyingWindow`) verified byte-for-byte against an exact
 //!   in-memory byte vector model.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use block_device::testing::CopyingWindow;
@@ -115,12 +117,9 @@ fn pad_to_block(bytes: &[u8], block_size: usize) -> Vec<u8> {
 fn fuzz_block_device_formats() {
     let cfg = FuzzConfig::new("block_device_formats")
         .max_len(16 * 1024)
+        .seed_dir(PathBuf::from("formats").join("block-device"))
         .seeds(build_format_seeds())
-        .dictionary([
-            ROOT_MAGIC.to_vec(),
-            NODE_MAGIC.to_vec(),
-            VERSION.to_le_bytes().to_vec(),
-        ]);
+        .dictionary([ROOT_MAGIC.to_vec(), NODE_MAGIC.to_vec(), VERSION.to_le_bytes().to_vec()]);
 
     let opts = Options { max_extent_blocks: 16 };
     let stats = fuzz_engine::run_with_fixup(
@@ -196,7 +195,10 @@ fn fuzz_block_device_formats() {
         repair_block_device_headers,
     );
 
-    assert!(stats.seeds_loaded >= 3, "a root, a journal's extent and a node's at least");
+    assert!(
+        stats.seeds_loaded >= 8,
+        "the corpus's five, and a root, a journal's extent and a node's"
+    );
     assert!(stats.executions > 0);
 }
 

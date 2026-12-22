@@ -491,6 +491,12 @@ mod tests {
         fn stopping(&self) -> impl Future<Output = ()> + Send {
             self.inner.stopping()
         }
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+        fn ratchet_shared(&self) -> std::sync::Arc<formats::Ratchet> {
+            self.inner.ratchet_shared()
+        }
     }
 
     async fn commit_seg<B: Bucket + 'static>(

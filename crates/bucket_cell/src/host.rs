@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 pub struct Host {
     pub(crate) disks: Disks,
     parts: Arc<PartMemory>,
+    ratchet: Arc<formats::Ratchet>,
 }
 
 impl Host {
@@ -24,6 +25,7 @@ impl Host {
         Arc::new(Self {
             disks: Disks::new(),
             parts: PartMemory::new(RECENT),
+            ratchet: Arc::new(formats::Ratchet::unread()),
         })
     }
 
@@ -38,5 +40,10 @@ impl Host {
     /// This host's unified recent/unpacked part cache (`PartMemory`).
     pub fn parts(&self) -> &Arc<PartMemory> {
         &self.parts
+    }
+
+    /// Its home bucket's ratchet (doc-28): loaded at boot, and raised as the bucket is.
+    pub fn ratchet(&self) -> &Arc<formats::Ratchet> {
+        &self.ratchet
     }
 }

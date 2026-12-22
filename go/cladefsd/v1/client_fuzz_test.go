@@ -230,7 +230,7 @@ func FuzzCladefsdProtoWire(f *testing.F) {
 	f.Add(uint8(6), mustMarshal(&GrantRequest{Tenant: 42}))
 	f.Add(uint8(7), mustMarshal(&SetScopedPeersRequest{
 		Peers: []*PeerEndpoint{
-			{Address: "10.0.0.1:7001", Site: "site-a"},
+			{Address: "10.0.0.1:7001", Site: proto.String("site-a")},
 			{Address: "10.0.0.2:7001"},
 		},
 	}))

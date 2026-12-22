@@ -88,19 +88,21 @@ const CONNECTIONS_MOST: usize = 1024;
 #[cfg(not(madsim))]
 const PEER_NAME: &str = "cladefs-peer";
 
-/// cladefs: the format versions advertised by this build.
-pub(crate) fn formats() -> proto::Formats {
+/// cladefs: the format versions `host` writes, its home bucket's storage version saying which of
+/// the bucket layout's (doc-28).
+pub(crate) fn formats_on(host: &cladefs_core::Host) -> Result<proto::Formats, formats::GateError> {
+    let storage = host.bucket_host().ratchet().storage();
     let mut versions = proto::Formats {
-        cell_directory: local_cell::FORMAT.version,
-        cell_records: cladefs_core::cell_dir::FORMAT.version,
-        extent_frame: extent_frame::FORMAT.version,
-        bucket_layout: bucket_cell::layout::FORMAT.version,
+        cell_directory: local_cell::FORMAT.current,
+        cell_records: cladefs_core::cell_dir::FORMAT.current,
+        extent_frame: extent_frame::FORMAT.current,
+        bucket_layout: bucket_cell::layout::format_for_storage(storage)?,
     };
     // A test's daemon of another build's cell directories: `peers::formats=return(15)`.
     if let Some(cell) = cell_directory_override() {
         versions.cell_directory = cell;
     }
-    versions
+    Ok(versions)
 }
 
 /// cladefs: a test failpoint (`peers::formats=return(N)`) overriding this host's cell directory
@@ -113,7 +115,7 @@ fn cell_directory_override() -> Option<u32> {
     None
 }
 
-/// cladefs: the format versions this peer receiver reads (exact equality).
+/// cladefs: the format families' versions a peer receiver reads.
 #[derive(Clone, Copy, Debug)]
 struct SupportedFormats {
     cell_directory: formats::Format,
@@ -125,7 +127,10 @@ struct SupportedFormats {
 impl SupportedFormats {
     fn current() -> Self {
         let cell_directory = match cell_directory_override() {
-            Some(version) => formats::Format { name: local_cell::FORMAT.name, version },
+            // A literal, not `Format::new`, whose arguments `scripts/format-freeze.py` reads.
+            Some(version) => {
+                formats::Format { name: local_cell::FORMAT.name, oldest: version, current: version }
+            }
             None => local_cell::FORMAT,
         };
         Self {
@@ -137,7 +142,7 @@ impl SupportedFormats {
     }
 
     /// Checks a live migration's prepare versions: `cell_directory`, `cell_records`,
-    /// `extent_frame`, and `bucket_layout` must each equal this build's version.
+    /// `extent_frame`, and `bucket_layout` must each be one this build reads.
     fn check_migration(
         &self,
         migration: u64,
@@ -161,8 +166,8 @@ impl SupportedFormats {
     }
 }
 
-/// cladefs: whether `theirs`, a live migration prepare's format versions, equal what this host
-/// reads (`FAILED_PRECONDITION` if absent or unequal).
+/// cladefs: whether `theirs`, a live migration prepare's format versions, are ones this host
+/// reads (`FAILED_PRECONDITION` if absent, or not).
 pub(crate) fn check_migration_formats(
     migration: u64,
     theirs: Option<proto::Formats>,
@@ -413,8 +418,8 @@ pub(super) enum ApplyGeneration {
 }
 
 /// Validates and filters a `SetScopedPeers` request into the local daemon's same-site peer
-/// `(address, optional_zone)` pairs (`EINVAL` on any invalid address or site label, `ENOTSUP` if
-/// peering is disabled).
+/// `(address, optional_zone)` pairs, an endpoint without a site being of the daemon's (`EINVAL` on
+/// any invalid address or site label, `ENOTSUP` if peering is disabled).
 pub(super) fn resolve_scoped_peers(
     daemon: &Daemon,
     peers: Vec<crate::control::proto::PeerEndpoint>,
@@ -428,11 +433,12 @@ pub(super) fn resolve_scoped_peers(
             log::warn!("cladefsd: SetScopedPeers: {err}");
             return Err(cladefs_core::Errno::EINVAL);
         }
-        if let Err(err) = check_site(&endpoint.site) {
+        let site = endpoint.site.as_deref().unwrap_or(my_site);
+        if let Err(err) = check_site(site) {
             log::warn!("cladefsd: SetScopedPeers: {err}");
             return Err(cladefs_core::Errno::EINVAL);
         }
-        if endpoint.site == my_site {
+        if site == my_site {
             let zone = (!endpoint.zone.is_empty()).then_some(endpoint.zone);
             filtered.push((endpoint.address, zone));
         }

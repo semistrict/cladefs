@@ -7,7 +7,7 @@
 //! which a restore checks ([`check_version`]).
 //!
 //! Because a VMM's snapshot format (Firecracker's `bitcode`) is not self-describing, [`State`]
-//! serializes in serde as the 2-tuple `(FORMAT.version, fields)`, so that `bitcode` keeps full
+//! serializes in serde as the 2-tuple `(FORMAT.current, fields)`, so that `bitcode` keeps full
 //! columnar packing of the fields while [`Deserialize`] reads the leading `u32` version and calls
 //! [`FORMAT`]'s check before decoding any of them, refusing another version by name rather than
 //! failing with a raw bitcode schema error.
@@ -29,8 +29,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::{CacheType, Config};
 
-/// The format of an extent-store device's saved state in a VM snapshot.
-pub const FORMAT: formats::Format = formats::Format::new("snapshot extent state", 3);
+/// The family of an extent-store device's saved state in a VM snapshot, frozen (doc-28).
+pub const FORMAT: formats::Format = formats::Format::new("snapshot extent state", 3, 3);
 
 /// Maximum encoded device state accepted from a snapshot (64 MiB): bounds allocations from hostile
 /// or corrupted snapshot bytes before bincode allocates `Vec<MappingState>` (AGENTS.md, Trust
@@ -41,7 +41,7 @@ pub const MAX_STATE_BYTES: u64 = 64 << 20;
 /// its protocol version. Serializes as a version-prefixed byte payload ([`State::encode`],
 /// [`State::decode`]): its derived impls are of the fields alone, which its own put behind the
 /// version.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 #[serde(remote = "Self")]
 pub struct State {
     /// Its configuration: its cell's path is the one a restore opens, unless the snapshot's
@@ -60,7 +60,7 @@ pub struct State {
 }
 
 /// A device's configuration ([`Config`]), as a snapshot holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 pub struct ConfigState {
     pub id: String,
     pub tag: String,
@@ -121,7 +121,7 @@ impl From<&ConfigState> for Config {
 }
 
 /// A mapping of the window ([`cladefs::WindowMapping`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 pub struct MappingState {
     pub window_offset: u64,
     pub len: u64,
@@ -129,7 +129,7 @@ pub struct MappingState {
 }
 
 /// What a mapping of the window maps ([`cladefs::MappingContents`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 pub enum MappingContentsState {
     Extent { cell: u64, sequence: u64, offset: u64 },
     Zeros,
@@ -242,12 +242,12 @@ impl<'de> Deserialize<'de> for Fields<State> {
 }
 
 impl Serialize for State {
-    /// Serializes as `(FORMAT.version, fields)` so that `bitcode` keeps columnar field packing and
+    /// Serializes as `(FORMAT.current, fields)` so that `bitcode` keeps columnar field packing and
     /// never blows Firecracker's 10 MB `Snapshot::load` limit (hotbed review 90 finding 324).
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple as _;
         let mut tuple = serializer.serialize_tuple(2)?;
-        tuple.serialize_element(&FORMAT.version)?;
+        tuple.serialize_element(&FORMAT.current)?;
         tuple.serialize_element(&Fields(self))?;
         tuple.end()
     }
@@ -356,6 +356,8 @@ pub enum SnapshotError {
 
 #[cfg(test)]
 mod tests {
+    use formats::TypeFingerprint;
+
     use super::*;
 
     fn sample_state() -> State {
@@ -394,10 +396,69 @@ mod tests {
         }
     }
 
+    fn minimal_state() -> State {
+        State {
+            config: ConfigState {
+                id: "root".into(),
+                tag: "data".into(),
+                path_on_host: "/var/lib/cladefs/cell".into(),
+                capacity: 16 << 20,
+                dax_window_size: None,
+                dax_private_max_bytes: None,
+                cladefsd_socket: "/run/cladefsd.sock".into(),
+                cache_type: CacheType::Writeback,
+                stream: None,
+                disk: false,
+            },
+            window_addr: None,
+            target: cladefs::CellSnapshot::Version(cladefs::CellVersion {
+                tenant: 0,
+                cell: 1,
+                version: 0,
+            }),
+            mappings: Vec::new(),
+            frozen: false,
+        }
+    }
+
     fn ephemeral_state() -> State {
         State {
             target: cladefs::CellSnapshot::LocalEphemeral { tenant: 2, cell: 88, committed: 42 },
             ..sample_state()
+        }
+    }
+
+    #[test]
+    fn every_frozen_version_is_read() {
+        formats::golden::check::<SnapshotState>(env!("CARGO_MANIFEST_DIR"));
+    }
+
+    struct SnapshotState;
+
+    impl formats::golden::Family for SnapshotState {
+        const FORMAT: formats::Format = FORMAT;
+
+        fn write() -> Vec<(&'static str, Vec<u8>)> {
+            vec![
+                ("state", sample_state().encode()),
+                ("state-minimal", minimal_state().encode()),
+                ("state-ephemeral", ephemeral_state().encode()),
+            ]
+        }
+
+        /// The state's fields as JSON, which leaves out those never in a snapshot.
+        fn written(version: u32, _: &str, bytes: &[u8]) -> Result<String, String> {
+            assert_eq!(version, FORMAT.current);
+            let state = State::decode(bytes).map_err(|err| err.to_string())?;
+            serde_json::to_string_pretty(&Fields(&state)).map_err(|err| err.to_string())
+        }
+
+        fn read(_: &str, bytes: &[u8]) -> Result<(), String> {
+            State::decode(bytes).map(drop).map_err(|err| err.to_string())
+        }
+
+        fn fingerprint(version: u32) -> Option<String> {
+            (version == FORMAT.current).then(|| format!("{}\n", State::fingerprint()))
         }
     }
 
@@ -654,10 +715,10 @@ mod tests {
                 bad_version in prop_oneof![
                     Just(0u32),
                     Just(1),
-                    Just(FORMAT.version - 1),
-                    Just(FORMAT.version + 1),
+                    Just(FORMAT.current - 1),
+                    Just(FORMAT.current + 1),
                     Just(u32::MAX),
-                    (FORMAT.version + 1)..=u32::MAX,
+                    (FORMAT.current + 1)..=u32::MAX,
                 ],
                 raw_payload in prop::collection::vec(any::<u8>(), 0..64),
                 trunc_ratio in 0.0f64..1.0,

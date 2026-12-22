@@ -68,7 +68,7 @@ pub struct WalPeer {
 ### 1. Steady State (`Fsync::Wal` Fast Path)
 
 1. On `Take` (or first durable commit), writer `W` picks a healthy, non-draining peer `B1` from
-   `SetPeers` (preferring a distinct `zone` / failure domain when configured), opens a bidirectional
+   `SetScopedPeers` (preferring a distinct `zone` / failure domain when configured), opens a bidirectional
    mTLS gRPC stream (`PeerWalOpen`), and CASes `<C>head.wal_peer = Some((E, B1, I1))` **before**
    acknowledging any commit relying on `B1` (`cas_before_ack`). On `PeerWalOpen(cell, E)`, `B1`
    refuses if `E < promised_epoch[cell]` or an un-dropped replica of another epoch already exists

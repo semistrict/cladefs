@@ -12,7 +12,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-const FORMAT: formats::Format = formats::Format::new("wal loss", 2);
+const FORMAT: formats::Format = formats::Format::new("wal loss", 2, 2);
 const MAX_REASON: usize = 512;
 const MAX_BYTES: usize = 64 << 10;
 
@@ -27,6 +27,9 @@ struct Declaration {
     volume: String,
     at: u64,
     reason: String,
+    /// Fields of a newer build's, kept.
+    #[serde(flatten)]
+    unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 fn encode(id: [u8; 16], at: u64, reason: &str) -> Result<Vec<u8>, Error> {
@@ -39,10 +42,11 @@ fn encode(id: [u8; 16], at: u64, reason: &str) -> Result<Vec<u8>, Error> {
         ));
     }
     let decl = Declaration {
-        format: FORMAT.version,
+        format: FORMAT.current,
         volume: layout::format_wal_uuid(id),
         at,
         reason: reason.to_owned(),
+        unknown: serde_json::Map::new(),
     };
     let mut bytes = serde_json::to_vec_pretty(&decl)
         .map_err(|e| Error::Corrupt(format!("encoding WAL loss declaration: {e}")))?;
@@ -71,6 +75,7 @@ fn decode(id: [u8; 16], bytes: &[u8]) -> Result<Declaration, Error> {
 
 /// The first declaration wins, including its timestamp and reason.
 pub async fn declare(root: &impl Bucket, id: [u8; 16], reason: &str) -> Result<(), Error> {
+    crate::gates::check_writable_or_reread(root).await?;
     let bytes = bytes::Bytes::from(encode(id, root.now(), reason)?);
     let name = path(id);
     let mut failures = 0;
@@ -109,6 +114,41 @@ pub(crate) async fn declared(root: &impl Bucket, id: [u8; 16]) -> Result<bool, E
 mod tests {
     use super::*;
     const ID: [u8; 16] = [1, 2, 3, 4, 5, 6, 0x70, 8, 0x80, 10, 11, 12, 13, 14, 15, 16];
+
+    struct Loss;
+
+    impl formats::golden::Family for Loss {
+        const FORMAT: formats::Format = FORMAT;
+
+        fn write() -> Vec<(&'static str, Vec<u8>)> {
+            vec![("lost", encode(ID, 123, "volume destroyed").unwrap())]
+        }
+
+        fn written(version: u32, _: &str, bytes: &[u8]) -> Result<String, String> {
+            assert_eq!(version, FORMAT.current);
+            decode(ID, bytes).map(|loss| format!("{loss:#?}")).map_err(|err| err.to_string())
+        }
+
+        fn read(_: &str, bytes: &[u8]) -> Result<(), String> {
+            decode(ID, bytes).map(drop).map_err(|err| err.to_string())
+        }
+    }
+
+    #[test]
+    fn every_frozen_version_is_read() {
+        formats::golden::check::<Loss>(env!("CARGO_MANIFEST_DIR"));
+    }
+
+    #[test]
+    fn a_newer_builds_fields_are_read_past_and_kept() {
+        let volume = layout::format_wal_uuid(ID);
+        let newer = format!(
+            r#"{{"format":2,"volume":"{volume}","at":123,"reason":"destroyed","operator":"ops"}}"#
+        );
+        let loss = decode(ID, newer.as_bytes()).unwrap();
+        assert_eq!((loss.at, loss.reason.as_str()), (123, "destroyed"));
+        assert_eq!(loss.unknown["operator"], "ops");
+    }
 
     #[test]
     fn only_an_intact_declaration_for_this_volume_authorizes_loss() {

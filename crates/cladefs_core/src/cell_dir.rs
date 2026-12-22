@@ -11,8 +11,9 @@
 //! fails with `EIO`, logged, rather than going on as if there were none, as a public base opening
 //! private would (TASK-160.10).
 //!
-//! cladefs: the records are a format family of their own ([`FORMAT`]): each record says its
-//! version, its first line [`HEADER`] and the version; the migration marker its `version` field
+//! cladefs: the records are a family of formats of their own, frozen ([`FORMAT`], doc-28): every
+//! later build reads every version from its oldest on. Each record says its version, its first
+//! line [`HEADER`] and the version; the migration marker its `version` field
 //! (`cladefsd::migration`); a public mark is a name alone.
 
 use crate::error::{Errno, Result};
@@ -32,14 +33,14 @@ const ANCESTRY: &str = "ancestry";
 const PUBLIC: &str = "public-";
 
 /// cladefs's records in a cell directory, beside the cell's own (`local_cell::FORMAT`).
-pub const FORMAT: formats::Format = formats::Format::new("cell records", 1);
+pub const FORMAT: formats::Format = formats::Format::new("cell records", 1, 1);
 
 /// What a record of lines starts with, its version after it.
 const HEADER: &str = "cladefs cell records ";
 
 /// The first line of a record of lines this build writes.
 fn header() -> String {
-    format!("{HEADER}{}\n", FORMAT.version)
+    format!("{HEADER}{}\n", FORMAT.current)
 }
 
 /// The version `line`, a record's first, says, if this build reads it.
@@ -315,7 +316,7 @@ impl Marker {
     /// Its file's bytes.
     pub fn bytes(&self) -> Vec<u8> {
         let Marker { migration, ref peer, incarnation, token } = *self;
-        let version = FORMAT.version;
+        let version = FORMAT.current;
         let file = MarkerFile { version, migration, peer: peer.clone(), incarnation, token };
         serde_json::to_vec(&file).expect("a marker serializes")
     }
@@ -435,19 +436,57 @@ mod tests {
     }
 
     #[test]
-    fn marker_round_trips_and_refuses_other_versions() {
-        let marker = Marker {
-            migration: 0x51,
-            peer: "10.0.0.7:7777".to_owned(),
-            incarnation: 0xfedc_ba98,
-            token: u64::MAX,
-        };
-        let read = Marker::read(&marker.bytes()).unwrap();
-        assert_eq!(
-            (read.migration, read.peer, read.incarnation, read.token),
-            (marker.migration, marker.peer, marker.incarnation, marker.token)
-        );
-        for version in [0, FORMAT.version + 1] {
+    fn every_frozen_version_is_read() {
+        formats::golden::check::<Records>(env!("CARGO_MANIFEST_DIR"));
+    }
+
+    /// cladefs's records in a cell directory: what a cell was forked from, and a migration's
+    /// marker (`cladefsd::migration`).
+    struct Records;
+
+    impl formats::golden::Family for Records {
+        const FORMAT: formats::Format = FORMAT;
+
+        fn write() -> Vec<(&'static str, Vec<u8>)> {
+            let ancestry = [(4, "/cells/parent".into()), (3, "/cells/grandparent".into())];
+            let marker = Marker {
+                migration: 0x51,
+                peer: "10.0.0.7:7777".to_owned(),
+                incarnation: 0xfedc_ba98,
+                token: u64::MAX,
+            };
+            vec![("ancestry", ancestry_text(&ancestry).into_bytes()), ("migrating", marker.bytes())]
+        }
+
+        fn written(version: u32, case: &str, bytes: &[u8]) -> std::result::Result<String, String> {
+            // Version 1's readers are this build's.
+            if version != 1 {
+                return Err(format!("no reader of version {version}"));
+            }
+            Self::read_as(case, bytes)
+        }
+
+        fn read(case: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+            Self::read_as(case, bytes).map(drop)
+        }
+    }
+
+    impl Records {
+        fn read_as(case: &str, bytes: &[u8]) -> std::result::Result<String, String> {
+            let text = || std::str::from_utf8(bytes).map_err(|err| err.to_string());
+            match case {
+                "ancestry" => parse_lines(text()?, ancestry_line).map(|r| format!("{r:#?}")),
+                "migrating" => Marker::read(bytes)
+                    .map(|marker| format!("{marker:#?}"))
+                    .map_err(|err| format!("{err:#}")),
+                _ => Err(format!("no record {case}")),
+            }
+        }
+    }
+
+    #[test]
+    fn marker_refuses_other_versions() {
+        for version in [0, FORMAT.current + 1] {
             let other = format!(
                 r#"{{"version":{version},"migration":1,"peer":"10.0.0.7:7777","incarnation":1,"token":1}}"#
             );

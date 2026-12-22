@@ -57,9 +57,14 @@ pub(crate) async fn place(
     .await??;
     if meta.version.is_none() {
         let bucket = match meta.bucket.as_deref() {
-            Some(url) => cladefs_core::host_cell::bucket_on(&daemon.host, url).map_err(|err| {
-                error_of(format_args!("placing {}", path.display()), cladefs_core::Error::new(err))
-            })?,
+            Some(url) => cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url)
+                .await
+                .map_err(|err| {
+                    error_of(
+                        format_args!("placing {}", path.display()),
+                        cladefs_core::Error::new(err),
+                    )
+                })?,
             // Always resolve the daemon's default bucket for implicit-bucket cells (propagating
             // misconfiguration errors rather than silently skipping bucket fencing; review 862
             // finding 5063).

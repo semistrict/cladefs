@@ -332,6 +332,8 @@ impl<D: Dir> LocalCell<D> {
         if !self.local_punch_enabled {
             return Ok(0);
         }
+        let storage =
+            crate::layout::storage_for(|| self.dir.host(), self.bucket_ratchet.as_deref());
         crate::upload::blocking(|| -> Result<u64, Error> {
             let local_durable = self.durability.with(Mutex::lock).local();
             // Step 0: Retry any previously deferred/failed punch ranges outside `self.state()`.
@@ -634,7 +636,7 @@ impl<D: Dir> LocalCell<D> {
                     punched_through_commit: merged_through,
                     punched_extents: merged_extents,
                 }
-                .encode()?;
+                .encode_for_storage(storage)?;
                 if encoded.len() > crate::layout::MAX_LOCAL_PUNCH_BYTES {
                     return Ok(punched_bytes);
                 }

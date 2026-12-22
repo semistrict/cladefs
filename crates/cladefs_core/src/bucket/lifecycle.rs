@@ -446,7 +446,7 @@ impl Made {
         let dir = tempfile::tempdir().unwrap();
         // The host the base is made on, and its version: another's than the one measured.
         let elsewhere = Arc::new(ObjectBucket::new(objects.clone(), ""));
-        bucket_cell::metadata::ensure_formatted(&*elsewhere).await.unwrap();
+        bucket_cell::gates::ensure_formatted(&*elsewhere).await.unwrap();
         let capacity = (8 * extents * BLOCK as u64).max(1 << 30);
         let made = dir.path().join("made");
         // Test harness scratch directories outside the simulation.

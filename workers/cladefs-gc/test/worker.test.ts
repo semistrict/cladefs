@@ -193,8 +193,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		);
 		// Seed a stray segment under cell 0/1 (no head -> dead cell, stray object is garbage).
 		// cladefs keys use 13-char zero-padded base32 IDs (`Padded`) under per-epoch paths.
-		const cellKey =
-			"tenants/0000000000000/cells/0000000000001/e/0000000000001/seg/0000000000000";
+		const cellKey = "tenants/0000000000000/cells/0000000000001/e/0000000000001/seg/0000000000000";
 		await env.BUCKET.put(cellKey, new Uint8Array([1, 2, 3, 4]));
 
 		// /cells discovers 0/1 via delimiter listing.
@@ -262,8 +261,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		// Seed cell 0/3 with an older-format head (layout 44 LE) and a stray segment:
 		// collection must count it `unread` and never delete any of its objects.
 		const oldHeadKey = "tenants/0000000000000/cells/0000000000003/head";
-		const oldSegKey =
-			"tenants/0000000000000/cells/0000000000003/e/0000000000001/seg/0000000000000";
+		const oldSegKey = "tenants/0000000000000/cells/0000000000003/e/0000000000001/seg/0000000000000";
 		await env.BUCKET.put(oldHeadKey, new Uint8Array([44, 0, 0, 0, 1, 2, 3, 4]));
 		await env.BUCKET.put(oldSegKey, new Uint8Array([5, 6, 7, 8]));
 

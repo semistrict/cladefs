@@ -51,10 +51,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A single bucket's objects under a prefix.
 ///
 /// [`Clone`] and [`ObjectBucket::for_host`] share backend, counters, decoded checkpoint cache,
-/// and object-ID allocator within one host while allowing distinct drain [`Stopping`]
+/// object-ID allocator, and ratchet within one host while allowing distinct drain [`Stopping`]
 /// signals ([`ObjectBucket::with_stopping`]). Distinct simulated hosts sharing one underlying
 /// store must use [`ObjectBucket::isolated_for_host`] so per-host client state (`Turns` backoff
-/// windows, failure counters, rate-limit cooldowns, decoded cache, object-ID allocator) never leaks across hosts (board 19236).
+/// windows, failure counters, rate-limit cooldowns, decoded cache, object-ID allocator, and
+/// ratchet) never leaks across hosts (board 19236).
 #[derive(Clone)]
 pub struct ObjectBucket {
     inner: Arc<Inner>,
@@ -83,6 +84,8 @@ struct Inner {
     rewrites: Rewrites,
     /// cladefs: its backend's clock, as it dates objects ([`Bucket::now`], board 8467).
     clock: Clock,
+    /// cladefs: active storage-version ratchet shared with the owning host (doc-28).
+    ratchet: Arc<formats::Ratchet>,
     /// cladefs: whether it lists as S3 Express One Zone's and GCS Rapid's directory buckets do
     /// (doc-33, Keys; [`ObjectBucket::as_directory`]): tests' alone.
     directory: bool,
@@ -292,6 +295,20 @@ fn scrambled(key: &str) -> u64 {
     })
 }
 
+/// cladefs: the ratchet a bucket made here holds until given its host's
+/// ([`ObjectBucket::with_ratchet`]): that of one not read yet; in this crate's own tests, the storage
+/// version `CLADEFS_TEST_STORAGE` names, if set, so that they run over every one written (doc-33,
+/// board 16342).
+pub(crate) fn default_ratchet() -> formats::Ratchet {
+    #[cfg(test)]
+    if let Some(storage) = std::env::var_os("CLADEFS_TEST_STORAGE") {
+        let storage = storage.to_str().and_then(|storage| storage.parse().ok());
+        let storage = storage.expect("CLADEFS_TEST_STORAGE: a storage version");
+        return formats::Ratchet::at(storage);
+    }
+    formats::Ratchet::unread()
+}
+
 impl ObjectBucket {
     /// The objects of `backend` under `prefix`, a path of segments separated by `/`, or empty.
     /// cladefs: it lists a level of keys whole, as files and memory do, cutting pages out of it;
@@ -325,11 +342,20 @@ impl ObjectBucket {
                 objectids,
                 rewrites,
                 clock: Clock::Host,
+                ratchet: Arc::new(default_ratchet()),
                 directory: false,
                 file_create: FileCreate::Standard,
             }),
             stopping: Stopping::default(),
         }
+    }
+
+    /// Attaches a shared host [`formats::Ratchet`] to this bucket (doc-28).
+    pub fn with_ratchet(mut self, ratchet: Arc<formats::Ratchet>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("ObjectBucket::with_ratchet called on shared handle")
+            .ratchet = ratchet;
+        self
     }
 
     /// Attaches a host drain [`Stopping`] signal to this handle ([`Bucket::stopping`], board
@@ -349,7 +375,7 @@ impl ObjectBucket {
     /// `directory`, `file_create`, and rate-limit cooldown duration) with fresh per-host client
     /// state: independent `Counts` (`Turns` write-failure throttle and failure stats),
     /// conditional-write probe state, decoded checkpoint cache, object-ID allocator, reactive
-    /// rewrite cooldown map, and `stopping` signal (board 19236).
+    /// rewrite cooldown map, `ratchet`, and `stopping` signal (board 19236).
     ///
     /// `clock` is intentionally shared with the underlying `backend` (`Clock::Served` is updated
     /// in-place by `Gcs`/HTTP responses on that shared backend handle).
@@ -357,7 +383,7 @@ impl ObjectBucket {
     /// Simulated multi-host worlds (`madsim`) must use this when handing a shared in-memory or
     /// simulated-GCS store to distinct hosts so one host's network partition or failures cannot
     /// throttle or mutate another host's bucket client.
-    pub fn isolated_for_host(&self, stopping: Stopping) -> Self {
+    pub fn isolated_for_host(&self, ratchet: Arc<formats::Ratchet>, stopping: Stopping) -> Self {
         Self {
             inner: Arc::new(Inner {
                 backend: Arc::clone(&self.inner.backend),
@@ -373,6 +399,7 @@ impl ObjectBucket {
                     ..Rewrites::default()
                 },
                 clock: self.inner.clock.clone(),
+                ratchet,
                 directory: self.inner.directory,
                 file_create: self.inner.file_create.clone(),
             }),
@@ -1242,6 +1269,14 @@ impl Bucket for ObjectBucket {
     fn stopping(&self) -> impl Future<Output = ()> + Send {
         self.stopping.stopped()
     }
+
+    fn ratchet(&self) -> &formats::Ratchet {
+        &self.inner.ratchet
+    }
+
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+        Arc::clone(&self.inner.ratchet)
+    }
 }
 
 /// How long a request that failed `failures` times in a row waits before it goes again: from 50 ms,
@@ -1267,7 +1302,7 @@ pub(crate) mod tests {
             .add_segment(
                 SegmentBuilder::from(commit)
                     .close(&mut writer.chain())
-                    .frame(writer.keys().encrypting()),
+                    .frame_as(writer.keys().encrypting(), writer.framing()),
             )
             .unwrap()
     }
@@ -1288,7 +1323,9 @@ pub(crate) mod tests {
         first.upload(segment).await.unwrap();
         assert_eq!(first.acknowledge().await, Ok(Some(segment)));
         let forking = SegmentBuilder::default().close(&mut first.chain());
-        let fork = first.add_segment(forking.frame(first.keys().encrypting())).unwrap();
+        let fork = first
+            .add_segment(forking.frame_as(first.keys().encrypting(), first.framing()))
+            .unwrap();
         first.upload(fork).await.unwrap();
         first.acknowledge().await.unwrap();
         let origin = Origin { parent: test_cell(root), at: fork, epoch: first.epoch() };
@@ -1478,7 +1515,7 @@ pub(crate) mod tests {
         runtime.block_on(async {
             let bucket = Arc::new(ObjectBucket::from_url(url).unwrap());
             // Formatted, so that `cladefs-gc` takes it once objects are written under it.
-            crate::metadata::ensure_formatted(&*bucket).await.unwrap();
+            crate::gates::ensure_formatted(&*bucket).await.unwrap();
             probe(&*bucket, std::process::id().into()).await.unwrap();
             // Each run its own cells, and objects: of IDs no allocator gives, so that a collector
             // over the bucket finds them its own, not a bucket's of another number that it can't

@@ -9,7 +9,17 @@ use super::*;
 /// cladefs: a version of a cell, as a VM snapshot holds it and its restores fork it
 /// (`CellClient::make_version`, `DaemonConnection::open_forked`): the cell's tenant, its
 /// ID and the version's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    formats::TypeFingerprint,
+)]
 pub struct CellVersion {
     /// The cell's tenant.
     pub tenant: u64,
@@ -22,7 +32,16 @@ pub struct CellVersion {
 /// cladefs: what a VM snapshot records for one extent device (`CellClient::snapshot_cell`):
 /// either a bucket-backed version (restored by forking on any host), or a host-local ephemeral
 /// cell quiesced at its latest commit (restored in place on the same host).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    formats::TypeFingerprint,
+)]
 pub enum CellSnapshot {
     /// A bucket-backed version of a cell, forked on restore.
     Version(CellVersion),

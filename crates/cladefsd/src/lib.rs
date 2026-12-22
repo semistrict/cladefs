@@ -148,6 +148,7 @@ pub mod external;
 // cladefs: every disk cell as a file of a FUSE mount (board 16153), outside the simulation.
 #[cfg(not(madsim))]
 mod fuse;
+mod gates;
 pub mod governor;
 mod grpc;
 /// cladefs: a simulated guest's connection, under madsim (doc-24, TASK-685.6).

@@ -120,7 +120,8 @@
 use base32_id::Short;
 use bucket_cell::bucket::{Bucket, Meta};
 use bucket_cell::collector::{Collector, DryRun, Report};
-use bucket_cell::gc_metrics::{self, Shared, SweepReport};
+use bucket_cell::gates;
+use bucket_cell::gc_metrics::{self, BucketGates, Shared, SweepReport};
 use bucket_cell::layout;
 use bucket_cell::layout::CellId;
 use bucket_cell::layout::Head;
@@ -556,6 +557,9 @@ async fn collect(
     };
     let mut sweeps = 0;
     loop {
+        // Read anew before every sweep, so that one follows a ratchet, and none writes to a bucket at
+        // a version this build doesn't (board 15127, board 18791).
+        load_for_writer(&**bucket).await?;
         let shredded = shredded_tenants(&**bucket).await?;
         let collect_aggregates = run.metrics.is_some() || run.report.is_some();
         let shared_report = collect_aggregates.then(|| Arc::new(Shared::<SweepReport>::default()));
@@ -585,7 +589,8 @@ async fn collect(
         if let Some(stopped) = &swept.stopped {
             eprintln!("cladefs-gc: the sweep stopped: {stopped}");
         }
-        let aggregate = shared_report.map(|shared| shared.take()).unwrap_or_default();
+        let mut aggregate = shared_report.map(|shared| shared.take()).unwrap_or_default();
+        aggregate.formats.bucket_gates = Some(BucketGates { storage: bucket.ratchet().storage() });
         if let Some(file) = &run.metrics {
             let written =
                 metrics(sweeps, &swept, &passes, &aggregate, peak_resident(), SystemTime::now());
@@ -772,6 +777,12 @@ async fn delete_tenant(bucket: &ObjectBucket, tenant: u64) -> Result<(), String>
         Short(tenant)
     );
     Ok(())
+}
+
+/// Reads the storage version `own` is at, for what writes to it ([`gates::load_for_writer`]).
+async fn load_for_writer(own: &impl Bucket) -> Result<(), String> {
+    let loaded = gates::load_for_writer(own).await;
+    loaded.map(drop).map_err(|err| format!("the bucket's metadata: {err}"))
 }
 
 async fn delete_cell(bucket: &impl Bucket, cell: layout::CellId) -> Result<(), String> {
@@ -1389,7 +1400,7 @@ fn main() -> Result<(), String> {
     let runtime = building.build().map_err(|err| format!("a runtime: {err}"))?;
     runtime.block_on(async {
         // Refuses what isn't a bucket of cladefs's, and warns of what of it no pass reads.
-        bucket_cell::metadata::check(&*bucket)
+        gates::load(&*bucket)
             .await
             .map_err(|err| format!("reading the bucket's metadata: {err}"))?;
         if let Command::Explain { cell, version } = &command {
@@ -1410,7 +1421,7 @@ fn main() -> Result<(), String> {
                 | Command::Usage { .. }
         );
         if !is_read_only {
-            bucket_cell::metadata::ensure_formatted(&*bucket)
+            gates::ensure_formatted(&*bucket)
                 .await
                 .map_err(|err| format!("the bucket's metadata: {err}"))?;
             probe(&*bucket, rand::random()).await?;

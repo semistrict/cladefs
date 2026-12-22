@@ -2,12 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Single-bucket metadata boot tests under madsim (boards 17383, review 1153).
+//! Boots on a bucket of each storage version, under madsim (doc-28; board 17383, review 1153).
 
 use super::*;
 use bucket_cell::faults::{Odds, Seeded, SeededBackend};
 use bucket_cell::identity::{self, Details};
 use bucket_cell::layout;
+use bucket_cell::metadata::Metadata;
+use cladefs_core::config::RatchetPolicy;
+use formats::gates::CURRENT_STORAGE;
 use madsim::runtime::NodeHandle;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -154,70 +157,121 @@ impl GateWorld {
     }
 }
 
-/// A bucket formatted by an older build (`storage_versions: [STORAGE - 1]`) boots cleanly under
-/// faults, warns of the unread version, and appends this build's `formats::STORAGE` without
-/// dropping the earlier version.
-#[madsim::test]
-async fn older_storage_version_bucket_boots_under_faults_and_records_current() {
-    use bucket_cell::metadata::{FORMAT, Metadata};
-    let older = formats::STORAGE - 1;
-    let initial = Metadata { format: FORMAT.version, storage_versions: BTreeSet::from([older]) };
-    let world = GateWorld::boot(
-        ODDS,
-        GateSetup { metadata: Some(initial.encode()), kept: Kept::NONE, foreign_kms: false },
-    )
-    .await;
-    world.faults.set(Odds::NONE);
-    madsim::time::timeout(Duration::from_secs(120), async {
-        for host in 1..=HOSTS {
-            while !daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving()) {
-                madsim::time::sleep(Duration::from_millis(100)).await;
+/// How long hosts are given to boot, whatever their bucket's faults.
+const BOOTED_WITHIN: Duration = Duration::from_secs(120);
+
+/// The storage version of the bucket an older build left: one this build doesn't write.
+const OLDER: u32 = formats::gates::OLDEST_WRITABLE_STORAGE - 1;
+
+impl GateWorld {
+    fn serving(&self, host: u8) -> bool {
+        daemon_on(self.node(host).id()).is_some_and(|daemon| daemon.serving())
+    }
+
+    /// Waits until each host serves and writes the storage version `storage`.
+    async fn all_write(&self, storage: u32) {
+        madsim::time::timeout(BOOTED_WITHIN, async {
+            for host in 1..=HOSTS {
+                loop {
+                    let writes = daemon_on(self.node(host).id())
+                        .filter(|daemon| daemon.serving())
+                        .map(|daemon| daemon.host().bucket_host().ratchet().storage());
+                    if writes == Some(storage) {
+                        break;
+                    }
+                    madsim::time::sleep(Duration::from_millis(100)).await;
+                }
             }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("hosts never served at storage {storage}"));
+    }
+
+    /// Checks that no host serves for a while, each refusing its boot, nor writes over
+    /// `metadata.json`, still `left`.
+    async fn none_boots(&self, left: &[u8]) {
+        madsim::time::sleep(Duration::from_secs(60)).await;
+        for host in 1..=HOSTS {
+            assert!(!self.serving(host), "host {host} booted");
         }
-    })
-    .await
-    .expect("hosts never booted against older-storage bucket");
-    let stored = bucket_cell::Bucket::get(&*world.seen, layout::METADATA).await.unwrap();
-    let metadata = Metadata::decode(&stored.bytes).unwrap();
-    assert_eq!(metadata.storage_versions, BTreeSet::from([older, formats::STORAGE]));
-}
+        let stored = bucket_cell::Bucket::get(&*self.seen, layout::METADATA).await.unwrap();
+        assert_eq!(&stored.bytes[..], left, "its `metadata.json` was written");
+    }
 
-/// Review 1153: a boot refused for a foreign KMS leaves `metadata.json` untouched.
-#[madsim::test]
-async fn a_boot_refused_by_foreign_kms_leaves_metadata_untouched() {
-    use bucket_cell::metadata::{FORMAT, Metadata};
-    let older = formats::STORAGE - 1;
-    let initial = Metadata { format: FORMAT.version, storage_versions: BTreeSet::from([older]) };
-    let initial_bytes = initial.encode();
-    let world = GateWorld::boot(
-        Odds::NONE,
-        GateSetup { metadata: Some(initial_bytes.clone()), kept: Kept::NONE, foreign_kms: true },
-    )
-    .await;
-    madsim::time::sleep(Duration::from_secs(60)).await;
-    let stored = bucket_cell::Bucket::get(&*world.seen, layout::METADATA).await.unwrap();
-    assert_eq!(stored.bytes.as_ref(), initial_bytes.as_slice(), "its `metadata.json` was written");
-    for host in 1..=HOSTS {
-        let serving = daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving());
-        assert!(!serving, "host {host} booted under a KMS its bucket doesn't record");
+    async fn metadata(&self) -> Metadata {
+        bucket_cell::gates::metadata(&*self.seen).await.unwrap().unwrap()
     }
 }
 
-/// A bucket whose `metadata.json` carries an unsupported metadata format version is refused at
-/// daemon boot.
+/// `[bucket] ratchet = "latest"`, the default: hosts boot on a bucket an older build left, under
+/// faults and beside an operator's own ratchet of it, and raise it to this build's storage version,
+/// saying still that it may hold the older one's objects.
 #[madsim::test]
-async fn corrupt_metadata_format_refuses_boot() {
-    let bad_format = bucket_cell::metadata::FORMAT.version + 1;
-    let bad = format!(r#"{{"format":{bad_format},"storage_versions":[{}]}}"#, formats::STORAGE)
-        .into_bytes();
-    let world = GateWorld::boot(
-        Odds::NONE,
-        GateSetup { metadata: Some(bad), kept: Kept::NONE, foreign_kms: false },
-    )
-    .await;
-    madsim::time::sleep(Duration::from_secs(30)).await;
-    for host in 1..=HOSTS {
-        let serving = daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving());
-        assert!(!serving, "host {host} booted on unsupported metadata format");
-    }
+async fn hosts_raise_an_older_builds_bucket_to_their_storage_version() {
+    use madsim::rand::Rng as _;
+    let setup = GateSetup {
+        metadata: Some(metadata_at(OLDER)),
+        kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
+        foreign_kms: false,
+    };
+    let world = GateWorld::boot(ODDS, setup).await;
+    let seen = world.seen.clone();
+    let after = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..2000));
+    let operator = madsim::task::spawn(async move {
+        madsim::time::sleep(after).await;
+        bucket_cell::gates::ratchet(&*seen, CURRENT_STORAGE).await.unwrap();
+    });
+    world.all_write(CURRENT_STORAGE).await;
+    operator.await.unwrap();
+    world.faults.set(Odds::NONE);
+    let metadata = world.metadata().await;
+    assert_eq!(metadata.storage, CURRENT_STORAGE);
+    assert_eq!(metadata.storage_versions, BTreeSet::from([OLDER, CURRENT_STORAGE]));
+}
+
+/// `[bucket] ratchet = "manual"`: hosts refuse to boot on a bucket at a storage version they don't
+/// write, leaving it as it was, and boot with no restart of theirs once an operator ratchets it.
+#[madsim::test]
+async fn hosts_told_not_to_ratchet_boot_once_an_operator_did() {
+    let left = metadata_at(OLDER);
+    let setup = GateSetup {
+        metadata: Some(left.clone()),
+        kept: Kept::NONE.with_ratchet(RatchetPolicy::Manual),
+        foreign_kms: false,
+    };
+    let world = GateWorld::boot(Odds::NONE, setup).await;
+    world.none_boots(&left).await;
+    bucket_cell::gates::ratchet(&*world.seen, CURRENT_STORAGE).await.unwrap();
+    world.all_write(CURRENT_STORAGE).await;
+}
+
+/// Review 1153: a boot refused for a foreign KMS leaves its bucket's metadata as it was, one that
+/// ratchets among them.
+#[madsim::test]
+async fn a_boot_refused_leaves_its_buckets_metadata_as_it_was() {
+    let left = metadata_at(OLDER);
+    let setup = GateSetup {
+        metadata: Some(left.clone()),
+        kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
+        foreign_kms: true,
+    };
+    GateWorld::boot(Odds::NONE, setup).await.none_boots(&left).await;
+}
+
+/// A bucket a newer build ratcheted past what this one reads is refused, whatever the policy.
+#[madsim::test]
+async fn a_newer_builds_bucket_refuses_boot() {
+    let left = metadata_at(CURRENT_STORAGE + 1);
+    let setup = GateSetup { metadata: Some(left.clone()), kept: Kept::NONE, foreign_kms: false };
+    GateWorld::boot(Odds::NONE, setup).await.none_boots(&left).await;
+}
+
+/// So is one whose `metadata.json` is of a format this build doesn't read.
+#[madsim::test]
+async fn metadata_of_an_unread_format_refuses_boot() {
+    let mut metadata = Metadata::at(CURRENT_STORAGE);
+    metadata.format = bucket_cell::metadata::FORMAT.current + 1;
+    let left = metadata.encode().unwrap();
+    let setup = GateSetup { metadata: Some(left.clone()), kept: Kept::NONE, foreign_kms: false };
+    GateWorld::boot(Odds::NONE, setup).await.none_boots(&left).await;
 }

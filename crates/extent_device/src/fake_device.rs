@@ -22,7 +22,7 @@ use futures::future::BoxFuture;
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
@@ -207,6 +207,9 @@ struct Crash {
     awkward: Option<(u64, u64)>,
     /// cladefs: whether the recovered device keeps atomic-commit semantics (board 7537).
     atomic_commits: bool,
+    /// cladefs: active storage format ratchet version at the moment of the crash (review 452
+    /// #2890).
+    storage_version: u32,
 }
 
 impl Crash {
@@ -218,6 +221,7 @@ impl Crash {
         let mut device =
             FakeDevice::with_inner(inner, self.capacity, self.block_size).with_cell(self.cell);
         device.atomic_commits = self.atomic_commits;
+        device.set_storage_version(self.storage_version);
         let device = match self.awkward {
             Some((seed, floor)) => device.recovered_awkward(seed, floor),
             None => device,
@@ -369,6 +373,7 @@ impl CrashesInner {
             cell: device.cell,
             awkward,
             atomic_commits: device.atomic_commits,
+            storage_version: device.storage_version.load(Ordering::Acquire),
         });
     }
 }
@@ -600,6 +605,10 @@ pub struct FakeDevice {
     atomic_commits: bool,
     /// cladefs: its host's grants, if it holds one before it writes (`FakeDevice::with_grants`).
     grants: Option<Arc<Grants>>,
+    /// cladefs: simulated host storage format ratchet version (`Device::storage_version`),
+    /// defaulting to `CURRENT_STORAGE` so tests exercise current formats unless pinned to another
+    /// storage version via `with_storage_version` / `set_storage_version`.
+    storage_version: Arc<AtomicU32>,
 }
 
 /// cladefs: a fake host's grants (doc-4's `F_GRANT`, board 14982): the most it grants, which its
@@ -644,7 +653,20 @@ impl FakeDevice {
             known_open: OpenExtents::default(),
             atomic_commits: false,
             grants: None,
+            storage_version: Arc::new(AtomicU32::new(formats::gates::CURRENT_STORAGE)),
         }
+    }
+
+    /// cladefs: pins the simulated storage format ratchet version returned by
+    /// `Device::storage_version`.
+    pub fn with_storage_version(self, version: u32) -> Self {
+        self.storage_version.store(version, Ordering::Release);
+        self
+    }
+
+    /// cladefs: updates the simulated storage format ratchet version.
+    pub fn set_storage_version(&self, version: u32) {
+        self.storage_version.store(version, Ordering::Release);
     }
 
     /// cladefs: holds a grant of `grants`' host before it writes (board 14982).
@@ -744,6 +766,8 @@ impl FakeDevice {
         }
         let mut copy = Self::with_inner(inner, self.capacity, self.block_size()).with_cell(cell);
         copy.atomic_commits = self.atomic_commits;
+        copy.storage_version =
+            Arc::new(AtomicU32::new(self.storage_version.load(Ordering::Acquire)));
         copy
     }
 
@@ -1071,6 +1095,10 @@ impl Device for FakeDevice {
 
     fn atomic_commits(&self) -> bool {
         self.atomic_commits
+    }
+
+    fn storage_version(&self) -> Option<u32> {
+        Some(self.storage_version.load(Ordering::Acquire))
     }
 
     fn extents(&self) -> Vec<ExtentId> {

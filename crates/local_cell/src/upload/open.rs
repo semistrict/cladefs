@@ -6,6 +6,7 @@
 //! helpers.
 
 use super::*;
+use formats::TypeFingerprint;
 
 /// Opens the cell `recovering` recovered, keeping its cell in `bucket` (see the module's
 /// docs): as `holder` of the cell's head, which must differ from every other taking's, with
@@ -258,12 +259,39 @@ pub async fn open_first_cancellable<D: Dir>(
 /// owner, and what its fork gave it, wrapped, as a fork's head holds them: its cell's KEK under its
 /// tenant's, its first DEK and the keys it inherits under its cell's KEK. cladefs: they say the
 /// cell directory's version, of their own (doc-28, hotbed review 87).
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, TypeFingerprint)]
 pub(super) struct EphemeralKeys {
     pub(super) owner: u64,
     pub(super) kek: Option<keys::Kek>,
     pub(super) deks: Vec<keys::Dek>,
     pub(super) inherited: Vec<keys::InheritedDek>,
+}
+
+/// cladefs: the corpus's ephemeral keys (doc-28): a KEK, a DEK and a DEK inherited, wrapped bytes
+/// of no key's.
+#[cfg(test)]
+pub(crate) fn golden_keys() -> Vec<u8> {
+    let wrapped = |byte: u8| extent_keys::Wrapped(vec![byte; 40]);
+    let dek = keys::Dek { generation: 1, kek: 1, wrapped: wrapped(0xd1) };
+    let keys = EphemeralKeys {
+        owner: 0xfedc_ba98,
+        kek: Some(keys::Kek { generation: 1, wrapped: wrapped(0xc1) }),
+        deks: vec![dek.clone()],
+        inherited: vec![keys::InheritedDek { cell: CellId { tenant: 0x2f, id: 3 }, dek }],
+    };
+    crate::layout::versioned(&keys)
+}
+
+/// cladefs: an ephemeral cell's keys, `bytes`, as this build reads them, as their `{:#?}`.
+#[cfg(test)]
+pub(crate) fn keys_said(bytes: &[u8]) -> Result<String, anyhow::Error> {
+    crate::layout::read_versioned::<EphemeralKeys>(bytes).map(|keys| format!("{keys:#?}"))
+}
+
+/// cladefs: the layout of an ephemeral cell's keys' types.
+#[cfg(test)]
+pub(crate) fn keys_fingerprint() -> String {
+    <EphemeralKeys as TypeFingerprint>::fingerprint()
 }
 
 /// cladefs: creates the initial bucket head (`ephemeral_owner: Some(incarnation)`), local
@@ -308,8 +336,12 @@ pub async fn create_standalone_ephemeral(
         }
     };
     let holding = runtime.keys.ring.hold(ring.clone());
-    let checkpoint =
-        crate::LocalCheckpoint::root(capacity, crate::layout::versioned(&ephemeral_keys));
+    let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage())
+        .map_err(bucket_cell::Error::from)?;
+    let checkpoint = crate::LocalCheckpoint::root(
+        capacity,
+        crate::layout::versioned_as(&ephemeral_keys, dir_format),
+    );
     Ok((checkpoint, ring, holding))
 }
 
@@ -565,6 +597,8 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
         None => (None, None),
     };
     cancel.check()?;
+    let mut recovering = recovering;
+    recovering.with_bucket_ratchet(bucket.ratchet_shared());
     let holding = runtime.keys.ring.hold(ring.clone());
     let opening = crate::EphemeralOpening { parent: parent_state, keys: ring, cache, held };
     let open_cell =
@@ -593,7 +627,7 @@ pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> 
         deks: keys.deks.clone(),
         inherited: keys.inherited.clone(),
     };
-    crate::layout::versioned(&ephemeral_keys)
+    crate::layout::versioned_as(&ephemeral_keys, crate::layout::FORMAT.current)
 }
 
 /// cladefs: unwraps an ephemeral cell's [`lifecycle::PromoteKeys`] through `runtime.keys.kms` into

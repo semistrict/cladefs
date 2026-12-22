@@ -274,7 +274,7 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     // host alone can keep its cached taking, masking a writer open by ListVersions.
     let home = host_a
         .runtime
-        .block_on(cladefs_core::host_cell::bucket_at_loaded_on(
+        .block_on(cladefs_core::host_cell::bucket_at_async_on(
             host_a.inner.host(),
             &host_a.cell_path(cell),
         ))

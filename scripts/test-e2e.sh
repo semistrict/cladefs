@@ -553,7 +553,7 @@ elif [[ -z ${CLADEFSD_BUCKET:-} ]]; then
     e2e_bucket /dev/shm
     bucket_dir=$e2e_bucket_dir
     # Keep the bucket root in a clean subdirectory separate from $bucket_dir/.owner so
-    # bucket_cell::metadata::ensure_formatted does not mistake the flock sentinel for a foreign
+    # bucket_cell::gates::ensure_formatted does not mistake the flock sentinel for a foreign
     # non-empty bucket lacking metadata.json.
     bucket_data=$bucket_dir/bucket
     mkdir -p "$bucket_data"

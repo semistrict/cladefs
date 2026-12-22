@@ -4,15 +4,15 @@
 
 //! Text and JSON output for the control API and bucket administration.
 
-/// cladefs: what `ephemeral-hosts` prints of `hosts`: a line each, `INCARNATION`, in base 32,
-/// then `decommissioned` after one that was (board 8521).
+/// cladefs: what `ephemeral-hosts` prints of `hosts`: a line each, `INCARNATION CELLS`, in base 32
+/// and how many cells' heads name it, then `decommissioned` after one that was (board 8521).
 pub(super) fn ephemeral_hosts_lines(
     hosts: &[cladefs::cladefsd::control::proto::EphemeralHost],
 ) -> String {
     let line = |host: &cladefs::cladefsd::control::proto::EphemeralHost| {
         let decommissioned = if host.decommissioned { " decommissioned" } else { "" };
         let incarnation = base32_id::Short(host.incarnation);
-        format!("{incarnation}{decommissioned}\n")
+        format!("{incarnation} {}{decommissioned}\n", host.cells)
     };
     hosts.iter().map(line).collect()
 }
@@ -53,11 +53,18 @@ pub(super) fn reloaded_lines(
     renamed.chain(keys).collect()
 }
 
-/// cladefs: what `formats` prints of a bucket's metadata: this build's storage version and the
-/// storage versions recorded in `metadata.json`.
+/// cladefs: what `formats` prints of a bucket's metadata: the storage version it is at, those whose
+/// objects it may hold, and those this build reads and writes.
 pub(super) fn formats_lines(metadata: &bucket_cell::metadata::Metadata) -> String {
     let versions: Vec<String> = metadata.storage_versions.iter().map(u32::to_string).collect();
-    format!("build_storage {}\nstorage_versions {}\n", formats::STORAGE, versions.join(" "))
+    use formats::gates::{CURRENT_STORAGE, OLDEST_STORAGE, OLDEST_WRITABLE_STORAGE};
+    format!(
+        "storage {}\nstorage_versions {}\n\
+         build_reads {OLDEST_STORAGE}..={CURRENT_STORAGE}\n\
+         build_writes {OLDEST_WRITABLE_STORAGE}..={CURRENT_STORAGE}\n",
+        metadata.storage,
+        versions.join(" ")
+    )
 }
 
 /// cladefs: what `buckets` prints of `registry`: `version VERSION`, then each bucket, a line each,

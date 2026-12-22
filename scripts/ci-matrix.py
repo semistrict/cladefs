@@ -31,9 +31,9 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
   Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
   avoids duplicating 5-7m of workspace compilation and cache churn across tiny shards while
   preserving 100% of test coverage.
-- Top-level auxiliary jobs (`firecracker-lock`, `deny`, `ops-examples`,
+- Top-level auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
   `firecracker-series`) are path-filtered via `changes` outputs rather than running on every PR,
-  and lightweight git-only checks (`test-weakening`, `firecracker-forward`) run
+  and lightweight git-only checks (`test-weakening`, `format-freeze`, `firecracker-forward`) run
   directly inside `changes`.
 - `guest`, `go`, `firecracker`, `worker`, `shuttle`, `madsim`, `clippy`, and `unit` are
   path-filtered on PRs, ignoring Markdown docs and hand-mutants under `crates/`, and routing
@@ -82,18 +82,18 @@ BAZEL_CORE = (
 
 PATTERNS = {
     "rust": re.compile(
-        r"^(crates/|clippy\.toml$|rustfmt\.toml$|"
+        r"^(crates/|formats/|clippy\.toml$|rustfmt\.toml$|"
         rf"tools/bazel/(unkernel|unkernel_kernel)\.bzl$|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "madsim": re.compile(
         r"^(crates/(node_local|host_fs|bucket_cell|local_cell|cladefs_core|cladefs_fs|"
         r"cladefs_wire|cladefsd|cladefs|libcladefs|sqlite_cladefs|extent_frame|extent_keys|formats|"
-        r"base32_id|extent_device|block_device|cladefs_config|cladefs_proto|"
+        r"formats_macros|base32_id|extent_device|block_device|cladefs_config|cladefs_proto|"
         rf"gcs_proto|fault_injection|unkernel_host)/|scripts/madsim-seeds\.py$|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "shuttle": re.compile(
         r"^(crates/(local_cell|cladefs_core|cladefsd|virtio_extent|host_fs|bucket_cell|"
-        rf"extent_frame|extent_keys|formats|base32_id|extent_device|block_device)/|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
+        rf"extent_frame|extent_keys|formats|formats_macros|base32_id|extent_device|block_device)/|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "guest": re.compile(
         r"^(guest/|crates/(virtio_extent|libmachine|libmachine_agent|"
@@ -127,6 +127,9 @@ PATTERNS = {
         r"^(Cargo\.(toml|lock)$|crates/[^/]+/Cargo\.toml$|guest/tests/(?:.*/)?Cargo\.(toml|lock)$|"
         r"vendor/firecracker($|\.lock$)|deny\.toml$|rust-toolchain\.toml$|"
         rf"scripts/(audit|firecracker-cargo)\.sh$|{CI_SELF})"
+    ),
+    "proto_compat": re.compile(
+        rf"^(crates/(cladefs_proto|machined)/proto/|go/(compat|buf)\.sh$|{CI_SELF})"
     ),
     "ops_examples": re.compile(
         rf"^(docs/examples/|scripts/check-alerts\.sh$|{CI_SELF})"
@@ -309,6 +312,10 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
             "cache_key": "macos-compile",
         })
 
+    run_proto_compat = (
+        event == "push"
+        or (event == "pull_request" and matches_any(files, "proto_compat"))
+    )
     run_firecracker_series = (
         event in WHOLE_TREE_EVENTS
         or firecracker_moved
@@ -323,6 +330,7 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
         "run_musl_release": full,
         "run_firecracker_lock": want("firecracker_lock"),
         "run_deny": want("deny"),
+        "run_proto_compat": run_proto_compat,
         "run_ops_examples": want("ops_examples"),
         "run_firecracker_series": run_firecracker_series,
     }
@@ -369,6 +377,7 @@ def main(argv=None):
         "run_musl_release": "true" if result["run_musl_release"] else "false",
         "run_firecracker_lock": "true" if result["run_firecracker_lock"] else "false",
         "run_deny": "true" if result["run_deny"] else "false",
+        "run_proto_compat": "true" if result["run_proto_compat"] else "false",
         "run_ops_examples": "true" if result["run_ops_examples"] else "false",
         "run_firecracker_series": "true" if result["run_firecracker_series"] else "false",
     }

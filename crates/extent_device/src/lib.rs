@@ -307,6 +307,12 @@ pub trait Device: DeviceSend + DeviceSync {
         false
     }
 
+    /// Host storage format ratchet version governing this device's cell/bucket (doc-28), or `None`
+    /// when the device does not expose a bucket ratchet.
+    fn storage_version(&self) -> Option<u32> {
+        None
+    }
+
     /// Whether the writer holds a host grant before writing (doc-4's `F_GRANT`, board 14982).
     fn grants(&self) -> bool {
         false

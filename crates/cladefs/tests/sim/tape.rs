@@ -2,23 +2,26 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Fixed-width bidirectional byte-tape codec (`HEADER_LEN = 11`, `RECORD_LEN = 6`) for
+//! Fixed-width bidirectional byte-tape codec (`HEADER_LEN = 12`, `RECORD_LEN = 6`) for
 //! `fuzz_engine::RecordLayout`.
 //!
 //! - `decode_schedule(bytes)` deterministically maps ANY byte slice to a valid [`Schedule`] across
-//!   all active `ClusterConfig` options, `Fsync` modes, `CellKind`s, and `Op`s.
+//!   all active `ClusterConfig` options, `Fsync` modes, `CellKind`s, storage versions, and `Op`s.
 //! - `encode_schedule(&schedule)` encodes hand-crafted Rust seed schedules into compact binary
 //!   tapes for the coverage-guided seed corpus (preserving exact round-trip semantics).
 
 use super::config::{BucketFaultLevel, ClusterConfig};
-use super::coverage_guards::{BucketBackend, SimCellKind, SimCommit, SimFsync};
+use super::coverage_guards::{
+    BucketBackend, INITIAL_STORAGE_VERSIONS, RATCHET_POLICIES, SimCellKind, SimCommit, SimFsync,
+    classify_ratchet_policy,
+};
 use super::ops::{
     DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk, WriteSize,
 };
 use fuzz_engine::InputCursor;
 
 /// Fixed schedule header size in bytes (`fuzz_engine::RecordLayout::header_bytes`).
-pub const HEADER_LEN: usize = 11;
+pub const HEADER_LEN: usize = 12;
 /// Fixed per-op record size in bytes (`fuzz_engine::RecordLayout::record_bytes`).
 pub const RECORD_LEN: usize = 6;
 /// Upper bound on ops decoded from one fuzz tape to keep per-input runtime fast.
@@ -35,6 +38,7 @@ pub fn decode_schedule(input: &[u8]) -> Schedule {
     let backend_byte = cur.u8();
     let fault_byte = cur.u8();
     let disk_byte = cur.u8();
+    let storage_byte = cur.u8();
 
     let host_count = 2 + ((flags_a & 0x03) as u8 % 3); // 2..=4 hosts
     let peers = (flags_a & 0x04) != 0;
@@ -62,6 +66,10 @@ pub fn decode_schedule(input: &[u8]) -> Schedule {
     let initial_bucket_faults = BucketFaultLevel::from_index(fault_byte);
     let extra_rw_disks = disk_byte % 3; // 0..=2
     let more_cache_shards = (disk_byte >> 4) & 1; // 0..=1
+    let ratchet_policy = RATCHET_POLICIES[usize::from(storage_byte & 1) % RATCHET_POLICIES.len()];
+    // Half the tapes start on a fresh bucket.
+    let initial_storage =
+        INITIAL_STORAGE_VERSIONS.get(usize::from((storage_byte >> 1) & 3)).copied();
 
     let config = ClusterConfig {
         host_count,
@@ -78,6 +86,8 @@ pub fn decode_schedule(input: &[u8]) -> Schedule {
         compress_segments,
         defer_warm,
         inline_cleanup,
+        ratchet_policy,
+        initial_storage,
         buggify,
         initial_bucket_faults,
         nvme_latency,
@@ -240,7 +250,8 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
             nvme_latency: (b & 1) != 0,
             crash_cut: (c & 1) != 0,
         },
-        _ => Op::AdvanceTime { millis: 50 + u16::from(a) * 25 },
+        50 => Op::AdvanceTime { millis: 50 + u16::from(a) * 25 },
+        _ => Op::RatchetBucket,
     }
 }
 
@@ -315,6 +326,11 @@ pub fn encode_schedule(schedule: &Schedule) -> Vec<u8> {
     out.push(fault_byte);
     let disk_byte = (c.extra_rw_disks.min(2)) | ((c.more_cache_shards.min(1)) << 4);
     out.push(disk_byte);
+    let started = c.initial_storage.map(|storage| {
+        INITIAL_STORAGE_VERSIONS.iter().position(|&of| of == storage).expect("one of those drawn")
+    });
+    let started = started.unwrap_or(INITIAL_STORAGE_VERSIONS.len()) as u8;
+    out.push(classify_ratchet_policy(c.ratchet_policy) | (started << 1));
     debug_assert_eq!(out.len(), HEADER_LEN);
 
     for op in &schedule.ops {
@@ -497,5 +513,6 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
         Op::AdvanceTime { millis } => {
             [tag, (millis.saturating_sub(50) / 25).min(255) as u8, 0, 0, 0, 0]
         }
+        Op::RatchetBucket => [tag, 0, 0, 0, 0, 0],
     }
 }

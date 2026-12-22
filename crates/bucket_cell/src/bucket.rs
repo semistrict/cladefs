@@ -225,6 +225,10 @@ pub enum Refusal {
     /// another build's (board 5534). Asking again reads the same.
     #[error("its answer is not one this build reads")]
     Unreadable,
+    /// cladefs: its storage version, at which this build doesn't write (doc-28): trying again
+    /// moves it no more than any other refusal here.
+    #[error(transparent)]
+    Gated(formats::GateError),
 }
 
 /// cladefs: a request of `key` that the bucket refuses for good ([`Error::Refused`]): what a call
@@ -244,7 +248,10 @@ impl Refused {
 
 impl From<Refused> for crate::Error {
     fn from(refused: Refused) -> Self {
-        Self::Refused(refused)
+        match refused.refusal {
+            Refusal::Gated(error) => Self::Gates(error),
+            _ => Self::Refused(refused),
+        }
     }
 }
 
@@ -440,6 +447,15 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         // overrides this with its own deterministic PRNG).
         node_local::sim_random_u64().unwrap_or_else(rand::random)
     }
+
+    /// cladefs: the ratchet saying which storage version is written through this bucket (doc-28,
+    /// board 15048). Every implementation gives its own: a wrapper delegates or loads it, rather
+    /// than falling back, unsaid, to this build's current version.
+    fn ratchet(&self) -> &formats::Ratchet;
+
+    /// cladefs: [`Self::ratchet`], shared, for what outlives a call: an open `LocalCell` writes its
+    /// bucket's new version once that is ratcheted, with no reopening.
+    fn ratchet_shared(&self) -> std::sync::Arc<formats::Ratchet>;
 }
 
 /// The object at `key`, if any, its reads retried while they fail; refused, [`Refused`].

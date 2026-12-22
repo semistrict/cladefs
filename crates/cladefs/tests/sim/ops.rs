@@ -315,11 +315,13 @@ pub enum Op {
     AdvanceTime {
         millis: u16,
     },
+    /// An operator's `cladefsctl ratchet` to this build's storage version, hosts serving.
+    RatchetBucket,
 }
 
 impl Op {
     /// Total number of distinct `Op` variants (used for opcode decoding & coverage tracking).
-    pub const VARIANT_COUNT: usize = 51;
+    pub const VARIANT_COUNT: usize = 52;
 
     /// Stable discriminant tag (`0..VARIANT_COUNT`) for `StateTrace` and corpus coverage tracking.
     pub const fn tag(&self) -> u8 {
@@ -375,6 +377,7 @@ impl Op {
             Self::BucketFault { .. } => 48,
             Self::DiskFault { .. } => 49,
             Self::AdvanceTime { .. } => 50,
+            Self::RatchetBucket => 51,
         }
     }
 
@@ -432,6 +435,7 @@ impl Op {
             Self::BucketFault { .. } => "BucketFault",
             Self::DiskFault { .. } => "DiskFault",
             Self::AdvanceTime { .. } => "AdvanceTime",
+            Self::RatchetBucket => "RatchetBucket",
         }
     }
 }

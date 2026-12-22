@@ -95,11 +95,14 @@ pub mod fault_proxy;
 pub mod faults;
 #[cfg(feature = "full")]
 pub mod fetch;
+pub mod gates;
 pub mod gc_metrics;
 #[cfg(feature = "full")]
 pub(crate) mod gcs;
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub mod gcs_server;
+#[cfg(all(test, feature = "full"))]
+mod golden;
 pub mod head;
 #[cfg(all(test, feature = "full"))]
 mod heap;
@@ -324,9 +327,13 @@ pub enum Error {
     #[error("the bucket: {}", formats::Refused { format: layout::FORMAT, found: *.0 })]
     BucketFormat(u32),
     /// cladefs: the bucket's metadata, or the bucket for want of any, is refused
-    /// ([`metadata::check`]).
+    /// ([`gates::metadata`]).
     #[error(transparent)]
     Metadata(#[from] metadata::Refusal),
+    /// cladefs: this build doesn't write the bucket at its storage version, or ratchet it to the
+    /// one asked for (doc-28, [`gates`]).
+    #[error(transparent)]
+    Gates(#[from] formats::GateError),
     /// cladefs: the bucket the registry records as this number's is another: of the number found
     /// in its identity, or none (TASK-633.3).
     #[error("the bucket recorded as bucket {number} is {}", match found {

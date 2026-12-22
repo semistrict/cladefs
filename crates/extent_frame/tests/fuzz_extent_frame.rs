@@ -7,6 +7,7 @@
 //! - Segment footer (`segment::Footer`) and checkpoint table (`table::TableFooter`, `table::decode`).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use extent_device::ExtentId;
@@ -41,7 +42,8 @@ const _: () = assert!(COMPUTED_TRAILER_LEN == TRAILER as usize);
 const SEED_KEY_ID: KeyId = KeyId { cell: 0x7b, generation: 2 };
 const TABLE_KEY_ID: KeyId = KeyId { cell: 3, generation: 0 };
 
-const TEST_FOOTER_FORMAT: formats::Format = formats::Format::new("fuzz footer", 40);
+const TEST_FOOTER_FORMAT: formats::Format =
+    formats::Format { name: "fuzz footer", oldest: 40, current: 40 };
 
 fn seed_keys() -> HashMap<KeyId, Secret> {
     HashMap::from([
@@ -79,7 +81,7 @@ fn repair_extent_frame_crcs(buf: &mut Vec<u8>, rng: &mut Rng) {
     // structural parsing.
     if !buf.ends_with(MAGIC) && rng.below(4) == 0 {
         buf[trailer_start + AT_VERSION..trailer_start + AT_VERSION + 4]
-            .copy_from_slice(&FORMAT.version.to_le_bytes());
+            .copy_from_slice(&FORMAT.current.to_le_bytes());
         buf[trailer_start + AT_MAGIC..trailer_start + AT_MAGIC + MAGIC.len()]
             .copy_from_slice(MAGIC);
     }
@@ -185,7 +187,7 @@ fn build_frame_seeds(keys: &HashMap<KeyId, Secret>) -> Vec<Vec<u8>> {
         b"rest-bytes".to_vec(),
         b"appendix-bytes",
         (table_dek, TABLE_KEY_ID),
-        TEST_FOOTER_FORMAT.version,
+        TEST_FOOTER_FORMAT.current,
     ));
     seeds
 }
@@ -197,10 +199,11 @@ fn fuzz_extent_frame_decode() {
 
     let cfg = FuzzConfig::new("extent_frame_decode")
         .max_len(32 * 1024)
+        .seed_dir(PathBuf::from("formats/extent-frame"))
         .seeds(build_frame_seeds(&keys))
         .dictionary([
             MAGIC.to_vec(),
-            FORMAT.version.to_le_bytes().to_vec(),
+            FORMAT.current.to_le_bytes().to_vec(),
             0xfd2f_b528u32.to_le_bytes().to_vec(),
         ]);
 
@@ -281,8 +284,8 @@ fn build_footer_seeds() -> Vec<Vec<u8>> {
     };
 
     vec![
-        seg_footer.encode(TEST_FOOTER_FORMAT.version),
-        table::encode_footer(&tbl_footer, TEST_FOOTER_FORMAT.version),
+        seg_footer.encode(TEST_FOOTER_FORMAT.current),
+        table::encode_footer(&tbl_footer, TEST_FOOTER_FORMAT.current),
     ]
 }
 
@@ -291,7 +294,7 @@ fn fuzz_segment_and_table_footers() {
     let cfg = FuzzConfig::new("extent_frame_footers")
         .max_len(16 * 1024)
         .seeds(build_footer_seeds())
-        .dictionary([TEST_FOOTER_FORMAT.version.to_le_bytes().to_vec()]);
+        .dictionary([TEST_FOOTER_FORMAT.current.to_le_bytes().to_vec()]);
 
     let stats = fuzz_engine::run(cfg, |input| {
         // Fuzz segment::Footer decoding and chain admission.

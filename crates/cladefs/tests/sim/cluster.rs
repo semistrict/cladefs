@@ -13,7 +13,7 @@ use super::coverage_guards::BucketBackend;
 use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket};
 use cladefs::cladefsd::Daemon;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
-use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec};
+use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec, RatchetPolicy};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -62,6 +62,24 @@ pub fn peer(host: u8) -> SocketAddr {
 
 pub fn master_key() -> String {
     "ab".repeat(32)
+}
+
+/// What `metadata.json` said of a bucket that builds of storage version `storage` alone wrote.
+pub fn metadata_at(storage: u32) -> Vec<u8> {
+    bucket_cell::metadata::Metadata::at(storage).encode().unwrap()
+}
+
+/// Holds a booted host to its bucket's storage version (doc-28): it writes one the bucket was
+/// ratcheted to, and so says it may hold objects of. A bucket out of reach says nothing.
+async fn check_booted_storage(ip: IpAddr, home: &ObjectBucket) {
+    let writes = bucket_cell::Bucket::ratchet(home).storage();
+    if let Ok(metadata) = bucket_cell::gates::metadata(home).await {
+        let metadata = metadata.expect("a booted host's bucket is formatted");
+        assert!(
+            writes <= metadata.storage && metadata.storage_versions.contains(&writes),
+            "host at {ip} booted writing storage {writes}, its bucket's metadata {metadata:?}"
+        );
+    }
 }
 
 /// Reference-counted network cuts on `madsim::net::NetSim` so overlapping fault windows never
@@ -277,6 +295,32 @@ impl Cluster {
             .build()
             .id();
 
+        // Before any host boots; on `manager`, whose address reaches a GCS bucket.
+        if let Some(storage) = config.initial_storage {
+            faults.set(bucket_cell::faults::Odds::NONE);
+            let left = bucket.clone();
+            let leaving = async move {
+                let key = bucket_cell::layout::METADATA;
+                let made = bucket_cell::bucket::create(&*left, key, metadata_at(storage)).await;
+                let first = matches!(made.unwrap(), bucket_cell::bucket::Created::Created(_));
+                assert!(first, "the metadata is there before any host");
+            };
+            Self::node_handle(manager).spawn(leaving).await.unwrap();
+            faults.set(initial_odds);
+            if config.ratchet_policy == RatchetPolicy::Manual
+                && storage < formats::gates::OLDEST_WRITABLE_STORAGE
+            {
+                // Its hosts refuse to boot, time after time, until an operator ratchets it.
+                let ratcheted = bucket.clone();
+                let operator = Self::node_handle(manager).spawn(async move {
+                    madsim::time::sleep(Duration::from_millis(200)).await;
+                    let latest = formats::gates::CURRENT_STORAGE;
+                    bucket_cell::gates::ratchet(&*ratcheted, latest).await.unwrap();
+                });
+                background.push(operator.abort_handle());
+            }
+        }
+
         if config.nvme_latency {
             host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
         }
@@ -481,6 +525,19 @@ impl Cluster {
         }
     }
 
+    /// Ratchets the cluster's bucket to `storage` as an operator does, its hosts serving, on
+    /// `manager`, whose address reaches a GCS bucket.
+    pub async fn ratchet_live(&self, storage: u32) -> Result<(), String> {
+        let bucket = self.bucket.clone();
+        let ratcheting = self.manager_handle().spawn(async move {
+            let ratcheted = bucket_cell::gates::ratchet(&*bucket, storage).await;
+            let ratcheted = ratcheted.map_err(|err| format!("ratcheting to {storage}: {err}"))?;
+            assert_eq!(ratcheted.to, storage);
+            Ok(())
+        });
+        ratcheting.await.map_err(|join| format!("ratcheting to {storage}: {join}"))?
+    }
+
     /// Heals all bucket, network, and disk faults and restarts every stopped host.
     pub async fn heal_all(&mut self) {
         self.faults.set(bucket_cell::faults::Odds::NONE);
@@ -557,6 +614,7 @@ async fn boot_cluster_host(
     cfg.bucket.zstd_level = Some(if config.compress_segments { 1 } else { 0 });
     cfg.bucket.defer_warm = config.defer_warm;
     cfg.bucket.inline_cleanup = config.inline_cleanup;
+    cfg.bucket.ratchet = config.ratchet_policy;
     cfg.memory.bytes = Some(ByteSize(u64::from(config.memory_mib) << 20));
 
     if config.extra_rw_disks > 0 {
@@ -631,18 +689,12 @@ async fn boot_cluster_host(
         std::future::pending::<()>().await;
     }
 
-    // Verify boot metadata invariant when bucket isn't black-holed and defer_warm is off.
-    if !config.defer_warm && config.initial_bucket_faults == BucketFaultLevel::Healthy {
-        if let Some(home) = daemon.home_bucket()
-            && let Ok(Some(meta)) = bucket_cell::metadata::check(&*home).await
-        {
-            assert!(
-                meta.storage_versions.contains(&formats::STORAGE),
-                "host at {ip} booted without recording storage {} in {:?}",
-                formats::STORAGE,
-                meta.storage_versions
-            );
-        }
+    // Asked only of a bucket that answers: not a black-holed one, nor one still warming up.
+    if !config.defer_warm
+        && config.initial_bucket_faults == BucketFaultLevel::Healthy
+        && let Some(home) = daemon.home_bucket()
+    {
+        check_booted_storage(ip, &home).await;
     }
     std::future::pending::<()>().await;
 }
@@ -713,6 +765,7 @@ pub struct Kept {
     pub extra_rw_disks: u8,
     pub alternating_zones: bool,
     pub nvme_part_cache: bool,
+    pub ratchet: RatchetPolicy,
 }
 
 impl Kept {
@@ -725,6 +778,7 @@ impl Kept {
         extra_rw_disks: 0,
         alternating_zones: false,
         nvme_part_cache: false,
+        ratchet: RatchetPolicy::Latest,
     };
 
     pub const fn peer_wal(count: u8) -> Self {
@@ -737,6 +791,11 @@ impl Kept {
 
     pub const fn with_alternating_zones(mut self) -> Self {
         self.alternating_zones = true;
+        self
+    }
+
+    pub const fn with_ratchet(mut self, ratchet: RatchetPolicy) -> Self {
+        self.ratchet = ratchet;
         self
     }
 
@@ -880,6 +939,7 @@ pub async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     cfg.daemon.token = Some(token);
     cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL).to_string()));
     cfg.daemon.tenants_dir = Some(root.join("tenants"));
+    cfg.bucket.ratchet = kept.ratchet;
     cfg.memory.bytes = Some(ByteSize(256 << 20));
     if kept.extra_rw_disks > 0 {
         for idx in 0..=kept.extra_rw_disks {
@@ -972,12 +1032,7 @@ pub async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
         std::future::pending::<()>().await;
     }
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
-    let meta = bucket_cell::metadata::check(&*home).await;
-    assert!(
-        matches!(meta, Ok(Some(ref m)) if m.storage_versions.contains(&formats::STORAGE)),
-        "host at {ip} booted without recording storage {} in {meta:?}",
-        formats::STORAGE
-    );
+    check_booted_storage(ip, &home).await;
     std::future::pending::<()>().await;
 }
 

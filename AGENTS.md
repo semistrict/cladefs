@@ -68,20 +68,73 @@ commit but leaves the submodule checkout on disk at its old commit—so `git sta
   on top of the series as a commit of its own; a rewrite (`cladefs-v1.18.0-rN+1`, its line in
   `vendor/firecracker.rewrites`) is for when the series itself should read cleanly.
 
-## Storage formats and compatibility: one version, no backwards compatibility
+## Frozen formats and storage-version ratchets: old versions stay readable, new versions wait for the ratchet
 
-The user's rule (2026-12-22; doc-28): cladefs is not in production yet, so there is no backwards
-compatibility in stored formats, network protocols, configuration, or CLI.
+The user's rule (2026-11-23, updated 2026-12-22; doc-28): every persistent on-disk and bucket format
+family (bucket layout, bucket events, bucket metadata, WAL loss declarations, cell directories, cell
+records, ephemeral hosts, extent frames, block devices, all KMS backends, Firecracker snapshot
+extent state, and machine snapshot metadata) is pinned by its golden corpus under
+`formats/<family>/`, while upgrade gating uses a single monotonic ratchet number stored in each
+bucket's metadata (`metadata.json`: `storage`, what its hosts write; `storage_versions`, every
+version the bucket may hold objects of).
 
-- **One version per format.** Every format family declares one version (`formats::Format::new(name,
-  version)`); a build reads and writes that version alone and refuses every other, older or newer,
-  by name (`Format::check` / `formats::Refused`).
-- **Changing a format raises its version.** Bump the family's version and `formats::STORAGE` with no
-  converter, dual reader, fallback path, or golden corpus. Unknown config keys and retired proto
-  fields are deleted rather than accepted or reserved.
-- **Old buckets open with a warning.** `bucket_cell::metadata::check` and `ensure_formatted` warn at
-  startup if a bucket's `metadata.json` records storage versions other than `formats::STORAGE`, then
-  let the daemon open it so new cells work while old cells fail hard when read.
+**The baseline is 2026-12-22.** cladefs was not in production yet, so every version before that
+day's was dropped, once (hotbed question 742): each family's `oldest` is its version then, and
+`OLDEST_STORAGE` is 13. Everything below holds from there on; that a format is young, or that
+"nothing uses it yet", is no reason to drop another version.
+
+- **Formats take fields they don't know, and keep them.** The user's rule (2026-12-15, board
+  17515): a newer build adds a field to a stored object without bumping its family's version; an
+  older build reads past it, and keeps it as it found it when it rewrites or copies the object
+  (`bucket_cell::metadata`'s `#[serde(flatten)] unknown`). A new format is designed so; the old
+  ones move to it under board 17515's subtasks.
+- **Do not discourage new storage versions when they are the best design — just ask the user for
+  confirmation.** If bumping a storage version is the cleanest way to solve a problem, recommend it
+  and ask the user directly in conversation for confirmation before making the change (never decide
+  it on your own).
+- **Old versions are ALWAYS readable.** Every later build must read every version from each
+  family's frozen `oldest` through `current` (`oldest..=current` of its `formats::Format`, through
+  `Format::check`) and refuse any other by name. Never make backwards-incompatible changes: stored
+  data from every frozen version must remain readable indefinitely, with old types and decoders
+  preserved and converted on read (e.g., `From<V45> for V46`). Nothing is rewritten in place to
+  convert it.
+- **New versions wait for the ratchet, and writing has a floor (the user, 2026-12-17; board 18791).**
+  `format-bucket` starts a bucket at this build's `CURRENT_STORAGE`; `[bucket] ratchet = "latest"`
+  (the default) raises the home bucket to it at each boot, and `"manual"` leaves that to
+  `cladefsctl ratchet`. A build reads `OLDEST_STORAGE..=CURRENT_STORAGE` and writes
+  `CURRENT_STORAGE` and the one before it (`formats::gates::OLDEST_WRITABLE_STORAGE`), which keeps
+  rolling upgrades and one-step rollbacks safe while mixed old and new hosts run side by side. It
+  refuses, hard and by name, to write to a bucket below that floor (`GateError::BelowWriteFloor`,
+  naming `cladefsctl ratchet`) or past its current (`GateError::AheadOfBuild`). Writers ask
+  `formats::Ratchet` which version to write only where a format differs between the two; the
+  per-format version numbers stay private to each format's decoder. When adding a new `storage`
+  version `N+1`, keep the `N` encoder working, delete the `N-1` writer path in the same change, and
+  fail hard (`ENOTSUP`) if a caller explicitly requests an `N+1`-only feature before the bucket is
+  ratcheted. Upgrading across several storage versions goes through the last build that writes
+  each, or ratchets first.
+- **A bucket holding versions this build doesn't read opens with a warning (the user,
+  2026-12-22).** If `storage_versions` lists any, the daemon logs a warning and starts: new cells
+  work, and an old cell is refused by name (`formats::Refused`) when something reads it.
+- **The corpus is append-only.** An approved new version adds its cases (`CLADEFS_FORMATS_WRITE=1`
+  on the family's corpus test writes the missing ones) and never edits, deletes or moves an old
+  case, nor raises `oldest`. `scripts/format-freeze.py` refuses corpus edits, deletions, and raised
+  `oldest` bounds in the commit-msg hook and in CI. The only way past it is a `Breaks-format:` line
+  naming the hotbed question in which the user agreed to that break.
+- **Protocols between builds only grow.** The control, peer and machined APIs are held to the last
+  build's by `buf breaking` (CI's `formats` job, `go/compat.sh`): a field is added, never changed or
+  reused. Peers tell each other the range of versions they read and the one they write.
+- **Enforce ratchets at compile time and test upgrade boundaries.** `Bucket::ratchet()` has no
+  default implementation (wrappers must explicitly delegate or load the bucket's), and
+  production encoders must take an explicit format/storage version rather than defaulting to
+  `FORMAT.current` (default-to-current helpers stay `#[cfg(any(test, feature = "testing"))]`). Every
+  format bump must test: (a) mixed-version / storage-`N` rollback readability across all writers,
+  (b) in-flight crash recovery across an upgrade
+  from `N` to `N+1`, and (c) `decode` rejecting illegal combinations of newly added fields. Any new
+  protocol model rule/guard must ship with both a reachability witness (`check_reaches`) and a
+  failing mutation (`check_mutation`).
+
+Only what doc-28 explicitly leaves unfrozen (the VM process and daemon's intra-build wire,
+rebuildable caches, and diagnostics) stays unfrozen and exact (refused unless it is this build's).
 
 ## Trust boundaries: check untrusted input once, where it enters
 
@@ -150,7 +203,7 @@ simulator, the unified coverage-guided MadSim world (`crates/cladefs/tests/sim/`
 (`--config=madsim`; `local_cell::sim` has been retired and deleted).
 
 - **Impossible to bypass:** Every distributed enum (`Fsync`, `FsyncLevel`, `Kind`, `CellKind`,
-  `Commit`, `gcs_server::Layout`, `DiskPlacement`, `DrainMode`, `Decision`),
+  `Commit`, `gcs_server::Layout`, `RatchetPolicy`, `DiskPlacement`, `DrainMode`, `Decision`),
   daemon config section (`BucketConfig`, `DaemonConfig`, `DiskDefaultsConfig`, `DiskEntryConfig`,
   `MemoryConfig`, `PeersConfig`), and `bucket_cell::Rules` entry is exhaustively matched in
   `crates/cladefs/tests/sim/coverage_guards.rs` (`#[deny(clippy::wildcard_enum_match_arm)]`);
@@ -259,7 +312,8 @@ count of cases or seeds lowered, an invariant or mutant dropped) says why in a `
 line of its message: the bug's task, or why it is no weaker. CI's `test-weakening` job fails a push
 without one (`scripts/test-weakening.py`; `git config core.hooksPath scripts/hooks` checks at
 commit). A pull request's squash lands with its description for message, not its commits': the line
-goes in the description too, which CI's `Squash message` workflow checks.
+goes in the description too, which CI's `Squash message` workflow checks (so does a
+`Breaks-format:` line).
 
 ## Agents check agents: split roles and hotbed reviews
 
@@ -279,7 +333,7 @@ Models make tests and code agree by weakening the tests, and approve their own w
   - Keep fixes in separate commits between rounds. Review only the new commits, with at most
     four rounds in total.
   - Load-bearing changes (`virtio_extent` and the `fs/dax.c` patches, the POSIX WAL and `BlockDevice`
-    journal, the extent store's and bucket's commit paths, stored formats, unsafe code,
+    journal, the extent store's and bucket's commit paths, frozen formats/ratchets, unsafe code,
     atomics) must pass review before landing. A finding counts once its reproducer is written
     and red.
 
@@ -356,7 +410,7 @@ or ad-hoc markdown tables.
   profile CPU/allocations/phase latency, or measure an A/B performance change, save both the
   baseline and candidate runs as structured JSON records with `source.baseline_id` linking them,
   and compare them via `scripts/profiles.py compare <baseline> <candidate>`.
-- **Evolve the schema as profiling needs grow.** The profiling
+- **Evolve the schema as profiling needs grow.** Unlike `formats/` (which is frozen), the profiling
   schema is intentionally **living**: when a new kind of profiling or measurement (e.g., flamegraph
   trees, hardware PMU counters, lock contention, multi-node cluster timelines, memory timelines,
   bpftrace histograms) does not fit cleanly into the current schema, **evolve the schema** rather
@@ -421,6 +475,10 @@ this workspace (`virtio_extent`, the guest kernel). doc-30 is libmachine's archi
 decisions it made before. Its tasks are `tag.libmachine=yes` on the board; those from its Backlog
 carry `libmachine=TASK-N`, never cited as `TASK-N` (cladefs's own numbers): cite them by board ID.
 
+- **Formats are not frozen** (the user, 2026-11-26): libmachine's snapshot files and its agent's
+  wire protocol stay outside `formats/`. Each changes outright when the design is better, with its
+  version bumped; the new code refuses every other version by name, with no migration, conversion
+  or dual reader. machined's API is held to its client's by `go/compat.sh`.
 - **Guest code in tests is assembly, never raw bytes:** Rust tests and examples use dynasm
   (`crates/libmachine/tests/common`).
 - **Guests.** Its tests boot cladefs's arm64 kernel and a small initramfs with libmachine's agent

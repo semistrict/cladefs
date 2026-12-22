@@ -1,4 +1,5 @@
-# cladefs's own: a persistent format's name, its one version, and the check that refuses any other.
+# cladefs's own: frozen formats (doc-28, board 10033). A family's version range and its one check,
+# and the test of its golden corpus under formats/ at the repo's root.
 [package]
 name = "formats"
 version = "0.1.0"
@@ -7,7 +8,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+formats_macros.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

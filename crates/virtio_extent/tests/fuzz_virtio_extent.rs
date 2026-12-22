@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 //! Coverage-guided fuzz tests for `virtio_extent`:
-//! - VM snapshot extent state (`persist::State::decode` / `encode` / `encode_bounded`)
+//! - VM snapshot extent state (`persist::State::decode` / `encode` / `encode_bounded`),
+//!   seeded from `formats/snapshot-extent-state`
 //! - Untrusted VMM configuration JSON (`Config::validate`, `private_max`, `features`) and DAX
 //!   window placement (`validate_window_placement`, `ConfigSpace::read`, `Bounds`)
 //! - Virtio extent guest request framing and interpreter (`handle` with `Guest` dialect)
@@ -238,6 +239,7 @@ fn fuzz_snapshot_extent_state() {
     let cfg = FuzzConfig::new("virtio_extent::persist_state")
         .max_len(16 * 1024)
         .max_duration(Duration::from_secs(2))
+        .seed_dir("formats/snapshot-extent-state")
         .seeds(snapshot_state_seeds())
         .dictionary(vec![
             3u32.to_le_bytes().to_vec(),

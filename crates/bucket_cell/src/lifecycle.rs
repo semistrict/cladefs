@@ -29,6 +29,8 @@ use crate::{Error, rules};
 use futures::StreamExt as _;
 use serde::Serialize;
 #[cfg(feature = "full")]
+#[cfg(feature = "full")]
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 #[cfg(feature = "full")]
 use std::sync::Arc;
@@ -175,7 +177,8 @@ async fn refer(
     owner: u64,
 ) -> Result<(), Error> {
     let key = layout::reference(origin.parent, origin.at, child);
-    let bytes = layout::encode(&layout::Reference::of(owner));
+    let format = layout::format_for_storage(bucket.ratchet().storage())?;
+    let bytes = layout::encode(&layout::Reference::of_format(owner, format));
     bucket::create(bucket, &key, bytes).await?;
     Ok(())
 }
@@ -191,7 +194,8 @@ pub(crate) async fn retire(bucket: &impl Bucket, keys: &[&str]) -> Result<(), Er
         // The creates' futures made first, as `bucket::delete_all`'s batches are: a stream mapping
         // them in holds the closure in its type, which a future awaiting this one is then not seen
         // to be `Send` with.
-        let marking: Vec<_> = marks.iter().map(|mark| mark_retired(bucket, mark)).collect();
+        let format = layout::format_for_storage(bucket.ratchet().storage())?;
+        let marking: Vec<_> = marks.iter().map(|mark| mark_retired(bucket, mark, format)).collect();
         let marked: Vec<Result<(), bucket::Refused>> =
             futures::stream::iter(marking).buffer_unordered(MARKS_AT_ONCE).collect().await;
         marked.into_iter().collect::<Result<(), _>>()?;
@@ -203,9 +207,10 @@ pub(crate) async fn retire(bucket: &impl Bucket, keys: &[&str]) -> Result<(), Er
 /// How many references' marks [`retire`] writes at once.
 const MARKS_AT_ONCE: usize = 16;
 
-/// Writes the mark `key` ([`layout::retired`]): there already, it stands, its bytes everyone's.
-async fn mark_retired(bucket: &impl Bucket, key: &str) -> Result<(), bucket::Refused> {
-    bucket::create(bucket, key, layout::encode(&layout::Retired::NOW)).await.map(drop)
+/// Writes the mark `key` ([`layout::retired`]), of version `format` of [`layout::FORMAT`]: there
+/// already, it stands, its bytes everyone's.
+async fn mark_retired(bucket: &impl Bucket, key: &str, format: u32) -> Result<(), bucket::Refused> {
+    bucket::create(bucket, key, layout::encode(&layout::Retired { format })).await.map(drop)
 }
 
 /// [`retire`]s the reference at `key` alone, a request a step, with no stream of batches, so that a
@@ -215,7 +220,8 @@ async fn retire_one(bucket: &impl Bucket, key: &str) -> Result<(), Error> {
     if rules().retirements_marked
         && let Some(mark) = layout::retired_of(key)
     {
-        mark_retired(bucket, &mark).await?;
+        let format = layout::format_for_storage(bucket.ratchet().storage())?;
+        mark_retired(bucket, &mark, format).await?;
     }
     bucket::delete(bucket, key).await?;
     Ok(())
@@ -658,6 +664,39 @@ mod full_ops {
         Ok(numbers)
     }
 
+    /// How many cells' heads [`ephemeral_hosts`] reads at once.
+    const HEADS_AT_ONCE: usize = 64;
+
+    /// cladefs: every incarnation of a host that a cell's head in `bucket` names, and how many do:
+    /// that of the ephemeral cells it holds or promotes, and of those being handed over to it
+    /// (board 8521). One listing a tenant, and one GET a cell, of its taking record alone: an
+    /// operator's look. A cell of a format this build doesn't read, of a build before it, names
+    /// none it can say.
+    pub async fn ephemeral_hosts(bucket: &impl Bucket) -> Result<BTreeMap<u64, u64>, Error> {
+        let heads = crate::cell::listed(bucket).map(|cell| async move {
+            match head::live_record(bucket, cell?).await {
+                Ok(head) => Ok(head),
+                Err(Error::Format { cell, format }) => {
+                    log::warn!("cladefs: {cell}: of format {format}, its host not looked for");
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            }
+        });
+        let mut heads = std::pin::pin!(heads.buffer_unordered(HEADS_AT_ONCE));
+        let mut hosts = BTreeMap::new();
+        while let Some(head) = heads.next().await {
+            let Some(head) = head? else { continue };
+            // A persistent cell's hand-over names its holders, which are no incarnations.
+            let Some(holds) = head.ephemeral_owner.or(head.promoting) else { continue };
+            let takes = head.transfer.as_ref().map(layout::Transfer::target_incarnation);
+            for incarnation in std::iter::once(holds).chain(takes) {
+                *hosts.entry(incarnation).or_default() += 1;
+            }
+        }
+        Ok(hosts)
+    }
+
     /// cladefs: every incarnation of a host decommissioned in the buckets numbered `buckets`, by
     /// their tombstones ([`layout::decommissioned`], board 8521). One listing a bucket.
     pub async fn decommissioned_hosts(
@@ -1079,8 +1118,8 @@ mod full_ops {
 #[cfg(feature = "full")]
 pub use full_ops::{
     CheckpointHint, PromoteKeys, Promoted, create_ephemeral, decommission, decommissioned_hosts,
-    delete_ephemeral, ephemeral_buckets, fork_ephemeral, fork_ephemeral_with, fork_version,
-    fork_version_keyed, fork_version_keyed_with, place_token, promote_ephemeral,
+    delete_ephemeral, ephemeral_buckets, ephemeral_hosts, fork_ephemeral, fork_ephemeral_with,
+    fork_version, fork_version_keyed, fork_version_keyed_with, place_token, promote_ephemeral,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so

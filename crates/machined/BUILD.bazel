@@ -83,6 +83,7 @@ cladefs_rust_library(
         ":machined_build_script",
         "//crates/libcladefs",
         "//crates/confine",
+        "//crates/formats",
         "//crates/machine_net",
     ] + _PROD_PLATFORM_DEPS + all_crate_deps(normal = True),
 )
@@ -99,6 +100,7 @@ cladefs_rust_library(
         ":machined_build_script",
         "//crates/libcladefs:libcladefs_for_test",
         "//crates/confine",
+        "//crates/formats",
         "//crates/machine_net",
     ] + _TEST_PLATFORM_DEPS + all_crate_deps(normal = True),
 )
@@ -114,6 +116,7 @@ cladefs_rust_binary(
         ":machined_lib",
         "//crates/libcladefs",
         "//crates/confine",
+        "//crates/formats",
         "//crates/machine_net",
     ] + _PROD_PLATFORM_DEPS + all_crate_deps(normal = True),
 )
@@ -129,6 +132,7 @@ cladefs_rust_binary(
         ":machined_lib",
         "//crates/libcladefs",
         "//crates/confine",
+        "//crates/formats",
         "//crates/machine_net",
     ] + _PROD_PLATFORM_DEPS + all_crate_deps(normal = True),
 )
@@ -137,6 +141,7 @@ cladefs_rust_test(
     name = "machined_unit_test",
     aliases = _ALIASES,
     crate = ":machined_lib_for_test",
+    data = ["//:Cargo.lock", "//formats:all"],
     hvf_entitlement = True,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     tags = ["local"],

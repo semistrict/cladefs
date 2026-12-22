@@ -8,10 +8,13 @@
 //! producing the exact same [`Schedule`] and [`Op`] stream that the coverage-guided fuzzer mutates.
 
 use super::config::{BucketFaultLevel, ClusterConfig};
-use super::coverage_guards::{BucketBackend, SimCellKind, SimCommit, SimFsync};
+use super::coverage_guards::{
+    BucketBackend, INITIAL_STORAGE_VERSIONS, SimCellKind, SimCommit, SimFsync,
+};
 use super::ops::{
     DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk, WriteSize,
 };
+use cladefs_core::config::RatchetPolicy;
 
 /// Minimal deterministic SplitMix64 PRNG so schedule generation is 100% reproducible across
 /// platforms and toolchains.
@@ -48,7 +51,8 @@ impl Rng {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeedProfile {
     /// Full swarm: draws across ALL active modes, daemon configs, Peer WAL, ephemeral, handover,
-    /// forks/GC/inline cleanup, zombies, stale managers, multi-disk JBOD, GCS.
+    /// forks/GC/inline cleanup, zombies, stale managers, multi-disk JBOD, GCS, a bucket
+    /// an older build left.
     Swarm,
     /// Core multi-host persistence + bucket/network/crash faults.
     Plain,
@@ -111,7 +115,7 @@ impl SeedProfile {
         let mut ops = Vec::with_capacity(op_count + 4);
 
         // Seed 1-2 initial cells appropriate to the profile so schedules are immediately productive.
-        self.push_initial_ops(&mut rng, &config, &mut ops);
+        self.push_initial_ops(&mut rng, &mut ops);
 
         for _ in 0..op_count {
             ops.push(self.next_op(&mut rng, &config));
@@ -164,6 +168,14 @@ impl SeedProfile {
                 cfg.compress_segments = rng.chance(3, 4);
                 cfg.defer_warm = rng.chance(1, 3);
                 cfg.inline_cleanup = rng.chance(2, 3);
+                cfg.ratchet_policy =
+                    if rng.chance(1, 4) { RatchetPolicy::Manual } else { RatchetPolicy::Latest };
+                cfg.initial_storage = if rng.chance(1, 4) {
+                    let started = usize::from(rng.next_u8()) % INITIAL_STORAGE_VERSIONS.len();
+                    Some(INITIAL_STORAGE_VERSIONS[started])
+                } else {
+                    None
+                };
                 cfg.buggify = true;
                 cfg.initial_bucket_faults = match rng.next_u8() % 5 {
                     0 | 1 => BucketFaultLevel::Healthy,
@@ -254,7 +266,7 @@ impl SeedProfile {
         cfg
     }
 
-    fn push_initial_ops(self, rng: &mut Rng, cfg: &ClusterConfig, ops: &mut Vec<Op>) {
+    fn push_initial_ops(self, rng: &mut Rng, ops: &mut Vec<Op>) {
         // WalFollows: construct a diverged local upload WAL on host 1 (BlackHole -> local Ordered
         // free/write -> disk-preserving crash -> host 2 takes & uploads new commit -> host 1
         // restarts & takes back with stale local WAL on disk -> rebase must detect divergence!).
@@ -502,7 +514,7 @@ impl SeedProfile {
                 _ => Op::SyncCell { cell_idx: a },
             },
             // Comprehensive Swarm & all other profiles draw across the full Op surface!
-            _ => match r % 32 {
+            _ => match r % 33 {
                 0 => Op::CreateCell {
                     host: a,
                     tenant: b % 3,
@@ -597,6 +609,7 @@ impl SeedProfile {
                 },
                 29 => Op::RivalTake { cell_idx: a, rival_host: b },
                 30 => Op::CheckReopenEquivalence { host: a },
+                31 => Op::RatchetBucket,
                 _ => Op::InspectHost { host: a },
             },
         }

@@ -10,6 +10,7 @@
 
 use crate::Daemon;
 use anyhow::Context;
+use cladefs_config::RatchetPolicy;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -154,7 +155,7 @@ pub(super) async fn boot_embedded_with_vars(
     }
 
     // cladefs: load and verify the home bucket's identity and registry KMS pin (board 15645), then
-    // ensure its `metadata.json` records this build's storage version before opening disks,
+    // settle the storage version it is written at (doc-28) before opening disks,
     // ephemeral state, peers, or serving any cell so a host never wraps keys under a different KMS
     // than the bucket recorded at format/add time and refuses foreign buckets up front.
     let home = load_home_bucket_metadata(daemon).await?;
@@ -165,10 +166,9 @@ pub(super) async fn boot_embedded_with_vars(
     if let Some(identity) = home.identified {
         cladefs_core::bucket::identify_home_kms_on(&daemon.host, identity);
     }
-    // Once the bucket is verified to be this host's (identity against registry and KMS pin), ensure
-    // `metadata.json` records this build's storage version (warning on older versions, refusing
-    // only foreign/corrupt buckets) before writing anything else.
-    let warm_bucket = settle_home_metadata(&home).await?;
+    // Once the bucket is verified to be this host's (identity against registry and KMS pin), its
+    // storage version is settled, by `[bucket] ratchet`, before anything else is written.
+    let warm_bucket = settle_home_metadata(&home, config.bucket.ratchet).await?;
     // Start home bucket conditional-write probing and initial object-ID allocation concurrently
     // with local disk / cache / peer startup, then await completion before serving control or VM
     // RPCs so the first request pays none of this setup (board 16544).
@@ -425,7 +425,9 @@ pub(super) async fn boot_embedded_with_vars(
             peers.serve().map_err(anyhow::Error::msg)?;
         }
 
-        crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
+        let polled = config.daemon.events_poll_ms.map(Duration::from_millis);
+        crate::events::start_on(daemon, polled)?;
+        crate::gates::start_on(daemon, polled)?;
 
         if let Some(store) = peer_wal_store {
             crate::peer_wal::spawn_orphan_drainer(Arc::clone(daemon), store);
@@ -457,7 +459,7 @@ pub(super) async fn boot_embedded_with_vars(
     Ok(())
 }
 
-/// Wall-clock cap for startup home-bucket formatting / warm-up (`metadata::ensure_formatted`,
+/// Wall-clock cap for startup home-bucket formatting / warm-up (`gates::ensure_formatted`,
 /// `probed`, `warm_objectid`) so transient bucket write outages (503/Unavailable) never hang
 /// daemon startup indefinitely while leaving enough room for concurrent GCS hosts pacing at 1
 /// write/s (review 826 #4878/#4880, board 16705).
@@ -595,7 +597,7 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
     // may be formatting it too, its KMS pin landing after the reads above: they are made again
     // before this one is taken to have no pin (review 826 #4879).
     if identity.is_none() && registry.is_none() {
-        ensure_formatted(&home_own).await?;
+        settled(bucket_cell::gates::ensure_formatted(&*home_own)).await?;
         (identity, registry) = read().await?;
     }
     let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
@@ -675,34 +677,50 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
     })
 }
 
-/// [`bucket_cell::metadata::ensure_formatted`] of the home bucket, within
-/// [`STARTUP_WARM_TIMEOUT`].
-async fn ensure_formatted(
-    bucket: &Arc<bucket_cell::object_bucket::ObjectBucket>,
-) -> anyhow::Result<()> {
-    tokio::time::timeout(STARTUP_WARM_TIMEOUT, bucket_cell::metadata::ensure_formatted(&**bucket))
+/// What `settling` the home bucket's metadata made of it, within [`STARTUP_WARM_TIMEOUT`].
+async fn settled<T>(
+    settling: impl Future<Output = Result<T, bucket_cell::Error>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(STARTUP_WARM_TIMEOUT, settling)
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "checking home bucket metadata: timed out after {}s",
+                "settling the home bucket's metadata: timed out after {}s",
                 STARTUP_WARM_TIMEOUT.as_secs()
             )
         })?
-        .map_err(|err| anyhow::anyhow!("checking home bucket metadata: {err}"))
+        .map_err(|err| anyhow::anyhow!("settling the home bucket's metadata: {err}"))
 }
 
-/// Ensures the home bucket's `metadata.json` records this build's storage version once the boot
-/// checked the bucket is this host's (warning on older storage versions, refusing only foreign or
-/// corrupt metadata), and seeds its object-ID allocator number so startup warm-up and the first
-/// RPC never re-read identity or registry (board 16544). Returns the bucket to warm up: one
+/// Settles the storage version the home bucket is written at (doc-28), once the boot checked it is
+/// this host's: raised to this build's under [`RatchetPolicy::Latest`], refused under
+/// [`RatchetPolicy::Manual`] if this build doesn't write the one it is at. Warns of older ones
+/// whose objects it may hold. Then seeds its object-ID allocator number so startup warm-up and the
+/// first RPC never re-read identity or registry (board 16544). Returns the bucket to warm up: one
 /// carrying verified identity and registry, so boot never writes `probes/` or `objectids/` into an
 /// unformatted bucket (board 15702).
 async fn settle_home_metadata(
     home: &HomeMetadata,
+    policy: RatchetPolicy,
 ) -> anyhow::Result<Option<Arc<bucket_cell::object_bucket::ObjectBucket>>> {
     let bucket = Arc::clone(&home.bucket);
-    ensure_formatted(&bucket).await?;
-    log::info!("cladefsd: home bucket ready (storage={})", formats::STORAGE);
+    let storage = match policy {
+        RatchetPolicy::Manual => settled(bucket_cell::gates::ensure_formatted(&*bucket)).await?,
+        RatchetPolicy::Latest => {
+            let latest = formats::gates::CURRENT_STORAGE;
+            let ratcheted = settled(bucket_cell::gates::ratchet(&*bucket, latest)).await?;
+            if ratcheted.from != ratcheted.to {
+                log::info!(
+                    "cladefsd: raised the home bucket from storage {} to {} ([bucket] ratchet = \
+                     \"latest\"): hosts of older builds don't read what is written to it from now on",
+                    ratcheted.from,
+                    ratcheted.to
+                );
+            }
+            ratcheted.to
+        }
+    };
+    log::info!("cladefsd: home bucket ready (storage={storage})");
     let Some((number, _)) = &home.cluster else { return Ok(None) };
     bucket.seed_objectid_number(*number);
     Ok(Some(bucket))
@@ -862,8 +880,8 @@ fn start_bucket_warm(
 
 /// Best-effort home-bucket warm-up for embedded/test daemons that serve the control API directly
 /// without calling `boot_embedded` (board 16544): reads `identity` and `buckets` concurrently; if
-/// the home bucket is already formatted and reachable, ensures `metadata.json` records this
-/// build's storage version, seeds the object-ID allocator number, and awaits `probed()` +
+/// the home bucket is already formatted, reachable, and at a storage version this build writes,
+/// seeds the object-ID allocator number, and awaits `probed()` +
 /// `warm_objectid()` concurrently within [`STARTUP_WARM_TIMEOUT`] before the daemon serves its
 /// first RPC. Leaves empty or unreachable buckets untouched (review 826 #4880/#4881).
 #[cfg(not(madsim))]
@@ -902,7 +920,7 @@ pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
         if bucket_cell::identity::verified(entry, Some(identity)).is_err() {
             return;
         }
-        if bucket_cell::metadata::ensure_formatted(&*home_bucket).await.is_err() {
+        if bucket_cell::gates::load_for_writer(&*home_bucket).await.is_err() {
             return;
         }
         let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);

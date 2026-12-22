@@ -6,8 +6,8 @@
 //!
 //! Every production distributed enum, daemon config section, and protocol rule table is matched
 //! exhaustively here with `#[deny(clippy::wildcard_enum_match_arm)]` so adding a new `Fsync`,
-//! `CellKind`, `Commit`, `gcs_server::Layout`, `DiskPlacement`, `DrainMode`, `Decision`,
-//! `Config` field, or `bucket_cell::Rules` entry fails to compile until wired into the unified
+//! `CellKind`, `Commit`, `gcs_server::Layout`, `RatchetPolicy`, `DiskPlacement`, `DrainMode`,
+//! `Decision`, `Config` field, or `bucket_cell::Rules` entry fails to compile until wired into the unified
 //! simulator (or explicitly classified with a reason).
 
 #![deny(clippy::wildcard_enum_match_arm)]
@@ -19,7 +19,7 @@ use cladefs::Commit;
 use cladefs::cladefsd::control::proto::{CellKind, FsyncLevel};
 use cladefs_core::config::{
     BucketConfig, DaemonConfig, DiskDefaultsConfig, DiskEntryConfig, DiskPlacement, DrainMode,
-    MemoryConfig, PeersConfig,
+    MemoryConfig, PeersConfig, RatchetPolicy,
 };
 
 /// Active fsync durability modes exercised by the unified simulator.
@@ -186,6 +186,16 @@ pub const fn classify_gcs_layout(layout: GcsLayout) -> BucketBackend {
     }
 }
 
+/// Compile-time exhaustive audit of `cladefs_core::config::RatchetPolicy`.
+pub const RATCHET_POLICIES: &[RatchetPolicy] = &[RatchetPolicy::Latest, RatchetPolicy::Manual];
+
+pub const fn classify_ratchet_policy(policy: RatchetPolicy) -> u8 {
+    match policy {
+        RatchetPolicy::Latest => 0,
+        RatchetPolicy::Manual => 1,
+    }
+}
+
 /// Compile-time exhaustive audit of `cladefs_core::config::DiskPlacement`.
 pub const DISK_PLACEMENTS: &[DiskPlacement] =
     &[DiskPlacement::ReadWrite, DiskPlacement::Drain, DiskPlacement::ReadOnly];
@@ -213,8 +223,15 @@ pub const fn classify_handover_decision(decision: Decision) -> u8 {
     }
 }
 
+/// The storage versions a simulated bucket starts at, beside a fresh one's
+/// (`ClusterConfig::initial_storage`): the oldest this build writes, as in a rolling upgrade, and
+/// one of a build before that, refused until ratcheted.
+pub const INITIAL_STORAGE_VERSIONS: [u32; 2] =
+    [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::OLDEST_WRITABLE_STORAGE - 1];
+
 const _: () = {
-    assert!(formats::STORAGE >= 13);
+    assert!(formats::gates::OLDEST_WRITABLE_STORAGE <= formats::gates::CURRENT_STORAGE);
+    assert!(formats::gates::CURRENT_STORAGE >= 13);
 };
 
 /// Compile-time exhaustive audit of every field in `cladefs_core::config`'s daemon configuration
@@ -234,6 +251,7 @@ pub fn audit_daemon_config_fields(
         upload_memory: _,
         upload_interval_secs: _,
         zstd_level: _,
+        ratchet: _,
         threads: _, // MadSim is single-threaded
         defer_warm: _,
         inline_cleanup: _,

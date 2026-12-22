@@ -80,14 +80,26 @@ pub enum Fault {
 }
 
 /// Simulated in-memory bucket whose requests take effect in any order the test chooses.
-#[derive(Default)]
 pub struct SimBucket {
     inner: Arc<Mutex<Inner>>,
+    /// cladefs: per-host storage-version ratchet (doc-28).
+    ratchet: Arc<formats::Ratchet>,
+}
+
+impl Default for SimBucket {
+    fn default() -> Self {
+        Self { inner: Arc::default(), ratchet: Arc::new(crate::object_bucket::default_ratchet()) }
+    }
 }
 
 impl SimBucket {
     pub fn new() -> Arc<Self> {
         Arc::default()
+    }
+
+    /// cladefs: the same bucket, with a custom storage-version ratchet (doc-28).
+    pub fn with_ratchet(&self, ratchet: Arc<formats::Ratchet>) -> Arc<Self> {
+        Arc::new(Self { inner: self.inner.clone(), ratchet })
     }
 
     fn request(&self, op: Op) -> impl Future<Output = Result<Reply, Error>> + Send + use<> {
@@ -436,6 +448,14 @@ impl Bucket for SimBucket {
     fn stopping(&self) -> impl Future<Output = ()> + Send {
         std::future::pending()
     }
+
+    fn ratchet(&self) -> &formats::Ratchet {
+        &self.ratchet
+    }
+
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+        Arc::clone(&self.ratchet)
+    }
 }
 
 /// The same bucket, its requests taking effect at once and never failing: the simulation's view,
@@ -503,6 +523,14 @@ impl Bucket for Direct {
     fn stopping(&self) -> impl Future<Output = ()> + Send {
         self.0.stopping()
     }
+
+    fn ratchet(&self) -> &formats::Ratchet {
+        self.0.ratchet()
+    }
+
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+        self.0.ratchet_shared()
+    }
 }
 
 /// cladefs: the objects of every state of `cell`'s, of every epoch's path, sorted by their epochs
@@ -535,6 +563,11 @@ pub async fn objects(bucket: &impl Bucket, cell: CellId, name: &str) -> Vec<crat
     })
 }
 
+/// cladefs: the ratchet of a bucket at `storage` (doc-28).
+pub fn ratchet_at(storage: u32) -> Arc<formats::Ratchet> {
+    Arc::new(formats::Ratchet::at(storage))
+}
+
 /// cladefs: the ID of the version [`versioned`] names.
 pub const VERSION: u64 = 0xa;
 
@@ -563,8 +596,9 @@ pub async fn versioned_by<B: Bucket + 'static>(
     use crate::batch::{Commit, SegmentBuilder};
     let cut = layout::NewVersion { id, keep_last: None };
     let batch = SegmentBuilder::from(Commit { tag: id, extents, ..Commit::default() });
+    // Framed at the format its bucket's gate writes, as a writer's own segments are (review 706).
     let cutting = batch.cut(cut, &mut writer.chain());
-    let framed = cutting.frame(writer.keys().encrypting());
+    let framed = cutting.frame_as(writer.keys().encrypting(), writer.framing());
     let at = writer.add_segment(framed).unwrap();
     writer.upload(at).await.unwrap();
     writer.acknowledge().await.unwrap();

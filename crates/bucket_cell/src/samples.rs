@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 //! cladefs: an object of every kind a bucket holds, each field set to something, and what decodes
-//! it: what the tests of every kind go over (each refuses every other version and any byte past its
-//! end), and the fuzzers' seeds.
+//! it: the bucket layout's golden cases, what the tests of every kind go over (each refuses every
+//! other version and any byte past its end), and the fuzzers' seeds.
 
 use crate::cell::Kind as CellKind;
 use crate::evidence;
@@ -78,7 +78,7 @@ impl Object {
     /// Decodes `bytes` as one of it, as production does: what it holds, printed.
     pub fn decode(self, bytes: &[u8]) -> Result<String, Error> {
         fn shown<T: std::fmt::Debug>(decoded: Result<T, Error>) -> Result<String, Error> {
-            decoded.map(|decoded| format!("{decoded:?}"))
+            decoded.map(|decoded| format!("{decoded:#?}"))
         }
         match self {
             Self::Record => shown(Record::decode(CELL, bytes)),
@@ -101,40 +101,64 @@ impl Object {
     }
 }
 
-/// An object of every kind, as it is encoded, of some more than one.
-pub fn objects() -> Vec<(Object, Vec<u8>)> {
-    let record = |head: Head| (Object::Record, Record::of(&head).encode().unwrap());
+/// An object of a bucket's.
+pub struct Sample {
+    /// Its case's, in the golden corpus.
+    pub name: &'static str,
+    pub kind: Object,
+    /// As it is encoded.
+    pub bytes: Vec<u8>,
+}
+
+/// An object of every kind, of some more than one.
+pub fn objects() -> Vec<Sample> {
+    let sample = |name, kind, bytes| Sample { name, kind, bytes };
+    let head = |name, head: Head| sample(name, Object::Record, Record::of(&head).encode().unwrap());
+    let forking = Made::Forking { origin: origin(), version: 0xcd };
     let accepted = {
         let head = handed_over();
         let transfer = head.transfer.as_ref().map(|transfer| transfer.decided(Decision::Accept));
         Head { transfer, ..head }
     };
+    let shredded = Head { shredded: true, epoch: Head::FINAL, token: u64::MAX, ..clone() };
+    let own_extent = layout::own_extent_footer(ExtentId::new(CELL.id, 42));
+    let checkpoint = table::encode_footer(&checkpoint_footer(), FORMAT.current);
+    let appendix = checkpoint::encode_appendix_as(&[(8, 4, 4096), (9, 4, 8192)], FORMAT.current);
+    let metadata = metadata::Metadata::at(formats::gates::CURRENT_STORAGE);
     vec![
-        record(root()),
-        record(Head { made: Made::Forking { origin: origin(), version: 0xcd }, ..Head::default() }),
-        record(Head { promoting: Some(0xfeed_face_0001), ..clone() }),
-        record(Head { shredded: true, epoch: Head::FINAL, token: u64::MAX, ..clone() }),
-        record(peered()),
-        record(handed_over()),
-        record(accepted),
-        record(ephemeral()),
-        record(ephemeral_handed_over()),
-        (Object::EpochState, EpochState::of(&root(), 4, 2).encode()),
-        (Object::CollectorLease, layout::encode(&collector_lease())),
-        (Object::Identity, layout::encode(&identity())),
-        (Object::Registry, layout::encode(&registry())),
-        (Object::Reference, layout::encode(&Reference::of(0x77))),
-        (Object::Retired, layout::encode(&Retired::NOW)),
-        (Object::Mirror, layout::encode(&Mirror::MARKED)),
-        (Object::Mirror, layout::encode(&Mirror::copying(0x42))),
-        (Object::BlockTaker, layout::encode(&BlockTaker::of(0x88))),
-        (Object::SegmentFooter, layout::encode_segment_footer(&segment_footer())),
-        (Object::OwnExtentFooter, layout::own_extent_footer(ExtentId::new(CELL.id, 42))),
-        (Object::CheckpointFooter, table::encode_footer(&checkpoint_footer(), FORMAT.version)),
-        (Object::CheckpointAppendix, checkpoint::encode_appendix(&[(8, 4, 4096), (9, 4, 8192)])),
-        (Object::EvidenceFooter, layout::encode(&evidence_footer())),
-        (Object::Events, events::encode(&events::EventLog::default())),
-        (Object::Metadata, metadata::Metadata::default().encode()),
+        head("head-root", root()),
+        head("head-forking", Head { made: forking, ..Head::default() }),
+        head("head-promoting", Head { promoting: Some(0xfeed_face_0001), ..clone() }),
+        head("head-shredded", shredded),
+        head("head-peered", peered()),
+        head("head-transfer", handed_over()),
+        head("head-transfer-accepted", accepted),
+        head("head-ephemeral", ephemeral()),
+        head("head-ephemeral-transfer", ephemeral_handed_over()),
+        sample("state", Object::EpochState, EpochState::of(&root(), 4, 2).encode()),
+        sample("collector-lease", Object::CollectorLease, layout::encode(&collector_lease())),
+        sample("identity", Object::Identity, layout::encode(&identity())),
+        sample("registry", Object::Registry, layout::encode(&registry())),
+        sample("reference", Object::Reference, layout::encode(&Reference::of(0x77))),
+        sample("retired", Object::Retired, layout::encode(&Retired::NOW)),
+        sample("mirror", Object::Mirror, layout::encode(&Mirror::NOW)),
+        sample("mirror-copying", Object::Mirror, layout::encode(&Mirror::copying(0x42))),
+        sample(
+            "objectid",
+            Object::BlockTaker,
+            layout::encode(&BlockTaker::of_format(0x88, FORMAT.current)),
+        ),
+        sample(
+            "segment-footer",
+            Object::SegmentFooter,
+            layout::encode_segment_footer(&segment_footer()),
+        ),
+        sample("own-extent-footer", Object::OwnExtentFooter, own_extent),
+        sample("checkpoint-footer", Object::CheckpointFooter, checkpoint),
+        sample("checkpoint-appendix", Object::CheckpointAppendix, appendix),
+        sample("evidence-footer", Object::EvidenceFooter, layout::encode(&evidence_footer())),
+        sample("events", Object::Events, events::encode(&events::EventLog::default())),
+        sample("metadata", Object::Metadata, metadata.encode().unwrap()),
     ]
 }
 
@@ -202,7 +226,7 @@ fn collector_lease() -> CollectorLease {
         ("segment".into(), Sum { objects: 4, bytes: 65536 }),
     ]);
     CollectorLease {
-        format: FORMAT.version,
+        format: FORMAT.current,
         epoch: 9,
         holder: 0x42,
         until: 1_700_000_060_000,
@@ -215,7 +239,7 @@ fn collector_lease() -> CollectorLease {
 }
 
 fn identity() -> Identity {
-    Identity { format: FORMAT.version, number: 3, id: 0xdead_beef_cafe_0003 }
+    Identity { format: FORMAT.current, number: 3, id: 0xdead_beef_cafe_0003 }
 }
 
 fn registry() -> Registry {
@@ -229,7 +253,7 @@ fn registry() -> Registry {
     };
     let entry = |number, id| Entry { number, id, details: details.clone() };
     Registry {
-        format: FORMAT.version,
+        format: FORMAT.current,
         version: 2,
         buckets: vec![entry(1, 0x1111), entry(2, 0x2222)],
     }
@@ -289,7 +313,7 @@ fn checkpoint_footer() -> TableFooter {
 }
 
 fn evidence_footer() -> evidence::Footer {
-    evidence::Footer { format: FORMAT.version, key: layout::evidence(PARENT, 7, 5, 0x2a) }
+    evidence::Footer { format: FORMAT.current, key: layout::evidence(PARENT, 7, 5, 0x2a) }
 }
 
 #[cfg(test)]
@@ -302,7 +326,7 @@ mod tests {
     #[test]
     fn every_object_refuses_other_versions_and_trailing_bytes() {
         let mut seen = BTreeSet::new();
-        for (kind, bytes) in objects() {
+        for Sample { kind, bytes, .. } in objects() {
             seen.insert(kind);
             kind.decode(&bytes).unwrap_or_else(|err| panic!("{kind:?}: {err}"));
             formats::adversarial::assert_decoder_survives(&format!("{kind:?}"), &bytes, |bytes| {
@@ -314,7 +338,7 @@ mod tests {
             }
             let trailing = [&bytes[..], &[0]].concat();
             assert!(kind.decode(&trailing).is_err(), "{kind:?}: a trailing byte was accepted");
-            for wrong in [0, FORMAT.version - 1, FORMAT.version + 1, u32::MAX] {
+            for wrong in [0, FORMAT.current - 1, FORMAT.current + 1, u32::MAX] {
                 // What a bucket is opened by is read of older buckets too.
                 let opens = matches!(kind, Object::Identity | Object::Registry);
                 if opens && identity::READ.contains(&wrong) {
@@ -342,8 +366,29 @@ mod tests {
             assert_eq!(identity::parse_registry(&layout::encode(&theirs)).unwrap(), theirs);
             let record = Record { format, ..Record::of(&root()) };
             let read = Record::decode(CELL, &layout::encode(&record));
-            if format != FORMAT.version {
+            if format != FORMAT.current {
                 assert_eq!(read, Err(Error::Format { cell: CELL, format }));
+            }
+        }
+    }
+
+    /// A record or a state is written at the version of its bucket's storage version, and at none
+    /// this build doesn't write (doc-28).
+    #[test]
+    fn a_record_is_of_its_buckets_version() {
+        use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE};
+        let (record, state) = (Record::of(&root()), EpochState::of(&root(), 4, 2));
+        for storage in 0..=CURRENT_STORAGE + 1 {
+            let (record, state) =
+                (record.encode_for_storage(storage), state.encode_for_storage(storage));
+            if (OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE).contains(&storage) {
+                let format = layout::format_for_storage(storage).unwrap();
+                for (said, bytes) in [record.unwrap(), state.unwrap()] {
+                    assert_eq!((said, &bytes[..4]), (format, &format.to_le_bytes()[..]));
+                }
+            } else {
+                assert!(matches!(record, Err(Error::Gates(_))), "wrote at {storage}");
+                assert!(matches!(state, Err(Error::Gates(_))), "wrote at {storage}");
             }
         }
     }

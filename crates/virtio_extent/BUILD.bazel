@@ -57,7 +57,10 @@ cladefs_rust_test(
     name = "virtio_extent_test",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     crate = ":virtio_extent_for_test",
-    data = ["//:Cargo.lock"],
+    data = [
+        "//:Cargo.lock",
+        "//formats:all",
+    ],
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = [
         "//crates/cladefs_core:cladefs_core_for_test",
@@ -80,6 +83,7 @@ cladefs_rust_test(
 cladefs_rust_fuzz_test(
     name = "virtio_extent_fuzz_test",
     srcs = ["tests/fuzz_virtio_extent.rs"],
+    data = ["//formats:all"],
     deps = [
         ":virtio_extent",
         "//crates/cladefs",

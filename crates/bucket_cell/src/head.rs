@@ -587,6 +587,12 @@ pub(crate) enum Unwritten {
     Invalid(Error),
 }
 
+impl From<formats::GateError> for Unwritten {
+    fn from(error: formats::GateError) -> Self {
+        Self::Invalid(error.into())
+    }
+}
+
 impl From<bucket::Refused> for Unwritten {
     fn from(refused: bucket::Refused) -> Self {
         Self::Refused(refused)
@@ -640,7 +646,7 @@ async fn write_record(
             Unwritten::Invalid(Error::Corrupt(format!("{cell}: head swaps exhausted")))
         })?,
     };
-    let next = Head { swaps, ..next };
+    let mut next = Head { swaps, ..next };
     // A head that failed to decode stopped its writer before ([`Read::head`]'s `?`): none here is
     // a head not there.
     let found_head = found.head.as_ref().ok().and_then(Option::as_ref);
@@ -672,7 +678,9 @@ async fn write_record(
     {
         unprogressed(cell, found, &next).map_err(Unwritten::Invalid)?;
     }
-    let bytes = Record::of(&next).encode().map_err(Unwritten::Invalid)?;
+    let (format, bytes) = (Record::of(&next).encode_for_storage(bucket.ratchet().storage()))
+        .map_err(Unwritten::Invalid)?;
+    next.format = format;
     let key = layout::head(cell);
     let version = match rules().head_swap {
         true => {
@@ -718,8 +726,10 @@ pub(crate) async fn birth(
     cell: CellId,
     head: Head,
 ) -> Result<Held, Unwritten> {
-    let head = Head { swaps: 0, ..head };
-    let bytes = Record::of(&head).encode().map_err(Unwritten::Invalid)?;
+    let mut head = Head { swaps: 0, ..head };
+    let (format, bytes) = (Record::of(&head).encode_for_storage(bucket.ratchet().storage()))
+        .map_err(Unwritten::Invalid)?;
+    head.format = format;
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
         Created::Created(version) => Ok(Held {
             head,

@@ -80,7 +80,7 @@ contents. File metadata operations stay inside that filesystem. For a runnable e
 | [cladefs_fs](../crates/cladefs_fs/src) | `import/disk.rs` builds XFS or ext4 images from a tar or OCI layout and imports raw images. `storage/` provides the host storage API. |
 | [local_cell](../crates/local_cell/src) | The extent store, segments, recovery, cell page cache and upload pipeline. [host_fs](../crates/host_fs) provides filesystem I/O and crash injection. |
 | [bucket_cell](../crates/bucket_cell/src) | [Bucket layout](../crates/bucket_cell/src/layout/), [object storage](../crates/bucket_cell/src/object_bucket/), writer fencing, versions, forks, [fetches](../crates/bucket_cell/src/fetch/), [part cache](../crates/bucket_cell/src/cache/) and `cladefs-gc`. |
-| [extent_frame](../crates/extent_frame), [extent_keys](../crates/extent_keys), [formats](../crates/formats) | Framing, encryption and KMS, and format version checks. |
+| [extent_frame](../crates/extent_frame), [extent_keys](../crates/extent_keys), [formats](../crates/formats) | Framing, encryption and KMS, frozen formats and storage ratchets. |
 | [sqlite_cladefs](../crates/sqlite_cladefs), [sqlite_cladefs_ext](../crates/sqlite_cladefs_ext) | SQLite on a block device and the loadable SQLite extension. |
 
 For **Linux host access**, start at [fuse.rs](../crates/cladefsd/src/fuse.rs). It exposes a
@@ -90,9 +90,10 @@ live disk cell as `volume.img` with a `cell.json` sidecar.
 ## Source history
 
 The original guest port of Fuchsia's Fxfs, its POSIX layer and its host FUSE file-tree mount
-were retired. No verbatim Fuchsia crates or build stand-ins remain. `extent_device` retains
-Fuchsia attribution for adapted code. `extent_keys::xts` implements AES-256-XTS. Earlier design
-records retain the terminology and paths of the implementations they describe.
+were retired. No verbatim Fuchsia crates or build stand-ins remain. `extent_device`,
+`formats::fingerprint` and `formats_macros` retain Fuchsia attribution for adapted code.
+`extent_keys::xts` implements AES-256-XTS. Earlier design records retain the terminology and
+paths of the implementations they describe.
 
 ## Formatting
 

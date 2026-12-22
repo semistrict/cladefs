@@ -817,8 +817,8 @@ MadSim architecture:
 2. **One shared engine in `crates/cladefs/tests/sim/`:**
    - `cluster.rs` (instance-scoped `Cluster` with zero process-global state leaks across iterations),
      `config.rs` (all real daemon `Config` knobs including Peer WAL, alternating AZs, scoped sites,
-     multi-disk JBOD, NVMe part cache, zstd on/off, `defer_warm`, `inline_cleanup`,
-     GCS regional/zonal, NVMe latency,
+     multi-disk JBOD, NVMe part cache, zstd on/off, `defer_warm`, `inline_cleanup`, `RatchetPolicy`,
+     the storage version the bucket was left at + a live ratchet, GCS regional/zonal, NVMe latency,
      `BUGGIFY`), `ops.rs` (single `Op` enum), `tape.rs` (bidirectional fixed-width byte
      tape codec), `model.rs` (unified linearizability oracle with cold, Peer WAL, local-ordered,
      and unsure durability tiers), `executor.rs` (running on the `sim-manager` node with an IP

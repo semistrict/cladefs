@@ -685,7 +685,8 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
         (None, Some(closed))
     };
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let versions = peers::formats();
+    let versions = peers::formats_on(&d.host)
+        .map_err(|err| Status::failed_precondition(format!("handing over cell {cell}: {err}")))?;
     let tracked = d.peers_work.track();
     drop(d.spawn(async move {
         // Drop the cell hold before notifying revoke that the reader is gone.

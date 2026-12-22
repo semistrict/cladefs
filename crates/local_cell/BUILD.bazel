@@ -117,7 +117,10 @@ cladefs_rust_test(
         "audit",
         "unkept",
     ],
-    data = ["//:Cargo.lock"],
+    data = [
+        "//:Cargo.lock",
+        "//formats:all",
+    ],
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     shard_count = 4,
@@ -200,6 +203,7 @@ cladefs_rust_fuzz_test(
     srcs = ["tests/fuzz_local_cell.rs"],
     aliases = MADSIM_TOKIO_ALIAS,
     args = ["--test-threads=1"],
+    data = ["//formats:all"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     deps = [
         ":local_cell_for_test",

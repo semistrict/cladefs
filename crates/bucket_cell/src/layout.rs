@@ -10,6 +10,7 @@
 use base32_id::Padded;
 use bincode::Options as _;
 use extent_device::ExtentId;
+use formats::TypeFingerprint;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -20,7 +21,19 @@ pub use extent_frame::segment::{
 
 /// cladefs: a fork's child: its cell, and its owner, which every record of the child names,
 /// whoever writes it (TASK-79.82, TASK-153.9).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    TypeFingerprint,
+)]
 pub struct Child {
     pub cell: CellId,
     pub owner: u64,
@@ -37,7 +50,42 @@ pub struct Child {
 /// after it still finds the writer's taking ([`crate::states`]). [`Record::ephemeral_owner`] and
 /// [`Record::transfer`] fence ephemeral cells, promotions, and live migrations by a CAS of the
 /// record.
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 45);
+///
+/// 45: as 44, without the fields, variants and flat keys that only earlier versions used: none
+/// before it is read (the user, 2026-12-22, hotbed question 742).
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 45, 45);
+
+/// The version of [`FORMAT`] written to a bucket at `storage` (doc-28), if this build writes that.
+pub fn format_for_storage(storage: u32) -> Result<u32, formats::GateError> {
+    use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE, check_writable_storage};
+    const _: () = assert!(
+        OLDEST_WRITABLE_STORAGE == 13 && CURRENT_STORAGE == 13 && FORMAT.current == 45,
+        "the storage versions written changed, or this format did: say which version of it each \
+         writes, and drop the encoder of the one no longer written"
+    );
+    check_writable_storage(storage)?;
+    Ok(FORMAT.current)
+}
+
+/// What the objects of a segment, and its extents stored on their own, are framed as: one of
+/// [`FORMAT`]'s versions, that of their bucket ([`format_for_storage`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Framing {
+    pub format: u32,
+}
+
+impl Framing {
+    /// That of a bucket at `storage`, if this build writes that.
+    pub fn for_storage(storage: u32) -> Result<Self, formats::GateError> {
+        Ok(Self { format: format_for_storage(storage)? })
+    }
+
+    /// That of a bucket at this build's current storage version.
+    #[cfg(any(test, feature = "testing"))]
+    pub const fn current() -> Self {
+        Self { format: FORMAT.current }
+    }
+}
 
 /// Returns whether `uuid` carries RFC 9562 UUIDv7 version (`0x7`) and variant (`0b10`) bits.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -158,7 +206,19 @@ pub fn crosses(parent: CellId, tenant: u64) -> bool {
 /// Where a cell was forked from: ordered by its parent, then its segment, so that the forks made
 /// at one segment sort together. Carries the writer `epoch` of segment `at` so cross-cell recovery
 /// reads `checkpoint(parent, at, epoch)` directly without reading `parent`'s head (board 6017).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    TypeFingerprint,
+)]
 pub struct Origin {
     pub parent: CellId,
     pub at: u64,
@@ -258,9 +318,9 @@ pub struct Head {
     pub wal_peer: Option<WalPeer>,
 }
 
-/// Process-scoped backup peer holding un-uploaded `Fsync::Wal` commits
-/// (`docs/design/peer-wal.md`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Process-scoped backup peer holding un-uploaded `Fsync::Wal` commits (`storage` v12 / `bucket
+/// layout` v44, `docs/design/peer-wal.md`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct WalPeer {
     /// Writer epoch that attached this backup peer.
     pub epoch: u64,
@@ -298,7 +358,7 @@ impl WalPeer {
 /// cladefs: what a guest's fsync waits for in a cell (doc-12, doc-21, board 16717): its
 /// commit's level. The sync family (sync, syncfs, unmount) waits for [`Fsync::Wal`] in a Peer
 /// WAL cell, and for its upload in an [`Fsync::Ordered`] cell.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub enum Fsync {
     /// In the daemon's memory, in order: survives what leaves the daemon alive.
     #[default]
@@ -316,7 +376,7 @@ pub use transfer::{Decision, Transfer};
 /// write, with the condition every head write
 /// has (S3 If-Match, GCS generation, Azure ETag). A writer's progress is in its [`EpochState`]s;
 /// no ordinary commit writes the record.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Record {
     /// [`FORMAT`], first, as every head's.
     pub format: u32,
@@ -355,7 +415,7 @@ pub struct Record {
 /// cladefs: what a cell's writer of `epoch` acknowledged, as of its `n`th state
 /// (doc-33, board 16319): written at [`state`], once, after everything it names was acknowledged;
 /// it counts once a GET of the record after it finds the record that writer's taking still.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct EpochState {
     /// [`FORMAT`], first.
     pub format: u32,
@@ -382,7 +442,7 @@ impl Record {
     /// `head`'s record: what its taking holds, its progress none of. Of this format.
     pub fn of(head: &Head) -> Self {
         Self {
-            format: FORMAT.version,
+            format: FORMAT.current,
             owner: head.owner,
             made: head.made,
             kind: head.kind,
@@ -500,14 +560,22 @@ impl Record {
         Ok(())
     }
 
-    /// Its object's bytes, refused if what it says can't be, so that no record a reader refuses is
-    /// written.
-    pub fn encode(&self) -> Result<Vec<u8>, crate::Error> {
+    /// Its object's bytes in a bucket at `storage` (doc-28), and their version of [`FORMAT`]:
+    /// refused if this build doesn't write that, or if what the record says can't be, so that none
+    /// a reader refuses is written.
+    pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        let format = format_for_storage(storage)?;
         self.check_owned().map_err(crate::Error::Corrupt)?;
         if let Some(transfer) = &self.transfer {
             transfer.check(self)?;
         }
-        Ok(encode(&Self { format: FORMAT.version, ..self.clone() }))
+        Ok((format, encode(&Self { format, ..self.clone() })))
+    }
+
+    /// [`Record::encode_for_storage`] at this build's current storage version.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn encode(&self) -> Result<Vec<u8>, crate::Error> {
+        Ok(self.encode_for_storage(formats::gates::CURRENT_STORAGE)?.1)
     }
 }
 
@@ -524,7 +592,7 @@ impl EpochState {
             _ => head.end,
         };
         Self {
-            format: FORMAT.version,
+            format: FORMAT.current,
             epoch,
             n,
             end: head.end,
@@ -545,12 +613,20 @@ impl EpochState {
         runs
     }
 
+    /// Refuses `bytes`, a state of `cell`'s, unless of [`FORMAT`]'s version: what every version
+    /// says first.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub(crate) fn check_format(cell: CellId, bytes: &[u8]) -> Result<(), crate::Error> {
+        let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
+        FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
+        Ok(())
+    }
+
     /// The state at `cell`'s key of `epoch`'s `n`th that `bytes` encode: refused as corrupt if it
     /// says it is another's, or what it says can't be.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(cell: CellId, epoch: u64, n: u64, bytes: &[u8]) -> Result<Self, crate::Error> {
-        let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
-        FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
+        Self::check_format(cell, bytes)?;
         let state: Self = decode(bytes)?;
         if (state.epoch, state.n) != (epoch, n) {
             return Err(crate::Error::Corrupt(format!(
@@ -564,9 +640,17 @@ impl EpochState {
         Ok(state)
     }
 
-    /// Its object's bytes.
+    /// Its object's bytes in a bucket at `storage` (doc-28), and their version of [`FORMAT`]:
+    /// refused if this build doesn't write that.
+    pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        let format = format_for_storage(storage)?;
+        Ok((format, encode(&Self { format, ..self.clone() })))
+    }
+
+    /// Its object's bytes, of [`FORMAT`]'s current version.
+    #[cfg(any(test, feature = "testing"))]
     pub fn encode(&self) -> Vec<u8> {
-        encode(&Self { format: FORMAT.version, ..self.clone() })
+        encode(&Self { format: FORMAT.current, ..self.clone() })
     }
 
     /// Whether what it says can be: its runs name every segment of `0..closed_end`, in order, of
@@ -608,7 +692,7 @@ impl EpochState {
 /// of the segment making it named ([`NewVersion`]); the segment it is at and that segment's writer
 /// `epoch` (board 6017); and whether forks of it may be of other tenants' cells (doc-7, Shared
 /// versions).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Version {
     pub id: u64,
     pub at: u64,
@@ -637,7 +721,7 @@ impl Head {
 
     /// A head of `cell` made by `made`, of `owner`, of this format, never taken.
     pub fn of(made: crate::record::Made, owner: u64) -> Self {
-        Self { format: FORMAT.version, owner, made, ..Self::default() }
+        Self { format: FORMAT.current, owner, made, ..Self::default() }
     }
 
     /// Whether the cell was deleted: no writer takes it again.
@@ -807,16 +891,23 @@ impl Head {
 /// to the fork, so that every writer of it writes the same, a writable fork's host, its parent's
 /// writers and its parent's deletion alike, and a create landed though its answer was lost is taken
 /// for its own (TASK-395.3). What the collector keeps by is the key alone; nothing reads them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Reference {
     pub format: u32,
     pub owner: u64,
 }
 
 impl Reference {
-    /// The reference of the fork whose child's owner is `owner`.
-    pub const fn of(owner: u64) -> Self {
-        Self { format: FORMAT.version, owner }
+    /// The reference of the fork whose child's owner is `owner` (tests only: production callers
+    /// must pass the bucket's storage-gated format via [`Reference::of_format`], board 15048).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn of(owner: u64) -> Self {
+        Self::of_format(owner, FORMAT.current)
+    }
+
+    /// The reference of `owner` tagged with bucket layout version `format`.
+    pub const fn of_format(owner: u64, format: u32) -> Self {
+        Self { format, owner }
     }
 
     /// Decodes a reference object, checking its format version against [`FORMAT`] (doc-28, board
@@ -833,7 +924,7 @@ impl Reference {
 /// run owns the marker slot and is copying objects (unmarked), transitioned conditionally
 /// (`PutMode::Update`) to `Marked` once every object is copied so a marker write landing past
 /// `PIN_STALE` cannot mark a copy another run took over or B's collector deleted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub enum MirrorState {
     Copying { owner: u64 },
     Marked,
@@ -841,19 +932,27 @@ pub enum MirrorState {
 
 /// cladefs: a mirror's object's bytes ([`mirror`], TASK-633.8, board 6017, board 9498): its format
 /// version and [`MirrorState`]; the checkpoint epoch is carried directly in `Origin`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Mirror {
     pub format: u32,
     pub state: MirrorState,
 }
 
 impl Mirror {
-    /// The marker of a mirror whose every object is copied.
-    pub const MARKED: Self = Self { format: FORMAT.version, state: MirrorState::Marked };
+    #[cfg(any(test, feature = "testing"))]
+    pub const NOW: Self = Self { format: FORMAT.current, state: MirrorState::Marked };
 
-    /// The marker of one the mirror run `owner` is copying.
+    pub const fn marked_as(format: u32) -> Self {
+        Self { format, state: MirrorState::Marked }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
     pub const fn copying(owner: u64) -> Self {
-        Self { format: FORMAT.version, state: MirrorState::Copying { owner } }
+        Self::copying_as(owner, FORMAT.current)
+    }
+
+    pub const fn copying_as(owner: u64, format: u32) -> Self {
+        Self { format, state: MirrorState::Copying { owner } }
     }
 
     pub const fn is_marked(&self) -> bool {
@@ -871,16 +970,21 @@ impl Mirror {
 
 /// cladefs: a reference's mark's bytes ([`retired`]): the format of the bucket's objects alone, the
 /// same whoever writes it. What a pass deletes by is its key alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Retired {
     pub format: u32,
 }
 
 impl Retired {
-    /// Every mark's bytes.
-    pub const NOW: Self = Self { format: FORMAT.version };
+    #[cfg(any(test, feature = "testing"))]
+    pub const NOW: Self = Self { format: FORMAT.current };
 
-    /// Decodes a retired-reference mark, checking its format version against [`FORMAT`].
+    pub const fn of_format(format: u32) -> Self {
+        Self { format }
+    }
+
+    /// Decodes a retired-reference mark, checking its format version against [`FORMAT`] (doc-28,
+    /// board 10038).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8]) -> Result<Self, crate::Error> {
         let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
@@ -903,9 +1007,16 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, crate::Error> {
     options.deserialize(bytes).map_err(|error| crate::Error::Corrupt(error.to_string()))
 }
 
-/// Encodes `value` prefixed with [`FORMAT`]'s version.
+/// Encodes `value` prefixed with the current bucket layout version (tests only: production callers
+/// must use [`encode_versioned_as`] with the bucket's storage-gated format, board 15048).
+#[cfg(any(test, feature = "testing"))]
 pub fn encode_versioned<T: Serialize>(value: &T) -> Vec<u8> {
-    let mut bytes = FORMAT.version.to_le_bytes().to_vec();
+    encode_versioned_as(value, FORMAT.current)
+}
+
+/// Encodes `value` prefixed with bucket layout version `format` (doc-28).
+pub fn encode_versioned_as<T: Serialize>(value: &T, format: u32) -> Vec<u8> {
+    let mut bytes = format.to_le_bytes().to_vec();
     bincode::serialize_into(&mut bytes, value).expect("objects serialize");
     bytes
 }
@@ -971,9 +1082,16 @@ pub fn with_footer<T: Serialize>(data: &[u8], footer: &T, encrypting: impl KeyAr
     extent_frame::framed(data, &encode(footer), encrypting.as_key())
 }
 
-/// cladefs: the versioned footer of a segment's object.
+/// cladefs: the versioned footer of a segment's object (tests only: production callers must use
+/// [`encode_segment_footer_as`] with the bucket's storage-gated format, board 15048).
+#[cfg(any(test, feature = "testing"))]
 pub fn encode_segment_footer(footer: &Footer) -> Vec<u8> {
-    footer.encode(FORMAT.version)
+    encode_segment_footer_as(footer, FORMAT.current)
+}
+
+/// cladefs: the versioned footer of a segment's object tagged with bucket layout version `format`.
+pub fn encode_segment_footer_as(footer: &Footer, format: u32) -> Vec<u8> {
+    footer.encode(format)
 }
 
 /// cladefs: decodes a versioned segment footer, checking its version against
@@ -983,9 +1101,15 @@ pub fn decode_segment_footer(bytes: &[u8]) -> Result<Footer, crate::Error> {
     Ok(Footer::decode(bytes, FORMAT)?)
 }
 
-/// cladefs: the versioned footer of an extent stored on its own.
+/// cladefs: [`own_extent_footer_as`] of this build's version, for tests.
+#[cfg(any(test, feature = "testing"))]
 pub fn own_extent_footer(extent: ExtentId) -> Vec<u8> {
-    encode_versioned(&extent)
+    own_extent_footer_as(extent, FORMAT.current)
+}
+
+/// cladefs: the footer of an extent stored on its own, of bucket layout version `format`.
+pub fn own_extent_footer_as(extent: ExtentId, format: u32) -> Vec<u8> {
+    encode_versioned_as(&extent, format)
 }
 
 /// cladefs: decodes the versioned footer of an extent stored on its own, checking its version
@@ -1002,11 +1126,23 @@ pub fn decode_own_extent_footer(bytes: &[u8]) -> Result<ExtentId, crate::Error> 
 }
 
 /// cladefs: the object of `extent`, stored on its own, of `data`: its footer names it and its
-/// bucket layout version, so that one copied to another key, encrypted, is refused (TASK-411.3),
-/// encrypted as `encrypting` says.
-#[cfg(feature = "full")]
+/// bucket layout version, so that one copied to another key, encrypted, is refused (TASK-411.3,
+/// doc-28, board 10038), encrypted as `encrypting` says.
+#[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub fn own_extent(extent: ExtentId, data: &[u8], encrypting: impl KeyArg) -> Vec<u8> {
-    extent_frame::framed(data, &own_extent_footer(extent), encrypting.as_key())
+    own_extent_as(extent, data, encrypting, FORMAT.current)
+}
+
+/// cladefs: like [`own_extent`], tagging the own-extent footer with bucket layout `format`
+/// (doc-28, board 15048).
+#[cfg(feature = "full")]
+pub fn own_extent_as(
+    extent: ExtentId,
+    data: &[u8],
+    encrypting: impl KeyArg,
+    format: u32,
+) -> Vec<u8> {
+    extent_frame::framed(data, &own_extent_footer_as(extent, format), encrypting.as_key())
 }
 
 /// The data of a whole object [`with_footer`] made, checked against its CRCs, by a reader holding
@@ -1017,10 +1153,21 @@ pub fn data_under(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<Vec<u8>
 }
 
 impl Segment {
-    /// Its object.
-    #[cfg(feature = "full")]
+    /// Its object (tests only: production callers must use [`Segment::encode_as`] with the
+    /// bucket's storage-gated format, board 15048).
+    #[cfg(all(feature = "full", any(test, feature = "testing")))]
     pub fn encode(&self, encrypting: impl KeyArg) -> Vec<u8> {
-        extent_frame::framed(&self.data, &encode_segment_footer(&self.footer), encrypting.as_key())
+        self.encode_as(encrypting, FORMAT.current)
+    }
+
+    /// Its object tagged with bucket layout version `format` (doc-28, board 15048).
+    #[cfg(feature = "full")]
+    pub fn encode_as(&self, encrypting: impl KeyArg, format: u32) -> Vec<u8> {
+        extent_frame::framed(
+            &self.data,
+            &encode_segment_footer_as(&self.footer, format),
+            encrypting.as_key(),
+        )
     }
 
     /// The footer of a segment's object, checked against its CRC and [`FORMAT`].

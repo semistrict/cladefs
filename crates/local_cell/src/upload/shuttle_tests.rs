@@ -148,6 +148,13 @@ impl bucket_cell::Bucket for Turns {
         self.direct.stopping()
     }
 
+    fn ratchet(&self) -> &formats::Ratchet {
+        self.direct.ratchet()
+    }
+
+    fn ratchet_shared(&self) -> std::sync::Arc<formats::Ratchet> {
+        self.direct.ratchet_shared()
+    }
 }
 
 /// The bytes of the extent at `at`, `blocks` of them.

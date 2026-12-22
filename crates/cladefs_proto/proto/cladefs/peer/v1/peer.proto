@@ -15,11 +15,15 @@
 // asker checks each part against the CRC its own tail of the object gives it, and fetches it from
 // the bucket on any failure.
 //
-// Formats: two daemons serve each other when their format family versions match
-// (`formats::Format::check`). A part is the bucket's bytes, checked against the asker's own tail,
-// so GetPart names no format. Cell handover carries the sender's format versions
-// (`CellTailChunk.versions`: cell_directory, cell_records, extent_frame, bucket_layout), each
-// checked for equality before staging anything (FAILED_PRECONDITION on mismatch or absence).
+// Formats (doc-28, board 10054): two daemons of different builds serve each other whenever the
+// receiver reads the versions the sender writes. A part is the bucket's bytes, the same to every
+// build, checked against the asker's own tail, so GetPart names no format. Cell handover carries
+// the versions the sender writes (`CellTailChunk.versions`), each checked against those the
+// receiver reads (`formats::Format::check`) before it stages anything: FAILED_PRECONDITION outside
+// them, or absent.
+//
+// Wire compatibility: this proto only grows from what it was on 2026-12-22, enforced by
+// `buf breaking` in CI (go/compat.sh, board 10054).
 
 syntax = "proto3";
 
@@ -65,8 +69,8 @@ service Peer {
   rpc PeerWalDrop(PeerWalDropRequest) returns (PeerWalDropResponse);
 }
 
-// The versions of the format families a peer's calls carry: one version per family, which peers
-// must match exactly (`formats::Format::check`). Zero means absent and is refused.
+// The version of each format family the sender writes, which the receiver checks that it reads
+// (`formats::Format::check`; doc-28, board 10054). Zero means absent and is refused.
 message Formats {
   // Cell directory format (`local_cell::FORMAT`: store, WAL, segment logs, local checkpoints).
   uint32 cell_directory = 1;

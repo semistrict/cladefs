@@ -138,7 +138,7 @@ cladefs_rust_test(
     aliases = MADSIM_TOKIO_ALIAS,
     crate = ":cladefs_core_for_test",
     crate_features = ["failpoints", "testing", "tests-kms"],
-    data = ["//:Cargo.lock"],
+    data = ["//:Cargo.lock", "//formats:all"],
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     shard_count = 4,
@@ -175,6 +175,7 @@ cladefs_rust_fuzz_test(
     name = "cladefs_core_fuzz_test",
     srcs = ["tests/fuzz_cladefs_core.rs"],
     aliases = MADSIM_TOKIO_ALIAS,
+    data = ["//formats:all"],
     deps = [
         ":cladefs_core",
         "//crates/bucket_cell",

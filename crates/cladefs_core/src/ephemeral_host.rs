@@ -34,8 +34,8 @@ impl State {
     }
 }
 
-/// The format of ephemeral host files, whose first line is [`HEADER`] and the version.
-pub const FORMAT: formats::Format = formats::Format::new("ephemeral host", 2);
+/// The frozen family of ephemeral host files (doc-28), whose first line is [`HEADER`] and the version.
+pub const FORMAT: formats::Format = formats::Format::new("ephemeral host", 2, 2);
 
 /// What each file's first line says before its version.
 const HEADER: &str = "cladefs ephemeral host ";
@@ -135,7 +135,7 @@ const MAX_HEADER_LINE_BYTES: u64 = 128;
 
 /// Encodes `value` with the frozen [`FORMAT`] header line followed by JSON.
 pub fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
-    let mut bytes = format!("{HEADER}{}\n", FORMAT.version).into_bytes();
+    let mut bytes = format!("{HEADER}{}\n", FORMAT.current).into_bytes();
     serde_json::to_writer(&mut bytes, value)?;
     Ok(bytes)
 }
@@ -300,6 +300,46 @@ async fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    /// The family's golden corpus (doc-28): each kind of file, as every version wrote it, read by
+    /// this build.
+    #[test]
+    fn every_frozen_version_is_read() {
+        formats::golden::check::<Files>(env!("CARGO_MANIFEST_DIR"));
+    }
+
+    struct Files;
+
+    impl formats::golden::Family for Files {
+        const FORMAT: formats::Format = FORMAT;
+
+        fn write() -> Vec<(&'static str, Vec<u8>)> {
+            let incarnation = encode(&0xfedc_ba98_7654_3211_u64).expect("encoding a corpus's file");
+            vec![("incarnation", incarnation)]
+        }
+
+        fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
+            if version != 2 || !bytes.starts_with(format!("{HEADER}{version}\n").as_bytes()) {
+                return Err(format!("not a file of version {version}"));
+            }
+            Self::read_as(case, bytes)
+        }
+
+        fn read(case: &str, bytes: &[u8]) -> Result<(), String> {
+            Self::read_as(case, bytes).map(drop)
+        }
+    }
+
+    impl Files {
+        fn read_as(case: &str, bytes: &[u8]) -> Result<String, String> {
+            match case {
+                "incarnation" => decode::<u64>(bytes)
+                    .map(|value| format!("{value:#?}"))
+                    .map_err(|err| format!("{err:#}")),
+                _ => Err(format!("no file {case}")),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn hosts_keep_incarnation_and_refuse_corrupt_or_other_version_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -314,8 +354,8 @@ mod tests {
         assert!(!aio::exists(&stale_inc).await.unwrap());
 
         for bad in [
-            format!("{HEADER}{}\n1\n", FORMAT.version - 1),
-            format!("{HEADER}{}\n1\n", FORMAT.version + 1),
+            format!("{HEADER}{}\n1\n", FORMAT.current - 1),
+            format!("{HEADER}{}\n1\n", FORMAT.current + 1),
         ] {
             let err = decode::<u64>(bad.as_bytes()).unwrap_err();
             assert!(err.downcast_ref::<formats::Refused>().is_some(), "{err:#}");

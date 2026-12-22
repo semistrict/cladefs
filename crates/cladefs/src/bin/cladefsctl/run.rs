@@ -326,11 +326,7 @@ impl Command {
             Self::SetPeers { addresses, bucket: None } => {
                 let peers = addresses
                     .into_iter()
-                    .map(|address| PeerEndpoint {
-                        address,
-                        site: String::new(),
-                        zone: String::new(),
-                    })
+                    .map(|address| PeerEndpoint { address, site: None, zone: String::new() })
                     .collect();
                 call!(
                     "setting the daemon's peers",
@@ -505,11 +501,11 @@ impl Command {
                 let reloaded = call!("reloading the daemon's KMS", reload_kms, ReloadKmsRequest {});
                 print!("{}", reloaded_lines(&reloaded));
             }
-            Self::DecommissionHost { incarnation } => {
+            Self::DecommissionHost { incarnation, none_ok } => {
                 call!(
                     format!("decommissioning incarnation {}", base32_id::Short(incarnation)),
                     decommission_host,
-                    DecommissionHostRequest { incarnation }
+                    DecommissionHostRequest { incarnation, none_ok }
                 );
                 println!("decommissioned {}", base32_id::Short(incarnation));
             }
@@ -588,7 +584,8 @@ impl Command {
             Self::FormatBucket { .. }
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
-            | Self::Formats { .. } => unreachable!("served above"),
+            | Self::Formats { .. }
+            | Self::Ratchet { .. } => unreachable!("served above"),
         }
         Ok(())
     }
@@ -601,6 +598,7 @@ impl Command {
                 | Self::Buckets { .. }
                 | Self::DeclareWalLost { .. }
                 | Self::Formats { .. }
+                | Self::Ratchet { .. }
                 | Self::ShredTenant { bucket: Some(_), .. }
                 | Self::ShredCell { bucket: Some(_), .. }
                 | Self::SetPeers { bucket: Some(_), .. }
@@ -640,6 +638,12 @@ impl Command {
                 let metadata = metadata.with_context(|| format!("reading {url}'s metadata"))?;
                 let metadata = metadata.with_context(|| format!("{url} records no metadata"))?;
                 print!("{}", formats_lines(&metadata));
+            }
+            Self::Ratchet { url, storage } => {
+                let ratcheted = cladefs::bucket::ratchet_bucket(&url, storage)
+                    .map_err(printable)
+                    .with_context(|| format!("ratcheting {url}"))?;
+                println!("storage_from {}\nstorage {}", ratcheted.from, ratcheted.to);
             }
             Self::ShredTenant { bucket: Some(url), tenant } => {
                 let destroyed =
@@ -751,7 +755,8 @@ impl Command {
             Self::FormatBucket { .. }
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
-            | Self::Formats { .. } => unreachable!("handled above"),
+            | Self::Formats { .. }
+            | Self::Ratchet { .. } => unreachable!("handled above"),
         };
         bail!("{what} the extent daemon's: pass --socket PATH or --config PATH");
     }

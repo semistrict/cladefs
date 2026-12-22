@@ -289,8 +289,9 @@ pub(crate) async fn create(
     cell: CellId,
     state: &EpochState,
 ) -> Result<(), Error> {
+    let (_, bytes) = state.encode_for_storage(bucket.ratchet().storage())?;
     let key = layout::state(cell, state.epoch, state.n);
-    match bucket::create(bucket, &key, state.encode()).await? {
+    match bucket::create(bucket, &key, bytes).await? {
         bucket::Created::Created(_) => Ok(()),
         bucket::Created::Exists(_) => Err(Error::Corrupt(format!("{key} holds another state"))),
     }

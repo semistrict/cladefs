@@ -472,7 +472,7 @@ impl Collector {
             && !has_stale_reader_pins(bucket, &listed.objects)
         {
             let skipped = Report { skipped: 1, ..Report::default() };
-            let format = Some(layout::FORMAT.version);
+            let format = Some(layout::format_for_storage(bucket.ratchet().storage())?);
             return Ok((self.trim_evidence(bucket, cell, format, listed, skipped).await?, None));
         }
         let mut lost_referred_at = None;
@@ -568,15 +568,15 @@ impl Collector {
         // cladefs: a dead cell nothing will need again goes whole, its retirements made: its head,
         // then its lease (TASK-455), the collector's own, which the report counts not, as it counts
         // not its taking. It records nothing: nothing is left to record it in.
+        let format = Some(layout::format_for_storage(bucket.ratchet().storage())?);
         if let Some(removal) = removal {
             report.removed += removal.remove(bucket).await?;
             report.deleted += usize::from(removal.head.is_some());
             report.deleted_bytes += removal.head.map_or(0, |meta| meta.size);
-            let format = Some(layout::FORMAT.version);
             self.observe_pass(bucket, cell, format, &pass, &doomed, Some(&removal));
             return Ok((report, None));
         }
-        self.observe_pass(bucket, cell, Some(layout::FORMAT.version), &pass, &doomed, None);
+        self.observe_pass(bucket, cell, format, &pass, &doomed, None);
         // What the cell takes now: as listed, less what went.
         let mut usage = pass.recording.usage.clone();
         doomed.iter().for_each(|meta| usage.remove(&meta.key, meta.size));
@@ -1095,14 +1095,35 @@ async fn read_pass_record(
 /// cladefs: whether a pass over `cell` has anything to go by, checked before it takes the cell's
 /// lease, which would be the cell's one object otherwise: the format of the cell's taking record,
 /// a GET, which a pass of another format refuses ([`Error::Format`]) before writing anything.
-/// Holding no record, whether it holds anything (a reference, what a dead cell left).
+/// Holding no record, whether it holds anything (a reference, what a dead cell left): that of
+/// another format, by its states, is refused as its record would be ([`check_states`]).
 async fn passable(bucket: &impl Bucket, cell: CellId) -> Result<bool, Error> {
     if let Some(object) = bucket::get(bucket, &layout::head(cell)).await? {
         drop(crate::layout::Record::decode(cell, &object.bytes)?);
         return Ok(true);
     }
     let listing = bucket::list_delimited(bucket, &cell.prefix()).await?;
+    if listing.prefixes.contains(&layout::epochs_path(cell)) {
+        check_states(bucket, cell).await?;
+    }
     Ok(!listing.objects.is_empty() || !listing.prefixes.is_empty())
+}
+
+/// Refuses `cell`, which has no record, if its states are of another format ([`Error::Format`]): a
+/// pass goes over the cells of its own alone, and the keys of another's may look like theirs. One
+/// state answers for all, as a build writes to no cell of another format. Without any, its epochs
+/// hold what no state ever named, garbage in every format.
+async fn check_states(bucket: &impl Bucket, cell: CellId) -> Result<(), Error> {
+    for epoch in crate::epochs::of(bucket, cell).await? {
+        let first = bucket::Page { after: None, max: 1 };
+        let states = layout::states_of(cell, epoch);
+        let listed = bucket::list_delimited_page(bucket, &states, first).await?;
+        let Some(state) = listed.objects.first() else { continue };
+        // Gone since the listing: another pass collects the cell, having checked it.
+        let Some(object) = bucket::get(bucket, &state.key).await? else { continue };
+        return layout::EpochState::check_format(cell, &object.bytes);
+    }
+    Ok(())
 }
 
 /// cladefs: every object of `cell`, listed before a pass reads anything else of it, its candidates

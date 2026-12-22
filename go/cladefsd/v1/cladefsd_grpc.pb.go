@@ -57,6 +57,14 @@
 // 4 MiB, which the Rust client (cladefs::cladefsd::control) and the Go client (go/cladefsd/v1)
 // raise to it, failed GetStats at some hundreds of VMs. Requests are 4 MiB at most.
 //
+// Compatibility (TASK-50.5, doc-28): v1 only grows from what it was on 2026-12-22, checked against
+// the last build's by go/compat.sh (board 10056). Calls and fields are added; none is removed,
+// renamed, renumbered or given another meaning or type, and no field number is used twice (a field
+// that goes is `reserved`). A field a daemon doesn't know of is zero, empty or false, which each
+// says it means; a caller ignores fields it doesn't know of. A call an older daemon lacks fails
+// with UNIMPLEMENTED. Errnos keep their codes. A change that breaks a caller is v2, served beside
+// v1 until callers move.
+//
 // Cells (TASK-364, doc-20): a tenant's cell has one kind, kept under the cell's prefix in the
 // bucket, and a host takes a cell whole, its head with it. A cell is named by its tenant and its
 // ID: `tenant` and `cell` beside one another.
@@ -390,10 +398,14 @@ type CladefsdClient interface {
 	// is written in every bucket the registry records, so that no host of it makes an ephemeral cell
 	// from then on and the collector ends the heads of its ephemeral cells and unfinished
 	// promotions. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
-	// is refused (INVALID_ARGUMENT, EINVAL); a bucket out of reach fails it (INTERNAL, EIO).
+	// is refused (INVALID_ARGUMENT, EINVAL), as is, before anything is written, one that no cell's
+	// head names (NOT_FOUND, ENOENT), as a mistyped one's, unless `none_ok`: a head's read a cell. A
+	// bucket out of reach fails it (INTERNAL, EIO).
 	// Incarnations are written in base 32 everywhere they are printed (cladefsctl, the daemon's log).
 	DecommissionHost(ctx context.Context, in *DecommissionHostRequest, opts ...grpc.CallOption) (*DecommissionHostResponse, error)
-	// Lists every host incarnation decommissioned in the buckets the registry records (board 8521).
+	// Lists every host incarnation that a cell's head names as its ephemeral cell's, or that was
+	// decommissioned, in the buckets the registry records (board 8521): for an operator to find a
+	// lost host's incarnation without its disk or its log. A head's read a cell.
 	ListEphemeralHosts(ctx context.Context, in *ListEphemeralHostsRequest, opts ...grpc.CallOption) (*ListEphemeralHostsResponse, error)
 	// Begins the live migration of an ephemeral cell to the daemon whose peer address is `peer`
 	// (backlog doc-25, TASK-698.4): that daemon refers to the cell's origin first, then takes its
@@ -1415,10 +1427,14 @@ type CladefsdServer interface {
 	// is written in every bucket the registry records, so that no host of it makes an ephemeral cell
 	// from then on and the collector ends the heads of its ephemeral cells and unfinished
 	// promotions. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
-	// is refused (INVALID_ARGUMENT, EINVAL); a bucket out of reach fails it (INTERNAL, EIO).
+	// is refused (INVALID_ARGUMENT, EINVAL), as is, before anything is written, one that no cell's
+	// head names (NOT_FOUND, ENOENT), as a mistyped one's, unless `none_ok`: a head's read a cell. A
+	// bucket out of reach fails it (INTERNAL, EIO).
 	// Incarnations are written in base 32 everywhere they are printed (cladefsctl, the daemon's log).
 	DecommissionHost(context.Context, *DecommissionHostRequest) (*DecommissionHostResponse, error)
-	// Lists every host incarnation decommissioned in the buckets the registry records (board 8521).
+	// Lists every host incarnation that a cell's head names as its ephemeral cell's, or that was
+	// decommissioned, in the buckets the registry records (board 8521): for an operator to find a
+	// lost host's incarnation without its disk or its log. A head's read a cell.
 	ListEphemeralHosts(context.Context, *ListEphemeralHostsRequest) (*ListEphemeralHostsResponse, error)
 	// Begins the live migration of an ephemeral cell to the daemon whose peer address is `peer`
 	// (backlog doc-25, TASK-698.4): that daemon refers to the cell's origin first, then takes its

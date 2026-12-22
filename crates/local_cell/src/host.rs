@@ -1073,7 +1073,7 @@ pub(crate) fn place_meta<D: Dir>(dir: &D, token: u64, force: bool) -> Result<Liv
     }
     described.token = Some(token);
     described.forced = force.then_some(token);
-    let text = described.text();
+    let text = described.text_for_storage(crate::layout::storage_for_dir(dir))?;
     dir.replace(DESCRIPTION, text.as_bytes())?;
     dir.sync_dir("")?;
     Ok(LiveCellMeta {

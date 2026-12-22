@@ -77,7 +77,7 @@ pub async fn new_cell(bucket: &ObjectBucket, tenant: u64) -> Result<CellId, Fail
 /// A new cell of `tenant`'s, of the bucket at `url` on `host`, as [`new_cell`] gives it.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub async fn new_cell_at_on(host: &crate::Host, url: &str, tenant: u64) -> Result<CellId, Failure> {
-    new_cell(&*bucket_on(host, url)?, tenant).await
+    new_cell(&*bucket_loaded_on(host, url).await?, tenant).await
 }
 
 /// A cell of a new cell of the default tenant's, of a random ID no allocator gave: for tests
@@ -142,6 +142,9 @@ pub struct State {
     options: std::sync::OnceLock<Arc<bucket_cell::object_bucket::BucketOptions>>,
     /// cladefs: the cells this host made versions of, by the version (cell and ID).
     versions_made: Mutex<BTreeMap<(CellId, u64), PathBuf>>,
+    /// cladefs: the storage version the host's home bucket is at (doc-28), which `local_cell`'s
+    /// host shares.
+    ratchet: Arc<formats::Ratchet>,
     /// cladefs: the host's stop, which every bucket it keeps hears (board 18482).
     stopping: bucket_cell::bucket::Stopping,
 }
@@ -153,17 +156,18 @@ impl State {
     }
 
     /// Returns a per-host isolated [`ObjectBucket`] handle over `bucket`'s underlying store,
-    /// bound to this host's own [`Stopping`] signal (board 19236).
+    /// bound to this host's own ratchet and [`Stopping`] signal (board 19236).
     pub fn isolate_bucket(&self, bucket: &ObjectBucket) -> ObjectBucket {
-        bucket.isolated_for_host(self.stopping.clone())
+        bucket.isolated_for_host(self.ratchet.clone(), self.stopping.clone())
     }
 
-    pub fn new() -> Self {
+    pub fn new(ratchet: Arc<formats::Ratchet>) -> Self {
         Self {
             buckets: Mutex::new(BTreeMap::new()),
             home_bucket: Mutex::new(None),
             options: std::sync::OnceLock::new(),
             versions_made: Mutex::new(BTreeMap::new()),
+            ratchet,
             stopping: bucket_cell::bucket::Stopping::default(),
         }
     }
@@ -206,7 +210,10 @@ pub fn bucket_in(state: &State, url: &str) -> anyhow::Result<Arc<ObjectBucket>> 
         return Ok(bucket.clone());
     }
     let options = state.bucket_options();
-    let bucket = options.open_url(url).map_err(anyhow::Error::msg)?;
+    let mut bucket = options.open_url(url).map_err(anyhow::Error::msg)?;
+    if state.home_bucket().or_else(host_bucket_url).as_deref() == Some(url) {
+        bucket = bucket.with_ratchet(state.ratchet.clone());
+    }
     let bucket = Arc::new(state.with_host_stopping(bucket));
     let mut guard = state.buckets.lock().unwrap();
     Ok(guard.entry(url.to_owned()).or_insert(bucket).clone())
@@ -215,6 +222,24 @@ pub fn bucket_in(state: &State, url: &str) -> anyhow::Result<Arc<ObjectBucket>> 
 /// The bucket at `url` on `host` ([`ObjectBucket::from_url`]): `host`'s, made if it has none yet.
 pub fn bucket_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
     bucket_in(host.host_cells(), url)
+}
+
+/// [`bucket_on`], the storage version the bucket is at (doc-28) read if it wasn't yet, by requests
+/// made once each (board 15226): for what opens a cell of it, or makes one.
+pub async fn bucket_loaded_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
+    let bucket = bucket_on(host, url)?;
+    if bucket.ratchet().read().is_none() {
+        bucket_cell::gates::load_once(&*bucket)
+            .await
+            .with_context(|| format!("the storage version of the bucket {url}"))?;
+    }
+    Ok(bucket)
+}
+
+/// The buckets `host` keeps cells in, by their URLs.
+pub fn buckets_on(host: &crate::Host) -> Vec<(String, Arc<ObjectBucket>)> {
+    let guard = host.host_cells().buckets.lock().unwrap();
+    guard.iter().map(|(url, bucket)| (url.clone(), bucket.clone())).collect()
 }
 
 /// The bucket at `url` ([`ObjectBucket::from_url`]): this process's, made if it has none yet.
@@ -513,7 +538,7 @@ pub async fn bucket_at_async_on(
     })
     .await?;
     match url {
-        Some(url) => Ok(Some(bucket_on(host, &url)?)),
+        Some(url) => Ok(Some(bucket_loaded_on(host, &url).await?)),
         None => Ok(None),
     }
 }
@@ -670,7 +695,7 @@ pub async fn create_unmade_with_kind_staged_on(
         }
         let url =
             bucket.map_or_else(|| bucket_for_on(host, path), |bucket| Ok(bucket.to_owned()))?;
-        let bucket = bucket_on(host, &url)?;
+        let bucket = bucket_loaded_on(host, &url).await?;
         created_bucket = Some(Arc::clone(&bucket));
         // cladefs: a new cell's head is created synchronously by its first opening, in its final
         // form, already taken (`upload::First::Root`).
@@ -914,7 +939,8 @@ pub async fn inspect_with_bucket_on(
     .await?;
     let url = claimed.bucket().map(str::to_owned);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
-    let bucket = bucket_on(host, &url).with_context(|| format!("opening the bucket {url}"))?;
+    let bucket =
+        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
     let meta = upload::inspect_for_read_on(
         claimed,
@@ -1065,7 +1091,8 @@ async fn opened_with_head_and_holder_on(
     let url = recovering.bucket().map(str::to_owned);
     let path = || recovering_path(&recovering);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path())))?;
-    let bucket = bucket_on(host, &url).with_context(|| format!("opening the bucket {url}"))?;
+    let bucket =
+        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
     let holder: u64 = intended_holder.filter(|&h| h != 0).unwrap_or_else(next_holder);
     let token = keeping.token;
@@ -1465,7 +1492,7 @@ pub(crate) async fn fork_ephemeral_from(
     let Err(err) = made else { return Ok(()) };
     log::warn!("cladefs: forking ephemeral cell {cell} at {}: {err:#}", path.display());
     host_fs::blocking_async(|| discard_on(host_ctx, path)).await;
-    if let Ok(bucket) = bucket_on(host_ctx, &url)
+    if let Ok(bucket) = bucket_loaded_on(host_ctx, &url).await
         && let Err(why) = bucket_cell::lifecycle::delete_ephemeral(
             &*bucket,
             cell,
@@ -1502,7 +1529,8 @@ pub async fn create_ephemeral_unmade_on(
     keeping: &upload::Options,
 ) -> Result<(Arc<LocalCell<HostDir>>, Arc<ObjectBucket>, bucket_cell::keys::RingHold), Failure> {
     let url = bucket_for_on(host, path)?;
-    let bucket = bucket_on(host, &url).with_context(|| format!("opening the bucket {url}"))?;
+    let bucket =
+        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
     let cell = new_cell(&bucket, tenant).await?;
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, cell);
     let runtime = crate::bucket::runtime_on(host)?;
@@ -1623,7 +1651,8 @@ pub async fn open_ephemeral_on(
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, cell);
     let url = recovering.bucket().map(str::to_owned);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
-    let bucket = bucket_on(host, &url).with_context(|| format!("opening the bucket {url}"))?;
+    let bucket =
+        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
     // Verify `<cell>head` ownership in the bucket: refuse opening cells owned by
     // another host incarnation, mid-transfer, deleted/abandoned, or already promoted.
     let my_inc = crate::ephemeral_host::incarnation_on(host);
@@ -1787,14 +1816,15 @@ pub async fn delete_on_target(
             if matches!(target, DeleteTarget::LocalOnly) {
                 return Ok(());
             }
-            let opened_bucket = match host_fs::blocking_async(|| local_cell::host_bucket(dir))
-                .await?
-            {
-                Some(url) => Some(
-                    bucket_on(host_ctx, &url).with_context(|| format!("opening bucket {url}"))?,
-                ),
-                None => None,
-            };
+            let opened_bucket =
+                match host_fs::blocking_async(|| local_cell::host_bucket(dir)).await? {
+                    Some(url) => Some(
+                        bucket_loaded_on(host_ctx, &url)
+                            .await
+                            .with_context(|| format!("opening bucket {url}"))?,
+                    ),
+                    None => None,
+                };
             let Some(target_bucket) = opened_bucket.as_deref().or(bucket) else {
                 return Err(Failure::Local(Arc::new(anyhow::Error::new(Errno::EBUSY).context(
                     format!("deleting ephemeral cell {cell} at {}: no bucket", dir.display()),
@@ -1829,7 +1859,8 @@ pub async fn delete_on_target(
         if matches!(target, DeleteTarget::Bucket(_)) {
             let opened_bucket = match bucket_url {
                 Some(url) => Some(
-                    bucket_on(host_ctx, &url)
+                    bucket_loaded_on(host_ctx, &url)
+                        .await
                         .with_context(|| format!("opening bucket {url}"))
                         .map_err(Error::new)?,
                 ),
@@ -1878,7 +1909,9 @@ pub async fn delete_on_target(
             }
             let opened_bucket = match meta.bucket {
                 Some(url) => Some(
-                    bucket_on(host_ctx, &url).with_context(|| format!("opening bucket {url}"))?,
+                    bucket_loaded_on(host_ctx, &url)
+                        .await
+                        .with_context(|| format!("opening bucket {url}"))?,
                 ),
                 None => None,
             };
@@ -1929,7 +1962,8 @@ async fn delete_tombstoned_on(
             {
                 let opened_bucket = match bucket_url.as_deref() {
                     Some(url) => Some(
-                        bucket_on(host_ctx, url)
+                        bucket_loaded_on(host_ctx, url)
+                            .await
                             .with_context(|| format!("opening bucket {url}"))
                             .map_err(Error::new)?,
                     ),

@@ -106,7 +106,7 @@ pub fn set_scoped_peers_req(site: &str, peers: Vec<(String, String)>) -> SetScop
     SetScopedPeersRequest {
         peers: peers
             .into_iter()
-            .map(|(address, zone)| PeerEndpoint { address, site: site.to_owned(), zone })
+            .map(|(address, zone)| PeerEndpoint { address, site: Some(site.to_owned()), zone })
             .collect(),
     }
 }

@@ -34,10 +34,16 @@ pub(super) struct SnapshotExtraDisk {
     pub(super) read_only: bool,
 }
 
+/// The format of [`SnapshotMeta`]. Version 1 said none.
+const META_FORMAT: formats::Format = formats::Format::new("machine snapshot metadata", 2, 2);
+
 /// Sidecar metadata written atomically beside `snapshot_path` during `SnapshotMachine` and
 /// verified before spawning Firecracker on `RestoreMachine`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SnapshotMeta {
+    /// [`META_FORMAT`]'s version.
+    format: u32,
     pub(super) cpu_fingerprint: String,
     /// Canonical portable CPU template name when the VM was booted with a portable template;
     /// omitted for host-passthrough snapshots.
@@ -318,18 +324,27 @@ pub(super) fn read_snapshot_meta(snapshot_path: &Path) -> Result<SnapshotMeta, S
             path.display()
         )));
     }
-    let parsed: SnapshotMeta = serde_json::from_slice(&bytes).map_err(|e| {
-        Status::failed_precondition(format!("parsing snapshot metadata {}: {e}", path.display()))
-    })?;
-    if parsed.state_sha256.len() != 64
-        || !parsed.state_sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(Status::failed_precondition(format!(
-            "snapshot metadata {} contains invalid state_sha256",
-            path.display()
-        )));
+    decode_snapshot_meta(&bytes).map_err(|e| {
+        Status::failed_precondition(format!("snapshot metadata {}: {e}", path.display()))
+    })
+}
+
+/// Decodes a sidecar's `bytes`, its format first, so that one of another version is refused by
+/// name, whatever else it says.
+fn decode_snapshot_meta(bytes: &[u8]) -> Result<SnapshotMeta, String> {
+    #[derive(Deserialize)]
+    struct Versioned {
+        format: Option<u32>,
     }
-    Ok(parsed)
+    let versioned: Versioned = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    META_FORMAT.check(versioned.format.unwrap_or(1)).map_err(|e| e.to_string())?;
+    let meta: SnapshotMeta = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if meta.state_sha256.len() != 64
+        || !meta.state_sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("invalid state_sha256".into());
+    }
+    Ok(meta)
 }
 
 /// Unlinks a temporary file path on drop (best effort; ignores `NotFound`).
@@ -449,6 +464,7 @@ impl Vm {
                 ))
             })?;
             let meta = SnapshotMeta {
+                format: META_FORMAT.current,
                 cpu_fingerprint,
                 cpu_template,
                 extra_disks,
@@ -517,4 +533,71 @@ fn parse_snapshot_persist_reply(val: &Value) -> Result<(u64, u64, u64, bool), St
         Status::internal(format!("snapshot persist response {problem}: {val}"))
     })?;
     Ok((memory.tenant, memory.cell, memory.version, memory.ephemeral))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MachineSnapshotMetadata;
+
+    impl formats::golden::Family for MachineSnapshotMetadata {
+        const FORMAT: formats::Format = META_FORMAT;
+
+        fn write() -> Vec<(&'static str, Vec<u8>)> {
+            let plain = SnapshotMeta {
+                format: 2,
+                cpu_fingerprint: "GenuineIntel 6/143/8".to_owned(),
+                cpu_template: None,
+                extra_disks: Vec::new(),
+                has_network: false,
+                state_sha256: "0123456789abcdef".repeat(4),
+                kvm: kvm_mmu::Exposure { dax_window_bytes: 64 << 30, nesting_hidden: true },
+            };
+            let full = SnapshotMeta {
+                cpu_template: Some("t2".to_owned()),
+                extra_disks: vec![SnapshotExtraDisk {
+                    id: "extra_0".to_owned(),
+                    tag: "tools".to_owned(),
+                    tenant: 7,
+                    cell: 0x0001_0000_0000_002a,
+                    read_only: true,
+                }],
+                has_network: true,
+                ..plain.clone()
+            };
+            let encoded = |meta: &SnapshotMeta| serde_json::to_vec(meta).unwrap();
+            vec![("plain", encoded(&plain)), ("full", encoded(&full))]
+        }
+
+        fn written(version: u32, _case: &str, bytes: &[u8]) -> Result<String, String> {
+            assert_eq!(version, 2);
+            decode_snapshot_meta(bytes).map(|meta| format!("{meta:#?}"))
+        }
+
+        fn read(_case: &str, bytes: &[u8]) -> Result<(), String> {
+            decode_snapshot_meta(bytes).map(drop)
+        }
+
+        // None: its decoder refuses fields it doesn't know, and `full` holds each it does.
+    }
+
+    #[test]
+    fn every_frozen_version_is_read() {
+        formats::golden::check::<MachineSnapshotMetadata>(env!("CARGO_MANIFEST_DIR"));
+    }
+
+    /// Of another build's sidecar, its version is what is refused, not a field this one lacks or
+    /// has beside: the first builds' said no version.
+    #[test]
+    fn another_version_is_refused_by_name() {
+        for (sidecar, version) in [
+            (r#"{"cpu_fingerprint": "x", "has_network": false}"#, 1),
+            (r#"{"format": 3, "zones": ["a"]}"#, 3),
+        ] {
+            let refused = decode_snapshot_meta(sidecar.as_bytes()).unwrap_err();
+            let named = format!("machine snapshot metadata version {version}");
+            assert!(refused.contains(&named), "{refused}");
+        }
+    }
 }

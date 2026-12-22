@@ -8,11 +8,11 @@
 //! number, the block's index in it, and how many blocks the extent holds, which no ref to an
 //! extent says otherwise; none, a ref of zeros, is a hole.
 //!
-//! **Versions.** A build reads and writes one version, [`FORMAT`]'s, and refuses any other by
-//! name. Each object an extent holds says its version, as it outlives the root that wrote it: a
-//! commit leaves the blocks it doesn't rewrite where they are, and a fork reads its parent's. The
-//! root, a node's trailer and an owners' list each say theirs; a list of dying extents is read by
-//! its root's, which alone names it.
+//! **Versions.** The family is frozen (doc-28): every later build reads every version of
+//! [`FORMAT`]'s range. Each object an extent holds says its version, as it outlives the root
+//! that wrote it: a commit leaves the blocks it doesn't rewrite where they are, under a root of
+//! a newer version, and a fork reads its parent's. The root, a node's trailer and an owners'
+//! list each say theirs; a list of dying extents is read by its root's, which alone names it.
 //!
 //! **Nodes.** A node is a block of refs, `fanout` of them, then a trailer: [`NODE_MAGIC`], its
 //! version, and its place, its level and its index at that level, packed as an [`Owner`], which
@@ -47,8 +47,17 @@ const NODE_MAGIC: u32 = u32::from_le_bytes(*b"FXSN");
 /// What a block device's root starts with.
 const ROOT_MAGIC: &[u8; 8] = b"CLADEBLK";
 
-/// The format of the root, the nodes and the owners' lists.
-pub(crate) const FORMAT: formats::Format = formats::Format::new("block device", 3);
+/// The family of the root, the nodes and the owners' lists, frozen (doc-28).
+pub(crate) const FORMAT: formats::Format = formats::Format::new("block device", 3, 3);
+
+// Every storage version this build writes has block device format 3. A storage version with
+// another changes this, so that its author sees that the writers here must choose by it.
+const _: () = assert!(
+    formats::gates::OLDEST_WRITABLE_STORAGE == 13
+        && formats::gates::CURRENT_STORAGE == 13
+        && FORMAT.current == 3,
+    "the writable storage versions moved: which block device format does each write?"
+);
 
 /// The most delta-journal entries a root holds before checkpointing into the radix tree.
 pub(crate) const MAX_JOURNAL_ENTRIES: usize = 64;
@@ -122,7 +131,7 @@ pub(crate) const OWNER_BYTES: usize = 8;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Owner(u64);
 
-/// By its level and index.
+/// By its level and index, as the corpus's cases say it (doc-28): never otherwise.
 impl std::fmt::Debug for Owner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Owner").field("level", &self.level()).field("index", &self.index()).finish()
@@ -170,11 +179,11 @@ pub(crate) fn owner_bytes(blocks: u32, block_size: usize) -> Option<usize> {
     (bytes <= MAX_OWNERS_BYTES).then_some(bytes)
 }
 
-/// `owners`' list, padded to whole blocks of `block_size`, stamped with `FORMAT.version`.
+/// `owners`' list, padded to whole blocks of `block_size`, stamped with `FORMAT.current`.
 pub(crate) fn encode_owners(owners: &[Owner], block_size: usize) -> Vec<u8> {
     let count = u32::try_from(owners.len()).expect("an extent's blocks number a u32");
     let mut out = Vec::with_capacity(owner_blocks(count, block_size) as usize * block_size);
-    out.extend_from_slice(&FORMAT.version.to_le_bytes());
+    out.extend_from_slice(&FORMAT.current.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
     out.extend(owners.iter().flat_map(|owner| owner.0.to_le_bytes()));
     out.resize(owner_blocks(count, block_size) as usize * block_size, 0);
@@ -182,7 +191,7 @@ pub(crate) fn encode_owners(owners: &[Owner], block_size: usize) -> Vec<u8> {
 }
 
 /// Appends level-0 chunk owners for `chunks`, padded to whole blocks of `block_size` and stamped
-/// with `FORMAT.version`, directly into `out` without an intermediate allocation.
+/// with `FORMAT.current`, directly into `out` without an intermediate allocation.
 pub(crate) fn encode_chunk_owners_into(
     chunks: impl ExactSizeIterator<Item = u64>,
     block_size: usize,
@@ -192,7 +201,7 @@ pub(crate) fn encode_chunk_owners_into(
     let trailer_bytes = owner_blocks(count, block_size) as usize * block_size;
     let start = out.len();
     out.reserve(trailer_bytes);
-    out.extend_from_slice(&FORMAT.version.to_le_bytes());
+    out.extend_from_slice(&FORMAT.current.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
     for chunk in chunks {
         out.extend_from_slice(&Owner::new(0, chunk).0.to_le_bytes());
@@ -255,13 +264,13 @@ pub(crate) fn encode_node(block: &mut [u8], level: u32, index: u64, refs: &[Opti
     }
 }
 
-/// Zeroes `block` and writes the node trailer for `(level, index)` stamped with `FORMAT.version`.
+/// Zeroes `block` and writes the node trailer for `(level, index)` stamped with `FORMAT.current`.
 pub(crate) fn init_node_block(block: &mut [u8], level: u32, index: u64) {
     block.fill(0);
     let len = block.len();
     let trailer = &mut block[len - TRAILER_BYTES..];
     trailer[0..4].copy_from_slice(&NODE_MAGIC.to_le_bytes());
-    trailer[4..8].copy_from_slice(&FORMAT.version.to_le_bytes());
+    trailer[4..8].copy_from_slice(&FORMAT.current.to_le_bytes());
     trailer[8..16].copy_from_slice(&Owner::new(level, index).0.to_le_bytes());
 }
 
@@ -554,7 +563,7 @@ impl Root {
             + jbytes;
         let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(ROOT_MAGIC);
-        out.extend_from_slice(&FORMAT.version.to_le_bytes());
+        out.extend_from_slice(&FORMAT.current.to_le_bytes());
         out.extend_from_slice(&minted.to_le_bytes());
         out.extend_from_slice(&(dying.len() as u64).to_le_bytes());
         for extent in dying {
@@ -1011,6 +1020,87 @@ mod tests {
             } else {
                 assert!(ob.is_some());
             }
+        }
+    }
+
+    #[test]
+    fn every_frozen_version_is_read() {
+        formats::golden::check::<Objects>(env!("CARGO_MANIFEST_DIR"));
+    }
+
+    /// The family's objects, in blocks of [`CORPUS_BLOCK`].
+    struct Objects;
+
+    const CORPUS_BLOCK: usize = 512;
+
+    /// The node of the corpus's: node 4 of level 1.
+    const CORPUS_NODE: (u32, u64) = (1, 4);
+
+    /// The extents the corpus's list of dying extents and its owners' list name.
+    const CORPUS_LISTED: u32 = 3;
+
+    impl formats::golden::Family for Objects {
+        const FORMAT: formats::Format = FORMAT;
+
+        fn write() -> Vec<(&'static str, Vec<u8>)> {
+            let root = Root {
+                minted: 1 << 33,
+                dying: vec![ExtentId::new(0x2f, 2), ExtentId::new(0x2f, 5)],
+                dying_list: Some((ExtentId::new(0x2f, 9), 300)),
+                tree: TreeRoot {
+                    size: 1 << 30,
+                    height: 5,
+                    top: Some(Ref { extent: ExtentId::new(0x2f, 7), block: 2, blocks: 9 }),
+                    sparse: vec![(ExtentId::new(0x1e, 4), 12), (ExtentId::new(0x2f, 6), 1)],
+                },
+                journal: vec![
+                    JournalEntry {
+                        extent: ExtentId::new(0x2f, 10),
+                        runs: vec![JournalRun { chunk_start: 0, blocks: 2 }],
+                    },
+                    JournalEntry {
+                        extent: ExtentId::new(0x2f, 11),
+                        runs: vec![
+                            JournalRun { chunk_start: 1, blocks: 1 },
+                            JournalRun { chunk_start: 8, blocks: 4 },
+                        ],
+                    },
+                ],
+            };
+            let made = Root { minted: 1, ..Root::default() };
+            let mut node = vec![0xaa; CORPUS_BLOCK];
+            let refs = [Some(at(1, 0)), None, Some(at(1 << 40, 8))];
+            encode_node(&mut node, CORPUS_NODE.0, CORPUS_NODE.1, &refs);
+            let owners = [Owner::new(0, 7), Owner::new(1, 4), Owner::new(3, 1 << 40)];
+            assert_eq!(owners.len(), CORPUS_LISTED as usize);
+            let listed: Vec<_> =
+                (0..CORPUS_LISTED as u64).map(|n| ExtentId::new(0x2f, n)).collect();
+            vec![
+                ("root", root.encode()),
+                ("root-made", made.encode()),
+                ("node", node),
+                ("owners", encode_owners(&owners, CORPUS_BLOCK)),
+                ("dying-list", encode_list(&listed, CORPUS_BLOCK)),
+            ]
+        }
+
+        fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
+            assert_eq!(version, FORMAT.current);
+            fn said(decoded: Result<impl std::fmt::Debug, Error>) -> Result<String, String> {
+                decoded.map(|value| format!("{value:#?}")).map_err(|err| format!("{err:#}"))
+            }
+            let (level, index) = CORPUS_NODE;
+            match case {
+                "root" | "root-made" => said(Root::decode(bytes)),
+                "node" => said(decode_node(bytes, level, index, fanout(bytes.len()))),
+                "owners" => said(decode_owners(bytes, CORPUS_LISTED)),
+                "dying-list" => said(decode_list(bytes, CORPUS_LISTED as u64)),
+                _ => Err(format!("no object {case}")),
+            }
+        }
+
+        fn read(case: &str, bytes: &[u8]) -> Result<(), String> {
+            Self::written(FORMAT.current, case, bytes).map(drop)
         }
     }
 

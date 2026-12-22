@@ -9,8 +9,8 @@
 //! CLI client defaults, and garbage collection. Unknown fields are rejected at load time
 //! (`#[serde(deny_unknown_fields)]`) so typos fail hard on boot rather than being ignored.
 //!
-//! Bucket-level invariants (bucket identity, KMS URI or `master_key_id` pin, and `metadata.json`
-//! storage versions) live in the bucket at format time. Environment variables are
+//! Bucket-level invariants (bucket identity, KMS URI or `master_key_id` pin, and `metadata.json`'s
+//! storage version) live in the bucket at format time. Environment variables are
 //! reserved for external ecosystem conventions (`AWS_*`, `GOOGLE_*`, `AZURE_*`, `OTEL_*`,
 //! `SSL_CERT_FILE`), secret material (`CLADEFS_MASTER_KEY*`, `CLADEFS_KMS_*_TOKEN*`), bootstrap
 //! (`CLADEFS_CONFIG`, `CLADEFSD_TOKEN`), and test/fault-injection hooks.
@@ -242,6 +242,10 @@ pub struct BucketConfig {
     /// finishes before any conditional write). Default `false`.
     #[serde(default)]
     pub defer_warm: bool,
+    /// Who raises the home bucket to a storage version this build brings (doc-28): this host as it
+    /// boots (`"latest"`, the default), or the operator (`"manual"`, with `cladefsctl ratchet`).
+    #[serde(default)]
+    pub ratchet: RatchetPolicy,
     /// Delete each cell writer's own dead `CellData` objects (segments, own extents, checkpoints,
     /// and superseded per-epoch states) inline during checkpoint rounds and clear predecessor
     /// leftovers after a take (board 18874). Default `true`; set `false` to leave all dead-data
@@ -259,9 +263,26 @@ impl Default for BucketConfig {
             zstd_level: None,
             threads: None,
             defer_warm: false,
+            ratchet: RatchetPolicy::default(),
             inline_cleanup: true,
         }
     }
+}
+
+/// `[bucket].ratchet`: who raises the home bucket's storage version (doc-28, board 17383).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RatchetPolicy {
+    /// The operator, with `cladefsctl ratchet`, once every host and collector of the bucket runs a
+    /// build that reads the new version. Until then this build writes the version the bucket is at,
+    /// so that a host can go back to the build before; it refuses to boot on a bucket at one it no
+    /// longer writes.
+    Manual,
+    /// This host, as it boots and before it writes anything else: to the newest version its build
+    /// writes. A host of an older build then reads nothing written at the new version, so a bucket
+    /// more than one host shares is upgraded this way only with all of them at once.
+    #[default]
+    Latest,
 }
 
 /// `[kms]` section: encryption key management and trust allowlists for bucket-recorded KMS URLs.
@@ -1151,8 +1172,7 @@ mod tests {
             "[[disks]]\npath = \"/mnt/nvme0\"\nwal_dir = \"/mnt/nvme0/wal\"\n",
             "[daemon]\ndrain_mode = \"wal\"\n",
             "[cas]\nenabled = true\n",
-            "[bucket]\nratchet = \"latest\"\n",
-            "[bucket]\nratchet = \"manual\"\n",
+            "[bucket]\nratchet = \"newest\"\n",
             "[serve_9p]\ninitrd = \"/boot/initrd\"\n",
             "[serve_9p]\nnode_bin = \"/usr/bin/node\"\n",
             "[serve_9p]\nunkernel_dir = \"/opt/unkernel\"\n",
@@ -1166,6 +1186,14 @@ mod tests {
                 "expected parse refusal for {unknown:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_boot_ratchets_unless_told_not_to() {
+        let policy = |text| Config::from_toml_str(text).unwrap().bucket.ratchet;
+        assert_eq!(policy("[bucket]\nurl = \"memory:///test\"\n"), RatchetPolicy::Latest);
+        assert_eq!(policy("[bucket]\nratchet = \"latest\"\n"), RatchetPolicy::Latest);
+        assert_eq!(policy("[bucket]\nratchet = \"manual\"\n"), RatchetPolicy::Manual);
     }
 
     #[test]

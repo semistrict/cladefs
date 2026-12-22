@@ -10,11 +10,12 @@
 
 use crate::bucket::{self, Bucket, BucketSend};
 use crate::layout::{self, CellId};
+use formats::TypeFingerprint;
 use futures::{Stream, StreamExt as _};
 use serde::{Deserialize, Serialize};
 
 /// What a cell holds, which says what opens it (doc-20).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub enum Kind {
     /// A database of `sqlite_cladefs`.
     Sqlite,

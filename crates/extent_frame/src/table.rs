@@ -18,6 +18,7 @@ use crate::{Corrupt, Error, Keys, crc};
 use crate::{KeyId, Keyed, Secret};
 use bincode::Options as _;
 use extent_device::ExtentId;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -47,7 +48,7 @@ pub struct Entry {
 }
 
 /// What follows a table's blocks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct TableFooter {
     /// The rest of the state, as its writer encoded it.
     pub rest: Vec<u8>,
@@ -67,7 +68,7 @@ pub struct TableFooter {
 /// writer keeps that a reader of the table whole reads, and one after a single extent never does,
 /// so that the footer that one reads stays as small as the entries' index (doc-27: a checkpoint's
 /// lengths of its segments' data).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Appendix {
     pub offset: u64,
     pub len: u64,
@@ -83,7 +84,7 @@ pub struct Decoded {
 }
 
 /// Where a block is, the first extent it holds, and its CRC32C.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Block {
     pub first: ExtentId,
     pub offset: u64,
@@ -178,6 +179,10 @@ pub fn encode<'a>(
 mod front_coded {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::sync::Arc;
+
+    pub fn fingerprint<T>() -> String {
+        "front_coded<Vec<(u32,String)>>".to_owned()
+    }
 
     pub fn serialize<S: Serializer>(keys: &[Arc<str>], serializer: S) -> Result<S::Ok, S::Error> {
         let mut before = "";
@@ -410,17 +415,18 @@ mod tests {
         encrypted(entries, (&dek(), ID))
     }
 
-    /// The format used by this module's tests.
-    const TEST_FORMAT: formats::Format = formats::Format::new("test table", 31);
+    /// The format used by this module's tests (struct literal, not a frozen family).
+    const TEST_FORMAT: formats::Format =
+        formats::Format { name: "test table", oldest: 31, current: 31 };
 
     /// The table of `entries`, authenticated under `key`.
     fn encrypted(entries: &[Entry], key: (&Secret, KeyId)) -> Vec<u8> {
         let rows = entries.iter().map(|entry| (entry.id, &*entry.key, entry.offset, entry.len));
-        encode(rows, b"rest".to_vec(), b"appendix", key, TEST_FORMAT.version)
+        encode(rows, b"rest".to_vec(), b"appendix", key, TEST_FORMAT.current)
     }
 
     fn versioned_raw<T: Serialize>(value: &T) -> Vec<u8> {
-        let mut bytes = TEST_FORMAT.version.to_le_bytes().to_vec();
+        let mut bytes = TEST_FORMAT.current.to_le_bytes().to_vec();
         bincode::serialize_into(&mut bytes, value).unwrap();
         bytes
     }
@@ -505,18 +511,18 @@ mod tests {
             blocks: Vec::new(),
             appendix: Appendix::default(),
         };
-        let bytes = encode_footer(&footer, TEST_FORMAT.version);
+        let bytes = encode_footer(&footer, TEST_FORMAT.current);
         assert_eq!(TableFooter::decode(&bytes, TEST_FORMAT), Ok(footer));
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(matches!(TableFooter::decode(&trailing, TEST_FORMAT), Err(Error::Corrupt(_))));
         let mut newer = bytes.clone();
-        newer[..4].copy_from_slice(&(TEST_FORMAT.version + 1).to_le_bytes());
+        newer[..4].copy_from_slice(&(TEST_FORMAT.current + 1).to_le_bytes());
         assert_eq!(
             TableFooter::decode(&newer, TEST_FORMAT),
             Err(Error::Format(formats::Refused {
                 format: TEST_FORMAT,
-                found: TEST_FORMAT.version + 1
+                found: TEST_FORMAT.current + 1
             }))
         );
         let plain: usize = keys.iter().map(String::len).sum();
@@ -621,7 +627,7 @@ mod tests {
                 appendix: Appendix { offset: appendix, ..footer.appendix.clone() },
                 ..footer.clone()
             };
-            TableFooter::decode(&encode_footer(&forged, TEST_FORMAT.version), TEST_FORMAT)
+            TableFooter::decode(&encode_footer(&forged, TEST_FORMAT.current), TEST_FORMAT)
         };
         let end = u64::from(one.len) + u64::from(two.len);
         assert_eq!(forged(vec![one.clone(), two.clone()], end), Ok(footer.clone()));
@@ -757,7 +763,7 @@ mod tests {
                 let key_id = KeyId { cell: cell_id, generation };
                 let dek = Secret::from_bytes(&dek_bytes);
                 let rows = entries.iter().map(|e| (e.id, &*e.key, e.offset, e.len));
-                let bytes = encode(rows, rest.clone(), &appendix, (&dek, key_id), TEST_FORMAT.version);
+                let bytes = encode(rows, rest.clone(), &appendix, (&dek, key_id), TEST_FORMAT.current);
 
                 let keys = std::collections::HashMap::from([(key_id, Secret::from_bytes(&dek_bytes))]);
                 let (decoded, auth_key) = decode_with_key(&bytes, &Holding(&keys), TEST_FORMAT).unwrap();

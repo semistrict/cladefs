@@ -108,6 +108,7 @@ class Ci(unittest.TestCase):
             self.assertFalse(res["run_musl_release"])
             self.assertFalse(res["run_firecracker_lock"])
             self.assertFalse(res["run_deny"])
+            self.assertFalse(res["run_proto_compat"])
             self.assertFalse(res["run_ops_examples"])
             self.assertFalse(res["run_firecracker_series"])
 
@@ -136,6 +137,7 @@ class Ci(unittest.TestCase):
         self.assertEqual(sorted(e["name"] for e in pr109["linux"]), ["guest", "scripts"])
         self.assertFalse(pr109["run_firecracker_lock"])
         self.assertFalse(pr109["run_deny"])
+        self.assertFalse(pr109["run_proto_compat"])
         self.assertFalse(pr109["run_ops_examples"])
         self.assertFalse(pr109["run_firecracker_series"])
         self.assertFalse(pr109["run_soak"])
@@ -222,6 +224,7 @@ class Ci(unittest.TestCase):
         self.assertEqual(rust_pr["macos"], [])
         self.assertFalse(rust_pr["run_firecracker_lock"])
         self.assertFalse(rust_pr["run_deny"])
+        self.assertFalse(rust_pr["run_proto_compat"])
         self.assertFalse(rust_pr["run_ops_examples"])
         self.assertFalse(rust_pr["run_firecracker_series"])
 
@@ -229,11 +232,16 @@ class Ci(unittest.TestCase):
         cargo_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs/Cargo.toml"])
         self.assertTrue(cargo_pr["run_firecracker_lock"])
         self.assertTrue(cargo_pr["run_deny"])
+        self.assertFalse(cargo_pr["run_proto_compat"])
         self.assertFalse(cargo_pr["run_ops_examples"])
 
         deny_pr = CI_MATRIX.compute("pull_request", ["deny.toml"])
         self.assertTrue(deny_pr["run_deny"])
         self.assertFalse(deny_pr["run_firecracker_lock"])
+
+        proto_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs_proto/proto/cladefsd.proto"])
+        self.assertTrue(proto_pr["run_proto_compat"])
+        self.assertFalse(proto_pr["run_ops_examples"])
 
         alerts_pr = CI_MATRIX.compute("pull_request", ["docs/examples/cladefsd-alerts.yml"])
         self.assertTrue(alerts_pr["run_ops_examples"])
@@ -289,10 +297,12 @@ class Ci(unittest.TestCase):
         self.assertTrue(main_push["run_musl_release"])
         self.assertTrue(main_push["run_firecracker_lock"])
         self.assertTrue(main_push["run_deny"])
+        self.assertTrue(main_push["run_proto_compat"])
         self.assertTrue(main_push["run_ops_examples"])
         self.assertFalse(main_push["run_firecracker_series"])
         self.assertTrue(CI_MATRIX.compute("push", [], firecracker_moved=True)["run_firecracker_series"])
         self.assertTrue(CI_MATRIX.compute("workflow_dispatch", [])["run_firecracker_series"])
+        self.assertFalse(CI_MATRIX.compute("workflow_dispatch", [])["run_proto_compat"])
 
     def test_every_check_runs_nightly_in_full(self):
         """The user, 2026-12-15: every check a pull request's or a push's CI runs, nightly too, on
@@ -305,13 +315,15 @@ class Ci(unittest.TestCase):
         push = CI_MATRIX.compute("push", [])
         self.assertEqual(nightly["linux"], push["linux"])
         self.assertEqual(nightly["macos"], push["macos"])
-        # Every gated job runs on whole-tree nightly/workflow_dispatch runs.
+        # Every gated job but proto compat, which checks a push's commits against the build before
+        # them, and a whole-tree run has none.
         gated = {key: value for key, value in nightly.items() if key.startswith("run_")}
-        self.assertEqual({key for key, value in gated.items() if not value}, set())
+        self.assertEqual({key for key, value in gated.items() if not value}, {"run_proto_compat"})
         # The commit-range checks run where there are commits to check.
-        self.assertIn("- name: Commits that weaken checks say why\n"
-                      "        if: github.event_name == 'push' || "
-                      "github.event_name == 'pull_request'\n", text)
+        for step in ("Commits that weaken checks say why",
+                     "Commits that break frozen formats name the user's agreement"):
+            self.assertIn(f"- name: {step}\n        if: github.event_name == 'push' || "
+                          "github.event_name == 'pull_request'\n", text)
 
     def test_pr_ci_drops_fuse3_and_optimizes_scripts_and_disk_cleanup(self):
         for pkg_set in packages().values():
@@ -692,14 +704,15 @@ class Ci(unittest.TestCase):
 
     def test_firecracker_lock_and_fast_checks_do_not_stall_unrelated_jobs(self):
         """Board 10216 + CI latency fix: `changes` runs fast checks (source inventory, test-weakening,
-        firecracker-forward) in one checkout, while heavy auxiliary checks
-        (firecracker-lock, deny, ops-examples, firecracker-series) are gated on `changes`
+        format-freeze, firecracker-forward) in one checkout, while heavy auxiliary checks
+        (firecracker-lock, deny, formats, ops-examples, firecracker-series) are gated on `changes`
         outputs and never serialize unrelated `test` jobs on the critical path."""
         text = CI.read_text()
         changes = workflow_job(text, "changes")
         self.assertIn("run: scripts/check-subsystem-verification.py --inventory-only", changes)
         self.assertRegex(TEST_SH.read_text(), r'(?m)^ +"\$root/scripts/check-subsystem-verification.py"$')
         self.assertIn('scripts/test-weakening.py "$BEFORE..$AFTER"', changes)
+        self.assertIn('scripts/format-freeze.py "$BEFORE..$AFTER"', changes)
         self.assertIn('scripts/firecracker-forward.sh "$BEFORE" "$GITHUB_SHA"', changes)
         self.assertIn('git rev-parse "$GITHUB_SHA:vendor/firecracker"', changes)
         self.assertIn('AFTER=$PR_HEAD', changes)
@@ -715,6 +728,7 @@ class Ci(unittest.TestCase):
         for gated, flag in [
             ("deny", "run_deny"),
             ("ops-examples", "run_ops_examples"),
+            ("formats", "run_proto_compat"),
             ("firecracker-series", "run_firecracker_series"),
         ]:
             body = workflow_job(text, gated)
@@ -728,10 +742,11 @@ class Ci(unittest.TestCase):
 
         # Go module caching uses explicit actions/cache + setup-go cache: false so both GHA and
         # Hotbed CI cache buf/Go modules without @actions/cache service warnings.
-        body = workflow_job(text, "test")
-        self.assertIn("cache: false", body, "test")
-        self.assertIn("~/.cache/cladefs-go/mod", body, "test")
-        self.assertNotIn("cache-dependency-path:", body, "test")
+        for go_job in ("formats", "test"):
+            body = workflow_job(text, go_job)
+            self.assertIn("cache: false", body, go_job)
+            self.assertIn("~/.cache/cladefs-go/mod", body, go_job)
+            self.assertNotIn("cache-dependency-path:", body, go_job)
 
 
 class Concurrency(unittest.TestCase):

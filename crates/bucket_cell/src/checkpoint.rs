@@ -21,15 +21,26 @@ use extent_frame::table::{self, Entry, TableFooter};
 
 pub use extent_frame::table::TABLE_BLOCK;
 
-/// The checkpoint of `state`.
-#[cfg(feature = "full")]
+/// The checkpoint of `state`, of [`layout::FORMAT`]'s current version.
+#[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub fn encode(state: &State, encrypting: impl layout::KeyArg) -> Vec<u8> {
     encode_kept(state, encrypting.as_key()).0
 }
 
-/// The checkpoint of `state`, and the lengths it keeps.
-#[cfg(feature = "full")]
+/// [`encode_kept_as`], of [`layout::FORMAT`]'s current version.
+#[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub fn encode_kept(state: &State, encrypting: impl layout::KeyArg) -> (Vec<u8>, Lengths) {
+    encode_kept_as(state, encrypting, layout::FORMAT.current)
+}
+
+/// The checkpoint of `state`, of version `format` of [`layout::FORMAT`], its bucket's
+/// ([`layout::format_for_storage`]), and the lengths it keeps.
+#[cfg(feature = "full")]
+pub fn encode_kept_as(
+    state: &State,
+    encrypting: impl layout::KeyArg,
+    format: u32,
+) -> (Vec<u8>, Lengths) {
     let encrypting = encrypting.as_key();
     let lengths = state.named_lengths();
     let numbered: Vec<(u64, u64, u64)> = (lengths.iter())
@@ -43,26 +54,27 @@ pub fn encode_kept(state: &State, encrypting: impl layout::KeyArg) -> (Vec<u8>, 
             }
         })
         .collect();
-    let appendix = encode_appendix(&numbered);
+    let appendix = encode_appendix_as(&numbered, format);
     let rest = State { extents: Default::default(), ..state.clone() };
     let entries = (state.extents.iter())
         .map(|(extent, location)| (*extent, &*location.key, location.offset, location.len));
     (
         table::encode(
             entries,
-            layout::encode_versioned(&rest),
+            layout::encode_versioned_as(&rest, format),
             &appendix,
             encrypting,
-            layout::FORMAT.version,
+            format,
         ),
         lengths,
     )
 }
 
-/// Encodes a checkpoint's appendix of segment lengths, prefixed with [`layout::FORMAT`]'s version.
+/// A checkpoint's appendix of segment lengths, prefixed with `format`, its version of
+/// [`layout::FORMAT`].
 #[cfg(feature = "full")]
-pub(crate) fn encode_appendix(numbered: &[(u64, u64, u64)]) -> Vec<u8> {
-    let mut bytes = layout::FORMAT.version.to_le_bytes().to_vec();
+pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> Vec<u8> {
+    let mut bytes = format.to_le_bytes().to_vec();
     varint().serialize_into(&mut bytes, numbered).expect("objects serialize");
     bytes
 }
@@ -390,6 +402,14 @@ mod tests {
         fn stopping(&self) -> impl Future<Output = ()> + Send {
             self.bucket.stopping()
         }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.bucket.ratchet()
+        }
+
+        fn ratchet_shared(&self) -> std::sync::Arc<formats::Ratchet> {
+            self.bucket.ratchet_shared()
+        }
     }
 
     const EXTENTS: u64 = 2_000_000;
@@ -409,9 +429,9 @@ mod tests {
         table::encode(
             entries,
             layout::encode_versioned(&state(0)),
-            &encode_appendix(&lengths),
+            &encode_appendix_as(&lengths, layout::FORMAT.current),
             encrypting(),
-            layout::FORMAT.version,
+            layout::FORMAT.current,
         )
     }
 

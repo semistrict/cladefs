@@ -7,10 +7,11 @@
 
 use super::Control;
 use super::proto::*;
-use super::status::{bounded, bucket_status, cell_id, errno, status};
+use super::status::{bounded, bucket_status, cell_id, errno, saying, status};
 use crate::cells;
 use crate::storage;
 use cladefs_core::Errno;
+use std::collections::{BTreeMap, BTreeSet};
 use tonic::{Request, Response, Status};
 
 impl Control {
@@ -112,7 +113,7 @@ impl Control {
         &self,
         request: Request<DecommissionHostRequest>,
     ) -> Result<Response<DecommissionHostResponse>, Status> {
-        let DecommissionHostRequest { incarnation } = request.into_inner();
+        let DecommissionHostRequest { incarnation, none_ok } = request.into_inner();
         let said = base32_id::Short(incarnation);
         let decommissioned = async {
             // cladefs: an incarnation no host makes (each makes an odd one, `ephemeral_host`), or
@@ -134,6 +135,21 @@ impl Control {
             .await
             .ok_or_else(|| status(Errno::ECONNABORTED))?
             .map_err(|err| bucket_status(&what, err))?;
+            // cladefs: a tombstone is for good, and a mistyped incarnation's would say that the
+            // lost host's cells are given up while the collector keeps them (board 8521).
+            if !none_ok {
+                let known = cladefs_core::caller::until_gone(known_hosts(&*bucket, &buckets));
+                let known = known.await.ok_or_else(|| status(Errno::ECONNABORTED))?;
+                if !known.map_err(|err| bucket_status(&what, err))?.contains_key(&incarnation) {
+                    return Err(saying(
+                        Errno::ENOENT,
+                        format!(
+                            "no cell's head names incarnation {said}, as ephemeral-hosts lists \
+                             them: none_ok (--none-ok) decommissions a host that kept none"
+                        ),
+                    ));
+                }
+            }
             bucket_cell::lifecycle::decommission(&*bucket, &buckets, incarnation)
                 .await
                 .map_err(|err| bucket_status(&what, err))?;
@@ -162,16 +178,11 @@ impl Control {
             .await
             .ok_or_else(|| status(Errno::ECONNABORTED))?
             .map_err(|err| bucket_status(what, err))?;
-            let hosts = cladefs_core::caller::until_gone(
-                bucket_cell::lifecycle::decommissioned_hosts(&*bucket, &buckets),
-            )
-            .await
-            .ok_or_else(|| status(Errno::ECONNABORTED))?;
-            let hosts = hosts.map_err(|refused| bucket_status(what, refused.into()))?;
-            let hosts = hosts
-                .into_iter()
-                .map(|incarnation| EphemeralHost { incarnation, decommissioned: true });
-            Ok::<_, Status>(ListEphemeralHostsResponse { hosts: hosts.collect() })
+            let hosts = cladefs_core::caller::until_gone(known_hosts(&*bucket, &buckets))
+                .await
+                .ok_or_else(|| status(Errno::ECONNABORTED))?
+                .map_err(|err| bucket_status(what, err))?;
+            Ok::<_, Status>(ListEphemeralHostsResponse { hosts: hosts.into_values().collect() })
         };
         let listed = listed.await?;
         bounded("ListEphemeralHosts", listed, "decommission hosts gone for good")
@@ -349,4 +360,23 @@ impl Control {
             Err(status(Errno::ENOTSUP))
         }
     }
+}
+
+/// cladefs: every host's incarnation `bucket` knows of, by its number: those its cells' heads name,
+/// and those decommissioned in `buckets` (board 8521).
+async fn known_hosts(
+    bucket: &impl bucket_cell::Bucket,
+    buckets: &BTreeSet<u16>,
+) -> Result<BTreeMap<u64, EphemeralHost>, bucket_cell::Error> {
+    let named = bucket_cell::lifecycle::ephemeral_hosts(bucket).await?;
+    let mut hosts: BTreeMap<_, _> = (named.into_iter())
+        .map(|(incarnation, cells)| {
+            (incarnation, EphemeralHost { incarnation, cells, decommissioned: false })
+        })
+        .collect();
+    for incarnation in bucket_cell::lifecycle::decommissioned_hosts(bucket, buckets).await? {
+        let host = hosts.entry(incarnation).or_insert_with(EphemeralHost::default);
+        (host.incarnation, host.decommissioned) = (incarnation, true);
+    }
+    Ok(hosts)
 }

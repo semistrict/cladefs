@@ -33,6 +33,7 @@ use crate::bucket::{self, Bucket, Created};
 #[cfg(feature = "full")]
 use crate::{Error, identity, layout};
 #[cfg(feature = "full")]
+use formats::TypeFingerprint;
 #[cfg(feature = "full")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "full")]
@@ -70,15 +71,15 @@ mod alloc {
     /// What a block's object holds: the bucket layout version first (doc-28, board 10038), then its
     /// taker, a random number its allocator chose, so that the taking's create, landed though its
     /// answer was lost, is its own when tried again ([`bucket::create`]).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
     pub(crate) struct BlockTaker {
         pub format: u32,
         pub taker: u64,
     }
 
     impl BlockTaker {
-        pub(crate) fn of(taker: u64) -> Self {
-            Self { format: layout::FORMAT.version, taker }
+        pub(crate) fn of_format(taker: u64, format: u32) -> Self {
+            Self { format, taker }
         }
 
         #[cfg(any(test, feature = "testing"))]
@@ -205,7 +206,8 @@ mod alloc {
     /// and returns it.
     pub(super) async fn take(bucket: &impl Bucket, number: u16) -> Result<u64, Error> {
         assert!(identity::given(number), "bucket number {number} is no bucket's");
-        let bytes = layout::encode(&BlockTaker::of(bucket.random_u64()));
+        let format = layout::format_for_storage(bucket.ratchet().storage())?;
+        let bytes = layout::encode(&BlockTaker::of_format(bucket.random_u64(), format));
         loop {
             let block = u64::from(number) * BUCKET_BLOCKS + bucket.random_u64() % BUCKET_BLOCKS;
             match bucket::create(bucket, &layout::objectid_block(block), bytes.clone()).await? {
@@ -289,11 +291,11 @@ mod tests {
     fn a_bucket_of_another_format_gives_no_id() {
         futures::executor::block_on(async {
             let bucket = memory();
-            crate::metadata::ensure_formatted(&bucket).await.unwrap();
-            let other = identity::Identity { format: layout::FORMAT.version + 1, number: 3, id: 1 };
+            crate::gates::ensure_formatted(&bucket).await.unwrap();
+            let other = identity::Identity { format: layout::FORMAT.current + 1, number: 3, id: 1 };
             bucket::create(&bucket, layout::IDENTITY, layout::encode(&other)).await.unwrap();
             let refused = Allocator::new().next(&bucket).await;
-            assert_eq!(refused, Err(Error::BucketFormat(layout::FORMAT.version + 1)));
+            assert_eq!(refused, Err(Error::BucketFormat(layout::FORMAT.current + 1)));
             assert_eq!(bucket::list(&bucket, "objectid/").await.unwrap().len(), 0);
         });
     }

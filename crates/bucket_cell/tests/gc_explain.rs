@@ -397,18 +397,35 @@ fn the_cli_goes_past_an_older_builds_cells_and_refuses_a_foreign_bucket() {
         put(&layout::head(old), record).await;
         put(&format!("{}segments/0000000000001.0000000000001", old.prefix()), vec![1; 64]).await;
         put(&layout::segment(old, 1, 1), vec![1; 64]).await;
+        // Another of its cells, whose record is gone: only its states say whose format it is.
+        let headless = CellId { tenant: 1, id: 8 };
+        let state = [&44u32.to_le_bytes()[..], &[0xff; 40]].concat();
+        put(&layout::state(headless, 3, 0), state).await;
+        put(&layout::segment(headless, 1, 2), vec![1; 64]).await;
         let theirs = bucket.list(&old.prefix()).await.unwrap();
+        let headless_theirs = bucket.list(&headless.prefix()).await.unwrap();
         // A cell of this build's, deleted.
         let ours = CellId { tenant: 1, id: 9 };
         lifecycle::create(&*bucket, ours, 10).await.unwrap();
         lifecycle::delete(&*bucket, ours, 11, 1).await.unwrap();
 
+        // What deletes nothing goes over it as it is; a sweep refuses it until it is ratcheted.
+        let refused = run("old", &[]);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "swept a bucket at a version this build doesn't write");
+        assert!(stderr.contains("cladefsctl ratchet"), "{stderr}");
         for args in [&["--cells"][..], &["--usage"], &["--dry-run"], &[]] {
+            if args.is_empty() {
+                let latest = formats::gates::CURRENT_STORAGE;
+                bucket_cell::gates::ratchet(&*bucket, latest).await.unwrap();
+            }
             let out = run("old", args);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "args {args:?}: {stderr}");
             assert!(stderr.contains("storage versions 6, 9"), "args {args:?}: {stderr}");
             assert_eq!(bucket.list(&old.prefix()).await.unwrap(), theirs, "args {args:?}");
+            let kept = bucket.list(&headless.prefix()).await.unwrap();
+            assert_eq!(kept, headless_theirs, "args {args:?}");
         }
         assert!(bucket_cell::head::get(&*bucket, ours).await.unwrap().is_none(), "ours stayed");
         let refused = lifecycle::delete(&*bucket, old, 11, 1).await;
@@ -467,6 +484,13 @@ mod handoff {
     }
 
     impl Bucket for Pages {
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+            self.inner.ratchet_shared()
+        }
+
         async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
             let mut first = self.inner.list(prefix).await?;
             let o = self.origin;
@@ -936,6 +960,13 @@ mod handoff {
     }
 
     impl Bucket for PagedBucket {
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+            self.inner.ratchet_shared()
+        }
+
         async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
             let mut out = Vec::new();
             let mut after: Option<String> = None;
@@ -1262,6 +1293,13 @@ mod handoff {
         }
 
         impl Bucket for MigrateOnDecommHead {
+            fn ratchet(&self) -> &formats::Ratchet {
+                self.inner.ratchet()
+            }
+            fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+                self.inner.ratchet_shared()
+            }
+
             async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
                 self.inner.list(prefix).await
             }

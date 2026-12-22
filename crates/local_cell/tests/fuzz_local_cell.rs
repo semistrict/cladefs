@@ -4,13 +4,15 @@
 
 //! Tier 2 persistent on-disk format fuzzers and Tier 3A stateful crash-recovery reference-model
 //! fuzzer for `local_cell`:
-//! - Cell directory, WAL start/log, local checkpoint, and framed file formats seeded with
-//!   live-encoded sample objects and `bucket_cell::samples`, with hash/CRC-repairing fixup.
+//! - Cell directory, WAL start/log, local checkpoint, and framed file formats seeded from
+//!   `formats/cell-directory` and `formats/cell-records`, and with live-encoded sample objects,
+//!   with hash/CRC-repairing fixup.
 //! - Tier 3A stateful crash-recovery reference-model fuzzing driving `LocalCell<MemDir>` through
 //!   writes, overwrites, reads, frees, commits (durable & ordered), flushes, segment closes,
 //!   version cuts, and clean/killed/power-loss/torn crashes + reopens against a `BTreeMap` model.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use base32_id::Padded;
@@ -33,6 +35,10 @@ const LOG_FIELDS: usize = 8 + 3 * 8;
 const LOG_HEADER_LEN: usize = LOG_FIELDS + 8 + 4 + SALT_LEN + MAC_LEN + 8;
 const LOG_HASHED_LEN: usize = LOG_HEADER_LEN - 8;
 const LOG_RECORDS_OFF: usize = 4096;
+
+fn formats_seed_dir(family: &str) -> PathBuf {
+    PathBuf::from("formats").join(family)
+}
 
 fn sample_cell_directory_seeds(valid_store: &str) -> Vec<Vec<u8>> {
     let mut seeds = vec![valid_store.as_bytes().to_vec()];
@@ -85,7 +91,7 @@ fn sample_cell_directory_seeds(valid_store: &str) -> Vec<Vec<u8>> {
         }
     }
 
-    for (_, bytes) in bucket_cell::samples::objects() {
+    for bucket_cell::samples::Sample { bytes, .. } in bucket_cell::samples::objects() {
         if !bytes.is_empty() && bytes.len() <= 16 * 1024 {
             seeds.push(bytes);
         }
@@ -143,13 +149,15 @@ fn fuzz_cell_directory_and_framed_formats() {
     let valid_store = format!(
         "{}{}\nblock_size 4096\ncell {}/{}\ncapacity 1048576\n",
         local_cell::DESCRIPTION_HEADER,
-        local_cell::FORMAT.version,
+        local_cell::FORMAT.current,
         base32_id::Short(0x2f),
         base32_id::Short(7),
     );
 
     let cfg = FuzzConfig::new("local_cell_directory")
         .max_len(16 * 1024)
+        .seed_dir(formats_seed_dir("cell-directory"))
+        .seed_dir(formats_seed_dir("cell-records"))
         .seeds(sample_cell_directory_seeds(&valid_store))
         .dictionary([
             local_cell::DESCRIPTION_HEADER.as_bytes().to_vec(),
@@ -214,7 +222,7 @@ fn fuzz_cell_directory_and_framed_formats() {
         repair_cell_dir_hashes,
     );
 
-    assert!(stats.seeds_loaded >= 10, "expected sample seeds for local_cell_directory");
+    assert!(stats.seeds_loaded >= 10, "expected golden seeds from formats/cell-directory");
     assert!(stats.executions > 0);
 }
 

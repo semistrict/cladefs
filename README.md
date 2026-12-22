@@ -148,12 +148,13 @@ at several layers ([docs/testing.md](docs/testing.md)):
 - **VMM:** Firecracker 1.18.0 with cladefs's series of changes (`vendor/firecracker`, a
   submodule). `crates/virtio_extent` is the device without its transport, for another VMM to host.
 - **macOS hosts:** libmachine runs arm64 Linux guests on Apple Silicon with Hypervisor.framework.
-- **Compatibility:** cladefs is not in production yet and keeps no backwards compatibility across
-  storage formats, network protocols, configuration, or CLI. Each format has one version; a build
-  reads and writes that version alone and refuses others by name. A daemon started against a bucket
-  holding objects from another storage version logs a warning and opens it (new cells work; old
-  cells fail to read). Upgrade all hosts, VM processes, and daemons together
-  ([upgrade guide](docs/operating.md#upgrading-a-host)).
+- **Compatibility:** every build reads every frozen version of each storage format
+  (`oldest..=current`; the oldest are those of 2026-12-22) and refuses any other by name. It writes
+  the storage version its bucket is at, which a build raises at boot, or
+  `cladefsctl ratchet` alone under `[bucket] ratchet = "manual"`. A bucket that may hold objects of
+  a version this build doesn't read opens with a warning (new cells work; old cells fail to read).
+  Upgrade the VM process and daemon together for their exact-version wire protocol
+  ([upgrade guide](docs/operating.md#upgrading-and-rolling-back-a-host)).
 - **Development:** the standalone daemon requires a bucket and a nonzero fencing token.
   A local directory (`file:///DIR`) can serve as the bucket.
 - **No live followers:** read-only mounts tailing a disk another VM writes were built and
@@ -199,7 +200,7 @@ integrate a VM manager.
 | `crates/local_cell`, `crates/bucket_cell` | An extent store on local disk, and cells in the bucket (including `cladefs-gc`). |
 | `crates/virtio_extent` | The extent store device, transport-independent, for a VMM to host. |
 | `crates/sqlite_cladefs`, `crates/block_device` | SQLite over a block device kept on extents, and the block device itself (for disk, SQLite, and VM memory-image cells). |
-| `crates/` (the rest) | Shared libraries (`extent_device`, `extent_frame`, `extent_keys`, `formats`, `libmachine`, etc.; [docs/code.md](docs/code.md)). |
+| `crates/` (the rest) | Shared libraries (`extent_device`, `extent_frame`, `extent_keys`, `formats`, `formats_macros`, `libmachine`, etc.; [docs/code.md](docs/code.md)). |
 | `guest/` | The guest kernel's `virtio_extent` driver, kernel patches, and the KVM guest tests. |
 | `vendor/firecracker` | cladefs's Firecracker, a submodule. |
 | `go/` | Go clients of the daemon's APIs. |
@@ -217,7 +218,7 @@ integrate a VM manager.
 - [docs/memory-ordering.md](docs/memory-ordering.md) describes atomic protocols and `loom` models.
 - [Design records](docs/design/) include the [device protocol](<docs/design/doc-4 - Virtio-extent-store-device-specification.md>),
   [bucket protocol](<docs/design/doc-7 - Object-storage-how-the-host-keeps-branches-in-S3-and-GCS.md>)
-  and [format versions](<docs/design/doc-28 - Frozen-formats-every-later-build-reads-every-frozen-version.md>).
+  and [frozen formats](<docs/design/doc-28 - Frozen-formats-every-later-build-reads-every-frozen-version.md>).
   Older sections describe earlier implementations.
 - [AGENTS.md](AGENTS.md): how work on cladefs is done.
 

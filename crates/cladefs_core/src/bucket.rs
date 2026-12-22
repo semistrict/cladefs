@@ -282,7 +282,7 @@ fn root_pinned(
 pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(async {
-        bucket_cell::metadata::check(&*bucket).await?;
+        bucket_cell::gates::load(&*bucket).await?;
         bucket_cell::identity::registry(&*bucket).await
     })
 }
@@ -292,7 +292,7 @@ pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
 pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(async {
-        bucket_cell::metadata::ensure_formatted(&*bucket).await?;
+        bucket_cell::gates::load_for_writer(&*bucket).await?;
         if bucket_cell::identity::get(&*bucket)
             .await?
             .is_none_or(|identity| identity.number != bucket_cell::identity::ROOT)
@@ -305,12 +305,24 @@ pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), cra
     })
 }
 
-/// cladefs: the metadata of the bucket at `url`, the storage versions whose objects it may hold,
-/// if any (`cladefsctl formats`, doc-28, board 17383).
+/// cladefs: the metadata of the bucket at `url`, if it holds anything: the storage version it is at,
+/// and those whose objects it may hold (`cladefsctl formats`, doc-28, board 17383). Of a bucket
+/// ratcheted past this build too.
 #[cfg(not(madsim))]
 pub fn bucket_formats(url: &str) -> Result<Option<bucket_cell::metadata::Metadata>, crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    on_buckets(bucket_cell::metadata::check(&*bucket))
+    on_buckets(bucket_cell::gates::metadata(&*bucket))
+}
+
+/// cladefs: raises the bucket at `url` to `storage`, never lowering it (`cladefsctl ratchet`,
+/// doc-28).
+#[cfg(not(madsim))]
+pub fn ratchet_bucket(
+    url: &str,
+    storage: u32,
+) -> Result<bucket_cell::gates::Ratcheted, crate::Error> {
+    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
+    on_buckets(bucket_cell::gates::ratchet(&*bucket, storage))
 }
 
 /// The errno of `failure`, as doc-4 and doc-7 have them: a cell this writer lost, to another
@@ -343,6 +355,7 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
         // answering what this build can't read: never retried (boards 5861, 5534).
         Error::Refused(refused) => Some(match refused.refusal {
             bucket_cell::bucket::Refusal::Denied => Errno::EACCES,
+            bucket_cell::bucket::Refusal::Gated(_) => Errno::ENOTSUP,
             bucket_cell::bucket::Refusal::Request | bucket_cell::bucket::Refusal::Unreadable => {
                 Errno::EIO
             }
@@ -352,6 +365,8 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
         Error::Kms(_) => Some(Errno::EACCES),
         // cladefs: an encrypted cell inherited by one whose record holds not its keys (TASK-411.4).
         Error::Inherited { .. } => Some(Errno::ENOTSUP),
+        // A bucket at a storage version this build doesn't write, or is ratcheted past it.
+        Error::Gates(_) => Some(Errno::ENOTSUP),
         // A cell, bucket object, or read evidence of a format version this build doesn't read.
         Error::Format { .. } | Error::BucketFormat(_) | Error::EvidenceFormat(_) => {
             Some(Errno::ENOTSUP)
@@ -1118,7 +1133,7 @@ pub fn shred_tenant_bucket_on(
         .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
     let bucket = crate::host_cell::bucket_on(host, url).map_err(crate::Error::new)?;
     let shredded = on_buckets(async {
-        bucket_cell::metadata::ensure_formatted(&*bucket).await?;
+        bucket_cell::gates::load_for_writer(&*bucket).await?;
         Ok(shred_bucket(&bucket, &vars, tenant, SHRED_WITHIN).await)
     })?;
     let (destroyed, ()) = finish_tenant_shred(
@@ -1151,7 +1166,7 @@ pub fn shred_tenant_bucket_on(
 pub fn shred_cell_bucket(url: &str, cell: crate::CellId) -> Result<usize, crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(async move {
-        bucket_cell::metadata::ensure_formatted(&*bucket).await?;
+        bucket_cell::gates::load_for_writer(&*bucket).await?;
         shred_cell_in_bucket(&bucket, cell).await
     })
 }
@@ -1166,7 +1181,7 @@ async fn publish_peers_on(
     let number = bucket_cell::events::bucket_number(bucket).await?;
     // Write the bucket's metadata first before any other object (board 16149): `events` alone in a
     // new bucket, set up before its first daemon, would make the bucket look foreign.
-    bucket_cell::metadata::ensure_formatted(bucket).await?;
+    bucket_cell::gates::ensure_formatted(bucket).await?;
     let log = bucket_cell::events::publish(
         bucket,
         bucket_cell::events::Publish::PeersUpdated { bucket: number, addresses },

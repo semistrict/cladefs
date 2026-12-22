@@ -197,7 +197,7 @@ async fn untouched_ram_survives_source_removal_and_peer_churn() {
                             .into_iter()
                             .map(|address| PeerEndpoint {
                                 address,
-                                site: String::new(),
+                                site: None,
                                 zone: String::new(),
                             })
                             .collect();

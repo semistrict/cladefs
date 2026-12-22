@@ -631,7 +631,7 @@ fn run_scenario(scenario: Scenario) -> (AttachReport, AttachReport, SegmentStats
     drop(held_fd);
 
     let cold_report = AttachReport {
-        label: format!("cold v{} ({}c)", formats::STORAGE, scenario.commits),
+        label: format!("cold v{} ({}c)", formats::gates::CURRENT_STORAGE, scenario.commits),
         daemon: PhaseResult { ms: daemon_dur.as_millis(), s3: s1.delta_since(&s0) },
         take: PhaseResult { ms: take_dur.as_millis(), s3: s2.delta_since(&s1) },
         stat: PhaseResult { ms: stat_dur.as_millis(), s3: s3.delta_since(&s2) },
@@ -672,7 +672,7 @@ fn run_scenario(scenario: Scenario) -> (AttachReport, AttachReport, SegmentStats
     warm_daemon.stop_gracefully();
 
     let warm_report = AttachReport {
-        label: format!("warm v{} ({}c)", formats::STORAGE, scenario.commits),
+        label: format!("warm v{} ({}c)", formats::gates::CURRENT_STORAGE, scenario.commits),
         daemon: PhaseResult { ms: warm_daemon_dur.as_millis(), s3: w1.delta_since(&w0) },
         take: PhaseResult { ms: 0, s3: S3Delta::default() },
         stat: PhaseResult { ms: w_stat_dur.as_millis(), s3: w2.delta_since(&w1) },
@@ -706,7 +706,7 @@ fn cold_xfs_mount_repro_current_storage() {
     let (cold, warm, stats) = run_scenario(Scenario { commits, rtt_ms });
     println!(
         "Setup segments (storage={}, {commits} commits): {} total, {} <= 64 KiB, {} <= 256 KiB, median {} B, total {} KiB",
-        formats::STORAGE,
+        formats::gates::CURRENT_STORAGE,
         stats.total_segments,
         stats.under_64k,
         stats.under_256k,

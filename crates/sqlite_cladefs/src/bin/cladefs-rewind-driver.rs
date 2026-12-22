@@ -6458,21 +6458,22 @@ mod linux_main {
                 &format!("/bin/cladefsctl --timeout 1 delete {cid} >/dev/null 2>&1 || true"),
             );
         } else if roll < 64 {
-            // Ephemeral-hosts + decommission-host safety guards (refuse even & own incarnation;
+            // Ephemeral-hosts + decommission-host safety guards (refuse even & own incarnation,
+            // whatever `--none-ok` says of a host that kept no cell;
             // publish HostDecommissioned for a synthetic unused odd incarnation)!
             let synth_odd = format!("{:013x}", 0x1000_0001u64 + ((seq % 64) * 2));
             let cmd = format!(
                 "HOSTS=$(/bin/cladefsctl --timeout 2 ephemeral-hosts 2>&1); \
                  OWN=$(grep -oE 'incarnation [a-z0-9]+' /tmp/logs/cladefsd.log 2>/dev/null | tail -n 1 | awk '{{print $2}}'); \
                  if [ -n \"$OWN\" ]; then \
-                   if /bin/cladefsctl --timeout 2 decommission-host \"$OWN\" >/dev/null 2>&1; then \
+                   if /bin/cladefsctl --timeout 2 decommission-host --none-ok \"$OWN\" >/dev/null 2>&1; then \
                      echo DECOMMISSION_OWN_ACCEPTED; exit 99; \
                    fi; \
                  fi; \
-                 if /bin/cladefsctl --timeout 2 decommission-host 0000000000002 >/dev/null 2>&1; then \
+                 if /bin/cladefsctl --timeout 2 decommission-host --none-ok 0000000000002 >/dev/null 2>&1; then \
                    echo DECOMMISSION_EVEN_ACCEPTED; exit 98; \
                  fi; \
-                 /bin/cladefsctl --timeout 2 decommission-host 0000000000003 >/dev/null 2>&1 || true; \
+                 /bin/cladefsctl --timeout 2 decommission-host --none-ok 0000000000003 >/dev/null 2>&1 || true; \
                  printf 'DECOMM_GUARDS_OK own=%s synth={synth_odd}\\n' \"$OWN\""
             );
             match agent_exec(&st.hosts[host], 2600, &cmd) {

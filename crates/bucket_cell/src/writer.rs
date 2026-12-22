@@ -258,6 +258,8 @@ pub struct Writer<B: Bucket> {
     /// Highest segment past the starting checkpoint that freed extents during recovery
     /// (board 14284).
     recovered_freed: Option<u64>,
+    /// The storage version its bucket was at as it opened, which this build writes.
+    opened_at: u32,
     /// cladefs: its taking's holder, which a GET counting its writes must find the record's.
     holder: u64,
     /// Count of in-flight offloaded `spawn_blocking` [`Body::read`] closures (incremented before
@@ -484,6 +486,7 @@ impl<B: Bucket> Writer<B> {
         let Recovered { state, layer, freed: recovered_freed, touched, .. } = recovered?;
         let chain = chain_of(cell, epoch, held.head.end, &state);
         let taken = TakenCell::of(held.head.clone(), &state, chain);
+        let opened_at = bucket.ratchet().check_writable()?;
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
         let holder = held.head.holder;
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
@@ -575,6 +578,7 @@ impl<B: Bucket> Writer<B> {
             keys,
             layer,
             recovered_freed,
+            opened_at,
             holder,
             blocking_reads: Arc::new(tokio::sync::watch::channel(0usize).0),
         };
@@ -595,6 +599,18 @@ impl<B: Bucket> Writer<B> {
     /// The memory budget its uploads share.
     pub fn budget(&self) -> &Arc<Budget> {
         &self.budget
+    }
+
+    /// The storage version it writes its cell at (doc-28): its bucket's, as that is ratcheted.
+    pub fn storage(&self) -> u32 {
+        // Checked as it opened, and only risen since, to one this build writes: but for a handle
+        // read for the first time after.
+        self.bucket.ratchet().check_writable().unwrap_or(self.opened_at)
+    }
+
+    /// How it frames its segments' objects ([`layout::Framing`]), at [`Writer::storage`].
+    pub fn framing(&self) -> layout::Framing {
+        layout::Framing::for_storage(self.storage()).expect("a version this build writes")
     }
 
     /// Highest segment replayed past the starting checkpoint during takeover that freed extents
@@ -1653,7 +1669,8 @@ impl<B: Bucket> Writer<B> {
                 state.spent.insert_run(start, end);
             }
             debug_assert!(state.begun.is_none(), "a checkpoint of a commit begun");
-            let checkpoint_bytes = crate::checkpoint::encode(&state, self.keys.try_encrypting()?);
+            let (keys, format) = (self.keys.try_encrypting()?, self.framing().format);
+            let (checkpoint_bytes, _) = crate::checkpoint::encode_kept_as(&state, keys, format);
             (state, checkpoint_bytes)
         };
         let key = layout::checkpoint(self.cell, through, self.epoch);
@@ -1842,8 +1859,8 @@ impl<B: Bucket> Writer<B> {
         let key = layout::checkpoint(self.cell, segment, self.epoch);
         // One this writer wrote before, of the same segment, holds the same extents, perhaps
         // elsewhere: it stands, at its key, written once.
-        let (checkpoint, kept) =
-            crate::checkpoint::encode_kept(&state, self.keys.try_encrypting()?);
+        let (keys, format) = (self.keys.try_encrypting()?, self.framing().format);
+        let (checkpoint, kept) = crate::checkpoint::encode_kept_as(&state, keys, format);
         self.put_object(&key, checkpoint).await?;
         {
             let mut inner = self.inner();

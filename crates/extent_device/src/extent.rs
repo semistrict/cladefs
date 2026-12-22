@@ -5,6 +5,7 @@
 // cladefs's own: where a device keeps data, as backlog doc-4's extent store names it.
 
 use crate::Mutex;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -14,7 +15,8 @@ use std::ops::Range;
 /// IDs sort by sequence number, then cell, so that keys holding them sort by when their extents
 /// were made, and a tree can seek by the sequence number.
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TypeFingerprint,
+)]
 pub struct ExtentId {
     pub cell: u64,
     pub sequence: u64,
@@ -135,7 +137,7 @@ impl TryFrom<SerdeExtentRange> for ExtentRange {
 }
 
 /// A range of bytes within an extent.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TypeFingerprint)]
 #[serde(try_from = "SerdeExtentRange")]
 pub struct ExtentRange {
     pub extent: ExtentId,

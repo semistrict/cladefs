@@ -30,6 +30,7 @@ use crate::{Error, head, object};
 use extent_device::ExtentId;
 use extent_frame::spent::Spent;
 use extent_frame::table::TableFooter;
+use formats::TypeFingerprint;
 use futures::future::{FutureExt as _, Shared};
 use futures::{StreamExt as _, TryStreamExt as _};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -77,10 +78,66 @@ pub type Lengths = imbl::OrdMap<Arc<str>, u64>;
 /// cladefs: the runs a commit sealed in segments applied that a later segment ends
 /// (`extent_frame::segment::Continued`, TASK-92.41): sealed with it, where they are, once it does;
 /// or never, if the next segment applied neither goes on with it nor ends it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Begun {
     pub commit: u64,
     pub runs: Vec<(ExtentId, Location)>,
+}
+
+impl TypeFingerprint for State {
+    fn fingerprint() -> String {
+        // Exhaustive destructure so adding, removing, or renaming any field fails to compile.
+        let _fields = |s: &State| {
+            let State {
+                cell,
+                extents,
+                next_sequence,
+                root,
+                last_commit,
+                through,
+                spent,
+                capacity,
+                begun,
+                lengths,
+            } = s;
+            let _: (
+                &CellId,
+                &Extents,
+                &u64,
+                &Option<Vec<u8>>,
+                &Option<u64>,
+                &Option<u64>,
+                &Spent,
+                &Option<u64>,
+                &Option<Begun>,
+                &Lengths,
+            ) = (
+                cell,
+                extents,
+                next_sequence,
+                root,
+                last_commit,
+                through,
+                spent,
+                capacity,
+                begun,
+                lengths,
+            );
+        };
+        format!(
+            "struct {{cell:{},extents:OrdMap<{},{}>,next_sequence:{},root:{},last_commit:{},through:{},spent:{},capacity:{},begun:{}}}",
+            CellId::fingerprint(),
+            ExtentId::fingerprint(),
+            Location::fingerprint(),
+            u64::fingerprint(),
+            Option::<Vec<u8>>::fingerprint(),
+            Option::<u64>::fingerprint(),
+            Option::<u64>::fingerprint(),
+            Spent::fingerprint(),
+            Option::<u64>::fingerprint(),
+            Option::<Begun>::fingerprint(),
+        )
+    }
 }
 
 /// Where a cell's extents are in the bucket.
@@ -1949,7 +2006,8 @@ pub(crate) async fn checkpoint_at_with(
     // meanwhile, revoked in place (board 14744).
     let encrypting = keys.try_encrypting()?;
     debug_assert_eq!(encrypting.1.cell, cell.id);
-    let checkpoint = crate::checkpoint::encode(&state, encrypting);
+    let format = layout::format_for_storage(bucket.ratchet().storage())?;
+    let (checkpoint, _) = crate::checkpoint::encode_kept_as(&state, encrypting, format);
     bucket::create(bucket, &key, checkpoint).await?;
     Ok(())
 }

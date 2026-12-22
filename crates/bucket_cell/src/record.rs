@@ -10,10 +10,11 @@
 
 use crate::Error;
 use crate::layout::{Head, Origin};
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 
 /// What made a cell, and so what it is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub enum Made {
     /// A cell of no parent, which its first writer made ([`crate::head::take`]).
     Root,
@@ -107,12 +108,12 @@ mod tests {
         let record = Record::of(&Head::of(Made::Own, 7));
         let bytes = record.encode().unwrap();
         let cell = test_cell(3);
-        assert_eq!(&bytes[..4], &FORMAT.version.to_le_bytes());
+        assert_eq!(&bytes[..4], &FORMAT.current.to_le_bytes());
         assert_eq!(Record::decode(cell, &bytes), Ok(record));
         let trailing = [&bytes[..], &[0]].concat();
         assert!(matches!(Record::decode(cell, &trailing), Err(Error::Corrupt(_))));
         assert!(matches!(Record::decode(cell, &bytes[..3]), Err(Error::Corrupt(_))));
-        for format in (0..FORMAT.version).chain([FORMAT.version + 1, u32::MAX]) {
+        for format in (0..FORMAT.current).chain([FORMAT.current + 1, u32::MAX]) {
             let other = [&format.to_le_bytes()[..], b"what another format holds"].concat();
             assert_eq!(Record::decode(cell, &other), Err(Error::Format { cell, format }));
         }
@@ -129,8 +130,8 @@ mod tests {
 
         block_on(async {
             let bucket = ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "");
-            crate::metadata::ensure_formatted(&bucket).await.unwrap();
-            let (cell, format) = (test_cell(38), FORMAT.version - 1);
+            crate::gates::ensure_formatted(&bucket).await.unwrap();
+            let (cell, format) = (test_cell(38), FORMAT.current - 1);
             let mut old = Record::of(&Head::of(Made::Own, 7)).encode().unwrap();
             old[..4].copy_from_slice(&format.to_le_bytes());
             crate::bucket::create(&bucket, &crate::layout::head(cell), old).await.unwrap();

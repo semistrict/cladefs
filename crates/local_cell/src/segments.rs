@@ -22,7 +22,7 @@ use crate::layout::{
 };
 use crate::raw::{RawEncryption, RawFile};
 use crate::timings::{self, Timing, durable, framing as framing_phase};
-use crate::wal::{LogHeader, log_header, new_salt};
+use crate::wal::{LogHeader, log_header_as, new_salt};
 use anyhow::{Context as _, Error, anyhow, bail, ensure};
 use bucket_cell::keys::Ring;
 use extent_device::ExtentId;
@@ -1809,7 +1809,7 @@ impl Recount {
 }
 
 /// cladefs: a segment just closed, whose data is yet to be framed, with `footer`
-/// ([`Unframed::frame`]): off the commit that closed it, on a thread of its own, whose framing
+/// ([`Unframed::frame_as`]): off the commit that closed it, on a thread of its own, whose framing
 /// ends itself (TASK-153.8).
 pub(crate) struct Unframed<F> {
     number: SegmentId,
@@ -1846,10 +1846,11 @@ impl<F: File> Unframed<F> {
     /// extents stored on their own its footer names are durable first, so that a framed file a
     /// crash leaves whole names none torn (TASK-165.9). `ahead`, what looks ahead at its parts
     /// took, by part, as it filled ([`Segments::take_seen`], TASK-400).
-    pub fn frame<D: Dir<File = F>>(
+    pub fn frame_as<D: Dir<File = F>>(
         &self,
         dir: &D,
         ahead: Vec<Option<Looked>>,
+        bucket_format: u32,
     ) -> Result<Arc<Framed<F>>, Error> {
         // cladefs: timed, phase by phase (TASK-165.9), with its waits to run (TASK-336).
         let mut timing = Timing::since(Instant::now());
@@ -1863,7 +1864,7 @@ impl<F: File> Unframed<F> {
         }
         own.sync(dir)?;
         timing.took(framing_phase::OWN);
-        let footer = bucket_cell::layout::encode_segment_footer(&self.footer);
+        let footer = bucket_cell::layout::encode_segment_footer_as(&self.footer, bucket_format);
         let (path, raw_path) = (framing_path(self.number), open_segment_path(self.number));
         let raw_file = match &self.raw {
             Some(raw) => raw.clone(),
@@ -2601,14 +2602,15 @@ pub(crate) fn fold(cell: u64, commits: &[Contents]) -> Result<Contents, Error> {
 }
 
 /// cladefs: writes the header of `segment`'s log, its records salted `salt`, to `log`, and syncs it
-/// (`wal::log_header`), MACed by `encryption`.
+/// (`wal::log_header_as`), MACed by `encryption`, tagged with cell-directory version `format`.
 fn write_header<F: File>(
     log: &F,
     salt: u64,
     segment: SegmentId,
     encryption: &RawEncryption,
+    format: u32,
 ) -> io::Result<()> {
-    let header = log_header(salt, segment, encryption);
+    let header = log_header_as(salt, segment, encryption, format);
     log.write_at(&header, 0)?;
     crate::written::wrote(crate::written::Kind::Log, header.len());
     log.sync()
@@ -2626,8 +2628,9 @@ pub(crate) fn create_log_file<D: Dir>(
     spare: Option<SegmentId>,
 ) -> Result<Arc<D::File>, Error> {
     let path = log_path(segment);
+    let format = crate::layout::format_for_dir(dir)?;
     let headed = |log: D::File| -> io::Result<D::File> {
-        write_header(&log, salt, segment, encryption)?;
+        write_header(&log, salt, segment, encryption, format)?;
         Ok(log)
     };
     let create_fresh = || -> io::Result<D::File> {
@@ -2638,7 +2641,7 @@ pub(crate) fn create_log_file<D: Dir>(
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => dir.open(&path, false)?,
             Err(err) => return Err(err),
         };
-        if let Err(err) = write_header(&log, salt, segment, encryption) {
+        if let Err(err) = write_header(&log, salt, segment, encryption, format) {
             // Remove the unheaded file so a retry starts cleanly; ignore remove failure since the
             // AlreadyExists arm above handles a leftover file.
             let _ = dir.remove(&path);

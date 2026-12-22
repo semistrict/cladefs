@@ -11,13 +11,19 @@ use crate::{Corrupt, Error};
 use base32_id::{Padded, Short};
 use bincode::Options as _;
 use extent_device::ExtentId;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Serde bridge for `Arc<str>`, encoded as `String` is (board 2272 / TASK-472).
+/// Serde + `TypeFingerprint` bridge for `Arc<str>` keeping the exact wire encoding and
+/// fingerprint of `String` (board 2272 / TASK-472).
 mod arc_str {
     use serde::{Deserialize, Deserializer, Serializer};
     use std::sync::Arc;
+
+    pub fn fingerprint<T>() -> String {
+        "String".to_owned()
+    }
 
     pub fn serialize<S: Serializer>(key: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(key)
@@ -32,7 +38,9 @@ mod arc_str {
 ///
 /// `key` is shared (`Arc<str>`) across all extents sealed in the same segment object (board 2272 /
 /// TASK-472), serialized identically to `String` on the wire.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TypeFingerprint,
+)]
 pub struct Location {
     #[serde(with = "arc_str")]
     pub key: Arc<str>,
@@ -44,7 +52,19 @@ pub struct Location {
 /// allocator gives under the bucket's number (doc-20, doc-23): what its keys are under, and what an
 /// extent's ID names as the cell that wrote it. Tenants are IDs alone; what they stand for, their
 /// callers keep.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    TypeFingerprint,
+)]
 pub struct CellId {
     pub tenant: u64,
     pub id: u64,
@@ -82,7 +102,7 @@ impl std::str::FromStr for CellId {
 /// What a segment holds after its data: its place in its writer's chain, and the commits it makes,
 /// its [`Contents`]. A segment with no data is a footer alone: commits that only free extents or
 /// set the root, or make versions.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Footer {
     pub cell: CellId,
     pub segment: u64,
@@ -168,7 +188,7 @@ impl Footer {
 /// with the others, so that the cell has it wherever it is taken, its forks inherit it, and a
 /// version keeps it as it was (TASK-165.3). cladefs: and the runs in its data of the commit it ends
 /// inside of, if it does, which the next segment goes on with ([`Continued`], TASK-92.41).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Contents {
     pub commits: Vec<u64>,
     pub extents: Vec<(ExtentId, u64, u64)>,
@@ -190,7 +210,19 @@ pub struct Contents {
 /// unique to its making, as an owner is: the segment's number may change, as a WAL is put after the
 /// cell's end (its `Wal::rebase`), its ID never. The commit making it seals nothing, its
 /// cell quiescent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    TypeFingerprint,
+)]
 pub struct NewVersion {
     pub id: u64,
     /// The versions of its cell its maker asked to keep, itself among them, the newest: once
@@ -210,7 +242,7 @@ pub struct NewVersion {
 /// on with it nor ends it, as a fence a later writer put there, leaves it unsealed: the commit,
 /// never ended, never was. Before, the commit copied every such extent out, into a file of its own
 /// each (TASK-79.2, TASK-310).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Continued {
     pub commit: u64,
     pub extents: Vec<(ExtentId, u64, u64)>,

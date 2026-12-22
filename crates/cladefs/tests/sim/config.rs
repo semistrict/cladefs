@@ -2,11 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Unified cluster configuration covering all real daemon configuration options and bucket
-//! backends.
+//! Unified cluster configuration covering all real daemon configuration options, storage versions,
+//! and bucket backends.
 
 use super::coverage_guards::BucketBackend;
 use bucket_cell::faults::Odds;
+use cladefs_core::config::RatchetPolicy;
 use std::time::Duration;
 
 /// Bucket fault intensity levels selectable by both tape schedules and seeded profiles.
@@ -58,8 +59,8 @@ impl BucketFaultLevel {
 /// Every real daemon knob relevant to distributed behaviour is represented explicitly here so
 /// both coverage-guided schedules and deterministic seed sweeps explore all real deployment
 /// configurations (Peer WAL, alternating AZs, scoped sites, multi-disk JBOD, NVMe part cache,
-/// zstd on/off, `defer_warm`, `inline_cleanup` on/off, GCS regional/zonal, NVMe disk latency,
-/// BUGGIFY).
+/// zstd on/off, `defer_warm`, `inline_cleanup` on/off, a bucket of an older storage version,
+/// GCS regional/zonal, NVMe disk latency, BUGGIFY).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClusterConfig {
     /// Number of simulated hosts (`2..=4`).
@@ -90,6 +91,12 @@ pub struct ClusterConfig {
     pub defer_warm: bool,
     /// `[bucket].inline_cleanup`: writer inline dead-data deletion vs collector-only cleanup.
     pub inline_cleanup: bool,
+    /// `[bucket].ratchet`: `Latest` vs `Manual`.
+    pub ratchet_policy: RatchetPolicy,
+    /// The storage version an older build left the bucket at (`coverage_guards`'s
+    /// `INITIAL_STORAGE_VERSIONS`); `None` of a fresh bucket. One this build doesn't write, under
+    /// `Manual`, is ratcheted by an operator while its hosts are refusing to boot.
+    pub initial_storage: Option<u32>,
     /// Enable `bucket_cell::buggify` with `madsim_seed ^ buggify_salt`.
     pub buggify: bool,
     /// Initial bucket fault intensity.
@@ -121,6 +128,8 @@ impl ClusterConfig {
             compress_segments: true,
             defer_warm: false,
             inline_cleanup: true,
+            ratchet_policy: RatchetPolicy::Latest,
+            initial_storage: None,
             buggify: true,
             initial_bucket_faults: BucketFaultLevel::Healthy,
             nvme_latency: false,
@@ -132,7 +141,8 @@ impl ClusterConfig {
     /// Compact summary tuple for `StateTrace` novelty tracking.
     pub fn state_key(
         &self,
-    ) -> (u8, BucketBackend, bool, bool, bool, bool, bool, bool, bool, bool, bool) {
+    ) -> (u8, BucketBackend, bool, bool, bool, bool, bool, bool, bool, bool, Option<u32>, bool)
+    {
         (
             self.host_count,
             self.bucket,
@@ -144,6 +154,7 @@ impl ClusterConfig {
             self.compress_segments,
             self.defer_warm,
             self.inline_cleanup,
+            self.initial_storage,
             self.nvme_latency,
         )
     }

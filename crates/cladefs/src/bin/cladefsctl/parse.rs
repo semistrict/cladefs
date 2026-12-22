@@ -207,7 +207,7 @@ fn usage() -> anyhow::Error {
      cladefsctl revoke TENANT | cladefsctl shred-cell [--bucket URL] TENANT/CELL | \
      cladefsctl forget-tenant-keys TENANT | cladefsctl shred-tenant [--bucket URL] TENANT | \
      cladefsctl kms reload | \
-     cladefsctl decommission-host INCARNATION | cladefsctl ephemeral-hosts | \
+     cladefsctl decommission-host [--none-ok] INCARNATION | cladefsctl ephemeral-hosts | \
      cladefsctl serve-9p [--ro] [--listen ADDR] TENANT/CELL [VERSION] | \
      cladefsctl stop-9p [--force] TENANT/CELL [VERSION] | cladefsctl list-9p [--json] | \
      cladefsctl mount-9p [--ro] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
@@ -216,6 +216,7 @@ fn usage() -> anyhow::Error {
      cladefsctl mount-nfs [--ro] [--vers 4|4.0|4.1|4.2] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
      cladefsctl format-bucket URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
+     cladefsctl ratchet URL [--storage N] | \
      cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl --version; \
      without CLADEFSD_GRPC, bucket administration alone; \
      global flags: [--config PATH] [--timeout SECONDS]"
@@ -449,11 +450,14 @@ pub(super) enum Command {
     },
     /// cladefs: the daemon's KMS configuration reloaded (board 8487).
     KmsReload,
-    /// cladefs: a host of incarnation `incarnation` decommissioned (boards 8519, 8521).
+    /// cladefs: a host of incarnation `incarnation` decommissioned, one no cell's head names
+    /// refused unless `none_ok` (boards 8519, 8521).
     DecommissionHost {
         incarnation: u64,
+        none_ok: bool,
     },
-    /// cladefs: the incarnations of decommissioned ephemeral hosts (board 8521).
+    /// cladefs: the incarnations of ephemeral cells' hosts, and of those decommissioned (board
+    /// 8521).
     EphemeralHosts,
     /// A disk cell or version exported over 9P2000.L or NFSv4 (boards 16073, 16074).
     Serve {
@@ -494,9 +498,14 @@ pub(super) enum Command {
     Buckets {
         url: String,
     },
-    /// cladefs: the storage versions recorded in a bucket's metadata.
+    /// cladefs: the storage version a bucket is at, and those whose objects it may hold (doc-28).
     Formats {
         url: String,
+    },
+    /// cladefs: raises a bucket to a storage version, for every host of it to write (doc-28).
+    Ratchet {
+        url: String,
+        storage: u32,
     },
     DeclareWalLost {
         url: String,
@@ -816,7 +825,10 @@ impl Command {
             ["shred-tenant", given] => Self::ShredTenant { bucket: None, tenant: tenant(given)? },
             ["kms", "reload"] => Self::KmsReload,
             ["decommission-host", given] => {
-                Self::DecommissionHost { incarnation: incarnation(given)? }
+                Self::DecommissionHost { incarnation: incarnation(given)?, none_ok: false }
+            }
+            ["decommission-host", "--none-ok", given] => {
+                Self::DecommissionHost { incarnation: incarnation(given)?, none_ok: true }
             }
             ["ephemeral-hosts"] => Self::EphemeralHosts,
             ["serve-9p", ref rest @ ..] => parse_serve(Protocol::NineP, rest)?,
@@ -841,6 +853,15 @@ impl Command {
                 }
             }
             ["formats", url] => Self::Formats { url: url.to_owned() },
+            ["ratchet", url] => {
+                Self::Ratchet { url: url.to_owned(), storage: formats::gates::CURRENT_STORAGE }
+            }
+            ["ratchet", url, "--storage", storage] => Self::Ratchet {
+                url: url.to_owned(),
+                storage: storage
+                    .parse()
+                    .with_context(|| format!("--storage takes a version, not {storage:?}"))?,
+            },
             _ => bail!(usage()),
         })
     }
