@@ -252,8 +252,7 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
             nvme_latency: (b & 1) != 0,
             crash_cut: (c & 1) != 0,
         },
-        51 => Op::AdvanceTime { millis: 50 + u16::from(a) * 25 },
-        _ => Op::SweepStorage { dry_run: (a & 1) != 0, shrink: (b & 1) == 0 },
+        _ => Op::AdvanceTime { millis: 50 + u16::from(a) * 25 },
     }
 }
 
@@ -519,9 +518,6 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
         }
         Op::AdvanceTime { millis } => {
             [tag, (millis.saturating_sub(50) / 25).min(255) as u8, 0, 0, 0, 0]
-        }
-        Op::SweepStorage { dry_run, shrink } => {
-            [tag, u8::from(dry_run), u8::from(!shrink), 0, 0, 0]
         }
     }
 }

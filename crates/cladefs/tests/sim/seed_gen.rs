@@ -530,7 +530,7 @@ impl SeedProfile {
                 _ => Op::SyncCell { cell_idx: a },
             },
             // Comprehensive Swarm & all other profiles draw across the full Op surface!
-            _ => match r % 33 {
+            _ => match r % 32 {
                 0 => Op::CreateCell {
                     host: a,
                     tenant: b % 3,
@@ -625,7 +625,6 @@ impl SeedProfile {
                 },
                 29 => Op::RivalTake { cell_idx: a, rival_host: b },
                 30 => Op::CheckReopenEquivalence { host: a },
-                31 => Op::SweepStorage { dry_run: (b & 1) != 0, shrink: (b & 2) == 0 },
                 _ => Op::InspectHost { host: a },
             },
         }

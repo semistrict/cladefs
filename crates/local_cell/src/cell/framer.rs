@@ -22,7 +22,7 @@ struct Framer<D: Dir> {
     segment_written: Arc<std::sync::OnceLock<Arc<tokio::sync::Notify>>>,
     held: Arc<HeldParts>,
     stop_retries: Arc<std::sync::atomic::AtomicBool>,
-    bucket_ratchet: Option<Arc<formats::Ratchet>>,
+    bucket_storage: Option<u32>,
 }
 
 impl<D: Dir> Clone for Framer<D> {
@@ -36,7 +36,7 @@ impl<D: Dir> Clone for Framer<D> {
             segment_written: self.segment_written.clone(),
             held: self.held.clone(),
             stop_retries: self.stop_retries.clone(),
-            bucket_ratchet: self.bucket_ratchet.clone(),
+            bucket_storage: self.bucket_storage,
         }
     }
 }
@@ -87,8 +87,7 @@ impl<D: Dir> Framer<D> {
             let ahead = state.segments.take_seen(number);
             drop(state);
             let framed = whole.and_then(|()| {
-                let bucket_format =
-                    bucket_layout_format(self.dir.host(), self.bucket_ratchet.as_deref())?;
+                let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage)?;
                 unframed.frame_as(&*self.dir, ahead, bucket_format)
             });
             state = self.lock();
@@ -361,8 +360,7 @@ impl<D: Dir> Framer<D> {
             let number = unframed.number();
             let ahead = state.segments.take_seen(number);
             match state.standing.whole().and_then(|()| {
-                let bucket_format =
-                    bucket_layout_format(self.dir.host(), self.bucket_ratchet.as_deref())?;
+                let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage)?;
                 unframed.frame_as(&*self.dir, ahead, bucket_format)
             }) {
                 Ok(framed) => {
@@ -493,7 +491,7 @@ impl<D: Dir> LocalCell<D> {
             segment_written: self.segment_written.clone(),
             held: self.held.clone(),
             stop_retries: self.stop_retries.clone(),
-            bucket_ratchet: self.bucket_ratchet.clone(),
+            bucket_storage: self.bucket_storage,
         }
     }
 

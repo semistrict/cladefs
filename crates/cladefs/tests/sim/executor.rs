@@ -579,7 +579,6 @@ impl ExecCtx {
                 self.op_collect_pass(kill_midway)
             }
             Op::RatchetBucket => self.op_ratchet_bucket(),
-            Op::SweepStorage { dry_run, shrink } => self.op_sweep_storage(dry_run, shrink),
             Op::CheckReopenEquivalence { host } => self.op_check_reopen_equivalence(host),
             Op::CrashHost { host, lose_disk, restart_now } => {
                 self.op_crash_host(host, lose_disk, restart_now)
@@ -2576,43 +2575,6 @@ impl ExecCtx {
             self.model.bucket_ratcheted = true;
             self.observer().milestone("bucket_ratcheted_to_current");
             Outcome::Done
-        })
-    }
-
-    fn op_sweep_storage(&mut self, dry_run: bool, shrink: bool) -> OpFuture<'_> {
-        Box::pin(async move {
-            // In virtual MadSim time, a 25 s settle wait exercises live daemons' ~20 s
-            // `GatesPoller` loop while costing milliseconds of wall clock. Under active bucket
-            // faults, sweep may return a transient error without corrupting live cells.
-            let settle_wait =
-                if !dry_run && shrink { Duration::from_secs(25) } else { Duration::ZERO };
-            let timeout =
-                if settle_wait.is_zero() { STEP_RPC_TIMEOUT } else { Duration::from_secs(90) };
-            match madsim::time::timeout(
-                timeout,
-                self.cluster.sweep_storage_live(dry_run, shrink, settle_wait),
-            )
-            .await
-            {
-                Ok(Ok(report)) => {
-                    assert!(
-                        report.unknown_keys.is_empty(),
-                        "SweepStorage observed unexpected unknown bucket keys: {:?}",
-                        report.unknown_keys
-                    );
-                    if dry_run {
-                        self.observer().milestone("sweep_storage_dry_run");
-                    } else {
-                        self.model.bucket_ratcheted = true;
-                        self.observer().milestone("sweep_storage_live");
-                        if report.storage_versions_shrunk {
-                            self.observer().milestone("sweep_storage_shrunk");
-                        }
-                    }
-                    Outcome::Done
-                }
-                Ok(Err(_)) | Err(_) => Outcome::GaveUp,
-            }
         })
     }
 

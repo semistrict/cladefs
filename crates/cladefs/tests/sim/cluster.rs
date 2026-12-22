@@ -573,53 +573,6 @@ impl Cluster {
             .map_err(|join| format!("ratchet_live join: {join}"))?
     }
 
-    /// Runs `bucket_cell::upgrade::sweep_bucket` live on `manager` against this cluster's bucket
-    /// while daemons actively serve cells (board 19258).
-    pub async fn sweep_storage_live(
-        &self,
-        dry_run: bool,
-        shrink: bool,
-        settle_wait: Duration,
-    ) -> Result<bucket_cell::upgrade::Report, String> {
-        let b = self.bucket.clone();
-        let state = self.state.clone();
-        self.manager_handle()
-            .spawn(async move {
-                let to = formats::Gates::current();
-                if !dry_run {
-                    if let Ok(Some(from)) = bucket_cell::gates::get(&*b).await
-                        && from.storage < to.storage
-                    {
-                        state.ratchets.lock().unwrap().push(Ratcheted { from, to, landed: false });
-                    }
-                }
-                let mk = extent_keys::kms::master::MasterKeys::parse(
-                    &master_key(),
-                    extent_keys::kms::master::MASTER_KEY_VAR,
-                )
-                .map_err(|e| format!("master keys: {e}"))?;
-                let kms = bucket_cell::keys::CachingKms::new(Arc::new(
-                    bucket_cell::bucket_kms::BucketKms::new(b.clone(), mk),
-                ));
-                let options =
-                    bucket_cell::upgrade::Options { dry_run, concurrency: 4, settle_wait, shrink };
-                let report =
-                    bucket_cell::upgrade::sweep_bucket(&*b, (!dry_run).then_some(&kms), options)
-                        .await
-                        .map_err(|e| format!("sweep_bucket: {e}"))?;
-                if !dry_run {
-                    for r in state.ratchets.lock().unwrap().iter_mut() {
-                        if r.to == to {
-                            r.landed = true;
-                        }
-                    }
-                }
-                Ok(report)
-            })
-            .await
-            .map_err(|join| format!("sweep_storage_live join: {join}"))?
-    }
-
     /// Heals all bucket, network, and disk faults and restarts every stopped host.
     pub async fn heal_all(&mut self) {
         self.faults.set(bucket_cell::faults::Odds::NONE);
