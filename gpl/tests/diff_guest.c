@@ -2081,12 +2081,15 @@ static void run_xfs_fuzz(const char *dir, uint64_t seed, int ops, int threads, b
 
 /* ---- 9. Corrupted / hostile XFS image probe (host safety & bounded failure) ---- */
 
-static void walk_corrupt_dir(const char *path, int depth, int *budget) {
+static void walk_corrupt_dir(const char *path, int depth, int *budget, int *euclean) {
 	if (depth > 6 || *budget <= 0)
 		return;
 	DIR *d = opendir(path);
-	if (!d)
+	if (!d) {
+		if (errno == EUCLEAN)
+			(*euclean)++;
 		return;
+	}
 	struct dirent *de;
 	while ((de = readdir(d)) != NULL && *budget > 0) {
 		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
@@ -2097,18 +2100,27 @@ static void walk_corrupt_dir(const char *path, int depth, int *budget) {
 		if (n <= 0 || (size_t)n >= sizeof(child))
 			continue;
 		struct stat st;
-		if (lstat(child, &st) != 0)
+		if (lstat(child, &st) != 0) {
+			if (errno == EUCLEAN)
+				(*euclean)++;
 			continue;
+		}
 		if (S_ISDIR(st.st_mode)) {
-			walk_corrupt_dir(child, depth + 1, budget);
+			walk_corrupt_dir(child, depth + 1, budget, euclean);
 		} else if (S_ISREG(st.st_mode)) {
 			int fd = open(child, O_RDONLY | O_CLOEXEC);
-			if (fd < 0)
+			if (fd < 0) {
+				if (errno == EUCLEAN)
+					(*euclean)++;
 				continue;
+			}
 			uint8_t buf[4096];
-			(void)pread(fd, buf, sizeof(buf), 0);
-			if (st.st_size > 4096)
-				(void)pread(fd, buf, sizeof(buf), st.st_size - 4096);
+			if (pread(fd, buf, sizeof(buf), 0) < 0 && errno == EUCLEAN)
+				(*euclean)++;
+			if (st.st_size > 4096 &&
+			    pread(fd, buf, sizeof(buf), st.st_size - 4096) < 0 &&
+			    errno == EUCLEAN)
+				(*euclean)++;
 			void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
 			if (m != MAP_FAILED) {
 				volatile uint8_t b = ((const uint8_t *)m)[0];
@@ -2133,9 +2145,88 @@ static void run_xfs_corrupt(const char *dev) {
 		return;
 	}
 	int budget = 128;
-	walk_corrupt_dir("/mnt", 0, &budget);
+	int euclean = 0;
+	walk_corrupt_dir("/mnt", 0, &budget, &euclean);
 	(void)umount("/mnt");
-	printf("XFS-CORRUPT-SURVIVED budget_left=%d\n", budget);
+	printf("XFS-CORRUPT-SURVIVED budget_left=%d euclean=%d\n", budget, euclean);
+	fflush(stdout);
+}
+
+static void record_rw_err(int err, int *rw_err, int *euclean) {
+	if (err == EUCLEAN) {
+		(*euclean)++;
+		*rw_err = EUCLEAN;
+	} else if (*rw_err == 0 && err != 0) {
+		*rw_err = err;
+	}
+}
+
+static void run_xfs_corrupt_rw(const char *dev) {
+	if (mount(dev, "/mnt", "xfs", 0, NULL) != 0) {
+		printf("XFS-CORRUPT-REJECTED errno=%d\n", errno);
+		fflush(stdout);
+		return;
+	}
+	int budget = 128;
+	int euclean = 0;
+	int rw_err = 0;
+	walk_corrupt_dir("/mnt", 0, &budget, &euclean);
+
+	/*
+	 * Force AGI, AGF, and AGFL reads: create a fragmented file with non-contiguous
+	 * extents (driving bnobt/cntbt/rmapbt splits and AGFL refill/pop) plus several
+	 * new inodes, then truncate and unlink.
+	 */
+	int short_writes = 0;
+	int fd = open("/mnt/.ag_probe", O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		record_rw_err(errno, &rw_err, &euclean);
+	} else {
+		uint8_t blk[4096];
+		memset(blk, 0x5a, sizeof(blk));
+		for (int i = 0; i < 64; i++) {
+			ssize_t wr = pwrite(fd, blk, sizeof(blk), (off_t)i * 8192);
+			if (wr < 0) {
+				record_rw_err(errno, &rw_err, &euclean);
+				break;
+			}
+			if (wr != (ssize_t)sizeof(blk)) {
+				short_writes++;
+				break;
+			}
+		}
+		if (fsync(fd) != 0)
+			record_rw_err(errno, &rw_err, &euclean);
+		if (ftruncate(fd, 0) != 0)
+			record_rw_err(errno, &rw_err, &euclean);
+		if (fsync(fd) != 0)
+			record_rw_err(errno, &rw_err, &euclean);
+		close(fd);
+		if (unlink("/mnt/.ag_probe") != 0)
+			record_rw_err(errno, &rw_err, &euclean);
+	}
+	for (int i = 0; i < 16; i++) {
+		char p[64];
+		snprintf(p, sizeof(p), "/mnt/.ag_ino_%d", i);
+		int ifd = open(p, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
+		if (ifd < 0) {
+			record_rw_err(errno, &rw_err, &euclean);
+			break;
+		}
+		uint8_t b = (uint8_t)i;
+		ssize_t wr = pwrite(ifd, &b, 1, 0);
+		if (wr < 0)
+			record_rw_err(errno, &rw_err, &euclean);
+		else if (wr != 1)
+			short_writes++;
+		close(ifd);
+		if (unlink(p) != 0)
+			record_rw_err(errno, &rw_err, &euclean);
+	}
+	sync();
+	(void)umount("/mnt");
+	printf("XFS-CORRUPT-SURVIVED budget_left=%d euclean=%d rw_err=%d short_writes=%d\n",
+	       budget, euclean, rw_err, short_writes);
 	fflush(stdout);
 }
 
@@ -2549,6 +2640,9 @@ int main(int argc, char **argv) {
 		} else if (strcmp(argv[i], "--xfs-corrupt") == 0 && i + 1 < argc) {
 			mode = "xfs-corrupt";
 			dev = argv[++i];
+		} else if (strcmp(argv[i], "--xfs-corrupt-rw") == 0 && i + 1 < argc) {
+			mode = "xfs-corrupt-rw";
+			dev = argv[++i];
 		} else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
 			dir = argv[++i];
 		} else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
@@ -2569,7 +2663,8 @@ int main(int argc, char **argv) {
 		fprintf(stderr,
 		        "usage: diff_guest (--abi | --abi-torture | --hostile-syscalls | --xfs DEV | "
 		        "--xfs-verify DEV | --xfs-fuzz DEV | --xfs-replay DEV | --xfs-fuzz-verify DEV | "
-		        "--xfs-exit-flush DEV | --xfs-exit-flush-verify DEV | --xfs-corrupt DEV) "
+		        "--xfs-exit-flush DEV | --xfs-exit-flush-verify DEV | --xfs-corrupt DEV | "
+		        "--xfs-corrupt-rw DEV) "
 		        "[--seed N] [--ops M] [--threads T] [--secs S]\n");
 		return 2;
 	}
@@ -2674,6 +2769,11 @@ int main(int argc, char **argv) {
 
 	if (strcmp(mode, "xfs-corrupt") == 0) {
 		run_xfs_corrupt(dev);
+		return 0;
+	}
+
+	if (strcmp(mode, "xfs-corrupt-rw") == 0) {
+		run_xfs_corrupt_rw(dev);
 		return 0;
 	}
 
