@@ -578,6 +578,7 @@ pub(super) struct ReclaimVerifyJob {
     pub(super) blocks: CellBlocks,
     pub(super) base: u64,
     pub(super) chosen: Vec<(u64, u64, u64, u64)>,
+    pub(super) file_ranges: Vec<Range<u64>>,
     pub(super) pending_discards: Vec<Range<u64>>,
 }
 
@@ -614,7 +615,7 @@ impl ReclaimWorker {
         job: ReclaimVerifyJob,
         notify_bell: Arc<Bell>,
     ) -> Receiver<Result<ReclaimVerified, Error>> {
-        let ReclaimVerifyJob { guest, blocks, base, chosen, pending_discards } = job;
+        let ReclaimVerifyJob { guest, blocks, base, chosen, file_ranges, pending_discards } = job;
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         struct InFlightGuard(Arc<(Mutex<usize>, Condvar)>);
         impl Drop for InFlightGuard {
@@ -643,6 +644,7 @@ impl ReclaimWorker {
                     &blocks,
                     base,
                     chosen,
+                    &file_ranges,
                     &pending_discards,
                     live_buf,
                     committed_buf,
@@ -821,11 +823,13 @@ pub(super) fn read_runs_snapshot(
 /// extent-coalescing unit) across contiguous nodes, and compares against the committed image
 /// accounting for `pending_discards` (board 15781, board 16619).
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_reclaim_candidates(
     guest: &dyn GuestMemory,
     blocks: &CellBlocks,
     base: u64,
     chosen: Vec<(u64, u64, u64, u64)>,
+    file_ranges: &[Range<u64>],
     pending_discards: &[Range<u64>],
     live_buf: &mut Vec<u8>,
     committed_buf: &mut Vec<u8>,
@@ -848,15 +852,17 @@ pub(super) fn verify_reclaim_candidates(
         let span_end = span[span.len() - 1].2;
         let span_va_start = base + span_start;
         let span_va_end = base + span_end;
-        let priv_runs = pagemap.runs(span_va_start, span_va_end).map_err(|err| {
+        let scanned = pagemap.scan_non_file(span_va_start, span_va_end).map_err(|err| {
             Error::io(format!("scanning reclaim span {span_start:#x}..{span_end:#x}"), err)
         })?;
+        let priv_rel = shift_va_runs(scanned.private, base, span_start..span_end);
+        let zero_rel = shift_va_runs(scanned.zero, base, span_start..span_end);
         node_modified.clear();
         node_modified.resize(span.len(), false);
         let mut node_idx = 0usize;
-        for run in priv_runs {
-            let run_start = run.start.max(span_va_start);
-            let run_end = run.end.min(span_va_end);
+        for run in &priv_rel {
+            let run_start = base + run.start;
+            let run_end = base + run.end;
             let mut chunk_va = run_start;
             while chunk_va < run_end {
                 while node_idx < span.len() && base + span[node_idx].2 <= chunk_va {
@@ -911,6 +917,71 @@ pub(super) fn verify_reclaim_candidates(
                 chunk_va = chunk_end;
             }
         }
+        // Also verify `PAGE_IS_PFNZERO` pages (e.g. all-zero subpages remapped to the shared
+        // `ZERO_PAGE` on THP split) and unpopulated gaps in materialized anonymous VMAs against
+        // non-hole committed extents in `blocks`: under the active UFFD-WP write freeze, those
+        // guest pages are guaranteed all-zeros, so any non-zero committed byte proves the node
+        // is modified and must not be reclaimed to `Entry::Lazy`.
+        if node_modified.iter().any(|&m| !m) {
+            let anon_spans = anon_spans_in(span_start..span_end, file_ranges);
+            let zero_candidates = non_private_zero_candidates(
+                span_start..span_end,
+                &priv_rel,
+                &zero_rel,
+                &anon_spans,
+                blocks,
+                0,
+                &[],
+                pending_discards,
+            )?;
+            let mut z_node_idx = 0usize;
+            for run in zero_candidates {
+                let mut chunk_off = run.start;
+                while chunk_off < run.end {
+                    while z_node_idx < span.len() && span[z_node_idx].2 <= chunk_off {
+                        z_node_idx += 1;
+                    }
+                    if z_node_idx >= span.len() {
+                        break;
+                    }
+                    let chunk_end = chunk_off.saturating_add(RECLAIM_VERIFY_CHUNK).min(run.end);
+                    if node_modified[z_node_idx] && span[z_node_idx].2 >= chunk_end {
+                        chunk_off = chunk_end;
+                        continue;
+                    }
+                    let len = (chunk_end - chunk_off) as usize;
+                    if committed_buf.len() < len {
+                        committed_buf.resize(len, 0);
+                    }
+                    let read =
+                        blocks.read_no_fill(chunk_off, &mut committed_buf[..len]).map_err(|err| {
+                            Error::Storage(err.context(format!("reading committed {chunk_off:#x}")))
+                        })?;
+                    if read != len {
+                        return Err(Error::internal(format!(
+                            "short committed read node={} offset={chunk_off:#x} expected={len} \
+                             read={read}",
+                            span[z_node_idx].0
+                        )));
+                    }
+                    zero_discarded_bytes(chunk_off, &mut committed_buf[..len], pending_discards);
+                    let mut k = z_node_idx;
+                    while k < span.len() && span[k].1 < chunk_end {
+                        if !node_modified[k] {
+                            let ov_start = chunk_off.max(span[k].1);
+                            let ov_end = chunk_end.min(span[k].2);
+                            let rel_start = (ov_start - chunk_off) as usize;
+                            let rel_end = (ov_end - chunk_off) as usize;
+                            if committed_buf[rel_start..rel_end].iter().any(|&b| b != 0) {
+                                node_modified[k] = true;
+                            }
+                        }
+                        k += 1;
+                    }
+                    chunk_off = chunk_end;
+                }
+            }
+        }
         for (idx, &item @ (node, start, end, _)) in span.iter().enumerate() {
             if node_modified[idx] {
                 modified.push((node, start..end));
@@ -929,6 +1000,7 @@ impl Vm {
     /// serve `userfaultfd` faults via [`Vm::fault_sync`] (which honors `self.reclaim_wp`; board
     /// 15781, review 842 #4936).
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_reclaim_verify_task(
         &mut self,
         pool: &Arc<DiskReclaimPool>,
@@ -936,13 +1008,14 @@ impl Vm {
         blocks: CellBlocks,
         base: u64,
         chosen: Vec<(u64, u64, u64, u64)>,
+        file_ranges: Vec<Range<u64>>,
         pending_discards: Vec<Range<u64>>,
     ) -> Result<Option<Result<ReclaimVerified, Error>>, Error> {
         let guest = self.guest.clone();
         let (bell, done_rx) = self.reclaim.worker.submit(
             pool,
             permit,
-            ReclaimVerifyJob { guest, blocks, base, chosen, pending_discards },
+            ReclaimVerifyJob { guest, blocks, base, chosen, file_ranges, pending_discards },
         )?;
         loop {
             while let Some(fault) = self.window_dispatch.pending_faults.pop_front() {
@@ -1126,9 +1199,20 @@ impl Vm {
                 &format!("protecting reclaim {:#x}", base + r.start),
             )?;
         }
+        let mut file_ranges = Vec::new();
+        for r in &protect_ranges {
+            union_ranges_bulk(&mut file_ranges, &self.regions[index].file_ranges_in(r.clone()));
+        }
         self.reclaim.wp = Some(ReclaimWpState { base, protect_ranges, deferred_wp: Vec::new() });
-        let verify_result =
-            self.run_reclaim_verify_task(pool, permit, blocks, base, chosen, pending_discards);
+        let verify_result = self.run_reclaim_verify_task(
+            pool,
+            permit,
+            blocks,
+            base,
+            chosen,
+            file_ranges,
+            pending_discards,
+        );
         let wp = self.reclaim.wp.take().expect("reclaim_wp set above");
         let disk = self.regions[index].disk().expect("verified disk");
         let verified = match verify_result.and_then(|v| disk.verified_reclaim(&wp, scan_gen, v)) {
@@ -2379,12 +2463,16 @@ impl Vm {
             }
             armed += 1;
         }
+        let mut file_ranges = Vec::new();
+        for r in &protect_ranges {
+            union_ranges_bulk(&mut file_ranges, &self.regions[index].file_ranges_in(r.clone()));
+        }
         self.reclaim.wp = Some(ReclaimWpState { base, protect_ranges, deferred_wp: Vec::new() });
         let guest = self.guest.clone();
         let done_rx = self.reclaim.worker.submit_with_bell(
             &pool,
             permit,
-            ReclaimVerifyJob { guest, blocks, base, chosen, pending_discards },
+            ReclaimVerifyJob { guest, blocks, base, chosen, file_ranges, pending_discards },
             self.window_dispatch.bell.clone(),
         );
         self.reclaim.active = Some(ActiveReclaimVerify {

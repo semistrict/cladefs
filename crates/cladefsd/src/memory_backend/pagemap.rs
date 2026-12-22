@@ -211,24 +211,48 @@ fn kpageflags() -> Option<&'static File> {
     KPAGEFLAGS.get_or_init(|| File::open("/proc/kpageflags").ok()).as_ref()
 }
 
-/// The private pages from `start` to `end` of the process whose pagemap is `pagemap`, as runs of
-/// its addresses, in order, apart.
-pub(super) fn private_runs(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Range<u64>>> {
-    private_runs_with(pagemap, start, end, &PAGEMAP_SCAN_SUPPORTED)
+/// Non-file resident/swapped pages in a scanned range, split between private anonymous pages
+/// (holding guest RAM or swap) and shared zero pages (`PAGE_IS_PFNZERO`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ScannedPages {
+    /// Private anonymous pages (`(PRESENT || SWAPPED) && !FILE && !PFNZERO && !PTE_MARKER_UFFD_WP`).
+    pub(super) private: Vec<Range<u64>>,
+    /// Shared zero pages (`PRESENT && !FILE && PFNZERO`).
+    ///
+    /// On Linux 6.12+ (`try_to_map_unused_to_zeropage`, commit `b1f202060afe`), splitting a 2 MiB
+    /// anonymous THP (e.g. via `MADV_COLD`, `MADV_PAGEOUT`, reclaim, or compaction) remaps every
+    /// all-zero 4 KiB subpage to the shared kernel `ZERO_PAGE`, even if that page previously held
+    /// committed non-zero bytes and was later overwritten with zeros. KSM (`merge_zero_pages`) can
+    /// do the same on any `MAP_PRIVATE` mapping.
+    pub(super) zero: Vec<Range<u64>>,
 }
 
-fn private_runs_with(
+/// The private pages from `start` to `end` of the process whose pagemap is `pagemap`, as runs of
+/// its addresses, in order, apart. Excludes shared zero pages (`PAGE_IS_PFNZERO`) for RSS
+/// accounting (`ReclaimScan`).
+pub(super) fn private_runs(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Range<u64>>> {
+    Ok(scan_runs_with(pagemap, start, end, &PAGEMAP_SCAN_SUPPORTED, false)?.private)
+}
+
+/// Non-file pages from `start` to `end`, returning both private anonymous runs and shared zero
+/// page (`PAGE_IS_PFNZERO`) runs in one scan.
+pub(super) fn scan_non_file_runs(pagemap: &File, start: u64, end: u64) -> io::Result<ScannedPages> {
+    scan_runs_with(pagemap, start, end, &PAGEMAP_SCAN_SUPPORTED, true)
+}
+
+fn scan_runs_with(
     pagemap: &File,
     start: u64,
     end: u64,
     scan_supported: &AtomicBool,
-) -> io::Result<Vec<Range<u64>>> {
+    collect_zero: bool,
+) -> io::Result<ScannedPages> {
     if start >= end {
-        return Ok(Vec::new());
+        return Ok(ScannedPages::default());
     }
     if scan_supported.load(Ordering::Acquire) {
-        match private_runs_ioctl(pagemap, start, end) {
-            Ok(runs) => return Ok(runs),
+        match scan_runs_ioctl(pagemap, start, end, collect_zero) {
+            Ok(scanned) => return Ok(scanned),
             Err(err)
                 if matches!(
                     err.raw_os_error(),
@@ -245,13 +269,28 @@ fn private_runs_with(
             Err(err) => return Err(err),
         }
     }
-    private_runs_pread(pagemap, start, end)
+    scan_runs_pread(pagemap, start, end, collect_zero)
 }
 
-fn private_runs_ioctl(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Range<u64>>> {
-    let mut runs: Vec<Range<u64>> = Vec::new();
+fn scan_runs_ioctl(
+    pagemap: &File,
+    start: u64,
+    end: u64,
+    collect_zero: bool,
+) -> io::Result<ScannedPages> {
+    let mut out = ScannedPages::default();
     let mut regions = vec![PageRegion::default(); REGIONS];
     let mut scratch: Vec<u8> = Vec::new();
+    let (category_inverted, category_mask, return_mask) = if collect_zero {
+        (PAGE_IS_FILE, PAGE_IS_FILE, PAGE_IS_PRESENT | PAGE_IS_SWAPPED | PAGE_IS_PFNZERO)
+    } else {
+        // Of no file's, not the zero page: both clear.
+        (
+            PAGE_IS_FILE | PAGE_IS_PFNZERO,
+            PAGE_IS_FILE | PAGE_IS_PFNZERO,
+            PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
+        )
+    };
     let mut at = start;
     while at < end {
         let mut arg = ScanArg {
@@ -260,11 +299,10 @@ fn private_runs_ioctl(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Ra
             end,
             vec: regions.as_mut_ptr() as u64,
             vec_len: REGIONS as u64,
-            // Of no file's, not the zero page: both clear.
-            category_inverted: PAGE_IS_FILE | PAGE_IS_PFNZERO,
-            category_mask: PAGE_IS_FILE | PAGE_IS_PFNZERO,
+            category_inverted,
+            category_mask,
             category_anyof_mask: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
-            return_mask: PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
+            return_mask,
             ..ScanArg::default()
         };
         // SAFETY: PAGEMAP_SCAN, with its argument and the regions it fills, which outlive it.
@@ -273,7 +311,9 @@ fn private_runs_ioctl(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Ra
             return Err(io::Error::last_os_error());
         }
         for region in &regions[..found as usize] {
-            if (region.categories & PAGE_IS_SWAPPED) != 0
+            if collect_zero && (region.categories & PAGE_IS_PFNZERO) != 0 {
+                push_run(&mut out.zero, region.start, region.end);
+            } else if (region.categories & PAGE_IS_SWAPPED) != 0
                 && let Some(marker_type) = pte_marker_swap_type()
             {
                 push_non_marker_swapped_runs(
@@ -282,10 +322,10 @@ fn private_runs_ioctl(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Ra
                     region.end,
                     marker_type,
                     &mut scratch,
-                    &mut runs,
+                    &mut out.private,
                 )?;
             } else {
-                push_run(&mut runs, region.start, region.end);
+                push_run(&mut out.private, region.start, region.end);
             }
         }
         if arg.walk_end <= at {
@@ -293,7 +333,7 @@ fn private_runs_ioctl(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Ra
         }
         at = arg.walk_end;
     }
-    Ok(runs)
+    Ok(out)
 }
 
 /// Filters `PTE_MARKER_UFFD_WP` swap markers out of a `PAGEMAP_SCAN` `PAGE_IS_SWAPPED` region so
@@ -338,17 +378,23 @@ fn push_non_marker_swapped_runs(
 }
 
 /// Fallback scanner for Linux < 6.7 (`ENOTTY` on `PAGEMAP_SCAN`): reads 8-byte entries from
-/// `/proc/<pid>/pagemap` in chunks and selects `(PM_PRESENT || PM_SWAP) && !PM_FILE && !zero_page`
+/// `/proc/<pid>/pagemap` in chunks and classifies `(PM_PRESENT || PM_SWAP) && !PM_FILE` into
+/// private pages vs shared zero pages (`KPF_ZERO_PAGE` / non-exclusive present anonymous pages),
 /// while excluding `PTE_MARKER_UFFD_WP` swap markers (board 15781).
-fn private_runs_pread(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Range<u64>>> {
+fn scan_runs_pread(
+    pagemap: &File,
+    start: u64,
+    end: u64,
+    collect_zero: bool,
+) -> io::Result<ScannedPages> {
     let ps = page_size();
     if start >= end {
-        return Ok(Vec::new());
+        return Ok(ScannedPages::default());
     }
     if !start.is_multiple_of(ps) || !end.is_multiple_of(ps) {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
-    let mut runs: Vec<Range<u64>> = Vec::new();
+    let mut out = ScannedPages::default();
     let mut raw = vec![0u8; PREAD_ENTRIES * size_of::<u64>()];
     let mut zero_pfns: HashSet<u64> = HashSet::new();
     let kpf = kpageflags();
@@ -384,9 +430,11 @@ fn private_runs_pread(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Ra
                     _ => false,
                 }
             };
+            let page_start = at + (i as u64) * ps;
             if is_private {
-                let page_start = at + (i as u64) * ps;
-                push_run(&mut runs, page_start, page_start + ps);
+                push_run(&mut out.private, page_start, page_start + ps);
+            } else if collect_zero {
+                push_run(&mut out.zero, page_start, page_start + ps);
             }
         }
         if got < want {
@@ -394,7 +442,7 @@ fn private_runs_pread(pagemap: &File, start: u64, end: u64) -> io::Result<Vec<Ra
         }
         at += (count as u64) * ps;
     }
-    Ok(runs)
+    Ok(out)
 }
 
 fn is_zero_pfn(kpf: &File, pfn: u64, zero_pfns: &mut HashSet<u64>) -> bool {
@@ -516,26 +564,40 @@ mod tests {
 
         let pagemap = File::open("/proc/self/pagemap").unwrap();
         let anon_base = anon as u64;
-        let expected_anon = vec![
+        let expected_anon_private = vec![
             anon_base + 2 * ps as u64..anon_base + 4 * ps as u64,
             anon_base + 5 * ps as u64..anon_base + 6 * ps as u64,
         ];
+        let expected_anon_zero = vec![
+            anon_base + ps as u64..anon_base + 2 * ps as u64,
+            anon_base + 6 * ps as u64..anon_base + 8 * ps as u64,
+        ];
         let got_anon_pread =
-            private_runs_pread(&pagemap, anon_base, anon_base + anon_len as u64).unwrap();
-        assert_eq!(got_anon_pread, expected_anon);
+            scan_runs_pread(&pagemap, anon_base, anon_base + anon_len as u64, true).unwrap();
+        assert_eq!(got_anon_pread.private, expected_anon_private);
+        assert_eq!(got_anon_pread.zero, expected_anon_zero);
 
         let file_base = fmap as u64;
         let expected_file = vec![file_base + 2 * ps as u64..file_base + 3 * ps as u64];
         let got_file_pread =
-            private_runs_pread(&pagemap, file_base, file_base + file_len as u64).unwrap();
-        assert_eq!(got_file_pread, expected_file);
+            scan_runs_pread(&pagemap, file_base, file_base + file_len as u64, true).unwrap();
+        assert_eq!(got_file_pread.private, expected_file);
+        assert!(got_file_pread.zero.is_empty());
 
-        // If this host supports `PAGEMAP_SCAN`, confirm exact parity.
-        if let Ok(ioctl_anon) = private_runs_ioctl(&pagemap, anon_base, anon_base + anon_len as u64)
+        // If this host supports `PAGEMAP_SCAN`, confirm exact parity for both private and zero runs.
+        if let Ok(ioctl_anon) =
+            scan_runs_ioctl(&pagemap, anon_base, anon_base + anon_len as u64, true)
         {
             assert_eq!(ioctl_anon, got_anon_pread);
         }
-        if let Ok(ioctl_file) = private_runs_ioctl(&pagemap, file_base, file_base + file_len as u64)
+        if let Ok(ioctl_anon_priv) =
+            scan_runs_ioctl(&pagemap, anon_base, anon_base + anon_len as u64, false)
+        {
+            assert_eq!(ioctl_anon_priv.private, expected_anon_private);
+            assert!(ioctl_anon_priv.zero.is_empty());
+        }
+        if let Ok(ioctl_file) =
+            scan_runs_ioctl(&pagemap, file_base, file_base + file_len as u64, true)
         {
             assert_eq!(ioctl_file, got_file_pread);
         }
@@ -575,12 +637,14 @@ mod tests {
         let pagemap = File::open("/proc/self/pagemap").unwrap();
         let supported = AtomicBool::new(true);
         let base = ptr as u64;
-        let runs = private_runs_with(&pagemap, base, base + (2 * ps) as u64, &supported).unwrap();
+        let runs =
+            scan_runs_with(&pagemap, base, base + (2 * ps) as u64, &supported, false).unwrap();
         assert!(!supported.load(Ordering::Acquire), "ENOTTY must cache fallback");
-        assert_eq!(runs, vec![base + ps as u64..base + 2 * ps as u64]);
+        assert_eq!(runs.private, vec![base + ps as u64..base + 2 * ps as u64]);
 
         // Second call stays on the cached `pread` path and returns identical runs.
-        let runs2 = private_runs_with(&pagemap, base, base + (2 * ps) as u64, &supported).unwrap();
+        let runs2 =
+            scan_runs_with(&pagemap, base, base + (2 * ps) as u64, &supported, false).unwrap();
         assert_eq!(runs2, runs);
 
         // SAFETY: Unmapping the region mapped above.
@@ -664,22 +728,84 @@ mod tests {
                 let pagemap = File::open("/proc/self/pagemap").unwrap();
                 let base = ptr as u64;
                 let expected = [base + 2 * ps as u64..base + 3 * ps as u64];
+                let pread_scanned =
+                    scan_runs_pread(&pagemap, base, base + len as u64, true).unwrap();
                 assert_eq!(
-                    private_runs_pread(&pagemap, base, base + len as u64).unwrap().as_slice(),
+                    pread_scanned.private.as_slice(),
                     &expected,
                     "pread fallback must exclude PTE_MARKER_UFFD_WP entries"
                 );
-                if let Ok(ioctl_runs) = private_runs_ioctl(&pagemap, base, base + len as u64) {
+                assert!(
+                    pread_scanned.zero.is_empty(),
+                    "pread fallback must not report PTE_MARKER_UFFD_WP as zero pages"
+                );
+                if let Ok(ioctl_scanned) = scan_runs_ioctl(&pagemap, base, base + len as u64, true)
+                {
                     assert_eq!(
-                        ioctl_runs.as_slice(),
-                        &expected,
-                        "PAGEMAP_SCAN must exclude PTE_MARKER_UFFD_WP entries"
+                        ioctl_scanned, pread_scanned,
+                        "PAGEMAP_SCAN must match pread fallback on PTE_MARKER_UFFD_WP entries"
                     );
                 }
                 libc::close(uffd);
             }
             libc::munmap(ptr, len);
             libc::close(memfd);
+        }
+    }
+
+    /// Linux 6.12+ (`try_to_map_unused_to_zeropage`, commit `b1f202060afe`) remaps all-zero 4 KiB
+    /// subpages of a split anonymous THP to the shared `ZERO_PAGE` (`PAGE_IS_PFNZERO`). Both
+    /// `PAGEMAP_SCAN` and the `/proc/<pid>/pagemap` pread fallback must classify them in
+    /// `ScannedPages::zero` (and keep non-zero siblings in `ScannedPages::private`).
+    #[test]
+    fn scan_non_file_classifies_thp_split_zero_pages_in_ioctl_and_pread() {
+        const THP: usize = 2 << 20;
+        let ps = page_size() as usize;
+        let map_len = 2 * THP;
+        // SAFETY: Anonymous private mapping owned by this test and unmapped before return.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(raw, libc::MAP_FAILED);
+        let raw_addr = raw as usize;
+        let aligned = raw_addr.next_multiple_of(THP);
+        // SAFETY: `aligned..aligned + THP` lies strictly inside `raw..raw + 2 * THP`.
+        unsafe {
+            assert_eq!(libc::madvise(aligned as *mut libc::c_void, THP, libc::MADV_HUGEPAGE), 0);
+            std::ptr::write_bytes(aligned as *mut u8, 0x55, THP);
+            // Overwrite pages 0..2 with zeros, keeping page 2 non-zero (`0x55`).
+            std::ptr::write_bytes(aligned as *mut u8, 0x00, 2 * ps);
+            assert_eq!(libc::madvise(aligned as *mut libc::c_void, ps, libc::MADV_COLD), 0);
+        }
+
+        let pagemap = File::open("/proc/self/pagemap").unwrap();
+        let start = aligned as u64;
+        let end = start + (3 * ps) as u64;
+        let pread_res = scan_runs_pread(&pagemap, start, end, true).unwrap();
+        // Page 2 must always be private; pages 0..2 are either `zero` (Linux 6.12+ THP split
+        // zero-page dedup) or `private` (kernels without THP allocation / pre-6.12), and both
+        // scanners must agree identically.
+        assert!(
+            pread_res.private.iter().any(|r| r.contains(&(start + (2 * ps) as u64))),
+            "non-zero page 2 must be classified as private: {pread_res:?}"
+        );
+        if let Ok(ioctl_res) = scan_runs_ioctl(&pagemap, start, end, true) {
+            assert_eq!(
+                ioctl_res, pread_res,
+                "PAGEMAP_SCAN and pread fallback must agree after THP split"
+            );
+        }
+
+        // SAFETY: Unmapping the region mapped above.
+        unsafe {
+            libc::munmap(raw, map_len);
         }
     }
 }

@@ -804,6 +804,12 @@ impl Vm {
         if (guest_runs.is_none() || sync || initial_budget == 0) && !self.drain_inflight_faults()? {
             return Ok(Err(Errno::EIO));
         }
+        if guest_runs.is_none() {
+            // Drain queued async commits before scanning so `blocks.runs(...)` reflects every
+            // earlier committed extent when checking `PAGE_IS_PFNZERO` / unpopulated anonymous
+            // spans; full `PAGEMAP_SCAN` commits always run synchronously.
+            self.drain_disk(index)?;
+        }
         self.harvest_disk_outcomes(index)?;
         let (
             disk_id,
@@ -857,19 +863,28 @@ impl Vm {
                     let t0 = Instant::now();
                     let pagemap =
                         self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
+                    let extra_non_hole = self.pending_disk_commit_ranges(index);
                     let mut filtered: Vec<Range<u64>> = Vec::new();
                     for r in runs.drain(..) {
-                        let found = pagemap
-                            .runs(base + r.start, base + r.end)
+                        let scanned = pagemap
+                            .scan_non_file(base + r.start, base + r.end)
                             .map_err(|err| Error::io("filtering claimed dirty runs", err))?;
-                        for pr in found {
-                            let s = pr.start - base;
-                            let e = pr.end - base;
-                            match filtered.last_mut() {
-                                Some(last) if last.end == s => last.end = e,
-                                _ => filtered.push(s..e),
-                            }
-                        }
+                        let priv_rel = shift_va_runs(scanned.private, base, r.clone());
+                        let zero_rel = shift_va_runs(scanned.zero, base, r.clone());
+                        let anon_spans =
+                            anon_spans_in(r.clone(), &self.regions[index].file_ranges_in(r.clone()));
+                        let zero_check = non_private_zero_candidates(
+                            r,
+                            &priv_rel,
+                            &zero_rel,
+                            &anon_spans,
+                            &blocks,
+                            0,
+                            &extra_non_hole,
+                            &pending_discards,
+                        )?;
+                        union_ranges_bulk(&mut filtered, &priv_rel);
+                        union_ranges_bulk(&mut filtered, &zero_check);
                     }
                     runs = filtered;
                     t0.elapsed().as_nanos() as u64
@@ -887,9 +902,11 @@ impl Vm {
             None => {
                 // Snapshot / quiesce commit (`Request::Version` / `Mappings { quiescent }` /
                 // host-side `Window::commit`): scan all non-lazy spans via `PAGEMAP_SCAN` to
-                // capture any uncommitted or un-msynced `mmap` private pages too.
+                // capture both private anonymous pages and zeroed (`PAGE_IS_PFNZERO` / unpopulated
+                // anonymous) pages backed by non-hole committed extents.
                 let t0 = Instant::now();
-                let scanned = self.scan_materialized_private(index, disk_size)?;
+                let scanned =
+                    self.scan_materialized_commit_runs(index, disk_size, &blocks, &pending_discards)?;
                 let elapsed = t0.elapsed().as_nanos() as u64;
                 merge_dirty_runs(&scanned, &dirty, disk_size, ps, &mut runs);
                 if !runs.is_empty()
@@ -1747,6 +1764,8 @@ impl Vm {
             )?;
         }
         let pagemap = self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
+        let mut effective_discards = self.effective_pending_discards(index).to_vec();
+        add_range(&mut effective_discards, discard.clone());
 
         struct DirtyNode {
             node: u64,
@@ -1784,12 +1803,25 @@ impl Vm {
                 .copied()
                 .filter(|p| !discard.contains(p))
                 .collect();
-            let priv_runs = pagemap
-                .runs(base + start, base + end)
+            let scanned = pagemap
+                .scan_non_file(base + start, base + end)
                 .map_err(|err| Error::io(format!("scanning collapse node {node}"), err))?;
-            for pr in priv_runs {
-                for addr in (pr.start..pr.end).step_by(ps as usize) {
-                    let off = addr - base;
+            let priv_rel = shift_va_runs(scanned.private, base, start..end);
+            let zero_rel = shift_va_runs(scanned.zero, base, start..end);
+            let anon_spans =
+                anon_spans_in(start..end, &self.regions[index].file_ranges_in(start..end));
+            let zero_check = non_private_zero_candidates(
+                start..end,
+                &priv_rel,
+                &zero_rel,
+                &anon_spans,
+                &blocks,
+                0,
+                &[],
+                &effective_discards,
+            )?;
+            for pr in priv_rel.into_iter().chain(zero_check) {
+                for off in (pr.start..pr.end).step_by(ps as usize) {
                     if !discard.contains(&off) {
                         surviving_dirty.insert(off);
                     }
@@ -2067,6 +2099,68 @@ impl Vm {
     ) -> Result<Vec<Range<u64>>, Error> {
         let (runs, _) = self.scan_materialized_private_step(index, 0, disk_size, u64::MAX)?;
         Ok(runs)
+    }
+
+    /// Scans all non-lazy spans of disk region `index` for a full `PAGEMAP_SCAN` commit: returns
+    /// every private anonymous run unioned with any `PAGE_IS_PFNZERO` or unpopulated anonymous
+    /// page backed by a non-hole committed extent in `blocks` (net of `pending_discards`).
+    #[cfg(target_os = "linux")]
+    pub(super) fn scan_materialized_commit_runs(
+        &self,
+        index: usize,
+        disk_size: u64,
+        blocks: &BlockDevice,
+        pending_discards: &[Range<u64>],
+    ) -> Result<Vec<Range<u64>>, Error> {
+        let Some(disk) = self.regions[index].disk() else {
+            return Ok(Vec::new());
+        };
+        let mut spans: Vec<Range<u64>> = Vec::new();
+        let mut cursor = 0u64;
+        for lazy in &disk.lazy_ranges {
+            let l_start = lazy.start.min(disk_size);
+            let l_end = lazy.end.min(disk_size);
+            if cursor < l_start {
+                spans.push(cursor..l_start);
+            }
+            if cursor < l_end {
+                cursor = l_end;
+            }
+            if cursor >= disk_size {
+                break;
+            }
+        }
+        if cursor < disk_size {
+            spans.push(cursor..disk_size);
+        }
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base = self.regions[index].described.base_host_virt_addr;
+        let pagemap = self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
+        let mut out: Vec<Range<u64>> = Vec::new();
+        for span in spans {
+            let scanned = pagemap
+                .scan_non_file(base + span.start, base + span.end)
+                .map_err(|err| Error::io("scanning disk commit pages", err))?;
+            let priv_rel = shift_va_runs(scanned.private, base, span.clone());
+            let zero_rel = shift_va_runs(scanned.zero, base, span.clone());
+            let anon_spans =
+                anon_spans_in(span.clone(), &self.regions[index].file_ranges_in(span.clone()));
+            let zero_check = non_private_zero_candidates(
+                span,
+                &priv_rel,
+                &zero_rel,
+                &anon_spans,
+                blocks,
+                0,
+                &[],
+                pending_discards,
+            )?;
+            union_ranges_bulk(&mut out, &priv_rel);
+            union_ranges_bulk(&mut out, &zero_check);
+        }
+        Ok(out)
     }
 
     /// Scans non-lazy spans of disk region `index` starting at `from` up to `disk_size`, scanning

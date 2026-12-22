@@ -863,6 +863,33 @@ impl Region {
         self.described.pmem_id.is_some()
     }
 
+    /// Returns sorted, disjoint region-relative ranges inside `span` currently backed by
+    /// `Entry::File` arena mappings (`self.pieces`).
+    #[cfg(target_os = "linux")]
+    fn file_ranges_in(&self, span: Range<u64>) -> Vec<Range<u64>> {
+        if span.is_empty() || self.pieces.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<Range<u64>> = Vec::new();
+        let mut push = |start: u64, end: u64| {
+            let s = start.max(span.start);
+            let e = end.min(span.end);
+            if s < e {
+                match out.last_mut() {
+                    Some(last) if last.end == s => last.end = e,
+                    _ => out.push(s..e),
+                }
+            }
+        };
+        if let Some((&start, piece)) = self.pieces.range(..span.start).next_back() {
+            push(start, start.saturating_add(piece.len));
+        }
+        for (&start, piece) in self.pieces.range(span.start..span.end) {
+            push(start, start.saturating_add(piece.len));
+        }
+        out
+    }
+
     /// Whether its pages are an image's, served a node at a time: guest memory's, or a disk's.
     fn of_an_image(&self) -> bool {
         matches!(self.kind, RegionKind::GuestRam { .. } | RegionKind::Disk(_))

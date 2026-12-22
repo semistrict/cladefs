@@ -9,7 +9,7 @@
 //! can stand in for a VM process (board 17735). [`ProcessMemory`] is a real VM process's: read by
 //! `process_vm_readv`, written through its `/proc/<pid>/mem`, its own pages its pagemap's.
 
-use super::pagemap;
+use super::pagemap::{self, ScannedPages};
 use super::peer::Peer;
 use std::io;
 use std::ops::Range;
@@ -42,7 +42,12 @@ pub(super) trait GuestMemory: Send + Sync {
 /// read.
 pub(super) trait PrivatePages: Send {
     /// Its private pages from `start` to `end`, as runs of their addresses, in order, apart.
+    /// Excludes shared zero pages (`PAGE_IS_PFNZERO`).
     fn runs(&self, start: u64, end: u64) -> io::Result<Vec<Range<u64>>>;
+
+    /// Its non-file pages from `start` to `end`, separating private anonymous pages from shared
+    /// zero pages (`PAGE_IS_PFNZERO`).
+    fn scan_non_file(&self, start: u64, end: u64) -> io::Result<ScannedPages>;
 }
 
 /// A VM process's memory: read with `process_vm_readv` and checked after against its pidfd, which
@@ -181,5 +186,9 @@ struct Pagemap(std::fs::File);
 impl PrivatePages for Pagemap {
     fn runs(&self, start: u64, end: u64) -> io::Result<Vec<Range<u64>>> {
         pagemap::private_runs(&self.0, start, end)
+    }
+
+    fn scan_non_file(&self, start: u64, end: u64) -> io::Result<ScannedPages> {
+        pagemap::scan_non_file_runs(&self.0, start, end)
     }
 }
