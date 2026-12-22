@@ -764,7 +764,9 @@ async fn boot_cluster_host(
     daemon.use_bucket(bucket.clone());
 
     let ratchets_before = state.landed_ratchet_count();
-    if let Err(err) = daemon.boot_embedded(cfg).await {
+    // Box `boot_embedded` so its large unoptimized/instrumented future stays off the stack when
+    // `node_local::start` restarts a host from inside a simulation step (board 19530).
+    if let Err(err) = Box::pin(daemon.boot_embedded(cfg)).await {
         log::debug!("sim: host {host} boot failed, restarting: {err:#}");
         node_local::exit_and_restart();
         std::future::pending::<()>().await;

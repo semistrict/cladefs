@@ -518,7 +518,9 @@ where
                 }
                 sync_restart(*node);
             }
-            new_task()
+            // Box the node's init future so `madsim` / `async_task::spawn_local` never copies
+            // multi-KiB daemon boot futures by value across spawn/allocate frames (board 19530).
+            Box::pin(new_task())
         })
         .build();
     let key = (runtime, node_handle.id());

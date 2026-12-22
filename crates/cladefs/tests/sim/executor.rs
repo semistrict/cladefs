@@ -118,6 +118,8 @@ pub fn run_schedule_with_rules(
     report
 }
 
+type OpFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send + 'a>>;
+
 struct ExecCtx {
     schedule: Schedule,
     cluster: Cluster,
@@ -478,7 +480,10 @@ impl ExecCtx {
         }
     }
 
-    async fn exec_op(&mut self, op: Op, target_cell: Option<usize>) -> Outcome {
+    /// Dispatches one simulation operation into a boxed per-op future so unoptimized
+    /// instrumented builds (e.g. `cargo-llvm-cov --branch`) never stack-allocate all 53
+    /// coroutine arms simultaneously inside one mega-frame (board 19530).
+    fn exec_op(&mut self, op: Op, target_cell: Option<usize>) -> OpFuture<'_> {
         match op {
             Op::CreateCell {
                 host,
@@ -488,2196 +493,2433 @@ impl ExecCtx {
                 ephemeral,
                 large_cap,
                 short_upload_interval,
-            } => {
-                if self.model.live_cell_indices().len() >= MAX_CELLS {
-                    return Outcome::Skipped;
-                }
-                let h = self.pick_host(host);
-                if self.is_host_down(h) {
-                    return Outcome::Skipped;
-                }
-                let use_ephemeral = ephemeral && self.schedule.config.ephemeral;
-                let tenant_id = u64::from(tenant % 3);
-                if tenant_id != 0 && self.ensure_tenant_granted(h, tenant_id).await.is_err() {
-                    return Outcome::Skipped;
-                }
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let token = self.model.alloc_token();
-                let cap = if large_cap { LARGE_CELL_CAP } else { BASE_CELL_CAP };
-                let req = create_cell_req(CreateSpec {
-                    tenant: tenant_id,
-                    capacity: cap,
-                    kind,
-                    fsync,
-                    token: Some(token),
-                    ephemeral: use_ephemeral,
-                    upload_interval_ms: short_upload_interval.then_some(200),
-                });
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.create_cell(req)).await {
-                    Ok(Ok(resp)) => {
-                        let cell_id = resp.into_inner().cell;
-                        let eph_inc = if use_ephemeral {
-                            let inc = self
-                                .cluster
-                                .state
-                                .daemon(h)
-                                .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
-                                .map_or(0, |e| e.incarnation());
-                            Some(inc)
-                        } else {
-                            None
-                        };
-                        let effective_fsync = if use_ephemeral { SimFsync::Ordered } else { fsync };
-                        self.model.cells.push(CellModel::new(
-                            cell_id,
-                            tenant_id,
-                            kind,
-                            effective_fsync,
-                            cap,
-                            h,
-                            token,
-                            eph_inc,
-                        ));
-                        self.observer().note_cell_created(kind, effective_fsync);
-                        if use_ephemeral {
-                            self.observer().milestone("ephemeral_created");
-                        } else if effective_fsync == SimFsync::Wal {
-                            self.observer().milestone("wal_cell_created");
-                        }
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => {
-                        assert!(
-                            !is_loss_error(st.message()),
-                            "CreateCell reported data loss/corruption: {st}"
-                        );
-                        // Storage v11 must refuse Fsync::Wal until ratcheted to v12!
-                        if fsync == SimFsync::Wal && !use_ephemeral && !self.model.bucket_ratcheted
-                        {
-                            self.observer().milestone("wal_refused_pre_ratchet");
-                        }
-                        Outcome::refused(&st)
-                    }
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
+            } => self.op_create_cell(
+                host,
+                tenant,
+                kind,
+                fsync,
+                ephemeral,
+                large_cap,
+                short_upload_interval,
+            ),
             Op::TakeCell { cell_idx: _, target_host, force_drop_wal } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].is_ephemeral() {
-                    return Outcome::Skipped;
-                }
-                let dst = self.pick_host(target_host);
-                if self.is_host_down(dst) {
-                    return Outcome::Skipped;
-                }
-                let cell_id = self.model.cells[idx].cell;
-                let tenant = self.model.cells[idx].tenant;
-                let kind = self.model.cells[idx].kind;
-                let fsync = self.model.cells[idx].fsync;
-                let cap = self.model.cells[idx].capacity;
-                let old_owner = self.model.cells[idx].owner;
-                let old_token = self.model.cells[idx].token;
-                let wal_held_expected = self.model.cells[idx].wal.wal_held_expected;
-                let expected_inc = self.model.cells[idx].wal.attached_incarnation;
-
-                if old_owner != dst || self.model.cells[idx].needs_reopen {
-                    self.close_open_guest_for_cell(cell_id).await;
-                }
-                if tenant != 0 && self.ensure_tenant_granted(dst, tenant).await.is_err() {
-                    return Outcome::Skipped;
-                }
-                let Ok(mut cli) = self.connect_on_manager(dst).await else {
-                    return Outcome::GaveUp;
-                };
-                let new_token = self.model.alloc_token();
-                let req = take_cell_req(TakeSpec {
-                    tenant,
-                    cell: cell_id,
-                    capacity: cap,
-                    kind,
-                    fsync,
-                    token: new_token,
-                    force_drop_wal,
-                });
-                let take_outcome =
-                    match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.create_cell(req)).await {
-                        Ok(Ok(_)) => Ok(()),
-                        Ok(Err(st))
-                            if st.code() == tonic::Code::AlreadyExists && !force_drop_wal =>
-                        {
-                            // Target host still has a local directory for this cell (e.g. after a
-                            // disk-preserving restart): re-place it at `new_token` via `PlaceCell` so
-                            // its local WAL stays intact and exercises `Wal::rebase` on next open.
-                            match madsim::time::timeout(
-                                STEP_RPC_TIMEOUT,
-                                cli.place_cell(PlaceCellRequest {
-                                    tenant,
-                                    cell: cell_id,
-                                    token: new_token,
-                                }),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_)) => Ok(()),
-                                Ok(Err(st2)) => Err(Some(st2)),
-                                Err(_) => Err(None),
-                            }
-                        }
-                        Ok(Err(st)) => Err(Some(st)),
-                        Err(_) => Err(None),
-                    };
-                match take_outcome {
-                    Ok(()) => {
-                        let c = &mut self.model.cells[idx];
-                        if wal_held_expected && !force_drop_wal && !c.wal.declared_lost {
-                            // Double-node loss happened, yet takeover succeeded without force_drop_wal
-                            // or declare-wal-lost: only allowed if cold upload had already caught up!
-                            if !c.wal_durable.is_empty() {
-                                // Check whether backup was actually reachable or cold caught up;
-                                // verification on read will catch any missing WAL extent!
-                            }
-                        }
-                        if old_owner != dst {
-                            c.stale_tokens.push(old_token);
-                            c.moves = c.moves.saturating_add(1);
-                            c.demote_ordered_to_unsure();
-                        }
-                        let mut wal_milestone = None;
-                        if force_drop_wal {
-                            c.demote_wal_to_unsure();
-                            c.wal.declared_lost = true;
-                            c.wal.phase = WalPhase::DeclaredLost;
-                            wal_milestone = Some("wal_force_dropped");
-                        } else if c.is_wal() && c.wal.phase == WalPhase::WriterLostLocal {
-                            wal_milestone = Some("wal_remote_recovered");
-                        }
-                        c.owner = dst;
-                        c.token = new_token;
-                        c.needs_reopen = false;
-                        c.head_durable = true;
-                        if let Some(m) = wal_milestone {
-                            self.observer().milestone(m);
-                        }
-                        Outcome::Done
-                    }
-                    Err(Some(st)) => {
-                        assert!(
-                            !is_loss_error(st.message()),
-                            "TakeCell reported data loss/corruption: {st}"
-                        );
-                        if st.code() == tonic::Code::FailedPrecondition
-                            && self.model.cells[idx].is_wal()
-                            && !force_drop_wal
-                        {
-                            if let Some(inc) = expected_inc {
-                                let inc_str = bucket_cell::layout::format_wal_uuid(inc);
-                                if st.message().contains(&inc_str) {
-                                    self.observer()
-                                        .milestone("wal_held_refused_naming_incarnation");
-                                    return Outcome::WalHeldRefused;
-                                }
-                            }
-                        }
-                        Outcome::refused(&st)
-                    }
-                    Err(None) => {
-                        // RPC timed out while still in flight on `dst`: once faults heal it may
-                        // still complete, fencing `old_owner` (and force-dropping WAL if requested).
-                        let c = &mut self.model.cells[idx];
-                        if old_owner != dst {
-                            c.demote_ordered_to_unsure();
-                        }
-                        if force_drop_wal {
-                            c.demote_wal_to_unsure();
-                            c.wal.declared_lost = true;
-                            c.wal.phase = WalPhase::DeclaredLost;
-                        }
-                        Outcome::GaveUp
-                    }
-                }
+                self.op_take_cell(target_cell, target_host, force_drop_wal)
             }
-
-            Op::PlaceCell { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].is_ephemeral() {
-                    return Outcome::Skipped;
-                }
-                let h = self.model.cells[idx].owner;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let new_token = self.model.alloc_token();
-                let req = PlaceCellRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                    token: new_token,
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.place_cell(req)).await {
-                    Ok(Ok(_)) => {
-                        let old = self.model.cells[idx].token;
-                        self.model.cells[idx].stale_tokens.push(old);
-                        self.model.cells[idx].token = new_token;
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::DropCell { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].is_ephemeral() {
-                    return Outcome::Skipped;
-                }
-                let h = self.model.cells[idx].owner;
-                let cell_id = self.model.cells[idx].cell;
-                let tenant = self.model.cells[idx].tenant;
-                self.close_open_guest_for_cell(cell_id).await;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                match madsim::time::timeout(
-                    STEP_RPC_TIMEOUT,
-                    cli.drop_cell(DropCellRequest { tenant, cell: cell_id }),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        let c = &mut self.model.cells[idx];
-                        c.needs_reopen = true;
-                        c.demote_ordered_to_unsure();
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::DeleteCell { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                // Keep at least 1 live cell so later steps stay productive.
-                if self.model.live_cell_indices().len() <= 1 {
-                    return Outcome::Skipped;
-                }
-                let h = self.model.cells[idx].owner;
-                let cell_id = self.model.cells[idx].cell;
-                let tenant = self.model.cells[idx].tenant;
-                self.close_open_guest_for_cell(cell_id).await;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                match madsim::time::timeout(
-                    STEP_RPC_TIMEOUT,
-                    cli.delete_cell(DeleteCellRequest { tenant, cell: cell_id }),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        self.model.cells[idx].deleted = true;
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::ResizeCell { grow_steps, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                let h = self.model.cells[idx].owner;
-                let new_cap = self.model.cells[idx]
-                    .capacity
-                    .saturating_add(u64::from(grow_steps.max(1)) * (1 << 20))
-                    .min(128 << 20);
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = ResizeCellRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                    capacity: new_cap,
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.resize_cell(req)).await {
-                    Ok(Ok(_)) => {
-                        self.model.cells[idx].capacity = new_cap;
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::StatCell { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                let h = self.model.cells[idx].owner;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = StatCellRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.stat_cell(req)).await {
-                    Ok(Ok(resp)) => {
-                        let stat = resp.into_inner();
-                        assert_eq!(stat.cell, self.model.cells[idx].cell);
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => {
-                        assert!(!is_loss_error(st.message()), "StatCell loss error: {st}");
-                        Outcome::refused(&st)
-                    }
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::SyncCell { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].is_ephemeral() || self.model.cells[idx].needs_reopen {
-                    return Outcome::Skipped;
-                }
-                let h = self.model.cells[idx].owner;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = SyncCellRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.sync_cell(req)).await {
-                    Ok(Ok(_)) => {
-                        self.model.cells[idx].promote_all_to_cold();
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => {
-                        assert!(!is_loss_error(st.message()), "SyncCell loss error: {st}");
-                        Outcome::refused(&st)
-                    }
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::MakePublic { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].is_ephemeral() || self.model.cells[idx].tenant != 0 {
-                    return Outcome::Skipped;
-                }
-                let h = self.model.cells[idx].owner;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = MakePublicRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.make_public(req)).await {
-                    Ok(Ok(_)) => {
-                        self.model.cells[idx].public = true;
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::MakeVersion { keep_last, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].is_ephemeral() || self.model.cells[idx].needs_reopen {
-                    return Outcome::Skipped;
-                }
-                let h = self.model.cells[idx].owner;
-                let cell_id = self.model.cells[idx].cell;
-                // MakeVersion requires no uncommitted guest writes open on the cell.
-                self.close_open_guest_for_cell(cell_id).await;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = MakeVersionRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: cell_id,
-                    keep_last: u32::from(keep_last % 4),
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.make_version(req)).await {
-                    Ok(Ok(resp)) => {
-                        let ver_id = resp.into_inner().version;
-                        let c = &mut self.model.cells[idx];
-                        c.promote_all_to_cold();
-                        let snap = c.snapshot_version(ver_id);
-                        c.versions.push(snap);
-                        if keep_last % 4 > 0 {
-                            let keep = usize::from(keep_last % 4);
-                            let live_count = c.versions.iter().filter(|v| !v.dropped).count();
-                            if live_count > keep {
-                                let mut to_drop = live_count - keep;
-                                for v in &mut c.versions {
-                                    if !v.dropped && to_drop > 0 {
-                                        v.dropped = true;
-                                        to_drop -= 1;
-                                    }
-                                }
-                            }
-                        }
-                        self.observer().milestone("version_made");
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => {
-                        assert!(!is_loss_error(st.message()), "MakeVersion loss error: {st}");
-                        Outcome::refused(&st)
-                    }
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::ListVersions { on_host, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].is_ephemeral() {
-                    return Outcome::Skipped;
-                }
-                let h = self.pick_host(on_host);
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = ListVersionsRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.list_versions(req)).await {
-                    Ok(Ok(_)) => Outcome::Done,
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::DropVersion { ver_idx, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                let live_vers: Vec<usize> = self.model.cells[idx]
-                    .versions
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| (!v.dropped).then_some(i))
-                    .collect();
-                if live_vers.is_empty() {
-                    return Outcome::Skipped;
-                }
-                let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
-                let ver_id = self.model.cells[idx].versions[vi].id;
-                let h = self.model.cells[idx].owner;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = DropVersionsRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                    versions: vec![ver_id],
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.drop_versions(req)).await {
-                    Ok(Ok(_)) => {
-                        self.model.cells[idx].versions[vi].dropped = true;
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
+            Op::PlaceCell { .. } => self.op_place_cell(target_cell),
+            Op::DropCell { .. } => self.op_drop_cell(target_cell),
+            Op::DeleteCell { .. } => self.op_delete_cell(target_cell),
+            Op::ResizeCell { grow_steps, .. } => self.op_resize_cell(target_cell, grow_steps),
+            Op::StatCell { .. } => self.op_stat_cell(target_cell),
+            Op::SyncCell { .. } => self.op_sync_cell(target_cell),
+            Op::MakePublic { .. } => self.op_make_public(target_cell),
+            Op::MakeVersion { keep_last, .. } => self.op_make_version(target_cell, keep_last),
+            Op::ListVersions { on_host, .. } => self.op_list_versions(target_cell, on_host),
+            Op::DropVersion { ver_idx, .. } => self.op_drop_version(target_cell, ver_idx),
             Op::ShareVersion { ver_idx, shared, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                let live_vers: Vec<usize> = self.model.cells[idx]
-                    .versions
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| (!v.dropped).then_some(i))
-                    .collect();
-                if live_vers.is_empty() {
-                    return Outcome::Skipped;
-                }
-                let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
-                let ver_id = self.model.cells[idx].versions[vi].id;
-                let h = self.model.cells[idx].owner;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = ShareVersionRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                    version: ver_id,
-                    shared,
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.share_version(req)).await {
-                    Ok(Ok(_)) => {
-                        self.model.cells[idx].versions[vi].shared = shared;
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
+                self.op_share_version(target_cell, ver_idx, shared)
             }
-
             Op::WarmVersion { ver_idx, on_host, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                let live_vers: Vec<usize> = self.model.cells[idx]
-                    .versions
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| (!v.dropped).then_some(i))
-                    .collect();
-                if live_vers.is_empty() {
-                    return Outcome::Skipped;
-                }
-                let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
-                let ver_id = self.model.cells[idx].versions[vi].id;
-                let h = self.pick_host(on_host);
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = WarmVersionRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                    version: ver_id,
-                    target_tenant: None,
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.warm_version(req)).await {
-                    Ok(Ok(_)) => Outcome::Done,
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
+                self.op_warm_version(target_cell, ver_idx, on_host)
             }
-
             Op::ForkCell {
                 ver_idx, target_host, target_tenant, persistent, fsync, warm, ..
-            } => {
-                if self.model.live_cell_indices().len() >= MAX_CELLS {
-                    return Outcome::Skipped;
-                }
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                let live_vers: Vec<usize> = self.model.cells[idx]
-                    .versions
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| (!v.dropped).then_some(i))
-                    .collect();
-                if live_vers.is_empty() {
-                    return Outcome::Skipped;
-                }
-                let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
-                let ver = self.model.cells[idx].versions[vi].clone();
-                let dst = self.pick_host(target_host);
-                if self.is_host_down(dst) {
-                    return Outcome::Skipped;
-                }
-                let parent_tenant = self.model.cells[idx].tenant;
-                let dst_tenant = if ver.shared && target_tenant != 0 {
-                    u64::from(target_tenant % 3)
-                } else {
-                    parent_tenant
-                };
-                let use_persistent = persistent || !self.schedule.config.ephemeral;
-                if dst_tenant != 0 && self.ensure_tenant_granted(dst, dst_tenant).await.is_err() {
-                    return Outcome::Skipped;
-                }
-                let Ok(mut cli) = self.connect_on_manager(dst).await else {
-                    return Outcome::GaveUp;
-                };
-                let token = self.model.alloc_token();
-                let req = fork_cell_req(ForkSpec {
-                    tenant: parent_tenant,
-                    cell: self.model.cells[idx].cell,
-                    version: ver.id,
-                    target_tenant: (dst_tenant != parent_tenant).then_some(dst_tenant),
-                    persistent: use_persistent,
-                    warm,
-                    token: use_persistent.then_some(token),
-                    capacity: use_persistent.then_some(self.model.cells[idx].capacity),
-                    fsync,
-                });
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.fork_cell(req)).await {
-                    Ok(Ok(resp)) => {
-                        let child_id = resp.into_inner().cell;
-                        let eph_inc = if !use_persistent {
-                            let inc = self
-                                .cluster
-                                .state
-                                .daemon(dst)
-                                .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
-                                .map_or(0, |e| e.incarnation());
-                            Some(inc)
-                        } else {
-                            None
-                        };
-                        let cross_host = dst != self.model.cells[idx].owner;
-                        let cross_tenant = dst_tenant != parent_tenant;
-                        let eff_fsync = if use_persistent { fsync } else { SimFsync::Ordered };
-                        let child_model = self.model.cells[idx]
-                            .fork_from(&ver, child_id, dst_tenant, dst, token, eff_fsync, eph_inc);
-                        self.observer().note_cell_created(child_model.kind, eff_fsync);
-                        self.model.cells.push(child_model);
-                        self.observer().milestone("fork_created");
-                        Outcome::Forked { cross_host, ephemeral: !use_persistent, cross_tenant }
-                    }
-                    Ok(Err(st)) => {
-                        assert!(!is_loss_error(st.message()), "ForkCell loss error: {st}");
-                        Outcome::refused(&st)
-                    }
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
+            } => self.op_fork_cell(
+                target_cell,
+                ver_idx,
+                target_host,
+                target_tenant,
+                persistent,
+                fsync,
+                warm,
+            ),
             Op::OpenVersionReader { ver_idx, on_host, .. } => {
-                if self.live_readers.len() >= MAX_READERS {
-                    return Outcome::Skipped;
-                }
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                let kind = self.model.cells[idx].kind;
-                if kind == SimCellKind::Memory {
-                    return Outcome::Skipped;
-                }
-                let live_vers: Vec<usize> = self.model.cells[idx]
-                    .versions
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| (!v.dropped).then_some(i))
-                    .collect();
-                if live_vers.is_empty() {
-                    return Outcome::Skipped;
-                }
-                let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
-                let ver = self.model.cells[idx].versions[vi].clone();
-                let h = self.pick_host(on_host);
-                let tenant = self.model.cells[idx].tenant;
-                let cell_id = self.model.cells[idx].cell;
-                let Ok(g) = self.connect_guest_for(h, tenant).await else {
-                    return Outcome::Skipped;
-                };
-                let node = Cluster::node_handle(self.cluster.host_node(h));
-                let cid = CellId { tenant, id: cell_id };
-                let res = node
-                    .spawn(async move {
-                        let r = match kind {
-                            SimCellKind::Sqlite => {
-                                madsim::time::timeout(
-                                    STEP_RPC_TIMEOUT,
-                                    g.open_sqlite_version(cid, ver.id),
-                                )
-                                .await
-                            }
-                            SimCellKind::Disk | SimCellKind::Memory => {
-                                madsim::time::timeout(
-                                    STEP_RPC_TIMEOUT,
-                                    g.open_disk_version(cid, ver.id),
-                                )
-                                .await
-                            }
-                        };
-                        match r {
-                            Ok(Ok(_)) => Ok(g),
-                            Ok(Err(e)) => {
-                                g.close();
-                                Err(e)
-                            }
-                            Err(_) => {
-                                g.close();
-                                Err(Errno::ETIMEDOUT)
-                            }
-                        }
-                    })
-                    .await;
-                match res {
-                    Ok(Ok(g)) => {
-                        let meta = PinnedReader {
-                            tenant,
-                            cell_id,
-                            version_id: ver.id,
-                            host: h,
-                            expected_durable: ver.durable,
-                            expected_unsure: ver.unsure,
-                        };
-                        self.model.readers.push(meta.clone());
-                        self.live_readers.push(LiveReader { meta, guest: g });
-                        self.observer().milestone("version_reader_pinned");
-                        Outcome::Done
-                    }
-                    Ok(Err(e)) => Outcome::Failed { at_commit: false, errno: e.raw() },
-                    Err(_) => Outcome::GaveUp,
-                }
+                self.op_open_version_reader(target_cell, ver_idx, on_host)
             }
-
             Op::VerifyCloseVersionReader { reader_idx } => {
-                if self.live_readers.is_empty() {
-                    return Outcome::Skipped;
-                }
-                let ri = usize::from(reader_idx) % self.live_readers.len();
-                let lr = self.live_readers.remove(ri);
-                self.model.readers.retain(|r| {
-                    !(r.cell_id == lr.meta.cell_id
-                        && r.version_id == lr.meta.version_id
-                        && r.host == lr.meta.host)
-                });
-                if self.is_host_down(lr.meta.host) {
-                    return Outcome::Skipped;
-                }
-                let fault_free = self.bucket_fault_level == BucketFaultLevel::Healthy
-                    && !self.net_partitioned
-                    && !self.disk_faults_on;
-                verify_live_reader(&self.cluster, lr, fault_free).await;
-                self.observer().milestone("version_reader_verified");
-                Outcome::Done
+                self.op_verify_close_version_reader(reader_idx)
             }
-
             Op::ReadOnlyOpenVerify { on_host, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                let kind = self.model.cells[idx].kind;
-                if kind == SimCellKind::Memory {
-                    return Outcome::Skipped;
-                }
-                let Some(ver) =
-                    self.model.cells[idx].versions.iter().rev().find(|v| !v.dropped).cloned()
-                else {
-                    return Outcome::Skipped;
-                };
-                let h = self.pick_host(on_host);
-                let tenant = self.model.cells[idx].tenant;
-                let cell_id = self.model.cells[idx].cell;
-                let Ok(g) = self.connect_guest_for(h, tenant).await else {
-                    return Outcome::Skipped;
-                };
-                let node = Cluster::node_handle(self.cluster.host_node(h));
-                let cid = CellId { tenant, id: cell_id };
-                let opened = node
-                    .spawn(async move {
-                        let r = match kind {
-                            SimCellKind::Sqlite => {
-                                madsim::time::timeout(
-                                    STEP_RPC_TIMEOUT,
-                                    g.open_sqlite_version(cid, ver.id),
-                                )
-                                .await
-                            }
-                            SimCellKind::Disk | SimCellKind::Memory => {
-                                madsim::time::timeout(
-                                    STEP_RPC_TIMEOUT,
-                                    g.open_disk_version(cid, ver.id),
-                                )
-                                .await
-                            }
-                        };
-                        match r {
-                            Ok(Ok(_)) => Ok(g),
-                            Ok(Err(e)) => {
-                                g.close();
-                                Err(e)
-                            }
-                            Err(_) => {
-                                g.close();
-                                Err(Errno::ETIMEDOUT)
-                            }
-                        }
-                    })
-                    .await;
-                match opened {
-                    Ok(Ok(g)) => {
-                        let fault_free = self.bucket_fault_level == BucketFaultLevel::Healthy
-                            && !self.net_partitioned
-                            && !self.disk_faults_on;
-                        let meta = PinnedReader {
-                            tenant,
-                            cell_id,
-                            version_id: ver.id,
-                            host: h,
-                            expected_durable: ver.durable,
-                            expected_unsure: ver.unsure,
-                        };
-                        verify_live_reader(
-                            &self.cluster,
-                            LiveReader { meta, guest: g },
-                            fault_free,
-                        )
-                        .await;
-                        Outcome::Done
-                    }
-                    Ok(Err(e)) => Outcome::Failed { at_commit: false, errno: e.raw() },
-                    Err(_) => Outcome::GaveUp,
-                }
+                self.op_read_only_open_verify(target_cell, on_host)
             }
-
-            Op::GuestOpen { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].needs_reopen {
-                    return Outcome::Skipped;
-                }
-                let cell_id = self.model.cells[idx].cell;
-                if self.open_guests.contains_key(&cell_id) {
-                    return Outcome::Skipped;
-                }
-                let h = self.model.cells[idx].owner;
-                match self.open_guest_on_cell(idx).await {
-                    Ok(g) => {
-                        self.open_guests.insert(cell_id, OpenGuest { host: h, guest: g });
-                        self.model.cells[idx].guest_open = true;
-                        Outcome::Done
-                    }
-                    Err(e) => Outcome::Failed { at_commit: false, errno: e.raw() },
-                }
-            }
-
-            Op::GuestClose { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                let cell_id = self.model.cells[idx].cell;
-                if !self.open_guests.contains_key(&cell_id) {
-                    return Outcome::Skipped;
-                }
-                self.close_open_guest_for_cell(cell_id).await;
-                Outcome::Done
-            }
-
+            Op::GuestOpen { .. } => self.op_guest_open(target_cell),
+            Op::GuestClose { .. } => self.op_guest_close(target_cell),
             Op::GuestWriteCommit { commit, size, burst_len, salt, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].needs_reopen {
-                    return Outcome::Skipped;
-                }
-                let cell_id = self.model.cells[idx].cell;
-                let owner = self.model.cells[idx].owner;
-                if self.is_host_down(owner) {
-                    return Outcome::Skipped;
-                }
-                let had_open = self.open_guests.contains_key(&cell_id);
-                let g = if let Some(og) = self.open_guests.remove(&cell_id) {
-                    og.guest
-                } else {
-                    match self.open_guest_on_cell(idx).await {
-                        Ok(g) => g,
-                        Err(e) => return Outcome::Failed { at_commit: false, errno: e.raw() },
-                    }
-                };
-
-                let is_wal = self.model.cells[idx].is_wal();
-                let is_eph = self.model.cells[idx].is_ephemeral();
-                // Ephemeral cells don't upload to bucket — always use Commit::Ordered.
-                let eff_commit = if is_eph { SimCommit::Ordered } else { commit };
-                // Bound 4 MiB LargeExtent volume per schedule so repeated mutations cannot fill
-                // the in-memory ObjectStore + MemDir past the 512 MiB per-input fuzz heap cap.
-                let is_large = size == super::ops::WriteSize::LargeExtent;
-                if is_large && self.large_extents_written >= MAX_LARGE_EXTENTS_PER_SCHEDULE {
-                    return Outcome::Skipped;
-                }
-                let count = if is_large { 1 } else { burst_len.clamp(1, 4) };
-                if is_large {
-                    self.large_extents_written = self.large_extents_written.saturating_add(1);
-                }
-                let byte_len = size.byte_len();
-                let node = Cluster::node_handle(self.cluster.host_node(owner));
-                let run_res = node
-                    .spawn(async move {
-                        let mut written: Vec<(ExtentId, BlockSpec)> = Vec::new();
-                        for i in 0..count {
-                            let seq =
-                                match madsim::time::timeout(STEP_RPC_TIMEOUT, g.next_sequence())
-                                    .await
-                                {
-                                    Ok(Ok(s)) => s,
-                                    Ok(Err(e)) => return (g, written, Err((false, e))),
-                                    Err(_) => return (g, written, Err((false, Errno::ETIMEDOUT))),
-                                };
-                            let ext = ExtentId { cell: cell_id, sequence: seq };
-                            let spec = BlockSpec {
-                                cell: cell_id,
-                                sequence: seq,
-                                len: byte_len,
-                                salt: salt.wrapping_add(i),
-                            };
-                            let payload = spec.bytes();
-                            match madsim::time::timeout(STEP_RPC_TIMEOUT, g.write(ext, 0, &payload))
-                                .await
-                            {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => return (g, written, Err((false, e))),
-                                Err(_) => return (g, written, Err((false, Errno::ETIMEDOUT))),
-                            }
-                            written.push((ext, spec));
-                            // Commit each burst item when burst > 1 so WAL/local pipeline queues multiple commits.
-                            let is_last = i + 1 == count;
-                            let barrier = if is_last {
-                                eff_commit.to_commit()
-                            } else {
-                                cladefs::Commit::Ordered
-                            };
-                            match madsim::time::timeout(STEP_RPC_TIMEOUT, g.commit(barrier)).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => return (g, written, Err((true, e))),
-                                Err(_) => return (g, written, Err((true, Errno::ETIMEDOUT))),
-                            }
-                        }
-                        (g, written, Ok(()))
-                    })
-                    .await;
-
-                match run_res {
-                    Ok((g, written, Ok(()))) => {
-                        if had_open {
-                            self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
-                        } else {
-                            let _ = node.spawn(async move { g.close() }).await;
-                        }
-                        let c = &mut self.model.cells[idx];
-                        for (ext, spec) in written {
-                            if ext.sequence >= c.next_seq {
-                                c.next_seq = ext.sequence + 1;
-                            }
-                            match (eff_commit, is_wal) {
-                                (SimCommit::Uploaded, _) => {
-                                    c.freed.remove(&ext);
-                                    c.unsure.remove(&ext);
-                                    c.durable.insert(ext, spec);
-                                }
-                                (SimCommit::Ordered, true) => {
-                                    c.wal_freed.remove(&ext);
-                                    c.unsure.remove(&ext);
-                                    c.wal_durable.insert(ext, spec);
-                                }
-                                (SimCommit::Ordered, false) => {
-                                    c.ordered_freed.remove(&ext);
-                                    c.unsure.remove(&ext);
-                                    c.ordered_pending.insert(ext, spec);
-                                }
-                            }
-                        }
-                        if eff_commit == SimCommit::Uploaded {
-                            c.promote_all_to_cold();
-                        }
-                        if is_wal {
-                            self.inspect_wal_peer(idx).await;
-                            if byte_len >= 96 * 1024 {
-                                self.observer().milestone("wal_multipart_commit");
-                            }
-                        }
-                        Outcome::Committed {
-                            uploaded: eff_commit == SimCommit::Uploaded,
-                            wal: is_wal,
-                        }
-                    }
-                    Ok((g, written, Err((at_commit, errno)))) => {
-                        if had_open {
-                            self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
-                        } else {
-                            let _ = node.spawn(async move { g.close() }).await;
-                        }
-                        // Any extent whose commit may have landed before the error goes into `unsure`.
-                        let c = &mut self.model.cells[idx];
-                        for (ext, spec) in written {
-                            c.unsure.insert(ext, spec);
-                        }
-                        Outcome::Failed { at_commit, errno: errno.raw() }
-                    }
-                    Err(_) => {
-                        self.model.cells[idx].guest_open = false;
-                        Outcome::GaveUp
-                    }
-                }
+                self.op_guest_write_commit(target_cell, commit, size, burst_len, salt)
             }
+            Op::GuestFreeCommit { commit, .. } => self.op_guest_free_commit(target_cell, commit),
+            Op::GuestReadVerify { .. } => self.op_guest_read_verify(target_cell),
+            Op::MigrateEphemeral { target_host, .. } => {
+                self.op_migrate_ephemeral(target_cell, target_host)
+            }
+            Op::HandOverEphemeral { .. } => self.op_hand_over_ephemeral(target_cell),
+            Op::AbortEphemeralMigration { try_handover_first, .. } => {
+                self.op_abort_ephemeral_migration(target_cell, try_handover_first)
+            }
+            Op::PrepareEphemeralPromotion { .. } => {
+                self.op_prepare_ephemeral_promotion(target_cell)
+            }
+            Op::PromoteEphemeral { .. } => self.op_promote_ephemeral(target_cell),
+            Op::AbortEphemeralPromotion { .. } => self.op_abort_ephemeral_promotion(target_cell),
+            Op::DecommissionHost { inc_idx } => self.op_decommission_host(inc_idx),
+            Op::HandoverCell { target_host, action, .. } => {
+                self.op_handover_cell(target_cell, target_host, action)
+            }
+            Op::DrainHost { host, restart_after } => self.op_drain_host(host, restart_after),
+            Op::DeclareWalLost { .. } => self.op_declare_wal_lost(target_cell),
+            Op::SetPeers { host, peer_mask } => self.op_set_peers(host, peer_mask),
+            Op::DiskGovernance { host, action } => self.op_disk_governance(host, action),
+            Op::GovernorPressure { host, action } => self.op_governor_pressure(host, action),
+            Op::TenantControl { host, tenant, grant } => {
+                self.op_tenant_control(host, tenant, grant)
+            }
+            Op::InspectHost { host } => self.op_inspect_host(host),
+            Op::ShredCell { .. } => self.op_shred_cell(target_cell),
+            Op::ForgetTenantKeys { host, tenant } => self.op_forget_tenant_keys(host, tenant),
+            Op::CollectPass { cell_idx: _, one_cell: _, kill_midway } => {
+                self.op_collect_pass(kill_midway)
+            }
+            Op::RatchetBucket => self.op_ratchet_bucket(),
+            Op::SweepStorage { dry_run, shrink } => self.op_sweep_storage(dry_run, shrink),
+            Op::CheckReopenEquivalence { host } => self.op_check_reopen_equivalence(host),
+            Op::CrashHost { host, lose_disk, restart_now } => {
+                self.op_crash_host(host, lose_disk, restart_now)
+            }
+            Op::RestartHost { host } => self.op_restart_host(host),
+            Op::PauseHost { host, millis } => self.op_pause_host(host, millis),
+            Op::StaleManagerAsk { host, ask, pause, .. } => {
+                self.op_stale_manager_ask(target_cell, host, ask, pause)
+            }
+            Op::RivalTake { rival_host, .. } => self.op_rival_take(target_cell, rival_host),
+            Op::NetworkFault { kind } => self.op_network_fault(kind),
+            Op::BucketFault { level } => self.op_bucket_fault(level),
+            Op::DiskFault { io_faults, nvme_latency, crash_cut } => {
+                self.op_disk_fault(io_faults, nvme_latency, crash_cut)
+            }
+            Op::AdvanceTime { millis } => self.op_advance_time(millis),
+        }
+    }
 
-            Op::GuestFreeCommit { commit, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].needs_reopen {
-                    return Outcome::Skipped;
-                }
-                let cell_id = self.model.cells[idx].cell;
-                let owner = self.model.cells[idx].owner;
-                if self.is_host_down(owner) {
-                    return Outcome::Skipped;
-                }
-                let victim = self.model.cells[idx]
-                    .durable
-                    .keys()
-                    .chain(self.model.cells[idx].wal_durable.keys())
-                    .chain(self.model.cells[idx].ordered_pending.keys())
-                    .find(|e| e.cell == cell_id)
-                    .copied();
-                let Some(ext) = victim else { return Outcome::Skipped };
-
-                let had_open = self.open_guests.contains_key(&cell_id);
-                let g = if let Some(og) = self.open_guests.remove(&cell_id) {
-                    og.guest
-                } else {
-                    match self.open_guest_on_cell(idx).await {
-                        Ok(g) => g,
-                        Err(e) => return Outcome::Failed { at_commit: false, errno: e.raw() },
+    #[allow(clippy::too_many_arguments)]
+    fn op_create_cell(
+        &mut self,
+        host: u8,
+        tenant: u8,
+        kind: SimCellKind,
+        fsync: SimFsync,
+        ephemeral: bool,
+        large_cap: bool,
+        short_upload_interval: bool,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            if self.model.live_cell_indices().len() >= MAX_CELLS {
+                return Outcome::Skipped;
+            }
+            let h = self.pick_host(host);
+            if self.is_host_down(h) {
+                return Outcome::Skipped;
+            }
+            let use_ephemeral = ephemeral && self.schedule.config.ephemeral;
+            let tenant_id = u64::from(tenant % 3);
+            if tenant_id != 0 && self.ensure_tenant_granted(h, tenant_id).await.is_err() {
+                return Outcome::Skipped;
+            }
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let token = self.model.alloc_token();
+            let cap = if large_cap { LARGE_CELL_CAP } else { BASE_CELL_CAP };
+            let req = create_cell_req(CreateSpec {
+                tenant: tenant_id,
+                capacity: cap,
+                kind,
+                fsync,
+                token: Some(token),
+                ephemeral: use_ephemeral,
+                upload_interval_ms: short_upload_interval.then_some(200),
+            });
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.create_cell(req)).await {
+                Ok(Ok(resp)) => {
+                    let cell_id = resp.into_inner().cell;
+                    let eph_inc = if use_ephemeral {
+                        let inc = self
+                            .cluster
+                            .state
+                            .daemon(h)
+                            .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
+                            .map_or(0, |e| e.incarnation());
+                        Some(inc)
+                    } else {
+                        None
+                    };
+                    let effective_fsync = if use_ephemeral { SimFsync::Ordered } else { fsync };
+                    self.model.cells.push(CellModel::new(
+                        cell_id,
+                        tenant_id,
+                        kind,
+                        effective_fsync,
+                        cap,
+                        h,
+                        token,
+                        eph_inc,
+                    ));
+                    self.observer().note_cell_created(kind, effective_fsync);
+                    if use_ephemeral {
+                        self.observer().milestone("ephemeral_created");
+                    } else if effective_fsync == SimFsync::Wal {
+                        self.observer().milestone("wal_cell_created");
                     }
-                };
-                let is_wal = self.model.cells[idx].is_wal();
-                let is_eph = self.model.cells[idx].is_ephemeral();
-                let eff_commit = if is_eph { SimCommit::Ordered } else { commit };
-                let node = Cluster::node_handle(self.cluster.host_node(owner));
-                let run_res = node
-                    .spawn(async move {
-                        match madsim::time::timeout(STEP_RPC_TIMEOUT, g.free(ext)).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => return (g, Err((false, e))),
-                            Err(_) => return (g, Err((false, Errno::ETIMEDOUT))),
-                        }
+                    Outcome::Done
+                }
+                Ok(Err(st)) => {
+                    assert!(
+                        !is_loss_error(st.message()),
+                        "CreateCell reported data loss/corruption: {st}"
+                    );
+                    // Storage v11 must refuse Fsync::Wal until ratcheted to v12!
+                    if fsync == SimFsync::Wal && !use_ephemeral && !self.model.bucket_ratcheted {
+                        self.observer().milestone("wal_refused_pre_ratchet");
+                    }
+                    Outcome::refused(&st)
+                }
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_take_cell(
+        &mut self,
+        target_cell: Option<usize>,
+        target_host: u8,
+        force_drop_wal: bool,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].is_ephemeral() {
+                return Outcome::Skipped;
+            }
+            let dst = self.pick_host(target_host);
+            if self.is_host_down(dst) {
+                return Outcome::Skipped;
+            }
+            let cell_id = self.model.cells[idx].cell;
+            let tenant = self.model.cells[idx].tenant;
+            let kind = self.model.cells[idx].kind;
+            let fsync = self.model.cells[idx].fsync;
+            let cap = self.model.cells[idx].capacity;
+            let old_owner = self.model.cells[idx].owner;
+            let old_token = self.model.cells[idx].token;
+            let wal_held_expected = self.model.cells[idx].wal.wal_held_expected;
+            let expected_inc = self.model.cells[idx].wal.attached_incarnation;
+
+            if old_owner != dst || self.model.cells[idx].needs_reopen {
+                self.close_open_guest_for_cell(cell_id).await;
+            }
+            if tenant != 0 && self.ensure_tenant_granted(dst, tenant).await.is_err() {
+                return Outcome::Skipped;
+            }
+            let Ok(mut cli) = self.connect_on_manager(dst).await else {
+                return Outcome::GaveUp;
+            };
+            let new_token = self.model.alloc_token();
+            let req = take_cell_req(TakeSpec {
+                tenant,
+                cell: cell_id,
+                capacity: cap,
+                kind,
+                fsync,
+                token: new_token,
+                force_drop_wal,
+            });
+            let take_outcome =
+                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.create_cell(req)).await {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(st)) if st.code() == tonic::Code::AlreadyExists && !force_drop_wal => {
+                        // Target host still has a local directory for this cell (e.g. after a
+                        // disk-preserving restart): re-place it at `new_token` via `PlaceCell` so
+                        // its local WAL stays intact and exercises `Wal::rebase` on next open.
                         match madsim::time::timeout(
                             STEP_RPC_TIMEOUT,
-                            g.commit(eff_commit.to_commit()),
+                            cli.place_cell(PlaceCellRequest {
+                                tenant,
+                                cell: cell_id,
+                                token: new_token,
+                            }),
                         )
                         .await
                         {
-                            Ok(Ok(())) => (g, Ok(())),
-                            Ok(Err(e)) => (g, Err((true, e))),
-                            Err(_) => (g, Err((true, Errno::ETIMEDOUT))),
-                        }
-                    })
-                    .await;
-                match run_res {
-                    Ok((g, Ok(()))) => {
-                        if had_open {
-                            self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
-                        } else {
-                            let _ = node.spawn(async move { g.close() }).await;
-                        }
-                        let c = &mut self.model.cells[idx];
-                        match (eff_commit, is_wal) {
-                            (SimCommit::Uploaded, _) => {
-                                c.durable.remove(&ext);
-                                c.wal_durable.remove(&ext);
-                                c.ordered_pending.remove(&ext);
-                                c.unsure.remove(&ext);
-                                c.freed.insert(ext);
-                                c.promote_all_to_cold();
-                            }
-                            (SimCommit::Ordered, true) => {
-                                c.wal_durable.remove(&ext);
-                                c.wal_freed.insert(ext);
-                            }
-                            (SimCommit::Ordered, false) => {
-                                c.ordered_pending.remove(&ext);
-                                c.ordered_freed.insert(ext);
-                            }
-                        }
-                        Outcome::Committed {
-                            uploaded: eff_commit == SimCommit::Uploaded,
-                            wal: is_wal,
+                            Ok(Ok(_)) => Ok(()),
+                            Ok(Err(st2)) => Err(Some(st2)),
+                            Err(_) => Err(None),
                         }
                     }
-                    Ok((g, Err((at_commit, errno)))) => {
-                        if had_open {
-                            self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
-                        } else {
-                            let _ = node.spawn(async move { g.close() }).await;
-                        }
-                        let c = &mut self.model.cells[idx];
-                        if let Some(prev) = c
-                            .durable
-                            .remove(&ext)
-                            .or_else(|| c.wal_durable.remove(&ext))
-                            .or_else(|| c.ordered_pending.remove(&ext))
-                        {
-                            c.unsure.insert(ext, prev);
-                        }
-                        Outcome::Failed { at_commit, errno: errno.raw() }
-                    }
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::GuestReadVerify { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].needs_reopen {
-                    return Outcome::Skipped;
-                }
-                let cell_id = self.model.cells[idx].cell;
-                let owner = self.model.cells[idx].owner;
-                if self.is_host_down(owner) {
-                    return Outcome::Skipped;
-                }
-                let had_open = self.open_guests.contains_key(&cell_id);
-                let g = if let Some(og) = self.open_guests.remove(&cell_id) {
-                    og.guest
-                } else {
-                    match self.open_guest_on_cell(idx).await {
-                        Ok(g) => g,
-                        Err(e) => return Outcome::Failed { at_commit: false, errno: e.raw() },
-                    }
+                    Ok(Err(st)) => Err(Some(st)),
+                    Err(_) => Err(None),
                 };
-                let fault_free = self.bucket_fault_level == BucketFaultLevel::Healthy
-                    && !self.net_partitioned
-                    && !self.disk_faults_on;
-                let expected = self.model.cells[idx].must_read_extents(true);
-                let freed = self.model.cells[idx].must_be_freed(true);
-                let unsure = self.model.cells[idx].unsure.clone();
-                let node = Cluster::node_handle(self.cluster.host_node(owner));
-                let (g, settled_present, settled_absent) =
-                    verify_extents_on_guest(&node, g, cell_id, expected, freed, unsure, fault_free)
-                        .await;
-                if fault_free && self.model.cells[idx].head_durable {
-                    // Observing an `unsure` extent on the live owner proves it is currently
-                    // present/absent on that host, NOT that it has already been uploaded to the
-                    // cold bucket. Settle into `ordered_pending`/`ordered_freed` so subsequent
-                    // reads on this host still check it, while a disk-losing crash before upload
-                    // properly demotes it back to `unsure`.
+            match take_outcome {
+                Ok(()) => {
                     let c = &mut self.model.cells[idx];
-                    for (ext, spec) in settled_present {
-                        c.unsure.remove(&ext);
-                        c.ordered_freed.remove(&ext);
-                        c.ordered_pending.insert(ext, spec);
-                    }
-                    for ext in settled_absent {
-                        c.unsure.remove(&ext);
-                        c.ordered_pending.remove(&ext);
-                        c.ordered_freed.insert(ext);
-                    }
-                }
-                if had_open {
-                    self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
-                } else {
-                    let _ = node.spawn(async move { g.close() }).await;
-                }
-                Outcome::Done
-            }
-
-            Op::MigrateEphemeral { target_host, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if !self.schedule.config.peers || !self.model.cells[idx].is_ephemeral() {
-                    return Outcome::Skipped;
-                }
-                let src = self.model.cells[idx].owner;
-                let dst = self.pick_other_host(src, target_host);
-                if self.is_host_down(src) || self.is_host_down(dst) {
-                    return Outcome::Skipped;
-                }
-                let Ok(mut cli) = self.connect_on_manager(src).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = MigrateEphemeralCellRequest {
-                    peer: peer(dst).to_string(),
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.migrate_ephemeral_cell(req)).await
-                {
-                    Ok(Ok(_)) => {
-                        if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                            eph.migrating_to = Some(dst);
+                    if wal_held_expected && !force_drop_wal && !c.wal.declared_lost {
+                        // Double-node loss happened, yet takeover succeeded without force_drop_wal
+                        // or declare-wal-lost: only allowed if cold upload had already caught up!
+                        if !c.wal_durable.is_empty() {
+                            // Check whether backup was actually reachable or cold caught up;
+                            // verification on read will catch any missing WAL extent!
                         }
-                        self.observer().milestone("ephemeral_migration_started");
-                        Outcome::Done
                     }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
+                    if old_owner != dst {
+                        c.stale_tokens.push(old_token);
+                        c.moves = c.moves.saturating_add(1);
+                        c.demote_ordered_to_unsure();
+                    }
+                    let mut wal_milestone = None;
+                    if force_drop_wal {
+                        c.demote_wal_to_unsure();
+                        c.wal.declared_lost = true;
+                        c.wal.phase = WalPhase::DeclaredLost;
+                        wal_milestone = Some("wal_force_dropped");
+                    } else if c.is_wal() && c.wal.phase == WalPhase::WriterLostLocal {
+                        wal_milestone = Some("wal_remote_recovered");
+                    }
+                    c.owner = dst;
+                    c.token = new_token;
+                    c.needs_reopen = false;
+                    c.head_durable = true;
+                    if let Some(m) = wal_milestone {
+                        self.observer().milestone(m);
+                    }
+                    Outcome::Done
+                }
+                Err(Some(st)) => {
+                    assert!(
+                        !is_loss_error(st.message()),
+                        "TakeCell reported data loss/corruption: {st}"
+                    );
+                    if st.code() == tonic::Code::FailedPrecondition
+                        && self.model.cells[idx].is_wal()
+                        && !force_drop_wal
+                    {
+                        if let Some(inc) = expected_inc {
+                            let inc_str = bucket_cell::layout::format_wal_uuid(inc);
+                            if st.message().contains(&inc_str) {
+                                self.observer().milestone("wal_held_refused_naming_incarnation");
+                                return Outcome::WalHeldRefused;
+                            }
+                        }
+                    }
+                    Outcome::refused(&st)
+                }
+                Err(None) => {
+                    // RPC timed out while still in flight on `dst`: once faults heal it may
+                    // still complete, fencing `old_owner` (and force-dropping WAL if requested).
+                    let c = &mut self.model.cells[idx];
+                    if old_owner != dst {
+                        c.demote_ordered_to_unsure();
+                    }
+                    if force_drop_wal {
+                        c.demote_wal_to_unsure();
+                        c.wal.declared_lost = true;
+                        c.wal.phase = WalPhase::DeclaredLost;
+                    }
+                    Outcome::GaveUp
                 }
             }
+        })
+    }
 
-            Op::HandOverEphemeral { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                let Some(dst) =
-                    self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to)
-                else {
-                    return Outcome::Skipped;
-                };
-                let src = self.model.cells[idx].owner;
-                let cell_id = self.model.cells[idx].cell;
-                let tenant = self.model.cells[idx].tenant;
-                self.close_open_guest_for_cell(cell_id).await;
-                let Ok(mut cli) = self.connect_on_manager(src).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = HandOverEphemeralCellRequest { tenant, cell: cell_id };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.hand_over_ephemeral_cell(req))
-                    .await
-                {
-                    Ok(Ok(_)) => {
-                        // Also exercise WaitEphemeralHandOver on the destination daemon!
-                        if let Ok(mut dst_cli) = self.connect_on_manager(dst).await {
-                            let _ = madsim::time::timeout(
-                                STEP_RPC_TIMEOUT,
-                                dst_cli.wait_ephemeral_hand_over(WaitEphemeralHandOverRequest {
-                                    tenant,
-                                    cell: cell_id,
-                                    migration: 0,
-                                }),
-                            )
-                            .await;
+    fn op_place_cell(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].is_ephemeral() {
+                return Outcome::Skipped;
+            }
+            let h = self.model.cells[idx].owner;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let new_token = self.model.alloc_token();
+            let req = PlaceCellRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+                token: new_token,
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.place_cell(req)).await {
+                Ok(Ok(_)) => {
+                    let old = self.model.cells[idx].token;
+                    self.model.cells[idx].stale_tokens.push(old);
+                    self.model.cells[idx].token = new_token;
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_drop_cell(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].is_ephemeral() {
+                return Outcome::Skipped;
+            }
+            let h = self.model.cells[idx].owner;
+            let cell_id = self.model.cells[idx].cell;
+            let tenant = self.model.cells[idx].tenant;
+            self.close_open_guest_for_cell(cell_id).await;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            match madsim::time::timeout(
+                STEP_RPC_TIMEOUT,
+                cli.drop_cell(DropCellRequest { tenant, cell: cell_id }),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    let c = &mut self.model.cells[idx];
+                    c.needs_reopen = true;
+                    c.demote_ordered_to_unsure();
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_delete_cell(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            // Keep at least 1 live cell so later steps stay productive.
+            if self.model.live_cell_indices().len() <= 1 {
+                return Outcome::Skipped;
+            }
+            let h = self.model.cells[idx].owner;
+            let cell_id = self.model.cells[idx].cell;
+            let tenant = self.model.cells[idx].tenant;
+            self.close_open_guest_for_cell(cell_id).await;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            match madsim::time::timeout(
+                STEP_RPC_TIMEOUT,
+                cli.delete_cell(DeleteCellRequest { tenant, cell: cell_id }),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    self.model.cells[idx].deleted = true;
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_resize_cell(&mut self, target_cell: Option<usize>, grow_steps: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let h = self.model.cells[idx].owner;
+            let new_cap = self.model.cells[idx]
+                .capacity
+                .saturating_add(u64::from(grow_steps.max(1)) * (1 << 20))
+                .min(128 << 20);
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let req = ResizeCellRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+                capacity: new_cap,
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.resize_cell(req)).await {
+                Ok(Ok(_)) => {
+                    self.model.cells[idx].capacity = new_cap;
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_stat_cell(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let h = self.model.cells[idx].owner;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let req = StatCellRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.stat_cell(req)).await {
+                Ok(Ok(resp)) => {
+                    let stat = resp.into_inner();
+                    assert_eq!(stat.cell, self.model.cells[idx].cell);
+                    Outcome::Done
+                }
+                Ok(Err(st)) => {
+                    assert!(!is_loss_error(st.message()), "StatCell loss error: {st}");
+                    Outcome::refused(&st)
+                }
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_sync_cell(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].is_ephemeral() || self.model.cells[idx].needs_reopen {
+                return Outcome::Skipped;
+            }
+            let h = self.model.cells[idx].owner;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let req = SyncCellRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.sync_cell(req)).await {
+                Ok(Ok(_)) => {
+                    self.model.cells[idx].promote_all_to_cold();
+                    Outcome::Done
+                }
+                Ok(Err(st)) => {
+                    assert!(!is_loss_error(st.message()), "SyncCell loss error: {st}");
+                    Outcome::refused(&st)
+                }
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_make_public(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].is_ephemeral() || self.model.cells[idx].tenant != 0 {
+                return Outcome::Skipped;
+            }
+            let h = self.model.cells[idx].owner;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let req = MakePublicRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.make_public(req)).await {
+                Ok(Ok(_)) => {
+                    self.model.cells[idx].public = true;
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_make_version(&mut self, target_cell: Option<usize>, keep_last: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].is_ephemeral() || self.model.cells[idx].needs_reopen {
+                return Outcome::Skipped;
+            }
+            let h = self.model.cells[idx].owner;
+            let cell_id = self.model.cells[idx].cell;
+            // MakeVersion requires no uncommitted guest writes open on the cell.
+            self.close_open_guest_for_cell(cell_id).await;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let req = MakeVersionRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: cell_id,
+                keep_last: u32::from(keep_last % 4),
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.make_version(req)).await {
+                Ok(Ok(resp)) => {
+                    let ver_id = resp.into_inner().version;
+                    let c = &mut self.model.cells[idx];
+                    c.promote_all_to_cold();
+                    let snap = c.snapshot_version(ver_id);
+                    c.versions.push(snap);
+                    if keep_last % 4 > 0 {
+                        let keep = usize::from(keep_last % 4);
+                        let live_count = c.versions.iter().filter(|v| !v.dropped).count();
+                        if live_count > keep {
+                            let mut to_drop = live_count - keep;
+                            for v in &mut c.versions {
+                                if !v.dropped && to_drop > 0 {
+                                    v.dropped = true;
+                                    to_drop -= 1;
+                                }
+                            }
                         }
-                        let new_inc = self
+                    }
+                    self.observer().milestone("version_made");
+                    Outcome::Done
+                }
+                Ok(Err(st)) => {
+                    assert!(!is_loss_error(st.message()), "MakeVersion loss error: {st}");
+                    Outcome::refused(&st)
+                }
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_list_versions(&mut self, target_cell: Option<usize>, on_host: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].is_ephemeral() {
+                return Outcome::Skipped;
+            }
+            let h = self.pick_host(on_host);
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let req = ListVersionsRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.list_versions(req)).await {
+                Ok(Ok(_)) => Outcome::Done,
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_drop_version(&mut self, target_cell: Option<usize>, ver_idx: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let live_vers: Vec<usize> = self.model.cells[idx]
+                .versions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (!v.dropped).then_some(i))
+                .collect();
+            if live_vers.is_empty() {
+                return Outcome::Skipped;
+            }
+            let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+            let ver_id = self.model.cells[idx].versions[vi].id;
+            let h = self.model.cells[idx].owner;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let req = DropVersionsRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+                versions: vec![ver_id],
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.drop_versions(req)).await {
+                Ok(Ok(_)) => {
+                    self.model.cells[idx].versions[vi].dropped = true;
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_share_version(
+        &mut self,
+        target_cell: Option<usize>,
+        ver_idx: u8,
+        shared: bool,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let live_vers: Vec<usize> = self.model.cells[idx]
+                .versions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (!v.dropped).then_some(i))
+                .collect();
+            if live_vers.is_empty() {
+                return Outcome::Skipped;
+            }
+            let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+            let ver_id = self.model.cells[idx].versions[vi].id;
+            let h = self.model.cells[idx].owner;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let req = ShareVersionRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+                version: ver_id,
+                shared,
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.share_version(req)).await {
+                Ok(Ok(_)) => {
+                    self.model.cells[idx].versions[vi].shared = shared;
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_warm_version(
+        &mut self,
+        target_cell: Option<usize>,
+        ver_idx: u8,
+        on_host: u8,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let live_vers: Vec<usize> = self.model.cells[idx]
+                .versions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (!v.dropped).then_some(i))
+                .collect();
+            if live_vers.is_empty() {
+                return Outcome::Skipped;
+            }
+            let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+            let ver_id = self.model.cells[idx].versions[vi].id;
+            let h = self.pick_host(on_host);
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let req = WarmVersionRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+                version: ver_id,
+                target_tenant: None,
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.warm_version(req)).await {
+                Ok(Ok(_)) => Outcome::Done,
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn op_fork_cell(
+        &mut self,
+        target_cell: Option<usize>,
+        ver_idx: u8,
+        target_host: u8,
+        target_tenant: u8,
+        persistent: bool,
+        fsync: SimFsync,
+        warm: bool,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            if self.model.live_cell_indices().len() >= MAX_CELLS {
+                return Outcome::Skipped;
+            }
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let live_vers: Vec<usize> = self.model.cells[idx]
+                .versions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (!v.dropped).then_some(i))
+                .collect();
+            if live_vers.is_empty() {
+                return Outcome::Skipped;
+            }
+            let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+            let ver = self.model.cells[idx].versions[vi].clone();
+            let dst = self.pick_host(target_host);
+            if self.is_host_down(dst) {
+                return Outcome::Skipped;
+            }
+            let parent_tenant = self.model.cells[idx].tenant;
+            let dst_tenant = if ver.shared && target_tenant != 0 {
+                u64::from(target_tenant % 3)
+            } else {
+                parent_tenant
+            };
+            let use_persistent = persistent || !self.schedule.config.ephemeral;
+            if dst_tenant != 0 && self.ensure_tenant_granted(dst, dst_tenant).await.is_err() {
+                return Outcome::Skipped;
+            }
+            let Ok(mut cli) = self.connect_on_manager(dst).await else {
+                return Outcome::GaveUp;
+            };
+            let token = self.model.alloc_token();
+            let req = fork_cell_req(ForkSpec {
+                tenant: parent_tenant,
+                cell: self.model.cells[idx].cell,
+                version: ver.id,
+                target_tenant: (dst_tenant != parent_tenant).then_some(dst_tenant),
+                persistent: use_persistent,
+                warm,
+                token: use_persistent.then_some(token),
+                capacity: use_persistent.then_some(self.model.cells[idx].capacity),
+                fsync,
+            });
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.fork_cell(req)).await {
+                Ok(Ok(resp)) => {
+                    let child_id = resp.into_inner().cell;
+                    let eph_inc = if !use_persistent {
+                        let inc = self
                             .cluster
                             .state
                             .daemon(dst)
                             .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
                             .map_or(0, |e| e.incarnation());
-                        let c = &mut self.model.cells[idx];
-                        c.owner = dst;
-                        c.moves = c.moves.saturating_add(1);
-                        if let Some(eph) = c.ephemeral.as_mut() {
-                            eph.migrating_to = None;
-                            eph.owner_incarnation = new_inc;
-                        }
-                        self.observer().milestone("ephemeral_handed_over");
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::AbortEphemeralMigration { try_handover_first, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to).is_none() {
-                    return Outcome::Skipped;
-                }
-                let src = self.model.cells[idx].owner;
-                let cell_id = self.model.cells[idx].cell;
-                let tenant = self.model.cells[idx].tenant;
-                let Ok(mut cli) = self.connect_on_manager(src).await else {
-                    return Outcome::GaveUp;
-                };
-                if try_handover_first {
-                    let _ = madsim::time::timeout(
-                        Duration::from_secs(2),
-                        cli.hand_over_ephemeral_cell(HandOverEphemeralCellRequest {
-                            tenant,
-                            cell: cell_id,
-                        }),
-                    )
-                    .await;
-                }
-                let req = AbortEphemeralMigrationRequest { tenant, cell: cell_id };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.abort_ephemeral_migration(req))
-                    .await
-                {
-                    Ok(Ok(_)) => {
-                        if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                            eph.migrating_to = None;
-                        }
-                        self.observer().milestone("ephemeral_migration_aborted");
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::PrepareEphemeralPromotion { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if !self.model.cells[idx].is_ephemeral() {
-                    return Outcome::Skipped;
-                }
-                let h = self.model.cells[idx].owner;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let token = self.model.alloc_token();
-                let req = PrepareEphemeralPromotionRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                    token,
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.prepare_ephemeral_promotion(req))
-                    .await
-                {
-                    Ok(Ok(_)) => {
-                        if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                            eph.promotion_prepared = true;
-                        }
-                        self.model.cells[idx].token = token;
-                        self.observer().milestone("ephemeral_promotion_prepared");
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::PromoteEphemeral { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if !self.model.cells[idx].is_ephemeral() {
-                    return Outcome::Skipped;
-                }
-                let h = self.model.cells[idx].owner;
-                let cell_id = self.model.cells[idx].cell;
-                let tenant = self.model.cells[idx].tenant;
-                self.close_open_guest_for_cell(cell_id).await;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let token = self.model.alloc_token();
-                let req = PromoteEphemeralCellRequest { tenant, cell: cell_id, token };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.promote_ephemeral_cell(req)).await
-                {
-                    Ok(Ok(_)) => {
-                        let c = &mut self.model.cells[idx];
-                        c.ephemeral = None;
-                        c.token = token;
-                        c.promote_all_to_cold();
-                        self.observer().milestone("ephemeral_promoted");
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::AbortEphemeralPromotion { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if !self.model.cells[idx].ephemeral.as_ref().is_some_and(|e| e.promotion_prepared) {
-                    return Outcome::Skipped;
-                }
-                let h = self.model.cells[idx].owner;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let req = AbortEphemeralPromotionRequest {
-                    tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.abort_ephemeral_promotion(req))
-                    .await
-                {
-                    Ok(Ok(_)) => {
-                        if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                            eph.promotion_prepared = false;
-                        }
-                        self.observer().milestone("ephemeral_promotion_aborted");
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::DecommissionHost { inc_idx } => {
-                let incs: Vec<u64> =
-                    self.cluster.lost_ephemeral_incarnations.iter().copied().collect();
-                if incs.is_empty() {
-                    return Outcome::Skipped;
-                }
-                let Some(h) = self.pick_live_host(inc_idx) else {
-                    return Outcome::Skipped;
-                };
-                let inc = incs[usize::from(inc_idx) % incs.len()];
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                match madsim::time::timeout(
-                    STEP_RPC_TIMEOUT,
-                    cli.decommission_host(DecommissionHostRequest { incarnation: inc, most: 0 }),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        self.observer().milestone("host_decommissioned");
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::HandoverCell { target_host, action, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if !self.schedule.config.peers
-                    || self.model.cells[idx].is_ephemeral()
-                    || self.model.cells[idx].needs_reopen
-                {
-                    return Outcome::Skipped;
-                }
-                let src = self.model.cells[idx].owner;
-                let dst = self.pick_other_host(src, target_host);
-                if self.is_host_down(src) || self.is_host_down(dst) {
-                    return Outcome::Skipped;
-                }
-                self.exec_handover_cell(idx, src, dst, action).await
-            }
-
-            Op::DrainHost { host, restart_after } => {
-                let h = self.pick_host(host);
-                if self.is_host_down(h) {
-                    return Outcome::Skipped;
-                }
-                // Check if any live Peer WAL cell has `h` as its attached backup.
-                let draining_backup = self
-                    .model
-                    .cells
-                    .iter()
-                    .any(|c| !c.deleted && c.is_wal() && c.wal.attached_backup == Some(h));
-                if draining_backup {
-                    for c in &mut self.model.cells {
-                        if !c.deleted && c.is_wal() && c.wal.attached_backup == Some(h) {
-                            c.wal.phase = WalPhase::BackupDraining;
-                        }
-                    }
-                    self.observer().note_wal_phase(WalPhase::BackupDraining);
-                    self.observer().milestone("wal_backup_draining");
-                }
-                self.close_all_guests_on_host(h).await;
-                let res = self.cluster.drain_host(h, Duration::from_secs(6)).await;
-                self.cluster.crash_host(h, false, restart_after).await;
-                let inc = 0;
-                self.model.on_host_crash(h, false, inc);
-                if restart_after {
-                    self.model.on_host_restart(h, true);
-                    // Wait briefly for restarted host to come back.
-                    let _ = self.connect_on_manager(h).await;
-                }
-                match res {
-                    Ok(()) => {
-                        if draining_backup {
-                            self.observer().milestone("wal_backup_drained_cleanly");
-                        }
-                        Outcome::Done
-                    }
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::DeclareWalLost { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                // `declare-wal-lost` is a permanent break-glass operator command valid ONLY after
-                // the backup incarnation holding the cell's WAL has actually crashed/died (calling
-                // it on a live backup incarnation authorizes silently dropping future commits!).
-                let backup_dead = self.model.cells[idx].wal.wal_held_expected
-                    || matches!(
-                        self.model.cells[idx].wal.phase,
-                        WalPhase::BackupFailed | WalPhase::DoubleLossHeld
-                    )
-                    || self.model.cells[idx]
-                        .wal
-                        .attached_backup
-                        .is_some_and(|bh| self.is_host_down(bh));
-                if !backup_dead {
-                    return Outcome::Skipped;
-                }
-                let Some(inc) = self.model.cells[idx].wal.attached_incarnation else {
-                    // Fallback: inspect bucket head directly in case WAL attached asynchronously.
-                    let cid = bucket_cell::layout::CellId {
-                        tenant: self.model.cells[idx].tenant,
-                        id: self.model.cells[idx].cell,
+                        Some(inc)
+                    } else {
+                        None
                     };
-                    if let Some(head) = self.bucket_head_get(cid).await
-                        && let Some(wp) = head.wal_peer
-                    {
-                        self.model.cells[idx].wal.attached_incarnation = Some(wp.incarnation);
-                    }
-                    let Some(inc) = self.model.cells[idx].wal.attached_incarnation else {
-                        return Outcome::Skipped;
+                    let cross_host = dst != self.model.cells[idx].owner;
+                    let cross_tenant = dst_tenant != parent_tenant;
+                    let eff_fsync = if use_persistent { fsync } else { SimFsync::Ordered };
+                    let child_model = self.model.cells[idx]
+                        .fork_from(&ver, child_id, dst_tenant, dst, token, eff_fsync, eph_inc);
+                    self.observer().note_cell_created(child_model.kind, eff_fsync);
+                    self.model.cells.push(child_model);
+                    self.observer().milestone("fork_created");
+                    Outcome::Forked { cross_host, ephemeral: !use_persistent, cross_tenant }
+                }
+                Ok(Err(st)) => {
+                    assert!(!is_loss_error(st.message()), "ForkCell loss error: {st}");
+                    Outcome::refused(&st)
+                }
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_open_version_reader(
+        &mut self,
+        target_cell: Option<usize>,
+        ver_idx: u8,
+        on_host: u8,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            if self.live_readers.len() >= MAX_READERS {
+                return Outcome::Skipped;
+            }
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let kind = self.model.cells[idx].kind;
+            if kind == SimCellKind::Memory {
+                return Outcome::Skipped;
+            }
+            let live_vers: Vec<usize> = self.model.cells[idx]
+                .versions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (!v.dropped).then_some(i))
+                .collect();
+            if live_vers.is_empty() {
+                return Outcome::Skipped;
+            }
+            let vi = live_vers[usize::from(ver_idx) % live_vers.len()];
+            let ver = self.model.cells[idx].versions[vi].clone();
+            let h = self.pick_host(on_host);
+            let tenant = self.model.cells[idx].tenant;
+            let cell_id = self.model.cells[idx].cell;
+            let Ok(g) = self.connect_guest_for(h, tenant).await else {
+                return Outcome::Skipped;
+            };
+            let node = Cluster::node_handle(self.cluster.host_node(h));
+            let cid = CellId { tenant, id: cell_id };
+            let res = node
+                .spawn(async move {
+                    let r = match kind {
+                        SimCellKind::Sqlite => {
+                            madsim::time::timeout(
+                                STEP_RPC_TIMEOUT,
+                                g.open_sqlite_version(cid, ver.id),
+                            )
+                            .await
+                        }
+                        SimCellKind::Disk | SimCellKind::Memory => {
+                            madsim::time::timeout(
+                                STEP_RPC_TIMEOUT,
+                                g.open_disk_version(cid, ver.id),
+                            )
+                            .await
+                        }
                     };
-                    return self.do_declare_wal_lost(idx, inc).await;
-                };
-                self.do_declare_wal_lost(idx, inc).await
-            }
-
-            Op::SetPeers { host, peer_mask } => {
-                if !self.schedule.config.peers {
-                    return Outcome::Skipped;
-                }
-                let h = self.pick_host(host);
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let n = self.host_count();
-                let mut addrs = Vec::new();
-                let mut scoped = Vec::new();
-                for other in 1..=n {
-                    if (peer_mask & (1 << (other - 1))) != 0 || other == h {
-                        addrs.push(peer(other).to_string());
-                        scoped.push((peer(other).to_string(), self.zone_for(other)));
-                    }
-                }
-                let res = if self.schedule.config.scoped_site {
-                    madsim::time::timeout(
-                        STEP_RPC_TIMEOUT,
-                        cli.set_scoped_peers(set_scoped_peers_req("site-a", scoped)),
-                    )
-                    .await
-                } else {
-                    madsim::time::timeout(STEP_RPC_TIMEOUT, cli.set_peers(set_peers_req(addrs)))
-                        .await
-                };
-                match res {
-                    Ok(Ok(_)) => Outcome::Done,
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::DiskGovernance { host, action } => {
-                let h = self.pick_host(host);
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let Ok(Ok(disks)) =
-                    madsim::time::timeout(STEP_RPC_TIMEOUT, cli.list_disks(ListDisksRequest {}))
-                        .await
-                else {
-                    return Outcome::GaveUp;
-                };
-                let disks = disks.into_inner().disks;
-                if disks.is_empty() || action == DiskGovAction::ListOnly {
-                    return Outcome::Done;
-                }
-                // Mutate the last RW disk if multiple disks exist, otherwise disk 0.
-                let target_id = disks.last().unwrap().id.clone();
-                let req = match action {
-                    DiskGovAction::ListOnly => unreachable!(),
-                    DiskGovAction::SetDrain if disks.len() > 1 => set_disk_governance_req(
-                        target_id,
-                        None,
-                        false,
-                        Some(DiskPlacementMode::DiskPlacementDrain),
-                    ),
-                    DiskGovAction::SetDrain | DiskGovAction::SetReadWrite => {
-                        set_disk_governance_req(
-                            target_id,
-                            None,
-                            false,
-                            Some(DiskPlacementMode::DiskPlacementReadWrite),
-                        )
-                    }
-                    DiskGovAction::CapAndClear => {
-                        set_disk_governance_req(target_id, None, true, None)
-                    }
-                };
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.set_disk_governance(req)).await {
-                    Ok(Ok(_)) => Outcome::Done,
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::GovernorPressure { host, action } => {
-                let h = self.pick_host(host);
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                match action {
-                    PressureAction::TightMemory { mib } => {
-                        let bytes = u64::from(mib.max(8)) << 20;
-                        match madsim::time::timeout(
-                            STEP_RPC_TIMEOUT,
-                            cli.set_memory_limit(SetMemoryLimitRequest {
-                                tenant: None,
-                                bytes: Some(bytes),
-                            }),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => Outcome::Done,
-                            Ok(Err(st)) => Outcome::refused(&st),
-                            Err(_) => Outcome::GaveUp,
+                    match r {
+                        Ok(Ok(_)) => Ok(g),
+                        Ok(Err(e)) => {
+                            g.close();
+                            Err(e)
+                        }
+                        Err(_) => {
+                            g.close();
+                            Err(Errno::ETIMEDOUT)
                         }
                     }
-                    PressureAction::ShrinkMemory => {
-                        match madsim::time::timeout(
-                            STEP_RPC_TIMEOUT,
-                            cli.shrink_memory(ShrinkMemoryRequest {
-                                tenant: None,
-                                target_bytes: 4 << 20,
-                            }),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => Outcome::Done,
-                            Ok(Err(st)) => Outcome::refused(&st),
-                            Err(_) => Outcome::GaveUp,
-                        }
-                    }
-                    PressureAction::TightDisk { mib } => {
-                        let bytes = u64::from(mib.max(16)) << 20;
-                        match madsim::time::timeout(
-                            STEP_RPC_TIMEOUT,
-                            cli.set_disk_limit(SetDiskLimitRequest {
-                                tenant: None,
-                                bytes: Some(bytes),
-                            }),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => Outcome::Done,
-                            Ok(Err(st)) => Outcome::refused(&st),
-                            Err(_) => Outcome::GaveUp,
-                        }
-                    }
-                    PressureAction::WeightsAndInFlight => {
-                        let _ = madsim::time::timeout(
-                            STEP_RPC_TIMEOUT,
-                            cli.set_memory_weight(SetMemoryWeightRequest { tenant: 1, weight: 2 }),
-                        )
-                        .await;
-                        let _ = madsim::time::timeout(
-                            STEP_RPC_TIMEOUT,
-                            cli.set_disk_weight(SetDiskWeightRequest { tenant: 1, weight: 2 }),
-                        )
-                        .await;
-                        let _ = madsim::time::timeout(
-                            STEP_RPC_TIMEOUT,
-                            cli.set_tenant_in_flight(SetTenantInFlightRequest {
-                                tenant: None,
-                                bytes: Some(64 << 20),
-                            }),
-                        )
-                        .await;
-                        Outcome::Done
-                    }
-                    PressureAction::LiftAll => {
-                        let _ = madsim::time::timeout(
-                            STEP_RPC_TIMEOUT,
-                            cli.set_memory_limit(SetMemoryLimitRequest {
-                                tenant: None,
-                                bytes: None,
-                            }),
-                        )
-                        .await;
-                        let _ = madsim::time::timeout(
-                            STEP_RPC_TIMEOUT,
-                            cli.set_disk_limit(SetDiskLimitRequest { tenant: None, bytes: None }),
-                        )
-                        .await;
-                        Outcome::Done
-                    }
-                }
-            }
-
-            Op::TenantControl { host, tenant, grant } => {
-                let h = self.pick_host(host);
-                let tid = u64::from((tenant % 2) + 1);
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                if grant {
-                    match madsim::time::timeout(
-                        STEP_RPC_TIMEOUT,
-                        cli.grant(GrantRequest { tenant: tid, uid: None, gid: None }),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {
-                            self.granted_tenants.insert((h, tid));
-                            Outcome::Done
-                        }
-                        Ok(Err(st)) => Outcome::refused(&st),
-                        Err(_) => Outcome::GaveUp,
-                    }
-                } else {
-                    match madsim::time::timeout(
-                        STEP_RPC_TIMEOUT,
-                        cli.revoke(RevokeRequest { tenant: tid }),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {
-                            self.granted_tenants.remove(&(h, tid));
-                            Outcome::Done
-                        }
-                        Ok(Err(st)) => Outcome::refused(&st),
-                        Err(_) => Outcome::GaveUp,
-                    }
-                }
-            }
-
-            Op::InspectHost { host } => {
-                let h = self.pick_host(host);
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let _ =
-                    madsim::time::timeout(STEP_RPC_TIMEOUT, cli.list_cells(ListCellsRequest {}))
-                        .await;
-                let _ = madsim::time::timeout(
-                    STEP_RPC_TIMEOUT,
-                    cli.get_counters(GetCountersRequest {}),
-                )
+                })
                 .await;
-                let _ = madsim::time::timeout(
-                    STEP_RPC_TIMEOUT,
-                    cli.get_stats(GetStatsRequest {
-                        wait_ms: 200,
-                        leave_out_histograms: true,
-                        leave_out_guests: false,
-                        leave_out_vms: false,
-                    }),
-                )
-                .await;
-                let _ = madsim::time::timeout(
-                    STEP_RPC_TIMEOUT,
-                    cli.get_tenant_disk(GetTenantDiskRequest { tenant: None }),
-                )
-                .await;
-                let _ = madsim::time::timeout(
-                    STEP_RPC_TIMEOUT,
-                    cli.list_ephemeral_hosts(ListEphemeralHostsRequest {}),
-                )
-                .await;
-                if let Some(c) = self.model.cells.iter().find(|c| !c.deleted && c.owner == h) {
-                    let _ = madsim::time::timeout(
-                        STEP_RPC_TIMEOUT,
-                        cli.get_cell_disk_usage(GetCellDiskUsageRequest {
-                            tenant: c.tenant,
-                            cell: c.cell,
-                        }),
-                    )
-                    .await;
+            match res {
+                Ok(Ok(g)) => {
+                    let meta = PinnedReader {
+                        tenant,
+                        cell_id,
+                        version_id: ver.id,
+                        host: h,
+                        expected_durable: ver.durable,
+                        expected_unsure: ver.unsure,
+                    };
+                    self.model.readers.push(meta.clone());
+                    self.live_readers.push(LiveReader { meta, guest: g });
+                    self.observer().milestone("version_reader_pinned");
+                    Outcome::Done
                 }
-                Outcome::Done
+                Ok(Err(e)) => Outcome::Failed { at_commit: false, errno: e.raw() },
+                Err(_) => Outcome::GaveUp,
             }
+        })
+    }
 
-            Op::ShredCell { .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].is_ephemeral() || self.model.live_cell_indices().len() <= 1
-                {
-                    return Outcome::Skipped;
-                }
-                let cell_id = self.model.cells[idx].cell;
-                let tenant = self.model.cells[idx].tenant;
-                let h = self.model.cells[idx].owner;
-                self.close_open_guest_for_cell(cell_id).await;
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                match madsim::time::timeout(
-                    STEP_RPC_TIMEOUT,
-                    cli.shred_cell(ShredCellRequest { tenant, cell: cell_id }),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        self.model.cells[idx].deleted = true;
-                        self.model.cells[idx].shredded = true;
-                        // Cryptographic erasure destroys `cell_id`'s KEK, halting any pinned
-                        // version readers of `cell_id` (and rendering extents with `ext.cell ==
-                        // cell_id` unreadable with `EACCES` in forks too).
-                        let mut kept_readers = Vec::with_capacity(self.live_readers.len());
-                        for lr in self.live_readers.drain(..) {
-                            let affected = lr.meta.cell_id == cell_id
-                                || lr.meta.expected_durable.keys().any(|e| e.cell == cell_id)
-                                || lr.meta.expected_unsure.keys().any(|e| e.cell == cell_id);
-                            if affected {
-                                let node =
-                                    Cluster::node_handle(self.cluster.host_node(lr.meta.host));
-                                let g = lr.guest;
-                                let _ = node.spawn(async move { g.close() }).await;
-                            } else {
-                                kept_readers.push(lr);
-                            }
+    fn op_verify_close_version_reader(&mut self, reader_idx: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            if self.live_readers.is_empty() {
+                return Outcome::Skipped;
+            }
+            let ri = usize::from(reader_idx) % self.live_readers.len();
+            let lr = self.live_readers.remove(ri);
+            self.model.readers.retain(|r| {
+                !(r.cell_id == lr.meta.cell_id
+                    && r.version_id == lr.meta.version_id
+                    && r.host == lr.meta.host)
+            });
+            if self.is_host_down(lr.meta.host) {
+                return Outcome::Skipped;
+            }
+            let fault_free = self.bucket_fault_level == BucketFaultLevel::Healthy
+                && !self.net_partitioned
+                && !self.disk_faults_on;
+            verify_live_reader(&self.cluster, lr, fault_free).await;
+            self.observer().milestone("version_reader_verified");
+            Outcome::Done
+        })
+    }
+
+    fn op_read_only_open_verify(
+        &mut self,
+        target_cell: Option<usize>,
+        on_host: u8,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let kind = self.model.cells[idx].kind;
+            if kind == SimCellKind::Memory {
+                return Outcome::Skipped;
+            }
+            let Some(ver) =
+                self.model.cells[idx].versions.iter().rev().find(|v| !v.dropped).cloned()
+            else {
+                return Outcome::Skipped;
+            };
+            let h = self.pick_host(on_host);
+            let tenant = self.model.cells[idx].tenant;
+            let cell_id = self.model.cells[idx].cell;
+            let Ok(g) = self.connect_guest_for(h, tenant).await else {
+                return Outcome::Skipped;
+            };
+            let node = Cluster::node_handle(self.cluster.host_node(h));
+            let cid = CellId { tenant, id: cell_id };
+            let opened = node
+                .spawn(async move {
+                    let r = match kind {
+                        SimCellKind::Sqlite => {
+                            madsim::time::timeout(
+                                STEP_RPC_TIMEOUT,
+                                g.open_sqlite_version(cid, ver.id),
+                            )
+                            .await
                         }
-                        self.live_readers = kept_readers;
-                        self.model.readers.retain(|r| {
-                            r.cell_id != cell_id
-                                && !r.expected_durable.keys().any(|e| e.cell == cell_id)
-                                && !r.expected_unsure.keys().any(|e| e.cell == cell_id)
-                        });
-                        for c in &mut self.model.cells {
-                            c.durable.retain(|e, _| e.cell != cell_id);
-                            c.wal_durable.retain(|e, _| e.cell != cell_id);
-                            c.ordered_pending.retain(|e, _| e.cell != cell_id);
-                            c.unsure.retain(|e, _| e.cell != cell_id);
-                            for v in &mut c.versions {
-                                v.durable.retain(|e, _| e.cell != cell_id);
-                                v.unsure.retain(|e, _| e.cell != cell_id);
-                            }
+                        SimCellKind::Disk | SimCellKind::Memory => {
+                            madsim::time::timeout(
+                                STEP_RPC_TIMEOUT,
+                                g.open_disk_version(cid, ver.id),
+                            )
+                            .await
                         }
-                        self.observer().milestone("cell_shredded");
-                        Outcome::Done
+                    };
+                    match r {
+                        Ok(Ok(_)) => Ok(g),
+                        Ok(Err(e)) => {
+                            g.close();
+                            Err(e)
+                        }
+                        Err(_) => {
+                            g.close();
+                            Err(Errno::ETIMEDOUT)
+                        }
                     }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::ForgetTenantKeys { host, tenant } => {
-                let h = self.pick_host(host);
-                let tid = u64::from(tenant % 3);
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                match madsim::time::timeout(
-                    STEP_RPC_TIMEOUT,
-                    cli.forget_tenant_keys(ForgetTenantKeysRequest {
-                        tenant: tid,
-                        why: "sim-forget".to_owned(),
-                    }),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        // Halted open cells and pinned readers of `tid` on `h` cannot serve
-                        // further requests on their existing handles until reopened.
-                        let mut to_close = Vec::new();
-                        for c in &mut self.model.cells {
-                            if !c.deleted && c.owner == h && c.tenant == tid {
-                                c.guest_open = false;
-                                to_close.push(c.cell);
-                            }
-                        }
-                        for cid in to_close {
-                            self.close_open_guest_for_cell(cid).await;
-                        }
-                        let mut kept_readers = Vec::with_capacity(self.live_readers.len());
-                        for lr in self.live_readers.drain(..) {
-                            if lr.meta.host == h && lr.meta.tenant == tid {
-                                let node = Cluster::node_handle(self.cluster.host_node(h));
-                                let g = lr.guest;
-                                let _ = node.spawn(async move { g.close() }).await;
-                            } else {
-                                kept_readers.push(lr);
-                            }
-                        }
-                        self.live_readers = kept_readers;
-                        self.model.readers.retain(|r| !(r.host == h && r.tenant == tid));
-                        Outcome::Done
-                    }
-                    Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::CollectPass { cell_idx: _, one_cell: _, kill_midway } => {
-                self.collector_holder += 1;
-                let holder = self.collector_holder;
-                let bucket = self.cluster.bucket.clone();
-                let col_node = self.cluster.collector_handle();
-                let task = col_node.spawn(async move {
-                    let mut gc = bucket_cell::collector::Collector::new();
-                    let _ = gc.collect(&*bucket, holder).await;
-                });
-                if kill_midway {
-                    madsim::time::sleep(Duration::from_millis(50)).await;
-                    task.abort();
-                    self.observer().milestone("collector_killed_midway");
-                } else {
-                    let _ = madsim::time::timeout(STEP_RPC_TIMEOUT, task).await;
-                    self.observer().milestone("collector_pass");
-                }
-                Outcome::Done
-            }
-
-            Op::RatchetBucket => {
-                if self.model.bucket_ratcheted {
-                    return Outcome::Skipped;
-                }
-                let prev = self.bucket_fault_level;
-                self.cluster.faults.set(bucket_cell::faults::Odds::NONE);
-                let _ = self.cluster.ratchet_live(formats::gates::CURRENT_STORAGE).await;
-                self.cluster.faults.set(prev.odds());
-                self.model.bucket_ratcheted = true;
-                self.observer().milestone("bucket_ratcheted_to_current");
-                Outcome::Done
-            }
-
-            Op::SweepStorage { dry_run, shrink } => {
-                // In virtual MadSim time, a 25 s settle wait exercises live daemons' ~20 s
-                // `GatesPoller` loop while costing milliseconds of wall clock. Under active bucket
-                // faults, sweep may return a transient error without corrupting live cells.
-                let settle_wait =
-                    if !dry_run && shrink { Duration::from_secs(25) } else { Duration::ZERO };
-                let timeout =
-                    if settle_wait.is_zero() { STEP_RPC_TIMEOUT } else { Duration::from_secs(90) };
-                match madsim::time::timeout(
-                    timeout,
-                    self.cluster.sweep_storage_live(dry_run, shrink, settle_wait),
-                )
-                .await
-                {
-                    Ok(Ok(report)) => {
-                        assert!(
-                            report.unknown_keys.is_empty(),
-                            "SweepStorage observed unexpected unknown bucket keys: {:?}",
-                            report.unknown_keys
-                        );
-                        if dry_run {
-                            self.observer().milestone("sweep_storage_dry_run");
-                        } else {
-                            self.model.bucket_ratcheted = true;
-                            self.observer().milestone("sweep_storage_live");
-                            if report.storage_versions_shrunk {
-                                self.observer().milestone("sweep_storage_shrunk");
-                            }
-                        }
-                        Outcome::Done
-                    }
-                    Ok(Err(_)) | Err(_) => Outcome::GaveUp,
-                }
-            }
-
-            Op::CheckReopenEquivalence { host } => {
-                let h = self.pick_host(host);
-                if self.is_host_down(h) || self.bucket_fault_level != BucketFaultLevel::Healthy {
-                    return Outcome::Skipped;
-                }
-                let Some(daemon) = self.cluster.state.daemon(h).filter(|d| d.serving()) else {
-                    return Outcome::Skipped;
-                };
-                let held = daemon.held();
-                // Verify no cell on this live host failed with a corruption/loss error.
-                for (cid, why) in &held.failed {
-                    assert!(
-                        !is_loss_error(why),
-                        "CheckReopenEquivalence: live host {h} cell {cid} failed with loss: {why}"
-                    );
-                }
-                self.observer().milestone("reopen_equivalence_checked");
-                Outcome::Done
-            }
-
-            Op::CrashHost { host, lose_disk, restart_now } => {
-                let h = self.pick_host(host);
-                if self.is_host_down(h) {
-                    return Outcome::Skipped;
-                }
-                // Keep at least 1 host alive unless restarting immediately.
-                if !restart_now
-                    && usize::from(self.model.down_host_count()) + 1
-                        >= usize::from(self.host_count())
-                {
-                    return Outcome::Skipped;
-                }
-                let eph_inc = self
-                    .cluster
-                    .state
-                    .daemon(h)
-                    .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
-                    .map_or(0, |e| e.incarnation());
-                self.close_all_guests_on_host(h).await;
-                self.cluster.crash_host(h, lose_disk, restart_now).await;
-                self.model.on_host_crash(h, lose_disk, eph_inc);
-                if lose_disk {
-                    self.observer().milestone("host_crashed_disk_lost");
-                } else {
-                    self.observer().milestone("host_crashed");
-                }
-                if restart_now {
-                    self.model.on_host_restart(h, !lose_disk);
-                }
-                Outcome::Done
-            }
-
-            Op::RestartHost { host } => {
-                let h = self.pick_host(host);
-                if !self.is_host_down(h) {
-                    return Outcome::Skipped;
-                }
-                self.cluster.restart_host(h).await;
-                self.model.on_host_restart(h, !self.model.host_disk_lost[usize::from(h - 1)]);
-                Outcome::Done
-            }
-
-            Op::PauseHost { host, millis } => {
-                let h = self.pick_host(host);
-                if self.is_host_down(h) {
-                    return Outcome::Skipped;
-                }
-                let node = self.cluster.host_node(h);
-                madsim::runtime::Handle::current().pause(node);
-                madsim::time::sleep(Duration::from_millis(u64::from(millis.clamp(25, 400)))).await;
-                madsim::runtime::Handle::current().resume(node);
-                Outcome::Done
-            }
-
-            Op::StaleManagerAsk { host, ask, pause, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].is_ephemeral() {
-                    return Outcome::Skipped;
-                }
-                let h = self.pick_host(host);
-                if h == self.model.cells[idx].owner || self.is_host_down(h) {
-                    return Outcome::Skipped;
-                }
-                let Ok(mut cli) = self.connect_on_manager(h).await else {
-                    return Outcome::GaveUp;
-                };
-                let tenant = self.model.cells[idx].tenant;
-                let cell_id = self.model.cells[idx].cell;
-                if pause {
-                    let node = self.cluster.host_node(h);
-                    madsim::runtime::Handle::current().pause(node);
-                    madsim::time::sleep(Duration::from_millis(50)).await;
-                    madsim::runtime::Handle::current().resume(node);
-                }
-                match ask {
-                    StaleAsk::Sync => {
-                        let _ = madsim::time::timeout(
-                            Duration::from_secs(2),
-                            cli.sync_cell(SyncCellRequest { tenant, cell: cell_id }),
-                        )
+                })
+                .await;
+            match opened {
+                Ok(Ok(g)) => {
+                    let fault_free = self.bucket_fault_level == BucketFaultLevel::Healthy
+                        && !self.net_partitioned
+                        && !self.disk_faults_on;
+                    let meta = PinnedReader {
+                        tenant,
+                        cell_id,
+                        version_id: ver.id,
+                        host: h,
+                        expected_durable: ver.durable,
+                        expected_unsure: ver.unsure,
+                    };
+                    verify_live_reader(&self.cluster, LiveReader { meta, guest: g }, fault_free)
                         .await;
-                    }
-                    StaleAsk::Delete => {
-                        // Only send stale delete against an older token / non-owning host via DropCell.
-                        let _ = madsim::time::timeout(
-                            Duration::from_secs(2),
-                            cli.drop_cell(DropCellRequest { tenant, cell: cell_id }),
-                        )
-                        .await;
-                    }
-                    StaleAsk::TakeBackOldToken => {
-                        let Some(&stale_tok) = self.model.cells[idx].stale_tokens.first() else {
-                            return Outcome::Skipped;
-                        };
-                        let req = take_cell_req(TakeSpec {
-                            tenant,
-                            cell: cell_id,
-                            capacity: self.model.cells[idx].capacity,
-                            kind: self.model.cells[idx].kind,
-                            fsync: self.model.cells[idx].fsync,
-                            token: stale_tok,
-                            force_drop_wal: false,
-                        });
-                        match madsim::time::timeout(Duration::from_secs(3), cli.create_cell(req))
+                    Outcome::Done
+                }
+                Ok(Err(e)) => Outcome::Failed { at_commit: false, errno: e.raw() },
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_guest_open(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].needs_reopen {
+                return Outcome::Skipped;
+            }
+            let cell_id = self.model.cells[idx].cell;
+            if self.open_guests.contains_key(&cell_id) {
+                return Outcome::Skipped;
+            }
+            let h = self.model.cells[idx].owner;
+            match self.open_guest_on_cell(idx).await {
+                Ok(g) => {
+                    self.open_guests.insert(cell_id, OpenGuest { host: h, guest: g });
+                    self.model.cells[idx].guest_open = true;
+                    Outcome::Done
+                }
+                Err(e) => Outcome::Failed { at_commit: false, errno: e.raw() },
+            }
+        })
+    }
+
+    fn op_guest_close(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let cell_id = self.model.cells[idx].cell;
+            if !self.open_guests.contains_key(&cell_id) {
+                return Outcome::Skipped;
+            }
+            self.close_open_guest_for_cell(cell_id).await;
+            Outcome::Done
+        })
+    }
+
+    fn op_guest_write_commit(
+        &mut self,
+        target_cell: Option<usize>,
+        commit: SimCommit,
+        size: super::ops::WriteSize,
+        burst_len: u8,
+        salt: u8,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].needs_reopen {
+                return Outcome::Skipped;
+            }
+            let cell_id = self.model.cells[idx].cell;
+            let owner = self.model.cells[idx].owner;
+            if self.is_host_down(owner) {
+                return Outcome::Skipped;
+            }
+            let had_open = self.open_guests.contains_key(&cell_id);
+            let g = if let Some(og) = self.open_guests.remove(&cell_id) {
+                og.guest
+            } else {
+                match self.open_guest_on_cell(idx).await {
+                    Ok(g) => g,
+                    Err(e) => return Outcome::Failed { at_commit: false, errno: e.raw() },
+                }
+            };
+
+            let is_wal = self.model.cells[idx].is_wal();
+            let is_eph = self.model.cells[idx].is_ephemeral();
+            // Ephemeral cells don't upload to bucket — always use Commit::Ordered.
+            let eff_commit = if is_eph { SimCommit::Ordered } else { commit };
+            // Bound 4 MiB LargeExtent volume per schedule so repeated mutations cannot fill
+            // the in-memory ObjectStore + MemDir past the 512 MiB per-input fuzz heap cap.
+            let is_large = size == super::ops::WriteSize::LargeExtent;
+            if is_large && self.large_extents_written >= MAX_LARGE_EXTENTS_PER_SCHEDULE {
+                return Outcome::Skipped;
+            }
+            let count = if is_large { 1 } else { burst_len.clamp(1, 4) };
+            if is_large {
+                self.large_extents_written = self.large_extents_written.saturating_add(1);
+            }
+            let byte_len = size.byte_len();
+            let node = Cluster::node_handle(self.cluster.host_node(owner));
+            let run_res = node
+                .spawn(async move {
+                    let mut written: Vec<(ExtentId, BlockSpec)> = Vec::new();
+                    for i in 0..count {
+                        let seq = match madsim::time::timeout(STEP_RPC_TIMEOUT, g.next_sequence())
                             .await
                         {
-                            Ok(Ok(_)) => {
-                                // Fencing token must NEVER allow an older token to steal a cell
-                                // whose newer token already took its head!
-                                if self.model.cells[idx].head_durable {
-                                    panic!(
-                                        "stale token {stale_tok} stole durable cell {cell_id} from token {}",
-                                        self.model.cells[idx].token
-                                    );
-                                }
-                            }
-                            Ok(Err(st)) => {
-                                self.observer().milestone("stale_token_fenced");
-                                return Outcome::refused(&st);
-                            }
-                            Err(_) => return Outcome::GaveUp,
+                            Ok(Ok(s)) => s,
+                            Ok(Err(e)) => return (g, written, Err((false, e))),
+                            Err(_) => return (g, written, Err((false, Errno::ETIMEDOUT))),
+                        };
+                        let ext = ExtentId { cell: cell_id, sequence: seq };
+                        let spec = BlockSpec {
+                            cell: cell_id,
+                            sequence: seq,
+                            len: byte_len,
+                            salt: salt.wrapping_add(i),
+                        };
+                        let payload = spec.bytes();
+                        match madsim::time::timeout(STEP_RPC_TIMEOUT, g.write(ext, 0, &payload))
+                            .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => return (g, written, Err((false, e))),
+                            Err(_) => return (g, written, Err((false, Errno::ETIMEDOUT))),
+                        }
+                        written.push((ext, spec));
+                        // Commit each burst item when burst > 1 so WAL/local pipeline queues multiple commits.
+                        let is_last = i + 1 == count;
+                        let barrier =
+                            if is_last { eff_commit.to_commit() } else { cladefs::Commit::Ordered };
+                        match madsim::time::timeout(STEP_RPC_TIMEOUT, g.commit(barrier)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => return (g, written, Err((true, e))),
+                            Err(_) => return (g, written, Err((true, Errno::ETIMEDOUT))),
                         }
                     }
-                }
-                Outcome::Done
-            }
+                    (g, written, Ok(()))
+                })
+                .await;
 
-            Op::RivalTake { rival_host, .. } => {
-                let Some(idx) = target_cell else { return Outcome::Skipped };
-                if self.model.cells[idx].is_ephemeral() {
-                    return Outcome::Skipped;
+            match run_res {
+                Ok((g, written, Ok(()))) => {
+                    if had_open {
+                        self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
+                    } else {
+                        let _ = node.spawn(async move { g.close() }).await;
+                    }
+                    let c = &mut self.model.cells[idx];
+                    for (ext, spec) in written {
+                        if ext.sequence >= c.next_seq {
+                            c.next_seq = ext.sequence + 1;
+                        }
+                        match (eff_commit, is_wal) {
+                            (SimCommit::Uploaded, _) => {
+                                c.freed.remove(&ext);
+                                c.unsure.remove(&ext);
+                                c.durable.insert(ext, spec);
+                            }
+                            (SimCommit::Ordered, true) => {
+                                c.wal_freed.remove(&ext);
+                                c.unsure.remove(&ext);
+                                c.wal_durable.insert(ext, spec);
+                            }
+                            (SimCommit::Ordered, false) => {
+                                c.ordered_freed.remove(&ext);
+                                c.unsure.remove(&ext);
+                                c.ordered_pending.insert(ext, spec);
+                            }
+                        }
+                    }
+                    if eff_commit == SimCommit::Uploaded {
+                        c.promote_all_to_cold();
+                    }
+                    if is_wal {
+                        self.inspect_wal_peer(idx).await;
+                        if byte_len >= 96 * 1024 {
+                            self.observer().milestone("wal_multipart_commit");
+                        }
+                    }
+                    Outcome::Committed { uploaded: eff_commit == SimCommit::Uploaded, wal: is_wal }
                 }
-                let owner = self.model.cells[idx].owner;
-                let rival = self.pick_other_host(owner, rival_host);
-                if self.is_host_down(rival) {
-                    return Outcome::Skipped;
+                Ok((g, written, Err((at_commit, errno)))) => {
+                    if had_open {
+                        self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
+                    } else {
+                        let _ = node.spawn(async move { g.close() }).await;
+                    }
+                    // Any extent whose commit may have landed before the error goes into `unsure`.
+                    let c = &mut self.model.cells[idx];
+                    for (ext, spec) in written {
+                        c.unsure.insert(ext, spec);
+                    }
+                    Outcome::Failed { at_commit, errno: errno.raw() }
                 }
-                let Ok(mut cli) = self.connect_on_manager(rival).await else {
-                    return Outcome::GaveUp;
-                };
-                let new_tok = self.model.alloc_token();
-                let req = take_cell_req(TakeSpec {
+                Err(_) => {
+                    self.model.cells[idx].guest_open = false;
+                    Outcome::GaveUp
+                }
+            }
+        })
+    }
+
+    fn op_guest_free_commit(
+        &mut self,
+        target_cell: Option<usize>,
+        commit: SimCommit,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].needs_reopen {
+                return Outcome::Skipped;
+            }
+            let cell_id = self.model.cells[idx].cell;
+            let owner = self.model.cells[idx].owner;
+            if self.is_host_down(owner) {
+                return Outcome::Skipped;
+            }
+            let victim = self.model.cells[idx]
+                .durable
+                .keys()
+                .chain(self.model.cells[idx].wal_durable.keys())
+                .chain(self.model.cells[idx].ordered_pending.keys())
+                .find(|e| e.cell == cell_id)
+                .copied();
+            let Some(ext) = victim else { return Outcome::Skipped };
+
+            let had_open = self.open_guests.contains_key(&cell_id);
+            let g = if let Some(og) = self.open_guests.remove(&cell_id) {
+                og.guest
+            } else {
+                match self.open_guest_on_cell(idx).await {
+                    Ok(g) => g,
+                    Err(e) => return Outcome::Failed { at_commit: false, errno: e.raw() },
+                }
+            };
+            let is_wal = self.model.cells[idx].is_wal();
+            let is_eph = self.model.cells[idx].is_ephemeral();
+            let eff_commit = if is_eph { SimCommit::Ordered } else { commit };
+            let node = Cluster::node_handle(self.cluster.host_node(owner));
+            let run_res = node
+                .spawn(async move {
+                    match madsim::time::timeout(STEP_RPC_TIMEOUT, g.free(ext)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return (g, Err((false, e))),
+                        Err(_) => return (g, Err((false, Errno::ETIMEDOUT))),
+                    }
+                    match madsim::time::timeout(STEP_RPC_TIMEOUT, g.commit(eff_commit.to_commit()))
+                        .await
+                    {
+                        Ok(Ok(())) => (g, Ok(())),
+                        Ok(Err(e)) => (g, Err((true, e))),
+                        Err(_) => (g, Err((true, Errno::ETIMEDOUT))),
+                    }
+                })
+                .await;
+            match run_res {
+                Ok((g, Ok(()))) => {
+                    if had_open {
+                        self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
+                    } else {
+                        let _ = node.spawn(async move { g.close() }).await;
+                    }
+                    let c = &mut self.model.cells[idx];
+                    match (eff_commit, is_wal) {
+                        (SimCommit::Uploaded, _) => {
+                            c.durable.remove(&ext);
+                            c.wal_durable.remove(&ext);
+                            c.ordered_pending.remove(&ext);
+                            c.unsure.remove(&ext);
+                            c.freed.insert(ext);
+                            c.promote_all_to_cold();
+                        }
+                        (SimCommit::Ordered, true) => {
+                            c.wal_durable.remove(&ext);
+                            c.wal_freed.insert(ext);
+                        }
+                        (SimCommit::Ordered, false) => {
+                            c.ordered_pending.remove(&ext);
+                            c.ordered_freed.insert(ext);
+                        }
+                    }
+                    Outcome::Committed { uploaded: eff_commit == SimCommit::Uploaded, wal: is_wal }
+                }
+                Ok((g, Err((at_commit, errno)))) => {
+                    if had_open {
+                        self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
+                    } else {
+                        let _ = node.spawn(async move { g.close() }).await;
+                    }
+                    let c = &mut self.model.cells[idx];
+                    if let Some(prev) = c
+                        .durable
+                        .remove(&ext)
+                        .or_else(|| c.wal_durable.remove(&ext))
+                        .or_else(|| c.ordered_pending.remove(&ext))
+                    {
+                        c.unsure.insert(ext, prev);
+                    }
+                    Outcome::Failed { at_commit, errno: errno.raw() }
+                }
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_guest_read_verify(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].needs_reopen {
+                return Outcome::Skipped;
+            }
+            let cell_id = self.model.cells[idx].cell;
+            let owner = self.model.cells[idx].owner;
+            if self.is_host_down(owner) {
+                return Outcome::Skipped;
+            }
+            let had_open = self.open_guests.contains_key(&cell_id);
+            let g = if let Some(og) = self.open_guests.remove(&cell_id) {
+                og.guest
+            } else {
+                match self.open_guest_on_cell(idx).await {
+                    Ok(g) => g,
+                    Err(e) => return Outcome::Failed { at_commit: false, errno: e.raw() },
+                }
+            };
+            let fault_free = self.bucket_fault_level == BucketFaultLevel::Healthy
+                && !self.net_partitioned
+                && !self.disk_faults_on;
+            let expected = self.model.cells[idx].must_read_extents(true);
+            let freed = self.model.cells[idx].must_be_freed(true);
+            let unsure = self.model.cells[idx].unsure.clone();
+            let node = Cluster::node_handle(self.cluster.host_node(owner));
+            let (g, settled_present, settled_absent) =
+                verify_extents_on_guest(&node, g, cell_id, expected, freed, unsure, fault_free)
+                    .await;
+            if fault_free && self.model.cells[idx].head_durable {
+                // Observing an `unsure` extent on the live owner proves it is currently
+                // present/absent on that host, NOT that it has already been uploaded to the
+                // cold bucket. Settle into `ordered_pending`/`ordered_freed` so subsequent
+                // reads on this host still check it, while a disk-losing crash before upload
+                // properly demotes it back to `unsure`.
+                let c = &mut self.model.cells[idx];
+                for (ext, spec) in settled_present {
+                    c.unsure.remove(&ext);
+                    c.ordered_freed.remove(&ext);
+                    c.ordered_pending.insert(ext, spec);
+                }
+                for ext in settled_absent {
+                    c.unsure.remove(&ext);
+                    c.ordered_pending.remove(&ext);
+                    c.ordered_freed.insert(ext);
+                }
+            }
+            if had_open {
+                self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
+            } else {
+                let _ = node.spawn(async move { g.close() }).await;
+            }
+            Outcome::Done
+        })
+    }
+
+    fn op_migrate_ephemeral(
+        &mut self,
+        target_cell: Option<usize>,
+        target_host: u8,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if !self.schedule.config.peers || !self.model.cells[idx].is_ephemeral() {
+                return Outcome::Skipped;
+            }
+            let src = self.model.cells[idx].owner;
+            let dst = self.pick_other_host(src, target_host);
+            if self.is_host_down(src) || self.is_host_down(dst) {
+                return Outcome::Skipped;
+            }
+            let Ok(mut cli) = self.connect_on_manager(src).await else {
+                return Outcome::GaveUp;
+            };
+            let req = MigrateEphemeralCellRequest {
+                peer: peer(dst).to_string(),
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.migrate_ephemeral_cell(req)).await {
+                Ok(Ok(_)) => {
+                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
+                        eph.migrating_to = Some(dst);
+                    }
+                    self.observer().milestone("ephemeral_migration_started");
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_hand_over_ephemeral(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let Some(dst) = self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to)
+            else {
+                return Outcome::Skipped;
+            };
+            let src = self.model.cells[idx].owner;
+            let cell_id = self.model.cells[idx].cell;
+            let tenant = self.model.cells[idx].tenant;
+            self.close_open_guest_for_cell(cell_id).await;
+            let Ok(mut cli) = self.connect_on_manager(src).await else {
+                return Outcome::GaveUp;
+            };
+            let req = HandOverEphemeralCellRequest { tenant, cell: cell_id };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.hand_over_ephemeral_cell(req)).await {
+                Ok(Ok(_)) => {
+                    // Also exercise WaitEphemeralHandOver on the destination daemon!
+                    if let Ok(mut dst_cli) = self.connect_on_manager(dst).await {
+                        let _ = madsim::time::timeout(
+                            STEP_RPC_TIMEOUT,
+                            dst_cli.wait_ephemeral_hand_over(WaitEphemeralHandOverRequest {
+                                tenant,
+                                cell: cell_id,
+                                migration: 0,
+                            }),
+                        )
+                        .await;
+                    }
+                    let new_inc = self
+                        .cluster
+                        .state
+                        .daemon(dst)
+                        .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
+                        .map_or(0, |e| e.incarnation());
+                    let c = &mut self.model.cells[idx];
+                    c.owner = dst;
+                    c.moves = c.moves.saturating_add(1);
+                    if let Some(eph) = c.ephemeral.as_mut() {
+                        eph.migrating_to = None;
+                        eph.owner_incarnation = new_inc;
+                    }
+                    self.observer().milestone("ephemeral_handed_over");
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_abort_ephemeral_migration(
+        &mut self,
+        target_cell: Option<usize>,
+        try_handover_first: bool,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to).is_none() {
+                return Outcome::Skipped;
+            }
+            let src = self.model.cells[idx].owner;
+            let cell_id = self.model.cells[idx].cell;
+            let tenant = self.model.cells[idx].tenant;
+            let Ok(mut cli) = self.connect_on_manager(src).await else {
+                return Outcome::GaveUp;
+            };
+            if try_handover_first {
+                let _ = madsim::time::timeout(
+                    Duration::from_secs(2),
+                    cli.hand_over_ephemeral_cell(HandOverEphemeralCellRequest {
+                        tenant,
+                        cell: cell_id,
+                    }),
+                )
+                .await;
+            }
+            let req = AbortEphemeralMigrationRequest { tenant, cell: cell_id };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.abort_ephemeral_migration(req)).await
+            {
+                Ok(Ok(_)) => {
+                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
+                        eph.migrating_to = None;
+                    }
+                    self.observer().milestone("ephemeral_migration_aborted");
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_prepare_ephemeral_promotion(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if !self.model.cells[idx].is_ephemeral() {
+                return Outcome::Skipped;
+            }
+            let h = self.model.cells[idx].owner;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let token = self.model.alloc_token();
+            let req = PrepareEphemeralPromotionRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+                token,
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.prepare_ephemeral_promotion(req))
+                .await
+            {
+                Ok(Ok(_)) => {
+                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
+                        eph.promotion_prepared = true;
+                    }
+                    self.model.cells[idx].token = token;
+                    self.observer().milestone("ephemeral_promotion_prepared");
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_promote_ephemeral(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if !self.model.cells[idx].is_ephemeral() {
+                return Outcome::Skipped;
+            }
+            let h = self.model.cells[idx].owner;
+            let cell_id = self.model.cells[idx].cell;
+            let tenant = self.model.cells[idx].tenant;
+            self.close_open_guest_for_cell(cell_id).await;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let token = self.model.alloc_token();
+            let req = PromoteEphemeralCellRequest { tenant, cell: cell_id, token };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.promote_ephemeral_cell(req)).await {
+                Ok(Ok(_)) => {
+                    let c = &mut self.model.cells[idx];
+                    c.ephemeral = None;
+                    c.token = token;
+                    c.promote_all_to_cold();
+                    self.observer().milestone("ephemeral_promoted");
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_abort_ephemeral_promotion(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if !self.model.cells[idx].ephemeral.as_ref().is_some_and(|e| e.promotion_prepared) {
+                return Outcome::Skipped;
+            }
+            let h = self.model.cells[idx].owner;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let req = AbortEphemeralPromotionRequest {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.abort_ephemeral_promotion(req)).await
+            {
+                Ok(Ok(_)) => {
+                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
+                        eph.promotion_prepared = false;
+                    }
+                    self.observer().milestone("ephemeral_promotion_aborted");
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_decommission_host(&mut self, inc_idx: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            let incs: Vec<u64> = self.cluster.lost_ephemeral_incarnations.iter().copied().collect();
+            if incs.is_empty() {
+                return Outcome::Skipped;
+            }
+            let Some(h) = self.pick_live_host(inc_idx) else {
+                return Outcome::Skipped;
+            };
+            let inc = incs[usize::from(inc_idx) % incs.len()];
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            match madsim::time::timeout(
+                STEP_RPC_TIMEOUT,
+                cli.decommission_host(DecommissionHostRequest { incarnation: inc, most: 0 }),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    self.observer().milestone("host_decommissioned");
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_handover_cell(
+        &mut self,
+        target_cell: Option<usize>,
+        target_host: u8,
+        action: HandoverAction,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if !self.schedule.config.peers
+                || self.model.cells[idx].is_ephemeral()
+                || self.model.cells[idx].needs_reopen
+            {
+                return Outcome::Skipped;
+            }
+            let src = self.model.cells[idx].owner;
+            let dst = self.pick_other_host(src, target_host);
+            if self.is_host_down(src) || self.is_host_down(dst) {
+                return Outcome::Skipped;
+            }
+            self.exec_handover_cell(idx, src, dst, action).await
+        })
+    }
+
+    fn op_drain_host(&mut self, host: u8, restart_after: bool) -> OpFuture<'_> {
+        Box::pin(async move {
+            let h = self.pick_host(host);
+            if self.is_host_down(h) {
+                return Outcome::Skipped;
+            }
+            // Check if any live Peer WAL cell has `h` as its attached backup.
+            let draining_backup = self
+                .model
+                .cells
+                .iter()
+                .any(|c| !c.deleted && c.is_wal() && c.wal.attached_backup == Some(h));
+            if draining_backup {
+                for c in &mut self.model.cells {
+                    if !c.deleted && c.is_wal() && c.wal.attached_backup == Some(h) {
+                        c.wal.phase = WalPhase::BackupDraining;
+                    }
+                }
+                self.observer().note_wal_phase(WalPhase::BackupDraining);
+                self.observer().milestone("wal_backup_draining");
+            }
+            self.close_all_guests_on_host(h).await;
+            let res = self.cluster.drain_host(h, Duration::from_secs(6)).await;
+            self.cluster.crash_host(h, false, restart_after).await;
+            let inc = 0;
+            self.model.on_host_crash(h, false, inc);
+            if restart_after {
+                self.model.on_host_restart(h, true);
+                // Wait briefly for restarted host to come back.
+                let _ = self.connect_on_manager(h).await;
+            }
+            match res {
+                Ok(()) => {
+                    if draining_backup {
+                        self.observer().milestone("wal_backup_drained_cleanly");
+                    }
+                    Outcome::Done
+                }
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_declare_wal_lost(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            // `declare-wal-lost` is a permanent break-glass operator command valid ONLY after
+            // the backup incarnation holding the cell's WAL has actually crashed/died (calling
+            // it on a live backup incarnation authorizes silently dropping future commits!).
+            let backup_dead = self.model.cells[idx].wal.wal_held_expected
+                || matches!(
+                    self.model.cells[idx].wal.phase,
+                    WalPhase::BackupFailed | WalPhase::DoubleLossHeld
+                )
+                || self.model.cells[idx]
+                    .wal
+                    .attached_backup
+                    .is_some_and(|bh| self.is_host_down(bh));
+            if !backup_dead {
+                return Outcome::Skipped;
+            }
+            let Some(inc) = self.model.cells[idx].wal.attached_incarnation else {
+                // Fallback: inspect bucket head directly in case WAL attached asynchronously.
+                let cid = bucket_cell::layout::CellId {
                     tenant: self.model.cells[idx].tenant,
-                    cell: self.model.cells[idx].cell,
-                    capacity: self.model.cells[idx].capacity,
-                    kind: self.model.cells[idx].kind,
-                    fsync: self.model.cells[idx].fsync,
-                    token: new_tok,
-                    force_drop_wal: false,
-                });
-                match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.create_cell(req)).await {
+                    id: self.model.cells[idx].cell,
+                };
+                if let Some(head) = self.bucket_head_get(cid).await
+                    && let Some(wp) = head.wal_peer
+                {
+                    self.model.cells[idx].wal.attached_incarnation = Some(wp.incarnation);
+                }
+                let Some(inc) = self.model.cells[idx].wal.attached_incarnation else {
+                    return Outcome::Skipped;
+                };
+                return self.do_declare_wal_lost(idx, inc).await;
+            };
+            self.do_declare_wal_lost(idx, inc).await
+        })
+    }
+
+    fn op_set_peers(&mut self, host: u8, peer_mask: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            if !self.schedule.config.peers {
+                return Outcome::Skipped;
+            }
+            let h = self.pick_host(host);
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let n = self.host_count();
+            let mut addrs = Vec::new();
+            let mut scoped = Vec::new();
+            for other in 1..=n {
+                if (peer_mask & (1 << (other - 1))) != 0 || other == h {
+                    addrs.push(peer(other).to_string());
+                    scoped.push((peer(other).to_string(), self.zone_for(other)));
+                }
+            }
+            let res = if self.schedule.config.scoped_site {
+                madsim::time::timeout(
+                    STEP_RPC_TIMEOUT,
+                    cli.set_scoped_peers(set_scoped_peers_req("site-a", scoped)),
+                )
+                .await
+            } else {
+                madsim::time::timeout(STEP_RPC_TIMEOUT, cli.set_peers(set_peers_req(addrs))).await
+            };
+            match res {
+                Ok(Ok(_)) => Outcome::Done,
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_disk_governance(&mut self, host: u8, action: DiskGovAction) -> OpFuture<'_> {
+        Box::pin(async move {
+            let h = self.pick_host(host);
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let Ok(Ok(disks)) =
+                madsim::time::timeout(STEP_RPC_TIMEOUT, cli.list_disks(ListDisksRequest {})).await
+            else {
+                return Outcome::GaveUp;
+            };
+            let disks = disks.into_inner().disks;
+            if disks.is_empty() || action == DiskGovAction::ListOnly {
+                return Outcome::Done;
+            }
+            // Mutate the last RW disk if multiple disks exist, otherwise disk 0.
+            let target_id = disks.last().unwrap().id.clone();
+            let req = match action {
+                DiskGovAction::ListOnly => unreachable!(),
+                DiskGovAction::SetDrain if disks.len() > 1 => set_disk_governance_req(
+                    target_id,
+                    None,
+                    false,
+                    Some(DiskPlacementMode::DiskPlacementDrain),
+                ),
+                DiskGovAction::SetDrain | DiskGovAction::SetReadWrite => set_disk_governance_req(
+                    target_id,
+                    None,
+                    false,
+                    Some(DiskPlacementMode::DiskPlacementReadWrite),
+                ),
+                DiskGovAction::CapAndClear => set_disk_governance_req(target_id, None, true, None),
+            };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.set_disk_governance(req)).await {
+                Ok(Ok(_)) => Outcome::Done,
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
+            }
+        })
+    }
+
+    fn op_governor_pressure(&mut self, host: u8, action: PressureAction) -> OpFuture<'_> {
+        Box::pin(async move {
+            let h = self.pick_host(host);
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            match action {
+                PressureAction::TightMemory { mib } => {
+                    let bytes = u64::from(mib.max(8)) << 20;
+                    match madsim::time::timeout(
+                        STEP_RPC_TIMEOUT,
+                        cli.set_memory_limit(SetMemoryLimitRequest {
+                            tenant: None,
+                            bytes: Some(bytes),
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => Outcome::Done,
+                        Ok(Err(st)) => Outcome::refused(&st),
+                        Err(_) => Outcome::GaveUp,
+                    }
+                }
+                PressureAction::ShrinkMemory => {
+                    match madsim::time::timeout(
+                        STEP_RPC_TIMEOUT,
+                        cli.shrink_memory(ShrinkMemoryRequest {
+                            tenant: None,
+                            target_bytes: 4 << 20,
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => Outcome::Done,
+                        Ok(Err(st)) => Outcome::refused(&st),
+                        Err(_) => Outcome::GaveUp,
+                    }
+                }
+                PressureAction::TightDisk { mib } => {
+                    let bytes = u64::from(mib.max(16)) << 20;
+                    match madsim::time::timeout(
+                        STEP_RPC_TIMEOUT,
+                        cli.set_disk_limit(SetDiskLimitRequest {
+                            tenant: None,
+                            bytes: Some(bytes),
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => Outcome::Done,
+                        Ok(Err(st)) => Outcome::refused(&st),
+                        Err(_) => Outcome::GaveUp,
+                    }
+                }
+                PressureAction::WeightsAndInFlight => {
+                    let _ = madsim::time::timeout(
+                        STEP_RPC_TIMEOUT,
+                        cli.set_memory_weight(SetMemoryWeightRequest { tenant: 1, weight: 2 }),
+                    )
+                    .await;
+                    let _ = madsim::time::timeout(
+                        STEP_RPC_TIMEOUT,
+                        cli.set_disk_weight(SetDiskWeightRequest { tenant: 1, weight: 2 }),
+                    )
+                    .await;
+                    let _ = madsim::time::timeout(
+                        STEP_RPC_TIMEOUT,
+                        cli.set_tenant_in_flight(SetTenantInFlightRequest {
+                            tenant: None,
+                            bytes: Some(64 << 20),
+                        }),
+                    )
+                    .await;
+                    Outcome::Done
+                }
+                PressureAction::LiftAll => {
+                    let _ = madsim::time::timeout(
+                        STEP_RPC_TIMEOUT,
+                        cli.set_memory_limit(SetMemoryLimitRequest { tenant: None, bytes: None }),
+                    )
+                    .await;
+                    let _ = madsim::time::timeout(
+                        STEP_RPC_TIMEOUT,
+                        cli.set_disk_limit(SetDiskLimitRequest { tenant: None, bytes: None }),
+                    )
+                    .await;
+                    Outcome::Done
+                }
+            }
+        })
+    }
+
+    fn op_tenant_control(&mut self, host: u8, tenant: u8, grant: bool) -> OpFuture<'_> {
+        Box::pin(async move {
+            let h = self.pick_host(host);
+            let tid = u64::from((tenant % 2) + 1);
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            if grant {
+                match madsim::time::timeout(
+                    STEP_RPC_TIMEOUT,
+                    cli.grant(GrantRequest { tenant: tid, uid: None, gid: None }),
+                )
+                .await
+                {
                     Ok(Ok(_)) => {
-                        let old_tok = self.model.cells[idx].token;
-                        let cell_id = self.model.cells[idx].cell;
-                        self.close_open_guest_for_cell(cell_id).await;
-                        let c = &mut self.model.cells[idx];
-                        c.stale_tokens.push(old_tok);
-                        c.demote_ordered_to_unsure();
-                        c.owner = rival;
-                        c.token = new_tok;
-                        c.needs_reopen = false;
-                        c.moves = c.moves.saturating_add(1);
-                        self.observer().milestone("rival_take_succeeded");
+                        self.granted_tenants.insert((h, tid));
                         Outcome::Done
                     }
                     Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => {
-                        self.model.cells[idx].demote_ordered_to_unsure();
-                        Outcome::GaveUp
+                    Err(_) => Outcome::GaveUp,
+                }
+            } else {
+                match madsim::time::timeout(
+                    STEP_RPC_TIMEOUT,
+                    cli.revoke(RevokeRequest { tenant: tid }),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        self.granted_tenants.remove(&(h, tid));
+                        Outcome::Done
                     }
+                    Ok(Err(st)) => Outcome::refused(&st),
+                    Err(_) => Outcome::GaveUp,
                 }
             }
+        })
+    }
 
-            Op::NetworkFault { kind } => {
-                match kind {
-                    NetFaultKind::Heal => {
-                        self.active_cuts.clear();
-                        let nodes = self.cluster.all_reachable_nodes();
-                        self.cluster.cuts.mend_all(&nodes);
-                        self.net_partitioned = false;
-                    }
-                    NetFaultKind::CutHost { host } => {
-                        let h = self.pick_host(host);
-                        self.active_cuts.push(self.cluster.cuts.node(self.cluster.host_node(h)));
-                        self.net_partitioned = true;
-                    }
-                    NetFaultKind::OneWayIn { host } => {
-                        let h = self.pick_host(host);
-                        self.active_cuts.push(self.cluster.cuts.node_in(self.cluster.host_node(h)));
-                        self.net_partitioned = true;
-                    }
-                    NetFaultKind::OneWayOut { host } => {
-                        let h = self.pick_host(host);
-                        self.active_cuts
-                            .push(self.cluster.cuts.node_out(self.cluster.host_node(h)));
-                        self.net_partitioned = true;
-                    }
-                    NetFaultKind::Shifting { host_a, host_b } => {
-                        let a = self.pick_host(host_a);
-                        let b = self.pick_other_host(a, host_b);
-                        self.active_cuts.push(
-                            self.cluster
-                                .cuts
-                                .both_ways(self.cluster.host_node(a), self.cluster.host_node(b)),
-                        );
-                        self.net_partitioned = true;
-                    }
-                    NetFaultKind::Lossy { rate_pct, latency_ms } => {
-                        let sim = madsim::net::NetSim::current();
-                        sim.update_config(|cfg| {
-                            cfg.packet_loss_rate = f64::from(rate_pct.min(15)) / 100.0;
-                            cfg.send_latency = Duration::from_millis(1)
-                                ..Duration::from_millis(u64::from(latency_ms.max(2)));
-                        });
-                    }
-                    NetFaultKind::CutFromGcs { host } => {
-                        if let Some(gcs) = self.cluster.gcs_node {
-                            let h = self.pick_host(host);
-                            self.active_cuts
-                                .push(self.cluster.cuts.both_ways(self.cluster.host_node(h), gcs));
-                            self.net_partitioned = true;
+    fn op_inspect_host(&mut self, host: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            let h = self.pick_host(host);
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let _ =
+                madsim::time::timeout(STEP_RPC_TIMEOUT, cli.list_cells(ListCellsRequest {})).await;
+            let _ =
+                madsim::time::timeout(STEP_RPC_TIMEOUT, cli.get_counters(GetCountersRequest {}))
+                    .await;
+            let _ = madsim::time::timeout(
+                STEP_RPC_TIMEOUT,
+                cli.get_stats(GetStatsRequest {
+                    wait_ms: 200,
+                    leave_out_histograms: true,
+                    leave_out_guests: false,
+                    leave_out_vms: false,
+                }),
+            )
+            .await;
+            let _ = madsim::time::timeout(
+                STEP_RPC_TIMEOUT,
+                cli.get_tenant_disk(GetTenantDiskRequest { tenant: None }),
+            )
+            .await;
+            let _ = madsim::time::timeout(
+                STEP_RPC_TIMEOUT,
+                cli.list_ephemeral_hosts(ListEphemeralHostsRequest {}),
+            )
+            .await;
+            if let Some(c) = self.model.cells.iter().find(|c| !c.deleted && c.owner == h) {
+                let _ = madsim::time::timeout(
+                    STEP_RPC_TIMEOUT,
+                    cli.get_cell_disk_usage(GetCellDiskUsageRequest {
+                        tenant: c.tenant,
+                        cell: c.cell,
+                    }),
+                )
+                .await;
+            }
+            Outcome::Done
+        })
+    }
+
+    fn op_shred_cell(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].is_ephemeral() || self.model.live_cell_indices().len() <= 1 {
+                return Outcome::Skipped;
+            }
+            let cell_id = self.model.cells[idx].cell;
+            let tenant = self.model.cells[idx].tenant;
+            let h = self.model.cells[idx].owner;
+            self.close_open_guest_for_cell(cell_id).await;
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            match madsim::time::timeout(
+                STEP_RPC_TIMEOUT,
+                cli.shred_cell(ShredCellRequest { tenant, cell: cell_id }),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    self.model.cells[idx].deleted = true;
+                    self.model.cells[idx].shredded = true;
+                    // Cryptographic erasure destroys `cell_id`'s KEK, halting any pinned
+                    // version readers of `cell_id` (and rendering extents with `ext.cell ==
+                    // cell_id` unreadable with `EACCES` in forks too).
+                    let mut kept_readers = Vec::with_capacity(self.live_readers.len());
+                    for lr in self.live_readers.drain(..) {
+                        let affected = lr.meta.cell_id == cell_id
+                            || lr.meta.expected_durable.keys().any(|e| e.cell == cell_id)
+                            || lr.meta.expected_unsure.keys().any(|e| e.cell == cell_id);
+                        if affected {
+                            let node = Cluster::node_handle(self.cluster.host_node(lr.meta.host));
+                            let g = lr.guest;
+                            let _ = node.spawn(async move { g.close() }).await;
                         } else {
-                            return Outcome::Skipped;
+                            kept_readers.push(lr);
                         }
                     }
+                    self.live_readers = kept_readers;
+                    self.model.readers.retain(|r| {
+                        r.cell_id != cell_id
+                            && !r.expected_durable.keys().any(|e| e.cell == cell_id)
+                            && !r.expected_unsure.keys().any(|e| e.cell == cell_id)
+                    });
+                    for c in &mut self.model.cells {
+                        c.durable.retain(|e, _| e.cell != cell_id);
+                        c.wal_durable.retain(|e, _| e.cell != cell_id);
+                        c.ordered_pending.retain(|e, _| e.cell != cell_id);
+                        c.unsure.retain(|e, _| e.cell != cell_id);
+                        for v in &mut c.versions {
+                            v.durable.retain(|e, _| e.cell != cell_id);
+                            v.unsure.retain(|e, _| e.cell != cell_id);
+                        }
+                    }
+                    self.observer().milestone("cell_shredded");
+                    Outcome::Done
                 }
-                Outcome::Done
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
             }
+        })
+    }
 
-            Op::BucketFault { level } => {
-                self.bucket_fault_level = level;
-                self.cluster.faults.set(level.odds());
-                if level == BucketFaultLevel::BlackHole {
-                    self.observer().milestone("bucket_blackholed");
+    fn op_forget_tenant_keys(&mut self, host: u8, tenant: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            let h = self.pick_host(host);
+            let tid = u64::from(tenant % 3);
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            match madsim::time::timeout(
+                STEP_RPC_TIMEOUT,
+                cli.forget_tenant_keys(ForgetTenantKeysRequest {
+                    tenant: tid,
+                    why: "sim-forget".to_owned(),
+                }),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    // Halted open cells and pinned readers of `tid` on `h` cannot serve
+                    // further requests on their existing handles until reopened.
+                    let mut to_close = Vec::new();
+                    for c in &mut self.model.cells {
+                        if !c.deleted && c.owner == h && c.tenant == tid {
+                            c.guest_open = false;
+                            to_close.push(c.cell);
+                        }
+                    }
+                    for cid in to_close {
+                        self.close_open_guest_for_cell(cid).await;
+                    }
+                    let mut kept_readers = Vec::with_capacity(self.live_readers.len());
+                    for lr in self.live_readers.drain(..) {
+                        if lr.meta.host == h && lr.meta.tenant == tid {
+                            let node = Cluster::node_handle(self.cluster.host_node(h));
+                            let g = lr.guest;
+                            let _ = node.spawn(async move { g.close() }).await;
+                        } else {
+                            kept_readers.push(lr);
+                        }
+                    }
+                    self.live_readers = kept_readers;
+                    self.model.readers.retain(|r| !(r.host == h && r.tenant == tid));
+                    Outcome::Done
                 }
-                Outcome::Done
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => Outcome::GaveUp,
             }
+        })
+    }
 
-            Op::DiskFault { io_faults, nvme_latency, crash_cut } => {
-                self.disk_faults_on = io_faults;
-                self.nvme_latency_on = nvme_latency;
-                host_fs::faults::set(if io_faults {
-                    DISK_FAULTS
-                } else {
-                    host_fs::faults::Odds::NONE
-                });
-                host_fs::faults::set_latency(if nvme_latency {
-                    host_fs::faults::Latency::NVME
-                } else {
-                    host_fs::faults::Latency::NONE
-                });
-                if crash_cut {
-                    self.observer().milestone("disk_fault_toggled");
+    fn op_collect_pass(&mut self, kill_midway: bool) -> OpFuture<'_> {
+        Box::pin(async move {
+            self.collector_holder += 1;
+            let holder = self.collector_holder;
+            let bucket = self.cluster.bucket.clone();
+            let col_node = self.cluster.collector_handle();
+            let task = col_node.spawn(async move {
+                let mut gc = bucket_cell::collector::Collector::new();
+                let _ = gc.collect(&*bucket, holder).await;
+            });
+            if kill_midway {
+                madsim::time::sleep(Duration::from_millis(50)).await;
+                task.abort();
+                self.observer().milestone("collector_killed_midway");
+            } else {
+                let _ = madsim::time::timeout(STEP_RPC_TIMEOUT, task).await;
+                self.observer().milestone("collector_pass");
+            }
+            Outcome::Done
+        })
+    }
+
+    fn op_ratchet_bucket(&mut self) -> OpFuture<'_> {
+        Box::pin(async move {
+            if self.model.bucket_ratcheted {
+                return Outcome::Skipped;
+            }
+            let prev = self.bucket_fault_level;
+            self.cluster.faults.set(bucket_cell::faults::Odds::NONE);
+            let _ = self.cluster.ratchet_live(formats::gates::CURRENT_STORAGE).await;
+            self.cluster.faults.set(prev.odds());
+            self.model.bucket_ratcheted = true;
+            self.observer().milestone("bucket_ratcheted_to_current");
+            Outcome::Done
+        })
+    }
+
+    fn op_sweep_storage(&mut self, dry_run: bool, shrink: bool) -> OpFuture<'_> {
+        Box::pin(async move {
+            // In virtual MadSim time, a 25 s settle wait exercises live daemons' ~20 s
+            // `GatesPoller` loop while costing milliseconds of wall clock. Under active bucket
+            // faults, sweep may return a transient error without corrupting live cells.
+            let settle_wait =
+                if !dry_run && shrink { Duration::from_secs(25) } else { Duration::ZERO };
+            let timeout =
+                if settle_wait.is_zero() { STEP_RPC_TIMEOUT } else { Duration::from_secs(90) };
+            match madsim::time::timeout(
+                timeout,
+                self.cluster.sweep_storage_live(dry_run, shrink, settle_wait),
+            )
+            .await
+            {
+                Ok(Ok(report)) => {
+                    assert!(
+                        report.unknown_keys.is_empty(),
+                        "SweepStorage observed unexpected unknown bucket keys: {:?}",
+                        report.unknown_keys
+                    );
+                    if dry_run {
+                        self.observer().milestone("sweep_storage_dry_run");
+                    } else {
+                        self.model.bucket_ratcheted = true;
+                        self.observer().milestone("sweep_storage_live");
+                        if report.storage_versions_shrunk {
+                            self.observer().milestone("sweep_storage_shrunk");
+                        }
+                    }
+                    Outcome::Done
                 }
-                Outcome::Done
+                Ok(Err(_)) | Err(_) => Outcome::GaveUp,
             }
+        })
+    }
 
-            Op::AdvanceTime { millis } => {
-                madsim::time::sleep(Duration::from_millis(u64::from(millis.clamp(10, 4000)))).await;
-                Outcome::Done
+    fn op_check_reopen_equivalence(&mut self, host: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            let h = self.pick_host(host);
+            if self.is_host_down(h) || self.bucket_fault_level != BucketFaultLevel::Healthy {
+                return Outcome::Skipped;
             }
-        }
+            let Some(daemon) = self.cluster.state.daemon(h).filter(|d| d.serving()) else {
+                return Outcome::Skipped;
+            };
+            let held = daemon.held();
+            // Verify no cell on this live host failed with a corruption/loss error.
+            for (cid, why) in &held.failed {
+                assert!(
+                    !is_loss_error(why),
+                    "CheckReopenEquivalence: live host {h} cell {cid} failed with loss: {why}"
+                );
+            }
+            self.observer().milestone("reopen_equivalence_checked");
+            Outcome::Done
+        })
+    }
+
+    fn op_crash_host(&mut self, host: u8, lose_disk: bool, restart_now: bool) -> OpFuture<'_> {
+        Box::pin(async move {
+            let h = self.pick_host(host);
+            if self.is_host_down(h) {
+                return Outcome::Skipped;
+            }
+            // Keep at least 1 host alive unless restarting immediately.
+            if !restart_now
+                && usize::from(self.model.down_host_count()) + 1 >= usize::from(self.host_count())
+            {
+                return Outcome::Skipped;
+            }
+            let eph_inc = self
+                .cluster
+                .state
+                .daemon(h)
+                .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
+                .map_or(0, |e| e.incarnation());
+            self.close_all_guests_on_host(h).await;
+            self.cluster.crash_host(h, lose_disk, restart_now).await;
+            self.model.on_host_crash(h, lose_disk, eph_inc);
+            if lose_disk {
+                self.observer().milestone("host_crashed_disk_lost");
+            } else {
+                self.observer().milestone("host_crashed");
+            }
+            if restart_now {
+                self.model.on_host_restart(h, !lose_disk);
+            }
+            Outcome::Done
+        })
+    }
+
+    fn op_restart_host(&mut self, host: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            let h = self.pick_host(host);
+            if !self.is_host_down(h) {
+                return Outcome::Skipped;
+            }
+            self.cluster.restart_host(h).await;
+            self.model.on_host_restart(h, !self.model.host_disk_lost[usize::from(h - 1)]);
+            Outcome::Done
+        })
+    }
+
+    fn op_pause_host(&mut self, host: u8, millis: u16) -> OpFuture<'_> {
+        Box::pin(async move {
+            let h = self.pick_host(host);
+            if self.is_host_down(h) {
+                return Outcome::Skipped;
+            }
+            let node = self.cluster.host_node(h);
+            madsim::runtime::Handle::current().pause(node);
+            madsim::time::sleep(Duration::from_millis(u64::from(millis.clamp(25, 400)))).await;
+            madsim::runtime::Handle::current().resume(node);
+            Outcome::Done
+        })
+    }
+
+    fn op_stale_manager_ask(
+        &mut self,
+        target_cell: Option<usize>,
+        host: u8,
+        ask: StaleAsk,
+        pause: bool,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].is_ephemeral() {
+                return Outcome::Skipped;
+            }
+            let h = self.pick_host(host);
+            if h == self.model.cells[idx].owner || self.is_host_down(h) {
+                return Outcome::Skipped;
+            }
+            let Ok(mut cli) = self.connect_on_manager(h).await else {
+                return Outcome::GaveUp;
+            };
+            let tenant = self.model.cells[idx].tenant;
+            let cell_id = self.model.cells[idx].cell;
+            if pause {
+                let node = self.cluster.host_node(h);
+                madsim::runtime::Handle::current().pause(node);
+                madsim::time::sleep(Duration::from_millis(50)).await;
+                madsim::runtime::Handle::current().resume(node);
+            }
+            match ask {
+                StaleAsk::Sync => {
+                    let _ = madsim::time::timeout(
+                        Duration::from_secs(2),
+                        cli.sync_cell(SyncCellRequest { tenant, cell: cell_id }),
+                    )
+                    .await;
+                }
+                StaleAsk::Delete => {
+                    // Only send stale delete against an older token / non-owning host via DropCell.
+                    let _ = madsim::time::timeout(
+                        Duration::from_secs(2),
+                        cli.drop_cell(DropCellRequest { tenant, cell: cell_id }),
+                    )
+                    .await;
+                }
+                StaleAsk::TakeBackOldToken => {
+                    let Some(&stale_tok) = self.model.cells[idx].stale_tokens.first() else {
+                        return Outcome::Skipped;
+                    };
+                    let req = take_cell_req(TakeSpec {
+                        tenant,
+                        cell: cell_id,
+                        capacity: self.model.cells[idx].capacity,
+                        kind: self.model.cells[idx].kind,
+                        fsync: self.model.cells[idx].fsync,
+                        token: stale_tok,
+                        force_drop_wal: false,
+                    });
+                    match madsim::time::timeout(Duration::from_secs(3), cli.create_cell(req)).await
+                    {
+                        Ok(Ok(_)) => {
+                            // Fencing token must NEVER allow an older token to steal a cell
+                            // whose newer token already took its head!
+                            if self.model.cells[idx].head_durable {
+                                panic!(
+                                    "stale token {stale_tok} stole durable cell {cell_id} from token {}",
+                                    self.model.cells[idx].token
+                                );
+                            }
+                        }
+                        Ok(Err(st)) => {
+                            self.observer().milestone("stale_token_fenced");
+                            return Outcome::refused(&st);
+                        }
+                        Err(_) => return Outcome::GaveUp,
+                    }
+                }
+            }
+            Outcome::Done
+        })
+    }
+
+    fn op_rival_take(&mut self, target_cell: Option<usize>, rival_host: u8) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            if self.model.cells[idx].is_ephemeral() {
+                return Outcome::Skipped;
+            }
+            let owner = self.model.cells[idx].owner;
+            let rival = self.pick_other_host(owner, rival_host);
+            if self.is_host_down(rival) {
+                return Outcome::Skipped;
+            }
+            let Ok(mut cli) = self.connect_on_manager(rival).await else {
+                return Outcome::GaveUp;
+            };
+            let new_tok = self.model.alloc_token();
+            let req = take_cell_req(TakeSpec {
+                tenant: self.model.cells[idx].tenant,
+                cell: self.model.cells[idx].cell,
+                capacity: self.model.cells[idx].capacity,
+                kind: self.model.cells[idx].kind,
+                fsync: self.model.cells[idx].fsync,
+                token: new_tok,
+                force_drop_wal: false,
+            });
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.create_cell(req)).await {
+                Ok(Ok(_)) => {
+                    let old_tok = self.model.cells[idx].token;
+                    let cell_id = self.model.cells[idx].cell;
+                    self.close_open_guest_for_cell(cell_id).await;
+                    let c = &mut self.model.cells[idx];
+                    c.stale_tokens.push(old_tok);
+                    c.demote_ordered_to_unsure();
+                    c.owner = rival;
+                    c.token = new_tok;
+                    c.needs_reopen = false;
+                    c.moves = c.moves.saturating_add(1);
+                    self.observer().milestone("rival_take_succeeded");
+                    Outcome::Done
+                }
+                Ok(Err(st)) => Outcome::refused(&st),
+                Err(_) => {
+                    self.model.cells[idx].demote_ordered_to_unsure();
+                    Outcome::GaveUp
+                }
+            }
+        })
+    }
+
+    fn op_network_fault(&mut self, kind: NetFaultKind) -> OpFuture<'_> {
+        Box::pin(async move {
+            match kind {
+                NetFaultKind::Heal => {
+                    self.active_cuts.clear();
+                    let nodes = self.cluster.all_reachable_nodes();
+                    self.cluster.cuts.mend_all(&nodes);
+                    self.net_partitioned = false;
+                }
+                NetFaultKind::CutHost { host } => {
+                    let h = self.pick_host(host);
+                    self.active_cuts.push(self.cluster.cuts.node(self.cluster.host_node(h)));
+                    self.net_partitioned = true;
+                }
+                NetFaultKind::OneWayIn { host } => {
+                    let h = self.pick_host(host);
+                    self.active_cuts.push(self.cluster.cuts.node_in(self.cluster.host_node(h)));
+                    self.net_partitioned = true;
+                }
+                NetFaultKind::OneWayOut { host } => {
+                    let h = self.pick_host(host);
+                    self.active_cuts.push(self.cluster.cuts.node_out(self.cluster.host_node(h)));
+                    self.net_partitioned = true;
+                }
+                NetFaultKind::Shifting { host_a, host_b } => {
+                    let a = self.pick_host(host_a);
+                    let b = self.pick_other_host(a, host_b);
+                    self.active_cuts.push(
+                        self.cluster
+                            .cuts
+                            .both_ways(self.cluster.host_node(a), self.cluster.host_node(b)),
+                    );
+                    self.net_partitioned = true;
+                }
+                NetFaultKind::Lossy { rate_pct, latency_ms } => {
+                    let sim = madsim::net::NetSim::current();
+                    sim.update_config(|cfg| {
+                        cfg.packet_loss_rate = f64::from(rate_pct.min(15)) / 100.0;
+                        cfg.send_latency = Duration::from_millis(1)
+                            ..Duration::from_millis(u64::from(latency_ms.max(2)));
+                    });
+                }
+                NetFaultKind::CutFromGcs { host } => {
+                    if let Some(gcs) = self.cluster.gcs_node {
+                        let h = self.pick_host(host);
+                        self.active_cuts
+                            .push(self.cluster.cuts.both_ways(self.cluster.host_node(h), gcs));
+                        self.net_partitioned = true;
+                    } else {
+                        return Outcome::Skipped;
+                    }
+                }
+            }
+            Outcome::Done
+        })
+    }
+
+    fn op_bucket_fault(&mut self, level: BucketFaultLevel) -> OpFuture<'_> {
+        Box::pin(async move {
+            self.bucket_fault_level = level;
+            self.cluster.faults.set(level.odds());
+            if level == BucketFaultLevel::BlackHole {
+                self.observer().milestone("bucket_blackholed");
+            }
+            Outcome::Done
+        })
+    }
+
+    fn op_disk_fault(
+        &mut self,
+        io_faults: bool,
+        nvme_latency: bool,
+        crash_cut: bool,
+    ) -> OpFuture<'_> {
+        Box::pin(async move {
+            self.disk_faults_on = io_faults;
+            self.nvme_latency_on = nvme_latency;
+            host_fs::faults::set(if io_faults { DISK_FAULTS } else { host_fs::faults::Odds::NONE });
+            host_fs::faults::set_latency(if nvme_latency {
+                host_fs::faults::Latency::NVME
+            } else {
+                host_fs::faults::Latency::NONE
+            });
+            if crash_cut {
+                self.observer().milestone("disk_fault_toggled");
+            }
+            Outcome::Done
+        })
+    }
+
+    fn op_advance_time(&mut self, millis: u16) -> OpFuture<'_> {
+        Box::pin(async move {
+            madsim::time::sleep(Duration::from_millis(u64::from(millis.clamp(10, 4000)))).await;
+            Outcome::Done
+        })
     }
 
     async fn do_declare_wal_lost(&mut self, idx: usize, inc: [u8; 16]) -> Outcome {
@@ -2905,9 +3147,49 @@ impl ExecCtx {
 
         // 4. Verify every non-deleted cell's linearizable durability!
         for idx in 0..self.model.cells.len() {
+            self.verify_surviving_cell(idx).await;
+        }
+
+        // 5. Optional GC quiet pass verification (abort background collector first so GCS
+        // doesn't spin contending on gc/lease past HEAL_TIMEOUT).
+        for task in self.cluster.background.drain(..) {
+            task.abort();
+        }
+        if self.schedule.verify_gc_quiet {
+            let bucket = self.cluster.bucket.clone();
+            let col = self.cluster.collector_handle();
+            let holder = self.collector_holder + 100;
+            let _ = madsim::time::timeout(
+                HEAL_TIMEOUT,
+                col.spawn(async move {
+                    let mut gc = bucket_cell::collector::Collector::new();
+                    let _ = gc.collect(&*bucket, holder).await;
+                    madsim::time::sleep(Duration::from_secs(2)).await;
+                    let _ = gc.collect(&*bucket, holder + 1).await;
+                }),
+            )
+            .await;
+            self.observer().milestone("gc_quiet_verified");
+        }
+
+        // 6. Check zero production BUGGIFY protocol violations occurred.
+        let violations = bucket_cell::buggify::violations();
+        assert!(
+            violations.is_empty(),
+            "production BUGGIFY protocol violations recorded: {violations:?}"
+        );
+
+        (self.cluster, self.report, self.observer_trace)
+    }
+
+    fn verify_surviving_cell(
+        &mut self,
+        idx: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
             let cell = self.model.cells[idx].clone();
             if cell.deleted {
-                continue;
+                return;
             }
             if cell.is_ephemeral() {
                 if let Ok(g) = self.open_guest_on_cell(idx).await {
@@ -2926,7 +3208,7 @@ impl ExecCtx {
                     .await;
                     let _ = node.spawn(async move { g.close() }).await;
                 }
-                continue;
+                return;
             }
 
             // If this persistent cell never became durable in the bucket and had no WAL commits,
@@ -2934,7 +3216,7 @@ impl ExecCtx {
             let cid = bucket_cell::layout::CellId { tenant: cell.tenant, id: cell.cell };
             let head = self.bucket_head_get(cid).await;
             if head.is_none() && !cell.head_durable && cell.wal_durable.is_empty() {
-                continue;
+                return;
             }
 
             // Pick a verification host: if Peer WAL writer lost disk, prefer a DIFFERENT host so
@@ -3014,7 +3296,7 @@ impl ExecCtx {
 
             let cell = self.model.cells[idx].clone();
             if cell.needs_reopen {
-                continue;
+                return;
             }
             if let Ok(g) = self.open_guest_on_cell(idx).await {
                 let node = Cluster::node_handle(self.cluster.host_node(cell.owner));
@@ -3046,38 +3328,7 @@ impl ExecCtx {
                     .await;
                 }
             }
-        }
-
-        // 5. Optional GC quiet pass verification (abort background collector first so GCS
-        // doesn't spin contending on gc/lease past HEAL_TIMEOUT).
-        for task in self.cluster.background.drain(..) {
-            task.abort();
-        }
-        if self.schedule.verify_gc_quiet {
-            let bucket = self.cluster.bucket.clone();
-            let col = self.cluster.collector_handle();
-            let holder = self.collector_holder + 100;
-            let _ = madsim::time::timeout(
-                HEAL_TIMEOUT,
-                col.spawn(async move {
-                    let mut gc = bucket_cell::collector::Collector::new();
-                    let _ = gc.collect(&*bucket, holder).await;
-                    madsim::time::sleep(Duration::from_secs(2)).await;
-                    let _ = gc.collect(&*bucket, holder + 1).await;
-                }),
-            )
-            .await;
-            self.observer().milestone("gc_quiet_verified");
-        }
-
-        // 6. Check zero production BUGGIFY protocol violations occurred.
-        let violations = bucket_cell::buggify::violations();
-        assert!(
-            violations.is_empty(),
-            "production BUGGIFY protocol violations recorded: {violations:?}"
-        );
-
-        (self.cluster, self.report, self.observer_trace)
+        })
     }
 }
 
@@ -3221,7 +3472,7 @@ async fn execute_schedule(
             }
             ctx.observer_trace.set_step(ctx.schedule.ops.len());
 
-            let res = ctx.heal_and_verify().await;
+            let res = Box::pin(ctx.heal_and_verify()).await;
             let (cluster, report, mut trace) = res;
             let (counts, max_values, sometimes) = bucket_cell::buggify::drain_guidance();
             for (name, count) in counts {

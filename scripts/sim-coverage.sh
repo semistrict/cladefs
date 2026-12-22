@@ -41,7 +41,8 @@ madsim)
     for seed in $(seq "$first" $((first + ${CLADEFS_MADSIM_SEEDS:-20} - 1))); do
         # A seed failing is the simulation's finding, not the coverage's: its run counts still.
         MADSIM_TEST_SEED=$seed "${cov[@]}" nextest --manifest-path "$root/Cargo.toml" --branch \
-            -p cladefs --features testing --test madsim --no-report -E 'not test(/_needs_/)' \
+            -p cladefs --features testing --test madsim --no-report --no-fail-fast \
+            -E 'not test(/_needs_/)' \
             || echo "sim-coverage: seed $seed failed: MADSIM_TEST_SEED=$seed replays it" >&2
     done
     "${cov[@]}" report --manifest-path "$root/Cargo.toml" --branch --json \
