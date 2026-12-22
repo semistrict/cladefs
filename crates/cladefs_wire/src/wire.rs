@@ -821,21 +821,21 @@ pub const OPEN_CREATE: u32 = 1 << 0;
 pub const OPEN_FORK: u32 = 1 << 1;
 // cladefs: 1 << 2, a follower's `OPEN_READ_ONLY`, is not reused (board 8237).
 /// cladefs: with [`OPEN_CREATE`], the cell made is a SQLite cell, which the
-/// sqlite_cladefs VFS alone opens, not an Fxfs one (TASK-364). Alone, opens an existing cell only
+/// sqlite_cladefs VFS alone opens (TASK-364). Alone, opens an existing cell only
 /// if it is a SQLite cell (`EINVAL` otherwise, board 16904).
 pub const OPEN_SQLITE: u32 = 1 << 3;
 /// cladefs: with [`OPEN_CREATE`], the cell made is a memory cell, a VM's memory
-/// (TASK-456.2), not an Fxfs one. With [`OPEN_EPHEMERAL`] alone, opens an existing ephemeral
+/// (TASK-456.2). With [`OPEN_EPHEMERAL`] alone, opens an existing ephemeral
 /// memory cell in place.
 pub const OPEN_MEMORY: u32 = 1 << 4;
-/// cladefs: host-local ephemeral cell open (doc-25): with [`OPEN_CREATE`] (and optionally
-/// [`OPEN_SQLITE`], [`OPEN_MEMORY`], or [`OPEN_DISK`]), creates a standalone ephemeral cell with
+/// cladefs: host-local ephemeral cell open (doc-25): with [`OPEN_CREATE`] and one of
+/// [`OPEN_SQLITE`], [`OPEN_MEMORY`], or [`OPEN_DISK`], creates a standalone ephemeral cell with
 /// zero bucket uploads; alone, reopens an existing ephemeral cell in place at `cell_version`
 /// (`committed`) for local VM restore (`EEXIST` on mismatch); with [`OPEN_MEMORY`], reopens an
 /// existing ephemeral memory cell in place.
 pub const OPEN_EPHEMERAL: u32 = 1 << 5;
 /// cladefs: with [`OPEN_CREATE`], the cell made is a block-device disk cell (`Kind::Disk`,
-/// `VIRTIO_EXTENT_F_DISK` / `/dev/vextN`), not an Fxfs one.
+/// `VIRTIO_EXTENT_F_DISK` / `/dev/vextN`).
 pub const OPEN_DISK: u32 = 1 << 6;
 /// cladefs: with [`OPEN_SQLITE`], opens the named SQLite cell (`TENANT/CELL`) strictly read-only
 /// at its latest uploaded bucket state, taking no placement/fencing token and writing nothing to

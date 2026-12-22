@@ -88,14 +88,6 @@ fn main() {
                 }
             }
             "--kernel" => kernel = args.next().map(PathBuf::from),
-            "--initrd" | "--lisafsd-bin" => usage(&format!(
-                "{arg} was removed: cladefs-guest lisafsd is fused into cladefs-unkernel-dax \
-                 (--kernel), which needs no initrd"
-            )),
-            "--wasm-cache" => usage(
-                "--wasm-cache was removed: cladefs-unkernel-dax is compiled ahead of time and \
-                 keeps no code cache (board 17799)",
-            ),
             "--memory-mib" => {
                 memory_mib = args
                     .next()

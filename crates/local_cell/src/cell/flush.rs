@@ -216,38 +216,27 @@ impl<D: Dir> LocalCell<D> {
             if logs.by_segment.contains_key(&segment) {
                 continue;
             }
-            let dir_format = crate::layout::format_for_dir(&*self.dir)?;
             let init = self.lock().segments.take_log_init(segment);
             match init {
                 LogInit::Existing(log) => {
-                    logs.by_segment.insert(
-                        segment,
-                        SegmentLog::new_with_format(log.file, log.salt, log.encryption, dir_format),
-                    );
+                    logs.by_segment
+                        .insert(segment, SegmentLog::new(log.file, log.salt, log.encryption));
                 }
                 LogInit::Reopen { salt, encryption } => {
                     let file = Arc::new(self.dir.open(&log_path(segment), false)?);
-                    logs.by_segment.insert(
-                        segment,
-                        SegmentLog::new_with_format(file, salt, encryption, dir_format),
-                    );
+                    logs.by_segment.insert(segment, SegmentLog::new(file, salt, encryption));
                 }
                 LogInit::Create { salt, encryption, spare } => {
                     let file =
                         segments::create_log_file(&*self.dir, segment, salt, &encryption, spare)?;
                     self.lock().segments.install_log(segment, Arc::clone(&file));
-                    logs.by_segment.insert(
-                        segment,
-                        SegmentLog::new_with_format(file, salt, encryption, dir_format),
-                    );
+                    logs.by_segment.insert(segment, SegmentLog::new(file, salt, encryption));
                     logs.unsynced_log_entries.push(segment);
                 }
                 LogInit::Missing => {
                     let log = self.lock().segments.log_file(&*self.dir, segment)?;
-                    logs.by_segment.insert(
-                        segment,
-                        SegmentLog::new_with_format(log.file, log.salt, log.encryption, dir_format),
-                    );
+                    logs.by_segment
+                        .insert(segment, SegmentLog::new(log.file, log.salt, log.encryption));
                 }
             }
         }
@@ -450,13 +439,7 @@ impl<D: Dir> LocalCell<D> {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let log = self.lock().segments.log_file(&*self.dir, segment)?;
-                    let dir_format = crate::layout::format_for_dir(&*self.dir)?;
-                    entry.insert(SegmentLog::new_with_format(
-                        log.file,
-                        log.salt,
-                        log.encryption,
-                        dir_format,
-                    ))
+                    entry.insert(SegmentLog::new(log.file, log.salt, log.encryption))
                 }
             };
             // Salted as its log's (`wal::LOG_MAGIC`); cladefs: MACed (TASK-411.5).
@@ -485,13 +468,7 @@ impl<D: Dir> LocalCell<D> {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let log = self.lock().segments.log_file(&*self.dir, segment)?;
-                    let dir_format = crate::layout::format_for_dir(&*self.dir)?;
-                    entry.insert(SegmentLog::new_with_format(
-                        log.file,
-                        log.salt,
-                        log.encryption,
-                        dir_format,
-                    ))
+                    entry.insert(SegmentLog::new(log.file, log.salt, log.encryption))
                 }
             };
             let slice = &records[at..at + run];

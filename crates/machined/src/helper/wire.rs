@@ -68,7 +68,7 @@ pub(crate) struct Restore {
 }
 
 /// Maximum encoded byte length accepted for [`MacSnapshotMeta`] in `Snapshot::caller_data()`
-/// (8 tags x 36 bytes + framing << 4 KiB; rejects unbounded legacy caller data before decoding;
+/// (8 tags x 36 bytes + framing << 4 KiB; rejects unbounded caller data before decoding;
 /// review 593 #3779).
 pub(crate) const MAX_MAC_SNAPSHOT_META_BYTES: usize = 4096;
 
@@ -81,8 +81,8 @@ pub(crate) struct MacSnapshotMeta {
 }
 
 impl MacSnapshotMeta {
-    /// Decodes and validates `MacSnapshotMeta` from `Snapshot::caller_data()` (empty slice =
-    /// legacy snapshot with no read-only extra disks). Enforces byte length, count, tag syntax, and
+    /// Decodes and validates `MacSnapshotMeta` from `Snapshot::caller_data()` (an empty slice
+    /// represents no read-only extra disks). Enforces byte length, count, tag syntax, and
     /// uniqueness before returning (review 593 #3779).
     pub(crate) fn decode_caller_data(caller_data: &[u8]) -> Result<Self, tonic::Status> {
         use prost::Message as _;

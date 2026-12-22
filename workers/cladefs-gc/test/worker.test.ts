@@ -184,18 +184,17 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(unauth.status).toBe(401);
 	});
 
-	it("lists cells, dry-runs, and collects stray unreferenced objects in a cell via WASM", async () => {
-		// Seed bucket metadata at storage 7 (readable, below this build's write floor).
+	it("lists cells, dry-runs, collects stray objects, and skips unread-format cells via WASM", async () => {
+		// Seed bucket metadata recording an older storage version: opening warns and adds this
+		// build's storage version on write without refusing the bucket.
 		await env.BUCKET.put(
 			"metadata.json",
-			new TextEncoder().encode(
-				JSON.stringify({ format: 1, storage: 7, fxfs: 66, storage_versions: [7] }) + "\n",
-			),
+			new TextEncoder().encode(JSON.stringify({ format: 1, storage_versions: [7] }) + "\n"),
 		);
 		// Seed a stray segment under cell 0/1 (no head -> dead cell, stray object is garbage).
-		// cladefs keys use 13-char zero-padded base32 IDs (`Padded`).
+		// cladefs keys use 13-char zero-padded base32 IDs (`Padded`) under per-epoch paths.
 		const cellKey =
-			"tenants/0000000000000/cells/0000000000001/segments/0000000000001.0000000000000";
+			"tenants/0000000000000/cells/0000000000001/e/0000000000001/seg/0000000000000";
 		await env.BUCKET.put(cellKey, new Uint8Array([1, 2, 3, 4]));
 
 		// /cells discovers 0/1 via delimiter listing.
@@ -204,8 +203,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		const listed = (await listRes.json()) as { count: number; cells: { id: string }[] };
 		expect(listed.cells.map((c) => c.id)).toContain("0/1");
 
-		// /dry-run/0/1 reports the stray segment as doomed without deleting it on a readable
-		// bucket below the write floor (storage 7).
+		// /dry-run/0/1 reports the stray segment as doomed without deleting it or mutating metadata.
 		const dryRes = await SELF.fetch("http://example.com/dry-run/0/1", { headers: AUTH });
 		expect(dryRes.status).toBe(200);
 		const dry = (await dryRes.json()) as DryRunResult;
@@ -213,24 +211,12 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(dry.doomed.map((d) => d.key)).toContain(cellKey);
 		expect(dry.fenced).toBe(false);
 		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
+		const metaAfterDry = JSON.parse(
+			new TextDecoder().decode(await (await env.BUCKET.get("metadata.json"))!.arrayBuffer()),
+		) as { storage_versions: number[] };
+		expect(metaAfterDry.storage_versions).toEqual([7]);
 
-		// Writing collection refuses a storage-7 bucket below this build's write floor.
-		const refusedRes = await SELF.fetch("http://example.com/cell/0/1", {
-			method: "POST",
-			headers: AUTH,
-		});
-		expect(refusedRes.status).toBe(500);
-		const refused = (await refusedRes.json()) as { error: string };
-		expect(refused.error).toContain("below this build's write floor");
-		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
-
-		// Ratchet the bucket's metadata to storage 11 so writing collection can proceed.
-		await env.BUCKET.put(
-			"metadata.json",
-			`${JSON.stringify({ format: 1, storage: 11, fxfs: 66, storage_versions: [7, 11] })}\n`,
-		);
-
-		// Queue consumer collects cell 0/1 and deletes the stray segment.
+		// Queue consumer collects cell 0/1, updates metadata.json, and deletes the stray segment.
 		let acked = false;
 		let retried = false;
 		const msg: Message<CellMessage> = {
@@ -262,12 +248,47 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(acked).toBe(true);
 		expect(retried).toBe(false);
 		expect(await env.BUCKET.head(cellKey)).toBeNull();
+		const metaAfterWrite = JSON.parse(
+			new TextDecoder().decode(await (await env.BUCKET.get("metadata.json"))!.arrayBuffer()),
+		) as { storage_versions: number[] };
+		expect(metaAfterWrite.storage_versions).toEqual([7, 13]);
 
 		// Dead cell 0/1 with no head has its entire prefix cleaned up (including gc/lease).
 		const remaining01 = await env.BUCKET.list({
 			prefix: "tenants/0000000000000/cells/0000000000001/",
 		});
 		expect(remaining01.objects.length).toBe(0);
+
+		// Seed cell 0/3 with an older-format head (layout 44 LE) and a stray segment:
+		// collection must count it `unread` and never delete any of its objects.
+		const oldHeadKey = "tenants/0000000000000/cells/0000000000003/head";
+		const oldSegKey =
+			"tenants/0000000000000/cells/0000000000003/e/0000000000001/seg/0000000000000";
+		await env.BUCKET.put(oldHeadKey, new Uint8Array([44, 0, 0, 0, 1, 2, 3, 4]));
+		await env.BUCKET.put(oldSegKey, new Uint8Array([5, 6, 7, 8]));
+
+		const unreadCollectRes = await SELF.fetch("http://example.com/cell/0/3", {
+			method: "POST",
+			headers: AUTH,
+		});
+		expect(unreadCollectRes.status).toBe(200);
+		const unreadCollect = (await unreadCollectRes.json()) as CollectResult;
+		expect(unreadCollect.unread).toBe(1);
+		expect(unreadCollect.deleted).toBe(0);
+		expect(await env.BUCKET.head(oldHeadKey)).not.toBeNull();
+		expect(await env.BUCKET.head(oldSegKey)).not.toBeNull();
+
+		const unreadDryRes = await SELF.fetch("http://example.com/dry-run/0/3", { headers: AUTH });
+		expect(unreadDryRes.status).toBe(200);
+		const unreadDry = (await unreadDryRes.json()) as DryRunResult;
+		expect(unreadDry.unread).toBe(true);
+		expect(unreadDry.doomed).toEqual([]);
+
+		const unreadLiveRes = await SELF.fetch("http://example.com/live/0/3", { headers: AUTH });
+		expect(unreadLiveRes.status).toBe(200);
+		const unreadLive = (await unreadLiveRes.json()) as { live: boolean; unread?: boolean };
+		expect(unreadLive.live).toBe(false);
+		expect(unreadLive.unread).toBe(true);
 
 		// Seed cell 0/2 with an object GC preserves (`Kind::Other`) so its lease & usage persist:
 		// pass 1 records the listing digest & usage; pass 2 skips unchanged (`skipped === 1`).
@@ -282,6 +303,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		const pass1 = (await pass1Res.json()) as CollectResult;
 		expect(pass1.deleted).toBe(0);
 		expect(pass1.skipped).toBe(0);
+		expect(pass1.unread).toBe(0);
 
 		const pass2Res = await SELF.fetch("http://example.com/cell/0/2", {
 			method: "POST",
@@ -291,6 +313,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		const pass2 = (await pass2Res.json()) as CollectResult;
 		expect(pass2.deleted).toBe(0);
 		expect(pass2.skipped).toBe(1);
+		expect(pass2.unread).toBe(0);
 
 		// /usage/0/2 reads the collector lease recorded by the WASM pass.
 		const usageRes = await SELF.fetch("http://example.com/usage/0/2", { headers: AUTH });
@@ -305,13 +328,11 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(usage.objects).toBe(2); // note + gc/lease
 	});
 
-	it("refuses buckets gated below storage 6 and pre-ratchet buckets", async () => {
-		// Storage-5 bucket (`metadata.json` with storage: 5).
+	it("refuses foreign buckets and buckets with unsupported metadata format versions", async () => {
+		// Unsupported `metadata.json` format version.
 		await env.BUCKET.put(
 			"metadata.json",
-			new TextEncoder().encode(
-				JSON.stringify({ format: 1, storage: 5, fxfs: 66, storage_versions: [5] }) + "\n",
-			),
+			new TextEncoder().encode(JSON.stringify({ format: 99, storage_versions: [13] }) + "\n"),
 		);
 		for (const [method, path] of [
 			["GET", "/cells"],
@@ -322,10 +343,10 @@ describe("cladefs-gc Worker + WASM", () => {
 		] as const) {
 			const res = await SELF.fetch(`http://example.com${path}`, { method, headers: AUTH });
 			expect(res.status).toBe(500);
-			expect(await res.text()).toContain("storage is gated at version 5");
+			expect(await res.text()).toContain("bucket metadata version 99");
 		}
 
-		// Pre-ratchet non-empty bucket (no `metadata.json` or `formats`).
+		// Foreign non-empty bucket (neither `metadata.json` nor `identity`).
 		await env.BUCKET.delete("metadata.json");
 		await env.BUCKET.put("some-object", new Uint8Array([1]));
 		for (const [method, path] of [
@@ -337,7 +358,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		] as const) {
 			const res = await SELF.fetch(`http://example.com${path}`, { method, headers: AUTH });
 			expect(res.status).toBe(500);
-			expect(await res.text()).toContain("storage is gated at version 1");
+			expect(await res.text()).toContain("no bucket of cladefs's");
 		}
 	});
 });

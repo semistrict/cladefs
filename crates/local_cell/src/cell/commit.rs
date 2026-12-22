@@ -1100,7 +1100,7 @@ impl<D: Dir> LocalCell<D> {
         match framed {
             Some(file) => {
                 let end = packer.end();
-                let footer = own_footer(extent, self.dir.host(), self.bucket_storage)?;
+                let footer = own_footer(extent);
                 let (tail, _parts) = packer.finish_parts(&footer);
                 let size = end + tail.len() as u64;
                 if let Err(err) = file.write_at(&tail, end).and_then(|()| file.write_back(0, size))
@@ -1119,7 +1119,7 @@ impl<D: Dir> LocalCell<D> {
                 let mut in_place = extent_frame::Packer::in_place(raw.sectors().clone());
                 in_place.push_raw_parts(raw_parts);
                 let end = in_place.end();
-                let footer = own_footer(extent, self.dir.host(), self.bucket_storage)?;
+                let footer = own_footer(extent);
                 let (tail, parts) = in_place.finish_parts(&footer);
                 Ok((0, StagedOwn::InPlaceFromRaw { extent, raw, parts, tail, end, raw_path, path }))
             }
@@ -1181,7 +1181,7 @@ impl<D: Dir> LocalCell<D> {
                 written::wrote(written::Kind::Own, packed.len());
             }
             let end = packer.end();
-            let footer = own_footer(extent, self.dir.host(), self.bucket_storage)?;
+            let footer = own_footer(extent);
             let (tail, _parts) = packer.finish_parts(&footer);
             let size = end + tail.len() as u64;
             file.write_at(&tail, end)?;
@@ -1217,7 +1217,7 @@ impl<D: Dir> LocalCell<D> {
     /// stored on their own its footer names.
     fn enqueue(&self, state: &mut State<D::File>, unframed: &Unframed<D::File>) {
         #[cfg(any(test, feature = "audit"))]
-        state.closed(&unframed.footer, self.paths);
+        state.closed(&unframed.footer);
         let own: u64 = unframed.footer.contents.own.iter().map(|(_, len)| len).sum();
         let bytes = unframed.len() + own;
         state.wal.push(unframed.number().number, unframed.footer.clone(), bytes);

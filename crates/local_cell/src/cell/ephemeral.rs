@@ -86,64 +86,6 @@ struct Rest {
     keys: Vec<u8>,
 }
 
-/// cladefs: the corpus's local checkpoint's rest for a forked ephemeral cell, as its file holds it
-/// (doc-28): the cell directory's part of the file, whose table is the bucket layout's checkpoints'
-/// and frame the extent frames', and whose salt is drawn at random.
-#[cfg(test)]
-pub(crate) fn golden_rest() -> Vec<u8> {
-    let mut spent = Spent::default();
-    spent.insert(3);
-    spent.insert(4);
-    let rest = Rest {
-        parent: Some(Parent {
-            cell: CellId { tenant: 0x2f, id: 7 },
-            version: 0x99,
-            at: 12,
-            epoch: 3,
-        }),
-        freed: vec![ExtentId::new(7, 2)],
-        root: Some(vec![1, 2, 3]),
-        next_sequence: 9,
-        last_commit: Some(0x1_0000_0002),
-        spent,
-        capacity: Some(1 << 30),
-        punch: vec![(1, 4096, 8192)],
-        through: Some(5),
-        keys: crate::upload::golden_keys(),
-    };
-    crate::layout::versioned(&rest)
-}
-
-/// cladefs: the corpus's local checkpoint's rest for a standalone (parentless) ephemeral cell.
-#[cfg(test)]
-pub(crate) fn golden_rest_root() -> Vec<u8> {
-    let rest = Rest {
-        parent: None,
-        freed: Vec::new(),
-        root: Some(vec![4, 5, 6]),
-        next_sequence: 3,
-        last_commit: Some(2),
-        spent: Spent::default(),
-        capacity: Some(64 << 20),
-        punch: Vec::new(),
-        through: Some(1),
-        keys: crate::upload::golden_keys(),
-    };
-    crate::layout::versioned(&rest)
-}
-
-/// cladefs: a local checkpoint's rest, `bytes`, as its `{:#?}`.
-#[cfg(test)]
-pub(crate) fn rest_said(bytes: &[u8]) -> Result<String, Error> {
-    crate::layout::read_versioned::<Rest>(bytes).map(|rest| format!("{rest:#?}"))
-}
-
-/// cladefs: the layout of a local checkpoint's rest's types.
-#[cfg(test)]
-pub(crate) fn rest_fingerprint() -> String {
-    <Rest as TypeFingerprint>::fingerprint()
-}
-
 /// An ephemeral cell's local checkpoint (see the module's docs): its state, as of the last segment
 /// a checkpoint covered, over its parent's version (or standalone when `parent` is `None`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,12 +158,7 @@ impl LocalCheckpoint {
         &self.keys
     }
 
-    fn try_encode_as(
-        &self,
-        encrypting: impl bucket_cell::layout::KeyArg,
-        bucket_format: u32,
-        dir_format: u32,
-    ) -> Result<Vec<u8>, Error> {
+    fn try_encode(&self, encrypting: impl bucket_cell::layout::KeyArg) -> Result<Vec<u8>, Error> {
         let mut own = self.own.clone();
         own.sort_unstable_by_key(|(id, _)| *id);
         let rest = Rest {
@@ -236,7 +173,7 @@ impl LocalCheckpoint {
             through: self.through,
             keys: self.keys.clone(),
         };
-        let rest_bytes = crate::layout::versioned_as(&rest, dir_format);
+        let rest_bytes = crate::layout::versioned(&rest);
         ensure!(
             rest_bytes.len() as u64 <= crate::MAX_LOCAL_CHECKPOINT_BYTES,
             "local checkpoint state size {} exceeds limit {}",
@@ -244,15 +181,12 @@ impl LocalCheckpoint {
             crate::MAX_LOCAL_CHECKPOINT_BYTES
         );
         let entries = own.iter().map(|(id, at)| (*id, &*at.key, at.offset, at.len));
-        // Its rest says the cell directory's version (doc-28): the table around it is the bucket
-        // layout's checkpoints', tagged with the bucket's storage-gated format (board 15048,
-        // review 241 finding 1241), and its frame the extent frames'.
         let encoded = extent_frame::table::try_encode(
             entries,
             rest_bytes,
             &[],
             encrypting.as_key(),
-            bucket_format,
+            bucket_cell::layout::FORMAT.version,
         )
         .context("encoding an ephemeral cell's local checkpoint")?;
         ensure!(
@@ -403,9 +337,7 @@ impl LocalCheckpoint {
         dir: &D,
         encrypting: impl bucket_cell::layout::KeyArg,
     ) -> Result<u64, Error> {
-        let bucket_format = super::bucket_layout_format(dir.host(), None)?;
-        let dir_format = crate::layout::format_for_dir(dir)?;
-        let encoded = self.try_encode_as(encrypting, bucket_format, dir_format)?;
+        let encoded = self.try_encode(encrypting)?;
         let len = encoded.len() as u64;
         dir.replace(LOCAL_CHECKPOINT, &encoded)
             .context("writing an ephemeral cell's local checkpoint")?;
@@ -438,19 +370,15 @@ fn ephemeral_next_sequence(
 }
 
 /// The key of the runs of segment `number` of `cell`, an ephemeral cell's (see the module's docs):
-/// of epoch 0, using flat keys, as no bucket keys it ([`PATHS`]).
+/// per-epoch key at epoch 0, local alone, never a bucket's until a promotion frames it anew under
+/// its writer's epoch.
 pub(crate) fn key(cell: CellId, number: u64) -> String {
-    bucket_cell::layout::flat::segment(cell, number, 0)
+    bucket_cell::layout::segment(cell, number, 0)
 }
-
-/// cladefs: the keys an ephemeral cell's segments have, local alone, never a bucket's until a
-/// promotion frames them anew under its writer's (doc-33, Keys).
-pub(crate) const PATHS: bucket_cell::layout::Paths = bucket_cell::layout::Paths::FLAT;
 
 /// Parses the segment number out of an ephemeral segment [`key`] for `cell`.
 fn number_of(cell: CellId, segment_key: &str) -> Option<u64> {
-    let rest = segment_key.strip_prefix(&bucket_cell::layout::flat::segments(cell))?;
-    let (_, number) = rest.split_once('.')?;
+    let number = segment_key.strip_prefix(&bucket_cell::layout::segments(cell, 0))?;
     base32_id::parse_padded(number)
 }
 
@@ -616,7 +544,7 @@ impl<D: Dir> Recovering<D> {
         mut options: Options,
         opening: EphemeralOpening,
     ) -> Result<LocalCell<D>, Error> {
-        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered } = self;
         let CellFile { block_size, cell, bucket, capacity, kind, version, ephemeral, .. } = file;
         ensure!(ephemeral, "cell {cell} is no ephemeral cell's");
         ensure!(version.is_none(), "an ephemeral cell is at no version");
@@ -634,7 +562,7 @@ impl<D: Dir> Recovering<D> {
         );
         let segment = |number| SegmentId { cell: cell.id, number };
         // Close any segments left open at a crash in place as Encryption::Sectors.
-        recovered.close(&*dir, cell, &keys, true, bucket_storage)?;
+        recovered.close(&*dir, cell, &keys, true)?;
 
         // Its extents: its parent's version's (if forked), its local checkpoint's over them, its
         // WAL's over those.
@@ -669,7 +597,7 @@ impl<D: Dir> Recovering<D> {
             replay.extents.seal(*extent, Seal::Run(location.clone()));
         }
         for (footer, number) in &recovered.segments {
-            replay.apply_contents(*number, 0, &footer.contents, PATHS);
+            replay.apply_contents(*number, 0, &footer.contents);
         }
         ensure!(replay.begun.is_none(), "cell {cell}'s log ends inside a commit");
         let epoch = replay.last_commit.map_or(0, epoch_of);
@@ -873,8 +801,6 @@ impl<D: Dir> Recovering<D> {
             keys,
             ephemeral: Some(Ephemeral::of(cell, &checkpoint, unpunched, pending_unlinks)),
             checkpoint_bytes,
-            bucket_storage,
-            paths: PATHS,
             local_punch_enabled: false,
             local_punch: LocalPunchState::default(),
         };
@@ -890,17 +816,17 @@ impl<D: Dir> Recovering<D> {
     /// reading its parent's version from the bucket, closing any open segment left by a crash
     /// (board 14975). Used by `PromoteEphemeralCell` to re-pack live extents into bucket segments.
     pub fn open_ephemeral_delta(self, keys: Arc<Ring>) -> Result<EphemeralDelta<D>, Error> {
-        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered } = self;
         let CellFile { cell, capacity, ephemeral, version, .. } = file;
         ensure!(ephemeral, "cell {cell} is no ephemeral cell's");
         ensure!(version.is_none(), "an ephemeral cell is at no version");
         let checkpoint = LocalCheckpoint::read_under(&*dir, &keys.of(cell.id))?;
         // Close any segments left open at a crash in place as `Encryption::Sectors`.
-        recovered.close(&*dir, cell, &keys, true, bucket_storage)?;
+        recovered.close(&*dir, cell, &keys, true)?;
 
         let mut replay = Ephemeral::of(cell, &checkpoint, BTreeSet::new(), BTreeSet::new());
         for (footer, number) in &recovered.segments {
-            replay.based.apply_contents(*number, 0, &footer.contents, PATHS);
+            replay.based.apply_contents(*number, 0, &footer.contents);
         }
         ensure!(replay.based.begun.is_none(), "cell {cell}'s log ends inside a commit");
 
@@ -1118,7 +1044,7 @@ pub(crate) fn promote_dir<D: Dir>(
         described.forced = None;
         described.forced_after = None;
         described.writer_copies.clear();
-        let text = described.text_for_storage(crate::layout::storage_for_dir(&*dir))?;
+        let text = described.text();
         dir.replace(DESCRIPTION, text.as_bytes())
             .context("replacing cell description for promoted cell")?;
         dir.sync_dir("").context("syncing promoted cell description")?;
@@ -1412,7 +1338,7 @@ impl<D: Dir> LocalCell<D> {
         // runs, each where it was, to give back.
         let before = ephemeral.based.extents.own.clone();
         for (number, footer) in &covered {
-            ephemeral.based.apply_contents(*number, 0, &footer.contents, PATHS);
+            ephemeral.based.apply_contents(*number, 0, &footer.contents);
         }
         ensure!(ephemeral.based.begun.is_none(), "a checkpoint of cell {cell} inside a commit");
         let last = covered.last().map(|(number, _)| *number).expect("covers some");
@@ -1597,5 +1523,25 @@ impl<D: Dir> LocalCell<D> {
             punched.extend(retired);
         }
         deferred
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_segment_keys_use_epoch_zero_and_refuse_other_forms() {
+        let cell = CellId { tenant: 0x2f, id: 7 };
+        for number in [0, 1, 42, u64::MAX] {
+            let k = key(cell, number);
+            assert_eq!(number_of(cell, &k), Some(number), "{k}");
+            assert_eq!(number_of(CellId { tenant: 0x2f, id: 8 }, &k), None);
+        }
+        // Non-zero epoch keys and old flat keys are refused.
+        assert_eq!(number_of(cell, &bucket_cell::layout::segment(cell, 3, 1)), None);
+        let old_flat =
+            format!("{}segments/{}.{}", cell.prefix(), base32_id::Padded(0), base32_id::Padded(3));
+        assert_eq!(number_of(cell, &old_flat), None);
     }
 }

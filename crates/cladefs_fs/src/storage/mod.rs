@@ -361,15 +361,14 @@ impl Storage {
             // so a bucket-backed image still resolves its recorded bucket URL (hotbed review 404
             // #2471).
             let mut bucket =
-                host_cell::bucket_at_loaded_on(&task_host, &path).await.map_err(Error::new)?;
+                host_cell::bucket_at_async_on(&task_host, &path).await.map_err(Error::new)?;
             if bucket.is_none()
                 && let Some((_, _, _, Some(url))) =
                     host_fs::blocking_async(|| local_cell::host_deleted_bucket_cell(&path))
                         .await
                         .map_err(Error::new)?
             {
-                bucket =
-                    Some(host_cell::bucket_loaded_on(&task_host, &url).await.map_err(Error::new)?);
+                bucket = Some(host_cell::bucket_on(&task_host, &url).map_err(Error::new)?);
             }
             // Preserve bucket-delete intent (`DeleteTarget::Bucket`) separately from bucket
             // resolution so an unmarked directory whose `store.deleted` was already unlinked

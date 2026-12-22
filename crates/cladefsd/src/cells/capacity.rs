@@ -73,7 +73,7 @@ pub(crate) async fn ensure_capacity(
             if capacity < disk_size {
                 return Err(Errno::EINVAL);
             }
-            // Same-capacity restore (`capacity == source_capacity`, legacy callers preserving a
+            // Same-capacity restore (`capacity == source_capacity`, preserving a
             // smaller window-sized image) or exact logical-size restore (`capacity == disk_size`):
             // preserve the persisted `BlockDevice` size while ensuring CoW headroom on cell quota
             // (board 15833, review 473 #2979).

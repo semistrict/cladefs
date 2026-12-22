@@ -353,10 +353,6 @@ pub(crate) fn errno_of(what: std::fmt::Arguments<'_>, err: cladefs_core::Error) 
         log::debug!("cladefsd: {what}: {err:#}");
         return Errno::EBUSY;
     }
-    if err.format_gated().is_some() {
-        log::warn!("cladefsd: {what}: {err:#}");
-        return Errno::ENOTSUP;
-    }
     err.errno().unwrap_or_else(|| {
         log::warn!("cladefsd: {what}: {err:#}");
         Errno::EIO

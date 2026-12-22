@@ -192,7 +192,7 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
         };
         // Only retire a bucket head if `unmade` explicitly carries an owned-child marker written
         // for newly created/forked children. An interrupted `Taken`/`Named` attach (or an
-        // ambiguous pre-upgrade 0-byte `unmade` file) is cleaned up strictly locally without
+        // unmarked 0-byte `unmade` file) is cleaned up strictly locally without
         // touching the existing bucket cell or creating `store.deleted`, avoiding both `ESTALE`
         // wedges and live production cell deletion; non-`NotFound` errors reading `store` are
         // propagated so transient I/O errors never silently drop reconciliation identity (board
@@ -208,8 +208,7 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
                         Ok(cell) => {
                             log::warn!(
                                 "cladefsd: cleaning unmarked unmade directory at {} locally \
-                                 without retiring bucket cell {cell} (interrupted Taken attach or \
-                                 legacy unmade)",
+                                 without retiring bucket cell {cell} (interrupted Taken attach)",
                                 inspected_path.display()
                             );
                         }
@@ -431,9 +430,6 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
                             path.display()
                         );
                     }
-                    Err(bucket_cell::Error::FormatGated { .. }) => {
-                        // Pre-v11 bucket holds no ephemeral head for this directory.
-                    }
                     Err(err) => {
                         log::warn!(
                             "cladefsd: retiring unmade ephemeral child {cell} at {}: {err:#}",
@@ -497,14 +493,12 @@ pub(crate) async fn delete_result(daemon: &Arc<Daemon>, path: PathBuf) -> Delete
     delete_alone(daemon, path, true).await
 }
 
-/// The bucket the cell at `path`, or the fork whose handle it is, keeps its branch in (loading
-/// the target bucket's `metadata.json` gate asynchronously so simulated deletes never write above the
-/// bucket gate; review 290 finding 1672).
+/// The bucket the cell at `path`, or the fork whose handle it is, keeps its branch in.
 pub(crate) async fn bucket_of(
     daemon: &Arc<Daemon>,
     path: &Path,
 ) -> Result<Arc<bucket_cell::object_bucket::ObjectBucket>, Errno> {
-    match cladefs_core::host_cell::bucket_at_loaded_on(&daemon.host, path).await {
+    match cladefs_core::host_cell::bucket_at_async_on(&daemon.host, path).await {
         Ok(Some(bucket)) => Ok(bucket),
         Ok(None) => daemon_bucket_on(daemon),
         Err(err) => {

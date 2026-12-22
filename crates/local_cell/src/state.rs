@@ -164,7 +164,7 @@ pub(crate) struct Framing<F> {
     pub in_flight_sync: usize,
     pub since: Option<Instant>,
     pub syncing: bool,
-    /// Last transient OS error that requeued a frame job (`frame_as`) for retry (review 256 #1399).
+    /// Last transient OS error that requeued a frame job (`frame`) for retry (review 256 #1399).
     pub frame_requeued: Option<(Option<i32>, std::io::ErrorKind, String)>,
     /// Last transient OS error that requeued `written` for retry; used to bound pending durable
     /// segments and apply commit backpressure preserving the OS errno (review 255 #1392).
@@ -238,7 +238,7 @@ impl<F> Framing<F> {
         (taken, since)
     }
 
-    /// Records a transient OS error that requeued a `frame_as` job (review 256 #1399).
+    /// Records a transient OS error that requeued a `frame` job (review 256 #1399).
     pub fn mark_frame_requeued(&mut self, error: &Error) {
         self.frame_requeued = Some(capture_io_error(error));
     }
@@ -876,11 +876,8 @@ impl<F: File> State<F> {
     /// state holds nothing open nor changed since its last commit, which the footer names last,
     /// panics unless the state is what the replay says: its extents and their lengths, its root,
     /// what it spent and its capacity (TASK-165.9's AC #5).
-    pub fn closed(
-        &mut self,
-        footer: &extent_frame::segment::Footer,
-    ) {
-        self.replay.apply_contents(footer.segment, footer.epoch, &footer.contents, paths);
+    pub fn closed(&mut self, footer: &extent_frame::segment::Footer) {
+        self.replay.apply_contents(footer.segment, footer.epoch, &footer.contents);
         // cladefs: nor a commit begun in the footers, which the open segment's ends (TASK-92.41).
         if !self.uncommitted.is_empty() || self.replay.begun.is_some() {
             return;

@@ -2,20 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: host incarnation identity for ephemeral cells (`CLADEFSD_EPHEMERAL`), plus the frozen
-//! read-only `ephemeral host` format family decoder (doc-28, `formats/ephemeral-host/`).
+//! cladefs: host incarnation identity for ephemeral cells (`CLADEFSD_EPHEMERAL`).
 //!
-//! As of storage v11 (`bucket layout` v43), ephemeral cell ownership, promotion, and live
-//! migration are fenced entirely in the bucket via `<C>head` (`Record::ephemeral_owner` /
-//! `Record::promoting` / `Record::transfer`). The local directory only persists the host's
-//! `incarnation` ID (and, until Delegate 2 removes it, `Readers`).
+//! Ephemeral cell ownership, promotion, and live migration are fenced in the bucket via
+//! `<C>head` (`Record::ephemeral_owner` / `Record::promoting` / `Record::transfer`). The local
+//! directory persists the host's `incarnation` ID.
 
-use crate::CellId;
 use anyhow::{Context as _, Error, bail};
-use bucket_cell::layout::Origin;
 use host_fs::aio;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,9 +34,7 @@ impl State {
     }
 }
 
-/// The frozen family of legacy ephemeral host files (doc-28, board 10048), whose first line is
-/// [`HEADER`] and the version. Kept read-only for `formats/ephemeral-host/` corpus compatibility
-/// and for reading/writing `incarnation`.
+/// The format of ephemeral host files, whose first line is [`HEADER`] and the version.
 pub const FORMAT: formats::Format = formats::Format::new("ephemeral host", 2);
 
 /// What each file's first line says before its version.
@@ -53,26 +47,6 @@ const HEADER: &str = "cladefs ephemeral host ";
 pub struct Format {
     /// Its first line, its first 64 characters.
     pub found: String,
-}
-
-/// Frozen read-only legacy journal entry schema (formats/ephemeral-host/2/).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Entry {
-    pub child: CellId,
-    pub origin: Origin,
-    pub path: PathBuf,
-    pub bucket: String,
-    pub epoch: u64,
-    pub migrating: Option<Migrating>,
-}
-
-/// Frozen read-only legacy migration state schema (formats/ephemeral-host/2/).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum Migrating {
-    Receiving { id: u64, token: u64 },
-    HandedOver { id: u64, peer: String },
 }
 
 /// Opens the host's ephemeral identity directory at `dir` on `host_ctx`, persisting a new odd
@@ -326,72 +300,8 @@ async fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    /// The family's golden corpus (doc-28): each kind of file, each kind of entry, as every
-    /// version from 2 wrote them, read by this build.
-    #[test]
-    fn every_frozen_version_is_read() {
-        formats::golden::check::<Files>(env!("CARGO_MANIFEST_DIR"));
-    }
-
-    struct Files;
-
-    fn golden_entry(migrating: Option<Migrating>) -> Entry {
-        Entry {
-            child: CellId { tenant: 0x2f, id: 0x1_0000_0001 },
-            origin: Origin { parent: CellId { tenant: 0x2f, id: 7 }, at: 12, epoch: 3 },
-            path: "/var/lib/cladefs/cells/c1".into(),
-            bucket: "gs://cladefs-golden/cells".into(),
-            epoch: 5,
-            migrating,
-        }
-    }
-
-    impl formats::golden::Family for Files {
-        const FORMAT: formats::Format = FORMAT;
-
-        fn write() -> Vec<(&'static str, Vec<u8>)> {
-            let receiving = Migrating::Receiving { id: 0x51, token: u64::MAX };
-            let handed = Migrating::HandedOver { id: 0x52, peer: "10.0.0.7:7777".into() };
-            fn encoded(value: &impl Serialize) -> Vec<u8> {
-                encode(value).expect("encoding a corpus's file")
-            }
-            vec![
-                ("incarnation", encoded(&0xfedc_ba98_7654_3211_u64)),
-                ("cell", encoded(&golden_entry(None))),
-                ("cell-receiving", encoded(&golden_entry(Some(receiving)))),
-                ("cell-handed-over", encoded(&golden_entry(Some(handed)))),
-                ("accepted", encoded(&CellId { tenant: 0x2f, id: 9 })),
-            ]
-        }
-
-        fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
-            if version != 2 || !bytes.starts_with(format!("{HEADER}{version}\n").as_bytes()) {
-                return Err(format!("not a file of version {version}"));
-            }
-            Self::read_as(case, bytes)
-        }
-
-        fn read(case: &str, bytes: &[u8]) -> Result<(), String> {
-            Self::read_as(case, bytes).map(drop)
-        }
-    }
-
-    impl Files {
-        fn read_as(case: &str, bytes: &[u8]) -> Result<String, String> {
-            fn said<T: std::fmt::Debug>(decoded: Result<T, Error>) -> Result<String, String> {
-                decoded.map(|value| format!("{value:#?}")).map_err(|err| format!("{err:#}"))
-            }
-            match case {
-                "incarnation" => said(decode::<u64>(bytes)),
-                "accepted" => said(decode::<CellId>(bytes)),
-                _ if case.starts_with("cell") => said(decode::<Entry>(bytes)),
-                _ => Err(format!("no file {case}")),
-            }
-        }
-    }
-
     #[tokio::test]
-    async fn hosts_keep_incarnation_and_refuse_corrupt_incarnation_files() {
+    async fn hosts_keep_incarnation_and_refuse_corrupt_or_other_version_files() {
         let dir = tempfile::tempdir().unwrap();
         let incarnation = open(dir.path()).await.unwrap().incarnation();
         assert_ne!(incarnation, 0);
@@ -402,6 +312,14 @@ mod tests {
         aio::write(&stale_inc, b"stale").await.unwrap();
         let _reopened = open(dir.path()).await.unwrap();
         assert!(!aio::exists(&stale_inc).await.unwrap());
+
+        for bad in [
+            format!("{HEADER}{}\n1\n", FORMAT.version - 1),
+            format!("{HEADER}{}\n1\n", FORMAT.version + 1),
+        ] {
+            let err = decode::<u64>(bad.as_bytes()).unwrap_err();
+            assert!(err.downcast_ref::<formats::Refused>().is_some(), "{err:#}");
+        }
 
         let file = dir.path().join(INCARNATION);
         aio::write(&file, b"12345").await.unwrap();

@@ -25,9 +25,7 @@ use crate::vmm::{SnapshotCmd, SnapshotReply, fc_http, kvm_mmu};
 /// Sidecar metadata for one secondary `Kind::Disk` cell attached to a snapshotted VM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct SnapshotExtraDisk {
-    /// Firecracker internal device ID (always `[A-Za-z0-9_]`, e.g. `extra_0`); empty in older
-    /// sidecars where `id` equaled `tag`.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// Firecracker internal device ID (always `[A-Za-z0-9_]`, e.g. `extra_0`).
     pub(super) id: String,
     pub(super) tag: String,
     pub(super) tenant: u64,
@@ -42,11 +40,9 @@ pub(super) struct SnapshotExtraDisk {
 pub(super) struct SnapshotMeta {
     pub(super) cpu_fingerprint: String,
     /// Canonical portable CPU template name when the VM was booted with a portable template;
-    /// omitted for legacy/host-passthrough snapshots.
+    /// omitted for host-passthrough snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cpu_template: Option<String>,
-    pub(super) root_tenant: u64,
-    pub(super) root_cell: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) extra_disks: Vec<SnapshotExtraDisk>,
     pub(super) has_network: bool,
@@ -54,9 +50,8 @@ pub(super) struct SnapshotMeta {
     /// this metadata sidecar to the exact snapshot bytes.
     pub(super) state_sha256: String,
     /// The VM's DAX windows and whether its guest sees VMX or SVM, for `RestoreMachine` to check
-    /// before Firecracker loads the snapshot (board 17371); omitted by sidecars from before then.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) kvm: Option<kvm_mmu::Exposure>,
+    /// before Firecracker loads the snapshot (board 17371).
+    pub(super) kvm: kvm_mmu::Exposure,
 }
 
 fn snapshot_meta_path(snapshot_path: &Path) -> PathBuf {
@@ -420,9 +415,7 @@ impl Vm {
 
         let cpu_fingerprint = self.cpu_fingerprint.clone();
         let cpu_template = self.cpu_template.clone();
-        let kvm = Some(self.kvm);
-        let root_tenant = self.root_cell.tenant;
-        let root_cell = self.root_cell.id;
+        let kvm = self.kvm;
         let extra_disks: Vec<SnapshotExtraDisk> = self
             .extra_disks
             .iter()
@@ -458,8 +451,6 @@ impl Vm {
             let meta = SnapshotMeta {
                 cpu_fingerprint,
                 cpu_template,
-                root_tenant,
-                root_cell,
                 extra_disks,
                 has_network,
                 state_sha256,

@@ -207,7 +207,7 @@ func newCladefsdMessage(kind uint8) proto.Message {
 	case 6:
 		return &GrantRequest{}
 	case 7:
-		return &SetPeersRequest{}
+		return &SetScopedPeersRequest{}
 	case 8:
 		return &MakeVersionRequest{}
 	case 9:
@@ -228,7 +228,7 @@ func FuzzCladefsdProtoWire(f *testing.F) {
 	f.Add(uint8(4), mustMarshal(&ListCellsResponse{Stores: []*ListedCell{{Cell: 1, DiskId: "disk-0"}}}))
 	f.Add(uint8(5), mustMarshal(&GetStatsResponse{Vms: []*VmStats{{Connection: 1, Build: "test"}}}))
 	f.Add(uint8(6), mustMarshal(&GrantRequest{Tenant: 42}))
-	f.Add(uint8(7), mustMarshal(&SetPeersRequest{
+	f.Add(uint8(7), mustMarshal(&SetScopedPeersRequest{
 		Peers: []*PeerEndpoint{
 			{Address: "10.0.0.1:7001", Site: "site-a"},
 			{Address: "10.0.0.2:7001"},

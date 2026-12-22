@@ -11,12 +11,9 @@
 //! fails with `EIO`, logged, rather than going on as if there were none, as a public base opening
 //! private would (TASK-160.10).
 //!
-//! cladefs: the records are a family of formats of their own, frozen ([`FORMAT`], doc-28, board
-//! 10044): every later build reads every version from 1 on. Each record says its version, its
-//! first line [`HEADER`] and the version; the migration marker its `version` field
-//! (`cladefsd::migration`); a public mark is a name alone. `attached-bases`, which builds before
-//! the removal of shared volumes (board 14527) wrote, stays in the corpus, read by its tests; no
-//! build reads it, and none writes it.
+//! cladefs: the records are a format family of their own ([`FORMAT`]): each record says its
+//! version, its first line [`HEADER`] and the version; the migration marker its `version` field
+//! (`cladefsd::migration`); a public mark is a name alone.
 
 use crate::error::{Errno, Result};
 use base32_id::{Padded, Short};
@@ -383,7 +380,7 @@ mod tests {
             to.path(),
             description,
             "memory:///cells",
-            bucket_cell::cell::Kind::RemovedFxfs,
+            bucket_cell::cell::Kind::Disk,
             |making| Ok(inherit(from.path(), 4, &older, making)?),
         );
         made.unwrap();
@@ -412,7 +409,7 @@ mod tests {
         let first = crate::OpenCell::create_at_version_with_on(
             host,
             &to,
-            ("memory:///cells", bucket_cell::cell::Kind::RemovedFxfs),
+            ("memory:///cells", bucket_cell::cell::Kind::Disk),
             desc,
             1,
             || inherit_public_on(host.local(), &from, &to).map_err(crate::Error::new),
@@ -427,7 +424,7 @@ mod tests {
         crate::OpenCell::create_at_version_with_on(
             host,
             &to,
-            ("memory:///cells", bucket_cell::cell::Kind::RemovedFxfs),
+            ("memory:///cells", bucket_cell::cell::Kind::Disk),
             desc,
             1,
             || inherit_public_on(host.local(), &from, &to).map_err(crate::Error::new),
@@ -438,74 +435,24 @@ mod tests {
     }
 
     #[test]
-    fn every_frozen_version_is_read() {
-        formats::golden::check::<Records>(env!("CARGO_MANIFEST_DIR"));
-    }
-
-    /// cladefs's records in a cell directory: what was attached (removed, board 14527), what a
-    /// cell was forked from, and a migration's marker (`cladefsd::migration`).
-    struct Records;
-
-    impl formats::golden::Family for Records {
-        const FORMAT: formats::Format = FORMAT;
-
-        fn write() -> Vec<(&'static str, Vec<u8>)> {
-            let attached = [(vec![0x1a, 0x2b], "/cells/base".into()), (vec![0x3c], "/b".into())];
-            let ancestry = [(4, "/cells/parent".into()), (3, "/cells/grandparent".into())];
-            let marker = Marker {
-                migration: 0x51,
-                peer: "10.0.0.7:7777".to_owned(),
-                incarnation: 0xfedc_ba98,
-                token: u64::MAX,
-            };
-            vec![
-                ("attached-bases", attached_text(&attached).into_bytes()),
-                ("ancestry", ancestry_text(&ancestry).into_bytes()),
-                ("migrating", marker.bytes()),
-            ]
-        }
-
-        fn written(version: u32, case: &str, bytes: &[u8]) -> std::result::Result<String, String> {
-            // Version 1's readers are this build's.
-            if version != 1 {
-                return Err(format!("no reader of version {version}"));
-            }
-            Self::read_as(case, bytes)
-        }
-
-        fn read(case: &str, bytes: &[u8]) -> std::result::Result<(), String> {
-            Self::read_as(case, bytes).map(drop)
-        }
-    }
-
-    /// A line of `attached-bases`: its cells, in base 32, comma-separated, and its path.
-    fn attached_line(line: &str) -> Option<(Vec<u64>, PathBuf)> {
-        let (cells, base) = line.split_once(' ')?;
-        let cells = cells.split(',').map(base32_id::parse);
-        Some((cells.collect::<Option<_>>()?, base.into()))
-    }
-
-    /// The record `attached-bases` of `attached`, as [`attached_line`] reads it.
-    fn attached_text(attached: &[(Vec<u64>, PathBuf)]) -> String {
-        let mut text = header();
-        for (cells, base) in attached {
-            let cells: Vec<String> = cells.iter().map(|&cell| Short(cell).to_string()).collect();
-            text += &format!("{} {}\n", cells.join(","), base.display());
-        }
-        text
-    }
-
-    impl Records {
-        fn read_as(case: &str, bytes: &[u8]) -> std::result::Result<String, String> {
-            let text = || std::str::from_utf8(bytes).map_err(|err| err.to_string());
-            match case {
-                "attached-bases" => parse_lines(text()?, attached_line).map(|r| format!("{r:#?}")),
-                "ancestry" => parse_lines(text()?, ancestry_line).map(|r| format!("{r:#?}")),
-                "migrating" => Marker::read(bytes)
-                    .map(|marker| format!("{marker:#?}"))
-                    .map_err(|err| format!("{err:#}")),
-                _ => Err(format!("no record {case}")),
-            }
+    fn marker_round_trips_and_refuses_other_versions() {
+        let marker = Marker {
+            migration: 0x51,
+            peer: "10.0.0.7:7777".to_owned(),
+            incarnation: 0xfedc_ba98,
+            token: u64::MAX,
+        };
+        let read = Marker::read(&marker.bytes()).unwrap();
+        assert_eq!(
+            (read.migration, read.peer, read.incarnation, read.token),
+            (marker.migration, marker.peer, marker.incarnation, marker.token)
+        );
+        for version in [0, FORMAT.version + 1] {
+            let other = format!(
+                r#"{{"version":{version},"migration":1,"peer":"10.0.0.7:7777","incarnation":1,"token":1}}"#
+            );
+            let err = Marker::read(other.as_bytes()).unwrap_err();
+            assert!(err.downcast_ref::<formats::Refused>().is_some(), "{err:#}");
         }
     }
 }

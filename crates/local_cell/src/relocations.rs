@@ -411,7 +411,7 @@ mod tests {
         self, Bucket, ByteRange, Error as BucketError, Listing, Meta, Object, Page, PutMode,
         Version,
     };
-    use bucket_cell::layout::{self, CellId, Keys as _};
+    use bucket_cell::layout::{self, CellId};
     use bucket_cell::testing::{Direct, SimBucket};
     use extent_device::ExtentId;
     use std::future::Future;
@@ -499,8 +499,7 @@ mod tests {
         frees: Vec<ExtentId>,
     ) -> u64 {
         let batch = SegmentBuilder::from(Commit { extents, frees, ..Commit::default() });
-        let framed =
-            batch.close(&mut writer.chain()).frame(writer.keys().encrypting());
+        let framed = batch.close(&mut writer.chain()).frame(writer.keys().encrypting());
         let at = writer.add_segment(framed).unwrap();
         writer.upload(at).await.unwrap();
         writer.acknowledge().await.unwrap();

@@ -4,15 +4,13 @@
 
 //! Tier 2 persistent on-disk format fuzzers and Tier 3A stateful crash-recovery reference-model
 //! fuzzer for `local_cell`:
-//! - Cell directory, WAL start/log, local checkpoint, and framed file formats seeded from
-//!   `formats/cell-directory`, `formats/cell-records`, and `formats/extent-frame`, with
-//!   hash/CRC-repairing fixup.
+//! - Cell directory, WAL start/log, local checkpoint, and framed file formats seeded with
+//!   live-encoded sample objects and `bucket_cell::samples`, with hash/CRC-repairing fixup.
 //! - Tier 3A stateful crash-recovery reference-model fuzzing driving `LocalCell<MemDir>` through
 //!   writes, overwrites, reads, frees, commits (durable & ordered), flushes, segment closes,
 //!   version cuts, and clean/killed/power-loss/torn crashes + reopens against a `BTreeMap` model.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use base32_id::Padded;
@@ -36,8 +34,63 @@ const LOG_HEADER_LEN: usize = LOG_FIELDS + 8 + 4 + SALT_LEN + MAC_LEN + 8;
 const LOG_HASHED_LEN: usize = LOG_HEADER_LEN - 8;
 const LOG_RECORDS_OFF: usize = 4096;
 
-fn formats_seed_dir(family: &str) -> PathBuf {
-    PathBuf::from("formats").join(family)
+fn sample_cell_directory_seeds(valid_store: &str) -> Vec<Vec<u8>> {
+    let mut seeds = vec![valid_store.as_bytes().to_vec()];
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("tokio runtime");
+    rt.block_on(async {
+        let dir = MemDir::serial();
+        let cell_id = test_cell(7);
+        let desc = Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: cell_id };
+        let cell =
+            LocalCell::create(dir.clone(), desc, STATEFUL_OPTIONS).expect("create seed cell");
+        cell.write(ExtentId::new(cell_id.id, 1), 0, &[0x5au8; BLOCK]).await.expect("write small");
+        cell.write(ExtentId::new(cell_id.id, 2), 0, &[0xa5u8; 4 * BLOCK]).await.expect("write own");
+        cell.commit(Some(b"seed-root")).await.expect("commit 1");
+        cell.close_segment().expect("close_segment");
+        cell.write(ExtentId::new(cell_id.id, 3), 0, &[0x3cu8; BLOCK]).await.expect("write seg 1");
+        cell.commit(None).await.expect("commit 2");
+        for (_, bytes) in dir.files() {
+            if !bytes.is_empty() && bytes.len() <= 16 * 1024 {
+                seeds.push(bytes);
+            }
+        }
+        for closed in cell.closed(usize::MAX).await.expect("closed") {
+            cell.acknowledged(closed.number).await.expect("acknowledged");
+        }
+        for (_, bytes) in dir.files() {
+            if !bytes.is_empty() && bytes.len() <= 16 * 1024 {
+                seeds.push(bytes);
+            }
+        }
+        drop(cell);
+    });
+
+    let eph_dir = MemDir::serial();
+    let eph_cell = test_cell(9);
+    let eph_desc = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: eph_cell };
+    let checkpoint = LocalCheckpoint::root(1 << 20, Vec::new());
+    LocalCell::make_ephemeral(
+        &eph_dir,
+        eph_desc,
+        None,
+        Some(local_cell::Kind::Disk),
+        &checkpoint,
+        bucket_cell::testing::encrypting(eph_cell),
+        |_| Ok(()),
+    )
+    .expect("make ephemeral seed");
+    for (_, bytes) in eph_dir.files() {
+        if !bytes.is_empty() && bytes.len() <= 16 * 1024 {
+            seeds.push(bytes);
+        }
+    }
+
+    for (_, bytes) in bucket_cell::samples::objects() {
+        if !bytes.is_empty() && bytes.len() <= 16 * 1024 {
+            seeds.push(bytes);
+        }
+    }
+    seeds
 }
 
 fn repair_salted_records(slice: &mut [u8], salt: u64) {
@@ -97,9 +150,7 @@ fn fuzz_cell_directory_and_framed_formats() {
 
     let cfg = FuzzConfig::new("local_cell_directory")
         .max_len(16 * 1024)
-        .seed_dir(formats_seed_dir("cell-directory"))
-        .seed_dir(formats_seed_dir("cell-records"))
-        .seed_bytes(valid_store.as_bytes().to_vec())
+        .seeds(sample_cell_directory_seeds(&valid_store))
         .dictionary([
             local_cell::DESCRIPTION_HEADER.as_bytes().to_vec(),
             b"FXLG".to_vec(),
@@ -163,7 +214,7 @@ fn fuzz_cell_directory_and_framed_formats() {
         repair_cell_dir_hashes,
     );
 
-    assert!(stats.seeds_loaded >= 10, "expected golden seeds from formats/cell-directory");
+    assert!(stats.seeds_loaded >= 10, "expected sample seeds for local_cell_directory");
     assert!(stats.executions > 0);
 }
 

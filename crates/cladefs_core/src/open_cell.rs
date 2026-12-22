@@ -711,16 +711,9 @@ impl OpenCell {
         self.local.is_ephemeral()
     }
 
-    /// cladefs: the kind of cell this open cell serves (`Fxfs`, `Sqlite`, or `Memory`).
+    /// cladefs: the kind of cell this open cell serves (`Sqlite`, `Memory`, or `Disk`).
     pub fn kind(&self) -> Option<Kind> {
         self.local.kind()
-    }
-
-    /// cladefs: live storage format ratchet version governing this cell's owning bucket (doc-28).
-    pub fn storage_version(&self) -> u32 {
-        let live = bucket_cell::Bucket::ratchet(&*self.bucket).storage();
-        let writer = self.uploader.as_ref().and_then(|u| u.storage());
-        writer.map_or(live, |w| live.max(w))
     }
 
     /// cladefs: quiesces an ephemeral cell for a host-local VM snapshot: verifies no extent is

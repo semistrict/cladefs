@@ -237,13 +237,10 @@ pub struct Daemon {
     /// 11713, board 11659).
     pub(super) peer_channels: OnceLock<peers::Channels>,
     /// Highest `PeersUpdated` `(bucket_number, generation)` installed locally on this daemon (or
-    /// `Scoped` once topology-scoped peers are installed so legacy unscoped bucket `events` never
-    /// overwrite them), serialized with peer list updates so a racing `SetPeers` RPC cannot
-    /// overwrite a newer polled generation (hotbed review 140 #520, board 15442).
+    /// `Scoped` once topology-scoped peers are installed so unscoped bucket `events` never
+    /// overwrite them), serialized with peer list updates (hotbed review 140 #520, board 15442).
     pub(super) peers_generation: Mutex<peers::PeerGeneration>,
-    /// Serializes `SetPeers` and `SetScopedPeers` RPCs so a rejected legacy flat update can never
-    /// race past a concurrent `SetScopedPeers` transition and write bucket-global `events`
-    /// (review 526 finding 3383).
+    /// Serializes `SetScopedPeers` RPCs.
     pub(super) peers_update: tokio::sync::Mutex<()>,
     /// What this daemon's peers asked it, and it served them (`peers::PartsServed`).
     pub(super) peers_served: peers::PartsServed,
@@ -610,7 +607,7 @@ impl Daemon {
         crate::metrics::render_on(self)
     }
 
-    /// The process's default daemon instance, for standalone tests and legacy free-function entry
+    /// The process's default daemon instance, for standalone tests and free-function entry
     /// points outside `madsim`. Shares [`crate::Host::process`] so crate-level free functions and
     /// daemon entry points act on the same host state. Under `madsim`, callers always pass an
     /// explicit `Arc<Daemon>`.
@@ -793,7 +790,7 @@ impl Daemon {
         crate::boot::boot_embedded_with_vars(self, config, extra_vars).await
     }
 
-    /// cladefs: best-effort startup warm-up of an already-formatted home bucket (gates, identity,
+    /// cladefs: best-effort startup warm-up of an already-formatted home bucket (metadata, identity,
     /// conditional-write probe, and initial object-ID block) for embedded/test daemons that serve
     /// the control API directly without calling [`Self::boot_embedded`] (board 16544).
     #[cfg(not(madsim))]

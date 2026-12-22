@@ -77,7 +77,7 @@ pub async fn new_cell(bucket: &ObjectBucket, tenant: u64) -> Result<CellId, Fail
 /// A new cell of `tenant`'s, of the bucket at `url` on `host`, as [`new_cell`] gives it.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub async fn new_cell_at_on(host: &crate::Host, url: &str, tenant: u64) -> Result<CellId, Failure> {
-    new_cell(&*bucket_loaded_on(host, url).await?, tenant).await
+    new_cell(&*bucket_on(host, url)?, tenant).await
 }
 
 /// A cell of a new cell of the default tenant's, of a random ID no allocator gave: for tests
@@ -129,21 +129,12 @@ const OWN_BUCKET: &str = ".bucket";
 /// one, as for the cladefs CLI's images ([`token`]): the first placement's.
 const FIRST_PLACEMENT: u64 = 1;
 
-#[derive(Default)]
-struct BucketsState {
-    buckets: BTreeMap<String, Arc<ObjectBucket>>,
-    gates_loaded: BTreeSet<String>,
-    home_gates_initialized: bool,
-    pollers: BTreeMap<String, bucket_cell::gates::Poller>,
-    foreign_poll_cursor: Option<String>,
-}
-
 /// Explicit per-host bucket registry and versions-made map (board 10962), replacing `BUCKETS` and
 /// `VERSIONS_MADE` `node_local!` statics.
 pub struct State {
     /// The buckets this host keeps cells in, by their URLs: one each, which every cell naming it
-    /// shares, along with per-URL format-gate load/poll tracking (board 15226, review 288).
-    buckets: Mutex<BucketsState>,
+    /// shares.
+    buckets: Mutex<BTreeMap<String, Arc<ObjectBucket>>>,
     /// Home bucket URL configured on this host (from TOML `[bucket].url`, board 15645).
     home_bucket: Mutex<Option<String>>,
     /// Shared filtered bucket-option snapshot reused by every bucket opened on this host
@@ -151,9 +142,6 @@ pub struct State {
     options: std::sync::OnceLock<Arc<bucket_cell::object_bucket::BucketOptions>>,
     /// cladefs: the cells this host made versions of, by the version (cell and ID).
     versions_made: Mutex<BTreeMap<(CellId, u64), PathBuf>>,
-    /// cladefs: shared per-host storage-version ratchet attached to the host's home bucket
-    /// (doc-28).
-    ratchet: Arc<formats::Ratchet>,
     /// cladefs: the host's stop, which every bucket it keeps hears (board 18482).
     stopping: bucket_cell::bucket::Stopping,
 }
@@ -165,18 +153,17 @@ impl State {
     }
 
     /// Returns a per-host isolated [`ObjectBucket`] handle over `bucket`'s underlying store,
-    /// bound to this host's own [`formats::Ratchet`] and [`Stopping`] signal (board 19236).
+    /// bound to this host's own [`Stopping`] signal (board 19236).
     pub fn isolate_bucket(&self, bucket: &ObjectBucket) -> ObjectBucket {
-        bucket.isolated_for_host(Arc::clone(&self.ratchet), self.stopping.clone())
+        bucket.isolated_for_host(self.stopping.clone())
     }
 
-    pub fn new(ratchet: Arc<formats::Ratchet>) -> Self {
+    pub fn new() -> Self {
         Self {
-            buckets: Mutex::new(BucketsState::default()),
+            buckets: Mutex::new(BTreeMap::new()),
             home_bucket: Mutex::new(None),
             options: std::sync::OnceLock::new(),
             versions_made: Mutex::new(BTreeMap::new()),
-            ratchet,
             stopping: bucket_cell::bucket::Stopping::default(),
         }
     }
@@ -212,457 +199,40 @@ pub fn stop_buckets_on(host: &crate::Host) {
     host.host_cells().stopping.stop();
 }
 
-/// The bucket at `url` in `state` for writing (enforces readable `storage_versions` and the
-/// build's write floor).
+/// The bucket at `url` in `state`: `state`'s cached handle, opened without a network probe if none
+/// is cached yet.
 pub fn bucket_in(state: &State, url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
-    bucket_opened_in(state, url, |resolve, url| resolve.open_url(url), true)
+    if let Some(bucket) = state.buckets.lock().unwrap().get(url) {
+        return Ok(bucket.clone());
+    }
+    let options = state.bucket_options();
+    let bucket = options.open_url(url).map_err(anyhow::Error::msg)?;
+    let bucket = Arc::new(state.with_host_stopping(bucket));
+    let mut guard = state.buckets.lock().unwrap();
+    Ok(guard.entry(url.to_owned()).or_insert(bucket).clone())
 }
 
-/// The bucket at `url` on `host` ([`ObjectBucket::from_url`]) for writing: `host`'s, made if it
-/// has none yet.
+/// The bucket at `url` on `host` ([`ObjectBucket::from_url`]): `host`'s, made if it has none yet.
 pub fn bucket_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
     bucket_in(host.host_cells(), url)
 }
 
-/// Read-only bucket handle at `url` on `host`: validates `storage_versions` and readable gates
-/// (`OLDEST_STORAGE..=CURRENT_STORAGE`) while allowing buckets ratcheted below the write floor
-/// (used by KMS handle setup during boot before `ratchet = "latest"` settles gates, and by
-/// read-only opens).
-pub fn bucket_readonly_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
-    bucket_opened_in(host.host_cells(), url, |resolve, url| resolve.open_url(url), false)
-}
-
-/// Async version of [`bucket_on`] for writing: awaits the target bucket's `metadata.json` gate load
-/// directly on the caller's executor without blocking threads or deadlocking `madsim`'s scheduler
-/// (board 15226, review 288 finding 1650), enforcing readable `storage_versions` and the write
-/// floor.
-pub async fn bucket_loaded_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
-    bucket_loaded_in(host.host_cells(), url, |resolve, url| resolve.open_url(url), true).await
-}
-
-/// Async read-only bucket opener on `host`: validates `storage_versions` and readable gates
-/// (`OLDEST_STORAGE..=CURRENT_STORAGE`) while allowing buckets ratcheted below the write floor.
-pub async fn bucket_readonly_loaded_on(
-    host: &crate::Host,
-    url: &str,
-) -> anyhow::Result<Arc<ObjectBucket>> {
-    bucket_loaded_in(host.host_cells(), url, |resolve, url| resolve.open_url(url), false).await
-}
-
-/// Opens an unvalidated handle to the bucket at `url` on `host` for metadata inspection and
-/// ratcheting (`cladefsctl formats`, `cladefsctl buckets`, `cladefsctl ratchet`), without checking
-/// cell-open gates or caching an unvalidated handle in `state.buckets`.
-#[cfg(not(madsim))]
-pub fn bucket_admin_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
-    let state = host.host_cells();
-    let options = state.bucket_options();
-    let bucket = options.open_url(url).map_err(anyhow::Error::msg)?;
-    Ok(Arc::new(state.with_host_stopping(bucket)))
-}
-
-/// Process-host wrapper for [`bucket_admin_on`].
-#[cfg(not(madsim))]
-pub fn bucket_admin(url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
-    bucket_admin_on(crate::Host::process(), url)
-}
-
-/// Monotonically advances the cached handle's ratchet for `url` on `host` if one is already open
-/// (e.g. after `cladefsctl ratchet` raises a bucket's gates).
-#[cfg(not(madsim))]
-pub fn advance_cached_ratchet_on(
-    host: &crate::Host,
-    url: &str,
-    gates: formats::Gates,
-) -> Result<(), formats::GateError> {
-    let state = host.host_cells();
-    let guard = state.buckets.lock().unwrap();
-    if let Some(bucket) = guard.buckets.get(url) {
-        bucket_cell::Bucket::ratchet(&**bucket).advance(gates)?;
-    }
-    Ok(())
-}
-
-/// The bucket at `url` ([`ObjectBucket::from_url`]) for writing: this process's, made if it has
-/// none yet.
+/// The bucket at `url` ([`ObjectBucket::from_url`]): this process's, made if it has none yet.
 #[cfg(not(madsim))]
 pub fn bucket(url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
     bucket_on(crate::Host::process(), url)
 }
 
-/// Runs an async bucket gate probe synchronously from `bucket_opened_in` outside `madsim` without
-/// panicking on single-threaded tokio runtimes or outside tokio.
-#[cfg(not(madsim))]
-fn block_on_gate_load<F, T>(fut: F) -> anyhow::Result<T>
-where
-    F: std::future::Future<Output = T> + Send,
-    T: Send,
-{
-    std::thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-                Ok(rt.block_on(fut))
-            })
-            .join()
-            .map_err(|_| anyhow::anyhow!("loading bucket format gates panicked"))?
-    })
-}
-
-/// Enforces the build's write floor on `bucket` when opened for writing, preserving the typed
-/// `bucket_cell::Error` in the error chain for errno mapping.
-fn check_bucket_writable(bucket: &ObjectBucket, url: &str) -> anyhow::Result<()> {
-    bucket.ratchet().check_writable().map_err(|err| {
-        anyhow::Error::new(bucket_cell::Error::from(err))
-            .context(format!("bucket {url} is below this build's write floor"))
-    })
-}
-
-/// Async loader for `state`'s bucket at `url`: probes `metadata.json` into a fresh local `Ratchet`
-/// BEFORE touching `state.ratchet` or inserting into `state.buckets`, so losing concurrent opens
-/// never roll back the live ratchet (review 288 #1652) and typed `bucket_cell::Error`s remain in
-/// the error chain for errno mapping (review 288 #1654). When `for_write` is true, also enforces
-/// the build's write floor (`OLDEST_WRITABLE_STORAGE`).
-async fn bucket_loaded_in(
-    state: &State,
-    url: &str,
-    open: impl FnOnce(&bucket_cell::object_bucket::BucketOptions, &str) -> Result<ObjectBucket, String>,
-    for_write: bool,
-) -> anyhow::Result<Arc<ObjectBucket>> {
-    let existing = {
-        let guard = state.buckets.lock().unwrap();
-        match guard.buckets.get(url) {
-            Some(bucket) if guard.gates_loaded.contains(url) => {
-                let bucket = bucket.clone();
-                drop(guard);
-                if for_write {
-                    check_bucket_writable(&bucket, url)?;
-                }
-                return Ok(bucket);
-            }
-            Some(bucket) => Some(bucket.clone()),
-            None => None,
-        }
-    };
-    let is_home = state.home_bucket().or_else(host_bucket_url).as_deref() == Some(url);
-    if let Some(existing) = existing {
-        let probe = formats::Ratchet::current();
-        bucket_cell::gates::load_once_or_empty(&*existing, &probe).await.map_err(|err| {
-            anyhow::Error::new(err).context(format!("loading format gates for bucket {url}"))
-        })?;
-        let loaded = probe.snapshot();
-        if for_write {
-            loaded.check_writable().map_err(|err| {
-                anyhow::Error::new(bucket_cell::Error::from(err))
-                    .context(format!("bucket {url} is below this build's write floor"))
-            })?;
-        }
-        let mut guard = state.buckets.lock().unwrap();
-        if !guard.gates_loaded.contains(url) {
-            if is_home {
-                if !guard.home_gates_initialized {
-                    state.ratchet.load(loaded).map_err(|err| {
-                        anyhow::Error::new(bucket_cell::Error::from(err))
-                            .context(format!("loading format gates for bucket {url}"))
-                    })?;
-                    guard.home_gates_initialized = true;
-                } else {
-                    state.ratchet.advance(loaded).map_err(|err| {
-                        anyhow::Error::new(bucket_cell::Error::from(err))
-                            .context(format!("loading format gates for bucket {url}"))
-                    })?;
-                }
-                let existing_ratchet = existing.ratchet();
-                if !std::ptr::eq(existing_ratchet, state.ratchet.as_ref()) {
-                    existing_ratchet.load(state.ratchet.snapshot()).map_err(|err| {
-                        anyhow::Error::new(bucket_cell::Error::from(err))
-                            .context(format!("loading format gates for bucket {url}"))
-                    })?;
-                }
-            } else {
-                existing.ratchet().load(loaded).map_err(|err| {
-                    anyhow::Error::new(bucket_cell::Error::from(err))
-                        .context(format!("loading format gates for bucket {url}"))
-                })?;
-            }
-            guard.gates_loaded.insert(url.to_owned());
-        }
-        drop(guard);
-        if for_write {
-            check_bucket_writable(&existing, url)?;
-        }
-        return Ok(existing);
-    }
-    let options = state.bucket_options();
-    let mut bucket = open(&options, url).map_err(anyhow::Error::msg)?;
-    bucket_cell::gates::load_once_or_empty(&bucket, bucket.ratchet()).await.map_err(|err| {
-        anyhow::Error::new(err).context(format!("loading format gates for bucket {url}"))
-    })?;
-    let loaded = bucket.ratchet().snapshot();
-    if for_write {
-        loaded.check_writable().map_err(|err| {
-            anyhow::Error::new(bucket_cell::Error::from(err))
-                .context(format!("bucket {url} is below this build's write floor"))
-        })?;
-    }
-    let mut guard = state.buckets.lock().unwrap();
-    if let Some(existing) = guard.buckets.get(url).cloned() {
-        // If a concurrent synchronous caller (e.g. `bucket_opened_in` under `madsim`) inserted an
-        // unchecked handle while our probe was in flight, install our validated gate into it
-        // before returning (review 290 finding 1672).
-        if !guard.gates_loaded.contains(url) {
-            if is_home {
-                if !guard.home_gates_initialized {
-                    state.ratchet.load(loaded).map_err(|err| {
-                        anyhow::Error::new(bucket_cell::Error::from(err))
-                            .context(format!("loading format gates for bucket {url}"))
-                    })?;
-                    guard.home_gates_initialized = true;
-                } else {
-                    state.ratchet.advance(loaded).map_err(|err| {
-                        anyhow::Error::new(bucket_cell::Error::from(err))
-                            .context(format!("loading format gates for bucket {url}"))
-                    })?;
-                }
-                let existing_ratchet = existing.ratchet();
-                if !std::ptr::eq(existing_ratchet, state.ratchet.as_ref()) {
-                    existing_ratchet.load(state.ratchet.snapshot()).map_err(|err| {
-                        anyhow::Error::new(bucket_cell::Error::from(err))
-                            .context(format!("loading format gates for bucket {url}"))
-                    })?;
-                }
-            } else {
-                existing.ratchet().load(loaded).map_err(|err| {
-                    anyhow::Error::new(bucket_cell::Error::from(err))
-                        .context(format!("loading format gates for bucket {url}"))
-                })?;
-            }
-            guard.gates_loaded.insert(url.to_owned());
-        }
-        drop(guard);
-        if for_write {
-            check_bucket_writable(&existing, url)?;
-        }
-        return Ok(existing);
-    }
-    if is_home {
-        if !guard.home_gates_initialized {
-            state.ratchet.load(loaded).map_err(|err| {
-                anyhow::Error::new(bucket_cell::Error::from(err))
-                    .context(format!("loading format gates for bucket {url}"))
-            })?;
-            guard.home_gates_initialized = true;
-        } else {
-            state.ratchet.advance(loaded).map_err(|err| {
-                anyhow::Error::new(bucket_cell::Error::from(err))
-                    .context(format!("loading format gates for bucket {url}"))
-            })?;
-        }
-        bucket = bucket.with_ratchet(state.ratchet.clone());
-    }
-    let bucket = Arc::new(state.with_host_stopping(bucket));
-    guard.buckets.insert(url.to_owned(), bucket.clone());
-    guard.gates_loaded.insert(url.to_owned());
-    Ok(bucket)
-}
-
-/// `state`'s bucket at `url`, `open` opening it if it has none yet. Outside `madsim`, loads the
-/// target bucket's own `metadata.json` gate synchronously via [`bucket_loaded_in`]; under `madsim`,
-/// avoids blocking the single-threaded simulator scheduler (home gates are loaded asynchronously
-/// by `boot::load_format_gates`, and async callers use [`bucket_loaded_on`]; review 288 #1650).
-fn bucket_opened_in(
-    state: &State,
-    url: &str,
-    open: impl FnOnce(&bucket_cell::object_bucket::BucketOptions, &str) -> Result<ObjectBucket, String>
-    + Send,
-    for_write: bool,
-) -> anyhow::Result<Arc<ObjectBucket>> {
-    #[cfg(not(madsim))]
-    {
-        if let Some(bucket) = {
-            let guard = state.buckets.lock().unwrap();
-            guard.gates_loaded.contains(url).then(|| guard.buckets.get(url).cloned()).flatten()
-        } {
-            if for_write {
-                check_bucket_writable(&bucket, url)?;
-            }
-            return Ok(bucket);
-        }
-        block_on_gate_load(bucket_loaded_in(state, url, open, for_write))?
-    }
-    #[cfg(madsim)]
-    {
-        if let Some((bucket, loaded)) = {
-            let guard = state.buckets.lock().unwrap();
-            guard.buckets.get(url).cloned().map(|b| (b, guard.gates_loaded.contains(url)))
-        } {
-            if for_write && loaded {
-                check_bucket_writable(&bucket, url)?;
-            }
-            return Ok(bucket);
-        }
-        let options = state.bucket_options();
-        let mut bucket = open(&options, url).map_err(anyhow::Error::msg)?;
-        if state.home_bucket().or_else(host_bucket_url).as_deref() == Some(url) {
-            bucket = bucket.with_ratchet(state.ratchet.clone());
-        }
-        let bucket = Arc::new(state.with_host_stopping(bucket));
-        let mut guard = state.buckets.lock().unwrap();
-        Ok(guard.buckets.entry(url.to_owned()).or_insert(bucket).clone())
-    }
-}
-
-/// cladefs: returns `host`'s cached home bucket at `url`, or opens a fresh handle wired to
-/// `host`'s home [`formats::Ratchet`] WITHOUT running a synchronous `metadata.json` probe or inserting
-/// it into `host`'s bucket map yet (board 16544): daemon boot uses this to fetch `metadata.json`,
-/// `identity`, and `buckets` concurrently in one async wave before registering the validated
-/// handle via [`install_home_bucket_on`].
-pub fn open_home_bucket_handle_on(
-    host: &crate::Host,
-    url: &str,
-) -> anyhow::Result<Arc<ObjectBucket>> {
-    let state = host.host_cells();
-    if let Some(bucket) = state.buckets.lock().unwrap().buckets.get(url) {
-        return Ok(bucket.clone());
-    }
-    let options = state.bucket_options();
-    let bucket =
-        options.open_url(url).map_err(anyhow::Error::msg)?.with_ratchet(state.ratchet.clone());
-    Ok(Arc::new(state.with_host_stopping(bucket)))
-}
-
-/// cladefs: installs an already-validated home bucket handle `bucket` and its `gates` into
-/// `host`'s bucket cache under the buckets lock, using the same initialize-once / monotonic
-/// advance discipline as [`bucket_loaded_in`] so a delayed warm-up can never lower an active host
-/// ratchet (board 16544, review 826 #4881). Returns the canonical cached bucket handle and the
-/// effective host [`formats::Gates`] snapshot.
-pub fn install_home_bucket_on(
-    host: &crate::Host,
-    url: &str,
-    bucket: Arc<ObjectBucket>,
-    gates: formats::Gates,
-) -> Result<(Arc<ObjectBucket>, formats::Gates), bucket_cell::Error> {
-    let state = host.host_cells();
-    let mut guard = state.buckets.lock().unwrap();
-    if !guard.home_gates_initialized {
-        state.ratchet.load(gates)?;
-        guard.home_gates_initialized = true;
-    } else {
-        state.ratchet.advance(gates)?;
-    }
-    let effective = state.ratchet.snapshot();
-    let installed = guard.buckets.entry(url.to_owned()).or_insert(bucket).clone();
-    let bucket_ratchet = bucket_cell::Bucket::ratchet(&*installed);
-    if !std::ptr::eq(bucket_ratchet, state.ratchet.as_ref()) {
-        bucket_ratchet.load(effective)?;
-    }
-    guard.gates_loaded.insert(url.to_owned());
-    Ok((installed, effective))
-}
-
-/// cladefs: whether `url` already has its format gates loaded on `host` (board 16544).
-pub fn has_loaded_gates_on(host: &crate::Host, url: &str) -> bool {
-    host.host_cells().buckets.lock().unwrap().gates_loaded.contains(url)
-}
-
-/// cladefs: marks `url` (the host's home bucket) as having its format gates loaded into
-/// `host.bucket_host().ratchet()` by daemon boot (`cladefsd::boot::load_format_gates`), so later
-/// opens on `url` (including during bucket outages in regional simulations) reuse the already
-/// loaded home ratchet without issuing a redundant single-shot probe (review 288 #1650/#1652).
-pub fn mark_home_gates_loaded_on(host: &crate::Host, url: &str) {
-    let mut guard = host.host_cells().buckets.lock().unwrap();
-    guard.home_gates_initialized = true;
-    guard.gates_loaded.insert(url.to_owned());
-}
-
-/// Shared wall-clock budget for single-shot foreign `metadata.json` polling so stalled foreign endpoints
-/// cannot accumulate delays ahead of root `events` polling (review 290 #1663, review 291 #1681).
-const FOREIGN_GATES_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Maximum foreign buckets polled concurrently per tick, rotated fairly via `foreign_poll_cursor`
-/// so stalled endpoints cannot starve healthy URLs behind them (review 291 finding 1681).
-const FOREIGN_GATES_POLL_BATCH: usize = 16;
-
-/// cladefs: polls non-home cached buckets' `metadata.json` objects concurrently within one shared
-/// bounded time budget (rotating fairly when more than [`FOREIGN_GATES_POLL_BATCH`] foreign URLs
-/// are cached) and advances each bucket's independent [`formats::Ratchet`] so live operator
-/// ratchets take effect without daemon restarts or stalling root `events` (review 288 #1653,
-/// review 290 #1663, review 291 #1681).
-pub async fn poll_cached_gates_on(host: &crate::Host) {
-    let home = host_bucket_url_on(host);
-    let targets: Vec<(String, Arc<ObjectBucket>, bucket_cell::gates::Poller)> = {
-        let mut guard = host.host_cells().buckets.lock().unwrap();
-        let mut by_key: std::collections::BTreeMap<String, Arc<ObjectBucket>> =
-            std::collections::BTreeMap::new();
-        for (url, bucket) in &guard.buckets {
-            if home.as_deref() != Some(url.as_str()) {
-                by_key.insert(url.clone(), bucket.clone());
-            }
-        }
-        let keys: Vec<String> = by_key.keys().cloned().collect();
-        if keys.is_empty() {
-            guard.foreign_poll_cursor = None;
-            return;
-        }
-        let batch_len = keys.len().min(FOREIGN_GATES_POLL_BATCH);
-        let start = guard
-            .foreign_poll_cursor
-            .as_deref()
-            .and_then(|cursor| keys.iter().position(|u| u.as_str() > cursor))
-            .unwrap_or(0);
-        let selected: Vec<String> =
-            keys.iter().cycle().skip(start).take(batch_len).cloned().collect();
-        guard.foreign_poll_cursor =
-            if keys.len() > FOREIGN_GATES_POLL_BATCH { selected.last().cloned() } else { None };
-        selected
-            .into_iter()
-            .filter_map(|key| {
-                let bucket = by_key.remove(&key)?;
-                let poller = guard.pollers.remove(&key).unwrap_or_default();
-                Some((key, bucket, poller))
-            })
-            .collect()
-    };
-    let polls = targets.into_iter().map(|(url, bucket, mut poller)| async move {
-        match poller.poll_once(&*bucket).await {
-            Ok(Some(gates)) => match bucket_cell::Bucket::ratchet(&*bucket).advance(gates) {
-                Ok(true) => {
-                    log::info!(
-                        "cladefs: advanced format gates for {url} (storage={})",
-                        gates.storage
-                    );
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    log::error!("cladefs: format gates for {url} incompatible with build: {err}");
-                }
-            },
-            Ok(None) => {}
-            Err(err) => {
-                log::warn!("cladefs: polling format gates for {url}: {err}");
-            }
-        }
-        host.host_cells().buckets.lock().unwrap().pollers.insert(url, poller);
-    });
-    if tokio::time::timeout(FOREIGN_GATES_POLL_TIMEOUT, futures::future::join_all(polls))
-        .await
-        .is_err()
-    {
-        log::warn!(
-            "cladefs: polling foreign format gates timed out after {FOREIGN_GATES_POLL_TIMEOUT:?}"
-        );
-    }
-}
-
 /// cladefs: the URLs of the buckets `host` opened, for tests counting them (board 8443).
 #[cfg(any(test, feature = "testing"))]
 pub fn buckets_opened_on(host: &crate::Host) -> Vec<String> {
-    host.host_cells().buckets.lock().unwrap().buckets.keys().cloned().collect()
+    host.host_cells().buckets.lock().unwrap().keys().cloned().collect()
 }
 
 /// cladefs: what the decoded states of the cells `host`'s buckets keep hold.
 pub fn decoded_held_on(host: &crate::Host) -> bucket_cell::recovery::Held {
     let guard = host.host_cells().buckets.lock().unwrap();
-    (guard.buckets.values())
+    (guard.values())
         .filter_map(|bucket| bucket_cell::Bucket::decoded(&**bucket))
         .map(bucket_cell::recovery::Decoded::held)
         .fold(bucket_cell::recovery::Held::default(), std::ops::Add::add)
@@ -672,7 +242,7 @@ pub fn decoded_held_on(host: &crate::Host) -> bucket_cell::recovery::Held {
 /// (board 11554).
 pub fn decoded_kept_bytes_on(host: &crate::Host) -> u64 {
     let guard = host.host_cells().buckets.lock().unwrap();
-    (guard.buckets.values())
+    (guard.values())
         .filter_map(|bucket| bucket_cell::Bucket::decoded(&**bucket))
         .map(bucket_cell::recovery::Decoded::kept_bytes)
         .sum()
@@ -682,7 +252,7 @@ pub fn decoded_kept_bytes_on(host: &crate::Host) -> u64 {
 /// remain, returning the total bytes evicted (board 11554).
 pub fn evict_decoded_on(host: &crate::Host, target: u64) -> u64 {
     let buckets: Vec<Arc<ObjectBucket>> =
-        host.host_cells().buckets.lock().unwrap().buckets.values().cloned().collect();
+        host.host_cells().buckets.lock().unwrap().values().cloned().collect();
     let mut left = target;
     let mut evicted = 0;
     for bucket in buckets {
@@ -696,17 +266,12 @@ pub fn evict_decoded_on(host: &crate::Host, target: u64) -> u64 {
     evicted
 }
 
-/// Makes `bucket` `host`'s of `url`, before any cell naming it opens. For the host's configured
-/// home bucket, leaves `gates_loaded` unset until daemon boot (`load_format_gates`) or an async
-/// loader probes/syncs its `metadata.json` ratchet (review 290 finding 1673).
+/// Makes `bucket` `host`'s of `url`, before any cell naming it opens.
 #[cfg(any(test, feature = "testing", madsim))]
 pub fn use_bucket_on(host: &crate::Host, url: &str, bucket: Arc<ObjectBucket>) {
     let mut guard = host.host_cells().buckets.lock().unwrap();
-    let had = guard.buckets.entry(url.to_owned()).or_insert_with(|| bucket.clone());
+    let had = guard.entry(url.to_owned()).or_insert_with(|| bucket.clone());
     assert!(Arc::ptr_eq(had, &bucket), "this host has another bucket at {url}");
-    if host_bucket_url_on(host).as_deref() != Some(url) {
-        guard.gates_loaded.insert(url.to_owned());
-    }
 }
 
 /// Makes `bucket` this process's of `url`, before any cell naming it opens, as the tests do the
@@ -921,10 +486,9 @@ pub fn bucket_at_on(host: &crate::Host, path: &Path) -> anyhow::Result<Option<Ar
     }
 }
 
-/// Async version of [`bucket_at_on`] that awaits [`bucket_loaded_on`] so writer entry points such
-/// as `delete_on` always observe the destination bucket's `metadata.json` gate even under `madsim`
-/// (review 290 finding 1672).
-pub async fn bucket_at_loaded_on(
+/// Async version of [`bucket_at_on`] that offloads directory metadata reads (including
+/// `store.deleted` fallback) to `host_fs::blocking_async`.
+pub async fn bucket_at_async_on(
     host: &crate::Host,
     path: &Path,
 ) -> anyhow::Result<Option<Arc<ObjectBucket>>> {
@@ -949,7 +513,7 @@ pub async fn bucket_at_loaded_on(
     })
     .await?;
     match url {
-        Some(url) => Ok(Some(bucket_loaded_on(host, &url).await?)),
+        Some(url) => Ok(Some(bucket_on(host, &url)?)),
         None => Ok(None),
     }
 }
@@ -1106,7 +670,7 @@ pub async fn create_unmade_with_kind_staged_on(
         }
         let url =
             bucket.map_or_else(|| bucket_for_on(host, path), |bucket| Ok(bucket.to_owned()))?;
-        let bucket = bucket_loaded_on(host, &url).await?;
+        let bucket = bucket_on(host, &url)?;
         created_bucket = Some(Arc::clone(&bucket));
         // cladefs: a new cell's head is created synchronously by its first opening, in its final
         // form, already taken (`upload::First::Root`).
@@ -1129,13 +693,7 @@ pub async fn create_unmade_with_kind_staged_on(
             }
             CellOf::Named(cell) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
-                match learn_taken(
-                    &bucket,
-                    cell,
-                    (keeping.token, Some(kind), None, keeping.force_drop_wal),
-                )
-                .await?
-                {
+                match learn_taken(&bucket, cell, (keeping.token, Some(kind))).await? {
                     Some(read) => {
                         // Head preconditions validated by the read before creating any directory on
                         // disk (board 14867) so stale, deleted, shredded, promoting, or wrong-kind
@@ -1157,19 +715,12 @@ pub async fn create_unmade_with_kind_staged_on(
                 }
             }
             CellOf::Taken(cell) => {
-                match learn_taken(
-                    &bucket,
-                    cell,
-                    (keeping.token, expected_kind, None, keeping.force_drop_wal),
-                )
-                .await?
-                {
+                match learn_taken(&bucket, cell, (keeping.token, expected_kind)).await? {
                     Some(read) => {
                         let Some(head) = read.head()? else {
                             return Err(bucket_cell::Error::NoCell.into());
                         };
-                        let kind = expected_kind
-                            .unwrap_or_else(|| head.kind.unwrap_or(cell::Kind::RemovedFxfs));
+                        let kind = expected_kind.or(head.kind).unwrap_or(cell::Kind::Disk);
                         created_dir_inode = create_dir().await?;
                         created_dir = true;
                         (cell, kind, Some(read), false)
@@ -1310,36 +861,15 @@ async fn make_keys_on(
 async fn learn_taken(
     bucket: &ObjectBucket,
     cell: CellId,
-    (token, kind, wal, force_drop_wal): (u64, Option<cell::Kind>, Option<[u8; 16]>, bool),
+    (token, kind): (u64, Option<cell::Kind>),
 ) -> Result<Option<bucket_cell::head::Read>, Failure> {
     // Refused by what its record says before any state of it is read: a stale, deleted, shredded,
-    // promoting, foreign-WAL-held, or wrong-kind cell's take one GET (board 14867, doc-33, board
-    // 16717).
+    // promoting, or wrong-kind cell's take one GET (board 14867, doc-33, board 16717).
     let takeable = |head: &bucket_cell::layout::Head| -> Result<(), bucket_cell::Error> {
-        bucket_cell::head::check_takeable_for(cell, head, token, kind, false, wal, force_drop_wal)
-            .map(drop)
+        bucket_cell::head::check_takeable(cell, head, token, kind, false).map(drop)
     };
     let read = bucket_cell::head::read_unless(bucket, cell, takeable);
-    let mut read = crate::caller::until_gone(read).await.ok_or(Failure::Cancelled)??;
-    if let Err(bucket_cell::Error::WalHeld { wal: held, .. }) = read.head() {
-        use bucket_cell::Bucket as _;
-        if crate::caller::until_gone(bucket.wal_lost(held)).await.ok_or(Failure::Cancelled)?? {
-            // A refusal has no joined state. Re-read, allowing only this UUID.
-            let retry = bucket_cell::head::read_unless(bucket, cell, |head| {
-                bucket_cell::head::check_takeable_for(
-                    cell,
-                    head,
-                    token,
-                    kind,
-                    false,
-                    wal,
-                    head.wal == Some(held),
-                )
-                .map(drop)
-            });
-            read = crate::caller::until_gone(retry).await.ok_or(Failure::Cancelled)??;
-        }
-    }
+    let read = crate::caller::until_gone(read).await.ok_or(Failure::Cancelled)??;
     Ok(read.head()?.is_some().then_some(read))
 }
 
@@ -1353,12 +883,11 @@ pub async fn open_on(
 }
 
 /// Inspects the closed bucket-backed cell at `path` on `host` strictly read-only without mutating
-/// the local directory, taking its bucket head, or fencing an active writer/Fast WAL (board 16190,
+/// the local directory, taking its bucket head, or fencing an active writer (board 16190,
 /// review 719 #4428–#4431, review 724 #4453–#4461, board 16475).
 ///
-/// Wraps both `closed_on` and `bucket_loaded_on` in [`crate::caller::until_gone`] so a cancelled
-/// caller immediately releases the directory claim instead of waiting on an uncached bucket gate
-/// load (`#4461`).
+/// Wraps `closed_on` in [`crate::caller::until_gone`] so a cancelled caller immediately releases
+/// the directory claim (`#4461`).
 pub async fn inspect_on(
     host: &crate::Host,
     path: &Path,
@@ -1385,10 +914,7 @@ pub async fn inspect_with_bucket_on(
     .await?;
     let url = claimed.bucket().map(str::to_owned);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
-    let bucket = crate::caller::until_gone(bucket_readonly_loaded_on(host, &url))
-        .await
-        .ok_or(Failure::Cancelled)?
-        .with_context(|| format!("opening the bucket {url}"))?;
+    let bucket = bucket_on(host, &url).with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
     let meta = upload::inspect_for_read_on(
         claimed,
@@ -1539,12 +1065,7 @@ async fn opened_with_head_and_holder_on(
     let url = recovering.bucket().map(str::to_owned);
     let path = || recovering_path(&recovering);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path())))?;
-    let bucket = if recovering.version().is_some() {
-        bucket_readonly_loaded_on(host, &url).await
-    } else {
-        bucket_loaded_on(host, &url).await
-    }
-    .with_context(|| format!("opening the bucket {url}"))?;
+    let bucket = bucket_on(host, &url).with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
     let holder: u64 = intended_holder.filter(|&h| h != 0).unwrap_or_else(next_holder);
     let token = keeping.token;
@@ -1771,13 +1292,8 @@ where
     })?;
     let cell = child.cell;
     let failed = |err| fork_failure(cell, err);
-    let mut pre_write_refusal = false;
     let made = match record(child, inheriting).await {
-        Err(err) => {
-            pre_write_refusal =
-                matches!(err, Failure::Bucket(bucket_cell::Error::FormatGated { .. }));
-            Err(failed(err))
-        }
+        Err(err) => Err(failed(err)),
         Ok(()) => {
             host_fs::blocking_async(|| -> anyhow::Result<()> {
                 failpoint!("fork::recorded");
@@ -1793,28 +1309,19 @@ where
     let Err(err) = made else { return Ok(()) };
     // Leave nothing half made behind: discard our created directory via descriptor-bound cleanup
     // first (TASK-609: a failed fork leaves no directory on a live host, and a crash during
-    // `unfork` leaves no empty directory without `store`), then unfork in the bucket unless the
-    // fork was refused before any bucket write (review 453 #2903: never tombstone an unwritten
-    // child ID on `FormatGated`).
-    if pre_write_refusal {
-        host_fs::blocking_async(|| {
-            discard_created_on(host, path, created_inode, None, None);
-        })
-        .await;
-    } else {
-        host_fs::blocking_async(|| {
-            discard_created_on(
-                host,
-                path,
-                created_inode,
-                Some(cell),
-                Some(bucket_cell::lifecycle::UnmadeHead::Untaken),
-            );
-        })
-        .await;
-        if let Err(why) = source.unfork(host, child).await {
-            log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}");
-        }
+    // `unfork` leaves no empty directory without `store`), then unfork in the bucket.
+    host_fs::blocking_async(|| {
+        discard_created_on(
+            host,
+            path,
+            created_inode,
+            Some(cell),
+            Some(bucket_cell::lifecycle::UnmadeHead::Untaken),
+        );
+    })
+    .await;
+    if let Err(why) = source.unfork(host, child).await {
+        log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}");
     }
     Err(Error::new(err))
 }
@@ -1881,11 +1388,13 @@ fn fork_failure(cell: CellId, err: Failure) -> anyhow::Error {
         Failure::Bucket(refused @ bucket_cell::Error::Decommissioned(_)) => {
             anyhow::Error::new(Errno::ESTALE).context(format!("forking to cell {cell}: {refused}"))
         }
-        // Kept as it is, for its errno (`bucket::bucket_error_errno`'s `ENOTSUP`): a bucket's
-        // format gate, its write floor among them.
+        // Kept as it is, for its errno (`bucket::bucket_error_errno`'s `ENOTSUP` / `EINVAL`).
         Failure::Bucket(
-            gated @ (bucket_cell::Error::FormatGated { .. } | bucket_cell::Error::Gates(_)),
-        ) => anyhow::Error::new(gated).context(format!("forking to cell {cell}")),
+            err @ (bucket_cell::Error::Format { .. }
+            | bucket_cell::Error::BucketFormat(_)
+            | bucket_cell::Error::EvidenceFormat(_)
+            | bucket_cell::Error::Metadata(_)),
+        ) => anyhow::Error::new(err).context(format!("forking to cell {cell}")),
         err => anyhow::anyhow!("forking to cell {cell}: {err}"),
     }
 }
@@ -1923,13 +1432,6 @@ pub(crate) async fn fork_ephemeral_from(
     prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
 ) -> Result<(), Error> {
     let host = crate::ephemeral_host::host_on(host_ctx)?;
-    // Its reference goes into its parent's bucket. One below this build's write floor refuses it,
-    // and refuses the retiring of what a fork stopped there leaves, so that its journal entry
-    // stayed: refused first, the fork leaves nothing (review 1488).
-    uploader
-        .check_reference_writable()
-        .await
-        .map_err(|err| Error::new(fork_failure(child.cell, err)))?;
     let inheriting = uploader.inheriting(child).await?;
     make_dir(path)?;
     let cell = child.cell;
@@ -1963,7 +1465,7 @@ pub(crate) async fn fork_ephemeral_from(
     let Err(err) = made else { return Ok(()) };
     log::warn!("cladefs: forking ephemeral cell {cell} at {}: {err:#}", path.display());
     host_fs::blocking_async(|| discard_on(host_ctx, path)).await;
-    if let Ok(bucket) = bucket_loaded_on(host_ctx, &url).await
+    if let Ok(bucket) = bucket_on(host_ctx, &url)
         && let Err(why) = bucket_cell::lifecycle::delete_ephemeral(
             &*bucket,
             cell,
@@ -2000,10 +1502,8 @@ pub async fn create_ephemeral_unmade_on(
     keeping: &upload::Options,
 ) -> Result<(Arc<LocalCell<HostDir>>, Arc<ObjectBucket>, bucket_cell::keys::RingHold), Failure> {
     let url = bucket_for_on(host, path)?;
-    let bucket =
-        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
+    let bucket = bucket_on(host, &url).with_context(|| format!("opening the bucket {url}"))?;
     let cell = new_cell(&bucket, tenant).await?;
-    let storage = bucket_cell::Bucket::ratchet(&*bucket).storage();
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, cell);
     let runtime = crate::bucket::runtime_on(host)?;
     let owner = node_local::sim_random_u64().unwrap_or_else(rand::random);
@@ -2045,8 +1545,7 @@ pub async fn create_ephemeral_unmade_on(
         .with_context(|| {
             format!("creating standalone ephemeral cell {cell}: its cell directory")
         })?;
-        let mut recovering = LocalCell::recover_unmade(host_dir_on(host, path)?)?;
-        recovering.with_bucket_storage(storage);
+        let recovering = LocalCell::recover_unmade(host_dir_on(host, path)?)?;
         let opening = local_cell::EphemeralOpening {
             parent: None,
             keys: ring,
@@ -2124,9 +1623,8 @@ pub async fn open_ephemeral_on(
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, cell);
     let url = recovering.bucket().map(str::to_owned);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
-    let bucket =
-        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
-    // Verify `<cell>head` ownership in the bucket (storage v11): refuse opening cells owned by
+    let bucket = bucket_on(host, &url).with_context(|| format!("opening the bucket {url}"))?;
+    // Verify `<cell>head` ownership in the bucket: refuse opening cells owned by
     // another host incarnation, mid-transfer, deleted/abandoned, or already promoted.
     let my_inc = crate::ephemeral_host::incarnation_on(host);
     let head = bucket_cell::head::get(&*bucket, cell).await?;
@@ -2281,7 +1779,7 @@ pub async fn delete_on_target(
         DeleteTarget::LocalOnly => None,
         DeleteTarget::Bucket(bucket) => bucket,
     };
-    // Storage v11: an ephemeral cell's ownership lives solely in `<cell>head`. CAS `<cell>head`
+    // An ephemeral cell's ownership lives solely in `<cell>head`. CAS `<cell>head`
     // to `Head::FINAL` (refusing if owned by another host, mid-transfer, or already promoted past
     // `end == 0`), then remove the local directory.
     if host_fs::blocking_async(|| is_ephemeral(path)).await? {
@@ -2289,15 +1787,14 @@ pub async fn delete_on_target(
             if matches!(target, DeleteTarget::LocalOnly) {
                 return Ok(());
             }
-            let opened_bucket =
-                match host_fs::blocking_async(|| local_cell::host_bucket(dir)).await? {
-                    Some(url) => Some(
-                        bucket_loaded_on(host_ctx, &url)
-                            .await
-                            .with_context(|| format!("opening bucket {url}"))?,
-                    ),
-                    None => None,
-                };
+            let opened_bucket = match host_fs::blocking_async(|| local_cell::host_bucket(dir))
+                .await?
+            {
+                Some(url) => Some(
+                    bucket_on(host_ctx, &url).with_context(|| format!("opening bucket {url}"))?,
+                ),
+                None => None,
+            };
             let Some(target_bucket) = opened_bucket.as_deref().or(bucket) else {
                 return Err(Failure::Local(Arc::new(anyhow::Error::new(Errno::EBUSY).context(
                     format!("deleting ephemeral cell {cell} at {}: no bucket", dir.display()),
@@ -2332,8 +1829,7 @@ pub async fn delete_on_target(
         if matches!(target, DeleteTarget::Bucket(_)) {
             let opened_bucket = match bucket_url {
                 Some(url) => Some(
-                    bucket_loaded_on(host_ctx, &url)
-                        .await
+                    bucket_on(host_ctx, &url)
                         .with_context(|| format!("opening bucket {url}"))
                         .map_err(Error::new)?,
                 ),
@@ -2382,9 +1878,7 @@ pub async fn delete_on_target(
             }
             let opened_bucket = match meta.bucket {
                 Some(url) => Some(
-                    bucket_loaded_on(host_ctx, &url)
-                        .await
-                        .with_context(|| format!("opening bucket {url}"))?,
+                    bucket_on(host_ctx, &url).with_context(|| format!("opening bucket {url}"))?,
                 ),
                 None => None,
             };
@@ -2435,8 +1929,7 @@ async fn delete_tombstoned_on(
             {
                 let opened_bucket = match bucket_url.as_deref() {
                     Some(url) => Some(
-                        bucket_loaded_on(host_ctx, url)
-                            .await
+                        bucket_on(host_ctx, url)
                             .with_context(|| format!("opening bucket {url}"))
                             .map_err(Error::new)?,
                     ),

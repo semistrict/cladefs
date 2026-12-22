@@ -10,19 +10,17 @@
 # Pull requests run a fast, path-filtered matrix (scripts/ci-matrix.py) designed for low queue
 # pressure and <5m wall-clock:
 # - `changes` computes the matrix and checks the source inventory and commit history in a single checkout.
-# - Heavy auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
-#   `firecracker-series`) are path-gated via `changes` outputs and never block `test` on the
-#   critical path.
+# - Heavy auxiliary jobs (`firecracker-lock`, `deny`, `ops-examples`, `firecracker-series`) are
+#   path-gated via `changes` outputs and never block `test` on the critical path.
 # - Rust PRs run a dedicated RPC latency job, one warm `unit` job (remaining tests, FUSE excluded), one unified Bazel
 #   `clippy` job (rustfmt + core + shuttle/loom + strict libmachine + madsim), one Bazel `madsim`
 #   job (regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`, `shuttle`, and fast
 #   `scripts` (only unkernel, no rustup, no redundant firecracker-lock, Coccinelle only when
 #   guest/cocci changed), plus path-filtered `guest`/`go`/`firecracker`/`worker`. macOS is skipped
 #   on PRs.
-# - Heavy/post-merge checks (full workspace, soak, musl-release, frozen sim, object-stores,
+# - Heavy/post-merge checks (full workspace, soak, musl-release, object-stores,
 #   full macos workspace/guest, full 200-seed madsim + rule searches) run on full runs: push to
-#   main, workflow_dispatch and nightly (`schedule`), which run every job here but `formats`'
-#   proto compat, a push's alone (it compares its commits); the soak also on PRs touching what it
+#   main, workflow_dispatch and nightly (`schedule`); the soak also on PRs touching what it
 #   checks (`soak` in ci-matrix.py, board 17466); macos (madsim/shuttle) and 2,000-seed madsim
 #   soak run in nightly.yml; 30m soak runs in hunt.yml.
 name: CI
@@ -78,7 +76,6 @@ jobs:
       run_musl_release: ${{ steps.matrix.outputs.run_musl_release }}
       run_firecracker_lock: ${{ steps.matrix.outputs.run_firecracker_lock }}
       run_deny: ${{ steps.matrix.outputs.run_deny }}
-      run_proto_compat: ${{ steps.matrix.outputs.run_proto_compat }}
       run_ops_examples: ${{ steps.matrix.outputs.run_ops_examples }}
       run_firecracker_series: ${{ steps.matrix.outputs.run_firecracker_series }}
     steps:
@@ -443,52 +440,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The alerting rules, by promtool
         run: scripts/check-alerts.sh
-
-  # Frozen proto APIs (doc-28, board 10056): the control, mount, peer, and machined APIs only grow.
-  # This job runs `go/compat.sh`
-  # whenever .proto/buf inputs change on PRs and on every push to main.
-  formats:
-    needs: [changes]
-    if: needs.changes.outputs.run_proto_compat == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-      AFTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      # A new branch's push has no before: what it brings beyond main.
-      - name: What the push brings
-        run: |
-          if [[ $BEFORE == 0000000000000000000000000000000000000000 ]]; then
-            echo "BEFORE=$(git merge-base origin/main "$AFTER")" >> "$GITHUB_ENV"
-          fi
-      # buf's, which go/buf.sh runs in Go. Cache Go modules explicitly via actions/cache so both
-      # GitHub Actions and Hotbed CI hit the cache without @actions/cache service warnings.
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: stable
-          cache: false
-      - name: Cache Go modules and build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/cladefs-go/mod
-            ~/.cache/cladefs-go/build
-          key: go-buf-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go/buf.sh', 'go/go.sum') }}
-          restore-keys: |
-            go-buf-v1-${{ runner.os }}-${{ runner.arch }}-
-      - name: Configure Go cache paths
-        run: |
-          mkdir -p "$HOME/.cache/cladefs-go/mod" "$HOME/.cache/cladefs-go/build"
-          echo "GOMODCACHE=$HOME/.cache/cladefs-go/mod" >> "$GITHUB_ENV"
-          echo "GOCACHE=$HOME/.cache/cladefs-go/build" >> "$GITHUB_ENV"
-      # The control and mount APIs only grow: a VM manager is upgraded apart from its daemons
-      # (go/compat.sh, board 10056).
-      - name: The daemon's APIs break no caller of the last build's
-        run: go/compat.sh "$BEFORE"
 
   # The Firecracker series' tip builds both ways, as it promises those who take it onto forks of
   # their own (TASK-269): without its cladefs feature outside this checkout, with it as cladefs

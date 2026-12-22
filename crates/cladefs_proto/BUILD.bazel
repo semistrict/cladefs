@@ -15,11 +15,6 @@ filegroup(
     srcs = glob(["Cargo.toml", "build.rs", "src/**/*.rs"]),
 )
 
-filegroup(
-    name = "proto_buf_yaml",
-    srcs = ["proto/buf.yaml"],
-)
-
 _PROTO_ALIASES = {
     "@crates//:tonic": "tonic",
 }

@@ -137,7 +137,7 @@ fn failed(e: impl std::fmt::Display) -> Status {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
-    Persistent { source_token: u64, target_token: u64, wal: Option<[u8; 16]> },
+    Persistent { source_token: u64, target_token: u64 },
     Ephemeral { source_inc: u64, target_inc: u64 },
 }
 
@@ -191,7 +191,6 @@ impl Plan {
                     || c.source_incarnation == c.target_incarnation
                     || c.source_token != 0
                     || c.target_token != 0
-                    || !c.target_wal.is_empty()
                 {
                     return Err(invalid());
                 }
@@ -206,16 +205,7 @@ impl Plan {
                 {
                     return Err(invalid());
                 }
-                let wal = if c.target_wal.is_empty() {
-                    None
-                } else {
-                    let id = c.target_wal.as_slice().try_into().map_err(|_| invalid())?;
-                    if !bucket_cell::layout::is_valid_wal_uuid(id) {
-                        return Err(invalid());
-                    }
-                    Some(id)
-                };
-                Mode::Persistent { source_token: c.source_token, target_token: c.target_token, wal }
+                Mode::Persistent { source_token: c.source_token, target_token: c.target_token }
             };
             cells.push(Placement {
                 cell: CellId { tenant: req.tenant, id: c.cell },
@@ -341,22 +331,19 @@ pub(crate) async fn start(
         holds.push(cells::hold_cell_alone(d, &path).await.map_err(errno)?);
         let source = held(&b, m.cell).await?;
         let digest = match m.mode {
-            Mode::Persistent { source_token, target_token, wal } => {
+            Mode::Persistent { source_token, target_token } => {
                 let local = validate(d, &path, m.cell, Some(source_token), false).await?;
                 // An intervening take may have the same token, even after force-drop.
-                // Peer WAL cells have no persistent target volume UUID (`wal` is `None`);
                 // `source.head.wal_peer` stays on `<C>head` across Accept until cold upload catches up.
                 if source.head.token != source_token
                     || (m.writer_epoch != 0 && source.head.epoch != m.writer_epoch)
-                    || source.head.wal.is_some()
-                    || wal.is_some()
                 {
                     return Err(stale());
                 }
                 local.check(m)?;
                 let digest = walk(&path, Pass::Source).await?;
                 let holder = holder(&p.key, &digest)?;
-                members.push(Member { cell: m.cell, source, holder, token: target_token, wal });
+                members.push(Member { cell: m.cell, source, holder, token: target_token });
                 digest
             }
             Mode::Ephemeral { source_inc, target_inc } => {
@@ -370,13 +357,7 @@ pub(crate) async fn start(
                     return Err(stale());
                 }
                 let digest = walk(&path, Pass::Source).await?;
-                members.push(Member {
-                    cell: m.cell,
-                    source,
-                    holder: target_inc,
-                    token: 0,
-                    wal: None,
-                });
+                members.push(Member { cell: m.cell, source, holder: target_inc, token: 0 });
                 digest
             }
         };
@@ -388,7 +369,7 @@ pub(crate) async fn start(
         // A partially prepared plan must be aborted before a new attempt.
         for m in members {
             let t = bound(&m.source, p.group)?;
-            if t.decision().is_some() || t.target() != (m.holder, m.token, m.wal) {
+            if t.decision().is_some() || t.target() != (m.holder, m.token) {
                 return Err(stale());
             }
         }
@@ -704,8 +685,7 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
         (None, Some(closed))
     };
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let versions = peers::formats_for_host(&d.host)
-        .map_err(|err| Status::failed_precondition(err.to_string()))?;
+    let versions = peers::formats();
     let tracked = d.peers_work.track();
     drop(d.spawn(async move {
         // Drop the cell hold before notifying revoke that the reader is gone.
@@ -1079,7 +1059,7 @@ async fn accept(
             return Ok(counts);
         }
         let t = bound(&h, p.group)?;
-        if t.decision() == Some(Decision::Abort) || t.target() != (target_inc, 0, None) {
+        if t.decision() == Some(Decision::Abort) || t.target() != (target_inc, 0) {
             return Err(stale());
         }
         if t.decision().is_none()
@@ -1155,16 +1135,16 @@ async fn accept(
         let m = i.placement;
         let h = held(&b, m.cell).await?;
         let owner = expected_target_holder(&p.key, m, digest)?;
-        let (target_token, wal) = match m.mode {
-            Mode::Persistent { target_token, wal, .. } => (target_token, wal),
-            Mode::Ephemeral { .. } => (0, None),
+        let target_token = match m.mode {
+            Mode::Persistent { target_token, .. } => target_token,
+            Mode::Ephemeral { .. } => 0,
         };
         if decision.is_some() && h.head.transfer.is_none() {
             // A previous attempt settled a prefix of the followers.
             if settled(&b, m).await? != owner {
                 return Err(stale());
             }
-        } else if bound(&h, p.group)?.target() != (owner, target_token, wal) {
+        } else if bound(&h, p.group)?.target() != (owner, target_token) {
             return Err(stale());
         }
         if decision.is_none() {
@@ -1243,8 +1223,8 @@ async fn settled(b: &ObjectBucket, m: Placement) -> Result<u64, Status> {
         return Err(stale());
     }
     match m.mode {
-        Mode::Persistent { target_token, wal, .. } => {
-            if h.token != target_token || h.wal.is_some() || wal.is_some() {
+        Mode::Persistent { target_token, .. } => {
+            if h.token != target_token {
                 return Err(stale());
             }
             Ok(h.holder)

@@ -7,8 +7,7 @@
 //!   dialects with multi-segment `Buffers`
 //! - Canonical protocol validators (`protocol::*`, `extent_requests::protocol::*`) and boot
 //!   read-evidence prediction/measurement (`evidence`)
-//! - Frozen `ephemeral_host` record decoding (`ephemeral_host::decode`, seeded from
-//!   `formats/ephemeral-host`) and `cell_dir::Marker::read` (seeded from `formats/cell-records`)
+//! - `ephemeral_host` record decoding (`ephemeral_host::decode`) and `cell_dir::Marker::read`
 
 use std::future::Future;
 use std::pin::Pin;
@@ -17,7 +16,7 @@ use std::time::Duration;
 
 use bucket_cell::evidence::Unit;
 use cladefs_core::cell_dir::Marker;
-use cladefs_core::ephemeral_host::{self, Entry};
+use cladefs_core::ephemeral_host;
 use cladefs_core::evidence::fuzz_hooks::exercise_boot_and_measure;
 use cladefs_core::extent_requests::protocol::{
     Bounds, CommitArgs, ConfigSpace, DirtyRun, EXTENT_RING_MAP_WARM, ExtentIdLe, IoArgs, MapArgs,
@@ -507,24 +506,14 @@ fn fuzz_ephemeral_host_and_cell_records() {
     let cfg = FuzzConfig::new("cladefs_core::ephemeral_host")
         .max_len(16 * 1024)
         .max_duration(Duration::from_secs(2))
-        .seed_dir("formats/ephemeral-host")
-        .seed_dir("formats/cell-records")
         .dictionary(vec![
             b"cladefs ephemeral host 2\n".to_vec(),
             b"cladefs ephemeral host 1\n".to_vec(),
             b"cladefs ephemeral host 3\n".to_vec(),
-            b"Receiving".to_vec(),
-            b"HandedOver".to_vec(),
             b"\"version\":1".to_vec(),
         ]);
 
     let stats = fuzz_engine::run(cfg, |input| {
-        if let Ok(entry) = ephemeral_host::decode::<Entry>(input) {
-            let reencoded = ephemeral_host::encode(&entry).expect("entry re-encodes");
-            let roundtrip: Entry =
-                ephemeral_host::decode(&reencoded).expect("re-encoded entry decodes");
-            assert_eq!(roundtrip, entry);
-        }
         if let Ok(incarnation) = ephemeral_host::decode::<u64>(input) {
             let reencoded = ephemeral_host::encode(&incarnation).expect("incarnation re-encodes");
             assert_eq!(ephemeral_host::decode::<u64>(&reencoded).unwrap(), incarnation);

@@ -270,10 +270,6 @@ impl Device for CountingDevice {
         self.inner.atomic_commits()
     }
 
-    fn storage_version(&self) -> Option<u32> {
-        self.inner.storage_version()
-    }
-
     fn is_read_only(&self) -> bool {
         self.inner.is_read_only()
     }

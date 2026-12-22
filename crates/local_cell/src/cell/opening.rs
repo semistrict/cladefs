@@ -7,11 +7,6 @@
 use super::*;
 
 impl<D: Dir> Recovering<D> {
-    /// Sets the active storage gate version of this cell's owning bucket (board 15225).
-    pub fn with_bucket_storage(&mut self, storage: u32) {
-        self.bucket_storage = Some(storage);
-    }
-
     /// Underlying cell directory (for staging peer-recovered WAL segments before [`Self::reload_wal`]).
     pub(crate) fn dir(&self) -> &D {
         &*self.dir
@@ -126,7 +121,7 @@ impl<D: Dir> Recovering<D> {
         // that counts as one (TASK-683's review).
         if !self.file.writer_copies.is_empty() {
             self.file.writer_copies.clear();
-            let text = self.file.text_for_storage(crate::layout::storage_for_dir(&*self.dir))?;
+            let text = self.file.text();
             self.dir.replace(DESCRIPTION, text.as_bytes())?;
             self.dir.sync_dir("")?;
         }
@@ -174,20 +169,16 @@ impl<D: Dir> Recovering<D> {
     /// another segment opens, past them. A version's cell holds its state alone, and no log.
     pub fn open(self, options: Options, opening: Opening) -> Result<LocalCell<D>, Error> {
         ensure!(!self.file.ephemeral, "an ephemeral cell opens as one (open_ephemeral)");
-        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered } = self;
         let CellFile { block_size, cell, bucket, capacity, kind, version, .. } = file;
         let Opening { state, layer, taken: found, cache, keys, held } = opening;
         ensure!(state.cell == cell, "cell {cell} opened as {}", state.cell);
-        // cladefs: the keys its writer's taking gives its epochs (doc-33, Keys); a version's cell,
-        // taken by none, holds no segment of its own to key.
-        let paths =
-            found.as_ref().map_or(bucket_cell::layout::Paths::FLAT, |found| found.head.paths);
         // cladefs: authenticate every recovered segment (both unframed raw/log segments and whole
         // framed segments' trailer, table, and footer MAC) under `keys` BEFORE framing raw logs,
         // rebasing, or trusting `local-punch` (C2), then frame any remaining raw logs under `keys`
         // (TASK-411.9).
         recovered.verify_read_only(&*dir, cell, &keys)?;
-        recovered.close(&*dir, cell, &keys, false, bucket_storage)?;
+        recovered.close(&*dir, cell, &keys, false)?;
         // cladefs: what the bucket acknowledged goes into the host's cache by a rename when they
         // share a filesystem, or seeded from in-RAM upload buffers when the cache was explicitly
         // configured on separate NVMe mounts (`allows_cross_device`, board 17308). Accidental
@@ -229,7 +220,7 @@ impl<D: Dir> Recovering<D> {
         for (footer, number) in landed {
             let segment = SegmentId { cell: cell.id, number };
             leaving.push(segment_path(segment));
-            leaving.extend((footer.own(paths)).map(|(extent, _)| extent_path(extent)));
+            leaving.extend(footer.own().map(|(extent, _)| extent_path(extent)));
         }
         remove_leaving(&*dir, leaving);
 
@@ -243,7 +234,7 @@ impl<D: Dir> Recovering<D> {
         for (footer, number) in wal.segments() {
             let key = layout::segment(cell, footer.segment, footer.epoch);
             replay.extents.segments.insert(key, SegmentId { cell: cell.id, number: *number });
-            replay.apply_contents(footer.segment, footer.epoch, &footer.contents, paths);
+            replay.apply_contents(footer.segment, footer.epoch, &footer.contents);
             named_own.extend(footer.own_extents());
         }
         // cladefs: a log ends with no commit unended (`wal::recover`, TASK-92.41).
@@ -302,7 +293,7 @@ impl<D: Dir> Recovering<D> {
         let opened = (epoch, recovered.next, chain);
         let files = (options.open_files, keys.clone());
         let mut segments = Segments::open(&*dir, (cell.id, tracked), opened, files, false)?;
-        let local_punch_enabled = bucket_storage.is_some();
+        let local_punch_enabled = found.as_ref().is_some_and(|taken| taken.head.epoch > 0);
         if local_punch_enabled && wal.segments().len() >= crate::upload::IN_FLIGHT {
             segments.set_sector_in_place(true);
         }
@@ -354,8 +345,6 @@ impl<D: Dir> Recovering<D> {
             keys,
             ephemeral: None,
             checkpoint_bytes: 0,
-            bucket_storage,
-            paths,
             local_punch_enabled,
             local_punch,
         };
@@ -402,8 +391,8 @@ impl<D: Dir> ClaimedReadOnly<D> {
         self.file.version
     }
 
-    /// Computes metadata strictly in memory from a remote state (version cell or active Fast WAL
-    /// cell) without reading or mutating the local WAL (board 16190, review 724 #4455, #4459).
+    /// Computes metadata strictly in memory from a remote state (e.g. a version cell) without
+    /// reading or mutating the local WAL (board 16190, review 724 #4455, #4459).
     pub fn inspect_remote(
         &self,
         state: bucket_cell::State,
@@ -457,10 +446,8 @@ impl<D: Dir> ClaimedReadOnly<D> {
             return Err(bucket_cell::Error::Diverged.into());
         }
         let mut pending_bytes = 0u64;
-        // cladefs: its objects at the keys its head's paths give its epochs (doc-33, Keys).
-        let paths = taken.head.paths;
         for (footer, number) in wal.segments() {
-            state.apply_contents(footer.segment, footer.epoch, &footer.contents, paths);
+            state.apply_contents(footer.segment, footer.epoch, &footer.contents);
             let seg_bytes = *segment_sizes
                 .get(number)
                 .with_context(|| format!("segment {number} missing verified size"))?;
@@ -491,7 +478,7 @@ impl<D: Dir> ClaimedReadOnly<D> {
             uploaded: cold_uploaded,
             pending_bytes,
             fsync: taken.head.level.unwrap_or(bucket_cell::layout::Fsync::Ordered),
-            wal: taken.head.wal,
+            wal: taken.head.wal_peer.as_ref().map(|peer| peer.incarnation),
         };
         Ok(InspectedMetadata {
             cell: self.file.cell,
@@ -642,7 +629,7 @@ impl<D: Dir> LocalCell<D> {
                 version,
                 ephemeral,
             };
-            let text = described.text_for_storage(crate::layout::storage_for_dir(dir))?;
+            let text = described.text();
             file.write_at(text.as_bytes(), 0)?;
             making.file(DESCRIPTION, file);
             making.dir_entries("");
@@ -765,6 +752,6 @@ impl<D: Dir> LocalCell<D> {
         let ephemeral =
             if file.ephemeral { Some(ephemeral::settle(&*dir, file.cell)?) } else { None };
         let wal = crate::wal::recover(&*dir, file.cell, ephemeral)?;
-        Ok(Recovering { dir, taken, claim, file, wal, bucket_storage: None })
+        Ok(Recovering { dir, taken, claim, file, wal })
     }
 }

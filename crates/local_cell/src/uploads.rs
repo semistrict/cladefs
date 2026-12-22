@@ -51,10 +51,8 @@ pub struct Closed<F> {
     pub keys: std::sync::Arc<bucket_cell::keys::Ring>,
     /// cladefs: the length of its data, framed ([`bucket_cell::Objects::data_len`]).
     pub data_len: u64,
-    /// cladefs: bucket layout format version to stamp on restamped footers (doc-28).
-    pub bucket_format: u32,
     /// Whether this segment was framed as `Encryption::Sectors` without running compression
-    /// sampling (v21 `sector_in_place` backlog framing or crash recovery; board 19224).
+    /// sampling (`sector_in_place` backlog framing or crash recovery; board 19224).
     pub unchecked_sectors: bool,
 }
 
@@ -70,7 +68,7 @@ impl<F: File> Closed<F> {
         let keys = &self.keys.of(self.footer.cell.id);
         extent_frame::restamp(
             &object,
-            &bucket_cell::layout::encode_segment_footer_as(&self.footer, self.bucket_format),
+            &bucket_cell::layout::encode_segment_footer(&self.footer),
             keys,
         )
         .map_err(io::Error::other)

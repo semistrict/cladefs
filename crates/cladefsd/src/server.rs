@@ -847,7 +847,7 @@ impl Connection {
 
                     let pending = {
                         // Serialize against `serve_guest_stream` under `guest_stream` -> `window`
-                        // lock order so a legacy DAX window and a pmem stream window never both
+                        // lock order so a DAX window and a pmem stream window never both
                         // attach concurrently, and concurrent macOS `GuestStream` + `Window`
                         // setup never skips `dax_disk` attachment (review 268 #1474, boards
                         // 16001, 16002). Dropped before any `.await` below so the future stays
@@ -918,7 +918,7 @@ impl Connection {
                 #[cfg(not(all(target_os = "macos", not(madsim))))]
                 {
                     // Serialize against `serve_guest_stream` under the same lock order
-                    // (`guest_stream` -> `window`) so a legacy DAX window and a pmem stream window
+                    // (`guest_stream` -> `window`) so a DAX window and a pmem stream window
                     // can never both attach concurrently (review 268 finding 1474).
                     #[cfg(all(target_os = "linux", not(madsim)))]
                     let _stream_guard =

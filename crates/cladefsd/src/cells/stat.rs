@@ -57,14 +57,9 @@ pub(crate) async fn place(
     .await??;
     if meta.version.is_none() {
         let bucket = match meta.bucket.as_deref() {
-            Some(url) => cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url)
-                .await
-                .map_err(|err| {
-                    error_of(
-                        format_args!("placing {}", path.display()),
-                        cladefs_core::Error::new(err),
-                    )
-                })?,
+            Some(url) => cladefs_core::host_cell::bucket_on(&daemon.host, url).map_err(|err| {
+                error_of(format_args!("placing {}", path.display()), cladefs_core::Error::new(err))
+            })?,
             // Always resolve the daemon's default bucket for implicit-bucket cells (propagating
             // misconfiguration errors rather than silently skipping bucket fencing; review 862
             // finding 5063).
@@ -262,7 +257,7 @@ pub(crate) fn list(daemon: &Daemon) -> Result<Vec<(PathBuf, CellState)>, Errno> 
 }
 
 /// Decodes the persisted logical `BlockDevice` image size (in bytes) from `open_cell`'s committed
-/// `CLADEBLK` root if `open_cell` is a `Kind::Disk` or legacy untyped (`None`) cell whose image
+/// `CLADEBLK` root if `open_cell` is a `Kind::Disk` or untyped (`None`) cell whose image
 /// has been initialized (board 15947, board 15963, review 534 #3424).
 pub(crate) fn persisted_disk_size(open_cell: &OpenCell) -> Result<Option<u64>, Errno> {
     if !matches!(open_cell.kind(), None | Some(Kind::Disk)) {

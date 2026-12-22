@@ -266,36 +266,9 @@ pub(super) struct EphemeralKeys {
     pub(super) inherited: Vec<keys::InheritedDek>,
 }
 
-/// cladefs: the corpus's ephemeral keys (doc-28): a KEK, a DEK and a DEK inherited, wrapped bytes
-/// of no key's.
-#[cfg(test)]
-pub(crate) fn golden_keys() -> Vec<u8> {
-    let wrapped = |byte: u8| extent_keys::Wrapped(vec![byte; 40]);
-    let dek = keys::Dek { generation: 1, kek: 1, wrapped: wrapped(0xd1) };
-    let keys = EphemeralKeys {
-        owner: 0xfedc_ba98,
-        kek: Some(keys::Kek { generation: 1, wrapped: wrapped(0xc1) }),
-        deks: vec![dek.clone()],
-        inherited: vec![keys::InheritedDek { cell: CellId { tenant: 0x2f, id: 3 }, dek }],
-    };
-    crate::layout::versioned(&keys)
-}
-
-/// cladefs: an ephemeral cell's keys, `bytes`, as this build reads them, as their `{:#?}`.
-#[cfg(test)]
-pub(crate) fn keys_said(bytes: &[u8]) -> Result<String, anyhow::Error> {
-    crate::layout::read_versioned::<EphemeralKeys>(bytes).map(|keys| format!("{keys:#?}"))
-}
-
-/// cladefs: the layout of an ephemeral cell's keys' types.
-#[cfg(test)]
-pub(crate) fn keys_fingerprint() -> String {
-    <EphemeralKeys as TypeFingerprint>::fingerprint()
-}
-
 /// cladefs: creates the initial bucket head (`ephemeral_owner: Some(incarnation)`), local
 /// checkpoint, encryption ring, and ring hold for a new standalone (parentless) ephemeral cell of
-/// `capacity` bytes (storage v11 / bucket layout 43).
+/// `capacity` bytes.
 pub async fn create_standalone_ephemeral(
     bucket: &ObjectBucket,
     runtime: &Runtime,
@@ -335,12 +308,8 @@ pub async fn create_standalone_ephemeral(
         }
     };
     let holding = runtime.keys.ring.hold(ring.clone());
-    let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage())
-        .map_err(bucket_cell::Error::from)?;
-    let checkpoint = crate::LocalCheckpoint::root(
-        capacity,
-        crate::layout::versioned_as(&ephemeral_keys, dir_format),
-    );
+    let checkpoint =
+        crate::LocalCheckpoint::root(capacity, crate::layout::versioned(&ephemeral_keys));
     Ok((checkpoint, ring, holding))
 }
 
@@ -356,7 +325,7 @@ pub struct InspectedDurability {
     pub pending_bytes: u64,
     /// Fsync durability level recorded in the cell's bucket head (`Fsync::Ordered` or `Fsync::Wal`).
     pub fsync: bucket_cell::layout::Fsync,
-    /// POSIX WAL UUIDv7 currently recorded in `<C>head.wal`, if any (board 16717).
+    /// Peer WAL backup incarnation UUIDv7 currently recorded in `<C>head.wal_peer`, if any.
     pub wal: Option<[u8; 16]>,
 }
 
@@ -475,7 +444,7 @@ pub async fn inspect_for_read_on<D: Dir>(
         if !found.deleted() && found.forking().is_some() {
             return Err(bucket_cell::Error::NoCell.into());
         }
-        head::check_takeable_for(cell, &found, placement, claimed.kind(), false, None, true)?;
+        head::check_takeable(cell, &found, placement, claimed.kind(), false)?;
         // Reject untrusted mid-take heads (`record.epoch > record.opened`): while a take has not
         // yet published its first state, `head::read` can join the new record to a late uncounted
         // state of the previous epoch (e.g. a fused version-cut state naming N+1 after the taker
@@ -596,9 +565,6 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
         None => (None, None),
     };
     cancel.check()?;
-    let storage = bucket.ratchet().storage();
-    let mut recovering = recovering;
-    recovering.with_bucket_storage(storage);
     let holding = runtime.keys.ring.hold(ring.clone());
     let opening = crate::EphemeralOpening { parent: parent_state, keys: ring, cache, held };
     let open_cell =
@@ -627,7 +593,7 @@ pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> 
         deks: keys.deks.clone(),
         inherited: keys.inherited.clone(),
     };
-    crate::layout::versioned_as(&ephemeral_keys, crate::layout::FORMAT.version)
+    crate::layout::versioned(&ephemeral_keys)
 }
 
 /// cladefs: unwraps an ephemeral cell's [`lifecycle::PromoteKeys`] through `runtime.keys.kms` into

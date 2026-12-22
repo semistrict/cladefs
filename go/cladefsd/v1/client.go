@@ -147,7 +147,7 @@ func ErrnoOf(err error) (uint32, bool) {
 	return failed.errno, true
 }
 
-// Linux's errnos, which the daemon fails with (crates/fxfs-posix's Errno, every one): what
+// Linux's errnos, which the daemon fails with (`cladefs_core::Errno`, every one): what
 // [ErrnoOf] returns, whatever system the client runs on.
 const (
 	EPERM           uint32 = 1

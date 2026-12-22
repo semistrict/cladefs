@@ -2,8 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Errno/gRPC status mapping, response size bounding, input validation, and deprecated-field
-//! compatibility helpers for the control API.
+//! Errno/gRPC status mapping, response size bounding, and input validation for the control API.
 
 use super::MAX_MESSAGE_BYTES;
 use super::proto::*;
@@ -144,73 +143,37 @@ pub(super) fn cell_id(tenant: u64, cell: u64) -> Result<cladefs_core::CellId, St
     Ok(cladefs_core::CellId { tenant, id: cell })
 }
 
-/// Parses a proto `FsyncLevel`, mapping deprecated `FSYNC_LEVEL_LOCAL` to `Ordered` with a warning.
+/// Parses a proto `FsyncLevel`.
 pub(super) fn parse_fsync_level(fsync: i32) -> Result<bucket_cell::layout::Fsync, Status> {
-    #[allow(deprecated)]
     match FsyncLevel::try_from(fsync) {
         Ok(FsyncLevel::Ordered) => Ok(bucket_cell::layout::Fsync::Ordered),
-        Ok(FsyncLevel::Local) => {
-            log::warn!(
-                "cladefsd: FSYNC_LEVEL_LOCAL is deprecated and removed; using FSYNC_LEVEL_ORDERED"
-            );
-            Ok(bucket_cell::layout::Fsync::Ordered)
-        }
         Ok(FsyncLevel::Wal) => Ok(bucket_cell::layout::Fsync::Wal),
         Err(_) => Err(status(Errno::EINVAL)),
     }
 }
 
-/// Parses a proto `CellKind`, rejecting deprecated `CELL_KIND_FXFS` for new cells while allowing
-/// proto3 default `0` to default to `Kind::Disk` when taking an existing cell from the bucket.
-pub(super) fn parse_cell_kind(kind: i32, taking_existing: bool) -> Result<Kind, Status> {
-    #[allow(deprecated)]
+/// Parses a proto `CellKind`, refusing `CELL_KIND_UNSPECIFIED` (0) and unknown values with
+/// `INVALID_ARGUMENT` (`EINVAL`).
+pub(super) fn parse_cell_kind(kind: i32) -> Result<Kind, Status> {
     match CellKind::try_from(kind) {
-        Ok(CellKind::Fxfs) if !taking_existing => Err(saying(
-            Errno::ENOTSUP,
-            "Fxfs cells have been removed (hotbed question 673); use CELL_KIND_DISK".to_owned(),
-        )),
-        // When taking an existing cell from the bucket (`cell != 0`), callers that omit `kind`
-        // (proto3 default 0) default to `Kind::Disk`.
-        Ok(CellKind::Fxfs) => Ok(Kind::Disk),
         Ok(CellKind::Sqlite) => Ok(Kind::Sqlite),
         Ok(CellKind::Memory) => Ok(Kind::Memory),
         Ok(CellKind::Disk) => Ok(Kind::Disk),
-        Err(_) => Err(status(Errno::EINVAL)),
+        Ok(CellKind::Unspecified) | Err(_) => Err(status(Errno::EINVAL)),
     }
 }
 
-/// Parses a proto `ImportFilesystem`, rejecting deprecated `IMPORT_FILESYSTEM_FXFS`.
+/// Parses a proto `ImportFilesystem`, refusing `IMPORT_FILESYSTEM_UNSPECIFIED` (0) and unknown
+/// values with `INVALID_ARGUMENT` (`EINVAL`).
 pub(super) fn parse_import_filesystem(
     filesystem: i32,
 ) -> Result<cladefs_fs::import::DiskFs, Status> {
-    let fs = ImportFilesystem::try_from(filesystem).map_err(|_| status(Errno::EINVAL))?;
-    #[allow(deprecated)]
-    match fs {
-        ImportFilesystem::Fxfs => Err(saying(
-            Errno::ENOTSUP,
-            "Fxfs image import has been removed (hotbed question 673); specify \
-             IMPORT_FILESYSTEM_XFS, IMPORT_FILESYSTEM_EXT4, or IMPORT_FILESYSTEM_RAW"
-                .to_owned(),
-        )),
-        ImportFilesystem::Ext4 => Ok(cladefs_fs::import::DiskFs::Ext4),
-        ImportFilesystem::Xfs => Ok(cladefs_fs::import::DiskFs::Xfs),
-        ImportFilesystem::Raw => Ok(cladefs_fs::import::DiskFs::Raw),
+    match ImportFilesystem::try_from(filesystem) {
+        Ok(ImportFilesystem::Ext4) => Ok(cladefs_fs::import::DiskFs::Ext4),
+        Ok(ImportFilesystem::Xfs) => Ok(cladefs_fs::import::DiskFs::Xfs),
+        Ok(ImportFilesystem::Raw) => Ok(cladefs_fs::import::DiskFs::Raw),
+        Ok(ImportFilesystem::Unspecified) | Err(_) => Err(status(Errno::EINVAL)),
     }
-}
-
-/// Resolves `ForkCellRequest`'s deprecated `ephemeral` field alongside `persistent`.
-pub(super) fn resolve_fork_ephemeral(
-    ephemeral: bool,
-    persistent: Option<bool>,
-) -> Result<bool, Status> {
-    // Contradictory request: deprecated `ephemeral: true` alongside `persistent: Some(true)`.
-    if ephemeral && persistent == Some(true) {
-        return Err(status(Errno::EINVAL));
-    }
-    Ok(match persistent {
-        Some(persistent) => !persistent,
-        None => ephemeral,
-    })
 }
 
 /// What StatCell says of a cell that is and holds `state`.

@@ -11,10 +11,7 @@
 static ALLOCATOR: fuzz_engine::BoundedAlloc = fuzz_engine::BoundedAlloc;
 
 use cladefs_core::extent_requests::protocol::VIRTIO_EXTENT_COMMIT_DIRTY;
-use cladefs_proto::peer_v1::{
-    Formats, MigrateAbortRequest, MigrateFileRequest, MigrateHandOverRequest,
-    MigratePrepareRequest, MigrateReleaseRequest, MigrateRenewRequest, Range as ProtoRange,
-};
+use cladefs_proto::peer_v1::{Formats, MigrateFileRequest, Range as ProtoRange};
 use cladefsd::memory_backend::fuzz_hooks as mem;
 use cladefsd::migration::fuzz_hooks as mig;
 use fuzz_engine::{FuzzConfig, InputCursor};
@@ -35,32 +32,8 @@ fn fuzz_migration_wire_and_validators() {
     }
     .encode_to_vec();
 
-    let prepare_seed = MigratePrepareRequest {
-        migration: 42,
-        tenant: 1,
-        bucket: "bucket-a".to_owned(),
-        to: "/cells/cell-1".to_owned(),
-        cell: 1,
-        parent_tenant: 1,
-        parent_cell: 2,
-        at: 3,
-        epoch: 4,
-        versions: Some(Formats {
-            cell_directory: 1,
-            cell_records: 1,
-            extent_frame: 1,
-            bucket_layout: 1,
-            cell_directory_oldest: 1,
-            cell_records_oldest: 1,
-            extent_frame_oldest: 1,
-            bucket_layout_oldest: 1,
-        }),
-        ..Default::default()
-    }
-    .encode_to_vec();
-
-    let handover_seed =
-        MigrateHandOverRequest { migration: 42, incarnation: 7, token: 99, ..Default::default() }
+    let formats_seed =
+        Formats { cell_directory: 22, cell_records: 1, extent_frame: 1, bucket_layout: 45 }
             .encode_to_vec();
 
     let cfg = FuzzConfig::new("cladefsd::migration_wire")
@@ -68,8 +41,7 @@ fn fuzz_migration_wire_and_validators() {
         .max_duration(Duration::from_secs(2))
         .seeds(vec![
             file_seed,
-            prepare_seed,
-            handover_seed,
+            formats_seed,
             b"/cells/my-cell\0segments/framing-0001".to_vec(),
             b"../escape/migrating".to_vec(),
         ]);
@@ -78,22 +50,16 @@ fn fuzz_migration_wire_and_validators() {
     let roots = vec![PathBuf::from("/cells"), PathBuf::from("/mnt/jbod1/cells")];
 
     let stats = fuzz_engine::run(cfg, |data| {
-        // 1. Decode all peer migration protobuf wire requests and run trust-boundary validators.
+        // 1. Decode peer migration protobuf wire messages and run trust-boundary validators.
         if let Ok(req) = MigrateFileRequest::decode(data) {
             let _ = mig::validate_file_request(staged, &req);
             let _ = mig::max_file_len(&req.path);
             let _ = mig::is_segment(&req.path);
             let _ = mig::within(staged, &req.path);
         }
-        if let Ok(req) = MigratePrepareRequest::decode(data) {
-            let _ = mig::cell_path_in_roots(&roots, &req.to);
-            let _ = mig::check_migration_formats(req.migration, req.versions);
-            let _ = mig::check_site(&req.bucket);
+        if let Ok(formats) = Formats::decode(data) {
+            let _ = mig::check_migration_formats(42, Some(formats));
         }
-        let _ = MigrateHandOverRequest::decode(data);
-        let _ = MigrateAbortRequest::decode(data);
-        let _ = MigrateRenewRequest::decode(data);
-        let _ = MigrateReleaseRequest::decode(data);
 
         // 2. Directly fuzz path/site/format validators on arbitrary UTF-8 slices.
         if let Ok(s) = std::str::from_utf8(data) {
@@ -125,10 +91,6 @@ fn fuzz_migration_wire_and_validators() {
             cell_records: u.u32(),
             extent_frame: u.u32(),
             bucket_layout: u.u32(),
-            cell_directory_oldest: u.u32(),
-            cell_records_oldest: u.u32(),
-            extent_frame_oldest: u.u32(),
-            bucket_layout_oldest: u.u32(),
         };
         let _ = mig::check_migration_formats(u.u64(), Some(formats));
     });

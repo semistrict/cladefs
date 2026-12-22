@@ -19,7 +19,7 @@ pub const MAX_DEFAULT_UPLOAD_BYTES: u64 = 4 << 30;
 
 /// Computes the default host-wide upload memory budget from available host/daemon memory
 /// (board 17253): `host_memory / 32`, clamped to [`UPLOAD_BYTES`]..=[`MAX_DEFAULT_UPLOAD_BYTES`].
-/// Preserves the legacy 512 MiB default on hosts <= 16 GiB RAM (and small-RAM tests) while scaling
+/// Keeps the 512 MiB default on hosts <= 16 GiB RAM (and small-RAM tests) while scaling
 /// up to 4 GiB on 128+ GiB hosts.
 pub fn default_upload_memory_for(host_memory: u64) -> u64 {
     (host_memory / 32).clamp(UPLOAD_BYTES, MAX_DEFAULT_UPLOAD_BYTES)
@@ -134,7 +134,7 @@ impl BucketRuntime {
 /// Computes the worker thread count for the `cladefs bucket` Tokio runtime from host CPU count and
 /// an optional `CLADEFSD_BUCKET_THREADS` override (board 15560).
 ///
-/// Preserves the legacy `cpus.clamp(2, 8)` sizing on small hosts (<= 8 cores) so idle RSS and
+/// Keeps `cpus.clamp(2, 8)` sizing on small hosts (<= 8 cores) so idle RSS and
 /// thread budgets stay unchanged, and scales sublinearly (`8 + (cpus - 8) / 2`, capped at 32) on
 /// larger multi-core hosts so parallel AEAD decryption, zstd decompression, and `block_in_place`
 /// `PartCache` I/O do not starve async bucket/peer networking.

@@ -6,14 +6,13 @@
 
 use super::*;
 
-/// Maximum segment span (`f_idx - s_idx + 1 <= MAX_PUNCH_SPAN_SEGMENTS`) across which v21
+/// Maximum segment span (`f_idx - s_idx + 1 <= MAX_PUNCH_SPAN_SEGMENTS`) across which
 /// local hole-punching may punch a dead 1 MiB part in segment `S` based on a free in segment `F`.
 /// Strictly bounded below the uploader's `IN_FLIGHT` (32) window so the coalescer can always
 /// gather `[S ..= F]` in a single pass without deadlocking (High #8).
 const MAX_PUNCH_SPAN_SEGMENTS: usize = 16;
 
-/// In-memory mirror of `<cell_dir>/local-punch` (`crate::layout::LocalPunchTail`, v21, board
-/// 17310).
+/// In-memory mirror of `<cell_dir>/local-punch` (`crate::layout::LocalPunchTail`, board 17310).
 #[derive(Default)]
 pub(super) struct LocalPunchState {
     punched_through_commit: u64,
@@ -160,7 +159,7 @@ impl LocalPunchState {
         extents: &Extents,
         segments: &mut Segments<D::File>,
     ) -> Result<Self, Error> {
-        // Load persisted v21 `local-punch` tail (if present), cross-checking every recorded extent
+        // Load persisted `local-punch` tail (if present), cross-checking every recorded extent
         // against the HMAC-SHA256-authenticated `wal.segments()` footers and computing exact
         // per-segment covering commits `punched_through_by_seg` (board 17310).
         let mut local_punch = LocalPunchState::default();
@@ -300,7 +299,7 @@ impl<D: Dir> LocalCell<D> {
         let _ = self.dir.remove(crate::layout::LOCAL_PUNCH);
     }
 
-    /// Whether closed local segment `number` has had dead 1 MiB parts punched out via v21
+    /// Whether closed local segment `number` has had dead 1 MiB parts punched out via
     /// `local-punch` (board 17310) and therefore MUST be repacked by the pre-upload coalescer.
     pub(crate) fn is_segment_punched(&self, number: u64) -> bool {
         self.local_punch.lock().unwrap().punched_segments.contains(&number)
@@ -312,13 +311,12 @@ impl<D: Dir> LocalCell<D> {
         self.local_punch.lock().unwrap().punched_through_by_seg.get(&number).copied()
     }
 
-    /// Whether v21 (`storage >= 9`) local EBS/PVC hole-punching is enabled for this cell
-    /// (board 17310).
+    /// Whether local EBS/PVC hole-punching is enabled for this cell (board 17310).
     pub(crate) fn local_punch_enabled(&self) -> bool {
         self.local_punch_enabled
     }
 
-    /// Reclaims local EBS/PVC blocks on v21 (`storage >= 9`) bucket-backed cells by punching
+    /// Reclaims local EBS/PVC blocks on bucket-backed cells by punching
     /// whole 1 MiB `extent_frame::PART` parts (or an entire `< 1 MiB` final part) whose
     /// overlapping runs are 100% dead inside closed, untaken, non-continuation
     /// `Encryption::Sectors` segments, freed by a locally durable commit within
@@ -334,9 +332,6 @@ impl<D: Dir> LocalCell<D> {
         if !self.local_punch_enabled {
             return Ok(0);
         }
-        let Some(storage) = self.bucket_storage else {
-            return Ok(0);
-        };
         crate::upload::blocking(|| -> Result<u64, Error> {
             let local_durable = self.durability.with(Mutex::lock).local();
             // Step 0: Retry any previously deferred/failed punch ranges outside `self.state()`.
@@ -639,7 +634,7 @@ impl<D: Dir> LocalCell<D> {
                     punched_through_commit: merged_through,
                     punched_extents: merged_extents,
                 }
-                .encode_for_storage(storage)?;
+                .encode()?;
                 if encoded.len() > crate::layout::MAX_LOCAL_PUNCH_BYTES {
                     return Ok(punched_bytes);
                 }

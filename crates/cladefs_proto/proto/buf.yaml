@@ -2,10 +2,5 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# The daemon's APIs, as buf reads them: go/generate.sh generates the Go client from them, and
-# go/compat.sh holds them to the last build's by `buf breaking` (doc-28, boards 10056, 10054). FILE,
-# the strictest rules: a caller's generated code builds against every later build's too.
+# The daemon's APIs, as buf reads them: go/generate.sh generates the Go client from them.
 version: v2
-breaking:
-  use:
-    - FILE

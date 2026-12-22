@@ -56,8 +56,8 @@ use crate::dir::{Dir, File, not_found, read_file};
 use crate::framed::{read_frame, read_whole};
 use crate::layout::{
     FORMAT, FRAMING, LOGS, OPEN_SEGMENTS, SEGMENTS, SegmentId, cell_dir, decode_with, extent_path,
-    format_for_dir, frame_salted, list_numbers, log_path, open_segment_path, read_versioned,
-    segment_path, versioned_as,
+    frame_salted, list_numbers, log_path, open_segment_path, read_versioned, segment_path,
+    versioned,
 };
 use crate::raw::{RawEncryption, SECTOR};
 use crate::segments::{fold, footer_last, segment_footer};
@@ -147,7 +147,7 @@ impl StartFile {
                 .context("writing the WAL's start"))
         });
         let serial = self.serial.checked_add(1).context("WAL start serial overflow")?;
-        let record = frame_salted(&versioned_as(&Slot { serial, start }, format_for_dir(dir)?), 0);
+        let record = frame_salted(&versioned(&Slot { serial, start }), 0);
         assert!(record.len() as u64 <= SLOT, "a start's record fits its slot");
         let offset = (serial & 1).checked_mul(SLOT).context("WAL start slot offset overflow")?;
         file.write_at(&record, offset).context("writing the WAL's start")?;
@@ -155,69 +155,6 @@ impl StartFile {
         file.sync().context("syncing the WAL's start")?;
         self.serial = serial;
         Ok(())
-    }
-}
-
-/// cladefs: the corpus's segment log (doc-28): segment 3's of cell `0x2f/7`, salted `0x5a1d`,
-/// under the tests' DEK of the cell, a raw-file salt of `0x33`s, holding a record whose runs were
-/// synced, then one holding them.
-#[cfg(test)]
-pub(crate) mod golden {
-    use super::*;
-
-    const SEGMENT: SegmentId = SegmentId { cell: 7, number: 3 };
-
-    fn encryption() -> RawEncryption {
-        let (dek, key) = bucket_cell::testing::encrypting(bucket_cell::layout::test_cell(7));
-        RawEncryption::of(dek, key, Salt([0x33; SALT_LEN]))
-    }
-
-    pub(crate) fn log() -> Vec<u8> {
-        let encryption = encryption();
-        let mut log = log_header(0x5a1d, SEGMENT, &encryption);
-        let contents = |epoch: u64, extent: u64| Contents {
-            commits: vec![epoch << 20 | 2],
-            extents: vec![(extent_device::ExtentId::new(7, extent), 0, 4096)],
-            next_sequence: extent + 1,
-            ..Contents::default()
-        };
-        let records = [
-            LogRecord { contents: contents(1, 1), runs: Runs::Checked(vec![0xc0ffee]) },
-            LogRecord { contents: contents(2, 2), runs: Runs::Held(Bytes(vec![0xab; 16])) },
-        ];
-        for record in &records {
-            let end = log.len() as u64;
-            log.extend(framed(record, end, 0x5a1d, &encryption));
-        }
-        log
-    }
-
-    /// `bytes`, the corpus's log, as this build reads it: its salt and records, as their `{:#?}`.
-    pub(crate) fn log_said(bytes: &[u8]) -> Result<String, Error> {
-        let salt = log_salt(bytes, SEGMENT).ok_or_else(|| anyhow::anyhow!("no header"))?;
-        let records = LogRecord::decode(bytes, SEGMENT, Some(&encryption()))?;
-        Ok(format!("salt {salt:#x}\n{records:#?}"))
-    }
-
-    /// The corpus's start file: its start written twice, 5, then 9.
-    pub(crate) fn start() -> Vec<u8> {
-        let dir = crate::MemDir::new();
-        let (mut file, _) = StartFile::read(&dir).expect("no start yet");
-        file.write(&dir, Some(5)).expect("writing a start");
-        file.write(&dir, Some(9)).expect("writing a start");
-        read_file(&dir.open(START, false).expect("the start file"), crate::MAX_START_BYTES)
-            .expect("reading it")
-    }
-
-    /// `bytes`, a start file, as this build reads its slots, as their `{:#?}`.
-    pub(crate) fn start_said(bytes: &[u8]) -> Result<String, Error> {
-        slots(bytes).map(|slots| format!("{slots:#?}"))
-    }
-
-    /// The layout of a start file's slots' types and a log's records'.
-    pub(crate) fn fingerprint() -> String {
-        [<Slot as TypeFingerprint>::fingerprint(), <LogRecord as TypeFingerprint>::fingerprint()]
-            .join("\n")
     }
 }
 
@@ -249,13 +186,6 @@ pub(crate) enum Runs {
 /// value, as it would a `Vec<u8>`: a record holding a commit's runs encodes as fast as it copies.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Bytes(pub Vec<u8>);
-
-/// As bincode writes it: bytes, not a sequence.
-impl TypeFingerprint for Bytes {
-    fn fingerprint() -> String {
-        "bytes".to_owned()
-    }
-}
 
 impl Serialize for Bytes {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -528,17 +458,11 @@ const LOG_SIGNED: usize = LOG_FIELDS + 8 + 4 + SALT_LEN;
 /// cladefs: the bytes of a log's header its keyless integrity hash covers: all before the hash.
 pub(crate) const LOG_HASHED: usize = LOG_HEADER - LOG_HASH;
 
-/// cladefs: the header of `segment`'s log, its records salted with `salt`, MACed by `encryption`,
-/// tagged with cell-directory version `format` (doc-28).
-pub(crate) fn log_header_as(
-    salt: u64,
-    segment: SegmentId,
-    encryption: &RawEncryption,
-    format: u32,
-) -> Vec<u8> {
+/// cladefs: the header of `segment`'s log, its records salted with `salt`, MACed by `encryption`.
+pub(crate) fn log_header(salt: u64, segment: SegmentId, encryption: &RawEncryption) -> Vec<u8> {
     let mut header = vec![0; LOG_RECORDS as usize];
     let fields = [salt, segment.cell, segment.number].map(u64::to_le_bytes);
-    header[..LOG_MAGIC.len()].copy_from_slice(&log_magic_for(format));
+    header[..LOG_MAGIC.len()].copy_from_slice(LOG_MAGIC);
     header[LOG_MAGIC.len()..LOG_FIELDS].copy_from_slice(fields.as_flattened());
     let mut at = LOG_FIELDS;
     let key = (encryption.key.cell.to_le_bytes(), encryption.key.generation.to_le_bytes());
@@ -552,13 +476,6 @@ pub(crate) fn log_header_as(
     let hash = rapidhash::rapidhash(&header[..at]);
     header[at..at + LOG_HASH].copy_from_slice(&hash.to_le_bytes());
     header
-}
-
-/// cladefs: the header of `segment`'s log at [`FORMAT`]'s current version (tests only: production
-/// callers must use [`log_header_as`] with the directory's storage-gated format, doc-28).
-#[cfg(test)]
-pub(crate) fn log_header(salt: u64, segment: SegmentId, encryption: &RawEncryption) -> Vec<u8> {
-    log_header_as(salt, segment, encryption, FORMAT.version)
 }
 
 /// cladefs: a segment's log's header, as its bytes say ([`LogHeader::of`]): the salt of its
@@ -646,21 +563,13 @@ pub(crate) struct SegmentLog<F> {
     salt: u64,
     /// cladefs: what MACs its records (TASK-411.5).
     encryption: Arc<RawEncryption>,
-    /// Cell-directory format version stamped on appended records (doc-28).
-    format: u32,
 }
 
 impl<F: File> SegmentLog<F> {
-    /// A segment's log, `file`, holding no records yet, after its header ([`log_header_as`]), made
-    /// or reused with it, its records salted with `salt`, MACed by `encryption`, and tagged with
-    /// cell-directory version `format`.
-    pub fn new_with_format(
-        file: Arc<F>,
-        salt: u64,
-        encryption: Arc<RawEncryption>,
-        format: u32,
-    ) -> Self {
-        Self { file, end: LOG_RECORDS, salt, encryption, format }
+    /// A segment's log, `file`, holding no records yet, after its header ([`log_header`]), made
+    /// or reused with it, its records salted with `salt` and MACed by `encryption`.
+    pub fn new(file: Arc<F>, salt: u64, encryption: Arc<RawEncryption>) -> Self {
+        Self { file, end: LOG_RECORDS, salt, encryption }
     }
 
     /// The current byte offset where the next record will be appended.
@@ -687,7 +596,7 @@ impl<F: File> SegmentLog<F> {
         let mut at = self.end;
         let mut batch = Vec::new();
         for record in records {
-            let framed = framed_as(record, at, self.salt, &self.encryption, self.format);
+            let framed = framed(record, at, self.salt, &self.encryption);
             batch.extend_from_slice(&framed);
             at += framed.len() as u64;
         }
@@ -716,7 +625,7 @@ impl<F: File> SegmentLog<F> {
         let mut batch = Vec::new();
         let mut each = Vec::new();
         for record in records {
-            let framed = framed_as(record, at, self.salt, &self.encryption, self.format);
+            let framed = framed(record, at, self.salt, &self.encryption);
             batch.extend_from_slice(&framed);
             at += framed.len() as u64;
             each.push(framed);
@@ -727,7 +636,7 @@ impl<F: File> SegmentLog<F> {
             self.end = at;
         }
         let header = if start == LOG_RECORDS && !each.is_empty() {
-            log_header_as(self.salt, segment, &self.encryption, self.format)
+            log_header(self.salt, segment, &self.encryption)
         } else {
             Vec::new()
         };
@@ -735,30 +644,18 @@ impl<F: File> SegmentLog<F> {
     }
 }
 
-/// `record` as a log holds it at `at`: encoded at cell-directory version `format`, MACed at `at`
-/// by `encryption` (TASK-411.5), and framed, salted with `salt` ([`LOG_MAGIC`]).
-pub(crate) fn framed_as(
-    record: &LogRecord,
-    at: u64,
-    salt: u64,
-    encryption: &RawEncryption,
-    format: u32,
-) -> Vec<u8> {
-    let mut payload = versioned_as(record, format);
-    let mac = encryption.mac(at, &payload);
-    payload.extend_from_slice(&mac);
-    frame_salted(&payload, salt)
-}
-
-/// `record` framed at [`FORMAT`]'s current version (tests only).
-#[cfg(test)]
+/// `record` as a log holds it at `at`: MACed at `at` by `encryption` (TASK-411.5), and framed,
+/// salted with `salt` ([`LOG_MAGIC`]).
 pub(crate) fn framed(
     record: &LogRecord,
     at: u64,
     salt: u64,
     encryption: &RawEncryption,
 ) -> Vec<u8> {
-    framed_as(record, at, salt, encryption, FORMAT.version)
+    let mut payload = versioned(record);
+    let mac = encryption.mac(at, &payload);
+    payload.extend_from_slice(&mac);
+    frame_salted(&payload, salt)
 }
 
 /// A cell's WAL as its directory holds it, recovered ([`recover`]): its start; its segments,
@@ -857,7 +754,6 @@ impl Recovered {
         cell: CellId,
         keys: &bucket_cell::keys::Ring,
         sectors: bool,
-        bucket_storage: Option<u32>,
     ) -> Result<(), Error> {
         if self.closing.is_empty() {
             return Ok(());
@@ -902,11 +798,7 @@ impl Recovered {
             let path = segment_path(segment);
             remove(dir, &path)?;
             let file = dir.create(&path, true)?;
-            let storage = crate::layout::storage_for(|| dir.host(), bucket_storage);
-            let encoded_footer = bucket_cell::layout::encode_segment_footer_as(
-                &footer,
-                bucket_cell::layout::format_for_storage(storage)?,
-            );
+            let encoded_footer = bucket_cell::layout::encode_segment_footer(&footer);
             if sectors {
                 let mut packer = extent_frame::Packer::in_place(encryption.sectors().clone());
                 let raw_parts =
@@ -1704,7 +1596,7 @@ impl Queue {
         self.bytes.min(u128::from(u64::MAX)) as u64
     }
 
-    /// Read-only view of queued closed segments in order (used by v21 local EBS hole-punching;
+    /// Read-only view of queued closed segments in order (used by local EBS hole-punching;
     /// board 17310).
     pub fn queued_segments(&self) -> &VecDeque<Queued> {
         &self.segments
@@ -1887,7 +1779,12 @@ impl Queued {
             .iter()
             .map(|&(sequence, len)| {
                 let extent = extent_device::ExtentId::new(cell.id, sequence);
-                let key = layout::extent_key(cell, self.bucket_epoch, self.bucket_segment, extent);
+                let key = extent_frame::segment::extent_key(
+                    cell,
+                    self.bucket_epoch,
+                    self.bucket_segment,
+                    extent,
+                );
                 (extent, extent_frame::segment::Location { key: key.into(), offset: 0, len })
             })
             .collect()

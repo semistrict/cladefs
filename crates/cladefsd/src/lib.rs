@@ -312,30 +312,27 @@ pub(crate) struct OwnedGrantListener {
 ///   listener binds there (#3118).
 /// - An existing non-symlink Unix socket at `socket` is unlinked ONLY when its `(st_dev, st_ino)`
 ///   matches the live pinned socket inode at `.{name}.lock/pin` under our exclusive `flock`.
-/// - Any other path (unowned/legacy sockets, one-shot `ServeMemory` sockets, regular files,
+/// - Any other path (unowned sockets, one-shot `ServeMemory` sockets, regular files,
 ///   symlinks) is left completely untouched and fails with `AlreadyExists`.
 #[cfg(not(madsim))]
 pub(crate) fn bind_daemon_socket(socket: impl AsRef<Path>) -> std::io::Result<OwnedListener> {
     let socket = socket.as_ref();
     let (lock, lock_dir, pin_path) = lock_daemon_socket(socket)?;
-    let (listener, dev_ino) =
-        match bind_given_inner(socket, 0o600, None, None, Some(&pin_path), false) {
-            Ok(bound) => bound,
-            Err(err) => {
-                // Remove the temporary socket binding on teardown (outside the simulation). It may
-                // already be gone.
-                let _ = std::fs::remove_dir(&lock_dir);
-                return Err(err);
-            }
-        };
+    let (listener, dev_ino) = match bind_given_inner(socket, 0o600, None, None, Some(&pin_path)) {
+        Ok(bound) => bound,
+        Err(err) => {
+            // Remove the temporary socket binding on teardown (outside the simulation). It may
+            // already be gone.
+            let _ = std::fs::remove_dir(&lock_dir);
+            return Err(err);
+        }
+    };
     Ok(OwnedListener { listener, _lock: lock, dev_ino })
 }
 
 /// Binds a tenant-grant socket at `socket` with explicit `mode`, `uid`, and `gid`, enforcing the
 /// exclusive `.{name}.lock` + pinned socket inode ownership check as [`bind_daemon_socket`] so
-/// another live daemon cannot displace an active tenant socket, while allowing seamless upgrades
-/// past dead pre-lock legacy tenant sockets (`ECONNREFUSED` on non-blocking probe when no `.pin`
-/// exists yet; board 15892, review 566 #3641/#3642).
+/// another live daemon cannot displace an active tenant socket (board 15892, review 566 #3642).
 pub(crate) fn bind_daemon_socket_given(
     socket: impl AsRef<Path>,
     mode: u32,
@@ -344,8 +341,7 @@ pub(crate) fn bind_daemon_socket_given(
 ) -> std::io::Result<OwnedGrantListener> {
     let socket = socket.as_ref();
     let (lock, lock_dir, pin_path) = lock_daemon_socket(socket)?;
-    let (listener, _dev_ino) = match bind_given_inner(socket, mode, uid, gid, Some(&pin_path), true)
-    {
+    let (listener, _dev_ino) = match bind_given_inner(socket, mode, uid, gid, Some(&pin_path)) {
         Ok(bound) => bound,
         Err(err) => {
             // Remove the temporary socket binding on teardown (outside the simulation). It may
@@ -434,52 +430,6 @@ fn lock_daemon_socket(
     ))
 }
 
-/// Non-blocking `AF_UNIX` `SOCK_STREAM` liveness probe used strictly for legacy pre-upgrade tenant
-/// sockets that have no `.{name}.lock/pin` yet (review 566 #3641). Returns `true` ONLY when the
-/// kernel definitively reports `ECONNREFUSED` (proving no listening socket is bound to that inode);
-/// any connected, `EINPROGRESS`, `EAGAIN`, `EACCES`, or oversized-path result returns `false`.
-fn is_dead_legacy_unix_socket(socket: &Path) -> bool {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-    use std::os::unix::ffi::OsStrExt as _;
-    let bytes = socket.as_os_str().as_bytes();
-    // SAFETY: zero-initialized `sockaddr_un` is valid before populating `sun_family`/`sun_path`.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
-        return false;
-    }
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
-        *dst = src as libc::c_char;
-    }
-    // SAFETY: Plain `socket(AF_UNIX, SOCK_STREAM, 0)` wrapped immediately in `OwnedFd`.
-    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    if raw_fd < 0 {
-        return false;
-    }
-    // SAFETY: `raw_fd` is a newly created valid descriptor owned exclusively here.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    // SAFETY: `fd` is open and owned; setting `FD_CLOEXEC` and `O_NONBLOCK` has no aliasing.
-    unsafe {
-        if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) != 0 {
-            return false;
-        }
-        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) != 0 {
-            return false;
-        }
-    }
-    let addr_len =
-        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
-    // SAFETY: `fd` is open and `addr` is a properly sized initialized `sockaddr_un`.
-    let rc = unsafe {
-        libc::connect(fd.as_raw_fd(), (&raw const addr).cast::<libc::sockaddr>(), addr_len)
-    };
-    if rc == 0 {
-        return false;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::ECONNREFUSED)
-}
-
 /// Monotonic sequence mixed with PID to allocate per-bind private staging directories so
 /// concurrent `bind_given` / `bind_daemon_socket` calls on the same target path never interfere
 /// with one another's staging socket (review 496 #3119).
@@ -526,7 +476,7 @@ pub(crate) fn bind_given(
     uid: Option<u32>,
     gid: Option<u32>,
 ) -> std::io::Result<UnixListener> {
-    bind_given_inner(socket, mode, uid, gid, None, false).map(|(listener, _)| listener)
+    bind_given_inner(socket, mode, uid, gid, None).map(|(listener, _)| listener)
 }
 
 fn bind_given_inner(
@@ -535,7 +485,6 @@ fn bind_given_inner(
     uid: Option<u32>,
     gid: Option<u32>,
     pin_path: Option<&Path>,
-    allow_dead_legacy_socket: bool,
 ) -> std::io::Result<(UnixListener, (u64, u64))> {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     let _name = socket.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
@@ -597,23 +546,6 @@ fn bind_given_inner(
                         Err(rm) => return Err(rm),
                     }
                     publish_pinned(true)?;
-                }
-                Ok(meta)
-                    if allow_dead_legacy_socket
-                        && pinned.is_none()
-                        && meta.file_type().is_socket()
-                        && is_dead_legacy_unix_socket(socket) =>
-                {
-                    // Review 566 #3641: legacy pre-lock tenant socket left behind after a base
-                    // build drained/exited. Kernel confirmed `ECONNREFUSED` (no live listener on
-                    // this inode), so adopt it under our exclusive `.lock/pin` on upgrade
-                    // (outside the simulation).
-                    match std::fs::remove_file(socket) {
-                        Ok(()) => {}
-                        Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(rm) => return Err(rm),
-                    }
-                    publish_pinned(false)?;
                 }
                 Ok(_) => {
                     return Err(std::io::Error::new(

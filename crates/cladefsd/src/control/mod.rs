@@ -540,13 +540,6 @@ impl Cladefsd for Control {
         self.set_scoped_peers_rpc(request).await
     }
 
-    async fn set_peers(
-        &self,
-        request: Request<SetPeersRequest>,
-    ) -> Result<Response<SetPeersResponse>, Status> {
-        self.set_peers_rpc(request).await
-    }
-
     async fn shred_cell(
         &self,
         request: Request<ShredCellRequest>,

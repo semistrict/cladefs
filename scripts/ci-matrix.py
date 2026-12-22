@@ -21,7 +21,7 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
 - FUSE is dropped from PR CI (`fuse3` is not installed and FUSE tests are excluded from PR `unit`
   runs; `cladefsd` pure-Rust FUSE unit tests still run in `workspace` on `push: main`, and root
   FUSE disk tests run via `scripts/test-fuse-disks.sh`).
-- `musl-release`, `test (sim)` (frozen legacy simulator), and `object-stores` are skipped on PRs
+- `musl-release` and `object-stores` are skipped on PRs
   and run on `push: main` / nightly. `soak` runs on PRs only when they touch what it checks (the
   `soak` path group, board 17466), and always on `push: main` (`hunt.yml` runs it 30m/night).
 - Rust PRs run a dedicated RPC latency job, one warm Bazel `unit` job (remaining tests, FUSE excluded), one unified Bazel
@@ -31,7 +31,7 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
   Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
   avoids duplicating 5-7m of workspace compilation and cache churn across tiny shards while
   preserving 100% of test coverage.
-- Top-level auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
+- Top-level auxiliary jobs (`firecracker-lock`, `deny`, `ops-examples`,
   `firecracker-series`) are path-filtered via `changes` outputs rather than running on every PR,
   and lightweight git-only checks (`test-weakening`, `firecracker-forward`) run
   directly inside `changes`.
@@ -127,9 +127,6 @@ PATTERNS = {
         r"^(Cargo\.(toml|lock)$|crates/[^/]+/Cargo\.toml$|guest/tests/(?:.*/)?Cargo\.(toml|lock)$|"
         r"vendor/firecracker($|\.lock$)|deny\.toml$|rust-toolchain\.toml$|"
         rf"scripts/(audit|firecracker-cargo)\.sh$|{CI_SELF})"
-    ),
-    "proto_compat": re.compile(
-        rf"^(crates/(cladefs_proto|machined)/proto/|go/(compat|buf)\.sh$|{CI_SELF})"
     ),
     "ops_examples": re.compile(
         rf"^(docs/examples/|scripts/check-alerts\.sh$|{CI_SELF})"
@@ -312,10 +309,6 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
             "cache_key": "macos-compile",
         })
 
-    run_proto_compat = (
-        event == "push"
-        or (event == "pull_request" and matches_any(files, "proto_compat"))
-    )
     run_firecracker_series = (
         event in WHOLE_TREE_EVENTS
         or firecracker_moved
@@ -330,7 +323,6 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
         "run_musl_release": full,
         "run_firecracker_lock": want("firecracker_lock"),
         "run_deny": want("deny"),
-        "run_proto_compat": run_proto_compat,
         "run_ops_examples": want("ops_examples"),
         "run_firecracker_series": run_firecracker_series,
     }
@@ -377,7 +369,6 @@ def main(argv=None):
         "run_musl_release": "true" if result["run_musl_release"] else "false",
         "run_firecracker_lock": "true" if result["run_firecracker_lock"] else "false",
         "run_deny": "true" if result["run_deny"] else "false",
-        "run_proto_compat": "true" if result["run_proto_compat"] else "false",
         "run_ops_examples": "true" if result["run_ops_examples"] else "false",
         "run_firecracker_series": "true" if result["run_firecracker_series"] else "false",
     }

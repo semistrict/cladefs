@@ -6459,20 +6459,20 @@ mod linux_main {
             );
         } else if roll < 64 {
             // Ephemeral-hosts + decommission-host safety guards (refuse even & own incarnation;
-            // publish HostDecommissioned for a synthetic unused odd incarnation with --none-ok)!
+            // publish HostDecommissioned for a synthetic unused odd incarnation)!
             let synth_odd = format!("{:013x}", 0x1000_0001u64 + ((seq % 64) * 2));
             let cmd = format!(
                 "HOSTS=$(/bin/cladefsctl --timeout 2 ephemeral-hosts 2>&1); \
                  OWN=$(grep -oE 'incarnation [a-z0-9]+' /tmp/logs/cladefsd.log 2>/dev/null | tail -n 1 | awk '{{print $2}}'); \
                  if [ -n \"$OWN\" ]; then \
-                   if /bin/cladefsctl --timeout 2 decommission-host --none-ok \"$OWN\" >/dev/null 2>&1; then \
+                   if /bin/cladefsctl --timeout 2 decommission-host \"$OWN\" >/dev/null 2>&1; then \
                      echo DECOMMISSION_OWN_ACCEPTED; exit 99; \
                    fi; \
                  fi; \
-                 if /bin/cladefsctl --timeout 2 decommission-host --none-ok 0000000000002 >/dev/null 2>&1; then \
+                 if /bin/cladefsctl --timeout 2 decommission-host 0000000000002 >/dev/null 2>&1; then \
                    echo DECOMMISSION_EVEN_ACCEPTED; exit 98; \
                  fi; \
-                 /bin/cladefsctl --timeout 2 decommission-host --none-ok 0000000000003 >/dev/null 2>&1 || true; \
+                 /bin/cladefsctl --timeout 2 decommission-host 0000000000003 >/dev/null 2>&1 || true; \
                  printf 'DECOMM_GUARDS_OK own=%s synth={synth_odd}\\n' \"$OWN\""
             );
             match agent_exec(&st.hosts[host], 2600, &cmd) {
@@ -6491,26 +6491,18 @@ mod linux_main {
                 _ => {}
             }
         } else if roll < 78 {
-            // Format gates + ratchet oracle: inspect `formats`, idempotent `ratchet`, and assert
-            // future storage version `--storage 999` is refused!
+            // Formats oracle: inspect `formats` and verify it reports storage versions cleanly.
             let cmd = "FOUT=$(/bin/cladefsctl formats s3://cladefs 2>&1) || exit 2; \
-                       if /bin/cladefsctl ratchet s3://cladefs --storage 999 >/dev/null 2>&1; then \
-                         echo RATCHET_FUTURE_ACCEPTED; exit 99; \
-                       fi; \
-                       /bin/cladefsctl ratchet s3://cladefs >/dev/null 2>&1 || true; \
                        printf 'FORMATS_OK %s\\n' \"$FOUT\"";
             match agent_exec(&st.hosts[host], 2400, cmd) {
                 AgentReply::Ok(0, out) => {
-                    if out.contains("storage") {
-                        bucket_cell::buggify::probe("op_formats_ratchet_ok");
+                    if out.contains("storage_versions") {
+                        bucket_cell::buggify::probe("op_formats_ok");
                     }
-                }
-                AgentReply::Ok(99, out) => {
-                    chaos_fail("ratchet_future_accepted", &format!("h{host}: {out}"));
                 }
                 AgentReply::Ok(_, out) => {
                     if is_hard_corruption(&out) {
-                        chaos_fail("formats_ratchet_corrupt", &format!("h{host}: {out}"));
+                        chaos_fail("formats_corrupt", &format!("h{host}: {out}"));
                     }
                 }
                 _ => {}

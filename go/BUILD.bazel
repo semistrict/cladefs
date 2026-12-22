@@ -9,6 +9,5 @@ exports_files([
     "go.sum",
     "buf.gen.yaml",
     "buf.sh",
-    "compat.sh",
     "generate.sh",
 ])

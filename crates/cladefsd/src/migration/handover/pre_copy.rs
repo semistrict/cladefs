@@ -55,17 +55,11 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     let p = Plan::decode(req.as_ref())?;
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
-    use bucket_cell::Bucket as _;
     let mut grants = Vec::new();
-    if b.ratchet().check_writable().is_err() {
-        return Err(errno(Errno::ENOTSUP));
-    }
     for m in &p.cells {
         let h = held(&b, m.cell).await?.head;
         let matches = match m.mode {
-            Mode::Persistent { source_token, wal, .. } => {
-                h.token == source_token && h.wal.is_none() && wal.is_none()
-            }
+            Mode::Persistent { source_token, .. } => h.token == source_token,
             Mode::Ephemeral { source_inc, .. } => {
                 h.end == 0
                     && (h.ephemeral_owner == Some(source_inc) || h.promoting == Some(source_inc))
