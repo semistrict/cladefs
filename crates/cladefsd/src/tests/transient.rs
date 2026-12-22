@@ -1306,6 +1306,9 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
 fn a_drain_fails_when_an_uploader_stops_with_commits_not_uploaded() {
     const WITHIN: Duration = Duration::from_secs(60);
     let bucket = Bucket::host();
+    let daemon = crate::Daemon::process();
+    // No uploader's timer closes the segment before the drain does.
+    daemon.default_upload_interval.set(Duration::from_secs(3600)).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -1321,13 +1324,14 @@ fn a_drain_fails_when_an_uploader_stops_with_commits_not_uploaded() {
     write(&cell, extent(2), 0, &pattern(2, BLOCK)).unwrap();
     cell.commit_ordered(None).unwrap();
     fail::cfg("upload::gather", "return").unwrap();
-    let (daemon, began) = (crate::Daemon::process(), Instant::now());
+    let began = Instant::now();
     let drained = daemon.block_on(crate::drain::drain_daemon(daemon, WITHIN));
+    let took = began.elapsed();
     fail::remove("upload::gather");
     assert_eq!(bucket.segments(), uploaded, "the commit was uploaded before its uploader failed");
     let left = drained.expect_err("a clean drain, an acknowledged commit not uploaded");
     assert!(
-        !left.health && began.elapsed() < WITHIN,
+        !left.health && took < WITHIN,
         "the drain failed for another reason than its uploader's: {left}"
     );
 }

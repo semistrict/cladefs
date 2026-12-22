@@ -337,8 +337,8 @@ async fn peer_wal_steady_state_commits_without_bucket_writes() {
 }
 
 /// Board 17394: a resize of an `Fsync::Wal` cell that was answered outlives its host, as the
-/// cell's commits do: made of a cell a guest has open, no backup peer attached yet as nothing was
-/// committed since it opened, while the bucket is out, it is on a peer, or it is not answered.
+/// cell's commits do: made of a cell a guest has open, its commits uploaded and its backup peer
+/// let go, while the bucket is out, it is on a peer, or it is not answered.
 /// Else the host lost with its disk takes the capacity its guest was told it has.
 #[madsim::test]
 #[ignore = "board 17394: a resize of a cell with no peer attached is answered from this host alone"]
@@ -403,10 +403,11 @@ async fn peer_wal_resize_answered_survives_losing_its_host() {
         // resize before.
         Err(_) => assert!([UPLOADED, ANSWERED].contains(&capacity), "{capacity}"),
         Ok(Err(status)) => {
-            use tonic::Code::{InvalidArgument, NotFound, Unimplemented};
+            use cladefs::Errno;
+            let errno = cladefs::cladefsd::control::errno(&status);
             assert!(
-                ![InvalidArgument, NotFound, Unimplemented].contains(&status.code()),
-                "refused for another reason than the bucket's outage: {status}"
+                matches!(errno, Some(Errno::EAGAIN | Errno::EIO | Errno::ETIMEDOUT)),
+                "refused for another reason than the bucket's outage: {errno:?}, {status}"
             );
             assert!([UPLOADED, ANSWERED].contains(&capacity), "{capacity}");
         }
