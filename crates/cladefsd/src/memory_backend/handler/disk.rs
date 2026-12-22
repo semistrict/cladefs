@@ -913,8 +913,12 @@ impl Vm {
                 // capture both private anonymous pages and zeroed (`PAGE_IS_PFNZERO` / unpopulated
                 // anonymous) pages backed by non-hole committed extents.
                 let t0 = Instant::now();
-                let scanned =
-                    self.scan_materialized_commit_runs(index, disk_size, &blocks, &pending_discards)?;
+                let scanned = self.scan_materialized_commit_runs(
+                    index,
+                    disk_size,
+                    &blocks,
+                    &pending_discards,
+                )?;
                 let elapsed = t0.elapsed().as_nanos() as u64;
                 merge_dirty_runs(&scanned, &dirty, disk_size, ps, &mut runs);
                 if !runs.is_empty()
@@ -1672,9 +1676,13 @@ impl Vm {
                 // back into `Entry::Lazy` (reinstalling any surviving dirty pages via `uffd.copy`)
                 // without flushing `disk.blocks` or adding VMAs.
                 self.regions[index].layout.undo(steps);
-                if let Err(errno) =
-                    self.collapse_discarded_nodes(index, &affected_nodes, at..end, node_bytes, size)?
-                {
+                if let Err(errno) = self.collapse_discarded_nodes(
+                    index,
+                    &affected_nodes,
+                    at..end,
+                    node_bytes,
+                    size,
+                )? {
                     return Ok(Err(errno));
                 }
                 collapsed = true;
@@ -1922,11 +1930,8 @@ impl Vm {
                     .as_ref()
                     .expect("commit worker spawned above")
                     .take_buf_reserved(reservation);
-                let done = self.run_copy_task(CopyTask::Snapshot {
-                    base,
-                    runs: all_dirty_runs,
-                    buf,
-                })?;
+                let done =
+                    self.run_copy_task(CopyTask::Snapshot { base, runs: all_dirty_runs, buf })?;
                 let (slices, snap_buf, _) = match done {
                     Some((CopyOutcome::Snapshot(res), _)) => res?,
                     Some((_, _)) => {
@@ -2316,8 +2321,7 @@ impl Vm {
                 .map_err(|err| Error::io("scanning disk commit pages", err))?;
             let mut local = shift_va_runs(scanned.private, base, span.clone());
             let zero_rel = shift_va_runs(scanned.zero, base, span.clone());
-            let unregistered_zeros =
-                self.regions[index].layout.unregistered_zeros_in(span.clone());
+            let unregistered_zeros = self.regions[index].layout.unregistered_zeros_in(span.clone());
             let zero_check = non_private_zero_candidates(
                 span,
                 &local,

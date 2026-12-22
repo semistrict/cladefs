@@ -564,11 +564,7 @@ mod tests {
     use super::*;
     use std::io::Write as _;
 
-    fn assert_ioctl_matches(
-        res: io::Result<ScannedPages>,
-        expected: &ScannedPages,
-        context: &str,
-    ) {
+    fn assert_ioctl_matches(res: io::Result<ScannedPages>, expected: &ScannedPages, context: &str) {
         match res {
             Ok(got) => assert_eq!(&got, expected, "{context}"),
             Err(err)
@@ -697,10 +693,7 @@ mod tests {
         // `PAGEMAP_SCAN` always reports exact `PAGE_IS_PFNZERO` even without `CAP_SYS_ADMIN`.
         assert_ioctl_matches(
             scan_runs_ioctl(&pagemap, anon_base, anon_base + anon_len as u64, true),
-            &ScannedPages {
-                private: expected_anon_private.clone(),
-                zero: expected_anon_zero,
-            },
+            &ScannedPages { private: expected_anon_private.clone(), zero: expected_anon_zero },
             "anon collect_zero ioctl classification",
         );
         assert_ioctl_matches(
@@ -962,7 +955,8 @@ mod tests {
     #[test]
     fn classify_pread_entry_treats_ambiguous_shared_pages_as_private() {
         let marker_ty = Some(31u64);
-        let wp_marker = PM_SWAP | PM_UFFD_WP | (PTE_MARKER_UFFD_WP_OFFSET << PM_SWAP_OFFSET_SHIFT) | 31;
+        let wp_marker =
+            PM_SWAP | PM_UFFD_WP | (PTE_MARKER_UFFD_WP_OFFSET << PM_SWAP_OFFSET_SHIFT) | 31;
         assert_eq!(
             classify_pread_entry(wp_marker, marker_ty, |_| unreachable!()).unwrap(),
             PreadPageClass::Ignore

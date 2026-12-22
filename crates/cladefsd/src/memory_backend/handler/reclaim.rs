@@ -615,14 +615,8 @@ impl ReclaimWorker {
         job: ReclaimVerifyJob,
         notify_bell: Arc<Bell>,
     ) -> Receiver<Result<ReclaimVerified, Error>> {
-        let ReclaimVerifyJob {
-            guest,
-            blocks,
-            base,
-            chosen,
-            unregistered_zeros,
-            pending_discards,
-        } = job;
+        let ReclaimVerifyJob { guest, blocks, base, chosen, unregistered_zeros, pending_discards } =
+            job;
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         struct InFlightGuard(Arc<(Mutex<usize>, Condvar)>);
         impl Drop for InFlightGuard {
@@ -963,10 +957,11 @@ pub(super) fn verify_reclaim_candidates(
                     if committed_buf.len() < len {
                         committed_buf.resize(len, 0);
                     }
-                    let read =
-                        blocks.read_no_fill(chunk_off, &mut committed_buf[..len]).map_err(|err| {
+                    let read = blocks.read_no_fill(chunk_off, &mut committed_buf[..len]).map_err(
+                        |err| {
                             Error::Storage(err.context(format!("reading committed {chunk_off:#x}")))
-                        })?;
+                        },
+                    )?;
                     if read != len {
                         return Err(Error::internal(format!(
                             "short committed read node={} offset={chunk_off:#x} expected={len} \

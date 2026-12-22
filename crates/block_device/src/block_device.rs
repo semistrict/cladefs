@@ -3559,15 +3559,17 @@ mod tests {
         const HUGE_SIZE: u64 = 64 << 30;
         let options = Options { max_extent_blocks: 64 };
         let trips = Arc::new(RoundTrips::default());
-        let holder = DeviceHolder::new(
-            FakeDevice::new(1 << 20, BS as u32).with_round_trips(trips.clone()),
-        );
+        let holder =
+            DeviceHolder::new(FakeDevice::new(1 << 20, BS as u32).with_round_trips(trips.clone()));
         let next = holder.take_when_dropped();
         let bd = BlockDevice::open(holder, options).unwrap();
 
         // 1. Fresh empty 64 GiB query must do zero device reads and return empty.
         let r0 = trips.reads.count();
-        assert_eq!(bd.committed_non_hole_runs_in(&[0..HUGE_SIZE]).unwrap(), Vec::<Range<u64>>::new());
+        assert_eq!(
+            bd.committed_non_hole_runs_in(&[0..HUGE_SIZE]).unwrap(),
+            Vec::<Range<u64>>::new()
+        );
         assert_eq!(trips.reads.count() - r0, 0);
 
         // 2. Write one 64 KiB island at 32 GiB and a second 16 KiB island at 0, flush, and reopen
@@ -3600,7 +3602,10 @@ mod tests {
         let gap = bd.committed_non_hole_runs_in(&[(1u64 << 30)..(31u64 << 30)]).unwrap();
         let gap_reads = trips.reads.count() - r2;
         assert!(gap.is_empty());
-        assert!(gap_reads <= 4, "30 GiB gap query read too many blocks ({gap_reads}); expected <= 4");
+        assert!(
+            gap_reads <= 4,
+            "30 GiB gap query read too many blocks ({gap_reads}); expected <= 4"
+        );
 
         // 4. Querying two tiny disjoint ranges overlapping parts of each island returns only the
         //    overlapping blocks.

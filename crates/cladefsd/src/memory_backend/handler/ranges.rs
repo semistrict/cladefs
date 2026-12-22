@@ -355,10 +355,9 @@ pub(super) fn blocks_non_hole_runs_in(
         return Ok(Vec::new());
     }
     let extents = blocks.committed_non_hole_runs_in(&abs_ranges).map_err(|err| {
-        Error::Storage(err.context(format!(
-            "reading sparse non-hole runs at {:#x}",
-            abs_ranges[0].start
-        )))
+        Error::Storage(
+            err.context(format!("reading sparse non-hole runs at {:#x}", abs_ranges[0].start)),
+        )
     })?;
     let mut out: Vec<Range<u64>> = Vec::with_capacity(extents.len());
     for run in extents {
