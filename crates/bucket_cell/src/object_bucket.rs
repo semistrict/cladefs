@@ -1497,11 +1497,17 @@ pub(crate) mod tests {
             // Past the longest pause between two tries, several times over.
             let bound = std::time::Duration::from_secs(20);
             let update = crate::bucket::update(&bucket, "a/key", b"2".to_vec(), &version);
-            let updated = tokio::time::timeout(bound, update).await;
+            // Nothing being there to delete is an answer too.
+            let delete = crate::bucket::delete(&bucket, "b/key");
+            let (updated, deleted) = tokio::join!(
+                tokio::time::timeout(bound, update),
+                tokio::time::timeout(bound, delete)
+            );
+            assert!(deleted.is_ok(), "a delete still retrying after {bound:?}");
             match updated {
                 Ok(Err(_)) => {}
                 Ok(Ok(_)) => panic!("updated in a directory that is gone"),
-                Err(_) => panic!("still retrying after {bound:?}"),
+                Err(_) => panic!("an update still retrying after {bound:?}"),
             }
         });
     }

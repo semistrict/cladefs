@@ -907,9 +907,13 @@ pub async fn an_unsynced_start_survives_a_cut_reopening() {
     cell.write(extents[0].0, 0, &extents[0].1).await.unwrap();
     cell.commit(Some(b"uploaded")).await.unwrap();
     uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
-    while dir.failed_syncs() == 0 {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    let acknowledging = async {
+        while dir.failed_syncs() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let failed = tokio::time::timeout(Duration::from_secs(60), acknowledging).await;
+    failed.expect("the start of the log is synced as an acknowledgement is recorded");
     tasks.stop();
     host.crash();
     cell.write(extents[1].0, 0, &extents[1].1).await.unwrap();
@@ -931,7 +935,10 @@ pub async fn an_unsynced_start_survives_a_cut_reopening() {
             Ok(recovering) => host.open(recovering, holder, HOUR).await,
             Err(err) => Err(err.into()),
         };
-        let whole = opened.is_ok() && !cut.has_failed();
+        if let (Err(err), false) = (&opened, cut.has_failed()) {
+            panic!("the cell doesn't open on a host that lost nothing: {err}");
+        }
+        let whole = !cut.has_failed();
         let bucket = host.memory.borrow().fork();
         drop(opened);
         holder += 1;

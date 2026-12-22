@@ -365,13 +365,6 @@ async fn peer_wal_resize_answered_survives_losing_its_host() {
             madsim::time::timeout(Duration::from_secs(10), client.resize_cell(request)).await
         })
     };
-    // One the bucket has, which the take below finds, whatever capacity it asks for.
-    resize(UPLOADED).await.unwrap().unwrap().unwrap();
-    mgr.spawn(async move {
-        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
-    })
-    .await
-    .unwrap();
     let (opened_tx, opened_rx) = futures::channel::oneshot::channel();
     nodes[0].spawn(async move {
         let g = guest().await;
@@ -382,6 +375,13 @@ async fn peer_wal_resize_answered_survives_losing_its_host() {
         g.close();
     });
     opened_rx.await.unwrap();
+    // One the bucket has, which the take below finds, whatever capacity it asks for.
+    resize(UPLOADED).await.unwrap().unwrap().unwrap();
+    mgr.spawn(async move {
+        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+    })
+    .await
+    .unwrap();
     wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(10)).await.unwrap();
 
     faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
@@ -389,9 +389,6 @@ async fn peer_wal_resize_answered_survives_losing_its_host() {
     kill_down(nodes[0].id()).await;
     host_fs::lose(nodes[0].id());
     faults.set(Odds::NONE);
-    // Refused, or waiting for the bucket: nothing was promised.
-    let Ok(Ok(_)) = resized else { return };
-
     let capacity = mgr
         .spawn(async move {
             take_wal_cell(2, cell, 10, false).await.unwrap();
@@ -400,7 +397,20 @@ async fn peer_wal_resize_answered_survives_losing_its_host() {
         })
         .await
         .unwrap();
-    assert_eq!(capacity, ANSWERED, "the resize answered went with its host");
+    match resized {
+        Ok(Ok(_)) => assert_eq!(capacity, ANSWERED, "the resize answered went with its host"),
+        // Waiting for the bucket still, or refused as it is out: nothing was promised but the
+        // resize before.
+        Err(_) => assert!([UPLOADED, ANSWERED].contains(&capacity), "{capacity}"),
+        Ok(Err(status)) => {
+            use tonic::Code::{InvalidArgument, NotFound, Unimplemented};
+            assert!(
+                ![InvalidArgument, NotFound, Unimplemented].contains(&status.code()),
+                "refused for another reason than the bucket's outage: {status}"
+            );
+            assert!([UPLOADED, ANSWERED].contains(&capacity), "{capacity}");
+        }
+    }
 }
 
 #[madsim::test]
