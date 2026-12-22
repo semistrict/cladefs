@@ -6,9 +6,9 @@
 //!
 //! Every production distributed enum, daemon config section, and protocol rule table is matched
 //! exhaustively here with `#[deny(clippy::wildcard_enum_match_arm)]` so adding a new `Fsync`,
-//! `CellKind`, `Commit`, `gcs_server::Layout`, `RatchetPolicy`, `DiskPlacement`, `DrainMode`,
-//! `Decision`, `Config` field, or `bucket_cell::Rules` entry fails to compile until wired into
-//! the unified simulator (or explicitly classified with a reason).
+//! `CellKind`, `Commit`, `gcs_server::Layout`, `DiskPlacement`, `DrainMode`, `Decision`,
+//! `Config` field, or `bucket_cell::Rules` entry fails to compile until wired into the unified
+//! simulator (or explicitly classified with a reason).
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
@@ -19,7 +19,7 @@ use cladefs::Commit;
 use cladefs::cladefsd::control::proto::{CellKind, FsyncLevel};
 use cladefs_core::config::{
     BucketConfig, DaemonConfig, DiskDefaultsConfig, DiskEntryConfig, DiskPlacement, DrainMode,
-    MemoryConfig, PeersConfig, RatchetPolicy,
+    MemoryConfig, PeersConfig,
 };
 
 /// Active fsync durability modes exercised by the unified simulator.
@@ -56,18 +56,13 @@ pub const fn classify_storage_fsync(fsync: Fsync) -> Option<SimFsync> {
     match fsync {
         Fsync::Ordered => Some(SimFsync::Ordered),
         Fsync::Wal => Some(SimFsync::Wal),
-        // Retired frozen format 39+ decoder-only variants.
-        Fsync::Replicated | Fsync::FastWal => None,
     }
 }
 
 /// Compile-time exhaustive audit of `proto::FsyncLevel`.
-#[allow(deprecated)]
 pub const fn classify_proto_fsync(level: FsyncLevel) -> Option<SimFsync> {
     match level {
         FsyncLevel::Ordered => Some(SimFsync::Ordered),
-        // Deprecated alias for Ordered.
-        FsyncLevel::Local => Some(SimFsync::Ordered),
         FsyncLevel::Wal => Some(SimFsync::Wal),
     }
 }
@@ -110,20 +105,16 @@ pub const fn classify_storage_kind(kind: StorageKind) -> Option<SimCellKind> {
         StorageKind::Disk => Some(SimCellKind::Disk),
         StorageKind::Memory => Some(SimCellKind::Memory),
         StorageKind::Sqlite => Some(SimCellKind::Sqlite),
-        // Retired Fxfs kind kept only for decoding historical metadata.
-        StorageKind::RemovedFxfs => None,
     }
 }
 
 /// Compile-time exhaustive audit of `proto::CellKind`.
-#[allow(deprecated)]
 pub const fn classify_proto_kind(kind: CellKind) -> Option<SimCellKind> {
     match kind {
         CellKind::Disk => Some(SimCellKind::Disk),
         CellKind::Memory => Some(SimCellKind::Memory),
         CellKind::Sqlite => Some(SimCellKind::Sqlite),
-        // Retired Fxfs kind.
-        CellKind::Fxfs => None,
+        CellKind::Unspecified => None,
     }
 }
 
@@ -195,16 +186,6 @@ pub const fn classify_gcs_layout(layout: GcsLayout) -> BucketBackend {
     }
 }
 
-/// Compile-time exhaustive audit of `cladefs_core::config::RatchetPolicy`.
-pub const RATCHET_POLICIES: &[RatchetPolicy] = &[RatchetPolicy::Manual, RatchetPolicy::Latest];
-
-pub const fn classify_ratchet_policy(policy: RatchetPolicy) -> u8 {
-    match policy {
-        RatchetPolicy::Manual => 0,
-        RatchetPolicy::Latest => 1,
-    }
-}
-
 /// Compile-time exhaustive audit of `cladefs_core::config::DiskPlacement`.
 pub const DISK_PLACEMENTS: &[DiskPlacement] =
     &[DiskPlacement::ReadWrite, DiskPlacement::Drain, DiskPlacement::ReadOnly];
@@ -232,13 +213,8 @@ pub const fn classify_handover_decision(decision: Decision) -> u8 {
     }
 }
 
-/// Compile-time audit of writable storage version bounds (`formats::gates`).
-pub const WRITABLE_STORAGE_VERSIONS: [u32; 2] =
-    [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::CURRENT_STORAGE];
-
 const _: () = {
-    assert!(formats::gates::OLDEST_WRITABLE_STORAGE <= formats::gates::CURRENT_STORAGE);
-    assert!(formats::gates::CURRENT_STORAGE >= 12);
+    assert!(formats::STORAGE >= 13);
 };
 
 /// Compile-time exhaustive audit of every field in `cladefs_core::config`'s daemon configuration
@@ -260,7 +236,6 @@ pub fn audit_daemon_config_fields(
         zstd_level: _,
         threads: _, // MadSim is single-threaded
         defer_warm: _,
-        ratchet: _,
         inline_cleanup: _,
     } = bucket;
 

@@ -11,7 +11,7 @@
 //! 4 focused harnesses (within `scripts/hunt-scale.py`'s `MOST_HARNESSES = 4` budget):
 //! 1. `fuzz_distributed_swarm`: full cross-subsystem corpus covering every mode, config, and fault.
 //! 2. `fuzz_peer_wal`: distributed Peer WAL (`Fsync::Wal`, drains, handoffs, crashes, double loss,
-//!    cross-AZ, storage v11->v12 ratchet, 96 KiB multi-part under bucket BlackHole).
+//!    cross-AZ, 96 KiB multi-part under bucket BlackHole).
 //! 3. `fuzz_ephemeral_and_handover`: ephemeral cells, live migration, promotion, host decommission,
 //!    and persistent cell handover (pre-copy / cancel / quiesce / receive / abort).
 //! 4. `fuzz_gc_forks_and_cleanup`: versions, cross-host/cross-tenant forks, pinned `VersionReader`s,
@@ -83,11 +83,8 @@ fn fuzz_ephemeral_and_handover() {
 
 #[test]
 fn fuzz_gc_forks_and_cleanup() {
-    let stats = run_harness(
-        "madsim_gc_forks_and_cleanup",
-        sim::corpus::gc_forks_and_cleanup_seeds(),
-        4,
-    );
+    let stats =
+        run_harness("madsim_gc_forks_and_cleanup", sim::corpus::gc_forks_and_cleanup_seeds(), 4);
     assert_sancov_progress("madsim_gc_forks_and_cleanup", &stats);
 }
 

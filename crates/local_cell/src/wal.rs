@@ -296,6 +296,7 @@ impl LogRecord {
                 if end > crate::MAX_RAW_SEGMENT_BYTES {
                     return None;
                 }
+                // One past a usize is no run of `raw`'s: the answer is that it doesn't hold it.
                 Some(usize::try_from(offset).ok()?..usize::try_from(end).ok()?)
             })
             .collect::<Option<Vec<_>>>()

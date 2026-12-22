@@ -15,12 +15,12 @@ use bucket_cell::{
         self, Taking,
         handover::{self, Member},
     },
-    layout::{self, CellId, Decision, Fsync},
+    layout::{CellId, Decision, Fsync},
 };
 use cladefs::{
     cladefsd::{
         Daemon,
-        control::proto::SetPeersRequest,
+        control::proto::{PeerEndpoint, SetScopedPeersRequest},
         post_copy::{Endpoint, Incoming, Progress},
     },
     memory_backend::GuestRegion,
@@ -193,10 +193,15 @@ async fn untouched_ram_survives_source_removal_and_peer_churn() {
                     for addresses in
                         [vec![peer(2).to_string()], vec![peer(1).to_string(), peer(2).to_string()]]
                     {
-                        control
-                            .set_peers(SetPeersRequest { addresses, ..Default::default() })
-                            .await
-                            .unwrap();
+                        let peers = addresses
+                            .into_iter()
+                            .map(|address| PeerEndpoint {
+                                address,
+                                site: String::new(),
+                                zone: String::new(),
+                            })
+                            .collect();
+                        control.set_scoped_peers(SetScopedPeersRequest { peers }).await.unwrap();
                     }
                 })
                 .await
@@ -275,8 +280,6 @@ async fn lost_source_cannot_complete_a_partial_copy() {
 /// workloads. The manager drives the bucket protocol directly until the
 /// daemon can stage a persistent VM's tails and make a local peer decision.
 async fn group(bucket: &ObjectBucket, base: u64, wal: bool) -> Vec<Member> {
-    let source_wal = layout::new_wal_uuid_v7();
-    let target_wal = layout::new_wal_uuid_v7();
     let mut members = Vec::new();
     for (offset, kind) in
         [Kind::Disk, Kind::Memory, Kind::Sqlite, Kind::Disk].into_iter().enumerate()
@@ -285,7 +288,7 @@ async fn group(bucket: &ObjectBucket, base: u64, wal: bool) -> Vec<Member> {
         let cell = CellId { tenant: TENANT, id };
         let durable = wal && kind != Kind::Memory;
         assert!(bucket_cell::lifecycle::create(bucket, cell, 1).await.unwrap());
-        let mut source = head::take(
+        let source = head::take(
             bucket,
             cell,
             head::read(bucket, cell).await.unwrap(),
@@ -294,23 +297,13 @@ async fn group(bucket: &ObjectBucket, base: u64, wal: bool) -> Vec<Member> {
                 token: 7,
                 kind: Some(kind),
                 level: Some(if durable { Fsync::Wal } else { Fsync::Ordered }),
-                wal: durable.then_some(source_wal),
+                peer_wal_enabled: durable,
                 ..Taking::default()
             },
         )
         .await
         .unwrap();
-        if durable {
-            let attached = layout::Head { wal: Some(source_wal), ..source.head.clone() };
-            source = head::swap(bucket, cell, &source, attached).await.unwrap();
-        }
-        members.push(Member {
-            cell,
-            source,
-            holder: id + 1000,
-            token: 8,
-            wal: durable.then_some(target_wal),
-        });
+        members.push(Member { cell, source, holder: id + 1000, token: 8 });
     }
     members
 }
@@ -336,18 +329,18 @@ async fn check_placement(
         if moved {
             target.unwrap();
             assert!(matches!(
-                head::check_takeable_for(m.cell, &h, before.token, None, false, before.wal, true),
+                head::check_takeable(m.cell, &h, before.token, None, false),
                 Err(Error::Stale)
             ));
         } else {
             assert!(matches!(target, Err(Error::Fenced)));
         }
         let expected = if moved {
-            (before.epoch + 1, m.holder, m.token, m.wal)
+            (before.epoch + 1, m.holder, m.token)
         } else {
-            (before.epoch, before.holder, before.token, before.wal)
+            (before.epoch, before.holder, before.token)
         };
-        assert_eq!((h.epoch, h.holder, h.token, h.wal), expected);
+        assert_eq!((h.epoch, h.holder, h.token), expected);
         assert_eq!(h.transfer.is_none(), settled);
         if !settled {
             // Even a forced WAL take at a newer token must respect the reservation.
@@ -727,7 +720,6 @@ async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
             committed: barrier.committed,
             writer_epoch: barrier.writer_epoch,
             target_token: 12,
-            target_wal: vec![],
             ..Default::default()
         }],
     };
@@ -766,7 +758,6 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
             committed: barrier.committed,
             writer_epoch: barrier.writer_epoch,
             target_token: 12,
-            target_wal: vec![],
             ..Default::default()
         }],
     };
@@ -787,7 +778,6 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     let other = Taking { holder: 42, token: 10, ..Taking::default() };
     let after = head::take(&*bucket, id, before, &other).await.unwrap();
     assert_ne!(after.head.epoch, barrier.writer_epoch);
-    assert_eq!(after.head.wal, None);
     mgr.spawn(async move {
         let err = connect(1)
             .await
@@ -894,7 +884,6 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
                 committed: barrier.committed,
                 writer_epoch: barrier.writer_epoch,
                 target_token: 12,
-                target_wal: vec![],
                 ..Default::default()
             });
         }
@@ -1178,7 +1167,6 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
                             cell,
                             source_token: 10,
                             target_token: 12,
-                            target_wal: vec![],
                             ..Default::default()
                         })
                         .collect(),
@@ -1685,7 +1673,6 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
             cell: cell_a,
             source_token: 10,
             target_token: 12,
-            target_wal: vec![],
             committed: barrier.committed,
             writer_epoch: barrier.writer_epoch,
             ..Default::default()
@@ -1836,7 +1823,6 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
             cell: cell_b,
             source_token: 10,
             target_token: 12,
-            target_wal: vec![],
             ..Default::default()
         }],
     };
@@ -1908,7 +1894,6 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
         madsim::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(final_b.swaps > swaps_live_b);
-    assert_eq!(final_b.wal, None);
     assert_eq!(final_b.wal_peer, None);
 }
 
@@ -2018,7 +2003,6 @@ async fn multi_member_persistent_coord_ephemeral_follower_survives_after_accept_
                 committed: barrier.committed,
                 writer_epoch: barrier.writer_epoch,
                 target_token: 12,
-                target_wal: vec![],
                 ..Default::default()
             },
             HandoverCell {
@@ -2120,7 +2104,6 @@ async fn multi_member_persistent_coord_ephemeral_follower_survives_after_accept_
     let p_settled = head::get(&*bucket, p_id).await.unwrap().unwrap();
     assert!(p_settled.transfer.is_none());
     assert_eq!(p_settled.token, 12);
-    assert_eq!(p_settled.wal, None);
     let e_settled = head::get(&*bucket, e_id).await.unwrap().unwrap();
     assert!(e_settled.transfer.is_none());
     assert_eq!(e_settled.ephemeral_owner, Some(target_inc));
@@ -2304,7 +2287,6 @@ async fn multi_member_ephemeral_group_survives_after_accept_restart() {
                 committed: p3_barrier.committed,
                 writer_epoch: p3_barrier.writer_epoch,
                 target_token: 12,
-                target_wal: vec![],
                 ..Default::default()
             },
         ],

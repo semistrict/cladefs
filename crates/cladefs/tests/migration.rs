@@ -198,25 +198,6 @@ fn clone_ref_exists(bucket: &Path, origin: bucket_cell::layout::Origin, child: C
     bucket.join(bucket_cell::layout::reference(origin.parent, origin.at, child)).exists()
 }
 
-/// Legacy v10 `ephemeral.*` per-host reference objects in `bucket` (storage v11 writes none).
-fn legacy_ephemeral_refs(bucket: &Path) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut dirs = vec![bucket.to_owned()];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if let Some(rest) = name.strip_prefix("ephemeral.") {
-                found.push(rest.split('.').next().unwrap().to_owned());
-            }
-        }
-    }
-    found.sort();
-    found
-}
-
 #[test]
 fn ephemeral_cells_migrate_live_between_hosts() {
     let dir = tempfile::tempdir().unwrap();
@@ -317,10 +298,6 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     assert_eq!(head.deks, initial_head.deks, "DEKs preserved across hand-over");
     assert_eq!(head.inherited, initial_head.inherited, "inherited DEKs preserved across hand-over");
     assert!(clone_ref_exists(&bucket, origin, child), "permanent clone reference stays in place");
-    assert!(
-        legacy_ephemeral_refs(&bucket).is_empty(),
-        "storage v11 writes no legacy ephemeral.* reference objects"
-    );
 
     let client = CellClient::connect_cell(&target.vms, child).unwrap();
     assert_eq!(client.cell(), child.id);
@@ -472,10 +449,6 @@ impl Forked {
             clone_ref_exists(&self.bucket(), origin, self.child),
             "permanent clone reference stays in place"
         );
-        assert!(
-            legacy_ephemeral_refs(&self.bucket()).is_empty(),
-            "storage v11 writes no legacy ephemeral.* reference objects"
-        );
         let client = CellClient::connect_cell(&self.source.vms, self.child).unwrap();
         assert!(read(&client, self.inherited) == data(1), "the parent's extent read otherwise");
         for sequence in [1, extents / 2, extents] {
@@ -505,7 +478,6 @@ fn hand_overs_refused_leave_the_source_serving() {
     assert_eq!(prepared.ephemeral_owner, Some(source_inc), "pre-copy leaves source as owner");
     assert!(prepared.transfer.is_none(), "pre-copy does not reserve Transfer yet");
     assert!(clone_ref_exists(&forked.bucket(), origin, forked.child));
-    assert!(legacy_ephemeral_refs(&forked.bucket()).is_empty());
 
     forked.target.kill();
     let unanswered = forked.source.hand_over(forked.child).unwrap_err();

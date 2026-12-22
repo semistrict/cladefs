@@ -170,6 +170,7 @@ async fn two_daemons_boot_as_hosts_and_one_takes_the_others_cell() {
                     token: Some(2),
                     tenant: made.tenant,
                     cell: made.cell,
+                    kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
                     ..CreateCellRequest::default()
                 })
                 .await
@@ -627,6 +628,7 @@ async fn a_guests_commit_uploaded_on_one_host_reads_back_on_another() {
                 capacity: 64 << 20,
                 token: Some(2),
                 cell,
+                kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
                 ..CreateCellRequest::default()
             };
             // Its first host's teardown may hold the cell's head a while yet: taken once it lets
@@ -715,6 +717,7 @@ async fn try_take(host: u8, cell: u64, token: u64) -> Result<(), String> {
         capacity: 64 << 20,
         token: Some(token),
         cell,
+        kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
         ..CreateCellRequest::default()
     };
     let mut last = String::new();
@@ -814,10 +817,7 @@ fn test_path(module: &str, name: &str) -> String {
 }
 
 fn active_seed() -> u64 {
-    std::env::var("MADSIM_TEST_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1)
+    std::env::var("MADSIM_TEST_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1)
 }
 
 fn run_seed_profile(profile: sim::SeedProfile) {
@@ -843,8 +843,8 @@ fn run_seed_profile_nvme(profile: sim::SeedProfile) {
 /// (`Ordered`, `Wal`), cell kind (`Disk`, `Memory`, `Sqlite`), bucket backend (`InMemory`,
 /// `InMemorySpaced`, `GcsRegional`, `GcsZonal`), Peer WAL lifecycle milestone (cross-AZ attach,
 /// 96 KiB multi-part under bucket BlackHole, backup drain, writer NVMe loss remote recovery,
-/// double-loss `WalHeld` + `declare-wal-lost`, v11->v12 live ratchet), ephemeral migration &
-/// promotion, persistent handover, pinned `VersionReader`, GC, shred, and live SanCov edges.
+/// double-loss `WalHeld` + `declare-wal-lost`), ephemeral migration & promotion, persistent
+/// handover, pinned `VersionReader`, GC, shred, and live SanCov edges.
 #[test]
 fn sim_corpus_reaches_all_modes_and_buggify_sites() {
     let (report, covered_edges) = sim::replay_corpus_and_report();
@@ -886,8 +886,6 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "wal_remote_recovered",
         "wal_held_refused_naming_incarnation",
         "wal_declared_lost",
-        "wal_refused_pre_ratchet",
-        "bucket_ratcheted_to_current",
         "ephemeral_created",
         "ephemeral_migration_started",
         "ephemeral_handed_over",
@@ -912,7 +910,6 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
     // Exercise compile-time exhaustiveness audits at runtime as well so dead-code elimination never
     // hides them.
     let _ = sim::coverage_guards::audit_bucket_rules(bucket_cell::Rules::ALL);
-    let _ = sim::coverage_guards::WRITABLE_STORAGE_VERSIONS;
 }
 
 /// Runs a short live coverage-guided mutation loop inside `madsim_test` itself so every
@@ -1010,7 +1007,7 @@ async fn gcs_bucket_calls(layout: bucket_cell::gcs_server::Layout) {
 }
 
 /// cladefs: board 19236: each simulated host owns its own [`ObjectBucket`] client state (`Turns`
-/// backoff window, failure counters, ratchet, decoded cache, object-ID allocator), just as real
+/// backoff window, failure counters, decoded cache, object-ID allocator), just as real
 /// hosts in separate processes do. Cutting one host off GCS so its writes fail repeatedly must not
 /// poison another, unpartitioned host's `Turns` throttle or failure counters.
 #[madsim::test]
@@ -1100,17 +1097,6 @@ async fn partitioned_host_bucket_failures_do_not_throttle_healthy_host() {
         .expect("healthy host 1 was stalled by partitioned host 2")
         .unwrap();
     h2_keep_failing.abort();
-
-    // Also verify per-host ObjectBucket handles do not alias the harness's Ratchet.
-    let h1_bucket = daemon_on(h1_node).unwrap().home_bucket().unwrap();
-    let h2_bucket = daemon_on(h2_node).unwrap().home_bucket().unwrap();
-    assert!(
-        !std::ptr::eq(
-            bucket_cell::Bucket::ratchet(&*h1_bucket),
-            bucket_cell::Bucket::ratchet(&*h2_bucket),
-        ),
-        "host 1 and host 2 must not share one ObjectBucket Ratchet"
-    );
 }
 
 #[test]
@@ -1438,7 +1424,6 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
         assert_eq!(head.ephemeral_owner, None);
     }
 }
-
 
 #[test]
 fn ephemeral_cells_survive_disk_faults() {
@@ -2117,145 +2102,6 @@ async fn fork_ephemeral(
     Ok((parent, child.into_inner().cell))
 }
 
-/// Retiring a base and migrating its deleted head leaves the fork's exact checkpoint
-/// under its flat key, but no epoch history in the parent's record.
-#[madsim::test]
-async fn ephemeral_reopens_after_base_retirement() {
-    use bucket_cell::{
-        Bucket as _, bucket, bucket::PutMode, collector::Collector, layout, layout::Keys as _,
-        lifecycle, reader_pin::ReaderPin,
-    };
-    use cladefs::cladefsd::control::proto::DropCellRequest;
-
-    let (bucket, faults) = world();
-    faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(1, &bucket, Kept::ephemeral(1));
-    let manager = manager();
-    let (parent, child) = fork_ephemeral(&nodes[0], &manager).await.unwrap();
-    let base = cladefs::CellId { tenant: 0, id: parent };
-    lifecycle::delete(&*bucket, base, 9, u64::MAX).await.unwrap();
-    let head = bucket_cell::head::get(&*bucket, base).await.unwrap().unwrap();
-    assert!(head.deleted() && head.end > 0);
-    // Synthesize the on-disk state of a retired pre-39 base after one-off migration:
-    // flat-key segments and checkpoint, deleted layout-41 record with `paths_from = FINAL - 2`
-    // and no `opened`/`legacy`/`state` history.
-    let at = head.end - 1;
-    let epoch = head.epoch_of(at).unwrap();
-    let kms = cladefs::bucket::kms_on(daemon_on(nodes[0].id()).unwrap().host()).unwrap();
-    let cell_keys = bucket_cell::keys::CellKeys::of(base, &head, kms);
-    let ring = bucket_cell::keys::ring(&*bucket, &cell_keys, base, &head, true).await.unwrap();
-    let encrypting = ring.encrypting();
-    let epoch_prefix = format!("{}e/", base.prefix());
-    let epoch_objects = bucket::list(&*bucket, &epoch_prefix).await.unwrap();
-    for meta in &epoch_objects {
-        if let layout::Kind::Segment { cell, segment, epoch: seg_epoch } = layout::kind(&meta.key)
-            && cell == base
-        {
-            let seg = bucket::get(&*bucket, &meta.key).await.unwrap().unwrap();
-            bucket
-                .put(
-                    &layout::flat::segment(base, segment, seg_epoch),
-                    seg.bytes.into(),
-                    PutMode::Create,
-                )
-                .await
-                .unwrap();
-        }
-    }
-    let epoch_cp =
-        bucket::get(&*bucket, &layout::checkpoint(base, at, epoch)).await.unwrap().unwrap();
-    let mut state =
-        bucket_cell::checkpoint::decode_under(&epoch_cp.bytes, &ring.of(base.id), head.paths)
-            .unwrap();
-    let to_flat = |key: &str| -> Option<Arc<str>> {
-        match layout::kind(key) {
-            layout::Kind::Segment { cell, segment, epoch: seg_epoch } if cell == base => {
-                Some(Arc::from(layout::flat::segment(base, segment, seg_epoch)))
-            }
-            _ => None,
-        }
-    };
-    state.extents = state
-        .extents
-        .into_iter()
-        .map(|(ext, mut loc)| {
-            if let Some(flat) = to_flat(&loc.key) {
-                loc.key = flat;
-            }
-            (ext, loc)
-        })
-        .collect();
-    state.lengths =
-        state.lengths.into_iter().map(|(key, len)| (to_flat(&key).unwrap_or(key), len)).collect();
-    let cp_bytes = bucket_cell::checkpoint::encode(&state, encrypting);
-    for meta in &epoch_objects {
-        bucket.delete(&meta.key).await.unwrap();
-    }
-    let mut record = layout::Record::of(&head);
-    record.paths_from = layout::Head::FINAL - 2;
-    record.opened = None;
-    record.legacy = None;
-    let (_, bytes) = record.encode_for_storage(bucket.ratchet().storage()).unwrap();
-    bucket.put(&layout::head(base), bytes.into(), PutMode::Overwrite).await.unwrap();
-    // A second writer's checkpoint at the same segment cannot identify the
-    // epoch a standing reference pins. Neither candidate may be discarded.
-    let exact = layout::flat::checkpoint(base, at, epoch);
-    let other = layout::flat::checkpoint(base, at, epoch + 1);
-    bucket.put(&exact, cp_bytes.clone().into(), PutMode::Create).await.unwrap();
-    bucket.put(&other, cp_bytes.into(), PutMode::Create).await.unwrap();
-    let gc = Collector::new();
-    let dry = gc.dry_run_cell(&*bucket, base).await.unwrap();
-    assert!(dry.doomed.is_empty());
-    let explanation = gc.explain_cell(&*bucket, base, None).await.unwrap();
-    assert!(explanation.states.is_empty());
-    assert!(explanation.objects.iter().any(|object| {
-        object.key.as_ref() == Some(&exact)
-            && object.fate == bucket_cell::collector::explain::Fate::Retained
-    }));
-    gc.collect_cell(&*bucket, base, 10).await.unwrap();
-    for key in [&exact, &other] {
-        assert!(bucket::head(&*bucket, key).await.unwrap().is_some());
-    }
-    manager
-        .spawn(async move {
-            connect(1).await.stat_cell(StatCellRequest { tenant: 0, cell: child }).await.unwrap();
-        })
-        .await
-        .unwrap();
-    nodes[0]
-        .spawn(async move {
-            let g = guest().await;
-            g.open_cell(cladefs::CellId { tenant: 0, id: child }).await.unwrap();
-            assert_eq!(
-                g.read(cladefs::ExtentId { cell: parent, sequence: 1 }, 0, 4096).await.unwrap(),
-                block_of(99, 1)
-            );
-            g.close();
-        })
-        .await
-        .unwrap();
-
-    // A reader can pin an earlier segment without any checkpoint of its own.
-    let pin = ReaderPin::acquire(&*bucket, base, 0).await.unwrap();
-    manager
-        .spawn(async move {
-            connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell: child }).await.unwrap();
-        })
-        .await
-        .unwrap();
-    // Storage v11: dropping an ephemeral cell CASes `<child>head` to `FINAL`; its collector pass
-    // retires its permanent `<base>refs/<at>/<child>` reference before `base` is collected.
-    gc.collect_cell(&*bucket, cladefs::CellId { tenant: 0, id: child }, 10).await.unwrap();
-    let segment = layout::flat::segment(base, 0, head.epoch_of(0).unwrap());
-    gc.collect_cell(&*bucket, base, 11).await.unwrap();
-    assert!(bucket::head(&*bucket, &segment).await.unwrap().is_some());
-    pin.release(&*bucket).await.unwrap();
-    gc.collect_cell(&*bucket, base, 12).await.unwrap();
-    for key in [&exact, &other, &segment] {
-        assert!(bucket::head(&*bucket, key).await.unwrap().is_none(), "{key}");
-    }
-}
-
 use cladefs::cladefsd::migration::{TargetFault, target_fault};
 
 /// Board 17160. Lose the source before it can retry a durable acceptance. The
@@ -2338,7 +2184,7 @@ async fn recover_staged_promotion(restart: bool) {
     }
     let parent = cladefs::CellId { tenant: 0, id: parent };
     let buckets = [bucket_cell::layout::ephemeral_bucket(parent)].into_iter().collect();
-    bucket_cell::lifecycle::decommission(&*bucket, &buckets, source, 100).await.unwrap();
+    bucket_cell::lifecycle::decommission(&*bucket, &buckets, source).await.unwrap();
     let mut gc = bucket_cell::collector::Collector::new();
     gc.collect(&*bucket, 1).await.unwrap();
     let staged = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
@@ -2536,15 +2382,12 @@ async fn lost_history_with_standing_references() {
     let (_, _, objects) = world_of_objects();
     let own = ObjectBucket::new(objects, "");
     let parent = cladefs::CellId { tenant: 0, id: 1 };
-    let child = cladefs::CellId { tenant: 0, id: 2 };
     lifecycle::delete(&own, parent, 1, 1).await.unwrap();
-    let segment = layout::flat::segment(parent, 0, 1);
+    let segment = layout::segment(parent, 0, 1);
     bucket::create(&own, &segment, vec![1]).await.unwrap();
     for key in [
         layout::reader_pin(parent, 1, 11),
-        layout::ephemeral_reference(parent, 1, 12, child),
         layout::hold(parent, 1, 2, 13),
-        layout::legacy_hold(parent, 1, 2),
         format!("{}future", layout::origin(parent, 1)),
     ] {
         bucket::create(&own, &key, vec![]).await.unwrap();
@@ -2576,8 +2419,8 @@ async fn lost_history_with_deleted_intermediate() {
     let grandchild = cladefs::CellId { tenant: 0, id: (u64::from(id.number) << 48) | 3 };
 
     lifecycle::delete(&own, parent, 1, 1).await.unwrap();
-    let segment = layout::flat::segment(parent, 0, 1);
-    let checkpoint = layout::flat::checkpoint(parent, 1, 1);
+    let segment = layout::segment(parent, 0, 1);
+    let checkpoint = layout::checkpoint(parent, 1, 1);
     bucket::create(&own, &segment, vec![1]).await.unwrap();
     bucket::create(&own, &checkpoint, vec![2]).await.unwrap();
 
@@ -2586,9 +2429,7 @@ async fn lost_history_with_deleted_intermediate() {
     let mut inter_record = layout::Record::of(&layout::Head::of(Made::Clone(origin), 1));
     inter_record.epoch = layout::Head::FINAL;
     inter_record.token = u64::MAX;
-    inter_record.paths_from = 1;
-    let storage = own.ratchet().storage();
-    let (_, inter_bytes) = inter_record.encode_for_storage(storage).unwrap();
+    let inter_bytes = inter_record.encode().unwrap();
     own.put(&layout::head(intermediate), inter_bytes.into(), PutMode::Create).await.unwrap();
 
     let parent_ref = layout::reference(parent, 1, intermediate);
@@ -2596,7 +2437,6 @@ async fn lost_history_with_deleted_intermediate() {
 
     for child_ref in [
         layout::reference(intermediate, 2, grandchild),
-        layout::ephemeral_reference(intermediate, 2, 12, grandchild),
         layout::reader_pin(intermediate, 2, 11),
         format!("{}future", layout::origin(intermediate, 2)),
     ] {
@@ -2776,33 +2616,6 @@ async fn mid_syscall_aio_crash_cut_recovers_cleanly() {
         violations.is_empty(),
         "mid-syscall crash cut recorded protocol violations: {violations:?}"
     );
-}
-
-// cladefs: the workload families ported from local_cell::sim, one module each (AGENTS.md, one
-// simulator; boards 14565-14568). Last in the file, so that the macros above are theirs too.
-/// cladefs: operator retirement of every ephemeral-host incarnation with references in `bucket`
-/// except those in `live`, the incarnations hosts still running hold: each one's references are of
-/// a host lost for good with its disk, as a host replaced is, so an operator decommissions it
-/// (`DecommissionHost`).
-#[allow(dead_code)]
-async fn retire_readers_but(
-    bucket: &ObjectBucket,
-    live: &std::collections::BTreeSet<u64>,
-) -> Result<(), String> {
-    use bucket_cell::lifecycle;
-    let members =
-        bucket_cell::lifecycle::ephemeral_buckets(bucket).await.map_err(|e| e.to_string())?;
-    let lost = lifecycle::ephemeral_hosts(bucket, &members).await.map_err(|e| e.to_string())?;
-    for (inc, host) in lost {
-        if host.references == 0 || live.contains(&inc) {
-            continue;
-        }
-        let done = lifecycle::decommission(bucket, &members, inc, usize::MAX)
-            .await
-            .map_err(|e| e.to_string())?;
-        assert_eq!(done.left, 0);
-    }
-    Ok(())
 }
 
 /// Regression guard for `tools/bazel/patches/tokio-madsim-determinism.patch` (board 19180,

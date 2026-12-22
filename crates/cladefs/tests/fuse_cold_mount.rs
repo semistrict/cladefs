@@ -19,7 +19,7 @@
 mod common;
 use common::process::SpawnedDaemon;
 
-use bucket_cell::bucket::{Bucket as _, PutMode};
+use bucket_cell::bucket::Bucket as _;
 use bucket_cell::fault_proxy::FaultProxy;
 use bucket_cell::s3_server::{BUCKET, S3Server};
 use cladefs::config::{Config, FuseSync};
@@ -82,9 +82,8 @@ impl Bench {
     /// Prefix of the bucket's objects in the S3 server's bucket.
     const PREFIX: &str = "bench/";
 
-    /// A new bucket at 0 ms RTT, its `formats` gates seeded at `storage` first if given (an older
-    /// storage ratchet's, as `browsish`'s buckets formatted at `e3415b68` are).
-    fn start(storage: Option<u32>) -> Self {
+    /// A new formatted bucket at 0 ms RTT.
+    fn start() -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let server = runtime.block_on(async { S3Server::start(None) });
         let proxy = FaultProxy::start(server.address()).unwrap();
@@ -94,17 +93,6 @@ impl Bench {
             server.options().into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)).collect();
         s3_env.retain(|(k, _)| k != "AWS_ENDPOINT");
         s3_env.push(("AWS_ENDPOINT".to_owned(), proxy.endpoint()));
-        if let Some(storage) = storage {
-            runtime.block_on(async {
-                let bucket = server.bucket(Self::PREFIX);
-                let gates =
-                    formats::Gates { storage, removed_fxfs: formats::gates::OLDEST_REMOVED_FXFS };
-                bucket
-                    .put(bucket_cell::layout::FORMATS, gates.encode().into(), PutMode::Create)
-                    .await
-                    .unwrap();
-            });
-        }
         let mut fmt = Command::new(resolve_bin(env!("CARGO_BIN_EXE_cladefsctl")));
         for name in ["CLADEFSD_GRPC", "CLADEFSD_BUCKET", "CLADEFSD_TOKEN", "CLADEFS_CONFIG"] {
             fmt.env_remove(name);
@@ -529,14 +517,13 @@ fn inspect_segments(
 }
 
 struct Scenario {
-    storage_version: u32,
     commits: usize,
     rtt_ms: u64,
 }
 
 fn run_scenario(scenario: Scenario) -> (AttachReport, AttachReport, SegmentStats) {
     check_prerequisites();
-    let bench = Bench::start(Some(scenario.storage_version));
+    let bench = Bench::start();
     let Bench { runtime, server, proxy, bucket_url, master_key, s3_env } = &bench;
     let prefix = Bench::PREFIX;
 
@@ -644,7 +631,7 @@ fn run_scenario(scenario: Scenario) -> (AttachReport, AttachReport, SegmentStats
     drop(held_fd);
 
     let cold_report = AttachReport {
-        label: format!("cold v{} ({}c)", scenario.storage_version, scenario.commits),
+        label: format!("cold v{} ({}c)", formats::STORAGE, scenario.commits),
         daemon: PhaseResult { ms: daemon_dur.as_millis(), s3: s1.delta_since(&s0) },
         take: PhaseResult { ms: take_dur.as_millis(), s3: s2.delta_since(&s1) },
         stat: PhaseResult { ms: stat_dur.as_millis(), s3: s3.delta_since(&s2) },
@@ -685,7 +672,7 @@ fn run_scenario(scenario: Scenario) -> (AttachReport, AttachReport, SegmentStats
     warm_daemon.stop_gracefully();
 
     let warm_report = AttachReport {
-        label: format!("warm v{} ({}c)", scenario.storage_version, scenario.commits),
+        label: format!("warm v{} ({}c)", formats::STORAGE, scenario.commits),
         daemon: PhaseResult { ms: warm_daemon_dur.as_millis(), s3: w1.delta_since(&w0) },
         take: PhaseResult { ms: 0, s3: S3Delta::default() },
         stat: PhaseResult { ms: w_stat_dur.as_millis(), s3: w2.delta_since(&w1) },
@@ -716,11 +703,10 @@ fn print_header(rtt_ms: u64) {
 fn cold_xfs_mount_repro_current_storage() {
     let rtt_ms = env_u64("CLADEFS_BENCH_RTT_MS", DEFAULT_RTT_MS);
     let commits = env_u64("CLADEFS_BENCH_COMMITS", 35) as usize;
-    let storage_version = formats::Gates::current().storage;
-
-    let (cold, warm, stats) = run_scenario(Scenario { storage_version, commits, rtt_ms });
+    let (cold, warm, stats) = run_scenario(Scenario { commits, rtt_ms });
     println!(
-        "Setup segments (storage={storage_version}, {commits} commits): {} total, {} <= 64 KiB, {} <= 256 KiB, median {} B, total {} KiB",
+        "Setup segments (storage={}, {commits} commits): {} total, {} <= 64 KiB, {} <= 256 KiB, median {} B, total {} KiB",
+        formats::STORAGE,
         stats.total_segments,
         stats.under_64k,
         stats.under_256k,
@@ -744,7 +730,7 @@ fn cold_xfs_mount_defer_warm_and_boot_evidence() {
     check_prerequisites();
 
     let rtt_ms = env_u64("CLADEFS_BENCH_RTT_MS", DEFAULT_RTT_MS);
-    let bench = Bench::start(None);
+    let bench = Bench::start();
     let Bench { server, proxy, bucket_url, master_key, s3_env, .. } = &bench;
 
     let workdir = tempfile::tempdir().unwrap();
@@ -1004,7 +990,7 @@ fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
     check_prerequisites();
     let rtt_ms = env_u64("CLADEFS_BENCH_RTT_MS", DEFAULT_RTT_MS);
     let files = env_u64("CLADEFS_BENCH_FILES", 32);
-    let bench = Bench::start(None);
+    let bench = Bench::start();
     let workdir = tempfile::tempdir().unwrap();
     let runtime_files = incompressible_files(0, files);
 

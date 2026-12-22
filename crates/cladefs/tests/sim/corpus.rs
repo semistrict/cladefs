@@ -7,8 +7,8 @@
 //! Each seed is authored in readable Rust [`Schedule`]s and encoded into the canonical fixed-width
 //! byte tape (`tape::encode_schedule`) so the coverage-guided fuzzer starts from deep, valid,
 //! multi-subsystem protocol states (Peer WAL, ephemeral migration/promotion, persistent handover,
-//! versions/forks/pinned `VersionReader`s/GC, multi-tenant, GCS regional/zonal, storage v11->v12
-//! ratchet, multi-disk JBOD, zombies/stale managers, reopen equivalence) on iteration 0.
+//! versions/forks/pinned `VersionReader`s/GC, multi-tenant, GCS regional/zonal,
+//! multi-disk JBOD, zombies/stale managers, reopen equivalence) on iteration 0.
 
 use super::config::{BucketFaultLevel, ClusterConfig};
 use super::coverage_guards::{BucketBackend, SimCellKind, SimCommit, SimFsync};
@@ -16,7 +16,6 @@ use super::ops::{
     DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk, WriteSize,
 };
 use super::tape;
-use cladefs_core::config::RatchetPolicy;
 
 fn base_schedule(seed: u64, config: ClusterConfig, ops: Vec<Op>) -> Schedule {
     Schedule { madsim_seed: seed, buggify_salt: 0x1234, config, ops, verify_gc_quiet: false }
@@ -32,8 +31,8 @@ pub fn all_seeds() -> Vec<Vec<u8>> {
     seeds
 }
 
-/// Seeds focused on distributed Peer WAL (`Fsync::Wal`, storage v12, drains, failovers, double
-/// loss, cross-AZ preference, v11->v12 live ratchet, 96 KiB multi-part under bucket BlackHole).
+/// Seeds focused on distributed Peer WAL (`Fsync::Wal`, drains, failovers, double loss, cross-AZ
+/// preference, 96 KiB multi-part under bucket BlackHole).
 pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
     let mut out = Vec::new();
 
@@ -236,63 +235,6 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
             Op::GuestReadVerify { cell_idx: 0 },
         ];
         out.push(tape::encode_schedule(&base_schedule(104, cfg, ops)));
-    }
-
-    // 5. Storage v11 rolling-upgrade floor: Peer WAL refused pre-ratchet, ungated after RatchetBucket!
-    {
-        let mut cfg = ClusterConfig::standard_3host();
-        cfg.initial_storage = Some(formats::gates::OLDEST_WRITABLE_STORAGE);
-        cfg.ratchet_policy = RatchetPolicy::Manual;
-        let ops = vec![
-            // Must fail on storage v11.
-            Op::CreateCell {
-                host: 1,
-                tenant: 0,
-                kind: SimCellKind::Disk,
-                fsync: SimFsync::Wal,
-                ephemeral: false,
-                large_cap: false,
-                short_upload_interval: false,
-            },
-            // Ordered cell works on v11.
-            Op::CreateCell {
-                host: 1,
-                tenant: 0,
-                kind: SimCellKind::Disk,
-                fsync: SimFsync::Ordered,
-                ephemeral: false,
-                large_cap: false,
-                short_upload_interval: false,
-            },
-            Op::GuestWriteCommit {
-                cell_idx: 0,
-                commit: SimCommit::Uploaded,
-                size: WriteSize::Block4K,
-                burst_len: 1,
-                salt: 41,
-            },
-            // Live ratchet v11 -> v12!
-            Op::RatchetBucket,
-            // Now Peer WAL succeeds!
-            Op::CreateCell {
-                host: 1,
-                tenant: 0,
-                kind: SimCellKind::Disk,
-                fsync: SimFsync::Wal,
-                ephemeral: false,
-                large_cap: false,
-                short_upload_interval: false,
-            },
-            Op::GuestWriteCommit {
-                cell_idx: 1,
-                commit: SimCommit::Ordered,
-                size: WriteSize::Block4K,
-                burst_len: 2,
-                salt: 42,
-            },
-            Op::GuestReadVerify { cell_idx: 1 },
-        ];
-        out.push(tape::encode_schedule(&base_schedule(105, cfg, ops)));
     }
 
     out
@@ -744,7 +686,6 @@ pub fn op_dictionary() -> Vec<Vec<u8>> {
         Op::TakeCell { cell_idx: 0, target_host: 3, force_drop_wal: false },
         Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: true },
         Op::RivalTake { cell_idx: 0, rival_host: 2 },
-        Op::RatchetBucket,
         Op::AdvanceTime { millis: 500 },
         Op::AdvanceTime { millis: 1500 },
         // Versions, forks, GC, ephemeral, handover

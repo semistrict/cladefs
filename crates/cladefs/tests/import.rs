@@ -116,7 +116,7 @@ fn cladefsctl(control: &Path, args: &[&str]) -> (bool, String, String) {
 
 /// `cladefsctl import` and the daemon's `ImportImage` RPC build sparse `BlockDevice`
 /// disk cells (XFS, ext4, raw) from OCI layouts, tarballs, and host directories, with optional
-/// `--version` and `--ephemeral`, and refuse removed Fxfs cells/imports.
+/// `--version` and `--ephemeral`, and refuse unspecified cell kinds and import filesystems.
 #[test]
 fn cladefsctl_and_daemon_import_disk_cells() {
     use cladefs::cladefsd::control::proto::{
@@ -175,8 +175,8 @@ fn cladefsctl_and_daemon_import_disk_cells() {
     );
     drop(disk_client);
 
-    // 2b. `cladefsctl create` defaults to `Kind::Disk`; `CellKind::Fxfs` and
-    //     `ImportFilesystem::Fxfs` are refused with FAILED_PRECONDITION (ENOTSUP).
+    // 2b. `cladefsctl create` defaults to `Kind::Disk`; `CellKind::Unspecified` and
+    //     `ImportFilesystem::Unspecified` are refused with INVALID_ARGUMENT (EINVAL).
     let (ok, disk_out, stderr) = cladefsctl(&control, &["create", "16777216"]);
     assert!(ok, "cladefsctl create failed: {stderr}");
     let created_disk: cladefs::CellId = disk_out.trim().parse().unwrap();
@@ -187,31 +187,29 @@ fn cladefsctl_and_daemon_import_disk_cells() {
     assert_eq!(disk_client.info().unwrap().capacity, 16 << 20);
     drop(disk_client);
 
-    #[allow(deprecated)]
-    let fxfs_create = daemon
+    let unspecified_create = daemon
         .runtime
         .block_on(daemon.client.create_cell(CreateCellRequest {
             capacity: 16 << 20,
-            kind: CellKind::Fxfs as i32,
+            kind: CellKind::Unspecified as i32,
             ..Default::default()
         }))
         .unwrap_err();
-    assert_eq!(fxfs_create.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(unspecified_create.code(), tonic::Code::InvalidArgument);
 
-    #[allow(deprecated)]
-    let fxfs_import = daemon
+    let unspecified_import = daemon
         .runtime
         .block_on(daemon.client.import_image(ImportImageRequest {
             capacity: 16 << 20,
             image: layout.to_str().unwrap().to_owned(),
             reference: "sample:1".to_owned(),
             tenant: 0,
-            filesystem: ImportFilesystem::Fxfs as i32,
+            filesystem: ImportFilesystem::Unspecified as i32,
             make_version: false,
             ephemeral: false,
         }))
         .unwrap_err();
-    assert_eq!(fxfs_import.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(unspecified_import.code(), tonic::Code::InvalidArgument);
 
     // 3. Host directory import into an ephemeral ext4 disk cell via control RPC.
     let host_dir = dir.path().join("host-dir");

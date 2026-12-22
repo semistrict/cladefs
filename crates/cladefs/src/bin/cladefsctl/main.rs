@@ -53,7 +53,7 @@
 //! cladefsctl forget-tenant-keys TENANT
 //! cladefsctl shred-tenant [--bucket URL] TENANT
 //! cladefsctl kms reload
-//! cladefsctl decommission-host [--none-ok] INCARNATION
+//! cladefsctl decommission-host INCARNATION
 //! cladefsctl ephemeral-hosts
 //! cladefsctl serve-9p [--ro] [--listen ADDR] TENANT/CELL [VERSION]
 //! cladefsctl stop-9p [--force] TENANT/CELL [VERSION]
@@ -76,7 +76,6 @@
 //! cladefsctl buckets URL
 //! cladefsctl formats URL
 //! cladefsctl declare-wal-lost ROOT UUID [REASON]
-//! cladefsctl ratchet URL [--storage N]
 //!
 //! cladefsctl --version
 //! ```
@@ -236,14 +235,9 @@
 //! `DecommissionHost` and `ListEphemeralHosts` (doc-25, boards 8517, 8519, 8521).
 //! `decommission-host` decommissions the host of incarnation INCARNATION (base 32, as the daemon's
 //! log, `stats` and `ephemeral-hosts` print it), gone for good, its disk lost: no host of it forks
-//! an ephemeral cell, or starts, from then on, and the references of its ephemeral cells, in
-//! every bucket, are retired, so that the collector reclaims what they kept. It calls again while
-//! the daemon says it left some, and prints `retired N`; having retired none, it says
-//! `retired 0: no references of that incarnation` and fails, a wrong INCARNATION the likely cause,
-//! unless `--none-ok`. The daemon refuses its own incarnation (`EINVAL`). `ephemeral-hosts` prints
-//! every incarnation whose ephemeral cells have references in the buckets, or that was
-//! decommissioned, a line each, `INCARNATION REFERENCES`, then `decommissioned` after one that
-//! was: a lost host's incarnation, found without its disk or its log.
+//! an ephemeral cell, or starts, from then on, so that the collector reclaims what it left. The
+//! daemon refuses its own incarnation (`EINVAL`). `ephemeral-hosts` prints every decommissioned
+//! host incarnation, one per line.
 //!
 //! `format-bucket` and `buckets` act on buckets themselves, with or without the
 //! daemon (TASK-633.9). `format-bucket` makes the bucket at URL, unless it

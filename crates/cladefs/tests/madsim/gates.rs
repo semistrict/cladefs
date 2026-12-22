@@ -2,8 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Single-bucket storage-version ratchet and format-gate boot tests under madsim (boards 17383,
-//! 18791; review 1153).
+//! Single-bucket metadata boot tests under madsim (boards 17383, review 1153).
 
 use super::*;
 use bucket_cell::faults::{Odds, Seeded, SeededBackend};
@@ -75,7 +74,6 @@ impl Drop for KmsDirs {
 }
 
 struct GateSetup {
-    gates: Option<formats::Gates>,
     metadata: Option<Vec<u8>>,
     kept: Kept,
     foreign_kms: bool,
@@ -118,13 +116,8 @@ impl GateWorld {
         identity::format(&opened, &details).await.unwrap();
 
         bucket_cell::Bucket::delete(&opened, layout::METADATA).await.unwrap();
-        bucket_cell::Bucket::delete(&opened, layout::FORMATS).await.unwrap();
         if let Some(bytes) = setup.metadata {
             let made = bucket_cell::bucket::create(&opened, layout::METADATA, bytes);
-            assert!(matches!(made.await.unwrap(), bucket_cell::bucket::Created::Created(_)));
-        } else if let Some(gates) = setup.gates {
-            let made =
-                bucket_cell::bucket::create(&opened, layout::FORMATS, crate::formats_v1(gates));
             assert!(matches!(made.await.unwrap(), bucket_cell::bucket::Created::Created(_)));
         }
 
@@ -161,155 +154,21 @@ impl GateWorld {
     }
 }
 
-/// Board 17383: `[bucket] ratchet = "latest"` moves a `formats` v1 bucket to `metadata.json` and
-/// ratchets monotonically to `CURRENT_STORAGE` under faults and concurrent operator ratchets.
+/// A bucket formatted by an older build (`storage_versions: [STORAGE - 1]`) boots cleanly under
+/// faults, warns of the unread version, and appends this build's `formats::STORAGE` without
+/// dropping the earlier version.
 #[madsim::test]
-async fn hosts_ratcheting_to_the_latest_advance_their_bucket() {
-    use bucket_cell::gates;
-    use cladefs_core::config::RatchetPolicy;
-    use formats::gates::{CURRENT_STORAGE, Gates, OLDEST_STORAGE};
-    use madsim::rand::Rng as _;
+async fn older_storage_version_bucket_boots_under_faults_and_records_current() {
+    use bucket_cell::metadata::{FORMAT, Metadata};
+    let older = formats::STORAGE - 1;
+    let initial = Metadata { format: FORMAT.version, storage_versions: BTreeSet::from([older]) };
     let world = GateWorld::boot(
         ODDS,
-        GateSetup {
-            gates: Some(Gates::oldest()),
-            metadata: None,
-            kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
-            foreign_kms: false,
-        },
+        GateSetup { metadata: Some(initial.encode()), kept: Kept::NONE, foreign_kms: false },
     )
     .await;
-    let seen = world.seen.clone();
-    let mut rng = madsim::rand::thread_rng();
-    let after = Duration::from_millis(rng.gen_range(0..2000));
-    let storage = rng.gen_range(OLDEST_STORAGE + 1..CURRENT_STORAGE);
-    let operator = madsim::task::spawn(async move {
-        madsim::time::sleep(after).await;
-        match gates::ratchet(&*seen, Some(storage), None).await {
-            Ok(_) | Err(bucket_cell::Error::Gates(formats::GateError::CannotDowngrade { .. })) => {}
-            Err(err) => panic!("the operator's ratchet to storage {storage}: {err}"),
-        }
-    });
-    let latest = Gates::current();
-    let mut last = Gates::oldest();
-    let mut seen_at = BTreeSet::from([OLDEST_STORAGE]);
-    madsim::time::timeout(Duration::from_secs(120), async {
-        loop {
-            let now = gates::get(&*world.seen).await.unwrap().unwrap_or(Gates::oldest());
-            assert_eq!(now.merge_monotonic(last), now, "lowered from {last:?} to {now:?}");
-            seen_at.insert(now.storage);
-            last = now;
-            if now == latest {
-                return;
-            }
-            madsim::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("bucket gates stopped at {last:?}, not {latest:?}"));
-    operator.await.unwrap();
-    let stored = bucket_cell::Bucket::get(&*world.seen, layout::METADATA).await.unwrap();
-    let metadata = gates::Metadata::decode(&stored.bytes).unwrap();
-    assert_eq!(metadata.gates(), latest);
-    assert!(
-        metadata.storage_versions.is_superset(&seen_at),
-        "{:?} lacks a storage version the gates were seen at, of {seen_at:?}",
-        metadata.storage_versions
-    );
-    let refused = bucket_cell::Bucket::get(&*world.seen, layout::FORMATS).await.unwrap();
-    let (_, version) = Gates::decode_versioned(&refused.bytes).unwrap();
-    assert_eq!(version, formats::gates::MOVED, "builds before the move read its `formats`");
     world.faults.set(Odds::NONE);
     madsim::time::timeout(Duration::from_secs(120), async {
-        for host in 1..=HOSTS {
-            loop {
-                let ratchet = daemon_on(world.node(host).id())
-                    .filter(|daemon| daemon.serving())
-                    .map(|daemon| daemon.host().bucket_host().ratchet().snapshot());
-                if ratchet == Some(latest) {
-                    break;
-                }
-                madsim::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    })
-    .await
-    .expect("hosts never served at latest");
-}
-
-/// Review 1153, under the default `[bucket] ratchet = "manual"`.
-#[madsim::test]
-async fn a_boot_refused_leaves_its_buckets_gates_as_they_were() {
-    a_boot_refused_leaves_its_gates(cladefs_core::config::RatchetPolicy::Manual).await;
-}
-
-/// Review 1153, under `[bucket] ratchet = "latest"`.
-#[madsim::test]
-async fn a_boot_refused_ratcheting_to_the_latest_leaves_its_buckets_gates_as_they_were() {
-    a_boot_refused_leaves_its_gates(cladefs_core::config::RatchetPolicy::Latest).await;
-}
-
-async fn a_boot_refused_leaves_its_gates(policy: cladefs_core::config::RatchetPolicy) {
-    let gated = formats::Gates::oldest();
-    let world = GateWorld::boot(
-        Odds::NONE,
-        GateSetup {
-            gates: Some(gated),
-            metadata: None,
-            kept: Kept::NONE.with_ratchet(policy),
-            foreign_kms: true,
-        },
-    )
-    .await;
-    madsim::time::sleep(Duration::from_secs(60)).await;
-    let formats = bucket_cell::Bucket::get(&*world.seen, layout::FORMATS).await.unwrap();
-    let as_left =
-        format!("cladefs format 1\nstorage {}\nfxfs {}\n", gated.storage, gated.removed_fxfs);
-    assert_eq!(String::from_utf8_lossy(&formats.bytes), as_left, "its `formats` was written");
-    let metadata = bucket_cell::Bucket::get(&*world.seen, layout::METADATA).await;
-    assert!(
-        matches!(metadata, Err(bucket_cell::bucket::Error::NotFound)),
-        "its `metadata.json` was written: {metadata:?}"
-    );
-    for host in 1..=HOSTS {
-        let serving = daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving());
-        assert!(!serving, "host {host} booted under a KMS its bucket doesn't record");
-    }
-}
-
-/// Board 18791: a bucket ratcheted below this build's write floor (`OLDEST_WRITABLE_STORAGE - 1`)
-/// is refused at daemon boot under `ratchet = "manual"` (leaving its `formats` v1 untouched), and
-/// boots cleanly once an operator ratchets it to `CURRENT_STORAGE`.
-#[madsim::test]
-async fn boot_refuses_below_write_floor_and_recovers_after_ratchet() {
-    use cladefs_core::config::RatchetPolicy;
-    use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE, Gates, OLDEST_WRITABLE_STORAGE};
-    let below = Gates { storage: OLDEST_WRITABLE_STORAGE - 1, removed_fxfs: CURRENT_REMOVED_FXFS };
-    let world = GateWorld::boot(
-        Odds::NONE,
-        GateSetup {
-            gates: Some(below),
-            metadata: None,
-            kept: Kept::NONE.with_ratchet(RatchetPolicy::Manual),
-            foreign_kms: false,
-        },
-    )
-    .await;
-    madsim::time::sleep(Duration::from_secs(30)).await;
-    for host in 1..=HOSTS {
-        let serving = daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving());
-        assert!(!serving, "host {host} booted despite bucket being below write floor");
-    }
-    let formats = bucket_cell::Bucket::get(&*world.seen, layout::FORMATS).await.unwrap();
-    let as_left =
-        format!("cladefs format 1\nstorage {}\nfxfs {}\n", below.storage, below.removed_fxfs);
-    assert_eq!(String::from_utf8_lossy(&formats.bytes), as_left, "bucket `formats` was written");
-    assert!(matches!(
-        bucket_cell::Bucket::get(&*world.seen, layout::METADATA).await,
-        Err(bucket_cell::bucket::Error::NotFound)
-    ));
-    bucket_cell::gates::ratchet(&*world.seen, Some(CURRENT_STORAGE), None).await.unwrap();
-    madsim::time::timeout(Duration::from_secs(60), async {
         for host in 1..=HOSTS {
             while !daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving()) {
                 madsim::time::sleep(Duration::from_millis(100)).await;
@@ -317,34 +176,48 @@ async fn boot_refuses_below_write_floor_and_recovers_after_ratchet() {
         }
     })
     .await
-    .expect("hosts never booted after operator ratcheted bucket");
+    .expect("hosts never booted against older-storage bucket");
+    let stored = bucket_cell::Bucket::get(&*world.seen, layout::METADATA).await.unwrap();
+    let metadata = Metadata::decode(&stored.bytes).unwrap();
+    assert_eq!(metadata.storage_versions, BTreeSet::from([older, formats::STORAGE]));
 }
 
-/// Board 18791: a bucket whose `metadata.json` lists an unreadable storage version
-/// (`CURRENT_STORAGE + 1`) alongside a readable `storage` gate (`CURRENT_STORAGE`) is refused at
-/// daemon boot even under `ratchet = "latest"`.
+/// Review 1153: a boot refused for a foreign KMS leaves `metadata.json` untouched.
 #[madsim::test]
-async fn boot_refuses_unreadable_storage_versions_even_under_latest() {
-    use cladefs_core::config::RatchetPolicy;
-    use formats::gates::{CURRENT_STORAGE, Gates};
-    let bad = bucket_cell::metadata::Metadata::new(
-        Gates::current(),
-        BTreeSet::from([CURRENT_STORAGE, CURRENT_STORAGE + 1]),
-    )
-    .encode();
+async fn a_boot_refused_by_foreign_kms_leaves_metadata_untouched() {
+    use bucket_cell::metadata::{FORMAT, Metadata};
+    let older = formats::STORAGE - 1;
+    let initial = Metadata { format: FORMAT.version, storage_versions: BTreeSet::from([older]) };
+    let initial_bytes = initial.encode();
     let world = GateWorld::boot(
         Odds::NONE,
-        GateSetup {
-            gates: None,
-            metadata: Some(bad),
-            kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
-            foreign_kms: false,
-        },
+        GateSetup { metadata: Some(initial_bytes.clone()), kept: Kept::NONE, foreign_kms: true },
+    )
+    .await;
+    madsim::time::sleep(Duration::from_secs(60)).await;
+    let stored = bucket_cell::Bucket::get(&*world.seen, layout::METADATA).await.unwrap();
+    assert_eq!(stored.bytes.as_ref(), initial_bytes.as_slice(), "its `metadata.json` was written");
+    for host in 1..=HOSTS {
+        let serving = daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving());
+        assert!(!serving, "host {host} booted under a KMS its bucket doesn't record");
+    }
+}
+
+/// A bucket whose `metadata.json` carries an unsupported metadata format version is refused at
+/// daemon boot.
+#[madsim::test]
+async fn corrupt_metadata_format_refuses_boot() {
+    let bad_format = bucket_cell::metadata::FORMAT.version + 1;
+    let bad = format!(r#"{{"format":{bad_format},"storage_versions":[{}]}}"#, formats::STORAGE)
+        .into_bytes();
+    let world = GateWorld::boot(
+        Odds::NONE,
+        GateSetup { metadata: Some(bad), kept: Kept::NONE, foreign_kms: false },
     )
     .await;
     madsim::time::sleep(Duration::from_secs(30)).await;
     for host in 1..=HOSTS {
         let serving = daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving());
-        assert!(!serving, "host {host} booted on unreadable storage_versions");
+        assert!(!serving, "host {host} booted on unsupported metadata format");
     }
 }

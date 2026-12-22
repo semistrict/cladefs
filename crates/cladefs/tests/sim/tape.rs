@@ -2,24 +2,23 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Fixed-width bidirectional byte-tape codec (`HEADER_LEN = 16`, `RECORD_LEN = 6`) for
+//! Fixed-width bidirectional byte-tape codec (`HEADER_LEN = 11`, `RECORD_LEN = 6`) for
 //! `fuzz_engine::RecordLayout`.
 //!
 //! - `decode_schedule(bytes)` deterministically maps ANY byte slice to a valid [`Schedule`] across
-//!   all active `ClusterConfig` options, `Fsync` modes, `CellKind`s, storage versions, and `Op`s.
+//!   all active `ClusterConfig` options, `Fsync` modes, `CellKind`s, and `Op`s.
 //! - `encode_schedule(&schedule)` encodes hand-crafted Rust seed schedules into compact binary
 //!   tapes for the coverage-guided seed corpus (preserving exact round-trip semantics).
 
 use super::config::{BucketFaultLevel, ClusterConfig};
-use super::coverage_guards::{BucketBackend, RATCHET_POLICIES, SimCellKind, SimCommit, SimFsync};
+use super::coverage_guards::{BucketBackend, SimCellKind, SimCommit, SimFsync};
 use super::ops::{
     DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk, WriteSize,
 };
-use cladefs_core::config::RatchetPolicy;
 use fuzz_engine::InputCursor;
 
 /// Fixed schedule header size in bytes (`fuzz_engine::RecordLayout::header_bytes`).
-pub const HEADER_LEN: usize = 16;
+pub const HEADER_LEN: usize = 11;
 /// Fixed per-op record size in bytes (`fuzz_engine::RecordLayout::record_bytes`).
 pub const RECORD_LEN: usize = 6;
 /// Upper bound on ops decoded from one fuzz tape to keep per-input runtime fast.
@@ -33,12 +32,9 @@ pub fn decode_schedule(input: &[u8]) -> Schedule {
     let madsim_seed = u64::from(cur.u32());
     let buggify_salt = cur.u16();
     let flags_a = cur.u16();
-    let flags_b = cur.u16();
     let backend_byte = cur.u8();
     let fault_byte = cur.u8();
     let disk_byte = cur.u8();
-    let storage_byte = cur.u8();
-    let _reserved = cur.u16();
 
     let host_count = 2 + ((flags_a & 0x03) as u8 % 3); // 2..=4 hosts
     let peers = (flags_a & 0x04) != 0;
@@ -56,7 +52,6 @@ pub fn decode_schedule(input: &[u8]) -> Schedule {
     let background_collector = (flags_a & 0x4000) != 0;
     let verify_gc_quiet = (flags_a & 0x8000) != 0;
 
-    let ratchet_policy = RATCHET_POLICIES[(usize::from(flags_b) & 1) % RATCHET_POLICIES.len()];
     // Bias in-memory buckets heavily for fuzz throughput, while still hitting Spaced + GCS Reg/Zon.
     let bucket = match backend_byte % 8 {
         0..=4 => BucketBackend::InMemory,
@@ -67,10 +62,6 @@ pub fn decode_schedule(input: &[u8]) -> Schedule {
     let initial_bucket_faults = BucketFaultLevel::from_index(fault_byte);
     let extra_rw_disks = disk_byte % 3; // 0..=2
     let more_cache_shards = (disk_byte >> 4) & 1; // 0..=1
-    let initial_storage = match storage_byte % 4 {
-        3 => Some(formats::gates::OLDEST_WRITABLE_STORAGE),
-        _ => None, // latest CURRENT_STORAGE
-    };
 
     let config = ClusterConfig {
         host_count,
@@ -87,8 +78,6 @@ pub fn decode_schedule(input: &[u8]) -> Schedule {
         compress_segments,
         defer_warm,
         inline_cleanup,
-        ratchet_policy,
-        initial_storage,
         buggify,
         initial_bucket_faults,
         nvme_latency,
@@ -217,14 +206,13 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
         38 => Op::ShredCell { cell_idx: a },
         39 => Op::ForgetTenantKeys { host: host_of(a), tenant: (b % 2) + 1 },
         40 => Op::CollectPass { cell_idx: a, one_cell: (b & 1) != 0, kill_midway: (c & 1) != 0 },
-        41 => Op::RatchetBucket,
-        42 => Op::CheckReopenEquivalence { host: host_of(a) },
-        43 => {
+        41 => Op::CheckReopenEquivalence { host: host_of(a) },
+        42 => {
             Op::CrashHost { host: host_of(a), lose_disk: (b & 1) != 0, restart_now: (c & 1) != 0 }
         }
-        44 => Op::RestartHost { host: host_of(a) },
-        45 => Op::PauseHost { host: host_of(a), millis: 50 + u16::from(b) * 10 },
-        46 => Op::StaleManagerAsk {
+        43 => Op::RestartHost { host: host_of(a) },
+        44 => Op::PauseHost { host: host_of(a), millis: 50 + u16::from(b) * 10 },
+        45 => Op::StaleManagerAsk {
             cell_idx: a,
             host: host_of(b),
             ask: match c % 3 {
@@ -234,8 +222,8 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
             },
             pause: (d & 1) != 0,
         },
-        47 => Op::RivalTake { cell_idx: a, rival_host: host_of(b) },
-        48 => Op::NetworkFault {
+        46 => Op::RivalTake { cell_idx: a, rival_host: host_of(b) },
+        47 => Op::NetworkFault {
             kind: match a % 7 {
                 0 => NetFaultKind::Heal,
                 1 => NetFaultKind::CutHost { host: host_of(b) },
@@ -246,8 +234,8 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
                 _ => NetFaultKind::CutFromGcs { host: host_of(b) },
             },
         },
-        49 => Op::BucketFault { level: BucketFaultLevel::from_index(a) },
-        50 => Op::DiskFault {
+        48 => Op::BucketFault { level: BucketFaultLevel::from_index(a) },
+        49 => Op::DiskFault {
             io_faults: (a & 1) != 0,
             nvme_latency: (b & 1) != 0,
             crash_cut: (c & 1) != 0,
@@ -310,12 +298,6 @@ pub fn encode_schedule(schedule: &Schedule) -> Vec<u8> {
     }
     out.extend_from_slice(&flags_a.to_le_bytes());
 
-    let flags_b: u16 = match c.ratchet_policy {
-        RatchetPolicy::Manual => 0,
-        RatchetPolicy::Latest => 1,
-    };
-    out.extend_from_slice(&flags_b.to_le_bytes());
-
     let backend_byte: u8 = match c.bucket {
         BucketBackend::InMemory => 0,
         BucketBackend::InMemorySpaced => 5,
@@ -333,9 +315,6 @@ pub fn encode_schedule(schedule: &Schedule) -> Vec<u8> {
     out.push(fault_byte);
     let disk_byte = (c.extra_rw_disks.min(2)) | ((c.more_cache_shards.min(1)) << 4);
     out.push(disk_byte);
-    let storage_byte = if c.initial_storage.is_some() { 3 } else { 0 };
-    out.push(storage_byte);
-    out.extend_from_slice(&0u16.to_le_bytes());
     debug_assert_eq!(out.len(), HEADER_LEN);
 
     for op in &schedule.ops {
@@ -476,7 +455,6 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
         Op::CollectPass { cell_idx, one_cell, kill_midway } => {
             [tag, cell_idx, u8::from(one_cell), u8::from(kill_midway), 0, 0]
         }
-        Op::RatchetBucket => [tag, 0, 0, 0, 0, 0],
         Op::CrashHost { host, lose_disk, restart_now } => {
             [tag, h(host), u8::from(lose_disk), u8::from(restart_now), 0, 0]
         }

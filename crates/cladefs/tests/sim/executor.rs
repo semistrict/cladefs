@@ -21,7 +21,7 @@ use super::ops::{
 };
 use super::rpc::{
     CreateSpec, ForkSpec, TakeSpec, create_cell_req, fork_cell_req, set_disk_governance_req,
-    set_peers_req, set_scoped_peers_req, take_cell_req,
+    set_scoped_peers_req, take_cell_req,
 };
 use super::tape;
 use cladefs::cladefsd::control::proto::{
@@ -578,7 +578,6 @@ impl ExecCtx {
             Op::CollectPass { cell_idx: _, one_cell: _, kill_midway } => {
                 self.op_collect_pass(kill_midway)
             }
-            Op::RatchetBucket => self.op_ratchet_bucket(),
             Op::CheckReopenEquivalence { host } => self.op_check_reopen_equivalence(host),
             Op::CrashHost { host, lose_disk, restart_now } => {
                 self.op_crash_host(host, lose_disk, restart_now)
@@ -674,10 +673,6 @@ impl ExecCtx {
                         !is_loss_error(st.message()),
                         "CreateCell reported data loss/corruption: {st}"
                     );
-                    // Storage v11 must refuse Fsync::Wal until ratcheted to v12!
-                    if fsync == SimFsync::Wal && !use_ephemeral && !self.model.bucket_ratcheted {
-                        self.observer().milestone("wal_refused_pre_ratchet");
-                    }
                     Outcome::refused(&st)
                 }
                 Err(_) => Outcome::GaveUp,
@@ -2059,7 +2054,7 @@ impl ExecCtx {
             };
             match madsim::time::timeout(
                 STEP_RPC_TIMEOUT,
-                cli.decommission_host(DecommissionHostRequest { incarnation: inc, most: 0 }),
+                cli.decommission_host(DecommissionHostRequest { incarnation: inc }),
             )
             .await
             {
@@ -2187,23 +2182,18 @@ impl ExecCtx {
                 return Outcome::GaveUp;
             };
             let n = self.host_count();
-            let mut addrs = Vec::new();
             let mut scoped = Vec::new();
             for other in 1..=n {
                 if (peer_mask & (1 << (other - 1))) != 0 || other == h {
-                    addrs.push(peer(other).to_string());
                     scoped.push((peer(other).to_string(), self.zone_for(other)));
                 }
             }
-            let res = if self.schedule.config.scoped_site {
-                madsim::time::timeout(
-                    STEP_RPC_TIMEOUT,
-                    cli.set_scoped_peers(set_scoped_peers_req("site-a", scoped)),
-                )
-                .await
-            } else {
-                madsim::time::timeout(STEP_RPC_TIMEOUT, cli.set_peers(set_peers_req(addrs))).await
-            };
+            let site = if self.schedule.config.scoped_site { "site-a" } else { "" };
+            let res = madsim::time::timeout(
+                STEP_RPC_TIMEOUT,
+                cli.set_scoped_peers(set_scoped_peers_req(site, scoped)),
+            )
+            .await;
             match res {
                 Ok(Ok(_)) => Outcome::Done,
                 Ok(Err(st)) => Outcome::refused(&st),
@@ -2559,21 +2549,6 @@ impl ExecCtx {
                 let _ = madsim::time::timeout(STEP_RPC_TIMEOUT, task).await;
                 self.observer().milestone("collector_pass");
             }
-            Outcome::Done
-        })
-    }
-
-    fn op_ratchet_bucket(&mut self) -> OpFuture<'_> {
-        Box::pin(async move {
-            if self.model.bucket_ratcheted {
-                return Outcome::Skipped;
-            }
-            let prev = self.bucket_fault_level;
-            self.cluster.faults.set(bucket_cell::faults::Odds::NONE);
-            let _ = self.cluster.ratchet_live(formats::gates::CURRENT_STORAGE).await;
-            self.cluster.faults.set(prev.odds());
-            self.model.bucket_ratcheted = true;
-            self.observer().milestone("bucket_ratcheted_to_current");
             Outcome::Done
         })
     }
@@ -2940,7 +2915,6 @@ impl ExecCtx {
                 cell: cell_id,
                 source_token,
                 target_token,
-                target_wal: Vec::new(),
                 committed: 0,
                 writer_epoch: 0,
                 source_incarnation: 0,
@@ -3394,9 +3368,7 @@ async fn execute_schedule(
     let mgr = cluster.manager_handle();
     let (cluster, report, trace) = mgr
         .spawn(async move {
-            let initially_at_current = schedule.config.initial_storage.is_none()
-                || schedule.config.initial_storage == Some(formats::gates::CURRENT_STORAGE);
-            let model = ClusterModel::new(cluster.host_nodes.len() as u8, initially_at_current);
+            let model = ClusterModel::new(cluster.host_nodes.len() as u8);
             let mut report = CoverageReport::default();
             let mut last = None;
             let _ = ProtocolObserver::init(&mut trace, &mut last, &mut report, &schedule.config);

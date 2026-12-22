@@ -5,7 +5,7 @@
 //! Unified simulated cluster lifecycle, network cuts, seeded buckets, and daemon boot/teardown.
 //!
 //! Replaces the old `madsim/world.rs` split (`World::Seeded` vs `World::Fuzz`) with a single
-//! instance-scoped [`Cluster`] that owns its daemon registry, fenced-host set, live ratchets,
+//! instance-scoped [`Cluster`] that owns its daemon registry, fenced-host set,
 //! network `Cuts`, and bucket scheduler — zero process-global state leaks across fuzz iterations.
 
 use super::config::{BucketFaultLevel, ClusterConfig};
@@ -13,7 +13,7 @@ use super::coverage_guards::BucketBackend;
 use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket};
 use cladefs::cladefsd::Daemon;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
-use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec, RatchetPolicy};
+use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -62,27 +62,6 @@ pub fn peer(host: u8) -> SocketAddr {
 
 pub fn master_key() -> String {
     "ab".repeat(32)
-}
-
-/// A bucket's `formats` holding `gates` in format-gates v1 text form.
-pub fn formats_v1(gates: formats::Gates) -> Vec<u8> {
-    format!("cladefs format 1\nstorage {}\nfxfs {}\n", gates.storage, gates.removed_fxfs)
-        .into_bytes()
-}
-
-/// Writes initial `formats` at `storage` on an empty bucket before hosts boot.
-pub async fn format_at_storage(bucket: &Arc<ObjectBucket>, storage: u32) {
-    let gates =
-        formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-    bucket_cell::Bucket::put(
-        &**bucket,
-        bucket_cell::layout::FORMATS,
-        formats_v1(gates).into(),
-        bucket_cell::bucket::PutMode::Create,
-    )
-    .await
-    .unwrap();
-    bucket_cell::Bucket::ratchet(&**bucket).load(gates).unwrap();
 }
 
 /// Reference-counted network cuts on `madsim::net::NetSim` so overlapping fault windows never
@@ -192,20 +171,11 @@ impl Drop for Cut {
     }
 }
 
-/// Per-cluster live ratchet event record for validating racing daemon boots.
-#[derive(Clone, Copy, Debug)]
-struct Ratcheted {
-    from: formats::Gates,
-    to: formats::Gates,
-    landed: bool,
-}
-
-/// Per-cluster registry of daemons, fenced nodes, and live ratchets (no process-global statics).
+/// Per-cluster registry of daemons and fenced nodes (no process-global statics).
 #[derive(Default)]
 pub struct ClusterState {
     daemons: Mutex<HashMap<u8, Arc<Daemon>>>,
     fenced: Mutex<BTreeSet<madsim::task::NodeId>>,
-    ratchets: Mutex<Vec<Ratcheted>>,
 }
 
 impl ClusterState {
@@ -231,15 +201,6 @@ impl ClusterState {
 
     pub fn unfence(&self, node: madsim::task::NodeId) {
         self.fenced.lock().unwrap().remove(&node);
-    }
-
-    fn landed_ratchet_count(&self) -> usize {
-        self.ratchets.lock().unwrap().iter().take_while(|r| r.landed).count()
-    }
-
-    fn ratchets_since(&self, before: usize) -> Vec<Ratcheted> {
-        let g = self.ratchets.lock().unwrap();
-        if before >= g.len() { Vec::new() } else { g[before..].to_vec() }
     }
 }
 
@@ -315,20 +276,6 @@ impl Cluster {
             .ip(host_ip(100))
             .build()
             .id();
-
-        // Optional pre-ratchet formatting (e.g. storage v11 rolling-upgrade floor).
-        // Must run on a node with an IP address (`manager`) so GCS gRPC buckets are reachable.
-        if let Some(storage) = config.initial_storage {
-            faults.set(bucket_cell::faults::Odds::NONE);
-            let b = bucket.clone();
-            Self::node_handle(manager)
-                .spawn(async move {
-                    format_at_storage(&b, storage).await;
-                })
-                .await
-                .unwrap();
-            faults.set(initial_odds);
-        }
 
         if config.nvme_latency {
             host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
@@ -534,45 +481,6 @@ impl Cluster {
         }
     }
 
-    /// Ratchets the cluster's bucket live to `target_storage` (running on `manager` so GCS gRPC
-    /// buckets are reachable over the simulated network).
-    pub async fn ratchet_live(&self, target_storage: u32) -> Result<formats::Gates, String> {
-        let b = self.bucket.clone();
-        let state = self.state.clone();
-        self.manager_handle()
-            .spawn(async move {
-                let Some(from) =
-                    bucket_cell::gates::get(&*b).await.map_err(|e| format!("gates::get: {e}"))?
-                else {
-                    return Err("bucket has no gates yet".to_owned());
-                };
-                let (to, changed) = from
-                    .ratchet(Some(target_storage), None)
-                    .map_err(|e| format!("gates::ratchet: {e}"))?;
-                if !changed {
-                    return Ok(from);
-                }
-                {
-                    state.ratchets.lock().unwrap().push(Ratcheted { from, to, landed: false });
-                }
-                let gates = bucket_cell::gates::ratchet(&*b, Some(target_storage), None)
-                    .await
-                    .map_err(|e| format!("bucket_cell::gates::ratchet: {e}"))?
-                    .to;
-                for r in state.ratchets.lock().unwrap().iter_mut() {
-                    if r.to == gates {
-                        r.landed = true;
-                    }
-                }
-                bucket_cell::Bucket::ratchet(&*b)
-                    .advance(gates)
-                    .map_err(|e| format!("ratchet advance: {e}"))?;
-                Ok(gates)
-            })
-            .await
-            .map_err(|join| format!("ratchet_live join: {join}"))?
-    }
-
     /// Heals all bucket, network, and disk faults and restarts every stopped host.
     pub async fn heal_all(&mut self) {
         self.faults.set(bucket_cell::faults::Odds::NONE);
@@ -649,7 +557,6 @@ async fn boot_cluster_host(
     cfg.bucket.zstd_level = Some(if config.compress_segments { 1 } else { 0 });
     cfg.bucket.defer_warm = config.defer_warm;
     cfg.bucket.inline_cleanup = config.inline_cleanup;
-    cfg.bucket.ratchet = config.ratchet_policy;
     cfg.memory.bytes = Some(ByteSize(u64::from(config.memory_mib) << 20));
 
     if config.extra_rw_disks > 0 {
@@ -716,7 +623,6 @@ async fn boot_cluster_host(
     state.register(host, daemon.clone());
     daemon.use_bucket(bucket.clone());
 
-    let ratchets_before = state.landed_ratchet_count();
     // Box `boot_embedded` so its large unoptimized/instrumented future stays off the stack when
     // `node_local::start` restarts a host from inside a simulation step (board 19530).
     if let Err(err) = Box::pin(daemon.boot_embedded(cfg)).await {
@@ -725,49 +631,20 @@ async fn boot_cluster_host(
         std::future::pending::<()>().await;
     }
 
-    // Verify boot gates invariant when bucket isn't black-holed and defer_warm is off.
+    // Verify boot metadata invariant when bucket isn't black-holed and defer_warm is off.
     if !config.defer_warm && config.initial_bucket_faults == BucketFaultLevel::Healthy {
-        let gates = daemon.host().bucket_host().ratchet().snapshot();
         if let Some(home) = daemon.home_bucket()
-            && let Ok(written) = bucket_cell::gates::get(&*home).await
+            && let Ok(Some(meta)) = bucket_cell::metadata::check(&*home).await
         {
-            let raced = state.ratchets_since(ratchets_before);
-            check_booted_gates(ip, gates, Ok(written), &raced);
+            assert!(
+                meta.storage_versions.contains(&formats::STORAGE),
+                "host at {ip} booted without recording storage {} in {:?}",
+                formats::STORAGE,
+                meta.storage_versions
+            );
         }
     }
     std::future::pending::<()>().await;
-}
-
-/// Validates that a booted daemon observed gates consistent with its bucket's `formats` and any
-/// concurrent live ratchets (boards 16149, 17383, 17461).
-fn check_booted_gates(
-    ip: IpAddr,
-    gates: formats::Gates,
-    written: Result<Option<formats::Gates>, bucket_cell::Error>,
-    raced: &[Ratcheted],
-) {
-    let Some(first) = raced.first() else {
-        assert!(
-            matches!(written, Ok(Some(written)) if written.merge_monotonic(gates) == written),
-            "host at {ip} booted on gates {gates:?}, its bucket's gates being {written:?}"
-        );
-        return;
-    };
-    let held: Vec<formats::Gates> =
-        std::iter::once(first.from).chain(raced.iter().map(|r| r.to)).collect();
-    let ok = match &written {
-        Ok(Some(written)) => {
-            held.contains(&gates)
-                && held.contains(written)
-                && gates.storage <= written.storage
-                && gates.removed_fxfs <= written.removed_fxfs
-        }
-        _ => false,
-    };
-    assert!(
-        ok,
-        "host at {ip} booted on gates {gates:?}, bucket gates {written:?}, raced {raced:?}"
-    );
 }
 
 /// Creates a seeded bucket whose request gate dispatches waiting requests deterministically and
@@ -821,7 +698,7 @@ pub fn seeded_bucket(
 }
 
 // ================================================================================================
-// Compatibility helpers for standalone scenario suites (cold_base, gates, post_copy, read_only,
+// Helpers for standalone scenario suites (cold_base, gates, post_copy, read_only,
 // reopen, sqlite, staging, wal) so `madsim/world.rs` can be deleted cleanly.
 // ================================================================================================
 
@@ -836,7 +713,6 @@ pub struct Kept {
     pub extra_rw_disks: u8,
     pub alternating_zones: bool,
     pub nvme_part_cache: bool,
-    pub ratchet: RatchetPolicy,
 }
 
 impl Kept {
@@ -849,7 +725,6 @@ impl Kept {
         extra_rw_disks: 0,
         alternating_zones: false,
         nvme_part_cache: false,
-        ratchet: RatchetPolicy::Manual,
     };
 
     pub const fn peer_wal(count: u8) -> Self {
@@ -862,11 +737,6 @@ impl Kept {
 
     pub const fn with_alternating_zones(mut self) -> Self {
         self.alternating_zones = true;
-        self
-    }
-
-    pub const fn with_ratchet(mut self, ratchet: RatchetPolicy) -> Self {
-        self.ratchet = ratchet;
         self
     }
 
@@ -934,21 +804,6 @@ fn scenario_daemons() -> &'static Mutex<HashMap<NodeKey, Arc<Daemon>>> {
 fn scenario_fenced() -> &'static Mutex<Vec<NodeKey>> {
     static FENCED: OnceLock<Mutex<Vec<NodeKey>>> = OnceLock::new();
     FENCED.get_or_init(Default::default)
-}
-
-fn scenario_ratchets() -> &'static Mutex<Vec<(Weak<ObjectBucket>, Ratcheted)>> {
-    static RATCHETS: OnceLock<Mutex<Vec<(Weak<ObjectBucket>, Ratcheted)>>> = OnceLock::new();
-    RATCHETS.get_or_init(Default::default)
-}
-
-fn scenario_ratchets_of(bucket: &Arc<ObjectBucket>) -> Vec<Ratcheted> {
-    scenario_ratchets()
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(of, _)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(bucket)))
-        .map(|&(_, r)| r)
-        .collect()
 }
 
 pub fn current_daemon() -> Option<Arc<Daemon>> {
@@ -1025,7 +880,6 @@ pub async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     cfg.daemon.token = Some(token);
     cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL).to_string()));
     cfg.daemon.tenants_dir = Some(root.join("tenants"));
-    cfg.bucket.ratchet = kept.ratchet;
     cfg.memory.bytes = Some(ByteSize(256 << 20));
     if kept.extra_rw_disks > 0 {
         for idx in 0..=kept.extra_rw_disks {
@@ -1109,49 +963,22 @@ pub async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     let daemon = Daemon::new();
     let key = (std::thread::current().id(), madsim::plugin::node());
     scenario_daemons().lock().unwrap().insert(key, daemon.clone());
-    let observed = shared.clone();
     if let Some(bucket) = shared {
         daemon.use_bucket(bucket);
     }
-    let ratchets_before = observed
-        .as_ref()
-        .map_or(0, |b| scenario_ratchets_of(b).iter().take_while(|r| r.landed).count());
     if let Err(err) = daemon.boot_embedded(cfg).await {
         log::error!("madsim: {BOOT_FAILED}: {err:#}");
         node_local::exit_and_restart();
         std::future::pending::<()>().await;
     }
-    let gates = daemon.host().bucket_host().ratchet().snapshot();
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
-    let written = bucket_cell::gates::get(&*home).await;
-    let raced = observed
-        .as_ref()
-        .map_or_else(Vec::new, |b| scenario_ratchets_of(b).split_off(ratchets_before));
-    check_booted_gates(ip, gates, written, &raced);
+    let meta = bucket_cell::metadata::check(&*home).await;
+    assert!(
+        matches!(meta, Ok(Some(ref m)) if m.storage_versions.contains(&formats::STORAGE)),
+        "host at {ip} booted without recording storage {} in {meta:?}",
+        formats::STORAGE
+    );
     std::future::pending::<()>().await;
-}
-
-pub async fn ratchet_live(bucket: &Arc<ObjectBucket>, storage: u32) -> formats::Gates {
-    let from = bucket_cell::gates::get(&**bucket)
-        .await
-        .unwrap()
-        .expect("a live ratchet's bucket has its `formats`");
-    let (to, changed) = from.ratchet(Some(storage), None).unwrap();
-    assert!(changed, "ratcheting {from:?} to storage {storage} changes nothing");
-    {
-        let mut ratchets = scenario_ratchets().lock().unwrap();
-        ratchets.retain(|(of, _)| of.strong_count() > 0);
-        ratchets.push((Arc::downgrade(bucket), Ratcheted { from, to, landed: false }));
-    }
-    let gates = bucket_cell::gates::ratchet(&**bucket, Some(storage), None).await.unwrap().to;
-    assert_eq!(gates, to, "a live ratchet raced another of {from:?}");
-    for (of, r) in scenario_ratchets().lock().unwrap().iter_mut() {
-        if std::ptr::eq(of.as_ptr(), Arc::as_ptr(bucket)) {
-            r.landed = true;
-        }
-    }
-    bucket_cell::Bucket::ratchet(&**bucket).advance(gates).unwrap();
-    gates
 }
 
 pub fn hosts_keeping(

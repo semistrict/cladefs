@@ -324,10 +324,18 @@ impl Command {
                 }
             }
             Self::SetPeers { addresses, bucket: None } => {
+                let peers = addresses
+                    .into_iter()
+                    .map(|address| PeerEndpoint {
+                        address,
+                        site: String::new(),
+                        zone: String::new(),
+                    })
+                    .collect();
                 call!(
                     "setting the daemon's peers",
-                    set_peers,
-                    SetPeersRequest { addresses, ..SetPeersRequest::default() }
+                    set_scoped_peers,
+                    SetScopedPeersRequest { peers }
                 );
             }
             Self::SetPeers { bucket: Some(_), .. } => unreachable!("served above"),
@@ -497,36 +505,13 @@ impl Command {
                 let reloaded = call!("reloading the daemon's KMS", reload_kms, ReloadKmsRequest {});
                 print!("{}", reloaded_lines(&reloaded));
             }
-            Self::DecommissionHost { incarnation, none_ok } => {
-                // Called again while the daemon left some, each call retiring its most (board
-                // 8523); one that retired none, of a listing it says is not empty, would never end.
-                let mut retired = 0;
-                loop {
-                    let request = DecommissionHostRequest { incarnation, most: 0 };
-                    let done = call!(
-                        format!("decommissioning incarnation {}", base32_id::Short(incarnation)),
-                        decommission_host,
-                        request
-                    );
-                    retired += done.retired;
-                    if done.left == 0 || done.retired == 0 {
-                        break;
-                    }
-                    eprintln!("retired {retired}, {} left", done.left);
-                }
-                match retired {
-                    0 => {
-                        println!("retired 0: no references of that incarnation");
-                        if !none_ok {
-                            bail!(
-                                "incarnation {}: nothing retired, a wrong INCARNATION the likely \
-                             cause (cladefsctl ephemeral-hosts lists them; --none-ok takes it)",
-                                base32_id::Short(incarnation)
-                            );
-                        }
-                    }
-                    retired => println!("retired {retired}"),
-                }
+            Self::DecommissionHost { incarnation } => {
+                call!(
+                    format!("decommissioning incarnation {}", base32_id::Short(incarnation)),
+                    decommission_host,
+                    DecommissionHostRequest { incarnation }
+                );
+                println!("decommissioned {}", base32_id::Short(incarnation));
             }
             Self::EphemeralHosts => {
                 let listed = call!(
@@ -603,8 +588,7 @@ impl Command {
             Self::FormatBucket { .. }
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
-            | Self::Formats { .. }
-            | Self::Ratchet { .. } => unreachable!("served above"),
+            | Self::Formats { .. } => unreachable!("served above"),
         }
         Ok(())
     }
@@ -617,7 +601,6 @@ impl Command {
                 | Self::Buckets { .. }
                 | Self::DeclareWalLost { .. }
                 | Self::Formats { .. }
-                | Self::Ratchet { .. }
                 | Self::ShredTenant { bucket: Some(_), .. }
                 | Self::ShredCell { bucket: Some(_), .. }
                 | Self::SetPeers { bucket: Some(_), .. }
@@ -654,20 +637,9 @@ impl Command {
             }
             Self::Formats { url } => {
                 let metadata = cladefs::bucket::bucket_formats(&url).map_err(printable);
-                let metadata = metadata.with_context(|| format!("reading {url}'s format gates"))?;
-                let metadata =
-                    metadata.with_context(|| format!("{url} records no format gates"))?;
-                print!("{}", formats_lines(metadata.gates()));
-                let versions: Vec<String> =
-                    metadata.storage_versions.iter().map(u32::to_string).collect();
-                println!("storage_versions {}", versions.join(" "));
-            }
-            Self::Ratchet { url, storage } => {
-                let (gates, changed) = cladefs::bucket::ratchet_bucket(&url, storage)
-                    .map_err(printable)
-                    .with_context(|| format!("ratcheting {url}'s format gates"))?;
-                print!("{}", formats_lines(gates));
-                println!("changed {}", u8::from(changed));
+                let metadata = metadata.with_context(|| format!("reading {url}'s metadata"))?;
+                let metadata = metadata.with_context(|| format!("{url} records no metadata"))?;
+                print!("{}", formats_lines(&metadata));
             }
             Self::ShredTenant { bucket: Some(url), tenant } => {
                 let destroyed =
@@ -779,8 +751,7 @@ impl Command {
             Self::FormatBucket { .. }
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
-            | Self::Formats { .. }
-            | Self::Ratchet { .. } => unreachable!("handled above"),
+            | Self::Formats { .. } => unreachable!("handled above"),
         };
         bail!("{what} the extent daemon's: pass --socket PATH or --config PATH");
     }

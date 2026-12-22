@@ -27,8 +27,8 @@ pub mod tape;
 pub use cluster::{
     CONTROL, Cluster, Cut, Cuts, DISK_FAULTS, GCS_ADDRESS, HARNESS_IP, Home, Kept, ODDS, PEERS,
     ROOTS, SCHEDULED_EVERY, STARTED_WITHIN, Seat, boot, boot_at, connect, connect_with, control,
-    current_daemon, daemon_on, fence_host, forget_daemon, format_at_storage, formats_v1, host_ip,
-    hosts_keeping, kill_down, master_key, peer, ratchet_live, restart_host, world,
+    current_daemon, daemon_on, fence_host, forget_daemon, host_ip, hosts_keeping, kill_down,
+    master_key, peer, restart_host, world,
 };
 pub use config::{BucketFaultLevel, ClusterConfig};
 pub use coverage_guards::{BucketBackend, SimCellKind, SimCommit, SimFsync};
@@ -41,7 +41,7 @@ use fuzz_engine::{FuzzConfig, StateTrace};
 use std::time::Duration;
 
 /// Builds the canonical [`FuzzConfig`] for unified MadSim coverage-guided harnesses, pre-configured
-/// with record-aligned mutation (`HEADER_LEN = 16`, `RECORD_LEN = 6`) so mutations insert, delete,
+/// with record-aligned mutation (`HEADER_LEN = 11`, `RECORD_LEN = 6`) so mutations insert, delete,
 /// swap, duplicate, and splice whole operations without corrupting framing.
 pub fn fuzz_config(name: &str, seeds: Vec<Vec<u8>>, default_smoke_iters: usize) -> FuzzConfig {
     let mut cfg = FuzzConfig::new(name)

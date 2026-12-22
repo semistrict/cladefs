@@ -207,7 +207,7 @@ fn usage() -> anyhow::Error {
      cladefsctl revoke TENANT | cladefsctl shred-cell [--bucket URL] TENANT/CELL | \
      cladefsctl forget-tenant-keys TENANT | cladefsctl shred-tenant [--bucket URL] TENANT | \
      cladefsctl kms reload | \
-     cladefsctl decommission-host [--none-ok] INCARNATION | cladefsctl ephemeral-hosts | \
+     cladefsctl decommission-host INCARNATION | cladefsctl ephemeral-hosts | \
      cladefsctl serve-9p [--ro] [--listen ADDR] TENANT/CELL [VERSION] | \
      cladefsctl stop-9p [--force] TENANT/CELL [VERSION] | cladefsctl list-9p [--json] | \
      cladefsctl mount-9p [--ro] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
@@ -216,7 +216,7 @@ fn usage() -> anyhow::Error {
      cladefsctl mount-nfs [--ro] [--vers 4|4.0|4.1|4.2] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
      cladefsctl format-bucket URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
-     cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] | cladefsctl --version; \
+     cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl --version; \
      without CLADEFSD_GRPC, bucket administration alone; \
      global flags: [--config PATH] [--timeout SECONDS]"
     )
@@ -449,13 +449,11 @@ pub(super) enum Command {
     },
     /// cladefs: the daemon's KMS configuration reloaded (board 8487).
     KmsReload,
-    /// cladefs: a host of incarnation `incarnation` decommissioned, retiring none refused unless
-    /// `none_ok` (boards 8519, 8521).
+    /// cladefs: a host of incarnation `incarnation` decommissioned (boards 8519, 8521).
     DecommissionHost {
         incarnation: u64,
-        none_ok: bool,
     },
-    /// cladefs: the incarnations of hosts with ephemeral cells' references (board 8521).
+    /// cladefs: the incarnations of decommissioned ephemeral hosts (board 8521).
     EphemeralHosts,
     /// A disk cell or version exported over 9P2000.L or NFSv4 (boards 16073, 16074).
     Serve {
@@ -496,7 +494,7 @@ pub(super) enum Command {
     Buckets {
         url: String,
     },
-    /// cladefs: the storage-version ratchet gates in a bucket's root (doc-28).
+    /// cladefs: the storage versions recorded in a bucket's metadata.
     Formats {
         url: String,
     },
@@ -504,11 +502,6 @@ pub(super) enum Command {
         url: String,
         id: [u8; 16],
         reason: String,
-    },
-    /// cladefs: monotonically advance a bucket's storage-version ratchet (doc-28).
-    Ratchet {
-        url: String,
-        storage: u32,
     },
 }
 
@@ -823,10 +816,7 @@ impl Command {
             ["shred-tenant", given] => Self::ShredTenant { bucket: None, tenant: tenant(given)? },
             ["kms", "reload"] => Self::KmsReload,
             ["decommission-host", given] => {
-                Self::DecommissionHost { incarnation: incarnation(given)?, none_ok: false }
-            }
-            ["decommission-host", "--none-ok", given] => {
-                Self::DecommissionHost { incarnation: incarnation(given)?, none_ok: true }
+                Self::DecommissionHost { incarnation: incarnation(given)? }
             }
             ["ephemeral-hosts"] => Self::EphemeralHosts,
             ["serve-9p", ref rest @ ..] => parse_serve(Protocol::NineP, rest)?,
@@ -851,9 +841,6 @@ impl Command {
                 }
             }
             ["formats", url] => Self::Formats { url: url.to_owned() },
-            ["ratchet", url, ref rest @ ..] => {
-                Self::Ratchet { url: url.to_owned(), storage: parse_ratchet(rest)? }
-            }
             _ => bail!(usage()),
         })
     }
@@ -973,17 +960,4 @@ fn parse_mount(protocol: Protocol, args: &[&str]) -> anyhow::Result<Command> {
         tls_dir,
         server_name,
     })
-}
-
-/// cladefs: parses `[--storage N]` for `cladefsctl ratchet` (doc-28): this build's latest version
-/// if not given.
-fn parse_ratchet(args: &[&str]) -> anyhow::Result<u32> {
-    match args {
-        [] => Ok(formats::gates::CURRENT_STORAGE),
-        ["--storage"] => bail!("--storage takes a version number"),
-        ["--storage", raw] => {
-            raw.parse().with_context(|| format!("bad version {raw:?} for --storage"))
-        }
-        _ => bail!(usage()),
-    }
 }
