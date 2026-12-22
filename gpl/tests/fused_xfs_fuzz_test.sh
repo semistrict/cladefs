@@ -365,23 +365,24 @@ PY
         fi
         # Grep directly on $mout (no tr|grep pipe that could SIGPIPE under pipefail).
         # Require both the expected buffer verifier name (xfs_agi/xfs_agf/xfs_agfl) and an
-        # EFSCORRUPTED (EUCLEAN=117) or post-shutdown EIO (5, RW only) rejection to userspace.
+        # EFSCORRUPTED (EUCLEAN=117) rejection to userspace — or, for RW probes where XFS shuts
+        # down the filesystem on metadata corruption, EIO (5) paired with a shutdown diagnostic.
         if ! grep -qE "Metadata corruption detected at .*, ${expected_ops} block " "$mout"; then
             echo "FAILED: targeted CRC-valid $kind did not trigger ${expected_ops} verifier!" >&2
             cat "$merr" >&2
             tail -40 "$mout" >&2
             exit 1
         fi
-        if [[ "$mode" == "ro" ]]; then
-            want_err_re='^XFS-CORRUPT-REJECTED errno=117[[:space:]]*$|euclean=[1-9]'
-        else
-            want_err_re='^XFS-CORRUPT-REJECTED errno=117[[:space:]]*$|euclean=[1-9]|rw_err=(117|5)([[:space:]]|$)'
-        fi
-        if ! grep -qE "$want_err_re" "$mout"; then
-            echo "FAILED: targeted CRC-valid $kind did not propagate EUCLEAN/EIO to userspace!" >&2
-            cat "$merr" >&2
-            tail -40 "$mout" >&2
-            exit 1
+        euclean_re='^XFS-CORRUPT-REJECTED errno=117[[:space:]]*$|euclean=[1-9]|rw_err=117([[:space:]]|$)'
+        if ! grep -qE "$euclean_re" "$mout"; then
+            if ! ( [[ "$mode" == "rw" ]] &&
+                   grep -qE 'rw_err=5([[:space:]]|$)' "$mout" &&
+                   grep -qE 'Filesystem has been shut down|Forcing Shutdown' "$mout" ); then
+                echo "FAILED: targeted CRC-valid $kind did not propagate EUCLEAN (or post-shutdown EIO) to userspace!" >&2
+                cat "$merr" >&2
+                tail -40 "$mout" >&2
+                exit 1
+            fi
         fi
     done
 fi
