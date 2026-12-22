@@ -3567,7 +3567,7 @@ mod tests {
         // 1. Fresh empty 64 GiB query must do zero device reads and return empty.
         let r0 = trips.reads.count();
         assert_eq!(
-            bd.committed_non_hole_runs_in(&[0..HUGE_SIZE]).unwrap(),
+            bd.committed_non_hole_runs_in(std::slice::from_ref(&(0..HUGE_SIZE))).unwrap(),
             Vec::<Range<u64>>::new()
         );
         assert_eq!(trips.reads.count() - r0, 0);
@@ -3585,7 +3585,7 @@ mod tests {
         let r1 = trips.reads.count();
         // Query the entire 64 GiB span: sparse DFS must find both islands reading only the small
         // handful of present ancestor/leaf nodes (never the empty 64 GiB subtrees).
-        let all = bd.committed_non_hole_runs_in(&[0..HUGE_SIZE]).unwrap();
+        let all = bd.committed_non_hole_runs_in(std::slice::from_ref(&(0..HUGE_SIZE))).unwrap();
         let full_reads = trips.reads.count() - r1;
         assert_eq!(
             all,
@@ -3599,7 +3599,9 @@ mod tests {
         // 3. Querying a 30 GiB gap straddling both root subtrees reads only the root + 2 internal
         //    nodes (3 reads total, zero leaves) and returns empty.
         let r2 = trips.reads.count();
-        let gap = bd.committed_non_hole_runs_in(&[(1u64 << 30)..(31u64 << 30)]).unwrap();
+        let gap = bd
+            .committed_non_hole_runs_in(std::slice::from_ref(&((1u64 << 30)..(31u64 << 30))))
+            .unwrap();
         let gap_reads = trips.reads.count() - r2;
         assert!(gap.is_empty());
         assert!(
@@ -3629,7 +3631,7 @@ mod tests {
         bd.flush().unwrap();
         let last_block_start = u64::MAX - (BS as u64 - 1);
         assert_eq!(
-            bd.committed_non_hole_runs_in(&[u64::MAX - 1..u64::MAX]).unwrap(),
+            bd.committed_non_hole_runs_in(std::slice::from_ref(&(u64::MAX - 1..u64::MAX))).unwrap(),
             vec![last_block_start..u64::MAX]
         );
     }
