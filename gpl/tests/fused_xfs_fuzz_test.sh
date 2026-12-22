@@ -258,9 +258,9 @@ done
 # (AGI seqno/level, AGF seqno, AGFL seqno) with EFSCORRUPTED/EUCLEAN and zero guest panics.
 # This catches broken verifier return tokens (e.g. __this_address == NULL) even in non-debug builds.
 if [[ "$corrupt_cases" -gt 0 ]]; then
-    for spec in "agi_seqno:ro" "agi_level:ro" "agf_seqno:rw" "agfl_seqno:rw"; do
-        kind="${spec%%:*}"
-        mode="${spec#*:}"
+    # Each entry: kind:mode:expected_buf_ops_name
+    for spec in "agi_seqno:ro:xfs_agi" "agi_level:ro:xfs_agi" "agf_seqno:rw:xfs_agf" "agfl_seqno:rw:xfs_agfl"; do
+        IFS=: read -r kind mode expected_ops <<< "$spec"
         bad="$work/targeted-${kind}.img"
         cp --sparse=auto "$base_img" "$bad"
         python3 - "$bad" "$kind" <<'PY'
@@ -363,14 +363,22 @@ PY
             tail -40 "$mout" >&2
             exit 1
         fi
-        if ! tr -d '\r' <"$mout" | grep -q "Metadata corruption detected"; then
-            echo "FAILED: targeted CRC-valid $kind did not trigger an XFS metadata verifier!" >&2
+        # Grep directly on $mout (no tr|grep pipe that could SIGPIPE under pipefail).
+        # Require both the expected buffer verifier name (xfs_agi/xfs_agf/xfs_agfl) and an
+        # EFSCORRUPTED (EUCLEAN=117) or post-shutdown EIO (5, RW only) rejection to userspace.
+        if ! grep -qE "Metadata corruption detected at .*, ${expected_ops} block " "$mout"; then
+            echo "FAILED: targeted CRC-valid $kind did not trigger ${expected_ops} verifier!" >&2
             cat "$merr" >&2
             tail -40 "$mout" >&2
             exit 1
         fi
-        if ! tr -d '\r' <"$mout" | grep -qE "^XFS-CORRUPT-REJECTED |euclean=[1-9]|rw_err=[1-9]"; then
-            echo "FAILED: targeted CRC-valid $kind was not rejected to userspace!" >&2
+        if [[ "$mode" == "ro" ]]; then
+            want_err_re='^XFS-CORRUPT-REJECTED errno=117[[:space:]]*$|euclean=[1-9]'
+        else
+            want_err_re='^XFS-CORRUPT-REJECTED errno=117[[:space:]]*$|euclean=[1-9]|rw_err=(117|5)([[:space:]]|$)'
+        fi
+        if ! grep -qE "$want_err_re" "$mout"; then
+            echo "FAILED: targeted CRC-valid $kind did not propagate EUCLEAN/EIO to userspace!" >&2
             cat "$merr" >&2
             tail -40 "$mout" >&2
             exit 1

@@ -2177,6 +2177,7 @@ static void run_xfs_corrupt_rw(const char *dev) {
 	 * extents (driving bnobt/cntbt/rmapbt splits and AGFL refill/pop) plus several
 	 * new inodes, then truncate and unlink.
 	 */
+	int short_writes = 0;
 	int fd = open("/mnt/.ag_probe", O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		record_rw_err(errno, &rw_err, &euclean);
@@ -2184,8 +2185,13 @@ static void run_xfs_corrupt_rw(const char *dev) {
 		uint8_t blk[4096];
 		memset(blk, 0x5a, sizeof(blk));
 		for (int i = 0; i < 64; i++) {
-			if (pwrite(fd, blk, sizeof(blk), (off_t)i * 8192) != (ssize_t)sizeof(blk)) {
+			ssize_t wr = pwrite(fd, blk, sizeof(blk), (off_t)i * 8192);
+			if (wr < 0) {
 				record_rw_err(errno, &rw_err, &euclean);
+				break;
+			}
+			if (wr != (ssize_t)sizeof(blk)) {
+				short_writes++;
 				break;
 			}
 		}
@@ -2208,15 +2214,19 @@ static void run_xfs_corrupt_rw(const char *dev) {
 			break;
 		}
 		uint8_t b = (uint8_t)i;
-		if (pwrite(ifd, &b, 1, 0) != 1)
+		ssize_t wr = pwrite(ifd, &b, 1, 0);
+		if (wr < 0)
 			record_rw_err(errno, &rw_err, &euclean);
+		else if (wr != 1)
+			short_writes++;
 		close(ifd);
 		if (unlink(p) != 0)
 			record_rw_err(errno, &rw_err, &euclean);
 	}
 	sync();
 	(void)umount("/mnt");
-	printf("XFS-CORRUPT-SURVIVED budget_left=%d euclean=%d rw_err=%d\n", budget, euclean, rw_err);
+	printf("XFS-CORRUPT-SURVIVED budget_left=%d euclean=%d rw_err=%d short_writes=%d\n",
+	       budget, euclean, rw_err, short_writes);
 	fflush(stdout);
 }
 
