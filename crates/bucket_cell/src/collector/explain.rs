@@ -389,20 +389,7 @@ impl Collector {
             Some(_) => return Err(Error::Deleted),
             None => None,
         };
-        let (mut trace, qualification) = if super::keep_flat_history(
-            pass.record.as_ref(),
-            &pass.referenced,
-        ) {
-            (
-                Trace::default(),
-                "retaining all data while references remain because the migrated deleted base has no segment history",
-            )
-        } else {
-            (
-                Trace::recover(bucket, &pass, selected.map(|(_, at)| at)).await?,
-                "estimate at observed roots, subject to concurrent changes",
-            )
-        };
+        let mut trace = Trace::recover(bucket, &pass, selected.map(|(_, at)| at)).await?;
         let references = self.references(bucket, &pass).await?;
         let now = bucket.now();
         let before: BTreeSet<_> =
@@ -416,7 +403,7 @@ impl Collector {
             parent_at,
             observed_unix_ms: now,
             scope: "home cell only, excluding inherited objects and mirror copies",
-            qualification,
+            qualification: "estimate at observed roots, subject to concurrent changes",
             states: trace.states,
             references,
             objects,

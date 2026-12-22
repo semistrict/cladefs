@@ -49,7 +49,7 @@ for the libmachine path.
   - [Prometheus alerts](#prometheus-alerts)
   - [`cladefsctl`: the control API from a shell](#cladefsctl-the-control-api-from-a-shell)
   - [Explaining collection](#explaining-collection)
-  - [Upgrading and rolling back a host](#upgrading-and-rolling-back-a-host)
+  - [Upgrading a host](#upgrading-a-host)
 
 ---
 
@@ -61,9 +61,10 @@ Configuration is strictly separated into three tiers (`crates/cladefs_config/src
 
 1. **Bucket (at format time):** bucket-wide invariants whose accidental mismatch across nodes
    could corrupt data or render keys unreadable live in the bucket itself (`identity`, the
-   `buckets` registry including the bucket's pinned `kms` or `master_key_id`, and the `metadata.json`
-   storage-version ratchet). `cladefsctl format-bucket` records them, and `cladefsd`
-   enforces the home bucket's pinned KMS and format gates at boot.
+   `buckets` registry including the bucket's pinned `kms` or `master_key_id`, and `metadata.json`
+   recording which storage versions have written to the bucket). `cladefsctl format-bucket` records
+   them, and `cladefsd` enforces the home bucket's pinned KMS at boot while warning if
+   `metadata.json` lists storage versions other than `formats::STORAGE`.
 2. **TOML (`cladefs.toml`):** all host-local daemon, CLI, and GC settings live in a single TOML
    file passed via `--config PATH` / `-c PATH` or `CLADEFS_CONFIG=PATH` (strictly validated with
    `#[serde(deny_unknown_fields)]` so typos fail hard on boot). See
@@ -98,10 +99,7 @@ placement = "read_write"     # read_write | drain | read_only
 `cladefsd` owns the on-disk layout under each disk root (`<path>/volume.sb`, `<path>/volume.lock`,
 `<path>/cells/<TENANT>/<CELL>`, and `<path>/part-cache/` unless `[disk].part_cache_dirs` places
 the part-cache on separate ephemeral NVMe volumes) and chooses which disk holds each new cell based
-on placement mode, health state, and remaining spare capacity. On startup, `cladefsd` automatically
-upgrades legacy `<path>/wal/wal.sb` volumes to `<path>/volume.sb` (inheriting the exact UUIDv7) and
-upgrades local cell `store` descriptions to the bucket's ratcheted storage version (e.g. v20 -> v21
-for local EBS hole-punching at `storage >= 9`). Control RPCs identify cells by `(tenant, cell)`.
+on placement mode, health state, and remaining spare capacity. Control RPCs identify cells by `(tenant, cell)`.
 Paths for other resources, such as an import's source image or a VM's memory socket, must be
 accessible on the daemon's host.
 
@@ -197,8 +195,9 @@ ok       cachestat: cachestat(2) works
     supports bypassing the OS page cache (`O_DIRECT` on Linux, `F_NOCACHE` on macOS).
   - Non-zero placement fencing token (`[daemon].token`, `--token`, or `CLADEFSD_TOKEN`) and
     `[daemon].vm_socket`.
-  - Valid bucket URL, KMS configuration matching the home bucket's pinned KMS, and compatible
-    bucket `formats` ratchet.
+  - Valid bucket URL, KMS configuration matching the home bucket's pinned KMS, and valid bucket
+    `metadata.json` (buckets holding objects from other storage versions log a warning and still
+    open).
 
 Run `cladefsd --doctor --vm <firecracker-pid|cgroup-path>` as `cladefsd`'s service user (or root)
 to verify end-to-end that a live VM lives in its own cgroup v2 leaf (not `/` or `cladefsd`'s
@@ -414,7 +413,7 @@ A bucket-backed cell has **one writer at a time**, enforced by conditional write
 ### Formatting a bucket
 
 Each bucket carries an identity (bucket `1`, the root bucket), a registry recording its KMS or
-master-key pin, and its format gates:
+master-key pin, and `metadata.json`:
 
 ```sh
 cladefsctl format-bucket s3://ROOT --region us-east-1 --kms aws-kms://us-east-1   # prints 1
@@ -422,7 +421,7 @@ cladefsctl buckets s3://ROOT       # prints registry version and bucket entry
 ```
 
 - `format-bucket` initializes an unformatted bucket as root bucket `1` (recording identity,
-  registry, KMS/master-key pin, and current format gates).
+  registry, KMS/master-key pin, and initial `metadata.json`).
 - Non-retryable bucket errors (rejected credentials, invalid key) fail immediately with `EACCES` or
   `EIO`.
 
@@ -453,10 +452,9 @@ An existing Wal cell retains its recorded policy when reopened.
 | `FSYNC_LEVEL_ORDERED` (default) | Once the daemon has captured the changes in order. On Linux the block device flush can still be queued. | A crash can lose acknowledged changes. |
 | `FSYNC_LEVEL_WAL` | Once the commit is replicated to one backup peer's process-scoped local NVMe (`Record::wal_peer`) — or uploaded to object storage if no backup peer is available. | Survives any single-node loss with zero StatefulSets or persistent disks. Controlled backup shutdown hands off `B1 -> B2` with zero `fsync` pause. |
 
-The deprecated RPC value `FSYNC_LEVEL_LOCAL` maps to Ordered with a warning. Ephemeral cells
-accept only Ordered and never upload their changes while ephemeral. **Local** describes a
-commit synced on host storage. A [FUSE disk file](#host-and-remote-storage-interfaces) has
-its own fsync setting.
+Ephemeral cells accept only Ordered and never upload their changes while ephemeral. **Local**
+describes a commit synced on host storage. A [FUSE disk file](#host-and-remote-storage-interfaces)
+has its own fsync setting.
 
 **Uploaded** means the bucket has acknowledged the commit. The `F_DISK` driver sends dirty
 runs without the upload flag. Guest `fsync`, `sync`, `syncfs` and unmount cannot substitute for
@@ -474,10 +472,7 @@ local NVMe over the existing mTLS peer network:
 - **Process-scoped backup scratch:** on every startup, `cladefsd` mints a fresh random RFC 9562
   UUIDv7 incarnation (`GetStatsResponse.wal_id`) and wipes `<disk>/peer-wal/` on its local NVMe.
   Backup replicas are written with `O_DIRECT` (no `fdatasync`), keeping the simplicity of RAM with
-  the capacity of local NVMe and zero frozen on-disk replica format.
-- **Ratchet requirement:** `FSYNC_LEVEL_WAL` requires a home bucket ratcheted to `storage >= 12`
-  (`bucket layout` v44, `Record::wal_peer`). Follow the
-  [upgrade procedure](#upgrading-and-rolling-back-a-host) before advancing an older bucket.
+  the capacity of local NVMe and no persisted on-disk replica format.
 - **Failure-domain placement (`[peers].zone`):** configure each host's availability zone or rack
   under `[peers]` so writers automatically prefer a backup peer in a different zone:
 
@@ -492,9 +487,6 @@ headroom = "16GiB"
 zone = "us-east-1a"               # optional failure-domain hint for cross-AZ backup selection
 ```
 
-- **Removed legacy WAL volume config:** `[[disks]].durable`, `[disk].shared_volume_dir`,
-  `[disk].detach_idle_secs`, `[daemon].drain_mode = "wal"`, `[wal].*`, and `[[disks]].wal_dir`
-  were removed and fail immediately at startup.
 - **Controlled shutdown (`SIGTERM`) has zero `fsync` pause:** when a backup peer `B1` receives
   `SIGTERM`, it marks itself draining and pushes a `DrainRequested` signal on all active
   `PeerWalStream`s before stopping its peer gRPC server. Each writer performs a make-before-break
@@ -629,8 +621,8 @@ live-migrate ephemeral cells over `[peers]`:
 - **Peer sites (`[peers].site`):** optional locality label (1–64 ASCII chars `[A-Za-z0-9._-]`, e.g.
   `"vultr-cdg"`, `"home-lan"`; empty = default unscoped site). Direct TCP peering is strictly
   intra-site; hosts in different sites sharing a bucket exchange data through the bucket alone.
-  Update peer lists dynamically with `SetPeers` (`cladefsctl set-peers`) or `SetScopedPeers`
-  (which includes each peer's `site`).
+  Update peer lists dynamically with `SetScopedPeers` (`cladefsctl set-peers`,
+  which includes each peer's `site`).
 - **`[peers].migration_idle_secs`:** seconds before an idle incoming ephemeral migration is timed
   out and cleaned up (default 300 in the example config).
 
@@ -933,19 +925,19 @@ sharing a bucket via:
 
 Peer live migration serves **ephemeral cells only** and refuses bucket-backed cells with
 `FAILED_PRECONDITION` (`ENOTSUP`). If a host holding ephemeral cells is lost permanently, call
-`DecommissionHost(incarnation)` (discoverable via `ListEphemeralHosts`) to retire its references in
-all buckets and leave a tombstone refusing that incarnation.
+`DecommissionHost(incarnation)` (discoverable via `ListEphemeralHosts`) to write its tombstone in
+all buckets so the collector abandons its ephemeral cells.
 
 ### Promoting an ephemeral cell to bucket-backed
 
 An ephemeral disk cell (or memory cell) can be promoted into its home bucket while preserving its
-cell ID and encryption keys (requires `storage >= 2`):
+cell ID and encryption keys:
 
 - `PrepareEphemeralPromotion(tenant, cell, [token])` — optionally pre-copies sealed live extents
   into the bucket while the VM continues running.
 - `PromoteEphemeralCell(tenant, cell, [token])` — at a paused/quiesced cutover (with the extent
   device `Released`), uploads the delta, atomically swaps the bucket head and initial checkpoint,
-  converts the local cell directory to bucket-backed, and retires the ephemeral reference.
+  converts the local cell directory to bucket-backed, and clears `promoting`.
 - `AbortEphemeralPromotion(tenant, cell)` — cancels a prepared promotion cleanly.
 
 ## Live migration of bucket-backed cells
@@ -1049,7 +1041,7 @@ its own slot. Keep queued VMs running. Each slot covers pre-copy through
 RAM completion, so the limit also bounds the number of paused sources.
 Choose the limit for the available network, disk and memory capacity.
 
-For **each VM**, use the following sequence with storage 10 on all home buckets.
+For **each VM**, use the following sequence.
 
 1. Record one `CellHandover` plan in the manager's durable inventory. Set
    `source_memory_cell` to the ID of this VM's memory cell. Include only
@@ -1185,12 +1177,11 @@ Expose a `CELL_KIND_DISK` cell (live writable, live read-only, or an immutable v
 over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`) or NFSv4
 (`ServeNfs` / `StopNfs` / `ListNfsExports`) through sandboxed in-process `unkernel` Wasm/Linux
 workers sharing the daemon's DAX page cache. Configure `[serve_9p]` / `[serve_nfs]` (`enabled =
-true`, `listen`, optional mTLS `tls_dir`, guest binary, `kernel`/`initrd`, `max_connections`,
+true`, `listen`, optional mTLS `tls_dir`, `max_connections`,
 `threads`). Helper CLI commands: `cladefsctl serve-9p|stop-9p|list-9p|mount-9p` and
 `serve-nfs|stop-nfs|list-nfs|mount-nfs`.
 
-A named version is always read-only (requires bucket ratchet `storage >= 8`,
-else `ENOTSUP`). Mounts, 9P and NFS exports share one
+A named version is always read-only. Mounts, 9P and NFS exports share one
 [version reader](design/version-readers.md) per host backed by an expiring
 `ReaderPin` refreshed in the background. Dropping the name prevents new
 opens; existing readers can still fetch untouched blocks while their pin
@@ -1203,7 +1194,7 @@ and `cladefs-gc` automatically reaps orphaned pins after 10 minutes on crash
 
 Build with `bazel build //crates/sqlite_cladefs_ext`. Any host program can load it into SQLite
 (Linux, SQLite >= 3.21; requires `/dev/userfaultfd` access and same build as `cladefsd`, as the
-intra-build wire is unfrozen and mismatches fail with `EPROTONOSUPPORT`):
+intra-build wire requires an exact version match and mismatches fail with `EPROTONOSUPPORT`):
 
 - **Capability grants:** call `sqlite_cladefs_grant(socket, "TENANT/CELL", name, len)`
   (`crates/sqlite_cladefs_ext/include/sqlite_cladefs.h`) to mint a random 128-bit (26 base-32
@@ -1216,7 +1207,7 @@ intra-build wire is unfrozen and mismatches fail with `EPROTONOSUPPORT`):
   connections in the same process share one open cell (set `SetConnMaxIdleTime(0)` to avoid
   remapping the window). Closing is local — always call `SyncCell` after the last close before
   moving the cell to another host.
-- **Placement-free read-only opens (requires bucket ratchet `storage >= 8`, else `ENOTSUP`):**
+- **Placement-free read-only opens:**
   call `sqlite_cladefs_grant_readonly(socket, cell, name, len)` and open
   `file:NAME?vfs=cladefs&mode=ro`. Requires no `CreateCell`, no `PlaceCell`, no fencing token, no
   local cell directory, and no write to `<C>head`; any number of hosts can read concurrently while
@@ -1393,7 +1384,7 @@ emit a single JSON object; otherwise `name value` lines.
 | Tenants, peers & KMS | `grant T [UID [GID]]`, `revoke T`, `set-peers [--bucket URL] [ADDR...]`, `kms reload`, `shred-cell [--bucket URL] T/C`, `forget-tenant-keys T`, `shred-tenant [--bucket URL] T` |
 | Ephemeral cells | `migrate-ephemeral T/C PEER`, `hand-over-ephemeral T/C`, `wait-ephemeral-hand-over [--migration ID] T/C`, `abort-ephemeral-migration T/C`, `prepare-promote-ephemeral [--token N] T/C`, `promote-ephemeral [--token N] T/C`, `abort-promote-ephemeral T/C`, `ephemeral-hosts`, `decommission-host [--none-ok] INCARNATION` |
 | Mounts & exports | `serve-9p [--ro] [--listen ADDR] T/C [VER]`, `stop-9p [--force] T/C [VER]`, `list-9p [--json]`, `mount-9p ...`, `serve-nfs [--ro] [--listen ADDR] T/C [VER]`, `stop-nfs [--force] T/C [VER]`, `list-nfs [--json]`, `mount-nfs ...` |
-| Bucket admin (no daemon required) | `format-bucket URL [DETAILS]`, `buckets URL`, `formats URL`, `ratchet URL [--storage N]` |
+| Bucket admin (no daemon required) | `format-bucket URL [DETAILS]`, `buckets URL`, `formats URL` |
 
 ## Explaining collection
 
@@ -1452,7 +1443,7 @@ cell's listing, an unsettled take, a missing version, a required read failure, m
 cells in the visible fork traversal, or a read phase exceeding two minutes. Retry at a quiet
 cut. Detailed recovery reads more checkpoint data than a normal dry run.
 
-## Upgrading and rolling back a host
+## Upgrading a host
 
 ### Why a drain
 
@@ -1464,128 +1455,57 @@ Migrate or stop every VM before restarting or upgrading `cladefsd`. If the daemo
 unexpectedly, connected Firecracker processes exit with `158` (`CladefsdLost`) or `160`
 (`MemoryBackendLost`). Start new VM processes from their cells or snapshots after recovery.
 
-### Frozen formats and storage-version ratchets
+### Format versions and upgrades
 
-Every persistent on-disk and bucket format family is **frozen** under `formats/<family>/`:
+cladefs is not in production yet and keeps no backwards compatibility across stored formats,
+network protocols, configuration, or CLI (see [doc-28](design/doc-28 - Frozen-formats-every-later-build-reads-every-frozen-version.md)):
 
-- **Old versions stay readable indefinitely, and `storage_versions` is checked at open:** every
-  later build reads every version from each family's frozen `oldest` through `current`
-  (`oldest..=current`, with `storage` `6..=11`), converting on read without in-place rewrites. When
-  opening a bucket for cells (readers and writers alike), every build also checks `metadata.json`'s
-  `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE` and refuses hard
-  (`UnreadableStorageVersions`) if any listed version is outside its readable range.
-  `cladefsctl formats`, `cladefsctl buckets`, and `cladefsctl ratchet` keep working so operators
-  can inspect why a bucket was refused.
-- **New versions wait for the ratchet, with a two-version write floor (`CURRENT_STORAGE - 1..=CURRENT_STORAGE`):**
-  each bucket stores a monotonic ratchet in its `metadata.json` (`storage` version `6..=11`, the
-  frozen retired `fxfs` 66, and `storage_versions`: every storage version the bucket may hold
-  objects of, shown by `cladefsctl formats`). Buckets gated below `storage` 6 or lacking gates
-  while non-empty are refused hard (`IncompatibleGate`). A build writes only `CURRENT_STORAGE` and
-  `CURRENT_STORAGE - 1` (`10..=11` in this build), which supports rolling upgrades and one-step
-  rollbacks while mixed old and new hosts interoperate. Any writer (`cladefsd` boot, `cladefs-gc`
-  write commands, `cladefsctl` writing commands)
-  refuses hard to write to a readable bucket ratcheted below the floor (`6..=9`):
-  ```text
-  bucket storage version 9 is below this build's write floor (10..=11); run `cladefsctl ratchet` to raise it
-  ```
-  Read-only paths (`cladefs-gc --dry-run` / `--explain` / `--cells` / `--usage`, version readers)
-  and `cladefsctl ratchet` still work on buckets in `6..=9`. Upgrading a bucket across more than
-  one storage version takes a two-step path: either step through the last build that writes each
-  version in turn, or stop older writers and run `cladefsctl ratchet` first (or boot with
-  `[bucket] ratchet = "latest"`).
-- **Ratcheting forward:** once **all** hosts and `cladefs-gc` run the new build and you no longer
-  need to roll back past the format boundary, advance the bucket's ratchet explicitly:
-  ```sh
-  cladefsctl formats s3://ROOT             # inspect current gated version vs build read/write ranges
-  cladefsctl ratchet s3://ROOT             # advance storage to this build's latest (or --storage N)
-  ```
-  Ratchets are strictly monotonic (cannot be lowered). Requesting a feature gated on a higher
-  storage version before ratcheting fails hard with `ENOTSUP` / format-gated error.
-- **`metadata.json` replaces `formats` (one-way):** the bucket's gates used to live in a text
-  `formats` object that refused any field it didn't know. The first daemon, `format-bucket`,
-  or `cladefsctl ratchet` of a build with `metadata.json` to touch a bucket moves it:
-  `formats` is rewritten as format gates v2, which every older build refuses by name, then
-  `metadata.json` is written and read alone from then on. **Upgrade every host and `cladefs-gc`
-  before the first new build touches a bucket**: older builds no longer open it afterwards.
-- **Ratcheting at every boot (`[bucket] ratchet = "latest"`):** for environments that should
-  always run the newest writers (staging, or before cladefs is in production), set
-  ```toml
-  [bucket]
-  ratchet = "latest"   # default "manual": only `cladefsctl ratchet` advances the gates
-  ```
-  Each `cladefsd` then ratchets its home bucket to its build's latest `storage` at boot before
-  checking the write floor or writing anything (raising a readable older bucket instead of refusing
-  it), and logs the old and new `storage` when it
-  does. It then spreads the gates to every other bucket of its registry, each checked to be the
-  bucket recorded, as `cladefsctl ratchet` does, in the background: a member out of reach delays
-  no boot and is retried until reached. Concurrent boots and `cladefsctl ratchet` race safely
-  (compare-and-swap, never lowered). **Rollback is one-way:** once a bucket is ratcheted, hosts and
-  `cladefs-gc` on an older build fail hard on it, so a rollback must stay on a build that reads the
-  new version. Leave it unset in production until every host runs the new build.
+- **One version per format:** each format family declares one version (`formats::Format`); a build
+  reads and writes that version alone and refuses any other (older or newer) by name
+  (`formats::Refused`).
+- **Old buckets start with a warning:** each bucket's `metadata.json` records `storage_versions`
+  (inspect with `cladefsctl formats URL`, which prints `build_storage` and `storage_versions`). If
+  a daemon or `cladefs-gc` starts against a bucket listing storage versions other than this build's
+  `formats::STORAGE`, startup logs a warning and opens the bucket anyway: new cells work normally,
+  old cells fail hard when read, and `cladefs-gc` skips unreadable cells without deleting them.
+  Foreign (non-cladefs) or corrupt `metadata.json` is still refused at open (`metadata::Refusal`).
+- **Upgrade all hosts together:** peers check exact format version equality on single-version
+  `proto::Formats`, and the VM↔daemon wire (`cladefs_wire::VERSION`) and guest driver
+  (`VIRTIO_EXTENT_VERSION`) require exact matches. Upgrade all `cladefsd` hosts, `cladefs-gc`,
+  `cladefsctl`, `libsqlite_cladefs_ext.so`, Firecracker, and guest kernels together.
 
-**Current storage ratchet milestones (`crates/formats/src/gates.rs`):**
+**Current format versions (`formats::STORAGE = 13`):**
 
-| `storage` | Bucket layout | Features ungated |
+| Format | Version (this build) | Behavior on mismatch |
 |---|---|---|
-| 6 | 39 | Baseline supported profile: taking record + per-epoch states (`<C>e/<E>/state/<n>`), GET-acknowledged commits |
-| 7 | 40 (+ local wal v1) | `FSYNC_LEVEL_WAL` (`[wal]` host-shared POSIX WAL, `Record::wal`) |
-| 8 | 41 | `Kind::ReaderPin` expiring GC pins for placement-free read-only opens |
-| 9 | 41 (+ cell dir v21) | In-place `Encryption::Sectors` local segments, authenticated local punch-tail journals |
-
-**Format compatibility table (frozen vs. unfrozen):**
-
-| Format | Versions (this build) | Compatibility & refusal behavior |
-|---|---|---|
-| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `42` (unfrozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A version mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
-| Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (unfrozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
-| Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `39..=42` | Reads 39–42; writes version gated by `storage` ratchet (`39`–`42`, `storage` `6..=10`). Refuses `< 39` or `> 42` with `ENOTSUP`. |
-| Format gates (`formats::gates::FORMAT`) | Frozen `1..=2` | Bucket `formats` object: v1 held the gates before `metadata.json`; v2 marks a bucket moved to it, refused by builds before the move. |
-| Bucket metadata (`bucket_cell::metadata::FORMAT`) | Frozen `1..=1` | `metadata.json`: gates and `storage_versions`. Unknown fields are read past and kept; a field is added with no version bump. |
-| Bucket events (`bucket_cell::events::FORMAT`) | Frozen `1..=1` | Global control-plane bucket events. |
-| Cell directories (`local_cell::layout::FORMAT`) | Frozen `18..=21` | `store`, WAL slots, segment logs, local checkpoints (`18`–`21`). Refused with `ENOTSUP` outside range. |
-| Cell records (`cladefs_core::cell_dir::FORMAT`) | Frozen `1..=1` | `ancestry` and migration markers in cell directories. |
-| Local POSIX WAL (`local_cell::posix_wal::FORMAT`) | Frozen `1..=1` | Per-disk or shared WAL superblock and segments. Cell use requires `storage >= 7`. |
-| Extent frames (`extent_frame::FORMAT`) | Frozen `3..=3` | Framed object trailers (`cladefs3`). |
-| Block devices (`block_device::format::FORMAT`) | Frozen `2..=3` | Disk, SQLite, and memory cell B-trees (v3 journal ungated at `storage >= 4`). |
-| KMS objects & wrapped keys (`extent_keys::kms`) | Frozen (`bucket` 1, `bucket wrapped` 2, `local`/`real`/`aws`/`openbao` 1) | Refused as unauthentic before calling external KMS if out of range. |
-| Ephemeral host journal (`cladefs_core::ephemeral_host::FORMAT`) | Frozen `2..=2` | `[disk].ephemeral_journal` (`incarnation`, `cells/`, `accepted/`). Daemon refuses boot if out of range without deleting data. |
-| Firecracker snapshot extent state (`virtio_extent::persist::FORMAT`) | Frozen `2..=3` | Snapshot extent device state (`2`–`3`; v3 adds ephemeral `CellSnapshot`). |
-| Peer service (`peer.proto`, `cladefsd::peers`) | Advertises `oldest..=current` per family | `GetPart` is format-independent (raw bucket bytes verified against object tail). Ephemeral live migration (`MigrateEphemeralCell`) verifies the target reads the source's advertised `cell_directory`, `cell_records`, `extent_frame`, and `bucket_layout` versions (honoring the loaded storage ratchet), refusing with `ENOTSUP` before staging if incompatible. |
-
-### Running two builds side by side
-
-During a rolling upgrade, old and new hosts interoperate over `[peers]` (ensure matching mTLS CA or
-matching `insecure_disable_mtls` on all hosts):
-
-- `GetPart` works across builds transparently.
-- Bucket-backed cells move freely between old and new hosts **as long as the bucket has not been
-  ratcheted past what the old build supports** (and VMs restoring snapshots require matching
-  `VIRTIO_EXTENT_VERSION`).
-- Ephemeral live migration checks format compatibility automatically; if a migration is refused due
-  to an incompatible format, either migrate ephemeral cells to a host of the same build or
-  promote/stop them before draining.
-- **Removed `[cas]` configuration and leftover `_cas/` objects:** the daemon's content-addressed
-  blob store and action cache (`cladefs.cas.v1`) has been removed. Because `cladefsd` rejects
-  unknown configuration sections at startup, remove any `[cas]` section from host TOML configs
-  before upgrading (otherwise `cladefsd` fails at boot with `unknown field \`cas\``). Existing
-  objects written under `_cas/` (or a custom configured prefix) are left untouched by `cladefsd`
-  and `cladefs-gc` (the collector only visits `tenants/` and ephemeral host prefixes). To reclaim
-  bucket storage once no host uses that prefix, delete it directly with your object-storage CLI or
-  a bucket lifecycle expiration rule (e.g. `aws s3 rm --recursive s3://<bucket>/_cas/`,
-  `gcloud storage rm --recursive gs://<bucket>/_cas/`, or `rclone purge`).
+| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `44` | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
+| Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
+| Bucket layout (`bucket_cell::layout::FORMAT`) | `45` | Refuses any other version by name (`ENOTSUP`). |
+| Bucket metadata (`bucket_cell::metadata::FORMAT`) | `1` | `metadata.json` (`storage_versions`); startup warns on other storage versions and opens the bucket. |
+| Bucket events (`bucket_cell::events::FORMAT`) | `1` | Global control-plane bucket events. |
+| Cell directories (`local_cell::layout::FORMAT`) | `22` | `store`, WAL slots, segment logs, local checkpoints. Refused with `ENOTSUP` on mismatch. |
+| Cell records (`cladefs_core::cell_dir::FORMAT`) | `1` | `ancestry` and migration markers in cell directories. |
+| Extent frames (`extent_frame::FORMAT`) | `3` | Framed object trailers (`cladefs3`). |
+| Block devices (`block_device::format::FORMAT`) | `3` | Disk, SQLite, and memory cell B-trees. |
+| KMS objects & wrapped keys (`extent_keys::kms`) | `bucket` 1, `bucket wrapped` 2, `local`/`real`/`aws`/`openbao` 1 | Refused as unauthentic before calling external KMS on mismatch. |
+| Ephemeral host journal (`cladefs_core::ephemeral_host::FORMAT`) | `2` | `[disk].ephemeral_journal`. Daemon refuses boot on mismatch without deleting data. |
+| Firecracker snapshot extent state (`virtio_extent::persist::FORMAT`) | `3` | Snapshot extent device state. |
+| Peer service (`peer.proto`, `cladefsd::peers`) | Single-version `Formats` | Peers verify exact equality of `cell_directory`, `cell_records`, `extent_frame`, and `bucket_layout`, refusing with `ENOTSUP` on mismatch. |
 
 ### Step-by-step host upgrade
 
+Upgrade all hosts and `cladefs-gc` together across a format or protocol change:
+
 1. **Cordon the host:** stop the scheduler from placing new VMs on it.
-2. **Evacuate or stop VMs:** move VMs to another host (via live migration or snapshot/restore
-   through the bucket) or stop them. Confirm `/metrics` reports `cladefsd_connections 0`.
+2. **Stop or evacuate VMs:** stop VMs (or migrate them when staying on the same build). Confirm
+   `/metrics` reports `cladefsd_connections 0`.
 3. **Stop `cladefsd` with `SIGTERM`:** the daemon executes its clean drain (`crates/cladefsd/src/drain.rs`)
    within `[daemon].drain_secs` (default 60 s):
    - health service reports `NOT_SERVING` (bounded to 1 s);
    - VM sockets, control API (`UNAVAILABLE`), remote exports (`Serve9p`/`ServeNfs`),
      and FUSE disk files stop accepting new work and flush/close;
    - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control
-     calls finish, and open fork versions close.
+     calls finish, and open fork versions close;
    - if this host holds any Peer WAL backup replicas for remote writers, it signals `DrainRequested`
      on every active `PeerWalStream` (so writers perform zero-pause `B1 -> B2` handoff), self-drains
      any orphaned replicas from crashed writers to object storage, and waits for its Peer WAL store
@@ -1595,21 +1515,10 @@ matching `insecure_disable_mtls` on all hosts):
    - Clean completion logs `"drained in ...: every store closed"` and exits `0`. Timeout logs what
      remained and exits `1`.
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`,
-   `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit
-   using your deployment system. Boot new VMs with a matching guest driver.
-5. **Start `cladefsd` and verify:** check health (`SERVING`) and `cladefsd_build_info{commit="..."} 1`
-   on `/metrics`. Re-issue `Grant` for every tenant (grants do not persist across restarts).
-6. **Uncordon the host** and migrate/schedule VMs back (`cladefsd_vm_build_info` confirms VMs are
-   running on the new Firecracker build).
-7. **Ratchet (cluster-wide, optional):** once **every** host and `cladefs-gc` runs the new build
-   and `CladefsdBuildsDiffer` is clear, run `cladefsctl ratchet <BUCKET_URL>` to ungate new storage
-   versions.
-
-### Rolling back
-
-- **Before ratcheting the bucket:** a rollback is the exact same drain procedure back to the
-  previous build. Because new builds continue writing the bucket's gated `storage` version until
-  ratcheted, the previous build reads everything cleanly.
-- **After ratcheting the bucket:** rolling back to a build whose `CURRENT_STORAGE` is below the
-  bucket's ratcheted `storage` version is refused at boot (`IncompatibleGate`). Only ratchet once
-  the rollout is verified across the fleet.
+   `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit across
+   all hosts. Boot new VMs with a matching guest driver.
+5. **Start `cladefsd` and verify:** check health (`SERVING`), `cladefsd_build_info{commit="..."} 1`
+   on `/metrics`, and `cladefsctl formats <BUCKET_URL>` if reusing an existing bucket. Re-issue
+   `Grant` for every tenant (grants do not persist across restarts).
+6. **Uncordon the host** and schedule VMs (`cladefsd_vm_build_info` confirms VMs are running on
+   the new Firecracker build).

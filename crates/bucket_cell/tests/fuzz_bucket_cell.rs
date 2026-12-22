@@ -7,7 +7,7 @@
 //! - `checkpoint`: keyless checkpoint decoding (`checkpoint::decode`) with CRC-repairing fixup
 //! - `small_objects`: all small bucket metadata decoders seeded with an object of each kind (`samples`)
 
-use bucket_cell::layout::{self, CellId, Location};
+use bucket_cell::layout::{self, Location};
 use bucket_cell::recovery::State;
 use bucket_cell::samples::{self, Object};
 use extent_device::ExtentId;

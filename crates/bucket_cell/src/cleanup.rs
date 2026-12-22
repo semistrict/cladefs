@@ -23,7 +23,7 @@
 
 use crate::bucket::{self, Bucket};
 use crate::collector::{CellDataKeep, Ended};
-use crate::layout::{self, CellId, Head, Keys as _};
+use crate::layout::{self, CellId, Head};
 use crate::recovery::{self, Checkpoints, Extents};
 use crate::{Error, Writer, rules};
 use rustc_hash::FxHashSet;

@@ -9,13 +9,13 @@
 //! version alone, and refuses every other, older or newer, by name. A family declares itself once:
 //!
 //! ```
-//! pub const FORMAT: formats::Format = formats::Format::new("cell directory", 21);
+//! pub const FORMAT: formats::Format = formats::Format::new("cell directory", 22);
 //! ```
 
 pub mod adversarial;
 
 /// The version of what cladefs stores as a whole: raised with any family's, and recorded in each
-/// bucket's metadata, so that a build tells a bucket a newer one wrote before it writes there.
+/// bucket's metadata, so that startup warns if a bucket holds objects from another storage version.
 pub const STORAGE: u32 = 13;
 
 /// Parse the ASCII decimal digits after an exact prefix. A sign is never part of a format.

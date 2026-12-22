@@ -89,7 +89,7 @@ impl Registry {
 /// the same since version 31, and a bucket has the ones its formatting wrote, whichever build that
 /// was. So a bucket formatted by an older build opens, for the cells made in it since (hotbed
 /// question 742).
-const READ: std::ops::RangeInclusive<u32> = 31..=layout::FORMAT.version;
+pub(crate) const READ: std::ops::RangeInclusive<u32> = 31..=layout::FORMAT.version;
 
 /// Decodes an identity or a registry, of a version of [`READ`], refusing trailing bytes.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]

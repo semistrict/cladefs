@@ -26,7 +26,7 @@
 
 use crate::bucket::{self, Bucket};
 use crate::keys::Ring;
-use crate::layout::{self, CellId, EpochState, Head, Joined, Keys as _, Kind, Record};
+use crate::layout::{self, CellId, EpochState, Head, Joined, Kind, Record};
 use crate::recovery::Footers;
 use crate::{Error, rules};
 use std::collections::BTreeSet;

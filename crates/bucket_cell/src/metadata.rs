@@ -88,11 +88,11 @@ impl Metadata {
 /// Why a bucket's metadata, or the bucket for want of any, is refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
-    #[error("{}: {0} bytes, more than {MAX_BYTES}", layout::METADATA)]
+    #[error("{object}: {0} bytes, more than {MAX_BYTES}", object = layout::METADATA)]
     TooLarge(usize),
-    #[error("{}: {0}", layout::METADATA)]
+    #[error("{object}: {0}", object = layout::METADATA)]
     Corrupt(String),
-    #[error("{}: {0}", layout::METADATA)]
+    #[error("{object}: {0}", object = layout::METADATA)]
     Format(#[from] formats::Refused),
     #[error(
         "the bucket holds objects, but neither {} nor {}: it is no bucket of cladefs's",
@@ -268,8 +268,9 @@ mod tests {
 
     #[test]
     fn what_means_nothing_is_refused() {
-        let json =
-            |format: &str, versions: &str| format!(r#"{{"format":{format},"storage_versions":{versions}}}"#);
+        let json = |format: &str, versions: &str| {
+            format!(r#"{{"format":{format},"storage_versions":{versions}}}"#)
+        };
         for bad in [
             String::new(),
             "not json".to_owned(),

@@ -21,10 +21,10 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   clouds.rs collector.rs collector/explain.rs direct.rs epochs.rs events.rs evidence.rs
   fault_proxy.rs faults.rs fetch.rs
   fetch/budget.rs fetch/chunks.rs fetch/parts.rs fetch/tails.rs fetch/validate.rs
-  fetch/tests/audit_tests.rs gates.rs gc_metrics.rs gcs/mod.rs
-  gcs/read.rs gcs/write.rs gcs_server.rs golden.rs head.rs heap.rs host.rs host_disk.rs
+  fetch/tests/audit_tests.rs gc_metrics.rs gcs/mod.rs
+  gcs/read.rs gcs/write.rs gcs_server.rs head.rs heap.rs host.rs host_disk.rs
   identity.rs key_records.rs keys.rs layout.rs
-  layout/keys.rs layout/v39.rs layout/v39_first.rs
+  layout/keys.rs
   lib.rs lifecycle.rs local.rs lru.rs object.rs
   object_bucket.rs
   object_bucket/errors.rs object_bucket/options.rs object_bucket/probe.rs
@@ -42,12 +42,8 @@ e2e //crates/bucket_cell:gc_explain_test bucket_cell/tests/gc_explain.rs cli_nev
   bin/cladefs-gc.rs
 e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/head/handover.rs one_decision_survives_each_prefix_of_publication
   head/handover.rs
-e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/golden.rs every_frozen_version_is_read
-  layout/v41.rs
-  layout/v42.rs
-  layout/v43.rs
-hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/golden.rs transfer_reserves_room_for_either_decision_with_unknown_fields
-  layout/transfer.rs
+hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/samples.rs a_hand_over_names_its_cells_and_another_writer
+  layout/transfer.rs samples.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/metadata.rs what_means_nothing_is_refused
   metadata.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/wal_loss.rs only_an_intact_declaration_for_this_volume_authorizes_loss
@@ -228,11 +224,8 @@ transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_
   lib.rs seccomp.rs syscalls.rs
 
 crate formats production
-hostile //crates/formats:formats_test formats/src/gates.rs malformed_and_hostile_gates_are_refused
-  adversarial.rs fingerprint.rs gates.rs golden.rs lib.rs
-
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
-  lib.rs
+hostile //crates/formats:formats_test formats/src/lib.rs every_other_version_is_refused_by_name
+  adversarial.rs lib.rs
 
 crate fused_guest harness
 hostile //crates/fused_guest:fused_guest_test fused_guest/src/lib.rs refuses_malformed_objects_without_panicking
@@ -294,16 +287,14 @@ crate local_cell production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   cached.rs cell.rs cell/commit.rs cell/ephemeral.rs cell/flush.rs cell/framer.rs
   cell/handoff.rs cell/opening.rs cell/punch.rs cell/write.rs deferral.rs dir.rs durability.rs extents.rs footprint.rs
-  framed.rs frames.rs framing.rs golden.rs held.rs host.rs kept.rs layout.rs lib.rs
-  making.rs mem.rs metered.rs on_disk.rs pages.rs pool.rs posix_wal/format.rs
-  posix_wal/mod.rs raw.rs relocations.rs seals.rs segments.rs shared.rs
+  framed.rs frames.rs framing.rs held.rs host.rs kept.rs layout.rs lib.rs
+  making.rs mem.rs metered.rs on_disk.rs pages.rs pool.rs
+  raw.rs relocations.rs seals.rs segments.rs shared.rs
   state.rs sync.rs takings.rs timings.rs untrusted.rs upload.rs upload/encrypted.rs upload/gather.rs
   upload/open.rs upload/runtime.rs upload/shuttle_tests.rs upload/version.rs upload/wal_attach.rs
-  uploads.rs wal.rs wal_volume.rs written.rs
+  uploads.rs wal.rs written.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_writer_crash_recovers_acked_tail_from_backup_peer
   peer_wal/mod.rs peer_wal/recovery.rs peer_wal/replicator.rs
-hostile //crates/local_cell:local_cell_test local_cell/src/making_record.rs what_no_making_planned_is_refused
-  making_record.rs
 
 crate machine_net production
 fuzz //crates/machine_net:machine_net_test machine_net/src/fuzz.rs harness_survives_mutated_and_random_inputs
@@ -355,5 +346,5 @@ hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/w2c.rs frame
   block.rs dax.rs dax/dirty.rs lib.rs shm.rs vsock.rs w2c.rs w2c_lib.rs wasi.rs
 
 crate virtio_extent production
-hostile //crates/virtio_extent:virtio_extent_test virtio_extent/src/persist.rs versions_outside_the_range_and_malformed_bytes_are_refused
+hostile //crates/virtio_extent:virtio_extent_test virtio_extent/src/persist.rs other_versions_and_malformed_bytes_are_refused
   config.rs device.rs kvm.rs lib.rs notices.rs persist.rs proptests.rs sync.rs vcpu.rs window.rs

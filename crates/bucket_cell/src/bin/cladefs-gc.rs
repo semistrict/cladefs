@@ -125,7 +125,6 @@ use bucket_cell::layout;
 use bucket_cell::layout::CellId;
 use bucket_cell::layout::Head;
 #[allow(unused_imports)]
-use bucket_cell::layout::Keys as _;
 use bucket_cell::object_bucket::{ObjectBucket, Request, probe};
 use bucket_cell::passed::{self, Sum, Usage};
 use bucket_cell::sweep::{self, Limits, Outcome, Ran, Requests, Stop, Stopped, Sweep, Swept};
@@ -586,7 +585,7 @@ async fn collect(
         if let Some(stopped) = &swept.stopped {
             eprintln!("cladefs-gc: the sweep stopped: {stopped}");
         }
-        let mut aggregate = shared_report.map(|shared| shared.take()).unwrap_or_default();
+        let aggregate = shared_report.map(|shared| shared.take()).unwrap_or_default();
         if let Some(file) = &run.metrics {
             let written =
                 metrics(sweeps, &swept, &passes, &aggregate, peak_resident(), SystemTime::now());

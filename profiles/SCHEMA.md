@@ -49,7 +49,7 @@ The machine-readable schema lives in [`schema.json`](schema.json) and is enforce
 
 ## Evolution & Full-Rewrite Rule (Mandatory for All Agents)
 
-This schema is **living**, not frozen (unlike `formats/`): it is expected to evolve as cladefs adds
+This schema is **living**: it is expected to evolve as cladefs adds
 new kinds of profiling (hardware PMU counters, flamegraph trees, multi-node cluster timelines,
 memory-growth curves, lock-contention profiles, kernel ftrace/bpftrace histograms, etc.).
 
@@ -63,7 +63,7 @@ Whenever a new profiling need does not fit cleanly into the current schema:
 2. **Rewrite ALL existing records in `profiles/runs/*.json` in the same commit** to conform to the
    new `schema_version`:
    - Never leave older `schema_version` records behind.
-   - Never keep multi-version legacy compatibility branches in `scripts/profiles.py validate`.
+   - Never keep multi-version branches in `scripts/profiles.py validate`.
    - Preserve every historical measurement losslessly (fill new optional fields as omitted/`null` or
      derive new required fields deterministically).
 3. **Validate before committing**:

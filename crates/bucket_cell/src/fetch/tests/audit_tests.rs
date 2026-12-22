@@ -9,8 +9,7 @@ fn cancelling_the_last_reader_releases_a_cold_tail_slot() {
     let data = noise(PART);
     let bucket = bucket(&data);
     let fetcher = Fetcher::new(bucket.clone(), limits(1), memory(), None);
-    let abandoned =
-        "tenants/0000000000001/cells/0000000000001/segments/0000000000002.0000000000000";
+    let abandoned = "tenants/0000000000001/cells/0000000000001/e/0000000000000/seg/0000000000002";
     // Poll through admission, then drop the only caller during its GET.
     assert!(fetcher.stored_part(abandoned, 0).now_or_never().is_none());
     assert_eq!(bucket.waiting(), 1);

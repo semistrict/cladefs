@@ -9,7 +9,7 @@
 //! and the part holding one block ([`Fetcher::lookup`](crate::fetch::Fetcher::lookup)).
 
 use crate::Error;
-use crate::layout::{self, Keys as _, Location};
+use crate::layout::{self, Location};
 #[cfg(feature = "full")]
 use crate::recovery::Lengths;
 use crate::recovery::State;
@@ -22,7 +22,7 @@ use extent_frame::table::{self, Entry, TableFooter};
 pub use extent_frame::table::TABLE_BLOCK;
 
 /// The checkpoint of `state`.
-#[cfg(all(feature = "full", any(test, feature = "testing")))]
+#[cfg(feature = "full")]
 pub fn encode(state: &State, encrypting: impl layout::KeyArg) -> Vec<u8> {
     encode_kept(state, encrypting.as_key()).0
 }
@@ -219,7 +219,6 @@ mod tests {
     use super::*;
     use crate::bucket::{Bucket, ByteRange, Meta, Object, PutMode, Version};
     #[allow(unused_imports)]
-    use crate::layout::Keys as _;
     use crate::layout::test_cell;
     use crate::testing::{Direct, SimBucket};
     use std::future::Future;

@@ -41,7 +41,7 @@ use crate::bucket::{self, Bucket, Created};
 use crate::fetch::{Budget, Limits, Priority};
 use crate::head::{self, Held};
 use crate::keys::Ring;
-use crate::layout::{self, CellId, Chain, Footer, Keys as _, Location};
+use crate::layout::{self, CellId, Chain, Footer, Location};
 use crate::recovery::{self, Recovered, State};
 use crate::states;
 use crate::wal::TakenCell;

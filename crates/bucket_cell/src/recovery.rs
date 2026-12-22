@@ -25,7 +25,7 @@
 
 use crate::bucket::{self, Bucket, BucketFuture, ByteRange, Meta};
 use crate::keys::Ring;
-use crate::layout::{self, CellId, Contents, Footer, Head, Keys as _, Location, Origin};
+use crate::layout::{self, CellId, Contents, Footer, Head, Location, Origin};
 use crate::{Error, head, object};
 use extent_device::ExtentId;
 use extent_frame::spent::Spent;

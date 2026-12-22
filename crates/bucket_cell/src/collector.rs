@@ -933,7 +933,6 @@ async fn survey(
         head.epoch = Head::FINAL;
         head.token = u64::MAX;
         head.versions.clear();
-        head.wal = None;
         head.wal_peer = None;
     }
     let mut live = Live::default();
@@ -1184,14 +1183,10 @@ impl Collector {
         lease_format: Option<u32>,
         pass: &Pass,
         doomed: &[&Meta],
-        retired_ephemeral: &[(&str, String)],
         removal: Option<&Removal<'_>>,
     ) {
         let Some(observer) = &self.observer else { return };
         let mut deleted_keys: BTreeSet<&str> = doomed.iter().map(|m| m.key.as_str()).collect();
-        for &(ref_key, _) in retired_ephemeral {
-            deleted_keys.insert(ref_key);
-        }
         if let Some(rem) = removal {
             if let Some(head) = rem.head {
                 deleted_keys.insert(head.key.as_str());
@@ -1210,11 +1205,6 @@ impl Collector {
                 .collect()
         };
         let mut deleted: Vec<ObjectSample> = doomed.iter().copied().map(object_sample).collect();
-        for &(ref_key, _) in retired_ephemeral {
-            if let Some(meta) = pass.objects.get(ref_key) {
-                deleted.push(object_sample(meta));
-            }
-        }
         if let Some(rem) = removal
             && let Some(head) = rem.head
         {

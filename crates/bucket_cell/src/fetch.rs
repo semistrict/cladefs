@@ -1844,7 +1844,6 @@ impl Drop for Reading<'_> {
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
-    use crate::layout::Keys as _;
     mod audit_tests;
 
     use super::*;
@@ -1870,7 +1869,7 @@ mod tests {
     }
 
     const KEY: &str = "tenants/0000000000001/cells/0000000000001/\
-                       segments/0000000000001.0000000000000";
+                       e/0000000000000/seg/0000000000001";
 
     /// Bytes that don't, from a xorshift generator: their objects' parts are stored raw, each at
     /// its offset in the data.

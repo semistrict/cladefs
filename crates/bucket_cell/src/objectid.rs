@@ -81,7 +81,7 @@ mod alloc {
             Self { format: layout::FORMAT.version, taker }
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
             let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
             layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
@@ -219,7 +219,7 @@ mod alloc {
 
 #[cfg(feature = "full")]
 pub use alloc::Allocator;
-#[cfg(all(test, feature = "full"))]
+#[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub(crate) use alloc::BlockTaker;
 
 #[cfg(all(test, feature = "full"))]
