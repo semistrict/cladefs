@@ -91,7 +91,7 @@ pub struct ClusterConfig {
     pub defer_warm: bool,
     /// `[bucket].inline_cleanup`: writer inline dead-data deletion vs collector-only cleanup.
     pub inline_cleanup: bool,
-    /// `[bucket].ratchet`: `Latest` vs `Manual`.
+    /// `[bucket].ratchet`: `Manual` vs `Latest`.
     pub ratchet_policy: RatchetPolicy,
     /// The storage version an older build left the bucket at (`coverage_guards`'s
     /// `INITIAL_STORAGE_VERSIONS`); `None` of a fresh bucket. One this build doesn't write, under
@@ -128,7 +128,7 @@ impl ClusterConfig {
             compress_segments: true,
             defer_warm: false,
             inline_cleanup: true,
-            ratchet_policy: RatchetPolicy::Latest,
+            ratchet_policy: RatchetPolicy::Manual,
             initial_storage: None,
             buggify: true,
             initial_bucket_faults: BucketFaultLevel::Healthy,

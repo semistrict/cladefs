@@ -203,7 +203,7 @@ impl GateWorld {
     }
 }
 
-/// `[bucket] ratchet = "latest"`, the default: hosts boot on a bucket an older build left, under
+/// `[bucket] ratchet = "latest"`: hosts boot on a bucket an older build left, under
 /// faults and beside an operator's own ratchet of it, and raise it to this build's storage version,
 /// saying still that it may hold the older one's objects.
 #[madsim::test]
@@ -229,10 +229,10 @@ async fn hosts_raise_an_older_builds_bucket_to_their_storage_version() {
     assert_eq!(metadata.storage_versions, BTreeSet::from([OLDER, CURRENT_STORAGE]));
 }
 
-/// `[bucket] ratchet = "manual"`: hosts refuse to boot on a bucket at a storage version they don't
+/// `[bucket] ratchet = "manual"`, the default: hosts refuse to boot on a bucket at a storage version they don't
 /// write, leaving it as it was, and boot with no restart of theirs once an operator ratchets it.
 #[madsim::test]
-async fn hosts_told_not_to_ratchet_boot_once_an_operator_did() {
+async fn hosts_leaving_the_ratchet_to_an_operator_boot_once_they_did() {
     let left = metadata_at(OLDER);
     let setup = GateSetup {
         metadata: Some(left.clone()),

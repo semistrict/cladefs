@@ -778,7 +778,7 @@ impl Kept {
         extra_rw_disks: 0,
         alternating_zones: false,
         nvme_part_cache: false,
-        ratchet: RatchetPolicy::Latest,
+        ratchet: RatchetPolicy::Manual,
     };
 
     pub const fn peer_wal(count: u8) -> Self {

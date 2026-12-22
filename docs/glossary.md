@@ -260,7 +260,7 @@ The one number for every stored format of a build (`formats::gates`, doc-28), ra
 _Avoid_: format version for it (a family's own, a **Format**'s)
 
 **Ratchet**:
-The storage version a bucket's hosts write (`storage` in its `metadata.json`), which only rises; and, on a host, its copy, which every writer asks (`formats::Ratchet`). A host raises its home bucket's to its build's current as it boots (`[bucket] ratchet = "latest"`, the default); under `"manual"` the operator alone does, with `cladefsctl ratchet`, once every host runs a build that reads it.
+The storage version a bucket's hosts write (`storage` in its `metadata.json`), which only rises; and, on a host, its copy, which every writer asks (`formats::Ratchet`). The operator raises it with `cladefsctl ratchet`, once every host runs a build that reads it (`[bucket] ratchet = "manual"`, the default); under `"latest"` a host raises its home bucket's to its build's current as it boots.
 _Avoid_: gate, format gate (the text object `formats`, retired)
 
 **Bucket metadata** (`metadata.json`):

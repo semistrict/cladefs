@@ -38,11 +38,11 @@ upload_memory = "512MiB"
 # zstd_level = 1
 # Optional bucket Tokio worker thread count (1..=64; default scales with CPU count).
 # threads = 8
-# Storage-version ratchet, who raises the home bucket to the version a new build writes: "latest"
-# (default; each boot does, and hosts on older builds then can't read what is written, so upgrade
-# all of a bucket's hosts at once) or "manual" (`cladefsctl ratchet` alone, once every host runs the
-# new build; until then any host can go back to the build before).
-# ratchet = "latest"
+# Storage-version ratchet, who raises the home bucket to the version a new build writes: "manual"
+# (default; `cladefsctl ratchet` alone, once every host runs the new build; until then any host can
+# go back to the build before) or "latest" (each boot does, and hosts on older builds then can't
+# read what is written, so upgrade all of a bucket's hosts at once).
+# ratchet = "manual"
 # Delete each cell writer's own dead data objects (segments, own extents, checkpoints, superseded
 # states) inline during checkpoint rounds and clear predecessor leftovers after a take (default
 # true; collector sweeps still run every 6 hours as a backstop). Set false to defer all deletion

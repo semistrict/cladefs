@@ -169,7 +169,7 @@ impl SeedProfile {
                 cfg.defer_warm = rng.chance(1, 3);
                 cfg.inline_cleanup = rng.chance(2, 3);
                 cfg.ratchet_policy =
-                    if rng.chance(1, 4) { RatchetPolicy::Manual } else { RatchetPolicy::Latest };
+                    if rng.chance(1, 4) { RatchetPolicy::Latest } else { RatchetPolicy::Manual };
                 cfg.initial_storage = if rng.chance(1, 4) {
                     let started = usize::from(rng.next_u8()) % INITIAL_STORAGE_VERSIONS.len();
                     Some(INITIAL_STORAGE_VERSIONS[started])

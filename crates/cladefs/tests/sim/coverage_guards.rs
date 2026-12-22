@@ -187,12 +187,12 @@ pub const fn classify_gcs_layout(layout: GcsLayout) -> BucketBackend {
 }
 
 /// Compile-time exhaustive audit of `cladefs_core::config::RatchetPolicy`.
-pub const RATCHET_POLICIES: &[RatchetPolicy] = &[RatchetPolicy::Latest, RatchetPolicy::Manual];
+pub const RATCHET_POLICIES: &[RatchetPolicy] = &[RatchetPolicy::Manual, RatchetPolicy::Latest];
 
 pub const fn classify_ratchet_policy(policy: RatchetPolicy) -> u8 {
     match policy {
-        RatchetPolicy::Latest => 0,
-        RatchetPolicy::Manual => 1,
+        RatchetPolicy::Manual => 0,
+        RatchetPolicy::Latest => 1,
     }
 }
 

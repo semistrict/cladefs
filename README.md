@@ -150,8 +150,8 @@ at several layers ([docs/testing.md](docs/testing.md)):
 - **macOS hosts:** libmachine runs arm64 Linux guests on Apple Silicon with Hypervisor.framework.
 - **Compatibility:** every build reads every frozen version of each storage format
   (`oldest..=current`; the oldest are those of 2026-12-22) and refuses any other by name. It writes
-  the storage version its bucket is at, which a build raises at boot, or
-  `cladefsctl ratchet` alone under `[bucket] ratchet = "manual"`. A bucket that may hold objects of
+  the storage version its bucket is at, which `cladefsctl ratchet` raises, or each
+  boot under `[bucket] ratchet = "latest"`. A bucket that may hold objects of
   a version this build doesn't read opens with a warning (new cells work; old cells fail to read).
   Upgrade the VM process and daemon together for their exact-version wire protocol
   ([upgrade guide](docs/operating.md#upgrading-and-rolling-back-a-host)).

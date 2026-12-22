@@ -99,9 +99,9 @@ day's was dropped, once (hotbed question 742): each family's `oldest` is its ver
   preserved and converted on read (e.g., `From<V45> for V46`). Nothing is rewritten in place to
   convert it.
 - **New versions wait for the ratchet, and writing has a floor (the user, 2026-12-17; board 18791).**
-  `format-bucket` starts a bucket at this build's `CURRENT_STORAGE`; `[bucket] ratchet = "latest"`
-  (the default) raises the home bucket to it at each boot, and `"manual"` leaves that to
-  `cladefsctl ratchet`. A build reads `OLDEST_STORAGE..=CURRENT_STORAGE` and writes
+  `format-bucket` starts a bucket at this build's `CURRENT_STORAGE`; `[bucket] ratchet = "manual"`
+  (the default) leaves raising a bucket to `cladefsctl ratchet`, and `"latest"` raises the home
+  bucket at each boot. A build reads `OLDEST_STORAGE..=CURRENT_STORAGE` and writes
   `CURRENT_STORAGE` and the one before it (`formats::gates::OLDEST_WRITABLE_STORAGE`), which keeps
   rolling upgrades and one-step rollbacks safe while mixed old and new hosts run side by side. It
   refuses, hard and by name, to write to a bucket below that floor (`GateError::BelowWriteFloor`,
@@ -113,8 +113,9 @@ day's was dropped, once (hotbed question 742): each family's `oldest` is its ver
   ratcheted. Upgrading across several storage versions goes through the last build that writes
   each, or ratchets first.
 - **A bucket holding versions this build doesn't read opens with a warning (the user,
-  2026-12-22).** If `storage_versions` lists any, the daemon logs a warning and starts: new cells
-  work, and an old cell is refused by name (`formats::Refused`) when something reads it.
+  2026-12-22).** If `storage_versions` lists any, the daemon logs a warning and starts, once the
+  bucket is ratcheted to a version it writes: new cells work, and an old cell is refused by name
+  (`formats::Refused`) when something reads it.
 - **The corpus is append-only.** An approved new version adds its cases (`CLADEFS_FORMATS_WRITE=1`
   on the family's corpus test writes the missing ones) and never edits, deletes or moves an old
   case, nor raises `oldest`. `scripts/format-freeze.py` refuses corpus edits, deletions, and raised

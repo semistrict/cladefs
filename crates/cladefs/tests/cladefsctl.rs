@@ -255,9 +255,9 @@ fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
     std::fs::read_to_string(log).unwrap()
 }
 
-/// A bucket an older build wrote to opens with a warning: the daemon boots and appends this
-/// build's storage version to `metadata.json`, new cells work end-to-end, opening an older-format
-/// cell fails with `ENOTSUP` naming its format, and the collector leaves old objects untouched.
+/// A bucket an older build wrote to opens with a warning, once an operator ratcheted it: new cells
+/// work end-to-end, opening an older-format cell fails with `ENOTSUP` naming its format, and the
+/// collector leaves old objects untouched.
 #[test]
 fn older_build_bucket_boots_serves_new_cells_and_refuses_old_cell() {
     use bucket_cell::identity::{Details, Entry, Identity, ROOT, Registry};
@@ -306,7 +306,12 @@ fn older_build_bucket_boots_serves_new_cells_and_refuses_old_cell() {
     std::fs::create_dir_all(old_seg_path.parent().unwrap()).unwrap();
     std::fs::write(&old_seg_path, b"old-segment-bytes").unwrap();
 
-    // 2. Boot a real daemon against the older bucket.
+    // 2. Ratchet it, and boot a real daemon against it.
+    let operator = Cladefsctl { daemon: None, env: Vec::new() };
+    assert_eq!(
+        operator.run(&[Path::new("ratchet"), Path::new(&url)]).unwrap(),
+        format!("storage_from {old_storage}\nstorage {CURRENT_STORAGE}\n")
+    );
     let ctl = Cladefsctl::through_daemon(dir.path(), &[("CLADEFSD_BUCKET", url.as_str())]);
     let vms = dir.path().join("vms.sock");
 
@@ -375,8 +380,8 @@ fn older_build_bucket_boots_serves_new_cells_and_refuses_old_cell() {
     assert!(old_head_path.exists(), "collector must not delete old cell head");
     assert!(old_seg_path.exists(), "collector must not delete old cell segment");
 
-    // 6. The daemon raised the bucket to this build's storage version, and `metadata.json` still
-    //    says that it may hold objects of the old one's. So does `cladefsctl formats`.
+    // 6. The bucket is at this build's storage version, and `metadata.json` still says that it may
+    //    hold objects of the old one's. So does `cladefsctl formats`.
     let raw_meta = std::fs::read(root.join(layout::METADATA)).unwrap();
     let meta = Metadata::decode(&raw_meta).unwrap();
     assert_eq!(meta.storage, CURRENT_STORAGE);
@@ -390,11 +395,11 @@ fn older_build_bucket_boots_serves_new_cells_and_refuses_old_cell() {
     );
 }
 
-/// `[bucket] ratchet = "manual"`: a daemon refuses to boot on a bucket an older build left, naming
-/// what an operator is to run, and boots once they did; `cladefsctl ratchet` never lowers a bucket,
-/// nor raises it past this build's own storage version.
+/// `[bucket] ratchet = "manual"`, the default: a daemon refuses to boot on a bucket an older build
+/// left, naming what an operator is to run; `cladefsctl ratchet` never lowers a bucket, nor raises
+/// it past this build's own storage version.
 #[test]
-fn a_daemon_told_not_to_ratchet_leaves_it_to_an_operator() {
+fn a_daemon_leaves_the_ratchet_to_an_operator() {
     use bucket_cell::metadata::Metadata;
     use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE};
 
@@ -405,7 +410,6 @@ fn a_daemon_told_not_to_ratchet_leaves_it_to_an_operator() {
     let url = format!("file://{}/", root.display());
     let (mut config, _) = build_daemon_config(dir.path(), &disk, &[]);
     config.bucket.url = Some(url.clone());
-    config.bucket.ratchet = cladefs_core::config::RatchetPolicy::Manual;
     let config = common::write_config(&dir.path().join("cladefs.toml"), &config);
     let master = "ab".repeat(32);
     let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.clone())] };

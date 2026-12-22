@@ -158,9 +158,9 @@ How it is used:
 
 - **At format time**, `cladefsctl format-bucket`, or the first host of an empty bucket, writes it
   with this build's `CURRENT_STORAGE`.
-- **At boot**, `cladefsd` settles its home bucket's by `[bucket] ratchet`. `"latest"`, the default,
-  raises the bucket to the build's current. `"manual"` leaves it where it is, and refuses to boot
-  below the write floor (`BelowWriteFloor`). Either refuses a bucket past the build's current
+- **At boot**, `cladefsd` settles its home bucket's by `[bucket] ratchet`. `"manual"`, the default,
+  leaves it where it is, and refuses to boot below the write floor (`BelowWriteFloor`). `"latest"`
+  raises the bucket to the build's current. Either refuses a bucket past the build's current
   (`AheadOfBuild`). Versions in `storage_versions` the build doesn't read are only warned of.
 - **While running**, each host rereads the metadata of every bucket it has open, by `If-None-Match`,
   so that a ratchet takes effect with no restart.
@@ -191,7 +191,7 @@ across a format version bump is two-phase:
 2. Once the fleet is upgraded and rollback is no longer needed, run `cladefsctl ratchet` to ungate
    `CURRENT_STORAGE`. After ratcheting, older builds refuse the bucket on boot.
 
-That needs `[bucket] ratchet = "manual"` on every host. Under `"latest"`, the default, the first host
+That needs `[bucket] ratchet = "manual"`, the default, on every host. Under `"latest"` the first host
 upgraded raises the home bucket, and hosts of the older build then read nothing written at the new
 version: right where every host is upgraded at once.
 

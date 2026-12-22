@@ -1474,21 +1474,23 @@ cladefsctl ratchet s3://ROOT             # raise it to this build's current (or 
 ```
 
 - **Who raises it** is `[bucket] ratchet` in `cladefs.toml`:
-  - `"latest"` (the default): each `cladefsd` raises its **home** bucket to its build's current as it
-    boots, and says so in its log. Hosts of an older build then can't read what is written, so
-    upgrade all of a bucket's hosts at once.
-  - `"manual"`: only `cladefsctl ratchet` does. A new build goes on writing the version the bucket
-    is at, so old and new hosts run side by side, and a host can go back to the build before, until
-    the operator ratchets. For a rolling upgrade, set this on every host first.
+  - `"manual"` (the default): only `cladefsctl ratchet` does. A new build goes on writing the
+    version the bucket is at, so old and new hosts run side by side, and a host can go back to the
+    build before, until the operator ratchets.
+  - `"latest"`: each `cladefsd` raises its **home** bucket to its build's current as it boots, and
+    says so in its log. Hosts of an older build then can't read what is written, so upgrade all of a
+    bucket's hosts at once.
 - **Other buckets** (a bucket copied to or read from by its URL) are never raised by a boot: run
   `cladefsctl ratchet URL` for each.
 - **It only rises.** Running hosts follow a ratchet within seconds, with no restart.
 - **Refused:** writing to a bucket below what the build writes, by `cladefsd`, `cladefs-gc` or
   `cladefsctl` alike, until it is ratcheted; and any use of one past the build's current.
   Read-only commands (`cladefs-gc --dry-run`, `cladefsctl formats`) work below it.
-- **An old bucket starts with a warning.** If `storage_versions` lists a version this build doesn't
-  read, the daemon logs a warning and starts. New cells work; an old cell is refused by name when it
-  is read, and `cladefs-gc` leaves it alone.
+- **An old bucket starts with a warning, once ratcheted.** A daemon refuses to boot on a bucket
+  still at a version it doesn't write: run `cladefsctl ratchet` once, with every host of an older
+  build stopped (or boot with `ratchet = "latest"`). From then on, if `storage_versions` lists a
+  version this build doesn't read, the daemon logs a warning and starts. New cells work; an old cell
+  is refused by name when it is read, and `cladefs-gc` leaves it alone.
 
 **Formats of this build (storage version 13):**
 
@@ -1523,8 +1525,8 @@ mTLS CA or matching `insecure_disable_mtls` on all hosts):
 
 ### Step-by-step host upgrade
 
-Host by host if every host has `[bucket] ratchet = "manual"`; under `"latest"`, or to a build whose
-notes say so, all hosts and `cladefs-gc` together.
+Host by host if every host has `[bucket] ratchet = "manual"`, the default; under `"latest"`, or to a
+build whose notes say so, all hosts and `cladefs-gc` together.
 
 1. **Cordon the host:** stop the scheduler from placing new VMs on it.
 2. **Evacuate or stop VMs:** move VMs to another host (via live migration or snapshot/restore
