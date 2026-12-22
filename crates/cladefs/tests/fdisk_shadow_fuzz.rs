@@ -3451,6 +3451,42 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
         .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
         .expect("Part 4 final commit_full failed");
     session3.detach_and_verify(&daemon, disk_cell3);
+
+    // --- Part 5: Idle tight commit budget refuses oversized collapse with ENOMEM ---
+    // Enforce that `collapse_discarded_nodes` cannot bypass the daemon's `DiskCommitMemory`
+    // limit when idle (`active_bytes == 0`), safely undoes its UFFD-WP write freeze, and leaves
+    // all surviving guest data intact and writable.
+    daemon.inner.set_disk_commit_limit_for_test(1 << 20);
+    let disk_cell4 = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
+    let sess4_dir = root.path().join("sess-collapse-over-cap");
+    std::fs::create_dir_all(&sess4_dir).unwrap();
+    let session4 = AttachedSession::attach_with_budget(
+        &daemon,
+        disk_cell4,
+        16 << 20,
+        Budget { memory: 1024, windows: 2 },
+        &sess4_dir,
+        None,
+    );
+    let shadow4 = ShadowDisk::new(INITIAL_DISK_SIZE);
+    let pmem_base4 = session4.peer.pmem_base();
+    // Write 2 MiB of surviving dirty data (> 1 MiB commit cap) plus a distinct marker at 4 MiB.
+    shadow4.write_live(pmem_base4, 0, &vec![0xBBu8; 2 << 20]);
+    shadow4.write_live(pmem_base4, 4 << 20, &vec![0xCCu8; ps_usize]);
+    let over_cap_err = session4
+        .stream
+        .lock()
+        .unwrap()
+        .discard(4 << 20, ps)
+        .expect_err("over-cap discard collapse must fail with ENOMEM");
+    assert_eq!(over_cap_err, Errno::ENOMEM);
+    // UFFD-WP freeze must be cleanly undone (writes succeed without wedging) and all surviving
+    // bytes — including the refused discard target — must remain intact.
+    shadow4.read_and_verify_live(pmem_base4, 0, 2 << 20, "collapse-over-cap-surviving-data");
+    shadow4.read_and_verify_live(pmem_base4, 4 << 20, ps, "collapse-over-cap-target-intact");
+    shadow4.write_live(pmem_base4, 0, &vec![0x77u8; ps_usize]);
+    shadow4.read_and_verify_live(pmem_base4, 0, ps, "collapse-over-cap-unprotected-writable");
+    session4.detach_and_verify(&daemon, disk_cell4);
     drop(daemon);
 
     // Cold-restore check verifying Part 1 (`commit_full`), Part 2 (`> 4 MiB commit_dirty`), and

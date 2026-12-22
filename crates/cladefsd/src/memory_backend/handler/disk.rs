@@ -1672,7 +1672,11 @@ impl Vm {
                 // back into `Entry::Lazy` (reinstalling any surviving dirty pages via `uffd.copy`)
                 // without flushing `disk.blocks` or adding VMAs.
                 self.regions[index].layout.undo(steps);
-                self.collapse_discarded_nodes(index, &affected_nodes, at..end, node_bytes, size)?;
+                if let Err(errno) =
+                    self.collapse_discarded_nodes(index, &affected_nodes, at..end, node_bytes, size)?
+                {
+                    return Ok(Err(errno));
+                }
                 collapsed = true;
             } else {
                 drop(steps);
@@ -1710,7 +1714,7 @@ impl Vm {
         discard: Range<u64>,
         node_bytes: u64,
         disk_size: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<Result<(), Errno>, Error> {
         let ps = page_size();
         let base = self.regions[index].described.base_host_virt_addr;
         let blocks = self.regions[index].disk().expect("disk checked by caller").blocks.clone();
@@ -1778,24 +1782,40 @@ impl Vm {
         // clobbering another disk's active background `self.reclaim.wp`.
         self.ensure_committer()?;
         debug_assert!(self.reclaim.collapse_wp.is_none());
+        let collapse_cap = self.tenant.daemon().memory.disk_commits.limit();
         self.reclaim.collapse_wp =
             Some(ReclaimWpState { base, protect_ranges, deferred_wp: Vec::new() });
-        let snapshot_result: Result<_, Error> = (|| {
+
+        struct DirtyNode {
+            node: u64,
+            start: u64,
+            end: u64,
+            surviving_zeros: Vec<Range<u64>>,
+        }
+        enum CollapseSnapshot {
+            OverBudget {
+                needed: u64,
+                cap: u64,
+            },
+            Ready {
+                clean_nodes: Vec<(u64, u64, u64)>,
+                dirty_nodes: Vec<DirtyNode>,
+                dirty_snapshot: Option<(Vec<(u64, usize)>, CommitBuf)>,
+                lazy_entries: Vec<Entry>,
+                lazy_ranges: Vec<Range<u64>>,
+            },
+        }
+
+        let snapshot_result: Result<CollapseSnapshot, Error> = (|| {
             let pagemap =
                 self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
             let mut effective_discards = self.effective_pending_discards(index).to_vec();
             add_range(&mut effective_discards, discard.clone());
 
-            struct DirtyNode {
-                node: u64,
-                start: u64,
-                end: u64,
-                surviving_zeros: Vec<Range<u64>>,
-            }
-
             let mut clean_nodes: Vec<(u64, u64, u64)> = Vec::new();
             let mut dirty_nodes: Vec<DirtyNode> = Vec::new();
             let mut all_dirty_runs: Vec<Range<u64>> = Vec::new();
+            let mut total_dirty_bytes: u64 = 0;
             let mut lazy_entries: Vec<Entry> = Vec::new();
             let mut lazy_ranges: Vec<Range<u64>> = Vec::new();
 
@@ -1865,26 +1885,38 @@ impl Vm {
                 // Keep surviving dirty runs unmerged across node boundaries so each snapshot slice
                 // stays within its owning node when reinstalling one node at a time after `send_map`.
                 let mut node_dirty_runs: Vec<Range<u64>> = Vec::new();
+                let mut node_dirty_bytes: u64 = 0;
                 for page in surviving_dirty {
+                    node_dirty_bytes = node_dirty_bytes.saturating_add(ps);
                     match node_dirty_runs.last_mut() {
                         Some(last) if last.end == page => last.end = page + ps,
                         _ => node_dirty_runs.push(page..page + ps),
                     }
                 }
+                total_dirty_bytes = total_dirty_bytes.saturating_add(node_dirty_bytes);
+                if total_dirty_bytes > collapse_cap {
+                    // Refuse before allocating or remapping: `try_reserve_active` admits any
+                    // first reservation when `active_bytes == 0`, so enforcing `collapse_cap`
+                    // here prevents an idle collapse over a large mapping from bypassing the
+                    // daemon memory limit.
+                    return Ok(CollapseSnapshot::OverBudget {
+                        needed: total_dirty_bytes,
+                        cap: collapse_cap,
+                    });
+                }
                 all_dirty_runs.extend(node_dirty_runs);
                 dirty_nodes.push(DirtyNode { node, start, end, surviving_zeros });
             }
-            // Snapshot all surviving dirty pages in one budgeted `CommitBuf` off the UFFD-serving
-            // thread. Zero-only nodes retain only compact `surviving_zeros` ranges (0 byte buffers)
-            // and are materialized one node at a time into a single reusable `node_buf` below.
+            // Snapshot all surviving dirty pages in one budgeted `CommitBuf` (bounded by
+            // `<= collapse_cap`) off the UFFD-serving thread. Zero-only nodes retain only compact
+            // `surviving_zeros` ranges (0 byte buffers) and are materialized one node at a time
+            // into a single reusable `node_buf` below.
             let dirty_snapshot = if all_dirty_runs.is_empty() {
                 None
             } else {
-                let total_dirty_bytes: usize = all_dirty_runs
-                    .iter()
-                    .map(|r| (r.end - r.start) as usize)
-                    .fold(0usize, usize::saturating_add);
-                let reservation = self.wait_for_global_commit_budget(total_dirty_bytes)?;
+                let total_len = usize::try_from(total_dirty_bytes)
+                    .map_err(|_| Error::internal("collapse dirty snapshot overflows usize"))?;
+                let reservation = self.wait_for_global_commit_budget(total_len)?;
                 let buf = self
                     .committer
                     .as_ref()
@@ -1904,17 +1936,55 @@ impl Vm {
                 };
                 Some((slices, snap_buf))
             };
-            Ok((clean_nodes, dirty_nodes, dirty_snapshot, lazy_entries, lazy_ranges))
+            Ok(CollapseSnapshot::Ready {
+                clean_nodes,
+                dirty_nodes,
+                dirty_snapshot,
+                lazy_entries,
+                lazy_ranges,
+            })
         })();
         let wp = self.reclaim.collapse_wp.take().expect("collapse wp set above");
-        let (clean_nodes, dirty_nodes, dirty_snapshot, lazy_entries, lazy_ranges) =
-            snapshot_result?;
+        let snapshot = match snapshot_result {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                let cleanup = self.unprotect_reclaim(index, base, &wp.protect_ranges);
+                for fault in wp.deferred_wp.into_iter().rev() {
+                    self.window_dispatch.pending_faults.push_front(fault);
+                }
+                if let Err(cleanup) = cleanup {
+                    return Err(Error::internal(format!("{err}; {cleanup}")));
+                }
+                return Err(err);
+            }
+        };
+        let (clean_nodes, dirty_nodes, dirty_snapshot, lazy_entries, lazy_ranges) = match snapshot {
+            CollapseSnapshot::OverBudget { needed, cap } => {
+                log::warn!(
+                    "refusing over-budget discard collapse on disk index={index}: \
+                     surviving dirty snapshot ({needed} B) exceeds disk commit limit ({cap} B)"
+                );
+                let cleanup = self.unprotect_reclaim(index, base, &wp.protect_ranges);
+                for fault in wp.deferred_wp.into_iter().rev() {
+                    self.window_dispatch.pending_faults.push_front(fault);
+                }
+                cleanup?;
+                return Ok(Err(Errno::ENOMEM));
+            }
+            CollapseSnapshot::Ready {
+                clean_nodes,
+                dirty_nodes,
+                dirty_snapshot,
+                lazy_entries,
+                lazy_ranges,
+            } => (clean_nodes, dirty_nodes, dirty_snapshot, lazy_entries, lazy_ranges),
+        };
 
         if lazy_entries.is_empty() {
             for fault in wp.deferred_wp.into_iter().rev() {
                 self.window_dispatch.pending_faults.push_front(fault);
             }
-            return Ok(());
+            return Ok(Ok(()));
         }
         drop(self.lay_out(index, &lazy_entries));
         self.send_map(index, lazy_entries, &[])?;
@@ -2004,7 +2074,7 @@ impl Vm {
                 .wake(base + r.start, r.end - r.start)
                 .map_err(|err| Error::io(format!("waking collapsed {:#x}", base + r.start), err))?;
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// Detaches extent device `device`'s attached disk (for `release_cell` live migration or
