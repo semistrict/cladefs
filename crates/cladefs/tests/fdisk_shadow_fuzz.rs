@@ -3346,15 +3346,120 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
         .discard(c_end - 2 * ps, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
         .expect("second over-budget discard after MADV_DONTNEED must not deadlock");
     shadow3.read_and_verify_live(pmem_base3, c_start, NODE_BYTES, "lazy-madv-dontneed-after-collapse");
+
+    // --- Part 4: Explicit `PAGE_IS_PFNZERO` inside `VmaKind::Uffd` (`unregistered_zeros` empty) ---
+    // After Part 3's collapse, `0..INITIAL_DISK_SIZE` is a `VmaKind::Uffd` (`Entry::Lazy`) VMA, so
+    // `unregistered_zeros` is completely empty: `zero_rel` (`PAGE_IS_PFNZERO`) is the ONLY signal
+    // distinguishing a zero-overwritten page from an unpopulated `MADV_DONTNEED` UFFD sibling that
+    // must retain its committed storage backing.
+    shadow3
+        .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
+        .expect("commit_full before Part 4 failed");
+    let u_va = thp_va3 + THP_BYTES;
+    let u_off = u_va - (pmem_base3 as u64);
+    let u_node = u_off.div_ceil(NODE_BYTES);
+    let u_start = u_node * NODE_BYTES;
+    let u_end = u_start + NODE_BYTES;
+    assert!(u_start >= u_off && u_end <= u_off + THP_BYTES && u_off + THP_BYTES <= INITIAL_DISK_SIZE);
+    shadow3.write_live(pmem_base3, u_off, &vec![0xEEu8; THP_BYTES as usize]);
+    shadow3
+        .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
+        .expect("Part 4 setup commit_full failed");
+    // Collapse the materialized `VmaKind::Uffd` 2 MiB region into a THP, overwrite page 0 of
+    // `u_node` with zeros, and split via `MADV_COLD` so page 0 becomes `PAGE_IS_PFNZERO` inside
+    // `VmaKind::Uffd` without triggering a UFFD missing fault. Drop neighboring page 1 with
+    // `MADV_DONTNEED` so it stays unpopulated and must reload `0xEE` from storage.
+    // SAFETY: `u_va..u_va + THP_BYTES` is 2 MiB-aligned inside `WINDOW_LEN`.
+    let collapsed = unsafe {
+        libc::madvise(u_va as *mut libc::c_void, THP_BYTES as usize, libc::MADV_COLLAPSE)
+    };
+    shadow3.write_live(pmem_base3, u_start, &vec![0u8; ps_usize]);
+    // SAFETY: Page-aligned addresses inside `u_va..u_va + THP_BYTES`.
+    unsafe {
+        assert_eq!(libc::madvise(u_va as *mut libc::c_void, ps_usize, libc::MADV_COLD), 0);
+        assert_eq!(
+            libc::madvise(
+                ((pmem_base3 as u64) + u_start + ps) as *mut libc::c_void,
+                ps_usize,
+                libc::MADV_DONTNEED,
+            ),
+            0
+        );
+    }
+    if collapsed == 0 {
+        assert!(
+            is_shared_zero_page((pmem_base3 as u64) + u_start),
+            "expected PAGE_IS_PFNZERO inside VmaKind::Uffd after MADV_COLLAPSE + MADV_COLD"
+        );
+    }
+    // 1. `VerifyDiskDax`: must report EXACTLY 1 mismatch (page 0 `PAGE_IS_PFNZERO`, not the
+    //    unpopulated `MADV_DONTNEED` page 1).
+    let p4_report = daemon
+        .verify_disk_dax(disk_cell3, true)
+        .expect("Part 4 verify_disk_dax(allow_mismatch=true) failed");
+    assert_eq!(
+        p4_report.mismatched_pages, 1,
+        "VerifyDiskDax inside VmaKind::Uffd must flag exactly the 1 PAGE_IS_PFNZERO page \
+         (not unpopulated MADV_DONTNEED siblings): {p4_report:?}"
+    );
+    // 2. Full `PAGEMAP_SCAN` commit (`commit_full`): must commit page 0's `PAGE_IS_PFNZERO` zeros
+    //    and preserve unpopulated page 1's `0xEE` backing without splitting the VMA.
+    shadow3
+        .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
+        .expect("Part 4 commit_full of PAGE_IS_PFNZERO inside VmaKind::Uffd failed");
+    let p4_clean = daemon
+        .verify_disk_dax(disk_cell3, false)
+        .expect("Part 4 verify_disk_dax(allow_mismatch=false) after commit_full failed");
+    assert_eq!(p4_clean.mismatched_pages, 0);
+    shadow3.read_and_verify_live(pmem_base3, u_start, NODE_BYTES, "uffd-pfnzero-after-commit-full");
+    // 3. Over-budget discard (`collapse_discarded_nodes`): restore page 0 to `0xEE`, re-create
+    //    `PAGE_IS_PFNZERO` on page 0 + `MADV_DONTNEED` on page 1 (while `u_va..u_va + THP_BYTES`
+    //    is still one contiguous `VmaKind::Uffd` VMA), then discard `u_end - ps` and verify page 0
+    //    stays all-zero AND unpopulated page 1 reloads `0xEE` from storage.
+    shadow3.write_live(pmem_base3, u_start, &vec![0xEEu8; ps_usize]);
+    shadow3
+        .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
+        .expect("Part 4 restore-nonzero commit_full failed");
+    // SAFETY: `u_va..u_va + THP_BYTES` is 2 MiB-aligned inside `WINDOW_LEN`.
+    let collapsed2 = unsafe {
+        libc::madvise(u_va as *mut libc::c_void, THP_BYTES as usize, libc::MADV_COLLAPSE)
+    };
+    shadow3.write_live(pmem_base3, u_start, &vec![0u8; ps_usize]);
+    // SAFETY: Page-aligned addresses inside `u_va..u_va + THP_BYTES`.
+    unsafe {
+        assert_eq!(libc::madvise(u_va as *mut libc::c_void, ps_usize, libc::MADV_COLD), 0);
+        assert_eq!(
+            libc::madvise(
+                ((pmem_base3 as u64) + u_start + ps) as *mut libc::c_void,
+                ps_usize,
+                libc::MADV_DONTNEED,
+            ),
+            0
+        );
+    }
+    if collapsed2 == 0 {
+        assert!(
+            is_shared_zero_page((pmem_base3 as u64) + u_start),
+            "expected PAGE_IS_PFNZERO inside VmaKind::Uffd before collapse_discarded_nodes"
+        );
+    }
+    shadow3
+        .discard(u_end - ps, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
+        .expect("Part 4 over-budget discard inside VmaKind::Uffd failed");
+    shadow3.read_and_verify_live(pmem_base3, u_start, NODE_BYTES, "uffd-pfnzero-after-collapse");
+    shadow3
+        .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
+        .expect("Part 4 final commit_full failed");
     session3.detach_and_verify(&daemon, disk_cell3);
     drop(daemon);
 
-    // Cold-restore check verifying both Part 1 (`commit_full`) and Part 2 (`> 4 MiB commit_dirty`)
-    // survived onto a fresh cold daemon.
+    // Cold-restore check verifying Part 1 (`commit_full`), Part 2 (`> 4 MiB commit_dirty`), and
+    // Part 4 (`VmaKind::Uffd` `PAGE_IS_PFNZERO` `commit_full`) survived onto a fresh cold daemon.
     let cold = TestDaemon::start_cold(root.path(), "thp-zero-cold");
     for (label, cell, expected_shadow) in [
         ("thp-zero-full-commit-cold-restore", disk_cell, &shadow),
         ("thp-zero-large-claim-cold-restore", disk_cell2, &shadow2),
+        ("thp-zero-uffd-commit-cold-restore", disk_cell3, &shadow3),
     ] {
         let taken = cold.create_cell(cell.id, INITIAL_DISK_SIZE, CellKind::Disk, Some(2));
         assert_eq!(taken, cell);

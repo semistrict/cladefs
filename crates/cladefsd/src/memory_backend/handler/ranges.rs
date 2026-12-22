@@ -374,6 +374,21 @@ pub(super) fn blocks_non_hole_runs_in(
     Ok(out)
 }
 
+/// Returns the subslice of sorted, disjoint ranges overlapping `span` in `O(log N)` time.
+#[cfg(target_os = "linux")]
+pub(super) fn slice_overlapping<'a>(
+    sorted: &'a [Range<u64>],
+    span: &Range<u64>,
+) -> &'a [Range<u64>] {
+    if sorted.is_empty() || span.start >= span.end {
+        return &[];
+    }
+    let first = sorted.partition_point(|r| r.end <= span.start);
+    let rest = &sorted[first..];
+    let count = rest.partition_point(|r| r.start < span.end);
+    &rest[..count]
+}
+
 /// Returns sorted, disjoint region-relative page runs inside `span` where the guest page is NOT
 /// private (`!private_rel`), reads as all zeros (either `PAGE_IS_PFNZERO` in `zero_rel`, or
 /// unpopulated inside an unregistered anonymous zero VMA in `unregistered_zeros`), AND `blocks`
@@ -396,19 +411,21 @@ pub(super) fn non_private_zero_candidates(
     extra_non_hole: &[Range<u64>],
     pending_discards: &[Range<u64>],
 ) -> Result<Vec<Range<u64>>, Error> {
-    let mut candidates = unregistered_zeros.to_vec();
+    let mut candidates = slice_overlapping(unregistered_zeros, &span).to_vec();
     subtract_ranges_bulk(&mut candidates, private_rel);
-    union_ranges_bulk(&mut candidates, zero_rel);
+    union_ranges_bulk(&mut candidates, slice_overlapping(zero_rel, &span));
     let candidates = intersect_ranges_bulk(&candidates, std::slice::from_ref(&span));
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
     let mut non_hole = blocks_non_hole_runs_in(blocks, image_offset, &candidates)?;
-    if !pending_discards.is_empty() {
-        subtract_ranges_bulk(&mut non_hole, pending_discards);
+    let local_discards = slice_overlapping(pending_discards, &span);
+    if !local_discards.is_empty() {
+        subtract_ranges_bulk(&mut non_hole, local_discards);
     }
-    if !extra_non_hole.is_empty() {
-        union_ranges_bulk(&mut non_hole, extra_non_hole);
+    let local_extra = slice_overlapping(extra_non_hole, &span);
+    if !local_extra.is_empty() {
+        union_ranges_bulk(&mut non_hole, local_extra);
     }
     if non_hole.is_empty() {
         return Ok(Vec::new());

@@ -1345,7 +1345,10 @@ impl BlockDevice {
         }
         let (snapshot, _pin) = self.pinned_root()?;
         let chunks = block_on(snapshot.non_hole_runs(&**self.device, &chunk_ranges))?;
-        Ok(chunks.into_iter().map(|c| c.start * bs..c.end * bs).collect())
+        Ok(chunks
+            .into_iter()
+            .map(|c| c.start.saturating_mul(bs)..c.end.saturating_mul(bs))
+            .collect())
     }
 
     /// Non-blocking fast path of [`BlockDevice::runs`]: uses `try_lock` on `self.committed` so it
@@ -3613,6 +3616,16 @@ mod tests {
                 island_a + BS as u64..island_a + 3 * BS as u64,
                 island_b + 15 * BS as u64..island_b + 16 * BS as u64,
             ]
+        );
+
+        // 5. Boundary: a write in the final partial block near `u64::MAX` must saturate the
+        //    returned exclusive end at `u64::MAX` instead of overflowing `chunk_end * bs`.
+        bd.write(u64::MAX - 1, &[0x77]).unwrap();
+        bd.flush().unwrap();
+        let last_block_start = u64::MAX - (BS as u64 - 1);
+        assert_eq!(
+            bd.committed_non_hole_runs_in(&[u64::MAX - 1..u64::MAX]).unwrap(),
+            vec![last_block_start..u64::MAX]
         );
     }
 }

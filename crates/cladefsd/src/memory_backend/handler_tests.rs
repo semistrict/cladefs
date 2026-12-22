@@ -1924,4 +1924,40 @@ mod uffd_eagain_tests {
         assert_eq!(writes, vec![0..(2 << 20), (8 << 20)..(9 << 20)]);
         assert_eq!(discards, vec![(2 << 20)..(8 << 20), (9 << 20)..(10 << 20)]);
     }
+
+    #[test]
+    fn non_private_zero_candidates_requires_explicit_zero_rel_when_unregistered_zeros_empty() {
+        use extent_device::fake_device::FakeDevice;
+        let ps = page_size();
+        let dev = FakeDevice::new(512, ps as u32).calm().with_atomic_commits();
+        let bd = BlockDevice::open(
+            extent_device::DeviceHolder::new(dev),
+            block_device::Options::default(),
+        )
+        .unwrap();
+        // Commit 4 non-zero pages at [0..4*ps]; leave [4*ps..6*ps] as a hole.
+        bd.write(0, &vec![0xABu8; (4 * ps) as usize]).unwrap();
+        bd.flush().unwrap();
+
+        // Inside a UFFD-registered VMA (`unregistered_zeros` is empty!):
+        // - page 0: explicit `PAGE_IS_PFNZERO` over committed data -> MUST be returned.
+        // - page 1: unpopulated UFFD page (neither private nor zero_rel) -> MUST NOT be returned.
+        // - page 2: explicit `PAGE_IS_PFNZERO`, but already in `pending_discards` -> excluded.
+        // - page 3: private page -> excluded.
+        // - page 4: explicit `PAGE_IS_PFNZERO` over a committed hole, but covered by
+        //   `extra_non_hole` (in-flight async write) -> MUST be returned.
+        // - page 5: explicit `PAGE_IS_PFNZERO` over a hole with no in-flight write -> excluded.
+        let got = non_private_zero_candidates(
+            0..6 * ps,
+            &[3 * ps..4 * ps],
+            &[0..ps, 2 * ps..3 * ps, 4 * ps..6 * ps],
+            &[],
+            &bd,
+            0,
+            &[4 * ps..5 * ps, 100 * ps..102 * ps],
+            &[2 * ps..3 * ps, 200 * ps..205 * ps],
+        )
+        .unwrap();
+        assert_eq!(got, vec![0..ps, 4 * ps..5 * ps]);
+    }
 }

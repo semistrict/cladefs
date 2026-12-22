@@ -405,6 +405,48 @@ fn push_non_marker_swapped_runs(
 /// `/proc/<pid>/pagemap` in chunks and classifies `(PM_PRESENT || PM_SWAP) && !PM_FILE` into
 /// private pages vs shared zero pages (`KPF_ZERO_PAGE` / non-exclusive present anonymous pages),
 /// while excluding `PTE_MARKER_UFFD_WP` swap markers (board 15781).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreadPageClass {
+    Ignore,
+    Private,
+    Zero,
+}
+
+/// Classifies a single 64-bit `/proc/<pid>/pagemap` entry for the `pread` fallback scanner.
+///
+/// Only pages proven to be `KPF_ZERO_PAGE` (via an unmasked PFN and `/proc/kpageflags`) return
+/// [`PreadPageClass::Zero`]. When PFNs are masked (`pfn == 0`, without `CAP_SYS_ADMIN`) or
+/// `/proc/kpageflags` is denied, a present non-file non-exclusive anonymous page cannot be
+/// distinguished from a CoW-shared or KSM non-zero page, so it is classified conservatively as
+/// [`PreadPageClass::Private`] (never `Zero`, preventing callers from filling zeros over or
+/// omitting a shared non-zero page).
+fn classify_pread_entry<F>(
+    entry: u64,
+    marker_type: Option<u64>,
+    mut check_zero_pfn: F,
+) -> io::Result<PreadPageClass>
+where
+    F: FnMut(u64) -> io::Result<Option<bool>>,
+{
+    let present = (entry & PM_PRESENT) != 0;
+    let swapped = (entry & PM_SWAP) != 0;
+    let file = (entry & PM_FILE) != 0;
+    if (!present && !swapped) || file || is_uffd_wp_marker(entry, marker_type) {
+        return Ok(PreadPageClass::Ignore);
+    }
+    if swapped || (entry & PM_MMAP_EXCLUSIVE) != 0 {
+        return Ok(PreadPageClass::Private);
+    }
+    let pfn = entry & PM_PFN_MASK;
+    if pfn == 0 {
+        return Ok(PreadPageClass::Private);
+    }
+    match check_zero_pfn(pfn)? {
+        Some(true) => Ok(PreadPageClass::Zero),
+        Some(false) | None => Ok(PreadPageClass::Private),
+    }
+}
+
 fn scan_runs_pread(
     pagemap: &File,
     start: u64,
@@ -435,42 +477,30 @@ fn scan_runs_pread(
         for (i, chunk) in raw[..count * size_of::<u64>()].chunks_exact(size_of::<u64>()).enumerate()
         {
             let entry = u64::from_ne_bytes(chunk.try_into().expect("8-byte pagemap entry"));
-            let present = (entry & PM_PRESENT) != 0;
-            let swapped = (entry & PM_SWAP) != 0;
-            let file = (entry & PM_FILE) != 0;
-            if (!present && !swapped) || file || is_uffd_wp_marker(entry, marker_type) {
-                continue;
-            }
-            let is_private = if swapped || (entry & PM_MMAP_EXCLUSIVE) != 0 {
-                true
-            } else {
-                // Present, non-file, non-exclusive: shared zero page (`ZERO_PAGE` /
-                // `huge_zero_page`) or a CoW-shared/KSM private page. Check `/proc/kpageflags`
-                // (`KPF_ZERO_PAGE`) when `CAP_SYS_ADMIN` exposes PFNs; propagate transient open or
-                // read failures instead of silently treating an unknown page as zero.
-                let pfn = entry & PM_PFN_MASK;
-                if pfn != 0 {
-                    let kpf = match kpf_loaded {
-                        Some(cached) => cached,
-                        None => {
-                            let opened = kpageflags()?;
-                            kpf_loaded = Some(opened);
-                            opened
-                        }
-                    };
-                    match kpf {
-                        Some(kpf) => !is_zero_pfn(kpf, pfn, &mut zero_pfns)?,
-                        None => false,
+            let class = classify_pread_entry(entry, marker_type, |pfn| {
+                let kpf = match kpf_loaded {
+                    Some(cached) => cached,
+                    None => {
+                        let opened = kpageflags()?;
+                        kpf_loaded = Some(opened);
+                        opened
                     }
-                } else {
-                    false
+                };
+                match kpf {
+                    Some(kpf) => Ok(Some(is_zero_pfn(kpf, pfn, &mut zero_pfns)?)),
+                    None => Ok(None),
                 }
-            };
+            })?;
             let page_start = at + (i as u64) * ps;
-            if is_private {
-                push_run(&mut out.private, page_start, page_start + ps);
-            } else if collect_zero {
-                push_run(&mut out.zero, page_start, page_start + ps);
+            match class {
+                PreadPageClass::Ignore => {}
+                PreadPageClass::Private => {
+                    push_run(&mut out.private, page_start, page_start + ps);
+                }
+                PreadPageClass::Zero if collect_zero => {
+                    push_run(&mut out.zero, page_start, page_start + ps);
+                }
+                PreadPageClass::Zero => {}
             }
         }
         if got < want {
@@ -627,10 +657,35 @@ mod tests {
             anon_base + ps as u64..anon_base + 2 * ps as u64,
             anon_base + 6 * ps as u64..anon_base + 8 * ps as u64,
         ];
+        let mut page1_raw = [0u8; size_of::<u64>()];
+        let page1_off = ((anon_base + ps as u64) / ps as u64) * size_of::<u64>() as u64;
+        assert_eq!(read_at_to_eof(&pagemap, page1_off, &mut page1_raw).unwrap(), size_of::<u64>());
+        let has_pfn_and_kpf = (u64::from_ne_bytes(page1_raw) & PM_PFN_MASK) != 0
+            && kpageflags().ok().flatten().is_some();
+
         let got_anon_pread =
             scan_runs_pread(&pagemap, anon_base, anon_base + anon_len as u64, true).unwrap();
-        assert_eq!(got_anon_pread.private, expected_anon_private);
-        assert_eq!(got_anon_pread.zero, expected_anon_zero);
+        if has_pfn_and_kpf {
+            assert_eq!(got_anon_pread.private, expected_anon_private);
+            assert_eq!(got_anon_pread.zero, expected_anon_zero);
+        } else {
+            // Without `CAP_SYS_ADMIN` (masked PFNs or denied `/proc/kpageflags`), `pread` cannot
+            // distinguish `ZERO_PAGE` from a shared CoW/KSM non-zero page, so it conservatively
+            // classifies present non-exclusive anonymous pages as `private` and leaves `zero`
+            // empty.
+            assert!(
+                got_anon_pread.zero.is_empty(),
+                "pread must never emit unverified zero runs without PFN+kpageflags: \
+                 {got_anon_pread:?}"
+            );
+            assert_eq!(
+                got_anon_pread.private,
+                vec![
+                    anon_base + ps as u64..anon_base + 4 * ps as u64,
+                    anon_base + 5 * ps as u64..anon_base + 8 * ps as u64,
+                ]
+            );
+        }
 
         let file_base = fmap as u64;
         let expected_file = vec![file_base + 2 * ps as u64..file_base + 3 * ps as u64];
@@ -639,11 +694,14 @@ mod tests {
         assert_eq!(got_file_pread.private, expected_file);
         assert!(got_file_pread.zero.is_empty());
 
-        // If this host supports `PAGEMAP_SCAN`, confirm exact parity for both private and zero runs.
+        // `PAGEMAP_SCAN` always reports exact `PAGE_IS_PFNZERO` even without `CAP_SYS_ADMIN`.
         assert_ioctl_matches(
             scan_runs_ioctl(&pagemap, anon_base, anon_base + anon_len as u64, true),
-            &got_anon_pread,
-            "anon collect_zero parity",
+            &ScannedPages {
+                private: expected_anon_private.clone(),
+                zero: expected_anon_zero,
+            },
+            "anon collect_zero ioctl classification",
         );
         assert_ioctl_matches(
             scan_runs_ioctl(&pagemap, anon_base, anon_base + anon_len as u64, false),
@@ -841,9 +899,14 @@ mod tests {
         let start = aligned as u64;
         let end = start + (3 * ps) as u64;
         let pread_res = scan_runs_pread(&pagemap, start, end, true).unwrap();
-        // Page 2 must always be private; pages 0..2 must be classified in `zero` (Linux 6.12+
-        // THP split zero-page dedup) or `private` (kernels without THP allocation / pre-6.12),
-        // never omitted from both, and both scanners must agree identically.
+        let mut p0_raw = [0u8; size_of::<u64>()];
+        let p0_off = (start / ps as u64) * size_of::<u64>() as u64;
+        assert_eq!(read_at_to_eof(&pagemap, p0_off, &mut p0_raw).unwrap(), size_of::<u64>());
+        let has_pfn_and_kpf = (u64::from_ne_bytes(p0_raw) & PM_PFN_MASK) != 0
+            && kpageflags().ok().flatten().is_some();
+        // Page 2 must always be private; pages 0..2 must be classified in `zero` (when proven
+        // `ZERO_PAGE`) or `private` (without THP split dedup or without PFN+kpageflags), never
+        // omitted from both.
         assert!(
             pread_res.private.iter().any(|r| r.contains(&(start + (2 * ps) as u64))),
             "non-zero page 2 must be classified as private: {pread_res:?}"
@@ -858,15 +921,87 @@ mod tests {
                  {pread_res:?}"
             );
         }
-        assert_ioctl_matches(
-            scan_runs_ioctl(&pagemap, start, end, true),
-            &pread_res,
-            "PAGEMAP_SCAN and pread fallback must agree after THP split",
-        );
+        if has_pfn_and_kpf {
+            assert_ioctl_matches(
+                scan_runs_ioctl(&pagemap, start, end, true),
+                &pread_res,
+                "PAGEMAP_SCAN and pread fallback must agree after THP split",
+            );
+        } else {
+            match scan_runs_ioctl(&pagemap, start, end, true) {
+                Ok(ioctl_res) => {
+                    assert!(
+                        ioctl_res.private.iter().any(|r| r.contains(&(start + (2 * ps) as u64))),
+                        "ioctl must report non-zero page 2 as private: {ioctl_res:?}"
+                    );
+                    for page_idx in 0..2u64 {
+                        let addr = start + page_idx * ps as u64;
+                        let in_priv = ioctl_res.private.iter().any(|r| r.contains(&addr));
+                        let in_zero = ioctl_res.zero.iter().any(|r| r.contains(&addr));
+                        assert!(
+                            in_priv ^ in_zero,
+                            "ioctl must report zero page {page_idx} in private^zero: {ioctl_res:?}"
+                        );
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOTTY | libc::ENOSYS | libc::EOPNOTSUPP)
+                    ) => {}
+                Err(err) => panic!("unexpected PAGEMAP_SCAN error after THP split: {err}"),
+            }
+        }
 
         // SAFETY: Unmapping the region mapped above.
         unsafe {
             libc::munmap(raw, map_len);
         }
+    }
+
+    #[test]
+    fn classify_pread_entry_treats_ambiguous_shared_pages_as_private() {
+        let marker_ty = Some(31u64);
+        let wp_marker = PM_SWAP | PM_UFFD_WP | (PTE_MARKER_UFFD_WP_OFFSET << PM_SWAP_OFFSET_SHIFT) | 31;
+        assert_eq!(
+            classify_pread_entry(wp_marker, marker_ty, |_| unreachable!()).unwrap(),
+            PreadPageClass::Ignore
+        );
+        assert_eq!(
+            classify_pread_entry(PM_PRESENT | PM_FILE | 0x1234, marker_ty, |_| unreachable!())
+                .unwrap(),
+            PreadPageClass::Ignore
+        );
+        assert_eq!(
+            classify_pread_entry(PM_PRESENT | PM_MMAP_EXCLUSIVE, marker_ty, |_| unreachable!())
+                .unwrap(),
+            PreadPageClass::Private
+        );
+        // Masked PFN (`pfn == 0`, non-exclusive): must NOT be classified as `Zero`.
+        assert_eq!(
+            classify_pread_entry(PM_PRESENT, marker_ty, |_| unreachable!()).unwrap(),
+            PreadPageClass::Private
+        );
+        // Denied `/proc/kpageflags` (`None`): must NOT be classified as `Zero`.
+        assert_eq!(
+            classify_pread_entry(PM_PRESENT | 0x42, marker_ty, |_| Ok(None)).unwrap(),
+            PreadPageClass::Private
+        );
+        // Confirmed CoW/KSM shared non-zero PFN (`Some(false)`): `Private`.
+        assert_eq!(
+            classify_pread_entry(PM_PRESENT | 0x42, marker_ty, |_| Ok(Some(false))).unwrap(),
+            PreadPageClass::Private
+        );
+        // Confirmed `KPF_ZERO_PAGE` (`Some(true)`): `Zero`.
+        assert_eq!(
+            classify_pread_entry(PM_PRESENT | 0x42, marker_ty, |_| Ok(Some(true))).unwrap(),
+            PreadPageClass::Zero
+        );
+        // Transient `kpageflags` error propagates.
+        let err = classify_pread_entry(PM_PRESENT | 0x42, marker_ty, |_| {
+            Err(io::Error::from_raw_os_error(libc::EMFILE))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
     }
 }

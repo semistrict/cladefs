@@ -192,13 +192,12 @@ pub(super) fn verify_disk_dax_incremental(
                         report.scanned_private_pages.saturating_add((end - start) / ps);
                 }
             }
-            let span_zeros =
-                intersect_ranges_bulk(unregistered_zeros, std::slice::from_ref(&span));
+            let span_zeros = slice_overlapping(unregistered_zeros, &span);
             let zero_check = non_private_zero_candidates(
                 span,
                 &priv_rel,
                 &zero_rel,
-                &span_zeros,
+                span_zeros,
                 blocks,
                 0,
                 &[],

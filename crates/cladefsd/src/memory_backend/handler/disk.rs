@@ -1790,11 +1790,12 @@ impl Vm {
                 node: u64,
                 start: u64,
                 end: u64,
-                bytes: Vec<u8>,
+                surviving_zeros: Vec<Range<u64>>,
             }
 
             let mut clean_nodes: Vec<(u64, u64, u64)> = Vec::new();
             let mut dirty_nodes: Vec<DirtyNode> = Vec::new();
+            let mut all_dirty_runs: Vec<Range<u64>> = Vec::new();
             let mut lazy_entries: Vec<Entry> = Vec::new();
             let mut lazy_ranges: Vec<Range<u64>> = Vec::new();
 
@@ -1846,11 +1847,14 @@ impl Vm {
                         }
                     }
                 }
-                let mut surviving_zeros: Vec<u64> = Vec::new();
+                let mut surviving_zeros: Vec<Range<u64>> = Vec::new();
                 for zr in zero_check {
                     for off in (zr.start..zr.end).step_by(ps as usize) {
                         if !discard.contains(&off) && !surviving_dirty.contains(&off) {
-                            surviving_zeros.push(off);
+                            match surviving_zeros.last_mut() {
+                                Some(last) if last.end == off => last.end = off + ps,
+                                _ => surviving_zeros.push(off..off + ps),
+                            }
                         }
                     }
                 }
@@ -1858,62 +1862,53 @@ impl Vm {
                     clean_nodes.push((node, start, end));
                     continue;
                 }
-                let len = (end - start) as usize;
-                let mut bytes = vec![0u8; len];
-                let read = blocks.read(start, &mut bytes).map_err(|err| {
-                    Error::Storage(err.context(format!("reading disk node at {start:#x}")))
-                })?;
-                if read != len {
-                    return Err(Error::internal(format!(
-                        "{read} bytes of disk node at {start:#x}, of {len}"
-                    )));
-                }
-                let pending_discards = self.effective_pending_discards(index);
-                if !pending_discards.is_empty() {
-                    zero_discarded_bytes(start, &mut bytes, &pending_discards);
-                }
-                zero_discarded_bytes(start, &mut bytes, std::slice::from_ref(&discard));
-                // Under the UFFD-WP write freeze, `surviving_zeros` pages (`PAGE_IS_PFNZERO` or
-                // unpopulated `UnregisteredZeros`) are guaranteed all-zeros; fill directly without
-                // reading guest memory.
-                for page in surviving_zeros {
-                    let within = (page - start) as usize;
-                    bytes[within..within + ps as usize].fill(0);
-                }
-                if !surviving_dirty.is_empty() {
-                    let mut dirty_runs: Vec<Range<u64>> = Vec::new();
-                    for page in surviving_dirty {
-                        match dirty_runs.last_mut() {
-                            Some(last) if last.end == page => last.end = page + ps,
-                            _ => dirty_runs.push(page..page + ps),
-                        }
-                    }
-                    let done = self.run_copy_task(CopyTask::Snapshot {
-                        base,
-                        runs: dirty_runs,
-                        buf: CommitBuf::empty(),
-                    })?;
-                    let (slices, snap_buf, _) = match done {
-                        Some((CopyOutcome::Snapshot(res), _)) => res?,
-                        Some((_, _)) => {
-                            unreachable!("snapshot task returned unexpected outcome")
-                        }
-                        None => return Err(Error::internal("collapse snapshot worker exited")),
-                    };
-                    let mut src_off = 0usize;
-                    for (off, slen) in slices {
-                        let within = (off - start) as usize;
-                        bytes[within..within + slen]
-                            .copy_from_slice(&snap_buf[src_off..src_off + slen]);
-                        src_off += slen;
+                // Keep surviving dirty runs unmerged across node boundaries so each snapshot slice
+                // stays within its owning node when reinstalling one node at a time after `send_map`.
+                let mut node_dirty_runs: Vec<Range<u64>> = Vec::new();
+                for page in surviving_dirty {
+                    match node_dirty_runs.last_mut() {
+                        Some(last) if last.end == page => last.end = page + ps,
+                        _ => node_dirty_runs.push(page..page + ps),
                     }
                 }
-                dirty_nodes.push(DirtyNode { node, start, end, bytes });
+                all_dirty_runs.extend(node_dirty_runs);
+                dirty_nodes.push(DirtyNode { node, start, end, surviving_zeros });
             }
-            Ok((clean_nodes, dirty_nodes, lazy_entries, lazy_ranges))
+            // Snapshot all surviving dirty pages in one budgeted `CommitBuf` off the UFFD-serving
+            // thread. Zero-only nodes retain only compact `surviving_zeros` ranges (0 byte buffers)
+            // and are materialized one node at a time into a single reusable `node_buf` below.
+            let dirty_snapshot = if all_dirty_runs.is_empty() {
+                None
+            } else {
+                let total_dirty_bytes: usize = all_dirty_runs
+                    .iter()
+                    .map(|r| (r.end - r.start) as usize)
+                    .fold(0usize, usize::saturating_add);
+                let reservation = self.wait_for_global_commit_budget(total_dirty_bytes)?;
+                let buf = self
+                    .committer
+                    .as_ref()
+                    .expect("commit worker spawned above")
+                    .take_buf_reserved(reservation);
+                let done = self.run_copy_task(CopyTask::Snapshot {
+                    base,
+                    runs: all_dirty_runs,
+                    buf,
+                })?;
+                let (slices, snap_buf, _) = match done {
+                    Some((CopyOutcome::Snapshot(res), _)) => res?,
+                    Some((_, _)) => {
+                        unreachable!("snapshot task returned unexpected outcome")
+                    }
+                    None => return Err(Error::internal("collapse snapshot worker exited")),
+                };
+                Some((slices, snap_buf))
+            };
+            Ok((clean_nodes, dirty_nodes, dirty_snapshot, lazy_entries, lazy_ranges))
         })();
         let wp = self.reclaim.collapse_wp.take().expect("collapse wp set above");
-        let (clean_nodes, dirty_nodes, lazy_entries, lazy_ranges) = snapshot_result?;
+        let (clean_nodes, dirty_nodes, dirty_snapshot, lazy_entries, lazy_ranges) =
+            snapshot_result?;
 
         if lazy_entries.is_empty() {
             for fault in wp.deferred_wp.into_iter().rev() {
@@ -1934,10 +1929,50 @@ impl Vm {
             }
         }
 
+        let pending_discards = self.effective_pending_discards(index).to_vec();
+        let (dirty_slices, dirty_buf) = match dirty_snapshot {
+            Some((slices, buf)) => (slices, Some(buf)),
+            None => (Vec::new(), None),
+        };
+        let mut slice_idx = 0usize;
+        let mut src_off = 0usize;
+        let mut node_buf: Vec<u8> = Vec::new();
         for dirty in dirty_nodes {
+            let len = (dirty.end - dirty.start) as usize;
+            node_buf.resize(len, 0);
+            let read = blocks.read(dirty.start, &mut node_buf[..len]).map_err(|err| {
+                Error::Storage(err.context(format!("reading disk node at {:#x}", dirty.start)))
+            })?;
+            if read != len {
+                return Err(Error::internal(format!(
+                    "{read} bytes of disk node at {:#x}, of {len}",
+                    dirty.start
+                )));
+            }
+            if !pending_discards.is_empty() {
+                zero_discarded_bytes(dirty.start, &mut node_buf[..len], &pending_discards);
+            }
+            zero_discarded_bytes(dirty.start, &mut node_buf[..len], std::slice::from_ref(&discard));
+            // Under the pre-`send_map` UFFD-WP write freeze, `surviving_zeros` pages
+            // (`PAGE_IS_PFNZERO` or unpopulated `UnregisteredZeros`) were guaranteed all-zeros;
+            // apply them directly before overlaying snapshotted surviving private pages.
+            if !dirty.surviving_zeros.is_empty() {
+                zero_discarded_bytes(dirty.start, &mut node_buf[..len], &dirty.surviving_zeros);
+            }
+            if let Some(snap_buf) = dirty_buf.as_ref() {
+                while slice_idx < dirty_slices.len() && dirty_slices[slice_idx].0 < dirty.end {
+                    let (off, slen) = dirty_slices[slice_idx];
+                    debug_assert!(off >= dirty.start && off + slen as u64 <= dirty.end);
+                    let within = (off - dirty.start) as usize;
+                    node_buf[within..within + slen]
+                        .copy_from_slice(&snap_buf[src_off..src_off + slen]);
+                    src_off += slen;
+                    slice_idx += 1;
+                }
+            }
             self.uffd_copy(
                 base + dirty.start,
-                &dirty.bytes,
+                &node_buf[..len],
                 uffd::Install { protected: false, wake: true },
                 &format!("installing disk node {:#x}", base + dirty.start),
             )?;
@@ -1948,6 +1983,7 @@ impl Vm {
                 disk.remove_lazy(dirty.start..dirty.end);
             }
         }
+        drop(dirty_buf);
 
         // Re-enqueue deferred WP faults, drop stale pre-`mremap` WP faults on the replaced ranges,
         // and wake any vCPUs sleeping in `fault_wqh` so they retry on the new `Entry::Lazy` VMA.
