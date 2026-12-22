@@ -716,7 +716,7 @@ mod tests {
         let encoded = valid.encode_for_storage(CURRENT_STORAGE).unwrap();
         assert_eq!(LocalPunchTail::decode(&encoded).unwrap(), valid);
 
-        for other in [FORMAT.current - 1, FORMAT.current + 1] {
+        for other in [FORMAT.oldest - 1, FORMAT.current + 1] {
             let mut wrong = versioned_as(&valid, other);
             let crc = extent_frame::crc(&wrong);
             wrong.extend_from_slice(&crc.to_le_bytes());
@@ -740,7 +740,7 @@ mod tests {
         let disk = CellFile { kind: Some(Kind::Disk), ephemeral: false, ..described() };
         assert_eq!(CellFile::parse(&disk.text()).unwrap(), disk);
 
-        for other in [FORMAT.current - 1, FORMAT.current + 1] {
+        for other in [FORMAT.oldest - 1, FORMAT.current + 1] {
             let wrong = text.replacen(
                 &format!("directory {}", FORMAT.current),
                 &format!("directory {other}"),

@@ -185,11 +185,11 @@ describe("cladefs-gc Worker + WASM", () => {
 	});
 
 	it("lists cells, dry-runs, collects stray objects, and skips unread-format cells via WASM", async () => {
-		// Seed bucket metadata recording an older storage version: opening warns and adds this
-		// build's storage version on write without refusing the bucket.
+		// Seed the metadata of a bucket at an older storage version: it is read with a warning, and
+		// written only once ratcheted.
 		await env.BUCKET.put(
 			"metadata.json",
-			new TextEncoder().encode(JSON.stringify({ format: 1, storage_versions: [7] }) + "\n"),
+			JSON.stringify({ format: 1, storage: 7, storage_versions: [7] }),
 		);
 		// Seed a stray segment under cell 0/1 (no head -> dead cell, stray object is garbage).
 		// cladefs keys use 13-char zero-padded base32 IDs (`Padded`) under per-epoch paths.
@@ -210,12 +210,23 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(dry.doomed.map((d) => d.key)).toContain(cellKey);
 		expect(dry.fenced).toBe(false);
 		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
-		const metaAfterDry = JSON.parse(
-			new TextDecoder().decode(await (await env.BUCKET.get("metadata.json"))!.arrayBuffer()),
-		) as { storage_versions: number[] };
-		expect(metaAfterDry.storage_versions).toEqual([7]);
 
-		// Queue consumer collects cell 0/1, updates metadata.json, and deletes the stray segment.
+		// A pass that would write is refused, saying what to do, until the bucket is ratcheted.
+		const refused = await SELF.fetch("http://example.com/cell/0/1", {
+			method: "POST",
+			headers: AUTH,
+		});
+		expect(refused.status).toBe(500);
+		expect(await refused.text()).toContain("cladefsctl ratchet");
+		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
+		const metaAfterRefusal = await (await env.BUCKET.get("metadata.json"))!.json();
+		expect(metaAfterRefusal).toEqual({ format: 1, storage: 7, storage_versions: [7] });
+		await env.BUCKET.put(
+			"metadata.json",
+			JSON.stringify({ format: 1, storage: 13, storage_versions: [7, 13] }),
+		);
+
+		// Queue consumer collects cell 0/1 and deletes the stray segment.
 		let acked = false;
 		let retried = false;
 		const msg: Message<CellMessage> = {
@@ -247,10 +258,6 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(acked).toBe(true);
 		expect(retried).toBe(false);
 		expect(await env.BUCKET.head(cellKey)).toBeNull();
-		const metaAfterWrite = JSON.parse(
-			new TextDecoder().decode(await (await env.BUCKET.get("metadata.json"))!.arrayBuffer()),
-		) as { storage_versions: number[] };
-		expect(metaAfterWrite.storage_versions).toEqual([7, 13]);
 
 		// Dead cell 0/1 with no head has its entire prefix cleaned up (including gc/lease).
 		const remaining01 = await env.BUCKET.list({

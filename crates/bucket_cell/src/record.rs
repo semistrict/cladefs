@@ -113,7 +113,7 @@ mod tests {
         let trailing = [&bytes[..], &[0]].concat();
         assert!(matches!(Record::decode(cell, &trailing), Err(Error::Corrupt(_))));
         assert!(matches!(Record::decode(cell, &bytes[..3]), Err(Error::Corrupt(_))));
-        for format in (0..FORMAT.current).chain([FORMAT.current + 1, u32::MAX]) {
+        for format in (0..FORMAT.oldest).chain([FORMAT.current + 1, u32::MAX]) {
             let other = [&format.to_le_bytes()[..], b"what another format holds"].concat();
             assert_eq!(Record::decode(cell, &other), Err(Error::Format { cell, format }));
         }
@@ -131,7 +131,7 @@ mod tests {
         block_on(async {
             let bucket = ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "");
             crate::gates::ensure_formatted(&bucket).await.unwrap();
-            let (cell, format) = (test_cell(38), FORMAT.current - 1);
+            let (cell, format) = (test_cell(38), FORMAT.oldest - 1);
             let mut old = Record::of(&Head::of(Made::Own, 7)).encode().unwrap();
             old[..4].copy_from_slice(&format.to_le_bytes());
             crate::bucket::create(&bucket, &crate::layout::head(cell), old).await.unwrap();
@@ -151,6 +151,34 @@ mod tests {
                 crate::collector::Collector::new().collect_cell(&bucket, cell, 1).await,
                 Err(expected)
             );
+            assert_eq!(bucket.list("").await.unwrap(), before);
+        });
+    }
+
+    /// What a cell of another format left, its record gone, is refused and left as it is, its states
+    /// beside so many prefixes that a listing says them on a later page (review 1635).
+    #[test]
+    fn what_a_cell_of_another_format_left_is_refused_by_the_collector() {
+        use crate::bucket::{self, Bucket as _, LIST_PAGE};
+        use crate::layout::{self, EpochState, state, states_of};
+        use crate::object_bucket::ObjectBucket;
+        use futures::executor::block_on;
+        use std::sync::Arc;
+
+        block_on(async {
+            let bucket = ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "");
+            crate::gates::ensure_formatted(&bucket).await.unwrap();
+            let (cell, format) = (test_cell(39), FORMAT.oldest - 1);
+            let mut old = layout::encode(&EpochState::of(&Head::of(Made::Own, 7), 1, 0));
+            old[..4].copy_from_slice(&format.to_le_bytes());
+            bucket::create(&bucket, &state(cell, 1, 0), old).await.unwrap();
+            for n in 0..=LIST_PAGE {
+                let beside = format!("{}!{n}/x", states_of(cell, 1));
+                bucket::create(&bucket, &beside, Vec::new()).await.unwrap();
+            }
+            let before = bucket.list("").await.unwrap();
+            let collected = crate::collector::Collector::new().collect_cell(&bucket, cell, 1).await;
+            assert_eq!(collected, Err(Error::Format { cell, format }));
             assert_eq!(bucket.list("").await.unwrap(), before);
         });
     }

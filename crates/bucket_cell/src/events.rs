@@ -579,7 +579,7 @@ mod tests {
         assert!(decode(&bad_magic).is_err());
 
         // Unsupported versions.
-        for wrong in [FORMAT.current - 1, FORMAT.current + 1] {
+        for wrong in [FORMAT.oldest - 1, FORMAT.current + 1] {
             let mut bad_ver = valid.clone();
             bad_ver[4..8].copy_from_slice(&wrong.to_le_bytes());
             let err = decode(&bad_ver).unwrap_err().to_string();

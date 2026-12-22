@@ -125,7 +125,9 @@ mod tests {
         }
 
         fn written(version: u32, _: &str, bytes: &[u8]) -> Result<String, String> {
-            assert_eq!(version, FORMAT.current);
+            if version != 2 {
+                return Err(format!("no decoder of version {version}"));
+            }
             decode(ID, bytes).map(|loss| format!("{loss:#?}")).map_err(|err| err.to_string())
         }
 
@@ -172,8 +174,8 @@ mod tests {
             "not json".to_owned(),
             "[]".to_owned(),
             format!(r#"{{"format":0,"volume":"{uuid}","at":1,"reason":""}}"#),
-            format!(r#"{{"format":1,"volume":"{uuid}","at":1,"reason":""}}"#),
-            format!(r#"{{"format":3,"volume":"{uuid}","at":1,"reason":""}}"#),
+            format!(r#"{{"format":{},"volume":"{uuid}","at":1,"reason":""}}"#, FORMAT.oldest - 1),
+            format!(r#"{{"format":{},"volume":"{uuid}","at":1,"reason":""}}"#, FORMAT.current + 1),
             format!(r#"{{"format":2,"volume":"{uuid}","at":1,"reason":"bad\nline"}}"#),
             format!(
                 r#"{{"format":2,"volume":"{uuid}","at":1,"reason":"{}"}}"#,

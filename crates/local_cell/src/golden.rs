@@ -76,8 +76,10 @@ impl formats::golden::Family for Files {
     }
 
     fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
-        assert_eq!(version, FORMAT.current);
-        said(case, bytes)
+        match version {
+            22 => said(case, bytes),
+            _ => Err(format!("no decoder of version {version}")),
+        }
     }
 
     fn read(case: &str, bytes: &[u8]) -> Result<(), String> {
@@ -85,16 +87,14 @@ impl formats::golden::Family for Files {
     }
 
     fn fingerprint(version: u32) -> Option<String> {
-        (version == FORMAT.current).then(|| {
-            [
-                crate::wal::golden::fingerprint(),
-                crate::cell::ephemeral::rest_fingerprint(),
-                crate::upload::keys_fingerprint(),
-                <LocalPunchTail as formats::TypeFingerprint>::fingerprint(),
-            ]
-            .map(|layout| layout + "\n")
-            .concat()
-        })
+        assert_eq!(version, 22, "no types of version {version}");
+        let types = [
+            crate::wal::golden::fingerprint(),
+            crate::cell::ephemeral::rest_fingerprint(),
+            crate::upload::keys_fingerprint(),
+            <LocalPunchTail as formats::TypeFingerprint>::fingerprint(),
+        ];
+        Some(types.map(|layout| layout + "\n").concat())
     }
 }
 

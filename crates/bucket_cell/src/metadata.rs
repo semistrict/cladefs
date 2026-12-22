@@ -214,6 +214,7 @@ mod tests {
         let json = |format: &str, storage: &str, versions: &str| {
             format!(r#"{{"format":{format},"storage":{storage},"storage_versions":{versions}}}"#)
         };
+        let newer = (FORMAT.current + 1).to_string();
         for bad in [
             String::new(),
             "not json".to_owned(),
@@ -222,7 +223,7 @@ mod tests {
             r#"{"format":1,"storage_versions":[1]}"#.to_owned(),
             r#"{"format":1,"storage":1}"#.to_owned(),
             json("0", "1", "[1]"),
-            json("2", "1", "[1]"),
+            json(&newer, "1", "[1]"),
             json("4294967296", "1", "[1]"),
             json("1", "-1", "[1]"),
             json("1", "1.5", "[1]"),
@@ -234,8 +235,9 @@ mod tests {
         ] {
             assert!(Metadata::decode(bad.as_bytes()).is_err(), "should refuse {bad:?}");
         }
-        let unread = Metadata::decode(json("2", "1", "[1]").as_bytes()).unwrap_err();
-        assert!(unread.to_string().contains("bucket metadata version 2"), "{unread}");
+        let unread = Metadata::decode(json(&newer, "1", "[1]").as_bytes()).unwrap_err();
+        let named = format!("bucket metadata version {newer}");
+        assert!(unread.to_string().contains(&named), "{unread}");
         let oversized = vec![b' '; MAX_BYTES + 1];
         assert_eq!(Metadata::decode(&oversized), Err(Refusal::TooLarge(MAX_BYTES + 1)));
         formats::adversarial::assert_decoder_survives(
@@ -358,7 +360,7 @@ mod tests {
             #[test]
             fn invalid_metadata_refused_with_unknown_fields(
                 storage in edge_u32(),
-                bad_format in prop_oneof![Just(0u32), 2u32..=u32::MAX],
+                bad_format in prop_oneof![Just(0u32), FORMAT.current + 1..=u32::MAX],
                 misplaced in any::<bool>(),
                 unknown in unknown_map(),
             ) {

@@ -833,10 +833,8 @@ mod tests {
         let say = |bytes: &mut [u8], at: usize, version: u32| {
             bytes[at..at + 4].copy_from_slice(&version.to_le_bytes());
         };
-        let refusal = |version: u32| {
-            format!("block device version {version}: this build reads version 3 alone")
-        };
-        for version in [0, 2, 4, u32::MAX] {
+        let refusal = |version: u32| FORMAT.check(version).unwrap_err().to_string();
+        for version in [0, FORMAT.oldest - 1, FORMAT.current + 1, u32::MAX] {
             let mut root = Root::default().encode();
             say(&mut root, ROOT_MAGIC.len(), version);
             assert_eq!(format!("{:#}", Root::decode(&root).unwrap_err()), refusal(version));
@@ -1085,7 +1083,9 @@ mod tests {
         }
 
         fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
-            assert_eq!(version, FORMAT.current);
+            if version != 3 {
+                return Err(format!("no decoder of version {version}"));
+            }
             fn said(decoded: Result<impl std::fmt::Debug, Error>) -> Result<String, String> {
                 decoded.map(|value| format!("{value:#?}")).map_err(|err| format!("{err:#}"))
             }

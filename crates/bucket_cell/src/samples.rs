@@ -338,7 +338,7 @@ mod tests {
             }
             let trailing = [&bytes[..], &[0]].concat();
             assert!(kind.decode(&trailing).is_err(), "{kind:?}: a trailing byte was accepted");
-            for wrong in [0, FORMAT.current - 1, FORMAT.current + 1, u32::MAX] {
+            for wrong in [0, FORMAT.oldest - 1, FORMAT.current + 1, u32::MAX] {
                 // What a bucket is opened by is read of older buckets too.
                 let opens = matches!(kind, Object::Identity | Object::Registry);
                 if opens && identity::READ.contains(&wrong) {
@@ -366,7 +366,7 @@ mod tests {
             assert_eq!(identity::parse_registry(&layout::encode(&theirs)).unwrap(), theirs);
             let record = Record { format, ..Record::of(&root()) };
             let read = Record::decode(CELL, &layout::encode(&record));
-            if format != FORMAT.current {
+            if FORMAT.check(format).is_err() {
                 assert_eq!(read, Err(Error::Format { cell: CELL, format }));
             }
         }

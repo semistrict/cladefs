@@ -591,9 +591,10 @@ mod tests {
     /// has beside: the first builds' said no version.
     #[test]
     fn another_version_is_refused_by_name() {
+        let newer = META_FORMAT.current + 1;
         for (sidecar, version) in [
-            (r#"{"cpu_fingerprint": "x", "has_network": false}"#, 1),
-            (r#"{"format": 3, "zones": ["a"]}"#, 3),
+            (r#"{"cpu_fingerprint": "x", "has_network": false}"#.to_owned(), 1),
+            (format!(r#"{{"format": {newer}, "zones": ["a"]}}"#), newer),
         ] {
             let refused = decode_snapshot_meta(sidecar.as_bytes()).unwrap_err();
             let named = format!("machine snapshot metadata version {version}");

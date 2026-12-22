@@ -236,6 +236,18 @@ pub async fn bucket_loaded_on(host: &crate::Host, url: &str) -> anyhow::Result<A
     Ok(bucket)
 }
 
+/// [`bucket_loaded_on`], for what makes a cell of it: formatted first if it is empty, as a bucket
+/// holding a cell but no metadata is one no host opens (board 16149).
+async fn bucket_formatted_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
+    let bucket = bucket_loaded_on(host, url).await?;
+    if bucket.ratchet().read().is_none() {
+        bucket_cell::gates::ensure_formatted(&*bucket)
+            .await
+            .with_context(|| format!("formatting the bucket {url}"))?;
+    }
+    Ok(bucket)
+}
+
 /// The buckets `host` keeps cells in, by their URLs.
 pub fn buckets_on(host: &crate::Host) -> Vec<(String, Arc<ObjectBucket>)> {
     let guard = host.host_cells().buckets.lock().unwrap();
@@ -695,7 +707,7 @@ pub async fn create_unmade_with_kind_staged_on(
         }
         let url =
             bucket.map_or_else(|| bucket_for_on(host, path), |bucket| Ok(bucket.to_owned()))?;
-        let bucket = bucket_loaded_on(host, &url).await?;
+        let bucket = bucket_formatted_on(host, &url).await?;
         created_bucket = Some(Arc::clone(&bucket));
         // cladefs: a new cell's head is created synchronously by its first opening, in its final
         // form, already taken (`upload::First::Root`).

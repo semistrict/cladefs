@@ -265,7 +265,7 @@ fn older_build_bucket_boots_serves_new_cells_and_refuses_old_cell() {
     use bucket_cell::object_bucket::ObjectBucket;
     use bucket_cell::{collector::Collector, layout, samples};
     use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
-    use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE};
+    use formats::gates::{CURRENT_STORAGE, OLDEST_STORAGE};
     use std::collections::BTreeSet;
 
     let dir = tempfile::tempdir().unwrap();
@@ -273,8 +273,8 @@ fn older_build_bucket_boots_serves_new_cells_and_refuses_old_cell() {
     std::fs::create_dir_all(&root).unwrap();
     let url = format!("file://{}/", root.display());
 
-    let old_storage = OLDEST_WRITABLE_STORAGE - 1;
-    let old_format = layout::FORMAT.current - 1;
+    let old_storage = OLDEST_STORAGE - 1;
+    let old_format = layout::FORMAT.oldest - 1;
     let bucket_id = 0x0102_0304_0506_0708_u64;
 
     // 1. Hand-craft a bucket from an older build: metadata.json with [12], identity + registry at

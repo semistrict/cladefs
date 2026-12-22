@@ -354,7 +354,7 @@ mod tests {
         assert!(!aio::exists(&stale_inc).await.unwrap());
 
         for bad in [
-            format!("{HEADER}{}\n1\n", FORMAT.current - 1),
+            format!("{HEADER}{}\n1\n", FORMAT.oldest - 1),
             format!("{HEADER}{}\n1\n", FORMAT.current + 1),
         ] {
             let err = decode::<u64>(bad.as_bytes()).unwrap_err();

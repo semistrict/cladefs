@@ -1115,13 +1115,20 @@ async fn passable(bucket: &impl Bucket, cell: CellId) -> Result<bool, Error> {
 /// hold what no state ever named, garbage in every format.
 async fn check_states(bucket: &impl Bucket, cell: CellId) -> Result<(), Error> {
     for epoch in crate::epochs::of(bucket, cell).await? {
-        let first = bucket::Page { after: None, max: 1 };
         let states = layout::states_of(cell, epoch);
-        let listed = bucket::list_delimited_page(bucket, &states, first).await?;
-        let Some(state) = listed.objects.first() else { continue };
-        // Gone since the listing: another pass collects the cell, having checked it.
-        let Some(object) = bucket::get(bucket, &state.key).await? else { continue };
-        return layout::EpochState::check_format(cell, &object.bytes);
+        let mut after = None;
+        loop {
+            // A page may hold prefixes alone, its states on a later one.
+            let page = bucket::Page { after: after.as_deref(), max: bucket::LIST_PAGE };
+            let listed = bucket::list_delimited_page(bucket, &states, page).await?;
+            for state in &listed.objects {
+                // Gone since the listing: another pass collects the cell, having checked it.
+                let Some(object) = bucket::get(bucket, &state.key).await? else { continue };
+                return layout::EpochState::check_format(cell, &object.bytes);
+            }
+            let Some(next) = listed.next else { break };
+            after = Some(next);
+        }
     }
     Ok(())
 }

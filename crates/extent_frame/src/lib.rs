@@ -2613,13 +2613,9 @@ mod tests {
         let bytes = framed(b"data", b"footer", (&dek(), ID));
         assert_eq!(&bytes[bytes.len() - 12..], b"\x03\0\0\0cladefs3");
         let refused = |version: u32| {
-            let said = format!(
-                "an object's trailer: extent frame version {version}: this build reads version 3 \
-                 alone"
-            );
-            Corrupt(said)
+            Corrupt(format!("an object's trailer: {}", FORMAT.check(version).unwrap_err()))
         };
-        for version in [0, 2, 4, 10, u32::MAX] {
+        for version in [0, FORMAT.oldest - 1, FORMAT.current + 1, u32::MAX] {
             let mut other = bytes.clone();
             let at = other.len() - TRAILER as usize + at::VERSION;
             other[at..at + 4].copy_from_slice(&version.to_le_bytes());
@@ -2637,7 +2633,7 @@ mod tests {
     /// The table's MAC covers the frame's version, which follows it: a frame of one version
     /// relabelled another is unauthentic to a reader holding its key, were both read, and so is
     /// never read as the other. The version is checked by its MAC alone here: a reader
-    /// reading 3 alone refuses any other before it.
+    /// of 3 to 3 refuses any other before it.
     #[test]
     fn a_frames_version_is_authenticated() {
         let bytes = framed(&random(4096), b"footer", (&dek(), ID));

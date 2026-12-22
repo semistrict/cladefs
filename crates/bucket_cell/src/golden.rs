@@ -126,27 +126,18 @@ impl Family for BucketLayout {
     }
 
     fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
-        // An older version's cases are decoded by that version's types, once there is one.
-        assert_eq!(version, FORMAT.current);
-        match case {
-            "keys" => read_keys(bytes),
-            "evidence-units" => layout::decode::<Vec<Unit>>(bytes)
-                .map(|units| format!("{units:#?}"))
-                .map_err(|err| err.to_string()),
-            _ => {
-                let sample = objects().find(|sample| sample.name == case);
-                let sample = sample.ok_or_else(|| format!("no case {case}"))?;
-                sample.kind.decode(bytes).map_err(|err| err.to_string())
-            }
+        match version {
+            45 => decoded(case, bytes),
+            _ => Err(format!("no decoder of version {version}")),
         }
     }
 
     fn read(case: &str, bytes: &[u8]) -> Result<(), String> {
-        Self::written(FORMAT.current, case, bytes).map(drop)
+        decoded(case, bytes).map(drop)
     }
 
     fn fingerprint(version: u32) -> Option<String> {
-        assert_eq!(version, FORMAT.current);
+        assert_eq!(version, 45, "no types of version {version}");
         let types = [
             ("Record", Record::fingerprint()),
             ("EpochState", EpochState::fingerprint()),
@@ -165,5 +156,20 @@ impl Family for BucketLayout {
             ("EvidenceUnit", Unit::fingerprint()),
         ];
         Some(types.map(|(name, layout)| format!("{name} = {layout}\n")).concat())
+    }
+}
+
+/// `bytes`, the case `case`, as this build's readers read it, as its `{:#?}`.
+fn decoded(case: &str, bytes: &[u8]) -> Result<String, String> {
+    match case {
+        "keys" => read_keys(bytes),
+        "evidence-units" => layout::decode::<Vec<Unit>>(bytes)
+            .map(|units| format!("{units:#?}"))
+            .map_err(|err| err.to_string()),
+        _ => {
+            let sample = objects().find(|sample| sample.name == case);
+            let sample = sample.ok_or_else(|| format!("no case {case}"))?;
+            sample.kind.decode(bytes).map_err(|err| err.to_string())
+        }
     }
 }

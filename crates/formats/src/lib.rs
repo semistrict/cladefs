@@ -92,24 +92,14 @@ impl Format {
 /// than its current (a build rolled back past a change).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "{} version {found}: this build reads {}",
+    "{} version {found}: this build reads versions {} to {}",
     format.name,
-    Versions(format.oldest, format.current)
+    format.oldest,
+    format.current
 )]
 pub struct Refused {
     pub format: Format,
     pub found: u32,
-}
-
-struct Versions(u32, u32);
-
-impl std::fmt::Display for Versions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match *self {
-            Versions(oldest, current) if oldest == current => write!(f, "version {current} alone"),
-            Versions(oldest, current) => write!(f, "versions {oldest} to {current}"),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -134,7 +124,7 @@ mod tests {
         let alone = Format::new("test family alone", 28, 28);
         assert_eq!(
             alone.check(27).unwrap_err().to_string(),
-            "test family alone version 27: this build reads version 28 alone"
+            "test family alone version 27: this build reads versions 28 to 28"
         );
         assert_eq!(alone.slug(), "test-family-alone");
     }

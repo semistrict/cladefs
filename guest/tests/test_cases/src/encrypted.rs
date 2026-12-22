@@ -242,11 +242,9 @@ async fn bucket(
             layout::Kind::Segment { .. }
             | layout::Kind::Extent { .. }
             | layout::Kind::Checkpoint { .. }
-            | layout::Kind::Former { .. }
             | layout::Kind::Evidence { .. } => true,
             layout::Kind::Head { cell } => {
                 report.cells += 1;
-                // Every head is a record (layout 39 on): the layouts before it are read no more.
                 let record = layout::Record::decode(cell, &object.bytes).with_context(at)?;
                 let (keks_empty, shredded, deks_empty, deleted) = (
                     record.keks.is_empty(),
@@ -413,12 +411,10 @@ mod tests {
         assert!(report.verdict().is_err());
     }
 
-    /// Board 16723: layout 39 `head` objects hold `layout::Record`, which must decode and have its
-    /// KEK/DEK invariants checked (the layouts before 39, `layout::Head`s, are read no more).
+    /// Board 16723: `head` objects hold `layout::Record`, which must decode and have its KEK/DEK
+    /// invariants checked.
     #[test]
-    fn bucket_checks_layout_39_records() {
-        use bucket_cell::layout::Keys as _;
-
+    fn bucket_checks_head_records() {
         let dir = tempfile::Builder::new().prefix("encrypted-bucket").tempdir().unwrap();
         let url = format!("file://{}/", dir.path().display());
         let put = |key: &str, bytes: &[u8]| {
@@ -440,48 +436,45 @@ mod tests {
             extent_frame::Packer::new((&secret, id)).finish(b"footer")
         };
 
-        // 1. Encrypted layout 39 cell with KEK, DEK, and encrypted per-epoch segment -> clean.
+        // 1. Encrypted cell with KEK, DEK, and encrypted per-epoch segment -> clean.
         let cell_ok = CellId { tenant: 0, id: 1 };
         let head_ok = layout::Head {
             format: layout::FORMAT.current,
             epoch: 1,
             opened: Some(1),
-            paths: layout::Paths::NEW,
             keks: vec![kek.clone()],
             deks: vec![dek],
             ..layout::Head::default()
         };
-        put(&layout::head(cell_ok), &layout::Record::of(&head_ok).encode());
-        put(&layout::Paths::NEW.segment(cell_ok, 1, 0), &encrypted_seg(cell_ok));
+        put(&layout::head(cell_ok), &layout::Record::of(&head_ok).encode().unwrap());
+        put(&layout::segment(cell_ok, 0, 1), &encrypted_seg(cell_ok));
 
         let report = run(std::slice::from_ref(&url), &[]).unwrap();
         assert_eq!(report.cells, 1);
         assert!(report.clear.is_empty(), "unexpected clear findings: {:?}", report.clear);
         report.verdict().unwrap();
 
-        // 2. Layout 39 cell with no KEK (not shredded) -> flagged.
+        // 2. Cell with no KEK (not shredded) -> flagged.
         let cell_no_kek = CellId { tenant: 0, id: 3 };
         let head_no_kek = layout::Head {
             format: layout::FORMAT.current,
             epoch: 1,
             opened: Some(1),
-            paths: layout::Paths::NEW,
             ..layout::Head::default()
         };
-        put(&layout::head(cell_no_kek), &layout::Record::of(&head_no_kek).encode());
+        put(&layout::head(cell_no_kek), &layout::Record::of(&head_no_kek).encode().unwrap());
 
-        // 3. Layout 39 cell with KEK, no DEK, and a written per-epoch segment -> flagged.
+        // 3. Cell with KEK, no DEK, and a written per-epoch segment -> flagged.
         let cell_no_dek = CellId { tenant: 0, id: 4 };
         let head_no_dek = layout::Head {
             format: layout::FORMAT.current,
             epoch: 1,
             opened: Some(1),
-            paths: layout::Paths::NEW,
             keks: vec![kek],
             ..layout::Head::default()
         };
-        put(&layout::head(cell_no_dek), &layout::Record::of(&head_no_dek).encode());
-        put(&layout::Paths::NEW.segment(cell_no_dek, 1, 0), &encrypted_seg(cell_no_dek));
+        put(&layout::head(cell_no_dek), &layout::Record::of(&head_no_dek).encode().unwrap());
+        put(&layout::segment(cell_no_dek, 0, 1), &encrypted_seg(cell_no_dek));
 
         let report = run(std::slice::from_ref(&url), &[]).unwrap();
         assert_eq!(report.cells, 3);

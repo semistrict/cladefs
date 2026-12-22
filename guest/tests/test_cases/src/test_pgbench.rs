@@ -152,10 +152,7 @@ mod host {
     use crate::vm::{DiskCache, Firecracker, Vm};
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::Context;
-    use cladefs::cladefsd::control::proto::{
-        CellKind, CreateCellRequest, ForkCellRequest, FsyncLevel, MakeVersionRequest,
-        StatCellRequest,
-    };
+    use cladefs::cladefsd::control::proto::{ForkCellRequest, MakeVersionRequest, StatCellRequest};
     use std::ffi::{CString, OsStr};
     use std::path::{Path, PathBuf};
     use std::process::Command;

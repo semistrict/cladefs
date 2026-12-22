@@ -29,9 +29,7 @@ use crate::{Error, rules};
 use futures::StreamExt as _;
 use serde::Serialize;
 #[cfg(feature = "full")]
-#[cfg(feature = "full")]
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "full")]
 use std::sync::Arc;
 

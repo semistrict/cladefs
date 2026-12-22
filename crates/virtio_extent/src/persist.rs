@@ -448,7 +448,9 @@ mod tests {
 
         /// The state's fields as JSON, which leaves out those never in a snapshot.
         fn written(version: u32, _: &str, bytes: &[u8]) -> Result<String, String> {
-            assert_eq!(version, FORMAT.current);
+            if version != 3 {
+                return Err(format!("no decoder of version {version}"));
+            }
             let state = State::decode(bytes).map_err(|err| err.to_string())?;
             serde_json::to_string_pretty(&Fields(&state)).map_err(|err| err.to_string())
         }
@@ -458,7 +460,8 @@ mod tests {
         }
 
         fn fingerprint(version: u32) -> Option<String> {
-            (version == FORMAT.current).then(|| format!("{}\n", State::fingerprint()))
+            assert_eq!(version, 3, "no types of version {version}");
+            Some(format!("{}\n", State::fingerprint()))
         }
     }
 
@@ -470,16 +473,12 @@ mod tests {
         }
         // Unsupported versions are refused by FORMAT.check before bincode runs, even when the
         // payload after the 4-byte version is arbitrary bytes of a future schema.
-        for bad_version in [0u32, 2, 4, u32::MAX] {
+        for bad_version in [0u32, FORMAT.oldest - 1, FORMAT.current + 1, u32::MAX] {
             let mut bytes = bad_version.to_le_bytes().to_vec();
             bytes.extend_from_slice(b"future schema bytes");
             let err = State::decode(&bytes).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!(
-                    "snapshot extent state version {bad_version}: this build reads version 3 alone"
-                )
-            );
+            let named = format!("snapshot extent state version {bad_version}: this build reads ");
+            assert!(err.to_string().starts_with(&named), "{err}");
         }
         // Trailing bytes after a valid payload are refused.
         let mut trailing = sample_state().encode();
@@ -494,13 +493,11 @@ mod tests {
             let decoded: State = bincode_options().deserialize(&encoded).unwrap();
             assert_eq!(decoded, state);
         }
-        let future_encoded = bincode_options().serialize(&(4u32, "incompatible future")).unwrap();
+        let future = FORMAT.current + 1;
+        let future_encoded = bincode_options().serialize(&(future, "incompatible future")).unwrap();
         let err = bincode_options().deserialize::<State>(&future_encoded).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("snapshot extent state version 4: this build reads version 3 alone"),
-            "{err}"
-        );
+        let named = format!("snapshot extent state version {future}: this build reads ");
+        assert!(err.to_string().contains(&named), "{err}");
 
         // Hotbed review 90 finding 323 & review 89 finding 326: encoding a valid state larger than
         // MAX_STATE_BYTES does not panic, while decode enforces MAX_STATE_BYTES explicitly.
@@ -715,7 +712,7 @@ mod tests {
                 bad_version in prop_oneof![
                     Just(0u32),
                     Just(1),
-                    Just(FORMAT.current - 1),
+                    Just(FORMAT.oldest - 1),
                     Just(FORMAT.current + 1),
                     Just(u32::MAX),
                     (FORMAT.current + 1)..=u32::MAX,

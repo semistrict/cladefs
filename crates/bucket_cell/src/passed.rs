@@ -521,7 +521,7 @@ mod tests {
     /// A lease of another format is refused by name, before the rest of it is read.
     #[test]
     fn leases_of_other_formats_are_refused() {
-        for format in [FORMAT.current + 1, FORMAT.current - 1, 8] {
+        for format in [FORMAT.current + 1, FORMAT.oldest - 1, 8] {
             let lease =
                 CollectorLease { format, epoch: 1, holder: 2, until: 0, ended: 0, passed: None };
             let refused = Error::Format { cell: TEST_CELL, format };
