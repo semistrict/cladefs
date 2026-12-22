@@ -1053,7 +1053,15 @@ pub fn serve_ephemeral_forked_memory(
     let PersistedMemory { tenant, cell, version, .. } = persisted;
     #[allow(deprecated)]
     let forked = control.call(async |client| {
-        client.fork_cell(ForkCellRequest { version, tenant, cell, ..Default::default() }).await
+        client
+            .fork_cell(ForkCellRequest {
+                version,
+                tenant,
+                cell,
+                persistent: Some(false),
+                ..Default::default()
+            })
+            .await
     })?;
     let fork = cladefs::CellId { tenant: forked.tenant, id: forked.cell };
     serve_memory(&control, fork, socket, &[])?;
