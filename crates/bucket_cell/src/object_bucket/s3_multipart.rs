@@ -531,68 +531,96 @@ pub(super) async fn s3_initiate_multipart(
     path: &Path,
     base: &reqwest::Url,
 ) -> object_store::Result<(String, S3AbortGuard)> {
-    let mut create_url = base.clone();
-    create_url.set_query(Some("uploads="));
-    let mut create_headers: Vec<(&str, &str)> =
-        multipart.encryption_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    create_headers.push(("content-length", "0"));
-    let create_resp = s3_send_signed(
-        s3,
-        client,
-        region,
-        s3_express,
-        skip_signature,
-        multipart,
-        hyper::Method::POST,
-        create_url,
-        &create_headers,
-        bytes::Bytes::new(),
-    )
-    .await?;
-    let create_status = create_resp.status();
-    let create_body =
-        crate::client::response_text_watched(create_resp, multipart.stall, &multipart.runtime)
+    // Run initiation, XML parsing, and `S3AbortGuard` construction as one operation on the
+    // bucket's HTTP runtime so cancelling a cross-runtime caller after the reply arrives drops
+    // the unclaimed `S3AbortGuard` (spawning `AbortMultipartUpload`) instead of discarding a
+    // raw upload ID string.
+    let s3 = Arc::clone(s3);
+    let client = client.clone();
+    let region = region.to_owned();
+    let multipart = multipart.clone();
+    let path = path.clone();
+    let base = base.clone();
+    let runtime = multipart.runtime.clone();
+    runtime
+        .run(async move {
+            let mut create_url = base.clone();
+            create_url.set_query(Some("uploads="));
+            let mut create_headers: Vec<(&str, &str)> = multipart
+                .encryption_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            create_headers.push(("content-length", "0"));
+            let create_resp = s3_send_signed(
+                &s3,
+                &client,
+                &region,
+                s3_express,
+                skip_signature,
+                &multipart,
+                hyper::Method::POST,
+                create_url,
+                &create_headers,
+                bytes::Bytes::new(),
+            )
+            .await?;
+            let create_status = create_resp.status();
+            let create_body = crate::client::response_text_watched(
+                create_resp,
+                multipart.stall,
+                &multipart.runtime,
+            )
             .await
             .map_err(|err| object_store::Error::Generic {
                 store: "cladefs",
                 source: Box::new(err),
             })?;
-    if !create_status.is_success() {
-        return Err(s3_http_error(path, "CreateMultipartUpload", create_status, &create_body));
-    }
-    let (create_root, create_children) =
-        parse_s3_xml_doc(&create_body).map_err(|reason| object_store::Error::Generic {
-            store: "cladefs",
-            source: format!("{path}: CreateMultipartUpload invalid XML ({reason}): {create_body}")
-                .into(),
-        })?;
-    if create_root != "InitiateMultipartUploadResult" {
-        return Err(object_store::Error::Generic {
-            store: "cladefs",
-            source: format!(
-                "{path}: CreateMultipartUpload unexpected XML root <{create_root}>: {create_body}"
-            )
-            .into(),
-        });
-    }
-    let upload_id = s3_xml_child(&create_children, "UploadId")
-        .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| object_store::Error::Generic {
-            store: "cladefs",
-            source: format!("{path}: CreateMultipartUpload missing <UploadId>").into(),
-        })?
-        .to_owned();
-    let guard = S3AbortGuard(Some(S3AbortState {
-        s3: Arc::clone(s3),
-        client: client.clone(),
-        region: region.to_owned(),
-        s3_express,
-        skip_signature,
-        multipart: multipart.clone(),
-        base: base.clone(),
-        upload_id: upload_id.clone(),
-    }));
-    Ok((upload_id, guard))
+            if !create_status.is_success() {
+                return Err(s3_http_error(
+                    &path,
+                    "CreateMultipartUpload",
+                    create_status,
+                    &create_body,
+                ));
+            }
+            let (create_root, create_children) =
+                parse_s3_xml_doc(&create_body).map_err(|reason| object_store::Error::Generic {
+                    store: "cladefs",
+                    source: format!(
+                        "{path}: CreateMultipartUpload invalid XML ({reason}): {create_body}"
+                    )
+                    .into(),
+                })?;
+            if create_root != "InitiateMultipartUploadResult" {
+                return Err(object_store::Error::Generic {
+                    store: "cladefs",
+                    source: format!(
+                        "{path}: CreateMultipartUpload unexpected XML root <{create_root}>: {create_body}"
+                    )
+                    .into(),
+                });
+            }
+            let upload_id = s3_xml_child(&create_children, "UploadId")
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| object_store::Error::Generic {
+                    store: "cladefs",
+                    source: format!("{path}: CreateMultipartUpload missing <UploadId>").into(),
+                })?
+                .to_owned();
+            let guard = S3AbortGuard(Some(S3AbortState {
+                s3,
+                client,
+                region,
+                s3_express,
+                skip_signature,
+                multipart,
+                base,
+                upload_id: upload_id.clone(),
+            }));
+            Ok((upload_id, guard))
+        })
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
