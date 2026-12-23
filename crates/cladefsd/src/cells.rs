@@ -62,6 +62,14 @@ pub(super) type AloneHold = cell_table::AloneHold<dyn CellWriter, OpenCell, Kept
 pub(super) trait CellWriter: cell_table::Writer {
     /// Its cell, once open.
     fn cell(&self) -> Option<&Arc<OpenCell>>;
+    /// Drains any buffered async commits already acknowledged to this writer's client (such as a
+    /// daemon-managed `BlockImage`'s coalesced `Ordered` flusher) into the open cell before a
+    /// control operation uploads, versions, forks, or quiesces the cell.
+    fn drain_pending(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
     /// Sets its cell's capacity to `capacity` bytes (the control API's `ResizeCell`), as its user,
     /// a guest or the process, agrees.
     fn resize(

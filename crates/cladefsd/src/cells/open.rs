@@ -68,14 +68,25 @@ impl Daemon {
     }
 }
 
-/// The cell a connection has open at `path` on `daemon`, if one has, whose VM process isn't gone.
-pub(super) fn open_by_connection(daemon: &Daemon, path: &Path) -> Option<Arc<OpenCell>> {
+/// The live writer (if any) and cell open at `path` on `daemon`, if one is not going.
+pub(super) fn writer_by_connection(
+    daemon: &Daemon,
+    path: &Path,
+) -> Option<(Option<Arc<dyn CellWriter>>, Arc<OpenCell>)> {
     let key = cell_dir_key(path);
     match daemon.table.writer(&key) {
         Some(writer) if writer.going() => None,
-        Some(writer) => writer.cell().cloned(),
-        None => daemon.table.instance(&key),
+        Some(writer) => {
+            let cell = writer.cell().cloned()?;
+            Some((Some(writer), cell))
+        }
+        None => daemon.table.instance(&key).map(|cell| (None, cell)),
     }
+}
+
+/// The cell a connection has open at `path` on `daemon`, if one has, whose VM process isn't gone.
+pub(super) fn open_by_connection(daemon: &Daemon, path: &Path) -> Option<Arc<OpenCell>> {
+    writer_by_connection(daemon, path).map(|(_, cell)| cell)
 }
 
 /// A cell a VM process's opening makes, if there is none ([`open_cell_at`]).

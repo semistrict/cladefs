@@ -628,8 +628,20 @@ pub(super) async fn with_cell_detailed<T>(
     path: &Path,
     work: impl AsyncFnOnce(&OpenCell) -> Result<T, CellError>,
 ) -> Result<T, CellError> {
-    if let Some(open_cell) = open_by_connection(daemon, path) {
-        let done = work(&open_cell).await;
+    if let Some((writer, open_cell)) = writer_by_connection(daemon, path) {
+        let done = match writer {
+            Some(writer) => match writer.drain_pending().await {
+                Ok(()) => {
+                    drop(writer);
+                    work(&open_cell).await
+                }
+                Err(err) => {
+                    drop(writer);
+                    Err(err.into())
+                }
+            },
+            None => work(&open_cell).await,
+        };
         if let Err(aborted) = release_or_behind(daemon, open_cell).await {
             return Err(aborted.into());
         }
@@ -638,7 +650,16 @@ pub(super) async fn with_cell_detailed<T>(
     let held = match daemon.table.writer_or_hold_async(&cell_dir_key(path), CLOSE_WAIT).await? {
         cladefs_core::cell_table::Holding::Writer(writer) => {
             let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
-            let done = work(&open_cell).await;
+            let done = match writer.drain_pending().await {
+                Ok(()) => {
+                    drop(writer);
+                    work(&open_cell).await
+                }
+                Err(err) => {
+                    drop(writer);
+                    Err(err.into())
+                }
+            };
             if let Err(aborted) = release_or_behind(daemon, open_cell).await {
                 return Err(aborted.into());
             }

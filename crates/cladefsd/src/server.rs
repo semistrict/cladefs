@@ -201,6 +201,17 @@ impl cells::CellWriter for Connection {
         Connection::cell(self)
     }
 
+    fn drain_pending(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>> {
+        Box::pin(async move {
+            if let Some(image) = self.block_image() {
+                image.drain().await?;
+            }
+            Ok(())
+        })
+    }
+
     fn resize(
         &self,
         capacity: u64,
