@@ -71,6 +71,15 @@ pub fn descriptor_calls() -> Vec<(Call, &'static [i32])> {
     calls
 }
 
+/// The calls that read a file's bytes: those a disk that stops answering holds. Their first argument
+/// is the file's descriptor ([`Rule::under`]).
+pub fn read_calls() -> Vec<Call> {
+    [libc::SYS_read, libc::SYS_pread64, libc::SYS_readv, libc::SYS_preadv, libc::SYS_preadv2]
+        .into_iter()
+        .map(Call::any)
+        .collect()
+}
+
 /// The calls that write a file's bytes or give it room: those a disk full fails (`ENOSPC`), or
 /// one failing (`EIO`). Their first argument is the file's descriptor ([`Rule::under`]).
 pub fn write_calls() -> Vec<Call> {

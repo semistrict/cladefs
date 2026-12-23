@@ -1354,19 +1354,50 @@ pub(crate) const DELETED: &str = "store.deleted";
 /// failed making left there, and that its cell's commits are not uploaded, which went with it. What
 /// is made there next is what it is.
 fn dir_gone(host: &Host, cell_dir: &Path) {
+    key_gone(host, &crate::deferral::key(cell_dir));
+}
+
+/// [`dir_gone`], of the directory whose key ([`crate::deferral::key`]) is `key`.
+fn key_gone(host: &Host, key: &Path) {
+    host.left_unmade.lock().unwrap().remove(key);
+    host.unuploaded.gone(key);
+}
+
+/// Removes the cell directory at `cell_dir` by `removal`, and forgets what `host` keeps of it: that
+/// its durability is deferred, its footprint, and what it keeps by its path ([`dir_gone`]), if it
+/// went. That it did is the removal's to say, whole or but for its parent's sync: another look at
+/// the path could fail, and leave its cell on the drain's record for the daemon's life. The path is
+/// looked at only once the removal failed otherwise, as another's may have ended it.
+fn removing_dir_on(
+    host: &Host,
+    cell_dir: &Path,
+    removal: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
     let key = crate::deferral::key(cell_dir);
-    host.left_unmade.lock().unwrap().remove(&key);
-    host.unuploaded.gone(&key);
+    // cladefs: its durability deferred no more: gone (board 7420).
+    crate::deferral::forget_on(host, cell_dir);
+    let removed = crate::footprint::removing_on(host, cell_dir, removal);
+    let went = match &removed {
+        Ok(()) => true,
+        Err(err) => local_removed_despite_error(err),
+    };
+    // A look that fails too leaves it: what is kept says it may be there.
+    if went || matches!(host_fs::exists(cell_dir), Ok(false)) {
+        key_gone(host, &key);
+    }
+    removed
 }
 
 /// Removes a directory (such as a staging directory that may have been opened as a [`HostDir`])
 /// and forgets its footprint and durability deferral on `host` so subsequent inode reuse never
 /// inherits a stale footprint entry (board 16199).
 pub fn remove_dir_all_on(host: &Host, path: &Path) -> std::io::Result<()> {
+    let key = crate::deferral::key(path);
     crate::deferral::forget_on(host, path);
     let removed = crate::footprint::removing_io_on(host, path, || host_fs::remove_dir_all(path));
-    if matches!(host_fs::exists(path), Ok(false)) {
-        dir_gone(host, path);
+    // As [`removing_dir_on`] says.
+    if removed.is_ok() || matches!(host_fs::exists(path), Ok(false)) {
+        key_gone(host, &key);
     }
     removed
 }
@@ -1374,15 +1405,7 @@ pub fn remove_dir_all_on(host: &Host, path: &Path) -> std::io::Result<()> {
 /// Removes the directory of the cell at `cell_dir` on `host`, unless it went already: whole, or so
 /// that removing it again finishes it (TASK-79.77, TASK-539.3).
 pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
-    // cladefs: its durability deferred no more: gone (board 7420).
-    crate::deferral::forget_on(host, cell_dir);
-    let removed = crate::footprint::removing_on(host, cell_dir, || remove_cell(cell_dir));
-    // cladefs: what a failed making left gone, its last step failing or not, what is made there
-    // next is what it is. Known gone alone: a `stat` failing leaves it unmade.
-    if matches!(host_fs::exists(cell_dir), Ok(false)) {
-        dir_gone(host, cell_dir);
-    }
-    removed
+    removing_dir_on(host, cell_dir, || remove_cell(cell_dir))
 }
 
 /// Removes a local-only `unmade` cell directory (such as an interrupted `Taken` attach) WITHOUT
@@ -1391,26 +1414,14 @@ pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
 /// the final `rmdir` so interrupted cleanups stay resumable as unmade (board 15718, review 437
 /// #2763). Refuses owned markers when `store` exists.
 pub fn remove_unmade_local_only_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
-    crate::deferral::forget_on(host, cell_dir);
-    let removed =
-        crate::footprint::removing_on(host, cell_dir, || remove_unmade_local_only(cell_dir, false));
-    if matches!(host_fs::exists(cell_dir), Ok(false)) {
-        dir_gone(host, cell_dir);
-    }
-    removed
+    removing_dir_on(host, cell_dir, || remove_unmade_local_only(cell_dir, false))
 }
 
 /// Like [`remove_unmade_local_only_on`], allowing owned markers too (for use ONLY after bucket
 /// retirement has already succeeded or returned `Stale`, or on an explicit-ID attach retry where
 /// the directory must be cleared locally without writing `store.deleted`; review 444 #2815).
 pub fn remove_unmade_local_only_force_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
-    crate::deferral::forget_on(host, cell_dir);
-    let removed =
-        crate::footprint::removing_on(host, cell_dir, || remove_unmade_local_only(cell_dir, true));
-    if matches!(host_fs::exists(cell_dir), Ok(false)) {
-        dir_gone(host, cell_dir);
-    }
-    removed
+    removing_dir_on(host, cell_dir, || remove_unmade_local_only(cell_dir, true))
 }
 
 /// Descriptor-bound local-only removal of an already-classified unmade directory (review 446
@@ -3232,4 +3243,37 @@ pub(crate) fn cell_file(cell_dir: &Path) -> Result<CellFile, Error> {
     let text = read_bounded_description(&cell_dir.join(DESCRIPTION))
         .with_context(|| format!("reading {}'s description", cell_dir.display()))?;
     CellFile::parse(&text)
+}
+
+#[cfg(test)]
+mod removing_tests {
+    use super::*;
+
+    /// A cell's directory is off the drain's record once its removal says it went, whether or not
+    /// the path can be looked at by then; it stays on it if the removal failed and it is there.
+    #[test]
+    fn a_directory_went_as_its_removal_says() {
+        let unsynced = RemovedAfterSyncError(std::io::Error::other("unsynced"));
+        let went = [Ok(()), Err(Error::new(unsynced))].map(|says| (says, true));
+        for (says, went) in went.into_iter().chain([(Err(anyhow::anyhow!("busy")), false)]) {
+            let (root, host) = (tempfile::tempdir().unwrap(), Host::new());
+            let pool = root.path().join("pool");
+            let cell_dir = pool.join("cell");
+            std::fs::create_dir_all(&cell_dir).unwrap();
+            let cell = CellId { tenant: 0, id: 1 };
+            host.unuploaded.opened(&crate::deferral::key(&cell_dir), cell);
+            let case = format!("{says:?}");
+            let removed = removing_dir_on(&host, &cell_dir, || {
+                if went {
+                    // A look below a file fails, and says nothing of what is there.
+                    std::fs::remove_dir_all(&pool).unwrap();
+                    std::fs::write(&pool, "").unwrap();
+                    assert!(host_fs::exists(&cell_dir).is_err());
+                }
+                says
+            });
+            assert_eq!(format!("{removed:?}"), case);
+            assert_eq!(host.unuploaded(), if went { vec![] } else { vec![cell] }, "{case}");
+        }
+    }
 }
