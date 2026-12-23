@@ -425,6 +425,22 @@ pub(super) struct S3AbortState {
 }
 
 impl S3AbortState {
+    fn spawn_abort(self) -> Option<tokio::task::JoinHandle<()>> {
+        #[cfg(not(madsim))]
+        {
+            let handle = self.multipart.runtime.handle().clone();
+            Some(handle.spawn(self.abort()))
+        }
+        #[cfg(madsim)]
+        {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => Some(handle.spawn(self.abort())),
+                // Outside a Tokio runtime (e.g. synchronous teardown), no task can be spawned.
+                Err(_) => None,
+            }
+        }
+    }
+
     pub(super) async fn abort(self) {
         let mut url = self.base;
         url.query_pairs_mut().append_pair("uploadId", &self.upload_id);
@@ -478,8 +494,20 @@ impl S3AbortGuard {
     }
 
     pub(super) async fn abort_now(&mut self) {
-        if let Some(state) = self.0.take() {
-            run_cleanup_uncancellable(state.abort()).await;
+        if let Some(state) = self.0.take()
+            && let Some(handle) = state.spawn_abort()
+        {
+            // Await the abort on the bucket's HTTP runtime; dropping `abort_now` detaches the
+            // task on that long-lived runtime rather than stranding it on a parked caller runtime.
+            match handle.await {
+                Ok(()) => {}
+                #[cfg(not(madsim))]
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                #[cfg(madsim)]
+                Err(err) if err.is_panic() => panic!("bucket cleanup task panicked: {err}"),
+                // Only reachable if the runtime itself is shutting down.
+                Err(_) => {}
+            }
         }
     }
 }
@@ -487,15 +515,7 @@ impl S3AbortGuard {
 impl Drop for S3AbortGuard {
     fn drop(&mut self) {
         if let Some(state) = self.0.take() {
-            #[cfg(not(madsim))]
-            {
-                let handle = state.multipart.runtime.handle().clone();
-                drop(handle.spawn(state.abort()));
-            }
-            #[cfg(madsim)]
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                drop(handle.spawn(state.abort()));
-            }
+            drop(state.spawn_abort());
         }
     }
 }

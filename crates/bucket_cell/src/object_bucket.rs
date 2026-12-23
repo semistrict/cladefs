@@ -1128,20 +1128,6 @@ impl ObjectBucket {
     }
 }
 
-/// Runs a cleanup future on a detached task so cancellation of the caller mid-cleanup cannot
-/// interrupt an in-flight multipart abort (review 905 #5321).
-async fn run_cleanup_uncancellable(fut: impl Future<Output = ()> + Send + 'static) {
-    match tokio::spawn(fut).await {
-        Ok(()) => {}
-        #[cfg(not(madsim))]
-        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-        #[cfg(madsim)]
-        Err(err) if err.is_panic() => panic!("bucket cleanup task panicked: {err}"),
-        // Only reachable if the runtime itself is shutting down.
-        Err(_) => {}
-    }
-}
-
 /// cladefs: the longest a write is held by [`zombie_hold`]: what a simulation's bound on work
 /// that writes to the bucket counts, a hold per write (board 17463).
 /// Under RewindVM (`--config=rewind-sancov` outside tests), capped at 50 ms so `FlipBuggify`
