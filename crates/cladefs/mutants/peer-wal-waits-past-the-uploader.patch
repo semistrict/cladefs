@@ -1,0 +1,15 @@
+# An uploader that stopped for good leaves what waits for the bucket waiting, as it did: a commit
+# with no backup peer to be found, and every later one behind it, never answered (board 19602).
+# Kind: hang
+# Killer: bucket::peer_wal::a_commit_waiting_for_the_bucket_fails_as_the_cell_is_taken
+--- a/crates/local_cell/src/upload.rs
++++ b/crates/local_cell/src/upload.rs
+@@ -1521,7 +1521,7 @@
+         self.changed.notify(usize::MAX);
+         self.wake.notify_one();
+         if let Some(replicator) = self.peer_wal_replicator.get() {
+-            replicator.uploads_ended(why);
++            let _ = (replicator, why);
+         }
+     }
+ 

@@ -41,3 +41,6 @@ collector-lost-origin-awaits-no-child: a result forced (no child ever awaited): 
 collector-awaiting-children-read-through: a condition's term taken out (the deleted clone's own references standing): which children hold nothing is the collector's (board 19163)
 collector-awaiting-children-live-clone: a condition's term taken out (the clone's head deleted): which children hold nothing is the collector's (board 19163)
 collector-awaiting-children-stale-reference: a check taken out whole (the reference's retirement mark standing): which pass retires a reference written again is the protocol's (review 1519 finding 6428)
+peer-acks-past-a-gap: a condition's term taken out (the bucket having the log before the record): which records a peer's ack counts for is the protocol's, whose model holds it (ack_only_joined, board 19601)
+peer-wal-waits-past-the-uploader: a wake taken out whole: a wait's condition and its wake are in different modules, which a syntactic rule can't pair (board 19602)
+peer-commit-cut-short-waited-for: a count of more than recovery keeps added: which commits a peer's records make whole is the protocol's (board 19602)

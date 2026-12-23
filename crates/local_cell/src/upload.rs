@@ -652,7 +652,7 @@ struct Progress {
     /// upload waits for ([`Awaited::Uploaded`], board 16616), `UploadStatus::uploaded`, and
     /// `oldest_pending` (board 16774) go by.
     head_acknowledged: u64,
-    /// Why uploading stopped, if it did.
+    /// Why uploading stopped, if it did: set by [`Shared::end`] alone.
     failed: Option<Failure>,
     /// Whether a commit waits to be uploaded: the next batch goes now.
     wanted: bool,
@@ -1507,11 +1507,22 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.progress.lock().unwrap_or_else(|poisoned| {
             self.progress.clear_poison();
             let mut progress = poisoned.into_inner();
-            progress.failed.get_or_insert_with(failure);
-            self.changed.notify(usize::MAX);
-            self.wake.notify_one();
+            self.end(&mut progress, failure);
             progress
         })
+    }
+
+    /// Notes in `progress` that uploading stopped for good, for `failure` unless it had already,
+    /// and wakes the uploader and all that waits for an upload to find it: commits, forks and the
+    /// Peer WAL's. The one place that sets [`Progress::failed`], so that no way of stopping leaves
+    /// one of them waiting.
+    fn end(&self, progress: &mut Progress, failure: impl FnOnce() -> Failure) {
+        let why = progress.failed.get_or_insert_with(failure).clone();
+        self.changed.notify(usize::MAX);
+        self.wake.notify_one();
+        if let Some(replicator) = self.peer_wal_replicator.get() {
+            replicator.uploads_ended(why);
+        }
     }
 
     /// The epoch of the cell's latest commit uploaded and acknowledged, the acknowledgement
@@ -1807,10 +1818,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         let failure = Failure::msg(failure);
         let mut progress = self.progress_or(|| failure.clone());
-        progress.failed.get_or_insert(failure);
-        drop(progress);
-        self.changed.notify(usize::MAX);
-        self.wake.notify_one();
+        self.end(&mut progress, || failure);
     }
 
     /// Publishes a terminal failure to progress waiters and aborts any child tasks if the uploader
@@ -1824,10 +1832,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         let failure = Failure::msg("the uploader stopped");
         let mut progress = self.progress_or(|| failure.clone());
-        progress.failed.get_or_insert(failure);
-        drop(progress);
-        self.changed.notify(usize::MAX);
-        self.wake.notify_one();
+        self.end(&mut progress, || failure);
     }
 
     /// Runs the uploader, as [`Shared::run`] does, but for waiting for its keeper.
@@ -2471,9 +2476,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         } else {
             bucket_cell::buggify::probe("upload_fail_other");
         }
-        progress.failed = Some(err.clone());
-        drop(progress);
-        self.changed.notify(usize::MAX);
+        self.end(&mut progress, || err);
     }
 
     /// Opens the cell `recovering` recovered, as the bucket holds its cell (see the module's
@@ -2927,6 +2930,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         let _ = client.drop_replica(writer.cell(), &peer).await;
                     }
                 }
+            } else if local_epoch > cold_acked {
+                // This host's disk alone has them, and no peer's ack counts before the bucket does.
+                self.progress().wanted = true;
+                self.wake.notify_one();
             }
         } else if local_epoch > cold_acked {
             self.progress().wanted = true;
@@ -3213,7 +3220,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 })
                 .max();
             self.progress().head_acknowledged_through(last_epoch);
-            self.cell().trim_peer_wal_outbox(last_epoch);
+            self.cell().peer_wal_outbox().trim(last_epoch);
             if let Some(replicator) = self.peer_wal_replicator.get() {
                 replicator.note_cold_ack(last_epoch, max_local_seg);
             }

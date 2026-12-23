@@ -14,8 +14,11 @@
 //!   replicated cell).
 //! - Trimming unlinks acknowledged `<seg>.log` files in O(1) and releases `HostDisk::wal` charges.
 
+mod outbox;
 pub mod recovery;
 pub mod replicator;
+pub(crate) use outbox::Outbox;
+pub use outbox::Placed;
 pub use recovery::{fence_and_stage, preflight_peer, stage_recovered_records};
 pub use replicator::{PeerWalReplicator, UrgeUpload, WalPeerHead};
 

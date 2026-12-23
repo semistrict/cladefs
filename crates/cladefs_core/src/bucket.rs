@@ -1798,6 +1798,9 @@ pub mod peers;
 mod lifecycle;
 
 #[cfg(test)]
+mod peer_wal;
+
+#[cfg(test)]
 mod write_budgets;
 
 #[cfg(test)]
@@ -1862,7 +1865,7 @@ mod tests {
         (0..len).map(|i| seed ^ (i % 251) as u8).collect()
     }
 
-    async fn write(open_cell: &OpenCell, sequence: u64, data: &[u8]) -> ExtentId {
+    pub(super) async fn write(open_cell: &OpenCell, sequence: u64, data: &[u8]) -> ExtentId {
         let extent = ExtentId { cell: open_cell.cell().id, sequence };
         open_cell.write(extent, 0, &[VolatileSlice::from(data)]).await.unwrap();
         extent
@@ -1883,11 +1886,15 @@ mod tests {
         })
     }
 
-    /// An object store whose requests fail while it is shut.
+    /// An object store whose requests fail while it is shut, or whose writes of segments alone do.
     #[derive(Debug)]
-    struct Gated {
+    pub(super) struct Gated {
         backend: Arc<dyn object_store::ObjectStore>,
         shut: std::sync::atomic::AtomicBool,
+        /// Its writes of segments fail, which a cell's commits are in: its heads go on changing.
+        pub(super) no_segments: std::sync::atomic::AtomicBool,
+        /// How many writes of segments it refused for that.
+        pub(super) segments_refused: std::sync::atomic::AtomicU64,
     }
 
     impl std::fmt::Display for Gated {
@@ -1898,8 +1905,13 @@ mod tests {
 
     impl Gated {
         /// The objects of `backend`, gated.
-        fn over(backend: Arc<dyn object_store::ObjectStore>) -> Self {
-            Self { backend, shut: Default::default() }
+        pub(super) fn over(backend: Arc<dyn object_store::ObjectStore>) -> Self {
+            Self {
+                backend,
+                shut: Default::default(),
+                no_segments: Default::default(),
+                segments_refused: Default::default(),
+            }
         }
 
         fn check(&self) -> object_store::Result<()> {
@@ -1908,6 +1920,22 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        /// [`Self::check`], of a write of `location`.
+        fn check_write(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.check()?;
+            let segment =
+                || location.as_ref().contains(&format!("/{}", bucket_cell::layout::SEGMENTS));
+            if self.no_segments.load(Relaxed) && segment() {
+                self.segments_refused.fetch_add(1, Relaxed);
+                return Err(object_store::Error::Generic {
+                    store: "gated",
+                    source: "no segments".into(),
+                });
+            }
+            Ok(())
         }
     }
 
@@ -1919,7 +1947,7 @@ mod tests {
             payload: object_store::PutPayload,
             opts: object_store::PutOptions,
         ) -> object_store::Result<object_store::PutResult> {
-            self.check()?;
+            self.check_write(location)?;
             self.backend.put_opts(location, payload, opts).await
         }
 
@@ -1928,7 +1956,7 @@ mod tests {
             location: &object_store::path::Path,
             opts: object_store::PutMultipartOptions,
         ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-            self.check()?;
+            self.check_write(location)?;
             self.backend.put_multipart_opts(location, opts).await
         }
 

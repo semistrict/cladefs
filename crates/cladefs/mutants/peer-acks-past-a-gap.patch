@@ -1,0 +1,17 @@
+# A backup peer takes any record that starts a segment, as it did: its ack answers an `fsync` while
+# an earlier commit, recovered from the host's disk or given up on, is on no peer and not in the
+# bucket. The host lost then, the cell can't be taken: "peer WAL gap" (board 19601).
+# Kind: durability
+# Killer: bucket::peer_wal::no_peer_answers_past_a_commit_recovered_from_the_disk
+--- a/crates/local_cell/src/peer_wal/replicator.rs
++++ b/crates/local_cell/src/peer_wal/replicator.rs
+@@ -101,7 +101,8 @@
+     fn joins(&self, record: &Placed, in_bucket: u64) -> bool {
+         let last = *self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+         let follows = last.is_some_and(|last| last + 1 == record.place);
+-        follows || (!record.record.log_header.is_empty() && record.after <= in_bucket)
++        let _ = in_bucket;
++        follows || !record.record.log_header.is_empty()
+     }
+ 
+     fn note_appended(&self, record: &Placed) {

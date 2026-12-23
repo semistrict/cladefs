@@ -82,6 +82,14 @@ pub struct WalPeer {
    `commit`.
 5. Background uploads continue via `EpochState` + `GET <C>head`. As S3 acknowledges segments, `W`
    sends `Trim(seg)` on the stream so `B1` unlinks them.
+6. `B1`'s ACK says that `B1` has `commit`, not the log before it, some of which `W` may never have
+   sent: a commit `W` recovered from its own disk, or one whose `fsync` gave up waiting. A taker
+   reads on from where S3's log ends, and refuses a gap. So `W` sends a record to a peer only if it
+   follows the last record that peer has, or starts a segment once S3 has the log before it
+   (`ack_only_joined`; during a handoff, S3 will have `need_cold` by the CAS that names `B2`). Any
+   other record waits for S3, whose upload `W` urges, and the next segment goes to the peer again.
+7. A wait for S3 ends with `W`'s uploader: stopped for good, another host having taken the cell, it
+   fails the `fsync` with why.
 
 ### 2. Controlled Backup Shutdown (Zero-Pause Make-Before-Break Handoff)
 

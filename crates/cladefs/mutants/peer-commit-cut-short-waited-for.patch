@@ -1,0 +1,16 @@
+# A taker counts a commit its predecessor's peer has only the first records of as recovered, as it
+# did: recovery drops it, and the taker's close waits for its upload for good.
+# Kind: hang
+# Killer: bucket::peer_wal::a_commit_the_peer_has_a_part_of_is_dropped_and_not_waited_for
+--- a/crates/local_cell/src/peer_wal/recovery.rs
++++ b/crates/local_cell/src/peer_wal/recovery.rs
+@@ -156,6 +156,9 @@
+             if let Some(&last) = rec.contents.commits.last() {
+                 max_recovered = max_recovered.max(epoch_of(last));
+             }
++            if let Some(part) = &rec.contents.continued {
++                max_recovered = max_recovered.max(epoch_of(part.commit));
++            }
+         }
+         for (seq, bytes) in group.own_extents {
+             own_extents.insert(seq, bytes);
