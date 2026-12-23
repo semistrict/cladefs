@@ -411,16 +411,22 @@ impl PeerWalReplicator {
                 return Ok(false);
             }
             self.state_changed.notify_waiters();
-            self.spawn_drain_watcher(stream);
+            self.spawn_drain_watcher(&stream);
             return Ok(true);
         }
     }
 
-    fn spawn_drain_watcher(self: &Arc<Self>, stream: Arc<TrackedStream>) {
-        let this = Arc::clone(self);
+    fn spawn_drain_watcher(self: &Arc<Self>, stream: &TrackedStream) {
+        let weak = Arc::downgrade(self);
         let watched_peer = stream.peer().clone();
+        // Obtain the `'static` drain-wait future before spawning so this task never retains
+        // `Arc<TrackedStream>` (whose sender keeps the gRPC stream open on the backup peer) or a
+        // strong `Arc<PeerWalReplicator>` after an aborted/fenced close.
+        let drain_fut = stream.drain_requested();
         drop(tokio::spawn(async move {
-            if stream.drain_requested().await {
+            if drain_fut.await
+                && let Some(this) = weak.upgrade()
+            {
                 this.handle_drain_requested(watched_peer).await;
             }
         }));
@@ -808,7 +814,7 @@ impl PeerWalReplicator {
                 }
                 // Rule `drop_after_cas`: only drop `old` AFTER the CAS succeeded!
                 old.close(true).await;
-                self.spawn_drain_watcher(new_stream);
+                self.spawn_drain_watcher(&new_stream);
             }
             Ok(false) => {
                 // Head changed under us: drop the unused `new_stream` and transition out of

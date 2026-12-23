@@ -18,6 +18,7 @@
 use super::device::MadsimGuestDevice;
 use super::{
     Kept, block_of, connect, daemon_on, guest, hosts_keeping, kill_down, manager, peer, world,
+    world_of_objects,
 };
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -62,21 +63,34 @@ fn wal_block(tag: u64, seq: u64, len: usize) -> Vec<u8> {
     out
 }
 
+/// Worst-case simulated duration for a closing Peer WAL writer to upload its final segment
+/// (`Upload::Segments` `Create` crosses two independent `ZOMBIE_HOLD` sites = 16 s) and clear
+/// `<C>head.wal_peer` (`head::swap` `Update` = 8 s + 500 ms replicator hold), plus scheduling
+/// and NVMe-latency headroom (board 19609).
+const CLEAN_DETACH_WITHIN: Duration =
+    Duration::from_secs(3 * bucket_cell::object_bucket::ZOMBIE_HOLD.as_secs() + 10);
+
 async fn wait_head_wal_peer_cleared(
     bucket: &Arc<ObjectBucket>,
     cell: u64,
     within: Duration,
 ) -> Result<(), String> {
     let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
-    let deadline = madsim::time::Instant::now() + within;
+    let started = madsim::time::Instant::now();
+    let deadline = started + within;
     loop {
-        if let Ok(Some(head)) = bucket_cell::head::get(&**bucket, cell_id).await
-            && head.wal_peer.is_none()
+        let head = bucket_cell::head::get(&**bucket, cell_id).await;
+        if let Ok(Some(ref h)) = head
+            && h.wal_peer.is_none()
         {
             return Ok(());
         }
         if madsim::time::Instant::now() >= deadline {
-            return Err(format!("cell {cell} head.wal_peer did not clear within {within:?}"));
+            let wal_peer = head.ok().flatten().and_then(|h| h.wal_peer);
+            return Err(format!(
+                "cell {cell} head.wal_peer did not clear within {within:?} (waited {:?}, head.wal_peer={wal_peer:?})",
+                started.elapsed()
+            ));
         }
         madsim::time::sleep(Duration::from_millis(50)).await;
     }
@@ -329,7 +343,7 @@ async fn peer_wal_steady_state_commits_without_bucket_writes() {
 
     // Restore bucket and verify clean close drains the tail and clears `head.wal_peer`.
     faults.set(Odds::NONE);
-    wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(20)).await.unwrap();
+    wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
     mgr.spawn(async move { take_wal_cell(2, cell, 10, false).await.unwrap() }).await.unwrap();
     verify_blocks(nodes[1].clone(), cell, expected).await;
 }
@@ -494,7 +508,7 @@ async fn peer_wal_controlled_backup_drain_zero_pause_handoff() {
 
     stop.store(true, std::sync::atomic::Ordering::Release);
     let expected = writer.await.unwrap();
-    wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(20)).await.unwrap();
+    wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
     mgr.spawn(async move { take_wal_cell(b2, cell, 20, false).await.unwrap() }).await.unwrap();
     verify_blocks(nodes[(b2 - 1) as usize].clone(), cell, expected).await;
 }
@@ -752,7 +766,7 @@ async fn peer_wal_backup_crash_falls_back_to_bucket_and_swaps_to_new_peer() {
         .await
         .expect("writer stalled after backup crash")
         .unwrap();
-    wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(20)).await.unwrap();
+    wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
     mgr.spawn(async move { take_wal_cell(b2, cell, 20, false).await.unwrap() }).await.unwrap();
     verify_blocks(nodes[(b2 - 1) as usize].clone(), cell, expected).await;
 }
@@ -958,4 +972,232 @@ async fn peer_wal_prefers_cross_zone_backup_peer() {
     );
     close_tx.send(()).unwrap();
     writer.await.unwrap();
+}
+
+/// Regression test for board 19609: clean close (`Shared::wind_down_clean`) must clear
+/// `<C>head.wal_peer = None` and drop the backup peer BEFORE running the optional close
+/// checkpoint (`checkpoint_unless_cut`), so a slow or failed/cut-short checkpoint never holds
+/// the backup peer open or leaks `<C>head.wal_peer`.
+#[madsim::test]
+async fn peer_wal_clean_close_detaches_before_checkpoint() {
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults, objects) = world_of_objects();
+    faults.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peer_wal(2));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let mgr = manager();
+    mgr.spawn(async {
+        let _ = connect(1).await;
+        let _ = connect(2).await;
+    })
+    .await
+    .unwrap();
+
+    let cell = create_wal_disk(&mgr).await;
+    let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+    let (attached_tx, attached_rx) = futures::channel::oneshot::channel();
+    let (close_tx, close_rx) = futures::channel::oneshot::channel();
+
+    let writer = nodes[0].spawn(async move {
+        let g = guest().await;
+        assert!(open_cell_retrying(&g, cell).await);
+        let s1 = g.next_sequence().await.unwrap();
+        let b1 = wal_block(801, s1, 4096);
+        g.write(cladefs::ExtentId { cell, sequence: s1 }, 0, &b1).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        attached_tx.send((s1, b1)).unwrap();
+        close_rx.await.unwrap();
+        g.close();
+    });
+
+    let (s1, b1) = attached_rx.await.unwrap();
+    let mut expected = BTreeMap::new();
+    expected.insert(s1, b1);
+    let _ = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+
+    struct RemoveFailpoint(&'static str);
+    impl Drop for RemoveFailpoint {
+        fn drop(&mut self) {
+            fail::remove(self.0);
+        }
+    }
+    let checkpoint_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wal_cleared_before_cp = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_cb = Arc::clone(&checkpoint_fired);
+    let cleared_cb = Arc::clone(&wal_cleared_before_cp);
+    let objects_cb = Arc::clone(&objects);
+    let head_path = object_store::path::Path::from(bucket_cell::layout::head(cell_id));
+    let simulation = std::thread::current().id();
+    let n0 = nodes[0].id();
+    let _clear_cp = RemoveFailpoint("writer::checkpoint");
+    fail::cfg_callback("writer::checkpoint", move || {
+        use futures::FutureExt as _;
+        use object_store::ObjectStore as _;
+        if std::thread::current().id() == simulation
+            && madsim::plugin::node() == n0
+            && !fired_cb.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let bytes = objects_cb
+                .get_opts(&head_path, object_store::GetOptions::default())
+                .now_or_never()
+                .expect("InMemory::get_opts is immediately ready")
+                .expect("head object must exist")
+                .bytes()
+                .now_or_never()
+                .expect("InMemory bytes is immediately ready")
+                .expect("head bytes must read");
+            let record = bucket_cell::layout::Record::decode(cell_id, &bytes)
+                .expect("head record must decode");
+            if record.wal_peer.is_none() {
+                cleared_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    })
+    .unwrap();
+
+    close_tx.send(()).unwrap();
+    writer.await.unwrap();
+    wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
+    // Wait briefly for `checkpoint_unless_cut` (immediately after detach in `wind_down_clean`)
+    // to reach `writer::checkpoint` so the ordering assertion always exercises the close checkpoint.
+    let cp_deadline = madsim::time::Instant::now() + Duration::from_secs(5);
+    while !checkpoint_fired.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            madsim::time::Instant::now() < cp_deadline,
+            "close checkpoint never reached writer::checkpoint"
+        );
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(_clear_cp);
+
+    assert!(
+        wal_cleared_before_cp.load(std::sync::atomic::Ordering::SeqCst),
+        "head.wal_peer was still set when wind_down_clean entered writer::checkpoint"
+    );
+    let head = bucket_cell::head::get(&*bucket, cell_id).await.unwrap().unwrap();
+    assert!(head.wal_peer.is_none(), "head.wal_peer must stay cleared: {:?}", head.wal_peer);
+
+    mgr.spawn(async move { take_wal_cell(2, cell, 10, false).await.unwrap() }).await.unwrap();
+    verify_blocks(nodes[1].clone(), cell, expected).await;
+}
+
+/// Regression test for review #1651 #6781: if the bucket suffers an outage while
+/// `Shared::wind_down_clean` is detaching `<C>head.wal_peer = None`, a local reopen (`cut_short`)
+/// must interrupt the stalled detach and release the closing hold BEFORE the bucket recovers.
+#[madsim::test]
+async fn peer_wal_cut_short_interrupts_stalled_detach() {
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peer_wal(2));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let mgr = manager();
+    mgr.spawn(async {
+        let _ = connect(1).await;
+        let _ = connect(2).await;
+    })
+    .await
+    .unwrap();
+
+    let cell = create_wal_disk(&mgr).await;
+    let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+    let (attached_tx, attached_rx) = futures::channel::oneshot::channel();
+    let (close_tx, close_rx) = futures::channel::oneshot::channel();
+
+    let writer = nodes[0].spawn(async move {
+        let g = guest().await;
+        assert!(open_cell_retrying(&g, cell).await);
+        let s1 = g.next_sequence().await.unwrap();
+        let b1 = wal_block(851, s1, 4096);
+        g.write(cladefs::ExtentId { cell, sequence: s1 }, 0, &b1).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        attached_tx.send((s1, b1)).unwrap();
+        close_rx.await.unwrap();
+        g.close();
+    });
+
+    let (s1, b1) = attached_rx.await.unwrap();
+    let mut expected = BTreeMap::new();
+    expected.insert(s1, b1);
+    let attached = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+
+    struct RemoveFailpoint(&'static str);
+    impl Drop for RemoveFailpoint {
+        fn drop(&mut self) {
+            fail::remove(self.0);
+        }
+    }
+    let detach_stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stalled_cb = Arc::clone(&detach_stalled);
+    let faults_cb = Arc::clone(&faults);
+    let simulation = std::thread::current().id();
+    let n0 = nodes[0].id();
+    let _clear_fp = RemoveFailpoint("writer::set_wal_peer");
+    fail::cfg_callback("writer::set_wal_peer", move || {
+        if std::thread::current().id() == simulation
+            && madsim::plugin::node() == n0
+            && !stalled_cb.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            faults_cb.set(Odds { fail_before: 1.0, ..Odds::NONE });
+        }
+    })
+    .unwrap();
+
+    close_tx.send(()).unwrap();
+    writer.await.unwrap();
+
+    let stall_deadline = madsim::time::Instant::now() + CLEAN_DETACH_WITHIN;
+    while !detach_stalled.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            madsim::time::Instant::now() < stall_deadline,
+            "close path never entered writer::set_wal_peer"
+        );
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(_clear_fp);
+
+    // Confirm the closing uploader is stalled in `set_wal_peer(None)` while holding its backup
+    // stream open on Host 2.
+    let b1_node = nodes[1].id();
+    let b1_store = nodes[1]
+        .spawn(async move { daemon_on(b1_node).unwrap().peer_wal_store().unwrap().clone() })
+        .await
+        .unwrap();
+    madsim::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !b1_store.is_disconnected(cell_id, attached.epoch),
+        "closing uploader must still be stalled in detach before reopen triggers cut_short"
+    );
+
+    // Request a local reopen on Host 1 while the bucket is still 100% returning 503.
+    let reopener = nodes[0].spawn(async move {
+        let g = guest().await;
+        assert!(open_cell_retrying(&g, cell).await, "reopen after bucket recovery failed");
+        for (seq, want) in &expected {
+            let ext = cladefs::ExtentId { cell, sequence: *seq };
+            let got = g.read(ext, 0, want.len() as u64).await.unwrap();
+            check_bytes(&got, want, 0, "reopened after cut_short detach");
+        }
+        g.close();
+    });
+
+    // The old uploader must be interrupted by `cut_short` and drop its backup stream BEFORE we
+    // restore the bucket.
+    let cut_deadline = madsim::time::Instant::now() + Duration::from_secs(5);
+    while !b1_store.is_disconnected(cell_id, attached.epoch) {
+        assert!(
+            madsim::time::Instant::now() < cut_deadline,
+            "reopen cut_short did not interrupt stalled detach before bucket recovered"
+        );
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Now restore the bucket: the reopener finishes opening, verifies data, closes, and clears
+    // `<C>head.wal_peer`.
+    faults.set(Odds::NONE);
+    madsim::time::timeout(CLEAN_DETACH_WITHIN, reopener)
+        .await
+        .expect("reopener did not finish after bucket recovered")
+        .unwrap();
+    wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
 }
