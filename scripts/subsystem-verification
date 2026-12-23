@@ -330,6 +330,8 @@ e2e //crates/spec_models:spec_models_runner_test spec_models/src/bin/spec_models
   bin/spec_models.rs
 
 crate sqlite_cladefs production
+e2e //crates/sqlite_cladefs_ext:control_test sqlite_cladefs_ext/tests/control.rs a_cell_moves_between_hosts_through_the_extensions_control
+  control.rs
 e2e //crates/sqlite_cladefs:sqlite_test sqlite_cladefs/tests/sqlite.rs a_crash_leaves_the_transactions_committed
   daemon.rs database.rs extension.rs lib.rs locks.rs vfs.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/sqlite.rs sqlite_transactions_survive_cancel_and_restart

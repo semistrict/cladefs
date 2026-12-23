@@ -1399,12 +1399,16 @@ def all_crate_deps(
             fail("Tried to get all_crate_deps for package " + package_name + " but that package had no Cargo.toml file")
         else:
             return []
-    crate_deps_out = list(dependencies.pop(_COMMON_CONDITION, {}).values())
+    common_deps = list(dependencies.pop(_COMMON_CONDITION, {}).values())
+    common_set = {lbl: True for lbl in common_deps}
+    crate_deps_out = list(common_deps)
     for condition, deps in dependencies.items():
-        crate_deps_out += selects.with_or({
-            tuple(_CONDITIONS[condition]): deps.values(),
-            "//conditions:default": [],
-        })
+        cond_deps = [lbl for lbl in deps.values() if lbl not in common_set]
+        if cond_deps:
+            crate_deps_out += selects.with_or({
+                tuple(_CONDITIONS[condition]): cond_deps,
+                "//conditions:default": [],
+            })
     return crate_deps_out
 
 def aliases(

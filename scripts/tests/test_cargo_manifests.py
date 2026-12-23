@@ -123,13 +123,13 @@ class CargoManifestsTests(unittest.TestCase):
             self.root_text, self.lock_text, self.member_texts
         )
 
-        # Simulate adding an internal workspace dep + reusing an already-present external dep
-        # (both un-aliased `madsim-tonic` and a target-scoped already-unconditional dep).
+        # Simulate adding an internal workspace dep + reusing already-present external deps
+        # (both unconditional `base64` and a target-scoped already-unconditional `serde_json`).
         edited_members = dict(self.member_texts)
         edited_members["crates/sqlite_cladefs"] = (
             edited_members["crates/sqlite_cladefs"].replace(
                 "[dependencies]\n",
-                '[dependencies]\nlibcladefs.workspace = true\nmadsim-tonic = "=0.6.0"\n',
+                '[dependencies]\ncladefs_proto.workspace = true\nbase64.workspace = true\n',
                 1,
             )
             + '\n[target.\'cfg(target_os = "macos")\'.dependencies]\nserde_json = "1.0"\n'
@@ -139,7 +139,7 @@ class CargoManifestsTests(unittest.TestCase):
         didx = self.lock_text.index("dependencies = [\n", idx) + len("dependencies = [\n")
         edited_lock = (
             self.lock_text[:didx]
-            + ' "libcladefs",\n "madsim-tonic",\n "serde_json",\n'
+            + ' "base64",\n "cladefs_proto",\n "serde_json",\n'
             + self.lock_text[didx:]
         )
 
@@ -152,8 +152,8 @@ class CargoManifestsTests(unittest.TestCase):
         # Meanwhile members.json DOES pick up the newly added external deps for sqlite_cladefs.
         new_pkgs = {d["real_pkg"] for d in new_members["crates/sqlite_cladefs"]["deps"]}
         old_pkgs = {d["real_pkg"] for d in base_members["crates/sqlite_cladefs"]["deps"]}
-        self.assertNotIn("madsim-tonic", old_pkgs)
-        self.assertIn("madsim-tonic", new_pkgs)
+        self.assertNotIn("base64", old_pkgs)
+        self.assertIn("base64", new_pkgs)
         self.assertIn("serde_json", new_pkgs)
 
     def test_new_external_feature_changes_canonical_manifest(self):
