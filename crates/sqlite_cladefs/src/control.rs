@@ -167,7 +167,16 @@ pub fn take(
             cell: cell.id,
             require_fsync: (flags & WAL != 0).then_some(FsyncLevel::Wal as i32),
         };
-        client.place_cell(place).await.map_err(|status| rpc_errno("placing a cell", status))?;
+        let placed = client
+            .place_cell(place)
+            .await
+            .map_err(|status| rpc_errno("placing a cell", status))?
+            .into_inner();
+        // Older daemons ignore unknown `require_fsync` and leave `PlaceCellResponse.fsync` unset;
+        // require explicit confirmation of `FSYNC_LEVEL_WAL` before reporting WAL placement.
+        if flags & WAL != 0 && placed.fsync != Some(FsyncLevel::Wal as i32) {
+            return Err(libc::ENOTSUP);
+        }
         Ok(())
     })
 }

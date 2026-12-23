@@ -3590,8 +3590,8 @@ pub async fn read_head_level<B: bucket_cell::Bucket>(
     bucket: &B,
     cell: CellId,
 ) -> Result<Option<bucket_cell::layout::Fsync>, Failure> {
-    let read = bucket_cell::head::read(bucket, cell).await?;
-    Ok(read.and_then(|r| r.head.level))
+    let head = bucket_cell::head::get(bucket, cell).await?;
+    Ok(head.and_then(|head| head.level))
 }
 
 /// Raises `cell`'s bucket head placement token to at least `token` using any locally cached taking
@@ -3604,7 +3604,7 @@ pub async fn place_cell_on<B: bucket_cell::Bucket>(
     bucket_url: Option<&str>,
     hint: Option<(bucket_cell::head::Held, bool)>,
     token: u64,
-) -> Result<bucket_cell::head::Head, Failure> {
+) -> Result<bucket_cell::layout::Head, Failure> {
     let (hint_held, reopenable) = match hint {
         Some((held, reopenable)) => (Some(held), reopenable),
         None => (None, false),

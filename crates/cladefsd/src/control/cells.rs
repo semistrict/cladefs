@@ -1002,11 +1002,13 @@ impl Control {
         let require_fsync =
             require_fsync.map(|level| check_fsync_level(&self.daemon, level)).transpose()?;
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        reply(
-            cells::place(&self.daemon, cell_dir, token, require_fsync)
-                .await
-                .map(|()| PlaceCellResponse {}),
-        )
+        reply(cells::place(&self.daemon, cell_dir, token, require_fsync).await.map(|fsync| {
+            let fsync = match fsync {
+                bucket_cell::layout::Fsync::Wal => FsyncLevel::Wal as i32,
+                _ => FsyncLevel::Ordered as i32,
+            };
+            PlaceCellResponse { fsync: Some(fsync) }
+        }))
     }
 
     pub(super) async fn make_public_rpc(

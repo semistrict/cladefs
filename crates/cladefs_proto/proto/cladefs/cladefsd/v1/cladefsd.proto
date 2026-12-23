@@ -1045,7 +1045,11 @@ message PlaceCellRequest {
 }
 
 // The cell placed.
-message PlaceCellResponse {}
+message PlaceCellResponse {
+  // Effective durability level of the placed cell (populated by daemons that enforce
+  // PlaceCellRequest.require_fsync; older daemons leave this unset).
+  optional FsyncLevel fsync = 1;
+}
 
 // Makes a version of a cell.
 message MakeVersionRequest {

@@ -17,7 +17,7 @@ pub(crate) async fn place(
     path: PathBuf,
     token: u64,
     require_fsync: Option<bucket_cell::layout::Fsync>,
-) -> Result<(), CellError> {
+) -> Result<bucket_cell::layout::Fsync, CellError> {
     let held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
     let key = cell_dir_key(&path);
     // Serialize against outgoing migrations and promotions in the same lock order as
@@ -128,11 +128,13 @@ pub(crate) async fn place(
             };
             error_of(format_args!("placing {}", path.display()), err)
         })?;
-        if require_wal && head.level != Some(bucket_cell::layout::Fsync::Wal) {
+        let effective = head.level.unwrap_or(bucket_cell::layout::Fsync::Ordered);
+        if require_wal && effective != bucket_cell::layout::Fsync::Wal {
             return Err(Errno::ENOTSUP.into());
         }
+        return Ok(effective);
     }
-    Ok(())
+    Ok(bucket_cell::layout::Fsync::Ordered)
 }
 
 /// Makes the cell at `path` on `daemon` a public base.

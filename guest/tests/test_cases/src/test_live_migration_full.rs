@@ -469,25 +469,27 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             // --- HOP 1: node A -> node B ---
             // Live-promote ephemeral standalone memory cell while Firecracker is running, and
             // start background pre-copy promotion on the ephemeral disk cell.
-            let prom_mem_a = ctrls[0].call(async |c| {
-                c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
-                    tenant: mem_a.tenant,
-                    cell: mem_a.id,
-                    token: 0,
+            let prom_mem_a = ctrls[0]
+                .call(async |c| {
+                    c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
+                        tenant: mem_a.tenant,
+                        cell: mem_a.id,
+                        token: 0,
+                    })
+                    .await
                 })
-                .await
-            })
-            .context("hop1 promote_ephemeral_cell(mem_a)")?;
+                .context("hop1 promote_ephemeral_cell(mem_a)")?;
             ensure!(prom_mem_a.cell == mem_a.id, "promoted memory cell ID mismatch");
-            ctrls[0].call(async |c| {
-                c.prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest {
-                    tenant: disk_cell.tenant,
-                    cell: disk_cell.id,
-                    token: 0,
+            ctrls[0]
+                .call(async |c| {
+                    c.prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest {
+                        tenant: disk_cell.tenant,
+                        cell: disk_cell.id,
+                        token: 0,
+                    })
+                    .await
                 })
-                .await
-            })
-            .context("hop1 prepare_ephemeral_promotion(disk_cell)")?;
+                .context("hop1 prepare_ephemeral_promotion(disk_cell)")?;
 
             // Pre-copy: pause -> PUT /snapshot/create(Full, for_migration: true) -> v1 -> resume
             // + SyncCell(mem_a) while VM continues mutating RAM & DAX disk!
@@ -557,6 +559,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                         tenant: disk_cell.tenant,
                         cell: disk_cell.id,
                         token: 2,
+                        require_fsync: None,
                     })
                     .await
                 })
@@ -616,15 +619,16 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             hear(&mut reader_b, "hop1-verified")?;
 
             // --- HOP 2: node B -> node C (live-promoting forked ephemeral mem_b after mem_a deleted!) ---
-            let prom_mem_b = ctrls[1].call(async |c| {
-                c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
-                    tenant: mem_b.tenant,
-                    cell: mem_b.id,
-                    token: 0,
+            let prom_mem_b = ctrls[1]
+                .call(async |c| {
+                    c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
+                        tenant: mem_b.tenant,
+                        cell: mem_b.id,
+                        token: 0,
+                    })
+                    .await
                 })
-                .await
-            })
-            .context("hop2 promote_ephemeral_cell(mem_b)")?;
+                .context("hop2 promote_ephemeral_cell(mem_b)")?;
             ensure!(prom_mem_b.cell == mem_b.id, "hop 2 promoted memory cell ID mismatch");
 
             // Pre-copy 2
@@ -688,6 +692,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                         tenant: disk_cell.tenant,
                         cell: disk_cell.id,
                         token: 3,
+                        require_fsync: None,
                     })
                     .await
                 })
@@ -1071,7 +1076,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let huge = oversized_ram_mib_for(253_224, true).unwrap();
             assert_eq!(huge, 32 * 1024);
             assert!(
-                u64::from(huge) * MIB > oversized_vmm_max(huge, false) + OVERSIZED_DAEMON_HOST_MEMORY
+                u64::from(huge) * MIB
+                    > oversized_vmm_max(huge, false) + OVERSIZED_DAEMON_HOST_MEMORY
             );
             // Non-Linux (e.g. 64 GiB macOS host, no OS cgroup cap) -> uncapped (68 GiB > 64 GiB).
             assert_eq!(oversized_ram_mib_for(64 * 1024, false).unwrap(), 68 * 1024);

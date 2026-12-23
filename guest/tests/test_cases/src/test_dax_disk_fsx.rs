@@ -102,7 +102,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
             .with_context(|| format!("connecting to daemon metrics at {address}"))?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
         let mut response = String::new();
         stream.read_to_string(&mut response)?;
         let (head, body) = response.split_once("\r\n\r\n").context("malformed metrics response")?;
@@ -129,11 +130,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         Ok(())
     }
 
-    fn place_cold_cell(
-        cladefsd: &Path,
-        cell: cladefs::CellId,
-        token: u64,
-    ) -> anyhow::Result<()> {
+    fn place_cold_cell(cladefsd: &Path, cell: cladefs::CellId, token: u64) -> anyhow::Result<()> {
         let ctrl = control(cladefsd)?;
         ctrl.call(async |client| {
             client
@@ -148,7 +145,14 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         })
         .with_context(|| format!("create_cell {cell} for cold restore token={token}"))?;
         ctrl.call(async |client| {
-            client.place_cell(PlaceCellRequest { tenant: cell.tenant, cell: cell.id, token }).await
+            client
+                .place_cell(PlaceCellRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    token,
+                    require_fsync: None,
+                })
+                .await
         })
         .with_context(|| format!("place_cell {cell} token={token}"))?;
         Ok(())
@@ -320,8 +324,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             );
             place_cold_cell(&eager_sock, cell, 3)?;
 
-            let uds_eager =
-                std::env::temp_dir().join(format!("cladefs-fsx-{}-eager.vsock", std::process::id()));
+            let uds_eager = std::env::temp_dir()
+                .join(format!("cladefs-fsx-{}-eager.vsock", std::process::id()));
             let listen_path = format!("{}_{CRASH_PORT}", uds_eager.display());
             let _ = std::fs::remove_file(&listen_path);
             let listener = UnixListener::bind(&listen_path)
@@ -604,8 +608,7 @@ mod guest {
     /// verification on every corrupted byte.
     #[inline]
     fn data_byte(tag: u64, offset: usize) -> u8 {
-        let mut x = tag
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        let mut x = tag.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ (offset as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         x ^= x >> 30;
         x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -698,7 +701,12 @@ mod guest {
         if parts.is_empty() { "no extents (hole)".to_owned() } else { parts.join(", ") }
     }
 
-    fn fallocate_raw(file: &File, mode: libc::c_int, off: usize, len: usize) -> std::io::Result<()> {
+    fn fallocate_raw(
+        file: &File,
+        mode: libc::c_int,
+        off: usize,
+        len: usize,
+    ) -> std::io::Result<()> {
         // SAFETY: `file` holds a valid open descriptor; offsets fit in `libc::off_t`.
         let ret = unsafe {
             libc::fallocate(file.as_raw_fd(), mode, off as libc::off_t, len as libc::off_t)
@@ -851,18 +859,57 @@ mod guest {
     /// Deterministic `fsx` operation generated from the PRNG and current logical file size.
     #[derive(Clone, Debug)]
     enum FsxOp {
-        Pwrite { off: usize, len: usize },
-        Pread { off: usize, len: usize },
-        MmapWrite { off: usize, len: usize, msync_mode: u8 },
-        MmapRead { off: usize, len: usize },
-        GoLinkerGrowRemap { fresh_truncate: bool, initial_len: usize, extra_len: usize, patch_len: usize, pause_ms: u64 },
-        Truncate { new_len: usize },
-        FallocDefault { off: usize, len: usize },
-        FallocKeepSize { off: usize, len: usize },
-        FallocPunchHole { off: usize, len: usize },
-        FallocZeroRange { off: usize, len: usize, keep_size: bool },
-        FallocCollapseRange { off: usize, len: usize },
-        Fsync { data_only: bool },
+        Pwrite {
+            off: usize,
+            len: usize,
+        },
+        Pread {
+            off: usize,
+            len: usize,
+        },
+        MmapWrite {
+            off: usize,
+            len: usize,
+            msync_mode: u8,
+        },
+        MmapRead {
+            off: usize,
+            len: usize,
+        },
+        GoLinkerGrowRemap {
+            fresh_truncate: bool,
+            initial_len: usize,
+            extra_len: usize,
+            patch_len: usize,
+            pause_ms: u64,
+        },
+        Truncate {
+            new_len: usize,
+        },
+        FallocDefault {
+            off: usize,
+            len: usize,
+        },
+        FallocKeepSize {
+            off: usize,
+            len: usize,
+        },
+        FallocPunchHole {
+            off: usize,
+            len: usize,
+        },
+        FallocZeroRange {
+            off: usize,
+            len: usize,
+            keep_size: bool,
+        },
+        FallocCollapseRange {
+            off: usize,
+            len: usize,
+        },
+        Fsync {
+            data_only: bool,
+        },
     }
 
     /// Deterministic `fsx` state machine holding the in-memory ground-truth image.
@@ -951,7 +998,8 @@ mod guest {
                 }
                 87..=92 => {
                     let keep_size = rng.chance(1, 2);
-                    let off = rng.pick_offset(if keep_size { cur_len - 1 } else { FSX_MAX_LEN - 1 });
+                    let off =
+                        rng.pick_offset(if keep_size { cur_len - 1 } else { FSX_MAX_LEN - 1 });
                     let max_len = if keep_size { cur_len - off } else { FSX_MAX_LEN - off };
                     let len = rng.pick_len(max_len);
                     FsxOp::FallocZeroRange { off, len, keep_size }
@@ -988,13 +1036,7 @@ mod guest {
             let extra_len = rng.usize_range(256 << 10, max_extra);
             let patch_len = rng.usize_range(64, PAGE).min(initial_len);
             let pause_ms = if rng.chance(1, 2) { rng.usize_range(5, 25) as u64 } else { 0 };
-            FsxOp::GoLinkerGrowRemap {
-                fresh_truncate,
-                initial_len,
-                extra_len,
-                patch_len,
-                pause_ms,
-            }
+            FsxOp::GoLinkerGrowRemap { fresh_truncate, initial_len, extra_len, patch_len, pause_ms }
         }
 
         /// Applies `op` to the in-memory model alone (used to reconstruct exact ground truth
@@ -1108,7 +1150,13 @@ mod guest {
                     let mut actual = vec![0u8; len];
                     map.read_into(&mut actual);
                     drop(map);
-                    self.check_slice(file, "mmap-read", off, &actual, &self.ref_buf[off..off + len]);
+                    self.check_slice(
+                        file,
+                        "mmap-read",
+                        off,
+                        &actual,
+                        &self.ref_buf[off..off + len],
+                    );
                     self.apply_model(op);
                 }
                 FsxOp::GoLinkerGrowRemap {
@@ -1250,7 +1298,13 @@ mod guest {
             for off in (0..self.ref_buf.len()).step_by(chunk.len()) {
                 let len = chunk.len().min(self.ref_buf.len() - off);
                 file.read_exact_at(&mut chunk[..len], off as u64).unwrap();
-                self.check_slice(file, "verify-pread", off, &chunk[..len], &self.ref_buf[off..off + len]);
+                self.check_slice(
+                    file,
+                    "verify-pread",
+                    off,
+                    &chunk[..len],
+                    &self.ref_buf[off..off + len],
+                );
             }
             // 2. Full byte-for-byte MAP_SHARED verification.
             let map = MmapSlice::new(file, 0, self.ref_buf.len(), false);
@@ -1329,17 +1383,21 @@ mod guest {
             )
         }
 
-        fn check_slice(&self, file: &File, via: &str, base_off: usize, actual: &[u8], expected: &[u8]) {
+        fn check_slice(
+            &self,
+            file: &File,
+            via: &str,
+            base_off: usize,
+            actual: &[u8],
+            expected: &[u8],
+        ) {
             assert_eq!(actual.len(), expected.len());
             let Some(first) = actual.iter().zip(expected).position(|(a, b)| a != b) else {
                 return;
             };
             let abs_off = base_off + first;
-            let mismatch_run = actual[first..]
-                .iter()
-                .zip(&expected[first..])
-                .take_while(|(a, b)| a != b)
-                .count();
+            let mismatch_run =
+                actual[first..].iter().zip(&expected[first..]).take_while(|(a, b)| a != b).count();
             let all_zeros = actual[first..first + mismatch_run].iter().all(|&b| b == 0);
             let preview_len = mismatch_run.min(32);
             let got_hex: Vec<String> =
@@ -1478,7 +1536,8 @@ mod guest {
                             for (i, &got) in buf.iter().enumerate() {
                                 let want = cold_byte(idx, off + i);
                                 assert_eq!(
-                                    got, want,
+                                    got,
+                                    want,
                                     "CORRUPTION during concurrent cold read {path} at {:#x}",
                                     off + i
                                 );
@@ -1530,14 +1589,10 @@ mod guest {
         fn in_guest(self: Box<Self>) {
             wait_for_disk();
             let phase = std::env::var(PHASE_ENV).expect("CLADEFS_FSX_PHASE");
-            let seed: u64 = std::env::var(SEED_ENV)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(DEFAULT_SEED);
-            let ops: usize = std::env::var(OPS_ENV)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(DEFAULT_OPS);
+            let seed: u64 =
+                std::env::var(SEED_ENV).ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_SEED);
+            let ops: usize =
+                std::env::var(OPS_ENV).ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_OPS);
             eprintln!("fsx guest: phase={phase} seed={seed:#x} ops={ops}");
 
             match phase.as_str() {

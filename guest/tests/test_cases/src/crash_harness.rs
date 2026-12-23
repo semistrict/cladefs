@@ -162,6 +162,7 @@ pub mod host {
                         tenant: cell.tenant,
                         cell: cell.id,
                         token: next_token,
+                        require_fsync: None,
                     })
                     .await
                 })
