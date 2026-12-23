@@ -207,10 +207,12 @@ jobs:
       # The log is in the artifact, and the step ends with what scripts/fuzz-digest.py finds in it,
       # in its log and its summary: the log runs to thousands of lines (board 17465).
       # Each harness its corpus's directory (fuzz_engine: CLADEFS_FUZZ_CORPUS_DIR/NAME), written
-      # from Bazel's sandbox, which lets the tests write there alone. Each harness the plan's
-      # seconds, or fewer where the node has fewer CPUs than the suite has targets: Bazel runs them
-      # in waves then, and the plan's budget holds all of them; Bazel's timeout a target's
-      # harnesses' time and some (scripts/hunt-scale.py fuzz, reviews 1167 and 1169).
+      # from Bazel's sandbox, which lets the tests write there alone. Each harness gets the plan's
+      # seconds, or fewer where Bazel's effective job concurrency (capped by build-resources.sh /
+      # .bazelrc --jobs / --local_test_jobs, not raw nproc) is smaller than the suite's target
+      # count: Bazel runs them in waves then, and the plan's budget holds all of them; Bazel's
+      # timeout is a target's harnesses' time and some (scripts/hunt-scale.py fuzz, reviews 1167
+      # and 1169).
       - name: Fuzz //:${{ matrix.suite }}, each harness the plan's seconds
         env:
           SECS: ${{ fromJson(needs.plan.outputs.scale).fuzz.secs }}
@@ -225,12 +227,13 @@ jobs:
           tests=$(bazel query "tests(//:$SUITE)")
           targets=$(grep -c . <<< "$tests" || true)
           cpus=$(nproc)
-          sizes=$(scripts/hunt-scale.py fuzz "$SECS" "$BUDGET" "$targets" "$cpus")
-          read -r secs test_timeout <<< "$sizes"
-          echo "fuzz seed: $SEED; corpus: $restored inputs; $targets targets on $cpus CPUs: ${secs}s a harness"
+          sizes=$(scripts/hunt-scale.py fuzz "$SECS" "$BUDGET" "$targets" "$cpus" --config "$CONFIG")
+          read -r secs test_timeout jobs <<< "$sizes"
+          echo "fuzz seed: $SEED; corpus: $restored inputs; $targets targets on $jobs jobs ($cpus CPUs): ${secs}s a harness"
           status=0
           bazel test --keep_going --config="$CONFIG" --test_output=all \
             --nocache_test_results --test_timeout="$test_timeout" \
+            --local_test_jobs="$jobs" \
             --sandbox_writable_path="$PWD/hunt" --sandbox_writable_path="$PWD/fuzz-corpus" \
             --test_env="CLADEFS_FUZZ_SECS=$secs" \
             --test_env="CLADEFS_FUZZ_SEED=$SEED" \
@@ -239,7 +242,7 @@ jobs:
             "//:$SUITE" > hunt/fuzz.log 2>&1 || status=$?
           scripts/fuzz-digest.py hunt/fuzz.log > hunt/fuzz-digest.txt
           {
-            echo "### Coverage-guided fuzzing, //:$SUITE (seed=$SEED, ${secs}s a harness, $targets targets on $cpus CPUs)"
+            echo "### Coverage-guided fuzzing, //:$SUITE (seed=$SEED, ${secs}s a harness, $targets targets on $jobs jobs, $cpus CPUs)"
             echo '```'
             # With --nocapture, libtest can start the line with "test NAME ... " (board 17994).
             sed -nE 's/^.*(fuzz\[[^]]+\]: mode=.*)$/\1/p' hunt/fuzz.log

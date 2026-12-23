@@ -36,16 +36,21 @@ Usage: scripts/hunt-scale.py [--scale NAME] [--date YYYYMMDD]
 Writes `scale=JSON` to $GITHUB_OUTPUT (to standard output without it), and the scale, a table, to
 $GITHUB_STEP_SUMMARY.
 
-Usage: scripts/hunt-scale.py fuzz SECS BUDGET TARGETS CPUS
-Says a fuzz suite's seconds a harness and its Bazel test timeout on the node it runs on (see
-`fuzz_run`), as `SECS TEST_TIMEOUT`.
+Usage: scripts/hunt-scale.py fuzz SECS BUDGET TARGETS CPUS [--config NAME]...
+Says a fuzz suite's seconds a harness, its Bazel test timeout, and the effective Bazel job
+concurrency on the node it runs on (see `effective_jobs` and `fuzz_run`), as
+`SECS TEST_TIMEOUT JOBS`.
 """
 
 import argparse
 import datetime
 import json
 import os
+import shlex
 import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # The most harnesses one fuzz target runs, one after another (cladefsd, cladefs_fskit,
 # unkernel_host): its Bazel timeout is this many times a harness's seconds, and some to minimize a
@@ -212,12 +217,130 @@ def plan(name, night):
     return planned
 
 
+def _positive_int(value):
+    return int(value) if value.isdigit() and int(value) >= 1 else None
+
+
+def _read_rc_lines(path):
+    """Logical lines of a .bazelrc file, joining trailing backslash continuations."""
+    buf = ""
+    for raw in Path(path).read_text(encoding="utf-8").splitlines():
+        if raw.endswith("\\"):
+            buf += raw[:-1]
+            continue
+        yield buf + raw
+        buf = ""
+    if buf:
+        yield buf
+
+
+def bazel_rc_jobs(paths, configs=()):
+    """Effective Bazel test concurrency cap configured across `.bazelrc` `paths`, or None.
+
+    Reads `common`, `build`, and `test` lines (unconditional, platform-matched, or matching
+    `configs`) in order, letting later lines override earlier ones within a command and `test`
+    override `build` override `common`, matching Bazel's own precedence for `--jobs` / `-j` and
+    `--local_test_jobs`.
+    """
+    active_configs = set(configs)
+    if sys.platform.startswith("linux"):
+        active_configs.add("linux")
+    elif sys.platform == "darwin":
+        active_configs.add("macos")
+
+    jobs_by_cmd = {"common": None, "build": None, "test": None}
+    test_jobs_by_cmd = {"common": None, "build": None, "test": None}
+
+    for path in paths:
+        rc = Path(path)
+        if not rc.is_file():
+            continue
+        for line in _read_rc_lines(rc):
+            try:
+                tokens = shlex.split(line, comments=True)
+            except ValueError:
+                tokens = line.split("#", 1)[0].split()
+            if len(tokens) < 2:
+                continue
+            head = tokens[0]
+            cmd, cfg = head.split(":", 1) if ":" in head else (head, None)
+            if cmd not in jobs_by_cmd:
+                continue
+            if cfg is not None and cfg not in active_configs:
+                continue
+            i = 1
+            while i < len(tokens):
+                tok = tokens[i]
+                i += 1
+                if tok.startswith("--jobs="):
+                    jobs_by_cmd[cmd] = _positive_int(tok.split("=", 1)[1])
+                elif tok == "--jobs" and i < len(tokens):
+                    jobs_by_cmd[cmd] = _positive_int(tokens[i])
+                    i += 1
+                elif tok == "-j" and i < len(tokens):
+                    jobs_by_cmd[cmd] = _positive_int(tokens[i])
+                    i += 1
+                elif tok.startswith("-j") and len(tok) > 2:
+                    jobs_by_cmd[cmd] = _positive_int(tok[2:])
+                elif tok.startswith("--local_test_jobs="):
+                    test_jobs_by_cmd[cmd] = _positive_int(tok.split("=", 1)[1])
+                elif tok == "--local_test_jobs" and i < len(tokens):
+                    test_jobs_by_cmd[cmd] = _positive_int(tokens[i])
+                    i += 1
+
+    resolved_jobs = next(
+        (jobs_by_cmd[c] for c in ("test", "build", "common") if jobs_by_cmd[c] is not None),
+        None,
+    )
+    resolved_test_jobs = next(
+        (test_jobs_by_cmd[c] for c in ("test", "build", "common")
+         if test_jobs_by_cmd[c] is not None),
+        None,
+    )
+    caps = [v for v in (resolved_jobs, resolved_test_jobs) if v is not None]
+    return min(caps) if caps else None
+
+
+def effective_jobs(cpus, environ=os.environ, bazelrc_paths=None, configs=()):
+    """Effective Bazel test concurrency: `cpus` capped by `CLADEFS_BAZEL_JOBS` and `.bazelrc`."""
+    if cpus < 1:
+        raise ValueError(f"cpus must be >= 1, got {cpus}")
+    jobs = cpus
+    raw_env = environ.get("CLADEFS_BAZEL_JOBS", "")
+    if raw_env:
+        try:
+            env_jobs = int(raw_env)
+        except ValueError as err:
+            raise ValueError(f"invalid CLADEFS_BAZEL_JOBS={raw_env!r}") from err
+        if env_jobs < 1:
+            raise ValueError(f"CLADEFS_BAZEL_JOBS must be >= 1, got {env_jobs}")
+        jobs = min(jobs, env_jobs)
+    if bazelrc_paths is None:
+        if override := environ.get("CLADEFS_BAZELRC_PATHS"):
+            bazelrc_paths = [Path(p) for p in override.split(os.pathsep) if p]
+        elif home := environ.get("HOME"):
+            bazelrc_paths = [
+                Path("/etc/bazel.bazelrc"),
+                REPO_ROOT / ".bazelrc",
+                Path("/run/hotbed/reapi/bazelrc"),
+                REPO_ROOT / ".bazelrc.local",
+                Path(home) / ".bazelrc",
+            ]
+        else:
+            bazelrc_paths = []
+    rc_jobs = bazel_rc_jobs(bazelrc_paths, configs=configs)
+    if rc_jobs is not None:
+        jobs = min(jobs, rc_jobs)
+    return jobs
+
+
 def fuzz_run(secs, budget, targets, cpus):
-    """A fuzz suite's seconds a harness, and its Bazel test timeout, on a node of `cpus` CPUs:
-    Bazel runs its `targets` side by side, a CPU each, in waves where the CPUs are fewer, and a
-    target's harnesses one after another. Each harness the plan's `secs`, or fewer, so that every
-    wave fits the plan's `budget` (review 1167); and no target past the time its harnesses take, and
-    some, so that a hang shows as Bazel's TIMEOUT within the job's time, not its end unsaid."""
+    """A fuzz suite's seconds a harness, and its Bazel test timeout, at concurrency `cpus`:
+    Bazel runs up to `cpus` targets side by side, in waves when `cpus < targets`, and a
+    target's harnesses one after another. Each harness gets the plan's `secs`, or fewer, so that
+    every wave fits the plan's `budget` (review 1167); and no target runs past the time its
+    harnesses take plus slack, so that a hang shows as Bazel's TIMEOUT within the job's time, not
+    its end unsaid."""
     if targets < 1 or cpus < 1:
         raise ValueError(f"{targets} targets on {cpus} CPUs: a suite of none, or a node of none")
     waves = -(-targets // cpus)
@@ -249,14 +372,40 @@ def table(planned):
     return "\n".join(lines) + "\n"
 
 
+def _parse_fuzz_args(args):
+    positional = []
+    configs = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--config":
+            if i + 1 >= len(args):
+                raise ValueError("--config requires a value")
+            configs.append(args[i + 1])
+            i += 2
+        elif arg.startswith("--config="):
+            configs.append(arg.split("=", 1)[1])
+            i += 1
+        elif arg.startswith("-"):
+            raise ValueError(f"unknown option {arg!r}")
+        else:
+            positional.append(arg)
+            i += 1
+    if len(positional) != 4:
+        raise ValueError(f"expected 4 positional arguments, got {len(positional)}")
+    secs, budget, targets, cpus = (int(arg) for arg in positional)
+    return secs, budget, targets, cpus, configs
+
+
 def main(argv, environ=os.environ):
     if argv[:1] == ["fuzz"]:
         try:
-            secs, budget, targets, cpus = (int(arg) for arg in argv[1:])
-            sizes = fuzz_run(secs, budget, targets, cpus)
+            secs, budget, targets, cpus, configs = _parse_fuzz_args(argv[1:])
+            jobs = effective_jobs(cpus, environ=environ, configs=configs)
+            each, test_timeout = fuzz_run(secs, budget, targets, jobs)
         except ValueError as err:
-            sys.exit(f"hunt-scale: fuzz SECS BUDGET TARGETS CPUS: {err}")
-        print(*sizes)
+            sys.exit(f"hunt-scale: fuzz SECS BUDGET TARGETS CPUS [--config NAME]: {err}")
+        print(each, test_timeout, jobs)
         return 0
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--scale", default="", help=f"one of {', '.join(SCALES)}")

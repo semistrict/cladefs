@@ -1277,7 +1277,9 @@ class BazelAction(unittest.TestCase):
             warm = home / "cache" / "bazel"
             warm.mkdir(parents=True)
             rc = home / ".bazelrc"
-            env = dict(base_env, HOTBED_CI="true", HOME=str(home), XDG_CACHE_HOME=str(warm.parent))
+            github_env = home / "github_env"
+            env = dict(base_env, HOTBED_CI="true", HOME=str(home),
+                       XDG_CACHE_HOME=str(warm.parent), GITHUB_ENV=str(github_env))
             probe = (b"#!/usr/bin/env python3\nimport os, sys\n"
                      b"print(len(os.sched_getaffinity(0)))\n"
                      b"print(*sys.argv[1:], sep='\\n')\n")
@@ -1291,6 +1293,7 @@ class BazelAction(unittest.TestCase):
             for memory, jobs, heap in [(4 << 30, 1, 2), (8 << 30, 2, 2), (179890552832, 2, 4)]:
                 with self.subTest(memory=memory):
                     rc.write_text("build --remote_cache=http://worker\n")
+                    github_env.write_text("")
                     env["HOTBED_MEMORY_BYTES"] = str(memory)
                     subprocess.run(["bash", "-c", install, str(installer)], env=env, check=True)
                     output = subprocess.check_output([bin_dir / "bazel", *args], env=env, text=True)
@@ -1301,6 +1304,7 @@ class BazelAction(unittest.TestCase):
                     self.assertIn(f"build --jobs={jobs}", flags)
                     self.assertIn(f"startup --host_jvm_args=-Xmx{heap}g", flags)
                     self.assertIn(f"startup --output_user_root={warm}", flags)
+                    self.assertIn(f"CLADEFS_BAZEL_JOBS={jobs}", github_env.read_text().splitlines())
 
         # 3) Corrupted cached binary triggers a fresh verified download.
         cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
