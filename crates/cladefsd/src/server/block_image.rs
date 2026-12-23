@@ -772,7 +772,7 @@ impl BlockImage {
             if let Some(err) = s.failed {
                 return Err(err);
             }
-            if !s.pending_discards.is_empty() {
+            if !s.closing && !s.pending_discards.is_empty() {
                 let seq = s.next_seq;
                 s.next_seq = seq.wrapping_add(1).max(1);
                 s.enqueued_seq = seq;
@@ -811,6 +811,11 @@ impl BlockImage {
         }
     }
 
+    /// Returns the latched terminal error of the background flusher, if any.
+    pub(super) fn failed(&self) -> Option<Errno> {
+        self.queue.as_ref()?.state.lock().unwrap_or_else(|e| e.into_inner()).failed
+    }
+
     /// Stops the background flusher after draining all acknowledged commits (and aborting any
     /// incomplete `BLOCK_COMMIT_MORE` staged batch) so no `OpenCell` reference lingers on teardown.
     pub(super) async fn close(&self) {
@@ -818,13 +823,25 @@ impl BlockImage {
             {
                 let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
                 s.closing = true;
+                // Uncommitted discards without a trailing BLOCK_COMMIT are dropped on teardown,
+                // never queued after the flusher begins exiting.
+                s.pending_discards.clear();
             }
             queue.wake.notify_one();
         }
         let handle = self.flusher.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(handle) = handle {
-            // Task exit or panic is already reflected in `failed` / cell halt.
-            let _ = handle.await;
+        if let Some(handle) = handle
+            && let Err(err) = handle.await
+        {
+            log::error!("cladefsd: block image flusher exited abnormally: {err}");
+            if let Some(queue) = &self.queue {
+                let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.in_flight = false;
+                s.failed.get_or_insert(Errno::EIO);
+            }
+        }
+        if let Some(queue) = &self.queue {
+            queue.flushed.notify(usize::MAX);
         }
     }
 

@@ -738,6 +738,7 @@ impl ExecCtx {
                                 tenant,
                                 cell: cell_id,
                                 token: new_token,
+                                require_fsync: None,
                             }),
                         )
                         .await
@@ -836,6 +837,7 @@ impl ExecCtx {
                 tenant: self.model.cells[idx].tenant,
                 cell: self.model.cells[idx].cell,
                 token: new_token,
+                require_fsync: None,
             };
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.place_cell(req)).await {
                 Ok(Ok(_)) => {

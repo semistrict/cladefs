@@ -133,7 +133,14 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         })
         .with_context(|| format!("create_cell {cell} for cold restore token={token}"))?;
         ctrl.call(async |client| {
-            client.place_cell(PlaceCellRequest { tenant: cell.tenant, cell: cell.id, token }).await
+            client
+                .place_cell(PlaceCellRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    token,
+                    require_fsync: None,
+                })
+                .await
         })
         .with_context(|| format!("place_cell {cell} token={token}"))?;
         Ok(())

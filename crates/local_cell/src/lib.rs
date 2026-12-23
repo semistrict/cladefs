@@ -242,7 +242,7 @@ pub use host::{
     deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell, host_deleted_bucket_cell,
     host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral, host_kind,
     host_local_checkpoint_on, host_token, host_version, left_unmade_on,
-    left_unmade_with_ownership_on, local_removed_despite_error, made_host_on,
+    left_unmade_with_ownership_on, live_meta_host, local_removed_despite_error, made_host_on,
     mark_promote_prepared_on, mark_promoting_on, mark_unmade_owned_head_on, place,
     place_host_local_on, place_host_local_with_hint_on, place_host_on, place_open_cell,
     preserve_created_unmade_with_store_on, promote_host_dir_on, read_promote_prepared_token_on,

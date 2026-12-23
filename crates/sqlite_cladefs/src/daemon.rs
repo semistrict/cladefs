@@ -17,7 +17,9 @@
 //!
 //! Or a VFS's databases, the SQLite cells the daemon serves, each by a name granted for it
 //! ([`Cells`], boards 16879 and 16904): what a SQLite that loads this crate as an extension opens
-//! (`extension`).
+//! (`extension`); a cell of the host's daemon, over its socket, or of the daemon this process
+//! embeds (libcladefs), open in the process ([`Cells::grant_embedded`]), as a process holding a
+//! database per object, thousands, needs.
 
 use crate::vfs::Databases;
 use crate::{Database, Failed, Options};
@@ -1279,6 +1281,39 @@ fn open_cell(
     Ok((Opened { database: Arc::downgrade(&database), lost }, database))
 }
 
+/// The database on the existing SQLite cell `cell` of the daemon this process embeds, open in the
+/// process ([`over_embedded`]), and its opening: one that loses no daemon, which goes only with the
+/// process.
+#[cfg(not(madsim))]
+fn open_embedded_cell(
+    cell: CellId,
+    deferred: bool,
+    options: Options,
+    journals: Option<Arc<FastJournalTracker>>,
+) -> Result<(Opened, Arc<Database>), Error> {
+    let daemon = libcladefs::Daemon::current().filter(libcladefs::Daemon::is_booted).context(
+        "this process embeds no daemon booted: a cell granted so opens once it has \
+         (sqlite_cladefs_boot)",
+    )?;
+    // Run on the daemon's runtime, waited for by no runtime's: SQLite may open it from a thread of
+    // one (the daemon's `block_on` would panic there).
+    let opened = futures::executor::block_on(daemon.open_embedded(cell)).map_err(Error::new)?;
+    if opened.open_cell().kind() != Some(cladefs::cladefsd::embedded::Kind::Sqlite) {
+        // A VM's disk or memory, which a database would read as one: refused, as the daemon's
+        // `OPEN_SQLITE` refuses it for a VM process's opening (board 16904).
+        return Err(Error::new(cladefs::Errno::EINVAL))
+            .with_context(|| format!("cell {cell} is not a SQLite cell"));
+    }
+    let database = match deferred {
+        true => over_embedded_deferring(opened, options)?,
+        false => over_embedded(opened, options)?,
+    };
+    if let Some(tracker) = journals {
+        database.set_journal_tracker(tracker);
+    }
+    Ok((Opened { database: Arc::downgrade(&database), lost: Arc::default() }, database))
+}
+
 /// The databases on SQLite cells the daemon serves, as one VFS serves them ([`Databases`], board
 /// 16879), each by a name granted for it ([`Cells::grant`]): the cell, and the socket of the daemon
 /// its tenant's processes connect to, are the grant's, never the SQL's.
@@ -1286,16 +1321,34 @@ pub struct Cells {
     options: Options,
     grants: Mutex<Grants>,
     cells: Mutex<HashMap<String, Arc<Slot>>>,
+    /// The databases held open by name, as a connection holds one ([`Cells::hold`]).
+    held: Mutex<HashMap<String, Arc<Database>>>,
     journals: Arc<FastJournalTracker>,
 }
 
+/// What [`Cells::grant`], [`Cells::grant_read_only`], or [`Cells::grant_embedded`] granted.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Grant {
-    socket: PathBuf,
+    of: Serving,
     cell: CellId,
     version: Option<u64>,
 }
 
+/// The daemon a granted cell is of.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Serving {
+    /// The host's, listening at this socket: the cell opened as a VM process opens one, its window
+    /// the daemon's cache's pages mapped into this process.
+    Socket(PathBuf),
+    /// The one this process embeds (libcladefs, booted): the cell open in the process, with no
+    /// connection, window or thread of its own (`cladefsd::embedded`); `deferred`, its commits
+    /// durable once [`Database::durable`]'s wait returns rather than as each is made.
+    #[cfg(not(madsim))]
+    Embedded { deferred: bool },
+}
+
+/// The cells granted: each by its name, and each name by its cell, so that a cell granted again
+/// keeps its name.
 #[derive(Default)]
 struct Grants {
     by_name: HashMap<String, Grant>,
@@ -1346,6 +1399,7 @@ impl Cells {
             options,
             grants: Mutex::default(),
             cells: Mutex::default(),
+            held: Mutex::default(),
             journals: Arc::default(),
         }
     }
@@ -1353,7 +1407,7 @@ impl Cells {
     /// The name the database on SQLite cell `cell`, which the daemon listening at `socket` serves,
     /// opens by from now on (`file:NAME?vfs=cladefs`).
     pub fn grant(&self, socket: &Path, cell: CellId) -> Result<String, Error> {
-        self.grant_with(socket, cell, None)
+        self.granting(Grant { of: Serving::Socket(socket.to_owned()), cell, version: None })
     }
 
     /// Grants an uploaded immutable `version` of SQLite cell `cell` on the daemon at `socket` for
@@ -1367,16 +1421,25 @@ impl Cells {
         if version == 0 {
             anyhow::bail!("version must be non-zero");
         }
-        self.grant_with(socket, cell, Some(version))
+        self.granting(Grant {
+            of: Serving::Socket(socket.to_owned()),
+            cell,
+            version: Some(version),
+        })
     }
 
-    fn grant_with(
-        &self,
-        socket: &Path,
-        cell: CellId,
-        version: Option<u64>,
-    ) -> Result<String, Error> {
-        let grant = Grant { socket: socket.to_owned(), cell, version };
+    /// As [`Cells::grant`], a SQLite cell of the daemon this process embeds (libcladefs), which
+    /// must have booted by the time the cell's database opens: opened in the process, with no
+    /// connection, window or thread of its own. `deferred`: its commits are ordered as SQLite makes
+    /// them. The program acknowledges them only after [`Database::durable`]'s wait succeeds
+    /// (`sqlite_cladefs_durable`). Waits for different cells can overlap.
+    #[cfg(not(madsim))]
+    pub fn grant_embedded(&self, cell: CellId, deferred: bool) -> Result<String, Error> {
+        self.granting(Grant { of: Serving::Embedded { deferred }, cell, version: None })
+    }
+
+    /// The name `grant` opens by: a new one, or the one it was granted by.
+    fn granting(&self, grant: Grant) -> Result<String, Error> {
         let mut grants = self.grants.lock().unwrap();
         if let Some(name) = grants.names.get(&grant) {
             return Ok(name.clone());
@@ -1396,6 +1459,33 @@ impl Cells {
         true
     }
 
+    /// Holds the cell granted as `name` open, as a connection of its database does, until
+    /// [`Cells::release`]: its database's connections that close and open meanwhile find it open,
+    /// so that none waits for the daemon to let it go and open it again (a cell whose commits
+    /// wait for the host's WAL lets go only once they are uploaded). Holding it again holds it
+    /// still, once, by the live opening. Blocks while the cell opens: off any thread an async
+    /// runtime drives.
+    pub fn hold(&self, name: &str) -> Result<(), Error> {
+        // Opened anew each time, as a connection is: a held opening that lost its daemon (a
+        // restart) is replaced by the live one, which the program's next connection opens, rather
+        // than kept as if it held the cell.
+        let database = <Self as Databases>::open(self, name)?;
+        let earlier = self.held.lock().unwrap().insert(name.to_owned(), database);
+        match earlier {
+            Some(earlier) => <Self as Databases>::close(self, earlier),
+            None => Ok(()),
+        }
+    }
+
+    /// Lets go of a hold [`Cells::hold`] took: whether there was one. The cell goes once its
+    /// connections are closed too.
+    pub fn release(&self, name: &str) -> Result<bool, Error> {
+        let Some(database) = self.held.lock().unwrap().remove(name) else { return Ok(false) };
+        <Self as Databases>::close(self, database)?;
+        Ok(true)
+    }
+
+    /// `name`'s slot, made if it has none.
     fn slot(&self, name: &str) -> Arc<Slot> {
         self.cells.lock().unwrap().entry(name.to_owned()).or_default().clone()
     }
@@ -1413,9 +1503,23 @@ impl Cells {
             Some(database) => database,
             None => {
                 let granted = self.grants.lock().unwrap().by_name.get(name).cloned();
-                let Grant { socket, cell, version } = granted.ok_or(NotGranted)?;
-                let (opening, database) =
-                    open_cell(&socket, cell, version, self.options, Some(self.journals.clone()))?;
+                let Grant { of, cell, version } = granted.ok_or(NotGranted)?;
+                let (opening, database) = match of {
+                    Serving::Socket(socket) => open_cell(
+                        &socket,
+                        cell,
+                        version,
+                        self.options,
+                        Some(self.journals.clone()),
+                    )?,
+                    #[cfg(not(madsim))]
+                    Serving::Embedded { deferred } => open_embedded_cell(
+                        cell,
+                        deferred,
+                        self.options,
+                        Some(self.journals.clone()),
+                    )?,
+                };
                 *opened = opening;
                 database
             }
@@ -1508,6 +1612,25 @@ fn over_embedded(
     let device = cell.device()?;
     drop(cell);
     Database::open(DeviceHolder::new(device), options)
+}
+/// As [`over_embedded`], its commits ordered as made and durable once its database's
+/// [`Database::durable`] wait returns (`OpenCellDevice::deferring_durability`, `OpenCell::durable`):
+/// a wait to run on the daemon's runtime, as the open cell's work runs.
+#[cfg(not(madsim))]
+fn over_embedded_deferring(
+    cell: Arc<cladefs::cladefsd::embedded::EmbeddedCell>,
+    options: Options,
+) -> Result<Arc<Database>, Error> {
+    use futures::FutureExt as _;
+    // The embedded cell itself, as its device holds it: a wait in flight keeps it, so that the
+    // cell, its last connection closing meanwhile, closes once the wait ends, as the last holder of
+    // the embedded cell lets it go (`EmbeddedCell`'s drop), never dropped unclosed under it.
+    let device = cell.device()?.deferring_durability();
+    let durable: crate::Durable = Arc::new(move || {
+        let cell = Arc::clone(&cell);
+        async move { cell.open_cell().durable().await.map_err(Error::new) }.boxed()
+    });
+    Database::open_deferring(DeviceHolder::new(device), options, durable)
 }
 
 #[cfg(test)]

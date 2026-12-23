@@ -197,7 +197,8 @@ impl Daemon {
     }
 
     pub fn place(&mut self, cell: CellId, token: u64) -> Result<(), tonic::Status> {
-        let request = PlaceCellRequest { tenant: cell.tenant, cell: cell.id, token };
+        let request =
+            PlaceCellRequest { tenant: cell.tenant, cell: cell.id, token, require_fsync: None };
         self.runtime.block_on(self.client.place_cell(request)).map(drop)
     }
 

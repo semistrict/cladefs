@@ -1038,10 +1038,18 @@ message PlaceCellRequest {
   uint64 tenant = 4;
   // The cell's ID.
   uint64 cell = 5;
+  // Optional durability guarantee required of the existing cell's bucket head: when set to
+  // FSYNC_LEVEL_WAL, PlaceCell verifies atomically under the cell's exclusive hold that the head
+  // is FSYNC_LEVEL_WAL (refusing with ENOTSUP otherwise).
+  optional FsyncLevel require_fsync = 6;
 }
 
 // The cell placed.
-message PlaceCellResponse {}
+message PlaceCellResponse {
+  // Effective durability level of the placed cell (populated by daemons that enforce
+  // PlaceCellRequest.require_fsync; older daemons leave this unset).
+  optional FsyncLevel fsync = 1;
+}
 
 // Makes a version of a cell.
 message MakeVersionRequest {

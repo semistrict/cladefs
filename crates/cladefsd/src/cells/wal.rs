@@ -13,7 +13,7 @@ pub(crate) async fn quiesce_handover(
     path: &Path,
     token: u64,
 ) -> Result<(u64, u64), Errno> {
-    let open = open_by_connection(daemon, path).ok_or(Errno::ENOENT)?;
+    let (writer, open) = writer_by_connection(daemon, path).ok_or(Errno::ENOENT)?;
     let result = async {
         if !matches!(
             open.kind(),
@@ -22,6 +22,9 @@ pub(crate) async fn quiesce_handover(
             || placement_token_on(daemon, path)? != token
         {
             return Err(Errno::ESTALE);
+        }
+        if let Some(writer) = writer {
+            writer.drain_pending().await?;
         }
         let cut = open.cut_short().ok_or(Errno::ENOTSUP)?;
         let committed = open.make_local().await?;
@@ -46,11 +49,16 @@ where
 
 /// Waits until every commit of the cell at `path` on `daemon` is in the daemon's bucket.
 pub(crate) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
-    if let Some(open_cell) = open_by_connection(daemon, &path) {
-        let synced = cladefs_core::caller::until_gone(uploaded_and_detach(&open_cell))
-            .await
-            // Channel loss is returned as a connection failure.
-            .unwrap_or(Err(Errno::ECONNABORTED));
+    if let Some((writer, open_cell)) = writer_by_connection(daemon, &path) {
+        let synced = cladefs_core::caller::until_gone(async {
+            if let Some(writer) = writer {
+                writer.drain_pending().await?;
+            }
+            uploaded_and_detach(&open_cell).await
+        })
+        .await
+        // Channel loss is returned as a connection failure.
+        .unwrap_or(Err(Errno::ECONNABORTED));
         if let Err(err) = release_or_behind(daemon, open_cell).await {
             return Err(err);
         }
@@ -64,7 +72,16 @@ pub(crate) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
             match daemon_bg.table.writer_or_hold_async(&cell_dir_key(&path), CLOSE_WAIT).await? {
                 cladefs_core::cell_table::Holding::Writer(writer) => {
                     let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
-                    let synced = uploaded_and_detach(&open_cell).await;
+                    let synced = match writer.drain_pending().await {
+                        Ok(()) => {
+                            drop(writer);
+                            uploaded_and_detach(&open_cell).await
+                        }
+                        Err(err) => {
+                            drop(writer);
+                            Err(err)
+                        }
+                    };
                     if let Err(err) = release_or_behind(&daemon_bg, open_cell).await {
                         return Err(err);
                     }

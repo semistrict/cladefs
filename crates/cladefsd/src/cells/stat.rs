@@ -9,12 +9,15 @@ use super::*;
 /// Places the cell at `path` on `daemon` at the placement whose fencing token is `token`,
 /// synchronously fencing the bucket head before returning `Ok(())` when the cell is a closed
 /// live bucket-backed cell whose record carries a lower token (doc-33, boards 16432, 16433,
-/// review 859 findings 5027, 5028).
+/// review 859 findings 5027, 5028). When `require_fsync` is `Some(Fsync::Wal)`, verifies
+/// atomically under the exclusive cell hold that the cell's bucket head is `Fsync::Wal`
+/// (returning `ENOTSUP` otherwise) before mutating local or bucket state.
 pub(crate) async fn place(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     token: u64,
-) -> Result<(), CellError> {
+    require_fsync: Option<bucket_cell::layout::Fsync>,
+) -> Result<bucket_cell::layout::Fsync, CellError> {
     let held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
     let key = cell_dir_key(&path);
     // Serialize against outgoing migrations and promotions in the same lock order as
@@ -44,6 +47,43 @@ pub(crate) async fn place(
     if is_ephemeral_dir(&path).await? {
         return Err(Errno::ENOTSUP.into());
     }
+    let require_wal = require_fsync == Some(bucket_cell::layout::Fsync::Wal);
+    if require_wal {
+        let meta_path = path.clone();
+        let meta = blocking(move || {
+            Ok(local_cell::live_meta_host(&meta_path)
+                .map_err(cladefs_core::Error::new)
+                .map_err(|err| error_of(format_args!("placing {}", meta_path.display()), err)))
+        })
+        .await??;
+        if meta.version.is_some() {
+            return Err(Errno::ENOTSUP.into());
+        }
+        let bucket = match meta.bucket.as_deref() {
+            Some(url) => cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url)
+                .await
+                .map_err(|err| {
+                    error_of(
+                        format_args!("placing {}", path.display()),
+                        cladefs_core::Error::new(err),
+                    )
+                })?,
+            None => daemon_bucket_on(daemon).map_err(CellError::from)?,
+        };
+        let level =
+            local_cell::upload::read_head_level(&*bucket, meta.cell).await.map_err(|failure| {
+                let err = match cladefs_core::bucket::errno(&failure) {
+                    Some(errno) => {
+                        cladefs_core::Error::new(anyhow::Error::from(failure).context(errno))
+                    }
+                    None => cladefs_core::Error::from(failure),
+                };
+                error_of(format_args!("placing {}", path.display()), err)
+            })?;
+        if level != Some(bucket_cell::layout::Fsync::Wal) {
+            return Err(Errno::ENOTSUP.into());
+        }
+    }
     let host = daemon.host.clone();
     let place_path = path.clone();
     let (meta, hint) = blocking(move || {
@@ -70,7 +110,7 @@ pub(crate) async fn place(
             // finding 5063).
             None => daemon_bucket_on(daemon).map_err(CellError::from)?,
         };
-        local_cell::upload::place_cell_on(
+        let head = local_cell::upload::place_cell_on(
             daemon.host.local(),
             &*bucket,
             meta.cell,
@@ -88,8 +128,13 @@ pub(crate) async fn place(
             };
             error_of(format_args!("placing {}", path.display()), err)
         })?;
+        let effective = head.level.unwrap_or(bucket_cell::layout::Fsync::Ordered);
+        if require_wal && effective != bucket_cell::layout::Fsync::Wal {
+            return Err(Errno::ENOTSUP.into());
+        }
+        return Ok(effective);
     }
-    Ok(())
+    Ok(bucket_cell::layout::Fsync::Ordered)
 }
 
 /// Makes the cell at `path` on `daemon` a public base.

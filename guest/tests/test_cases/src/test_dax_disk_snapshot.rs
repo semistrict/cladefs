@@ -853,6 +853,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                         tenant: disk_src.0,
                         cell: disk_src.1,
                         token: 2,
+                        require_fsync: None,
                     })
                     .await
                 })?;
