@@ -1275,6 +1275,12 @@ pub fn uploaders_on(host: &crate::Host) -> tokio::sync::watch::Receiver<usize> {
     local_cell::upload::uploaders_on(host.local())
 }
 
+/// cladefs: `host`'s cells whose bucket may lack commits they answered for, once no uploader runs
+/// on it ([`local_cell::Host::unuploaded`]).
+pub async fn unuploaded_on(host: &crate::Host) -> Vec<local_cell::CellId> {
+    host_fs::blocking_async(|| host.local().unuploaded()).await
+}
+
 /// cladefs: the budget of the GETs of `host`'s fetchers and the memory they keep in (doc-27).
 pub fn fetching_on(host: &crate::Host) -> local_cell::upload::Fetching {
     let state = host.bucket_state();

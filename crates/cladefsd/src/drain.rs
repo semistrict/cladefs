@@ -26,6 +26,10 @@
 //!    for every cell's uploader
 //!    to have uploaded what its cell made durable, and stopped, as each does as its cell closes
 //!    ([`crate::bucket::uploaders`]).
+//! 4. It asks which cells' uploaders stopped with commits the bucket lacks, now or earlier in the
+//!    daemon's life, their cells not uploaded since ([`cladefs_core::bucket::unuploaded_on`]):
+//!    with any, it fails, saying which. A host whose disk goes with it is ended once its daemon
+//!    says it drained, and those commits would go with it.
 //!
 //! All of it within a bound, `CLADEFSD_DRAIN` seconds ([`bound`]): past it, what is left is
 //! logged, and the daemon exits anyway, failing; its cells' commits that weren't durable are
@@ -100,6 +104,9 @@ pub struct Left {
     pub fuse: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
+    /// cladefs: cells whose bucket may lack commits they answered for: whose uploaders are left, or
+    /// stopped without having uploaded them, as one failing does.
+    pub unuploaded: usize,
     /// Un-dropped Peer WAL backup replica sessions still held on this host past the drain bound.
     pub peer_wal_replicas: usize,
 }
@@ -117,6 +124,7 @@ impl std::fmt::Display for Left {
             exports,
             fuse,
             uploaders,
+            unuploaded,
             peer_wal_replicas,
         } = self;
         write!(
@@ -124,6 +132,9 @@ impl std::fmt::Display for Left {
             "{connections} VM processes' connections, {embedded} embedded cells, {calls} control \
              calls and {uploaders} cells' uploaders left"
         )?;
+        if *unuploaded > 0 {
+            write!(f, ", and {unuploaded} cells with commits the bucket may lack")?;
+        }
         if *peer_wal_replicas > 0 {
             write!(f, ", and {peer_wal_replicas} Peer WAL backup replicas")?;
         }
@@ -235,8 +246,21 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     daemon.control_shutdown.send_replace(true);
     let exports_left = exports_failed.max(crate::export::count(daemon));
     let peer_wal_replicas = daemon.peer_wal_store().map_or(0, |s| s.active_count());
+    let unuploaded = cladefs_core::bucket::unuploaded_on(&daemon.host).await;
+    if !unuploaded.is_empty() {
+        log::error!(
+            "cladefsd: draining: commits of cells {unuploaded:?} are on this host's disk alone: \
+             opened by a daemon here again, they are uploaded"
+        );
+    }
     match drained {
-        Ok(true) if !health && exports_left == 0 && fuse_failed == 0 && peer_wal_replicas == 0 => {
+        Ok(true)
+            if !health
+                && exports_left == 0
+                && fuse_failed == 0
+                && unuploaded.is_empty()
+                && peer_wal_replicas == 0 =>
+        {
             Ok(())
         }
         _ => Err(Left {
@@ -256,6 +280,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             exports: exports_left,
             fuse: fuse_failed,
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
+            unuploaded: unuploaded.len(),
             peer_wal_replicas,
         }),
     }

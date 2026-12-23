@@ -259,6 +259,8 @@ pub struct Host {
     /// cladefs: what its cells' closed openings left, their takings, which their next openings
     /// here go on from.
     pub(crate) takings: crate::takings::Takings,
+    /// cladefs: its cells whose bucket may lack commits they answered for.
+    pub(crate) unuploaded: crate::unuploaded::Unuploaded,
     /// Host-wide upload lag-wait, segment framing, and commit-seal copy vs. new metrics (board 17254).
     pub(crate) upload_metrics: UploadHostMetrics,
     /// Host-wide active framing concurrency and zstd packer fan-out budget.
@@ -288,6 +290,7 @@ impl Host {
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
+            unuploaded: crate::unuploaded::Unuploaded::default(),
             upload_metrics: UploadHostMetrics::default(),
             framing: crate::framing::FramingBudget::new(),
         })
@@ -351,6 +354,19 @@ impl Host {
     /// How many cells' uploaders run on this host.
     pub fn uploaders(&self) -> tokio::sync::watch::Receiver<usize> {
         crate::upload::uploaders_on(self)
+    }
+
+    /// cladefs: this host's cells whose bucket may lack commits they answered for: those whose
+    /// uploaders run, and, once none does ([`Host::uploaders`]), those whose uploaders stopped
+    /// without having uploaded all their cells committed, not opened and uploaded since. It reads
+    /// the description of each.
+    pub fn unuploaded(&self) -> Vec<CellId> {
+        self.unuploaded.left()
+    }
+
+    /// cladefs: the directory of a cell at `from` was renamed to `to`, its cell closed.
+    pub fn moved_unuploaded(&self, from: &Path, to: &Path) {
+        self.unuploaded.moved(from, to);
     }
 
     /// How long this host's cells' commits waited to be made durable.

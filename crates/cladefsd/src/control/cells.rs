@@ -18,9 +18,7 @@ use crate::cells;
 use crate::memory;
 use bucket_cell::cell::Kind;
 use cladefs_core::Errno;
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 
@@ -224,7 +222,7 @@ async fn serve_memory(
 async fn serve_memory_handle(
     _: &Arc<Daemon>,
     _: u64,
-    _: &std::path::Path,
+    _: &Path,
     _: MemoryServed,
 ) -> Result<ServedMemory, Errno> {
     Err(Errno::ENOTSUP)
@@ -235,7 +233,7 @@ async fn serve_memory_handle(
 async fn serve_memory(
     _: &Arc<Daemon>,
     _: u64,
-    _: &std::path::Path,
+    _: &Path,
     _: MemoryServed,
 ) -> Result<ServeMemoryResponse, Errno> {
     Err(Errno::ENOTSUP)
@@ -273,6 +271,14 @@ async fn stage_for_cell(
     let disk = pick_for_fsync(daemon, fsync)?;
     let staging = crate::disks::DiskPool::staging_path(&disk, tenant).await.map_err(status)?;
     Ok((disk, staging))
+}
+
+/// Moves what `daemon` keeps of `cell` by its directory's path, as the directory at `from` is now at
+/// `to`: its upload interval, the source of its versions, and whether its commits are uploaded.
+fn move_records(daemon: &Daemon, cell: cladefs_core::CellId, from: &Path, to: &Path) {
+    cells::move_upload_interval(daemon, from, to);
+    cladefs_core::host_cell::move_version_source_on(&daemon.host, cell, from, to);
+    daemon.host.local().moved_unuploaded(from, to);
 }
 
 /// Atomically moves `staging` into `<disk>/cells/<TENANT>/<CELL>`, registering `made` in the
@@ -322,31 +328,18 @@ async fn commit_staged(
                         })
                     })
                     .await;
-                    // Relocate upload interval and version source unconditionally once
-                    // `pool.commit_staged` has published `final_path`, even if `made_host_on`'s dir
-                    // sync fails (review 524 #3372).
-                    cells::move_upload_interval(&daemon_owned, &staging, &final_path);
-                    cladefs_core::host_cell::move_version_source_on(
-                        &daemon_owned.host,
-                        made,
-                        &staging,
-                        &final_path,
-                    );
+                    // Relocate the records kept by path unconditionally once `pool.commit_staged`
+                    // has published `final_path`, even if `made_host_on`'s dir sync fails (review
+                    // 524 #3372).
+                    move_records(&daemon_owned, made, &staging, &final_path);
                     finalized.map_err(status)?;
                     Ok(final_path)
                 }
                 Err(crate::disks::CommitStagedError::PublishedSyncFailed { final_path, errno }) => {
                     // The atomic rename already published `final_path` before parent-dir `sync_dir`
-                    // failed: migrate the upload interval override and any recorded version source
-                    // path directly without probing disk again (review 342 #2049, review 344 #2057,
-                    // board 15967).
-                    cells::move_upload_interval(&daemon_owned, &staging, &final_path);
-                    cladefs_core::host_cell::move_version_source_on(
-                        &daemon_owned.host,
-                        made,
-                        &staging,
-                        &final_path,
-                    );
+                    // failed: migrate the records kept by path directly without probing disk again
+                    // (review 342 #2049, review 344 #2057, board 15967).
+                    move_records(&daemon_owned, made, &staging, &final_path);
                     Err(status(errno))
                 }
                 Err(crate::disks::CommitStagedError::NotPublished(errno)) => {

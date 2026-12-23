@@ -195,6 +195,7 @@ pub async fn open_first_cancellable<D: Dir>(
             uploader.panicked("its uploader", &*panic);
             uploader.wind_up().await;
         }
+        uploader.account();
         // The cell let go of before the uploader says it stopped: so that dropping this returns
         // with nothing of the uploader's holding the cell open, which the process may open again
         // at once (`Dir::claim` refusing a second opening), as cladefsd does a cell an image it

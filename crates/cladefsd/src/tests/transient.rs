@@ -1302,7 +1302,6 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
 /// its daemon exits cleanly, and those commits with it. One cell alone is open, its commits in the
 /// segment it fills, which its uploader closes as the drain stops it: that gathering fails.
 #[test]
-#[ignore = "board 17395: a drain whose uploader fails with commits not uploaded says it is clean"]
 fn a_drain_fails_when_an_uploader_stops_with_commits_not_uploaded() {
     const WITHIN: Duration = Duration::from_secs(60);
     let bucket = Bucket::host();
@@ -1334,6 +1333,7 @@ fn a_drain_fails_when_an_uploader_stops_with_commits_not_uploaded() {
         !left.health && took < WITHIN,
         "the drain failed for another reason than its uploader's: {left}"
     );
+    assert_eq!((left.uploaders, left.unuploaded), (0, 1), "{left}");
 }
 
 /// While a `CreateCell(cell != 0)` is in flight (before publishing the canonical directory on disk),
