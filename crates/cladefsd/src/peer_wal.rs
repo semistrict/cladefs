@@ -823,14 +823,10 @@ pub(crate) fn spawn_orphan_drainer(daemon: Arc<Daemon>, store: Arc<PeerWalStore>
             if crate::drain::draining(&daemon_bg) && store.active_count() == 0 {
                 return;
             }
-            let draining = store.is_draining();
-            let grace = if draining {
-                DRAIN_ORPHAN_GRACE
-            } else if bucket_cell::buggify!(0.25) {
-                DRAIN_ORPHAN_GRACE
-            } else {
-                ORPHAN_GRACE
-            };
+            // Honor `ORPHAN_GRACE` (60 s) when not draining so a non-draining backup never
+            // prematurely fences a writer paused for live migration (`quiesce_handover` ->
+            // `start_cell_handover`) or reopening across `ZOMBIE_HOLD` delays.
+            let grace = if store.is_draining() { DRAIN_ORPHAN_GRACE } else { ORPHAN_GRACE };
             let orphans = store.orphaned_since(grace);
             for (cell, writer_epoch) in orphans {
                 drain_one_orphan(&daemon_bg, &store, cell, writer_epoch).await;
