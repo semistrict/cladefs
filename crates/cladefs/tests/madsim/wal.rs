@@ -334,6 +334,28 @@ async fn peer_wal_steady_state_commits_without_bucket_writes() {
     verify_blocks(nodes[1].clone(), cell, expected).await;
 }
 
+/// Makes the image of `cell`, a disk, of `size` bytes, on this host, as its first guest does, and
+/// lets it go.
+async fn make_disk_image(cell: u64, size: u64) {
+    let g = guest().await;
+    assert!(open_cell_retrying(&g, cell).await);
+    let device = MadsimGuestDevice::new(g, cell, size, Arc::default(), false);
+    let guest = device.guest.clone();
+    let image = block_device::BlockDevice::open_async(
+        extent_device::DeviceHolder::new(device),
+        block_device::Options::default(),
+    )
+    .await
+    .unwrap();
+    image.resize_async(size).await.unwrap();
+    image.write_async(0, &[1; 4096]).await.unwrap();
+    image.flush_async().await.unwrap();
+    drop(image);
+    Arc::into_inner(guest).expect("the image let its guest go").close();
+    // Its connection gone, and its hold of the cell.
+    madsim::time::sleep(Duration::from_secs(1)).await;
+}
+
 /// A change of an `Fsync::Wal` cell a guest has open, other than a commit of the guest's.
 #[derive(Clone, Copy, Debug)]
 enum Change {
@@ -341,6 +363,10 @@ enum Change {
     Resize,
     /// The guest's VM process's version, as a VM snapshot makes one.
     Version,
+    /// `ResizeCell` of a disk whose guest let it go, its image made, asked again after one that
+    /// failed waiting for its peer, and until it is answered: what that one committed, the next
+    /// finds set.
+    DiskAgain,
 }
 
 /// Whether the bucket takes writes as a [`Change`] is made.
@@ -351,9 +377,10 @@ enum Writes {
 }
 
 /// Board 17394: a change of an `Fsync::Wal` cell that was answered outlives its host, as the cell's
-/// commits do: made of a cell a guest has open, its commits uploaded and its backup peer let go, it
-/// is on a peer, or in the bucket, or it is not answered. Else the host lost with its disk takes
-/// the capacity its guest was told it has, or the version a VM snapshot names.
+/// commits do: made of a cell with no backup peer attached, as one is from its opening to its
+/// guest's first commit, it is on a peer, or in the bucket, or it is not answered. Else the host
+/// lost with its disk takes the capacity its guest was told it has, or the version a VM snapshot
+/// names.
 async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes) {
     const UPLOADED: u64 = 96 << 20;
     const ANSWERED: u64 = 128 << 20;
@@ -376,12 +403,47 @@ async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes
             connect(1).await.resize_cell(request).await
         })
     };
+    if matches!(change, Change::DiskAgain) {
+        nodes[0].spawn(async move { make_disk_image(cell, UPLOADED).await }).await.unwrap();
+    }
+    // One the bucket has, which the take below finds, whatever capacity it asks for; and the peer
+    // it was on let go, as the cell closes.
+    resize(UPLOADED).await.unwrap().unwrap();
+    wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(10)).await.unwrap();
+
     let (opened_tx, opened_rx) = futures::channel::oneshot::channel();
     let (make_tx, make_rx) = futures::channel::oneshot::channel::<()>();
     let (made_tx, made_rx) = futures::channel::oneshot::channel();
     nodes[0].spawn(async move {
         let g = guest().await;
         assert!(open_cell_retrying(&g, cell).await);
+        let id = cladefs::CellId { tenant: 0, id: cell };
+        let held = crate::current_daemon().unwrap().simulated_open_cell(id).await.unwrap();
+        assert!(held.waits_for_wal() && held.wal_peer().is_none());
+        if matches!(change, Change::DiskAgain) {
+            // Held once its guest is gone, as a fork or a sync of it holds it: what the resizes
+            // below go through, rather than each open the cell anew, and upload it closing it.
+            g.close();
+            madsim::time::sleep(Duration::from_secs(1)).await;
+            // The resize that fails is made here, as the daemon makes it: its own blocks the
+            // thread it runs on, the simulation's only one (board 19586).
+            let image = block_device::BlockDevice::open_async(
+                extent_device::DeviceHolder::new(
+                    cladefs::OpenCellDevice::new(held.clone(), None).unwrap(),
+                ),
+                block_device::Options::default(),
+            )
+            .await
+            .unwrap();
+            assert!(held.wal_peer().is_none());
+            opened_tx.send(()).unwrap();
+            make_rx.await.unwrap();
+            image.resize_async(ANSWERED).await.unwrap();
+            let failed = image.flush_async().await.is_err();
+            let _ = made_tx.send(if failed { Err(cladefs::Errno::EIO) } else { Ok(0) });
+            return std::future::pending::<()>().await;
+        }
+        drop(held);
         opened_tx.send(()).unwrap();
         if make_rx.await.is_ok() {
             // Nobody waits for it once the wait below runs out.
@@ -392,14 +454,6 @@ async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes
         g.close();
     });
     opened_rx.await.unwrap();
-    // One the bucket has, which the take below finds, whatever capacity it asks for.
-    resize(UPLOADED).await.unwrap().unwrap();
-    mgr.spawn(async move {
-        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
-    })
-    .await
-    .unwrap();
-    wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(10)).await.unwrap();
 
     if bucket_writes == Writes::Out {
         faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
@@ -411,6 +465,22 @@ async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes
                 resize(ANSWERED).await.unwrap().map(|_| None).map_err(|status| {
                     (cladefs::cladefsd::control::errno(&status), status.to_string())
                 })
+            }
+            Change::DiskAgain => {
+                make_tx.send(()).unwrap();
+                made_rx.await.unwrap().expect_err("a resize waits for its peer, the bucket out");
+                let mut asked = 0;
+                loop {
+                    asked += 1;
+                    match resize(ANSWERED).await.unwrap() {
+                        Err(status) if asked == 3 => {
+                            let errno = cladefs::cladefsd::control::errno(&status);
+                            break Err((errno, status.to_string()));
+                        }
+                        Err(_) => {}
+                        Ok(_) => break Ok(None),
+                    }
+                }
             }
             Change::Version => {
                 make_tx.send(()).unwrap();
@@ -464,6 +534,11 @@ async fn peer_wal_resize_answered_survives_losing_its_host() {
 #[madsim::test]
 async fn peer_wal_resize_reaches_its_peer_before_its_answer() {
     answered_change_outlives_its_host(Change::Resize, Writes::Up).await;
+}
+
+#[madsim::test]
+async fn peer_wal_disk_resize_asked_again_survives_losing_its_host() {
+    answered_change_outlives_its_host(Change::DiskAgain, Writes::Out).await;
 }
 
 #[madsim::test]

@@ -614,6 +614,8 @@ pub(super) async fn held_at_version(
             check_capacity_readonly(open_cell, capacity, source_capacity).await?;
         } else {
             ensure_capacity(open_cell, capacity, source_capacity).await?;
+            // The try before may have set it, and failed waiting for the same.
+            open_cell.make_wal_or_local().await?;
         }
     }
     Ok(())

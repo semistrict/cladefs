@@ -1290,7 +1290,7 @@ impl Shrinking {
         &self,
         capacity: u64,
         wait: Duration,
-        current: impl FnOnce() -> Result<(u64, u64), Errno>,
+        current: impl Fn() -> Result<(u64, u64), Errno>,
         set: impl FnOnce(u64) -> F,
         tell: impl Fn(u64, bool) -> Result<(), Errno>,
     ) -> Result<(), Errno>
@@ -1309,7 +1309,7 @@ impl Shrinking {
             set(capacity).await?;
             return tell(capacity, false);
         }
-        let mut asked = Asked { tell: &tell, kept: now, settled: false };
+        let mut asked = Asked { tell: &tell, current: &current, asked_at: now, settled: false };
         let mut waiting = Waiting::new(self, capacity);
         tell(capacity, true)?;
         // cladefs: a wait that changes nothing, which ends with its call's caller, whose call runs
@@ -1371,20 +1371,33 @@ impl Drop for Waiting<'_> {
 }
 
 /// A shrink the guest was asked to take, which, unless the cell took it or the guest refused it,
-/// tells the guest the capacity the cell keeps as it is dropped, however it ends: unanswered in
+/// tells the guest the capacity the cell has as it is dropped, however it ends: unanswered in
 /// time, its call dropped, or the cell's new capacity failing; so that the guest, having taken it
-/// late, grows back (TASK-79.41).
-struct Asked<'a, T: Fn(u64, bool) -> Result<(), Errno>> {
+/// late, grows back (TASK-79.41). The capacity it has then, not the one it had as the guest was
+/// asked: setting it may fail with it set, its commit made here and the wait for it to be off this
+/// host failing (`OpenCell::set_capacity`), and a guest told the old one would write past it.
+struct Asked<'a, T, C>
+where
+    T: Fn(u64, bool) -> Result<(), Errno>,
+    C: Fn() -> Result<(u64, u64), Errno>,
+{
     tell: &'a T,
-    kept: u64,
+    current: &'a C,
+    asked_at: u64,
     settled: bool,
 }
 
-impl<T: Fn(u64, bool) -> Result<(), Errno>> Drop for Asked<'_, T> {
+impl<T, C> Drop for Asked<'_, T, C>
+where
+    T: Fn(u64, bool) -> Result<(), Errno>,
+    C: Fn() -> Result<(u64, u64), Errno>,
+{
     fn drop(&mut self) {
         if !self.settled {
+            // A cell that can't say, failed, serves its guest nothing at any capacity.
+            let capacity = (self.current)().map_or(self.asked_at, |(now, _)| now);
             // Which fails, logged, once the guest is gone.
-            let _ = (self.tell)(self.kept, false);
+            let _ = (self.tell)(capacity, false);
         }
     }
 }
@@ -2797,6 +2810,43 @@ mod tests {
         ));
         assert_eq!(resized, Err(Errno::ETIMEDOUT));
         assert_eq!(*told.lock().unwrap(), [(6, true), (8, false)]);
+    }
+
+    /// A shrink that fails, or is given up on, once the cell has the capacity, as one waiting to be
+    /// off its host does, tells its guest that capacity, not the one the cell had.
+    #[test]
+    fn shrinks_failing_once_set_tell_the_guest_the_capacity_set() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        for given_up in [false, true] {
+            let (told, has) = (std::sync::Mutex::new(Vec::new()), std::cell::Cell::new(8));
+            let shrinking = Shrinking::new();
+            let resizing = shrinking.resize(
+                6,
+                Duration::from_secs(60),
+                || Ok((has.get(), 1)),
+                |capacity| {
+                    has.set(capacity);
+                    async move {
+                        if given_up {
+                            std::future::pending::<()>().await;
+                        }
+                        Err(Errno::EAGAIN)
+                    }
+                },
+                |capacity, ask| {
+                    told.lock().unwrap().push((capacity, ask));
+                    if ask {
+                        shrinking.answered(capacity, true);
+                    }
+                    Ok(())
+                },
+            );
+            let resized = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_millis(10), resizing).await.ok()
+            });
+            assert_eq!(resized, (!given_up).then_some(Err(Errno::EAGAIN)));
+            assert_eq!(*told.lock().unwrap(), [(6, true), (6, false)], "given up: {given_up}");
+        }
     }
 
     /// board 14867: a control call waiting in `hold_async` (including unbounded `VERSION_WAIT`)

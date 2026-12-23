@@ -150,11 +150,19 @@ pub(super) async fn check_capacity_readonly(
 
 /// Sets `open_cell`'s capacity to `capacity` bytes. For a `Kind::Disk` cell whose `BlockDevice`
 /// image is already initialized (`size > 0`), also grows and flushes the `BlockDevice` root so the
-/// next VM (or fork/version) sees the grown disk size.
+/// next VM (or fork/version) sees the grown disk size. Returns once it is Wal or Local, as the
+/// cell's level says ([`OpenCell::make_wal_or_local`]), whether this call committed anything or
+/// found the capacity set: by an earlier call, which may have failed waiting for the same.
 pub(crate) async fn set_open_capacity(
     open_cell: &Arc<OpenCell>,
     capacity: u64,
 ) -> Result<(), Errno> {
+    commit_open_capacity(open_cell, capacity).await?;
+    open_cell.make_wal_or_local().await
+}
+
+/// [`set_open_capacity`], before its wait.
+async fn commit_open_capacity(open_cell: &Arc<OpenCell>, capacity: u64) -> Result<(), Errno> {
     if open_cell.kind() == Some(Kind::Disk) {
         let align = cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
         if capacity == 0 || !capacity.is_multiple_of(align) {
@@ -226,8 +234,6 @@ pub(crate) async fn set_open_capacity(
                 .await?;
                 if open_cell.info()?.capacity < target_cap {
                     open_cell.set_capacity(target_cap).await?;
-                } else {
-                    open_cell.make_wal_or_local().await?;
                 }
             } else if cell_cap < target_cap {
                 open_cell.set_capacity(target_cap).await?;
