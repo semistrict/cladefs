@@ -1160,6 +1160,11 @@ struct ReclaimController {
     /// by [`Vm::fault`] and [`Vm::fault_sync`] (review 842 #4936, board 16661).
     #[cfg(target_os = "linux")]
     wp: Option<ReclaimWpState>,
+    /// Active UFFD-WP write-freeze ranges while `collapse_discarded_nodes` snapshots surviving
+    /// dirty pages off-thread on `DiskCopyPool`, kept separate from `wp` so an over-budget discard
+    /// on one disk cannot clobber an unrelated disk's active background reclaim freeze.
+    #[cfg(target_os = "linux")]
+    collapse_wp: Option<ReclaimWpState>,
     /// Consecutive busy `Vm::run` turns since checking background disk reclaim eligibility
     /// (board 16619).
     #[cfg(target_os = "linux")]
@@ -1518,6 +1523,8 @@ impl Vm {
                 active: None,
                 #[cfg(target_os = "linux")]
                 wp: None,
+                #[cfg(target_os = "linux")]
+                collapse_wp: None,
                 #[cfg(target_os = "linux")]
                 turns_since_check: 0,
                 #[cfg(target_os = "linux")]

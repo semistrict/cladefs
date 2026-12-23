@@ -132,6 +132,10 @@ impl PendingRanges {
             intersecting(run, window.clone(), Clone::clone).iter().cloned()
         })
     }
+
+    pub(super) fn all_ranges(&self) -> Vec<Range<u64>> {
+        self.ranges.clone()
+    }
 }
 
 /// Limit a sorted, disjoint run to the potentially overlapping entries.

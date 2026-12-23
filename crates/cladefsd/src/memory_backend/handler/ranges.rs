@@ -246,6 +246,192 @@ pub(super) fn subtract_ranges_bulk(dst: &mut Vec<Range<u64>>, sub: &[Range<u64>]
     *dst = out;
 }
 
+/// Appends sorted, disjoint `add` runs known to start at or after `dst.last().end` in
+/// `O(add.len())`, coalescing only across the boundary (avoiding `O(N^2)` repeated copies when
+/// accumulating across many ascending spans). Falls back to `union_ranges_bulk` if out of order.
+#[cfg(target_os = "linux")]
+pub(super) fn append_sorted_runs(dst: &mut Vec<Range<u64>>, add: &[Range<u64>]) {
+    if add.is_empty() {
+        return;
+    }
+    if let (Some(last), Some(first)) = (dst.last(), add.first())
+        && first.start < last.end
+    {
+        union_ranges_bulk(dst, add);
+        return;
+    }
+    for r in add {
+        if r.start >= r.end {
+            continue;
+        }
+        match dst.last_mut() {
+            Some(last) if last.end == r.start => last.end = r.end,
+            _ => dst.push(r.clone()),
+        }
+    }
+}
+
+/// Returns the sorted, disjoint intersection of two sorted, disjoint range slices in
+/// `O(a.len() + b.len())`.
+#[cfg(target_os = "linux")]
+pub(super) fn intersect_ranges_bulk(a: &[Range<u64>], b: &[Range<u64>]) -> Vec<Range<u64>> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<Range<u64>> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let s = a[i].start.max(b[j].start);
+        let e = a[i].end.min(b[j].end);
+        if s < e {
+            match out.last_mut() {
+                Some(last) if last.end == s => last.end = e,
+                _ => out.push(s..e),
+            }
+        }
+        if a[i].end <= b[j].end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Shifts host-VA pagemap runs relative to `base` and clips them to `span`.
+#[cfg(target_os = "linux")]
+pub(super) fn shift_va_runs(runs: Vec<Range<u64>>, base: u64, span: Range<u64>) -> Vec<Range<u64>> {
+    let mut out: Vec<Range<u64>> = Vec::with_capacity(runs.len());
+    for r in runs {
+        let Some(s) = r.start.checked_sub(base) else { continue };
+        let Some(e) = r.end.checked_sub(base) else { continue };
+        let s = s.max(span.start);
+        let e = e.min(span.end);
+        if s < e {
+            match out.last_mut() {
+                Some(last) if last.end == s => last.end = e,
+                _ => out.push(s..e),
+            }
+        }
+    }
+    out
+}
+
+/// Returns sorted, disjoint region-relative byte ranges overlapping `rel_ranges` where `blocks`
+/// (starting at `image_offset`) holds a committed non-hole data extent.
+///
+/// Uses [`BlockDevice::committed_non_hole_runs_in`] (top-down sparse DFS over `self.committed`
+/// with `no_fill = true`) so untouched sparse images return `Ok(Vec::new())` in O(1) without
+/// allocating empty leaf buffers, and gaps between disjoint `rel_ranges` are skipped.
+#[cfg(target_os = "linux")]
+pub(super) fn blocks_non_hole_runs_in(
+    blocks: &BlockDevice,
+    image_offset: u64,
+    rel_ranges: &[Range<u64>],
+) -> Result<Vec<Range<u64>>, Error> {
+    if rel_ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut abs_ranges: Vec<Range<u64>> = Vec::with_capacity(rel_ranges.len());
+    for r in rel_ranges {
+        if r.start >= r.end {
+            continue;
+        }
+        let abs_s = image_offset.checked_add(r.start).ok_or_else(|| {
+            Error::internal(format!(
+                "blocks_non_hole_runs_in start overflow: {image_offset:#x} + {:#x}",
+                r.start
+            ))
+        })?;
+        let abs_e = image_offset.checked_add(r.end).ok_or_else(|| {
+            Error::internal(format!(
+                "blocks_non_hole_runs_in end overflow: {image_offset:#x} + {:#x}",
+                r.end
+            ))
+        })?;
+        abs_ranges.push(abs_s..abs_e);
+    }
+    if abs_ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let extents = blocks.committed_non_hole_runs_in(&abs_ranges).map_err(|err| {
+        Error::Storage(
+            err.context(format!("reading sparse non-hole runs at {:#x}", abs_ranges[0].start)),
+        )
+    })?;
+    let mut out: Vec<Range<u64>> = Vec::with_capacity(extents.len());
+    for run in extents {
+        let Some(rel_s) = run.start.checked_sub(image_offset) else { continue };
+        let Some(rel_e) = run.end.checked_sub(image_offset) else { continue };
+        if rel_s < rel_e {
+            match out.last_mut() {
+                Some(last) if last.end == rel_s => last.end = rel_e,
+                _ => out.push(rel_s..rel_e),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Returns the subslice of sorted, disjoint ranges overlapping `span` in `O(log N)` time.
+#[cfg(target_os = "linux")]
+pub(super) fn slice_overlapping<'a>(
+    sorted: &'a [Range<u64>],
+    span: &Range<u64>,
+) -> &'a [Range<u64>] {
+    if sorted.is_empty() || span.start >= span.end {
+        return &[];
+    }
+    let first = sorted.partition_point(|r| r.end <= span.start);
+    let rest = &sorted[first..];
+    let count = rest.partition_point(|r| r.start < span.end);
+    &rest[..count]
+}
+
+/// Returns sorted, disjoint region-relative page runs inside `span` where the guest page is NOT
+/// private (`!private_rel`), reads as all zeros (either `PAGE_IS_PFNZERO` in `zero_rel`, or
+/// unpopulated inside an unregistered anonymous zero VMA in `unregistered_zeros`), AND `blocks`
+/// (at `image_offset`, net of `pending_discards`) or `extra_non_hole` (net in-flight async writes)
+/// holds a non-hole extent.
+///
+/// Only `VmaKind::UnregisteredZeros` (`layout.unregistered_zeros_in(...)`) has implicit
+/// unpopulated zero gaps; `VmaKind::Uffd` mappings (`Entry::File` and materialized `Entry::Lazy`)
+/// fault unpopulated pages back to `BlockDevice` and only read as zero on explicit
+/// `PAGE_IS_PFNZERO` PTEs.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn non_private_zero_candidates(
+    span: Range<u64>,
+    private_rel: &[Range<u64>],
+    zero_rel: &[Range<u64>],
+    unregistered_zeros: &[Range<u64>],
+    blocks: &BlockDevice,
+    image_offset: u64,
+    extra_non_hole: &[Range<u64>],
+    pending_discards: &[Range<u64>],
+) -> Result<Vec<Range<u64>>, Error> {
+    let mut candidates = slice_overlapping(unregistered_zeros, &span).to_vec();
+    subtract_ranges_bulk(&mut candidates, private_rel);
+    union_ranges_bulk(&mut candidates, slice_overlapping(zero_rel, &span));
+    let candidates = intersect_ranges_bulk(&candidates, std::slice::from_ref(&span));
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut non_hole = blocks_non_hole_runs_in(blocks, image_offset, &candidates)?;
+    let local_discards = slice_overlapping(pending_discards, &span);
+    if !local_discards.is_empty() {
+        subtract_ranges_bulk(&mut non_hole, local_discards);
+    }
+    let local_extra = slice_overlapping(extra_non_hole, &span);
+    if !local_extra.is_empty() {
+        union_ranges_bulk(&mut non_hole, local_extra);
+    }
+    if non_hole.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(intersect_ranges_bulk(&candidates, &non_hole))
+}
+
 /// Splits sorted, disjoint, page-aligned `runs` into chunks whose total byte length is at most
 /// `max_chunk_bytes` (aligned to `page_size`) so arbitrarily large `Ordered` commits stream
 /// through `CommitWorker` within bounded memory and flush atomically in one `BlockDevice::flush()`
@@ -864,6 +1050,30 @@ mod proptests {
             }
             prop_assert_eq!(actual_total, expected_total);
             prop_assert_eq!(flattened, runs);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn intersect_ranges_bulk_matches_byte_set_intersection(
+            a_raw in prop::collection::vec((0u64..DOMAIN as u64, 0u64..=16), 0..12),
+            b_raw in prop::collection::vec((0u64..DOMAIN as u64, 0u64..=16), 0..12),
+        ) {
+            let mut a = Vec::new();
+            for (s, len) in a_raw {
+                add_range(&mut a, s..(s + len).min(DOMAIN as u64));
+            }
+            let mut b = Vec::new();
+            for (s, len) in b_raw {
+                add_range(&mut b, s..(s + len).min(DOMAIN as u64));
+            }
+            let got = intersect_ranges_bulk(&a, &b);
+            assert_canonical(&got)?;
+            for x in 0..DOMAIN as u64 {
+                let in_a = a.iter().any(|r| r.contains(&x));
+                let in_b = b.iter().any(|r| r.contains(&x));
+                let in_got = got.iter().any(|r| r.contains(&x));
+                prop_assert_eq!(in_got, in_a && in_b, "mismatch at byte {}", x);
+            }
         }
     }
 }

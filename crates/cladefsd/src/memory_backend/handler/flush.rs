@@ -1027,6 +1027,68 @@ impl<B> FlushState<B> {
     /// Recomputes `cached_pending_discards` for `disk_id` in O(N + M) bulk across
     /// `unflushed_group`, `in_flight_discard_ops`, and `queue` (O(1) removal in the common case
     /// where no discards remain for `disk_id`; review 857 #5009).
+    pub(super) fn pending_write_and_discard_overlay(
+        &self,
+        disk_id: u64,
+    ) -> (Vec<Range<u64>>, Vec<Range<u64>>) {
+        let mut writes: Vec<Range<u64>> = Vec::new();
+        let mut discards: Vec<Range<u64>> = Vec::new();
+        if let Some(group) = self.unflushed_group.get(&disk_id) {
+            if !group.discards.is_empty() {
+                union_ranges_bulk(&mut discards, &group.discards);
+            }
+            let mut group_writes = group.ranges.all_ranges();
+            merge_ranges_in_place(&mut group_writes);
+            if !group.discards.is_empty() {
+                subtract_ranges_bulk(&mut group_writes, &group.discards);
+            }
+            union_ranges_bulk(&mut writes, &group_writes);
+        }
+        if self.in_flight == Some(disk_id) {
+            if !self.in_flight_discard_ops.is_empty() {
+                for (d, w) in &self.in_flight_discard_ops {
+                    if !d.is_empty() {
+                        subtract_ranges_bulk(&mut writes, d);
+                        union_ranges_bulk(&mut discards, d);
+                    }
+                    if !w.is_empty() {
+                        subtract_ranges_bulk(&mut discards, w);
+                        union_ranges_bulk(&mut writes, w);
+                    }
+                }
+            } else {
+                let mut w = self.in_flight_ranges.all_ranges();
+                merge_ranges_in_place(&mut w);
+                if !w.is_empty() {
+                    subtract_ranges_bulk(&mut discards, &w);
+                    union_ranges_bulk(&mut writes, &w);
+                }
+            }
+        }
+        for (c, _, _, _) in &self.queue {
+            if c.disk_id == disk_id {
+                if !c.discards.is_empty() {
+                    subtract_ranges_bulk(&mut writes, &c.discards);
+                    union_ranges_bulk(&mut discards, &c.discards);
+                }
+                if !c.slices.is_empty() {
+                    let mut w: Vec<Range<u64>> = c
+                        .slices
+                        .iter()
+                        .filter(|&&(_, len)| len > 0)
+                        .map(|&(at, len)| at..at.saturating_add(len as u64))
+                        .collect();
+                    merge_ranges_in_place(&mut w);
+                    if !w.is_empty() {
+                        subtract_ranges_bulk(&mut discards, &w);
+                        union_ranges_bulk(&mut writes, &w);
+                    }
+                }
+            }
+        }
+        (writes, discards)
+    }
+
     pub(super) fn recompute_cached_pending_discards(&mut self, disk_id: u64) {
         let has_group = self.unflushed_group.get(&disk_id).is_some_and(|g| !g.discards.is_empty());
         let has_in_flight =

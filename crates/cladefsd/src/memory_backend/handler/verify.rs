@@ -151,12 +151,14 @@ pub(super) fn materialized_spans_step(
 /// (accounting for `pending_discards`). Fails hard on short committed reads rather than
 /// zero-filling.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_disk_dax_incremental(
     guest: &dyn GuestMemory,
     blocks: &CellBlocks,
     base: u64,
     disk_size: u64,
     lazy_ranges: &[Range<u64>],
+    unregistered_zeros: &[Range<u64>],
     pending_discards: &[Range<u64>],
     abort: &AtomicBool,
 ) -> Result<window::DaxVerifyReport, Error> {
@@ -177,17 +179,38 @@ pub(super) fn verify_disk_dax_incremental(
             if abort.load(Ordering::Acquire) {
                 return Err(Error::cancelled("DAX verification aborted"));
             }
-            let found = pagemap
-                .runs(base + span.start, base + span.end)
+            let scanned = pagemap
+                .scan_non_file(base + span.start, base + span.end)
                 .map_err(|err| Error::io("scanning disk private pages", err))?;
-            for r in found {
-                let start = (r.start - base).min(disk_size);
-                let end = (r.end - base).min(disk_size);
+            let priv_rel = shift_va_runs(scanned.private, base, span.clone());
+            let zero_rel = shift_va_runs(scanned.zero, base, span.clone());
+            for r in &priv_rel {
+                let start = r.start.min(disk_size);
+                let end = r.end.min(disk_size);
+                if start < end {
+                    report.scanned_private_pages =
+                        report.scanned_private_pages.saturating_add((end - start) / ps);
+                }
+            }
+            let span_zeros = slice_overlapping(unregistered_zeros, &span);
+            let zero_check = non_private_zero_candidates(
+                span,
+                &priv_rel,
+                &zero_rel,
+                span_zeros,
+                blocks,
+                0,
+                &[],
+                pending_discards,
+            )?;
+            let mut to_check = priv_rel;
+            union_ranges_bulk(&mut to_check, &zero_check);
+            for r in to_check {
+                let start = r.start.min(disk_size);
+                let end = r.end.min(disk_size);
                 if start >= end {
                     continue;
                 }
-                report.scanned_private_pages =
-                    report.scanned_private_pages.saturating_add((end - start) / ps);
                 let mut off = start;
                 while off < end {
                     if abort.load(Ordering::Acquire) {
@@ -359,6 +382,7 @@ impl Vm {
             )
         };
         let base = self.regions[index].described.base_host_virt_addr;
+        let unregistered_zeros = self.regions[index].layout.unregistered_zeros_in(0..disk_size);
         let ps = page_size();
         let abort = AtomicBool::new(false);
         let worker_result: Result<window::DaxVerifyReport, Error> =
@@ -376,6 +400,7 @@ impl Vm {
                     let guest = &*self.guest;
                     let blocks_ref = &blocks;
                     let lazy_ref = &lazy_ranges[..];
+                    let zeros_ref = &unregistered_zeros[..];
                     let discards_ref = &pending_discards[..];
                     let abort_ref = &abort;
                     let verifying = scope.spawn(move || {
@@ -385,6 +410,7 @@ impl Vm {
                             base,
                             disk_size,
                             lazy_ref,
+                            zeros_ref,
                             discards_ref,
                             abort_ref,
                         )
@@ -492,6 +518,7 @@ impl Vm {
                     base,
                     disk_size,
                     &lazy_ranges,
+                    &unregistered_zeros,
                     &pending_discards,
                     &abort,
                 )

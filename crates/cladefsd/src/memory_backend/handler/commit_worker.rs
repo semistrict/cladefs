@@ -1272,6 +1272,21 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
         ranges
     }
 
+    /// Atomically replays `unflushed_group` -> `in_flight` -> `queue` for `disk_id` under the
+    /// flush mutex to produce `(net_writes, net_discards)`: sorted, disjoint byte ranges whose
+    /// latest pending operation is a write vs a discard. Unlike [`Self::pending_ranges`], this
+    /// never mistakes a queued discard for a pending write.
+    pub(super) fn pending_write_and_discard_overlay(
+        &self,
+        disk_id: u64,
+    ) -> (Vec<Range<u64>>, Vec<Range<u64>>) {
+        self.flush
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_write_and_discard_overlay(disk_id)
+    }
+
     /// Returns precomputed sorted, disjoint byte ranges that have been committed via `Ordered`
     /// discard commits in `CommitWorker` and not yet durably flushed to `BlockDevice` (net of any
     /// subsequent queued/in-flight writes; board 16673, review 857 #5009). O(1) under the flush

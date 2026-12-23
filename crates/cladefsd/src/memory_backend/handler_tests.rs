@@ -1870,4 +1870,94 @@ mod uffd_eagain_tests {
         let slice8 = unsafe { std::slice::from_raw_parts((mapping as *const u8).add(8 * ps), ps) };
         assert!(slice8.iter().all(|&b| b == 0x55));
     }
+
+    #[test]
+    fn pending_write_and_discard_overlay_separates_queued_discards_from_writes() {
+        let mut s = FlushState::<()>::default();
+        let disk_id = 42u64;
+        // 1. Queued write [0..6 MiB]
+        s.queue.push_back((
+            QueuedCommit {
+                disk_id,
+                blocks: (),
+                discards: Vec::new(),
+                slices: vec![(0, 6 << 20)],
+                bytes: CommitBuf::empty(),
+                flush: true,
+                abort_staged: false,
+            },
+            Instant::now(),
+            1,
+            false,
+        ));
+        // 2. Queued discard-only commit [2 MiB..10 MiB]
+        s.queue.push_back((
+            QueuedCommit {
+                disk_id,
+                blocks: (),
+                discards: vec![(2 << 20)..(10 << 20)],
+                slices: Vec::new(),
+                bytes: CommitBuf::empty(),
+                flush: true,
+                abort_staged: false,
+            },
+            Instant::now(),
+            2,
+            false,
+        ));
+        // 3. Queued follow-up write [8 MiB..9 MiB]
+        s.queue.push_back((
+            QueuedCommit {
+                disk_id,
+                blocks: (),
+                discards: Vec::new(),
+                slices: vec![(8 << 20, 1 << 20)],
+                bytes: CommitBuf::empty(),
+                flush: true,
+                abort_staged: false,
+            },
+            Instant::now(),
+            3,
+            false,
+        ));
+        let (writes, discards) = s.pending_write_and_discard_overlay(disk_id);
+        assert_eq!(writes, vec![0..(2 << 20), (8 << 20)..(9 << 20)]);
+        assert_eq!(discards, vec![(2 << 20)..(8 << 20), (9 << 20)..(10 << 20)]);
+    }
+
+    #[test]
+    fn non_private_zero_candidates_requires_explicit_zero_rel_when_unregistered_zeros_empty() {
+        use extent_device::fake_device::FakeDevice;
+        let ps = page_size();
+        let dev = FakeDevice::new(512, ps as u32).calm().with_atomic_commits();
+        let bd = BlockDevice::open(
+            extent_device::DeviceHolder::new(dev),
+            block_device::Options::default(),
+        )
+        .unwrap();
+        // Commit 4 non-zero pages at [0..4*ps]; leave [4*ps..6*ps] as a hole.
+        bd.write(0, &vec![0xABu8; (4 * ps) as usize]).unwrap();
+        bd.flush().unwrap();
+
+        // Inside a UFFD-registered VMA (`unregistered_zeros` is empty!):
+        // - page 0: explicit `PAGE_IS_PFNZERO` over committed data -> MUST be returned.
+        // - page 1: unpopulated UFFD page (neither private nor zero_rel) -> MUST NOT be returned.
+        // - page 2: explicit `PAGE_IS_PFNZERO`, but already in `pending_discards` -> excluded.
+        // - page 3: private page -> excluded.
+        // - page 4: explicit `PAGE_IS_PFNZERO` over a committed hole, but covered by
+        //   `extra_non_hole` (in-flight async write) -> MUST be returned.
+        // - page 5: explicit `PAGE_IS_PFNZERO` over a hole with no in-flight write -> excluded.
+        let got = non_private_zero_candidates(
+            0..6 * ps,
+            &[3 * ps..4 * ps],
+            &[0..ps, 2 * ps..3 * ps, 4 * ps..6 * ps],
+            &[],
+            &bd,
+            0,
+            &[4 * ps..5 * ps, 100 * ps..102 * ps],
+            &[2 * ps..3 * ps, 200 * ps..205 * ps],
+        )
+        .unwrap();
+        assert_eq!(got, vec![0..ps, 4 * ps..5 * ps]);
+    }
 }

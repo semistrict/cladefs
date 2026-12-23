@@ -1150,6 +1150,131 @@ impl TreeSnapshot {
         Ok(Some((runs, self.into_loaded())))
     }
 
+    /// Walks only non-hole committed radix-tree subtrees overlapping sorted, disjoint `chunk_ranges`
+    /// top-down (DFS, `O(height)` peak node memory, `no_fill = true` so cold metadata reads never
+    /// allocate `ExtentCache` slabs), returning sorted, disjoint chunk ranges that hold a committed
+    /// data extent (including delta-journal overrides). Empty images and holes allocate zero leaf
+    /// buffers and perform zero I/O.
+    pub(crate) async fn non_hole_runs(
+        &self,
+        device: &dyn Device,
+        chunk_ranges: &[Range<u64>],
+    ) -> Result<Vec<Range<u64>>, Error> {
+        let committed = self.tree.counts[0];
+        if committed == 0 || chunk_ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut clipped: Vec<Range<u64>> = Vec::new();
+        for r in chunk_ranges {
+            let s = r.start.min(committed);
+            let e = r.end.min(committed);
+            if s < e {
+                match clipped.last_mut() {
+                    Some(last) if s <= last.end => last.end = last.end.max(e),
+                    _ => clipped.push(s..e),
+                }
+            }
+        }
+        if clipped.is_empty() {
+            return Ok(Vec::new());
+        }
+        let overlaps = |lo: u64, hi: u64| -> bool {
+            let idx = clipped.partition_point(|r| r.end <= lo);
+            clipped.get(idx).is_some_and(|r| r.start < hi)
+        };
+        let push_chunk = |out: &mut Vec<Range<u64>>, c: u64| match out.last_mut() {
+            Some(last) if last.end == c => last.end = c + 1,
+            Some(last) if last.start <= c && c < last.end => {}
+            _ => out.push(c..c + 1),
+        };
+        let mut out: Vec<Range<u64>> = Vec::new();
+        let h = self.tree.height();
+        if let Some(top_ref) = self.tree.top
+            && h > 0
+        {
+            let fanout = self.tree.fanout;
+            let mut strides = vec![1u64; (h + 1) as usize];
+            for lvl in 1..=h as usize {
+                strides[lvl] = strides[lvl - 1].saturating_mul(fanout);
+            }
+            let mut stack: Vec<(u32, u64, Ref)> = vec![(h, 0, top_ref)];
+            while let Some((level, index, node_ref)) = stack.pop() {
+                let node_stride = strides[level as usize];
+                let node_lo = index.saturating_mul(node_stride);
+                let node_hi = node_lo.saturating_add(node_stride).min(committed);
+                if !overlaps(node_lo, node_hi) {
+                    continue;
+                }
+                let node: Arc<Node> = match self.tree.nodes.get(&(level, index)) {
+                    Some((_, cached)) => Arc::clone(cached),
+                    None => {
+                        Arc::new(self.tree.level(level).read(device, index, node_ref, true).await?)
+                    }
+                };
+                let slots = self.tree.level(level).child_count(index);
+                if level == 1 {
+                    let first_clip = clipped.partition_point(|r| r.end <= node_lo);
+                    for clip in &clipped[first_clip..] {
+                        if clip.start >= node_hi {
+                            break;
+                        }
+                        let s_lo = (clip.start.max(node_lo) - node_lo) as usize;
+                        let s_hi = (clip.end.min(node_hi) - node_lo).min(slots as u64) as usize;
+                        for slot in s_lo..s_hi {
+                            if node.get(slot).is_some() {
+                                push_chunk(&mut out, node_lo + slot as u64);
+                            }
+                        }
+                    }
+                } else {
+                    let child_level = level - 1;
+                    let child_stride = strides[child_level as usize];
+                    let first_clip = clipped.partition_point(|r| r.end <= node_lo);
+                    let mut children: Vec<(u32, u64, Ref)> = Vec::new();
+                    for slot in 0..slots {
+                        let c_lo =
+                            node_lo.saturating_add((slot as u64).saturating_mul(child_stride));
+                        let c_hi = c_lo.saturating_add(child_stride).min(committed);
+                        let rel = clipped[first_clip..].partition_point(|r| r.end <= c_lo);
+                        if !clipped[first_clip + rel..].first().is_some_and(|r| r.start < c_hi) {
+                            continue;
+                        }
+                        if let Some(child_ref) = node.get(slot) {
+                            let c_idx = index.saturating_mul(fanout).saturating_add(slot as u64);
+                            children.push((child_level, c_idx, child_ref));
+                        }
+                    }
+                    stack.extend(children.into_iter().rev());
+                }
+            }
+        }
+        if !self.journal.is_empty() {
+            let mut j_runs: Vec<Range<u64>> = Vec::new();
+            for clip in &clipped {
+                for (&idx, _) in self.journal.range(clip.clone()) {
+                    push_chunk(&mut j_runs, idx);
+                }
+            }
+            if !j_runs.is_empty() {
+                if out.is_empty() {
+                    out = j_runs;
+                } else {
+                    out.extend(j_runs);
+                    out.sort_unstable_by_key(|r| r.start);
+                    let mut merged: Vec<Range<u64>> = Vec::with_capacity(out.len());
+                    for r in out {
+                        match merged.last_mut() {
+                            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                            _ => merged.push(r),
+                        }
+                    }
+                    out = merged;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Walks non-hole committed radix-tree nodes top-down, delegating each missing node block to
     /// `read_node(extent, offset, block_size)` (which returns `Ok(None)` for non-resident blocks so
     /// warming triggers zero I/O) and stopping early if `should_continue()` returns `false` or

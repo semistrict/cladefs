@@ -72,12 +72,29 @@ pub(super) fn keep_private_pages(
         }
         let described = &region.described;
         let base = described.base_host_virt_addr;
-        let runs = pagemap
-            .runs(base, base + described.size as u64)
+        let region_size = described.size as u64;
+        let scanned = pagemap
+            .scan_non_file(base, base + region_size)
             .map_err(|err| Error::io("scanning its pagemap", err))?;
         // A pagemap of a process gone scans as empty.
         peer.check().map_err(|err| Error::io("scanning its pagemap", err))?;
-        for run in runs {
+        let priv_rel = shift_va_runs(scanned.private, base, 0..region_size);
+        let zero_rel = shift_va_runs(scanned.zero, base, 0..region_size);
+        let anon_spans = region.layout.unregistered_zeros_in(0..region_size);
+        let zero_check = non_private_zero_candidates(
+            0..region_size,
+            &priv_rel,
+            &zero_rel,
+            &anon_spans,
+            blocks,
+            region.image_at,
+            &[],
+            &[],
+        )?;
+        let mut rel_runs = priv_rel;
+        union_ranges_bulk(&mut rel_runs, &zero_check);
+        for rel in rel_runs {
+            let run = base + rel.start..base + rel.end;
             let mut at = run.start;
             while at < run.end {
                 if abort.load(Ordering::Acquire) {

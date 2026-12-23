@@ -598,6 +598,18 @@ impl Daemon {
         crate::storage::opened_cache(self)
     }
 
+    /// Overrides the governed `F_DISK` commit memory limit on this daemon, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_disk_commit_limit_for_test(&self, active_limit: u64) {
+        self.memory.govern_disk_commits(active_limit, active_limit, active_limit / 2);
+    }
+
+    /// Peak `F_DISK` commit memory observed on this daemon, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn disk_commit_peak_bytes_for_test(&self) -> u64 {
+        self.memory.disk_commits_peak()
+    }
+
     /// Bytes currently held in the daemon's persistent NVMe part cache (0 if unconfigured).
     pub fn part_cache_bytes(&self) -> u64 {
         crate::storage::opened_cache(self).map(|c| c.bytes()).unwrap_or(0)

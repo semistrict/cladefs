@@ -38,6 +38,7 @@ use cladefs::cladefsd::Daemon;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
     CellKind, CreateCellRequest, FsyncLevel, ResizeCellRequest, StatCellRequest, SyncCellRequest,
+    VerifyDiskDaxRequest, VerifyDiskDaxResponse,
 };
 use cladefs::cladefsd::control::{ServedMemory, connect};
 use cladefs::cladefsd::disk::DiskConfig;
@@ -54,6 +55,7 @@ use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
 use std::ops::Range;
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -226,7 +228,8 @@ fn create_linux_uffd() -> io::Result<OwnedFd> {
 }
 
 fn uffd_register(uffd: RawFd, addr: u64, len: usize, mode: u64) -> io::Result<()> {
-    let mut reg = UffdioRegister { range: UffdioRange { start: addr, len: len as u64 }, mode, ioctls: 0 };
+    let mut reg =
+        UffdioRegister { range: UffdioRange { start: addr, len: len as u64 }, mode, ioctls: 0 };
     // SAFETY: `reg` matches the kernel's `struct uffdio_register` ABI for `UFFDIO_REGISTER`.
     if unsafe { libc::ioctl(uffd, UFFDIO_REGISTER as _, &mut reg) } < 0 {
         return Err(io::Error::last_os_error());
@@ -318,7 +321,10 @@ fn apply_entries(
     atomic: bool,
 ) -> Result<(), String> {
     if !region.guest_memory && trace_enabled() {
-        eprintln!("[TRACE] ToVmm::Map atomic={atomic} pmem_base={:#x} entries={entries:?}", region.base);
+        eprintln!(
+            "[TRACE] ToVmm::Map atomic={atomic} pmem_base={:#x} entries={entries:?}",
+            region.base
+        );
     }
     let ps = page_size();
     for entry in entries {
@@ -545,10 +551,7 @@ impl MockVmPeer {
         send(&stream, &FromVmm::Handshake { regions: regions_wire }, &[uffd.as_raw_fd()])
             .map_err(|err| format!("send Handshake: {err}"))?;
 
-        let region_descs = [
-            (ram.base, ram.size, true),
-            (pmem.base, pmem.size, false),
-        ];
+        let region_descs = [(ram.base, ram.size, true), (pmem.base, pmem.size, false)];
         let maps_applied = Arc::new(AtomicU64::new(0));
         // Process initial handshake maps synchronously until `ToVmm::Ready`.
         loop {
@@ -1016,11 +1019,7 @@ impl GuestStream {
         };
         let status = u32::from_le_bytes(payload[at..at + 4].try_into().unwrap());
         payload.truncate(at);
-        if status == 0 {
-            Ok(payload)
-        } else {
-            Err(Errno::from_raw(status.cast_signed()))
-        }
+        if status == 0 { Ok(payload) } else { Err(Errno::from_raw(status.cast_signed())) }
     }
 
     fn encode_header(type_: u32, flags: u32, unique: u64) -> [u8; 16] {
@@ -1041,7 +1040,11 @@ impl GuestStream {
     fn commit_dirty(&mut self, runs: &[Range<u64>]) -> Result<(), Errno> {
         let flags = doc4::VIRTIO_EXTENT_COMMIT_DIRTY;
         let mut req = Vec::with_capacity(16 + 8 + runs.len() * 16);
-        req.extend_from_slice(&Self::encode_header(doc4::VIRTIO_EXTENT_T_COMMIT, flags, self.next_tag));
+        req.extend_from_slice(&Self::encode_header(
+            doc4::VIRTIO_EXTENT_T_COMMIT,
+            flags,
+            self.next_tag,
+        ));
         // `CommitArgs { root_len: 0, reserved: 0 }`
         req.extend_from_slice(&[0u8; 8]);
         for r in runs {
@@ -1065,7 +1068,11 @@ impl GuestStream {
     fn commit_full(&mut self, uploaded: bool) -> Result<(), Errno> {
         let flags = if uploaded { doc4::VIRTIO_EXTENT_COMMIT_UPLOADED } else { 0 };
         let mut req = Vec::with_capacity(16 + 8);
-        req.extend_from_slice(&Self::encode_header(doc4::VIRTIO_EXTENT_T_COMMIT, flags, self.next_tag));
+        req.extend_from_slice(&Self::encode_header(
+            doc4::VIRTIO_EXTENT_T_COMMIT,
+            flags,
+            self.next_tag,
+        ));
         req.extend_from_slice(&[0u8; 8]);
         self.ask(&req, 8).map(drop)
     }
@@ -1130,10 +1137,7 @@ impl TestDaemon {
         std::fs::create_dir_all(&disk_dir).unwrap();
         let inner = Daemon::with_host(cladefs::Host::new());
         inner.configure_disks(&[disk_dir.clone()]).unwrap();
-        let disk_cfg = DiskConfig {
-            headroom: Some(DiskHeadroom::Bytes(64 << 20)),
-            fixed: None,
-        };
+        let disk_cfg = DiskConfig { headroom: Some(DiskHeadroom::Bytes(64 << 20)), fixed: None };
         inner.start_disk_governor(disk_cfg).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(inner.warm_home_bucket());
@@ -1194,6 +1198,16 @@ impl TestDaemon {
         self.runtime.block_on(client.sync_cell(req)).map(drop)
     }
 
+    fn verify_disk_dax(
+        &self,
+        cell: CellId,
+        allow_mismatch: bool,
+    ) -> Result<VerifyDiskDaxResponse, tonic::Status> {
+        let req = VerifyDiskDaxRequest { tenant: cell.tenant, cell: cell.id, allow_mismatch };
+        let mut client = self.client.lock().unwrap();
+        self.runtime.block_on(client.verify_disk_dax(req)).map(|r| r.into_inner())
+    }
+
     fn wait_closed(&self, cell: CellId) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -1210,13 +1224,19 @@ impl TestDaemon {
         }
     }
 
-    fn serve_memory(&self, mem_cell: CellId, socket: PathBuf, disk_private_bytes: u64) -> ServedMemory {
+    fn serve_memory_with_budget(
+        &self,
+        mem_cell: CellId,
+        socket: PathBuf,
+        disk_private_bytes: u64,
+        mappings: Budget,
+    ) -> ServedMemory {
         // SAFETY: `geteuid` and `getegid` are always safe POSIX getters.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let limits = Limits {
             connect: Duration::from_secs(30),
             persist: Duration::from_secs(60),
-            mappings: Budget::host(),
+            mappings,
             disk_private_bytes,
             // Enforce `disk_private_bytes` unconditionally so 0 / 1 MiB / 4 MiB budgets constantly
             // trigger sync and background incremental `reclaim_disk_private`.
@@ -1549,7 +1569,12 @@ impl ShadowDisk {
     /// Collects coalesced page-aligned dirty runs from `dirty_pages`, optionally sampling a subset
     /// (to leave some pages intentionally dirty & uncommitted for reclaim testing!) and capping
     /// total bytes to `max_bytes`.
-    fn collect_dirty_runs(&self, rng: &mut Rng, max_bytes: u64, leave_some_dirty: bool) -> Vec<Range<u64>> {
+    fn collect_dirty_runs(
+        &self,
+        rng: &mut Rng,
+        max_bytes: u64,
+        leave_some_dirty: bool,
+    ) -> Vec<Range<u64>> {
         let active_pages = (self.size() / self.ps) as usize;
         let max_pages = (max_bytes / self.ps) as usize;
         let mut chosen = Vec::new();
@@ -1654,9 +1679,32 @@ impl AttachedSession {
         session_dir: &Path,
         injector: Option<Arc<Injector>>,
     ) -> Self {
+        Self::attach_with_budget(
+            daemon,
+            disk_cell,
+            disk_private_bytes,
+            Budget::host(),
+            session_dir,
+            injector,
+        )
+    }
+
+    fn attach_with_budget(
+        daemon: &TestDaemon,
+        disk_cell: CellId,
+        disk_private_bytes: u64,
+        mappings: Budget,
+        session_dir: &Path,
+        injector: Option<Arc<Injector>>,
+    ) -> Self {
         let mem_cell = daemon.create_cell(0, GUEST_RAM_SIZE as u64, CellKind::Memory, None);
         let mem_sock = session_dir.join("mem.sock");
-        let served = daemon.serve_memory(mem_cell, mem_sock.clone(), disk_private_bytes);
+        let served = daemon.serve_memory_with_budget(
+            mem_cell,
+            mem_sock.clone(),
+            disk_private_bytes,
+            mappings,
+        );
         let peer = MockVmPeer::connect(&mem_sock, WINDOW_LEN, injector)
             .expect("MockVmPeer handshake failed");
         let vq = peer.attach_commit_vq().expect("AttachCommitQueue failed");
@@ -1703,7 +1751,11 @@ impl AttachedSession {
 
     /// Teardown variant used after intentional fault injection where `ServeMemory` or `CommitVq`
     /// may have already transitioned to a failed state; ensures no thread leaks or use-after-unmap.
-    fn teardown_best_effort(mut self, daemon: &TestDaemon, disk_cell: CellId) -> Result<(), String> {
+    fn teardown_best_effort(
+        mut self,
+        daemon: &TestDaemon,
+        disk_cell: CellId,
+    ) -> Result<(), String> {
         let (na, nu) = {
             let vq = self.vq.lock().unwrap();
             (vq.next_avail, vq.next_used)
@@ -2121,8 +2173,7 @@ fn run_reclaim_budget_and_cold_restore(
     let shadow = Arc::new(ShadowDisk::new(INITIAL_DISK_SIZE));
 
     let daemon = TestDaemon::start_cold(root.path(), &format!("d-p{phase}-0"));
-    let disk_cell =
-        daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
+    let disk_cell = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
 
     let session_dir = root.path().join(format!("sess-p{phase}"));
     std::fs::create_dir_all(&session_dir).unwrap();
@@ -2191,10 +2242,7 @@ fn run_reclaim_budget_and_cold_restore(
     }
 
     let maps_count = session.peer.maps_applied.load(Ordering::Relaxed);
-    assert!(
-        maps_count > 0,
-        "expected real ToVmm::Map mremap/mmap activity (got {maps_count})"
-    );
+    assert!(maps_count > 0, "expected real ToVmm::Map mremap/mmap activity (got {maps_count})");
     session.detach_and_verify(&daemon, disk_cell);
     if !matches!(final_commit, FinalCommit::Uploaded) {
         daemon.sync_cell(disk_cell).expect("SyncCell after Ordered commit failed");
@@ -2204,12 +2252,7 @@ fn run_reclaim_budget_and_cold_restore(
     // every committed byte survived.
     drop(daemon);
     let cold = TestDaemon::start_cold(root.path(), &format!("d-p{phase}-cold"));
-    let taken = cold.create_cell(
-        disk_cell.id,
-        shadow.size(),
-        CellKind::Disk,
-        Some(2),
-    );
+    let taken = cold.create_cell(disk_cell.id, shadow.size(), CellKind::Disk, Some(2));
     assert_eq!(taken, disk_cell);
 
     let final_dir = root.path().join(format!("sess-p{phase}-cold"));
@@ -2400,9 +2443,7 @@ fn fdisk_shadow_fuzz_bucket_fault_proxy() {
                                 let span_range = off..off + span;
                                 let runs = std::slice::from_ref(&span_range);
                                 shadow
-                                    .commit_runs(runs, |r| {
-                                        stream.lock().unwrap().commit_dirty(r)
-                                    })
+                                    .commit_runs(runs, |r| stream.lock().unwrap().commit_dirty(r))
                                     .expect(
                                         "ORACLE 2: >4MiB Ordered commit failed during S3 faults",
                                     );
@@ -2508,20 +2549,20 @@ fn fdisk_shadow_fuzz_syscall_stalls_and_enospc() {
         .unwrap();
 
     let client = runtime.block_on(connect(&control)).unwrap();
-    let daemon = TestDaemon {
-        inner,
-        vms,
-        client: Mutex::new(client),
-        runtime,
-        _dir: daemon_dir,
-    };
+    let daemon = TestDaemon { inner, vms, client: Mutex::new(client), runtime, _dir: daemon_dir };
 
     let shadow = Arc::new(ShadowDisk::new(INITIAL_DISK_SIZE));
     let stats = Arc::new(FuzzStats::default());
     let disk_cell = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
     let sess_dir = root.path().join("sess-inj");
     std::fs::create_dir_all(&sess_dir).unwrap();
-    let session = AttachedSession::attach(&daemon, disk_cell, 1 << 20, &sess_dir, Some(Arc::clone(&injector)));
+    let session = AttachedSession::attach(
+        &daemon,
+        disk_cell,
+        1 << 20,
+        &sess_dir,
+        Some(Arc::clone(&injector)),
+    );
 
     // --- Phase A: Transient disk write/sync stall windows under concurrent F_DISK load ---
     let stop_stalls = Arc::new(AtomicBool::new(false));
@@ -2576,8 +2617,7 @@ fn fdisk_shadow_fuzz_syscall_stalls_and_enospc() {
     shadow.write_live(session.peer.pmem_base(), enospc_off_1, &enospc_buf_1);
 
     let fault_win_1 = injector.fault(enospc_rule.clone());
-    let durable_res_1 =
-        shadow.commit_full(|| session.stream.lock().unwrap().commit_full(true));
+    let durable_res_1 = shadow.commit_full(|| session.stream.lock().unwrap().commit_full(true));
     let failed_syscalls_1 = fault_win_1.failed().total();
     drop(fault_win_1);
     eprintln!(
@@ -2588,12 +2628,7 @@ fn fdisk_shadow_fuzz_syscall_stalls_and_enospc() {
         failed_syscalls_1 > 0,
         "expected seccomp ENOSPC window to fail at least one daemon disk write"
     );
-    shadow.read_and_verify_live(
-        session.peer.pmem_base(),
-        0,
-        shadow.size(),
-        "post-enospc-b1-live",
-    );
+    shadow.read_and_verify_live(session.peer.pmem_base(), 0, shadow.size(), "post-enospc-b1-live");
     if let Err(err) = durable_res_1 {
         assert_eq!(
             err,
@@ -2622,8 +2657,7 @@ fn fdisk_shadow_fuzz_syscall_stalls_and_enospc() {
     shadow.write_live(session.peer.pmem_base(), enospc_off_2, &enospc_buf_2);
 
     let fault_win_2 = injector.fault(enospc_rule.clone());
-    let durable_res_2 =
-        shadow.commit_full(|| session.stream.lock().unwrap().commit_full(true));
+    let durable_res_2 = shadow.commit_full(|| session.stream.lock().unwrap().commit_full(true));
     let failed_syscalls_2 = fault_win_2.failed().total();
     drop(fault_win_2);
     eprintln!(
@@ -2634,12 +2668,7 @@ fn fdisk_shadow_fuzz_syscall_stalls_and_enospc() {
         failed_syscalls_2 > 0,
         "expected Phase B2 ENOSPC window to fail at least one daemon disk write"
     );
-    shadow.read_and_verify_live(
-        session.peer.pmem_base(),
-        0,
-        shadow.size(),
-        "post-enospc-b2-live",
-    );
+    shadow.read_and_verify_live(session.peer.pmem_base(), 0, shadow.size(), "post-enospc-b2-live");
 
     let _teardown_res = session.teardown_best_effort(&daemon, disk_cell);
     drop(daemon);
@@ -2679,7 +2708,8 @@ fn fdisk_shadow_fuzz_syscall_stalls_and_enospc() {
             let page_end = page_off + ps_usize;
             let got = &restored[page_off..page_end];
             let prev = &ledger.committed[page_off..page_end];
-            if (page_off as u64) >= enospc_range_2.start && (page_end as u64) <= enospc_range_2.end {
+            if (page_off as u64) >= enospc_range_2.start && (page_end as u64) <= enospc_range_2.end
+            {
                 let rel = page_off - (enospc_range_2.start as usize);
                 let attempted = &enospc_buf_2[rel..rel + ps_usize];
                 assert!(
@@ -3049,4 +3079,444 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
     cold_session.detach_and_verify(&cold, disk_cell);
     assert_eq!(open_maps_refused(), 0, "ORACLE 2 VIOLATION: open_maps_refused > 0");
     eprintln!("fdisk_shadow_fuzz_mm_gremlin PASSED (seed={seed:#x})");
+}
+
+/// Deterministic regression test for THP split zero-page deduplication (`PAGE_IS_PFNZERO`):
+/// on Linux 6.12+ (`try_to_map_unused_to_zeropage`, commit `b1f202060afe`), splitting a 2 MiB
+/// anonymous THP via `MADV_COLD` / `MADV_PAGEOUT` remaps all-zero 4 KiB subpages to the shared
+/// kernel `ZERO_PAGE`. Every `cladefsd` path that scans private pages against `BlockDevice` must
+/// treat `PAGE_IS_PFNZERO` pages backed by non-hole committed extents as differing from storage:
+///
+/// 1. `verify_reclaim_candidates` (ORACLE 1): must not declare the node clean and remap it to
+///    `Entry::Lazy`, which would resurrect stale pre-zero committed bytes on the next read.
+/// 2. `verify_disk_dax_incremental`: must report the uncommitted zero-overwrite mismatch.
+/// 3. Full `PAGEMAP_SCAN` commit (`guest_runs: None`, ORACLE 3): must durably commit the zeros.
+/// 4. `> 4 MiB` `commit_runs` (`LARGE_DIRTY_CLAIM_BYTES`): must not drop guest-claimed zero pages.
+/// 5. `collapse_discarded_nodes`: over-budget discard must preserve surviving `PAGE_IS_PFNZERO`
+///    pages rather than restoring stale `BlockDevice` bytes.
+#[test]
+fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
+    cladefs::userfaultfd_accessible().expect("/dev/userfaultfd must be accessible on Linux");
+    let _bucket = BucketEnv::start();
+    let root = tempfile::tempdir().unwrap();
+    let ps = page_size();
+    let ps_usize = ps as usize;
+
+    let daemon = TestDaemon::start_cold(root.path(), "thp-zero-a");
+    let disk_cell = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
+    let sess_dir = root.path().join("sess-thp-zero");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    // `disk_private_bytes = 0` runs synchronous `reclaim_disk_private_sync` at the end of every
+    // commit, deterministically exercising `verify_reclaim_candidates` on demand.
+    let session = AttachedSession::attach(&daemon, disk_cell, 0, &sess_dir, None);
+    let shadow = ShadowDisk::new(INITIAL_DISK_SIZE);
+    let pmem_base = session.peer.pmem_base();
+
+    // Pick a 2 MiB-aligned host VA inside the initial `Entry::Zeros` window.
+    let thp_va = ((pmem_base as u64) + THP_BYTES).next_multiple_of(THP_BYTES);
+    let thp_off = thp_va - (pmem_base as u64);
+    assert!(thp_off + THP_BYTES <= INITIAL_DISK_SIZE);
+
+    let pagemap = File::open("/proc/self/pagemap").expect("open /proc/self/pagemap");
+    let is_shared_zero_page = |addr: u64| -> bool {
+        let mut raw = [0u8; 8];
+        if pagemap.read_exact_at(&mut raw, (addr / ps) * 8).is_err() {
+            return false;
+        }
+        let e = u64::from_ne_bytes(raw);
+        let present = ((e >> 63) & 1) != 0;
+        let swap = ((e >> 62) & 1) != 0;
+        let file = ((e >> 61) & 1) != 0;
+        let excl = ((e >> 56) & 1) != 0;
+        present && !swap && !file && !excl
+    };
+    // Deterministically transition an all-zero `Entry::Zeros` span `[va, va + len)` into shared
+    // `ZERO_PAGE` (`PAGE_IS_PFNZERO`) PTEs:
+    // - First attempts the real Linux 6.12+ THP split path (`MADV_COLD(va, ps)`).
+    // - If best-effort THP allocation did not occur (e.g. THP disabled, memory fragmented, or
+    //   kernel < 6.12 without `try_to_map_unused_to_zeropage`), falls back to `MADV_DONTNEED` +
+    //   volatile read of every page in `[va, va + len)`, which produces the exact same
+    //   `PAGE_IS_PFNZERO` PTEs on every Linux kernel.
+    // Returns `true` when the real `MADV_COLD` THP split path itself produced `ZERO_PAGE`.
+    let force_shared_zero_pages = |va: u64, len: u64, label: &str| -> bool {
+        // SAFETY: Page-aligned address inside the live `WINDOW_LEN` mapping.
+        let rc = unsafe { libc::madvise(va as *mut libc::c_void, ps_usize, MADV_COLD) };
+        assert_eq!(rc, 0, "MADV_COLD ({label}) failed: {}", io::Error::last_os_error());
+        if is_shared_zero_page(va) {
+            return true;
+        }
+        // SAFETY: Page-aligned `Entry::Zeros` subrange inside the live `WINDOW_LEN` mapping;
+        // dropping all-zero private pages and faulting them read-only installs `ZERO_PAGE`.
+        unsafe {
+            let dn = libc::madvise(va as *mut libc::c_void, len as usize, libc::MADV_DONTNEED);
+            assert_eq!(dn, 0, "MADV_DONTNEED ({label}) failed: {}", io::Error::last_os_error());
+            let mut off = 0u64;
+            while off < len {
+                let b = std::ptr::read_volatile((va + off) as *const u8);
+                assert_eq!(b, 0, "expected zero byte after MADV_DONTNEED ({label})");
+                off += ps;
+            }
+        }
+        assert!(
+            is_shared_zero_page(va),
+            "expected shared ZERO_PAGE PTE after fallback ({label}): {}",
+            describe_vma_and_pagemap(va)
+        );
+        false
+    };
+
+    // --- Part 1: Reclaim (ORACLE 1) + VerifyDiskDax + Full PAGEMAP_SCAN commit (ORACLE 3) ---
+    // 1. Write `0xBB` across the entire 2 MiB THP (`thp_off..thp_off + 2 MiB`) and pick a full
+    //    680 KiB node (`first_full_node`) strictly inside it.
+    // 2. Commit `[node_start..sentinel_off]`, leaving only the last 4 KiB page (`sentinel_off`)
+    //    uncommitted so `budget = 0` reclaim sees a modified page and keeps the 2 MiB THP intact
+    //    in `Entry::Zeros`.
+    // 3. Overwrite `[node_start..sentinel_off]` with all zeros (uncommitted) and transition
+    //    `[node_start..sentinel_off]` to the shared `ZERO_PAGE` (`PAGE_IS_PFNZERO`), leaving
+    //    `sentinel_off` private (`0xBB`).
+    // 4. Commit only `[sentinel_off..node_end]` so `sentinel_off` matches `BlockDevice` and
+    //    synchronous `budget = 0` reclaim immediately verifies `first_full_node`.
+    let nonzero_2m = vec![0xBBu8; THP_BYTES as usize];
+    shadow.write_live(pmem_base, thp_off, &nonzero_2m);
+    let first_full_node = thp_off.div_ceil(NODE_BYTES);
+    let node_start = first_full_node * NODE_BYTES;
+    let node_end = node_start + NODE_BYTES;
+    assert!(
+        node_start >= thp_off && node_end <= thp_off + THP_BYTES,
+        "expected a full 680 KiB node inside the 2 MiB THP"
+    );
+    let sentinel_off = node_end - ps;
+    let zero_len = sentinel_off - node_start;
+
+    shadow
+        .commit_runs(&[node_start..sentinel_off], |runs| {
+            session.stream.lock().unwrap().commit_dirty(runs)
+        })
+        .expect("setup commit of node prefix failed");
+
+    // Overwrite `node_start..sentinel_off` with all zeros (uncommitted!), keeping `sentinel_off`
+    // non-zero (`0xBB`).
+    let zeros = vec![0u8; zero_len as usize];
+    shadow.write_live(pmem_base, node_start, &zeros);
+
+    let via_thp_split =
+        force_shared_zero_pages((pmem_base as u64) + node_start, zero_len, "part1-reclaim");
+    eprintln!(
+        "fdisk_thp_split_zero_page: node={first_full_node} {node_start:#x}..{node_end:#x} \
+         via_thp_split={via_thp_split}"
+    );
+
+    // Commit ONLY `sentinel_off` so `sentinel_off` matches `BlockDevice` and synchronous
+    // `budget = 0` reclaim immediately verifies `first_full_node`.
+    shadow
+        .commit_runs(&[sentinel_off..node_end], |runs| {
+            session.stream.lock().unwrap().commit_dirty(runs)
+        })
+        .expect("sentinel commit failed");
+
+    // ORACLE 1: `node_start..sentinel_off` must still read as all zeros (not reclaimed & reverted
+    // to stale committed `0xBB`)!
+    shadow.read_and_verify_live(pmem_base, node_start, NODE_BYTES, "thp-zero-after-reclaim");
+
+    // Verify `VerifyDiskDax` detects the exact uncommitted mismatch count: all `THP_BYTES / ps`
+    // pages minus the 1 committed `sentinel_off` page (342 surrounding uncommitted `0xBB` pages
+    // plus all 169 `PAGE_IS_PFNZERO` zero-overwrite pages = 511 on 4 KiB hosts). Asserting the
+    // exact total ensures surrounding private pages cannot mask missed `PAGE_IS_PFNZERO` pages.
+    let expected_mismatched = (THP_BYTES / ps) - 1;
+    let report = daemon
+        .verify_disk_dax(disk_cell, true)
+        .expect("verify_disk_dax(allow_mismatch=true) RPC failed");
+    assert_eq!(
+        report.mismatched_pages,
+        expected_mismatched,
+        "VerifyDiskDax missed PAGE_IS_PFNZERO divergence: expected exact {expected_mismatched} \
+         mismatched pages (including {} PAGE_IS_PFNZERO pages), got {report:?}",
+        zero_len / ps,
+    );
+
+    // Full `PAGEMAP_SCAN` commit (`guest_runs: None`) must durably commit the `PAGE_IS_PFNZERO`
+    // zero overwrite so `VerifyDiskDax` reports 0 mismatches and cold-restore reads zeros.
+    shadow
+        .commit_full(|| session.stream.lock().unwrap().commit_full(true))
+        .expect("full PAGEMAP_SCAN commit after THP split failed");
+    let clean_report = daemon
+        .verify_disk_dax(disk_cell, false)
+        .expect("verify_disk_dax(allow_mismatch=false) after full commit failed");
+    assert_eq!(
+        clean_report.mismatched_pages, 0,
+        "expected 0 mismatches after full PAGEMAP_SCAN commit, got {clean_report:?}"
+    );
+
+    session.detach_and_verify(&daemon, disk_cell);
+
+    // --- Part 2: > 4 MiB `commit_runs` (`LARGE_DIRTY_CLAIM_BYTES`) with `PAGE_IS_PFNZERO` ---
+    // Reuse the same warm daemon with a fresh disk cell and a 16 MiB budget so all three 2 MiB
+    // THPs stay resident in `Entry::Zeros` until we explicitly commit via `commit_dirty`.
+    let disk_cell2 = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
+    let sess2_dir = root.path().join("sess-thp-zero-large");
+    std::fs::create_dir_all(&sess2_dir).unwrap();
+    let session2 = AttachedSession::attach(&daemon, disk_cell2, 16 << 20, &sess2_dir, None);
+    let shadow2 = ShadowDisk::new(INITIAL_DISK_SIZE);
+    let pmem_base2 = session2.peer.pmem_base();
+    let thp_va2 = ((pmem_base2 as u64) + THP_BYTES).next_multiple_of(THP_BYTES);
+    let thp_off2 = thp_va2 - (pmem_base2 as u64);
+    let large_len = 3 * THP_BYTES; // 6 MiB > LARGE_DIRTY_CLAIM_BYTES (4 MiB)
+    assert!(thp_off2 + large_len <= INITIAL_DISK_SIZE);
+
+    let nonzero_6m = vec![0xCCu8; large_len as usize];
+    shadow2.write_live(pmem_base2, thp_off2, &nonzero_6m);
+    shadow2
+        .commit_runs(&[thp_off2..thp_off2 + large_len], |runs| {
+            session2.stream.lock().unwrap().commit_dirty_durable(runs)
+        })
+        .expect("initial 6 MiB non-zero commit failed");
+
+    // Overwrite all 6 MiB with zeros and transition each 2 MiB THP to `PAGE_IS_PFNZERO`.
+    let zeros_6m = vec![0u8; large_len as usize];
+    shadow2.write_live(pmem_base2, thp_off2, &zeros_6m);
+    for t in 0..3u64 {
+        let va = thp_va2 + t * THP_BYTES;
+        force_shared_zero_pages(va, THP_BYTES, &format!("part2-thp-{t}"));
+    }
+
+    // Commit the 6 MiB range via `commit_dirty` (> LARGE_DIRTY_CLAIM_BYTES), then flush durable
+    // via `sync_cell` (NOT `commit_full`, so only the `commit_dirty` path writes these runs!).
+    shadow2
+        .commit_runs(&[thp_off2..thp_off2 + large_len], |runs| {
+            session2.stream.lock().unwrap().commit_dirty(runs)
+        })
+        .expect("6 MiB zero commit_dirty failed");
+    daemon.sync_cell(disk_cell2).expect("sync_cell after 6 MiB zero commit failed");
+    session2.detach_and_verify(&daemon, disk_cell2);
+
+    // --- Part 3: `collapse_discarded_nodes` (over VMA budget) preserves `PAGE_IS_PFNZERO` ---
+    let disk_cell3 = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
+    let sess3_dir = root.path().join("sess-thp-zero-collapse");
+    std::fs::create_dir_all(&sess3_dir).unwrap();
+    // `windows: 2` is already at capacity (1 `Entry::Zeros` + 1 `Entry::None` tail), so any
+    // sub-range discard inside `Entry::Zeros` forces `collapse_discarded_nodes`.
+    let session3 = AttachedSession::attach_with_budget(
+        &daemon,
+        disk_cell3,
+        16 << 20,
+        Budget { memory: 1024, windows: 2 },
+        &sess3_dir,
+        None,
+    );
+    let shadow3 = ShadowDisk::new(INITIAL_DISK_SIZE);
+    let pmem_base3 = session3.peer.pmem_base();
+    let thp_va3 = ((pmem_base3 as u64) + THP_BYTES).next_multiple_of(THP_BYTES);
+    let thp_off3 = thp_va3 - (pmem_base3 as u64);
+    let c_node = thp_off3.div_ceil(NODE_BYTES);
+    let c_start = c_node * NODE_BYTES;
+    let c_end = c_start + NODE_BYTES;
+    assert!(c_start >= thp_off3 && c_end <= thp_off3 + THP_BYTES);
+    let c_zero_len = 8 * ps;
+
+    shadow3.write_live(pmem_base3, thp_off3, &vec![0xDDu8; THP_BYTES as usize]);
+    shadow3
+        .commit_runs(&[c_start..c_end], |runs| session3.stream.lock().unwrap().commit_dirty(runs))
+        .expect("collapse setup commit failed");
+    shadow3.write_live(pmem_base3, c_start, &vec![0u8; c_zero_len as usize]);
+    force_shared_zero_pages((pmem_base3 as u64) + c_start, c_zero_len, "part3-collapse");
+    // Discard only the last page of `c_node`, forcing `collapse_discarded_nodes` on `c_node`.
+    shadow3
+        .discard(c_end - ps, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
+        .expect("over-budget discard triggering collapse_discarded_nodes failed");
+    shadow3.read_and_verify_live(pmem_base3, c_start, NODE_BYTES, "thp-zero-after-collapse");
+    // Also verify Finding #6713: after `collapse_discarded_nodes` installed `c_node` into a
+    // UFFD-registered `Entry::Lazy` anonymous VMA, dropping a clean page via `MADV_DONTNEED`
+    // and issuing another over-budget discard in the same node must NOT self-deadlock calling
+    // `guest.read` on the missing UFFD page, and must still reload the dropped page from storage.
+    let drop_off = c_start + c_zero_len;
+    // SAFETY: Page-aligned address inside the materialized `c_node` in `WINDOW_LEN`.
+    let dn = unsafe {
+        libc::madvise(
+            ((pmem_base3 as u64) + drop_off) as *mut libc::c_void,
+            ps_usize,
+            libc::MADV_DONTNEED,
+        )
+    };
+    assert_eq!(
+        dn,
+        0,
+        "MADV_DONTNEED on materialized Entry::Lazy failed: {}",
+        io::Error::last_os_error()
+    );
+    shadow3
+        .discard(c_end - 2 * ps, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
+        .expect("second over-budget discard after MADV_DONTNEED must not deadlock");
+    shadow3.read_and_verify_live(
+        pmem_base3,
+        c_start,
+        NODE_BYTES,
+        "lazy-madv-dontneed-after-collapse",
+    );
+
+    // --- Part 4: Explicit `PAGE_IS_PFNZERO` inside `VmaKind::Uffd` (`unregistered_zeros` empty) ---
+    // After Part 3's collapse, `0..INITIAL_DISK_SIZE` is a `VmaKind::Uffd` (`Entry::Lazy`) VMA, so
+    // `unregistered_zeros` is completely empty: `zero_rel` (`PAGE_IS_PFNZERO`) is the ONLY signal
+    // distinguishing a zero-overwritten page from an unpopulated `MADV_DONTNEED` UFFD sibling that
+    // must retain its committed storage backing.
+    shadow3
+        .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
+        .expect("commit_full before Part 4 failed");
+    let u_va = thp_va3 + THP_BYTES;
+    let u_off = u_va - (pmem_base3 as u64);
+    let u_node = u_off.div_ceil(NODE_BYTES);
+    let u_start = u_node * NODE_BYTES;
+    let u_end = u_start + NODE_BYTES;
+    assert!(
+        u_start >= u_off && u_end <= u_off + THP_BYTES && u_off + THP_BYTES <= INITIAL_DISK_SIZE
+    );
+    shadow3.write_live(pmem_base3, u_off, &vec![0xEEu8; THP_BYTES as usize]);
+    shadow3
+        .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
+        .expect("Part 4 setup commit_full failed");
+    // Collapse the materialized `VmaKind::Uffd` 2 MiB region into a THP, overwrite page 0 of
+    // `u_node` with zeros, and split via `MADV_COLD` so page 0 becomes `PAGE_IS_PFNZERO` inside
+    // `VmaKind::Uffd` without triggering a UFFD missing fault. Drop neighboring page 1 with
+    // `MADV_DONTNEED` so it stays unpopulated and must reload `0xEE` from storage.
+    // SAFETY: `u_va..u_va + THP_BYTES` is 2 MiB-aligned inside `WINDOW_LEN`.
+    let collapsed = unsafe {
+        libc::madvise(u_va as *mut libc::c_void, THP_BYTES as usize, libc::MADV_COLLAPSE)
+    };
+    shadow3.write_live(pmem_base3, u_start, &vec![0u8; ps_usize]);
+    // SAFETY: Page-aligned addresses inside `u_va..u_va + THP_BYTES`.
+    unsafe {
+        assert_eq!(libc::madvise(u_va as *mut libc::c_void, ps_usize, libc::MADV_COLD), 0);
+        assert_eq!(
+            libc::madvise(
+                ((pmem_base3 as u64) + u_start + ps) as *mut libc::c_void,
+                ps_usize,
+                libc::MADV_DONTNEED,
+            ),
+            0
+        );
+    }
+    if collapsed == 0 {
+        assert!(
+            is_shared_zero_page((pmem_base3 as u64) + u_start),
+            "expected PAGE_IS_PFNZERO inside VmaKind::Uffd after MADV_COLLAPSE + MADV_COLD"
+        );
+    }
+    // 1. `VerifyDiskDax`: must report EXACTLY 1 mismatch (page 0 `PAGE_IS_PFNZERO`, not the
+    //    unpopulated `MADV_DONTNEED` page 1).
+    let p4_report = daemon
+        .verify_disk_dax(disk_cell3, true)
+        .expect("Part 4 verify_disk_dax(allow_mismatch=true) failed");
+    assert_eq!(
+        p4_report.mismatched_pages, 1,
+        "VerifyDiskDax inside VmaKind::Uffd must flag exactly the 1 PAGE_IS_PFNZERO page \
+         (not unpopulated MADV_DONTNEED siblings): {p4_report:?}"
+    );
+    // 2. Full `PAGEMAP_SCAN` commit (`commit_full`): must commit page 0's `PAGE_IS_PFNZERO` zeros
+    //    and preserve unpopulated page 1's `0xEE` backing without splitting the VMA.
+    shadow3
+        .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
+        .expect("Part 4 commit_full of PAGE_IS_PFNZERO inside VmaKind::Uffd failed");
+    let p4_clean = daemon
+        .verify_disk_dax(disk_cell3, false)
+        .expect("Part 4 verify_disk_dax(allow_mismatch=false) after commit_full failed");
+    assert_eq!(p4_clean.mismatched_pages, 0);
+    shadow3.read_and_verify_live(pmem_base3, u_start, NODE_BYTES, "uffd-pfnzero-after-commit-full");
+    // 3. Over-budget discard (`collapse_discarded_nodes`): restore page 0 to `0xEE`, re-create
+    //    `PAGE_IS_PFNZERO` on page 0 + `MADV_DONTNEED` on page 1 (while `u_va..u_va + THP_BYTES`
+    //    is still one contiguous `VmaKind::Uffd` VMA), then discard `u_end - ps` and verify page 0
+    //    stays all-zero AND unpopulated page 1 reloads `0xEE` from storage.
+    shadow3.write_live(pmem_base3, u_start, &vec![0xEEu8; ps_usize]);
+    shadow3
+        .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
+        .expect("Part 4 restore-nonzero commit_full failed");
+    // SAFETY: `u_va..u_va + THP_BYTES` is 2 MiB-aligned inside `WINDOW_LEN`.
+    let collapsed2 = unsafe {
+        libc::madvise(u_va as *mut libc::c_void, THP_BYTES as usize, libc::MADV_COLLAPSE)
+    };
+    shadow3.write_live(pmem_base3, u_start, &vec![0u8; ps_usize]);
+    // SAFETY: Page-aligned addresses inside `u_va..u_va + THP_BYTES`.
+    unsafe {
+        assert_eq!(libc::madvise(u_va as *mut libc::c_void, ps_usize, libc::MADV_COLD), 0);
+        assert_eq!(
+            libc::madvise(
+                ((pmem_base3 as u64) + u_start + ps) as *mut libc::c_void,
+                ps_usize,
+                libc::MADV_DONTNEED,
+            ),
+            0
+        );
+    }
+    if collapsed2 == 0 {
+        assert!(
+            is_shared_zero_page((pmem_base3 as u64) + u_start),
+            "expected PAGE_IS_PFNZERO inside VmaKind::Uffd before collapse_discarded_nodes"
+        );
+    }
+    shadow3
+        .discard(u_end - ps, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
+        .expect("Part 4 over-budget discard inside VmaKind::Uffd failed");
+    shadow3.read_and_verify_live(pmem_base3, u_start, NODE_BYTES, "uffd-pfnzero-after-collapse");
+    shadow3
+        .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
+        .expect("Part 4 final commit_full failed");
+    session3.detach_and_verify(&daemon, disk_cell3);
+
+    // --- Part 5: Idle tight commit budget refuses oversized collapse with ENOMEM ---
+    // Enforce that `collapse_discarded_nodes` cannot bypass the daemon's `DiskCommitMemory`
+    // limit when idle (`active_bytes == 0`), safely undoes its UFFD-WP write freeze, and leaves
+    // all surviving guest data intact and writable.
+    daemon.inner.set_disk_commit_limit_for_test(1 << 20);
+    let disk_cell4 = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
+    let sess4_dir = root.path().join("sess-collapse-over-cap");
+    std::fs::create_dir_all(&sess4_dir).unwrap();
+    let session4 = AttachedSession::attach_with_budget(
+        &daemon,
+        disk_cell4,
+        16 << 20,
+        Budget { memory: 1024, windows: 2 },
+        &sess4_dir,
+        None,
+    );
+    let shadow4 = ShadowDisk::new(INITIAL_DISK_SIZE);
+    let pmem_base4 = session4.peer.pmem_base();
+    // Write 2 MiB of surviving dirty data (> 1 MiB commit cap) plus a distinct marker at 4 MiB.
+    shadow4.write_live(pmem_base4, 0, &vec![0xBBu8; 2 << 20]);
+    shadow4.write_live(pmem_base4, 4 << 20, &vec![0xCCu8; ps_usize]);
+    let over_cap_err = session4
+        .stream
+        .lock()
+        .unwrap()
+        .discard(4 << 20, ps)
+        .expect_err("over-cap discard collapse must fail with ENOMEM");
+    assert_eq!(over_cap_err, Errno::ENOMEM);
+    // UFFD-WP freeze must be cleanly undone (writes succeed without wedging) and all surviving
+    // bytes — including the refused discard target — must remain intact.
+    shadow4.read_and_verify_live(pmem_base4, 0, 2 << 20, "collapse-over-cap-surviving-data");
+    shadow4.read_and_verify_live(pmem_base4, 4 << 20, ps, "collapse-over-cap-target-intact");
+    shadow4.write_live(pmem_base4, 0, &vec![0x77u8; ps_usize]);
+    shadow4.read_and_verify_live(pmem_base4, 0, ps, "collapse-over-cap-unprotected-writable");
+    session4.detach_and_verify(&daemon, disk_cell4);
+    drop(daemon);
+
+    // Cold-restore check verifying Part 1 (`commit_full`), Part 2 (`> 4 MiB commit_dirty`), and
+    // Part 4 (`VmaKind::Uffd` `PAGE_IS_PFNZERO` `commit_full`) survived onto a fresh cold daemon.
+    let cold = TestDaemon::start_cold(root.path(), "thp-zero-cold");
+    for (label, cell, expected_shadow) in [
+        ("thp-zero-full-commit-cold-restore", disk_cell, &shadow),
+        ("thp-zero-large-claim-cold-restore", disk_cell2, &shadow2),
+        ("thp-zero-uffd-commit-cold-restore", disk_cell3, &shadow3),
+    ] {
+        let taken = cold.create_cell(cell.id, INITIAL_DISK_SIZE, CellKind::Disk, Some(2));
+        assert_eq!(taken, cell);
+        let cold_dir = root.path().join(format!("sess-{label}"));
+        std::fs::create_dir_all(&cold_dir).unwrap();
+        let cold_session = AttachedSession::attach(&cold, cell, 16 << 20, &cold_dir, None);
+        expected_shadow.verify_cold_restored(
+            cold_session.peer.pmem_base(),
+            cold_session.attached_size,
+            label,
+        );
+        cold_session.detach_and_verify(&cold, cell);
+    }
+    assert_eq!(open_maps_refused(), 0, "ORACLE 2 VIOLATION: open_maps_refused > 0");
+    eprintln!("fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify PASSED");
 }
