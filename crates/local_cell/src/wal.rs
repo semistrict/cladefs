@@ -90,16 +90,19 @@ struct Slot {
 
 /// The whole slots of `bytes`, the start file's, each with its bytes there. A slot whole, of a
 /// version this build doesn't read, is refused, never taken for one torn, which would leave the
-/// other's start (doc-28). Rejects an exhausted `serial == u64::MAX` at the untrusted decode
-/// boundary (board 15309).
+/// other's start (doc-28); so is one out of its serial's place ([`slot_offset`]), which writing it
+/// again there would put over the other. Rejects an exhausted `serial == u64::MAX` at the untrusted
+/// decode boundary (board 15309).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn slots(bytes: &[u8]) -> Result<Vec<(Slot, &[u8])>, Error> {
     let mut slots = Vec::new();
-    for held in bytes.chunks(SLOT as usize) {
+    for (at, held) in (0u64..).step_by(SLOT as usize).zip(bytes.chunks(SLOT as usize)) {
         let (whole, _) = decode_with(held, 0, |_, payload| Some(payload.to_vec()));
         if let Some(payload) = whole.first() {
             let slot = read_versioned::<Slot>(payload)?;
             ensure!(slot.serial < u64::MAX, "WAL start slot serial exhausted");
+            let own = slot_offset(slot.serial)?;
+            ensure!(at == own, "the WAL start slot of serial {} at {at}, not {own}", slot.serial);
             slots.push((slot, held));
         }
     }
@@ -265,6 +268,28 @@ pub(crate) mod golden {
     pub(crate) fn fingerprint() -> String {
         [<Slot as TypeFingerprint>::fingerprint(), <LogRecord as TypeFingerprint>::fingerprint()]
             .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    /// A start slot whole, but where its serial's doesn't go, is refused, as recovery writes the
+    /// slot it reads again in its serial's place: over the other's, were it taken.
+    #[test]
+    fn a_start_slot_out_of_its_place_is_refused() {
+        let bytes = golden::start();
+        let (even, odd) = bytes.split_at(SLOT as usize);
+        let odd = [odd, &vec![0; SLOT as usize - odd.len()]].concat();
+        let blank = vec![0; SLOT as usize];
+        let read = |held: &[&[u8]]| slots(&held.concat()).map(|slots| slots.len());
+        assert_eq!(read(&[even, &odd]).unwrap(), 2);
+        assert_eq!(read(&[&blank, &odd]).unwrap(), 1);
+        for misplaced in [&[&*odd, even][..], &[&*odd], &[&*blank, even], &[even, &*odd, even]] {
+            let refused = read(misplaced).unwrap_err().to_string();
+            assert!(refused.contains("the WAL start slot of serial"), "{refused}");
+        }
     }
 }
 
