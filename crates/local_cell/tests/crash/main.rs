@@ -156,7 +156,6 @@ async fn stale_acknowledged_framed_segment_does_not_shadow_log() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 18396: a recovery trusts a start of the write-ahead log that no sync made durable"]
 async fn unsynced_start_survives_a_cut_reopening() {
     an_unsynced_start_survives_a_cut_reopening().await;
 }
