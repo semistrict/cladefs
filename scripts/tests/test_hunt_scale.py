@@ -5,9 +5,12 @@
 """scripts/hunt-scale.py, and Nightly's and Hunt's jobs that read its plan (board 17468)."""
 
 import datetime
+import hashlib
 import io
 import json
+import os
 import re
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -66,6 +69,17 @@ class Workflows(unittest.TestCase):
         hunt = (ROOT / ".github/workflows/hunt.yml").read_text()
         fuzz = dict(jobs(hunt))["fuzz"]
         self.assertEqual(re.findall(r"^      HOTBED_VM_MEMORY: (.+)$", fuzz, re.M), ["8G"])
+
+    def test_hunt_fuzz_scales_and_runs_by_effective_bazel_jobs(self):
+        """hunt.yml reads effective Bazel jobs from hunt-scale.py and caps --local_test_jobs."""
+        hunt = (ROOT / ".github/workflows/hunt.yml").read_text()
+        fuzz = dict(jobs(hunt))["fuzz"]
+        self.assertIn(
+            'sizes=$(scripts/hunt-scale.py fuzz "$SECS" "$BUDGET" "$targets" "$cpus" --config "$CONFIG")',
+            fuzz,
+        )
+        self.assertIn('read -r secs test_timeout jobs <<< "$sizes"', fuzz)
+        self.assertIn('--local_test_jobs="$jobs"', fuzz)
 
     def test_the_plan_is_made_once_a_run_by_the_script(self):
         for workflow in WORKFLOWS:
@@ -148,12 +162,236 @@ class Scales(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(SCALE.main(["fuzz", "30", "1800", "18", "4"], {}), 0)
-        self.assertEqual(out.getvalue(), f"30 {30 * 4 + SCALE.FUZZ_SLACK_SECS}\n")
+        self.assertEqual(out.getvalue(), f"30 {30 * 4 + SCALE.FUZZ_SLACK_SECS} 4\n")
         # A count that isn't one, or a suite or node of none (a Bazel query that failed): no sizes,
         # rather than a plan's full seconds for a suite of unknown waves (review 1170).
-        for bad in (["eighteen", "4"], ["0", "4"], ["18", "0"]):
+        for bad in (["eighteen", "4"], ["0", "4"], ["18", "0"], ["18", "4", "--config"]):
             with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
                 SCALE.main(["fuzz", "30", "1800", *bad], {})
+        for bad_env in ("0", "-1", "two"):
+            with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
+                SCALE.main(["fuzz", "30", "1800", "18", "32"], {"CLADEFS_BAZEL_JOBS": bad_env})
+
+    def test_effective_jobs_honors_env_and_bazelrc_caps(self):
+        """Raw nproc is capped by CLADEFS_BAZEL_JOBS and .bazelrc --jobs / --local_test_jobs."""
+        hotbed = SCALE.plan("hotbed", NIGHT)["fuzz"]
+        # Regression for 330m fuzz-0 timeouts: 32-vCPU Hotbed VM capped at --jobs=2.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(
+                SCALE.main(
+                    ["fuzz", str(hotbed["secs"]), str(hotbed["budget"]), "18", "32", "--config", "fuzz"],
+                    {"CLADEFS_BAZEL_JOBS": "2"},
+                ),
+                0,
+            )
+        secs, test_timeout, jobs = (int(x) for x in out.getvalue().split())
+        self.assertEqual((secs, test_timeout, jobs), (400, 400 * 4 + SCALE.FUZZ_SLACK_SECS, 2))
+
+        # Single-target madsim_fuzz_tests still keeps its full hour at --jobs=2.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(
+                SCALE.main(
+                    ["fuzz", str(hotbed["secs"]), str(hotbed["budget"]), "1", "32", "--config", "madsim"],
+                    {"CLADEFS_BAZEL_JOBS": "2"},
+                ),
+                0,
+            )
+        self.assertEqual(out.getvalue(), f"3600 {3600 * 4 + SCALE.FUZZ_SLACK_SECS} 2\n")
+
+        # CLADEFS_BAZEL_JOBS cannot raise effective jobs above available CPUs.
+        self.assertEqual(SCALE.effective_jobs(2, {"CLADEFS_BAZEL_JOBS": "8"}, bazelrc_paths=[]), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = Path(tmp) / ".bazelrc"
+            rc.write_text(
+                "# build --jobs=1\n"
+                "common --jobs=8\n"
+                "build --jobs=6\n"
+                "build --jobs=2\n"
+                "test:hotbed-unit --local_test_jobs=1\n"
+                "test:fuzz --local_test_jobs=3\n"
+            )
+            self.assertEqual(SCALE.bazel_rc_jobs([rc], configs=("fuzz",)), 2)
+            self.assertEqual(SCALE.bazel_rc_jobs([rc], configs=("hotbed-unit",)), 1)
+            # Test-level --jobs overrides build-level --jobs; --local_test_jobs=0 resets.
+            rc.write_text(
+                "build --jobs=2\n"
+                "test --jobs 5\n"
+                "test --local_test_jobs=1\n"
+                "test --local_test_jobs=0\n"
+            )
+            self.assertEqual(SCALE.bazel_rc_jobs([rc]), 5)
+            # -jN / -j N and auto reset.
+            rc.write_text("build -j3\n")
+            self.assertEqual(SCALE.bazel_rc_jobs([rc]), 3)
+            rc.write_text("build -j 2\nbuild --jobs=auto\n")
+            self.assertIsNone(SCALE.bazel_rc_jobs([rc]))
+            # HOME/.bazelrc is read automatically even without CLADEFS_BAZEL_JOBS.
+            rc.write_text("build --jobs=2\n")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(
+                    SCALE.main(
+                        ["fuzz", str(hotbed["secs"]), str(hotbed["budget"]), "17", "32", "--config", "fuzz"],
+                        {"HOME": tmp, "CLADEFS_BAZELRC_PATHS": str(rc)},
+                    ),
+                    0,
+                )
+            self.assertEqual(out.getvalue(), f"400 {400 * 4 + SCALE.FUZZ_SLACK_SECS} 2\n")
+
+            # CLI --config expands at its use site AFTER home .bazelrc unconditional flags,
+            # including nested --config definitions (review finding #6782).
+            workspace_rc = Path(tmp) / "workspace.bazelrc"
+            home_rc = Path(tmp) / "home.bazelrc"
+            workspace_rc.write_text(
+                "build:fuzz --jobs=1\n"
+                "build:outer --config=inner\n"
+                "build:inner --jobs=1\n"
+            )
+            home_rc.write_text("build --jobs=2\n")
+            self.assertEqual(
+                SCALE.effective_jobs(
+                    32,
+                    {"CLADEFS_BAZEL_JOBS": "2"},
+                    bazelrc_paths=[workspace_rc, home_rc],
+                    configs=("fuzz",),
+                ),
+                1,
+            )
+            self.assertEqual(
+                SCALE.effective_jobs(
+                    32,
+                    {"CLADEFS_BAZEL_JOBS": "2"},
+                    bazelrc_paths=[workspace_rc, home_rc],
+                    configs=("outer",),
+                ),
+                1,
+            )
+            # Platform config expands at the winning --enable_platform_specific_config position,
+            # so a later `test --jobs=1` overrides `build:linux --jobs=2` (finding #6784).
+            plat_rc = Path(tmp) / "platform.bazelrc"
+            plat_rc.write_text(
+                "common --enable_platform_specific_config\n"
+                "build:linux --jobs=2\n"
+                "test --jobs=1\n"
+            )
+            self.assertEqual(SCALE.bazel_rc_jobs([plat_rc], host_cpus=4, platform_config="linux"), 1)
+            plat_rc.write_text(
+                "common --enable_platform_specific_config\n"
+                "build:linux --jobs=1\n"
+                "test --noenable_platform_specific_config\n"
+            )
+            self.assertIsNone(SCALE.bazel_rc_jobs([plat_rc], host_cpus=4, platform_config="linux"))
+
+            # Resource expressions on both --jobs and --local_test_jobs match Bazel 9.3.3
+            # rounding (half ties up), zero handling, and single-op validation (findings #6783/#6785).
+            expr_rc = Path(tmp) / "expr.bazelrc"
+            expr_rc.write_text("test --jobs=HOST_CPUS*0.5\n")
+            self.assertEqual(SCALE.effective_jobs(2, {}, bazelrc_paths=[expr_rc]), 1)
+            self.assertEqual(SCALE.effective_jobs(3, {}, bazelrc_paths=[expr_rc]), 2)
+            self.assertEqual(
+                SCALE.effective_jobs(32, {"CLADEFS_BAZEL_JOBS": "2"}, bazelrc_paths=[expr_rc]),
+                1,
+            )
+            expr_rc.write_text("test --local_test_jobs=HOST_CPUS*0.5\n")
+            self.assertEqual(SCALE.effective_jobs(2, {}, bazelrc_paths=[expr_rc]), 1)
+            self.assertEqual(SCALE.effective_jobs(3, {}, bazelrc_paths=[expr_rc]), 2)
+            expr_rc.write_text("test --local_test_jobs=HOST_CPUS-1\n")
+            self.assertEqual(SCALE.effective_jobs(4, {}, bazelrc_paths=[expr_rc]), 3)
+            # Zero resets --local_test_jobs to unlimited, while --jobs=HOST_CPUS-2 on 2 CPUs fails.
+            expr_rc.write_text("test --local_test_jobs=HOST_CPUS-2\n")
+            self.assertEqual(SCALE.effective_jobs(2, {}, bazelrc_paths=[expr_rc]), 2)
+            for unsupported in (
+                "test --jobs=HOST_CPUS-2\n",
+                "test --jobs=HOST_CPUS*0.5-1\n",
+                "test --jobs=HOST_CPUS+1\n",
+                "test --jobs=HOST_RAM*0.001\n",
+                "test --local_test_jobs=HOST_RAM*.5\n",
+                "build --jobs=0\n",
+            ):
+                expr_rc.write_text(unsupported)
+                with self.assertRaises(ValueError, msg=unsupported):
+                    SCALE.effective_jobs(2, {}, bazelrc_paths=[expr_rc])
+
+    @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux Hotbed CI installer")
+    def test_hotbed_installer_and_hunt_scale_agree_on_jobs(self):
+        """End-to-end seam: install-bazelisk.sh's --jobs=2 and CLADEFS_BAZEL_JOBS keep fuzz-0
+        within its 330m timeout even when nproc reports 32 CPUs."""
+        installer = ROOT / ".github" / "actions" / "bazel" / "install-bazelisk.sh"
+        hotbed = SCALE.plan("hotbed", NIGHT)["fuzz"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            cache = root / "cache"
+            bin_dir = root / "bin"
+            (cache / "bin").mkdir(parents=True)
+            home.mkdir()
+            github_env = root / "github_env"
+            github_env.write_text("")
+            payload = b"#!/bin/sh\necho fake-bazelisk\n"
+            cached = cache / "bin" / "bazelisk-v1.30.0-linux-amd64"
+            cached.write_bytes(payload)
+            cached.chmod(0o755)
+            env = {
+                "PATH": os.environ["PATH"],
+                "HOME": str(home),
+                "HOTBED_CI": "true",
+                "HOTBED_MEMORY_BYTES": str(8 << 30),
+                "GITHUB_ENV": str(github_env),
+                "CLADEFS_BAZELISK_CACHE_DIR": str(cache),
+                "CLADEFS_BAZELISK_BIN_DIR": str(bin_dir),
+                "CLADEFS_BAZELISK_OS": "linux",
+                "CLADEFS_BAZELISK_ARCH": "x86_64",
+                "CLADEFS_BAZELISK_SHA256": hashlib.sha256(payload).hexdigest(),
+            }
+            install = 'read() { limit=max; }; nproc() { echo 32; }; source "$0"'
+            subprocess.run(["bash", "-c", install, str(installer)], env=env, check=True)
+            exported = dict(
+                line.split("=", 1) for line in github_env.read_text().splitlines() if "=" in line
+            )
+            self.assertEqual(exported.get("CLADEFS_BAZEL_JOBS"), "2")
+            # Both with GITHUB_ENV applied AND with ~/.bazelrc alone, 18 targets on a 32-vCPU VM
+            # scale to 2 jobs (400s/harness) and stay within the 330m timeout.
+            for fuzz_env in (
+                {"HOME": str(home), "CLADEFS_BAZELRC_PATHS": str(home / ".bazelrc"), **exported},
+                {"HOME": str(home), "CLADEFS_BAZELRC_PATHS": str(home / ".bazelrc")},
+            ):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(
+                        SCALE.main(
+                            ["fuzz", str(hotbed["secs"]), str(hotbed["budget"]), "18", "32", "--config", "fuzz"],
+                            fuzz_env,
+                        ),
+                        0,
+                    )
+                secs, test_timeout, jobs = (int(x) for x in out.getvalue().split())
+                self.assertEqual(jobs, 2)
+                self.assertEqual(secs, 400)
+                waves = -(-18 // jobs)
+                worst_case = SCALE.FUZZ_BUILD_SECS + (waves - 1) * secs * SCALE.MOST_HARNESSES + test_timeout
+                self.assertLessEqual(worst_case, hotbed["timeout"] * 60)
+
+            # A stricter workspace `build:fuzz --jobs=1` still wins after the installer appends
+            # `build --jobs=2` to ~/.bazelrc and exports CLADEFS_BAZEL_JOBS=2.
+            ws_rc = root / "workspace.bazelrc"
+            ws_rc.write_text("build:fuzz --jobs=1\n")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(
+                    SCALE.main(
+                        ["fuzz", str(hotbed["secs"]), str(hotbed["budget"]), "18", "32", "--config", "fuzz"],
+                        {
+                            "HOME": str(home),
+                            "CLADEFS_BAZELRC_PATHS": os.pathsep.join([str(ws_rc), str(home / ".bazelrc")]),
+                            **exported,
+                        },
+                    ),
+                    0,
+                )
+            self.assertEqual(out.getvalue(), f"200 {200 * 4 + SCALE.FUZZ_SLACK_SECS} 1\n")
 
     def test_the_plan_is_an_output_and_the_summary_a_table(self):
         with tempfile.TemporaryDirectory() as directory:

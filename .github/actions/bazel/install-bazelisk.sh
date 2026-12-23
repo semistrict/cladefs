@@ -76,6 +76,11 @@ if [[ ${HOTBED_CI:-} == true && $OSTYPE == linux* ]]; then
       echo "startup --output_user_root=$XDG_CACHE_HOME/bazel"
     fi
   } >> "$HOME/.bazelrc"
+  # Export the effective job cap so later steps (such as hunt-scale.py) size
+  # test waves against Bazel's actual concurrency rather than raw nproc.
+  if [[ -n ${GITHUB_ENV:-} ]]; then
+    echo "CLADEFS_BAZEL_JOBS=$jobs" >> "$GITHUB_ENV"
+  fi
 
   # Later steps start new shells. Carry this shell's allowed CPUs into
   # every Bazel server they start, including after a shutdown.
