@@ -227,7 +227,7 @@ pub(crate) async fn set_open_capacity(
                 if open_cell.info()?.capacity < target_cap {
                     open_cell.set_capacity(target_cap).await?;
                 } else {
-                    open_cell.flush().await?;
+                    open_cell.make_wal_or_local().await?;
                 }
             } else if cell_cap < target_cap {
                 open_cell.set_capacity(target_cap).await?;

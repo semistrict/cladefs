@@ -22,8 +22,8 @@ use super::{
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::control::proto::{
-    CellKind, CreateCellRequest, DropCellRequest, FsyncLevel, GetStatsRequest, ResizeCellRequest,
-    StatCellRequest, SyncCellRequest,
+    CellKind, CreateCellRequest, DropCellRequest, FsyncLevel, GetStatsRequest, ListVersionsRequest,
+    ResizeCellRequest, StatCellRequest, SyncCellRequest,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -334,13 +334,27 @@ async fn peer_wal_steady_state_commits_without_bucket_writes() {
     verify_blocks(nodes[1].clone(), cell, expected).await;
 }
 
-/// Board 17394: a resize of an `Fsync::Wal` cell that was answered outlives its host, as the
-/// cell's commits do: made of a cell a guest has open, its commits uploaded and its backup peer
-/// let go, while the bucket is out, it is on a peer, or it is not answered.
-/// Else the host lost with its disk takes the capacity its guest was told it has.
-#[madsim::test]
-#[ignore = "board 17394: a resize of a cell with no peer attached is answered from this host alone"]
-async fn peer_wal_resize_answered_survives_losing_its_host() {
+/// A change of an `Fsync::Wal` cell a guest has open, other than a commit of the guest's.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    /// The control API's `ResizeCell`.
+    Resize,
+    /// The guest's VM process's version, as a VM snapshot makes one.
+    Version,
+}
+
+/// Whether the bucket takes writes as a [`Change`] is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Writes {
+    Up,
+    Out,
+}
+
+/// Board 17394: a change of an `Fsync::Wal` cell that was answered outlives its host, as the cell's
+/// commits do: made of a cell a guest has open, its commits uploaded and its backup peer let go, it
+/// is on a peer, or in the bucket, or it is not answered. Else the host lost with its disk takes
+/// the capacity its guest was told it has, or the version a VM snapshot names.
+async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes) {
     const UPLOADED: u64 = 96 << 20;
     const ANSWERED: u64 = 128 << 20;
     let _latency = WalLatencyGuard::nvme();
@@ -358,23 +372,28 @@ async fn peer_wal_resize_answered_survives_losing_its_host() {
     let cell = create_wal_disk(&mgr).await;
     let resize = |capacity| {
         mgr.spawn(async move {
-            let mut client = connect(1).await;
             let request = ResizeCellRequest { capacity, tenant: 0, cell };
-            madsim::time::timeout(Duration::from_secs(10), client.resize_cell(request)).await
+            connect(1).await.resize_cell(request).await
         })
     };
     let (opened_tx, opened_rx) = futures::channel::oneshot::channel();
+    let (make_tx, make_rx) = futures::channel::oneshot::channel::<()>();
+    let (made_tx, made_rx) = futures::channel::oneshot::channel();
     nodes[0].spawn(async move {
         let g = guest().await;
         assert!(open_cell_retrying(&g, cell).await);
         opened_tx.send(()).unwrap();
+        if make_rx.await.is_ok() {
+            // Nobody waits for it once the wait below runs out.
+            let _ = made_tx.send(g.make_version().await);
+        }
         // Open until its host is lost.
         std::future::pending::<()>().await;
         g.close();
     });
     opened_rx.await.unwrap();
     // One the bucket has, which the take below finds, whatever capacity it asks for.
-    resize(UPLOADED).await.unwrap().unwrap().unwrap();
+    resize(UPLOADED).await.unwrap().unwrap();
     mgr.spawn(async move {
         connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
     })
@@ -382,34 +401,79 @@ async fn peer_wal_resize_answered_survives_losing_its_host() {
     .unwrap();
     wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(10)).await.unwrap();
 
-    faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
-    let resized = resize(ANSWERED).await.unwrap();
+    if bucket_writes == Writes::Out {
+        faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
+    }
+    // Answered with the version made, if it is one.
+    let changing = async {
+        match change {
+            Change::Resize => {
+                resize(ANSWERED).await.unwrap().map(|_| None).map_err(|status| {
+                    (cladefs::cladefsd::control::errno(&status), status.to_string())
+                })
+            }
+            Change::Version => {
+                make_tx.send(()).unwrap();
+                made_rx.await.unwrap().map(Some).map_err(|errno| (Some(errno), errno.to_string()))
+            }
+        }
+    };
+    let answered = madsim::time::timeout(Duration::from_secs(10), changing).await;
     kill_down(nodes[0].id()).await;
     host_fs::lose(nodes[0].id());
     faults.set(Odds::NONE);
-    let capacity = mgr
+    let (capacity, versions) = mgr
         .spawn(async move {
             take_wal_cell(2, cell, 10, false).await.unwrap();
-            let stat = StatCellRequest { tenant: 0, cell };
-            connect(2).await.stat_cell(stat).await.unwrap().into_inner().capacity
+            let mut client = connect(2).await;
+            let stat = client.stat_cell(StatCellRequest { tenant: 0, cell }).await.unwrap();
+            let listed = client.list_versions(ListVersionsRequest { tenant: 0, cell }).await;
+            let versions = listed.unwrap().into_inner().versions;
+            let ids: Vec<u64> = versions.into_iter().map(|version| version.id).collect();
+            (stat.into_inner().capacity, ids)
         })
         .await
         .unwrap();
-    match resized {
-        Ok(Ok(_)) => assert_eq!(capacity, ANSWERED, "the resize answered went with its host"),
+    match answered {
+        Ok(Ok(Some(version))) => {
+            assert!(versions.contains(&version), "the version answered went with its host");
+        }
+        Ok(Ok(None)) => assert_eq!(capacity, ANSWERED, "the resize answered went with its host"),
         // Waiting for the bucket still, or refused as it is out: nothing was promised but the
         // resize before.
-        Err(_) => assert!([UPLOADED, ANSWERED].contains(&capacity), "{capacity}"),
-        Ok(Err(status)) => {
+        Err(_) | Ok(Err(_)) if bucket_writes == Writes::Up => {
+            panic!("{change:?} not made, the bucket and a peer up: {answered:?}")
+        }
+        Err(_) => {}
+        Ok(Err((errno, why))) => {
             use cladefs::Errno;
-            let errno = cladefs::cladefsd::control::errno(&status);
             assert!(
                 matches!(errno, Some(Errno::EAGAIN | Errno::EIO | Errno::ETIMEDOUT)),
-                "refused for another reason than the bucket's outage: {errno:?}, {status}"
+                "refused for another reason than the bucket's outage: {errno:?}, {why}"
             );
-            assert!([UPLOADED, ANSWERED].contains(&capacity), "{capacity}");
         }
     }
+    assert!([UPLOADED, ANSWERED].contains(&capacity), "{capacity}");
+}
+
+#[madsim::test]
+async fn peer_wal_resize_answered_survives_losing_its_host() {
+    answered_change_outlives_its_host(Change::Resize, Writes::Out).await;
+}
+
+#[madsim::test]
+async fn peer_wal_resize_reaches_its_peer_before_its_answer() {
+    answered_change_outlives_its_host(Change::Resize, Writes::Up).await;
+}
+
+#[madsim::test]
+async fn peer_wal_version_answered_survives_losing_its_host() {
+    answered_change_outlives_its_host(Change::Version, Writes::Out).await;
+}
+
+#[madsim::test]
+async fn peer_wal_version_reaches_its_peer_before_its_answer() {
+    answered_change_outlives_its_host(Change::Version, Writes::Up).await;
 }
 
 #[madsim::test]

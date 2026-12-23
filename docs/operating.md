@@ -453,7 +453,8 @@ An existing Wal cell retains its recorded policy when reopened.
 
 Ephemeral cells accept only Ordered and never upload their changes while ephemeral. **Local**
 describes a commit synced on host storage. A [FUSE disk file](#host-and-remote-storage-interfaces)
-has its own fsync setting.
+has its own fsync setting. A resize, and a version a guest's VM process makes, of a Wal cell are
+answered on the same condition as its guest's `fsync`; of any other cell, once Local.
 
 **Uploaded** means the bucket has acknowledged the commit. The `F_DISK` driver sends dirty
 runs without the upload flag. Guest `fsync`, `sync`, `syncfs` and unmount cannot substitute for
