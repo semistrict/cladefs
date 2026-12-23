@@ -191,9 +191,16 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         let vm = build_vm(phase, seed, ops, cell, cladefsd, cgroup_pressure)?;
         let fc =
             vm.spawn_api(root, &test_setup.test_case, &vm_name, &Vm::api_socket(&vm_name))?;
-        let (status, console) = fc.wait()?;
-        crate::vm::split_console(std::fs::File::open(&console)?)?;
-        ensure!(status.success(), "phase {phase} VM exited {status}");
+        let console = fc.wait_clean(phase)?;
+        let stdout = crate::vm::without_kernel_lines(&crate::vm::guest_stdout(&std::fs::read(
+            &console,
+        )?));
+        let expected = format!("FSX_PHASE_OK {phase}");
+        ensure!(
+            stdout.lines().any(|line| line.trim() == expected),
+            "phase {phase} guest stdout missing {expected:?} (see {}):\n{stdout}",
+            console.display()
+        );
         Ok(())
     }
 
@@ -330,6 +337,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 &Vm::api_socket("eager-vm"),
             )?;
             let stream = eager_fc.accept_within(&listener, Some(Duration::from_secs(240)))?;
+            let mut writer = stream.try_clone()?;
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             reader.read_line(&mut line)?;
@@ -337,7 +345,6 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 line.trim() == "ready-for-sigkill",
                 "eager guest sent unexpected vsock line {line:?}"
             );
-            drop(reader);
 
             let eager_metrics = scrape_disk_reclaim(eager_metrics_addr)?;
             eprintln!("dax-disk-xfs-fsx-hostile: eager metrics={eager_metrics:?}");
@@ -348,10 +355,26 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                  {eager_metrics:?}"
             );
 
-            // Hard crash (SIGKILL) while background >4 MiB writers and FITRIM remain active!
-            let eager_console = eager_fc.kill()?;
+            // Confirm the guest and its background stressors are still healthy right up to SIGKILL
+            // so a late background-writer failure cannot hide behind SIGKILL.
+            writeln!(writer, "ping")?;
+            writer.flush()?;
+            line.clear();
+            reader.read_line(&mut line)?;
+            ensure!(
+                line.trim() == "alive",
+                "eager guest failed pre-SIGKILL health check: {line:?}"
+            );
+            drop(reader);
+            drop(writer);
+
+            // Hard crash (SIGKILL) while background >4 MiB writers and FITRIM remain active,
+            // confirming Firecracker actually died from SIGKILL rather than panicking earlier.
+            let eager_console = eager_fc.kill_expect_sigkill()?;
             let _ = std::fs::remove_file(&listen_path);
             crate::vm::split_console(std::fs::File::open(&eager_console)?)?;
+            crate::kernel_complaints::complaints(&eager_console)
+                .with_context(|| format!("in {}", eager_console.display()))?;
             wait_closed(&eager_sock, cell)?;
             sync_cell(&eager_sock, cell).context("syncing post-SIGKILL cell to bucket")?;
             eager_daemon.stop();
@@ -403,10 +426,15 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
             let output = String::from_utf8_lossy(&stdout);
-            if !output.contains("OK dax-disk-xfs-fsx-hostile") {
-                return TestOutcome::Fail(format!(
-                    "missing OK dax-disk-xfs-fsx-hostile\n{output}"
-                ));
+            for marker in [
+                "FSX_PHASE_OK seed",
+                "FSX_PHASE_OK tight",
+                "FSX_PHASE_OK verify",
+                "OK dax-disk-xfs-fsx-hostile",
+            ] {
+                if !output.contains(marker) {
+                    return TestOutcome::Fail(format!("missing {marker}\n{output}"));
+                }
             }
             TestOutcome::Pass
         }
@@ -1541,6 +1569,7 @@ mod guest {
                     umount_xfs();
                     run("xfs_repair", &["-n", DEVICE]);
                     eprintln!("fsx guest: seed phase complete (len={:#x})", engine.ref_buf.len());
+                    println!("FSX_PHASE_OK seed");
                 }
                 "tight" => {
                     mount_xfs();
@@ -1565,6 +1594,7 @@ mod guest {
                     umount_xfs();
                     run("xfs_repair", &["-n", DEVICE]);
                     eprintln!("fsx guest: tight phase complete (len={:#x})", engine.ref_buf.len());
+                    println!("FSX_PHASE_OK tight");
                 }
                 "eager" => {
                     mount_xfs();
@@ -1599,10 +1629,22 @@ mod guest {
                         assert!(Instant::now() < deadline, "timed out connecting to host vsock");
                         std::thread::sleep(Duration::from_millis(20));
                     };
+                    use std::io::BufRead as _;
+                    let mut host_reader = std::io::BufReader::new(host.try_clone().unwrap());
                     writeln!(host, "ready-for-sigkill").unwrap();
                     host.flush().unwrap();
+                    let mut ping = String::new();
+                    host_reader.read_line(&mut ping).expect("reading pre-SIGKILL ping from host");
+                    assert_eq!(ping.trim(), "ping", "unexpected host handshake line: {ping:?}");
+                    bg.check_healthy();
+                    writeln!(host, "alive").unwrap();
+                    host.flush().unwrap();
                     // Wait for host SIGKILL while background stressors keep hammering the disk.
-                    std::thread::sleep(Duration::from_secs(120));
+                    let wait_deadline = Instant::now() + Duration::from_secs(120);
+                    while Instant::now() < wait_deadline {
+                        bg.check_healthy();
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                     panic!("host did not SIGKILL eager VM");
                 }
                 "verify" => {
@@ -1623,6 +1665,7 @@ mod guest {
                         "fsx guest: post-crash cold-restore verification passed (len={:#x})",
                         engine.ref_buf.len()
                     );
+                    println!("FSX_PHASE_OK verify");
                 }
                 other => panic!("unexpected {PHASE_ENV}={other:?}"),
             }

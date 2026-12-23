@@ -190,9 +190,7 @@ RUN apk add --no-cache e2fsprogs xfsprogs xfsprogs-extra util-linux
             vm.disk_window(window);
             let firecracker =
                 vm.spawn_api(&root, &test_setup.test_case, "guest", &Vm::api_socket("guest"))?;
-            let (status, console) = firecracker.wait()?;
-            crate::vm::split_console(std::fs::File::open(&console)?)?;
-            anyhow::ensure!(status.success(), "the guest VM exited {status}");
+            firecracker.wait_clean("guest")?;
             Ok(())
         }
 

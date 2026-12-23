@@ -83,9 +83,7 @@ RUN apk add --no-cache xfsprogs util-linux
         vm.env(&CString::new(format!("{ROLE}={role}"))?);
         vm.root_image(&format!("{name}.rootfs.ext4"));
         let fc = vm.spawn_api(root, &test_setup.test_case, name, &Vm::api_socket(name))?;
-        let (status, console) = fc.wait()?;
-        crate::vm::split_console(std::fs::File::open(&console)?)?;
-        anyhow::ensure!(status.success(), "the {name} VM exited {status}");
+        fc.wait_clean(name)?;
         Ok(())
     }
 

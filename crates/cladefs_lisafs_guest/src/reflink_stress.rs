@@ -990,10 +990,36 @@ pub fn expected_directed_files(cfg: &ReflinkStressConfig) -> BTreeMap<String, Ve
     trunc_twin.truncate(37_123);
     trunc_twin.resize(512 * KIB, 0);
 
+    // 5b. GoLinkerGrowRemap-style truncate + grow + MAP_SHARED write (no msync) + pwrite(0) on
+    // reflinked clones: both fresh_truncate (set_len(0) -> fallocate/set_len -> mmap -> grow ->
+    // mmap tail -> pwrite(0)) and in-place shrink+grow keeping shared extents live across CoW.
+    let grow_init_len = MIB + 17 * PAGE;
+    let grow_final_len = PMD + 123_457;
+    let grow_patch_len = 2020;
+    let mut cow_grow_fresh = vec![0u8; grow_final_len];
+    fill_payload(&mut cow_grow_fresh[0..grow_init_len], 0x5101, 0);
+    fill_payload(&mut cow_grow_fresh[grow_init_len..grow_final_len], 0x5102, grow_init_len);
+    fill_payload(&mut cow_grow_fresh[0..grow_patch_len], 0x5103, 0);
+
+    let inplace_shrink_len = MIB - 512;
+    let inplace_final_len = PMD + 65_432;
+    let inplace_patch_len = 1777;
+    let mut cow_grow_inplace = unshare_orig.clone();
+    cow_grow_inplace.truncate(inplace_shrink_len);
+    cow_grow_inplace.resize(inplace_final_len, 0);
+    fill_payload(
+        &mut cow_grow_inplace[inplace_shrink_len..inplace_final_len],
+        0x5104,
+        inplace_shrink_len,
+    );
+    fill_payload(&mut cow_grow_inplace[0..inplace_patch_len], 0x5105, 0);
+
     out.insert("directed/unshare_src.bin".to_owned(), unshare_orig);
     out.insert("directed/unshare_clone.bin".to_owned(), unshare_clone);
     out.insert("directed/falloc_twin.bin".to_owned(), falloc_twin);
     out.insert("directed/trunc_twin.bin".to_owned(), trunc_twin);
+    out.insert("directed/cow_grow_fresh.bin".to_owned(), cow_grow_fresh);
+    out.insert("directed/cow_grow_inplace.bin".to_owned(), cow_grow_inplace);
 
     // 6. Fragmented alternating shared/private/hole/unwritten file (> 680 KiB BlockDevice node).
     const FRAG_SEGMENTS: usize = 96;
@@ -1648,6 +1674,63 @@ pub fn run_directed(
         f_trunc.set_len((512 * KIB) as u64)?;
         report.truncates += 2;
         f_trunc.sync_all()?;
+
+        // 5b. Truncate + grow + MAP_SHARED remap (no msync) + pwrite(0) on reflinked clones.
+        let f_grow_fresh = open_rw_create(&dir.join("cow_grow_fresh.bin"))?;
+        let f_grow_inplace = open_rw_create(&dir.join("cow_grow_inplace.bin"))?;
+        ficlone(&f_src, &f_grow_fresh)?;
+        ficlone(&f_src, &f_grow_inplace)?;
+        report.ficlones += 2;
+
+        let grow_init_len = MIB + 17 * PAGE;
+        let grow_final_len = PMD + 123_457;
+        let grow_patch_len = 2020;
+        f_grow_fresh.set_len(0)?;
+        fallocate_raw(&f_grow_fresh, 0, 0, grow_init_len)?;
+        f_grow_fresh.set_len(grow_init_len as u64)?;
+        let first_payload = make_payload(grow_init_len, 0x5101, 0);
+        if cfg.enable_mmap {
+            let mut m = MmapSlice::new(&f_grow_fresh, 0, grow_init_len, true)?;
+            m.write_from(&first_payload);
+            report.mmap_writes += 1;
+        } else {
+            f_grow_fresh.write_all_at(&first_payload, 0)?;
+        }
+        fallocate_raw(&f_grow_fresh, 0, 0, grow_final_len)?;
+        f_grow_fresh.set_len(grow_final_len as u64)?;
+        let tail_payload = make_payload(grow_final_len - grow_init_len, 0x5102, grow_init_len);
+        if cfg.enable_mmap {
+            let mut m = MmapSlice::new(&f_grow_fresh, 0, grow_final_len, true)?;
+            m.write_at(grow_init_len, &tail_payload);
+            report.mmap_writes += 1;
+        } else {
+            f_grow_fresh.write_all_at(&tail_payload, grow_init_len as u64)?;
+        }
+        f_grow_fresh.write_all_at(&make_payload(grow_patch_len, 0x5103, 0), 0)?;
+        report.truncates += 3;
+        report.falloc_ops += 2;
+        f_grow_fresh.sync_all()?;
+
+        let inplace_shrink_len = MIB - 512;
+        let inplace_final_len = PMD + 65_432;
+        let inplace_patch_len = 1777;
+        f_grow_inplace.set_len(inplace_shrink_len as u64)?;
+        fallocate_raw(&f_grow_inplace, 0, 0, inplace_final_len)?;
+        f_grow_inplace.set_len(inplace_final_len as u64)?;
+        let inplace_tail =
+            make_payload(inplace_final_len - inplace_shrink_len, 0x5104, inplace_shrink_len);
+        if cfg.enable_mmap {
+            let mut m = MmapSlice::new(&f_grow_inplace, 0, inplace_final_len, true)?;
+            m.write_at(inplace_shrink_len, &inplace_tail);
+            report.mmap_writes += 1;
+        } else {
+            f_grow_inplace.write_all_at(&inplace_tail, inplace_shrink_len as u64)?;
+        }
+        // CoW pwrite(0) onto the still-shared head of `cow_grow_inplace.bin`!
+        f_grow_inplace.write_all_at(&make_payload(inplace_patch_len, 0x5105, 0), 0)?;
+        report.truncates += 2;
+        report.falloc_ops += 1;
+        f_grow_inplace.sync_all()?;
     }
 
     // --- Case 6: Fragmented alternating shared/private/hole/unwritten file ---

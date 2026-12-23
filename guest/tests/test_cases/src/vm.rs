@@ -1239,6 +1239,16 @@ impl Firecracker {
         Ok((status, std::mem::take(&mut self.console)))
     }
 
+    /// Waits for a VM expected to finish cleanly, splits its console output, and fails at once if
+    /// the VMM exited non-zero, the guest kernel complained/panicked, or `guest-agent` panicked or
+    /// rebooted before returning cleanly (board 19608).
+    pub fn wait_clean(self, phase: &str) -> anyhow::Result<PathBuf> {
+        let (status, console) = self.wait()?;
+        split_console(std::fs::File::open(&console)?)?;
+        verify_clean_console(phase, status, &console)?;
+        Ok(console)
+    }
+
     /// Ends the VM at once, removes its owned API socket, and returns its console.
     pub fn kill(mut self) -> anyhow::Result<PathBuf> {
         self.child.kill()?;
@@ -1799,6 +1809,62 @@ fn push(array: &mut serde_json::Value, value: serde_json::Value) {
     array.as_array_mut().expect("an array").push(value);
 }
 
+/// Verifies that a VM expected to finish cleanly did so without a VMM error, guest kernel
+/// complaint/panic, or guest-agent panic/early reboot (board 19608).
+///
+/// Firecracker exits with status 0 both when a guest reboots after a kernel panic
+/// (`reboot=k panic=-1`) and when PID 1 (`guest-agent`) catches a Rust panic and calls
+/// `Init::reset(false)`. Checking only `status.success()` therefore masks mid-phase kernel panics
+/// (advancing to later phases with a half-written disk) and can let a panicked verification phase
+/// pass silently.
+pub fn verify_clean_console(
+    phase: &str,
+    status: std::process::ExitStatus,
+    console: &Path,
+) -> anyhow::Result<()> {
+    ensure!(status.success(), "phase {phase} VM exited {status}: see {}", console.display());
+    let raw =
+        std::fs::read(console).with_context(|| format!("reading console {}", console.display()))?;
+    let whole = String::from_utf8_lossy(&raw);
+    let complained = crate::kernel_complaints::complaints_in(&whole);
+    ensure!(
+        complained.is_empty(),
+        "phase {phase} VM kernel complained (see {}): {complained:#?}",
+        console.display()
+    );
+    let non_stdout = without_kernel_lines(&guest_stderr(&raw));
+    let mut saw_ok = false;
+    let mut saw_failed = false;
+    for line in non_stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed == crate::AGENT_EXIT_FAILED {
+            saw_failed = true;
+        } else if trimmed == crate::AGENT_EXIT_OK {
+            saw_ok = true;
+        }
+    }
+    ensure!(
+        !saw_failed,
+        "phase {phase} guest agent failed or panicked: see {}",
+        console.display()
+    );
+    if !saw_ok {
+        if let Some(panic_line) = whole.lines().find(|line| line.contains("Kernel panic")) {
+            anyhow::bail!(
+                "phase {phase} guest kernel panicked without completing (see {}): {}",
+                console.display(),
+                panic_line.trim()
+            );
+        }
+        anyhow::bail!(
+            "phase {phase} guest exited without completing ({}): see {}",
+            crate::AGENT_EXIT_OK,
+            console.display()
+        );
+    }
+    Ok(())
+}
+
 /// Copies the guest agent's standard output, which `guest_init` frames on the guest's console,
 /// `console`, to standard output, and the rest, its standard error and what the kernel says, to
 /// standard error.
@@ -2147,5 +2213,85 @@ mod tests {
             "resized 904 27009\nresized 905 24008\nresizing 906 21007\n[not the kernel's]\n\
              [1.5] neither\r\n"
         );
+    }
+
+    /// Board 19608: `Firecracker::wait_clean` must reject kernel soft-lockup panics, guest-agent
+    /// Rust panics, silent early reboots, and kernel warnings even when Firecracker exits 0.
+    #[test]
+    fn wait_clean_rejects_panics_and_early_reboots_on_exit_zero() {
+        use crate::{AGENT_EXIT_FAILED, AGENT_EXIT_OK, STDERR_END, STDERR_START, STDOUT_END, STDOUT_START};
+
+        let dir = tempfile::Builder::new().prefix("wait-clean").tempdir().unwrap();
+
+        let spawn_with_console = |name: &str, program: &[&str], bytes: &[u8]| -> Firecracker {
+            let mut fc = firecracker(dir.path(), program);
+            fc.console = dir.path().join(format!("{name}.console.txt"));
+            std::fs::write(&fc.console, bytes).unwrap();
+            fc
+        };
+
+        // 1. Clean exit with AGENT_EXIT_OK passes, including with an interleaved kernel line.
+        let mut clean = b"[    1.000000] booted\r\n".to_vec();
+        clean.extend([STDOUT_START]);
+        clean.extend(b"FSX_PHASE_OK tight\n");
+        clean.extend([STDOUT_END]);
+        clean.extend(b"\ncladefs: agent[    2.100000] ext4: mounted\r\n exit ok\n");
+        let console = spawn_with_console("clean", &["true"], &clean).wait_clean("tight").unwrap();
+        assert_eq!(guest_stdout(&std::fs::read(&console).unwrap()), "FSX_PHASE_OK tight\n");
+
+        // 2. Kernel soft-lockup panic with reboot=k (exit status 0) fails naming the complaint.
+        let softlockup = b"[   53.119414] watchdog: BUG: soft lockup - CPU#3 stuck for 26s! [guest-agent:1]\r\n\
+                           [   53.507191] Kernel panic - not syncing: softlockup: hung tasks\r\n";
+        let err = spawn_with_console("softlockup", &["true"], softlockup)
+            .wait_clean("tight")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("phase tight VM kernel complained"), "unexpected err: {err}");
+        assert!(err.contains("soft lockup"), "unexpected err: {err}");
+
+        // 3. Guest-agent Rust panic caught before init.reset(false) (exit status 0) fails.
+        let mut rust_panic = Vec::new();
+        rust_panic.extend([STDERR_START]);
+        rust_panic.extend(b"thread 'main' panicked at DATA CORRUPTION\n");
+        rust_panic.extend([STDERR_END]);
+        rust_panic.extend(format!("\n{AGENT_EXIT_FAILED}\n").as_bytes());
+        let err = spawn_with_console("rust-panic", &["true"], &rust_panic)
+            .wait_clean("verify")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("phase verify guest agent failed or panicked"), "unexpected err: {err}");
+
+        // 4. Kernel panic without BUG:/Oops: line (e.g. init death) still fails naming Kernel panic.
+        let init_panic = b"[    1.234567] Kernel panic - not syncing: Attempted to kill init!\r\n";
+        let err = spawn_with_console("init-panic", &["true"], init_panic)
+            .wait_clean("seed")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Kernel panic"), "unexpected err: {err}");
+
+        // 5. Silent reboot without completion marker (exit status 0) fails.
+        let err = spawn_with_console("silent", &["true"], b"[    1.0] booting\r\n")
+            .wait_clean("verify")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exited without completing"), "unexpected err: {err}");
+
+        // 6. Kernel warning even when guest reached AGENT_EXIT_OK fails immediately.
+        let warn_ok = format!(
+            "[    4.000000] WARNING: CPU: 0 PID: 1 at fs/dax.c:42\r\n\n{AGENT_EXIT_OK}\n"
+        );
+        let err = spawn_with_console("warn", &["true"], warn_ok.as_bytes())
+            .wait_clean("tight")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("phase tight VM kernel complained"), "unexpected err: {err}");
+
+        // 7. Non-zero VMM exit status fails even if console has AGENT_EXIT_OK.
+        let ok_only = format!("\n{AGENT_EXIT_OK}\n");
+        let err = spawn_with_console("nonzero", &["false"], ok_only.as_bytes())
+            .wait_clean("seed")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("phase seed VM exited"), "unexpected err: {err}");
     }
 }

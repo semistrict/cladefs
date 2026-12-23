@@ -295,9 +295,7 @@ pub fn wait_vm_with_oracle(
     cleanup_oracle_listener(uds, port);
     match oracle_res {
         Ok(verified) => {
-            let (status, console) = firecracker.wait()?;
-            crate::vm::split_console(std::fs::File::open(&console)?)?;
-            ensure!(status.success(), "the {role} VM exited {status}");
+            firecracker.wait_clean(role)?;
             ensure!(
                 verified >= min_barriers,
                 "the {role} VM completed only {verified} DAX oracle barriers (expected at least \

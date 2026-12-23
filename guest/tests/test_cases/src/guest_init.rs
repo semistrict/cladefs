@@ -19,7 +19,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crate::{STDERR_END, STDERR_START, STDOUT_END, STDOUT_START};
+use crate::{AGENT_EXIT_FAILED, AGENT_EXIT_OK, STDERR_END, STDERR_START, STDOUT_END, STDOUT_START};
 
 /// The guest, set up: the console, and what forwards the agent's output to it.
 pub struct Init {
@@ -231,8 +231,10 @@ pub fn crash() -> ! {
 }
 
 impl Init {
-    /// Resets the VM, which ends it, once the test's output has reached the host.
-    pub fn reset(self) -> ! {
+    /// Resets the VM, which ends it, once the test's output has reached the host, recording
+    /// whether the guest agent returned cleanly (`ok`) unframed on the console so the host can
+    /// reject panics or early kernel reboots even when Firecracker exits 0 (board 19608).
+    pub fn reset(mut self, ok: bool) -> ! {
         let _ = std::io::stdout().flush();
         // The forwarders forward all there is once nothing has the pipes open, which a process
         // the test left running may still.
@@ -246,6 +248,8 @@ impl Init {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let _ = forwarded.recv_timeout(left);
         }
+        let marker = if ok { AGENT_EXIT_OK } else { AGENT_EXIT_FAILED };
+        let _ = writeln!(self.console, "\n{marker}");
         // SAFETY: Plain system calls.
         unsafe {
             // What the test wrote reaches the host's storage, as libkrun's init has it.

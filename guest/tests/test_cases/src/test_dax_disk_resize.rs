@@ -131,10 +131,9 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         vm.env(&CString::new(format!("{ROLE}={role}"))?);
         vm.root_image(&format!("{role}.rootfs.ext4"));
         let firecracker = vm.spawn_api(root, &test_setup.test_case, role, &Vm::api_socket(role))?;
-        let (status, console) = firecracker.wait()?;
+        let res = firecracker.wait_clean(role);
         let _ = std::fs::remove_file(format!("{}_{PORT}", uds.display()));
-        crate::vm::split_console(std::fs::File::open(&console)?)?;
-        anyhow::ensure!(status.success(), "the {role} VM exited {status}");
+        res?;
         if let Some(handle) = resizer {
             let _ = handle.join();
         }
