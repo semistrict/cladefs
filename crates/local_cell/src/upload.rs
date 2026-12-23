@@ -2329,15 +2329,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // holds the backup peer's NVMe replica and `<C>head.wal_peer` open across
         // two unrelated bucket writes (`ckpt` + `state`), and cutting the checkpoint
         // short (`cut_short`) skips detach altogether, leaking `<C>head.wal_peer`
-        // (board 19609).
-        if let Some(replicator) = self.peer_wal_replicator.get() {
-            let cold_acked = self.progress().head_acknowledged;
-            if let Err(err) = replicator.detach_and_close(cold_acked).await {
-                log::warn!(
-                    "cladefs: detaching peer WAL on close for cell {}: {err}",
-                    writer.cell()
-                );
-            }
+        // (board 19609). Race detach against `progress.cut` so a bucket outage
+        // during detach cannot stall a foreground reopen (review #1651 #6781).
+        if self.detach_wal_unless_cut(writer).await.is_err() {
+            return self.fail(writer, Failure::msg("the uploader stopped, cut short"));
         }
         // A checkpoint on clean shutdown (doc-7, Checkpoints), skipped below
         // `checkpoint_min_on_close` once the cell already has a checkpoint and the
@@ -2977,6 +2972,38 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             self.wake.notify_one();
         }
         self.changed.notify(usize::MAX);
+    }
+
+    /// Detaches `<C>head.wal_peer = None` and drops the backup peer on clean shutdown, unless the
+    /// uploader is cut short ([`Uploader::cut_short`]), so a stalled detach PUT during a bucket
+    /// outage never blocks a foreground VM waiting to reopen the cell (review #1651 #6781).
+    /// Unlike [`Self::checkpoint_unless_cut`], `CloseRequest::Delete` (`skip_close_checkpoint`)
+    /// still finishes detaching.
+    async fn detach_wal_unless_cut(&self, writer: &Writer<B>) -> Result<(), ()> {
+        let Some(replicator) = self.peer_wal_replicator.get() else {
+            return Ok(());
+        };
+        let cold_acked = self.progress().head_acknowledged;
+        let mut detaching = std::pin::pin!(replicator.detach_and_close(cold_acked));
+        loop {
+            let mut woken = std::pin::pin!(self.wake.notified());
+            woken.as_mut().enable();
+            if self.progress().cut {
+                return Err(());
+            }
+            match futures::future::select(detaching.as_mut(), woken).await {
+                futures::future::Either::Left((done, _)) => {
+                    if let Err(err) = done {
+                        log::warn!(
+                            "cladefs: detaching peer WAL on close for cell {}: {err}",
+                            writer.cell()
+                        );
+                    }
+                    return Ok(());
+                }
+                futures::future::Either::Right(_) => continue,
+            }
+        }
     }
 
     /// Writes `writer`'s clean-shutdown checkpoint, unless the uploader is cut short
