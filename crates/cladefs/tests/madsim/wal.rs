@@ -363,9 +363,8 @@ enum Change {
     Resize,
     /// The guest's VM process's version, as a VM snapshot makes one.
     Version,
-    /// `ResizeCell` of a disk whose guest let it go, its image made, asked again after one that
-    /// failed waiting for its peer, and until it is answered: what that one committed, the next
-    /// finds set.
+    /// `ResizeCell` of a disk whose guest let it go, its image made, asked again after one that was
+    /// not answered, waiting for its peer: what that one committed, this one finds set.
     DiskAgain,
 }
 
@@ -438,8 +437,8 @@ async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes
             // below go through, rather than each open the cell anew, and upload it closing it.
             g.close();
             madsim::time::sleep(Duration::from_secs(1)).await;
-            // The resize that fails is made here, as the daemon makes it: its own blocks the
-            // thread it runs on, the simulation's only one (board 19586).
+            // The first resize is made here, as the daemon makes it: its own blocks the thread it
+            // runs on, the simulation's only one (board 19586).
             let image = block_device::BlockDevice::open_async(
                 extent_device::DeviceHolder::new(
                     cladefs::OpenCellDevice::new(held.clone(), None).unwrap(),
@@ -452,8 +451,13 @@ async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes
             opened_tx.send(()).unwrap();
             make_rx.await.unwrap();
             image.resize_async(ANSWERED).await.unwrap();
-            let failed = image.flush_async().await.is_err();
-            let _ = made_tx.send(if failed { Err(cladefs::Errno::EIO) } else { Ok(0) });
+            let room = cladefs_core::memory::disk_cell_capacity(ANSWERED);
+            // Its caller waits no longer than this for the bucket, and asks again.
+            let waited = Duration::from_secs(3);
+            let asked = madsim::time::timeout(waited, image.flush_with_capacity_async(room)).await;
+            assert_eq!(held.info().unwrap().capacity, room, "the first resize committed nothing");
+            let answered = matches!(asked, Ok(Ok(())));
+            let _ = made_tx.send(if answered { Ok(0) } else { Err(cladefs::Errno::ETIMEDOUT) });
             return std::future::pending::<()>().await;
         }
         drop(held);
@@ -471,37 +475,30 @@ async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes
     if bucket_writes == Writes::Out {
         faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
     }
+    let asked = std::cell::Cell::new(false);
     // Answered with the version made, if it is one.
     let changing = async {
         match change {
-            Change::Resize => {
+            Change::Resize | Change::DiskAgain => {
+                if matches!(change, Change::DiskAgain) {
+                    make_tx.send(()).unwrap();
+                    let first = made_rx.await.unwrap();
+                    first.expect_err("a resize was answered with no peer, the bucket out");
+                }
+                asked.set(true);
                 resize(ANSWERED).await.unwrap().map(|_| None).map_err(|status| {
                     (cladefs::cladefsd::control::errno(&status), status.to_string())
                 })
             }
-            Change::DiskAgain => {
-                make_tx.send(()).unwrap();
-                made_rx.await.unwrap().expect_err("a resize waits for its peer, the bucket out");
-                let mut asked = 0;
-                loop {
-                    asked += 1;
-                    match resize(ANSWERED).await.unwrap() {
-                        Err(status) if asked == 3 => {
-                            let errno = cladefs::cladefsd::control::errno(&status);
-                            break Err((errno, status.to_string()));
-                        }
-                        Err(_) => {}
-                        Ok(_) => break Ok(None),
-                    }
-                }
-            }
             Change::Version => {
+                asked.set(true);
                 make_tx.send(()).unwrap();
                 made_rx.await.unwrap().map(Some).map_err(|errno| (Some(errno), errno.to_string()))
             }
         }
     };
     let answered = madsim::time::timeout(Duration::from_secs(10), changing).await;
+    assert!(asked.get(), "{change:?} was never asked for");
     kill_down(nodes[0].id()).await;
     host_fs::lose(nodes[0].id());
     faults.set(Odds::NONE);
