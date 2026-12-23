@@ -83,11 +83,12 @@ day's was dropped, once (hotbed question 742): each family's `oldest` is its ver
 `OLDEST_STORAGE` is 13. Everything below holds from there on; that a format is young, or that
 "nothing uses it yet", is no reason to drop another version.
 
-- **Formats take fields they don't know, and keep them.** The user's rule (2026-12-15, board
-  17515): a newer build adds a field to a stored object without bumping its family's version; an
-  older build reads past it, and keeps it as it found it when it rewrites or copies the object
-  (`bucket_cell::metadata`'s `#[serde(flatten)] unknown`). A new format is designed so; the old
-  ones move to it under board 17515's subtasks.
+- **A field added is a new version of its family.** Moving every format to keep the fields it
+  doesn't know was dropped (the user, 2026-12-23; `dead-ends/unknown-fields-kept-by-every-format.md`):
+  don't start it again. Only the JSON of bucket metadata, WAL loss declarations and a record's
+  hand-over (`layout::transfer`) keeps them (`#[serde(flatten)] unknown`), so a field is added there
+  without a bump; keep that as it is. Bucket events are protobuf, but an older build drops what it
+  doesn't know when it publishes, so a field there is a new version too.
 - **Do not discourage new storage versions when they are the best design — just ask the user for
   confirmation.** If bumping a storage version is the cleanest way to solve a problem, recommend it
   and ask the user directly in conversation for confirmation before making the change (never decide

@@ -127,9 +127,10 @@ was frozen, and a new one is designed so:
   checkpoint, a segment's footer, a journal's record, a snapshot's device state.
 - **Versions are numbers**, never one digit of a magic, and are covered by the object's MAC where it
   has one.
-- **A field added needs no version where the format is JSON or protobuf**: a reader keeps the fields
-  it doesn't know, and writes them back when it rewrites or copies the object (AGENTS.md). Where a
-  format refuses unknown fields or trailing bytes instead, a field is a new version.
+- **A field added is a new version**, but where a format's readers keep the fields they don't know and
+  write them back: bucket metadata, WAL loss declarations and a record's hand-over, all JSON
+  (AGENTS.md). Reading past a field isn't enough: bucket events are protobuf, but an older build
+  that publishes drops what it doesn't know.
 - **The peer service says each family's versions**, the range read and the one written, so that a
   member reads a writer's logs whenever it reads their versions.
 - **Numbers in keys and file names are base 32.**
