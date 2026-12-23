@@ -106,9 +106,9 @@ pub use open::{
 };
 pub(crate) use runtime::BucketRuntime;
 pub use runtime::{
-    MAX_DEFAULT_UPLOAD_BYTES, Runtime, UPLOAD_BYTES, block_on, block_on_host, bucket_runtime_on,
-    bucket_runtime_threads, bucket_runtime_threads_for, bucket_runtime_threads_on,
-    default_upload_memory_for, uploaders_on, wait_on_host,
+    MAX_DEFAULT_UPLOAD_BYTES, Runtime, UPLOAD_BYTES, block_on, block_on_host,
+    bucket_http_runtime_on, bucket_runtime_on, bucket_runtime_threads, bucket_runtime_threads_for,
+    bucket_runtime_threads_on, default_upload_memory_for, uploaders_on, wait_on_host,
 };
 #[cfg(not(madsim))]
 pub use runtime::{bucket_runtime, wait_on};

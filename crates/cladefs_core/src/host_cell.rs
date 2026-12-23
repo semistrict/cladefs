@@ -206,11 +206,22 @@ pub fn stop_buckets_on(host: &crate::Host) {
 /// The bucket at `url` in `state`: `state`'s cached handle, opened without a network probe if none
 /// is cached yet.
 pub fn bucket_in(state: &State, url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
+    bucket_in_with_runtime(state, url, None)
+}
+
+fn bucket_in_with_runtime(
+    state: &State,
+    url: &str,
+    http_runtime: Option<bucket_cell::client::HttpRuntime>,
+) -> anyhow::Result<Arc<ObjectBucket>> {
     if let Some(bucket) = state.buckets.lock().unwrap().get(url) {
         return Ok(bucket.clone());
     }
     let options = state.bucket_options();
-    let mut bucket = options.open_url(url).map_err(anyhow::Error::msg)?;
+    let mut bucket = match http_runtime {
+        Some(runtime) => options.open_url_on(url, runtime).map_err(anyhow::Error::msg)?,
+        None => options.open_url(url).map_err(anyhow::Error::msg)?,
+    };
     if state.home_bucket().or_else(host_bucket_url).as_deref() == Some(url) {
         bucket = bucket.with_ratchet(state.ratchet.clone());
     }
@@ -220,8 +231,21 @@ pub fn bucket_in(state: &State, url: &str) -> anyhow::Result<Arc<ObjectBucket>> 
 }
 
 /// The bucket at `url` on `host` ([`ObjectBucket::from_url`]): `host`'s, made if it has none yet.
+/// Cloud HTTP buckets drive their pooled connections on `host`'s shared `cladefs bucket` runtime
+/// so no connection driver task can ever be stranded on a caller's parked or transient runtime.
 pub fn bucket_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<ObjectBucket>> {
-    bucket_in(host.host_cells(), url)
+    let state = host.host_cells();
+    if let Some(bucket) = state.buckets.lock().unwrap().get(url) {
+        return Ok(bucket.clone());
+    }
+    let http_runtime = match bucket_cell::object_bucket::provider_of(url) {
+        Ok("s3" | "gcs" | "azure") => {
+            Some(local_cell::upload::bucket_http_runtime_on(host.local())?)
+        }
+        // Local/in-memory or malformed URLs need no HTTP runtime; `open_url` reports invalid URLs.
+        Ok(_) | Err(_) => None,
+    };
+    bucket_in_with_runtime(state, url, http_runtime)
 }
 
 /// [`bucket_on`], the storage version the bucket is at (doc-28) read if it wasn't yet, by requests

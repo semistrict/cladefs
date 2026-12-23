@@ -215,6 +215,22 @@ impl BucketOptions {
         let options = resolve_option_values(self.vars.iter().cloned())?;
         Ok(ObjectBucket::reached(reach(url, options, &Client::DEFAULT)?))
     }
+
+    /// Opens the bucket at `url` using the options in this shared snapshot, driving its HTTP
+    /// connection pool on `runtime` (for example a host's shared `cladefs bucket` runtime).
+    pub fn open_url_on(
+        &self,
+        url: &str,
+        runtime: crate::client::HttpRuntime,
+    ) -> Result<ObjectBucket, String> {
+        let options = resolve_option_values(self.vars.iter().cloned())?;
+        Ok(ObjectBucket::reached(reach_with_runtime(
+            url,
+            options,
+            &Client::DEFAULT,
+            Some(runtime),
+        )?))
+    }
 }
 
 /// cladefs: the provider of the bucket at `url`, as the registry of buckets records it
@@ -241,6 +257,15 @@ pub(crate) fn reach<V: AsRef<str>>(
     options: impl IntoIterator<Item = (String, V)>,
     client: &Client,
 ) -> Result<Reached, String> {
+    reach_with_runtime(url, options, client, None)
+}
+
+pub(crate) fn reach_with_runtime<V: AsRef<str>>(
+    url: &str,
+    options: impl IntoIterator<Item = (String, V)>,
+    client: &Client,
+    runtime: Option<crate::client::HttpRuntime>,
+) -> Result<Reached, String> {
     let url = url::Url::parse(url).map_err(|error| format!("{url}: {error}"))?;
     let (backend, pages, path, clock, file_create): (Arc<dyn ObjectStore>, _, Path, _, FileCreate) =
         match url.scheme() {
@@ -258,7 +283,9 @@ pub(crate) fn reach<V: AsRef<str>>(
                 };
                 (backend, pages, Path::default(), Clock::Host, FileCreate::Standard)
             }
-            _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
+            _ => {
+                cloud(&url, options, client, runtime).map_err(|error| format!("{url}: {error}"))?
+            }
         };
     let mut rewrite_every = std::time::Duration::ZERO;
     // cladefs: degraded as the environment says, its pages too (board 5740).
@@ -308,12 +335,25 @@ pub(super) fn cloud<V: AsRef<str>>(
     url: &url::Url,
     options: impl IntoIterator<Item = (String, V)>,
     client: &Client,
+    mut http_runtime: Option<crate::client::HttpRuntime>,
 ) -> object_store::Result<Cloud> {
     use object_store::ObjectStoreScheme as Scheme;
     let options: Vec<(String, V)> = options.into_iter().collect();
     let (scheme, path) = Scheme::parse(url)?;
     let path = Path::parse(path)?;
     let served = Arc::new(crate::clock::Served::default());
+    let mut get_http_runtime = || -> object_store::Result<crate::client::HttpRuntime> {
+        if let Some(runtime) = &http_runtime {
+            return Ok(runtime.clone());
+        }
+        let owned =
+            crate::client::HttpRuntime::owned().map_err(|err| object_store::Error::Generic {
+                store: "cladefs",
+                source: format!("bucket HTTP runtime: {err}").into(),
+            })?;
+        http_runtime = Some(owned.clone());
+        Ok(owned)
+    };
     // cladefs: what the bucket's own requests name, which its clock hears the dates of (board
     // 8467's review): `s3://bucket`'s, `gs://bucket`'s, `az://container`'s host. A URL of another
     // form (`https://...`) names it in ways of its backend's own, refused.
@@ -330,13 +370,14 @@ pub(super) fn cloud<V: AsRef<str>>(
     };
     // The client's options first, which the environment's add to.
     macro_rules! configured {
-        ($builder:ty) => {{
+        ($builder:ty, $runtime:expr) => {{
             let builder = (<$builder>::new().with_url(url.as_str()))
                 .with_client_options(client.options())
                 .with_http_connector(crate::client::Connector {
                     client: *client,
                     clock: served.clone(),
                     bucket: bucket()?,
+                    runtime: $runtime,
                 });
             options.iter().fold(builder, |builder, (key, value)| {
                 match key.to_ascii_lowercase().parse() {
@@ -391,6 +432,7 @@ pub(super) fn cloud<V: AsRef<str>>(
                 k.eq_ignore_ascii_case("aws_endpoint") || k.eq_ignore_ascii_case("endpoint")
             });
             let s3_express = explicit_express.unwrap_or_else(|| bucket_name.ends_with("--x-s3"));
+            let s3_runtime = get_http_runtime()?;
             let make_s3_builder = || -> object_store::Result<object_store::aws::AmazonS3Builder> {
                 // Over HTTPS, cladefs objects are already AEAD-authenticated and TLS-protected;
                 // avoid hashing multi-megabyte PUT bodies synchronously with SHA-256 on Tokio
@@ -403,6 +445,7 @@ pub(super) fn cloud<V: AsRef<str>>(
                         client: *client,
                         clock: served.clone(),
                         bucket: bucket()?,
+                        runtime: s3_runtime.clone(),
                     });
                 if !allow_http {
                     builder = builder.with_unsigned_payload(true);
@@ -538,13 +581,25 @@ pub(super) fn cloud<V: AsRef<str>>(
                     part_permits: Arc::new(tokio::sync::Semaphore::new(
                         S3_MULTIPART_MAX_PARTS_IN_FLIGHT,
                     )),
+                    runtime: s3_runtime,
                 },
                 faults: None,
             };
             (backend, pages, Clock::Served(served), file_create)
         }
         Scheme::GoogleCloudStorage => {
-            let probe = configured!(object_store::gcp::GoogleCloudStorageBuilder);
+            // Options probe only (never `.build()`), so no HTTP runtime is spawned here.
+            let probe = options.iter().fold(
+                object_store::gcp::GoogleCloudStorageBuilder::new()
+                    .with_url(url.as_str())
+                    .with_client_options(client.options()),
+                |builder, (key, value)| match key.to_ascii_lowercase().parse() {
+                    Ok(key) => builder.with_config(key, value.as_ref()),
+                    // Not one of this backend's: the environment holds every cloud's, each builder
+                    // taking its own.
+                    Err(_) => builder,
+                },
+            );
             let gcs_base_url = probe.get_config_value(&object_store::gcp::GoogleConfigKey::BaseUrl);
             let service_account_key =
                 probe.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccountKey);
@@ -566,8 +621,9 @@ pub(super) fn cloud<V: AsRef<str>>(
                 }
                 _ => None,
             };
-            let make_gcs_builder =
+            let mut make_gcs_builder =
                 || -> object_store::Result<object_store::gcp::GoogleCloudStorageBuilder> {
+                    let gcs_http_runtime = get_http_runtime()?;
                     let builder = object_store::gcp::GoogleCloudStorageBuilder::new()
                         .with_url(url.as_str())
                         .with_client_options(client.options())
@@ -575,6 +631,7 @@ pub(super) fn cloud<V: AsRef<str>>(
                             client: *client,
                             clock: served.clone(),
                             bucket: bucket()?,
+                            runtime: gcs_http_runtime,
                         });
                     let mut builder = options.iter().fold(builder, |builder, (key, value)| {
                         match key.to_ascii_lowercase().parse::<object_store::gcp::GoogleConfigKey>()
@@ -638,7 +695,8 @@ pub(super) fn cloud<V: AsRef<str>>(
             (backend, pages, Clock::Served(served), FileCreate::Standard)
         }
         Scheme::MicrosoftAzure => {
-            let builder = configured!(object_store::azure::MicrosoftAzureBuilder);
+            let azure_runtime = get_http_runtime()?;
+            let builder = configured!(object_store::azure::MicrosoftAzureBuilder, azure_runtime);
             let use_emulator = is_truthy_config(
                 builder
                     .get_config_value(&object_store::azure::AzureConfigKey::UseEmulator)

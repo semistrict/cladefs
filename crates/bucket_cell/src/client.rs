@@ -59,6 +59,141 @@ impl Client {
     }
 }
 
+/// Tokio runtime that drives a bucket HTTP client's pooled connections ([`Watched`] and
+/// [`execute_watched`]).
+///
+/// `reqwest::Client` (via `hyper-util`) spawns each HTTP connection driver task onto
+/// `Handle::current()` and retains idle connections in a shared pool. If a bucket is used on a
+/// caller's `current_thread` runtime that later parks between `block_on` calls, idle connections
+/// stay open in the pool while their driver tasks never run, stalling later requests on other
+/// runtimes for `Client::stall` per parked connection (the parked counterpart of board 17608).
+/// Running every HTTP execute and response body poll/drop on one long-lived runtime (either the
+/// host's shared `cladefs bucket` runtime or a small owned runtime for standalone buckets) keeps
+/// every pooled connection driven for the bucket's lifetime with zero cross-runtime spawn overhead
+/// on the hot path.
+#[cfg(not(madsim))]
+#[derive(Clone)]
+pub struct HttpRuntime(HttpRuntimeInner);
+
+#[cfg(not(madsim))]
+#[derive(Clone)]
+enum HttpRuntimeInner {
+    Owned(Arc<OwnedHttpRuntime>),
+    Shared { handle: tokio::runtime::Handle, _keepalive: Arc<dyn std::any::Any + Send + Sync> },
+}
+
+#[cfg(not(madsim))]
+struct OwnedHttpRuntime(Option<tokio::runtime::Runtime>);
+
+#[cfg(not(madsim))]
+impl Drop for OwnedHttpRuntime {
+    fn drop(&mut self) {
+        // A bucket's last holder may drop inside an async task, where a runtime may not block
+        // waiting for its threads (matching `gcs::Io`, board 17608).
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+#[cfg(not(madsim))]
+impl std::fmt::Debug for HttpRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            HttpRuntimeInner::Owned(_) => f.write_str("HttpRuntime::Owned"),
+            HttpRuntimeInner::Shared { .. } => f.write_str("HttpRuntime::Shared"),
+        }
+    }
+}
+
+#[cfg(not(madsim))]
+impl HttpRuntime {
+    const THREADS: usize = 2;
+
+    /// Uses an existing long-lived Tokio runtime (for example `local_cell::Host`'s
+    /// `cladefs bucket` runtime), holding `keepalive` so it outlives every bucket handle.
+    pub fn shared(
+        handle: tokio::runtime::Handle,
+        keepalive: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        Self(HttpRuntimeInner::Shared { handle, _keepalive: keepalive })
+    }
+
+    /// Starts a dedicated lightweight Tokio runtime for a standalone HTTP bucket, matching
+    /// `gcs::Io` (board 17608).
+    pub(crate) fn owned() -> std::io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(Self::THREADS)
+            .max_blocking_threads(Self::THREADS)
+            .thread_name("cladefs-http")
+            .enable_all()
+            .build()?;
+        Ok(Self(HttpRuntimeInner::Owned(Arc::new(OwnedHttpRuntime(Some(runtime))))))
+    }
+
+    pub(crate) fn handle(&self) -> &tokio::runtime::Handle {
+        match &self.0 {
+            HttpRuntimeInner::Owned(owned) => {
+                owned.0.as_ref().expect("owned HTTP runtime alive until drop").handle()
+            }
+            HttpRuntimeInner::Shared { handle, .. } => handle,
+        }
+    }
+
+    pub(crate) fn enter(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+        let handle = self.handle();
+        if tokio::runtime::Handle::try_current().is_ok_and(|cur| cur.id() == handle.id()) {
+            None
+        } else {
+            Some(handle.enter())
+        }
+    }
+
+    pub(crate) async fn run<F>(&self, fut: F) -> F::Output
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let handle = self.handle();
+        if tokio::runtime::Handle::try_current().is_ok_and(|cur| cur.id() == handle.id()) {
+            return fut.await;
+        }
+        struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let mut guard = AbortOnDrop(handle.spawn(fut));
+        match tokio::task::unconstrained(&mut guard.0).await {
+            Ok(output) => output,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => panic!("bucket HTTP runtime task cancelled while awaited: {err}"),
+        }
+    }
+}
+
+/// Under `madsim`, every task runs on the single simulated runtime; no separate HTTP I/O runtime
+/// is needed.
+#[cfg(madsim)]
+#[derive(Clone, Debug, Default)]
+pub struct HttpRuntime;
+
+#[cfg(madsim)]
+impl HttpRuntime {
+    pub(crate) fn owned() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    pub(crate) fn enter(&self) -> Option<()> {
+        None
+    }
+
+    pub(crate) async fn run<F: Future>(&self, fut: F) -> F::Output {
+        fut.await
+    }
+}
+
 /// cladefs: what connects a bucket's backend: [`Client`]'s, the date of each response to a request
 /// of the bucket's own heard by its clock (`Date`, [`crate::clock::Served`], board 8467): one that
 /// names `bucket` ([`names`]). Its credentials' requests go through it too, to services of clocks
@@ -69,6 +204,8 @@ pub(crate) struct Connector {
     pub clock: Arc<crate::clock::Served>,
     /// The bucket's name, or its container's: what its own requests name.
     pub bucket: String,
+    /// Runtime that drives pooled HTTP connections for this client.
+    pub runtime: HttpRuntime,
 }
 
 impl HttpConnector for Connector {
@@ -76,7 +213,8 @@ impl HttpConnector for Connector {
         let client = reqwest_client(options)?;
         let (stall, clock) = (self.client.stall, self.clock.clone());
         let bucket = self.bucket.clone();
-        Ok(HttpClient::new(Watched { client, stall, clock, bucket }))
+        let runtime = self.runtime.clone();
+        Ok(HttpClient::new(Watched { client, stall, clock, bucket, runtime }))
     }
 }
 
@@ -269,11 +407,6 @@ pub(crate) async fn tracking_delete_ambiguity<T>(
     fut: impl Future<Output = T>,
 ) -> T {
     TRACKED_DELETE_AMBIGUOUS.scope(ambiguous, fut).await
-}
-
-fn note_tracked_delete_ambiguous() {
-    // Outside a tracked DELETE's scope: no one asked whether it was ambiguous.
-    let _ = TRACKED_DELETE_AMBIGUOUS.try_with(|flag| flag.store(true, Ordering::Release));
 }
 
 /// The user agent of a client whose options name none.
@@ -683,8 +816,8 @@ fn stalled(stall: Duration) -> HttpError {
 const MAX_WATCHED_TEXT_BYTES: usize = 1 << 20;
 
 /// Executes `request` with `body` sliced through [`Sending`] under the progress-based `stall`
-/// timeout (matching [`Watched`]), updating `clock` with the response `Date` header when present
-/// (board 17253).
+/// timeout (matching [`Watched`]) on `runtime`, updating `clock` with the response `Date` header
+/// when present (board 17253).
 pub(crate) async fn execute_watched(
     client: &reqwest::Client,
     mut request: reqwest::Request,
@@ -692,6 +825,7 @@ pub(crate) async fn execute_watched(
     stall: Duration,
     clock: &crate::clock::Served,
     bucket: &str,
+    runtime: &HttpRuntime,
 ) -> Result<reqwest::Response, HttpError> {
     let dated = names(bucket, request.url());
     let progress = Arc::new(Progress::new());
@@ -701,13 +835,18 @@ pub(crate) async fn execute_watched(
         progress: progress.clone(),
     };
     *request.body_mut() = Some(reqwest::Body::wrap(body));
-    let response = std::pin::pin!(client.execute(request));
-    let stalls = std::pin::pin!(progress.stalls(stall));
-    let response = match futures::future::select(response, stalls).await {
-        Either::Left((Ok(response), _)) => response,
-        Either::Left((Err(err), _)) => return Err(http_error(err)),
-        Either::Right(((), _)) => return Err(stalled(stall)),
-    };
+    let client = client.clone();
+    let response = runtime
+        .run(async move {
+            let response = std::pin::pin!(client.execute(request));
+            let stalls = std::pin::pin!(progress.stalls(stall));
+            match futures::future::select(response, stalls).await {
+                Either::Left((Ok(response), _)) => Ok(response),
+                Either::Left((Err(err), _)) => Err(http_error(err)),
+                Either::Right(((), _)) => Err(stalled(stall)),
+            }
+        })
+        .await?;
     if let Some(date) = response.headers().get(reqwest::header::DATE).filter(|_| dated) {
         clock.heard(date.as_bytes(), std::time::Instant::now());
     }
@@ -715,36 +854,42 @@ pub(crate) async fn execute_watched(
 }
 
 /// Reads a bounded UTF-8 response body (XML control reply or error message) under the `stall`
-/// timeout so a stalled direct-`reqwest` response can never hang indefinitely (board 17253).
+/// timeout on `runtime` so a stalled direct-`reqwest` response can never hang indefinitely and
+/// dropping `response` returns its pooled connection on `runtime` (board 17253).
 pub(crate) async fn response_text_watched(
     mut response: reqwest::Response,
     stall: Duration,
+    runtime: &HttpRuntime,
 ) -> Result<String, HttpError> {
-    let mut bytes = Vec::new();
-    loop {
-        let chunk = std::pin::pin!(response.chunk());
-        let timer = std::pin::pin!(tokio::time::sleep(stall));
-        match futures::future::select(chunk, timer).await {
-            Either::Left((Ok(Some(data)), _)) => {
-                if bytes.len().saturating_add(data.len()) > MAX_WATCHED_TEXT_BYTES {
-                    return Err(HttpError::new(
-                        HttpErrorKind::Decode,
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "S3 response body exceeded {MAX_WATCHED_TEXT_BYTES} byte limit"
-                            ),
-                        ),
-                    ));
+    runtime
+        .run(async move {
+            let mut bytes = Vec::new();
+            loop {
+                let chunk = std::pin::pin!(response.chunk());
+                let timer = std::pin::pin!(tokio::time::sleep(stall));
+                match futures::future::select(chunk, timer).await {
+                    Either::Left((Ok(Some(data)), _)) => {
+                        if bytes.len().saturating_add(data.len()) > MAX_WATCHED_TEXT_BYTES {
+                            return Err(HttpError::new(
+                                HttpErrorKind::Decode,
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!(
+                                        "S3 response body exceeded {MAX_WATCHED_TEXT_BYTES} byte limit"
+                                    ),
+                                ),
+                            ));
+                        }
+                        bytes.extend_from_slice(&data);
+                    }
+                    Either::Left((Ok(None), _)) => break,
+                    Either::Left((Err(err), _)) => return Err(http_error(err)),
+                    Either::Right(((), _)) => return Err(stalled(stall)),
                 }
-                bytes.extend_from_slice(&data);
             }
-            Either::Left((Ok(None), _)) => break,
-            Either::Left((Err(err), _)) => return Err(http_error(err)),
-            Either::Right(((), _)) => return Err(stalled(stall)),
-        }
-    }
-    String::from_utf8(bytes).map_err(|err| HttpError::new(HttpErrorKind::Decode, err))
+            String::from_utf8(bytes).map_err(|err| HttpError::new(HttpErrorKind::Decode, err))
+        })
+        .await
 }
 
 /// reqwest's client, whose requests time out once they stall, and the dates of whose responses to
@@ -755,6 +900,7 @@ struct Watched {
     stall: Duration,
     clock: Arc<crate::clock::Served>,
     bucket: String,
+    runtime: HttpRuntime,
 }
 
 #[async_trait::async_trait]
@@ -765,44 +911,55 @@ impl object_store::client::HttpService for Watched {
             .map_err(|error| HttpError::new(HttpErrorKind::Unknown, error))?;
         let dated = names(&self.bucket, &url);
         let track_delete = is_tracked_bucket_delete(&self.bucket, &parts.method, &url);
+        // Capture task-local ambiguity tracking before running on `self.runtime`.
+        let tracked_ambiguous =
+            if track_delete { TRACKED_DELETE_AMBIGUOUS.try_with(Arc::clone).ok() } else { None };
         let mut sent = reqwest::Request::new(parts.method, url);
         *sent.headers_mut() = parts.headers;
         let progress = Arc::new(Progress::new());
         let body = Sending { body, slice: Bytes::new(), progress: progress.clone() };
         *sent.body_mut() = Some(reqwest::Body::wrap(body));
-        let response = std::pin::pin!(self.client.execute(sent));
-        let stalls = std::pin::pin!(progress.stalls(self.stall));
-        let response = match futures::future::select(response, stalls).await {
-            Either::Left((Ok(response), _)) => response,
-            Either::Left((Err(err), _)) => {
-                if track_delete {
-                    note_tracked_delete_ambiguous();
+        let client = self.client.clone();
+        let stall = self.stall;
+        let response = self
+            .runtime
+            .run(async move {
+                let response = std::pin::pin!(client.execute(sent));
+                let stalls = std::pin::pin!(progress.stalls(stall));
+                match futures::future::select(response, stalls).await {
+                    Either::Left((Ok(response), _)) => Ok(response),
+                    Either::Left((Err(err), _)) => Err(http_error(err)),
+                    Either::Right(((), _)) => Err(stalled(stall)),
                 }
-                return Err(http_error(err));
-            }
-            Either::Right(((), _)) => {
-                if track_delete {
-                    note_tracked_delete_ambiguous();
+            })
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(err) => {
+                if let Some(flag) = &tracked_ambiguous {
+                    flag.store(true, Ordering::Release);
                 }
-                return Err(stalled(self.stall));
+                return Err(err);
             }
         };
-        if track_delete
+        if let Some(flag) = &tracked_ambiguous
             && !response.status().is_success()
             && response.status() != reqwest::StatusCode::NOT_FOUND
         {
-            note_tracked_delete_ambiguous();
+            flag.store(true, Ordering::Release);
         }
         // As it arrived, headers read: a failure's response is dated as well as any.
         if let Some(date) = response.headers().get(reqwest::header::DATE).filter(|_| dated) {
             self.clock.heard(date.as_bytes(), std::time::Instant::now());
         }
-        // Outside a tracked DELETE's scope: none to mark.
-        let tracked_ambiguous =
-            if track_delete { TRACKED_DELETE_AMBIGUOUS.try_with(Arc::clone).ok() } else { None };
         let (parts, body) = hyper::Response::<reqwest::Body>::from(response).into_parts();
-        let body =
-            Receiving { body, stall: self.stall, waiting: None, ambiguous: tracked_ambiguous };
+        let body = Receiving {
+            body: Some(body),
+            stall: self.stall,
+            waiting: None,
+            ambiguous: tracked_ambiguous,
+            runtime: self.runtime.clone(),
+        };
         Ok(HttpResponse::from_parts(parts, HttpResponseBody::new(body)))
     }
 }
@@ -928,12 +1085,23 @@ impl Body for Sending {
 /// A response's body, which fails once none of it came for the stall time while it was waited
 /// for: a reader slow to read it stalls nothing.
 struct Receiving {
-    body: reqwest::Body,
+    body: Option<reqwest::Body>,
     stall: Duration,
     /// Since the read waiting began, if one is waiting.
     waiting: Option<Pin<Box<Sleep>>>,
     /// Set if reading a tracked bucket DELETE response body fails or stalls (review 479 #3029).
     ambiguous: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Runtime that drives pooled HTTP connections and pool idle-reaper tasks when `body`
+    /// completes or drops.
+    runtime: HttpRuntime,
+}
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        let _enter = self.runtime.enter();
+        drop(self.body.take());
+        drop(self.waiting.take());
+    }
 }
 
 impl Body for Receiving {
@@ -945,8 +1113,15 @@ impl Body for Receiving {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, HttpError>>> {
         let this = &mut *self;
-        if let Poll::Ready(frame) = Pin::new(&mut this.body).poll_frame(cx) {
+        let _enter = this.runtime.enter();
+        let Some(body) = this.body.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if let Poll::Ready(frame) = Pin::new(body).poll_frame(cx) {
             this.waiting = None;
+            if frame.is_none() {
+                this.body = None;
+            }
             return Poll::Ready(frame.map(|frame| {
                 frame.map_err(|err| {
                     if let Some(flag) = &this.ambiguous {
@@ -967,10 +1142,10 @@ impl Body for Receiving {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.body.as_ref().is_none_or(Body::is_end_stream)
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        self.body.as_ref().map_or_else(SizeHint::default, Body::size_hint)
     }
 }
