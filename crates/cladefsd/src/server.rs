@@ -1533,7 +1533,7 @@ mod malformed_ack_tests {
             disk_resizing: tokio::sync::Mutex::new(()),
             #[cfg(target_os = "macos")]
             dax_disk: tokio::sync::Mutex::new(None),
-            block_image: Mutex::new(None),
+            block_image: Mutex::new(BlockImageSlot::None),
             versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
             closing: AtomicBool::new(false),
             peer_gone: AtomicBool::new(false),
