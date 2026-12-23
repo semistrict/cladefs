@@ -94,9 +94,7 @@ RUN gcc -O2 -Wall -Wextra -Werror -pthread -static /tmp/test_dax.c -o /usr/local
         vm.env(&CString::new(format!("{FAULTS}={}", u8::from(debug)))?);
         vm.root_image(&format!("{role}.rootfs.ext4"));
         let fc = vm.spawn_api(root, &test_setup.test_case, role, &Vm::api_socket(role))?;
-        let (status, console) = fc.wait()?;
-        crate::vm::split_console(std::fs::File::open(&console)?)?;
-        anyhow::ensure!(status.success(), "the {role} VM exited {status}");
+        fc.wait_clean(role)?;
         Ok(())
     }
 

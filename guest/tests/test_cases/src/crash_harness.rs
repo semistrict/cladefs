@@ -257,9 +257,7 @@ pub mod host {
 
     /// Waits for `firecracker` to exit cleanly and forwards its framed guest stdout/stderr.
     pub fn wait_vm(firecracker: Firecracker, name: &str) -> anyhow::Result<()> {
-        let (status, console) = firecracker.wait()?;
-        crate::vm::split_console(std::fs::File::open(&console)?)?;
-        ensure!(status.success(), "VM {name} exited {status}");
+        firecracker.wait_clean(name)?;
         Ok(())
     }
 }

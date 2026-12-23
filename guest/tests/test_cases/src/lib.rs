@@ -519,6 +519,13 @@ pub const STDOUT_END: u8 = 0x03;
 pub const STDERR_START: u8 = 0x0e;
 pub const STDERR_END: u8 = 0x0f;
 
+/// Unframed console markers written by `guest_init::Init::reset` right before rebooting so the
+/// host can tell a guest test returning cleanly apart from a Rust panic/error (caught by
+/// `guest-agent` before resetting) or a guest kernel panic (`reboot=k panic=-1`, which resets
+/// without reaching `Init::reset`), all of which exit Firecracker with status 0 (board 19608).
+pub const AGENT_EXIT_OK: &str = "cladefs: agent exit ok";
+pub const AGENT_EXIT_FAILED: &str = "cladefs: agent exit failed";
+
 /// cladefs: in a test's environment, when the runner kills it if it runs on, in seconds since the
 /// epoch: so that its VMs' guests say where they are stuck before then ([`GUEST_WATCHDOG`]).
 pub const TEST_DEADLINE: &str = "CLADEFS_TEST_DEADLINE";

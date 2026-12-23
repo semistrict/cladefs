@@ -21,10 +21,15 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     if std::process::id() == 1 {
         let init = test_cases::guest_init::set_up();
-        if let Ok(Err(err)) = std::panic::catch_unwind(|| run_guest_agent(&test_name)) {
-            eprintln!("{err:#}");
-        }
-        init.reset();
+        let ok = match std::panic::catch_unwind(|| run_guest_agent(&test_name)) {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                eprintln!("{err:#}");
+                false
+            }
+            Err(_) => false,
+        };
+        init.reset(ok);
     }
     run_guest_agent(&test_name)?;
     Ok(())
