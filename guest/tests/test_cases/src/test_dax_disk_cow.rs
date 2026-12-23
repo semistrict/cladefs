@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! The guest kernel's fs/dax shared-read series (patches 0018-0020) on XFS `dax=always`,
+//! The guest kernel's fs/dax copy-on-write series (patches 0018-0024) on XFS `dax=always`,
 //! `reflink=1`, over `/dev/vext0`, `F_DISK`: copy-on-write faults into 2 MiB DAX entries, the
 //! rollback of failed ones, and shared read faults that leave each other's mappings alone
 //! (TASK-152).
@@ -23,10 +23,11 @@
 //!    it must hold, which go into `kept.log` on the disk; checks them all (`--check-kept`),
 //!    unmounts, and fails on any kernel warning, BUG or oops.
 //!
-//!    The program's write/invalidate race (`--only-invrace`) is left out: a 4K CoW write fault
-//!    racing pwrite(2) over a reflinked page loses pwrite's write, on the unpatched kernel too
-//!    (board 17980), and trips a `WARN_ON_ONCE` in `dax_folio_put()` (board 17906). Run it again
-//!    once 17980 is fixed.
+//!    `--only-invrace` races pwrite(2) into a reflinked file with page faults on what it writes
+//!    (0023): neither pwrite's bytes nor a store beside them may be lost, nor the mapping stale.
+//!    The default run writes over live PMD mappings, past a mapped last block, from the file's
+//!    own mapping, and from a buffer that ends midway (0023, too), and has writes, a truncate
+//!    and a store wait for a pin of a folio another process keeps mapping (0024).
 //! 2. `verify`: a second VM on the same cell mounts it and checks the kept files again, every
 //!    byte, from the host's copy: what a fault path dropped of `F_DISK`'s dirty tracking the
 //!    host never got, and this VM reads the old bytes.
@@ -284,7 +285,8 @@ mod guest {
         mount_xfs();
         fs::create_dir_all(DIR).unwrap();
         run("dmesg", &["--clear"]);
-        let mut kept = run_cases(&[], faults);
+        let mut kept = run_cases(&["--only-invrace"], faults);
+        kept.extend(run_cases(&[], faults));
         if faults {
             // XFS takes always_cow at mount time alone (xfs_fs_fill_super()), so remount under
             // it; its dirty-entry cases' 4K writes are CoW faults only then.

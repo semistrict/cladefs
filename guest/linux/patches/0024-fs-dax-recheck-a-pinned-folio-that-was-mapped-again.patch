@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Upstream: not yet sent (board 17980); drop once upstream and in the base kernel.
+fs/dax, xfs: don't sleep on a pinned folio that was mapped again
+
+What takes a DAX folio down unmaps it, and if it is still referenced sleeps
+until the count reaches zero: dax_break_layout() for truncate and fallocate,
+dax_wait_busy_folio() for a fault that replaces an entry, and
+dax_wait_busy_folio_idle() for a CoW write(2).  Each drops the lock that keeps
+page faults out while it sleeps, as whoever holds the pin may need to fault.
+
+Since commit 38607c62b34b ("fs/dax: properly refcount fs dax pages") a mapping
+holds a reference as well.  So if another task touches its mapping of the folio
+meanwhile, the last pin's put leaves the count at one and wakes nobody, and the
+waiter sleeps until that task unmaps the folio or exits: a truncate or a write
+hangs, the iolock held, for as long as a reader of the same file runs.
+
+  truncate, write(2) or fault       another task
+  unmaps the folio, finds it pinned
+  drops the lock, sleeps
+                                    reads its mapping: maps the folio again
+                                    the I/O that pinned it ends: 2 -> 1
+  sleeps on
+
+No wake-up tells of a pin that goes under a mapping, and unpinning can't afford
+one.  So sleep for DAX_BUSY_RECHECK at most, then unmap the folio again and look
+again.  The last put of a folio that isn't mapped still wakes the waiter at
+once.  For dax_break_layout() the filesystem's callback does the sleeping: XFS's
+is bounded here, and ext4's and fuse's, which still call schedule(), need the
+same.  dax_break_layout_final() needs none of it: an inode being evicted has no
+mappings.
+
+Fixes: 38607c62b34b ("fs/dax: properly refcount fs dax pages")
+Signed-off-by: Ramon Nogueira <ramon@echophase.com>
+diff --git a/fs/dax.c b/fs/dax.c
+index 4e5f6f4..77c9f8d 100644
+--- a/fs/dax.c
++++ b/fs/dax.c
+@@ -1221,12 +1221,21 @@ void dax_delete_mapping_range(struct address_space *mapping,
+ }
+ EXPORT_SYMBOL_GPL(dax_delete_mapping_range);
+ 
++/*
++ * Sleeps once at most: @cb drops the lock that keeps page faults out, so the
++ * page may be mapped again by now, and the caller has to unmap it again to see
++ * whether what it waits for is gone.  @cb must bound its sleep, by
++ * DAX_BUSY_RECHECK, as nothing wakes it once the page is mapped again.
++ */
+ static int wait_page_idle(struct page *page,
+ 			void (cb)(struct inode *),
+ 			struct inode *inode)
+ {
+-	return ___wait_var_event(page, dax_page_is_idle(page),
+-				TASK_INTERRUPTIBLE, 0, 0, cb(inode));
++	bool slept = false;
++
++	return ___wait_var_event(page, dax_page_is_idle(page) || slept,
++				TASK_INTERRUPTIBLE, 0, 0,
++				({ cb(inode); slept = true; }));
+ }
+ 
+ static void wait_page_idle_uninterruptible(struct page *page,
+@@ -2697,6 +2706,24 @@ static bool dax_folio_wait_done(const struct dax_busy_wait *busy)
+ 	return done;
+ }
+ 
++/*
++ * Wait in @state for the folio of @busy to become idle, for DAX_BUSY_RECHECK at
++ * most: the caller then unmaps it again, and looks again.
++ *
++ * Return: 0, or -ERESTARTSYS if a signal came first.
++ */
++static int dax_wait_busy(const struct dax_busy_wait *busy, unsigned int state)
++{
++	long ret;
++
++	might_sleep();
++	ret = ___wait_var_event(&busy->folio->page,
++				___wait_cond_timeout(dax_folio_wait_done(busy)),
++				state, 0, DAX_BUSY_RECHECK,
++				__ret = schedule_timeout(__ret));
++	return ret < 0 ? ret : 0;
++}
++
+ /**
+  * dax_wait_busy_folio - wait for a busy DAX folio to become idle after
+  *                       dropping filesystem and DAX entry locks
+@@ -2727,6 +2754,7 @@ vm_fault_t dax_wait_busy_folio(struct vm_fault *vmf,
+ 				       FAULT_FLAG_KILLABLE)) ==
+ 			     (FAULT_FLAG_INTERRUPTIBLE | FAULT_FLAG_USER |
+ 			      FAULT_FLAG_KILLABLE);
++	unsigned int state = interruptible ? TASK_INTERRUPTIBLE : TASK_KILLABLE;
+ 	struct file *fpin;
+ 	int err;
+ 
+@@ -2736,23 +2764,12 @@ vm_fault_t dax_wait_busy_folio(struct vm_fault *vmf,
+ 
+ 		fpin = get_file(vmf->vma->vm_file);
+ 		release_fault_lock(vmf);
+-		if (interruptible)
+-			wait_var_event_interruptible(&busy->folio->page,
+-						     dax_folio_wait_done(busy));
+-		else
+-			wait_var_event_killable(&busy->folio->page,
+-						dax_folio_wait_done(busy));
++		dax_wait_busy(busy, state);
+ 		fput(fpin);
+ 		return VM_FAULT_RETRY;
+ 	}
+ 
+-	if (interruptible)
+-		err = wait_var_event_interruptible(&busy->folio->page,
+-						   dax_folio_wait_done(busy));
+-	else
+-		err = wait_var_event_killable(&busy->folio->page,
+-					      dax_folio_wait_done(busy));
+-
++	err = dax_wait_busy(busy, state);
+ 	if (err) {
+ 		if (flags & FAULT_FLAG_KILLABLE) {
+ 			release_fault_lock(vmf);
+@@ -2778,14 +2795,14 @@ EXPORT_SYMBOL_GPL(dax_wait_busy_folio);
+  * dax_wait_busy_folio_idle - wait for the folio a write found busy
+  * @busy: Folio and device populated by dax_iomap_rw_wait()
+  *
+- * Called with no lock held that a page fault takes.
++ * Called with no lock held that a page fault takes.  The folio may still be
++ * busy after it, or again: the caller starts over either way.
+  *
+  * Return: 0, or -ERESTARTSYS if a signal came first.
+  */
+ int dax_wait_busy_folio_idle(const struct dax_busy_wait *busy)
+ {
+-	return wait_var_event_interruptible(&busy->folio->page,
+-					    dax_folio_wait_done(busy));
++	return dax_wait_busy(busy, TASK_INTERRUPTIBLE);
+ }
+ EXPORT_SYMBOL_GPL(dax_wait_busy_folio_idle);
+ 
+diff --git a/fs/xfs/xfs_inode.c b/fs/xfs/xfs_inode.c
+index 36b3953..0f80761 100644
+--- a/fs/xfs/xfs_inode.c
++++ b/fs/xfs/xfs_inode.c
+@@ -3004,7 +3004,7 @@ xfs_wait_dax_page(
+ 	struct xfs_inode        *ip = XFS_I(inode);
+ 
+ 	xfs_iunlock(ip, XFS_MMAPLOCK_EXCL);
+-	schedule();
++	schedule_timeout(DAX_BUSY_RECHECK);
+ 	xfs_ilock(ip, XFS_MMAPLOCK_EXCL);
+ }
+ 
+diff --git a/include/linux/dax.h b/include/linux/dax.h
+index 1cfd07c..67c377e 100644
+--- a/include/linux/dax.h
++++ b/include/linux/dax.h
+@@ -259,6 +259,14 @@ int dax_holder_notify_failure(struct dax_device *dax_dev, u64 off, u64 len,
+ 		int mf_flags);
+ void dax_flush(struct dax_device *dax_dev, void *addr, size_t size);
+ 
++/*
++ * The longest to sleep for a referenced folio before unmapping it again.  A
++ * mapping holds a reference as a pin does, and faults go on while the waiter
++ * sleeps: once one has mapped the folio again, the put of the last pin isn't
++ * the last put, and wakes nobody.
++ */
++#define DAX_BUSY_RECHECK	(HZ / 50)
++
+ struct dax_busy_wait {
+ 	struct folio *folio;
+ 	struct dax_device *dax_dev;

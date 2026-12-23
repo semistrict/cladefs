@@ -30,6 +30,10 @@ const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
 const PMD: usize = 2 * MIB;
 
+/// Where in a page of `conc_b` that a mapping stores to, and how much, `pwrite(2)` writes.
+const CONC_RACED_OFF: usize = 1041;
+const CONC_RACED_LEN: usize = 512;
+
 // Linux UAPI ioctl constants (identical on x86_64, aarch64, and wasm64).
 /// `FICLONE = _IOW(0x94, 9, int)`.
 const FICLONE: u32 = 0x4004_9409;
@@ -1025,6 +1029,8 @@ pub fn expected_directed_files(cfg: &ReflinkStressConfig) -> BTreeMap<String, Ve
         for p in (0..64usize).step_by(2) {
             let off = p * PAGE;
             fill_payload(&mut conc_b[off..off + 256], 0x7100 + p as u64, off);
+            let at = off + CONC_RACED_OFF;
+            fill_payload(&mut conc_b[at..at + CONC_RACED_LEN], 0x7300 + p as u64, at);
         }
         for p in (1..64usize).step_by(2) {
             let off = p * PAGE;
@@ -1702,11 +1708,8 @@ pub fn run_directed(
     }
 
     // --- Case 7: Concurrent multi-threaded readers, CoW writers, and transient clones ---
-    // Note on board 17980 / board 17906: we intentionally keep `pwrite(2)` writes on `conc_c` and
-    // `MAP_SHARED` CoW writes on `conc_b` (distinct twins sharing the same underlying extents from
-    // `conc_a`) rather than racing `pwrite(2)` against a `MAP_SHARED` write fault on the *same*
-    // reflinked page of one inode, which is a known upstream Linux XFS/DAX race tracked in board
-    // 17980 and board 17906.
+    // `MAP_SHARED` CoW writes go to `conc_b`; `pwrite(2)` ones to its twin `conc_c`, and to other
+    // bytes of the very pages of `conc_b` being stored to, where neither may lose the other's.
     if cfg.enable_threads {
         let p_a = dir.join("conc_a.bin");
         let p_b = dir.join("conc_b.bin");
@@ -1729,7 +1732,7 @@ pub fn run_directed(
         let orig_rd = Arc::new(orig);
         let stop_rd = Arc::clone(&stop);
         let errs_rd = Arc::clone(&reader_errs);
-        let start = Arc::new(std::sync::Barrier::new(4));
+        let start = Arc::new(std::sync::Barrier::new(5));
         let writer_started = Arc::new(AtomicBool::new(false));
         let reader_during_writes = Arc::new(AtomicUsize::new(0));
         let cloner_during_writes = Arc::new(AtomicUsize::new(0));
@@ -1891,13 +1894,27 @@ pub fn run_directed(
             Ok(())
         });
 
+        let racer = std::thread::spawn(move || -> io::Result<()> {
+            let f = open_rw(&p_b);
+            start.wait();
+            let f = f?;
+            for p in (0..64usize).step_by(2) {
+                let at = p * PAGE + CONC_RACED_OFF;
+                let buf = make_payload(CONC_RACED_LEN, 0x7300 + p as u64, at);
+                f.write_all_at(&buf, at as u64)?;
+            }
+            f.sync_all()
+        });
+
         let wb_res = writer_b.join().map_err(|_| io::Error::other("conc writer_b panicked"))?;
         let wc_res = writer_c.join().map_err(|_| io::Error::other("conc writer_c panicked"))?;
+        let racer_res = racer.join().map_err(|_| io::Error::other("conc racer panicked"))?;
         stop.store(true, Ordering::Release);
         reader.join().map_err(|_| io::Error::other("conc reader panicked"))?;
         cloner.join().map_err(|_| io::Error::other("conc cloner panicked"))?;
         let (mmap_count, reader_during_writers, cloner_during_writers) = wb_res?;
         wc_res?;
+        racer_res?;
         report.mmap_writes += mmap_count;
 
         let errs = reader_errs.load(Ordering::Acquire);
