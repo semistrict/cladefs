@@ -804,10 +804,36 @@ impl Daemon {
 
     /// cladefs: best-effort startup warm-up of an already-formatted home bucket (metadata, identity,
     /// conditional-write probe, and initial object-ID block) for embedded/test daemons that serve
-    /// the control API directly without calling [`Self::boot_embedded`] (board 16544).
+    /// the control API directly without calling [`Self::boot_embedded`] (board 16544). Runs on
+    /// this daemon's runtime under `cleanup_work` tracking, aborting on caller drop or daemon
+    /// drain so a cancelled warm-up can never outlive drain.
     #[cfg(not(madsim))]
     pub async fn warm_home_bucket(self: &Arc<Self>) {
-        crate::boot::warm_home_bucket_if_formatted(self).await;
+        let Some(work) = self.cleanup_work.begin(self) else {
+            return;
+        };
+        let mut draining = self.draining.subscribe();
+        let daemon = Arc::clone(self);
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let mut guard = AbortOnDrop(self.spawn(async move {
+            let _work = work;
+            tokio::select! {
+                biased;
+                _ = draining.wait_for(|&d| d) => {}
+                () = crate::boot::warm_home_bucket_if_formatted(&daemon) => {}
+            }
+        }));
+        match (&mut guard.0).await {
+            Ok(()) => {}
+            Err(failed) if failed.is_panic() => std::panic::resume_unwind(failed.into_panic()),
+            // Cancelled only if the daemon runtime shuts down while warm-up is awaited.
+            Err(_) => {}
+        }
     }
 
     /// cladefs: a connection of this process's own to the daemon, of its default tenant, served

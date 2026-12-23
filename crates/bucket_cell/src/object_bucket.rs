@@ -1128,20 +1128,6 @@ impl ObjectBucket {
     }
 }
 
-/// Runs a cleanup future on a detached task so cancellation of the caller mid-cleanup cannot
-/// interrupt an in-flight multipart abort (review 905 #5321).
-async fn run_cleanup_uncancellable(fut: impl Future<Output = ()> + Send + 'static) {
-    match tokio::spawn(fut).await {
-        Ok(()) => {}
-        #[cfg(not(madsim))]
-        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-        #[cfg(madsim)]
-        Err(err) if err.is_panic() => panic!("bucket cleanup task panicked: {err}"),
-        // Only reachable if the runtime itself is shutting down.
-        Err(_) => {}
-    }
-}
-
 /// cladefs: the longest a write is held by [`zombie_hold`]: what a simulation's bound on work
 /// that writes to the bucket counts, a hold per write (board 17463).
 /// Under RewindVM (`--config=rewind-sancov` outside tests), capped at 50 ms so `FlipBuggify`
@@ -1473,6 +1459,124 @@ pub(crate) mod tests {
             let read = later.unwrap_or_else(|_| panic!("{backend}: no answer once it ended"));
             assert_eq!(read.as_deref(), Some(&b"first"[..]), "{backend}");
         }
+    }
+
+    /// cladefs: a bucket also answers promptly when an earlier call ran on a `current_thread`
+    /// runtime that stays alive and parked between `block_on` calls (the parked counterpart of
+    /// board 17608). Unlike a dropped runtime (whose cancelled hyper tasks close pooled sockets),
+    /// a parked `current_thread` runtime leaves hyper's pooled connections open with unpolled
+    /// driver tasks, stalling later calls on another runtime for `Client::stall` (30 s) each if
+    /// connections were spawned on the caller's runtime. Covers S3 GET/PUT, S3 multipart create
+    /// (`FileCreate::HttpS3`), and GCS regional/zonal.
+    #[cfg(not(madsim))]
+    #[test]
+    fn buckets_outlive_a_parked_current_thread_runtime() {
+        use crate::gcs_server::{BUCKET, GcsServer, Layout};
+        let serving = runtime();
+        let (s3, gcs) = serving.block_on(async {
+            let gcs = GcsServer::start(&[(BUCKET, Layout::Regional), ("zonal", Layout::Zonal)]);
+            (S3Server::start(None), gcs)
+        });
+        let buckets = [
+            ("s3", s3.bucket("parked")),
+            ("gcs regional", gcs.bucket(BUCKET, "parked")),
+            ("gcs zonal", gcs.bucket("zonal", "parked")),
+        ];
+        // Keep the `current_thread` runtime alive and parked for the entire test!
+        let parked = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // Bound well below `Client::DEFAULT.stall` (30 s) so any parked-connection stall fails
+        // deterministically instead of waiting out the stall timeout.
+        let bound = std::time::Duration::from_secs(5);
+        for (backend, bucket) in &buckets {
+            let (first, second) = parked.block_on(async {
+                futures::future::join(
+                    crate::bucket::create(&**bucket, "first", b"first".to_vec()),
+                    crate::bucket::create(&**bucket, "second", b"second".to_vec()),
+                )
+                .await
+            });
+            assert!(matches!(first, Ok(crate::bucket::Created::Created(_))), "{backend}");
+            assert!(matches!(second, Ok(crate::bucket::Created::Created(_))), "{backend}");
+
+            // With `parked` still alive and unpolled, concurrent requests on `serving` must answer
+            // immediately without stalling on pooled connections owned by `parked`.
+            let later = serving.block_on(async {
+                let calls = async {
+                    let (a, b) = futures::future::try_join(
+                        crate::bucket::get(&**bucket, "first"),
+                        crate::bucket::get(&**bucket, "second"),
+                    )
+                    .await
+                    .unwrap();
+                    (a.map(|o| o.bytes), b.map(|o| o.bytes))
+                };
+                tokio::time::timeout(bound, calls).await
+            });
+            let (a, b) = later.unwrap_or_else(|_| {
+                panic!(
+                    "{backend}: stalled while first caller's current_thread runtime stayed parked"
+                )
+            });
+            assert_eq!(a.as_deref(), Some(&b"first"[..]), "{backend}");
+            assert_eq!(b.as_deref(), Some(&b"second"[..]), "{backend}");
+        }
+
+        // Also cover the direct-reqwest S3 multipart create path (`FileCreate::HttpS3`).
+        let s3_mp = s3.bucket("parked-multipart");
+        let payload = vec![0x5a_u8; S3_MULTIPART_THRESHOLD];
+        let created = parked.block_on(crate::bucket::create(&*s3_mp, "mp1", payload.clone()));
+        assert!(matches!(created, Ok(crate::bucket::Created::Created(_))), "s3 multipart first");
+        let second_mp = serving.block_on(async {
+            tokio::time::timeout(bound, crate::bucket::create(&*s3_mp, "mp2", payload.clone()))
+                .await
+        });
+        let created2 = second_mp.unwrap_or_else(|_| {
+            panic!(
+                "s3 multipart: stalled while first caller's current_thread runtime stayed parked"
+            )
+        });
+        assert!(matches!(created2, Ok(crate::bucket::Created::Created(_))), "s3 multipart second");
+
+        // Also cover `BucketOptions::open_url_on` (`HttpRuntime::shared`, used by
+        // `cladefs_core::host_cell::bucket_on` with the host's `cladefs bucket` runtime).
+        let shared_rt = Arc::new(runtime());
+        let http_rt = crate::client::HttpRuntime::shared(
+            shared_rt.handle().clone(),
+            Arc::clone(&shared_rt) as Arc<dyn std::any::Any + Send + Sync>,
+        );
+        let opts =
+            BucketOptions::new(s3.options().into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)));
+        let shared_bucket =
+            opts.open_url_on(&format!("s3://{BUCKET}/parked-shared"), http_rt).unwrap();
+        let (s1, s2) = parked.block_on(async {
+            futures::future::join(
+                crate::bucket::create(&shared_bucket, "s1", b"s1".to_vec()),
+                crate::bucket::create(&shared_bucket, "s2", b"s2".to_vec()),
+            )
+            .await
+        });
+        assert!(matches!(s1, Ok(crate::bucket::Created::Created(_))), "s3 shared first");
+        assert!(matches!(s2, Ok(crate::bucket::Created::Created(_))), "s3 shared second");
+        let got_shared = serving.block_on(async {
+            tokio::time::timeout(
+                bound,
+                futures::future::try_join(
+                    crate::bucket::get(&shared_bucket, "s1"),
+                    crate::bucket::get(&shared_bucket, "s2"),
+                ),
+            )
+            .await
+        });
+        let (g1, g2) = got_shared
+            .unwrap_or_else(|_| {
+                panic!(
+                    "s3 shared: stalled while first caller's current_thread runtime stayed parked"
+                )
+            })
+            .unwrap();
+        assert_eq!(g1.map(|o| o.bytes).as_deref(), Some(&b"s1"[..]));
+        assert_eq!(g2.map(|o| o.bytes).as_deref(), Some(&b"s2"[..]));
+        drop(parked);
     }
 
     /// Board 2080: a bucket of files whose directory is gone refuses for good what takes its lock,

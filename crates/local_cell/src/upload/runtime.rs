@@ -123,7 +123,7 @@ impl Drop for BuiltRuntime {
 }
 
 /// Per-host bucket Tokio runtime holder, owned by [`crate::Host`].
-pub(crate) struct BucketRuntime(Retried<BuiltRuntime>);
+pub(crate) struct BucketRuntime(Retried<Arc<BuiltRuntime>>);
 
 impl BucketRuntime {
     pub(crate) const fn new() -> Self {
@@ -171,7 +171,7 @@ pub fn bucket_runtime_threads() -> usize {
 /// uploader and fetches on `host`, so that one runtime serves every connection to `host`'s
 /// buckets. Made at its first need; a making that fails, a thread not spawned, is made anew at the
 /// next.
-pub(super) fn built_bucket_runtime_on(host: &crate::Host) -> Result<&BuiltRuntime, Failure> {
+pub(super) fn built_bucket_runtime_on(host: &crate::Host) -> Result<&Arc<BuiltRuntime>, Failure> {
     host.bucket_runtime.0.get_or_make(|| {
         failing!("upload::bucket_runtime");
         let threads = bucket_runtime_threads_on(host);
@@ -186,12 +186,34 @@ pub(super) fn built_bucket_runtime_on(host: &crate::Host) -> Result<&BuiltRuntim
             .enable_all()
             .build()
             .map_err(|err| Failure::local(err, "the bucket runtime"))?;
-        Ok(BuiltRuntime { runtime: Some(runtime) })
+        Ok(Arc::new(BuiltRuntime { runtime: Some(runtime) }))
     })
 }
 
 pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime, Failure> {
     Ok(built_bucket_runtime_on(host)?.runtime())
+}
+
+/// Returns a [`bucket_cell::client::HttpRuntime`] pinned to `host`'s `cladefs bucket` runtime so
+/// every pooled HTTP connection opened for `host`'s buckets is driven there (never on a caller's
+/// parked or transient runtime) while keeping `bucket_runtime` alive for as long as any bucket
+/// handle references it.
+pub fn bucket_http_runtime_on(
+    host: &crate::Host,
+) -> Result<bucket_cell::client::HttpRuntime, Failure> {
+    #[cfg(not(madsim))]
+    {
+        let built = built_bucket_runtime_on(host)?;
+        Ok(bucket_cell::client::HttpRuntime::shared(
+            built.runtime().handle().clone(),
+            Arc::clone(built) as Arc<dyn std::any::Any + Send + Sync>,
+        ))
+    }
+    #[cfg(madsim)]
+    {
+        let _ = host;
+        Ok(bucket_cell::client::HttpRuntime)
+    }
 }
 
 /// cladefs: the process's default host's bucket runtime outside `madsim` ([`bucket_runtime_on`]).

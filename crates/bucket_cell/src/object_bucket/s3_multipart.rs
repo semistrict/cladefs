@@ -39,6 +39,7 @@ pub(crate) struct S3MultipartConfig {
     pub(super) stall: std::time::Duration,
     pub(super) clock: Arc<crate::clock::Served>,
     pub(super) part_permits: Arc<tokio::sync::Semaphore>,
+    pub(super) runtime: crate::client::HttpRuntime,
 }
 
 /// Unescapes standard XML character references inside element text.
@@ -406,6 +407,7 @@ pub(super) async fn s3_send_signed(
         multipart.stall,
         &multipart.clock,
         &multipart.bucket_name,
+        &multipart.runtime,
     )
     .await
     .map_err(|err| object_store::Error::Generic { store: "cladefs", source: Box::new(err) })
@@ -423,6 +425,22 @@ pub(super) struct S3AbortState {
 }
 
 impl S3AbortState {
+    fn spawn_abort(self) -> Option<tokio::task::JoinHandle<()>> {
+        #[cfg(not(madsim))]
+        {
+            let handle = self.multipart.runtime.handle().clone();
+            Some(handle.spawn(self.abort()))
+        }
+        #[cfg(madsim)]
+        {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => Some(handle.spawn(self.abort())),
+                // Outside a Tokio runtime (e.g. synchronous teardown), no task can be spawned.
+                Err(_) => None,
+            }
+        }
+    }
+
     pub(super) async fn abort(self) {
         let mut url = self.base;
         url.query_pairs_mut().append_pair("uploadId", &self.upload_id);
@@ -432,7 +450,7 @@ impl S3AbortState {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        match s3_send_signed(
+        let res = s3_send_signed(
             &self.s3,
             &self.client,
             &self.region,
@@ -444,17 +462,20 @@ impl S3AbortState {
             &enc,
             bytes::Bytes::new(),
         )
-        .await
-        {
-            Ok(resp)
-                if resp.status().is_success()
-                    || resp.status() == reqwest::StatusCode::NOT_FOUND => {}
+        .await;
+        match res {
             Ok(resp) => {
-                log::debug!(
-                    "cladefs: S3 AbortMultipartUpload {} returned {}",
-                    self.upload_id,
-                    resp.status()
-                );
+                let status = resp.status();
+                {
+                    let _enter = self.multipart.runtime.enter();
+                    drop(resp);
+                }
+                if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
+                    log::debug!(
+                        "cladefs: S3 AbortMultipartUpload {} returned {status}",
+                        self.upload_id,
+                    );
+                }
             }
             Err(err) => {
                 log::debug!("cladefs: S3 AbortMultipartUpload {}: {err}", self.upload_id);
@@ -473,18 +494,28 @@ impl S3AbortGuard {
     }
 
     pub(super) async fn abort_now(&mut self) {
-        if let Some(state) = self.0.take() {
-            run_cleanup_uncancellable(state.abort()).await;
+        if let Some(state) = self.0.take()
+            && let Some(handle) = state.spawn_abort()
+        {
+            // Await the abort on the bucket's HTTP runtime; dropping `abort_now` detaches the
+            // task on that long-lived runtime rather than stranding it on a parked caller runtime.
+            match handle.await {
+                Ok(()) => {}
+                #[cfg(not(madsim))]
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                #[cfg(madsim)]
+                Err(err) if err.is_panic() => panic!("bucket cleanup task panicked: {err}"),
+                // Only reachable if the runtime itself is shutting down.
+                Err(_) => {}
+            }
         }
     }
 }
 
 impl Drop for S3AbortGuard {
     fn drop(&mut self) {
-        if let Some(state) = self.0.take()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(state.abort());
+        if let Some(state) = self.0.take() {
+            drop(state.spawn_abort());
         }
     }
 }
@@ -500,64 +531,96 @@ pub(super) async fn s3_initiate_multipart(
     path: &Path,
     base: &reqwest::Url,
 ) -> object_store::Result<(String, S3AbortGuard)> {
-    let mut create_url = base.clone();
-    create_url.set_query(Some("uploads="));
-    let mut create_headers: Vec<(&str, &str)> =
-        multipart.encryption_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    create_headers.push(("content-length", "0"));
-    let create_resp = s3_send_signed(
-        s3,
-        client,
-        region,
-        s3_express,
-        skip_signature,
-        multipart,
-        hyper::Method::POST,
-        create_url,
-        &create_headers,
-        bytes::Bytes::new(),
-    )
-    .await?;
-    let create_status = create_resp.status();
-    let create_body = crate::client::response_text_watched(create_resp, multipart.stall)
-        .await
-        .map_err(|err| object_store::Error::Generic { store: "cladefs", source: Box::new(err) })?;
-    if !create_status.is_success() {
-        return Err(s3_http_error(path, "CreateMultipartUpload", create_status, &create_body));
-    }
-    let (create_root, create_children) =
-        parse_s3_xml_doc(&create_body).map_err(|reason| object_store::Error::Generic {
-            store: "cladefs",
-            source: format!("{path}: CreateMultipartUpload invalid XML ({reason}): {create_body}")
-                .into(),
-        })?;
-    if create_root != "InitiateMultipartUploadResult" {
-        return Err(object_store::Error::Generic {
-            store: "cladefs",
-            source: format!(
-                "{path}: CreateMultipartUpload unexpected XML root <{create_root}>: {create_body}"
+    // Run initiation, XML parsing, and `S3AbortGuard` construction as one operation on the
+    // bucket's HTTP runtime so cancelling a cross-runtime caller after the reply arrives drops
+    // the unclaimed `S3AbortGuard` (spawning `AbortMultipartUpload`) instead of discarding a
+    // raw upload ID string.
+    let s3 = Arc::clone(s3);
+    let client = client.clone();
+    let region = region.to_owned();
+    let multipart = multipart.clone();
+    let path = path.clone();
+    let base = base.clone();
+    let runtime = multipart.runtime.clone();
+    runtime
+        .run(async move {
+            let mut create_url = base.clone();
+            create_url.set_query(Some("uploads="));
+            let mut create_headers: Vec<(&str, &str)> = multipart
+                .encryption_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            create_headers.push(("content-length", "0"));
+            let create_resp = s3_send_signed(
+                &s3,
+                &client,
+                &region,
+                s3_express,
+                skip_signature,
+                &multipart,
+                hyper::Method::POST,
+                create_url,
+                &create_headers,
+                bytes::Bytes::new(),
             )
-            .into(),
-        });
-    }
-    let upload_id = s3_xml_child(&create_children, "UploadId")
-        .filter(|id| !id.trim().is_empty())
-        .ok_or_else(|| object_store::Error::Generic {
-            store: "cladefs",
-            source: format!("{path}: CreateMultipartUpload missing <UploadId>").into(),
-        })?
-        .to_owned();
-    let guard = S3AbortGuard(Some(S3AbortState {
-        s3: Arc::clone(s3),
-        client: client.clone(),
-        region: region.to_owned(),
-        s3_express,
-        skip_signature,
-        multipart: multipart.clone(),
-        base: base.clone(),
-        upload_id: upload_id.clone(),
-    }));
-    Ok((upload_id, guard))
+            .await?;
+            let create_status = create_resp.status();
+            let create_body = crate::client::response_text_watched(
+                create_resp,
+                multipart.stall,
+                &multipart.runtime,
+            )
+            .await
+            .map_err(|err| object_store::Error::Generic {
+                store: "cladefs",
+                source: Box::new(err),
+            })?;
+            if !create_status.is_success() {
+                return Err(s3_http_error(
+                    &path,
+                    "CreateMultipartUpload",
+                    create_status,
+                    &create_body,
+                ));
+            }
+            let (create_root, create_children) =
+                parse_s3_xml_doc(&create_body).map_err(|reason| object_store::Error::Generic {
+                    store: "cladefs",
+                    source: format!(
+                        "{path}: CreateMultipartUpload invalid XML ({reason}): {create_body}"
+                    )
+                    .into(),
+                })?;
+            if create_root != "InitiateMultipartUploadResult" {
+                return Err(object_store::Error::Generic {
+                    store: "cladefs",
+                    source: format!(
+                        "{path}: CreateMultipartUpload unexpected XML root <{create_root}>: {create_body}"
+                    )
+                    .into(),
+                });
+            }
+            let upload_id = s3_xml_child(&create_children, "UploadId")
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| object_store::Error::Generic {
+                    store: "cladefs",
+                    source: format!("{path}: CreateMultipartUpload missing <UploadId>").into(),
+                })?
+                .to_owned();
+            let guard = S3AbortGuard(Some(S3AbortState {
+                s3,
+                client,
+                region,
+                s3_express,
+                skip_signature,
+                multipart,
+                base,
+                upload_id: upload_id.clone(),
+            }));
+            Ok((upload_id, guard))
+        })
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -601,35 +664,38 @@ pub(super) async fn s3_upload_part_once(
         // Propagate transport resets/stalls while reading error bodies as retryable transport
         // errors instead of swallowing them into a 4xx S3HttpError (which could mask
         // ExpiredToken/RequestTimeout and latch Refusal::Request; board 17253).
-        let text = crate::client::response_text_watched(part_resp, multipart.stall).await.map_err(
-            |err| (object_store::Error::Generic { store: "cladefs", source: Box::new(err) }, true),
-        )?;
+        let text =
+            crate::client::response_text_watched(part_resp, multipart.stall, &multipart.runtime)
+                .await
+                .map_err(|err| {
+                    (object_store::Error::Generic { store: "cladefs", source: Box::new(err) }, true)
+                })?;
         let code = s3_error_code(&text);
         let err = s3_http_error(path, &format!("UploadPart {part_number}"), status, &text);
         return Err((err, s3_is_retryable_part_error(status, code.as_deref())));
     }
     let etag = match part_resp.headers().get(reqwest::header::ETAG).map(|v| v.to_str()) {
-        Some(Ok(etag)) => etag.to_owned(),
-        Some(Err(err)) => {
-            return Err((
-                object_store::Error::Generic {
-                    store: "cladefs",
-                    source: format!("{path}: UploadPart {part_number} invalid ETag: {err}").into(),
-                },
-                false,
-            ));
-        }
-        None => {
-            return Err((
-                object_store::Error::Generic {
-                    store: "cladefs",
-                    source: format!("{path}: UploadPart {part_number} missing ETag").into(),
-                },
-                false,
-            ));
-        }
+        Some(Ok(etag)) => Ok(etag.to_owned()),
+        Some(Err(err)) => Err((
+            object_store::Error::Generic {
+                store: "cladefs",
+                source: format!("{path}: UploadPart {part_number} invalid ETag: {err}").into(),
+            },
+            false,
+        )),
+        None => Err((
+            object_store::Error::Generic {
+                store: "cladefs",
+                source: format!("{path}: UploadPart {part_number} missing ETag").into(),
+            },
+            false,
+        )),
     };
-    Ok(etag)
+    {
+        let _enter = multipart.runtime.enter();
+        drop(part_resp);
+    }
+    etag
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -679,7 +745,13 @@ pub(super) async fn s3_complete_multipart(
     // completing: propagate body read failures and require a parsed
     // `<CompleteMultipartUploadResult>` with non-empty `<ETag>` before acknowledging durability
     // (#5071).
-    let body = match crate::client::response_text_watched(complete_resp, multipart.stall).await {
+    let body = match crate::client::response_text_watched(
+        complete_resp,
+        multipart.stall,
+        &multipart.runtime,
+    )
+    .await
+    {
         Ok(body) => body,
         Err(err) => {
             guard.abort_now().await;
