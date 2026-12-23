@@ -1,0 +1,237 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! What an `Fsync::Wal` cell answers while its backup peer and its bucket come and go: a commit it
+//! answered is one another host that takes the cell finds, and one it can't answer waits, or fails
+//! once nothing will answer it. Its open cells, its uploader and the peer's store are the
+//! daemon's; the peer is reached in this process.
+//!
+//! An open cell of these tests is never closed, as one of a host that dies isn't.
+
+use super::tests::{Gated, idle, kept_in, pattern, reopened, write};
+use crate::{CellId, Errno, Error, ExtentId, OpenCell, VolatileSliceMut};
+use bucket_cell::layout::{Fsync, WalPeer};
+use bucket_cell::object_bucket::ObjectBucket;
+use futures::future::BoxFuture;
+use host_fs::aio;
+use local_cell::peer_wal::{
+    InProcessPeerWalClient, PeerWalClient, PeerWalDisk, PeerWalError, PeerWalStore, PeerWalStream,
+    ReplicaRecord,
+};
+use object_store::memory::InMemory;
+use std::mem::ManuallyDrop;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
+use tokio::time::timeout;
+
+const BLOCK: usize = OpenCell::BLOCK_SIZE as usize;
+
+/// How long a test waits for an answer that must come.
+const SOON: Duration = Duration::from_secs(30);
+
+/// How long it waits for one that must not.
+const A_WHILE: Duration = Duration::from_secs(1);
+
+/// The other host's peer WAL store, which no writer finds while it is away.
+struct Peer {
+    client: Arc<InProcessPeerWalClient>,
+    away: AtomicBool,
+}
+
+impl PeerWalClient for Peer {
+    fn pick_peer(&self, exclude: &[String]) -> Option<String> {
+        if self.away.load(Relaxed) { None } else { self.client.pick_peer(exclude) }
+    }
+
+    fn open_stream(
+        &self,
+        cell: CellId,
+        writer_epoch: u64,
+        base_commit: u64,
+        addr: &str,
+    ) -> BoxFuture<'static, Result<Arc<dyn PeerWalStream>, PeerWalError>> {
+        self.client.open_stream(cell, writer_epoch, base_commit, addr)
+    }
+
+    fn check_peer(
+        &self,
+        cell: CellId,
+        peer: &WalPeer,
+    ) -> BoxFuture<'static, Result<bool, PeerWalError>> {
+        self.client.check_peer(cell, peer)
+    }
+
+    fn fence_and_read(
+        &self,
+        cell: CellId,
+        new_epoch: u64,
+        peer: &WalPeer,
+    ) -> BoxFuture<'static, Result<Vec<ReplicaRecord>, PeerWalError>> {
+        self.client.fence_and_read(cell, new_epoch, peer)
+    }
+
+    fn drop_replica(
+        &self,
+        cell: CellId,
+        peer: &WalPeer,
+    ) -> BoxFuture<'static, Result<(), PeerWalError>> {
+        self.client.drop_replica(cell, peer)
+    }
+}
+
+/// A bucket, a backup peer, and the directories of the hosts that open a cell of theirs. Commit
+/// `n` of the cell writes extent `n`, and its root is `n`.
+struct Cluster {
+    dir: tempfile::TempDir,
+    gated: Arc<Gated>,
+    bucket: Arc<ObjectBucket>,
+    peer: Arc<Peer>,
+    cell: CellId,
+}
+
+impl Cluster {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let gated = Arc::new(Gated::over(Arc::new(InMemory::new())));
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "peer-wal"));
+        let root = dir.path().join("peer");
+        aio::create_dir(&root).await.unwrap();
+        let disk = root.clone();
+        let host_disk =
+            host_fs::blocking_async(move || bucket_cell::host_disk::HostDisk::of(&disk)).await;
+        let host_disk = host_disk.unwrap();
+        let store = PeerWalStore::open(vec![PeerWalDisk { root, host_disk }]).await.unwrap();
+        let client = InProcessPeerWalClient::new("peer:1", store);
+        let peer = Arc::new(Peer { client, away: AtomicBool::new(false) });
+        Self { dir, gated, bucket, peer, cell: crate::host_cell::new_alone() }
+    }
+
+    fn keeping(&self) -> local_cell::upload::Options {
+        local_cell::upload::Options {
+            peer_wal: Some(self.peer.clone()),
+            fsync: Fsync::Wal,
+            ..idle()
+        }
+    }
+
+    /// The cell, opened by a host that has none of it, named `host`.
+    async fn opened_by(&self, host: &str) -> Result<ManuallyDrop<OpenCell>, Error> {
+        let path = self.dir.path().join(host);
+        let of = (1 << 30, Some(self.cell));
+        Ok(ManuallyDrop::new(kept_in(path, of, &self.bucket, self.keeping()).await?))
+    }
+
+    /// The cell as the first host has it, with commit 1 in the bucket, and commit 2 on that host's
+    /// disk alone: made while no peer was to be found and the bucket took no segments, it was
+    /// answered to nobody, and who asked gave up. The peer is back since; the bucket isn't.
+    async fn with_commit_2_on_its_host_alone(&self) -> ManuallyDrop<OpenCell> {
+        let open = self.opened_by("first").await.unwrap();
+        write(&open, 1, &pattern(1, BLOCK)).await;
+        open.commit(Some(&[1])).await.unwrap();
+        self.peer.away.store(true, Relaxed);
+        self.gated.no_segments.store(true, Relaxed);
+        let answer = timeout(A_WHILE, commit(&open, 2)).await;
+        assert!(answer.is_err(), "answered with no peer and no bucket: {answer:?}");
+        self.peer.away.store(false, Relaxed);
+        open
+    }
+
+    /// The cell opened again by the first host's next daemon, from what the last one, killed, left
+    /// on its disk.
+    async fn restarted(&self, killed: ManuallyDrop<OpenCell>) -> ManuallyDrop<OpenCell> {
+        let to = self.dir.path().join("restarted");
+        // A copy: the killed daemon's open cell, in this process still, holds the directory's lock.
+        host_fs::blocking_async(|| local_cell::pages::shared().write_back_all()).await.unwrap();
+        copy_dir(killed.path().to_owned(), to.clone()).await;
+        ManuallyDrop::new(reopened(to, self.keeping()).await.unwrap())
+    }
+
+    /// Commits on after commit 2, which `open`'s host alone has. No commit is answered until the
+    /// bucket has that one, whatever the peer has; then the peer's word is enough again, and a host
+    /// that takes the cell finds it all.
+    async fn commits_past_commit_2(&self, open: ManuallyDrop<OpenCell>) {
+        if let Ok(answer) = timeout(A_WHILE, commit(&open, 3)).await {
+            let taken = self.opened_by("taker").await.map(|taken| taken.root());
+            panic!(
+                "commit 3 answered {answer:?}, commit 2 on its host alone: a taker has {taken:?}"
+            );
+        }
+        self.gated.no_segments.store(false, Relaxed);
+        timeout(SOON, open.wait_uploaded()).await.unwrap().unwrap();
+
+        self.gated.no_segments.store(true, Relaxed);
+        timeout(SOON, commit(&open, 4)).await.unwrap().unwrap();
+        let taken = self.opened_by("taker").await.unwrap();
+        assert_eq!(taken.root(), Ok(vec![4]));
+        for sequence in 1..=4 {
+            let mut data = vec![0; BLOCK];
+            let extent = ExtentId { cell: self.cell.id, sequence };
+            taken.read(extent, 0, &mut [VolatileSliceMut::from(&mut data[..])]).await.unwrap();
+            assert_eq!(data, pattern(sequence as u8, BLOCK));
+        }
+    }
+}
+
+/// Commit `n` of `open`, as its guest's `fsync` asks for it.
+async fn commit(open: &OpenCell, n: u8) -> Result<(), Errno> {
+    write(open, n.into(), &pattern(n, BLOCK)).await;
+    open.commit_ordered(Some(&[n])).await
+}
+
+async fn copy_dir(from: PathBuf, to: PathBuf) {
+    let mut dirs = vec![(from, to)];
+    while let Some((from, to)) = dirs.pop() {
+        aio::create_dir(&to).await.unwrap();
+        let mut entries = aio::read_dir(&from).await.unwrap();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            let to = to.join(entry.file_name());
+            if entry.file_type().await.unwrap().is_dir() {
+                dirs.push((entry.path(), to));
+            } else {
+                aio::copy(entry.path(), to).await.unwrap();
+            }
+        }
+    }
+}
+
+/// A commit the daemon recovered from its host's disk was never sent to a peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_peer_answers_past_a_commit_recovered_from_the_disk() {
+    let cluster = Cluster::new().await;
+    let killed = cluster.with_commit_2_on_its_host_alone().await;
+    let open = cluster.restarted(killed).await;
+    cluster.commits_past_commit_2(open).await;
+}
+
+/// A commit whose `fsync` gave up waiting was taken to be sent to a peer, and never was.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_peer_answers_past_a_commit_given_up_on() {
+    let cluster = Cluster::new().await;
+    let open = cluster.with_commit_2_on_its_host_alone().await;
+    cluster.commits_past_commit_2(open).await;
+}
+
+/// A commit that waits for the bucket, no peer to be found, fails once its uploader does, another
+/// host having taken the cell.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_waiting_for_the_bucket_fails_with_the_uploader() {
+    let cluster = Cluster::new().await;
+    let open = cluster.opened_by("first").await.unwrap();
+    cluster.peer.away.store(true, Relaxed);
+    cluster.gated.no_segments.store(true, Relaxed);
+    let taking = async {
+        // Refused, commit 1's segment is what the commit waits for.
+        while cluster.gated.segments_refused.load(Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let taken = cluster.opened_by("taker").await.unwrap();
+        cluster.gated.no_segments.store(false, Relaxed);
+        taken
+    };
+    let both = futures::future::join(commit(&open, 1), taking);
+    let (answer, _taken) = timeout(SOON, both).await.expect("the commit waits for good");
+    assert_eq!(answer, Err(Errno::EROFS));
+}

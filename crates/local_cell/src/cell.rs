@@ -314,8 +314,7 @@ pub struct LocalCell<D: Dir> {
     peer_wal_capture: std::sync::atomic::AtomicBool,
     /// Pending [`crate::peer_wal::ReplicaRecord`]s captured during `flush` and awaiting shipment
     /// to the active backup peer (pruned as S3 acknowledges commits).
-    peer_wal_outbox:
-        std::sync::Mutex<std::collections::VecDeque<Arc<crate::peer_wal::ReplicaRecord>>>,
+    peer_wal_outbox: std::sync::Mutex<crate::peer_wal::Outbox>,
     /// cladefs: told as each commit is ordered ([`LocalCell::listen_ordered`]): what a daemon's
     /// flusher of an idle cell sleeps on, with no timer (board 16889).
     ordered: event_listener::Event,
@@ -1082,7 +1081,7 @@ impl<D: Dir> LocalCell<D> {
             local_punch: std::sync::Mutex::new(local_punch),
             incarnation: node_local::Incarnation::now(),
             peer_wal_capture: std::sync::atomic::AtomicBool::new(false),
-            peer_wal_outbox: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            peer_wal_outbox: std::sync::Mutex::default(),
             ordered: event_listener::Event::new(),
         }
     }
@@ -2049,30 +2048,9 @@ impl<D: Dir> LocalCell<D> {
         self.peer_wal_capture.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Drains all captured [`crate::peer_wal::ReplicaRecord`]s with `commit_seq <= through` in
-    /// order.
-    pub(crate) fn take_peer_wal_records(
-        &self,
-        through: u64,
-    ) -> Vec<Arc<crate::peer_wal::ReplicaRecord>> {
-        let mut outbox =
-            self.peer_wal_outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut taken = Vec::new();
-        while outbox.front().is_some_and(|r| r.commit_seq <= through) {
-            if let Some(rec) = outbox.pop_front() {
-                taken.push(rec);
-            }
-        }
-        taken
-    }
-
-    /// Prunes any captured [`crate::peer_wal::ReplicaRecord`]s already acknowledged in S3.
-    pub(crate) fn trim_peer_wal_outbox(&self, cold_acked: u64) {
-        let mut outbox =
-            self.peer_wal_outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        while outbox.front().is_some_and(|r| r.commit_seq <= cold_acked) {
-            outbox.pop_front();
-        }
+    /// The records captured ([`crate::peer_wal::ReplicaRecord`]) and not sent to a backup peer.
+    pub(crate) fn peer_wal_outbox(&self) -> std::sync::MutexGuard<'_, crate::peer_wal::Outbox> {
+        self.peer_wal_outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Reads `buf.len()` bytes at `offset` in `extent`, as `locate` finds them.

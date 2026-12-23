@@ -8,6 +8,28 @@
 use super::*;
 
 impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
+    /// `failure`, of a step of the Peer WAL's: the uploader stops for it too, if `writer` can't go
+    /// on from it.
+    fn peer_wal_failed(&self, writer: &Writer<B>, failure: Failure) -> Failure {
+        let ends = matches!(
+            &failure,
+            Failure::Bucket(
+                bucket_cell::Error::Fenced
+                    | bucket_cell::Error::Stale
+                    | bucket_cell::Error::Deleted
+                    | bucket_cell::Error::NoCell
+                    | bucket_cell::Error::Lost(_)
+                    | bucket_cell::Error::Corrupt(_)
+            )
+        );
+        // Stopped already, it says why itself: a wait it ended fails with that.
+        if ends && self.failed().is_none() {
+            self.fail(writer, failure.clone());
+            self.wake.notify_one();
+        }
+        failure
+    }
+
     /// Makes all local commits up through `through` durable via the distributed Peer WAL
     /// (or cold object storage if no backup peer is attached or a single record exceeds the peer
     /// frame size limit).
@@ -53,30 +75,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 )));
             }
         }
-        let records = self.cell().take_peer_wal_records(through);
+        let records = self.cell().peer_wal_outbox().take(through);
         let mut fallback_to_cold = false;
         for record in records {
-            if record.check_bounds().is_err() {
+            if record.record.check_bounds().is_err() {
                 fallback_to_cold = true;
                 break;
             }
-            if let Err(err) = replicator.replicate(record).await {
-                let failure = Failure::from(err);
-                if matches!(
-                    &failure,
-                    Failure::Bucket(
-                        bucket_cell::Error::Fenced
-                            | bucket_cell::Error::Stale
-                            | bucket_cell::Error::Deleted
-                            | bucket_cell::Error::NoCell
-                            | bucket_cell::Error::Lost(_)
-                            | bucket_cell::Error::Corrupt(_)
-                    )
-                ) {
-                    self.fail(&writer, failure.clone());
-                    self.wake.notify_one();
-                }
-                return Err(failure);
+            if let Err(failure) = replicator.replicate(record).await {
+                return Err(self.peer_wal_failed(&writer, failure));
             }
         }
         if fallback_to_cold {
@@ -109,26 +116,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             return Ok(());
         };
         let cold_acked = self.progress().head_acknowledged;
-        match replicator.detach_and_close(cold_acked).await {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                let failure = Failure::from(err);
-                if matches!(
-                    &failure,
-                    Failure::Bucket(
-                        bucket_cell::Error::Fenced
-                            | bucket_cell::Error::Stale
-                            | bucket_cell::Error::Deleted
-                            | bucket_cell::Error::NoCell
-                            | bucket_cell::Error::Lost(_)
-                            | bucket_cell::Error::Corrupt(_)
-                    )
-                ) {
-                    self.fail(&writer, failure.clone());
-                    self.wake.notify_one();
-                }
-                Err(failure)
-            }
-        }
+        let detached = replicator.detach_and_close(cold_acked).await;
+        detached.map_err(|failure| self.peer_wal_failed(&writer, failure))
     }
 }

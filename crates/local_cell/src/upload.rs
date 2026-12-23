@@ -2474,6 +2474,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         progress.failed = Some(err.clone());
         drop(progress);
         self.changed.notify(usize::MAX);
+        if let Some(replicator) = self.peer_wal_replicator.get() {
+            replicator.uploads_ended(err);
+        }
     }
 
     /// Opens the cell `recovering` recovered, as the bucket holds its cell (see the module's
@@ -2927,6 +2930,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         let _ = client.drop_replica(writer.cell(), &peer).await;
                     }
                 }
+            } else if local_epoch > cold_acked {
+                // This host's disk alone has them, and no peer's ack counts before the bucket does.
+                self.progress().wanted = true;
+                self.wake.notify_one();
             }
         } else if local_epoch > cold_acked {
             self.progress().wanted = true;
@@ -3181,7 +3188,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 })
                 .max();
             self.progress().head_acknowledged_through(last_epoch);
-            self.cell().trim_peer_wal_outbox(last_epoch);
+            self.cell().peer_wal_outbox().trim(last_epoch);
             if let Some(replicator) = self.peer_wal_replicator.get() {
                 replicator.note_cold_ack(last_epoch, max_local_seg);
             }

@@ -73,7 +73,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 
 crate cladefs_core production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
-  bucket.rs bucket/lifecycle.rs bucket/peers.rs bucket/write_budgets.rs cache.rs
+  bucket.rs bucket/lifecycle.rs bucket/peer_wal.rs bucket/peers.rs bucket/write_budgets.rs
+  cache.rs
   cache/contents.rs cache/holders.rs cache/index.rs cache/memory.rs
   caller.rs
   cell_dir.rs cell_table.rs collect.rs ephemeral_host.rs errno.rs error.rs evidence.rs
@@ -298,7 +299,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   upload/open.rs upload/runtime.rs upload/shuttle_tests.rs upload/version.rs upload/wal_attach.rs
   uploads.rs wal.rs written.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_writer_crash_recovers_acked_tail_from_backup_peer
-  peer_wal/mod.rs peer_wal/recovery.rs peer_wal/replicator.rs
+  peer_wal/mod.rs peer_wal/outbox.rs peer_wal/recovery.rs peer_wal/replicator.rs
 
 crate machine_net production
 fuzz //crates/machine_net:machine_net_test machine_net/src/fuzz.rs harness_survives_mutated_and_random_inputs

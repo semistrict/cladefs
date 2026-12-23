@@ -475,8 +475,7 @@ impl<D: Dir> LocalCell<D> {
         logs: &mut Logs<D::File>,
         records: &[(SegmentId, LogRecord)],
     ) -> Result<(), Error> {
-        let mut staged: Vec<Arc<crate::peer_wal::ReplicaRecord>> =
-            Vec::with_capacity(records.len());
+        let mut staged = Vec::with_capacity(records.len());
         let mut at = 0;
         while at < records.len() {
             let segment = records[at].0;
@@ -527,21 +526,21 @@ impl<D: Dir> LocalCell<D> {
                 // spanning segments; `durable_through` must not advance until the final fragment
                 // (`continued.is_none()`) is ACKed (review #1540 #6488).
                 let completes_commit = record.contents.continued.is_none();
-                staged.push(Arc::new(crate::peer_wal::ReplicaRecord {
+                let replica = crate::peer_wal::ReplicaRecord {
                     commit_seq,
                     segment: segment.number,
                     log_header,
                     framed_record,
                     own_extents,
                     completes_commit,
-                }));
+                };
+                staged.push((replica, &record.contents));
             }
             at += run;
         }
-        if !staged.is_empty() {
-            let mut outbox =
-                self.peer_wal_outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            outbox.extend(staged);
+        let mut outbox = self.peer_wal_outbox();
+        for (replica, contents) in staged {
+            outbox.push(replica, contents);
         }
         Ok(())
     }
