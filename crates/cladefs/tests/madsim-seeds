@@ -86,3 +86,5 @@
 20261221000572 board 19252: ephemeral_promotion_seeds_part_cache_for_subsequent_forks timed out its 10 s pre-copy wait while ObjectBucket::object_put held the Continued segment Create at both BUGGIFY zombie_hold() sites (12.60 s total, up to 2 * ZOMBIE_HOLD = 16 s)
 20261221000599 board 19252: the same on Nightly 50760431674 (0bf21d4e3e) before later main commits shifted its draw
 20261221000758 board 19252: the same, pre-copy Continued segment Create held 14.75 s across both BUGGIFY zombie_hold() sites
+20261223001719 board 19609: wal::peer_wal_controlled_backup_drain_zero_pause_handoff timed out its fixed 20 s wait_head_wal_peer_cleared (cleared at 21.17 s) because wind_down_clean ran checkpoint_unless_cut (6.98 s ZOMBIE_HOLD on state/0) before replicator.detach_and_close (6.82 s on head Update) after a 7.30 s seg/1 Create hold
+20261223000958 board 19609: the same (cleared at 20.25 s): seg/2 Create hit both ZOMBIE_HOLD sites (6.16 s + 6.88 s = 13.04 s) plus 7.18 s on close checkpoint / head Update, exceeding 20 s (< 3 * ZOMBIE_HOLD + 0.5 s = 24.5 s irreducible clean-close bound)
