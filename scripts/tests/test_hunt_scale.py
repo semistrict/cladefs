@@ -241,6 +241,56 @@ class Scales(unittest.TestCase):
                 )
             self.assertEqual(out.getvalue(), f"400 {400 * 4 + SCALE.FUZZ_SLACK_SECS} 2\n")
 
+            # CLI --config expands at its use site AFTER home .bazelrc unconditional flags,
+            # including nested --config definitions (review finding #6782).
+            workspace_rc = Path(tmp) / "workspace.bazelrc"
+            home_rc = Path(tmp) / "home.bazelrc"
+            workspace_rc.write_text(
+                "build:fuzz --jobs=1\n"
+                "build:outer --config=inner\n"
+                "build:inner --jobs=1\n"
+            )
+            home_rc.write_text("build --jobs=2\n")
+            self.assertEqual(
+                SCALE.effective_jobs(
+                    32,
+                    {"CLADEFS_BAZEL_JOBS": "2"},
+                    bazelrc_paths=[workspace_rc, home_rc],
+                    configs=("fuzz",),
+                ),
+                1,
+            )
+            self.assertEqual(
+                SCALE.effective_jobs(
+                    32,
+                    {"CLADEFS_BAZEL_JOBS": "2"},
+                    bazelrc_paths=[workspace_rc, home_rc],
+                    configs=("outer",),
+                ),
+                1,
+            )
+            # Resource expressions on both --jobs and --local_test_jobs resolve against
+            # Bazel's effective HOST_CPUS; unsupported expressions fail hard (finding #6783).
+            expr_rc = Path(tmp) / "expr.bazelrc"
+            expr_rc.write_text("test --jobs=HOST_CPUS*0.5\n")
+            self.assertEqual(SCALE.effective_jobs(2, {}, bazelrc_paths=[expr_rc]), 1)
+            self.assertEqual(
+                SCALE.effective_jobs(32, {"CLADEFS_BAZEL_JOBS": "2"}, bazelrc_paths=[expr_rc]),
+                1,
+            )
+            expr_rc.write_text("test --local_test_jobs=HOST_CPUS*0.5\n")
+            self.assertEqual(SCALE.effective_jobs(2, {}, bazelrc_paths=[expr_rc]), 1)
+            expr_rc.write_text("test --local_test_jobs=HOST_CPUS-1\n")
+            self.assertEqual(SCALE.effective_jobs(4, {}, bazelrc_paths=[expr_rc]), 3)
+            for unsupported in (
+                "test --jobs=HOST_RAM*0.001\n",
+                "test --local_test_jobs=HOST_RAM*.5\n",
+                "build --jobs=0\n",
+            ):
+                expr_rc.write_text(unsupported)
+                with self.assertRaises(ValueError):
+                    SCALE.effective_jobs(4, {}, bazelrc_paths=[expr_rc])
+
     @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux Hotbed CI installer")
     def test_hotbed_installer_and_hunt_scale_agree_on_jobs(self):
         """End-to-end seam: install-bazelisk.sh's --jobs=2 and CLADEFS_BAZEL_JOBS keep fuzz-0
@@ -299,6 +349,25 @@ class Scales(unittest.TestCase):
                 waves = -(-18 // jobs)
                 worst_case = SCALE.FUZZ_BUILD_SECS + (waves - 1) * secs * SCALE.MOST_HARNESSES + test_timeout
                 self.assertLessEqual(worst_case, hotbed["timeout"] * 60)
+
+            # A stricter workspace `build:fuzz --jobs=1` still wins after the installer appends
+            # `build --jobs=2` to ~/.bazelrc and exports CLADEFS_BAZEL_JOBS=2.
+            ws_rc = root / "workspace.bazelrc"
+            ws_rc.write_text("build:fuzz --jobs=1\n")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(
+                    SCALE.main(
+                        ["fuzz", str(hotbed["secs"]), str(hotbed["budget"]), "18", "32", "--config", "fuzz"],
+                        {
+                            "HOME": str(home),
+                            "CLADEFS_BAZELRC_PATHS": os.pathsep.join([str(ws_rc), str(home / ".bazelrc")]),
+                            **exported,
+                        },
+                    ),
+                    0,
+                )
+            self.assertEqual(out.getvalue(), f"200 {200 * 4 + SCALE.FUZZ_SLACK_SECS} 1\n")
 
     def test_the_plan_is_an_output_and_the_summary_a_table(self):
         with tempfile.TemporaryDirectory() as directory:

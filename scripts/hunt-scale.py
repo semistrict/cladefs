@@ -45,7 +45,9 @@ concurrency on the node it runs on (see `effective_jobs` and `fuzz_run`), as
 import argparse
 import datetime
 import json
+import math
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -217,8 +219,34 @@ def plan(name, night):
     return planned
 
 
-def _positive_int(value):
-    return int(value) if value.isdigit() and int(value) >= 1 else None
+_HOST_CPUS_EXPR = re.compile(
+    r"^HOST_CPUS(?:\*(\d+(?:\.\d+)?|\.\d+))?(?:([+-])(\d+(?:\.\d+)?|\.\d+))?$"
+)
+
+
+def _parse_job_expr(raw, host_cpus, *, allow_zero):
+    """Parse a Bazel `--jobs` or `--local_test_jobs` value against `host_cpus`.
+
+    Supports `auto`, positive integers (`0` resets `--local_test_jobs`), and Bazel's
+    `HOST_CPUS[*factor][+/-offset]` resource expressions. Fails hard on unsupported expressions
+    (such as `HOST_RAM`) rather than silently dropping a concurrency cap.
+    """
+    if raw == "auto":
+        return None
+    if raw.isdigit():
+        val = int(raw)
+        if val == 0 and allow_zero:
+            return None
+        if val >= 1:
+            return val
+        raise ValueError(f"invalid Bazel job count {raw!r}")
+    if match := _HOST_CPUS_EXPR.fullmatch(raw):
+        mult = float(match.group(1)) if match.group(1) else 1.0
+        offset = float(match.group(3)) if match.group(3) else 0.0
+        if match.group(2) == "-":
+            offset = -offset
+        return max(1, math.floor(host_cpus * mult + offset))
+    raise ValueError(f"unsupported Bazel job expression {raw!r}")
 
 
 def _read_rc_lines(path):
@@ -234,22 +262,20 @@ def _read_rc_lines(path):
         yield buf
 
 
-def bazel_rc_jobs(paths, configs=()):
+def bazel_rc_jobs(paths, configs=(), host_cpus=1):
     """Effective Bazel test concurrency cap configured across `.bazelrc` `paths`, or None.
 
-    Reads `common`, `build`, and `test` lines (unconditional, platform-matched, or matching
-    `configs`) in order, letting later lines override earlier ones within a command and `test`
-    override `build` override `common`, matching Bazel's own precedence for `--jobs` / `-j` and
-    `--local_test_jobs`.
+    Expands unconditional `common`, `build`, and `test` flags across `paths`, then platform
+    configs (when `--enable_platform_specific_config` is set), then CLI `configs` at their use
+    sites (including nested `--config` definitions), matching Bazel's precedence for `--jobs` /
+    `-j` and `--local_test_jobs`.
     """
-    active_configs = set(configs)
-    if sys.platform.startswith("linux"):
-        active_configs.add("linux")
-    elif sys.platform == "darwin":
-        active_configs.add("macos")
+    if host_cpus < 1:
+        raise ValueError(f"host_cpus must be >= 1, got {host_cpus}")
 
-    jobs_by_cmd = {"common": None, "build": None, "test": None}
-    test_jobs_by_cmd = {"common": None, "build": None, "test": None}
+    commands = ("common", "build", "test")
+    base_flags = {cmd: [] for cmd in commands}
+    config_flags = {}
 
     for path in paths:
         rc = Path(path)
@@ -264,39 +290,72 @@ def bazel_rc_jobs(paths, configs=()):
                 continue
             head = tokens[0]
             cmd, cfg = head.split(":", 1) if ":" in head else (head, None)
-            if cmd not in jobs_by_cmd:
+            if cmd not in base_flags:
                 continue
-            if cfg is not None and cfg not in active_configs:
-                continue
-            i = 1
-            while i < len(tokens):
-                tok = tokens[i]
-                i += 1
-                if tok.startswith("--jobs="):
-                    jobs_by_cmd[cmd] = _positive_int(tok.split("=", 1)[1])
-                elif tok == "--jobs" and i < len(tokens):
-                    jobs_by_cmd[cmd] = _positive_int(tokens[i])
-                    i += 1
-                elif tok == "-j" and i < len(tokens):
-                    jobs_by_cmd[cmd] = _positive_int(tokens[i])
-                    i += 1
-                elif tok.startswith("-j") and len(tok) > 2:
-                    jobs_by_cmd[cmd] = _positive_int(tok[2:])
-                elif tok.startswith("--local_test_jobs="):
-                    test_jobs_by_cmd[cmd] = _positive_int(tok.split("=", 1)[1])
-                elif tok == "--local_test_jobs" and i < len(tokens):
-                    test_jobs_by_cmd[cmd] = _positive_int(tokens[i])
-                    i += 1
+            if cfg is None:
+                base_flags[cmd].extend(tokens[1:])
+            else:
+                config_flags.setdefault(cfg, {c: [] for c in commands})[cmd].extend(tokens[1:])
 
-    resolved_jobs = next(
-        (jobs_by_cmd[c] for c in ("test", "build", "common") if jobs_by_cmd[c] is not None),
-        None,
-    )
-    resolved_test_jobs = next(
-        (test_jobs_by_cmd[c] for c in ("test", "build", "common")
-         if test_jobs_by_cmd[c] is not None),
-        None,
-    )
+    resolved_jobs = None
+    resolved_test_jobs = None
+    platform_config_enabled = False
+
+    def apply_tokens(tokens, visiting):
+        nonlocal resolved_jobs, resolved_test_jobs, platform_config_enabled
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            i += 1
+            if tok == "--enable_platform_specific_config":
+                platform_config_enabled = True
+            elif tok == "--noenable_platform_specific_config":
+                platform_config_enabled = False
+            elif tok.startswith("--config="):
+                expand_config(tok.split("=", 1)[1], visiting)
+            elif tok == "--config" and i < len(tokens):
+                expand_config(tokens[i], visiting)
+                i += 1
+            elif tok.startswith("--jobs="):
+                resolved_jobs = _parse_job_expr(tok.split("=", 1)[1], host_cpus, allow_zero=False)
+            elif tok == "--jobs" and i < len(tokens):
+                resolved_jobs = _parse_job_expr(tokens[i], host_cpus, allow_zero=False)
+                i += 1
+            elif tok == "-j" and i < len(tokens):
+                resolved_jobs = _parse_job_expr(tokens[i], host_cpus, allow_zero=False)
+                i += 1
+            elif tok.startswith("-j") and len(tok) > 2:
+                resolved_jobs = _parse_job_expr(tok[2:], host_cpus, allow_zero=False)
+            elif tok.startswith("--local_test_jobs="):
+                resolved_test_jobs = _parse_job_expr(
+                    tok.split("=", 1)[1], host_cpus, allow_zero=True
+                )
+            elif tok == "--local_test_jobs" and i < len(tokens):
+                resolved_test_jobs = _parse_job_expr(tokens[i], host_cpus, allow_zero=True)
+                i += 1
+
+    def expand_config(cfg, visiting):
+        if cfg in visiting or cfg not in config_flags:
+            return
+        visiting.add(cfg)
+        try:
+            for cmd in commands:
+                apply_tokens(config_flags[cfg][cmd], visiting)
+        finally:
+            visiting.remove(cfg)
+
+    for cmd in commands:
+        apply_tokens(base_flags[cmd], set())
+
+    if platform_config_enabled:
+        if sys.platform.startswith("linux"):
+            expand_config("linux", set())
+        elif sys.platform == "darwin":
+            expand_config("macos", set())
+
+    for cfg in configs:
+        expand_config(cfg, set())
+
     caps = [v for v in (resolved_jobs, resolved_test_jobs) if v is not None]
     return min(caps) if caps else None
 
@@ -328,7 +387,9 @@ def effective_jobs(cpus, environ=os.environ, bazelrc_paths=None, configs=()):
             ]
         else:
             bazelrc_paths = []
-    rc_jobs = bazel_rc_jobs(bazelrc_paths, configs=configs)
+    # When install-bazelisk.sh caps CLADEFS_BAZEL_JOBS it also pins Bazel's CPU affinity to that
+    # count, so Bazel's HOST_CPUS sees at most `jobs`.
+    rc_jobs = bazel_rc_jobs(bazelrc_paths, configs=configs, host_cpus=jobs)
     if rc_jobs is not None:
         jobs = min(jobs, rc_jobs)
     return jobs
