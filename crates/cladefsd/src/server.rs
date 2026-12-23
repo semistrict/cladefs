@@ -283,7 +283,7 @@ pub(super) enum DiskDirtyError {
 /// Lifecycle of a connection's attached [`block_image::BlockImage`]. Kept in `Attached` while
 /// [`Connection::close_block_image`] awaits teardown so concurrent [`cells::CellWriter::drain_pending`]
 /// callers still wait on the flusher and observe any latched failure even after close finishes.
-pub(super) enum BlockImageSlot {
+enum BlockImageSlot {
     None,
     Attached(Arc<block_image::BlockImage>),
     ClosedFailed(Errno),
