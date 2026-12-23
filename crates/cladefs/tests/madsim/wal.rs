@@ -397,10 +397,22 @@ async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes
     .await
     .unwrap();
     let cell = create_wal_disk(&mgr).await;
+    // Asked again while the cell closes, let go of by its guest just before.
     let resize = |capacity| {
         mgr.spawn(async move {
-            let request = ResizeCellRequest { capacity, tenant: 0, cell };
-            connect(1).await.resize_cell(request).await
+            let mut client = connect(1).await;
+            loop {
+                let request = ResizeCellRequest { capacity, tenant: 0, cell };
+                match client.resize_cell(request).await {
+                    Err(status)
+                        if cladefs::cladefsd::control::errno(&status)
+                            == Some(cladefs::Errno::EBUSY) =>
+                    {
+                        madsim::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    answered => return answered,
+                }
+            }
         })
     };
     if matches!(change, Change::DiskAgain) {
@@ -408,7 +420,8 @@ async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes
     }
     // One the bucket has, which the take below finds, whatever capacity it asks for; and the peer
     // it was on let go, as the cell closes.
-    resize(UPLOADED).await.unwrap().unwrap();
+    let uploaded = madsim::time::timeout(Duration::from_secs(30), resize(UPLOADED)).await;
+    uploaded.expect("the cell never closed").unwrap().unwrap();
     wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(10)).await.unwrap();
 
     let (opened_tx, opened_rx) = futures::channel::oneshot::channel();
@@ -492,18 +505,22 @@ async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes
     kill_down(nodes[0].id()).await;
     host_fs::lose(nodes[0].id());
     faults.set(Odds::NONE);
-    let (capacity, versions) = mgr
+    let versions = mgr
         .spawn(async move {
             take_wal_cell(2, cell, 10, false).await.unwrap();
             let mut client = connect(2).await;
-            let stat = client.stat_cell(StatCellRequest { tenant: 0, cell }).await.unwrap();
             let listed = client.list_versions(ListVersionsRequest { tenant: 0, cell }).await;
             let versions = listed.unwrap().into_inner().versions;
-            let ids: Vec<u64> = versions.into_iter().map(|version| version.id).collect();
-            (stat.into_inner().capacity, ids)
+            versions.into_iter().map(|version| version.id).collect::<Vec<u64>>()
         })
         .await
         .unwrap();
+    // A disk's own size, its image's once it has one: its cell holds more, for what the image keeps.
+    let capacity = nodes[1].spawn(async move {
+        let id = cladefs::CellId { tenant: 0, id: cell };
+        crate::current_daemon().unwrap().cell_capacity(id).await.unwrap()
+    });
+    let capacity = capacity.await.unwrap();
     match answered {
         Ok(Ok(Some(version))) => {
             assert!(versions.contains(&version), "the version answered went with its host");
