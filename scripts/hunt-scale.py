@@ -220,33 +220,39 @@ def plan(name, night):
 
 
 _HOST_CPUS_EXPR = re.compile(
-    r"^HOST_CPUS(?:\*(\d+(?:\.\d+)?|\.\d+))?(?:([+-])(\d+(?:\.\d+)?|\.\d+))?$"
+    r"^HOST_CPUS(?:([*-])(\d+(?:\.\d+)?|\.\d+))?$"
 )
 
 
 def _parse_job_expr(raw, host_cpus, *, allow_zero):
     """Parse a Bazel `--jobs` or `--local_test_jobs` value against `host_cpus`.
 
-    Supports `auto`, positive integers (`0` resets `--local_test_jobs`), and Bazel's
-    `HOST_CPUS[*factor][+/-offset]` resource expressions. Fails hard on unsupported expressions
-    (such as `HOST_RAM`) rather than silently dropping a concurrency cap.
+    Matches Bazel 9.3.3 `ResourceConverter.IntegerConverter`: supports `auto`, non-negative
+    integers, and single-operation `HOST_CPUS[*factor]` / `HOST_CPUS-offset` expressions rounded
+    to nearest with half ties toward +infinity, then validated with the same zero/positive bounds
+    as literal counts (`0` resets `--local_test_jobs`; `<= 0` fails on `--jobs`). Fails hard on
+    unsupported expressions (such as `HOST_RAM`, `+`, or chained ops).
     """
     if raw == "auto":
         return None
     if raw.isdigit():
         val = int(raw)
-        if val == 0 and allow_zero:
-            return None
-        if val >= 1:
-            return val
-        raise ValueError(f"invalid Bazel job count {raw!r}")
-    if match := _HOST_CPUS_EXPR.fullmatch(raw):
-        mult = float(match.group(1)) if match.group(1) else 1.0
-        offset = float(match.group(3)) if match.group(3) else 0.0
-        if match.group(2) == "-":
-            offset = -offset
-        return max(1, math.floor(host_cpus * mult + offset))
-    raise ValueError(f"unsupported Bazel job expression {raw!r}")
+    elif match := _HOST_CPUS_EXPR.fullmatch(raw):
+        op, operand = match.group(1), match.group(2)
+        if op is None:
+            resolved = float(host_cpus)
+        elif op == "*":
+            resolved = host_cpus * float(operand)
+        else:
+            resolved = host_cpus - float(operand)
+        val = math.floor(resolved + 0.5)
+    else:
+        raise ValueError(f"unsupported Bazel job expression {raw!r}")
+    if val == 0 and allow_zero:
+        return None
+    if val >= 1:
+        return val
+    raise ValueError(f"invalid Bazel job count {raw!r} (resolved to {val})")
 
 
 def _read_rc_lines(path):
@@ -262,13 +268,31 @@ def _read_rc_lines(path):
         yield buf
 
 
-def bazel_rc_jobs(paths, configs=(), host_cpus=1):
+def _platform_config_name():
+    if sys.platform.startswith("linux"):
+        return "linux"
+    if sys.platform == "darwin":
+        return "macos"
+    return None
+
+
+def _platform_config_toggle(token):
+    if token in ("--enable_platform_specific_config", "--enable_platform_specific_config=true",
+                 "--enable_platform_specific_config=1"):
+        return True
+    if token in ("--noenable_platform_specific_config", "--enable_platform_specific_config=false",
+                 "--enable_platform_specific_config=0"):
+        return False
+    return None
+
+
+def bazel_rc_jobs(paths, configs=(), host_cpus=1, platform_config=None):
     """Effective Bazel test concurrency cap configured across `.bazelrc` `paths`, or None.
 
-    Expands unconditional `common`, `build`, and `test` flags across `paths`, then platform
-    configs (when `--enable_platform_specific_config` is set), then CLI `configs` at their use
-    sites (including nested `--config` definitions), matching Bazel's precedence for `--jobs` /
-    `-j` and `--local_test_jobs`.
+    Expands unconditional `common`, `build`, and `test` flags across `paths`, expands CLI
+    `configs` (and nested `--config` definitions) at their use sites, and expands the platform
+    config at the winning `--enable_platform_specific_config` option's position, matching Bazel
+    9.3.3's `ConfigExpander` precedence for `--jobs` / `-j` and `--local_test_jobs`.
     """
     if host_cpus < 1:
         raise ValueError(f"host_cpus must be >= 1, got {host_cpus}")
@@ -297,64 +321,74 @@ def bazel_rc_jobs(paths, configs=(), host_cpus=1):
             else:
                 config_flags.setdefault(cfg, {c: [] for c in commands})[cmd].extend(tokens[1:])
 
-    resolved_jobs = None
-    resolved_test_jobs = None
-    platform_config_enabled = False
-
-    def apply_tokens(tokens, visiting):
-        nonlocal resolved_jobs, resolved_test_jobs, platform_config_enabled
+    def expand_tokens(tokens, visiting):
+        expanded = []
         i = 0
         while i < len(tokens):
             tok = tokens[i]
             i += 1
-            if tok == "--enable_platform_specific_config":
-                platform_config_enabled = True
-            elif tok == "--noenable_platform_specific_config":
-                platform_config_enabled = False
-            elif tok.startswith("--config="):
-                expand_config(tok.split("=", 1)[1], visiting)
+            if tok.startswith("--config="):
+                expanded.extend(expand_config(tok.split("=", 1)[1], visiting))
             elif tok == "--config" and i < len(tokens):
-                expand_config(tokens[i], visiting)
+                expanded.extend(expand_config(tokens[i], visiting))
                 i += 1
-            elif tok.startswith("--jobs="):
-                resolved_jobs = _parse_job_expr(tok.split("=", 1)[1], host_cpus, allow_zero=False)
-            elif tok == "--jobs" and i < len(tokens):
-                resolved_jobs = _parse_job_expr(tokens[i], host_cpus, allow_zero=False)
-                i += 1
-            elif tok == "-j" and i < len(tokens):
-                resolved_jobs = _parse_job_expr(tokens[i], host_cpus, allow_zero=False)
-                i += 1
-            elif tok.startswith("-j") and len(tok) > 2:
-                resolved_jobs = _parse_job_expr(tok[2:], host_cpus, allow_zero=False)
-            elif tok.startswith("--local_test_jobs="):
-                resolved_test_jobs = _parse_job_expr(
-                    tok.split("=", 1)[1], host_cpus, allow_zero=True
-                )
-            elif tok == "--local_test_jobs" and i < len(tokens):
-                resolved_test_jobs = _parse_job_expr(tokens[i], host_cpus, allow_zero=True)
-                i += 1
+            else:
+                expanded.append(tok)
+        return expanded
 
     def expand_config(cfg, visiting):
         if cfg in visiting or cfg not in config_flags:
-            return
+            return []
         visiting.add(cfg)
         try:
+            out = []
             for cmd in commands:
-                apply_tokens(config_flags[cfg][cmd], visiting)
+                out.extend(expand_tokens(config_flags[cfg][cmd], visiting))
+            return out
         finally:
             visiting.remove(cfg)
 
+    flat = []
     for cmd in commands:
-        apply_tokens(base_flags[cmd], set())
-
-    if platform_config_enabled:
-        if sys.platform.startswith("linux"):
-            expand_config("linux", set())
-        elif sys.platform == "darwin":
-            expand_config("macos", set())
-
+        flat.extend(expand_tokens(base_flags[cmd], set()))
     for cfg in configs:
-        expand_config(cfg, set())
+        flat.extend(expand_config(cfg, set()))
+
+    winning_platform = None
+    for idx, tok in enumerate(flat):
+        toggle = _platform_config_toggle(tok)
+        if toggle is not None:
+            winning_platform = (idx, toggle)
+
+    if winning_platform is not None and winning_platform[1]:
+        plat = _platform_config_name() if platform_config is None else platform_config
+        if plat:
+            idx = winning_platform[0]
+            flat = flat[:idx] + expand_config(plat, set()) + flat[idx + 1:]
+
+    resolved_jobs = None
+    resolved_test_jobs = None
+    i = 0
+    while i < len(flat):
+        tok = flat[i]
+        i += 1
+        if tok.startswith("--jobs="):
+            resolved_jobs = _parse_job_expr(tok.split("=", 1)[1], host_cpus, allow_zero=False)
+        elif tok == "--jobs" and i < len(flat):
+            resolved_jobs = _parse_job_expr(flat[i], host_cpus, allow_zero=False)
+            i += 1
+        elif tok == "-j" and i < len(flat):
+            resolved_jobs = _parse_job_expr(flat[i], host_cpus, allow_zero=False)
+            i += 1
+        elif tok.startswith("-j") and len(tok) > 2:
+            resolved_jobs = _parse_job_expr(tok[2:], host_cpus, allow_zero=False)
+        elif tok.startswith("--local_test_jobs="):
+            resolved_test_jobs = _parse_job_expr(
+                tok.split("=", 1)[1], host_cpus, allow_zero=True
+            )
+        elif tok == "--local_test_jobs" and i < len(flat):
+            resolved_test_jobs = _parse_job_expr(flat[i], host_cpus, allow_zero=True)
+            i += 1
 
     caps = [v for v in (resolved_jobs, resolved_test_jobs) if v is not None]
     return min(caps) if caps else None

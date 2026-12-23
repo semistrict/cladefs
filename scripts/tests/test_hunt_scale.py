@@ -269,27 +269,51 @@ class Scales(unittest.TestCase):
                 ),
                 1,
             )
-            # Resource expressions on both --jobs and --local_test_jobs resolve against
-            # Bazel's effective HOST_CPUS; unsupported expressions fail hard (finding #6783).
+            # Platform config expands at the winning --enable_platform_specific_config position,
+            # so a later `test --jobs=1` overrides `build:linux --jobs=2` (finding #6784).
+            plat_rc = Path(tmp) / "platform.bazelrc"
+            plat_rc.write_text(
+                "common --enable_platform_specific_config\n"
+                "build:linux --jobs=2\n"
+                "test --jobs=1\n"
+            )
+            self.assertEqual(SCALE.bazel_rc_jobs([plat_rc], host_cpus=4, platform_config="linux"), 1)
+            plat_rc.write_text(
+                "common --enable_platform_specific_config\n"
+                "build:linux --jobs=1\n"
+                "test --noenable_platform_specific_config\n"
+            )
+            self.assertIsNone(SCALE.bazel_rc_jobs([plat_rc], host_cpus=4, platform_config="linux"))
+
+            # Resource expressions on both --jobs and --local_test_jobs match Bazel 9.3.3
+            # rounding (half ties up), zero handling, and single-op validation (findings #6783/#6785).
             expr_rc = Path(tmp) / "expr.bazelrc"
             expr_rc.write_text("test --jobs=HOST_CPUS*0.5\n")
             self.assertEqual(SCALE.effective_jobs(2, {}, bazelrc_paths=[expr_rc]), 1)
+            self.assertEqual(SCALE.effective_jobs(3, {}, bazelrc_paths=[expr_rc]), 2)
             self.assertEqual(
                 SCALE.effective_jobs(32, {"CLADEFS_BAZEL_JOBS": "2"}, bazelrc_paths=[expr_rc]),
                 1,
             )
             expr_rc.write_text("test --local_test_jobs=HOST_CPUS*0.5\n")
             self.assertEqual(SCALE.effective_jobs(2, {}, bazelrc_paths=[expr_rc]), 1)
+            self.assertEqual(SCALE.effective_jobs(3, {}, bazelrc_paths=[expr_rc]), 2)
             expr_rc.write_text("test --local_test_jobs=HOST_CPUS-1\n")
             self.assertEqual(SCALE.effective_jobs(4, {}, bazelrc_paths=[expr_rc]), 3)
+            # Zero resets --local_test_jobs to unlimited, while --jobs=HOST_CPUS-2 on 2 CPUs fails.
+            expr_rc.write_text("test --local_test_jobs=HOST_CPUS-2\n")
+            self.assertEqual(SCALE.effective_jobs(2, {}, bazelrc_paths=[expr_rc]), 2)
             for unsupported in (
+                "test --jobs=HOST_CPUS-2\n",
+                "test --jobs=HOST_CPUS*0.5-1\n",
+                "test --jobs=HOST_CPUS+1\n",
                 "test --jobs=HOST_RAM*0.001\n",
                 "test --local_test_jobs=HOST_RAM*.5\n",
                 "build --jobs=0\n",
             ):
                 expr_rc.write_text(unsupported)
-                with self.assertRaises(ValueError):
-                    SCALE.effective_jobs(4, {}, bazelrc_paths=[expr_rc])
+                with self.assertRaises(ValueError, msg=unsupported):
+                    SCALE.effective_jobs(2, {}, bazelrc_paths=[expr_rc])
 
     @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux Hotbed CI installer")
     def test_hotbed_installer_and_hunt_scale_agree_on_jobs(self):
