@@ -1212,8 +1212,11 @@ intra-build wire requires an exact version match and mismatches fail with `EPROT
 - **C control API (no gRPC, board 16891):** the same header exports blocking control calls against
   `[daemon].control_socket` (never call on an async runtime thread; each returns `0` or an errno):
   `sqlite_cladefs_create(control, tenant, capacity, flags, cell, len)`,
-  `sqlite_cladefs_take(control, cell, token, capacity, flags)` (strictly greater fencing token,
-  `ESTALE` otherwise), `sqlite_cladefs_fork(control, cell, token, flags, fork, len)`,
+  `sqlite_cladefs_take(control, cell, token, capacity, flags)` (callers must assign a strictly
+  greater fencing token per distinct placement; strictly smaller tokens `<` fail with `ESTALE`,
+  while equal tokens `==` are accepted as idempotent retries; taking an existing non-WAL local copy
+  with `SQLITE_CLADEFS_WAL` fails with `ENOTSUP`), `sqlite_cladefs_fork(control, cell, token,
+  flags, fork, len)`,
   `sqlite_cladefs_sync`, `sqlite_cladefs_drop` (this host's copy alone), and
   `sqlite_cladefs_delete`. `SQLITE_CLADEFS_WAL` waits for commits to reach Peer WAL
   (`[peers].address`). `SQLITE_CLADEFS_DROP_WAL` takes over from what the bucket holds when another

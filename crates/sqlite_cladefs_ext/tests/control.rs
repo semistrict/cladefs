@@ -12,11 +12,44 @@
 
 mod common;
 
-use common::{DROP_WAL, WAL, create, fork, grant, load, of_cell, open, take};
+use cladefs::cladefsd::control::proto::{ListVersionsRequest, MakeVersionRequest};
+use common::{DROP_WAL, WAL, create, fork, fork_flags, grant, load, of_cell, open, take};
 use rusqlite::{Connection, params};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Lists the retained version IDs of `cell` via the daemon's control socket.
+fn list_versions(control: &Path, cell: cladefs::CellId) -> Vec<u64> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut client = cladefs::cladefsd::control::connect(control).await.unwrap();
+        let response = client
+            .list_versions(ListVersionsRequest { tenant: cell.tenant, cell: cell.id })
+            .await
+            .unwrap()
+            .into_inner();
+        response.versions.into_iter().map(|v| v.id).collect()
+    })
+}
+
+/// Cuts an explicit version of `cell` via the daemon's control socket.
+fn make_version(control: &Path, cell: cladefs::CellId) -> u64 {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut client = cladefs::cladefsd::control::connect(control).await.unwrap();
+        client
+            .make_version(MakeVersionRequest {
+                tenant: cell.tenant,
+                cell: cell.id,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .version
+    })
+}
 
 /// A host: its daemon, of the process's bucket, serving on threads of this process, and the paths
 /// of its VM and control sockets.
@@ -105,20 +138,30 @@ fn a_cell_moves_between_hosts_through_the_extensions_control() {
     assert_eq!(ids(&on_b).unwrap(), (0..10).collect::<Vec<_>>());
     insert(&on_b, 10..20).unwrap();
 
-    // Its commits uploaded, B lets it go; A's copy is behind B's, so A drops it. A placement no
-    // later than B's takes nothing (ESTALE); a later one takes the cell back, and A reads all B
-    // wrote.
+    // Its commits uploaded, B lets it go; A's copy is behind B's, so A drops it. A strictly older
+    // token fails with ESTALE; an equal token is accepted as an idempotent retry; a later token
+    // takes the cell back, and A reads all B wrote.
     assert_eq!(of_cell(c"sqlite_cladefs_sync", &b.control, &cell), 0);
     drop(on_b);
     assert_eq!(of_cell(c"sqlite_cladefs_drop", &a.control, &cell), 0);
     assert_eq!(take(&a.control, &cell, 1, 0), libc::ESTALE);
+    assert_eq!(take(&b.control, &cell, 2, 0), 0, "equal-token retry on existing copy");
     assert_eq!(take(&a.control, &cell, 3, 0), 0);
     let back = a.open(&cell).unwrap();
     assert_eq!(ids(&back).unwrap(), (0..20).collect::<Vec<_>>());
 
-    // A fork of the live cell, as it is now, is a cell of its own: written apart from it.
+    // A fork of the live cell, as it is now, is a cell of its own: written apart from it, and the
+    // temporary version cut for the fork is dropped automatically without touching unrelated
+    // versions.
+    let cell_id: cladefs::CellId = cell.parse().unwrap();
+    let kept_version = make_version(&a.control, cell_id);
     let forked = fork(&a.control, &cell, 3).unwrap().to_string();
     assert_ne!(forked, cell);
+    assert_eq!(
+        list_versions(&a.control, cell_id),
+        vec![kept_version],
+        "fork must drop its temporary version while preserving existing versions"
+    );
     let fork_db = a.open(&forked).unwrap();
     assert_eq!(ids(&fork_db).unwrap(), (0..20).collect::<Vec<_>>());
     insert(&fork_db, 20..25).unwrap();
@@ -190,13 +233,29 @@ fn the_control_functions_refuse_what_means_nothing() {
     assert_eq!(create(&a.control, 1 << 30, DROP_WAL), Err(libc::EINVAL));
     assert!(create(&a.control, 1 << 30, WAL).is_err(), "a WAL cell of a daemon with no WAL");
 
-    // No cell, no socket, no daemon there.
-    let cell = create(&a.control, 1 << 30, 0).unwrap().to_string();
+    // No cell, zero ID, no socket, no daemon there.
+    let cell_id = create(&a.control, 1 << 30, 0).unwrap();
+    let cell = cell_id.to_string();
     assert_eq!(take(&a.control, "not a cell", 2, 0), libc::EINVAL);
+    assert_eq!(take(&a.control, "0/0", 2, 0), libc::EINVAL, "zero cell ID must never mint a cell");
+    assert_eq!(fork(&a.control, "0/0", 2), Err(libc::EINVAL));
+    assert_eq!(of_cell(c"sqlite_cladefs_sync", &a.control, "0/0"), libc::EINVAL);
+    assert_eq!(of_cell(c"sqlite_cladefs_drop", &a.control, "0/0"), libc::EINVAL);
+    assert_eq!(of_cell(c"sqlite_cladefs_delete", &a.control, "0/0"), libc::EINVAL);
     assert_eq!(take(&a.control, &cell, 2, 1 << 7), libc::EINVAL);
     assert_eq!(of_cell(c"sqlite_cladefs_sync", &a.control, "0/"), libc::EINVAL);
     let nowhere = a.control.with_file_name("nowhere.sock");
     assert_eq!(of_cell(c"sqlite_cladefs_sync", &nowhere, &cell), libc::EIO);
+
+    // A failed WAL fork on a standalone daemon must still clean up its temporary version without
+    // touching unrelated versions.
+    let kept_version = make_version(&a.control, cell_id);
+    assert_eq!(fork_flags(&a.control, &cell, 2, WAL), Err(libc::ENOTSUP));
+    assert_eq!(
+        list_versions(&a.control, cell_id),
+        vec![kept_version],
+        "failed fork must not leak its temporary version"
+    );
 
     // A cell the bucket doesn't keep isn't taken.
     let missing = cladefs::CellId { tenant: 0, id: u64::MAX >> 8 }.to_string();

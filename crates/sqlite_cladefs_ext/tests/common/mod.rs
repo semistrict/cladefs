@@ -216,6 +216,16 @@ pub fn take(control: &Path, cell: &str, token: u64, flags: u32) -> i32 {
 
 /// A fork of `cell` as it is now, placed at `token` (`sqlite_cladefs_fork`), or its errno.
 pub fn fork(control: &Path, cell: &str, token: u64) -> Result<cladefs::CellId, i32> {
+    fork_flags(control, cell, token, 0)
+}
+
+/// Like [`fork`], passing explicit `flags` (`SQLITE_CLADEFS_WAL`).
+pub fn fork_flags(
+    control: &Path,
+    cell: &str,
+    token: u64,
+    flags: u32,
+) -> Result<cladefs::CellId, i32> {
     type Fork =
         unsafe extern "C" fn(*const c_char, *const c_char, u64, u32, *mut c_char, usize) -> c_int;
     // SAFETY: its type in the header.
@@ -223,7 +233,7 @@ pub fn fork(control: &Path, cell: &str, token: u64) -> Result<cladefs::CellId, i
     let mut out = [0 as c_char; CELL_BYTES];
     // SAFETY: C strings, and room of `out.len()` bytes.
     let errno = unsafe {
-        fork(c(control).as_ptr(), c(cell).as_ptr(), token, 0, out.as_mut_ptr(), out.len())
+        fork(c(control).as_ptr(), c(cell).as_ptr(), token, flags, out.as_mut_ptr(), out.len())
     };
     written(errno, &out)
 }

@@ -205,7 +205,15 @@ impl cells::CellWriter for Connection {
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>> {
         Box::pin(async move {
-            if let Some(image) = self.block_image() {
+            let state = {
+                let slot = self.block_image.lock().unwrap_or_else(PoisonError::into_inner);
+                match &*slot {
+                    BlockImageSlot::None => Ok(None),
+                    BlockImageSlot::Attached(image) => Ok(Some(Arc::clone(image))),
+                    BlockImageSlot::ClosedFailed(err) => Err(*err),
+                }
+            };
+            if let Some(image) = state? {
                 image.drain().await?;
             }
             Ok(())
@@ -272,6 +280,15 @@ pub(super) enum DiskDirtyError {
     Fatal(Errno),
 }
 
+/// Lifecycle of a connection's attached [`block_image::BlockImage`]. Kept in `Attached` while
+/// [`Connection::close_block_image`] awaits teardown so concurrent [`cells::CellWriter::drain_pending`]
+/// callers still wait on the flusher and observe any latched failure even after close finishes.
+pub(super) enum BlockImageSlot {
+    None,
+    Attached(Arc<block_image::BlockImage>),
+    ClosedFailed(Errno),
+}
+
 /// A connection's cell and window.
 pub(super) struct Connection {
     this: Weak<Connection>,
@@ -320,7 +337,7 @@ pub(super) struct Connection {
     /// Its transfer area, once its VM process gives it one ([`TRANSFER`]).
     transfer: OnceLock<TransferArea>,
     /// Daemon-managed [`BlockDevice`] attached via [`BLOCK_ATTACH`], if any.
-    block_image: Mutex<Option<Arc<block_image::BlockImage>>>,
+    block_image: Mutex<BlockImageSlot>,
     /// cladefs: its guest's stream, once its VM process gives its listener ([`GUEST_STREAM`],
     /// board 14663), until stopped as the connection ends.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
@@ -430,17 +447,29 @@ impl Connection {
     }
 
     pub(super) fn has_block_image(&self) -> bool {
-        self.block_image.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+        matches!(
+            *self.block_image.lock().unwrap_or_else(PoisonError::into_inner),
+            BlockImageSlot::Attached(_)
+        )
     }
 
     fn block_image(&self) -> Option<Arc<block_image::BlockImage>> {
-        self.block_image.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        match &*self.block_image.lock().unwrap_or_else(PoisonError::into_inner) {
+            BlockImageSlot::Attached(image) => Some(Arc::clone(image)),
+            BlockImageSlot::None | BlockImageSlot::ClosedFailed(_) => None,
+        }
     }
 
     pub(super) async fn close_block_image(&self) {
-        let image = self.block_image.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let image = self.block_image();
         if let Some(image) = image {
             image.close().await;
+            let failed = image.failed();
+            let mut slot = self.block_image.lock().unwrap_or_else(PoisonError::into_inner);
+            *slot = match failed {
+                Some(err) => BlockImageSlot::ClosedFailed(err),
+                None => BlockImageSlot::None,
+            };
         }
     }
 
@@ -967,11 +996,14 @@ impl Connection {
                 .await?;
                 let duplicate = {
                     let mut slot = self.block_image.lock().unwrap_or_else(PoisonError::into_inner);
-                    if slot.is_some() {
-                        Some(image)
-                    } else {
-                        *slot = Some(image);
-                        None
+                    match &*slot {
+                        BlockImageSlot::None => {
+                            *slot = BlockImageSlot::Attached(image);
+                            None
+                        }
+                        BlockImageSlot::Attached(_) | BlockImageSlot::ClosedFailed(_) => {
+                            Some(image)
+                        }
                     }
                 };
                 if let Some(image) = duplicate {
@@ -1212,11 +1244,14 @@ impl Connection {
                     block_image::BlockImage::attach_read_only(ro.clone()).await?;
                 let duplicate = {
                     let mut slot = self.block_image.lock().unwrap_or_else(PoisonError::into_inner);
-                    if slot.is_some() {
-                        Some(image)
-                    } else {
-                        *slot = Some(image);
-                        None
+                    match &*slot {
+                        BlockImageSlot::None => {
+                            *slot = BlockImageSlot::Attached(image);
+                            None
+                        }
+                        BlockImageSlot::Attached(_) | BlockImageSlot::ClosedFailed(_) => {
+                            Some(image)
+                        }
                     }
                 };
                 if let Some(image) = duplicate {

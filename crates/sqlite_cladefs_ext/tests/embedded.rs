@@ -12,9 +12,11 @@
 
 mod common;
 
-use common::{WAL, by_name, create, load, of_cell, open, rows};
+use cladefs::cladefsd::control::proto::{FsyncLevel, StatCellRequest};
+use common::{WAL, by_name, create, grant, load, of_cell, open, rows, take};
 use rusqlite::{Connection, params};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::mpsc;
 
@@ -112,21 +114,63 @@ fn insert(connection: &Connection, ids: std::ops::Range<i64>) {
     }
 }
 
+/// Returns the `fsync` level reported by `StatCell` on `control` for `cell`.
+fn stat_fsync(control: &Path, cell: &str) -> i32 {
+    let id: cladefs::CellId = cell.parse().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut client = cladefs::cladefsd::control::connect(control).await.unwrap();
+        client
+            .stat_cell(StatCellRequest { tenant: id.tenant, cell: id.id })
+            .await
+            .unwrap()
+            .into_inner()
+            .fsync
+    })
+}
+
 #[test]
 fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
     // A socket's path is short (SUN_LEN): in the system's temporary directory.
     let dir = tempfile::tempdir().unwrap();
     let control = dir.path().join("control.sock");
-    for sub in ["disk0", "bucket"] {
+    let peer_control = dir.path().join("peer-control.sock");
+    let peer_vm = dir.path().join("peer-vm.sock");
+    for sub in ["disk0", "peer-disk0", "bucket"] {
         std::fs::create_dir(dir.path().join(sub)).unwrap();
     }
+    let (port_a, port_b) = {
+        let la = TcpListener::bind("127.0.0.1:0").unwrap();
+        let lb = TcpListener::bind("127.0.0.1:0").unwrap();
+        (la.local_addr().unwrap().port(), lb.local_addr().unwrap().port())
+    };
+    let peer_config_path = dir.path().join("peer.toml");
+    std::fs::write(
+        &peer_config_path,
+        format!(
+            "[daemon]\ncontrol_socket = \"{}\"\nvm_socket = \"{}\"\ntoken = 2\n\
+             [bucket]\nurl = \"file://{}/\"\n\
+             [memory]\nbytes = \"256MiB\"\n\
+             [peers]\naddress = \"127.0.0.1:{port_b}\"\npeers = [\"127.0.0.1:{port_a}\"]\n\
+             insecure_disable_mtls = true\n\
+             [[disks]]\nid = \"disk0\"\npath = \"{}\"\n",
+            peer_control.display(),
+            peer_vm.display(),
+            dir.path().join("bucket").display(),
+            dir.path().join("peer-disk0").display(),
+        ),
+    )
+    .unwrap();
     let config = dir.path().join("cladefs.toml");
     std::fs::write(
         &config,
         format!(
-            "[daemon]\ncontrol_socket = \"{}\"\ntoken = 1\n[bucket]\nurl = \"file://{}/\"\n\
-             [memory]\nbytes = \"256MiB\"\n[[disks]]\nid = \"disk0\"\n\
-             path = \"{}\"\n",
+            "[daemon]\ncontrol_socket = \"{}\"\ntoken = 1\n\
+             [bucket]\nurl = \"file://{}/\"\n\
+             [memory]\nbytes = \"256MiB\"\n\
+             [peers]\naddress = \"127.0.0.1:{port_a}\"\npeers = [\"127.0.0.1:{port_b}\"]\n\
+             insecure_disable_mtls = true\n\
+             [[disks]]\nid = \"disk0\"\npath = \"{}\"\n",
             control.display(),
             dir.path().join("bucket").display(),
             dir.path().join("disk0").display(),
@@ -138,13 +182,22 @@ fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
     unsafe { std::env::set_var("CLADEFS_MASTER_KEY", "5a".repeat(32)) };
     load(None);
 
+    // Boot a loopback Peer WAL peer sharing the same bucket so we can exercise real Peer WAL
+    // deferred durability AND cross-host bucket-upload visibility without calling sync.
+    let peer_daemon = cladefs::cladefsd::Daemon::new();
+    let peer_cfg = cladefs::config::Config::from_toml_file(&peer_config_path).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(peer_daemon.boot_embedded(peer_cfg))
+        .unwrap();
+
     // Nothing embedded yet: a cell granted so opens nothing, and no wait starts.
     assert_eq!(durable("0000000000000000000000000a"), libc::ESRCH, "durable with no daemon");
     assert_eq!(boot(&config), 0, "booting the embedded daemon");
     assert_eq!(boot(&config), libc::EEXIST, "a second daemon in the process");
 
-    // A standalone daemon with no Peer WAL peering refuses WAL cells; ordered cells succeed.
-    assert_eq!(create(&control, 1 << 30, WAL), Err(libc::ENOTSUP));
     let cell = create(&control, 1 << 30, 0).unwrap().to_string();
     assert_eq!(grant_embedded(&cell, 4), Err(libc::EINVAL), "a flag unknown");
     assert_eq!(grant_embedded("no cell", DEFERRED), Err(libc::EINVAL), "no cell");
@@ -153,12 +206,29 @@ fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
     assert_eq!(durable(&name), libc::ENOENT, "a database not open has no commits to wait for");
 
     // Opened in the process, written, a transaction at a time, each ordered as SQLite commits it:
-    // durable once the daemon says, for many commits at once.
+    // for an Ordered cell, sqlite_cladefs_durable waits until commits are uploaded to the bucket.
     let connection = open(&name).unwrap();
     connection.execute_batch("CREATE TABLE log (id INTEGER PRIMARY KEY, text TEXT)").unwrap();
     insert(&connection, 0..100);
-    assert_eq!(durable(&name), 0, "the commits so far made durable");
+    assert_eq!(durable(&name), 0, "the commits so far uploaded to the bucket");
     assert_eq!(durable(&name), 0, "nothing new: durable at once");
+
+    // Verify Ordered deferred durability reached the bucket WITHOUT calling sqlite_cladefs_sync:
+    // another host taking the cell from the bucket sees all 100 acknowledged rows immediately.
+    drop(connection);
+    assert_eq!(take(&peer_control, &cell, 2, 0), 0);
+    let on_peer_name = grant(&peer_vm, &cell).unwrap();
+    let on_peer = open(&on_peer_name).unwrap();
+    assert_eq!(rows(&on_peer).unwrap(), 100, "bucket must hold rows acknowledged by durable()");
+    drop(on_peer);
+    assert_eq!(of_cell(c"sqlite_cladefs_drop", &peer_control, &cell), 0);
+
+    // Taking an existing local Ordered copy with WAL (without DROP_WAL) must fail with ENOTSUP
+    // rather than silently placing it as Ordered.
+    assert_eq!(take(&control, &cell, 3, WAL), libc::ENOTSUP);
+    assert_eq!(take(&control, &cell, 3, 0), 0);
+
+    let connection = open(&name).unwrap();
     insert(&connection, 100..150);
     assert_eq!(durable(&name), 0, "the later commits made durable");
 
@@ -201,6 +271,27 @@ fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
     drop(connection);
     assert_eq!(by_name(c"sqlite_cladefs_release", &name), 0);
 
+    // Dropping the Ordered copy and re-taking with WAL upgrades it cleanly to FsyncLevel::Wal.
+    assert_eq!(of_cell(c"sqlite_cladefs_sync", &control, &cell), 0);
+    assert_eq!(of_cell(c"sqlite_cladefs_drop", &control, &cell), 0);
+    assert_eq!(take(&control, &cell, 4, WAL), 0);
+    assert_eq!(stat_fsync(&control, &cell), FsyncLevel::Wal as i32);
+
+    // Real Peer WAL cell with DEFERRED durability: commits wait for Peer WAL replication via
+    // sqlite_cladefs_durable.
+    let wal_cell = create(&control, 1 << 30, WAL).unwrap().to_string();
+    assert_eq!(stat_fsync(&control, &wal_cell), FsyncLevel::Wal as i32);
+    let wal_name = grant_embedded(&wal_cell, DEFERRED).unwrap();
+    let wal_conn = open(&wal_name).unwrap();
+    wal_conn.execute_batch("CREATE TABLE log (id INTEGER PRIMARY KEY, text TEXT)").unwrap();
+    insert(&wal_conn, 0..50);
+    assert_eq!(durable(&wal_name), 0, "Peer WAL commits made durable");
+    drop(wal_conn);
+    let wal_conn = open(&wal_name).unwrap();
+    assert_eq!(rows(&wal_conn).unwrap(), 50);
+    drop(wal_conn);
+    assert_eq!(of_cell(c"sqlite_cladefs_sync", &control, &wal_cell), 0);
+
     // A cell granted not deferred commits durably as SQLite commits: no wait to ask for.
     let eager = create(&control, 1 << 30, 0).unwrap().to_string();
     let eager = grant_embedded(&eager, 0).unwrap();
@@ -209,4 +300,6 @@ fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
     insert(&connection, 0..10);
     assert_eq!(durable(&eager), libc::EOPNOTSUPP, "commits durable as made: nothing to wait for");
     assert_eq!(rows(&connection).unwrap(), 10);
+    drop(connection);
+    drop(peer_daemon);
 }

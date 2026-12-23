@@ -1737,6 +1737,58 @@ fn block_image_multi_chunk_discard_busy_and_disconnect_rollback() {
     });
 }
 
+/// Review 1665 finding 6806: `Connection::close_block_image` must keep `BlockImage` visible in
+/// `Connection::block_image` until its background flusher finishes draining so concurrent
+/// `CellWriter::drain_pending` callers (e.g. `SyncCell`, `MakeVersion`, handover) wait on the
+/// barrier and observe any latched flusher error.
+#[test]
+fn block_image_disconnect_preserves_drain_pending_barrier() {
+    use cladefs_core::VolatileSlice;
+    use cladefs_wire::BlockRun;
+
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("block-image-disconnect-sync");
+    let (client, served) = connect(&path, 1 << 25);
+
+    client.block_attach().unwrap();
+    let payload = vec![0xD7u8; BLOCK];
+    client
+        .block_commit(
+            &[BlockRun { offset: 0, len: BLOCK as u64 }],
+            &[VolatileSlice::from(payload.as_slice())],
+            Some(BLOCK as u64),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+    // Grab the live writer handle BEFORE disconnecting, then race `drain_pending` + `SyncCell`
+    // against connection teardown (`close_block_image`).
+    let writer = daemon.table.writer(&crate::cell_dir_key(&path)).unwrap();
+    drop(client);
+    daemon.block_on(async {
+        writer.drain_pending().await.unwrap();
+        crate::cells::sync(daemon, path.clone()).await.unwrap();
+    });
+    drop(writer);
+    served.join().unwrap();
+
+    let (stream, server) = UnixStream::pair().unwrap();
+    let served = std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
+    let reopened = CellClient::over(stream, &path, Opening::Existing).unwrap();
+    let attached = reopened.block_attach().unwrap();
+    assert_eq!(attached.size, BLOCK as u64);
+    let mut got = vec![0u8; BLOCK];
+    assert_eq!(reopened.block_read(0, &mut got).unwrap(), BLOCK);
+    assert_eq!(got, payload);
+    drop(reopened);
+    served.join().unwrap();
+}
+
 /// Board 18707: once a VM process disconnects and is gone, queued read-only requests (`READ`,
 /// `FAULT`, `MAP`, ...) sitting in the connection's backlog must be dropped instead of being
 /// served into a closed socket while `SyncCell` and `StatCell` wait for teardown, whereas

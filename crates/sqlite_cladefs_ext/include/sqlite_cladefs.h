@@ -57,8 +57,9 @@ int sqlite_cladefs_grant(const char *socket, const char *cell, char *name, size_
 int sqlite_cladefs_grant_readonly(const char *socket, const char *cell, char *name, size_t len);
 
 /* sqlite_cladefs_grant_embedded's flag: the cell's commits are ordered as SQLite makes them, and
- * durable once sqlite_cladefs_durable reports success. Waits for different cells can overlap.
- * Acknowledge a commit only after its wait succeeds. */
+ * crash-durable once sqlite_cladefs_durable reports success (replicated to Peer WAL for
+ * SQLITE_CLADEFS_WAL cells, or uploaded to the bucket for Ordered cells). Waits for different
+ * cells can overlap. Acknowledge a commit only after its wait succeeds. */
 #define SQLITE_CLADEFS_DEFERRED 1u
 
 /* Grants, as sqlite_cladefs_grant does, the SQLite cell `cell` of the daemon this process embeds
@@ -117,14 +118,20 @@ int sqlite_cladefs_release(const char *name);
 int sqlite_cladefs_create(const char *control, uint64_t tenant, uint64_t capacity, uint32_t flags,
                           char *cell, size_t len);
 
-/* Takes the SQLite cell `cell` onto this host at the placement whose fencing token is `token`,
- * greater than every earlier placement's of it, fencing its writer elsewhere; or places this host's
- * copy at `token`, if it has one. ESTALE for a token no later than the last writer's. A copy this
- * host kept while another wrote the cell opens as the bucket holds the cell, its own commits after
- * them; one whose own commits another writer moved past refuses to open (ESTALE): drop it then.
- * A copy here is placed without a look at the WAL its head names: its opening refuses one another
- * host's WAL holds (EBUSY, from sqlite_cladefs_hold). With SQLITE_CLADEFS_DROP_WAL, a copy here is
- * dropped first, and the cell taken from the bucket, that WAL's commits lost.
+/* Takes the SQLite cell `cell` (non-zero cell ID; 0 fails with EINVAL) onto this host at the
+ * placement whose fencing token is `token`, fencing its writer elsewhere; or places this host's
+ * copy at `token`, if it has one. The caller is responsible for assigning each distinct placement
+ * a strictly greater token than every earlier placement: a remote take with a strictly smaller
+ * token (`token < head.token`) fails with ESTALE, while an equal token (`token == head.token`) is
+ * accepted as an idempotent retry and can replace a previous writer if reused on another host.
+ * A copy this host kept while another wrote the cell opens as the bucket holds the cell, its own
+ * commits after them; one whose own commits another writer moved past (or placed below the bucket
+ * head's token) refuses to open (ESTALE): drop it then. A copy here is placed without a look at
+ * the WAL its head names: its opening refuses one another host's WAL holds (EBUSY, from
+ * sqlite_cladefs_hold). Placing an existing non-WAL local copy with SQLITE_CLADEFS_WAL (without
+ * SQLITE_CLADEFS_DROP_WAL) fails with ENOTSUP: drop the local copy first. With
+ * SQLITE_CLADEFS_DROP_WAL, a copy here is dropped first, and the cell taken from the bucket, that
+ * WAL's commits lost.
  * `flags`: SQLITE_CLADEFS_WAL, SQLITE_CLADEFS_DROP_WAL. */
 int sqlite_cladefs_take(const char *control, const char *cell, uint64_t token, uint64_t capacity,
                         uint32_t flags);

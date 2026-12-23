@@ -198,7 +198,7 @@ pub(super) async fn run_connection(
         frozen: AtomicBool::new(false),
         read_only: AtomicBool::new(false),
         transfer: OnceLock::new(),
-        block_image: Mutex::new(None),
+        block_image: Mutex::new(BlockImageSlot::None),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         guest_stream: Mutex::default(),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
