@@ -76,7 +76,11 @@ impl PeerWalClient for Peer {
         let cut_short = self.cut_short.load(Relaxed);
         Box::pin(async move {
             let mut records = reading.await?;
-            records.retain(|record| record.commit_seq != cut_short || !record.completes_commit);
+            if cut_short != 0 {
+                records.retain(|record| record.commit_seq != cut_short || !record.completes_commit);
+                let part = records.iter().any(|record| record.commit_seq == cut_short);
+                assert!(part, "commit {cut_short} was sent in one record");
+            }
             Ok(records)
         })
     }
@@ -264,21 +268,32 @@ async fn a_commit_waiting_for_the_bucket_fails_as_the_uploader_panics() {
 /// answered to nobody, which the host that takes the cell drops, and doesn't wait for as it closes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_the_peer_has_a_part_of_is_dropped_and_not_waited_for() {
-    const PIECE: usize = 1 << 20;
+    const MIB: usize = 1 << 20;
     let cluster = Cluster::new().await;
     let open = cluster.opened_by("first").await.unwrap();
     write(&open, 1, &pattern(1, BLOCK)).await;
     open.commit(Some(&[1])).await.unwrap();
-    // More than a segment holds.
-    let pieces = local_cell::Options::default().segment_size / PIECE as u64 + 1;
-    for sequence in 2..2 + pieces {
-        write(&open, sequence, &pattern(2, PIECE)).await;
+    // The bucket has neither commit 2, which nearly fills a segment, nor commit 3, which starts in
+    // that segment and ends in the next. A commit starting a segment and going on past it would
+    // have a first record larger than a peer takes (board 19614).
+    cluster.gated.no_segments.store(true, Relaxed);
+    let options = crate::host_cell::options();
+    let mut sequence = 2;
+    for _ in 1..options.segment_size / MIB as u64 {
+        write(&open, sequence, &pattern(2, MIB)).await;
+        sequence += 1;
     }
-    open.commit_ordered(Some(&[2])).await.unwrap();
+    timeout(SOON, open.commit_ordered(Some(&[2]))).await.expect("commit 2 has its peer").unwrap();
+    for _ in 0..=options.max_extent / (3 * MIB as u64) {
+        write(&open, sequence, &pattern(3, 3 * MIB)).await;
+        sequence += 1;
+    }
+    timeout(SOON, open.commit_ordered(Some(&[3]))).await.expect("commit 3 has its peer").unwrap();
     cluster.peer.cut_short.store(open.local().last_commit().unwrap(), Relaxed);
 
     let taken = ManuallyDrop::into_inner(cluster.opened_by("taker").await.unwrap());
-    assert_eq!(taken.root(), Ok(vec![1]));
+    assert_eq!(taken.root(), Ok(vec![2]));
+    cluster.gated.no_segments.store(false, Relaxed);
     // A task of its own, let go of if it hangs: dropped, the close would wait here in its place.
     timeout(SOON, tokio::spawn(taken.close())).await.expect("the close waits for good").unwrap();
 }
