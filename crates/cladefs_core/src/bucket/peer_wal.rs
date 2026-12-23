@@ -23,7 +23,7 @@ use object_store::memory::InMemory;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -39,6 +39,8 @@ const A_WHILE: Duration = Duration::from_secs(1);
 struct Peer {
     client: Arc<InProcessPeerWalClient>,
     away: AtomicBool,
+    /// The commit whose last record the peer never got, its writer lost as it sent it; zero, none.
+    cut_short: AtomicU64,
 }
 
 impl PeerWalClient for Peer {
@@ -70,7 +72,13 @@ impl PeerWalClient for Peer {
         new_epoch: u64,
         peer: &WalPeer,
     ) -> BoxFuture<'static, Result<Vec<ReplicaRecord>, PeerWalError>> {
-        self.client.fence_and_read(cell, new_epoch, peer)
+        let reading = self.client.fence_and_read(cell, new_epoch, peer);
+        let cut_short = self.cut_short.load(Relaxed);
+        Box::pin(async move {
+            let mut records = reading.await?;
+            records.retain(|record| record.commit_seq != cut_short || !record.completes_commit);
+            Ok(records)
+        })
     }
 
     fn drop_replica(
@@ -105,7 +113,7 @@ impl Cluster {
         let host_disk = host_disk.unwrap();
         let store = PeerWalStore::open(vec![PeerWalDisk { root, host_disk }]).await.unwrap();
         let client = InProcessPeerWalClient::new("peer:1", store);
-        let peer = Arc::new(Peer { client, away: AtomicBool::new(false) });
+        let peer = Arc::new(Peer { client, away: false.into(), cut_short: 0.into() });
         Self { dir, gated, bucket, peer, cell: crate::host_cell::new_alone() }
     }
 
@@ -214,24 +222,63 @@ async fn no_peer_answers_past_a_commit_given_up_on() {
     cluster.commits_past_commit_2(open).await;
 }
 
-/// A commit that waits for the bucket, no peer to be found, fails once its uploader does, another
-/// host having taken the cell.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_commit_waiting_for_the_bucket_fails_with_the_uploader() {
-    let cluster = Cluster::new().await;
+/// A commit waits for the bucket, no peer to be found, and meanwhile `stops` has the cell's
+/// uploader stop for good once the bucket takes its segment: what the commit is answered.
+async fn waiting_as_the_uploader_stops<T>(
+    cluster: &Cluster,
+    stops: impl Future<Output = T>,
+) -> Result<(), Errno> {
     let open = cluster.opened_by("first").await.unwrap();
     cluster.peer.away.store(true, Relaxed);
     cluster.gated.no_segments.store(true, Relaxed);
-    let taking = async {
+    let stops = async {
         // Refused, commit 1's segment is what the commit waits for.
         while cluster.gated.segments_refused.load(Relaxed) == 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let taken = cluster.opened_by("taker").await.unwrap();
+        let stopped = stops.await;
         cluster.gated.no_segments.store(false, Relaxed);
-        taken
+        stopped
     };
-    let both = futures::future::join(commit(&open, 1), taking);
-    let (answer, _taken) = timeout(SOON, both).await.expect("the commit waits for good");
-    assert_eq!(answer, Err(Errno::EROFS));
+    let both = futures::future::join(commit(&open, 1), stops);
+    timeout(SOON, both).await.expect("the commit waits for good").0
+}
+
+/// The uploader finds that another host took the cell.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_waiting_for_the_bucket_fails_as_the_cell_is_taken() {
+    let cluster = Cluster::new().await;
+    let taken = async { cluster.opened_by("taker").await.unwrap() };
+    assert_eq!(waiting_as_the_uploader_stops(&cluster, taken).await, Err(Errno::EROFS));
+}
+
+/// The uploader panics, before it acknowledges the segment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_waiting_for_the_bucket_fails_as_the_uploader_panics() {
+    let cluster = Cluster::new().await;
+    let panics = async { fail::cfg("upload::turn", "panic").unwrap() };
+    assert_eq!(waiting_as_the_uploader_stops(&cluster, panics).await, Err(Errno::EIO));
+}
+
+/// A writer lost as it sent its peer a commit in two records leaves the first alone: a commit
+/// answered to nobody, which the host that takes the cell drops, and doesn't wait for as it closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_the_peer_has_a_part_of_is_dropped_and_not_waited_for() {
+    const PIECE: usize = 1 << 20;
+    let cluster = Cluster::new().await;
+    let open = cluster.opened_by("first").await.unwrap();
+    write(&open, 1, &pattern(1, BLOCK)).await;
+    open.commit(Some(&[1])).await.unwrap();
+    // More than a segment holds.
+    let pieces = local_cell::Options::default().segment_size / PIECE as u64 + 1;
+    for sequence in 2..2 + pieces {
+        write(&open, sequence, &pattern(2, PIECE)).await;
+    }
+    open.commit_ordered(Some(&[2])).await.unwrap();
+    cluster.peer.cut_short.store(open.local().last_commit().unwrap(), Relaxed);
+
+    let taken = ManuallyDrop::into_inner(cluster.opened_by("taker").await.unwrap());
+    assert_eq!(taken.root(), Ok(vec![1]));
+    // A task of its own, let go of if it hangs: dropped, the close would wait here in its place.
+    timeout(SOON, tokio::spawn(taken.close())).await.expect("the close waits for good").unwrap();
 }

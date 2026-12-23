@@ -25,7 +25,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // Stopped already, it says why itself: a wait it ended fails with that.
         if ends && self.failed().is_none() {
             self.fail(writer, failure.clone());
-            self.wake.notify_one();
         }
         failure
     }

@@ -372,7 +372,8 @@ pub struct State {
     pub w_handoff_mid_segment: bool,
     pub w_handoff_new_append_failed: bool,
     pub w_handoff_cas_cutoff: bool,
-    pub w_saw_lost_record: bool,
+    /// Bit `seq - 1`: commit `seq` was lost to every peer (`SegMasks::lost`, never pruned).
+    pub w_lost_records: u8,
     pub w_peer_ack_past_lost_record: bool,
     pub w_writer_crash_recovered: bool,
     pub w_backup_crash_failover: bool,
@@ -413,7 +414,7 @@ impl State {
             w_handoff_mid_segment: self.w_handoff_mid_segment,
             w_handoff_new_append_failed: self.w_handoff_new_append_failed,
             w_handoff_cas_cutoff: self.w_handoff_cas_cutoff,
-            w_saw_lost_record: self.w_saw_lost_record,
+            w_lost_records: self.w_lost_records,
             w_peer_ack_past_lost_record: self.w_peer_ack_past_lost_record,
             w_writer_crash_recovered: self.w_writer_crash_recovered,
             w_backup_crash_failover: self.w_backup_crash_failover,
@@ -533,7 +534,7 @@ impl State {
             w_handoff_mid_segment: false,
             w_handoff_new_append_failed: false,
             w_handoff_cas_cutoff: false,
-            w_saw_lost_record: false,
+            w_lost_records: 0,
             w_peer_ack_past_lost_record: false,
             w_writer_crash_recovered: false,
             w_backup_crash_failover: false,
@@ -1285,7 +1286,7 @@ impl Model for PeerWalModel {
                 };
                 masks.lost |= ReplicaLog::bit(seq);
                 if self.track_witnesses {
-                    s.w_saw_lost_record = true;
+                    s.w_lost_records |= ReplicaLog::bit(seq);
                 }
             }
             Action::PeerAppend { h, b, seq } => {
@@ -1349,7 +1350,9 @@ impl Model for PeerWalModel {
                 }
                 if self.track_witnesses && seq > last.cold {
                     s.w_steady_peer_ack = true;
-                    if last.w_saw_lost_record {
+                    // A commit before this one, which S3 has and no peer ever will.
+                    let in_s3 = ReplicaLog::bit(last.cold + 1) - 1;
+                    if last.w_lost_records & in_s3 != 0 {
                         s.w_peer_ack_past_lost_record = true;
                     }
                 }

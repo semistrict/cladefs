@@ -69,7 +69,9 @@ pub async fn fence_and_stage<D: Dir>(
 }
 
 /// Authenticates `records` under `keys` and writes reconstructed segment logs and own extents into
-/// `dir` (so `local_cell::wal::recover` recovers and uploads them).
+/// `dir` (so `local_cell::wal::recover` recovers and uploads them). Returns the last commit they
+/// hold all of: one they hold the first parts of alone was answered to nobody, and recovery drops
+/// it, so that nothing may wait for it.
 pub fn stage_recovered_records<D: Dir>(
     cell: CellId,
     records: &[ReplicaRecord],
@@ -153,9 +155,6 @@ pub fn stage_recovered_records<D: Dir>(
             }
             if let Some(&last) = rec.contents.commits.last() {
                 max_recovered = max_recovered.max(epoch_of(last));
-            }
-            if let Some(cont) = &rec.contents.continued {
-                max_recovered = max_recovered.max(epoch_of(cont.commit));
             }
         }
         for (seq, bytes) in group.own_extents {
