@@ -358,10 +358,10 @@ impl Host {
 
     /// cladefs: this host's cells whose bucket may lack commits they answered for: those whose
     /// uploaders run, and, once none does ([`Host::uploaders`]), those whose uploaders stopped
-    /// without having uploaded all their cells committed, not opened and uploaded since. It reads
-    /// the description of each.
+    /// without having uploaded all their cells committed, not opened and uploaded since, their
+    /// directories here still. It asks the disk nothing, which may be what failed them.
     pub fn unuploaded(&self) -> Vec<CellId> {
-        self.unuploaded.left()
+        self.unuploaded.cells()
     }
 
     /// cladefs: the directory of a cell at `from` was renamed to `to`, its cell closed.
@@ -1350,12 +1350,25 @@ async fn delete_host_inner(
 /// [`DESCRIPTION`]'s, `.deleted` after it.
 pub(crate) const DELETED: &str = "store.deleted";
 
+/// Forgets what `host` keeps by the path of the cell directory at `cell_dir`, which is gone: what a
+/// failed making left there, and that its cell's commits are not uploaded, which went with it. What
+/// is made there next is what it is.
+fn dir_gone(host: &Host, cell_dir: &Path) {
+    let key = crate::deferral::key(cell_dir);
+    host.left_unmade.lock().unwrap().remove(&key);
+    host.unuploaded.gone(&key);
+}
+
 /// Removes a directory (such as a staging directory that may have been opened as a [`HostDir`])
 /// and forgets its footprint and durability deferral on `host` so subsequent inode reuse never
 /// inherits a stale footprint entry (board 16199).
 pub fn remove_dir_all_on(host: &Host, path: &Path) -> std::io::Result<()> {
     crate::deferral::forget_on(host, path);
-    crate::footprint::removing_io_on(host, path, || host_fs::remove_dir_all(path))
+    let removed = crate::footprint::removing_io_on(host, path, || host_fs::remove_dir_all(path));
+    if matches!(host_fs::exists(path), Ok(false)) {
+        dir_gone(host, path);
+    }
+    removed
 }
 
 /// Removes the directory of the cell at `cell_dir` on `host`, unless it went already: whole, or so
@@ -1367,7 +1380,7 @@ pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
     // cladefs: what a failed making left gone, its last step failing or not, what is made there
     // next is what it is. Known gone alone: a `stat` failing leaves it unmade.
     if matches!(host_fs::exists(cell_dir), Ok(false)) {
-        host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+        dir_gone(host, cell_dir);
     }
     removed
 }
@@ -1382,7 +1395,7 @@ pub fn remove_unmade_local_only_on(host: &Host, cell_dir: &Path) -> Result<(), E
     let removed =
         crate::footprint::removing_on(host, cell_dir, || remove_unmade_local_only(cell_dir, false));
     if matches!(host_fs::exists(cell_dir), Ok(false)) {
-        host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+        dir_gone(host, cell_dir);
     }
     removed
 }
@@ -1395,7 +1408,7 @@ pub fn remove_unmade_local_only_force_on(host: &Host, cell_dir: &Path) -> Result
     let removed =
         crate::footprint::removing_on(host, cell_dir, || remove_unmade_local_only(cell_dir, true));
     if matches!(host_fs::exists(cell_dir), Ok(false)) {
-        host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+        dir_gone(host, cell_dir);
     }
     removed
 }
@@ -1478,7 +1491,7 @@ fn remove_verified_unmade_dir_unix(
             let removed = unlinkat_rmdir(parent_fd, name)?;
             if removed {
                 crate::deferral::forget_on(host, cell_dir);
-                host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+                dir_gone(host, cell_dir);
             }
             Ok(removed)
         })?;
@@ -1618,7 +1631,7 @@ fn discard_created_unmade_dir_unix(
             let removed = unlinkat_rmdir(parent_fd, name)?;
             if removed {
                 crate::deferral::forget_on(host, cell_dir);
-                host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+                dir_gone(host, cell_dir);
             }
             Ok(removed)
         })?;
@@ -2249,7 +2262,7 @@ impl TombstonedDir {
                 return match host_fs::symlink_metadata(&self.path) {
                     Ok(_) => Err(io_ebusy("directory at path was replaced").into()),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound && nlink == 0 => {
-                        host.left_unmade.lock().unwrap().remove(&crate::deferral::key(&self.path));
+                        dir_gone(host, &self.path);
                         Ok(())
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -2322,7 +2335,7 @@ impl TombstonedDir {
                 Ok(())
             });
             if local_removed {
-                host.left_unmade.lock().unwrap().remove(&crate::deferral::key(&self.path));
+                dir_gone(host, &self.path);
             }
             removed
         }
@@ -2393,7 +2406,7 @@ impl TombstonedDir {
                 });
             if local_removed {
                 crate::deferral::forget_on(host, &self.path);
-                host.left_unmade.lock().unwrap().remove(&crate::deferral::key(&self.path));
+                dir_gone(host, &self.path);
             }
             match removed {
                 Ok(()) => Ok(EmptyDirRemoval::Removed),
@@ -2462,7 +2475,7 @@ impl TombstonedDir {
                 });
             if local_removed {
                 crate::deferral::forget_on(host, &self.path);
-                host.left_unmade.lock().unwrap().remove(&crate::deferral::key(&self.path));
+                dir_gone(host, &self.path);
             }
             match removed {
                 Ok(()) => Ok(EmptyDirRemoval::Removed),

@@ -7,10 +7,11 @@
 //! with it is ended once it says so.
 //!
 //! A cell is one from the moment its uploader opens it, and is struck off as an uploader of its
-//! stops having shown the bucket lacks nothing of it. So whatever else ends an uploader, a failure,
-//! a panic, its runtime's stop, a stop cut short for an opening that never came, leaves the cell
-//! here, with nothing to remember to do; and an uploader that failed, its cell opened again since
-//! and uploaded, leaves nothing.
+//! stops having shown the bucket lacks nothing of it, or as its directory goes, deleted, dropped or
+//! handed over, its commits with it. So whatever else ends an uploader, a failure, a panic, its
+//! runtime's stop, a stop cut short for an opening that never came, leaves the cell here, with
+//! nothing to remember to do; and an uploader that failed, its cell opened again since and
+//! uploaded, leaves nothing.
 
 use bucket_cell::layout::CellId;
 use std::collections::BTreeMap;
@@ -24,38 +25,37 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 pub(crate) struct Unuploaded(Mutex<BTreeMap<PathBuf, CellId>>);
 
 impl Unuploaded {
-    fn cells(&self) -> MutexGuard<'_, BTreeMap<PathBuf, CellId>> {
+    fn by_dir(&self) -> MutexGuard<'_, BTreeMap<PathBuf, CellId>> {
         // Each change is one call on the map, which a panic leaves whole.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `cell`, in the directory at `dir`, has an uploader from now on.
     pub(crate) fn opened(&self, dir: &Path, cell: CellId) {
-        self.cells().insert(dir.to_owned(), cell);
+        self.by_dir().insert(dir.to_owned(), cell);
     }
 
     /// The bucket lacks nothing of the cell in the directory at `dir`, whose uploader stops.
     pub(crate) fn uploaded(&self, dir: &Path) {
-        self.cells().remove(dir);
+        self.by_dir().remove(dir);
+    }
+
+    /// The directory at `dir` is gone, and what its cell held here alone.
+    pub(crate) fn gone(&self, dir: &Path) {
+        self.by_dir().remove(dir);
     }
 
     /// The directory at `from` is at `to` from now on.
     pub(crate) fn moved(&self, from: &Path, to: &Path) {
         let (from, to) = (crate::deferral::key(from), crate::deferral::key(to));
-        let mut cells = self.cells();
-        if let Some(cell) = cells.remove(&from) {
-            cells.insert(to, cell);
+        let mut by_dir = self.by_dir();
+        if let Some(cell) = by_dir.remove(&from) {
+            by_dir.insert(to, cell);
         }
     }
 
-    /// The cells left: but for those whose directories went since, deleted, dropped or handed over
-    /// to another host, or hold another cell. A directory whose cell can't be told counts.
-    pub(crate) fn left(&self) -> Vec<CellId> {
-        let cells = self.cells().clone();
-        let there = |dir: &Path, cell: CellId| match crate::host::host_cell(dir) {
-            Ok(found) => found == cell,
-            Err(err) => !err.downcast_ref::<std::io::Error>().is_some_and(crate::dir::not_found),
-        };
-        cells.into_iter().filter(|(dir, cell)| there(dir, *cell)).map(|(_, cell)| cell).collect()
+    /// The cells on it, in their directories' order.
+    pub(crate) fn cells(&self) -> Vec<CellId> {
+        self.by_dir().values().copied().collect()
     }
 }

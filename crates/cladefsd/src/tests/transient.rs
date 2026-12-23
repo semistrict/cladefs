@@ -1334,6 +1334,11 @@ fn a_drain_fails_when_an_uploader_stops_with_commits_not_uploaded() {
         "the drain failed for another reason than its uploader's: {left}"
     );
     assert_eq!((left.uploaders, left.unuploaded), (0, 1), "{left}");
+    // Its directory gone, its commits with it, there is nothing left to say of it.
+    let host = daemon.host.local();
+    assert!(host.unuploaded().iter().all(|left| left.id == cell.cell()));
+    local_cell::remove_cell_dir_on(host, &dir.path().join("cell")).unwrap();
+    assert_eq!(host.unuploaded(), []);
 }
 
 /// While a `CreateCell(cell != 0)` is in flight (before publishing the canonical directory on disk),

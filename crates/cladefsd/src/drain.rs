@@ -27,7 +27,7 @@
 //!    to have uploaded what its cell made durable, and stopped, as each does as its cell closes
 //!    ([`crate::bucket::uploaders`]).
 //! 4. It asks which cells' uploaders stopped with commits the bucket lacks, now or earlier in the
-//!    daemon's life, their cells not uploaded since ([`cladefs_core::bucket::unuploaded_on`]):
+//!    daemon's life, their cells not uploaded since ([`local_cell::Host::unuploaded`]):
 //!    with any, it fails, saying which. A host whose disk goes with it is ended once its daemon
 //!    says it drained, and those commits would go with it.
 //!
@@ -246,7 +246,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     daemon.control_shutdown.send_replace(true);
     let exports_left = exports_failed.max(crate::export::count(daemon));
     let peer_wal_replicas = daemon.peer_wal_store().map_or(0, |s| s.active_count());
-    let unuploaded = cladefs_core::bucket::unuploaded_on(&daemon.host).await;
+    let unuploaded = daemon.host.local().unuploaded();
     if !unuploaded.is_empty() {
         log::error!(
             "cladefsd: draining: commits of cells {unuploaded:?} are on this host's disk alone: \
