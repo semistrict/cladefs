@@ -72,8 +72,10 @@ int sqlite_cladefs_grant_embedded(const char *cell, uint32_t flags, char *name, 
  * (granted SQLITE_CLADEFS_DEFERRED) to be durable, then calls `done(arg, 0)`, or `done(arg, errno)`
  * if they failed: once, from a thread of the daemon's, so that `done` must not block, nor call
  * SQLite or these functions. 0 once the wait is started, or an errno, `done` never called: EINVAL
- * (`name` no C string, `done` NULL), ENOENT (no database open by it), EOPNOTSUPP (its commits are
- * durable as made), ESRCH (no daemon embedded). */
+ * (`name` no C string, `done` NULL), ENOENT (no database open by it), EOPNOTSUPP (not granted
+ * SQLITE_CLADEFS_DEFERRED; non-deferred SQLITE_CLADEFS_WAL cells wait for Peer WAL per commit,
+ * while non-deferred Ordered cells only bound upload lag and require sqlite_cladefs_sync for crash
+ * durability), ESRCH (no daemon embedded). */
 int sqlite_cladefs_durable(const char *name, void (*done)(void *arg, int err), void *arg);
 
 /* Takes back `name` (from `sqlite_cladefs_grant`, `sqlite_cladefs_grant_readonly`, or

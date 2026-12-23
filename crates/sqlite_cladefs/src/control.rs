@@ -16,8 +16,7 @@ use cladefs::CellId;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
     CellKind, CreateCellRequest, DeleteCellRequest, DropCellRequest, DropVersionsRequest,
-    ForkCellRequest, FsyncLevel, MakeVersionRequest, PlaceCellRequest, StatCellRequest,
-    SyncCellRequest,
+    ForkCellRequest, FsyncLevel, MakeVersionRequest, PlaceCellRequest, SyncCellRequest,
 };
 use cladefs::cladefsd::control::{self, errno};
 use std::ffi::c_int;
@@ -160,19 +159,14 @@ pub fn take(
                 .map_err(|status| rpc_errno("taking a cell", status))?;
             return Ok(());
         }
-        // PlaceCell only raises the fencing token and cannot upgrade an Ordered local copy to WAL.
-        // Verify the existing local copy already satisfies a requested WAL guarantee first.
-        if flags & WAL != 0 {
-            let stat = client
-                .stat_cell(StatCellRequest { tenant: cell.tenant, cell: cell.id })
-                .await
-                .map_err(|status| rpc_errno("stating a cell", status))?
-                .into_inner();
-            if stat.fsync != FsyncLevel::Wal as i32 {
-                return Err(libc::ENOTSUP);
-            }
-        }
-        let place = PlaceCellRequest { token, tenant: cell.tenant, cell: cell.id };
+        // PlaceCell verifies `require_fsync` atomically under the cell's exclusive hold before
+        // mutating local or bucket state, refusing non-WAL copies with ENOTSUP when WAL is asked.
+        let place = PlaceCellRequest {
+            token,
+            tenant: cell.tenant,
+            cell: cell.id,
+            require_fsync: (flags & WAL != 0).then_some(FsyncLevel::Wal as i32),
+        };
         client.place_cell(place).await.map_err(|status| rpc_errno("placing a cell", status))?;
         Ok(())
     })

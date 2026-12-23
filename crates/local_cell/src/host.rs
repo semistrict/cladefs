@@ -1103,6 +1103,17 @@ pub fn host_token(path: &Path) -> Result<Option<u64>, Error> {
     Ok(cell_file(path)?.token)
 }
 
+/// Reads the live cell metadata from the `store` description at `path` without mutating it.
+pub fn live_meta_host(path: &Path) -> Result<LiveCellMeta, Error> {
+    let described = cell_file(path)?;
+    Ok(LiveCellMeta {
+        cell: described.cell,
+        version: described.version,
+        bucket: described.bucket,
+        token: described.token,
+    })
+}
+
 /// Coherent metadata read directly from a claimed live cell directory's `store` description
 /// (hotbed review 407 #2488).
 #[derive(Debug, Clone)]

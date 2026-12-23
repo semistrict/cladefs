@@ -525,8 +525,10 @@ pub unsafe fn create(
 }
 
 /// Takes the SQLite cell `cell` onto this host at the placement `token` (`crate::control::take`).
-/// 0, or an errno: `EINVAL` for an argument that is no C string or no cell, or a flag unknown, the
-/// daemon's otherwise (`ESTALE` for a token no later than the last writer's).
+/// 0, or an errno: `EINVAL` for an argument that is no C string, no cell, cell ID 0, or an
+/// unknown flag; the daemon's otherwise (`ESTALE` for a strictly smaller token `<` on a remote
+/// take; equal tokens `==` are accepted as idempotent retries so callers must assign strictly
+/// greater tokens per distinct placement).
 ///
 /// # Safety
 ///

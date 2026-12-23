@@ -102,7 +102,12 @@ impl Command {
             }
             Self::Place { target, token } => {
                 let cell = target;
-                let request = PlaceCellRequest { tenant: cell.tenant, cell: cell.id, token };
+                let request = PlaceCellRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    token,
+                    require_fsync: None,
+                };
                 call!(format!("placing cell {cell}"), place_cell, request);
             }
             Self::Sync { target } => {

@@ -514,7 +514,10 @@ async fn boot_within_budgets(level: budgets::Level) {
         let (tenant, cell) = (fork.tenant, fork.cell);
         let resizing = ResizeCellRequest { tenant, cell, capacity: 2 * CAPACITY };
         timed!("ResizeCell", daemon.resize_cell(resizing));
-        timed!("PlaceCell", daemon.place_cell(PlaceCellRequest { tenant, cell, token: TOKEN }));
+        timed!(
+            "PlaceCell",
+            daemon.place_cell(PlaceCellRequest { tenant, cell, token: TOKEN, require_fsync: None })
+        );
         let stat = timed!("StatCell", daemon.stat_cell(StatCellRequest { tenant, cell }));
         assert_eq!((stat.capacity, stat.placement_token), (2 * CAPACITY, TOKEN));
         timed!("CreateCell", daemon.create_cell(making(CellKind::Memory, Some(TOKEN))));

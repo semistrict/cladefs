@@ -1759,29 +1759,40 @@ fn block_image_disconnect_preserves_drain_pending_barrier() {
         .block_commit(
             &[BlockRun { offset: 0, len: BLOCK as u64 }],
             &[VolatileSlice::from(payload.as_slice())],
-            Some(BLOCK as u64),
+            Some((BLOCK * 2) as u64),
             false,
             false,
             false,
         )
         .unwrap();
 
-    // Grab the live writer handle BEFORE disconnecting, then race `drain_pending` + `SyncCell`
-    // against connection teardown (`close_block_image`).
-    let writer = daemon.table.writer(&crate::cell_dir_key(&path)).unwrap();
+    // Also queue an uncommitted discard on the second block right before disconnect so
+    // `drain_pending` racing `close_block_image` cannot enqueue after the flusher exits
+    // (review 1666 finding 6814) while leaving block 0 intact regardless of race order.
+    client.block_discard(BLOCK as u64, BLOCK as u64).unwrap();
+
+    // Grab the live writer handle BEFORE disconnecting, then race `drain_pending` against
+    // connection teardown (`close_block_image`) and verify the flushed root is already visible on
+    // `OpenCell` before `served.join()` completes (review 1666 findings 6812, 6813).
+    let writer = daemon.table.writer(&crate::cells::cell_dir_key(&path)).unwrap();
     drop(client);
     daemon.block_on(async {
         writer.drain_pending().await.unwrap();
-        crate::cells::sync(daemon, path.clone()).await.unwrap();
+        let root = writer.cell().unwrap().root().unwrap();
+        assert!(!root.is_empty(), "drained block commit must be committed in OpenCell");
     });
+    // Drop the writer Arc before `cells::sync` so teardown can release the cell hold cleanly.
     drop(writer);
     served.join().unwrap();
+    daemon.block_on(async {
+        crate::cells::sync(daemon, path.clone()).await.unwrap();
+    });
 
     let (stream, server) = UnixStream::pair().unwrap();
     let served = std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
     let reopened = CellClient::over(stream, &path, Opening::Existing).unwrap();
     let attached = reopened.block_attach().unwrap();
-    assert_eq!(attached.size, BLOCK as u64);
+    assert_eq!(attached.size, (BLOCK * 2) as u64);
     let mut got = vec![0u8; BLOCK];
     assert_eq!(reopened.block_read(0, &mut got).unwrap(), BLOCK);
     assert_eq!(got, payload);

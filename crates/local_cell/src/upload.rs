@@ -3584,6 +3584,16 @@ fn is_eio(err: &anyhow::Error) -> bool {
         .any(|io| io.raw_os_error() == Some(libc::EIO))
 }
 
+/// Reads `cell`'s persisted bucket head durability level (`Head::level`), returning `Ok(None)` if
+/// the cell has no published head or uses the default `Ordered` level.
+pub async fn read_head_level<B: bucket_cell::Bucket>(
+    bucket: &B,
+    cell: CellId,
+) -> Result<Option<bucket_cell::layout::Fsync>, Failure> {
+    let read = bucket_cell::head::read(bucket, cell).await?;
+    Ok(read.and_then(|r| r.head.level))
+}
+
 /// Raises `cell`'s bucket head placement token to at least `token` using any locally cached taking
 /// `hint` so an already-held epoch raises its token in place without entering `mid_take`, and
 /// refreshes `host.takings` when this host still holds `(epoch, holder)`.
@@ -3594,13 +3604,14 @@ pub async fn place_cell_on<B: bucket_cell::Bucket>(
     bucket_url: Option<&str>,
     hint: Option<(bucket_cell::head::Held, bool)>,
     token: u64,
-) -> Result<(), Failure> {
+) -> Result<bucket_cell::head::Head, Failure> {
     let (hint_held, reopenable) = match hint {
         Some((held, reopenable)) => (Some(held), reopenable),
         None => (None, false),
     };
     let (held, same_holder) =
         bucket_cell::lifecycle::place_token(bucket, cell, hint_held, token).await?;
+    let head = held.head.clone();
     if same_holder {
         host.takings.keep(
             (cell, bucket_url),
@@ -3608,7 +3619,7 @@ pub async fn place_cell_on<B: bucket_cell::Bucket>(
             crate::takings::Kept::of(held, reopenable),
         );
     }
-    Ok(())
+    Ok(head)
 }
 
 #[cfg(test)]

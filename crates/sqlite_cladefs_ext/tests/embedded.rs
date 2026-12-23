@@ -292,13 +292,19 @@ fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
     drop(wal_conn);
     assert_eq!(of_cell(c"sqlite_cladefs_sync", &control, &wal_cell), 0);
 
-    // A cell granted not deferred commits durably as SQLite commits: no wait to ask for.
+    // A cell granted without SQLITE_CLADEFS_DEFERRED has no deferred durability wait to ask for
+    // (Ordered cells granted non-deferred bound upload lag and require sqlite_cladefs_sync for
+    // crash durability).
     let eager = create(&control, 1 << 30, 0).unwrap().to_string();
     let eager = grant_embedded(&eager, 0).unwrap();
     let connection = open(&eager).unwrap();
     connection.execute_batch("CREATE TABLE log (id INTEGER PRIMARY KEY, text TEXT)").unwrap();
     insert(&connection, 0..10);
-    assert_eq!(durable(&eager), libc::EOPNOTSUPP, "commits durable as made: nothing to wait for");
+    assert_eq!(
+        durable(&eager),
+        libc::EOPNOTSUPP,
+        "non-deferred grant has no deferred durability wait"
+    );
     assert_eq!(rows(&connection).unwrap(), 10);
     drop(connection);
     drop(peer_daemon);

@@ -1217,6 +1217,7 @@ mod linux_main {
                             tenant: r.tenant,
                             cell: r.cell,
                             token: tok,
+                            require_fsync: None,
                         }),
                     )
                     .await;
@@ -1899,7 +1900,7 @@ mod linux_main {
             Ok(c) => c,
             Err(e) => return transient_reply(e),
         };
-        let grpc_req = proto::PlaceCellRequest { token, tenant, cell };
+        let grpc_req = proto::PlaceCellRequest { token, tenant, cell, require_fsync: None };
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.place_cell(grpc_req)).await {
             Ok(Ok(_)) => json!({ "ok": true, "token": token }),
             Ok(Err(status)) => {
@@ -5215,7 +5216,12 @@ mod linux_main {
                 () = &mut sleep => None,
             },
             "place_cell" => tokio::select! {
-                r = client.place_cell(proto::PlaceCellRequest { token, tenant, cell: cell.max(1) }) => {
+                r = client.place_cell(proto::PlaceCellRequest {
+                    token,
+                    tenant,
+                    cell: cell.max(1),
+                    require_fsync: None,
+                }) => {
                     Some(r.map(|_| ()))
                 }
                 () = &mut sleep => None,

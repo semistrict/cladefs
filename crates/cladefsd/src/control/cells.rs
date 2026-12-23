@@ -998,9 +998,15 @@ impl Control {
         request: Request<PlaceCellRequest>,
     ) -> Result<Response<PlaceCellResponse>, Status> {
         bucket_cell::buggify::maybe_yield("control::place_cell").await;
-        let PlaceCellRequest { token, tenant, cell } = request.into_inner();
+        let PlaceCellRequest { token, tenant, cell, require_fsync } = request.into_inner();
+        let require_fsync =
+            require_fsync.map(|level| check_fsync_level(&self.daemon, level)).transpose()?;
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        reply(cells::place(&self.daemon, cell_dir, token).await.map(|()| PlaceCellResponse {}))
+        reply(
+            cells::place(&self.daemon, cell_dir, token, require_fsync)
+                .await
+                .map(|()| PlaceCellResponse {}),
+        )
     }
 
     pub(super) async fn make_public_rpc(
