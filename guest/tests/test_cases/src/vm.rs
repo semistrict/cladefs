@@ -1809,6 +1809,43 @@ fn push(array: &mut serde_json::Value, value: serde_json::Value) {
     array.as_array_mut().expect("an array").push(value);
 }
 
+/// Extracts only unframed console bytes (outside both `STDOUT_START..STDOUT_END` and
+/// `STDERR_START..STDERR_END`), where kernel printks and `guest_init` markers (`cladefs: boot`,
+/// `AGENT_EXIT_OK`, `AGENT_EXIT_FAILED`) are written directly to `/dev/console`.
+pub fn guest_unframed(console: &[u8]) -> String {
+    use crate::{STDERR_END, STDERR_START, STDOUT_END, STDOUT_START};
+    let mut unframed = Vec::new();
+    let mut in_frame = false;
+    for &b in console {
+        match b {
+            STDOUT_START | STDERR_START => in_frame = true,
+            STDOUT_END | STDERR_END => in_frame = false,
+            _ if !in_frame => unframed.push(b),
+            _ => {}
+        }
+    }
+    String::from_utf8_lossy(&unframed).into_owned()
+}
+
+fn check_kernel_console(phase: &str, console: &Path, raw: &[u8]) -> anyhow::Result<String> {
+    let whole = String::from_utf8_lossy(raw);
+    let complained = crate::kernel_complaints::complaints_in(&whole);
+    ensure!(
+        complained.is_empty(),
+        "phase {phase} VM kernel complained (see {}): {complained:#?}",
+        console.display()
+    );
+    if let Some(panic_line) = whole.lines().find(|line| line.contains("Kernel panic - not syncing"))
+    {
+        anyhow::bail!(
+            "phase {phase} guest kernel panicked (see {}): {}",
+            console.display(),
+            panic_line.trim()
+        );
+    }
+    Ok(guest_unframed(raw))
+}
+
 /// Verifies that a VM expected to finish cleanly did so without a VMM error, guest kernel
 /// complaint/panic, or guest-agent panic/early reboot (board 19608).
 ///
@@ -1825,17 +1862,11 @@ pub fn verify_clean_console(
     ensure!(status.success(), "phase {phase} VM exited {status}: see {}", console.display());
     let raw =
         std::fs::read(console).with_context(|| format!("reading console {}", console.display()))?;
-    let whole = String::from_utf8_lossy(&raw);
-    let complained = crate::kernel_complaints::complaints_in(&whole);
-    ensure!(
-        complained.is_empty(),
-        "phase {phase} VM kernel complained (see {}): {complained:#?}",
-        console.display()
-    );
-    let non_stdout = without_kernel_lines(&guest_stderr(&raw));
+    let unframed = check_kernel_console(phase, console, &raw)?;
+    let markers = without_kernel_lines(&unframed);
     let mut saw_ok = false;
     let mut saw_failed = false;
-    for line in non_stdout.lines() {
+    for line in markers.lines() {
         let trimmed = line.trim();
         if trimmed == crate::AGENT_EXIT_FAILED {
             saw_failed = true;
@@ -1848,18 +1879,36 @@ pub fn verify_clean_console(
         "phase {phase} guest agent failed or panicked: see {}",
         console.display()
     );
-    if !saw_ok {
-        if let Some(panic_line) = whole.lines().find(|line| line.contains("Kernel panic")) {
-            anyhow::bail!(
-                "phase {phase} guest kernel panicked without completing (see {}): {}",
-                console.display(),
-                panic_line.trim()
-            );
-        }
+    ensure!(
+        saw_ok,
+        "phase {phase} guest exited without completing ({}): see {}",
+        crate::AGENT_EXIT_OK,
+        console.display()
+    );
+    Ok(())
+}
+
+/// Verifies that an intentionally `SIGKILL`'d crash-phase VM did not hit a guest kernel complaint,
+/// kernel panic, `AGENT_EXIT_FAILED`, or background Rust panic before `SIGKILL` landed.
+pub fn verify_crash_console(phase: &str, console: &Path) -> anyhow::Result<()> {
+    let raw =
+        std::fs::read(console).with_context(|| format!("reading console {}", console.display()))?;
+    let unframed = check_kernel_console(phase, console, &raw)?;
+    let markers = without_kernel_lines(&unframed);
+    ensure!(
+        !markers.lines().any(|line| line.trim() == crate::AGENT_EXIT_FAILED),
+        "phase {phase} guest agent failed before SIGKILL: see {}",
+        console.display()
+    );
+    let stderr = without_kernel_lines(&guest_stderr(&raw));
+    if let Some(line) = stderr
+        .lines()
+        .find(|line| line.contains("panicked at ") || line.contains("CORRUPTION"))
+    {
         anyhow::bail!(
-            "phase {phase} guest exited without completing ({}): see {}",
-            crate::AGENT_EXIT_OK,
-            console.display()
+            "phase {phase} guest panicked before SIGKILL (see {}): {}",
+            console.display(),
+            line.trim()
         );
     }
     Ok(())
@@ -2293,5 +2342,57 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("phase seed VM exited"), "unexpected err: {err}");
+
+        // 8. A kernel panic emitted AFTER AGENT_EXIT_OK (e.g. during sync/reboot) still fails.
+        let shutdown_panic = format!(
+            "\n{AGENT_EXIT_OK}\n[    2.000000] Kernel panic - not syncing: Attempted to kill init!\r\n"
+        );
+        let err = spawn_with_console("shutdown-panic", &["true"], shutdown_panic.as_bytes())
+            .wait_clean("tight")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("guest kernel panicked"), "unexpected err: {err}");
+
+        // 9. Framed stderr cannot spoof AGENT_EXIT_OK or AGENT_EXIT_FAILED.
+        let mut spoofed_ok = Vec::new();
+        spoofed_ok.extend([STDERR_START]);
+        spoofed_ok.extend(format!("{AGENT_EXIT_OK}\n").as_bytes());
+        spoofed_ok.extend([STDERR_END]);
+        let err = spawn_with_console("spoofed-ok", &["true"], &spoofed_ok)
+            .wait_clean("verify")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exited without completing"), "unexpected err: {err}");
+
+        let mut framed_fail_then_real_ok = Vec::new();
+        framed_fail_then_real_ok.extend([STDERR_START]);
+        framed_fail_then_real_ok.extend(format!("{AGENT_EXIT_FAILED}\n").as_bytes());
+        framed_fail_then_real_ok.extend([STDERR_END]);
+        framed_fail_then_real_ok.extend(format!("\n{AGENT_EXIT_OK}\n").as_bytes());
+        spawn_with_console("framed-fail-real-ok", &["true"], &framed_fail_then_real_ok)
+            .wait_clean("verify")
+            .unwrap();
+
+        // 10. `verify_crash_console` accepts a clean SIGKILL console and rejects late panics.
+        let crash_ok = dir.path().join("crash-ok.console.txt");
+        std::fs::write(&crash_ok, b"[    1.000000] booted\r\n").unwrap();
+        verify_crash_console("eager", &crash_ok).unwrap();
+
+        let crash_rust_panic = dir.path().join("crash-rust-panic.console.txt");
+        let mut late_panic = vec![STDERR_START];
+        late_panic.extend(b"thread 'bg' panicked at guest/tests: CORRUPTION during cold read\n");
+        late_panic.push(STDERR_END);
+        std::fs::write(&crash_rust_panic, &late_panic).unwrap();
+        let err = verify_crash_console("eager", &crash_rust_panic).unwrap_err().to_string();
+        assert!(err.contains("guest panicked before SIGKILL"), "unexpected err: {err}");
+
+        let crash_kernel_panic = dir.path().join("crash-kernel-panic.console.txt");
+        std::fs::write(
+            &crash_kernel_panic,
+            b"[    3.000000] Kernel panic - not syncing: Attempted to kill init!\r\n",
+        )
+        .unwrap();
+        let err = verify_crash_console("eager", &crash_kernel_panic).unwrap_err().to_string();
+        assert!(err.contains("guest kernel panicked"), "unexpected err: {err}");
     }
 }

@@ -342,8 +342,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let crash_console = crash_fc.kill_expect_sigkill()?;
             let _ = std::fs::remove_file(&listen_path);
             crate::vm::split_console(std::fs::File::open(&crash_console)?)?;
-            crate::kernel_complaints::complaints(&crash_console)
-                .with_context(|| format!("in {}", crash_console.display()))?;
+            crate::vm::verify_crash_console("reclaim_crash", &crash_console)?;
             wait_closed(&crash_sock, cell)?;
             sync_cell(&crash_sock, cell).context("syncing post-SIGKILL reflink cell to bucket")?;
             crash_daemon.stop();

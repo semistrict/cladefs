@@ -373,8 +373,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let eager_console = eager_fc.kill_expect_sigkill()?;
             let _ = std::fs::remove_file(&listen_path);
             crate::vm::split_console(std::fs::File::open(&eager_console)?)?;
-            crate::kernel_complaints::complaints(&eager_console)
-                .with_context(|| format!("in {}", eager_console.display()))?;
+            crate::vm::verify_crash_console("eager", &eager_console)?;
             wait_closed(&eager_sock, cell)?;
             sync_cell(&eager_sock, cell).context("syncing post-SIGKILL cell to bucket")?;
             eager_daemon.stop();
@@ -425,7 +424,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
-            let output = String::from_utf8_lossy(&stdout);
+            let output = crate::vm::without_kernel_lines(&String::from_utf8_lossy(&stdout));
             for marker in [
                 "FSX_PHASE_OK seed",
                 "FSX_PHASE_OK tight",
