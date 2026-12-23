@@ -8,12 +8,12 @@ or allocate past what its input says.
 | --- | --- |
 | `object_tail` | a segment's tail, as a fetch reads it: its footer and table, checked against their CRCs (`object::Tail::of`) |
 | `checkpoint` | a checkpoint, as the keyless collector reads it (`checkpoint::decode`) |
-| `small_objects` | the first byte picks a decoder for the rest: a head, a reference, a mirror, a retired mark, a collector lease, the bucket's identity, an event log, a taking record, an epoch state, a registry, segment/own-extent footers, or format gates |
+| `small_objects` | the first byte picks a decoder for the rest: a head, a reference, a mirror, a retired mark, a collector lease, the bucket's identity, an event log, an epoch state, a registry, segment/own-extent footers, or the bucket's metadata |
 
 ## Bazel-native coverage-guided fuzzing (recommended)
 
 All three targets run natively through Bazel (`crates/bucket_cell/tests/fuzz_bucket_cell.rs`,
-seeded from `formats/bucket-layout`, `formats/bucket-events`, and `formats/format-gates`, with
+seeded with an object of every kind (`bucket_cell::samples`), with
 CRC-repairing fixups on `object_tail` and `checkpoint` and `BoundedAlloc` heap limits):
 
     # Fast seed replay + smoke mutations (runs in ordinary CI):
@@ -27,7 +27,7 @@ CRC-repairing fixups on `object_tail` and `checkpoint` and `BoundedAlloc` heap l
         --test_env=CLADEFS_FUZZ_SECS=60 \
         //crates/bucket_cell:bucket_cell_fuzz_test
 
-## Legacy cargo-fuzz targets
+## cargo-fuzz targets
 
 The original `libfuzzer-sys` targets under `fuzz/fuzz_targets/` are retained for reference.
 

@@ -22,7 +22,7 @@ OPS_RS = ROOT / "crates/cladefs/tests/sim/ops.rs"
 
 RPC_DEF_RE = re.compile(r"^\s*rpc\s+([A-Za-z0-9_]+)\s*\(", re.MULTILINE)
 INVENTORY_ENTRY_RE = re.compile(
-    r'\(\s*"([A-Za-z0-9_]+)"\s*,\s*RpcCoverage::(Simulated|OutOfScope)\s*\{([^}]*)\}\s*\)'
+    r'\(\s*"([A-Za-z0-9_]+)"\s*,\s*RpcCoverage::(Simulated|OutOfScope)\s*\{([^}]*)\}\s*,?\s*\)'
 )
 OP_FIELD_RE = re.compile(r'op\s*:\s*"([A-Za-z0-9_]+)"')
 REASON_FIELD_RE = re.compile(r'reason\s*:\s*"([^"]+)"')

@@ -70,31 +70,7 @@ pub struct Parent {
     pub epoch: u64,
 }
 
-/// Frozen cell-directory v18 layout of `TableFooter::rest` in a [`LocalCheckpoint`] (doc-28,
-/// board 10044): every v18 ephemeral cell was forked from a bucket version (`parent: Parent`).
-/// Kept in its own module so its type name stays `Rest` (matching its frozen golden debug output)
-/// and never edited; v18 checkpoints decode into it and convert into [`Rest`].
-mod v18 {
-    use super::{ExtentId, Parent, Spent};
-    use formats::TypeFingerprint;
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-    pub(super) struct Rest {
-        pub(super) parent: Parent,
-        pub(super) freed: Vec<ExtentId>,
-        pub(super) root: Option<Vec<u8>>,
-        pub(super) next_sequence: u64,
-        pub(super) last_commit: Option<u64>,
-        pub(super) spent: Spent,
-        pub(super) capacity: Option<u64>,
-        pub(super) punch: Vec<(u64, u64, u64)>,
-        pub(super) through: Option<u64>,
-        pub(super) keys: Vec<u8>,
-    }
-}
-
-/// The non-extent state stored in `TableFooter::rest` of a [`LocalCheckpoint`] (cell-directory v19):
+/// The non-extent state stored in `TableFooter::rest` of a [`LocalCheckpoint`]:
 /// `parent` is `None` for a standalone host-local ephemeral cell (such as an ephemeral memory cell)
 /// with no parent version in a bucket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
@@ -109,34 +85,6 @@ struct Rest {
     punch: Vec<(u64, u64, u64)>,
     through: Option<u64>,
     keys: Vec<u8>,
-}
-
-impl From<v18::Rest> for Rest {
-    fn from(v18: v18::Rest) -> Self {
-        Self {
-            parent: Some(v18.parent),
-            freed: v18.freed,
-            root: v18.root,
-            next_sequence: v18.next_sequence,
-            last_commit: v18.last_commit,
-            spent: v18.spent,
-            capacity: v18.capacity,
-            punch: v18.punch,
-            through: v18.through,
-            keys: v18.keys,
-        }
-    }
-}
-
-/// Decodes a versioned [`Rest`] from `bytes` (cell-directory v18..=v20).
-fn decode_rest(bytes: &[u8]) -> Result<Rest, Error> {
-    use bincode::Options as _;
-    let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-    crate::layout::read_versioned_with(bytes, |version, payload| match version {
-        18 => Ok(Rest::from(options.deserialize::<v18::Rest>(payload)?)),
-        19.. => Ok(options.deserialize::<Rest>(payload)?),
-        _ => unreachable!("FORMAT.check admitted unknown cell directory version {version}"),
-    })
 }
 
 /// cladefs: the corpus's local checkpoint's rest for a forked ephemeral cell, as its file holds it
@@ -167,8 +115,8 @@ pub(crate) fn golden_rest() -> Vec<u8> {
     crate::layout::versioned(&rest)
 }
 
-/// cladefs: the corpus's local checkpoint's rest for a standalone (parentless) ephemeral cell
-/// (cell-directory v19).
+/// cladefs: the corpus's local checkpoint's rest for a standalone
+/// (parentless) ephemeral cell.
 #[cfg(test)]
 pub(crate) fn golden_rest_root() -> Vec<u8> {
     let rest = Rest {
@@ -186,36 +134,16 @@ pub(crate) fn golden_rest_root() -> Vec<u8> {
     crate::layout::versioned(&rest)
 }
 
-/// cladefs: a local checkpoint's rest, `bytes`, decoded as the version `version` wrote it, as its
-/// `{:#?}`.
+/// cladefs: a local checkpoint's rest, `bytes`, as this build reads it, as its `{:#?}`.
 #[cfg(test)]
-pub(crate) fn rest_written(version: u32, bytes: &[u8]) -> Result<String, Error> {
-    use bincode::Options as _;
-    let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-    crate::layout::read_versioned_with(bytes, |found, payload| {
-        ensure!(found == version, "expected version {version}, found {found}");
-        match version {
-            18 => Ok(format!("{:#?}", options.deserialize::<v18::Rest>(payload)?)),
-            19 | 20 | 21 => Ok(format!("{:#?}", options.deserialize::<Rest>(payload)?)),
-            _ => bail!("no local checkpoint rest decoder for version {version}"),
-        }
-    })
+pub(crate) fn rest_said(bytes: &[u8]) -> Result<String, Error> {
+    crate::layout::read_versioned::<Rest>(bytes).map(|rest| format!("{rest:#?}"))
 }
 
-/// cladefs: a local checkpoint's rest, `bytes`, read by this build's current reader.
+/// cladefs: the layout of a local checkpoint's rest's types.
 #[cfg(test)]
-pub(crate) fn rest_read(bytes: &[u8]) -> Result<(), Error> {
-    decode_rest(bytes).map(drop)
-}
-
-/// cladefs: the layout of a local checkpoint's rest's types for `version`.
-#[cfg(test)]
-pub(crate) fn rest_fingerprint(version: u32) -> Option<String> {
-    match version {
-        18 => Some(<v18::Rest as TypeFingerprint>::fingerprint()),
-        19 | 20 | 21 => Some(<Rest as TypeFingerprint>::fingerprint()),
-        _ => None,
-    }
+pub(crate) fn rest_fingerprint() -> String {
+    <Rest as TypeFingerprint>::fingerprint()
 }
 
 /// An ephemeral cell's local checkpoint (see the module's docs): its state, as of the last segment
@@ -341,7 +269,7 @@ impl LocalCheckpoint {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn decode(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<Self, Error> {
         let extent_frame::table::Decoded { footer, entries, .. } =
-            extent_frame::table::decode(bytes, keys, bucket_cell::layout::DATA_FOOTER_FORMAT)
+            extent_frame::table::decode(bytes, keys, bucket_cell::layout::FORMAT)
                 .context("decoding an ephemeral cell's local checkpoint")?;
         let Rest {
             parent,
@@ -354,7 +282,7 @@ impl LocalCheckpoint {
             punch,
             through,
             keys,
-        } = decode_rest(&footer.rest)
+        } = crate::layout::read_versioned(&footer.rest)
             .context("decoding an ephemeral cell's local checkpoint state")?;
         let own = entries
             .into_iter()
@@ -512,19 +440,15 @@ fn ephemeral_next_sequence(
 }
 
 /// The key of the runs of segment `number` of `cell`, an ephemeral cell's (see the module's docs):
-/// of epoch 0, using flat keys, as no bucket keys it ([`PATHS`]).
+/// per-epoch key at epoch 0, local alone, never a bucket's until a promotion frames it anew under
+/// its writer's epoch.
 pub(crate) fn key(cell: CellId, number: u64) -> String {
-    bucket_cell::layout::flat::segment(cell, number, 0)
+    bucket_cell::layout::segment(cell, number, 0)
 }
-
-/// cladefs: the keys an ephemeral cell's segments have, local alone, never a bucket's until a
-/// promotion frames them anew under its writer's (doc-33, Keys).
-pub(crate) const PATHS: bucket_cell::layout::Paths = bucket_cell::layout::Paths::FLAT;
 
 /// Parses the segment number out of an ephemeral segment [`key`] for `cell`.
 fn number_of(cell: CellId, segment_key: &str) -> Option<u64> {
-    let rest = segment_key.strip_prefix(&bucket_cell::layout::flat::segments(cell))?;
-    let (_, number) = rest.split_once('.')?;
+    let number = segment_key.strip_prefix(&bucket_cell::layout::segments(cell, 0))?;
     base32_id::parse_padded(number)
 }
 
@@ -743,7 +667,7 @@ impl<D: Dir> Recovering<D> {
             replay.extents.seal(*extent, Seal::Run(location.clone()));
         }
         for (footer, number) in &recovered.segments {
-            replay.apply_contents(*number, 0, &footer.contents, PATHS);
+            replay.apply_contents(*number, 0, &footer.contents);
         }
         ensure!(replay.begun.is_none(), "cell {cell}'s log ends inside a commit");
         let epoch = replay.last_commit.map_or(0, epoch_of);
@@ -948,7 +872,6 @@ impl<D: Dir> Recovering<D> {
             ephemeral: Some(Ephemeral::of(cell, &checkpoint, unpunched, pending_unlinks)),
             checkpoint_bytes,
             bucket_ratchet,
-            paths: PATHS,
             local_punch_enabled: false,
             local_punch: LocalPunchState::default(),
         };
@@ -974,7 +897,7 @@ impl<D: Dir> Recovering<D> {
 
         let mut replay = Ephemeral::of(cell, &checkpoint, BTreeSet::new(), BTreeSet::new());
         for (footer, number) in &recovered.segments {
-            replay.based.apply_contents(*number, 0, &footer.contents, PATHS);
+            replay.based.apply_contents(*number, 0, &footer.contents);
         }
         ensure!(replay.based.begun.is_none(), "cell {cell}'s log ends inside a commit");
 
@@ -1486,7 +1409,7 @@ impl<D: Dir> LocalCell<D> {
         // runs, each where it was, to give back.
         let before = ephemeral.based.extents.own.clone();
         for (number, footer) in &covered {
-            ephemeral.based.apply_contents(*number, 0, &footer.contents, PATHS);
+            ephemeral.based.apply_contents(*number, 0, &footer.contents);
         }
         ensure!(ephemeral.based.begun.is_none(), "a checkpoint of cell {cell} inside a commit");
         let last = covered.last().map(|(number, _)| *number).expect("covers some");
@@ -1671,5 +1594,25 @@ impl<D: Dir> LocalCell<D> {
             punched.extend(retired);
         }
         deferred
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_segment_keys_use_epoch_zero_and_refuse_other_forms() {
+        let cell = CellId { tenant: 0x2f, id: 7 };
+        for number in [0, 1, 42, u64::MAX] {
+            let k = key(cell, number);
+            assert_eq!(number_of(cell, &k), Some(number), "{k}");
+            assert_eq!(number_of(CellId { tenant: 0x2f, id: 8 }, &k), None);
+        }
+        // Non-zero epoch keys and old flat keys are refused.
+        assert_eq!(number_of(cell, &bucket_cell::layout::segment(cell, 3, 1)), None);
+        let old_flat =
+            format!("{}segments/{}.{}", cell.prefix(), base32_id::Padded(0), base32_id::Padded(3));
+        assert_eq!(number_of(cell, &old_flat), None);
     }
 }

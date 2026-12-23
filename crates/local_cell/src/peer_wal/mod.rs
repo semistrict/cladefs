@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Process-scoped NVMe Primary-Backup Peer WAL (`f = 1`, `storage` v12 / `bucket layout` v44,
-//! `docs/design/peer-wal.md`, formally verified in `spec_models::peer_wal`).
+//! Process-scoped NVMe Primary-Backup Peer WAL (`f = 1`, `docs/design/peer-wal.md`, formally
+//! verified in `spec_models::peer_wal`).
 //!
 //! Each daemon process mints a fresh random RFC 9562 UUIDv7 [`PeerWalStore::incarnation`] at
 //! startup and wipes `<disk>/peer-wal/` across its managed disks. Replica files are strictly
@@ -54,10 +54,6 @@ pub const MAX_OWN_EXTENTS: usize = 4096;
 pub const MAX_RECOVERY_RECORDS: usize = 65_536;
 /// Maximum total raw bytes read/buffered across a single `fence_and_read` recovery RPC (256 MiB).
 pub const MAX_RECOVERY_BYTES: u64 = 256 << 20;
-
-fn default_completes_commit() -> bool {
-    true
-}
 
 /// Fast `bincode`-identical byte-slice serde helper (`serialize_bytes` / `deserialize_byte_buf`)
 /// so `bincode` copies byte buffers in one `memcpy` instead of calling `serialize_u8` + `limit`
@@ -141,7 +137,6 @@ pub struct ReplicaRecord {
     /// Whether this record completes `commit_seq` (`true` for normal commits and the final fragment
     /// of a commit spanning segments; `false` for non-final `continued` fragments so
     /// `durable_through` does not advance before the final fragment is ACKed).
-    #[serde(default = "default_completes_commit")]
     pub completes_commit: bool,
 }
 
@@ -1380,32 +1375,5 @@ mod tests {
             assert!(!store.is_disconnected(cell, 1));
             assert!(store.orphaned_since(Duration::ZERO).is_empty());
         });
-    }
-
-    #[test]
-    fn replica_record_bincode_bytes_matches_legacy_vec_wire_format() {
-        #[derive(Serialize)]
-        struct LegacyReplicaRecord {
-            commit_seq: u64,
-            segment: u64,
-            log_header: Vec<u8>,
-            framed_record: Vec<u8>,
-            own_extents: Vec<(u64, Vec<u8>)>,
-            completes_commit: bool,
-        }
-        let rec = sample_record(42, 3);
-        let legacy = LegacyReplicaRecord {
-            commit_seq: rec.commit_seq,
-            segment: rec.segment,
-            log_header: rec.log_header.clone(),
-            framed_record: rec.framed_record.clone(),
-            own_extents: rec.own_extents.clone(),
-            completes_commit: rec.completes_commit,
-        };
-        let fast_bytes = bincode::serialize(&rec).unwrap();
-        let legacy_bytes = bincode::serialize(&legacy).unwrap();
-        assert_eq!(fast_bytes, legacy_bytes);
-        let decoded: ReplicaRecord = bincode::deserialize(&legacy_bytes).unwrap();
-        assert_eq!(decoded, rec);
     }
 }

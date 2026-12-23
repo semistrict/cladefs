@@ -533,7 +533,7 @@ const MAX_UNMADE_MARKER_BYTES: usize = 64;
 pub enum UnmadeOwnership {
     /// No `UNMADE` file exists at `path`.
     Absent,
-    /// `UNMADE` exists and is 0 bytes (interrupted `Taken` attach or legacy unmarked `unmade`).
+    /// `UNMADE` exists and is 0 bytes (interrupted `Taken` attach or unmarked `unmade`).
     Unmarked,
     /// `UNMADE` exists and carries [`UNMADE_OWNED_MARKER`] (newly minted untaken root or fork).
     OwnedUntaken,
@@ -985,7 +985,7 @@ pub fn mark_promote_prepared_on(
 
 /// cladefs: reads any placement token persisted in `PROMOTE_PREPARED_MARKER` on `path` (board
 /// 15005, review 236 finding 1224). Returns `Ok(None)` when absent or when no explicit token was
-/// recorded (legacy `"1"` or `0`).
+/// recorded (`"1"` or `0`).
 pub fn read_promote_prepared_token_on(host: &Arc<Host>, path: &Path) -> Result<Option<u64>, Error> {
     let dir = HostDir::new_on(host, path)?;
     let file = match dir.open(crate::PROMOTE_PREPARED_MARKER, false) {

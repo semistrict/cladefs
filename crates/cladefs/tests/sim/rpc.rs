@@ -11,7 +11,7 @@
 use super::coverage_guards::{SimCellKind, SimFsync};
 use cladefs::cladefsd::control::proto::{
     CreateCellRequest, DiskPlacementMode, ForkCellRequest, PeerEndpoint, SetDiskGovernanceRequest,
-    SetPeersRequest, SetScopedPeersRequest,
+    SetScopedPeersRequest,
 };
 
 /// Parameters for creating a brand-new cell (`cell == 0`).
@@ -85,12 +85,10 @@ pub fn take_cell_req(spec: TakeSpec) -> CreateCellRequest {
 }
 
 pub fn fork_cell_req(spec: ForkSpec) -> ForkCellRequest {
-    #[allow(deprecated)]
     ForkCellRequest {
         version: spec.version,
         tenant: spec.tenant,
         cell: spec.cell,
-        ephemeral: false,
         target_tenant: spec.target_tenant,
         persistent: Some(spec.persistent),
         warm: Some(spec.warm),
@@ -104,16 +102,11 @@ pub fn fork_cell_req(spec: ForkSpec) -> ForkCellRequest {
     }
 }
 
-pub fn set_peers_req(addresses: Vec<String>) -> SetPeersRequest {
-    #[allow(deprecated)]
-    SetPeersRequest { addresses, peers: Vec::new(), scoped: false }
-}
-
 pub fn set_scoped_peers_req(site: &str, peers: Vec<(String, String)>) -> SetScopedPeersRequest {
     SetScopedPeersRequest {
         peers: peers
             .into_iter()
-            .map(|(address, zone)| PeerEndpoint { address, site: site.to_owned(), zone })
+            .map(|(address, zone)| PeerEndpoint { address, site: Some(site.to_owned()), zone })
             .collect(),
     }
 }

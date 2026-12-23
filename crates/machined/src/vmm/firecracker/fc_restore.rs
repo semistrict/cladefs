@@ -98,7 +98,7 @@ impl Vm {
             return cleanup.fail(err).await;
         }
 
-        let host_cpu_res = if kvm_mmu::Exposure::snapshot_nested(meta.kvm) {
+        let host_cpu_res = if meta.kvm.nested() {
             HostCpu::probe_nested()
         } else if cpu_template::is_template_snapshot(
             &meta.cpu_fingerprint,
@@ -126,7 +126,7 @@ impl Vm {
         };
         // Before Firecracker registers the windows' memslots, which can cost here (board 17371).
         let recorded_kvm = meta.kvm;
-        if let Err(err) = kvm_mmu::host().check_snapshot(recorded_kvm) {
+        if let Err(err) = kvm_mmu::host().check(recorded_kvm) {
             return cleanup.fail(err).await;
         }
         if meta.has_network != has_network {
@@ -139,18 +139,12 @@ impl Vm {
                 .await;
         }
 
-        // Require explicit caller-authorized `root` on multi-disk snapshots (legacy root-only
-        // snapshots keep backward-compatible implicit root from metadata; review 601 #3808).
+        // Require explicit caller-authorized `root` on every restore.
         let root_cell = match &restore.root {
             Some(c) => libcladefs::CellId { tenant: c.tenant, id: c.cell },
-            None if meta.extra_disks.is_empty() => {
-                libcladefs::CellId { tenant: meta.root_tenant, id: meta.root_cell }
-            }
             None => {
                 return cleanup
-                    .fail(Status::invalid_argument(
-                        "RestoreMachine must specify root when restoring a multi-disk snapshot",
-                    ))
+                    .fail(Status::invalid_argument("RestoreMachine must specify root"))
                     .await;
             }
         };
@@ -199,19 +193,15 @@ impl Vm {
 
             let stream_listener = format!("{}_{}", jail::JAIL_VSOCK_PATH, CLADEFS_VSOCK_PORT);
             let mut cladefs_overrides = Vec::with_capacity(1 + resolved_extras.len());
-            let mut root_override = json!({
+            cladefs_overrides.push(json!({
                 "id": checks::ROOT_TAG,
                 "cladefsd_socket": jail::JAIL_CLADEFS_SOCK,
+                "path_on_host": root_cell.to_string(),
                 "stream": {
                     "port": CLADEFS_VSOCK_PORT,
                     "listener": stream_listener,
                 },
-            });
-            if let Some(root) = &restore.root {
-                let override_cell = libcladefs::CellId { tenant: root.tenant, id: root.cell };
-                root_override["path_on_host"] = json!(override_cell.to_string());
-            }
-            cladefs_overrides.push(root_override);
+            }));
             for (idx, disk) in resolved_extras.iter().enumerate() {
                 let port = CLADEFS_VSOCK_PORT + 1 + idx as u32;
                 let listener = format!("{}_{}", jail::JAIL_VSOCK_PATH, port);
@@ -338,7 +328,6 @@ impl Vm {
             ctx.vsock_socket,
             meta.cpu_fingerprint,
             restored_cpu_template,
-            root_cell,
             restored_kvm,
             resolved_extras,
             has_network,
@@ -382,8 +371,7 @@ fn resolve_restore_extra_disks(
         checks::disk_tag(&meta_disk.tag).map_err(|e| {
             Status::failed_precondition(format!("snapshot metadata invalid extra disk tag: {e}"))
         })?;
-        let fc_id =
-            if meta_disk.id.is_empty() { meta_disk.tag.clone() } else { meta_disk.id.clone() };
+        let fc_id = meta_disk.id.clone();
         if !valid_fc_id(&fc_id) {
             return Err(Status::failed_precondition(format!(
                 "snapshot metadata extra disk {:?} has invalid Firecracker device id {fc_id:?}",

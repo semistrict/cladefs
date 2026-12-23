@@ -26,7 +26,7 @@
 
 use crate::bucket::{self, Bucket};
 use crate::keys::Ring;
-use crate::layout::{self, CellId, EpochState, Head, Joined, Keys as _, Kind, Record};
+use crate::layout::{self, CellId, EpochState, Head, Joined, Kind, Record};
 use crate::recovery::Footers;
 use crate::{Error, rules};
 use std::collections::BTreeSet;
@@ -141,14 +141,11 @@ enum Placed {
 /// The epochs listed beside a trusted read's first GET of the record may be listed before it
 /// ([`epochs_beside`]), missing the epoch of a state the record's claim counted, its epoch's first
 /// object landing after that listing. Elsewhere a state found older, or none, beside an epoch
-/// opened (a take mid-way) is untrusted; but a record converting a cell of 38 names no epoch it
-/// opened, and once a take after the conversion counted a state of 39 it keeps no legacy either.
-/// Then a head of none such would read as trusted, naming no version (review 908). So where none
-/// is found, the record's epoch was listed holding none and the record names no epoch opened nor
-/// any legacy, that epoch counts as one showing none: the epochs from the record's first path
-/// through its own are listed again. A record naming either reads as a take mid-way, or as a cell
-/// its first claim opened with nothing to miss, and lists nothing more (review 911): a cell opened
-/// and idle costs a pass no request more.
+/// opened (a take mid-way) is untrusted. So where none is found, the record's epoch was listed
+/// holding none and the record names no epoch opened, that epoch counts as one showing none: the
+/// epochs through its own are listed again (review 908). A record naming one reads as a take
+/// mid-way, or as a cell its first claim opened with nothing to miss, and lists nothing more
+/// (review 911): a cell opened and idle costs a pass no request more.
 async fn place_among(
     bucket: &impl Bucket,
     cell: CellId,
@@ -166,8 +163,7 @@ async fn place_among(
         epochs.insert(at, *epoch);
     }
     // A record naming nothing opened: what a missed epoch would hold, none would.
-    let unnamed =
-        matches!(listed, Some((_, None))) && record.opened.is_none() && record.legacy.is_none();
+    let unnamed = matches!(listed, Some((_, None))) && record.opened.is_none();
     let (mut found, skipped) =
         place_down(bucket, cell, &epochs, &mut listed, seen_states.as_deref_mut()).await?;
     if !skipped && (found.is_some() || !unnamed) {
@@ -179,7 +175,7 @@ async fn place_among(
         false => record.epoch,
     };
     let above = found.map_or(0, |(epoch, _)| epoch.saturating_add(1));
-    for epoch in above.max(record.paths_from)..=through {
+    for epoch in above.max(1)..=through {
         if let Some(at) = place_of(bucket, cell, epoch, seen_states.as_deref_mut()).await? {
             found = Some(at);
         }
@@ -285,51 +281,19 @@ fn listed_then_gone(cell: CellId) -> Error {
 }
 
 /// Creates `state`, `cell`'s, at its key: written once, one of its own landed though its answer
-/// was lost found its own ([`bucket::create_refreshing`]); another's there, corrupt. Tolerates an
-/// in-place format upgrade (e.g. `cladefsctl sweep-storage`) between a lost-response PUT and its
-/// retry, and re-encodes on retry if the bucket's storage ratchet advanced during backoff. The
-/// writer's alone ([`crate::Writer`], of `full`, board 16378).
+/// was lost found its own ([`bucket::create`]); another's there, corrupt. The writer's alone
+/// ([`crate::Writer`], of `full`, board 16378).
 #[cfg(feature = "full")]
 pub(crate) async fn create(
     bucket: &impl Bucket,
     cell: CellId,
     state: &EpochState,
 ) -> Result<(), Error> {
-    let mut storage = bucket.ratchet().storage();
-    let (_, bytes) = state.encode_for_storage(storage)?;
+    let (_, bytes) = state.encode_for_storage(bucket.ratchet().storage())?;
     let key = layout::state(cell, state.epoch, state.n);
-    match bucket::create_refreshing(bucket, &key, bytes::Bytes::from(bytes), |_| {
-        let live = bucket.ratchet().storage();
-        if live <= storage {
-            return None;
-        }
-        // `storage` already passed `encode_for_storage`, and `Ratchet::advance` rejects values
-        // above `CURRENT_STORAGE`, so `live > storage` is always writable.
-        let (_, reencoded) = state
-            .encode_for_storage(live)
-            .expect("live ratchet advance above writable storage is always writable");
-        storage = live;
-        Some(bytes::Bytes::from(reencoded))
-    })
-    .await?
-    {
+    match bucket::create(bucket, &key, bytes).await? {
         bucket::Created::Created(_) => Ok(()),
-        bucket::Created::Exists(existing) => {
-            if let Ok(found) = EpochState::decode(cell, state.epoch, state.n, &existing.bytes)
-                && found == (EpochState { format: found.format, ..state.clone() })
-            {
-                let live = bucket.ratchet().storage();
-                if let Ok((target_format, upgraded)) = state.encode_for_storage(live)
-                    && found.format < target_format
-                {
-                    // Upgrade our own earlier-format landed state in place; `Updated::Changed`
-                    // means `sweep-storage` already upgraded it concurrently.
-                    let _ = bucket::update(bucket, &key, upgraded, &existing.meta.version).await?;
-                }
-                return Ok(());
-            }
-            Err(Error::Corrupt(format!("{key} holds another state")))
-        }
+        bucket::Created::Exists(_) => Err(Error::Corrupt(format!("{key} holds another state"))),
     }
 }
 
@@ -641,7 +605,7 @@ pub async fn wait_out_take(bucket: &impl Bucket, waits: u32) -> Result<(), Error
 /// cell's, though none is acknowledged.
 async fn past_state_end(bucket: &impl Bucket, cell: CellId, head: Head) -> Result<Head, Error> {
     let Some(opened) = head.opened_epoch() else { return Ok(head) };
-    let listed = bucket::list(bucket, &head.paths.segments(cell, opened)).await?;
+    let listed = bucket::list(bucket, &layout::segments(cell, opened)).await?;
     let landed: std::collections::BTreeSet<u64> = (listed.iter())
         .filter_map(|meta| match layout::kind(&meta.key) {
             Kind::Segment { cell: of, segment, epoch } if of == cell && epoch == opened => {
@@ -702,8 +666,8 @@ pub(crate) async fn walked_to(
 /// `head`, with the segments of its opened epoch past its newest state's end named too: walked in
 /// order to the first one missing (rule `contiguous_prefix`), cut back to the last ending a commit
 /// (a commit begun is never acknowledged), with the versions their footers cut, but those the
-/// state says were dropped. None walked past [`Record::legacy`] (whose end is frozen), nor past a
-/// deleted cell's. `keys`, the cell's ring, checks each footer's MAC, if it holds any.
+/// state says were dropped. None walked past a deleted
+/// cell's. `keys`, the cell's ring, checks each footer's MAC, if it holds any.
 pub async fn walked(
     bucket: &impl Bucket,
     cell: CellId,
@@ -725,11 +689,11 @@ async fn walked_reading(
     walk_deleted: bool,
     seen_segments: Option<&mut BTreeSet<String>>,
 ) -> Result<(Head, Footers), Error> {
-    if (head.deleted() && !walk_deleted) || (head.state.is_none() && head.legacy.is_some()) {
+    if head.deleted() && !walk_deleted {
         return Ok((head, Footers::new()));
     }
     let Some(from) = head.opened_epoch() else { return Ok((head, Footers::new())) };
-    let walked = walk(bucket, cell, (from, head.end), head.paths, keys, seen_segments).await?;
+    let walked = walk(bucket, cell, (from, head.end), keys, seen_segments).await?;
     let Walked { end, cuts, footers } = walked;
     let end = end.max(head.end);
     if head.deleted() {
@@ -842,11 +806,10 @@ async fn walk(
     bucket: &impl Bucket,
     cell: CellId,
     (epoch, start): (u64, u64),
-    paths: layout::Paths,
     keys: &Ring,
     mut seen_segments: Option<&mut BTreeSet<String>>,
 ) -> Result<Walked, Error> {
-    let metas = bucket::list(bucket, &paths.segments(cell, epoch)).await?;
+    let metas = bucket::list(bucket, &layout::segments(cell, epoch)).await?;
     let mut listed = BTreeSet::new();
     for meta in &metas {
         if let Kind::Segment { cell: of, segment, epoch: by } = layout::kind(&meta.key)
@@ -854,7 +817,6 @@ async fn walk(
             && by == epoch
         {
             if let Some(seen) = seen_segments.as_deref_mut()
-                && paths.per_epoch(epoch)
                 && seen.len() < MAX_CLEANUP_CANDIDATES
             {
                 seen.insert(meta.key.clone());
@@ -863,7 +825,7 @@ async fn walk(
         }
     }
     if rules().contiguous_prefix {
-        return walk_contiguous(bucket, cell, (epoch, start), paths, keys, &listed).await;
+        return walk_contiguous(bucket, cell, (epoch, start), keys, &listed).await;
     }
     let last = listed.range(start..).next_back();
     let end = last.map_or(start, |last| last.saturating_add(1));
@@ -881,7 +843,6 @@ async fn walk_contiguous(
     bucket: &impl Bucket,
     cell: CellId,
     (epoch, start): (u64, u64),
-    paths: layout::Paths,
     keys: &Ring,
     listed: &BTreeSet<u64>,
 ) -> Result<Walked, Error> {
@@ -890,8 +851,8 @@ async fn walk_contiguous(
     let run = (listed.range(start..).copied().zip(start..)).take_while(|(at, next)| at == next);
     let mut read = futures::stream::iter(run.map(|(at, _)| at))
         .map(|at| async move {
-            let footer = crate::recovery::segment_footer((bucket, keys), cell, (at, epoch), paths);
-            Ok::<_, Error>((paths.segment(cell, at, epoch), footer.await?))
+            let footer = crate::recovery::segment_footer((bucket, keys), cell, (at, epoch));
+            Ok::<_, Error>((layout::segment(cell, at, epoch), footer.await?))
         })
         .buffered(WALK_AT_ONCE);
     let mut walked = Walked { end: start, cuts: Vec::new(), footers: Footers::new() };

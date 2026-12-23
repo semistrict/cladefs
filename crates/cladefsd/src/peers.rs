@@ -5,7 +5,7 @@
 //! cladefs: the daemon's part in the hosts sharing its bucket (TASK-406.2, `crate::bucket::peers`):
 //! it serves them parts of the bucket's objects over gRPC, at `CLADEFSD_PEER_ADDRESS`
 //! (`proto/cladefs/peer/v1/peer.proto`), and its cells' fetchers ask them for the parts they own,
-//! `CLADEFSD_PEERS` naming them at its start and the control API's `SetPeers` at any time.
+//! `CLADEFSD_PEERS` naming them at its start and the control API's `SetScopedPeers` at any time.
 //! What it serves comes from the host's memory and part cache, which it needs, or from the bucket
 //! once, however many hosts ask at once ([`crate::bucket::serving_peers`]).
 //!
@@ -88,32 +88,19 @@ const CONNECTIONS_MOST: usize = 1024;
 #[cfg(not(madsim))]
 const PEER_NAME: &str = "cladefs-peer";
 
-/// cladefs: the format versions advertised for `host`, honoring its loaded bucket storage ratchet
-/// (board 15048, review 241 finding 1242).
-pub(crate) fn formats_for_host(
-    host: &cladefs_core::Host,
-) -> Result<proto::Formats, formats::gates::GateError> {
-    formats_for_ratchet(host.bucket_host().ratchet())
-}
-
-fn formats_for_ratchet(
-    ratchet: &formats::Ratchet,
-) -> Result<proto::Formats, formats::gates::GateError> {
-    let storage = ratchet.storage();
+/// cladefs: the format versions `host` writes, its home bucket's storage version saying which of
+/// the bucket layout's (doc-28).
+pub(crate) fn formats_on(host: &cladefs_core::Host) -> Result<proto::Formats, formats::GateError> {
+    let storage = host.bucket_host().ratchet().storage();
     let mut versions = proto::Formats {
         cell_directory: local_cell::FORMAT.current,
         cell_records: cladefs_core::cell_dir::FORMAT.current,
         extent_frame: extent_frame::FORMAT.current,
         bucket_layout: bucket_cell::layout::format_for_storage(storage)?,
-        cell_directory_oldest: local_cell::FORMAT.oldest,
-        cell_records_oldest: cladefs_core::cell_dir::FORMAT.oldest,
-        extent_frame_oldest: extent_frame::FORMAT.oldest,
-        bucket_layout_oldest: bucket_cell::layout::FORMAT.oldest,
     };
     // A test's daemon of another build's cell directories: `peers::formats=return(15)`.
     if let Some(cell) = cell_directory_override() {
         versions.cell_directory = cell;
-        versions.cell_directory_oldest = cell;
     }
     Ok(versions)
 }
@@ -128,7 +115,7 @@ fn cell_directory_override() -> Option<u32> {
     None
 }
 
-/// cladefs: the format family ranges a peer receiver reads (doc-28, board 10054).
+/// cladefs: the format families' versions a peer receiver reads.
 #[derive(Clone, Copy, Debug)]
 struct SupportedFormats {
     cell_directory: formats::Format,
@@ -140,8 +127,7 @@ struct SupportedFormats {
 impl SupportedFormats {
     fn current() -> Self {
         let cell_directory = match cell_directory_override() {
-            // Struct literal rather than `Format::new`: `scripts/format-freeze.py` requires
-            // literal arguments to `Format::new`, and this is a test-only failpoint override.
+            // A literal, not `Format::new`, whose arguments `scripts/format-freeze.py` reads.
             Some(version) => {
                 formats::Format { name: local_cell::FORMAT.name, oldest: version, current: version }
             }
@@ -156,7 +142,7 @@ impl SupportedFormats {
     }
 
     /// Checks a live migration's prepare versions: `cell_directory`, `cell_records`,
-    /// `extent_frame`, and `bucket_layout`.
+    /// `extent_frame`, and `bucket_layout` must each be one this build reads.
     fn check_migration(
         &self,
         migration: u64,
@@ -164,8 +150,7 @@ impl SupportedFormats {
     ) -> Result<(), Status> {
         let Some(theirs) = theirs else {
             return Err(Status::failed_precondition(format!(
-                "migration {migration:x}: the source named no format versions (older build): \
-                 refused"
+                "migration {migration:x}: the source named no format versions: refused"
             )));
         };
         let reject = |why: String| {
@@ -181,8 +166,8 @@ impl SupportedFormats {
     }
 }
 
-/// cladefs: whether `theirs`, a live migration prepare's format versions, are within what this
-/// host reads (`FAILED_PRECONDITION` if absent or outside range; doc-28, board 10054).
+/// cladefs: whether `theirs`, a live migration prepare's format versions, are ones this host
+/// reads (`FAILED_PRECONDITION` if absent, or not).
 pub(crate) fn check_migration_formats(
     migration: u64,
     theirs: Option<proto::Formats>,
@@ -190,10 +175,10 @@ pub(crate) fn check_migration_formats(
     SupportedFormats::current().check_migration(migration, theirs)
 }
 
-/// Tracks how this daemon's peer list is governed: either via legacy bucket-wide `events`
+/// Tracks how this daemon's peer list is governed: either via bucket-wide `events`
 /// `(bucket_number, generation)` updates, or topology-scoped (`Scoped`, once `[peers].site` is
-/// set or a structured/scoped `SetPeers` RPC is applied, so legacy unscoped `events` updates never
-/// overwrite site-scoped peers).
+/// set or a `SetScopedPeers` RPC is applied, so unscoped `events` updates never overwrite
+/// site-scoped peers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PeerGeneration {
     Events(Option<(u32, u64)>),
@@ -292,7 +277,7 @@ impl Prepared {
 
 /// Validates peer configuration, resolves the bucket region, and installs peer routing on `daemon`
 /// (`ask_peers_on`, `serving_peers_on`) without starting the peer accept loop yet. Call before
-/// opening control or HTTP listeners so `SetPeers` and `OpenCell` never race peer initialization,
+/// opening control or HTTP listeners so `SetScopedPeers` and `OpenCell` never race peer initialization,
 /// and then call [`Prepared::serve`] once the rest of boot succeeds (board 5390, review 469 #2966).
 pub(super) async fn prepare_on(
     daemon: &Arc<Daemon>,
@@ -408,23 +393,19 @@ pub type Listening = std::net::TcpListener;
 #[cfg(madsim)]
 pub type Listening = std::net::SocketAddr;
 
-/// Validates that `daemon` serves peers and every entry in `addresses` is `HOST:PORT`
-/// (`SetPeers`, board 11711).
+/// Validates that `daemon` serves peers and every entry in `addresses` is `HOST:PORT`.
 pub(super) fn check_on(daemon: &Daemon, addresses: &[String]) -> Result<(), cladefs_core::Errno> {
     let _peers =
         cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
     for address in addresses {
         check_address(address).map_err(|err| {
-            log::warn!("cladefsd: SetPeers: {err}");
+            log::warn!("cladefsd: peers: {err}");
             cladefs_core::Errno::EINVAL
         })?;
     }
     Ok(())
 }
 
-/// Validates a `SetPeers` RPC against `daemon`'s peer site and returns `(same_site_addresses,
-/// publish_to_bucket_events)`.
-///
 /// Outcome of applying a bucket-global `events` peer generation on a daemon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ApplyGeneration {
@@ -437,8 +418,8 @@ pub(super) enum ApplyGeneration {
 }
 
 /// Validates and filters a `SetScopedPeers` request into the local daemon's same-site peer
-/// `(address, optional_zone)` pairs (`EINVAL` on any invalid address or site label, `ENOTSUP` if
-/// peering is disabled).
+/// `(address, optional_zone)` pairs, an endpoint without a site being of the daemon's (`EINVAL` on
+/// any invalid address or site label, `ENOTSUP` if peering is disabled).
 pub(super) fn resolve_scoped_peers(
     daemon: &Daemon,
     peers: Vec<crate::control::proto::PeerEndpoint>,
@@ -452,11 +433,12 @@ pub(super) fn resolve_scoped_peers(
             log::warn!("cladefsd: SetScopedPeers: {err}");
             return Err(cladefs_core::Errno::EINVAL);
         }
-        if let Err(err) = check_site(&endpoint.site) {
+        let site = endpoint.site.as_deref().unwrap_or(my_site);
+        if let Err(err) = check_site(site) {
             log::warn!("cladefsd: SetScopedPeers: {err}");
             return Err(cladefs_core::Errno::EINVAL);
         }
-        if endpoint.site == my_site {
+        if site == my_site {
             let zone = (!endpoint.zone.is_empty()).then_some(endpoint.zone);
             filtered.push((endpoint.address, zone));
         }
@@ -464,43 +446,8 @@ pub(super) fn resolve_scoped_peers(
     Ok(filtered)
 }
 
-/// Whether `daemon`'s peer membership is currently governed by scoped local updates rather than
-/// bucket-global `events` (review 517 finding 3315).
-pub(super) fn is_scoped_governed(daemon: &Daemon) -> bool {
-    *daemon.peers_generation.lock().unwrap() == PeerGeneration::Scoped
-}
-
-/// Resolves a `SetPeers` request into `(local_endpoints_with_zones, publish_to_bucket_events)`:
-///
-/// - When `peers` is non-empty or `scoped` is true (deprecated in favor of `SetScopedPeers`),
-///   `addresses` must be empty (`EINVAL`), every endpoint's address and site is validated, only
-///   endpoints whose `site` matches `site_on(daemon)` are kept, and `publish_to_bucket_events` is
-///   `false`.
-/// - Legacy flat `addresses` calls validate every `HOST:PORT`, publish to `events` only on
-///   unscoped daemons (`site_on(daemon).is_empty()`), and apply locally on site-scoped daemons.
-pub(super) fn resolve_set_peers(
-    daemon: &Daemon,
-    addresses: Vec<String>,
-    peers: Vec<crate::control::proto::PeerEndpoint>,
-    scoped: bool,
-) -> Result<(Vec<(String, Option<String>)>, bool), cladefs_core::Errno> {
-    let _peers =
-        cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
-    let my_site = site_on(daemon);
-    if !peers.is_empty() || scoped {
-        if !addresses.is_empty() {
-            log::warn!("cladefsd: SetPeers: both addresses and peers/scoped were set");
-            return Err(cladefs_core::Errno::EINVAL);
-        }
-        let filtered = resolve_scoped_peers(daemon, peers)?;
-        return Ok((filtered, false));
-    }
-    check_on(daemon, &addresses)?;
-    Ok((addresses.into_iter().map(|a| (a, None)).collect(), my_site.is_empty()))
-}
-
 /// Installs `(address, optional_zone)` endpoints directly on `daemon` (marking peer governance
-/// [`PeerGeneration::Scoped`] so subsequent legacy unscoped `events` polls cannot overwrite this
+/// [`PeerGeneration::Scoped`] so subsequent unscoped `events` polls cannot overwrite this
 /// daemon's site-scoped ring).
 pub(super) fn set_local_with_zones_on(
     daemon: &Daemon,
@@ -522,12 +469,11 @@ pub(super) fn set_local_with_zones_on(
 }
 
 /// Has the hosts sharing the bucket on `daemon` be those at `addresses` if `(bucket, generation)`
-/// is newer than the generation already installed locally (`SetPeers`, `events` poller; hotbed
-/// review 140 finding 520, board 15442). Serialized under `daemon.peers_generation` so a racing
-/// `SetPeers` RPC cannot overwrite a newer generation already applied by the poller, and scoped to
+/// is newer than the generation already installed locally (`events` poller; hotbed
+/// review 140 finding 520, board 15442). Serialized under `daemon.peers_generation`, and scoped to
 /// bucket identity so provisional bucket `0` generations cannot mask updates once formatted to a
 /// non-zero bucket (and a late provisional bucket `0` update cannot clobber a formatted bucket).
-/// Ignored once `daemon` is in [`PeerGeneration::Scoped`] mode (site-scoped or `scoped = true`).
+/// Ignored once `daemon` is in [`PeerGeneration::Scoped`] mode.
 /// Returns `true` if applied.
 pub(super) fn set_generation_on(
     daemon: &Daemon,
@@ -794,11 +740,8 @@ where
     fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
         let service = match request.uri().path() {
             "/cladefs.peer.v1.Peer/GetPart" => &mut self.get_part,
-            "/cladefs.peer.v1.Peer/MigrateFile" | "/cladefs.peer.v1.Peer/ReadCellTail" => {
-                &mut self.file
-            }
-            "/cladefs.peer.v1.Peer/MigrateHandOver"
-            | "/cladefs.peer.v1.Peer/PreCopyEphemeralHandover"
+            "/cladefs.peer.v1.Peer/ReadCellTail" => &mut self.file,
+            "/cladefs.peer.v1.Peer/PreCopyEphemeralHandover"
             | "/cladefs.peer.v1.Peer/ReceiveEphemeralHandover" => &mut self.hand_over,
             "/cladefs.peer.v1.Peer/PeerWalStream" => &mut self.peer_wal,
             _ => &mut self.small,
@@ -1774,48 +1717,6 @@ impl proto::peer_server::Peer for Server {
             transferred_bytes,
             reused_bytes,
         }))
-    }
-
-    async fn migrate_prepare(
-        &self,
-        _request: Request<proto::MigratePrepareRequest>,
-    ) -> Result<Response<proto::MigratePrepareResponse>, Status> {
-        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
-    }
-
-    async fn migrate_file(
-        &self,
-        _request: Request<tonic::Streaming<proto::MigrateFileRequest>>,
-    ) -> Result<Response<proto::MigrateFileResponse>, Status> {
-        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
-    }
-
-    async fn migrate_hand_over(
-        &self,
-        _request: Request<proto::MigrateHandOverRequest>,
-    ) -> Result<Response<proto::MigrateHandOverResponse>, Status> {
-        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
-    }
-
-    async fn migrate_abort(
-        &self,
-        _request: Request<proto::MigrateAbortRequest>,
-    ) -> Result<Response<proto::MigrateAbortResponse>, Status> {
-        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
-    }
-
-    async fn migrate_renew(
-        &self,
-        _request: Request<proto::MigrateRenewRequest>,
-    ) -> Result<Response<proto::MigrateRenewResponse>, Status> {
-        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
-    }
-
-    async fn migrate_release(
-        &self,
-        _request: Request<proto::MigrateReleaseRequest>,
-    ) -> Result<Response<proto::MigrateReleaseResponse>, Status> {
-        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn get_part(

@@ -428,7 +428,6 @@ pub(super) async fn migrate_on(
             cell: cell.id,
             source_token: 0,
             target_token: 0,
-            target_wal: Vec::new(),
             committed: 0,
             writer_epoch: 0,
             source_incarnation: source_inc,

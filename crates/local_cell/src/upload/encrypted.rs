@@ -402,7 +402,7 @@ async fn encrypted_cells_hold_parts_packed_ahead_and_encrypt_them_framing() {
         let cell = test_cell(7);
         let dir = MemDir::serial();
         let description = Description { block_size: 4096, capacity: 1 << 30, cell };
-        let kind = cell::Kind::RemovedFxfs;
+        let kind = cell::Kind::Disk;
         LocalCell::make(&dir, description, Some("memory:///encrypted"), Some(kind)).unwrap();
         let held = crate::HeldParts::new();
         let interval = Duration::from_secs(3600);
@@ -779,7 +779,7 @@ async fn sealed_cells_open_through_openbao() {
     assert_eq!(world.head_of(keyless).await, None);
 }
 
-/// Board 19224: during a v21 (`storage >= 9`) upload backlog, `sector_in_place` frames newly
+/// Board 19224: during an upload backlog, `sector_in_place` frames newly
 /// closed local segments as uncompressed `Encryption::Sectors` so dead 1 MiB parts can be
 /// hole-punched locally. When S3 recovers (including after a crash/reboot), a single-segment
 /// upload group isolated by a `MakeVersion` cut MUST repack compressible `Encryption::Sectors`
@@ -892,11 +892,11 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
     uploader2.cut_short()();
 }
 
-/// Board 19224: on a healthy v21 (`local_punch_enabled`) cell with open upload slots, closing
+/// Board 19224: on a healthy (`local_punch_enabled`) cell with open upload slots, closing
 /// consecutive compressible segments must NOT spuriously flip `sector_in_place = true` before
 /// `gather()` takes the freshly closed segment, so segments keep framing and uploading compressed.
 #[tokio::test(flavor = "multi_thread")]
-async fn healthy_v21_uploads_do_not_spuriously_disable_compression() {
+async fn healthy_uploads_do_not_spuriously_disable_compression() {
     let world = World::new();
     let host = world.host(5);
     let cell = test_cell(8);
@@ -927,7 +927,7 @@ async fn healthy_v21_uploads_do_not_spuriously_disable_compression() {
             .collect();
         assert!(
             local_sectors.is_empty(),
-            "healthy v21 upload round {i} must not spuriously frame as Encryption::Sectors: {local_sectors:?}"
+            "healthy upload round {i} must not spuriously frame as Encryption::Sectors: {local_sectors:?}"
         );
         // Wait for the uploader to process `SegmentReady` and PUT this segment to the bucket
         // (explicit event wait rather than a fixed sleep; default `ack_coalesce` keeps the WAL
@@ -965,7 +965,7 @@ async fn healthy_v21_uploads_do_not_spuriously_disable_compression() {
             let enc = extent_frame::Frame::of(&obj).unwrap().encryption;
             assert!(
                 matches!(enc, extent_frame::Encryption::Encrypted { .. }),
-                "healthy v21 upload must stay compressed Encrypted, got {enc:?} (len={}) at {}",
+                "healthy upload must stay compressed Encrypted, got {enc:?} (len={}) at {}",
                 obj.len(),
                 loc.key
             );

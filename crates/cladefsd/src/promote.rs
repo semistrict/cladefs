@@ -25,13 +25,12 @@
 use crate::Daemon;
 use crate::control::saying;
 use crate::control::status as control_errno;
-use bucket_cell::Bucket as _;
 use bucket_cell::Writer;
 use bucket_cell::batch::{Commit, SegmentBuilder};
 use bucket_cell::cell::Kind;
 use bucket_cell::fetch::Priority;
 use bucket_cell::keys::RingHold;
-use bucket_cell::layout::{CellId, Chain, Keys as _, Origin};
+use bucket_cell::layout::{self, CellId, Chain, Origin};
 use bucket_cell::lifecycle::{self, PromoteKeys, Promoted};
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs_core::Errno;
@@ -371,35 +370,9 @@ fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64,
     }
 }
 
-/// Refuses a promotion of `cell` BEFORE any local prepare marker or token is written, if
-/// `cell`'s owning bucket is below this build's write floor (`GateError::BelowWriteFloor`) or
-/// below `STORAGE_EPHEMERAL_HEAD` (`Error::FormatGated`; board 15048, review 241 finding 1248,
-/// board 15200, storage v11, review 1488).
-async fn check_storage_gate(
-    bucket: &ObjectBucket,
-    _cell: CellId,
-    _origin: Option<Origin>,
-    context: &str,
-) -> Result<(), Status> {
-    let storage = bucket.ratchet().storage();
-    bucket_cell::layout::format_for_storage(storage)
-        .map_err(|err| bucket_err_status(context, bucket_cell::Error::from(err)))?;
-    if storage < bucket_cell::layout::STORAGE_EPHEMERAL_HEAD {
-        return Err(bucket_err_status(
-            context,
-            bucket_cell::Error::FormatGated {
-                family: "storage",
-                needed: bucket_cell::layout::STORAGE_EPHEMERAL_HEAD,
-                gated: storage,
-            },
-        ));
-    }
-    Ok(())
-}
-
 /// Wraps `objects.segment` so that when `Writer::upload_pregranted` reads the framed segment body
 /// (under its pregranted upload budget slot, and off async workers via `read_body_for_upload`), it
-/// best-effort seeds `cache` at the exact bucket segment key (`writer.paths().segment(...)`).
+/// best-effort seeds `cache` at the exact bucket segment key (`layout::segment(...)`).
 /// Matches `local_cell::upload::gather` so `DropCell` + `ForkVersion` on the same host hits
 /// `PartCache` instead of re-fetching promoted segments from object storage.
 fn seed_segment_in_cache(
@@ -410,7 +383,7 @@ fn seed_segment_in_cache(
     let Some(cache) = cache else {
         return objects;
     };
-    let seg_key = writer.paths().segment(writer.cell(), objects.footer.segment, writer.epoch());
+    let seg_key = layout::segment(writer.cell(), objects.footer.segment, writer.epoch());
     let inner = objects.segment;
     objects.segment = bucket_cell::writer::Body::new_async(inner.len(), move || {
         let inner = inner.clone();
@@ -495,8 +468,6 @@ async fn prepare_inner(
     }
 
     let bucket = open_bucket(daemon, &meta.bucket_url).await?;
-    let context = format!("preparing promotion of {}", meta.cell);
-    check_storage_gate(&bucket, meta.cell, meta.origin, &context).await?;
     let incarnation = ephemeral_incarnation(daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -703,11 +674,10 @@ async fn upload_continued_batch(
     let batch_bytes: u64 = batch.iter().map(|(_, b)| b.len() as u64).sum();
     let encrypting =
         writer.keys().try_encrypting().map_err(|err| format!("getting encrypting key: {err}"))?;
-    let framing = writer.framing();
     let objects = {
         let mut chain = active.chain.lock().await;
         let unframed = SegmentBuilder::continued(active.commit_tag, batch, &mut chain);
-        unframed.frame_as(encrypting, framing)
+        unframed.frame_as(encrypting, writer.framing())
     };
     let objects = seed_segment_in_cache(objects, writer, crate::storage::opened_cache(daemon));
     let segment =
@@ -1360,8 +1330,6 @@ async fn promote_live_memory_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
-    check_storage_gate(&bucket, meta.cell, meta.origin, &format!("promoting {}", meta.cell))
-        .await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -1674,8 +1642,6 @@ async fn promote_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
-    check_storage_gate(&bucket, meta.cell, meta.origin, &format!("promoting {}", meta.cell))
-        .await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;

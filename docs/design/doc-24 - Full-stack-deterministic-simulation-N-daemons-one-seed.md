@@ -800,9 +800,9 @@ night, where our soak runs 2,000 a profile; and code probes, situations rather t
 
 ## Unified coverage-guided MadSim architecture (2026-12-20)
 
-Following PR #320 (distributed Peer WAL, `storage` v12 / `layout` v44), the fragmented simulation
+Following PR #320 (distributed Peer WAL), the fragmented simulation
 harnesses (`madsim.rs` + `madsim/world.rs` + `madsim/workloads/*`, standalone `madsim_fuzz.rs`, and
-the frozen legacy `crates/local_cell/src/sim/`) were rewritten into one unified, coverage-guided
+the retired `crates/local_cell/src/sim/`) were rewritten into one unified, coverage-guided
 MadSim architecture:
 
 1. **Always-on LLVM SanCov + CmpLog + `StateTrace` (`--config=madsim`):**
@@ -818,8 +818,8 @@ MadSim architecture:
    - `cluster.rs` (instance-scoped `Cluster` with zero process-global state leaks across iterations),
      `config.rs` (all real daemon `Config` knobs including Peer WAL, alternating AZs, scoped sites,
      multi-disk JBOD, NVMe part cache, zstd on/off, `defer_warm`, `inline_cleanup`, `RatchetPolicy`,
-     storage v11 rolling-upgrade floor + live v12 ratchet, GCS regional/zonal, NVMe latency,
-     `BUGGIFY`), `ops.rs` (single 52-variant `Op` enum), `tape.rs` (bidirectional fixed-width byte
+     the storage version the bucket was left at + a live ratchet, GCS regional/zonal, NVMe latency,
+     `BUGGIFY`), `ops.rs` (single `Op` enum), `tape.rs` (bidirectional fixed-width byte
      tape codec), `model.rs` (unified linearizability oracle with cold, Peer WAL, local-ordered,
      and unsure durability tiers), `executor.rs` (running on the `sim-manager` node with an IP
      address), `observer.rs` (`StateTrace` + `CoverageReport`), `seed_gen.rs` (`SeedProfile`),

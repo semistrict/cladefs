@@ -8,7 +8,9 @@
 //! producing the exact same [`Schedule`] and [`Op`] stream that the coverage-guided fuzzer mutates.
 
 use super::config::{BucketFaultLevel, ClusterConfig};
-use super::coverage_guards::{BucketBackend, SimCellKind, SimCommit, SimFsync};
+use super::coverage_guards::{
+    BucketBackend, INITIAL_STORAGE_VERSIONS, SimCellKind, SimCommit, SimFsync,
+};
 use super::ops::{
     DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk, WriteSize,
 };
@@ -49,7 +51,8 @@ impl Rng {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeedProfile {
     /// Full swarm: draws across ALL active modes, daemon configs, Peer WAL, ephemeral, handover,
-    /// forks/GC/inline cleanup, zombies, stale managers, multi-disk JBOD, GCS, v11->v12 ratchet.
+    /// forks/GC/inline cleanup, zombies, stale managers, multi-disk JBOD, GCS, a bucket
+    /// an older build left.
     Swarm,
     /// Core multi-host persistence + bucket/network/crash faults.
     Plain,
@@ -112,7 +115,7 @@ impl SeedProfile {
         let mut ops = Vec::with_capacity(op_count + 4);
 
         // Seed 1-2 initial cells appropriate to the profile so schedules are immediately productive.
-        self.push_initial_ops(&mut rng, &config, &mut ops);
+        self.push_initial_ops(&mut rng, &mut ops);
 
         for _ in 0..op_count {
             ops.push(self.next_op(&mut rng, &config));
@@ -167,9 +170,9 @@ impl SeedProfile {
                 cfg.inline_cleanup = rng.chance(2, 3);
                 cfg.ratchet_policy =
                     if rng.chance(1, 4) { RatchetPolicy::Latest } else { RatchetPolicy::Manual };
-                // 20% of swarm seeds start on storage v11 (rolling-upgrade floor) and ratchet live.
-                cfg.initial_storage = if rng.chance(1, 5) {
-                    Some(formats::gates::OLDEST_WRITABLE_STORAGE)
+                cfg.initial_storage = if rng.chance(1, 4) {
+                    let started = usize::from(rng.next_u8()) % INITIAL_STORAGE_VERSIONS.len();
+                    Some(INITIAL_STORAGE_VERSIONS[started])
                 } else {
                     None
                 };
@@ -191,11 +194,6 @@ impl SeedProfile {
                 cfg.nvme_latency = true;
                 cfg.buggify = true;
                 cfg.initial_bucket_faults = BucketFaultLevel::Healthy;
-                cfg.initial_storage = if rng.chance(1, 4) {
-                    Some(formats::gates::OLDEST_WRITABLE_STORAGE)
-                } else {
-                    None
-                };
             }
             Self::Plain => {
                 cfg.host_count = 2;
@@ -268,21 +266,7 @@ impl SeedProfile {
         cfg
     }
 
-    fn push_initial_ops(self, rng: &mut Rng, cfg: &ClusterConfig, ops: &mut Vec<Op>) {
-        // If starting at v11 and focusing on Peer WAL, try a pre-ratchet create then ratchet!
-        if cfg.initial_storage == Some(formats::gates::OLDEST_WRITABLE_STORAGE) {
-            ops.push(Op::CreateCell {
-                host: 0,
-                tenant: 0,
-                kind: SimCellKind::Disk,
-                fsync: SimFsync::Wal,
-                ephemeral: false,
-                large_cap: false,
-                short_upload_interval: false,
-            });
-            ops.push(Op::RatchetBucket);
-        }
-
+    fn push_initial_ops(self, rng: &mut Rng, ops: &mut Vec<Op>) {
         // WalFollows: construct a diverged local upload WAL on host 1 (BlackHole -> local Ordered
         // free/write -> disk-preserving crash -> host 2 takes & uploads new commit -> host 1
         // restarts & takes back with stale local WAL on disk -> rebase must detect divergence!).
@@ -625,7 +609,7 @@ impl SeedProfile {
                 },
                 29 => Op::RivalTake { cell_idx: a, rival_host: b },
                 30 => Op::CheckReopenEquivalence { host: a },
-                31 => Op::SweepStorage { dry_run: (b & 1) != 0, shrink: (b & 2) == 0 },
+                31 => Op::RatchetBucket,
                 _ => Op::InspectHost { host: a },
             },
         }

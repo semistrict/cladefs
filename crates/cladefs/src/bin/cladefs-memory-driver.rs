@@ -1594,13 +1594,11 @@ mod imp {
         let mut client = control::connect(&grpc_sock)
             .await
             .with_context(|| format!("connecting to {}", grpc_sock.display()))?;
-        #[allow(deprecated)]
         let resp = client
             .fork_cell(proto::ForkCellRequest {
                 version: ver,
                 tenant: cid.tenant,
                 cell: cid.id,
-                ephemeral,
                 target_tenant: None,
                 persistent: Some(!ephemeral),
                 warm: Some(true),

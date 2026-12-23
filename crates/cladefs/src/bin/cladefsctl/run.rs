@@ -9,7 +9,7 @@ use super::parse::{Command, HeadroomArg, Protocol};
 use super::render::{
     Stat, buckets_lines, counters_json, disk_json, ephemeral_hosts_lines, forgotten_lines,
     formats_lines, print_exports, print_value, print_versions, reloaded_lines, stat_json,
-    stats_json, sweep_storage_lines,
+    stats_json,
 };
 use anyhow::{Context as _, bail};
 use std::path::Path;
@@ -324,10 +324,14 @@ impl Command {
                 }
             }
             Self::SetPeers { addresses, bucket: None } => {
+                let peers = addresses
+                    .into_iter()
+                    .map(|address| PeerEndpoint { address, site: None, zone: String::new() })
+                    .collect();
                 call!(
                     "setting the daemon's peers",
-                    set_peers,
-                    SetPeersRequest { addresses, ..SetPeersRequest::default() }
+                    set_scoped_peers,
+                    SetScopedPeersRequest { peers }
                 );
             }
             Self::SetPeers { bucket: Some(_), .. } => unreachable!("served above"),
@@ -498,35 +502,12 @@ impl Command {
                 print!("{}", reloaded_lines(&reloaded));
             }
             Self::DecommissionHost { incarnation, none_ok } => {
-                // Called again while the daemon left some, each call retiring its most (board
-                // 8523); one that retired none, of a listing it says is not empty, would never end.
-                let mut retired = 0;
-                loop {
-                    let request = DecommissionHostRequest { incarnation, most: 0 };
-                    let done = call!(
-                        format!("decommissioning incarnation {}", base32_id::Short(incarnation)),
-                        decommission_host,
-                        request
-                    );
-                    retired += done.retired;
-                    if done.left == 0 || done.retired == 0 {
-                        break;
-                    }
-                    eprintln!("retired {retired}, {} left", done.left);
-                }
-                match retired {
-                    0 => {
-                        println!("retired 0: no references of that incarnation");
-                        if !none_ok {
-                            bail!(
-                                "incarnation {}: nothing retired, a wrong INCARNATION the likely \
-                             cause (cladefsctl ephemeral-hosts lists them; --none-ok takes it)",
-                                base32_id::Short(incarnation)
-                            );
-                        }
-                    }
-                    retired => println!("retired {retired}"),
-                }
+                call!(
+                    format!("decommissioning incarnation {}", base32_id::Short(incarnation)),
+                    decommission_host,
+                    DecommissionHostRequest { incarnation, none_ok }
+                );
+                println!("decommissioned {}", base32_id::Short(incarnation));
             }
             Self::EphemeralHosts => {
                 let listed = call!(
@@ -604,8 +585,7 @@ impl Command {
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
-            | Self::Ratchet { .. }
-            | Self::SweepStorage { .. } => unreachable!("served above"),
+            | Self::Ratchet { .. } => unreachable!("served above"),
         }
         Ok(())
     }
@@ -619,7 +599,6 @@ impl Command {
                 | Self::DeclareWalLost { .. }
                 | Self::Formats { .. }
                 | Self::Ratchet { .. }
-                | Self::SweepStorage { .. }
                 | Self::ShredTenant { bucket: Some(_), .. }
                 | Self::ShredCell { bucket: Some(_), .. }
                 | Self::SetPeers { bucket: Some(_), .. }
@@ -656,51 +635,15 @@ impl Command {
             }
             Self::Formats { url } => {
                 let metadata = cladefs::bucket::bucket_formats(&url).map_err(printable);
-                let metadata = metadata.with_context(|| format!("reading {url}'s format gates"))?;
-                let metadata =
-                    metadata.with_context(|| format!("{url} records no format gates"))?;
-                print!("{}", formats_lines(metadata.gates()));
-                let versions: Vec<String> =
-                    metadata.storage_versions.iter().map(u32::to_string).collect();
-                println!("storage_versions {}", versions.join(" "));
+                let metadata = metadata.with_context(|| format!("reading {url}'s metadata"))?;
+                let metadata = metadata.with_context(|| format!("{url} records no metadata"))?;
+                print!("{}", formats_lines(&metadata));
             }
-            Self::Ratchet { url, storage, removed_fxfs } => {
-                let (storage, removed_fxfs) = match (storage, removed_fxfs) {
-                    (None, None) => (
-                        Some(formats::gates::CURRENT_STORAGE),
-                        Some(formats::gates::CURRENT_REMOVED_FXFS),
-                    ),
-                    explicit => explicit,
-                };
-                let (gates, changed) = cladefs::bucket::ratchet_bucket(&url, storage, removed_fxfs)
+            Self::Ratchet { url, storage } => {
+                let ratcheted = cladefs::bucket::ratchet_bucket(&url, storage)
                     .map_err(printable)
-                    .with_context(|| format!("ratcheting {url}'s format gates"))?;
-                print!("{}", formats_lines(gates));
-                println!("changed {}", u8::from(changed));
-            }
-            Self::SweepStorage { url, dry_run, concurrency, settle_secs, shrink, json } => {
-                let options = bucket_cell::upgrade::Options {
-                    dry_run,
-                    concurrency,
-                    settle_wait: std::time::Duration::from_secs(settle_secs),
-                    shrink,
-                };
-                let report =
-                    cladefs::bucket::sweep_storage_on(cladefs::Host::process(), &url, options)
-                        .map_err(printable)
-                        .with_context(|| format!("sweeping storage versions in {url}"))?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
-                } else {
-                    print!("{}", sweep_storage_lines(&report));
-                }
-                if !dry_run && (!report.failed.is_empty() || !report.unknown_keys.is_empty()) {
-                    bail!(
-                        "sweep-storage completed with {} failed object(s) and {} unknown key(s)",
-                        report.failed.len(),
-                        report.unknown_keys.len()
-                    );
-                }
+                    .with_context(|| format!("ratcheting {url}"))?;
+                println!("storage_from {}\nstorage {}", ratcheted.from, ratcheted.to);
             }
             Self::ShredTenant { bucket: Some(url), tenant } => {
                 let destroyed =
@@ -813,8 +756,7 @@ impl Command {
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
-            | Self::Ratchet { .. }
-            | Self::SweepStorage { .. } => unreachable!("handled above"),
+            | Self::Ratchet { .. } => unreachable!("handled above"),
         };
         bail!("{what} the extent daemon's: pass --socket PATH or --config PATH");
     }

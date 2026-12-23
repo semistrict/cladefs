@@ -48,7 +48,7 @@ pub(super) struct Shard {
     /// Host disk registry so an offline-at-boot shard can register its [`HostDisk`] when probed
     /// back online (board 15027).
     pub(super) disks: crate::host_disk::Disks,
-    /// Shard root directory (parent of `cladefs-parts/`, `cladefs-versions/`, `cladefs-superseding/`).
+    /// Shard root directory (parent of `cladefs-parts/`, `cladefs-superseding/`).
     pub(super) root: PathBuf,
     pub(super) files: Files,
     /// Persistent random non-zero ID stored in `<root>/.disk-id`, keeping rendezvous hashing
@@ -67,9 +67,6 @@ pub(super) struct Shard {
     /// Notified as an object's tail being written settles, or is given up: what a
     /// part of it waits for rather than being dropped ([`Shard::tail_settled`], board 16982).
     pub(super) settled: Notify,
-    /// cladefs: beside its files, on their filesystem, the cells at versions its host opens of its
-    /// own (legacy cleanup, board 6589).
-    pub(super) versions: PathBuf,
     /// cladefs: beside its files, the keys of objects it adopted while other shards held earlier
     /// copies of them ([`SUPERSEDING`]): what makes those copies' removal outlive a restart.
     pub(super) superseding: PathBuf,
@@ -92,19 +89,12 @@ pub(super) struct Shard {
 
 impl Shard {
     pub(super) async fn open_on(host: &crate::Host, dir: &Path, budget: u64) -> io::Result<Self> {
-        let versions = dir.join(VERSIONS);
         let superseding = dir.join(SUPERSEDING);
         let parts_dir = dir.join(FILES);
         aio::create_dir_all(&parts_dir).await?;
         aio::create_dir_all(&superseding).await?;
         let flock = lock(&parts_dir).await?;
         let disk_id = load_or_create_disk_id(dir).await?;
-        // What an earlier cache's host left of its cells at versions, which it alone had: they
-        // hold nothing of their own.
-        match aio::remove_dir_all(&versions).await {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-            _ => {}
-        }
         let files = Files::new_on(host, parts_dir).await?;
         let disk = files.disk();
         let sample_size = disk.sample().map_or(1, |s| s.size.max(1));
@@ -128,7 +118,6 @@ impl Shard {
             governed: AtomicU64::new(u64::MAX),
             kept: Mutex::new(kept),
             settled: Notify::new(),
-            versions,
             superseding,
             health: ShardHealthState::new(),
             pending_forgets: Mutex::new(PendingForgets::default()),
@@ -143,7 +132,6 @@ impl Shard {
     /// (board 15027). The shard serves no reads or fills until [`Shard::probe`] finds the disk
     /// healthy and runs [`Shard::initialize`].
     pub(super) fn open_offline(disks: crate::host_disk::Disks, dir: &Path, budget: u64) -> Self {
-        let versions = dir.join(VERSIONS);
         let superseding = dir.join(SUPERSEDING);
         let parts_dir = dir.join(FILES);
         let files = Files::offline(parts_dir);
@@ -159,7 +147,6 @@ impl Shard {
             governed: AtomicU64::new(u64::MAX),
             kept: Mutex::new(kept),
             settled: Notify::new(),
-            versions,
             superseding,
             health: ShardHealthState::offline(),
             pending_forgets: Mutex::new(PendingForgets::default()),
@@ -203,10 +190,6 @@ impl Shard {
         aio::create_dir_all(&self.superseding).await?;
         let flock = lock(&self.files.dir).await?;
         let disk_id = load_or_create_disk_id(&self.root).await?;
-        match aio::remove_dir_all(&self.versions).await {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-            _ => {}
-        }
         bypassed(&self.files.dir).await?;
         let disk = HostDisk::of_disks_async(&self.disks, &self.files.dir).await?;
         let sample_size = disk.sample().map_or(1, |s| s.size.max(1));

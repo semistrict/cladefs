@@ -1331,12 +1331,10 @@ mod linux_main {
             Ok(c) => c,
             Err(e) => return transient_reply(e),
         };
-        #[allow(deprecated)]
         let grpc_req = proto::ForkCellRequest {
             version,
             tenant,
             cell,
-            ephemeral,
             target_tenant,
             persistent: Some(!ephemeral),
             warm,
@@ -5253,12 +5251,10 @@ mod linux_main {
                 () = &mut sleep => None,
             },
             "fork" => {
-                #[allow(deprecated)]
                 let freq = proto::ForkCellRequest {
                     version: version.max(1),
                     tenant,
                     cell: cell.max(1),
-                    ephemeral: true,
                     target_tenant: None,
                     persistent: Some(false),
                     warm: Some(true),
@@ -5660,11 +5656,6 @@ mod linux_main {
             } else if arg == "--model-out" {
                 model_out = PathBuf::from(args.get(i + 1).context("--model-out requires PATH")?);
                 i += 2;
-            } else if arg == "--ops" {
-                // Accepted for compatibility with older scripts; budget-ms governs duration.
-                i += 2;
-            } else if arg.starts_with("--ops=") {
-                i += 1;
             } else if arg.starts_with('-') {
                 bail!("unknown orchestrate flag {arg:?}\n{}", usage());
             } else {

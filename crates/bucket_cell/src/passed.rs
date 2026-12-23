@@ -65,11 +65,8 @@ impl CollectorLease {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(cell: CellId, bytes: &[u8]) -> Result<Self, Error> {
         let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
-        let format = FORMAT.check(format).map_err(|_| Error::Format { cell, format })?;
-        let lease: Self = match format {
-            31.. => layout::decode(bytes)?,
-            _ => unreachable!("FORMAT.check enforces oldest..=current"),
-        };
+        FORMAT.check(format).map_err(|_| Error::Format { cell, format })?;
+        let lease: Self = layout::decode(bytes)?;
         if lease.epoch == u64::MAX {
             return Err(Error::Corrupt(format!("{cell}'s collector lease: epoch exhausted")));
         }
@@ -239,16 +236,13 @@ pub(crate) async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Listed, b
                 | layout::Keeper::MirrorPin { .. }
                 | layout::Keeper::MirrorHold { .. },
             ) => references.push(meta.key),
-            layout::Role::Keeper(
-                layout::Keeper::Ephemeral { .. } | layout::Keeper::ReaderPin { .. },
-            )
+            layout::Role::Keeper(layout::Keeper::ReaderPin { .. })
             | layout::Role::CellData(_)
             | layout::Role::Head { .. }
             | layout::Role::Evidence { .. }
             | layout::Role::Retired { .. }
             | layout::Role::Mirror { .. }
             | layout::Role::CollectorLease { .. }
-            | layout::Role::Former { .. }
             | layout::Role::External
             | layout::Role::Unknown => drop(objects.insert(meta.key.clone(), meta)),
         }
@@ -312,7 +306,6 @@ fn digest_of(digest: &mut Sha256, meta: &Meta) {
         }
         layout::Role::Keeper(
             layout::Keeper::Fork { .. }
-            | layout::Keeper::Ephemeral { .. }
             | layout::Keeper::MirrorHold { .. }
             | layout::Keeper::MirrorPin { .. },
         )
@@ -322,7 +315,6 @@ fn digest_of(digest: &mut Sha256, meta: &Meta) {
         | layout::Role::Retired { .. }
         | layout::Role::Mirror { .. }
         | layout::Role::CollectorLease { .. }
-        | layout::Role::Former { .. }
         | layout::Role::External
         | layout::Role::Unknown => {}
     }

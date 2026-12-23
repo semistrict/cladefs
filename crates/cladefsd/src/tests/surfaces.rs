@@ -218,7 +218,7 @@ impl Services {
             let request = crate::peers::proto::GetPartRequest {
                 home,
                 bucket: cladefs_core::bucket::Host::from_host(&daemon.host).unwrap().bucket,
-                key: bucket_cell::layout::flat::segment(self.alice, u64::MAX, 1),
+                key: bucket_cell::layout::segment(self.alice, u64::MAX, 1),
                 site: crate::peers::site_on(daemon).into(),
                 ..Default::default()
             };

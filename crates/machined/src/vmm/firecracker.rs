@@ -138,8 +138,6 @@ pub(crate) struct Vm {
     /// Canonical portable CPU template name (`None` for host passthrough), preserved across
     /// snapshots and restores.
     cpu_template: Option<String>,
-    /// Root cell attached to this VM (recorded in snapshot metadata).
-    root_cell: libcladefs::CellId,
     /// What this VM's windows may cost its host's KVM (recorded in snapshot metadata).
     kvm: kvm_mmu::Exposure,
     /// Secondary `Kind::Disk` cells attached to this VM in declaration order.
@@ -596,7 +594,6 @@ impl Vm {
             ctx.vsock_socket,
             cpu_fingerprint,
             cpu_template_name,
-            root_cell,
             kvm,
             attached_extras,
             has_network,
@@ -615,7 +612,6 @@ impl Vm {
         vsock_socket: PathBuf,
         cpu_fingerprint: String,
         cpu_template: Option<String>,
-        root_cell: libcladefs::CellId,
         kvm: kvm_mmu::Exposure,
         extra_disks: Vec<AttachedExtraDisk>,
         has_network: bool,
@@ -680,7 +676,6 @@ impl Vm {
             vsock_socket,
             cpu_fingerprint,
             cpu_template,
-            root_cell,
             kvm,
             extra_disks,
             has_network,

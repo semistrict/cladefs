@@ -494,7 +494,7 @@ pub(crate) const fn log_magic_for(format: u32) -> [u8; 8] {
 
 pub(crate) const LOG_MAGIC: &[u8; 8] = &log_magic_for(FORMAT.current);
 
-/// What a log of 18 on begins with, its version after it.
+/// What a log begins with, its version after it.
 const LOG_KIND: &[u8; 4] = b"FXLG";
 
 /// cladefs: whether `log` begins as a log of a format this build doesn't read does: an older
@@ -1705,7 +1705,7 @@ impl Queue {
         self.bytes.min(u128::from(u64::MAX)) as u64
     }
 
-    /// Read-only view of queued closed segments in order (used by v21 local EBS hole-punching;
+    /// Read-only view of queued closed segments in order (used by local EBS hole-punching;
     /// board 17310).
     pub fn queued_segments(&self) -> &VecDeque<Queued> {
         &self.segments
@@ -1883,13 +1883,17 @@ impl Queued {
     pub fn own_locations(
         &self,
         cell: CellId,
-        paths: bucket_cell::layout::Paths,
     ) -> Vec<(extent_device::ExtentId, extent_frame::segment::Location)> {
         self.own
             .iter()
             .map(|&(sequence, len)| {
                 let extent = extent_device::ExtentId::new(cell.id, sequence);
-                let key = paths.extent(cell, self.bucket_epoch, self.bucket_segment, extent);
+                let key = extent_frame::segment::extent_key(
+                    cell,
+                    self.bucket_epoch,
+                    self.bucket_segment,
+                    extent,
+                );
                 (extent, extent_frame::segment::Location { key: key.into(), offset: 0, len })
             })
             .collect()

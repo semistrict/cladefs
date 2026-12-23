@@ -21,7 +21,7 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
 - FUSE is dropped from PR CI (`fuse3` is not installed and FUSE tests are excluded from PR `unit`
   runs; `cladefsd` pure-Rust FUSE unit tests still run in `workspace` on `push: main`, and root
   FUSE disk tests run via `scripts/test-fuse-disks.sh`).
-- `musl-release`, `test (sim)` (frozen legacy simulator), and `object-stores` are skipped on PRs
+- `musl-release` and `object-stores` are skipped on PRs
   and run on `push: main` / nightly. `soak` runs on PRs only when they touch what it checks (the
   `soak` path group, board 17466), and always on `push: main` (`hunt.yml` runs it 30m/night).
 - Rust PRs run a dedicated RPC latency job, one warm Bazel `unit` job (remaining tests, FUSE excluded), one unified Bazel

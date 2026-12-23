@@ -1938,7 +1938,6 @@ name = "formats"
 version = "0.1.0"
 dependencies = [
  "formats_macros",
- "fuzz_engine",
  "tempfile",
  "thiserror",
 ]
@@ -2839,7 +2838,6 @@ dependencies = [
  "rand 0.10.3",
  "rapidhash",
  "serde",
- "serde_json",
  "shuttle",
  "tempfile",
  "thiserror",
@@ -2930,6 +2928,7 @@ dependencies = [
  "cladefsd",
  "clap",
  "confine",
+ "formats",
  "futures",
  "libc",
  "libcladefs",

@@ -68,8 +68,8 @@ Four abstractions carry the whole design ([docs/glossary.md](docs/glossary.md) d
    `COMMIT_DIRTY` over a negotiated commit queue or the device's vsock stream. The daemon
    captures those bytes and updates the block device. The guest manages its own journal.
 3. **Recover.** The default **Ordered** policy allows the daemon to acknowledge writes in
-   memory. A crash can lose those writes. **Wal** waits for a synced POSIX WAL with ownership
-   recorded in the bucket while uploads lag. Recovery then depends on retaining that WAL.
+   memory. A crash can lose those writes. **Wal** replicates commits to a backup peer's
+   process-scoped NVMe (`Peer WAL`) with the peer recorded in the bucket while uploads lag.
 4. **Move to another host.** Make a version and wait for `SyncCell` (`cladefsctl sync`) before
    using it elsewhere. This waits for bucket acknowledgement. Guest `sync` alone gives no
    upload guarantee.
@@ -148,15 +148,16 @@ at several layers ([docs/testing.md](docs/testing.md)):
 - **VMM:** Firecracker 1.18.0 with cladefs's series of changes (`vendor/firecracker`, a
   submodule). `crates/virtio_extent` is the device without its transport, for another VMM to host.
 - **macOS hosts:** libmachine runs arm64 Linux guests on Apple Silicon with Hypervisor.framework.
-- **Compatibility:** readers retain support for all frozen storage formats (`oldest..=current`)
-  and refuse buckets whose `storage_versions` names an unreadable version. Writers support
-  `CURRENT_STORAGE - 1` and `CURRENT_STORAGE` (gated by the bucket ratchet) and refuse buckets
-  ratcheted lower until raised with `cladefsctl ratchet`. Upgrade the VM process and daemon
-  together for their exact-version wire protocol
+- **Compatibility:** every build reads every frozen version of each storage format
+  (`oldest..=current`; the oldest are those of 2026-12-22) and refuses any other by name. It writes
+  the storage version its bucket is at, which `cladefsctl ratchet` raises, or each
+  boot under `[bucket] ratchet = "latest"`. A bucket that may hold objects of
+  a version this build doesn't read opens with a warning (new cells work; old cells fail to read).
+  Upgrade the VM process and daemon together for their exact-version wire protocol
   ([upgrade guide](docs/operating.md#upgrading-and-rolling-back-a-host)).
 - **Development:** the standalone daemon requires a bucket and a nonzero fencing token.
   A local directory (`file:///DIR`) can serve as the bucket.
-- **No live followers:** read-only mounts tailing a disk another VM writes were built, frozen and
+- **No live followers:** read-only mounts tailing a disk another VM writes were built and
   removed (2026-11-22, board 8237).
 - **No shared volumes:** attaching a read-only base to a running VM's cell, as an Fxfs volume over a
   base, was removed (2026-11-27, board 14527):

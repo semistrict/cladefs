@@ -57,13 +57,13 @@
 // 4 MiB, which the Rust client (cladefs::cladefsd::control) and the Go client (go/cladefsd/v1)
 // raise to it, failed GetStats at some hundreds of VMs. Requests are 4 MiB at most.
 //
-// Compatibility (TASK-50.5, doc-28): v1 only grows, checked against the last build's by
-// go/compat.sh (board 10056). Calls and fields are added; none is removed, renamed, renumbered or
-// given another meaning or type, and no field number is used twice (a field that goes is
-// `reserved`). A field a daemon doesn't know of is zero, empty or false, which each says it means;
-// a caller ignores fields it doesn't know of. A call an older daemon lacks fails with
-// UNIMPLEMENTED. Errnos keep their codes. A change that breaks a caller is v2, served beside v1
-// until callers move.
+// Compatibility (TASK-50.5, doc-28): v1 only grows from what it was on 2026-12-22, checked against
+// the last build's by go/compat.sh (board 10056). Calls and fields are added; none is removed,
+// renamed, renumbered or given another meaning or type, and no field number is used twice (a field
+// that goes is `reserved`). A field a daemon doesn't know of is zero, empty or false, which each
+// says it means; a caller ignores fields it doesn't know of. A call an older daemon lacks fails
+// with UNIMPLEMENTED. Errnos keep their codes. A change that breaks a caller is v2, served beside
+// v1 until callers move.
 //
 // Cells (TASK-364, doc-20): a tenant's cell has one kind, kept under the cell's prefix in the
 // bucket, and a host takes a cell whole, its head with it. A cell is named by its tenant and its
@@ -137,7 +137,6 @@ const (
 	Cladefsd_SetDiskLimit_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/SetDiskLimit"
 	Cladefsd_SetDiskWeight_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/SetDiskWeight"
 	Cladefsd_GetTenantDisk_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/GetTenantDisk"
-	Cladefsd_SetPeers_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/SetPeers"
 	Cladefsd_SetScopedPeers_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/SetScopedPeers"
 	Cladefsd_ShredCell_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/ShredCell"
 	Cladefsd_ForgetTenantKeys_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/ForgetTenantKeys"
@@ -178,7 +177,8 @@ type CladefsdClient interface {
 	// currently in flight (retry), whereas FAILED_PRECONDITION with ESTALE means the token is fenced
 	// by a later placement.
 	CreateCell(ctx context.Context, in *CreateCellRequest, opts ...grpc.CallOption) (*CreateCellResponse, error)
-	// Makes a cell holding an Fxfs filesystem of a container image: a base for VMs to fork.
+	// Makes a disk cell holding a filesystem of a container image, host directory, or raw disk
+	// image: a base for VMs to fork.
 	ImportImage(ctx context.Context, in *ImportImageRequest, opts ...grpc.CallOption) (*ImportImageResponse, error)
 	// Makes a memory cell holding a VM snapshot's memory file (board 11222): its pages, those of
 	// zeros discarded as holes, committed at once, and optionally a version made of it.
@@ -211,8 +211,7 @@ type CladefsdClient interface {
 	// Keep the VM paused and alive until WaitMemoryPostCopy succeeds on the target.
 	// These calls transfer volatile RAM only. They do not transfer disk ownership.
 	StartMemoryPostCopy(ctx context.Context, in *StartMemoryPostCopyRequest, opts ...grpc.CallOption) (*StartMemoryPostCopyResponse, error)
-	// Listen for the restored VM on a fresh memory cell. A dedicated RPC prevents
-	// an older daemon from silently serving an empty cell in place of the source.
+	// Listen for the restored VM on a fresh memory cell.
 	ServePostCopyMemory(ctx context.Context, in *ServePostCopyMemoryRequest, opts ...grpc.CallOption) (*ServeMemoryResponse, error)
 	// Wait for the receiving VM to own every page. A disconnect fails the wait.
 	WaitMemoryPostCopy(ctx context.Context, in *WaitMemoryPostCopyRequest, opts ...grpc.CallOption) (*WaitMemoryPostCopyResponse, error)
@@ -280,8 +279,6 @@ type CladefsdClient interface {
 	// than its own, as a base image many tenants fork; unshared, such forks fail
 	// (PERMISSION_DENIED, EACCES), and those made live on.
 	ShareVersion(ctx context.Context, in *ShareVersionRequest, opts ...grpc.CallOption) (*ShareVersionResponse, error)
-	// (AttachBase, which attached a fork of a cell to a cell, retired with shared volumes, board
-	// 14527.)
 	// Returns once every commit of a cell, as of the call, is uploaded: in the daemon's bucket,
 	// as before a clean stop.
 	SyncCell(ctx context.Context, in *SyncCellRequest, opts ...grpc.CallOption) (*SyncCellResponse, error)
@@ -352,21 +349,9 @@ type CladefsdClient interface {
 	SetDiskWeight(ctx context.Context, in *SetDiskWeightRequest, opts ...grpc.CallOption) (*SetDiskWeightResponse, error)
 	// What the host's disk a tenant takes, or every tenant together, and its limit.
 	GetTenantDisk(ctx context.Context, in *GetTenantDiskRequest, opts ...grpc.CallOption) (*GetTenantDiskResponse, error)
-	// Has the hosts sharing the daemon's bucket be these (TASK-406.2): its cells' fetchers ask the
-	// host that owns a part, by rendezvous hashing of the object's key and the part's number over
-	// them, for it before the bucket, and it serves them the parts it owns. Those it had are kept,
-	// down or not. FAILED_PRECONDITION (ENOTSUP) if the daemon serves no peers (it was started
-	// without CLADEFSD_PEER_ADDRESS); INVALID_ARGUMENT (EINVAL) for an address that is no
-	// HOST:PORT.
-	// Has the hosts sharing the daemon's bucket be those at `addresses`, this host's among them or
-	// not (board 7488). On unscoped daemons (`[peers].site` unset), publishes to the bucket's global
-	// `events` object so other unscoped daemons converge. For multi-site / topology-aware fleets,
-	// use `SetScopedPeers` instead so older daemons reject it with UNIMPLEMENTED rather than
-	// interpreting an empty `addresses` list as clearing bucket-wide peers.
-	SetPeers(ctx context.Context, in *SetPeersRequest, opts ...grpc.CallOption) (*SetPeersResponse, error)
-	// Replaces this daemon's same-site peer list from topology-aware endpoints, applying locally
-	// without publishing to the bucket-global unscoped `events` log (board 15899). Older daemons
-	// reject this RPC with UNIMPLEMENTED rather than clearing bucket-global peers.
+	// Replaces this daemon's same-site peer list from topology-aware endpoints (board 15899).
+	// FAILED_PRECONDITION (ENOTSUP) if the daemon serves no peers (it was started without
+	// `[peers].address`); INVALID_ARGUMENT (EINVAL) for an address that is no HOST:PORT.
 	SetScopedPeers(ctx context.Context, in *SetScopedPeersRequest, opts ...grpc.CallOption) (*SetPeersResponse, error)
 	// Shreds a cell (TASK-411.7, doc-16 Shredding): takes every wrapped KEK out of its object in the
 	// daemon's bucket, by a conditional update, so that its keys unwrap no more and no host
@@ -410,21 +395,17 @@ type CladefsdClient interface {
 	// and which KMS each bucket is under, stay the daemon's start's. Call it on every host.
 	ReloadKms(ctx context.Context, in *ReloadKmsRequest, opts ...grpc.CallOption) (*ReloadKmsResponse, error)
 	// Decommissions a host gone for good, of the incarnation given (backlog doc-25): its tombstone
-	// written in every bucket the registry records, so that no host of it refers to a version from
-	// then on (a host of it refuses to fork, or to start, once it reads it); then the references
-	// of its ephemeral cells, which no host holds any more, retired, `most` of them at most, in
-	// whichever bucket each is (boards 8517, 8519, 8523). Returns how many it retired, and how many
-	// it found and left: a call cut off by its deadline, or that left some, keeps what it retired,
-	// and a call again continues, retiring what is left; what it retires it retires in batches,
-	// references first, then their index entries. For an incarnation no host has: a host of it
-	// still holding its cells would read what is collected. The daemon's own incarnation, or one no
-	// host makes (an even number, 0 among them), is refused (INVALID_ARGUMENT, EINVAL); a bucket
-	// out of reach fails it (INTERNAL, EIO), never answering that it retired none. Incarnations
-	// are written in base 32 everywhere they are printed (cladefsctl, the daemon's log).
+	// is written in every bucket the registry records, so that no host of it makes an ephemeral cell
+	// from then on and the collector ends the heads of its ephemeral cells and unfinished
+	// promotions. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
+	// is refused (INVALID_ARGUMENT, EINVAL), as is, before anything is written, one that no cell's
+	// head names (NOT_FOUND, ENOENT), as a mistyped one's, unless `none_ok`: a head's read a cell. A
+	// bucket out of reach fails it (INTERNAL, EIO).
+	// Incarnations are written in base 32 everywhere they are printed (cladefsctl, the daemon's log).
 	DecommissionHost(ctx context.Context, in *DecommissionHostRequest, opts ...grpc.CallOption) (*DecommissionHostResponse, error)
-	// Lists every incarnation of a host whose ephemeral cells have references in the buckets the
-	// registry records, or that was decommissioned there, with its count of references (board
-	// 8521): for an operator to find a lost host's incarnation without its disk or its log.
+	// Lists every host incarnation that a cell's head names as its ephemeral cell's, or that was
+	// decommissioned, in the buckets the registry records (board 8521): for an operator to find a
+	// lost host's incarnation without its disk or its log. A head's read a cell.
 	ListEphemeralHosts(ctx context.Context, in *ListEphemeralHostsRequest, opts ...grpc.CallOption) (*ListEphemeralHostsResponse, error)
 	// Begins the live migration of an ephemeral cell to the daemon whose peer address is `peer`
 	// (backlog doc-25, TASK-698.4): that daemon refers to the cell's origin first, then takes its
@@ -968,16 +949,6 @@ func (c *cladefsdClient) GetTenantDisk(ctx context.Context, in *GetTenantDiskReq
 	return out, nil
 }
 
-func (c *cladefsdClient) SetPeers(ctx context.Context, in *SetPeersRequest, opts ...grpc.CallOption) (*SetPeersResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SetPeersResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_SetPeers_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *cladefsdClient) SetScopedPeers(ctx context.Context, in *SetScopedPeersRequest, opts ...grpc.CallOption) (*SetPeersResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SetPeersResponse)
@@ -1235,7 +1206,8 @@ type CladefsdServer interface {
 	// currently in flight (retry), whereas FAILED_PRECONDITION with ESTALE means the token is fenced
 	// by a later placement.
 	CreateCell(context.Context, *CreateCellRequest) (*CreateCellResponse, error)
-	// Makes a cell holding an Fxfs filesystem of a container image: a base for VMs to fork.
+	// Makes a disk cell holding a filesystem of a container image, host directory, or raw disk
+	// image: a base for VMs to fork.
 	ImportImage(context.Context, *ImportImageRequest) (*ImportImageResponse, error)
 	// Makes a memory cell holding a VM snapshot's memory file (board 11222): its pages, those of
 	// zeros discarded as holes, committed at once, and optionally a version made of it.
@@ -1268,8 +1240,7 @@ type CladefsdServer interface {
 	// Keep the VM paused and alive until WaitMemoryPostCopy succeeds on the target.
 	// These calls transfer volatile RAM only. They do not transfer disk ownership.
 	StartMemoryPostCopy(context.Context, *StartMemoryPostCopyRequest) (*StartMemoryPostCopyResponse, error)
-	// Listen for the restored VM on a fresh memory cell. A dedicated RPC prevents
-	// an older daemon from silently serving an empty cell in place of the source.
+	// Listen for the restored VM on a fresh memory cell.
 	ServePostCopyMemory(context.Context, *ServePostCopyMemoryRequest) (*ServeMemoryResponse, error)
 	// Wait for the receiving VM to own every page. A disconnect fails the wait.
 	WaitMemoryPostCopy(context.Context, *WaitMemoryPostCopyRequest) (*WaitMemoryPostCopyResponse, error)
@@ -1337,8 +1308,6 @@ type CladefsdServer interface {
 	// than its own, as a base image many tenants fork; unshared, such forks fail
 	// (PERMISSION_DENIED, EACCES), and those made live on.
 	ShareVersion(context.Context, *ShareVersionRequest) (*ShareVersionResponse, error)
-	// (AttachBase, which attached a fork of a cell to a cell, retired with shared volumes, board
-	// 14527.)
 	// Returns once every commit of a cell, as of the call, is uploaded: in the daemon's bucket,
 	// as before a clean stop.
 	SyncCell(context.Context, *SyncCellRequest) (*SyncCellResponse, error)
@@ -1409,21 +1378,9 @@ type CladefsdServer interface {
 	SetDiskWeight(context.Context, *SetDiskWeightRequest) (*SetDiskWeightResponse, error)
 	// What the host's disk a tenant takes, or every tenant together, and its limit.
 	GetTenantDisk(context.Context, *GetTenantDiskRequest) (*GetTenantDiskResponse, error)
-	// Has the hosts sharing the daemon's bucket be these (TASK-406.2): its cells' fetchers ask the
-	// host that owns a part, by rendezvous hashing of the object's key and the part's number over
-	// them, for it before the bucket, and it serves them the parts it owns. Those it had are kept,
-	// down or not. FAILED_PRECONDITION (ENOTSUP) if the daemon serves no peers (it was started
-	// without CLADEFSD_PEER_ADDRESS); INVALID_ARGUMENT (EINVAL) for an address that is no
-	// HOST:PORT.
-	// Has the hosts sharing the daemon's bucket be those at `addresses`, this host's among them or
-	// not (board 7488). On unscoped daemons (`[peers].site` unset), publishes to the bucket's global
-	// `events` object so other unscoped daemons converge. For multi-site / topology-aware fleets,
-	// use `SetScopedPeers` instead so older daemons reject it with UNIMPLEMENTED rather than
-	// interpreting an empty `addresses` list as clearing bucket-wide peers.
-	SetPeers(context.Context, *SetPeersRequest) (*SetPeersResponse, error)
-	// Replaces this daemon's same-site peer list from topology-aware endpoints, applying locally
-	// without publishing to the bucket-global unscoped `events` log (board 15899). Older daemons
-	// reject this RPC with UNIMPLEMENTED rather than clearing bucket-global peers.
+	// Replaces this daemon's same-site peer list from topology-aware endpoints (board 15899).
+	// FAILED_PRECONDITION (ENOTSUP) if the daemon serves no peers (it was started without
+	// `[peers].address`); INVALID_ARGUMENT (EINVAL) for an address that is no HOST:PORT.
 	SetScopedPeers(context.Context, *SetScopedPeersRequest) (*SetPeersResponse, error)
 	// Shreds a cell (TASK-411.7, doc-16 Shredding): takes every wrapped KEK out of its object in the
 	// daemon's bucket, by a conditional update, so that its keys unwrap no more and no host
@@ -1467,21 +1424,17 @@ type CladefsdServer interface {
 	// and which KMS each bucket is under, stay the daemon's start's. Call it on every host.
 	ReloadKms(context.Context, *ReloadKmsRequest) (*ReloadKmsResponse, error)
 	// Decommissions a host gone for good, of the incarnation given (backlog doc-25): its tombstone
-	// written in every bucket the registry records, so that no host of it refers to a version from
-	// then on (a host of it refuses to fork, or to start, once it reads it); then the references
-	// of its ephemeral cells, which no host holds any more, retired, `most` of them at most, in
-	// whichever bucket each is (boards 8517, 8519, 8523). Returns how many it retired, and how many
-	// it found and left: a call cut off by its deadline, or that left some, keeps what it retired,
-	// and a call again continues, retiring what is left; what it retires it retires in batches,
-	// references first, then their index entries. For an incarnation no host has: a host of it
-	// still holding its cells would read what is collected. The daemon's own incarnation, or one no
-	// host makes (an even number, 0 among them), is refused (INVALID_ARGUMENT, EINVAL); a bucket
-	// out of reach fails it (INTERNAL, EIO), never answering that it retired none. Incarnations
-	// are written in base 32 everywhere they are printed (cladefsctl, the daemon's log).
+	// is written in every bucket the registry records, so that no host of it makes an ephemeral cell
+	// from then on and the collector ends the heads of its ephemeral cells and unfinished
+	// promotions. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
+	// is refused (INVALID_ARGUMENT, EINVAL), as is, before anything is written, one that no cell's
+	// head names (NOT_FOUND, ENOENT), as a mistyped one's, unless `none_ok`: a head's read a cell. A
+	// bucket out of reach fails it (INTERNAL, EIO).
+	// Incarnations are written in base 32 everywhere they are printed (cladefsctl, the daemon's log).
 	DecommissionHost(context.Context, *DecommissionHostRequest) (*DecommissionHostResponse, error)
-	// Lists every incarnation of a host whose ephemeral cells have references in the buckets the
-	// registry records, or that was decommissioned there, with its count of references (board
-	// 8521): for an operator to find a lost host's incarnation without its disk or its log.
+	// Lists every host incarnation that a cell's head names as its ephemeral cell's, or that was
+	// decommissioned, in the buckets the registry records (board 8521): for an operator to find a
+	// lost host's incarnation without its disk or its log. A head's read a cell.
 	ListEphemeralHosts(context.Context, *ListEphemeralHostsRequest) (*ListEphemeralHostsResponse, error)
 	// Begins the live migration of an ephemeral cell to the daemon whose peer address is `peer`
 	// (backlog doc-25, TASK-698.4): that daemon refers to the cell's origin first, then takes its
@@ -1723,9 +1676,6 @@ func (UnimplementedCladefsdServer) SetDiskWeight(context.Context, *SetDiskWeight
 }
 func (UnimplementedCladefsdServer) GetTenantDisk(context.Context, *GetTenantDiskRequest) (*GetTenantDiskResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetTenantDisk not implemented")
-}
-func (UnimplementedCladefsdServer) SetPeers(context.Context, *SetPeersRequest) (*SetPeersResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method SetPeers not implemented")
 }
 func (UnimplementedCladefsdServer) SetScopedPeers(context.Context, *SetScopedPeersRequest) (*SetPeersResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetScopedPeers not implemented")
@@ -2594,24 +2544,6 @@ func _Cladefsd_GetTenantDisk_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
-func _Cladefsd_SetPeers_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(SetPeersRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).SetPeers(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_SetPeers_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).SetPeers(ctx, req.(*SetPeersRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _Cladefsd_SetScopedPeers_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SetScopedPeersRequest)
 	if err := dec(in); err != nil {
@@ -3211,10 +3143,6 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetTenantDisk",
 			Handler:    _Cladefsd_GetTenantDisk_Handler,
-		},
-		{
-			MethodName: "SetPeers",
-			Handler:    _Cladefsd_SetPeers_Handler,
 		},
 		{
 			MethodName: "SetScopedPeers",

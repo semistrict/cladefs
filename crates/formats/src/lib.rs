@@ -10,17 +10,15 @@
 //! [`Format`], with literals, so that `scripts/format-freeze.py` can read the declaration:
 //!
 //! ```
-//! pub const FORMAT: formats::Format = formats::Format::new("ephemeral host", 2, 2);
+//! pub const FORMAT: formats::Format = formats::Format::new("cell directory", 22, 22);
 //! ```
 //!
 //! Once its golden corpus is under `formats/` at the repo's root ([`golden`]), the family is
 //! frozen: every later build reads every version from `oldest` to `current`, `oldest` never
 //! rises, `current` never falls, and no case of the corpus changes.
 //!
-//! Upgrade ratchets ([`gates::Gates`], [`gates::Ratchet`]) are kept separate from golden-corpus
-//! pinning: each bucket stores one active monotonic `storage` version (for all host binaries),
-//! alongside the retired `fxfs 66` compatibility line, so partial upgrades and rollbacks remain
-//! safe without per-format gate knobs.
+//! Which version a bucket's hosts write is the storage version's to say ([`gates`]): one number of
+//! all the families, which each bucket keeps, so that upgrades in part and rollbacks are safe.
 
 extern crate self as formats;
 
@@ -33,7 +31,7 @@ pub mod golden;
 
 pub use fingerprint::TypeFingerprint;
 pub use formats_macros::TypeFingerprint;
-pub use gates::{GateError, Gates, Ratchet};
+pub use gates::{GateError, Ratchet};
 
 /// Parse the ASCII decimal digits after an exact prefix. A sign is never part of a format.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -94,24 +92,14 @@ impl Format {
 /// than its current (a build rolled back past a change).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "{} version {found}: this build reads {}",
+    "{} version {found}: this build reads versions {} to {}",
     format.name,
-    Versions(format.oldest, format.current)
+    format.oldest,
+    format.current
 )]
 pub struct Refused {
     pub format: Format,
     pub found: u32,
-}
-
-struct Versions(u32, u32);
-
-impl std::fmt::Display for Versions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match *self {
-            Versions(oldest, current) if oldest == current => write!(f, "version {current} alone"),
-            Versions(oldest, current) => write!(f, "versions {oldest} to {current}"),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -136,7 +124,7 @@ mod tests {
         let alone = Format::new("test family alone", 28, 28);
         assert_eq!(
             alone.check(27).unwrap_err().to_string(),
-            "test family alone version 27: this build reads version 28 alone"
+            "test family alone version 27: this build reads versions 28 to 28"
         );
         assert_eq!(alone.slug(), "test-family-alone");
     }

@@ -70,20 +70,24 @@ commit but leaves the submodule checkout on disk at its old commit—so `git sta
 
 ## Frozen formats and storage-version ratchets: old versions stay readable, new versions wait for the ratchet
 
-The user's rule (2026-11-23, updated 2026-11-26; doc-28, board 10033): every persistent on-disk and
-bucket format family (bucket layout, bucket events, format gates, cell directories, cell records,
-ephemeral hosts, extent frames, block devices, local WAL, all KMS backends, and Firecracker
-snapshot extent state) is pinned by its golden corpus under `formats/<family>/`, while upgrade
-gating uses a single active monotonic ratchet number stored in each bucket's metadata
-(`metadata.json`, board 17383; `storage` for the host binary release train, the retired `fxfs`
-field frozen at `66`, and `storage_versions`, every version the bucket holds objects of).
+The user's rule (2026-11-23, updated 2026-12-22; doc-28): every persistent on-disk and bucket format
+family (bucket layout, bucket events, bucket metadata, WAL loss declarations, cell directories, cell
+records, ephemeral hosts, extent frames, block devices, all KMS backends, Firecracker snapshot
+extent state, and machine snapshot metadata) is pinned by its golden corpus under
+`formats/<family>/`, while upgrade gating uses a single monotonic ratchet number stored in each
+bucket's metadata (`metadata.json`: `storage`, what its hosts write; `storage_versions`, every
+version the bucket may hold objects of).
+
+**The baseline is 2026-12-22.** cladefs was not in production yet, so every version before that
+day's was dropped, once (hotbed question 742): each family's `oldest` is its version then, and
+`OLDEST_STORAGE` is 13. Everything below holds from there on; that a format is young, or that
+"nothing uses it yet", is no reason to drop another version.
 
 - **Formats take fields they don't know, and keep them.** The user's rule (2026-12-15, board
   17515): a newer build adds a field to a stored object without bumping its family's version; an
   older build reads past it, and keeps it as it found it when it rewrites or copies the object
   (`bucket_cell::metadata`'s `#[serde(flatten)] unknown`). A new format is designed so; the old
   ones move to it under board 17515's subtasks.
-
 - **Do not discourage new storage versions when they are the best design — just ask the user for
   confirmation.** If bumping a storage version is the cleanest way to solve a problem, recommend it
   and ask the user directly in conversation for confirmation before making the change (never decide
@@ -92,43 +96,36 @@ field frozen at `66`, and `storage_versions`, every version the bucket holds obj
   family's frozen `oldest` through `current` (`oldest..=current` of its `formats::Format`, through
   `Format::check`) and refuse any other by name. Never make backwards-incompatible changes: stored
   data from every frozen version must remain readable indefinitely, with old types and decoders
-  preserved and converted on read (e.g., `From<V27> for V28`). Nothing is rewritten in place to
-  convert it. (Exception: `bucket layout`'s `oldest` was raised from 31 to 39 — `storage` 6 — by
-  hotbed question 738.)
+  preserved and converted on read (e.g., `From<V45> for V46`). Nothing is rewritten in place to
+  convert it.
 - **New versions wait for the ratchet, and writing has a floor (the user, 2026-12-17; board 18791).**
-  Each bucket stores its gates in `metadata.json` (`formats::Gates`: active `storage` plus the
-  retired `removed_fxfs` field, serialized as `fxfs` 66) at format time (`format-bucket` initializes
-  `storage` to this build's current version; `add-bucket` copies the root bucket's gates). Reading
-  stays `OLDEST_STORAGE..=CURRENT_STORAGE` (`oldest..=current` of every family, indefinitely);
-  writing has a floor of `CURRENT_STORAGE - 1` (`formats::gates::OLDEST_WRITABLE_STORAGE`). A build
-  writes its current storage version (`CURRENT_STORAGE`) and the one before
-  (`CURRENT_STORAGE - 1`) — keeping rolling upgrades and one-step rollbacks safe while mixed
-  old/new nodes run side by side — and refuses, hard and by name (`GateError::BelowWriteFloor`,
-  naming the bucket's level, the floor, and `cladefsctl ratchet`), to write to any readable bucket
-  ratcheted lower (`OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE`; buckets below `OLDEST_STORAGE` or
-  lacking gates while non-empty are refused as `GateError::IncompatibleGate`). `[bucket] ratchet =
-  "latest"` ratchets readable older buckets first and checks after, and read-only paths and
-  `cladefsctl ratchet` still work on buckets in `OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE`. Host
-  writers consult `formats::Ratchet` (`ratchet.storage() >= CURRENT_STORAGE`) only where a format
-  actually differs between `CURRENT_STORAGE - 1` and `CURRENT_STORAGE`; existing per-format header
-  numbers stay private to each format's decoder. When adding a new `storage` version `N+1`, keep
-  the `N` encoder working, delete the `N-1` writer path in the same change, and fail hard
-  (`ENOTSUP` / format-gated error) if a caller explicitly requests an `N+1`-only feature before the
-  bucket is ratcheted. Upgrading across several storage versions goes through the last build that
-  writes each, or ratchets first.
-- **Unreadable `storage_versions` are refused at open (the user, 2026-12-17; board 18791).** Every
-  build checks a bucket's `metadata.json` `storage_versions` against
-  `OLDEST_STORAGE..=CURRENT_STORAGE` whenever loading a bucket to open cells, for readers and
-  writers alike, and refuses hard by name (`GateError::UnreadableStorageVersions`) if any version
-  in the list is outside what this build reads. Metadata inspection (`cladefsctl formats`,
-  `cladefsctl buckets`) and `cladefsctl ratchet` keep working so operators can inspect why a bucket
-  was refused.
+  `format-bucket` starts a bucket at this build's `CURRENT_STORAGE`; `[bucket] ratchet = "manual"`
+  (the default) leaves raising a bucket to `cladefsctl ratchet`, and `"latest"` raises the home
+  bucket at each boot. A build reads `OLDEST_STORAGE..=CURRENT_STORAGE` and writes
+  `CURRENT_STORAGE` and the one before it (`formats::gates::OLDEST_WRITABLE_STORAGE`), which keeps
+  rolling upgrades and one-step rollbacks safe while mixed old and new hosts run side by side. It
+  refuses, hard and by name, to write to a bucket below that floor (`GateError::BelowWriteFloor`,
+  naming `cladefsctl ratchet`) or past its current (`GateError::AheadOfBuild`). Writers ask
+  `formats::Ratchet` which version to write only where a format differs between the two; the
+  per-format version numbers stay private to each format's decoder. When adding a new `storage`
+  version `N+1`, keep the `N` encoder working, delete the `N-1` writer path in the same change, and
+  fail hard (`ENOTSUP`) if a caller explicitly requests an `N+1`-only feature before the bucket is
+  ratcheted. Upgrading across several storage versions goes through the last build that writes
+  each, or ratchets first.
+- **A bucket holding versions this build doesn't read opens with a warning (the user,
+  2026-12-22).** If `storage_versions` lists any, the daemon logs a warning and starts, once the
+  bucket is ratcheted to a version it writes: new cells work, and an old cell is refused by name
+  (`formats::Refused`) when something reads it.
 - **The corpus is append-only.** An approved new version adds its cases (`CLADEFS_FORMATS_WRITE=1`
   on the family's corpus test writes the missing ones) and never edits, deletes or moves an old
   case, nor raises `oldest`. `scripts/format-freeze.py` refuses corpus edits, deletions, and raised
-  `oldest` bounds in the commit-msg hook and in CI.
+  `oldest` bounds in the commit-msg hook and in CI. The only way past it is a `Breaks-format:` line
+  naming the hotbed question in which the user agreed to that break.
+- **Protocols between builds only grow.** The control, peer and machined APIs are held to the last
+  build's by `buf breaking` (CI's `formats` job, `go/compat.sh`): a field is added, never changed or
+  reused. Peers tell each other the range of versions they read and the one they write.
 - **Enforce ratchets at compile time and test upgrade boundaries.** `Bucket::ratchet()` has no
-  default implementation (wrappers must explicitly delegate or load the bucket's gate), and
+  default implementation (wrappers must explicitly delegate or load the bucket's), and
   production encoders must take an explicit format/storage version rather than defaulting to
   `FORMAT.current` (default-to-current helpers stay `#[cfg(any(test, feature = "testing"))]`). Every
   format bump must test: (a) mixed-version / storage-`N` rollback readability across all writers,
@@ -289,7 +286,7 @@ the same change—never deferred to follow-up tasks (reviews 500–501):
   `scripts/rust-rules.py` rather than excluding an entire file.
 - **Fault, crash, and simulation.** Wire new multi-host or bucket-backed subsystems into the
   `madsim` world (`crates/cladefs/tests/madsim.rs`) with `bucket_cell::fault_proxy` outage windows,
-  `SetPeers` churn, crash/restart, and `SIGTERM` drain oracles.
+  `SetScopedPeers` churn, crash/restart, and `SIGTERM` drain oracles.
 - **Concurrency and drain interleavings.** Put kernel/OS backends (such as `ublk`) behind a trait
   so `shuttle` tests exercise concurrent lifecycle calls, error paths (`ENOSPC`/partial failures),
   and `SIGTERM` drain deterministically without requiring special host devices.

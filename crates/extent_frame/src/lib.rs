@@ -12,7 +12,7 @@
 //! cell keeps in object storage: a reader reads and decompresses only the parts it needs, each
 //! checked against its CRC before it is decompressed.
 //!
-//! cladefs: version 3, frozen ([`FORMAT`], doc-28); since 2 (TASK-411.2, doc-16, What is encrypted). Every object is encrypted, or,
+//! cladefs: version 3 ([`FORMAT`]; doc-16, What is encrypted). Every object is encrypted, or,
 //! metadata, authenticated, under its cell's DEK, as its trailer says: none is in the clear
 //! (TASK-411.28), a trailer saying so corrupt. Encrypted, each of its parts is compressed first,
 //! then encrypted with AES-256-GCM under a subkey of the object's own: its cell's DEK's, of the
@@ -154,34 +154,20 @@ pub fn trailer_of(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 /// cladefs: the refusal of the frame whose last bytes are `suffix`, if they end as a frame of a
-/// version this build doesn't read does: one of 3 on, its version before its magic, or of before 3,
-/// its version its magic's last digit. None if they end as no frame does, or as one read. What
+/// version this build doesn't read does, its version before its magic. None if they end as no
+/// frame does, or as one read. What
 /// tells a frame of another build from one a crash left torn, which a cell's recovery deletes
 /// (hotbed review 85).
 pub fn refused(suffix: &[u8]) -> Option<formats::Refused> {
-    let magic = &suffix[suffix.len().checked_sub(MAGIC.len())?..];
-    let version = if magic == MAGIC {
-        u32_at(suffix, suffix.len().checked_sub(TRAILER as usize)? + at::VERSION)
-    } else {
-        let (of, digit) = magic.split_at(MAGIC_OF.len());
-        (of == MAGIC_OF).then_some(())?;
-        digit[0].checked_sub(b'0').filter(|digit| *digit <= 9)?.into()
-    };
-    FORMAT.check(version).err()
+    let trailer = trailer_of(suffix)?;
+    FORMAT.check(u32_at(trailer, at::VERSION)).err()
 }
 
-/// The frames this crate writes and reads, frozen at 3 (doc-28, board 10040): a frame says its
-/// version, a number before its [`MAGIC`], and a reader of another names it rather than call it
-/// corrupt. 2, objects encrypted (TASK-411.2), and 1 before, said theirs as the magic's last byte,
-/// a digit, which read frames of 10 on as corrupt; neither is read, nothing having been kept that
-/// needs them.
+/// The frames this crate writes and reads: a frame says its version, a number before its
+/// [`MAGIC`], and a reader of another names it rather than call it corrupt.
 pub const FORMAT: formats::Format = formats::Format::new("extent frame", 3, 3);
 
-/// What a frame of before 3 ends with, its format after it, a digit.
-const MAGIC_OF: [u8; 7] = *b"cladefs";
-
-/// An object's last bytes, the same in every version from 3 on: a frame of 3 as a reader of 2
-/// named one, which names a frame of 3 or later as of 3, newer than its own.
+/// An object's last bytes, whatever its version.
 const MAGIC: [u8; 8] = *b"cladefs3";
 
 /// The default zstd level parts are compressed at, unless configured via [`set_zstd_level`]
@@ -2621,21 +2607,15 @@ mod tests {
     }
 
     /// A frame says its version, last but its magic: one of a version the reader doesn't read is
-    /// refused, naming it, rather than called corrupt (TASK-141.2, doc-28); cladefs: frames of 1
-    /// and 2, which said theirs as the magic's last digit, among them, of any length, the shortest
-    /// as long as 1's trailer was, shorter than a trailer is now (TASK-411.2).
+    /// refused, naming it, rather than called corrupt (TASK-141.2).
     #[test]
     fn frames_of_other_versions_are_named() {
         let bytes = framed(b"data", b"footer", (&dek(), ID));
         assert_eq!(&bytes[bytes.len() - 12..], b"\x03\0\0\0cladefs3");
         let refused = |version: u32| {
-            let said = format!(
-                "an object's trailer: extent frame version {version}: this build reads version 3 \
-                 alone"
-            );
-            Corrupt(said)
+            Corrupt(format!("an object's trailer: {}", FORMAT.check(version).unwrap_err()))
         };
-        for version in [0, 2, 4, 10, u32::MAX] {
+        for version in [0, FORMAT.oldest - 1, FORMAT.current + 1, u32::MAX] {
             let mut other = bytes.clone();
             let at = other.len() - TRAILER as usize + at::VERSION;
             other[at..at + 4].copy_from_slice(&version.to_le_bytes());
@@ -2648,52 +2628,12 @@ mod tests {
             corrupt_of(Parts::of(&other, &NoKeys)),
             Err(Corrupt("an object's trailer, by its magic".into()))
         );
-
-        // Format 1's: a part raw, 17 bytes of table each, 40 of trailer.
-        let format_1 = |data: &[u8], footer: &[u8]| {
-            let mut bytes = data.to_vec();
-            bytes.extend_from_slice(footer);
-            let table = bytes.len();
-            if !data.is_empty() {
-                bytes.extend_from_slice(&0u64.to_le_bytes());
-                bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                bytes.extend_from_slice(&crc(data).to_le_bytes());
-                bytes.push(0);
-            }
-            for len in [data.len(), data.len(), footer.len()] {
-                bytes.extend_from_slice(&(len as u64).to_le_bytes());
-            }
-            bytes.extend_from_slice(&crc(footer).to_le_bytes());
-            bytes.extend_from_slice(&crc(&bytes[table..]).to_le_bytes());
-            bytes.extend_from_slice(b"cladefs1");
-            bytes
-        };
-        // Format 2's: as 3's, but the version, its magic's last digit.
-        let mut format_2 = bytes.clone();
-        format_2.drain(bytes.len() - 12..bytes.len() - 8);
-        *format_2.last_mut().unwrap() = b'2';
-        for (old, version) in
-            [(format_1(&random(4096), b"footer"), 1), (format_1(&[], b""), 1), (format_2, 2)]
-        {
-            let refused = refused(version);
-            assert_eq!(
-                corrupt_of(Parts::of(&old, &NoKeys)),
-                Err(refused.clone()),
-                "{} bytes",
-                old.len()
-            );
-            assert_eq!(Frame::of_trailer(&old), Err(refused.clone()));
-            assert_eq!(check(&old), Err(refused.clone()));
-            assert_eq!(super::data(&old, &holding(dek())), Err(refused.clone().into()));
-            assert_eq!(corrupt_of(footer(&old, &NoKeys)), Err(refused.clone()));
-        }
-        assert_eq!(format_1(&[], b"").len(), 40);
     }
 
     /// The table's MAC covers the frame's version, which follows it: a frame of one version
     /// relabelled another is unauthentic to a reader holding its key, were both read, and so is
-    /// never read as the other (doc-28). The version is checked by its MAC alone here: a reader
-    /// reading 3 alone refuses any other before it.
+    /// never read as the other. The version is checked by its MAC alone here: a reader
+    /// of 3 to 3 refuses any other before it.
     #[test]
     fn a_frames_version_is_authenticated() {
         let bytes = framed(&random(4096), b"footer", (&dek(), ID));

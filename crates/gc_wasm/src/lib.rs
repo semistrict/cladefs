@@ -49,6 +49,8 @@ pub struct CollectResult {
     pub removed: usize,
     /// cladefs: 1 when the pass left the cell whole, a take of it mid-way (doc-33).
     pub taking: usize,
+    /// 1 when the pass left the cell whole because its format is not one this build reads.
+    pub unread: usize,
     /// Present when another pass holds the cell (`"held"`) or swept it since `sweep_since_ms`
     /// (`"swept"`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,6 +78,8 @@ pub struct DryRunResult {
     pub doomed_bytes: u64,
     pub retired: Vec<String>,
     pub fenced: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 /// Objects and bytes of one object kind in a cell's recorded usage.
@@ -104,6 +108,8 @@ pub struct CellUsageResult {
 pub struct LiveCellResult {
     pub cell: String,
     pub live: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_parent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -219,7 +225,7 @@ mod wasm_api {
 
     impl JsBucket {
         fn new(bridge: R2Bridge) -> Self {
-            Self { bridge, ratchet: Arc::new(bucket_cell::gates::Ratchet::current()) }
+            Self { bridge, ratchet: Arc::new(bucket_cell::gates::Ratchet::unread()) }
         }
     }
 
@@ -432,7 +438,7 @@ mod wasm_api {
     #[wasm_bindgen(js_name = "listCells")]
     pub async fn list_cells(bridge: R2Bridge) -> Result<String, JsValue> {
         let bucket = JsBucket::new(bridge);
-        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
+        bucket_cell::gates::load(&bucket).await.map_err(err_to_js)?;
         let mut cells = std::pin::pin!(cell::listed(&bucket));
         let mut out = Vec::new();
         while let Some(cell) = cells.next().await {
@@ -447,7 +453,7 @@ mod wasm_api {
     #[wasm_bindgen(js_name = "readShreddedTenants")]
     pub async fn read_shredded_tenants(bridge: R2Bridge) -> Result<String, JsValue> {
         let bucket = JsBucket::new(bridge);
-        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
+        bucket_cell::gates::load(&bucket).await.map_err(err_to_js)?;
         let shredded: Vec<String> = match events::get(&bucket).await.map_err(err_to_js)? {
             Some(log) => log.shredded_set().into_iter().map(|t| Short(t).to_string()).collect(),
             None => Vec::new(),
@@ -477,8 +483,7 @@ mod wasm_api {
             None => None,
         };
         let bucket = JsBucket::new(bridge);
-        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
-        bucket_cell::gates::load_for_writer(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
+        bucket_cell::gates::load_for_writer(&bucket).await.map_err(err_to_js)?;
         let holding = Holding { lease: lease_ms as u64, since };
         let shared = Arc::new(bucket_cell::gc_metrics::Shared::<SweepReport>::default());
         let collector =
@@ -492,6 +497,7 @@ mod wasm_api {
                 skipped: report.skipped,
                 removed: report.removed,
                 taking: report.taking,
+                unread: 0,
                 left: None,
                 metrics: Some(shared.take()),
             },
@@ -505,6 +511,9 @@ mod wasm_api {
                 }),
                 ..CollectResult::default()
             },
+            Err(Error::Format { .. }) => {
+                CollectResult { cell: cell.to_string(), unread: 1, ..CollectResult::default() }
+            }
             Err(err) => return Err(err_to_js(err)),
         };
         to_json(&result)
@@ -520,22 +529,35 @@ mod wasm_api {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let shredded = Arc::new(parse_shredded(shredded_json).map_err(err_to_js)?);
         let bucket = JsBucket::new(bridge);
-        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
+        bucket_cell::gates::load(&bucket).await.map_err(err_to_js)?;
         let collector = Collector::new().shredded(shredded);
-        let dry = collector.dry_run_cell(&bucket, cell).await.map_err(err_to_js)?;
-        let doomed_bytes = dry.doomed.iter().map(|m| m.size).sum();
-        let doomed = dry
-            .doomed
-            .into_iter()
-            .map(|m| DoomedEntry { kind: layout::kind(&m.key).name(), key: m.key, size: m.size })
-            .collect();
-        to_json(&DryRunResult {
-            cell: cell.to_string(),
-            doomed,
-            doomed_bytes,
-            retired: dry.retired,
-            fenced: dry.fenced,
-        })
+        let result = match collector.dry_run_cell(&bucket, cell).await {
+            Ok(dry) => {
+                let doomed_bytes = dry.doomed.iter().map(|m| m.size).sum();
+                let doomed = dry
+                    .doomed
+                    .into_iter()
+                    .map(|m| DoomedEntry {
+                        kind: layout::kind(&m.key).name(),
+                        key: m.key,
+                        size: m.size,
+                    })
+                    .collect();
+                DryRunResult {
+                    cell: cell.to_string(),
+                    doomed,
+                    doomed_bytes,
+                    retired: dry.retired,
+                    fenced: dry.fenced,
+                    unread: false,
+                }
+            }
+            Err(Error::Format { .. }) => {
+                DryRunResult { cell: cell.to_string(), unread: true, ..DryRunResult::default() }
+            }
+            Err(err) => return Err(err_to_js(err)),
+        };
+        to_json(&result)
     }
 
     /// Reads recorded usage from a cell's collector lease (`<C>gc/lease`), returning JSON
@@ -544,8 +566,12 @@ mod wasm_api {
     pub async fn cell_usage(bridge: R2Bridge, cell_id: &str) -> Result<String, JsValue> {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let bucket = JsBucket::new(bridge);
-        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
-        let lease = passed::read(&bucket, cell).await.map_err(err_to_js)?;
+        bucket_cell::gates::load(&bucket).await.map_err(err_to_js)?;
+        let lease = match passed::read(&bucket, cell).await {
+            Ok(lease) => lease,
+            Err(Error::Format { .. }) => None,
+            Err(err) => return Err(err_to_js(err)),
+        };
         let usage = lease.as_ref().and_then(|l| l.passed.as_ref()).map(|p| &p.usage);
         let total = usage.map(passed::Usage::total);
         let kinds = usage.map(|u| {
@@ -569,16 +595,18 @@ mod wasm_api {
     pub async fn live_cell(bridge: R2Bridge, cell_id: &str) -> Result<String, JsValue> {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let bucket = JsBucket::new(bridge);
-        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
-        let record = head::live_record(&bucket, cell).await.map_err(err_to_js)?;
-        let (live, origin_parent, origin_at) = match record {
-            Some(head) => match head.origin() {
-                Some(o) => (true, Some(o.parent.to_string()), Some(Short(o.at).to_string())),
-                None => (true, None, None),
+        bucket_cell::gates::load(&bucket).await.map_err(err_to_js)?;
+        let (live, unread, origin_parent, origin_at) = match head::live_record(&bucket, cell).await
+        {
+            Ok(Some(head)) => match head.origin() {
+                Some(o) => (true, false, Some(o.parent.to_string()), Some(Short(o.at).to_string())),
+                None => (true, false, None, None),
             },
-            None => (false, None, None),
+            Ok(None) => (false, false, None, None),
+            Err(Error::Format { .. }) => (false, true, None, None),
+            Err(err) => return Err(err_to_js(err)),
         };
-        to_json(&LiveCellResult { cell: cell.to_string(), live, origin_parent, origin_at })
+        to_json(&LiveCellResult { cell: cell.to_string(), live, unread, origin_parent, origin_at })
     }
 }
 

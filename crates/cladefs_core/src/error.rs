@@ -49,7 +49,7 @@ impl Error {
             .or_else(|| {
                 self.0
                     .chain()
-                    .any(|cause| cause.is::<local_cell::Format>())
+                    .any(|cause| cause.is::<local_cell::Format>() || cause.is::<formats::Refused>())
                     .then_some(Errno::ENOTSUP)
             })
             .or_else(|| {
@@ -72,17 +72,6 @@ impl Error {
                     })
                     .then_some(Errno::EEXIST)
             })
-    }
-
-    /// If this error was caused by a bucket format ratchet gate refusal, returns
-    /// `(family, needed, gated)`.
-    pub fn format_gated(&self) -> Option<(&'static str, u32, u32)> {
-        self.0.chain().find_map(|cause| match cause.downcast_ref::<bucket_cell::Error>() {
-            Some(bucket_cell::Error::FormatGated { family, needed, gated }) => {
-                Some((*family, *needed, *gated))
-            }
-            _ => None,
-        })
     }
 
     /// Whether what failed waited for something busy and gave up: another process's lock of a

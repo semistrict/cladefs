@@ -174,11 +174,8 @@ mod cell;
 mod deferral;
 mod host;
 mod kept;
-pub mod wal_volume;
 pub use deferral::{Deferring, defer_durability_on};
 mod making;
-// cladefs: retired read-only decoder for the frozen `unborn making` format family (board 18522).
-pub mod making_record;
 pub use making::Making;
 mod layout;
 #[cfg(any(test, feature = "testing"))]
@@ -191,7 +188,6 @@ mod on_disk;
 pub mod pages;
 pub mod peer_wal;
 pub mod pool;
-pub mod posix_wal;
 mod raw;
 mod relocations;
 mod seals;

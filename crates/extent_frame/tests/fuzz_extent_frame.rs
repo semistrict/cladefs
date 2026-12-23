@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use extent_device::ExtentId;
-use extent_frame::segment::{CellId, Chain, Contents, Continued, Footer, NewVersion, Paths};
+use extent_frame::segment::{CellId, Chain, Contents, Continued, Footer, NewVersion};
 use extent_frame::table::{self, Appendix, Block, TableFooter};
 use extent_frame::{
     ENTRY, FORMAT, Frame, KeyId, Keyed, NoKeys, ObjectKey, Packer, Parts, RawPart, SECTOR, Salt,
@@ -39,15 +39,15 @@ const COMPUTED_TRAILER_LEN: usize = AT_MAGIC + MAGIC.len();
 
 const _: () = assert!(COMPUTED_TRAILER_LEN == TRAILER as usize);
 
-const GOLDEN_KEY_ID: KeyId = KeyId { cell: 0x7b, generation: 2 };
+const SEED_KEY_ID: KeyId = KeyId { cell: 0x7b, generation: 2 };
 const TABLE_KEY_ID: KeyId = KeyId { cell: 3, generation: 0 };
 
 const TEST_FOOTER_FORMAT: formats::Format =
-    formats::Format { name: "fuzz footer", oldest: 1, current: 40 };
+    formats::Format { name: "fuzz footer", oldest: 40, current: 40 };
 
-fn golden_keys() -> HashMap<KeyId, Secret> {
+fn seed_keys() -> HashMap<KeyId, Secret> {
     HashMap::from([
-        (GOLDEN_KEY_ID, Secret::from_bytes(&[0x5a; KEY_LEN])),
+        (SEED_KEY_ID, Secret::from_bytes(&[0x5a; KEY_LEN])),
         (TABLE_KEY_ID, Secret::from_bytes(&[0x01; KEY_LEN])),
     ])
 }
@@ -62,10 +62,6 @@ impl extent_frame::Keys for StrictKeys<'_> {
     fn encrypted(&self) -> bool {
         true
     }
-}
-
-fn formats_seed_dir(family: &str) -> PathBuf {
-    PathBuf::from("formats").join(family)
 }
 
 /// Repairs part CRCs, footer CRC, and table CRC in place roughly 50% of the time when the buffer
@@ -148,22 +144,22 @@ fn repair_extent_frame_crcs(buf: &mut Vec<u8>, rng: &mut Rng) {
 }
 
 fn build_frame_seeds(keys: &HashMap<KeyId, Secret>) -> Vec<Vec<u8>> {
-    let dek = &keys[&GOLDEN_KEY_ID];
+    let dek = &keys[&SEED_KEY_ID];
     let table_dek = &keys[&TABLE_KEY_ID];
 
     let mut seeds = Vec::new();
     // Encrypted raw & zstd frames.
-    seeds.push(extent_frame::framed(b"hello extent frame", b"small-footer", (dek, GOLDEN_KEY_ID)));
-    seeds.push(extent_frame::framed(&vec![0x42u8; 4096], b"zstd-footer", (dek, GOLDEN_KEY_ID)));
-    seeds.push(extent_frame::framed(&[], b"", (dek, GOLDEN_KEY_ID)));
+    seeds.push(extent_frame::framed(b"hello extent frame", b"small-footer", (dek, SEED_KEY_ID)));
+    seeds.push(extent_frame::framed(&vec![0x42u8; 4096], b"zstd-footer", (dek, SEED_KEY_ID)));
+    seeds.push(extent_frame::framed(&[], b"", (dek, SEED_KEY_ID)));
     // Authenticated frame.
     seeds.push(extent_frame::framed_keyed(
         &vec![0x11u8; 2048],
         b"auth-footer",
-        (dek, GOLDEN_KEY_ID, Keyed::Authenticated),
+        (dek, SEED_KEY_ID, Keyed::Authenticated),
     ));
     // Sectors frame (in-place XTS raw file).
-    let sector_key = Arc::new(ObjectKey::sectors(dek, GOLDEN_KEY_ID, Salt([0x33; SALT_LEN])));
+    let sector_key = Arc::new(ObjectKey::sectors(dek, SEED_KEY_ID, Salt([0x33; SALT_LEN])));
     let mut sector_buf = vec![0x7au8; SECTOR * 2];
     sector_key.encrypt_sectors(0, &mut sector_buf);
     let raw_part = RawPart::of(0, &sector_buf, &sector_key);
@@ -198,18 +194,15 @@ fn build_frame_seeds(keys: &HashMap<KeyId, Secret>) -> Vec<Vec<u8>> {
 
 #[test]
 fn fuzz_extent_frame_decode() {
-    let keys = golden_keys();
+    let keys = seed_keys();
     let strict = StrictKeys(&keys);
 
     let cfg = FuzzConfig::new("extent_frame_decode")
         .max_len(32 * 1024)
-        .seed_dir(formats_seed_dir("extent-frame"))
+        .seed_dir(PathBuf::from("formats/extent-frame"))
         .seeds(build_frame_seeds(&keys))
         .dictionary([
             MAGIC.to_vec(),
-            b"cladefs2".to_vec(),
-            b"cladefs1".to_vec(),
-            b"cladefs".to_vec(),
             FORMAT.current.to_le_bytes().to_vec(),
             0xfd2f_b528u32.to_le_bytes().to_vec(),
         ]);
@@ -258,7 +251,7 @@ fn fuzz_extent_frame_decode() {
         repair_extent_frame_crcs,
     );
 
-    assert!(stats.seeds_loaded >= 5, "expected golden seeds from formats/extent-frame");
+    assert!(stats.seeds_loaded >= 5, "a frame of each kind");
     assert!(stats.executions > 0);
 }
 
@@ -307,8 +300,7 @@ fn fuzz_segment_and_table_footers() {
         // Fuzz segment::Footer decoding and chain admission.
         if let Ok(footer) = Footer::decode(input, TEST_FOOTER_FORMAT) {
             let _ = footer.validate_runs_within(1 << 20);
-            let _ = footer.own(Paths::FLAT).count();
-            let _ = footer.own(Paths::NEW).count();
+            let _ = footer.own().count();
             let _ = footer.own_extents().count();
             let chain = Chain::new(footer.cell, footer.epoch, footer.segment, 0);
             let _ = chain.admit(&footer);

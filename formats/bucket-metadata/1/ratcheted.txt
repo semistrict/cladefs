@@ -1,10 +1,9 @@
 Metadata {
     format: 1,
-    storage: 9,
-    fxfs: 66,
+    storage: 14,
     storage_versions: {
-        1,
-        9,
+        13,
+        14,
     },
     unknown: {},
 }

@@ -5,7 +5,7 @@
 //! Unified simulated cluster lifecycle, network cuts, seeded buckets, and daemon boot/teardown.
 //!
 //! Replaces the old `madsim/world.rs` split (`World::Seeded` vs `World::Fuzz`) with a single
-//! instance-scoped [`Cluster`] that owns its daemon registry, fenced-host set, live ratchets,
+//! instance-scoped [`Cluster`] that owns its daemon registry, fenced-host set,
 //! network `Cuts`, and bucket scheduler — zero process-global state leaks across fuzz iterations.
 
 use super::config::{BucketFaultLevel, ClusterConfig};
@@ -64,25 +64,22 @@ pub fn master_key() -> String {
     "ab".repeat(32)
 }
 
-/// A bucket's `formats` holding `gates` in format-gates v1 text form.
-pub fn formats_v1(gates: formats::Gates) -> Vec<u8> {
-    format!("cladefs format 1\nstorage {}\nfxfs {}\n", gates.storage, gates.removed_fxfs)
-        .into_bytes()
+/// What `metadata.json` said of a bucket that builds of storage version `storage` alone wrote.
+pub fn metadata_at(storage: u32) -> Vec<u8> {
+    bucket_cell::metadata::Metadata::at(storage).encode().unwrap()
 }
 
-/// Writes initial `formats` at `storage` on an empty bucket before hosts boot.
-pub async fn format_at_storage(bucket: &Arc<ObjectBucket>, storage: u32) {
-    let gates =
-        formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-    bucket_cell::Bucket::put(
-        &**bucket,
-        bucket_cell::layout::FORMATS,
-        formats_v1(gates).into(),
-        bucket_cell::bucket::PutMode::Create,
-    )
-    .await
-    .unwrap();
-    bucket_cell::Bucket::ratchet(&**bucket).load(gates).unwrap();
+/// Holds a booted host to its bucket's storage version (doc-28): it writes one the bucket was
+/// ratcheted to, and so says it may hold objects of. A bucket out of reach says nothing.
+async fn check_booted_storage(ip: IpAddr, home: &ObjectBucket) {
+    let writes = bucket_cell::Bucket::ratchet(home).storage();
+    if let Ok(metadata) = bucket_cell::gates::metadata(home).await {
+        let metadata = metadata.expect("a booted host's bucket is formatted");
+        assert!(
+            writes <= metadata.storage && metadata.storage_versions.contains(&writes),
+            "host at {ip} booted writing storage {writes}, its bucket's metadata {metadata:?}"
+        );
+    }
 }
 
 /// Reference-counted network cuts on `madsim::net::NetSim` so overlapping fault windows never
@@ -192,20 +189,11 @@ impl Drop for Cut {
     }
 }
 
-/// Per-cluster live ratchet event record for validating racing daemon boots.
-#[derive(Clone, Copy, Debug)]
-struct Ratcheted {
-    from: formats::Gates,
-    to: formats::Gates,
-    landed: bool,
-}
-
-/// Per-cluster registry of daemons, fenced nodes, and live ratchets (no process-global statics).
+/// Per-cluster registry of daemons and fenced nodes (no process-global statics).
 #[derive(Default)]
 pub struct ClusterState {
     daemons: Mutex<HashMap<u8, Arc<Daemon>>>,
     fenced: Mutex<BTreeSet<madsim::task::NodeId>>,
-    ratchets: Mutex<Vec<Ratcheted>>,
 }
 
 impl ClusterState {
@@ -231,15 +219,6 @@ impl ClusterState {
 
     pub fn unfence(&self, node: madsim::task::NodeId) {
         self.fenced.lock().unwrap().remove(&node);
-    }
-
-    fn landed_ratchet_count(&self) -> usize {
-        self.ratchets.lock().unwrap().iter().take_while(|r| r.landed).count()
-    }
-
-    fn ratchets_since(&self, before: usize) -> Vec<Ratcheted> {
-        let g = self.ratchets.lock().unwrap();
-        if before >= g.len() { Vec::new() } else { g[before..].to_vec() }
     }
 }
 
@@ -316,18 +295,30 @@ impl Cluster {
             .build()
             .id();
 
-        // Optional pre-ratchet formatting (e.g. storage v11 rolling-upgrade floor).
-        // Must run on a node with an IP address (`manager`) so GCS gRPC buckets are reachable.
+        // Before any host boots; on `manager`, whose address reaches a GCS bucket.
         if let Some(storage) = config.initial_storage {
             faults.set(bucket_cell::faults::Odds::NONE);
-            let b = bucket.clone();
-            Self::node_handle(manager)
-                .spawn(async move {
-                    format_at_storage(&b, storage).await;
-                })
-                .await
-                .unwrap();
+            let left = bucket.clone();
+            let leaving = async move {
+                let key = bucket_cell::layout::METADATA;
+                let made = bucket_cell::bucket::create(&*left, key, metadata_at(storage)).await;
+                let first = matches!(made.unwrap(), bucket_cell::bucket::Created::Created(_));
+                assert!(first, "the metadata is there before any host");
+            };
+            Self::node_handle(manager).spawn(leaving).await.unwrap();
             faults.set(initial_odds);
+            if config.ratchet_policy == RatchetPolicy::Manual
+                && storage < formats::gates::OLDEST_WRITABLE_STORAGE
+            {
+                // Its hosts refuse to boot, time after time, until an operator ratchets it.
+                let ratcheted = bucket.clone();
+                let operator = Self::node_handle(manager).spawn(async move {
+                    madsim::time::sleep(Duration::from_millis(200)).await;
+                    let latest = formats::gates::CURRENT_STORAGE;
+                    bucket_cell::gates::ratchet(&*ratcheted, latest).await.unwrap();
+                });
+                background.push(operator.abort_handle());
+            }
         }
 
         if config.nvme_latency {
@@ -534,90 +525,17 @@ impl Cluster {
         }
     }
 
-    /// Ratchets the cluster's bucket live to `target_storage` (running on `manager` so GCS gRPC
-    /// buckets are reachable over the simulated network).
-    pub async fn ratchet_live(&self, target_storage: u32) -> Result<formats::Gates, String> {
-        let b = self.bucket.clone();
-        let state = self.state.clone();
-        self.manager_handle()
-            .spawn(async move {
-                let Some(from) =
-                    bucket_cell::gates::get(&*b).await.map_err(|e| format!("gates::get: {e}"))?
-                else {
-                    return Err("bucket has no gates yet".to_owned());
-                };
-                let (to, changed) = from
-                    .ratchet(Some(target_storage), None)
-                    .map_err(|e| format!("gates::ratchet: {e}"))?;
-                if !changed {
-                    return Ok(from);
-                }
-                {
-                    state.ratchets.lock().unwrap().push(Ratcheted { from, to, landed: false });
-                }
-                let gates = bucket_cell::gates::ratchet(&*b, Some(target_storage), None)
-                    .await
-                    .map_err(|e| format!("bucket_cell::gates::ratchet: {e}"))?
-                    .to;
-                for r in state.ratchets.lock().unwrap().iter_mut() {
-                    if r.to == gates {
-                        r.landed = true;
-                    }
-                }
-                bucket_cell::Bucket::ratchet(&*b)
-                    .advance(gates)
-                    .map_err(|e| format!("ratchet advance: {e}"))?;
-                Ok(gates)
-            })
-            .await
-            .map_err(|join| format!("ratchet_live join: {join}"))?
-    }
-
-    /// Runs `bucket_cell::upgrade::sweep_bucket` live on `manager` against this cluster's bucket
-    /// while daemons actively serve cells (board 19258).
-    pub async fn sweep_storage_live(
-        &self,
-        dry_run: bool,
-        shrink: bool,
-        settle_wait: Duration,
-    ) -> Result<bucket_cell::upgrade::Report, String> {
-        let b = self.bucket.clone();
-        let state = self.state.clone();
-        self.manager_handle()
-            .spawn(async move {
-                let to = formats::Gates::current();
-                if !dry_run {
-                    if let Ok(Some(from)) = bucket_cell::gates::get(&*b).await
-                        && from.storage < to.storage
-                    {
-                        state.ratchets.lock().unwrap().push(Ratcheted { from, to, landed: false });
-                    }
-                }
-                let mk = extent_keys::kms::master::MasterKeys::parse(
-                    &master_key(),
-                    extent_keys::kms::master::MASTER_KEY_VAR,
-                )
-                .map_err(|e| format!("master keys: {e}"))?;
-                let kms = bucket_cell::keys::CachingKms::new(Arc::new(
-                    bucket_cell::bucket_kms::BucketKms::new(b.clone(), mk),
-                ));
-                let options =
-                    bucket_cell::upgrade::Options { dry_run, concurrency: 4, settle_wait, shrink };
-                let report =
-                    bucket_cell::upgrade::sweep_bucket(&*b, (!dry_run).then_some(&kms), options)
-                        .await
-                        .map_err(|e| format!("sweep_bucket: {e}"))?;
-                if !dry_run {
-                    for r in state.ratchets.lock().unwrap().iter_mut() {
-                        if r.to == to {
-                            r.landed = true;
-                        }
-                    }
-                }
-                Ok(report)
-            })
-            .await
-            .map_err(|join| format!("sweep_storage_live join: {join}"))?
+    /// Ratchets the cluster's bucket to `storage` as an operator does, its hosts serving, on
+    /// `manager`, whose address reaches a GCS bucket.
+    pub async fn ratchet_live(&self, storage: u32) -> Result<(), String> {
+        let bucket = self.bucket.clone();
+        let ratcheting = self.manager_handle().spawn(async move {
+            let ratcheted = bucket_cell::gates::ratchet(&*bucket, storage).await;
+            let ratcheted = ratcheted.map_err(|err| format!("ratcheting to {storage}: {err}"))?;
+            assert_eq!(ratcheted.to, storage);
+            Ok(())
+        });
+        ratcheting.await.map_err(|join| format!("ratcheting to {storage}: {join}"))?
     }
 
     /// Heals all bucket, network, and disk faults and restarts every stopped host.
@@ -763,7 +681,6 @@ async fn boot_cluster_host(
     state.register(host, daemon.clone());
     daemon.use_bucket(bucket.clone());
 
-    let ratchets_before = state.landed_ratchet_count();
     // Box `boot_embedded` so its large unoptimized/instrumented future stays off the stack when
     // `node_local::start` restarts a host from inside a simulation step (board 19530).
     if let Err(err) = Box::pin(daemon.boot_embedded(cfg)).await {
@@ -772,49 +689,14 @@ async fn boot_cluster_host(
         std::future::pending::<()>().await;
     }
 
-    // Verify boot gates invariant when bucket isn't black-holed and defer_warm is off.
-    if !config.defer_warm && config.initial_bucket_faults == BucketFaultLevel::Healthy {
-        let gates = daemon.host().bucket_host().ratchet().snapshot();
-        if let Some(home) = daemon.home_bucket()
-            && let Ok(written) = bucket_cell::gates::get(&*home).await
-        {
-            let raced = state.ratchets_since(ratchets_before);
-            check_booted_gates(ip, gates, Ok(written), &raced);
-        }
+    // Asked only of a bucket that answers: not a black-holed one, nor one still warming up.
+    if !config.defer_warm
+        && config.initial_bucket_faults == BucketFaultLevel::Healthy
+        && let Some(home) = daemon.home_bucket()
+    {
+        check_booted_storage(ip, &home).await;
     }
     std::future::pending::<()>().await;
-}
-
-/// Validates that a booted daemon observed gates consistent with its bucket's `formats` and any
-/// concurrent live ratchets (boards 16149, 17383, 17461).
-fn check_booted_gates(
-    ip: IpAddr,
-    gates: formats::Gates,
-    written: Result<Option<formats::Gates>, bucket_cell::Error>,
-    raced: &[Ratcheted],
-) {
-    let Some(first) = raced.first() else {
-        assert!(
-            matches!(written, Ok(Some(written)) if written.merge_monotonic(gates) == written),
-            "host at {ip} booted on gates {gates:?}, its bucket's gates being {written:?}"
-        );
-        return;
-    };
-    let held: Vec<formats::Gates> =
-        std::iter::once(first.from).chain(raced.iter().map(|r| r.to)).collect();
-    let ok = match &written {
-        Ok(Some(written)) => {
-            held.contains(&gates)
-                && held.contains(written)
-                && gates.storage <= written.storage
-                && gates.removed_fxfs <= written.removed_fxfs
-        }
-        _ => false,
-    };
-    assert!(
-        ok,
-        "host at {ip} booted on gates {gates:?}, bucket gates {written:?}, raced {raced:?}"
-    );
 }
 
 /// Creates a seeded bucket whose request gate dispatches waiting requests deterministically and
@@ -868,7 +750,7 @@ pub fn seeded_bucket(
 }
 
 // ================================================================================================
-// Compatibility helpers for standalone scenario suites (cold_base, gates, post_copy, read_only,
+// Helpers for standalone scenario suites (cold_base, gates, post_copy, read_only,
 // reopen, sqlite, staging, wal) so `madsim/world.rs` can be deleted cleanly.
 // ================================================================================================
 
@@ -981,21 +863,6 @@ fn scenario_daemons() -> &'static Mutex<HashMap<NodeKey, Arc<Daemon>>> {
 fn scenario_fenced() -> &'static Mutex<Vec<NodeKey>> {
     static FENCED: OnceLock<Mutex<Vec<NodeKey>>> = OnceLock::new();
     FENCED.get_or_init(Default::default)
-}
-
-fn scenario_ratchets() -> &'static Mutex<Vec<(Weak<ObjectBucket>, Ratcheted)>> {
-    static RATCHETS: OnceLock<Mutex<Vec<(Weak<ObjectBucket>, Ratcheted)>>> = OnceLock::new();
-    RATCHETS.get_or_init(Default::default)
-}
-
-fn scenario_ratchets_of(bucket: &Arc<ObjectBucket>) -> Vec<Ratcheted> {
-    scenario_ratchets()
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(of, _)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(bucket)))
-        .map(|&(_, r)| r)
-        .collect()
 }
 
 pub fn current_daemon() -> Option<Arc<Daemon>> {
@@ -1156,49 +1023,17 @@ pub async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     let daemon = Daemon::new();
     let key = (std::thread::current().id(), madsim::plugin::node());
     scenario_daemons().lock().unwrap().insert(key, daemon.clone());
-    let observed = shared.clone();
     if let Some(bucket) = shared {
         daemon.use_bucket(bucket);
     }
-    let ratchets_before = observed
-        .as_ref()
-        .map_or(0, |b| scenario_ratchets_of(b).iter().take_while(|r| r.landed).count());
     if let Err(err) = daemon.boot_embedded(cfg).await {
         log::error!("madsim: {BOOT_FAILED}: {err:#}");
         node_local::exit_and_restart();
         std::future::pending::<()>().await;
     }
-    let gates = daemon.host().bucket_host().ratchet().snapshot();
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
-    let written = bucket_cell::gates::get(&*home).await;
-    let raced = observed
-        .as_ref()
-        .map_or_else(Vec::new, |b| scenario_ratchets_of(b).split_off(ratchets_before));
-    check_booted_gates(ip, gates, written, &raced);
+    check_booted_storage(ip, &home).await;
     std::future::pending::<()>().await;
-}
-
-pub async fn ratchet_live(bucket: &Arc<ObjectBucket>, storage: u32) -> formats::Gates {
-    let from = bucket_cell::gates::get(&**bucket)
-        .await
-        .unwrap()
-        .expect("a live ratchet's bucket has its `formats`");
-    let (to, changed) = from.ratchet(Some(storage), None).unwrap();
-    assert!(changed, "ratcheting {from:?} to storage {storage} changes nothing");
-    {
-        let mut ratchets = scenario_ratchets().lock().unwrap();
-        ratchets.retain(|(of, _)| of.strong_count() > 0);
-        ratchets.push((Arc::downgrade(bucket), Ratcheted { from, to, landed: false }));
-    }
-    let gates = bucket_cell::gates::ratchet(&**bucket, Some(storage), None).await.unwrap().to;
-    assert_eq!(gates, to, "a live ratchet raced another of {from:?}");
-    for (of, r) in scenario_ratchets().lock().unwrap().iter_mut() {
-        if std::ptr::eq(of.as_ptr(), Arc::as_ptr(bucket)) {
-            r.landed = true;
-        }
-    }
-    bucket_cell::Bucket::ratchet(&**bucket).advance(gates).unwrap();
-    gates
 }
 
 pub fn hosts_keeping(

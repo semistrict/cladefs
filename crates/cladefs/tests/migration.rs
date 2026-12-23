@@ -14,8 +14,9 @@ mod common;
 use common::process::SpawnedDaemon;
 
 use cladefs::cladefsd::control::proto::{
-    AbortEphemeralMigrationRequest, ForkCellRequest, HandOverEphemeralCellRequest,
-    MakeVersionRequest, MigrateEphemeralCellRequest, StatCellRequest, SyncCellRequest,
+    AbortEphemeralMigrationRequest, DecommissionHostRequest, EphemeralHost, ForkCellRequest,
+    HandOverEphemeralCellRequest, ListEphemeralHostsRequest, MakeVersionRequest,
+    MigrateEphemeralCellRequest, StatCellRequest, SyncCellRequest,
 };
 use cladefs::testing::Control;
 use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
@@ -143,6 +144,17 @@ impl Daemon {
         self.control.call(async |client| client.abort_ephemeral_migration(request).await).map(drop)
     }
 
+    fn decommission(&self, incarnation: u64, none_ok: bool) -> Result<(), cladefs::Error> {
+        let request = DecommissionHostRequest { incarnation, none_ok };
+        self.control.call(async |client| client.decommission_host(request).await).map(drop)
+    }
+
+    fn ephemeral_hosts(&self) -> Vec<EphemeralHost> {
+        let request = ListEphemeralHostsRequest {};
+        let listed = self.control.call(async |client| client.list_ephemeral_hosts(request).await);
+        listed.unwrap().hosts
+    }
+
     /// Reads the host's persisted ephemeral incarnation (`cladefs ephemeral host 2`).
     fn incarnation(&self) -> u64 {
         let raw = std::fs::read_to_string(self.ephemeral.join("incarnation")).unwrap();
@@ -196,25 +208,6 @@ fn read_head(bucket: &Path, cell: CellId) -> bucket_cell::layout::Record {
 /// Whether the permanent clone reference `<parent>refs/<at>/<child>` exists in `bucket`.
 fn clone_ref_exists(bucket: &Path, origin: bucket_cell::layout::Origin, child: CellId) -> bool {
     bucket.join(bucket_cell::layout::reference(origin.parent, origin.at, child)).exists()
-}
-
-/// Legacy v10 `ephemeral.*` per-host reference objects in `bucket` (storage v11 writes none).
-fn legacy_ephemeral_refs(bucket: &Path) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut dirs = vec![bucket.to_owned()];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if let Some(rest) = name.strip_prefix("ephemeral.") {
-                found.push(rest.split('.').next().unwrap().to_owned());
-            }
-        }
-    }
-    found.sort();
-    found
 }
 
 #[test]
@@ -317,10 +310,6 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     assert_eq!(head.deks, initial_head.deks, "DEKs preserved across hand-over");
     assert_eq!(head.inherited, initial_head.inherited, "inherited DEKs preserved across hand-over");
     assert!(clone_ref_exists(&bucket, origin, child), "permanent clone reference stays in place");
-    assert!(
-        legacy_ephemeral_refs(&bucket).is_empty(),
-        "storage v11 writes no legacy ephemeral.* reference objects"
-    );
 
     let client = CellClient::connect_cell(&target.vms, child).unwrap();
     assert_eq!(client.cell(), child.id);
@@ -472,10 +461,6 @@ impl Forked {
             clone_ref_exists(&self.bucket(), origin, self.child),
             "permanent clone reference stays in place"
         );
-        assert!(
-            legacy_ephemeral_refs(&self.bucket()).is_empty(),
-            "storage v11 writes no legacy ephemeral.* reference objects"
-        );
         let client = CellClient::connect_cell(&self.source.vms, self.child).unwrap();
         assert!(read(&client, self.inherited) == data(1), "the parent's extent read otherwise");
         for sequence in [1, extents / 2, extents] {
@@ -505,7 +490,6 @@ fn hand_overs_refused_leave_the_source_serving() {
     assert_eq!(prepared.ephemeral_owner, Some(source_inc), "pre-copy leaves source as owner");
     assert!(prepared.transfer.is_none(), "pre-copy does not reserve Transfer yet");
     assert!(clone_ref_exists(&forked.bucket(), origin, forked.child));
-    assert!(legacy_ephemeral_refs(&forked.bucket()).is_empty());
 
     forked.target.kill();
     let unanswered = forked.source.hand_over(forked.child).unwrap_err();
@@ -535,4 +519,37 @@ fn hand_overs_refused_leave_the_source_serving() {
     let aborted = forked.source.abort_migration(forked.child).unwrap_err();
     assert_eq!(aborted.errno(), Some(cladefs::Errno::EAGAIN));
     forked.assert_served_again(4);
+}
+
+/// Board 8521: an operator finds a lost host's incarnation by the cells whose heads name it, and
+/// decommissions that one alone: a mistyped one, which no cell's head names, is refused before its
+/// tombstone, which is for good, is written, unless said to be a host that kept none.
+#[test]
+fn a_lost_host_is_decommissioned_by_its_own_incarnation() {
+    let mut forked = forked(1);
+    let lost = forked.source.incarnation();
+    let host =
+        |incarnation, cells, decommissioned| EphemeralHost { incarnation, cells, decommissioned };
+    forked.source.kill();
+    let operator = &forked.target;
+    assert_eq!(operator.ephemeral_hosts(), [host(lost, 1, false)]);
+
+    let mistyped = lost ^ 2;
+    let refused = operator.decommission(mistyped, false).unwrap_err();
+    assert_eq!(refused.errno(), Some(cladefs::Errno::ENOENT), "{refused}");
+    assert_eq!(operator.ephemeral_hosts(), [host(lost, 1, false)], "a tombstone was written");
+    // Its own, and one no host makes, are refused whatever is said of them.
+    for wrong in [operator.incarnation(), lost ^ 1] {
+        let refused = operator.decommission(wrong, true).unwrap_err();
+        assert_eq!(refused.errno(), Some(cladefs::Errno::EINVAL), "{refused}");
+    }
+
+    operator.decommission(lost, false).unwrap();
+    assert_eq!(operator.ephemeral_hosts(), [host(lost, 1, true)]);
+    // Asked again, as a call cut off is, and of a host that kept no cell.
+    operator.decommission(lost, false).unwrap();
+    operator.decommission(mistyped, true).unwrap();
+    let mut both = [host(lost, 1, true), host(mistyped, 0, true)];
+    both.sort_by_key(|host| host.incarnation);
+    assert_eq!(operator.ephemeral_hosts(), both);
 }

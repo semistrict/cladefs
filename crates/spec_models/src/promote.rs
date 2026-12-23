@@ -2,14 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Storage v11 / bucket layout 43 Stateright model for ephemeral-to-bucket promotion.
+//! Stateright model for ephemeral-to-bucket promotion.
 //!
-//! Under storage v11 every ephemeral cell has a `<child>head` record (`ephemeral_owner = Some(inc)`)
-//! and ONE permanent `<parent>refs/<at>/<child>` written at fork. Promotion is a single CAS moving
+//! Every ephemeral cell has a `<child>head` record (`ephemeral_owner = Some(inc)`) and one
+//! permanent `<parent>refs/<at>/<child>` written at fork. Promotion is a single CAS moving
 //! `ephemeral_owner -> promoting` (refusing pending transfers), followed by `PROMOTING_MARKER`,
 //! upload + head swap (`promoting -> None, end > 0`), and local directory flip. Live handover of a
 //! staged-promoting cell uses `layout::Transfer` CAS, and `collector::abandon` checks `<child>head`
-//! alone (no `<parent>/refs/<at>/` listing).
+//! alone.
 
 use stateright::{Model, Property};
 

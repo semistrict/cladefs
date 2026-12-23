@@ -24,9 +24,7 @@ token = 1
 drain_secs = 60
 # Graceful drain mode on SIGTERM/SIGINT/SIGHUP:
 #   "bucket" (default) — wait for all open cells to finish uploading to object storage
-#   "wal"              — sync accepted commits to durable volumes, stop Fsync::Wal cells'
-#                        uploaders without waiting on object storage, preserve Record::wal,
-#                        release volume.lock, and exit fast; Fsync::Ordered cells still upload first
+#                        and Peer WAL sessions to hand off cleanly
 # drain_mode = "bucket"
 # Optional pager Tokio worker thread count (1..=32; default scales with CPU count).
 # pager_threads = 6
@@ -40,9 +38,10 @@ upload_memory = "512MiB"
 # zstd_level = 1
 # Optional bucket Tokio worker thread count (1..=64; default scales with CPU count).
 # threads = 8
-# Storage-version ratchet: "manual" (default; advance with `cladefsctl ratchet`) or "latest"
-# (ratchet the home bucket to this build's latest at every boot; hosts on older builds then refuse
-# it, so rollback must stay on a build that reads the new version).
+# Storage-version ratchet, who raises the home bucket to the version a new build writes: "manual"
+# (default; `cladefsctl ratchet` alone, once every host runs the new build; until then any host can
+# go back to the build before) or "latest" (each boot does, and hosts on older builds then can't
+# read what is written, so upgrade all of a bucket's hosts at once).
 # ratchet = "manual"
 # Delete each cell writer's own dead data objects (segments, own extents, checkpoints, superseded
 # states) inline during checkpoint rounds and clear predecessor leftovers after a take (default

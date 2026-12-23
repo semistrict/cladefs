@@ -120,12 +120,12 @@
 use base32_id::Short;
 use bucket_cell::bucket::{Bucket, Meta};
 use bucket_cell::collector::{Collector, DryRun, Report};
-use bucket_cell::gc_metrics::{self, Shared, SweepReport};
+use bucket_cell::gates;
+use bucket_cell::gc_metrics::{self, BucketGates, Shared, SweepReport};
 use bucket_cell::layout;
 use bucket_cell::layout::CellId;
 use bucket_cell::layout::Head;
 #[allow(unused_imports)]
-use bucket_cell::layout::Keys as _;
 use bucket_cell::object_bucket::{ObjectBucket, Request, probe};
 use bucket_cell::passed::{self, Sum, Usage};
 use bucket_cell::sweep::{self, Limits, Outcome, Ran, Requests, Stop, Stopped, Sweep, Swept};
@@ -390,11 +390,24 @@ async fn say_cells(
             continue;
         }
         let found = bucket_cell::head::live_record(bucket, cell).await;
-        if let Some(record) = found.map_err(|err| format!("cell {cell}: {err}"))? {
+        if let Some(record) = read_of(cell, found)?.flatten() {
             write!(out, "{}", listed(cell, &record)).map_err(|err| err.to_string())?;
         }
     }
     Ok(())
+}
+
+/// What was `read` of `cell`: none, said on standard error, of one of a format this build doesn't
+/// read, which a command over every cell goes past.
+fn read_of<T>(cell: CellId, read: Result<T, bucket_cell::Error>) -> Result<Option<T>, String> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(err @ bucket_cell::Error::Format { .. }) => {
+            eprintln!("cladefs-gc: skipping it: {err}");
+            Ok(None)
+        }
+        Err(err) => Err(format!("cell {cell}: {err}")),
+    }
 }
 
 /// How many cells' leases `--usage` reads at once.
@@ -483,7 +496,7 @@ async fn say_usage(
             .map(|cell| async move {
                 let cell = cell.map_err(|err| err.to_string())?;
                 let read = passed::read(bucket, cell).await;
-                read.map(|lease| (cell, lease)).map_err(|err| format!("cell {cell}: {err}"))
+                read_of(cell, read).map(|lease| (cell, lease.flatten()))
             })
             .buffered(USAGES_AT_ONCE);
         let mut reads = std::pin::pin!(reads);
@@ -544,10 +557,9 @@ async fn collect(
     };
     let mut sweeps = 0;
     loop {
-        // Reload the bucket's storage format ratchet before every sweep so live ratchets take
-        // effect and buckets below the write floor or with unreadable `storage_versions` are
-        // refused hard (board 15127, board 18791).
-        load_gc_gates_writer(&**bucket).await?;
+        // Read anew before every sweep, so that one follows a ratchet, and none writes to a bucket at
+        // a version this build doesn't (board 15127, board 18791).
+        load_for_writer(&**bucket).await?;
         let shredded = shredded_tenants(&**bucket).await?;
         let collect_aggregates = run.metrics.is_some() || run.report.is_some();
         let shared_report = collect_aggregates.then(|| Arc::new(Shared::<SweepReport>::default()));
@@ -578,17 +590,7 @@ async fn collect(
             eprintln!("cladefs-gc: the sweep stopped: {stopped}");
         }
         let mut aggregate = shared_report.map(|shared| shared.take()).unwrap_or_default();
-        if collect_aggregates {
-            match bucket_cell::gates::get(&**bucket).await {
-                Ok(Some(gates)) => {
-                    aggregate.formats.bucket_gates = Some(gates.into());
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    log::warn!("cladefs-gc: reading bucket format gates for report: {err}");
-                }
-            }
-        }
+        aggregate.formats.bucket_gates = Some(BucketGates { storage: bucket.ratchet().storage() });
         if let Some(file) = &run.metrics {
             let written =
                 metrics(sweeps, &swept, &passes, &aggregate, peak_resident(), SystemTime::now());
@@ -777,24 +779,10 @@ async fn delete_tenant(bucket: &ObjectBucket, tenant: u64) -> Result<(), String>
     Ok(())
 }
 
-/// Loads and validates `own`'s format ratchet and `storage_versions` for a read-only command
-/// (`--dry-run`, `--explain`, `--cells`, `--usage`): allows readable buckets below the write floor
-/// while refusing pre-ratchet buckets, unreadable `storage_versions`, or out-of-range gates hard.
-async fn load_gc_gates_readonly(own: &impl Bucket) -> Result<(), String> {
-    bucket_cell::gates::load_for_host(own, own.ratchet())
-        .await
-        .map_err(|err| format!("loading bucket format gates: {err}"))?;
-    Ok(())
-}
-
-/// Loads and validates `own`'s format ratchet and `storage_versions` for a writing command (sweep,
-/// `--delete-cell`, `--delete-tenant`, `--rotate-master-key`): refuses buckets below this build's
-/// write floor (including pre-ratchet buckets) or holding unreadable `storage_versions` hard.
-async fn load_gc_gates_writer(own: &impl Bucket) -> Result<(), String> {
-    bucket_cell::gates::load_for_writer(own, own.ratchet())
-        .await
-        .map_err(|err| format!("loading bucket format gates: {err}"))?;
-    Ok(())
+/// Reads the storage version `own` is at, for what writes to it ([`gates::load_for_writer`]).
+async fn load_for_writer(own: &impl Bucket) -> Result<(), String> {
+    let loaded = gates::load_for_writer(own).await;
+    loaded.map(drop).map_err(|err| format!("the bucket's metadata: {err}"))
 }
 
 async fn delete_cell(bucket: &impl Bucket, cell: layout::CellId) -> Result<(), String> {
@@ -834,7 +822,7 @@ async fn dry_run_cells(
     while let Some(cell) = cells.next().await {
         let cell = cell?;
         let found = collector.dry_run_cell(bucket, cell).await;
-        let found = found.map_err(|err| format!("cell {cell}: {err}"))?;
+        let Some(found) = read_of(cell, found)? else { continue };
         write!(out, "{}", dry_lines(&found)).map_err(|err| err.to_string())?;
         sum.add(&found);
     }
@@ -846,7 +834,6 @@ async fn dry_run_cells(
 /// even retries of a transiently unavailable authority. Publish nothing until all reads succeed.
 async fn explain(bucket: &ObjectBucket, cell: CellId, version: Option<u64>) -> Result<(), String> {
     let read = async {
-        load_gc_gates_readonly(bucket).await?;
         let shredded = shredded_tenants(bucket).await?;
         let collector = Collector::new().shredded(shredded.clone());
         let report = collector.explain_cell(bucket, cell, version).await.map_err(|err| {
@@ -903,7 +890,7 @@ fn passed_line(passed: &Ran) -> Option<String> {
         Outcome::Collected(report) => {
             Some(format!("cladefs-gc: cell {cell}: {}, {tail}", did(report)))
         }
-        Outcome::Left(_) => None,
+        Outcome::Left(_) | Outcome::Unread(_) => None,
         Outcome::Failed(err) => Some(format!("cladefs-gc: collecting cell {cell}: {err}, {tail}")),
     }
 }
@@ -923,12 +910,23 @@ fn did(report: &Report) -> String {
 /// took, and its slowest passes.
 fn swept_lines(swept: &Swept) -> (String, String) {
     let Swept {
-        visited, held, swept: since, reread, failed, report, requests, slowest, took, ..
+        visited,
+        held,
+        swept: since,
+        reread,
+        unread,
+        failed,
+        report,
+        requests,
+        slowest,
+        took,
+        ..
     } = swept;
     let did = did(report);
     let did = format!(
         "cladefs-gc: {did}, over {visited} cells ({} unchanged, {} mid-take), {held} held by other \
-         passes, {since} swept by them since, {reread} changing as read, {failed} failed; \
+         passes, {since} swept by them since, {reread} changing as read, {unread} of formats \
+         this build doesn't read, {failed} failed; \
          requests: {}",
         report.skipped,
         report.taking,
@@ -955,7 +953,7 @@ struct Histogram {
 
 impl Histogram {
     fn observe(&mut self, passed: &Ran) {
-        if matches!(passed.outcome, Outcome::Left(_)) {
+        if matches!(passed.outcome, Outcome::Left(_) | Outcome::Unread(_)) {
             return;
         }
         let took = passed.took.as_secs_f64();
@@ -976,7 +974,8 @@ impl Histogram {
 ///   and how long it took.
 /// - `cladefs_gc_sweep_cells{outcome}`: its cells, by what came of each: `passed` (in full),
 ///   `skipped` (unchanged since its last pass, TASK-395.6), `failed`, `held` (left to a pass
-///   holding it), `swept` (left to a pass that went over it since).
+///   holding it), `swept` (left to a pass that went over it since), `unread` (left whole, of a format this
+///   build doesn't read).
 /// - `cladefs_gc_sweep_stopped{reason}`: 1 for why it stopped before it went over every cell, if
 ///   it did, 0 for each other reason (`bucket_cell::sweep::Stopped::NAMES`): `unlisted` (the
 ///   bucket refused its listing of the cells), `unidentified` (its own identity unread),
@@ -1037,6 +1036,7 @@ fn metrics(
         ("swept", swept.swept),
         ("taking", swept.report.taking),
         ("reread", swept.reread),
+        ("unread", swept.unread),
     ];
     let labelled = |label: &str, samples: &[(&str, String)]| -> Vec<(String, String)> {
         (samples.iter())
@@ -1399,7 +1399,10 @@ fn main() -> Result<(), String> {
     building.max_blocking_threads(workers.clamp(4, 16));
     let runtime = building.build().map_err(|err| format!("a runtime: {err}"))?;
     runtime.block_on(async {
-        load_gc_gates_readonly(&*bucket).await?;
+        // Refuses what isn't a bucket of cladefs's, and warns of what of it no pass reads.
+        gates::load(&*bucket)
+            .await
+            .map_err(|err| format!("reading the bucket's metadata: {err}"))?;
         if let Command::Explain { cell, version } = &command {
             return explain(&bucket, *cell, *version)
                 .await
@@ -1409,9 +1412,8 @@ fn main() -> Result<(), String> {
         if let Command::DeleteCell { cell, missing: false } = command {
             refuse_missing(&*bucket, cell).await?;
         }
-        // Enforce the write floor before writing leases, deletions, or updated registries (doc-28,
-        // board 18791). Read-only commands (`--dry-run`, `--cells`, `--usage`, `--explain`) write
-        // nothing and keep working on readable buckets below the write floor (board 8367).
+        // Read-only commands (`--dry-run`, `--cells`, `--usage`, `--explain`) write nothing, the
+        // probe's object neither (board 8367).
         let is_read_only = matches!(
             command,
             Command::Collect { mode: Mode::DryRun, .. }
@@ -1419,7 +1421,9 @@ fn main() -> Result<(), String> {
                 | Command::Usage { .. }
         );
         if !is_read_only {
-            load_gc_gates_writer(&*bucket).await?;
+            gates::ensure_formatted(&*bucket)
+                .await
+                .map_err(|err| format!("the bucket's metadata: {err}"))?;
             probe(&*bucket, rand::random()).await?;
         }
         match command {

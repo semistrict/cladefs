@@ -9,8 +9,8 @@
 //! CLI client defaults, and garbage collection. Unknown fields are rejected at load time
 //! (`#[serde(deny_unknown_fields)]`) so typos fail hard on boot rather than being ignored.
 //!
-//! Bucket-level invariants (bucket identity, KMS URI or `master_key_id` pin, and `formats`
-//! storage-version upgrade ratchets) live in the bucket at format time. Environment variables are
+//! Bucket-level invariants (bucket identity, KMS URI or `master_key_id` pin, and `metadata.json`'s
+//! storage version) live in the bucket at format time. Environment variables are
 //! reserved for external ecosystem conventions (`AWS_*`, `GOOGLE_*`, `AZURE_*`, `OTEL_*`,
 //! `SSL_CERT_FILE`), secret material (`CLADEFS_MASTER_KEY*`, `CLADEFS_KMS_*_TOKEN*`), bootstrap
 //! (`CLADEFS_CONFIG`, `CLADEFSD_TOKEN`), and test/fault-injection hooks.
@@ -206,8 +206,7 @@ pub struct DaemonConfig {
     /// Maximum seconds to wait for clean drain on SIGTERM/SIGINT/SIGHUP (default 60).
     #[serde(default)]
     pub drain_secs: Option<u64>,
-    /// Graceful drain mode on SIGTERM/SIGINT/SIGHUP (`"bucket"` default, or `"wal"` for fast
-    /// WAL-preserving shutdown on reattachable EBS/PVC volumes; board 17273).
+    /// Graceful drain mode on SIGTERM/SIGINT/SIGHUP (`"bucket"`).
     #[serde(default)]
     pub drain_mode: DrainMode,
     /// Polling interval in milliseconds for global control-plane bucket events.
@@ -243,9 +242,8 @@ pub struct BucketConfig {
     /// finishes before any conditional write). Default `false`.
     #[serde(default)]
     pub defer_warm: bool,
-    /// How this host's boot treats the storage-version ratchet (`formats`, doc-28) of its home
-    /// bucket and the buckets its registry records (board 17383): left to `cladefsctl ratchet`
-    /// (`"manual"`, the default), or advanced to this build's latest (`"latest"`).
+    /// Who raises the home bucket to a storage version this build brings (doc-28): the operator,
+    /// with `cladefsctl ratchet` (`"manual"`, the default), or this host as it boots (`"latest"`).
     #[serde(default)]
     pub ratchet: RatchetPolicy,
     /// Delete each cell writer's own dead `CellData` objects (segments, own extents, checkpoints,
@@ -271,21 +269,19 @@ impl Default for BucketConfig {
     }
 }
 
-/// `[bucket].ratchet`: who advances the bucket's storage-version ratchet (board 17383, board 18791).
+/// `[bucket].ratchet`: who raises the home bucket's storage version (doc-28, board 17383).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RatchetPolicy {
-    /// The operator, with `cladefsctl ratchet`, once every host and collector runs a build that
-    /// reads the new version: until then a newer build writes `CURRENT_STORAGE - 1` (the write
-    /// floor) when gated there, keeping one-step rollbacks safe, and refuses to boot on a bucket
-    /// ratcheted lower.
+    /// The operator, with `cladefsctl ratchet`, once every host and collector of the bucket runs a
+    /// build that reads the new version. Until then this build writes the version the bucket is at,
+    /// so that a host can go back to the build before; it refuses to boot on a bucket at one it no
+    /// longer writes.
     #[default]
     Manual,
-    /// The daemon, at its boot, before checking the write floor or writing anything: its bucket
-    /// ratcheted to this build's `CURRENT_STORAGE`, raising buckets below the write floor instead
-    /// of refusing them so that it always writes the newest formats it has. A host on an older
-    /// build then fails hard on the bucket, and rolling back means a build that reads the new
-    /// version.
+    /// This host, as it boots and before it writes anything else: to the newest version its build
+    /// writes. A host of an older build then reads nothing written at the new version, so a bucket
+    /// more than one host shares is upgraded this way only with all of them at once.
     Latest,
 }
 
@@ -561,32 +557,12 @@ pub struct UnkernelRuntimeConfig {
     /// fused into it, compiled by `wasm2c`.
     #[serde(default)]
     pub kernel: Option<PathBuf>,
-    /// Legacy/ignored: the guest's initrd, which a fused guest has none of (its program is linked
-    /// into the kernel); accepted so that older configs still load.
-    #[serde(default, skip_serializing)]
-    pub initrd: Option<PathBuf>,
     /// Guest RAM per export VM in MiB (default 512).
     #[serde(default)]
     pub memory_mib: Option<u32>,
     /// The guest's CPUs per export VM, each a thread of its helper (1..=32, default 2).
     #[serde(default)]
     pub cpus: Option<u32>,
-    /// Legacy/ignored: accepted for backwards-compatible TOML deserialization of pre-in-process
-    /// export configs (board 16258).
-    #[serde(default, skip_serializing)]
-    pub node_bin: Option<PathBuf>,
-    /// Legacy/ignored: accepted for backwards-compatible TOML deserialization of pre-in-process
-    /// export configs (board 16258).
-    #[serde(default, skip_serializing)]
-    pub unkernel_dir: Option<PathBuf>,
-    /// Legacy/ignored: accepted for backwards-compatible TOML deserialization of pre-in-process
-    /// export configs (board 16258).
-    #[serde(default, skip_serializing)]
-    pub worker_script: Option<PathBuf>,
-    /// Legacy/ignored: accepted for backwards-compatible TOML deserialization of pre-in-process
-    /// export configs (board 16258).
-    #[serde(default, skip_serializing)]
-    pub addon_path: Option<PathBuf>,
 }
 
 /// `[serve_9p]` section: remote 9P2000.L cell exports (`Serve9p`, board 16073).
@@ -603,10 +579,6 @@ pub struct Serve9pConfig {
     /// `server.key`/`peer.key`). When unset, listeners accept plain TCP on `listen`.
     #[serde(default)]
     pub tls_dir: Option<PathBuf>,
-    /// Legacy/ignored: the `cladefs-9pd` guest binary, now `cladefs-guest 9pd`, fused into
-    /// `runtime.kernel`; accepted so that older configs still load.
-    #[serde(default, skip_serializing)]
-    pub guest_9pd_bin: Option<PathBuf>,
     /// Maximum concurrent TCP client connections per export (default 64).
     #[serde(default)]
     pub max_connections: Option<u32>,
@@ -730,10 +702,6 @@ pub struct ServeNfsConfig {
     /// `server.key`/`peer.key`). When unset, listeners accept plain TCP on `listen`.
     #[serde(default)]
     pub tls_dir: Option<PathBuf>,
-    /// Legacy/ignored: the `cladefs-nfsd` guest binary, now `cladefs-guest nfsd`, fused into
-    /// `runtime.kernel`; accepted so that older configs still load.
-    #[serde(default, skip_serializing)]
-    pub guest_nfsd_bin: Option<PathBuf>,
     /// Number of in-guest `knfsd` worker threads per export (1..=64, default 4).
     #[serde(default)]
     pub threads: Option<u16>,
@@ -1001,7 +969,7 @@ impl Config {
     }
 
     /// Validates cross-field invariants (distinct disk IDs and paths, positive caps, non-zero
-    /// placement token when specified, valid log format, valid fast WAL and GC settings, etc.).
+    /// placement token when specified, valid log format, valid GC settings, etc.).
     pub fn validate(&self) -> Result<(), String> {
         if let Some(0) = self.daemon.token {
             return Err("daemon.token must be non-zero".to_owned());
@@ -1193,8 +1161,8 @@ mod tests {
         let bad_zone = Config::from_toml_str("[peers]\nzone = \"bad zone!\"\n").unwrap_err();
         assert!(bad_zone.contains("peer zone"), "{bad_zone}");
 
-        // Removed EBS WalVolume and [wal] fields fail early at parse time.
-        for legacy in [
+        // Removed keys fail early at parse time as unknown fields.
+        for unknown in [
             "[wal]\ndir = \"/mnt/pvc\"\n",
             "[wal]\nloss_key_file = \"/etc/cladefs/wal-loss.key\"\n",
             "[wal]\ndetach_idle_secs = 5\n",
@@ -1204,12 +1172,28 @@ mod tests {
             "[[disks]]\npath = \"/mnt/nvme0\"\nwal_dir = \"/mnt/nvme0/wal\"\n",
             "[daemon]\ndrain_mode = \"wal\"\n",
             "[cas]\nenabled = true\n",
+            "[bucket]\nratchet = \"newest\"\n",
+            "[serve_9p]\ninitrd = \"/boot/initrd\"\n",
+            "[serve_9p]\nnode_bin = \"/usr/bin/node\"\n",
+            "[serve_9p]\nunkernel_dir = \"/opt/unkernel\"\n",
+            "[serve_9p]\nworker_script = \"/opt/worker.js\"\n",
+            "[serve_9p]\naddon_path = \"/opt/addon.node\"\n",
+            "[serve_9p]\nguest_9pd_bin = \"/usr/bin/cladefs-9pd\"\n",
+            "[serve_nfs]\nguest_nfsd_bin = \"/usr/bin/cladefs-nfsd\"\n",
         ] {
             assert!(
-                Config::from_toml_str(legacy).is_err(),
-                "expected parse refusal for {legacy:?}"
+                Config::from_toml_str(unknown).is_err(),
+                "expected parse refusal for {unknown:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_boot_ratchets_only_if_told_to() {
+        let policy = |text| Config::from_toml_str(text).unwrap().bucket.ratchet;
+        assert_eq!(policy("[bucket]\nurl = \"memory:///test\"\n"), RatchetPolicy::Manual);
+        assert_eq!(policy("[bucket]\nratchet = \"latest\"\n"), RatchetPolicy::Latest);
+        assert_eq!(policy("[bucket]\nratchet = \"manual\"\n"), RatchetPolicy::Manual);
     }
 
     #[test]

@@ -274,11 +274,6 @@ pub enum Op {
         one_cell: bool,
         kill_midway: bool,
     },
-    RatchetBucket,
-    SweepStorage {
-        dry_run: bool,
-        shrink: bool,
-    },
     CheckReopenEquivalence {
         host: u8,
     },
@@ -320,11 +315,13 @@ pub enum Op {
     AdvanceTime {
         millis: u16,
     },
+    /// An operator's `cladefsctl ratchet` to this build's storage version, hosts serving.
+    RatchetBucket,
 }
 
 impl Op {
     /// Total number of distinct `Op` variants (used for opcode decoding & coverage tracking).
-    pub const VARIANT_COUNT: usize = 53;
+    pub const VARIANT_COUNT: usize = 52;
 
     /// Stable discriminant tag (`0..VARIANT_COUNT`) for `StateTrace` and corpus coverage tracking.
     pub const fn tag(&self) -> u8 {
@@ -370,18 +367,17 @@ impl Op {
             Self::ShredCell { .. } => 38,
             Self::ForgetTenantKeys { .. } => 39,
             Self::CollectPass { .. } => 40,
-            Self::RatchetBucket => 41,
-            Self::CheckReopenEquivalence { .. } => 42,
-            Self::CrashHost { .. } => 43,
-            Self::RestartHost { .. } => 44,
-            Self::PauseHost { .. } => 45,
-            Self::StaleManagerAsk { .. } => 46,
-            Self::RivalTake { .. } => 47,
-            Self::NetworkFault { .. } => 48,
-            Self::BucketFault { .. } => 49,
-            Self::DiskFault { .. } => 50,
-            Self::AdvanceTime { .. } => 51,
-            Self::SweepStorage { .. } => 52,
+            Self::CheckReopenEquivalence { .. } => 41,
+            Self::CrashHost { .. } => 42,
+            Self::RestartHost { .. } => 43,
+            Self::PauseHost { .. } => 44,
+            Self::StaleManagerAsk { .. } => 45,
+            Self::RivalTake { .. } => 46,
+            Self::NetworkFault { .. } => 47,
+            Self::BucketFault { .. } => 48,
+            Self::DiskFault { .. } => 49,
+            Self::AdvanceTime { .. } => 50,
+            Self::RatchetBucket => 51,
         }
     }
 
@@ -429,7 +425,6 @@ impl Op {
             Self::ShredCell { .. } => "ShredCell",
             Self::ForgetTenantKeys { .. } => "ForgetTenantKeys",
             Self::CollectPass { .. } => "CollectPass",
-            Self::RatchetBucket => "RatchetBucket",
             Self::CheckReopenEquivalence { .. } => "CheckReopenEquivalence",
             Self::CrashHost { .. } => "CrashHost",
             Self::RestartHost { .. } => "RestartHost",
@@ -440,7 +435,7 @@ impl Op {
             Self::BucketFault { .. } => "BucketFault",
             Self::DiskFault { .. } => "DiskFault",
             Self::AdvanceTime { .. } => "AdvanceTime",
-            Self::SweepStorage { .. } => "SweepStorage",
+            Self::RatchetBucket => "RatchetBucket",
         }
     }
 }

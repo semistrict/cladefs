@@ -259,16 +259,14 @@ pub struct Unframed {
 }
 
 impl Unframed {
-    /// Its objects, framed (tests only: production callers must use [`Unframed::frame_as`] with
-    /// the bucket's storage-gated format, board 15048).
+    /// [`Unframed::frame_as`] in a bucket at this build's current storage version.
     #[cfg(any(test, feature = "testing"))]
     pub fn frame(self, encrypting: impl layout::KeyArg) -> Objects {
         self.frame_as(encrypting, layout::Framing::current())
     }
 
-    /// Like [`Unframed::frame`], tagging segment and own-extent footers with the bucket layout
-    /// version `framing` says (doc-28, board 15048), its extents stored on their own at its paths'
-    /// keys (doc-33), and moving the unframed buffer without cloning it.
+    /// Its objects, framed as `framing` says (doc-28, board 15048), the unframed buffer moved,
+    /// never cloned.
     pub fn frame_as(self, encrypting: impl layout::KeyArg, framing: layout::Framing) -> Objects {
         self.data.into_frame_as(self.footer, encrypting.as_key(), framing)
     }
@@ -287,29 +285,27 @@ pub struct Data {
 }
 
 impl Data {
-    /// The objects of the segment `footer` stamps (tests only: production callers must use
-    /// [`Data::frame_as`] with the bucket's storage-gated format, board 15048).
+    /// [`Data::frame_as`] in a bucket at this build's current storage version.
     #[cfg(any(test, feature = "testing"))]
     pub fn frame(&self, footer: &Footer, encrypting: impl layout::KeyArg) -> Objects {
         self.frame_as(footer, encrypting, layout::Framing::current())
     }
 
-    /// Like [`Data::frame`], tagging segment and own-extent footers with the bucket layout version
-    /// `framing` says (doc-28, board 15048), its extents stored on their own at its paths' keys.
+    /// The objects of the segment `footer` stamps, framed as `framing` says (doc-28, board 15048).
     pub fn frame_as(
         &self,
         footer: &Footer,
         encrypting: impl layout::KeyArg,
         framing: layout::Framing,
     ) -> Objects {
-        let (encrypting, format) = (encrypting.as_key(), framing.format);
-        let own = (footer.own(framing.paths))
+        let encrypting = encrypting.as_key();
+        let own = (footer.own())
             .map(|(extent, location)| {
                 let framed = match self.own_preframed.get(&extent.sequence) {
                     Some(framed) => framed.clone(),
                     None => {
                         let data = self.own.get(&extent.sequence).expect("sealed on its own");
-                        layout::own_extent_as(extent, data, encrypting, format)
+                        layout::own_extent_as(extent, data, encrypting, framing.format)
                     }
                 };
                 (location.key.to_string(), framed.into())
@@ -319,7 +315,7 @@ impl Data {
         let segment = Segment { data: self.segment.clone(), footer: footer.clone() };
         Objects {
             footer: footer.clone(),
-            segment: segment.encode_as(encrypting, format).into(),
+            segment: segment.encode_as(encrypting, framing.format).into(),
             own,
             data_len,
         }
@@ -333,14 +329,14 @@ impl Data {
         encrypting: impl layout::KeyArg,
         framing: layout::Framing,
     ) -> Objects {
-        let (encrypting, format) = (encrypting.as_key(), framing.format);
-        let own = (footer.own(framing.paths))
+        let encrypting = encrypting.as_key();
+        let own = (footer.own())
             .map(|(extent, location)| {
                 let framed = match self.own_preframed.remove(&extent.sequence) {
                     Some(framed) => framed,
                     None => {
                         let data = self.own.get(&extent.sequence).expect("sealed on its own");
-                        layout::own_extent_as(extent, data, encrypting, format)
+                        layout::own_extent_as(extent, data, encrypting, framing.format)
                     }
                 };
                 (location.key.to_string(), framed.into())
@@ -348,7 +344,7 @@ impl Data {
             .collect();
         let data_len = self.segment.len() as u64;
         let segment = Segment { data: self.segment, footer };
-        let encoded = segment.encode_as(encrypting, format);
+        let encoded = segment.encode_as(encrypting, framing.format);
         Objects { footer: segment.footer, segment: encoded.into(), own, data_len }
     }
 }

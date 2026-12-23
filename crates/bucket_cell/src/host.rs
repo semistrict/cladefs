@@ -25,7 +25,7 @@ impl Host {
         Arc::new(Self {
             disks: Disks::new(),
             parts: PartMemory::new(RECENT),
-            ratchet: Arc::new(formats::Ratchet::current()),
+            ratchet: Arc::new(formats::Ratchet::unread()),
         })
     }
 
@@ -42,8 +42,7 @@ impl Host {
         &self.parts
     }
 
-    /// This host's active storage-version ratchet (loaded from the home bucket's `formats` object
-    /// at boot and updated monotonically on ratchet polls; doc-28).
+    /// Its home bucket's ratchet (doc-28): loaded at boot, and raised as the bucket is.
     pub fn ratchet(&self) -> &Arc<formats::Ratchet> {
         &self.ratchet
     }

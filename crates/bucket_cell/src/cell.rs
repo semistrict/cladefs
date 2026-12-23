@@ -15,11 +15,8 @@ use futures::{Stream, StreamExt as _};
 use serde::{Deserialize, Serialize};
 
 /// What a cell holds, which says what opens it (doc-20).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub enum Kind {
-    /// Retired Fxfs filesystem cell (removed per hotbed question 673; discriminant 0 and on-disk
-    /// name `"fxfs"` are retained only to decode pre-removal heads and cell descriptions).
-    RemovedFxfs,
     /// A database of `sqlite_cladefs`.
     Sqlite,
     /// A VM's memory: a `block_device` whose contents are its image (TASK-456).
@@ -28,21 +25,10 @@ pub enum Kind {
     Disk,
 }
 
-// Discriminant 0 was frozen in `formats/bucket-layout/39/fingerprint` under its pre-removal Rust
-// variant name `Fxfs`. Bincode encodes enum variants by discriminant index (0..=3), so renaming
-// `Kind::Fxfs` to `Kind::RemovedFxfs` is wire-identical while keeping the frozen fingerprint
-// string unchanged (doc-28).
-impl TypeFingerprint for Kind {
-    fn fingerprint() -> String {
-        "enum {Fxfs,Sqlite,Memory,Disk}".to_owned()
-    }
-}
-
 impl Kind {
-    /// Its name, as a cell's description says it: `fxfs` (retired), `sqlite`, `memory` or `disk`.
+    /// Its name, as a cell's description says it: `sqlite`, `memory` or `disk`.
     pub fn name(self) -> &'static str {
         match self {
-            Self::RemovedFxfs => "fxfs",
             Self::Sqlite => "sqlite",
             Self::Memory => "memory",
             Self::Disk => "disk",
@@ -51,9 +37,7 @@ impl Kind {
 
     /// The kind `name` names ([`Kind::name`]).
     pub fn named(name: &str) -> Option<Self> {
-        [Self::RemovedFxfs, Self::Sqlite, Self::Memory, Self::Disk]
-            .into_iter()
-            .find(|kind| kind.name() == name)
+        [Self::Sqlite, Self::Memory, Self::Disk].into_iter().find(|kind| kind.name() == name)
     }
 }
 
@@ -177,12 +161,5 @@ mod tests {
                 "list-delimited tenants/0000000000003/cells/".to_owned(),
             ]
         );
-    }
-
-    #[test]
-    fn removed_fxfs_preserves_wire_name_and_discriminant() {
-        assert_eq!(Kind::RemovedFxfs.name(), "fxfs");
-        assert_eq!(Kind::named("fxfs"), Some(Kind::RemovedFxfs));
-        assert_eq!(layout::encode(&Kind::RemovedFxfs), 0u32.to_le_bytes());
     }
 }

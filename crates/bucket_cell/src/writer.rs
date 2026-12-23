@@ -27,7 +27,7 @@
 //! cell reading under it, and encrypts its fences and authenticates its checkpoints under its
 //! cell's newest DEK; the segments it is given come encrypted by their cell.
 //!
-//! cladefs: a writer whose taking is a record of bucket layout 39 (doc-33, board 16319;
+//! cladefs: a writer whose taking is a record (doc-33, board 16319;
 //! [`crate::states`]) swaps no head. It opens its taking itself ([`Writer::holding`]): it freezes
 //! where the epoch it goes on from ends, recovers to there, writes its first state and reads the
 //! record. It acknowledges its segments, once they and every one before them are uploaded, by a
@@ -41,7 +41,7 @@ use crate::bucket::{self, Bucket, Created};
 use crate::fetch::{Budget, Limits, Priority};
 use crate::head::{self, Held};
 use crate::keys::Ring;
-use crate::layout::{self, CellId, Chain, Footer, Keys as _, Location};
+use crate::layout::{self, CellId, Chain, Footer, Location};
 use crate::recovery::{self, Recovered, State};
 use crate::states;
 use crate::wal::TakenCell;
@@ -57,7 +57,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// on their lag (GCE r353, pgbench's checkpoint at shutdown: TASK-142).
 const OWN_AT_ONCE: usize = 32;
 
-/// cladefs: how many segments a writer of layout 39 acknowledges before it writes a state naming
+/// cladefs: how many segments a writer acknowledges before it writes a state naming
 /// them, with nothing else to name (doc-33): so that a take's walk past the newest state's end
 /// stays short.
 const STATE_EVERY: u64 = 256;
@@ -74,7 +74,7 @@ struct Prepared {
     extents: Option<(u64, crate::recovery::Extents)>,
 }
 
-/// Monotonic floor of a layout-39 state whose `states::create` was initiated but not yet counted
+/// Monotonic floor of a state whose `states::create` was initiated but not yet counted
 /// by `states::count` (review 850 #4978): if the caller's future is cancelled between `PUT state`
 /// and `GET head`, any subsequent state publication builds on `head` instead of rolling back to
 /// `held.head`.
@@ -160,7 +160,7 @@ impl Drop for HeldGuard<'_> {
     }
 }
 
-/// RAII guard tracking an active layout-39 state publication under `Writer::held` (board 16672).
+/// RAII guard tracking an active state publication under `Writer::held` (board 16672).
 struct InFlightStateGuard<'a, B: Bucket>(&'a Writer<B>);
 
 impl<B: Bucket> Drop for InFlightStateGuard<'_, B> {
@@ -258,13 +258,10 @@ pub struct Writer<B: Bucket> {
     /// Highest segment past the starting checkpoint that freed extents during recovery
     /// (board 14284).
     recovered_freed: Option<u64>,
-    /// Active storage gate version for `cell`'s owning bucket (board 15200).
-    storage: std::sync::atomic::AtomicU32,
-    format: std::sync::atomic::AtomicU32,
+    /// The storage version its bucket was at as it opened, which this build writes.
+    opened_at: u32,
     /// cladefs: its taking's holder, which a GET counting its writes must find the record's.
     holder: u64,
-    /// cladefs: the keys of its cell's epochs (doc-33, Keys), its own's among them.
-    paths: layout::Paths,
     /// Count of in-flight offloaded `spawn_blocking` [`Body::read`] closures (incremented before
     /// submission and decremented only after `body`, `res`, and `grant` have all dropped), so
     /// uploader teardown can wait for detached blocking reads to drain before releasing
@@ -305,49 +302,45 @@ struct Inner {
     /// cladefs: the versions dropped, which no acknowledgement names, local ones among them, cut
     /// by segments not yet acknowledged (TASK-476).
     dropped: BTreeSet<u64>,
-    /// cladefs (layout 39): dropped IDs inherited from `held.head.dropped` across takes or
+    /// cladefs: dropped IDs inherited from `held.head.dropped` across takes or
     /// same-epoch continuations so cuts not yet uploaded to the bucket stay suppressed when local
     /// WAL replays on a new epoch, while fresh retries of already-gone IDs are omitted (review 853
     /// #5000, review 855 #5003).
     inherited_dropped: BTreeSet<u64>,
-    /// cladefs (layout 39): what its next state is numbered: past every number it handed out
+    /// cladefs: what its next state is numbered: past every number it handed out
     /// ([`Writer::numbered`]), whether or not that state landed or counted.
     next_state: u64,
-    /// cladefs (layout 39): the versions cut by segments acknowledged, each with its segment,
+    /// cladefs: the versions cut by segments acknowledged, each with its segment,
     /// that no state counted names yet.
     cuts: Vec<(u64, layout::NewVersion)>,
-    /// cladefs (layout 39): the segments acknowledged since the newest state counted.
+    /// cladefs: the segments acknowledged since the newest state counted.
     since_state: u64,
-    /// cladefs (layout 39): the segment cutting each version, as its writer took it: which of
+    /// cladefs: the segment cutting each version, as its writer took it: which of
     /// those dropped a state's `end` covers, so that it names them dropped no more.
     cut_at: BTreeMap<u64, u64>,
-    /// cladefs (layout 39): any state whose `PUT` was initiated but not yet counted (review 850
+    /// cladefs: any state whose `PUT` was initiated but not yet counted (review 850
     /// #4978), preventing a cancelled `acknowledge` or `write_state` from rolling back published
     /// bucket state.
     uncounted_pub: Option<UncountedPub>,
-    /// Whether a layout-39 state publication (`write_state` or fused `acknowledge_by_get`) is
+    /// Whether a state publication (`write_state` or fused `acknowledge_by_get`) is
     /// currently executing under `self.held`, so concurrent non-version-cutting `acknowledge_by_get`
     /// calls do not mistake its in-flight `uncounted_pub` for a cancelled publication and stall on
     /// `self.held` (board 16672).
     in_flight_state: bool,
-    /// Mirror of `held.head.wal` for lock-free/sync reads (`Writer::wal`).
-    wal: Option<[u8; 16]>,
     /// Mirror of `held.head.wal_peer` for lock-free/sync reads (`Writer::wal_peer`).
     wal_peer: Option<layout::WalPeer>,
-    /// True after a `Writer::set_wal` future was dropped while its `head::swap` was in flight
-    /// (review 899 #5288): the next `set_wal` must reconcile against `head::read` before
+    /// True after a `Writer::set_wal_peer` future was dropped while its `head::swap` was in flight
+    /// (review 899 #5288): the next one must reconcile against `head::read` before
     /// short-circuiting or swapping, and `held_for_handoff` returns `None`.
     wal_uncertain: bool,
-    /// `head.level` observed before this writer's `head::take` (board 17308).
-    prior_level: Option<layout::Fsync>,
     /// Whether this writer tracks in-memory inline cleanup candidates and counted state
     /// (review 1430 #6255). Disabled when `[bucket].inline_cleanup` is false so production writers
     /// do not retain uploaded keys unboundedly.
     track_cleanup: bool,
-    /// Exact snapshot of the last layout-39 state both written and counted by `states::count`
+    /// Exact snapshot of the last state both written and counted by `states::count`
     /// (board 18874, rule `writer_counts`).
     counted_state: Option<crate::cleanup::CountedState>,
-    /// Own-cell [`layout::CellData`] keys known in memory to this layout-39 writer (from initial
+    /// Own-cell [`layout::CellData`] keys known in memory to this writer (from initial
     /// recovery, `states::freeze` predecessor leftovers, and this epoch's writes) not yet deleted
     /// by inline cleanup (board 18874). Bounded by [`MAX_TRACKED_DATA`] during sustained outages.
     known_data: BTreeSet<String>,
@@ -429,7 +422,7 @@ impl<B: Bucket> Writer<B> {
     /// recovery of it made before the taking ([`recovery::recover_on`]), which reads only what came
     /// since (TASK-165.11).
     ///
-    /// cladefs: of a claim of a record of layout 39 (doc-33, Take steps 2-5), it opens the taking
+    /// cladefs: of a claim of a record (doc-33, Take steps 2-5), it opens the taking
     /// first: freezes where the epoch it goes on from ends ([`states::freeze`]), recovers to there,
     /// writes its first state, carrying what it froze, and reads the record, which must be its
     /// claim still; it acknowledges nothing before. A first claim, which opened the cell at once,
@@ -468,13 +461,6 @@ impl<B: Bucket> Writer<B> {
         if opens_later {
             let states::Frozen { head: mut frozen, footers, leftovers } =
                 Box::pin(states::freeze(&*bucket, cell, &held, &keys, track_cleanup)).await?;
-            if frozen.fast_wal.is_some() || frozen.level == Some(layout::Fsync::FastWal) {
-                return Err(Error::Corrupt(format!(
-                    "{cell}: cell state names Fast WAL (doc-29, hotbed question 711), which has \
-                     been removed; refusing to open as a Standard cell because acknowledged \
-                     commits may sit in a fast WAL bucket alone"
-                )));
-            }
             // cladefs: naming what it named, its versions among them (rule `versions_carried`).
             if !rules().versions_carried {
                 frozen.versions.clear();
@@ -500,16 +486,13 @@ impl<B: Bucket> Writer<B> {
         let Recovered { state, layer, freed: recovered_freed, touched, .. } = recovered?;
         let chain = chain_of(cell, epoch, held.head.end, &state);
         let taken = TakenCell::of(held.head.clone(), &state, chain);
-        let storage = bucket.ratchet().storage();
-        let format = layout::format_for_storage(storage)?;
+        let opened_at = bucket.ratchet().check_writable()?;
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
-        let (holder, paths) = (held.head.holder, held.head.paths);
+        let holder = held.head.holder;
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
         let inherited_dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
         let dropped = inherited_dropped.clone();
-        let initial_wal = held.head.wal;
         let initial_wal_peer = held.head.wal_peer.clone();
-        let prior_level = held.prior_level;
         let mut known_data = BTreeSet::new();
         let mut take_leftovers_pending = false;
         let mut initial_counted = None;
@@ -585,10 +568,8 @@ impl<B: Bucket> Writer<B> {
                 cut_at: BTreeMap::new(),
                 uncounted_pub: None,
                 in_flight_state: false,
-                wal: initial_wal,
                 wal_peer: initial_wal_peer,
                 wal_uncertain: false,
-                prior_level,
                 track_cleanup,
                 counted_state: initial_counted,
                 known_data,
@@ -597,10 +578,8 @@ impl<B: Bucket> Writer<B> {
             keys,
             layer,
             recovered_freed,
-            storage: std::sync::atomic::AtomicU32::new(storage),
-            format: std::sync::atomic::AtomicU32::new(format),
+            opened_at,
             holder,
-            paths,
             blocking_reads: Arc::new(tokio::sync::watch::channel(0usize).0),
         };
         if opens_later {
@@ -617,49 +596,21 @@ impl<B: Bucket> Writer<B> {
         Self { budget, ..self }
     }
 
-    /// The upload memory budget shared by this writer and its fast WAL path (doc-29).
+    /// The memory budget its uploads share.
     pub fn budget(&self) -> &Arc<Budget> {
         &self.budget
     }
 
-    /// cladefs: the keys of its cell's epochs (doc-33, Keys): where its own objects go, and its
-    /// cell's earlier ones are.
-    pub fn paths(&self) -> layout::Paths {
-        self.paths
-    }
-
-    /// cladefs: how it frames its segments' objects: its bucket's format and its cell's paths
-    /// ([`layout::Framing`]).
-    pub fn framing(&self) -> layout::Framing {
-        layout::Framing { format: self.bucket_format(), paths: self.paths }
-    }
-
-    fn sync_ratchet(&self) -> (u32, u32) {
-        let live = self.bucket.ratchet().storage();
-        let cached = self.storage.load(std::sync::atomic::Ordering::Acquire);
-        if live > cached {
-            // `Writer::holding` checked `cached >= OLDEST_WRITABLE_STORAGE` and `Ratchet::advance`
-            // rejects values above `CURRENT_STORAGE`, so any `live > cached` lies strictly inside
-            // this build's writable storage range.
-            let format = layout::format_for_storage(live)
-                .expect("live ratchet advance above writable cached storage is always writable");
-            self.format.store(format, std::sync::atomic::Ordering::Release);
-            self.storage.store(live, std::sync::atomic::Ordering::Release);
-            return (live, format);
-        }
-        (cached, self.format.load(std::sync::atomic::Ordering::Acquire))
-    }
-
-    /// The active storage format ratchet version for this writer's cell's owning bucket
-    /// (board 15200).
+    /// The storage version it writes its cell at (doc-28): its bucket's, as that is ratcheted.
     pub fn storage(&self) -> u32 {
-        self.sync_ratchet().0
+        // Checked as it opened, and only risen since, to one this build writes: but for a handle
+        // read for the first time after.
+        self.bucket.ratchet().check_writable().unwrap_or(self.opened_at)
     }
 
-    /// The bucket layout format version gated by this writer's cell's owning bucket ratchet
-    /// (doc-28, board 15048, board 15200).
-    pub fn bucket_format(&self) -> u32 {
-        self.sync_ratchet().1
+    /// How it frames its segments' objects ([`layout::Framing`]), at [`Writer::storage`].
+    pub fn framing(&self) -> layout::Framing {
+        layout::Framing::for_storage(self.storage()).expect("a version this build writes")
     }
 
     /// Highest segment replayed past the starting checkpoint during takeover that freed extents
@@ -724,18 +675,8 @@ impl<B: Bucket> Writer<B> {
         self.inner().stopped.clone()
     }
 
-    /// The durable volume UUIDv7 currently recorded on this writer's cell head, if any (boards 16717, 17308).
-    pub fn wal(&self) -> Option<[u8; 16]> {
-        self.inner().wal
-    }
-
-    /// The cell's `Fsync` level recorded on `<C>head` before this writer's `head::take`, if any.
-    pub fn prior_level(&self) -> Option<layout::Fsync> {
-        self.inner().prior_level
-    }
-
-    /// Reconciles `held` ETag and `Record::wal` against object storage after an earlier
-    /// cancelled `set_wal` swap whose remote outcome was unknown (review 899 #5288).
+    /// Reconciles `held` ETag and `Record::wal_peer` against object storage after an earlier
+    /// cancelled `set_wal_peer` swap whose remote outcome was unknown (review 899 #5288).
     async fn reconcile_wal_if_uncertain(&self, held: &mut head::Held) -> Result<(), Error> {
         if !self.inner().wal_uncertain {
             return Ok(());
@@ -756,84 +697,13 @@ impl<B: Bucket> Writer<B> {
             Err(error) => return Err(self.stop(error)),
         };
         let opens_later = held.opens_later;
-        let remote_wal = refreshed.head.wal;
         let remote_wal_peer = refreshed.head.wal_peer.clone();
         *held = refreshed;
         held.opens_later = opens_later;
         let mut inner = self.inner();
-        inner.wal = remote_wal;
         inner.wal_peer = remote_wal_peer;
         inner.wal_uncertain = false;
         Ok(())
-    }
-
-    /// Refreshes `held` after a `head::swap` ETag mismatch if the remote `<C>head` is STILL this
-    /// writer's exact taking (e.g. an orthogonal same-epoch rewrite like `sweep-storage` or key
-    /// rotation bumped `format`/`swaps` without changing ownership, WAL, promotion, or transfer
-    /// state). Preserves this writer's in-memory counted epoch progress (`end`, `runs`,
-    /// `checkpoint`, `versions`, `fast_wal`, `dropped`, `state`) and local opening metadata.
-    /// Returns `Ok(true)` if `held` was refreshed and the caller may retry `head::swap`, or
-    /// `Ok(false)` if this writer was genuinely fenced or an ownership field changed.
-    async fn refresh_if_same_taking(&self, held: &mut head::Held) -> Result<bool, Error> {
-        let read = head::read_record(&*self.bucket, self.cell).await?;
-        let Some(refreshed) = read.into_held()? else {
-            return Ok(false);
-        };
-        let same_taking = refreshed.head.epoch == self.epoch
-            && refreshed.head.holder == self.holder
-            && refreshed.head.owner == held.head.owner
-            && !refreshed.head.deleted()
-            && !refreshed.head.shredded
-            && refreshed.head.token == held.head.token
-            && refreshed.head.kind == held.head.kind
-            && refreshed.head.level == held.head.level
-            && refreshed.head.ephemeral_owner == held.head.ephemeral_owner
-            && refreshed.head.wal == held.head.wal
-            && refreshed.head.wal_peer == held.head.wal_peer
-            && refreshed.head.promoting == held.head.promoting
-            && refreshed.head.transfer == held.head.transfer
-            && refreshed.version() != held.version();
-        if !same_taking {
-            return Ok(false);
-        }
-        held.refresh_record(refreshed);
-        Ok(true)
-    }
-
-    /// Executes a same-taking `head::swap`, tolerating bounded orthogonal ETag advances (such as
-    /// `sweep-storage` or key rotation) that leave this writer's taking untouched.
-    async fn swap_held(
-        &self,
-        held: &mut head::Held,
-        mutate: impl Fn(&mut layout::Head),
-    ) -> Result<(), Error> {
-        const ORTHOGONAL_RETRIES: usize = 4;
-        for attempt in 0..=ORTHOGONAL_RETRIES {
-            let mut next = held.head.clone();
-            mutate(&mut next);
-            match head::swap(&*self.bucket, self.cell, held, next).await {
-                Ok(swapped) => {
-                    let opens_later = held.opens_later;
-                    let take_leftovers = std::mem::take(&mut held.take_leftovers);
-                    let ordered_recovery_origin = held.ordered_recovery_origin;
-                    let prior_level = held.prior_level;
-                    *held = swapped;
-                    held.opens_later = opens_later;
-                    held.take_leftovers = take_leftovers;
-                    held.ordered_recovery_origin = ordered_recovery_origin;
-                    held.prior_level = prior_level;
-                    return Ok(());
-                }
-                Err(Error::Fenced) if attempt < ORTHOGONAL_RETRIES => {
-                    if self.refresh_if_same_taking(held).await? {
-                        continue;
-                    }
-                    return Err(Error::Fenced);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::Fenced)
     }
 
     /// The `Record::wal_peer` currently recorded on `<C>head` for this writer's taking.
@@ -841,8 +711,8 @@ impl<B: Bucket> Writer<B> {
         self.inner().wal_peer.clone()
     }
 
-    /// Conditionally updates `Record::wal_peer` on `<C>head` to `wal_peer` (`storage` v12 /
-    /// `bucket layout` v44, `docs/design/peer-wal.md`), respecting `STORAGE_PEER_WAL`.
+    /// Conditionally updates `Record::wal_peer` on `<C>head` to `wal_peer`
+    /// (`docs/design/peer-wal.md`).
     pub async fn set_wal_peer(&self, wal_peer: Option<layout::WalPeer>) -> Result<bool, Error> {
         self.swap_wal_peer_inner(None, wal_peer).await
     }
@@ -868,14 +738,6 @@ impl<B: Bucket> Writer<B> {
         }
         if let Some(peer) = &wal_peer {
             peer.check(self.epoch).map_err(Error::Corrupt)?;
-            let storage = self.storage();
-            if storage < layout::STORAGE_PEER_WAL {
-                return Err(Error::FormatGated {
-                    family: "storage",
-                    needed: layout::STORAGE_PEER_WAL,
-                    gated: storage,
-                });
-            }
         }
         if expected.is_none() {
             let inner = self.inner();
@@ -899,6 +761,8 @@ impl<B: Bucket> Writer<B> {
             self.inner().wal_peer = wal_peer;
             return Ok(false);
         }
+        let mut next = held.head.clone();
+        next.wal_peer = wal_peer.clone();
         struct UncertainGuard<'a, B: Bucket> {
             writer: &'a Writer<B>,
             armed: bool,
@@ -911,88 +775,16 @@ impl<B: Bucket> Writer<B> {
             }
         }
         let mut guard = UncertainGuard { writer: self, armed: true };
-        let swapped = self
-            .swap_held(&mut held, |head| {
-                head.wal_peer = wal_peer.clone();
-            })
-            .await;
+        let swapped = head::swap(&*self.bucket, self.cell, &held, next).await;
         guard.armed = false;
         match swapped {
-            Ok(()) => {
+            Ok(swapped) => {
+                *held = swapped;
                 let mut inner = self.inner();
                 inner.wal_peer = wal_peer;
                 inner.wal_uncertain = false;
                 Ok(true)
             }
-            Err(err @ Error::FormatGated { .. }) => Err(err),
-            Err(error) => Err(self.stop(error)),
-        }
-    }
-
-    /// Conditionally updates `Record::wal` on `<C>head` to `wal` (board 16717).
-    ///
-    /// Returns `Ok(true)` if the head object was swapped, `Ok(false)` if `Record::wal` already
-    /// equaled `wal`, or `Err(Error::Fenced)` (stopping the writer) if another writer took the
-    /// cell over.
-    pub async fn set_wal(&self, wal: Option<[u8; 16]>) -> Result<bool, Error> {
-        if let Some(error) = &self.inner().stopped {
-            return Err(error.clone());
-        }
-        if let Some(uuid) = wal
-            && !layout::is_valid_wal_uuid(uuid)
-        {
-            return Err(Error::Corrupt(format!(
-                "{}: invalid WAL UUIDv7 {}",
-                self.cell,
-                layout::format_wal_uuid(uuid)
-            )));
-        }
-        {
-            let inner = self.inner();
-            if !inner.wal_uncertain && inner.wal == wal {
-                return Ok(false);
-            }
-        }
-        failpoint!("writer::set_wal");
-        let mut held = self.held.lock().await;
-        if let Some(error) = &self.inner().stopped {
-            return Err(error.clone());
-        }
-        let was_uncertain = self.inner().wal_uncertain;
-        self.reconcile_wal_if_uncertain(&mut held).await?;
-        // When an earlier `set_wal` was cancelled (`was_uncertain`), its delayed conditional PUT
-        // could still land against the old ETag even if our GET saw `held.head.wal == wal`: always
-        // execute a fencing `head::swap` to advance the ETag before acknowledging (review 916 #5345).
-        if !was_uncertain && held.head.wal == wal {
-            self.inner().wal = wal;
-            return Ok(false);
-        }
-        struct UncertainGuard<'a, B: Bucket> {
-            writer: &'a Writer<B>,
-            armed: bool,
-        }
-        impl<B: Bucket> Drop for UncertainGuard<'_, B> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.writer.inner().wal_uncertain = true;
-                }
-            }
-        }
-        let mut guard = UncertainGuard { writer: self, armed: true };
-        let swapped = self
-            .swap_held(&mut held, |head| {
-                head.wal = wal;
-            })
-            .await;
-        guard.armed = false;
-        match swapped {
-            Ok(()) => {
-                let mut inner = self.inner();
-                inner.wal = wal;
-                inner.wal_uncertain = false;
-                Ok(true)
-            }
-            Err(err @ Error::FormatGated { .. }) => Err(err),
             Err(error) => Err(self.stop(error)),
         }
     }
@@ -1021,7 +813,7 @@ impl<B: Bucket> Writer<B> {
         }
         let chain = inner.chain.admit(&footer)?;
         let keys: BTreeSet<&str> = own.iter().map(|(key, _)| key.as_str()).collect();
-        for (extent, location) in footer.own(self.paths) {
+        for (extent, location) in footer.own() {
             if !keys.contains(&*location.key) {
                 return Err(Error::Corrupt(format!("{extent:?} is stored at {}", location.key)));
             }
@@ -1097,76 +889,12 @@ impl<B: Bucket> Writer<B> {
         span.set_count(trace::BYTES, bytes);
         let own_keys: Vec<String> = own.iter().map(|(key, _)| key.clone()).collect();
         let creates = futures::stream::iter(own).map(|(key, body)| async move {
-            let keys = self.keys.of(self.cell.id);
-            let (mut bytes, _grant) = self.read_body_for_upload(&key, &body, true).await?;
-            extent_frame::check(&bytes).map_err(|err| Error::Corrupt(format!("{key}: {err}")))?;
-            let (extent_id, mut cur_format) = {
-                let raw_footer = extent_frame::footer(&bytes, &keys)
-                    .map_err(|err| Error::Corrupt(format!("{key}: {err}")))?;
-                let extent_id = layout::decode_own_extent_footer(raw_footer)?;
-                let fmt = leading_footer_format(raw_footer).ok_or_else(|| {
-                    Error::Corrupt(format!("{key}: own extent footer missing format"))
-                })?;
-                (extent_id, fmt)
+            let check = |bytes: &[u8]| {
+                extent_frame::check(bytes).map_err(|err| Error::Corrupt(format!("{key}: {err}")))
             };
-            let live_format = self.bucket_format();
-            if cur_format < live_format {
-                bytes = extent_frame::restamp(
-                    &bytes,
-                    &layout::own_extent_footer_as(extent_id, live_format),
-                    &keys,
-                )
-                .map_err(|err| Error::Corrupt(format!("{key}: restamp failed: {err}")))?;
-                cur_format = live_format;
-            }
-            let bytes = bytes::Bytes::from(bytes);
-            match self
-                .put_object_refreshing(&key, bytes.clone(), |cur| {
-                    let live = self.bucket_format();
-                    if live <= cur_format {
-                        return None;
-                    }
-                    let restamped = extent_frame::restamp(
-                        cur,
-                        &layout::own_extent_footer_as(extent_id, live),
-                        &keys,
-                    )
-                    .expect("already-authenticated own extent restamps under cell keys");
-                    cur_format = live;
-                    Some(bytes::Bytes::from(restamped))
-                })
-                .await?
-            {
+            match self.create(&key, &body, check).await? {
                 Created::Created(_) => Ok(()),
-                Created::Exists(existing) => {
-                    if let Ok(Some((_, existing_footer))) =
-                        same_framed_content(&bytes, &existing.bytes, &keys)
-                        && let Ok(found_extent) = layout::decode_own_extent_footer(existing_footer)
-                        && found_extent == extent_id
-                        && let Some(existing_format) = leading_footer_format(existing_footer)
-                    {
-                        let target = self.bucket_format();
-                        if existing_format < target {
-                            let upgraded = extent_frame::restamp(
-                                &existing.bytes,
-                                &layout::own_extent_footer_as(extent_id, target),
-                                &keys,
-                            )
-                            .expect("already-authenticated existing extent restamps");
-                            // Upgrade our own earlier-format landed extent in place;
-                            // `Updated::Changed` means `sweep-storage` already upgraded it.
-                            let _ = bucket::update(
-                                &*self.bucket,
-                                &key,
-                                upgraded,
-                                &existing.meta.version,
-                            )
-                            .await?;
-                        }
-                        return Ok(());
-                    }
-                    Err(Error::Corrupt(format!("{key} holds another extent")))
-                }
+                Created::Exists(_) => Err(Error::Corrupt(format!("{key} holds another extent"))),
             }
         });
         // cladefs: in a simulation, one at a time, as a host short of connections would (doc-24).
@@ -1175,88 +903,23 @@ impl<B: Bucket> Writer<B> {
         if let Err(error) = creates.buffer_unordered(at_once).try_collect::<()>().await {
             return Err(self.stop(error));
         }
-        let key = self.paths.segment(self.cell, segment, self.epoch);
-        let keys = self.keys.of(self.cell.id);
+        let key = layout::segment(self.cell, segment, self.epoch);
+        let taken = |bytes: &[u8]| {
+            let keys = self.keys.of(self.cell.id);
+            match layout::Segment::footer_under(bytes, &keys)? == footer {
+                true => Ok(()),
+                false => Err(Error::Corrupt(format!("{key} ends with another footer than taken"))),
+            }
+        };
         failpoint!("writer::upload");
-        let uploaded = async {
-            let (mut bytes, _grant) = self.read_body_for_upload(&key, &framed, !pregranted).await?;
-            let mut cur_format = {
-                let raw_footer = extent_frame::footer(&bytes, &keys)
-                    .map_err(|err| Error::Corrupt(format!("{key}: {err}")))?;
-                let decoded_footer = layout::decode_segment_footer(raw_footer)?;
-                if decoded_footer != footer {
-                    return Err(Error::Corrupt(format!(
-                        "{key} ends with another footer than taken"
-                    )));
-                }
-                leading_footer_format(raw_footer).ok_or_else(|| {
-                    Error::Corrupt(format!("{key}: segment footer missing format"))
-                })?
-            };
-            let live_format = self.bucket_format();
-            if cur_format < live_format {
-                bytes = extent_frame::restamp(
-                    &bytes,
-                    &layout::encode_segment_footer_as(&footer, live_format),
-                    &keys,
-                )
-                .map_err(|err| Error::Corrupt(format!("{key}: restamp failed: {err}")))?;
-                cur_format = live_format;
-            }
-            let bytes = bytes::Bytes::from(bytes);
-            match self
-                .put_object_refreshing(&key, bytes.clone(), |cur| {
-                    let live = self.bucket_format();
-                    if live <= cur_format {
-                        return None;
-                    }
-                    let restamped = extent_frame::restamp(
-                        cur,
-                        &layout::encode_segment_footer_as(&footer, live),
-                        &keys,
-                    )
-                    .expect("already-authenticated own segment restamps under cell keys");
-                    cur_format = live;
-                    Some(bytes::Bytes::from(restamped))
-                })
-                .await?
-            {
-                Created::Created(_) => Ok(()),
-                Created::Exists(existing) => {
-                    if let Ok(Some((_, existing_footer))) =
-                        same_framed_content(&bytes, &existing.bytes, &keys)
-                        && let Ok(found_footer) = layout::decode_segment_footer(existing_footer)
-                        && found_footer == footer
-                        && let Some(existing_format) = leading_footer_format(existing_footer)
-                    {
-                        let target = self.bucket_format();
-                        if existing_format < target {
-                            let upgraded = extent_frame::restamp(
-                                &existing.bytes,
-                                &layout::encode_segment_footer_as(&footer, target),
-                                &keys,
-                            )
-                            .expect("already-authenticated existing segment restamps");
-                            // Upgrade our own earlier-format landed segment in place;
-                            // `Updated::Changed` means `sweep-storage` already upgraded it.
-                            let _ = bucket::update(
-                                &*self.bucket,
-                                &key,
-                                upgraded,
-                                &existing.meta.version,
-                            )
-                            .await?;
-                        }
-                        return Ok(());
-                    }
-                    Err(Error::Corrupt(format!("{key} holds another segment")))
-                }
-            }
-        }
-        .await;
-        match uploaded {
+        let created = if pregranted {
+            self.create_pregranted(&key, &framed, taken).await
+        } else {
+            self.create(&key, &framed, taken).await
+        };
+        match created {
             Err(error) => Err(self.stop(error)),
-            Ok(()) => {
+            Ok(Created::Created(_)) => {
                 failpoint!("writer::uploaded");
                 let mut inner = self.inner();
                 for own_key in own_keys {
@@ -1267,6 +930,10 @@ impl<B: Bucket> Writer<B> {
                     pending.objects = None;
                 }
                 Ok(())
+            }
+            // Another object at its key, which only this writer writes: a key written twice.
+            Ok(Created::Exists(_)) => {
+                Err(self.stop(Error::Corrupt(format!("{key} holds another segment"))))
             }
         }
     }
@@ -1387,18 +1054,38 @@ impl<B: Bucket> Writer<B> {
 
     /// Executes one object-storage create PUT while tracking active PUT concurrency and recording
     /// per-PUT duration and payload size on [`Self::budget`] (board 17254).
-    async fn put_object_refreshing(
-        &self,
-        key: &str,
-        bytes: bytes::Bytes,
-        refresh: impl FnMut(&bytes::Bytes) -> Option<bytes::Bytes>,
-    ) -> Result<Created, Error> {
+    async fn put_object(&self, key: &str, bytes: Vec<u8>) -> Result<Created, Error> {
         let len = bytes.len() as u64;
         let _in_flight = self.budget.start_put();
         let started = std::time::Instant::now();
-        let created = bucket::create_refreshing(&*self.bucket, key, bytes, refresh).await?;
+        let created = bucket::create(&*self.bucket, key, bytes).await?;
         self.budget.record_put(started.elapsed(), len);
         Ok(created)
+    }
+
+    /// Creates the object at `key` of `body`'s bytes, unless an object is there
+    /// ([`bucket::create`]), once `check` passes them: read once the writer's budget has room for
+    /// them, and held only until the create is done.
+    async fn create(
+        &self,
+        key: &str,
+        body: &Body,
+        check: impl FnOnce(&[u8]) -> Result<(), Error>,
+    ) -> Result<Created, Error> {
+        let (bytes, _grant) = self.read_body_for_upload(key, body, true).await?;
+        check(&bytes)?;
+        self.put_object(key, bytes).await
+    }
+
+    async fn create_pregranted(
+        &self,
+        key: &str,
+        body: &Body,
+        check: impl FnOnce(&[u8]) -> Result<(), Error>,
+    ) -> Result<Created, Error> {
+        let (bytes, _grant) = self.read_body_for_upload(key, body, false).await?;
+        check(&bytes)?;
+        self.put_object(key, bytes).await
     }
 
     /// cladefs: the head as its newest counted state names it, with the segments acknowledged
@@ -1465,13 +1152,13 @@ impl<B: Bucket> Writer<B> {
                 break;
             }
             let Pending { footer, data_len, .. } = entry.remove();
-            inner.state.apply(&footer, data_len, self.paths);
+            inner.state.apply(&footer, data_len);
             inner.since_state = inner.since_state.saturating_add(1);
         }
         Ok(())
     }
 
-    /// cladefs: [`Writer::acknowledge`] of a writer of layout 39 (doc-33, Acknowledge): the
+    /// cladefs: [`Writer::acknowledge`] of a writer (doc-33, Acknowledge): the
     /// segments uploaded with every one before them, to the last ending a commit, fixed before
     /// (rule `prefix_before_get`), then one GET of the record, which must find it this writer's
     /// taking still ([`states::count`]), with no lock nor spacing: a GET may be in flight while
@@ -1620,7 +1307,7 @@ impl<B: Bucket> Writer<B> {
         })
     }
 
-    /// Marks a layout-39 state write in flight under `self.held` and clears the flag on drop.
+    /// Marks a state write in flight under `self.held` and clears the flag on drop.
     fn enter_in_flight_state(&self) -> InFlightStateGuard<'_, B> {
         self.inner().in_flight_state = true;
         InFlightStateGuard(self)
@@ -1677,7 +1364,7 @@ impl<B: Bucket> Writer<B> {
         self.write_state_if(false, true, |head| head).await
     }
 
-    /// cladefs: writes the writer's next state (layout 39, doc-33): what `change` makes of its
+    /// cladefs: writes the writer's next state (doc-33): what `change` makes of its
     /// head as its newest state counted names it, with the segments acknowledged since, the
     /// versions they cut but those dropped, its newest checkpoint landed, and its fast WAL switch
     /// if acknowledged past, unless it changes nothing (or `force`, its taking's first): one at a
@@ -1752,10 +1439,9 @@ impl<B: Bucket> Writer<B> {
             }
             let base_head = inner.uncounted_pub.as_ref().map_or(&held.head, |p| &p.head);
             let mut next = base_head.clone();
-            // `Record::wal` is owned by the head record (`held.head`), never by `EpochState`;
-            // always carry `held.head.wal` so a concurrent `set_wal` is never reverted by an
-            // uncounted state publication retry.
-            next.wal = held.head.wal;
+            // `Record::wal_peer` is owned by the head record (`held.head`), never by `EpochState`;
+            // always carry it so a concurrent `set_wal_peer` is never reverted by an uncounted
+            // state publication retry.
             next.wal_peer = held.head.wal_peer.clone();
             let prev_named: BTreeSet<u64> = base_head.versions.iter().map(|v| v.id).collect();
             let prior_named: BTreeSet<u64> =
@@ -1972,66 +1658,27 @@ impl<B: Bucket> Writer<B> {
                 .saturating_mul(3)
                 .max(1)
         };
-        let storage = self.bucket.ratchet().storage();
-        let format = layout::format_for_storage(storage)?;
-        self.storage.store(storage, std::sync::atomic::Ordering::Release);
-        self.format.store(format, std::sync::atomic::Ordering::Release);
         let _checkpoint_grant = self.budget.hold(Priority::Demand, est_bytes).await;
-        let (state, checkpoint_bytes, kept) = {
+        let (state, checkpoint_bytes) = {
             let inner = self.inner();
             let mut state = inner.state.clone();
             for pending in inner.pending.range(..=through).map(|(_, p)| p) {
-                state.apply(&pending.footer, pending.data_len, self.paths);
+                state.apply(&pending.footer, pending.data_len);
             }
             for (start, end) in extra_spent.runs() {
                 state.spent.insert_run(start, end);
             }
             debug_assert!(state.begun.is_none(), "a checkpoint of a commit begun");
-            let (checkpoint_bytes, kept) =
-                crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
-            (state, checkpoint_bytes, kept)
+            let (keys, format) = (self.keys.try_encrypting()?, self.framing().format);
+            let (checkpoint_bytes, _) = crate::checkpoint::encode_kept_as(&state, keys, format);
+            (state, checkpoint_bytes)
         };
-        let key = self.paths.checkpoint(self.cell, through, self.epoch);
-        let mut cur_format = format;
-        let encrypting = self.keys.try_encrypting()?;
-        let put_result = self
-            .put_object_refreshing(&key, bytes::Bytes::from(checkpoint_bytes), |_| {
-                let live = self.bucket_format();
-                if live <= cur_format {
-                    return None;
-                }
-                let (reencoded, _) = crate::checkpoint::encode_kept_as(&state, &encrypting, live);
-                cur_format = live;
-                Some(bytes::Bytes::from(reencoded))
-            })
-            .await;
-        match put_result {
+        let key = layout::checkpoint(self.cell, through, self.epoch);
+        match self.put_object(&key, checkpoint_bytes).await {
             Err(error) => return Err(self.stop(error)),
             Ok(Created::Created(_)) => {}
-            Ok(Created::Exists(existing)) => {
-                let keys = self.keys.of(self.cell.id);
-                if let Ok((found, existing_format)) =
-                    crate::checkpoint::decode_under_with_format(&existing.bytes, &keys, self.paths)
-                    && found == (State { lengths: kept, ..state.clone() })
-                {
-                    let target = self.bucket_format();
-                    if existing_format < target {
-                        let (upgraded, _) =
-                            crate::checkpoint::encode_kept_as(&state, &encrypting, target);
-                        // Upgrade our own earlier-format landed checkpoint in place;
-                        // `Updated::Changed` means `sweep-storage` already upgraded it.
-                        if let Err(err) =
-                            bucket::update(&*self.bucket, &key, upgraded, &existing.meta.version)
-                                .await
-                        {
-                            return Err(self.stop(Error::from(err)));
-                        }
-                    }
-                } else {
-                    return Err(
-                        self.stop(Error::Corrupt(format!("{key} holds another checkpoint")))
-                    );
-                }
+            Ok(Created::Exists(_)) => {
+                return Err(self.stop(Error::Corrupt(format!("{key} holds another checkpoint"))));
             }
         }
         failpoint!("writer::acknowledge");
@@ -2069,14 +1716,10 @@ impl<B: Bucket> Writer<B> {
         self.write_state(true, |head| head).await?;
         let mut held = self.held.lock().await;
         self.reconcile_wal_if_uncertain(&mut held).await?;
-        if let Err(error) = self
-            .swap_held(&mut held, |head| {
-                head.token = final_token;
-                head.promoting = None;
-            })
-            .await
-        {
-            return Err(self.stop(error));
+        let next = layout::Head { token: final_token, promoting: None, ..held.head.clone() };
+        match head::swap(&*self.bucket, self.cell, &held, next).await {
+            Ok(swapped) => *held = swapped,
+            Err(error) => return Err(self.stop(error)),
         }
         drop(held);
         failpoint!("writer::acknowledged");
@@ -2213,26 +1856,12 @@ impl<B: Bucket> Writer<B> {
         span.set_count(trace::SEGMENT, segment);
         span.set_count(trace::EXTENTS, state.extents.len() as u64);
         failpoint!("writer::checkpoint");
-        let key = self.paths.checkpoint(self.cell, segment, self.epoch);
+        let key = layout::checkpoint(self.cell, segment, self.epoch);
         // One this writer wrote before, of the same segment, holds the same extents, perhaps
         // elsewhere: it stands, at its key, written once.
-        let storage = self.bucket.ratchet().storage();
-        let format = layout::format_for_storage(storage)?;
-        self.storage.store(storage, std::sync::atomic::Ordering::Release);
-        self.format.store(format, std::sync::atomic::Ordering::Release);
-        let encrypting = self.keys.try_encrypting()?;
-        let (checkpoint, kept) = crate::checkpoint::encode_kept_as(&state, &encrypting, format);
-        let mut cur_format = format;
-        self.put_object_refreshing(&key, bytes::Bytes::from(checkpoint), |_| {
-            let live = self.bucket_format();
-            if live <= cur_format {
-                return None;
-            }
-            let (reencoded, _) = crate::checkpoint::encode_kept_as(&state, &encrypting, live);
-            cur_format = live;
-            Some(bytes::Bytes::from(reencoded))
-        })
-        .await?;
+        let (keys, format) = (self.keys.try_encrypting()?, self.framing().format);
+        let (checkpoint, kept) = crate::checkpoint::encode_kept_as(&state, keys, format);
+        self.put_object(&key, checkpoint).await?;
         {
             let mut inner = self.inner();
             inner.checkpoint = inner.checkpoint.max(Some(segment));
@@ -2280,7 +1909,7 @@ impl<B: Bucket> Writer<B> {
         self.inner().take_leftovers_pending = false;
     }
 
-    /// Snapshots this writer's last counted layout-39 state together with the in-memory candidate
+    /// Snapshots this writer's last counted state together with the in-memory candidate
     /// [`layout::CellData`] keys already covered by that state (board 18874).
     ///
     /// Returns `None` while stopped, before a state of this epoch has been written and counted
@@ -2349,7 +1978,6 @@ fn is_covered_candidate(
         | layout::Role::Retired { .. }
         | layout::Role::Mirror { .. }
         | layout::Role::CollectorLease { .. }
-        | layout::Role::Former { .. }
         | layout::Role::External
         | layout::Role::Unknown => false,
     }
@@ -2388,45 +2016,6 @@ fn transient_local_resource(err: &std::io::Error) -> bool {
     use std::io::ErrorKind::{Interrupted, OutOfMemory, QuotaExceeded, StorageFull, WouldBlock};
     matches!(err.kind(), StorageFull | QuotaExceeded | Interrupted | WouldBlock | OutOfMemory)
         || host_fs::transient_errno(err, false)
-}
-
-/// Leading little-endian `u32` bucket layout format version of an encoded segment or own-extent
-/// footer.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn leading_footer_format(raw_footer: &[u8]) -> Option<u32> {
-    let head = raw_footer.get(..4)?;
-    let arr: [u8; 4] = head.try_into().expect("4-byte prefix");
-    Some(u32::from_le_bytes(arr))
-}
-
-/// Checks whether `existing` is an in-place restamped copy of `uploaded` under `keys`: identical
-/// authenticated frame dimensions, encryption parameters (key ID + random salt), stored part
-/// layout, and bit-for-bit identical encrypted part payload bytes, returning both authenticated
-/// raw footers so the caller can verify semantic footer equality.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn same_framed_content<'a>(
-    uploaded: &'a [u8],
-    existing: &'a [u8],
-    keys: &dyn extent_frame::Keys,
-) -> Result<Option<(&'a [u8], &'a [u8])>, extent_frame::Error> {
-    let a = extent_frame::Parts::of(uploaded, keys)?;
-    let b = extent_frame::Parts::of(existing, keys)?;
-    if a.frame.data_len != b.frame.data_len
-        || a.frame.stored_len != b.frame.stored_len
-        || a.frame.encryption != b.frame.encryption
-        || a.stored != b.stored
-    {
-        return Ok(None);
-    }
-    let Ok(stored_len) = usize::try_from(a.frame.stored_len) else {
-        return Ok(None);
-    };
-    if uploaded.get(..stored_len) != existing.get(..stored_len) {
-        return Ok(None);
-    }
-    let a_footer = extent_frame::footer(uploaded, keys)?;
-    let b_footer = extent_frame::footer(existing, keys)?;
-    Ok(Some((a_footer, b_footer)))
 }
 
 /// Whether `err` is a local host `EIO` (retried up to `Writer::MAX_BODY_EIO_RETRIES`, board 15186).

@@ -262,7 +262,7 @@ pub(crate) fn list(daemon: &Daemon) -> Result<Vec<(PathBuf, CellState)>, Errno> 
 }
 
 /// Decodes the persisted logical `BlockDevice` image size (in bytes) from `open_cell`'s committed
-/// `CLADEBLK` root if `open_cell` is a `Kind::Disk` or legacy untyped (`None`) cell whose image
+/// `CLADEBLK` root if `open_cell` is a `Kind::Disk` or untyped (`None`) cell whose image
 /// has been initialized (board 15947, board 15963, review 534 #3424).
 pub(crate) fn persisted_disk_size(open_cell: &OpenCell) -> Result<Option<u64>, Errno> {
     if !matches!(open_cell.kind(), None | Some(Kind::Disk)) {

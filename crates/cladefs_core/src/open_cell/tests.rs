@@ -469,11 +469,10 @@ async fn create_at_version_clean_close_removes_keeper_and_allows_reclaim() {
     base.close().await;
 }
 
-/// Board 18895: opening a version must fail hard (no fallback to an unheld read) when the bucket
-/// cannot write a reader pin — both on buckets gated below `STORAGE_READER_PINS` (`ENOTSUP`) and
-/// on a read-only bucket handle that refuses writes.
+/// Board 18895: opening a version must fail hard (no fallback to an unheld read) when a read-only
+/// bucket handle refuses writes and cannot write a reader pin.
 #[tokio::test(flavor = "multi_thread")]
-async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
+async fn create_at_version_refuses_unwritable_buckets() {
     use bucket_cell::object_bucket::ObjectBucket;
     use futures::stream::BoxStream;
     use object_store::path::Path as ObjPath;
@@ -636,28 +635,6 @@ async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
     assert!(
         refused.iter().any(|p| p.contains("/refs/")),
         "expected open to fail at reader-pin PUT under refs/, refused paths: {refused:?}"
-    );
-
-    // (b) Bucket gated below the write floor must fail with ENOTSUP (BelowWriteFloor).
-    let old_bucket = Arc::new(ObjectBucket::new(mem, "").with_ratchet(
-        bucket_cell::testing::ratchet_at(formats::gates::OLDEST_WRITABLE_STORAGE - 1),
-    ));
-    let old_url = format!("memory:///board-18895-old-{:p}", Arc::as_ptr(&old_bucket));
-    crate::host_cell::use_bucket(&old_url, old_bucket);
-    let old_ver = dir.path().join("ver-old");
-    host_fs::may_block(|| OpenCell::create_at_version(&old_ver, (&old_url, kind), desc, vid))
-        .unwrap();
-    let old_err = Opening::here(ArenaChoice::BypassCache)
-        .unwrap()
-        .for_host()
-        .open(&old_ver)
-        .await
-        .err()
-        .expect("opening a version below write floor must fail hard");
-    assert_eq!(
-        old_err.errno(),
-        Some(Errno::ENOTSUP),
-        "expected ENOTSUP below write floor, got {old_err:?}"
     );
 
     base.close().await;

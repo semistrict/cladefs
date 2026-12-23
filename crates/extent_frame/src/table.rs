@@ -92,7 +92,7 @@ pub struct Block {
     pub crc: u32,
 }
 
-/// Encodes `footer` prefixed with its bucket layout `version` (doc-28, board 10038).
+/// Encodes `footer` prefixed with its bucket layout `version`.
 pub fn encode_footer(footer: &TableFooter, version: u32) -> Vec<u8> {
     let mut bytes = version.to_le_bytes().to_vec();
     bincode::serialize_into(&mut bytes, footer).expect("footers serialize");
@@ -102,7 +102,7 @@ pub fn encode_footer(footer: &TableFooter, version: u32) -> Vec<u8> {
 /// The table of `entries`, which are in their IDs' order ([`ExtentId`]'s: by sequence number, then
 /// cell, the order [`TableFooter::block`] finds them by), `rest`, and cladefs: `appendix`
 /// ([`Appendix`]); authenticated under the DEK `key` gives, and which it is
-/// ([`crate::Packer::keyed`], TASK-411.3), its footer stamped with `version` (doc-28, board 10038).
+/// ([`crate::Packer::keyed`], TASK-411.3), its footer stamped with `version`.
 ///
 /// Fallible variant of [`encode`] that returns `Err` instead of panicking if the encoded footer or
 /// part count exceeds `extent_frame` limits (`MAX_FOOTER_LEN`, `MAX_PARTS`, `MAX_TAIL_LEN`;
@@ -162,7 +162,7 @@ pub fn try_encode<'a>(
 /// The table of `entries`, which are in their IDs' order ([`ExtentId`]'s: by sequence number, then
 /// cell, the order [`TableFooter::block`] finds them by), `rest`, and cladefs: `appendix`
 /// ([`Appendix`]); authenticated under the DEK `key` gives, and which it is
-/// ([`crate::Packer::keyed`], TASK-411.3), its footer stamped with `version` (doc-28, board 10038).
+/// ([`crate::Packer::keyed`], TASK-411.3), its footer stamped with `version`.
 #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub fn encode<'a>(
     entries: impl IntoIterator<Item = (ExtentId, &'a str, u64, u64)>,
@@ -238,7 +238,7 @@ fn corrupt(what: &str) -> Corrupt {
 
 impl TableFooter {
     /// The footer whose bytes are `bytes`, checking its leading version against `format` and
-    /// refusing trailing bytes (doc-28, board 10038). cladefs: refused unless its blocks are as its
+    /// refusing trailing bytes. cladefs: refused unless its blocks are as its
     /// encoder lays them (board 8545): one after another from the data's start, none overlapping
     /// another, none past [`TABLE_BLOCK`], their first extents ascending, its appendix right after
     /// them; so that a table decodes each byte of its data at most once, and a forged footer can't
@@ -339,7 +339,7 @@ impl TableFooter {
 }
 
 /// The table whose bytes are `bytes` whole: its footer, its entries and its appendix, read by a
-/// reader holding `keys`, checking its footer version against `format` (doc-28, board 10038).
+/// reader holding `keys`, checking its footer version against `format`.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode(bytes: &[u8], keys: &dyn Keys, format: formats::Format) -> Result<Decoded, Error> {
     decode_with_key(bytes, keys, format).map(|(decoded, _)| decoded)

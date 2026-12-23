@@ -5,12 +5,11 @@
 //! Bazel-native coverage-guided fuzz tests for `bucket_cell` untrusted object decoders:
 //! - `object_tail`: segment/object tails (`object::Tail::of`) with CRC-repairing fixup
 //! - `checkpoint`: keyless checkpoint decoding (`checkpoint::decode`) with CRC-repairing fixup
-//! - `small_objects`: all small bucket metadata decoders seeded from golden format corpora
+//! - `small_objects`: all small bucket metadata decoders seeded with an object of each kind (`samples`)
 
-use std::path::{Path, PathBuf};
-
-use bucket_cell::layout::{self, CellId, Keys as _, Location};
+use bucket_cell::layout::{self, Location};
 use bucket_cell::recovery::State;
+use bucket_cell::samples::{self, Object};
 use extent_device::ExtentId;
 use fuzz_engine::mutator::Rng;
 use fuzz_engine::{FuzzConfig, run, run_with_fixup};
@@ -71,8 +70,7 @@ fn repair_tail_crcs_unconditional(buf: &mut [u8]) {
         .copy_from_slice(&table_crc.to_le_bytes());
 }
 
-/// Repairs part, footer, and table CRC32C fields on ~50% of mutated checkpoint buffers (skipping
-/// the 1-byte layout selector prefix) so SanCov + CmpLog penetrates into `TableFooter`, `State`,
+/// Repairs part, footer, and table CRC32C fields on ~50% of mutated checkpoint buffers so SanCov + CmpLog penetrates into `TableFooter`, `State`,
 /// block entry, and appendix decoders while still exercising CRC rejections on the other ~50%.
 fn repair_checkpoint_crcs(buf: &mut Vec<u8>, rng: &mut Rng) {
     if !rng.bool() {
@@ -81,11 +79,10 @@ fn repair_checkpoint_crcs(buf: &mut Vec<u8>, rng: &mut Rng) {
     repair_checkpoint_crcs_unconditional(buf);
 }
 
-fn repair_checkpoint_crcs_unconditional(buf: &mut [u8]) {
-    if buf.len() < 1 + TRAILER_LEN {
+fn repair_checkpoint_crcs_unconditional(obj: &mut [u8]) {
+    if obj.len() < TRAILER_LEN {
         return;
     }
-    let obj = &mut buf[1..];
     let trailer_start = obj.len() - TRAILER_LEN;
     let Ok(data_len_bytes): Result<[u8; 8], _> = obj[trailer_start..trailer_start + 8].try_into()
     else {
@@ -153,43 +150,17 @@ fn repair_checkpoint_crcs_unconditional(buf: &mut [u8]) {
         .copy_from_slice(&table_crc.to_le_bytes());
 }
 
-fn collect_bin_files(dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
-    let mut stack = vec![dir.to_path_buf()];
-    let mut paths: Vec<PathBuf> = Vec::new();
-    while let Some(cur) = stack.pop() {
-        // Optional corpus subdirectories may not exist outside Bazel runfiles.
-        let Ok(entries) = std::fs::read_dir(&cur) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|s| s.to_str()) == Some("bin") {
-                paths.push(path);
-            }
-        }
-    }
-    paths.sort();
-    for path in paths {
-        // Unreadable optional seed files are skipped without aborting fuzzing.
-        if let Ok(bytes) = std::fs::read(&path) {
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
-            out.push((stem, bytes));
-        }
-    }
-}
-
 fn sample_checkpoint_state(extents: u64) -> State {
     let cell = layout::test_cell(3);
     let mut state = State::new(cell);
     for seq in 0..extents {
-        let key: std::sync::Arc<str> =
-            std::sync::Arc::from(layout::Paths::NEW.segment(cell, seq / 2, 1));
+        let key: std::sync::Arc<str> = std::sync::Arc::from(layout::segment(cell, seq / 2, 1));
         state
             .extents
             .insert(ExtentId::new(cell.id, seq), Location { key, offset: seq * 4096, len: 4096 });
     }
     for seg in 0..extents.div_ceil(2) {
-        state.lengths.insert(std::sync::Arc::from(layout::Paths::NEW.segment(cell, seg, 1)), 8192);
+        state.lengths.insert(std::sync::Arc::from(layout::segment(cell, seg, 1)), 8192);
     }
     state.root = Some(b"root-seed".to_vec());
     state.through = Some(7);
@@ -226,13 +197,17 @@ fn fuzz_object_tail() {
         seeds.push(tail);
     }
 
-    // Wrap golden segment/checkpoint footers from `formats/bucket-layout` into valid framed tails.
-    let mut golden = Vec::new();
-    collect_bin_files(Path::new("formats/bucket-layout"), &mut golden);
+    // Every kind of footer, wrapped into a valid framed tail.
     let id = extent_frame::KeyId { cell: cell.id, generation: 0 };
     let dek = extent_frame::Secret::from_bytes(&[7; 32]);
-    for (stem, bytes) in golden {
-        if stem.contains("footer") {
+    for samples::Sample { kind, bytes, .. } in samples::objects() {
+        if matches!(
+            kind,
+            Object::SegmentFooter
+                | Object::OwnExtentFooter
+                | Object::CheckpointFooter
+                | Object::EvidenceFooter
+        ) {
             let framed = extent_frame::framed(&[0xabu8; 128], &bytes, (&dek, id));
             let tail_start = extent_frame::Frame::of(&framed).unwrap().tail().start as usize;
             seeds.push(framed[tail_start..].to_vec());
@@ -242,11 +217,8 @@ fn fuzz_object_tail() {
     seeds.push(Vec::new());
     seeds.push(vec![0u8; TRAILER_LEN]);
 
-    let cfg = FuzzConfig::new("bucket_cell_object_tail")
-        .max_len(16 * 1024)
-        .seeds(seeds)
-        .seed_dir("formats/bucket-layout")
-        .dictionary([
+    let cfg =
+        FuzzConfig::new("bucket_cell_object_tail").max_len(16 * 1024).seeds(seeds).dictionary([
             b"cladefs3".to_vec(),
             b"cladefs2".to_vec(),
             3u32.to_le_bytes().to_vec(),
@@ -286,43 +258,27 @@ fn fuzz_checkpoint() {
     let mut seeds = Vec::new();
     for extents in [0u64, 1, 8] {
         let encoded = bucket_cell::checkpoint::encode(&sample_checkpoint_state(extents), key);
-        for selector in [0u8, 1u8] {
-            let mut seed = Vec::with_capacity(1 + encoded.len());
-            seed.push(selector);
-            seed.extend_from_slice(&encoded);
-            let mut repaired = seed.clone();
-            repair_checkpoint_crcs_unconditional(&mut repaired);
-            assert_eq!(repaired, seed, "CRC fixup must be a no-op on a valid checkpoint");
-            let paths = if selector & 1 == 1 {
-                bucket_cell::layout::Paths::NEW
-            } else {
-                bucket_cell::layout::Paths::FLAT
-            };
-            assert!(bucket_cell::checkpoint::decode(&seed[1..], paths).is_ok());
-            seeds.push(seed);
-        }
+        let mut repaired = encoded.clone();
+        repair_checkpoint_crcs_unconditional(&mut repaired);
+        assert_eq!(repaired, encoded, "CRC fixup must be a no-op on a valid checkpoint");
+        assert!(bucket_cell::checkpoint::decode(&encoded).is_ok());
+        seeds.push(encoded);
     }
     seeds.push(Vec::new());
-    seeds.push(vec![0u8; 1 + TRAILER_LEN]);
+    seeds.push(vec![0u8; TRAILER_LEN]);
 
     let cfg =
         FuzzConfig::new("bucket_cell_checkpoint").max_len(32 * 1024).seeds(seeds).dictionary([
             b"cladefs3".to_vec(),
             3u32.to_le_bytes().to_vec(),
-            layout::FORMAT.oldest.to_le_bytes().to_vec(),
             layout::FORMAT.current.to_le_bytes().to_vec(),
         ]);
 
     let stats = run_with_fixup(
         cfg,
         |input| {
-            let (paths, bytes) = match input.split_first() {
-                Some((&layout, rest)) if layout & 1 == 1 => (bucket_cell::layout::Paths::NEW, rest),
-                Some((_, rest)) => (bucket_cell::layout::Paths::FLAT, rest),
-                None => (bucket_cell::layout::Paths::FLAT, input),
-            };
             // Fuzz target: decoder refusal on corrupted/mutated checkpoints is expected.
-            let _ = bucket_cell::checkpoint::decode(bytes, paths);
+            let _ = bucket_cell::checkpoint::decode(input);
         },
         repair_checkpoint_crcs,
     );
@@ -335,121 +291,32 @@ fn fuzz_checkpoint() {
 
 #[test]
 fn fuzz_small_objects() {
-    // Load every golden `.bin` case from `formats/bucket-layout`, `formats/bucket-events`, and
-    // `formats/format-gates`, prepending the selector byte that routes it to its matching decoder.
-    let mut seeds: Vec<Vec<u8>> = Vec::new();
-    let mut push_prefixed = |selector: u8, bytes: &[u8]| {
-        let mut s = Vec::with_capacity(1 + bytes.len());
-        s.push(selector);
-        s.extend_from_slice(bytes);
-        seeds.push(s);
+    // An object of every kind, and nothing for each, after the number that picks its decoder.
+    let selector = |kind: Object| {
+        let at =
+            Object::ALL.iter().position(|&other| other == kind).expect("a kind of Object::ALL");
+        u8::try_from(at).expect("few kinds")
     };
-
-    let mut layout_bins = Vec::new();
-    collect_bin_files(Path::new("formats/bucket-layout"), &mut layout_bins);
-    for (stem, bytes) in &layout_bins {
-        if stem.starts_with("head") {
-            push_prefixed(0, bytes);
-            push_prefixed(7, bytes);
-        } else if stem == "reference" {
-            push_prefixed(1, bytes);
-        } else if stem.starts_with("mirror") {
-            push_prefixed(2, bytes);
-        } else if stem == "retired" {
-            push_prefixed(3, bytes);
-        } else if stem == "collector-lease" {
-            push_prefixed(4, bytes);
-        } else if stem == "identity" {
-            push_prefixed(5, bytes);
-        } else if stem.starts_with("state") {
-            push_prefixed(8, bytes);
-        } else if stem == "registry" {
-            push_prefixed(9, bytes);
-        } else if stem == "segment-footer" {
-            push_prefixed(10, bytes);
-        } else if stem == "own-extent-footer" {
-            push_prefixed(11, bytes);
-        } else {
-            push_prefixed(0, bytes);
-        }
-    }
-
-    let mut event_bins = Vec::new();
-    collect_bin_files(Path::new("formats/bucket-events"), &mut event_bins);
-    for (_, bytes) in &event_bins {
-        push_prefixed(6, bytes);
-    }
-
-    let mut gate_bins = Vec::new();
-    collect_bin_files(Path::new("formats/format-gates"), &mut gate_bins);
-    for (_, bytes) in &gate_bins {
-        push_prefixed(12, bytes);
-    }
-
-    // Synthetic seeds covering empty payloads and current-version format gates for every selector.
-    for selector in 0u8..13 {
-        push_prefixed(selector, &[]);
-    }
-    push_prefixed(12, &formats::Gates::current().encode());
-
-    assert!(
-        !layout_bins.is_empty() && !event_bins.is_empty() && !gate_bins.is_empty(),
-        "expected golden corpora in formats/{{bucket-layout,bucket-events,format-gates}}"
-    );
+    let seeds: Vec<Vec<u8>> = samples::objects()
+        .into_iter()
+        .map(|sample| (sample.kind, sample.bytes))
+        .chain(Object::ALL.map(|kind| (kind, Vec::new())))
+        .map(|(kind, bytes)| [&[selector(kind)], &bytes[..]].concat())
+        .collect();
 
     let cfg =
         FuzzConfig::new("bucket_cell_small_objects").max_len(16 * 1024).seeds(seeds).dictionary([
             b"fxev".to_vec(),
-            b"cladefs format 1\n".to_vec(),
-            layout::FORMAT.oldest.to_le_bytes().to_vec(),
-            39u32.to_le_bytes().to_vec(),
-            40u32.to_le_bytes().to_vec(),
+            b"\"storage_versions\"".to_vec(),
             layout::FORMAT.current.to_le_bytes().to_vec(),
             bucket_cell::events::FORMAT.current.to_le_bytes().to_vec(),
         ]);
 
     let stats = run(cfg, |input| {
         let Some((&which, bytes)) = input.split_first() else { return };
-        let cell = CellId { tenant: 1, id: (2 << 48) | 5 };
-        // Fuzz target: malformed metadata objects are expected to return Err cleanly.
-        match which % 12 {
-            0 => {
-                let _ = layout::Reference::decode(bytes);
-            }
-            1 => {
-                let _ = layout::Mirror::decode(bytes);
-            }
-            2 => {
-                let _ = layout::Retired::decode(bytes);
-            }
-            3 => {
-                let _ = bucket_cell::passed::CollectorLease::decode(cell, bytes);
-            }
-            4 => {
-                let _ = bucket_cell::identity::parse(bytes);
-            }
-            5 => {
-                let _ = bucket_cell::events::decode(bytes);
-            }
-            6 => {
-                let _ = layout::Record::decode(cell, bytes);
-            }
-            7 => {
-                let _ = layout::EpochState::decode(cell, 5, 0, bytes);
-            }
-            8 => {
-                let _ = bucket_cell::identity::parse_registry(bytes);
-            }
-            9 => {
-                let _ = layout::decode_segment_footer(bytes);
-            }
-            10 => {
-                let _ = layout::decode_own_extent_footer(bytes);
-            }
-            _ => {
-                let _ = formats::Gates::decode(bytes);
-            }
-        }
+        let kind = Object::ALL[usize::from(which) % Object::ALL.len()];
+        // Fuzz target: malformed objects are expected to return Err cleanly.
+        let _ = kind.decode(bytes);
     });
 
     assert!(stats.executions > 0);

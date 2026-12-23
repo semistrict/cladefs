@@ -179,10 +179,6 @@ impl<D: Dir> Recovering<D> {
         let CellFile { block_size, cell, bucket, capacity, kind, version, .. } = file;
         let Opening { state, layer, taken: found, cache, keys, held } = opening;
         ensure!(state.cell == cell, "cell {cell} opened as {}", state.cell);
-        // cladefs: the keys its writer's taking gives its epochs (doc-33, Keys); a version's cell,
-        // taken by none, holds no segment of its own to key.
-        let paths =
-            found.as_ref().map_or(bucket_cell::layout::Paths::FLAT, |found| found.head.paths);
         // cladefs: authenticate every recovered segment (both unframed raw/log segments and whole
         // framed segments' trailer, table, and footer MAC) under `keys` BEFORE framing raw logs,
         // rebasing, or trusting `local-punch` (C2), then frame any remaining raw logs under `keys`
@@ -230,7 +226,7 @@ impl<D: Dir> Recovering<D> {
         for (footer, number) in landed {
             let segment = SegmentId { cell: cell.id, number };
             leaving.push(segment_path(segment));
-            leaving.extend((footer.own(paths)).map(|(extent, _)| extent_path(extent)));
+            leaving.extend(footer.own().map(|(extent, _)| extent_path(extent)));
         }
         remove_leaving(&*dir, leaving);
 
@@ -242,9 +238,9 @@ impl<D: Dir> Recovering<D> {
         });
         let mut named_own = BTreeSet::new();
         for (footer, number) in wal.segments() {
-            let key = paths.segment(cell, footer.segment, footer.epoch);
+            let key = layout::segment(cell, footer.segment, footer.epoch);
             replay.extents.segments.insert(key, SegmentId { cell: cell.id, number: *number });
-            replay.apply_contents(footer.segment, footer.epoch, &footer.contents, paths);
+            replay.apply_contents(footer.segment, footer.epoch, &footer.contents);
             named_own.extend(footer.own_extents());
         }
         // cladefs: a log ends with no commit unended (`wal::recover`, TASK-92.41).
@@ -303,10 +299,7 @@ impl<D: Dir> Recovering<D> {
         let opened = (epoch, recovered.next, chain);
         let files = (options.open_files, keys.clone());
         let mut segments = Segments::open(&*dir, (cell.id, tracked), opened, files, false)?;
-        let local_punch_enabled = bucket_ratchet
-            .as_deref()
-            .is_some_and(|r| r.storage() >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL)
-            && crate::layout::format_for_dir(&*dir)? >= 21;
+        let local_punch_enabled = found.as_ref().is_some_and(|taken| taken.head.epoch > 0);
         if local_punch_enabled && wal.segments().len() >= crate::upload::IN_FLIGHT {
             segments.set_sector_in_place(true);
         }
@@ -359,7 +352,6 @@ impl<D: Dir> Recovering<D> {
             ephemeral: None,
             checkpoint_bytes: 0,
             bucket_ratchet,
-            paths,
             local_punch_enabled,
             local_punch,
         };
@@ -406,8 +398,8 @@ impl<D: Dir> ClaimedReadOnly<D> {
         self.file.version
     }
 
-    /// Computes metadata strictly in memory from a remote state (version cell or active Fast WAL
-    /// cell) without reading or mutating the local WAL (board 16190, review 724 #4455, #4459).
+    /// Computes metadata strictly in memory from a remote state (e.g. a version cell) without
+    /// reading or mutating the local WAL (board 16190, review 724 #4455, #4459).
     pub fn inspect_remote(
         &self,
         state: bucket_cell::State,
@@ -461,10 +453,8 @@ impl<D: Dir> ClaimedReadOnly<D> {
             return Err(bucket_cell::Error::Diverged.into());
         }
         let mut pending_bytes = 0u64;
-        // cladefs: its objects at the keys its head's paths give its epochs (doc-33, Keys).
-        let paths = taken.head.paths;
         for (footer, number) in wal.segments() {
-            state.apply_contents(footer.segment, footer.epoch, &footer.contents, paths);
+            state.apply_contents(footer.segment, footer.epoch, &footer.contents);
             let seg_bytes = *segment_sizes
                 .get(number)
                 .with_context(|| format!("segment {number} missing verified size"))?;
@@ -495,7 +485,7 @@ impl<D: Dir> ClaimedReadOnly<D> {
             uploaded: cold_uploaded,
             pending_bytes,
             fsync: taken.head.level.unwrap_or(bucket_cell::layout::Fsync::Ordered),
-            wal: taken.head.wal,
+            wal: taken.head.wal_peer.as_ref().map(|peer| peer.incarnation),
         };
         Ok(InspectedMetadata {
             cell: self.file.cell,

@@ -729,7 +729,6 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                         cell: disk_src.1,
                         source_token: 1,
                         target_token: 2,
-                        target_wal: vec![],
                         committed: 0,
                         writer_epoch: 0,
                         // A durable disk cell's hand-over: no host incarnations (storage v11's

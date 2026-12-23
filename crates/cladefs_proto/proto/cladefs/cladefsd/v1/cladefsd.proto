@@ -57,13 +57,13 @@
 // 4 MiB, which the Rust client (cladefs::cladefsd::control) and the Go client (go/cladefsd/v1)
 // raise to it, failed GetStats at some hundreds of VMs. Requests are 4 MiB at most.
 //
-// Compatibility (TASK-50.5, doc-28): v1 only grows, checked against the last build's by
-// go/compat.sh (board 10056). Calls and fields are added; none is removed, renamed, renumbered or
-// given another meaning or type, and no field number is used twice (a field that goes is
-// `reserved`). A field a daemon doesn't know of is zero, empty or false, which each says it means;
-// a caller ignores fields it doesn't know of. A call an older daemon lacks fails with
-// UNIMPLEMENTED. Errnos keep their codes. A change that breaks a caller is v2, served beside v1
-// until callers move.
+// Compatibility (TASK-50.5, doc-28): v1 only grows from what it was on 2026-12-22, checked against
+// the last build's by go/compat.sh (board 10056). Calls and fields are added; none is removed,
+// renamed, renumbered or given another meaning or type, and no field number is used twice (a field
+// that goes is `reserved`). A field a daemon doesn't know of is zero, empty or false, which each
+// says it means; a caller ignores fields it doesn't know of. A call an older daemon lacks fails
+// with UNIMPLEMENTED. Errnos keep their codes. A change that breaks a caller is v2, served beside
+// v1 until callers move.
 //
 // Cells (TASK-364, doc-20): a tenant's cell has one kind, kept under the cell's prefix in the
 // bucket, and a host takes a cell whole, its head with it. A cell is named by its tenant and its
@@ -90,7 +90,8 @@ service Cladefsd {
   // currently in flight (retry), whereas FAILED_PRECONDITION with ESTALE means the token is fenced
   // by a later placement.
   rpc CreateCell(CreateCellRequest) returns (CreateCellResponse);
-  // Makes a cell holding an Fxfs filesystem of a container image: a base for VMs to fork.
+  // Makes a disk cell holding a filesystem of a container image, host directory, or raw disk
+  // image: a base for VMs to fork.
   rpc ImportImage(ImportImageRequest) returns (ImportImageResponse);
   // Makes a memory cell holding a VM snapshot's memory file (board 11222): its pages, those of
   // zeros discarded as holes, committed at once, and optionally a version made of it.
@@ -124,8 +125,7 @@ service Cladefsd {
   // Keep the VM paused and alive until WaitMemoryPostCopy succeeds on the target.
   // These calls transfer volatile RAM only. They do not transfer disk ownership.
   rpc StartMemoryPostCopy(StartMemoryPostCopyRequest) returns (StartMemoryPostCopyResponse);
-  // Listen for the restored VM on a fresh memory cell. A dedicated RPC prevents
-  // an older daemon from silently serving an empty cell in place of the source.
+  // Listen for the restored VM on a fresh memory cell.
   rpc ServePostCopyMemory(ServePostCopyMemoryRequest) returns (ServeMemoryResponse);
   // Wait for the receiving VM to own every page. A disconnect fails the wait.
   rpc WaitMemoryPostCopy(WaitMemoryPostCopyRequest) returns (WaitMemoryPostCopyResponse);
@@ -193,8 +193,6 @@ service Cladefsd {
   // than its own, as a base image many tenants fork; unshared, such forks fail
   // (PERMISSION_DENIED, EACCES), and those made live on.
   rpc ShareVersion(ShareVersionRequest) returns (ShareVersionResponse);
-  // (AttachBase, which attached a fork of a cell to a cell, retired with shared volumes, board
-  // 14527.)
   // Returns once every commit of a cell, as of the call, is uploaded: in the daemon's bucket,
   // as before a clean stop.
   rpc SyncCell(SyncCellRequest) returns (SyncCellResponse);
@@ -265,21 +263,9 @@ service Cladefsd {
   rpc SetDiskWeight(SetDiskWeightRequest) returns (SetDiskWeightResponse);
   // What the host's disk a tenant takes, or every tenant together, and its limit.
   rpc GetTenantDisk(GetTenantDiskRequest) returns (GetTenantDiskResponse);
-  // Has the hosts sharing the daemon's bucket be these (TASK-406.2): its cells' fetchers ask the
-  // host that owns a part, by rendezvous hashing of the object's key and the part's number over
-  // them, for it before the bucket, and it serves them the parts it owns. Those it had are kept,
-  // down or not. FAILED_PRECONDITION (ENOTSUP) if the daemon serves no peers (it was started
-  // without CLADEFSD_PEER_ADDRESS); INVALID_ARGUMENT (EINVAL) for an address that is no
-  // HOST:PORT.
-  // Has the hosts sharing the daemon's bucket be those at `addresses`, this host's among them or
-  // not (board 7488). On unscoped daemons (`[peers].site` unset), publishes to the bucket's global
-  // `events` object so other unscoped daemons converge. For multi-site / topology-aware fleets,
-  // use `SetScopedPeers` instead so older daemons reject it with UNIMPLEMENTED rather than
-  // interpreting an empty `addresses` list as clearing bucket-wide peers.
-  rpc SetPeers(SetPeersRequest) returns (SetPeersResponse);
-  // Replaces this daemon's same-site peer list from topology-aware endpoints, applying locally
-  // without publishing to the bucket-global unscoped `events` log (board 15899). Older daemons
-  // reject this RPC with UNIMPLEMENTED rather than clearing bucket-global peers.
+  // Replaces this daemon's same-site peer list from topology-aware endpoints (board 15899).
+  // FAILED_PRECONDITION (ENOTSUP) if the daemon serves no peers (it was started without
+  // `[peers].address`); INVALID_ARGUMENT (EINVAL) for an address that is no HOST:PORT.
   rpc SetScopedPeers(SetScopedPeersRequest) returns (SetPeersResponse);
   // Shreds a cell (TASK-411.7, doc-16 Shredding): takes every wrapped KEK out of its object in the
   // daemon's bucket, by a conditional update, so that its keys unwrap no more and no host
@@ -323,21 +309,17 @@ service Cladefsd {
   // and which KMS each bucket is under, stay the daemon's start's. Call it on every host.
   rpc ReloadKms(ReloadKmsRequest) returns (ReloadKmsResponse);
   // Decommissions a host gone for good, of the incarnation given (backlog doc-25): its tombstone
-  // written in every bucket the registry records, so that no host of it refers to a version from
-  // then on (a host of it refuses to fork, or to start, once it reads it); then the references
-  // of its ephemeral cells, which no host holds any more, retired, `most` of them at most, in
-  // whichever bucket each is (boards 8517, 8519, 8523). Returns how many it retired, and how many
-  // it found and left: a call cut off by its deadline, or that left some, keeps what it retired,
-  // and a call again continues, retiring what is left; what it retires it retires in batches,
-  // references first, then their index entries. For an incarnation no host has: a host of it
-  // still holding its cells would read what is collected. The daemon's own incarnation, or one no
-  // host makes (an even number, 0 among them), is refused (INVALID_ARGUMENT, EINVAL); a bucket
-  // out of reach fails it (INTERNAL, EIO), never answering that it retired none. Incarnations
-  // are written in base 32 everywhere they are printed (cladefsctl, the daemon's log).
+  // is written in every bucket the registry records, so that no host of it makes an ephemeral cell
+  // from then on and the collector ends the heads of its ephemeral cells and unfinished
+  // promotions. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
+  // is refused (INVALID_ARGUMENT, EINVAL), as is, before anything is written, one that no cell's
+  // head names (NOT_FOUND, ENOENT), as a mistyped one's, unless `none_ok`: a head's read a cell. A
+  // bucket out of reach fails it (INTERNAL, EIO).
+  // Incarnations are written in base 32 everywhere they are printed (cladefsctl, the daemon's log).
   rpc DecommissionHost(DecommissionHostRequest) returns (DecommissionHostResponse);
-  // Lists every incarnation of a host whose ephemeral cells have references in the buckets the
-  // registry records, or that was decommissioned there, with its count of references (board
-  // 8521): for an operator to find a lost host's incarnation without its disk or its log.
+  // Lists every host incarnation that a cell's head names as its ephemeral cell's, or that was
+  // decommissioned, in the buckets the registry records (board 8521): for an operator to find a
+  // lost host's incarnation without its disk or its log. A head's read a cell.
   rpc ListEphemeralHosts(ListEphemeralHostsRequest) returns (ListEphemeralHostsResponse);
   // Begins the live migration of an ephemeral cell to the daemon whose peer address is `peer`
   // (backlog doc-25, TASK-698.4): that daemon refers to the cell's origin first, then takes its
@@ -590,7 +572,6 @@ message ExportNfs {
 // A live migration of an ephemeral cell to begin. The target daemon chooses its own managed JBOD
 // disk.
 message MigrateEphemeralCellRequest {
-  reserved 1, 3;
   // The peer address of the daemon it goes to.
   string peer = 2;
   // The cell's tenant.
@@ -607,7 +588,6 @@ message MigrateEphemeralCellResponse {
 
 // An ephemeral migration's hand-over.
 message HandOverEphemeralCellRequest {
-  reserved 1, 2;
   // The cell's tenant.
   uint64 tenant = 3;
   // The cell's ID.
@@ -619,7 +599,6 @@ message HandOverEphemeralCellResponse {}
 
 // An ephemeral migration to end.
 message AbortEphemeralMigrationRequest {
-  reserved 1;
   // The cell's tenant.
   uint64 tenant = 2;
   // The cell's ID.
@@ -758,22 +737,17 @@ message WaitEphemeralHandOverResponse {
 message DecommissionHostRequest {
   // The incarnation of the host's ephemeral cells' directory (CLADEFSD_EPHEMERAL).
   uint64 incarnation = 1;
-  // The most references to retire in this call: 0 for the daemon's default, 10,000.
-  uint64 most = 2;
+  // Whether to decommission it though no cell's head names it: a host that kept no ephemeral cell.
+  bool none_ok = 2;
 }
 
-// What was retired.
-message DecommissionHostResponse {
-  // How many references of its ephemeral cells.
-  uint64 retired = 1;
-  // How many it found and left, past `most`: a call again retires them.
-  uint64 left = 2;
-}
+// The host incarnation has been decommissioned.
+message DecommissionHostResponse {}
 
-// Asks for the incarnations of hosts with ephemeral cells' references in the buckets.
+// Asks for the incarnations of hosts of ephemeral cells, and of those decommissioned.
 message ListEphemeralHostsRequest {}
 
-// The incarnations of hosts with ephemeral cells' references in the buckets, in order.
+// The incarnations of hosts of ephemeral cells, and of those decommissioned, in order.
 message ListEphemeralHostsResponse {
   // Each incarnation, by its number.
   repeated EphemeralHost hosts = 1;
@@ -783,19 +757,17 @@ message ListEphemeralHostsResponse {
 message EphemeralHost {
   // Its incarnation (DecommissionHostRequest's).
   uint64 incarnation = 1;
-  // How many references of its ephemeral cells the buckets' index names.
-  uint64 references = 2;
+  // How many cells' heads name it: the ephemeral cells it holds, those it promotes, and those
+  // being handed over to it.
+  uint64 cells = 2;
   // Whether it was decommissioned (DecommissionHost).
   bool decommissioned = 3;
 }
 
 // Makes an empty cell. The daemon chooses the managed JBOD disk automatically.
 message CreateCellRequest {
-  reserved 1;
   // The most bytes it holds.
   uint64 capacity = 2;
-  // Once the branch to take: a cell named is taken.
-  reserved 3;
   // The fencing token to place it at (PlaceCell), if any: of a placement no earlier than the
   // last writer's of the cell to take, or the take fails (FAILED_PRECONDITION, ESTALE).
   optional uint64 token = 4;
@@ -807,11 +779,6 @@ message CreateCellRequest {
   uint64 cell = 6;
   // The cell's kind, which says what opens it.
   CellKind kind = 7;
-  // Once a version to copy: versions fork straight, ForkCell's `version`.
-  // 9 (`replicas`) and 11 (`force`): retired with peer-replicated commits (doc-21, hotbed question 592).
-  // 13 (`fast_wal`): retired with Fast WAL (hotbed question 711).
-  reserved 8, 9, 11, 13;
-  reserved "replicas", "force", "fast_wal";
   // What its guest's fsync waits for (doc-12).
   FsyncLevel fsync = 10;
   // Optional per-cell uploader interval in milliseconds (hotbed question 534). Unset keeps the
@@ -823,10 +790,10 @@ message CreateCellRequest {
   // `upload_interval_ms` unset and `fsync == FSYNC_LEVEL_ORDERED`
   // (INVALID_ARGUMENT otherwise).
   bool ephemeral = 14;
-  // When taking an existing cell (`cell != 0`) whose bucket head still names another host's POSIX
-  // WAL (`Record::wal`), explicitly clear that WAL ownership and take over from the latest
-  // cold-uploaded bucket state, discarding any commits that existed only in that unreachable WAL
-  // (board 16717). Refused (`INVALID_ARGUMENT`) when `cell == 0` or `ephemeral == true`.
+  // When taking an existing cell (`cell != 0`) whose bucket head still names a Peer WAL backup
+  // (`head.wal_peer`), explicitly clear that WAL ownership and take over from the latest
+  // cold-uploaded bucket state, discarding any commits that existed only in that unreachable WAL.
+  // Refused (`INVALID_ARGUMENT`) when `cell == 0` or `ephemeral == true`.
   bool force_drop_wal = 15;
 }
 
@@ -835,36 +802,26 @@ message CreateCellRequest {
 enum FsyncLevel {
   // In the daemon's memory, in order: survives what leaves the daemon alive.
   FSYNC_LEVEL_ORDERED = 0;
-  // Deprecated: mapped to FSYNC_LEVEL_ORDERED with a warning.
-  FSYNC_LEVEL_LOCAL = 1 [deprecated = true];
-  // 2 (`FSYNC_LEVEL_REPLICATED`): retired with peer-replicated commits (doc-21, hotbed question 592).
-  // 3 (`FSYNC_LEVEL_FAST_WAL`): retired with Fast WAL (hotbed question 711).
-  reserved 2, 3;
-  reserved "FSYNC_LEVEL_REPLICATED", "FSYNC_LEVEL_FAST_WAL";
-  // Synced to the daemon's durable volume (`[[disks]].durable = true` or
-  // `[disk].shared_volume_dir`) with the volume's persistent UUIDv7 CAS-recorded in `<C>head.wal`
-  // before acknowledging fsync (storage ratchet v7, board 16717). Survives host crashes and (when
-  // mounted on an attached zonal or replicated block volume) host loss until background cold
-  // uploads catch up.
+  // Replicated to a Peer WAL backup peer whose incarnation is CAS-recorded in `<C>head.wal_peer`
+  // before acknowledging fsync. Survives host loss until background cold uploads catch up.
   FSYNC_LEVEL_WAL = 4;
 }
 
 // What a cell holds, which says what opens it (the type's name is renamed with the rest,
 // TASK-508.4).
 enum CellKind {
-  // Retired (hotbed question 673): Fxfs has been removed; use CELL_KIND_DISK.
-  CELL_KIND_FXFS = 0 [deprecated = true];
+  // Unset; refused with INVALID_ARGUMENT.
+  CELL_KIND_UNSPECIFIED = 0;
   // A database of sqlite_cladefs, which its VFS alone opens.
   CELL_KIND_SQLITE = 1;
   // A VM's memory: a block_device whose contents are its image (TASK-456).
   CELL_KIND_MEMORY = 2;
-  // A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. XFS or ext4; storage v3+).
+  // A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. XFS or ext4).
   CELL_KIND_DISK = 3;
 }
 
 // The cell made.
 message CreateCellResponse {
-  reserved 1;
   // Its tenant.
   uint64 tenant = 2;
   // Its cell: the one named, or the new one.
@@ -873,8 +830,8 @@ message CreateCellResponse {
 
 // What filesystem format ImportImage writes into the new cell.
 enum ImportFilesystem {
-  // Retired (hotbed question 673): Fxfs has been removed; use IMPORT_FILESYSTEM_XFS, EXT4, or RAW.
-  IMPORT_FILESYSTEM_FXFS = 0 [deprecated = true];
+  // Unset; refused with INVALID_ARGUMENT.
+  IMPORT_FILESYSTEM_UNSPECIFIED = 0;
   // A sparse ext4 filesystem inside a block-device cell (for `F_DISK` / `/dev/vextN` with
   // `-o dax=always` and online grow via `resize2fs`).
   IMPORT_FILESYSTEM_EXT4 = 1;
@@ -891,7 +848,6 @@ enum ImportFilesystem {
 // Makes a cell of a container image, host directory, or raw disk image. The daemon chooses the
 // managed JBOD disk automatically.
 message ImportImageRequest {
-  reserved 1;
   // The most bytes it holds (for EXT4/XFS/RAW disk cells: the exact page-aligned disk image size).
   uint64 capacity = 2;
   // The image, on the daemon's host: an OCI image layout (as `skopeo copy` makes, or
@@ -904,7 +860,7 @@ message ImportImageRequest {
   string reference = 4;
   // The tenant of the new cell (0 for the default tenant).
   uint64 tenant = 5;
-  // The filesystem format to build into the cell. Unset (0) builds an Fxfs cell.
+  // The filesystem format to build into the cell (required; UNSPECIFIED is refused).
   ImportFilesystem filesystem = 6;
   // Whether to make an initial version of the cell as part of the import.
   bool make_version = 7;
@@ -916,7 +872,6 @@ message ImportImageRequest {
 
 // The cell made.
 message ImportImageResponse {
-  reserved 1;
   // Its tenant.
   uint64 tenant = 2;
   // Its cell, a new one.
@@ -928,7 +883,6 @@ message ImportImageResponse {
 // Makes a memory cell of a snapshot's memory file (board 11222). The daemon chooses the managed
 // JBOD disk automatically.
 message ImportMemoryRequest {
-  reserved 1;
   // The memory file, on the daemon's host: non-empty, a whole number of 4 KiB pages.
   string file = 2;
   // The tenant of the new cell (0 for the default tenant).
@@ -952,7 +906,6 @@ message ImportMemoryResponse {
 
 // Forks an immutable version of a cell. The daemon chooses the managed JBOD disk automatically.
 message ForkCellRequest {
-  reserved 1, 2, 3, 4, 5;
   // Required non-zero immutable version ID of `(tenant, cell)` to fork on this host or any other.
   // Passing 0 is refused with INVALID_ARGUMENT (EINVAL).
   uint64 version = 6;
@@ -960,7 +913,6 @@ message ForkCellRequest {
   uint64 tenant = 7;
   // The source cell's ID.
   uint64 cell = 8;
-  bool ephemeral = 9 [deprecated = true];
   // Optional destination tenant for the forked cell; unset or 0 inherits the source cell's tenant.
   // Cross-tenant forks of a non-default-tenant cell require a shared version (PERMISSION_DENIED).
   optional uint64 target_tenant = 10;
@@ -983,9 +935,6 @@ message ForkCellRequest {
   // keeps the version's; smaller than the version's, or misaligned to grow a disk cell,
   // INVALID_ARGUMENT. A persistent cell's of a version alone (INVALID_ARGUMENT otherwise).
   optional uint64 capacity = 14;
-  // 15 (`fast_wal`): retired with Fast WAL (hotbed question 711).
-  reserved 15;
-  reserved "fast_wal";
   // What its guest's fsync waits for.
   FsyncLevel fsync = 16;
 }
@@ -1040,7 +989,6 @@ message ServeMemoryResponse {}
 
 // The fork made.
 message ForkCellResponse {
-  reserved 1;
   // Its tenant.
   uint64 tenant = 2;
   // Its cell, a new one.
@@ -1049,7 +997,6 @@ message ForkCellResponse {
 
 // Deletes a cell.
 message DeleteCellRequest {
-  reserved 1;
   // The cell's tenant.
   uint64 tenant = 2;
   // The cell's ID.
@@ -1061,7 +1008,6 @@ message DeleteCellResponse {}
 
 // Deletes this host's copy of a cell.
 message DropCellRequest {
-  reserved 1;
   // The cell's tenant.
   uint64 tenant = 2;
   // The cell's ID.
@@ -1073,7 +1019,6 @@ message DropCellResponse {}
 
 // Sets a cell's capacity.
 message ResizeCellRequest {
-  reserved 1;
   // Its new capacity, in bytes.
   uint64 capacity = 2;
   // The cell's tenant.
@@ -1087,8 +1032,6 @@ message ResizeCellResponse {}
 
 // Places a cell.
 message PlaceCellRequest {
-  reserved 1, 3;
-  reserved "force";
   // The placement's fencing token, its boot ID: greater than every earlier placement's.
   uint64 token = 2;
   // The cell's tenant.
@@ -1102,7 +1045,6 @@ message PlaceCellResponse {}
 
 // Makes a version of a cell.
 message MakeVersionRequest {
-  reserved 1, 3;
   // If not 0, how many versions of the cell to keep, this one the newest: the rest are dropped
   // once the head names it.
   uint32 keep_last = 2;
@@ -1120,7 +1062,6 @@ message MakeVersionResponse {
 
 // Lists the versions of a cell.
 message ListVersionsRequest {
-  reserved 1;
   // The cell's tenant.
   uint64 tenant = 2;
   // The cell's ID.
@@ -1146,7 +1087,6 @@ message ListVersionsResponse {
 
 // Drops versions of a cell.
 message DropVersionsRequest {
-  reserved 1;
   // The versions to drop.
   repeated uint64 versions = 2;
   // The cell's tenant.
@@ -1160,7 +1100,6 @@ message DropVersionsResponse {}
 
 // Shares a version, or no longer.
 message ShareVersionRequest {
-  reserved 1;
   // The version, uploaded.
   uint64 version = 2;
   // Whether other tenants' forks of it are made from now on.
@@ -1176,9 +1115,6 @@ message ShareVersionResponse {}
 
 // Makes a cell a public base.
 message MakePublicRequest {
-  // 2 (`attach_only`): retired with shared volumes (board 14527).
-  reserved 1, 2;
-  reserved "attach_only";
   // The cell's tenant.
   uint64 tenant = 3;
   // The cell's ID.
@@ -1190,7 +1126,6 @@ message MakePublicResponse {}
 
 // Waits for a cell's commits to be in object storage.
 message SyncCellRequest {
-  reserved 1;
   // The cell's tenant.
   uint64 tenant = 2;
   // The cell's ID.
@@ -1202,7 +1137,6 @@ message SyncCellResponse {}
 
 // Asks what a cell is, and holds.
 message StatCellRequest {
-  reserved 1;
   // The cell's tenant.
   uint64 tenant = 2;
   // The cell's ID.
@@ -1211,8 +1145,6 @@ message StatCellRequest {
 
 // What a cell is, and holds.
 message StatCellResponse {
-  // Once its branch: its cell's ID, `cell`.
-  reserved 1;
   // The most bytes it holds.
   uint64 capacity = 2;
   // The bytes its extents hold.
@@ -1257,11 +1189,6 @@ message StatCellResponse {
   uint64 own_extents = 19;
   // How many it holds that it inherited: those whose bytes are `inherited`.
   uint64 inherited_extents = 20;
-  // Once the version of its cell a copy was of: versions are forked straight.
-  // 22, 24..=28: retired with peer-replicated commits (doc-21, hotbed question 592).
-  // 29..=31: retired with Fast WAL (hotbed question 711).
-  reserved 21, 22, 24, 25, 26, 27, 28, 29, 30, 31;
-  reserved "replicas", "configuration", "degraded", "members_up", "active_replicas", "forced_after", "fast_wal", "fast_wal_bucket", "fast_wal_degraded";
   // What its guest's fsync waits for, as its writer's taking found it.
   FsyncLevel fsync = 23;
   // Whether this cell is a host-local ephemeral cell (doc-25): kept on host SSD alone, never
@@ -1283,13 +1210,11 @@ message StatCellResponse {
   // The grant ceiling its guest currently holds (doc-4's `F_GRANT` / `RESERVE`, board 14982),
   // in bytes of cell usage (`INFO`'s `used`), or 0 if the cell holds no grant.
   uint64 disk_granted_bytes = 36;
-  // Hyphenated RFC 9562 UUIDv7 of the POSIX WAL currently recorded in this cell's bucket head as
-  // holding unuploaded commits (`Record::wal`, board 16717), or empty if no WAL owns unuploaded
-  // commits.
+  // Hyphenated RFC 9562 UUIDv7 of the Peer WAL incarnation currently recorded in this cell's
+  // bucket head as holding unuploaded commits, or empty if none.
   string wal_id = 37;
   // Logical capacity (in bytes) of the cell: for initialized Kind::Disk cells, the persisted
-  // BlockDevice image size rather than the CoW-padded OpenCell quota (`capacity`). Zero on older
-  // daemons that do not populate this field.
+  // BlockDevice image size rather than the CoW-padded OpenCell quota (`capacity`).
   uint64 logical_capacity = 38;
 }
 
@@ -1304,7 +1229,6 @@ message ListCellsResponse {
 
 // A cell the daemon serves.
 message ListedCell {
-  reserved 1;
   // What StatCell says of it.
   StatCellResponse stat = 2;
   // Its tenant.
@@ -1353,10 +1277,6 @@ message GetCountersResponse {
   uint64 commits = 14;
   // The nanoseconds they took, all of them.
   uint64 commit_ns = 15;
-  // Writing writable DAX's open extents' data, its bytes, and sealing windows' mappings, which
-  // copy-on-write DAX (backlog doc-13) does none of.
-  reserved 16, 17, 19;
-  reserved "commit_write_ns", "commit_written_bytes", "commit_seal_ns";
   // Of those nanoseconds, committing the cell.
   uint64 commit_store_ns = 18;
   // Of those, waiting for object storage: for the upload of a commit waiting for it, or for the uploads
@@ -1416,9 +1336,6 @@ message VmStats {
   uint64 connection = 1;
   // Its cell.
   uint64 cell = 2;
-  reserved 3;
-  // cladefs: 4, whether it followed its cell, read-only, is not reused (board 8237).
-  reserved 4;
   // The commit it said it was built of, empty if it didn't.
   string build = 5;
   // Its counters: its window's stage operations, `stage_ops`, their nanoseconds, `stage_ns`, and
@@ -1441,7 +1358,7 @@ message VmStats {
   uint64 tenant = 12;
 }
 
-// What a guest's Fxfs counted, as its /proc/fs/cladefs/TAG says.
+// What a guest counted, as its /proc/fs/cladefs/TAG says.
 message GuestStats {
   // The commit it was built of, empty if it didn't say.
   string build = 1;
@@ -1479,7 +1396,6 @@ message GrantRequest {
   // processes open cells of this tenant alone (PERMISSION_DENIED, EACCES). Its socket is named by
   // it, in base 32 (Crockford's digits, lower case, no leading zeros): `<tenant>.sock`.
   uint64 tenant = 1;
-  reserved 2, 5;
   // The user to give its socket to, its jails': the socket is theirs and its group's alone. The
   // daemon's own user, if not given.
   optional uint32 uid = 3;
@@ -1587,33 +1503,19 @@ message PeerEndpoint {
   // `HOST:PORT`, as the daemon serves its peers (`[peers].address`).
   string address = 1;
   // Locality / datacenter / private-network site identifier matching `[peers].site` (e.g.
-  // `"home-lan"`, `"vultr-cdg"`). Empty for the default unscoped site.
-  string site = 2;
+  // `"home-lan"`, `"vultr-cdg"`), empty for the default unscoped site; absent for the site of the
+  // daemon asked, whichever that is.
+  optional string site = 2;
   // Optional failure-domain / availability-zone label (e.g. `"us-east-1a"`) matching
   // `[peers].zone`. Peer WAL prefers a backup peer in a distinct zone when available.
   string zone = 3;
 }
 
-// The hosts sharing the daemon's bucket (legacy flat RPC).
-message SetPeersRequest {
-  // Legacy flat list of `HOST:PORT` addresses, each as it serves its peers (`[peers].address`),
-  // spelled as every host spells it: this host's among them or not. On an unscoped daemon
-  // (`[peers].site` unset), also published to the bucket's global `events` object so other
-  // unscoped daemons converge. Must be empty when `peers` is non-empty or `scoped` is true.
-  repeated string addresses = 1;
-  // Deprecated: use `SetScopedPeers` (`SetScopedPeersRequest`) for rolling-upgrade safety so older
-  // daemons reject topology-scoped updates with UNIMPLEMENTED instead of clearing global peers.
-  repeated PeerEndpoint peers = 2 [deprecated = true];
-  // Deprecated: use `SetScopedPeers` (`SetScopedPeersRequest`) instead.
-  bool scoped = 3 [deprecated = true];
-}
-
 // Topology-aware same-site peer list (`SetScopedPeers`, board 15899).
 message SetScopedPeersRequest {
   // Topology-aware peer endpoints (`address` + `site`). The daemon keeps only entries whose `site`
-  // matches its own `[peers].site` (or `""` if unset) and applies them locally without publishing
-  // to the bucket's global unscoped `events` object. An empty list clears all remote peers on this
-  // daemon.
+  // matches its own `[peers].site` (or `""` if unset), or is absent, and applies them locally. An
+  // empty list clears all remote peers on this daemon.
   repeated PeerEndpoint peers = 1;
 }
 
@@ -1777,7 +1679,7 @@ message AbortEphemeralPromotionResponse {}
 message VmCellGrant {
   // The cell's tenant (0 for the default tenant).
   uint64 tenant = 1;
-  // Live cell ID. Leave zero when granting a version so older servers refuse it.
+  // Live cell ID. Leave zero when granting a version.
   uint64 cell = 2;
   // When true, cladefsd opens the cell read-only and refuses all guest mutations with EROFS.
   bool read_only = 3;
@@ -1911,16 +1813,14 @@ message HandoverCell {
   uint64 cell = 1;
   uint64 source_token = 2;
   uint64 target_token = 3;
-  // Destination durable disk's UUIDv7 (16 bytes). Empty for Ordered.
-  bytes target_wal = 4;
   // QuiesceCellHandover's commit for a live writer, zero for an idle cell.
   uint64 committed = 5;
   // The live writer's taking. Forward it even for a writer with zero commits.
   uint64 writer_epoch = 6;
-  // Source host incarnation for an ephemeral or promoting cell hand-over (storage v11).
-  // Non-zero selects ephemeral mode (source_token == 0, target_token == 0, target_wal empty).
+  // Source host incarnation for an ephemeral or promoting cell hand-over.
+  // Non-zero selects ephemeral mode (source_token == 0, target_token == 0).
   uint64 source_incarnation = 7;
-  // Destination host incarnation for an ephemeral or promoting cell hand-over (storage v11).
+  // Destination host incarnation for an ephemeral or promoting cell hand-over.
   uint64 target_incarnation = 8;
 }
 
@@ -1988,7 +1888,6 @@ message FinishVmMigrationRequest {
 }
 message FinishVmMigrationResponse {}
 message FinishHostMigrationRequest {
-  reserved 1;
   // Exactly one StartMemoryPostCopy ticket per completed VM, in any order.
   repeated bytes transfers = 2;
 }

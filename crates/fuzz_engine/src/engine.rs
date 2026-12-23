@@ -188,8 +188,8 @@ impl FuzzConfig {
         self
     }
 
-    /// Adds a seed directory (recursively loaded; automatically prefers `.bin` files when sibling
-    /// `.txt` files exist, matching `formats/<family>/` golden corpora).
+    /// Adds a seed directory (recursively loaded; prefers `.bin` files when sibling `.txt` files
+    /// exist).
     pub fn seed_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.seed_dirs.push(dir.into());
         self
@@ -1073,11 +1073,10 @@ fn load_seed_dir(dir: &Path, max_len: usize, out: &mut Vec<Vec<u8>>) {
     files.sort();
     for path in files {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
-        if matches!(name, "BUILD.bazel" | "README.md" | "fingerprint") {
+        if matches!(name, "BUILD.bazel" | "README.md") {
             continue;
         }
-        // In `formats/<family>/<ver>/`, every `.bin` golden case has a human-readable `.txt`
-        // companion; load the binary payload directly to avoid diluting the seed corpus.
+        // Skip `.txt` companion files when a `.bin` payload exists alongside them.
         if path.extension().and_then(|s| s.to_str()) == Some("txt")
             && path.with_extension("bin").is_file()
         {

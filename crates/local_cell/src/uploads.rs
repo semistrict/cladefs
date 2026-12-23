@@ -54,7 +54,7 @@ pub struct Closed<F> {
     /// cladefs: bucket layout format version to stamp on restamped footers (doc-28).
     pub bucket_format: u32,
     /// Whether this segment was framed as `Encryption::Sectors` without running compression
-    /// sampling (v21 `sector_in_place` backlog framing or crash recovery; board 19224).
+    /// sampling (`sector_in_place` backlog framing or crash recovery; board 19224).
     pub unchecked_sectors: bool,
 }
 

@@ -114,7 +114,7 @@ pub struct Footer {
 }
 
 impl Footer {
-    /// Encodes the footer prefixed with its bucket layout `version` (doc-28, board 10038).
+    /// Encodes the footer prefixed with its bucket layout `version`.
     pub fn encode(&self, version: u32) -> Vec<u8> {
         let mut bytes = version.to_le_bytes().to_vec();
         bincode::serialize_into(&mut bytes, self).expect("footers serialize");
@@ -122,7 +122,7 @@ impl Footer {
     }
 
     /// Decodes a version-prefixed footer, checking its version against `format` and refusing
-    /// trailing bytes (doc-28, board 10038).
+    /// trailing bytes.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8], format: formats::Format) -> Result<Self, Error> {
         let (version, rest) =
@@ -163,9 +163,9 @@ impl Footer {
 
     /// The extents its commits sealed that are stored on their own, the cell's, and where each
     /// is: the object its writer uploaded before it, at the key naming the writer's epoch and it
-    /// ([`Paths::extent`]), which tells the collector whose it is; `paths`, its cell's.
-    pub fn own(&self, paths: Paths) -> impl Iterator<Item = (ExtentId, Location)> + '_ {
-        self.contents.own_at(self.cell, self.epoch, self.segment, paths)
+    /// ([`extent_key`]), which tells the collector whose it is.
+    pub fn own(&self) -> impl Iterator<Item = (ExtentId, Location)> + '_ {
+        self.contents.own_at(self.cell, self.epoch, self.segment)
     }
 
     /// The extents its commits sealed that are stored on their own, the cell's, without where:
@@ -326,18 +326,16 @@ impl Contents {
     }
 
     /// The extents sealed on their own, `cell`'s, and where each is, in segment `segment` of the
-    /// writer of epoch `epoch`: the object that writer uploaded before it ([`Paths::extent`]), at
-    /// the keys `paths`, its cell's, give that epoch.
+    /// writer of epoch `epoch`: the object that writer uploaded before it ([`extent_key`]).
     pub fn own_at(
         &self,
         cell: CellId,
         epoch: u64,
         segment: u64,
-        paths: Paths,
     ) -> impl Iterator<Item = (ExtentId, Location)> + '_ {
         self.own.iter().map(move |&(sequence, len)| {
             let extent = ExtentId { cell: cell.id, sequence };
-            let key = Arc::from(paths.extent(cell, epoch, segment, extent));
+            let key = Arc::from(extent_key(cell, epoch, segment, extent));
             (extent, Location { key, offset: 0, len })
         })
     }
@@ -464,85 +462,26 @@ pub fn writer_of(tag: u64) -> u64 {
 /// the collector whether the object is ahead of its segment, which may yet land, or a landed one's,
 /// which no state naming it frees it: what the cell's next sequence number can't tell, as its
 /// extents are committed in no order of their sequence numbers (TASK-79.3). Under the prefix of
-/// `cell`, its cell's (TASK-364).
+/// `cell`, its cell's (TASK-364), and its epoch's path: `<C>e/<E>/ext/<segment>/<sequence>`.
 pub fn extent_key(cell: CellId, epoch: u64, segment: u64, extent: ExtentId) -> String {
-    format!(
-        "{}extents/{}.{}.{}",
-        cell.prefix(),
-        Padded(epoch),
-        Padded(segment),
-        Padded(extent.sequence)
-    )
+    let (segment, sequence) = (Padded(segment), Padded(extent.sequence));
+    format!("{}{EXTENTS}{segment}/{sequence}", epoch_path(cell, epoch))
 }
 
-/// cladefs: which keys each epoch of a cell's objects has (doc-33, Keys; the user, 2026-12-06): an
-/// epoch before `from` uses flat keys (`<C>segments/<E>.<seg>`, [`extent_key`], ...), one at or
-/// past it every object under one path of its own, `<C>e/<E>/` ([`Paths::epoch`]), so that a
-/// bucket of cells with nothing below `from` lists only by prefixes ending in `/`, as S3 Express
-/// One Zone's and GCS Rapid's directory buckets do. A cell's taking record names `from` (1 for
-/// every newly created cell); ephemeral local-only cells use flat keys ([`Paths::FLAT`]). A key is
-/// a function of (cell, epoch, `from`): one comparison.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Paths {
-    /// The first epoch whose objects are under `<C>e/<E>/`.
-    pub from: u64,
+/// cladefs: the path every object of `cell`'s of its writer's epoch `epoch` is under, `<C>e/<E>/`
+/// (doc-33, Keys; the user, 2026-12-06), so that a bucket lists only by prefixes ending in `/`, as
+/// S3 Express One Zone's and GCS Rapid's directory buckets do.
+pub fn epoch_path(cell: CellId, epoch: u64) -> String {
+    format!("{}{}/", epochs_path(cell), Padded(epoch))
 }
 
-/// Default flat keys ([`Paths::FLAT`]).
-impl Default for Paths {
-    fn default() -> Self {
-        Self::FLAT
-    }
+/// cladefs: the path of every epoch path of `cell`'s, `<C>e/`, which a listing by delimiter `/`
+/// lists the epochs of.
+pub fn epochs_path(cell: CellId) -> String {
+    format!("{}{EPOCHS}", cell.prefix())
 }
 
-impl Paths {
-    /// Every epoch's keys flat (local ephemeral cells and legacy flat-prefix epochs).
-    pub const FLAT: Self = Self { from: u64::MAX };
-    /// Every epoch's objects under its own `<C>e/<E>/` path.
-    pub const NEW: Self = Self { from: 1 };
-
-    /// Whether `epoch`'s objects are under `<C>e/<E>/`.
-    pub fn per_epoch(self, epoch: u64) -> bool {
-        epoch >= self.from
-    }
-
-    /// The path of `cell`'s objects of `epoch`, at or past `from`: `<C>e/<E>/`.
-    pub fn epoch(cell: CellId, epoch: u64) -> String {
-        format!("{}{}", Self::epochs(cell), EpochPath(epoch))
-    }
-
-    /// The path of every epoch path of `cell`'s, `<C>e/`, which a listing by delimiter `/` lists
-    /// the epochs of.
-    pub fn epochs(cell: CellId) -> String {
-        format!("{}{EPOCHS}", cell.prefix())
-    }
-
-    /// The object of an extent of `cell`'s stored on its own, uploaded by the writer of epoch
-    /// `epoch` before its segment `segment`: [`extent_key`] for an epoch before `from`, else
-    /// `<C>e/<E>/ext/<seg>/<sequence>`.
-    pub fn extent(self, cell: CellId, epoch: u64, segment: u64, extent: ExtentId) -> String {
-        match self.per_epoch(epoch) {
-            false => extent_key(cell, epoch, segment, extent),
-            true => format!(
-                "{}{EXTENTS}{}/{}",
-                Self::epoch(cell, epoch),
-                Padded(segment),
-                Padded(extent.sequence)
-            ),
-        }
-    }
-}
-
-/// cladefs: under a cell's prefix, the paths of its epochs at or past [`Paths::from`].
+/// cladefs: under a cell's prefix, the paths of its epochs ([`epoch_path`]).
 pub const EPOCHS: &str = "e/";
-/// cladefs: under an epoch's path, its extents stored on their own ([`Paths::extent`]).
+/// cladefs: under an epoch's path, its extents stored on their own ([`extent_key`]).
 pub const EXTENTS: &str = "ext/";
-
-/// An epoch's path segment, `<E>/`.
-struct EpochPath(u64);
-
-impl std::fmt::Display for EpochPath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/", Padded(self.0))
-    }
-}

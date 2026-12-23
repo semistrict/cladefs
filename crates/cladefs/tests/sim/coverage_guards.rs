@@ -7,8 +7,8 @@
 //! Every production distributed enum, daemon config section, and protocol rule table is matched
 //! exhaustively here with `#[deny(clippy::wildcard_enum_match_arm)]` so adding a new `Fsync`,
 //! `CellKind`, `Commit`, `gcs_server::Layout`, `RatchetPolicy`, `DiskPlacement`, `DrainMode`,
-//! `Decision`, `Config` field, or `bucket_cell::Rules` entry fails to compile until wired into
-//! the unified simulator (or explicitly classified with a reason).
+//! `Decision`, `Config` field, or `bucket_cell::Rules` entry fails to compile until wired into the unified
+//! simulator (or explicitly classified with a reason).
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
@@ -56,18 +56,13 @@ pub const fn classify_storage_fsync(fsync: Fsync) -> Option<SimFsync> {
     match fsync {
         Fsync::Ordered => Some(SimFsync::Ordered),
         Fsync::Wal => Some(SimFsync::Wal),
-        // Retired frozen format 39+ decoder-only variants.
-        Fsync::Replicated | Fsync::FastWal => None,
     }
 }
 
 /// Compile-time exhaustive audit of `proto::FsyncLevel`.
-#[allow(deprecated)]
 pub const fn classify_proto_fsync(level: FsyncLevel) -> Option<SimFsync> {
     match level {
         FsyncLevel::Ordered => Some(SimFsync::Ordered),
-        // Deprecated alias for Ordered.
-        FsyncLevel::Local => Some(SimFsync::Ordered),
         FsyncLevel::Wal => Some(SimFsync::Wal),
     }
 }
@@ -110,20 +105,16 @@ pub const fn classify_storage_kind(kind: StorageKind) -> Option<SimCellKind> {
         StorageKind::Disk => Some(SimCellKind::Disk),
         StorageKind::Memory => Some(SimCellKind::Memory),
         StorageKind::Sqlite => Some(SimCellKind::Sqlite),
-        // Retired Fxfs kind kept only for decoding historical metadata.
-        StorageKind::RemovedFxfs => None,
     }
 }
 
 /// Compile-time exhaustive audit of `proto::CellKind`.
-#[allow(deprecated)]
 pub const fn classify_proto_kind(kind: CellKind) -> Option<SimCellKind> {
     match kind {
         CellKind::Disk => Some(SimCellKind::Disk),
         CellKind::Memory => Some(SimCellKind::Memory),
         CellKind::Sqlite => Some(SimCellKind::Sqlite),
-        // Retired Fxfs kind.
-        CellKind::Fxfs => None,
+        CellKind::Unspecified => None,
     }
 }
 
@@ -232,13 +223,15 @@ pub const fn classify_handover_decision(decision: Decision) -> u8 {
     }
 }
 
-/// Compile-time audit of writable storage version bounds (`formats::gates`).
-pub const WRITABLE_STORAGE_VERSIONS: [u32; 2] =
-    [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::CURRENT_STORAGE];
+/// The storage versions a simulated bucket starts at, beside a fresh one's
+/// (`ClusterConfig::initial_storage`): the oldest this build writes, as in a rolling upgrade, and
+/// one of a build before that, refused until ratcheted.
+pub const INITIAL_STORAGE_VERSIONS: [u32; 2] =
+    [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::OLDEST_WRITABLE_STORAGE - 1];
 
 const _: () = {
     assert!(formats::gates::OLDEST_WRITABLE_STORAGE <= formats::gates::CURRENT_STORAGE);
-    assert!(formats::gates::CURRENT_STORAGE >= 12);
+    assert!(formats::gates::CURRENT_STORAGE >= 13);
 };
 
 /// Compile-time exhaustive audit of every field in `cladefs_core::config`'s daemon configuration
@@ -258,9 +251,9 @@ pub fn audit_daemon_config_fields(
         upload_memory: _,
         upload_interval_secs: _,
         zstd_level: _,
+        ratchet: _,
         threads: _, // MadSim is single-threaded
         defer_warm: _,
-        ratchet: _,
         inline_cleanup: _,
     } = bucket;
 
@@ -349,12 +342,8 @@ pub const fn audit_bucket_rules(rules: bucket_cell::Rules) -> usize {
         collector_to_state_end,
         record_before_upload,
         trusted_cleanup,
-        wal_refuse_foreign,
         wal_preserve_on_take,
-        wal_cas_before_ack,
-        wal_detach_waits_in_flight,
         wal_coalesce_covers_punched,
-        wal_drop_refuses_attached,
         writer_counts,
         writer_lists_after,
         writer_keeps_recovery,
@@ -389,12 +378,8 @@ pub const fn audit_bucket_rules(rules: bucket_cell::Rules) -> usize {
         + collector_to_state_end as usize
         + record_before_upload as usize
         + trusted_cleanup as usize
-        + wal_refuse_foreign as usize
         + wal_preserve_on_take as usize
-        + wal_cas_before_ack as usize
-        + wal_detach_waits_in_flight as usize
         + wal_coalesce_covers_punched as usize
-        + wal_drop_refuses_attached as usize
         + writer_counts as usize
         + writer_lists_after as usize
         + writer_keeps_recovery as usize

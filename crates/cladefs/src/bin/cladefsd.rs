@@ -94,7 +94,7 @@
 //! there, over gRPC (`proto/cladefs/peer/v1/peer.proto`), and its cells' fetchers ask the host that
 //! owns a part, by rendezvous hashing over them, before the bucket (TASK-406.2): a part many hosts
 //! read comes from the bucket about once for them all. `CLADEFSD_PEERS` names them at start,
-//! comma-separated, each spelled as it names itself; the control API's `SetPeers` replaces them.
+//! comma-separated, each spelled as it names itself; the control API's `SetScopedPeers` replaces them.
 //! cladefs: peers authenticate each other by mutual TLS (board 8437): `CLADEFSD_PEER_TLS` names a
 //! directory of the hosts' credentials, `ca.crt` (the hosts' CA), `peer.crt` and `peer.key` (this
 //! host's certificate, for `cladefs-peer`, and its key, PEM), without which a daemon serving peers

@@ -152,7 +152,6 @@ test_suite(
         "//crates/cladefs_wire:cladefs_wire_fuzz_test",
         "//crates/cladefsd:cladefsd_fuzz_test",
         "//crates/extent_frame:extent_frame_fuzz_test",
-        "//crates/formats:formats_fuzz_test",
         "//crates/fuzz_engine:fuzz_engine_sancov_test",
         "//crates/local_cell:local_cell_fuzz_test",
         "//crates/machine_net:machine_net_fuzz_test",

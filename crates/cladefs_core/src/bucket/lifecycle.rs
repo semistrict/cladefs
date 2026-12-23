@@ -443,38 +443,10 @@ struct Made {
 impl Made {
     /// Makes them, their requests noted in `run`.
     async fn new(extents: u64, objects: &Arc<dyn ObjectStore>, run: &mut Run) -> Self {
-        Self::gated(extents, objects, run, None).await
-    }
-
-    /// [`Made::new`], made by a host gated at `storage` if given ([`gated`]).
-    async fn gated(
-        extents: u64,
-        objects: &Arc<dyn ObjectStore>,
-        run: &mut Run,
-        storage: Option<u32>,
-    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // The host the base is made on, and its version: another's than the one measured.
-        let elsewhere = gated(objects, storage);
-        // Format the bucket's gates before writing base objects so `host()`'s `new_cell` sees a
-        // bucket gated at `storage` rather than an unformatted pre-ratchet bucket.
-        let initial = formats::gates::Gates {
-            storage: storage.unwrap_or(formats::gates::CURRENT_STORAGE),
-            ..formats::gates::Gates::current()
-        };
-        let meta = bucket_cell::metadata::Metadata::new(
-            initial,
-            std::collections::BTreeSet::from([initial.storage]),
-        )
-        .encode();
-        bucket_cell::Bucket::put(
-            &*elsewhere,
-            bucket_cell::layout::METADATA,
-            bucket_cell::Bytes::from(meta),
-            bucket_cell::bucket::PutMode::Overwrite,
-        )
-        .await
-        .unwrap();
+        let elsewhere = Arc::new(ObjectBucket::new(objects.clone(), ""));
+        bucket_cell::gates::ensure_formatted(&*elsewhere).await.unwrap();
         let capacity = (8 * extents * BLOCK as u64).max(1 << 30);
         let made = dir.path().join("made");
         // Test harness scratch directories outside the simulation.
@@ -485,8 +457,7 @@ impl Made {
     }
 
     /// A copy of the version, made at `name` on the host measured, kept in `bucket`, and opened
-    /// via `OpenCell::create_at_version` (requires `storage >= STORAGE_READER_PINS` to hold an
-    /// expiring `ReaderPin` keeper, board 18895).
+    /// via `OpenCell::create_at_version` (holds an expiring `ReaderPin` keeper, board 18895).
     async fn copied(&self, bucket: &Arc<ObjectBucket>, name: &str) -> OpenCell {
         let ((cell, version), capacity) = (self.version, self.capacity);
         let url = super::tests::url_of(bucket);
@@ -501,8 +472,7 @@ impl Made {
     }
 
     /// A [`crate::read_only::VersionReader`] for the version on `bucket` using a test external
-    /// hold so storage-v6 (`STORAGE_EPOCH_STATES`) restore-cost tests measure recovery without
-    /// acquiring a `ReaderPin`.
+    /// hold so restore-cost tests measure recovery without acquiring a `ReaderPin`.
     async fn reader(&self, bucket: &Arc<ObjectBucket>) -> crate::read_only::VersionReader {
         let (cell, version) = self.version;
         let read = bucket_cell::states::read_trusted(&**bucket, cell).await.unwrap();
@@ -567,17 +537,6 @@ async fn host(bucket: &Arc<ObjectBucket>) {
     crate::host_cell::use_host_bucket(url_of(bucket));
     bucket.probed(rand::random()).await.unwrap();
     host_cell::new_cell(bucket, DEFAULT_TENANT).await.unwrap();
-}
-
-/// The bucket of `objects` as a host gated at `storage` sees it, if given; else at the tests'
-/// gate, this build's.
-fn gated(objects: &Arc<dyn ObjectStore>, storage: Option<u32>) -> Arc<ObjectBucket> {
-    let bucket = ObjectBucket::new(objects.clone(), "");
-    let bucket = match storage {
-        Some(storage) => bucket.with_ratchet(bucket_cell::testing::ratchet_at(storage)),
-        None => bucket,
-    };
-    Arc::new(bucket)
 }
 
 /// A bucket's objects in memory.
@@ -682,9 +641,9 @@ async fn lifecycle(extents: u64, latency: Duration) {
                 drop(open(&at(name)).await);
             })
             .await;
-        let checkpoints = events.iter().filter(|event| {
-            event.kind == "get" && event.key.contains("/checkpoints/") && event.down > 0
-        });
+        let checkpoints = events
+            .iter()
+            .filter(|event| event.kind == "get" && event.key.contains("/ckpt/") && event.down > 0);
         (asked, checkpoints.count())
     };
     let said = |resumes: u32, (asked, checkpoints): (Asked, usize)| {
@@ -758,16 +717,15 @@ async fn bucket_lifecycle_by_phase() {
 /// evidence read once for both, 1 in 1.
 ///
 /// cladefs: since board 15702 (commit 63580aa47a) `recover_version_with_head` tries direct
-/// Restore round-trip costs at the write floor (`OLDEST_WRITABLE_STORAGE`, layout 41), as doc-33
-/// costs it (Readers, Costs; board 16633): a version's trusted read is the base's record read and
-/// its epochs' paths listed at once (`<C>e/`, by delimiter, board 16604), its epoch's states
-/// listed, then the newest state read and the record read again at once (5 requests in 3 round
-/// trips). Cold copy-open reads that plus the checkpoint the state names (6 in 4), and a fork 8 in
-/// 6. A fork's first open, its record never claimed, has no state to look for: one CAS ("a warm
-/// fork's open stays at today's two round trips").
+/// Restore round-trip costs as doc-33 costs them (Readers, Costs; board 16633): a version's
+/// trusted read is the base's record read and its epochs' paths listed at once (`<C>e/`, by
+/// delimiter, board 16604), its epoch's states listed, then the newest state read and the record
+/// read again at once (5 requests in 3 round trips). Cold copy-open reads that plus the checkpoint
+/// the state names (6 in 4), and a fork 8 in 6. A fork's first open, its record never claimed, has
+/// no state to look for: one CAS ("a warm fork's open stays at today's two round trips").
 #[tokio::test(flavor = "multi_thread")]
-async fn restores_of_layout_39_ask_the_bucket_what_doc_33_costs() {
-    let costs = restore_costs(formats::gates::OLDEST_WRITABLE_STORAGE).await;
+async fn restores_ask_the_bucket_what_doc_33_costs() {
+    let costs = restore_costs().await;
     assert_eq!(
         costs,
         [
@@ -780,12 +738,11 @@ async fn restores_of_layout_39_ask_the_bucket_what_doc_33_costs() {
     );
 }
 
-/// What a restore's phases ask of a bucket whose hosts are gated at `storage`, each its requests
-/// and round trips ([`restores_ask_the_bucket_what_the_protocol_needs`]).
-async fn restore_costs(storage: u32) -> Vec<(&'static str, (u64, usize))> {
+/// What a restore's phases ask of a bucket, each its requests and round trips.
+async fn restore_costs() -> Vec<(&'static str, (u64, usize))> {
     let (objects, mut run) = recorded(memory(), 64, Duration::from_millis(5));
-    let made = Made::gated(64, &objects, &mut run, Some(storage)).await;
-    let bucket = gated(&objects, Some(storage));
+    let made = Made::new(64, &objects, &mut run).await;
+    let bucket = Arc::new(ObjectBucket::new(objects, ""));
     host(&bucket).await;
     let at = |name: &str| made.at(name);
     run.late(true);
@@ -816,10 +773,10 @@ async fn restore_costs(storage: u32) -> Vec<(&'static str, (u64, usize))> {
 /// bucket path: "DeleteCell is one CAS").
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
-    let measure = async |extents: u64, storage: u32| {
+    let measure = async |extents: u64| {
         let (objects, mut run) = recorded(memory(), extents, Duration::from_millis(5));
-        let made = Made::gated(extents, &objects, &mut run, Some(storage)).await;
-        let bucket = gated(&objects, Some(storage));
+        let made = Made::new(extents, &objects, &mut run).await;
+        let bucket = Arc::new(ObjectBucket::new(objects, ""));
         host(&bucket).await;
         let at = |name: &str| made.at(name);
         run.late(true);
@@ -846,7 +803,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
             .await;
         let del_checkpoints = del_events
             .iter()
-            .filter(|ev| matches!(ev.kind, "get" | "get-range") && ev.key.contains("/checkpoints/"))
+            .filter(|ev| matches!(ev.kind, "get" | "get-range") && ev.key.contains("/ckpt/"))
             .count();
         assert_eq!(
             del_checkpoints, 0,
@@ -854,8 +811,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         );
         assert!(
             del_asked.cost().1 <= 2,
-            "TASK-451: deleting a closed fork must take <= 2 serial RTTs (storage {storage}: got \
-             {:?}: {:?})",
+            "TASK-451: deleting a closed fork must take <= 2 serial RTTs (got {:?}: {:?})",
             del_asked.cost(),
             said(&del_events)
         );
@@ -873,7 +829,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
             del_unw_events
                 .iter()
                 .filter(|ev| {
-                    matches!(ev.kind, "get" | "get-range") && ev.key.contains("/checkpoints/")
+                    matches!(ev.kind, "get" | "get-range") && ev.key.contains("/ckpt/")
                 })
                 .count(),
             0,
@@ -881,8 +837,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         );
         assert!(
             del_unw_asked.cost().1 <= 2,
-            "TASK-451: deleting an unwritten fork must take <= 2 serial RTTs (storage {storage}: \
-             got {:?}: {:?})",
+            "TASK-451: deleting an unwritten fork must take <= 2 serial RTTs (got {:?}: {:?})",
             del_unw_asked.cost(),
             said(&del_unw_events)
         );
@@ -890,20 +845,18 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         (del_asked.down, del_unw_asked.down)
     };
 
-    for storage in [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::CURRENT_STORAGE] {
-        let (written_small, unwritten_small) = measure(64, storage).await;
-        let (written_large, unwritten_large) = measure(512, storage).await;
-        assert_eq!(
-            written_small, written_large,
-            "TASK-451: written-fork delete download bytes must not grow with base extent count \
-             (storage {storage}: 64={written_small}, 512={written_large})"
-        );
-        assert_eq!(
-            unwritten_small, unwritten_large,
-            "TASK-451: unwritten-fork delete download bytes must not grow with base extent count \
-             (storage {storage}: 64={unwritten_small}, 512={unwritten_large})"
-        );
-    }
+    let (written_small, unwritten_small) = measure(64).await;
+    let (written_large, unwritten_large) = measure(512).await;
+    assert_eq!(
+        written_small, written_large,
+        "TASK-451: written-fork delete download bytes must not grow with base extent count \
+         (64={written_small}, 512={written_large})"
+    );
+    assert_eq!(
+        unwritten_small, unwritten_large,
+        "TASK-451: unwritten-fork delete download bytes must not grow with base extent count \
+         (64={unwritten_small}, 512={unwritten_large})"
+    );
 }
 
 /// TASK-449's review: a host's fork remembers the clone's cell as it held it, which the clone's

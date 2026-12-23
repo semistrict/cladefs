@@ -4,8 +4,6 @@
 blocking guest `fsync` on object-storage writes and without requiring StatefulSets or persistent
 attached cloud disks (EBS / Hyperdisk / CSI PVCs).
 
-This replaces the attached-volume `WalVolume` (`Record::wal`, boards 16717 / 17271 / 17308).
-
 ## Requirements and Assumptions
 
 1. **Stateless compute nodes.** Hosts use ordinary local ephemeral NVMe/SSD (`[[disks]]`). No
@@ -30,8 +28,8 @@ at startup and wipes `<disk>/peer-wal/` across its managed disks.
 Treating local NVMe as process-scoped scratch (unlike `part-cache`, which persists across restarts
 to stay warm) gives the simplicity of RAM with the capacity of NVMe:
 
-- **No frozen on-disk replica format.** Because `<disk>/peer-wal/` never survives a daemon restart,
-  it requires no cross-version decoder, golden corpus, or persisted promise file.
+- **No persisted on-disk replica format.** Because `<disk>/peer-wal/` never survives a daemon
+  restart, it requires no restart decoder or persisted promise file.
 - **No `fdatasync` on the hot path.** A restarted backup gets a new `incarnation` and automatically
   rejects stale writers/takers. Appends write via `host_fs::Fs` + `O_DIRECT` (4 KiB sector-aligned,
   bypassing the OS page cache per the single-memory-budget rule) with **no `fdatasync`**, giving
@@ -43,9 +41,9 @@ to stay warm) gives the simplicity of RAM with the capacity of NVMe:
 - **Zero DEK/KMS exposure.** Writers ship already-encrypted, MAC-authenticated `LogRecord` payloads
   (`Runs::Held` + own-extent bytes). Backups never hold cell keys.
 
-## Bucket Format (`storage` v12 / `bucket layout` v44)
+## Bucket Format
 
-`Record` (`<C>head`) adds:
+`Record` (`<C>head`) carries:
 
 ```rust
 pub struct WalPeer {
@@ -60,12 +58,9 @@ pub struct WalPeer {
 }
 ```
 
-- `Record::wal_peer: Option<WalPeer>` (layout v44, gated on `STORAGE_PEER_WAL = 12`).
-- Legacy `Record::wal: Option<[u8; 16]>` stays readable in frozen layout v40–43 decoders (`doc-28`),
-  and taking an un-detached legacy head with `Record::wal = Some(uuid)` fails hard unless declared
-  lost via `lost-wal-volumes/<uuid>`.
-- Double-node loss (both writer and its `WalPeer` die simultaneously before S3 upload) reuses the
-  same immutable `lost-wal-volumes/<uuid>` operator declaration (`cladefsctl declare-wal-lost`)
+- `Record::wal_peer: Option<WalPeer>`.
+- Double-node loss (both writer and its `WalPeer` die simultaneously before S3 upload) uses an
+  immutable `lost-wal-volumes/<uuid>` operator declaration (`cladefsctl declare-wal-lost`)
   keyed by the lost peer's `incarnation` UUIDv7, refusing silent data-loss takeover otherwise.
 
 ## Protocol
@@ -73,7 +68,7 @@ pub struct WalPeer {
 ### 1. Steady State (`Fsync::Wal` Fast Path)
 
 1. On `Take` (or first durable commit), writer `W` picks a healthy, non-draining peer `B1` from
-   `SetPeers` (preferring a distinct `zone` / failure domain when configured), opens a bidirectional
+   `SetScopedPeers` (preferring a distinct `zone` / failure domain when configured), opens a bidirectional
    mTLS gRPC stream (`PeerWalOpen`), and CASes `<C>head.wal_peer = Some((E, B1, I1))` **before**
    acknowledging any commit relying on `B1` (`cas_before_ack`). On `PeerWalOpen(cell, E)`, `B1`
    refuses if `E < promised_epoch[cell]` or an un-dropped replica of another epoch already exists

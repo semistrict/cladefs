@@ -582,7 +582,7 @@ fn extent_devices(
     vm: &backend::Vm,
     bars: &mut crate::devices::pci::BarAllocator,
     stop: &Arc<StopShared>,
-    saved: &[crate::snapshot::StoredExtentState],
+    saved: &[virtio_extent::persist::State],
     streams: Option<&ExtentStreams>,
 ) -> Result<Vec<Box<dyn crate::devices::virtio::VirtioDevice>>> {
     use crate::devices::virtio::extent::{ExtentDevice, ExtentVm, Failing};
@@ -596,8 +596,6 @@ fn extent_devices(
         .iter()
         .enumerate()
         .map(|(i, store)| {
-            let decoded =
-                saved.get(i).map(crate::snapshot::StoredExtentState::decode).transpose()?;
             let device = ExtentDevice::new(
                 store,
                 daemon,
@@ -605,7 +603,7 @@ fn extent_devices(
                 |at| Arc::new(ExtentVm { vm: vm.shared().clone(), at }),
                 None,
                 Failing::new(stop),
-                decoded.as_deref(),
+                saved.get(i),
                 streams.config(i),
             )?;
             Ok(Box::new(device) as Box<dyn crate::devices::virtio::VirtioDevice>)
@@ -1006,10 +1004,7 @@ impl Machine {
             self.encode_cpus(live, &mut e)?;
             quiesced.save(&mut e)?;
             let mut header = self.header(live.vm.memory_layout());
-            header.extent_stores = extent_stores
-                .into_iter()
-                .map(crate::snapshot::StoredExtentState::Decoded)
-                .collect();
+            header.extent_stores = extent_stores;
             let state = e.finish_checked()?;
             let prepared =
                 crate::snapshot::Prepared::new(&header, options.caller_data, &state, options.ram)?;

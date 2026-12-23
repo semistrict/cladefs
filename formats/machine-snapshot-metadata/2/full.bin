@@ -1,0 +1,1 @@
+{"format":2,"cpu_fingerprint":"GenuineIntel 6/143/8","cpu_template":"t2","extra_disks":[{"id":"extra_0","tag":"tools","tenant":7,"cell":281474976710698,"read_only":true}],"has_network":true,"state_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","kvm":{"dax_window_bytes":68719476736,"nesting_hidden":true}}

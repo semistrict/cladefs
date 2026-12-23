@@ -81,9 +81,9 @@ request ordering. They do not request upload, even when issued during guest `syn
   into its ordered queue, before the block device flushes. A daemon or host crash can lose
   acknowledged writes. Background work can group commits into the POSIX WAL for same-host
   recovery without recording WAL ownership in the bucket.
-- **Wal** waits for the POSIX WAL to sync and the bucket's taking record to identify the owning
-  WAL while the tail depends on it. A replacement host needs that WAL to recover the tail.
-  The WAL's storage determines which failures it survives. Upload proceeds in the background.
+- **Wal** replicates commits to a remote backup peer (`Peer WAL`) and records that peer in the
+  bucket's taking record while uploads lag. A replacement host fences and reads the tail from the
+  backup peer before clearing it. Upload proceeds in the background.
 
 **Local** describes data synced on the host. **Uploaded** means the bucket acknowledged the
 commit. To move a version to another host, make the version and wait for `SyncCell` on its
@@ -118,13 +118,14 @@ See [why a host upgrade requires a drain](operating.md#why-a-drain).
 
 ## Ephemeral cells
 
-An ephemeral cell keeps its changes on one host. It can inherit a bucket version, held by a
-reference naming the host's incarnation, or start without a parent. Its closed segments stay
-local and it has no uploader or versions of its own. The daemon records its incarnation in
-`[disk].ephemeral_journal`. `DecommissionHost` retires a lost host's references.
+An ephemeral cell keeps its changes on one host. It can inherit a bucket version, held by its
+`<child>head` record (`ephemeral_owner`) and one permanent `<parent>refs/<at>/<child>` reference,
+or start without a parent. Its closed segments stay local and it has no uploader or versions of
+its own. The daemon records its incarnation in `[disk].ephemeral_journal`. `DecommissionHost`
+writes a tombstone for a lost host's incarnation so the collector can abandon its cells.
 
 For a live hand-over of a fork, the target copies segments while the guest runs. The source
-releases the cell before the target takes it. The [ephemeral model](../specs/ephemeral)
+releases the cell before the target takes it. The [ephemeral model](../crates/spec_models/src/ephemeral.rs)
 checks this ordering. A disk cell can also be promoted into its home bucket. See
 [ephemeral migration and promotion](operating.md#ephemeral-cells-suspendresume-peer-migration-and-promotion)
 and [bucket-backed migration](operating.md#live-migration-of-bucket-backed-cells).

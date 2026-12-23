@@ -21,7 +21,7 @@ use super::ops::{
 };
 use super::rpc::{
     CreateSpec, ForkSpec, TakeSpec, create_cell_req, fork_cell_req, set_disk_governance_req,
-    set_peers_req, set_scoped_peers_req, take_cell_req,
+    set_scoped_peers_req, take_cell_req,
 };
 use super::tape;
 use cladefs::cladefsd::control::proto::{
@@ -579,7 +579,6 @@ impl ExecCtx {
                 self.op_collect_pass(kill_midway)
             }
             Op::RatchetBucket => self.op_ratchet_bucket(),
-            Op::SweepStorage { dry_run, shrink } => self.op_sweep_storage(dry_run, shrink),
             Op::CheckReopenEquivalence { host } => self.op_check_reopen_equivalence(host),
             Op::CrashHost { host, lose_disk, restart_now } => {
                 self.op_crash_host(host, lose_disk, restart_now)
@@ -675,10 +674,6 @@ impl ExecCtx {
                         !is_loss_error(st.message()),
                         "CreateCell reported data loss/corruption: {st}"
                     );
-                    // Storage v11 must refuse Fsync::Wal until ratcheted to v12!
-                    if fsync == SimFsync::Wal && !use_ephemeral && !self.model.bucket_ratcheted {
-                        self.observer().milestone("wal_refused_pre_ratchet");
-                    }
                     Outcome::refused(&st)
                 }
                 Err(_) => Outcome::GaveUp,
@@ -2058,12 +2053,17 @@ impl ExecCtx {
             let Ok(mut cli) = self.connect_on_manager(h).await else {
                 return Outcome::GaveUp;
             };
-            match madsim::time::timeout(
-                STEP_RPC_TIMEOUT,
-                cli.decommission_host(DecommissionHostRequest { incarnation: inc, most: 0 }),
-            )
-            .await
-            {
+            let mut decommission = async |none_ok| {
+                let request = DecommissionHostRequest { incarnation: inc, none_ok };
+                madsim::time::timeout(STEP_RPC_TIMEOUT, cli.decommission_host(request)).await
+            };
+            let mut decommissioned = decommission(false).await;
+            // A host lost before any cell's head named it, which an operator says it was.
+            if matches!(&decommissioned, Ok(Err(st)) if st.code() == tonic::Code::NotFound) {
+                self.observer().milestone("host_decommission_refused_unnamed");
+                decommissioned = decommission(true).await;
+            }
+            match decommissioned {
                 Ok(Ok(_)) => {
                     self.observer().milestone("host_decommissioned");
                     Outcome::Done
@@ -2188,23 +2188,18 @@ impl ExecCtx {
                 return Outcome::GaveUp;
             };
             let n = self.host_count();
-            let mut addrs = Vec::new();
             let mut scoped = Vec::new();
             for other in 1..=n {
                 if (peer_mask & (1 << (other - 1))) != 0 || other == h {
-                    addrs.push(peer(other).to_string());
                     scoped.push((peer(other).to_string(), self.zone_for(other)));
                 }
             }
-            let res = if self.schedule.config.scoped_site {
-                madsim::time::timeout(
-                    STEP_RPC_TIMEOUT,
-                    cli.set_scoped_peers(set_scoped_peers_req("site-a", scoped)),
-                )
-                .await
-            } else {
-                madsim::time::timeout(STEP_RPC_TIMEOUT, cli.set_peers(set_peers_req(addrs))).await
-            };
+            let site = if self.schedule.config.scoped_site { "site-a" } else { "" };
+            let res = madsim::time::timeout(
+                STEP_RPC_TIMEOUT,
+                cli.set_scoped_peers(set_scoped_peers_req(site, scoped)),
+            )
+            .await;
             match res {
                 Ok(Ok(_)) => Outcome::Done,
                 Ok(Err(st)) => Outcome::refused(&st),
@@ -2566,51 +2561,13 @@ impl ExecCtx {
 
     fn op_ratchet_bucket(&mut self) -> OpFuture<'_> {
         Box::pin(async move {
-            if self.model.bucket_ratcheted {
-                return Outcome::Skipped;
-            }
-            let prev = self.bucket_fault_level;
-            self.cluster.faults.set(bucket_cell::faults::Odds::NONE);
-            let _ = self.cluster.ratchet_live(formats::gates::CURRENT_STORAGE).await;
-            self.cluster.faults.set(prev.odds());
-            self.model.bucket_ratcheted = true;
-            self.observer().milestone("bucket_ratcheted_to_current");
-            Outcome::Done
-        })
-    }
-
-    fn op_sweep_storage(&mut self, dry_run: bool, shrink: bool) -> OpFuture<'_> {
-        Box::pin(async move {
-            // In virtual MadSim time, a 25 s settle wait exercises live daemons' ~20 s
-            // `GatesPoller` loop while costing milliseconds of wall clock. Under active bucket
-            // faults, sweep may return a transient error without corrupting live cells.
-            let settle_wait =
-                if !dry_run && shrink { Duration::from_secs(25) } else { Duration::ZERO };
-            let timeout =
-                if settle_wait.is_zero() { STEP_RPC_TIMEOUT } else { Duration::from_secs(90) };
-            match madsim::time::timeout(
-                timeout,
-                self.cluster.sweep_storage_live(dry_run, shrink, settle_wait),
-            )
-            .await
-            {
-                Ok(Ok(report)) => {
-                    assert!(
-                        report.unknown_keys.is_empty(),
-                        "SweepStorage observed unexpected unknown bucket keys: {:?}",
-                        report.unknown_keys
-                    );
-                    if dry_run {
-                        self.observer().milestone("sweep_storage_dry_run");
-                    } else {
-                        self.model.bucket_ratcheted = true;
-                        self.observer().milestone("sweep_storage_live");
-                        if report.storage_versions_shrunk {
-                            self.observer().milestone("sweep_storage_shrunk");
-                        }
-                    }
+            let ratcheting = self.cluster.ratchet_live(formats::gates::CURRENT_STORAGE);
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, ratcheting).await {
+                Ok(Ok(())) => {
+                    self.observer().milestone("bucket_ratcheted");
                     Outcome::Done
                 }
+                // A bucket out of reach, or one that fails every request, for as long as that.
                 Ok(Err(_)) | Err(_) => Outcome::GaveUp,
             }
         })
@@ -2978,7 +2935,6 @@ impl ExecCtx {
                 cell: cell_id,
                 source_token,
                 target_token,
-                target_wal: Vec::new(),
                 committed: 0,
                 writer_epoch: 0,
                 source_incarnation: 0,
@@ -3432,9 +3388,7 @@ async fn execute_schedule(
     let mgr = cluster.manager_handle();
     let (cluster, report, trace) = mgr
         .spawn(async move {
-            let initially_at_current = schedule.config.initial_storage.is_none()
-                || schedule.config.initial_storage == Some(formats::gates::CURRENT_STORAGE);
-            let model = ClusterModel::new(cluster.host_nodes.len() as u8, initially_at_current);
+            let model = ClusterModel::new(cluster.host_nodes.len() as u8);
             let mut report = CoverageReport::default();
             let mut last = None;
             let _ = ProtocolObserver::init(&mut trace, &mut last, &mut report, &schedule.config);

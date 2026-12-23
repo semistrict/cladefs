@@ -296,7 +296,7 @@ pub(crate) fn keys_fingerprint() -> String {
 
 /// cladefs: creates the initial bucket head (`ephemeral_owner: Some(incarnation)`), local
 /// checkpoint, encryption ring, and ring hold for a new standalone (parentless) ephemeral cell of
-/// `capacity` bytes (storage v11 / bucket layout 43).
+/// `capacity` bytes.
 pub async fn create_standalone_ephemeral(
     bucket: &ObjectBucket,
     runtime: &Runtime,
@@ -357,7 +357,7 @@ pub struct InspectedDurability {
     pub pending_bytes: u64,
     /// Fsync durability level recorded in the cell's bucket head (`Fsync::Ordered` or `Fsync::Wal`).
     pub fsync: bucket_cell::layout::Fsync,
-    /// POSIX WAL UUIDv7 currently recorded in `<C>head.wal`, if any (board 16717).
+    /// Peer WAL backup incarnation UUIDv7 currently recorded in `<C>head.wal_peer`, if any.
     pub wal: Option<[u8; 16]>,
 }
 
@@ -476,7 +476,7 @@ pub async fn inspect_for_read_on<D: Dir>(
         if !found.deleted() && found.forking().is_some() {
             return Err(bucket_cell::Error::NoCell.into());
         }
-        head::check_takeable_for(cell, &found, placement, claimed.kind(), false, None, true)?;
+        head::check_takeable(cell, &found, placement, claimed.kind(), false)?;
         // Reject untrusted mid-take heads (`record.epoch > record.opened`): while a take has not
         // yet published its first state, `head::read` can join the new record to a late uncounted
         // state of the previous epoch (e.g. a fused version-cut state naming N+1 after the taker
@@ -520,7 +520,7 @@ pub async fn inspect_for_read_on<D: Dir>(
             continue;
         }
         // If `recover_under_from` restarted from a newer cold head, restart from that head so the
-        // cold state shares a consistent head (review 724 #4456). Of a record of 39, the head it
+        // cold state shares a consistent head (review 724 #4456). Of a record, the head it
         // recovered is the one read walked past its newest state's end, the same head still while
         // its taking and newest state are (`head::unchanged`): never equal to the read whenever
         // segments past that end are uploaded, which every stat of the closed cell then refused,

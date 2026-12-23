@@ -86,16 +86,20 @@ impl Registry {
     }
 }
 
-/// Decodes an identity or a registry, checking its version against [`layout::FORMAT`] and refusing
-/// trailing bytes (doc-28, board 10038).
+/// The versions of [`layout::FORMAT`] an identity and a registry are read at: their fields have been
+/// the same since version 31, and a bucket has the ones its formatting wrote, whichever build that
+/// was. So a bucket formatted by an older build opens, for the cells made in it since (hotbed
+/// question 742).
+pub(crate) const READ: std::ops::RangeInclusive<u32> = 31..=layout::FORMAT.current;
+
+/// Decodes an identity or a registry, of a version of [`READ`], refusing trailing bytes.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
-    let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
-    match format {
-        39.. => layout::decode(bytes),
-        _ => unreachable!("FORMAT.check enforces oldest..=current"),
+    if !READ.contains(&format) {
+        return Err(Error::BucketFormat(format));
     }
+    layout::decode(bytes)
 }
 
 /// The identity an identity object's `bytes` hold, refused if of an unsupported format or naming a
@@ -165,7 +169,6 @@ pub fn unreached(err: &Error) -> bool {
     read("lost-wal-volumes/")
         || read(layout::IDENTITY)
         || read(layout::BUCKETS)
-        || read(layout::FORMATS)
         || read(layout::METADATA)
 }
 
@@ -208,22 +211,7 @@ async fn registry_versioned(
 /// identity, written first, landed first) is made to record the identity's.
 #[cfg(feature = "full")]
 pub async fn format(bucket: &impl Bucket, details: &Details) -> Result<Identity, Error> {
-    format_with_gates(bucket, details).await.map(|(identity, _)| identity)
-}
-
-/// Like [`format`], also returning the validated [`crate::gates::Gates`] read or created during
-/// formatting so callers such as `objectid::Allocator` avoid a redundant `formats` GET (board
-/// 16544).
-#[cfg(feature = "full")]
-pub(crate) async fn format_with_gates(
-    bucket: &impl Bucket,
-    details: &Details,
-) -> Result<(Identity, crate::gates::Gates), Error> {
-    // Its gates made, or found to be ones this build reads: encode identity and registry at the
-    // bucket's own gate version rather than the CLI handle's default (board 15048, review 241
-    // finding 1244).
-    let gates = crate::gates::ensure_formatted(bucket).await?;
-    let write_format = layout::format_for_storage(gates.storage)?;
+    let write_format = layout::format_for_storage(crate::gates::ensure_formatted(bucket).await?)?;
     let identity = match get(bucket).await? {
         Some(found) => found,
         None => match recorded(bucket, details, write_format).await? {
@@ -247,7 +235,7 @@ pub(crate) async fn format_with_gates(
     if identity.number == ROOT {
         follow(bucket, identity, details, write_format).await?;
     }
-    Ok((identity, gates))
+    Ok(identity)
 }
 
 /// The most [`format`]'s BUGGIFY site holds its identity back.
@@ -382,9 +370,7 @@ pub async fn record_master_key(
     let Some(ours) = get(bucket).await? else {
         return Ok(None);
     };
-    let probe = crate::gates::Ratchet::current();
-    crate::gates::load_for_writer(bucket, &probe).await?;
-    let write_format = layout::format_for_storage(probe.storage())?;
+    let write_format = layout::format_for_storage(crate::gates::ensure_formatted(bucket).await?)?;
     loop {
         let (registry, version) = registry_versioned(bucket)
             .await?

@@ -88,7 +88,7 @@ impl<D: Dir> LocalCell<D> {
                         }
                     };
                     let mut own = Vec::with_capacity(footer.contents.own.len());
-                    for (extent, location) in footer.own(self.paths) {
+                    for (extent, location) in footer.own() {
                         let path = extent_path(extent);
                         let size = match state.own_files.size(extent) {
                             Some(size) => size,
@@ -225,7 +225,7 @@ impl<D: Dir> LocalCell<D> {
                         }
                     };
                     let mut own = Vec::with_capacity(footer.contents.own.len());
-                    for (extent, location) in footer.own(self.paths) {
+                    for (extent, location) in footer.own() {
                         let path = extent_path(extent);
                         let size = match state.own_files.size(extent) {
                             Some(size) => size,
@@ -412,12 +412,12 @@ impl<D: Dir> LocalCell<D> {
                                     state.release_kept(queued.last_commit);
                                 }
                                 for queued in whole {
-                                    let key = self.paths.segment(
+                                    let key = layout::segment(
                                         self.cell,
                                         queued.bucket_segment,
                                         queued.bucket_epoch,
                                     );
-                                    let own = queued.own_locations(self.cell, self.paths);
+                                    let own = queued.own_locations(self.cell);
                                     let segment =
                                         SegmentId { cell: self.cell.id, number: queued.number };
                                     let was_reencoded = reencoded.as_ref().is_some_and(|flag| {
@@ -505,12 +505,9 @@ impl<D: Dir> LocalCell<D> {
                         state.release_kept(queued.last_commit);
                     }
                     for queued in whole {
-                        let key = self.paths.segment(
-                            self.cell,
-                            queued.bucket_segment,
-                            queued.bucket_epoch,
-                        );
-                        let own = queued.own_locations(self.cell, self.paths);
+                        let key =
+                            layout::segment(self.cell, queued.bucket_segment, queued.bucket_epoch);
+                        let own = queued.own_locations(self.cell);
                         let segment = SegmentId { cell: self.cell.id, number: queued.number };
                         let at = (key.as_str(), !queued.restamped);
                         leaving.extend(state.acknowledge(segment, at, &own, queued.data_len()));

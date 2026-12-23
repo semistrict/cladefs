@@ -9,10 +9,6 @@ use super::*;
 /// Where the cache keeps its files under the directory it is given.
 pub(super) const FILES: &str = "cladefs-parts";
 
-/// cladefs: where, under the directory it is given, the cells at versions its host opens of its
-/// own are (legacy cleanup).
-pub(super) const VERSIONS: &str = "cladefs-versions";
-
 /// cladefs: where, under the directory it is given, a shard marks each key it adopted an object at
 /// while other shards held earlier copies of it, an empty file named for the key in hex, until
 /// every such copy's file is gone. Their removal is put off on an offline disk, or fails; the
@@ -46,8 +42,8 @@ pub(super) fn marker_key(name: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 pub(super) const BLOCK: u64 = extent_frame::ALIGN;
 
-/// Persistent disk-ID file stored at the root of each part-cache shard (beside `cladefs-parts/`
-/// and `cladefs-versions/`), keeping rendezvous hashing stable across path reorderings.
+/// Persistent disk-ID file stored at the root of each part-cache shard (beside
+/// `cladefs-parts/`), keeping rendezvous hashing stable across path reorderings.
 pub(super) const DISK_ID: &str = ".disk-id";
 
 /// Probe file written/read/removed when probing a `Suspect`/`Offline`/`Returning` shard.

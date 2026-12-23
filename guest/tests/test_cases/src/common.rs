@@ -1058,7 +1058,7 @@ pub fn serve_ephemeral_forked_memory(
                 version,
                 tenant,
                 cell,
-                ephemeral: true,
+                persistent: Some(false),
                 ..Default::default()
             })
             .await

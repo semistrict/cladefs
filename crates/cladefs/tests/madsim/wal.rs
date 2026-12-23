@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Deterministic MadSim simulation tests for the distributed Peer WAL (`Fsync::Wal`,
-//! `docs/design/peer-wal.md`, `storage` v12 / `bucket layout` v44):
+//! `docs/design/peer-wal.md`):
 //! - Steady-state fast `fsync` commits replicated to a backup peer without blocking on bucket
 //!   object writes.
 //! - Zero-pause controlled backup `SIGTERM` drain via make-before-break `B1 -> B2` handoff.
@@ -14,12 +14,10 @@
 //! - Orphaned replica self-drain on backup controlled shutdown after writer loss.
 //! - Double-node loss refusal (`WalHeld`) until operator `declare-wal-lost`.
 //! - Cross-AZ failure-domain preference (`[peers].zone`).
-//! - `storage` v12 ratchet gating (refused at v11, ungated after live ratchet to v12).
 
 use super::device::MadsimGuestDevice;
 use super::{
-    Kept, block_of, connect, daemon_on, format_at_storage, guest, hosts_keeping, kill_down,
-    manager, peer, ratchet_live, world,
+    Kept, block_of, connect, daemon_on, guest, hosts_keeping, kill_down, manager, peer, world,
 };
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -960,92 +958,4 @@ async fn peer_wal_prefers_cross_zone_backup_peer() {
     );
     close_tx.send(()).unwrap();
     writer.await.unwrap();
-}
-
-#[madsim::test]
-async fn peer_wal_gated_by_storage_v12_ratchet() {
-    let (bucket, faults) = world();
-    faults.set(Odds::NONE);
-    format_at_storage(&bucket, 11).await;
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peer_wal(2));
-    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
-    let mgr = manager();
-    mgr.spawn(async {
-        let _ = connect(1).await;
-        let _ = connect(2).await;
-    })
-    .await
-    .unwrap();
-
-    // At storage v11, creating a cell with FsyncLevel::Wal must be refused as format-gated.
-    let err = mgr
-        .spawn(async {
-            connect(1)
-                .await
-                .create_cell(CreateCellRequest {
-                    tenant: 0,
-                    cell: 0,
-                    capacity: 64 << 20,
-                    kind: CellKind::Disk as i32,
-                    token: Some(1),
-                    fsync: FsyncLevel::Wal as i32,
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err()
-        })
-        .await
-        .unwrap();
-    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
-
-    // Live ratchet to storage v12 ungates Peer WAL without restarting hosts once the daemon's
-    // background gate poller reloads `metadata.json`.
-    ratchet_live(&bucket, 12).await;
-    let cell = mgr
-        .spawn(async {
-            let mut c = connect(1).await;
-            let deadline = madsim::time::Instant::now() + Duration::from_secs(15);
-            loop {
-                match c
-                    .create_cell(CreateCellRequest {
-                        tenant: 0,
-                        cell: 0,
-                        capacity: 64 << 20,
-                        kind: CellKind::Disk as i32,
-                        token: Some(1),
-                        fsync: FsyncLevel::Wal as i32,
-                        ..Default::default()
-                    })
-                    .await
-                {
-                    Ok(resp) => {
-                        let cell = resp.into_inner().cell;
-                        c.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
-                        break cell;
-                    }
-                    Err(status)
-                        if status.code() == tonic::Code::FailedPrecondition
-                            && madsim::time::Instant::now() < deadline =>
-                    {
-                        madsim::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    Err(status) => panic!("CreateCell after ratchet to v12 failed: {status}"),
-                }
-            }
-        })
-        .await
-        .unwrap();
-    nodes[0]
-        .spawn(async move {
-            let g = guest().await;
-            assert!(open_cell_retrying(&g, cell).await);
-            let s1 = g.next_sequence().await.unwrap();
-            g.write(cladefs::ExtentId { cell, sequence: s1 }, 0, &wal_block(801, s1, 4096))
-                .await
-                .unwrap();
-            g.commit(cladefs::Commit::Ordered).await.unwrap();
-            g.close();
-        })
-        .await
-        .unwrap();
 }

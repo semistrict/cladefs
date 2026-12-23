@@ -24,9 +24,7 @@ pub struct BlockSpec {
 impl BlockSpec {
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = vec![0u8; self.len];
-        let seed = self
-            .cell
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        let seed = self.cell.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ self.sequence.wrapping_mul(0xbf58_476d_1ce4_e5b9)
             ^ u64::from(self.salt).wrapping_mul(0x94d0_49bb_1331_11eb)
             ^ (self.len as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
@@ -434,12 +432,10 @@ pub struct ClusterModel {
     pub host_down: Vec<bool>,
     /// Per-host disk-lost flag since last restart (for tracking double-loss Peer WAL).
     pub host_disk_lost: Vec<bool>,
-    /// Whether the bucket has already been ratcheted to `CURRENT_STORAGE`.
-    pub bucket_ratcheted: bool,
 }
 
 impl ClusterModel {
-    pub fn new(host_count: u8, initially_at_current: bool) -> Self {
+    pub fn new(host_count: u8) -> Self {
         let n = usize::from(host_count);
         Self {
             cells: Vec::new(),
@@ -449,7 +445,6 @@ impl ClusterModel {
             lost_incarnations: Vec::new(),
             host_down: vec![false; n],
             host_disk_lost: vec![false; n],
-            bucket_ratcheted: initially_at_current,
         }
     }
 
@@ -466,20 +461,12 @@ impl ClusterModel {
     }
 
     pub fn live_cell_indices(&self) -> Vec<usize> {
-        self.cells
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| (!c.deleted).then_some(i))
-            .collect()
+        self.cells.iter().enumerate().filter_map(|(i, c)| (!c.deleted).then_some(i)).collect()
     }
 
     pub fn pick_live_cell(&self, selector: u8) -> Option<usize> {
         let live = self.live_cell_indices();
-        if live.is_empty() {
-            None
-        } else {
-            Some(live[usize::from(selector) % live.len()])
-        }
+        if live.is_empty() { None } else { Some(live[usize::from(selector) % live.len()]) }
     }
 
     pub fn pick_wal_cell(&self, selector: u8) -> Option<usize> {
@@ -489,11 +476,7 @@ impl ClusterModel {
             .enumerate()
             .filter_map(|(i, c)| (!c.deleted && c.is_wal()).then_some(i))
             .collect();
-        if wal.is_empty() {
-            None
-        } else {
-            Some(wal[usize::from(selector) % wal.len()])
-        }
+        if wal.is_empty() { None } else { Some(wal[usize::from(selector) % wal.len()]) }
     }
 
     pub fn pick_ephemeral_cell(&self, selector: u8) -> Option<usize> {
@@ -503,11 +486,7 @@ impl ClusterModel {
             .enumerate()
             .filter_map(|(i, c)| (!c.deleted && c.is_ephemeral()).then_some(i))
             .collect();
-        if eph.is_empty() {
-            None
-        } else {
-            Some(eph[usize::from(selector) % eph.len()])
-        }
+        if eph.is_empty() { None } else { Some(eph[usize::from(selector) % eph.len()]) }
     }
 
     pub fn down_host_count(&self) -> u8 {

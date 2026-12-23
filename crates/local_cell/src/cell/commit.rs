@@ -1217,7 +1217,7 @@ impl<D: Dir> LocalCell<D> {
     /// stored on their own its footer names.
     fn enqueue(&self, state: &mut State<D::File>, unframed: &Unframed<D::File>) {
         #[cfg(any(test, feature = "audit"))]
-        state.closed(&unframed.footer, self.paths);
+        state.closed(&unframed.footer);
         let own: u64 = unframed.footer.contents.own.iter().map(|(_, len)| len).sum();
         let bytes = unframed.len() + own;
         state.wal.push(unframed.number().number, unframed.footer.clone(), bytes);

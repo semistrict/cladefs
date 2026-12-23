@@ -154,10 +154,7 @@ cladefs_rust_test(
         "full",
         "testing",
     ],
-    data = [
-        "//:Cargo.lock",
-        "//formats:all",
-    ] + glob(["tests/legacy_corpus/**"]),
+    data = ["//:Cargo.lock", "//formats:all"],
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     shard_count = 4,

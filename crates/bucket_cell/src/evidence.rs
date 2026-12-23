@@ -128,22 +128,18 @@ pub(crate) struct Footer {
 impl Footer {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
-        let format =
-            layout::DATA_FOOTER_FORMAT.check(format).map_err(|_| Error::EvidenceFormat(format))?;
-        match format {
-            31.. => layout::decode(bytes),
-            _ => unreachable!("DATA_FOOTER_FORMAT.check enforces oldest..=current"),
-        }
+        layout::FORMAT.check(format).map_err(|_| Error::EvidenceFormat(format))?;
+        layout::decode(bytes)
     }
 }
 
-/// The object of the recording of `units` at `key` (tests only: production callers must use
-/// [`encode_as`] with the bucket's storage-gated format, board 15048).
+/// [`encode_as`], of [`layout::FORMAT`]'s current version.
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub fn encode(key: &str, units: &[Unit], encrypting: impl layout::KeyArg) -> Vec<u8> {
     encode_as(key, units, encrypting, layout::FORMAT.current)
 }
 
+/// The object of the recording of `units` at `key`, of version `format` of [`layout::FORMAT`].
 #[cfg(feature = "full")]
 pub fn encode_as(
     key: &str,

@@ -206,7 +206,7 @@ func TestAPeerFieldRenumberedIsRefused(t *testing.T) {
 	}
 	for _, flagged := range []string{
 		`cladefs/peer/v1/peer.proto:`,
-		`Previously present field "1" with name "migration" on message "MigratePrepareRequest" was deleted.`,
+		`Previously present field "1" with name "migration" on message "MigrateFileRequest" was deleted.`,
 		"crates/cladefs_proto/proto: breaks a caller of " + r.base + "'s, and no commit since changing it names the user's agreement",
 	} {
 		if !strings.Contains(said, flagged) {

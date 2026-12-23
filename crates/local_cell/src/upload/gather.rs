@@ -300,7 +300,6 @@ fn record_runs(
 struct Batch<'a> {
     cell_id: CellId,
     writer_epoch: u64,
-    paths: layout::Paths,
     cache: &'a Option<Arc<Cache>>,
     cross_device_cache: bool,
     next_seg: u64,
@@ -431,7 +430,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // Partition `closed` into tumbling upload groups (board 17309):
         // - Never split a multi-segment continuation (`continued.is_some()`).
         // - Always stop a group at a `MakeVersion` cut (`!versions.is_empty()`).
-        // - When any segment has punched dead 1 MiB parts (v21 `local-punch`, board 17310), extend
+        // - When any segment has punched dead 1 MiB parts (`local-punch`, board 17310), extend
         //   the group at least through that group's per-segment `segment_punched_through`
         //   watermark (deferring cleanly if `closed` has not yet reached it).
         // - Single-segment dense groups with no elided or punched extents (or segments finishing a
@@ -453,7 +452,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
         let cell_id = writer.cell();
         let writer_epoch = writer.epoch();
-        let paths = writer.framing().paths;
         let cache = self.options.cache.clone();
         let cross_device_cache = cache.as_ref().is_some_and(|c| {
             let cell_dev = cell.dir().disk().and_then(|d| d.dev());
@@ -476,7 +474,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let mut batch = Batch {
             cell_id,
             writer_epoch,
-            paths,
             cache: &cache,
             cross_device_cache,
             next_seg: in_flight.next_bucket_segment,
@@ -552,7 +549,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         batch: &mut Batch<'_>,
         group: Vec<Closed<D::File>>,
     ) -> Result<(), Failure> {
-        let Batch { cell_id, writer_epoch, paths, cache, cross_device_cache, .. } = *batch;
+        let Batch { cell_id, writer_epoch, cache, cross_device_cache, .. } = *batch;
         let local_punch_enabled = self.cell().local_punch_enabled();
         let zstd_enabled = extent_frame::zstd_level() != 0;
         // Dense fast path: upload each segment directly with zero extent repacking.
@@ -569,12 +566,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 } else {
                     None
                 };
-            let seg_key = paths.segment(cell_id, batch.next_seg, writer_epoch);
+            let seg_key = layout::segment(cell_id, batch.next_seg, writer_epoch);
             batch.next_seg += 1;
             // Derive own-extent keys from the FINAL stamped footer so renumbered dense
             // segments never retain stale pre-shift segment numbers in `own.key` (High #10).
             let own_keys: Vec<String> =
-                closed.footer.own(paths).map(|(_, loc)| loc.key.to_string()).collect();
+                closed.footer.own().map(|(_, loc)| loc.key.to_string()).collect();
             if own_keys.len() != closed.own.len() {
                 return Err(Failure::msg(format!(
                     "segment {} own extent count {} != stamped footer {}",
@@ -676,7 +673,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         folded: Folded,
         coalesce_segment_bytes: u64,
     ) -> Result<(), Failure> {
-        let Batch { cell_id, writer_epoch, paths, cache, .. } = *batch;
+        let Batch { cell_id, writer_epoch, cache, .. } = *batch;
         let Folded {
             sealed_runs,
             run_order,
@@ -900,7 +897,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 ..Default::default()
             };
             let footer = chain.close(contents);
-            let seg_key = paths.segment(cell_id, footer.segment, writer_epoch);
+            let seg_key = layout::segment(cell_id, footer.segment, writer_epoch);
             record_runs(&mut overrides, &footer, &seg_key);
             sizes.push((seg_key.clone(), chunk_data_len));
             batch.data = batch.data.saturating_add(chunk_data_len);
@@ -925,10 +922,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             continued: None,
         };
         let footer = chain.close(final_contents);
-        let seg_key = paths.segment(cell_id, footer.segment, writer_epoch);
+        let seg_key = layout::segment(cell_id, footer.segment, writer_epoch);
         record_runs(&mut overrides, &footer, &seg_key);
         let own_locs: Vec<(extent_device::ExtentId, extent_frame::segment::Location)> =
-            footer.own(paths).collect();
+            footer.own().collect();
         let own_stop_token = self.stop_token.get().cloned();
         let own_bodies: Vec<(String, Body)> = own_locs
             .iter()

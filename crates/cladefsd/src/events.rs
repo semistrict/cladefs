@@ -32,8 +32,7 @@ const RECONCILE_CELL_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONCILE_CELL_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Bounded timeout for root authority resolution and root `events` polling so an unavailable root
-/// bucket cannot block home/foreign `formats` polling, ephemeral pruning, or deferred scrub
-/// retries (review 293 finding 1708).
+/// bucket cannot block ephemeral pruning or deferred scrub retries (review 293 finding 1708).
 #[cfg(not(test))]
 const ROOT_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
@@ -88,22 +87,16 @@ async fn run(
     }
 }
 
-/// Stateful runner for the background `events` and home-bucket `formats` ratchet polling loop.
+/// Stateful runner for the background `events` polling loop.
 struct EventsRunner {
     poller: Poller,
-    gates_poller: bucket_cell::gates::Poller,
     state: Applied,
     my_bucket: Option<u32>,
 }
 
 impl EventsRunner {
     fn new() -> Self {
-        Self {
-            poller: Poller::new(),
-            gates_poller: bucket_cell::gates::Poller::new(),
-            state: Applied::default(),
-            my_bucket: None,
-        }
+        Self { poller: Poller::new(), state: Applied::default(), my_bucket: None }
     }
 
     async fn tick(
@@ -153,49 +146,6 @@ impl EventsRunner {
                 }
             }
         }
-        // cladefs: poll the home bucket's `formats` ratchet via single-shot `If-None-Match` with a
-        // bounded timeout so live ratchets take effect without daemon restarts (doc-28, review 290
-        // #1663/#1673, review 291 #1681).
-        match tokio::time::timeout(Duration::from_secs(2), self.gates_poller.poll_once(bucket))
-            .await
-        {
-            Ok(Ok(Some(gates))) => {
-                let host_ratchet = daemon.host.bucket_host().ratchet();
-                match host_ratchet.advance(gates) {
-                    Ok(true) => {
-                        log::info!(
-                            "cladefsd: advanced storage-version ratchet (storage={}, fxfs={})",
-                            gates.storage,
-                            gates.removed_fxfs
-                        );
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        log::error!(
-                            "cladefsd: home bucket format gates incompatible with this build: {err}"
-                        );
-                    }
-                }
-                let bucket_ratchet = bucket_cell::Bucket::ratchet(bucket);
-                if !std::ptr::eq(bucket_ratchet, host_ratchet.as_ref()) {
-                    if let Err(err) = bucket_ratchet.advance(gates) {
-                        log::error!("cladefsd: incompatible bucket format gates: {err}");
-                    }
-                }
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(err)) => {
-                log::warn!("cladefsd: polling home bucket format gates: {err}");
-            }
-            // Log the timeout and retry on the next poll.
-            Err(_) => {
-                log::warn!("cladefsd: polling home bucket format gates: timed out");
-            }
-        }
-        // Also poll cached non-home URL buckets concurrently within a shared bounded budget so
-        // live operator ratchets advance their independent ratchets without stalling root `events`
-        // (review 288 #1653, review 290 #1663, review 291 #1681).
-        cladefs_core::host_cell::poll_cached_gates_on(&daemon.host).await;
         // Periodically prune stale ephemeral provenance markers even between event gaps so
         // short-lived ephemeral cells never accumulate unboundedly (review 290 #1665/#1666).
         if let Some(snapshot_gen) = cladefs_core::halt::ephemeral_generation_on(&daemon.host) {

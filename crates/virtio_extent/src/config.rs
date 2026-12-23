@@ -17,7 +17,7 @@ use crate::protocol::{
 /// cladefs: what the device does with the guest's asks for uploaded commits, as a block device's
 /// `cache_type` does with its flushes (TASK-363). Firecracker's API names them as its block
 /// devices' `CacheType` does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 pub enum CacheType {
     /// Each is answered once ordered, as a block device's dropped flushes are: the daemon makes
     /// it local soon after, and uploaded, without the guest waiting.

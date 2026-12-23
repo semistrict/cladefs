@@ -173,9 +173,7 @@ connection lives apart from any call, and its access is the API socket's (mode 0
 directory, peer credentials checked).
 
 Errors are gRPC statuses (the .proto's header says which); the API only grows (`go/compat.sh`
-holds it to the last build's with `buf breaking`), but for the calls the user dropped on
-2026-11-27 (board 14519, hotbed question 599): stopping, watching, execing, files, snapshots,
-suspensions and balloon targets, which hotbed never called.
+holds it to the last build's with `buf breaking`).
 
 ## Clients
 

@@ -330,7 +330,7 @@ impl DiskPool {
         Ok(pool)
     }
 
-    /// Creates a [`DiskPool`] from legacy root directories (for tests or env-var boot).
+    /// Creates a [`DiskPool`] from root directories (for tests).
     #[cfg(any(test, not(madsim)))]
     pub(crate) async fn from_roots(
         host: &Arc<bucket_cell::Host>,

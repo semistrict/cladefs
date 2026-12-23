@@ -1145,13 +1145,11 @@ impl CladefsCellBacking {
                 .await
                 .with_context(|| format!("Grant(tenant={target_tenant:#x}) on cladefsd"))?
                 .into_inner();
-            #[allow(deprecated)]
             let fork = client
                 .fork_cell(ForkCellRequest {
                     version,
                     tenant: cell.tenant,
                     cell: cell.id,
-                    ephemeral: false,
                     target_tenant: Some(target_tenant),
                     persistent: Some(false),
                     warm: Some(true),

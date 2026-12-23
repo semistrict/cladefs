@@ -5,7 +5,7 @@
 # Killer: cleanup::tests::keeps_origin_recovery_touched_objects
 --- a/crates/bucket_cell/src/cleanup.rs
 +++ b/crates/bucket_cell/src/cleanup.rs
-@@ -238,14 +238,6 @@
+@@ -167,14 +167,6 @@
      let head = &snapshot.counted.head;
      for (&at, origin) in origins {
          named.extend(origin.named.iter().cloned());
@@ -14,7 +14,7 @@
 -            // Also keep the exact checkpoint at `at` even if it was written (by this writer or a
 -            // fork's `recovery::checkpoint_at`) after `origin` was first cached (review 1430 #6254).
 -            if let Some(seg_epoch) = head.epoch_of(at) {
--                touched.insert(head.paths.checkpoint(cell, at, seg_epoch));
+-                touched.insert(layout::checkpoint(cell, at, seg_epoch));
 -            }
 -        }
      }

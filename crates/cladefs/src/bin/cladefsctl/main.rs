@@ -75,9 +75,8 @@
 //! cladefsctl format-bucket URL [DETAILS]
 //! cladefsctl buckets URL
 //! cladefsctl formats URL
+//! cladefsctl ratchet URL [--storage N]
 //! cladefsctl declare-wal-lost ROOT UUID [REASON]
-//! cladefsctl ratchet URL [--storage N] [--fxfs N]
-//! cladefsctl sweep-storage URL [--dry-run] [--concurrency N] [--settle-secs N] [--no-shrink] [--json]
 //!
 //! cladefsctl --version
 //! ```
@@ -178,7 +177,8 @@
 //! with its bucket's under `object_storage`. `disks` lists the host's managed disks and their
 //! governance (`ListDisks`); `set-disk` changes disk ID's, at least one flag given
 //! (`SetDiskGovernance`). `set-peers` has the hosts sharing the daemon's bucket be those at the
-//! ADDRESSes, each `HOST:PORT`, none without any (`SetPeers`); with `--bucket URL`, with or without
+//! ADDRESSes, each `HOST:PORT`, none without any, all of the daemon's
+//! own site (`SetScopedPeers`); with `--bucket URL`, with or without
 //! the daemon, it publishes them to the bucket at URL instead, for every daemon on it to take, and
 //! prints `generation N`, the peer list's new generation. `migrate-ephemeral` begins the live
 //! migration of the ephemeral cell TENANT/CELL to the daemon whose peer address is PEER, and prints
@@ -237,14 +237,11 @@
 //! `DecommissionHost` and `ListEphemeralHosts` (doc-25, boards 8517, 8519, 8521).
 //! `decommission-host` decommissions the host of incarnation INCARNATION (base 32, as the daemon's
 //! log, `stats` and `ephemeral-hosts` print it), gone for good, its disk lost: no host of it forks
-//! an ephemeral cell, or starts, from then on, and the references of its ephemeral cells, in
-//! every bucket, are retired, so that the collector reclaims what they kept. It calls again while
-//! the daemon says it left some, and prints `retired N`; having retired none, it says
-//! `retired 0: no references of that incarnation` and fails, a wrong INCARNATION the likely cause,
-//! unless `--none-ok`. The daemon refuses its own incarnation (`EINVAL`). `ephemeral-hosts` prints
-//! every incarnation whose ephemeral cells have references in the buckets, or that was
-//! decommissioned, a line each, `INCARNATION REFERENCES`, then `decommissioned` after one that
-//! was: a lost host's incarnation, found without its disk or its log.
+//! an ephemeral cell, or starts, from then on, so that the collector reclaims what it left. The
+//! daemon refuses its own incarnation (`EINVAL`), and one that no cell's head names, as a mistyped
+//! one's (`ENOENT`), unless `--none-ok`: a host that kept no ephemeral cell. `ephemeral-hosts`
+//! prints `INCARNATION CELLS` for each a cell's head names, and how many do, then `decommissioned`
+//! after one that was, which it prints though none names it. Both read every cell's head once.
 //!
 //! `format-bucket` and `buckets` act on buckets themselves, with or without the
 //! daemon (TASK-633.9). `format-bucket` makes the bucket at URL, unless it

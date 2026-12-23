@@ -3,7 +3,7 @@ id: doc-28
 title: 'Frozen formats: every later build reads every frozen version'
 type: specification
 created_date: '2026-11-23 12:00'
-updated_date: '2026-11-26 18:30'
+updated_date: '2026-12-22 14:00'
 ---
 # Frozen formats: every later build reads every frozen version
 
@@ -12,6 +12,17 @@ formats ... so that we can no longer make backwards incompatible changes"). It e
 "No migrations, ever" (2026-11-05) for every format it freezes, and replaces doc-11's rules 1, 2
 and 4 for them. The work is board 10033's subtasks. Decisions taken without the user are hotbed
 questions 494–498 (project cladefs).
+
+## The baseline: 2026-12-22
+
+cladefs was still not in production on 2026-12-22, and carried readers of versions no one's data
+would ever need. The user had every version before that day's dropped, once (hotbed question 742):
+their decoders, conversions, golden cases, the storage sweeper, and the formats only they used (the
+text `formats` object, flat keys, the POSIX WAL and its volumes, making records, Fxfs). Each
+family's `oldest` is its version of that day, and the oldest storage version is 13. The machinery
+below is whole, and holds from there on: the first change of a format after it is a version read
+beside version 13's, written once the bucket is ratcheted. An object of a dropped version is
+refused by name, as one of a newer build is.
 
 ## What changes
 
@@ -27,7 +38,7 @@ So, once a format is **frozen**:
    and refuses any other by name (newer ones too: a rollback past a change is still refused).
 2. **A change is a new version, never an edit of an old one.** The old version's decoder, and the
    types it decodes into, stay as they are for good; the new reader converts what it reads into
-   the current types (e.g., `From<V27> for V28`). Or the change goes
+   the current types (e.g., `From<V45> for V46`). Or the change goes
    through an extension point the format already has (an unknown key kind the collector keeps, a
    protobuf field), which needs no version.
 3. **Nothing frozen is rewritten to convert it, new versions wait for the ratchet, and writing has a
@@ -38,9 +49,9 @@ So, once a format is **frozen**:
    ratcheted below `OLDEST_WRITABLE_STORAGE` (naming the bucket's level, the floor, and
    `cladefsctl ratchet`). When adding version `N+1`, the `N` writer stays and the `N-1` writer is
    deleted in the same change. New buckets initialize every family's gate to `current` at format
-   time. Every reader and writer also checks `metadata.json`'s `storage_versions` against
-   `OLDEST_STORAGE..=CURRENT_STORAGE` and refuses hard if the bucket names a version this build
-   does not read.
+   time. A bucket whose `metadata.json` names, in `storage_versions`, a version this build doesn't
+   read is opened with a warning (the user, 2026-12-22): new cells work, and each old object is
+   refused as it is read.
 4. **What proves it: a golden corpus.** Each frozen format keeps, in the repo, objects of every
    version it reads, written by the build that froze or changed it, and what each decodes to.
    Those files are append-only (`scripts/format-freeze.py`, in CI and the commit-msg hook): a
@@ -56,9 +67,9 @@ What isn't frozen keeps the old rule: refused unless it is this build's.
 | Class | Formats | Frozen? |
 |---|---|---|
 | Only copy, in the bucket | cell heads, collector leases, the bucket's identity and registry, references, retired marks, mirrors, pins, holds, the ephemeral index and tombstones (keys), checkpoints, segment and moves footers, marks, objectid blocks, read evidence; extent frames; KMS objects and wrapped keys of every backend; the key grammar | Yes |
-| Only copy, on a host's disk | cell directories (`store`, segment logs, `wal`, local checkpoints, ephemeral keys, migration markers, attached bases and ancestry); an unborn cell's making record (`making`, `unborn making`, JSON keeping fields it doesn't know, board 18522); local POSIX WAL (`local-wal`); ephemeral host directories; block devices' roots and nodes | Yes |
-| Only copy, inside a cell | block devices (Fxfs was retired; `Kind::RemovedFxfs` is decode-only in cell metadata) | Yes |
-| Long-lived files | Firecracker snapshots' extent device state (zygotes outlive builds) | Yes |
+| Only copy, on a host's disk | cell directories (`store`, segment logs, `wal`, local checkpoints, ephemeral keys, migration markers and ancestry); ephemeral host directories; block devices' roots and nodes | Yes |
+| Only copy, inside a cell | block devices | Yes |
+| Long-lived files | Firecracker snapshots' extent device state (zygotes outlive builds); machine snapshots' metadata (`machined`) | Yes |
 | Wire across builds | the peer service (a rolling upgrade's hosts), the control and mount APIs (a VM manager upgraded apart), the virtio device (a guest restored onto a newer VMM) | Grows only, checked (`buf breaking` in CI, `go/compat.sh`; versioned state) |
 | Wire within a build | VM process and daemon (`wire::VERSION`): installed together, and a daemon's restart ends its VMs | No: exact, as now |
 | Caches and diagnostics | the part cache, read traces, stats | No: refused and rebuilt |
@@ -66,16 +77,15 @@ What isn't frozen keeps the old rule: refused unless it is this build's.
 ## One version per family, read by range
 
 A family is the formats one writer writes together: the bucket's objects (`bucket_cell::layout`),
-a cell directory's files (`local_cell::layout`), an ephemeral host directory, a local WAL, a block
-device, extent frames, each KMS backend's. Each family has one version number: every object it
+a cell directory's files (`local_cell::layout`), an ephemeral host directory, a block device, extent frames, each KMS backend's. Each family has one version number: every object it
 writes says the version it was written in, and a type
-that didn't change between two versions decodes the same in both (`27.. => HeadV27`). A bump for
-a checkpoint's change doesn't darken a bucket's identity: the identity of 27 is still read.
+that didn't change between two versions decodes the same in both (`45.. => HeadV45`). A bump for
+a checkpoint's change doesn't darken a bucket's identity: the identity of 45 is still read.
 
 Each family declares itself once, in the `formats` crate's type:
 
 ```rust
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 28, 28);
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 45, 45);
 ```
 
 `oldest` is fixed when the family freezes and never rises; `current` only rises. `Format::check`
@@ -90,9 +100,9 @@ a frozen family.
 - `<case>.bin`: an object as that version's writer wrote it, made once by the build that froze or
   changed the family (`CLADEFS_FORMATS_WRITE=1` on its corpus test writes cases missing, never
   rewrites one);
-- `<case>.txt`: what it decodes into, as that version's type (`{:#?}` of `HeadV27`), which
-  never changes, as `HeadV27` never does;
-- `fingerprint`, for families bincode serializes: `fprint::TypeFingerprint` of the version's
+- `<case>.txt`: what it decodes into, as that version's type (`{:#?}` of `HeadV45`), which
+  never changes, as `HeadV45` never does;
+- `fingerprint`, for families bincode serializes: `formats::TypeFingerprint` of the version's
   types, so that editing a frozen type, or the current one without a new version, fails, where no
   case exercises what changed (an enum's variant). A JSON family's cases cover each variant
   instead, as JSON names what it holds.
@@ -101,48 +111,30 @@ Each family's corpus test (`formats::golden::check`) asserts that every version 
 `oldest..=current` has a case, that each case decodes, by its version's decoder, into its
 `.txt`, and that the family's current reader reads it; and that the current version's cases are
 exactly what this build's writers write, byte for byte, so that a writer changing what it writes
-is a new version. A conversion (`From<V2> for V3`) has a test of its own over the old version's
+is a new version. A conversion (`From<V45> for V46`) has a test of its own over the old version's
 cases (`formats::golden::cases`): the corpus proves an old version is read, not what it is read
 as. The script refuses a push that changes or
 deletes any file under `formats/`, or a frozen family's `oldest`; the only way past it is a
 `Breaks-format:` line in the commit's message naming the hotbed question in which the user
 agreed to that break.
 
-## Last changes before the freeze
+## What lets a format grow
 
-A frozen format can grow only through what it can say. So each family first takes one last
-incompatible change, where it lacks the means to grow (board 10033's subtasks):
+A frozen format can grow only through what it can say, so each family was made able to before it
+was frozen, and a new one is designed so:
 
-- **Every object says its version.** Checkpoints (`TableFooter`, `State`, appendix), segment
-  footers, own-extent footers, objectid blocks and read evidence are versioned under
-  `bucket_cell::layout::FORMAT` (frozen at version 31, board 10038; moves and marks went in
-  boards 6216 and 10545), alongside heads, collector leases, identity, registry, references,
-  retired marks and mirrors, with bucket numbers in keys in base 32 (`Padded`). The `wal` start,
-  local checkpoints, ephemeral keys, migration markers and the cell directory's records say theirs
-  (board 10044). A block device's nodes and owners' lists say theirs (board 10052). Every KMS
-  backend's KEK objects and wrapped keys are frozen under `extent_keys::kms::*::FORMAT` (board
-  10042). Fxfs was frozen at version 66 (board 10050) and later retired (hotbed question 673); its
-  corpus was removed while `format-gates` v1 keeps the frozen `fxfs 66` wire line for compatibility.
-- **Extent frames name their version as a number**, not one ASCII digit, which reads frames of 10
-  on as corrupt; the table's MAC covers it (board 10040).
-- **Unknown fields are refused, not ignored**: the `store` file's unknown keys, a migration
-  marker's unknown fields. Bincode reads of frozen types refuse trailing bytes. Done for cell
-  directories (board 10044): their `store`'s keys, each once; the `wal` start's slots, each segment
-  log's records and a local checkpoint's rest say their version before their bincode and refuse
-  bytes past it; cladefs's records in a cell directory are a family of their own, `cell records`
-  (hotbed questions 528, 529).
-- **The peer service says each family's version**, not one opaque string compared whole, so that
-  a member reads a writer's logs whenever it reads their versions (board 10054, checked by
-  `buf breaking` in CI).
-- **A snapshot's extent device state says its version before decoding** (`virtio_extent::persist::FORMAT`,
-  frozen at version 2 with `dax_private_max_bytes` in bytes; board 10058).
-- **The segment log's fallback to older records goes** (board 10062): a second, unversioned format.
-- **Numbers in keys and file names are base 32**, as every other: the ephemeral index's bucket,
-  holds', replica directories' and the ephemeral host's names. Replica directories' done (board 10046), with
-  their own logs' frames each saying the directory's version, and the logs they hold read by
-  range, the cell directory's.
+- **Every object says its version**, before anything that depends on it is decoded: a head, a
+  checkpoint, a segment's footer, a journal's record, a snapshot's device state.
+- **Versions are numbers**, never one digit of a magic, and are covered by the object's MAC where it
+  has one.
+- **A field added needs no version where the format is JSON or protobuf**: a reader keeps the fields
+  it doesn't know, and writes them back when it rewrites or copies the object (AGENTS.md). Where a
+  format refuses unknown fields or trailing bytes instead, a field is a new version.
+- **The peer service says each family's versions**, the range read and the one written, so that a
+  member reads a writer's logs whenever it reads their versions.
+- **Numbers in keys and file names are base 32.**
 
-Each family freezes when its corpus lands, with `oldest` its version then.
+A family freezes when its corpus lands, with `oldest` its version then.
 
 ## Version ratchets (partial upgrades and rollbacks)
 
@@ -151,72 +143,41 @@ build, but it does not protect a **partial/rolling upgrade** or a **rollback**: 
 upgraded node writes version `V+1`, any node still on version `V` (or rolled back to `V`) refuses
 it.
 
-Golden-corpus pinning (`formats/<family>/` + `Format::check`) stays per format, while upgrade
-ratchets use one active monotonic version number stored at the bucket root key `formats` (itself a
-frozen family, `format-gates` v1, under `formats/format-gates/1/`), alongside the frozen retired
-`fxfs 66` compatibility line:
+Golden-corpus pinning (`formats/<family>/` + `Format::check`) stays per format, while upgrades wait
+on one number for them all, the **storage version** (`formats::gates`), which rises by one with any
+change of a stored format. Each bucket keeps its own in `metadata.json` (`bucket_cell::metadata`,
+itself a frozen family, `bucket metadata`):
 
-```text
-cladefs format 1
-storage 6
-fxfs 66
-```
+- **`storage`**: the version its hosts write. A build reads `OLDEST_STORAGE..=CURRENT_STORAGE` and
+  writes `CURRENT_STORAGE` and the one before it (`OLDEST_WRITABLE_STORAGE`), if it reads that.
+- **`storage_versions`**: every version the bucket's `storage` has been at, recorded by the same
+  write that raises it, so the bucket never holds objects of a version the list lacks.
+- Its readers keep fields they don't know and write them back.
 
-**`metadata.json` (board 17383).** Since board 17383 a bucket keeps its gates in `metadata.json`
-(`bucket_cell::metadata`, frozen family `bucket metadata`): JSON holding `storage`, `fxfs`, and
-`storage_versions`, every storage version the bucket's gates have been at, recorded in the same
-write that moves the gates, so the bucket never holds objects of a version the list lacks (only
-added to for now; a later scan that rewrites old objects will take versions out). Its readers keep
-fields they don't know and write them back, so a field is added with no version bumped. The text
-`formats` refused unknown keys, so it could not grow: the first write of a bucket's gates by a build
-of board 17383 or later moves the bucket, writing `formats` as format gates v2 (the gates it had
-then, which every build before the move refuses by name), then `metadata.json`, read alone from then
-on. The move is one-way: hosts and collectors before it no longer open the bucket.
+How it is used:
 
-- **`storage`** (reads `OLDEST_STORAGE..=CURRENT_STORAGE`, currently `6..=CURRENT_STORAGE` after
-  bucket layout's `oldest` was raised to 39 / `storage` 6 by hotbed question 738; writes
-  `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` where `OLDEST_WRITABLE_STORAGE = CURRENT_STORAGE - 1`):
-  single linear monotonic version for the host binary release train (`cladefsd`, `cladefs-gc`,
-  `cladefsctl`, VMM). Writers branch on `ratchet.storage() >= CURRENT_STORAGE` only where a format
-  actually changes between `CURRENT_STORAGE - 1` and `CURRENT_STORAGE`; existing per-format header
-  numbers stay private to each format's decoder (bump by 1 whenever a host storage format change
-  ships, keeping the `N` writer and deleting the `N-1` writer in the same change). Any writer
-  opening a readable bucket ratcheted below `OLDEST_WRITABLE_STORAGE` refuses hard with
-  `BelowWriteFloor` naming the bucket's level, the floor, and `cladefsctl ratchet` (buckets gated
-  below `OLDEST_STORAGE` or lacking gates while non-empty are refused hard as `IncompatibleGate`);
-  `[bucket] ratchet = "latest"` ratchets readable older buckets first and checks after; read-only
-  paths and `cladefsctl ratchet` still work on buckets in
-  `OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE`.
-- **`storage_versions` readability check:** every reader and writer opening a bucket for cells
-  checks `metadata.json`'s `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE`, refusing
-  hard with `UnreadableStorageVersions` if any listed version falls outside what this build reads.
-  Metadata inspection (`cladefsctl formats`, `cladefsctl buckets`) and `cladefsctl ratchet` keep
-  working so operators can see why a bucket was refused.
-- **`fxfs` (`removed_fxfs`, frozen at `66`)**: retired guest Fxfs format version (hotbed question
-  673), preserved in the `format-gates` v1 wire format so existing buckets stay readable. Guest
-  filesystems now run Linux XFS or ext4 on `/dev/vextN` (`VIRTIO_EXTENT_F_DISK`), so `fxfs` is
-  never bumped.
-- **Format time:** `cladefsctl format-bucket` (and automatic `identity::format`) creates `formats`
-  and `metadata.json` with this build's current `storage` version (and frozen `fxfs 66`), so
-  freshly formatted buckets immediately use the latest formats without a separate step.
-- **Multi-bucket `add-bucket`:** copies the root bucket's gates into the newly added bucket so
-  adding a bucket to an existing cluster never jumps ahead of existing hosts, and refuses if the
-  root bucket is below this build's write floor.
-- **Boot & live polling:** `cladefsd` loads and validates `metadata.json` (`formats` on unmoved
-  buckets) from its home bucket and reachable registry buckets at boot — refusing unreadable
-  `storage_versions`, gates above `CURRENT_STORAGE`, or (under `ratchet = "manual"`) buckets below
-  `OLDEST_WRITABLE_STORAGE` — and polls via `If-None-Match` alongside `events` so ratchets take
-  effect live without restarts.
-- **Writers & peers:** host writers branch on `ratchet.storage() >= CURRENT_STORAGE` only where a
-  format actually differs between `CURRENT_STORAGE - 1` and `CURRENT_STORAGE` (failing hard with
-  `ENOTSUP` / `Error::FormatGated` if a caller explicitly asks for a `CURRENT_STORAGE`-only
-  feature while gated at `CURRENT_STORAGE - 1`). Peer RPCs (`cladefsd::peers`) advertise the active
-  gated write versions so upgraded hosts gated at `CURRENT_STORAGE - 1` interoperate cleanly with
-  older peers on `CURRENT_STORAGE - 1`.
-- **Advancing the ratchet:** once all nodes run the new build and rollback is no longer needed, an
-  operator runs `cladefsctl ratchet URL` (or `--storage N`), which conditionally updates
-  `metadata.json` via CAS (strictly monotonic: never lowers a version) and spreads it to every
-  bucket in the registry.
+- **At format time**, `cladefsctl format-bucket`, or the first host of an empty bucket, writes it
+  with this build's `CURRENT_STORAGE`.
+- **At boot**, `cladefsd` settles its home bucket's by `[bucket] ratchet`. `"manual"`, the default,
+  leaves it where it is, and refuses to boot below the write floor (`BelowWriteFloor`). `"latest"`
+  raises the bucket to the build's current. Either refuses a bucket past the build's current
+  (`AheadOfBuild`). Versions in `storage_versions` the build doesn't read are only warned of.
+- **While running**, each host rereads the metadata of every bucket it has open, by `If-None-Match`,
+  so that a ratchet takes effect with no restart.
+- **Writers** ask the bucket's `formats::Ratchet` which version to write, only where a format
+  differs between `CURRENT_STORAGE - 1` and `CURRENT_STORAGE`, and refuse a feature only the newer
+  has (`ENOTSUP`) until the bucket is there. `Bucket::ratchet()` has no default, so that a wrapper
+  can't forget it. Before a write, a version below the floor is read again from the bucket, then
+  refused.
+- **Peers** say the range of each family they read and the version they write, so that hosts of two
+  builds work together on a bucket not yet ratcheted.
+- **`cladefsctl ratchet URL`** (or `--storage N`) raises a bucket by a conditional write: never
+  lowered, never past what the build writes. `cladefsctl formats URL` prints where a bucket is, and
+  works on one this build doesn't write.
+
+To add storage version `N`: raise `CURRENT_STORAGE` and the changed family's `current`, keep the
+writer of `N - 1`, choose between the two by the ratchet, delete the writer of `N - 2`, and add the
+new version's golden cases. The readers of every version from `OLDEST_STORAGE` stay.
 
 ## Upgrading, once frozen
 
@@ -229,6 +190,10 @@ across a format version bump is two-phase:
    `CURRENT_STORAGE - 1` so old and new hosts interoperate and any host can roll back cleanly.
 2. Once the fleet is upgraded and rollback is no longer needed, run `cladefsctl ratchet` to ungate
    `CURRENT_STORAGE`. After ratcheting, older builds refuse the bucket on boot.
+
+That needs `[bucket] ratchet = "manual"`, the default, on every host. Under `"latest"` the first host
+upgraded raises the home bucket, and hosts of the older build then read nothing written at the new
+version: right where every host is upgraded at once.
 
 To upgrade a bucket across more than one storage version, either step through the last build that
 writes each version in turn, or run `cladefsctl ratchet` first (or boot with `[bucket] ratchet =

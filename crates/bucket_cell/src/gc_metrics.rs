@@ -453,24 +453,16 @@ impl Merge for CellCounts {
     }
 }
 
-/// Bucket-level storage-version ratchet snapshot included in [`FormatStats`].
+/// The storage version a bucket is at (doc-28), in [`FormatStats`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketGates {
     pub storage: u32,
-    #[serde(rename = "fxfs")]
-    pub removed_fxfs: u32,
-}
-
-impl From<formats::Gates> for BucketGates {
-    fn from(gates: formats::Gates) -> Self {
-        Self { storage: gates.storage, removed_fxfs: gates.removed_fxfs }
-    }
 }
 
 /// Format version inventory gathered during GC sweeps (for upgrade & migration visibility).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormatStats {
-    /// Bucket's `formats` ratchet (`storage` + `fxfs`), when present and read by the sweep.
+    /// The storage version its bucket is at, if the sweep read it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bucket_gates: Option<BucketGates>,
     /// Count of observed cells by `Head::format` (from full passes that read `head`).
@@ -732,11 +724,10 @@ impl SweepReport {
         if let Some(gates) = self.formats.bucket_gates {
             let _ = writeln!(
                 out,
-                "# HELP cladefs_gc_bucket_gate_version Active bucket format ratchet version.\n\
+                "# HELP cladefs_gc_bucket_gate_version The storage version the bucket is at.\n\
                  # TYPE cladefs_gc_bucket_gate_version gauge\n\
-                 cladefs_gc_bucket_gate_version{{knob=\"storage\"}} {}\n\
-                 cladefs_gc_bucket_gate_version{{knob=\"fxfs\"}} {}",
-                gates.storage, gates.removed_fxfs
+                 cladefs_gc_bucket_gate_version{{knob=\"storage\"}} {}",
+                gates.storage
             );
         }
         if self.cells.total == 0 {

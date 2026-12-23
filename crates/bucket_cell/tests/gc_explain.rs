@@ -21,8 +21,7 @@ use std::sync::Arc;
 async fn commit(writer: &Writer<Direct>, commit: Commit, versions: &[u64]) -> u64 {
     let cuts = versions.iter().map(|&id| NewVersion { id, keep_last: None }).collect();
     let closed = SegmentBuilder::from(commit).close_with_versions(&mut writer.chain(), cuts);
-    let segment =
-        writer.add_segment(closed.frame_as(writer.keys().encrypting(), writer.framing())).unwrap();
+    let segment = writer.add_segment(closed.frame(writer.keys().encrypting())).unwrap();
     writer.upload(segment).await.unwrap();
     writer.acknowledge().await.unwrap();
     writer.state_now().await.unwrap();
@@ -251,10 +250,10 @@ fn nested_and_cross_tenant_forks_keep_the_origin_without_disclosing_the_other_te
 }
 
 #[test]
-fn pin_expiry_and_decommissioned_host_retirement_have_different_pass_boundaries() {
+fn an_expired_pin_goes_a_pass_before_what_it_kept() {
     block_on(async {
         for expired in [false, true] {
-            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let sim = SimBucket::new();
             let bucket = Arc::new(Direct(sim.clone()));
             let (writer, origin) = image(&bucket, test_cell(1), &[VERSION]).await;
             let pin =
@@ -270,27 +269,12 @@ fn pin_expiry_and_decommissioned_host_retirement_have_different_pass_boundaries(
                 bucket_cell::collector::collect_cell(&*bucket, writer.cell(), 82).await.unwrap();
             assert_eq!(next.deleted_bytes > 0, expired);
         }
-        let bucket = Arc::new(Direct(SimBucket::new()));
-        let (writer, origin) = image(&bucket, test_cell(1), &[VERSION]).await;
-        put_legacy_ephemeral_ref(&*bucket, origin, 42, test_cell(4)).await;
-        let number = layout::ephemeral_bucket(origin.parent);
-        lifecycle::decommission(&*bucket, &BTreeSet::from([number]), 42, 0).await.unwrap();
-        let gc = Collector::new();
-        let report = gc.explain_cell(&*bucket, writer.cell(), Some(VERSION)).await.unwrap();
-        assert!(report.references.iter().any(|r| r.status.starts_with("retiring")));
-        assert_eq!(report.drop.unwrap().reclaimable_bytes, 0);
-        writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
-        let first =
-            bucket_cell::collector::collect_cell(&*bucket, writer.cell(), 81).await.unwrap();
-        assert!(first.retired > 0);
-        let next = bucket_cell::collector::collect_cell(&*bucket, writer.cell(), 82).await.unwrap();
-        assert!(next.deleted_bytes > 0);
     });
 }
 
 #[test]
 fn pin_appearing_after_survey_invalidates_estimate() {
-    let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+    let sim = SimBucket::new();
     let bucket = Arc::new(Direct(sim.clone()));
     let (writer, origin) = block_on(image(&bucket, test_cell(1), &[VERSION]));
     let gc = Collector::new();
@@ -378,68 +362,12 @@ fn cli_never_probes_or_publishes_partial_savings() {
     });
 }
 
+/// A bucket older builds wrote to (hotbed question 742): every command goes over it, past the cells
+/// of formats this build doesn't read, of which a sweep deletes nothing, and collects those of its
+/// own. A bucket of no cladefs's is refused, whatever the command.
 #[test]
-fn delete_tenant_refuses_bucket_below_write_floor_without_deleting() {
-    use bucket_cell::s3_server::{BUCKET, S3Server};
-    use formats::gates::{CURRENT_REMOVED_FXFS, Gates, OLDEST_WRITABLE_STORAGE};
-    use std::process::Command;
-
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    runtime.block_on(async {
-        let floor = OLDEST_WRITABLE_STORAGE;
-        let below = floor - 1;
-        let server = S3Server::start(None);
-        let url = format!("s3://{BUCKET}/root");
-        let bucket = server.bucket("root");
-
-        bucket_cell::identity::format(&*bucket, &Default::default()).await.unwrap();
-
-        let cell = CellId { tenant: 1, id: 1 };
-        lifecycle::create(&*bucket, cell, 10).await.unwrap();
-        assert!(!bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap().deleted());
-
-        let meta = bucket_cell::metadata::Metadata::new(
-            Gates { storage: below, removed_fxfs: CURRENT_REMOVED_FXFS },
-            BTreeSet::from([below]),
-        )
-        .encode();
-        bucket
-            .put(
-                layout::METADATA,
-                bytes::Bytes::from(meta),
-                bucket_cell::bucket::PutMode::Overwrite,
-            )
-            .await
-            .unwrap();
-
-        let before = bucket.list("").await.unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_cladefs-gc"))
-            .env_clear()
-            .envs(server.options().into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)))
-            .arg(&url)
-            .args(["--delete-tenant", "1"])
-            .output()
-            .unwrap();
-
-        assert!(
-            !output.status.success(),
-            "--delete-tenant must refuse bucket below floor: {output:?}"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("write floor") && stderr.contains("cladefsctl ratchet"),
-            "stderr must name the write floor and cladefsctl ratchet: {stderr}"
-        );
-        assert_eq!(bucket.list("").await.unwrap(), before, "bucket objects must remain unchanged");
-        assert!(
-            !bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap().deleted(),
-            "cell must not be deleted when bucket is below write floor"
-        );
-    });
-}
-
-#[test]
-fn cli_refuses_pre_39_and_pre_ratchet_buckets_across_commands() {
+fn the_cli_goes_past_an_older_builds_cells_and_refuses_a_foreign_bucket() {
+    use bucket_cell::bucket::PutMode;
     use bucket_cell::s3_server::{BUCKET, S3Server};
     use std::process::Command;
 
@@ -456,107 +384,121 @@ fn cli_refuses_pre_39_and_pre_ratchet_buckets_across_commands() {
                 .unwrap()
         };
 
-        // Storage-5 bucket (`metadata.json` with storage 5).
-        let old = server.bucket("old-storage-5");
-        let meta = br#"{"format":1,"storage":5,"fxfs":66,"storage_versions":[5]}"#;
-        old.put(layout::METADATA, meta.to_vec().into(), bucket_cell::bucket::PutMode::Create)
-            .await
-            .unwrap();
-        for args in [&[][..], &["--cells"], &["--usage"], &["--dry-run"], &["--explain", "0/1"]] {
-            let out = run("old-storage-5", args);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(!out.status.success(), "args {args:?} must fail on storage 5");
-            assert!(
-                stderr.contains("storage is gated at version 5"),
-                "args {args:?}: unexpected stderr: {stderr}"
-            );
-        }
+        // As a build of storage version 9 left it: its metadata's fields, and a cell's record, of
+        // which this build knows no more than the format, first in it.
+        let bucket = server.bucket("old");
+        let metadata = br#"{"format":1,"storage":9,"fxfs":66,"storage_versions":[6,9]}"#;
+        let put = async |key: &str, bytes: Vec<u8>| {
+            bucket.put(key, bytes.into(), PutMode::Create).await.unwrap();
+        };
+        put(layout::METADATA, metadata.to_vec()).await;
+        let old = CellId { tenant: 1, id: 7 };
+        let record = [&41u32.to_le_bytes()[..], &[0xff; 40]].concat();
+        put(&layout::head(old), record).await;
+        put(&format!("{}segments/0000000000001.0000000000001", old.prefix()), vec![1; 64]).await;
+        put(&layout::segment(old, 1, 1), vec![1; 64]).await;
+        // Another of its cells, whose record is gone: only its states say whose format it is.
+        let headless = CellId { tenant: 1, id: 8 };
+        let state = [&44u32.to_le_bytes()[..], &[0xff; 40]].concat();
+        put(&layout::state(headless, 3, 0), state).await;
+        put(&layout::segment(headless, 1, 2), vec![1; 64]).await;
+        let theirs = bucket.list(&old.prefix()).await.unwrap();
+        let headless_theirs = bucket.list(&headless.prefix()).await.unwrap();
+        // A cell of this build's, deleted.
+        let ours = CellId { tenant: 1, id: 9 };
+        lifecycle::create(&*bucket, ours, 10).await.unwrap();
+        lifecycle::delete(&*bucket, ours, 11, 1).await.unwrap();
 
-        // Pre-ratchet non-empty bucket (no `metadata.json` or `formats`).
-        let pre = server.bucket("pre-ratchet");
-        pre.put("some-object", b"x".to_vec().into(), bucket_cell::bucket::PutMode::Create)
-            .await
-            .unwrap();
-        for args in [&[][..], &["--cells"], &["--usage"], &["--dry-run"]] {
-            let out = run("pre-ratchet", args);
+        // What deletes nothing goes over it as it is; a sweep refuses it until it is ratcheted.
+        let refused = run("old", &[]);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "swept a bucket at a version this build doesn't write");
+        assert!(stderr.contains("cladefsctl ratchet"), "{stderr}");
+        for args in [&["--cells"][..], &["--usage"], &["--dry-run"], &[]] {
+            if args.is_empty() {
+                let latest = formats::gates::CURRENT_STORAGE;
+                bucket_cell::gates::ratchet(&*bucket, latest).await.unwrap();
+            }
+            let out = run("old", args);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(!out.status.success(), "args {args:?} must fail on pre-ratchet bucket");
-            assert!(
-                stderr.contains("storage is gated at version 1"),
-                "args {args:?}: unexpected stderr: {stderr}"
-            );
+            assert!(out.status.success(), "args {args:?}: {stderr}");
+            assert!(stderr.contains("storage versions 6, 9"), "args {args:?}: {stderr}");
+            assert_eq!(bucket.list(&old.prefix()).await.unwrap(), theirs, "args {args:?}");
+            let kept = bucket.list(&headless.prefix()).await.unwrap();
+            assert_eq!(kept, headless_theirs, "args {args:?}");
         }
+        assert!(bucket_cell::head::get(&*bucket, ours).await.unwrap().is_none(), "ours stayed");
+        let refused = lifecycle::delete(&*bucket, old, 11, 1).await;
+        assert_eq!(refused, Err(Error::Format { cell: old, format: 41 }));
+        assert_eq!(bucket.list(&old.prefix()).await.unwrap(), theirs);
+
+        let foreign = server.bucket("foreign");
+        foreign.put("some-object", b"x".to_vec().into(), PutMode::Create).await.unwrap();
+        for args in [&[][..], &["--cells"], &["--usage"], &["--dry-run"]] {
+            let out = run("foreign", args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "args {args:?} took a foreign bucket");
+            assert!(stderr.contains("it is no bucket of cladefs's"), "args {args:?}: {stderr}");
+        }
+        assert_eq!(foreign.list("").await.unwrap().len(), 1, "written to");
     });
 }
 
-// Directory bucket order for this origin: receiving incarnation (or promoted fork
-// reference), stale pin, sending incarnation. Page one ends at the pin. Migration
-// and promotion publish the new key before retiring the old, so the common prefix
-// never disappears (boards 18881, 18883, 18894).
-/// Writes a legacy pre-v11 ephemeral reference + index directly into the bucket for testing
-/// backward-compatible legacy keeper retirement in the collector.
-async fn put_legacy_ephemeral_ref(
-    bucket: &impl Bucket,
-    origin: Origin,
-    incarnation: u64,
-    child: CellId,
-) {
-    let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
-    let _ = bucket
-        .put(&index, bytes::Bytes::new(), bucket_cell::bucket::PutMode::Create)
-        .await
-        .unwrap();
-    let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
-    let _ = bucket
-        .put(&reference, bytes::Bytes::new(), bucket_cell::bucket::PutMode::Create)
-        .await
-        .unwrap();
+/// Writes what a fork of `origin`'s to `child` leaves in the bucket: the child's head, live, then its
+/// reference under its parent.
+async fn put_fork(bucket: &impl Bucket, origin: Origin, child: CellId) {
+    use bucket_cell::bucket::PutMode;
+    use bucket_cell::record::Made;
+    let record = layout::Record::of(&layout::Head::of(Made::Clone(origin), 1)).encode().unwrap();
+    bucket.put(&layout::head(child), record.into(), PutMode::Create).await.unwrap();
+    let reference = layout::encode(&layout::Reference::of(1));
+    let key = layout::reference(origin.parent, origin.at, child);
+    bucket.put(&key, reference.into(), PutMode::Create).await.unwrap();
 }
 
+/// Retires the reference of `origin`'s fork to `child`, as its passes do once it is deleted.
+async fn retire_fork(bucket: &impl Bucket, origin: Origin, child: CellId) {
+    bucket.delete(&layout::reference(origin.parent, origin.at, child)).await.unwrap();
+    bucket.delete(&layout::head(child)).await.unwrap();
+}
+
+// One keeper of an origin gives way to another as a listing goes over them: a fork made, its key
+// before those listed already, then an older one's reference retired, its key past them. The origin
+// always has a reference, so the common prefix never disappears, though a listing of the keys
+// themselves, a page at a time, shows neither (boards 18881, 18883, 18894).
 mod handoff {
     use super::*;
     use bucket_cell::bucket::{ByteRange, Error, Listing, Meta, Object, Page, PutMode, Version};
 
-    #[derive(Clone, Copy)]
-    enum Transfer {
-        Migrate,
-        Promote,
-    }
+    /// The child of the fork that keeps the origin at first.
+    const OLDER: CellId = test_cell(6);
+    /// That of the fork that keeps it after, its reference's key before the other's.
+    const NEWER: CellId = test_cell(4);
 
+    /// A bucket whose first listing of `split` spans a handoff of `origin` from [`OLDER`]'s fork to
+    /// [`NEWER`]'s: its second page is listed once the handoff is done.
     struct Pages {
         inner: Arc<Direct>,
         origin: Origin,
         split: String,
-        transfer: Transfer,
     }
 
     impl Bucket for Pages {
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+            self.inner.ratchet_shared()
+        }
+
         async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
             let mut first = self.inner.list(prefix).await?;
             let o = self.origin;
-            let old = layout::ephemeral_reference(o.parent, o.at, 42, test_cell(4));
+            let old = layout::reference(o.parent, o.at, OLDER);
             if prefix == self.split && first.iter().any(|m| m.key == old) {
                 first.retain(|m| m.key != old);
-                match self.transfer {
-                    Transfer::Migrate => {
-                        super::put_legacy_ephemeral_ref(&*self.inner, o, 41, test_cell(4)).await;
-                        lifecycle::unrefer_ephemeral(&*self.inner, o, 42, test_cell(4))
-                            .await
-                            .unwrap();
-                    }
-                    Transfer::Promote => {
-                        let child = test_cell(4);
-                        let ref_key = layout::reference(o.parent, o.at, child);
-                        let format =
-                            layout::format_for_storage(self.inner.ratchet().storage()).unwrap();
-                        let bytes = layout::encode(&layout::Reference::of_format(99, format));
-                        self.inner
-                            .put(&ref_key, bytes::Bytes::from(bytes), PutMode::Create)
-                            .await
-                            .unwrap();
-                        lifecycle::unrefer_ephemeral(&*self.inner, o, 42, child).await.unwrap();
-                    }
-                }
+                put_fork(&*self.inner, o, NEWER).await;
+                retire_fork(&*self.inner, o, OLDER).await;
                 first.extend(self.inner.list(prefix).await?.into_iter().filter(|m| m.key == old));
             }
             Ok(first)
@@ -598,38 +540,30 @@ mod handoff {
         async fn stopping(&self) {
             self.inner.stopping().await
         }
-
-        fn ratchet(&self) -> &formats::Ratchet {
-            self.inner.ratchet()
-        }
-
-        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
-            self.inner.ratchet_shared()
-        }
     }
 
-    async fn setup_with_writer(relist: bool, transfer: Transfer) -> (Writer<Direct>, Pages) {
-        let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+    async fn setup_with_writer(relist: bool) -> (Writer<Direct>, Pages) {
+        let sim = SimBucket::new();
         let inner = Arc::new(Direct(sim.clone()));
         let cell = test_cell(1);
         let (writer, origin) = image(&inner, cell, &[VERSION]).await;
-        super::put_legacy_ephemeral_ref(&*inner, origin, 42, test_cell(4)).await;
+        put_fork(&*inner, origin, OLDER).await;
         let pin_at = if relist { origin.at } else { origin.at + 1 };
         reader_pin::ReaderPin::acquire(&*inner, cell, pin_at).await.unwrap();
         sim.advance(reader_pin::PIN_STALE + 1);
         writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
         let split = if relist { layout::origin(cell, origin.at) } else { layout::references(cell) };
-        (writer, Pages { inner, origin, split, transfer })
+        (writer, Pages { inner, origin, split })
     }
 
-    async fn setup(relist: bool, transfer: Transfer) -> Pages {
-        setup_with_writer(relist, transfer).await.1
+    async fn setup(relist: bool) -> Pages {
+        setup_with_writer(relist).await.1
     }
 
     #[test]
-    fn stale_pin_relist_preserves_migrating_origin() {
+    fn stale_pin_relist_preserves_a_handed_off_origin() {
         block_on(async {
-            let pages = setup(true, Transfer::Migrate).await;
+            let pages = setup(true).await;
             let cell = pages.origin.parent;
             let checkpoint = pages
                 .inner
@@ -649,30 +583,9 @@ mod handoff {
     }
 
     #[test]
-    fn stale_pin_relist_preserves_promoting_origin() {
-        block_on(async {
-            let pages = setup(true, Transfer::Promote).await;
-            let cell = pages.origin.parent;
-            let checkpoint = pages
-                .inner
-                .0
-                .keys()
-                .into_iter()
-                .find(|key| {
-                    matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
-                    if segment == pages.origin.at)
-                })
-                .unwrap();
-            bucket_cell::collector::collect_cell(&pages, cell, 81).await.unwrap();
-            assert!(pages.inner.0.keys().contains(&checkpoint), "lost {checkpoint}");
-            bucket_cell::collector::collect_cell(&*pages.inner, cell, 82).await.unwrap();
-        });
-    }
-
-    #[test]
     fn referenced_at_includes_pins_and_unrecognized_keepers() {
         block_on(async {
-            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let sim = SimBucket::new();
             let bucket = Direct(sim);
             let cell = test_cell(1);
             reader_pin::ReaderPin::acquire(&bucket, cell, 1).await.unwrap();
@@ -684,9 +597,9 @@ mod handoff {
     }
 
     #[test]
-    fn referenced_at_includes_migrating_origin() {
+    fn referenced_at_includes_a_handed_off_origin() {
         block_on(async {
-            let pages = setup(false, Transfer::Migrate).await;
+            let pages = setup(false).await;
             let held =
                 bucket_cell::cleanup::list_refs(&pages, pages.origin.parent).await.unwrap().ats;
             assert!(held.contains(&pages.origin.at));
@@ -694,57 +607,54 @@ mod handoff {
     }
 
     /// Board 18874 / TLA+ rule `writerPrefixes`: a writer inline cleanup round over a paged
-    /// `<C>refs/` listing must list by delimiter so a concurrent ephemeral migration or promotion
-    /// across pages never hides the origin and deletes its checkpoint or data.
+    /// `<C>refs/` listing must list by delimiter so a concurrent handoff across
+    /// pages never hides the origin and deletes its checkpoint or data.
     #[test]
-    fn writer_inline_cleanup_preserves_migrating_and_promoting_origins() {
+    fn writer_inline_cleanup_preserves_a_handed_off_origin() {
         block_on(async {
-            for transfer in [Transfer::Migrate, Transfer::Promote] {
-                let (writer, pages) = setup_with_writer(false, transfer).await;
-                let cell = pages.origin.parent;
-                let checkpoint = pages
-                    .inner
-                    .0
-                    .keys()
-                    .into_iter()
-                    .find(|key| {
-                        matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
-                            if segment == pages.origin.at)
-                    })
-                    .unwrap();
-                let snapshot = writer.cleanup_snapshot().expect("writer state is counted");
-                assert!(snapshot.has_potential_doomed(cell));
-                let listed = bucket_cell::cleanup::list_refs(&pages, cell).await.unwrap();
-                assert!(
-                    listed.unrecognized.is_none(),
-                    "unexpected unrecognized ref: {:?}",
-                    listed.unrecognized
-                );
-                let mut keep_ats = listed.ats;
-                keep_ats.extend(snapshot.counted.head.versions.iter().map(|v| v.at));
-                let mut origins = BTreeMap::new();
-                for at in keep_ats {
-                    let keep = bucket_cell::cleanup::recover_origin(
-                        &pages,
-                        &writer,
-                        &snapshot.counted.head,
-                        at,
-                    )
-                    .await
-                    .unwrap();
-                    origins.insert(at, Arc::new(keep));
-                }
-                bucket_cell::cleanup::delete_doomed(&pages, &writer, &snapshot, &origins).await;
-                assert!(
-                    pages.inner.0.keys().contains(&checkpoint),
-                    "writer inline cleanup deleted live origin checkpoint {checkpoint}"
-                );
-                let recovered =
-                    bucket_cell::recover(&*pages.inner, test_cell(4), Some(pages.origin))
-                        .await
-                        .unwrap();
-                assert_eq!(recovered.state.extents.len(), 4);
+            let (writer, pages) = setup_with_writer(false).await;
+            let cell = pages.origin.parent;
+            let checkpoint = pages
+                .inner
+                .0
+                .keys()
+                .into_iter()
+                .find(|key| {
+                    matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                        if segment == pages.origin.at)
+                })
+                .unwrap();
+            let snapshot = writer.cleanup_snapshot().expect("writer state is counted");
+            assert!(snapshot.has_potential_doomed(cell));
+            let listed = bucket_cell::cleanup::list_refs(&pages, cell).await.unwrap();
+            assert!(
+                listed.unrecognized.is_none(),
+                "unexpected unrecognized ref: {:?}",
+                listed.unrecognized
+            );
+            let mut keep_ats = listed.ats;
+            keep_ats.extend(snapshot.counted.head.versions.iter().map(|v| v.at));
+            let mut origins = BTreeMap::new();
+            for at in keep_ats {
+                let keep = bucket_cell::cleanup::recover_origin(
+                    &pages,
+                    &writer,
+                    &snapshot.counted.head,
+                    at,
+                )
+                .await
+                .unwrap();
+                origins.insert(at, Arc::new(keep));
             }
+            bucket_cell::cleanup::delete_doomed(&pages, &writer, &snapshot, &origins).await;
+            assert!(
+                pages.inner.0.keys().contains(&checkpoint),
+                "writer inline cleanup deleted live origin checkpoint {checkpoint}"
+            );
+            let recovered = bucket_cell::recover(&*pages.inner, test_cell(4), Some(pages.origin))
+                .await
+                .unwrap();
+            assert_eq!(recovered.state.extents.len(), 4);
         });
     }
 
@@ -754,7 +664,7 @@ mod handoff {
     #[test]
     fn abandon_promotion_preserves_migrating_ephemeral_child() {
         block_on(async {
-            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let sim = SimBucket::new();
             let inner = Arc::new(Direct(sim));
             let parent = test_cell(1);
             let child = test_cell(4);
@@ -801,12 +711,11 @@ mod handoff {
                     source: held,
                     holder: 42,
                     token: 0,
-                    wal: None,
                 }],
             )
             .await
             .unwrap();
-            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10).await.unwrap();
             bucket_cell::collector::collect_cell(&*inner, child, 81).await.unwrap();
             let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
             assert!(
@@ -814,7 +723,7 @@ mod handoff {
                 "live migrating child {child}'s head was abandoned while target 42 is live"
             );
             // Once target 42 is ALSO decommissioned, collector abandons the stranded head.
-            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 42, 100).await.unwrap();
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 42).await.unwrap();
             bucket_cell::collector::collect_cell(&*inner, child, 82).await.unwrap();
             let head = bucket_cell::head::get(&*inner, child).await.unwrap();
             assert!(
@@ -825,40 +734,33 @@ mod handoff {
     }
 
     // Board 18894: collector::needing flat-lists <parent>/refs/<at>/ when an origin's state is
-    // lost; a migrating or promoting keeper across pages returns empty so needing returns Ok(None),
+    // lost; a keeper handed off across pages returns empty so needing returns Ok(None),
     // letting the pass treat the lost origin as satisfied and delete remaining objects.
     #[test]
-    fn needing_preserves_migrating_and_promoting_keeper_on_lost_origin() {
+    fn needing_preserves_a_handed_off_keeper_of_a_lost_origin() {
         block_on(async {
-            for transfer in [Transfer::Migrate, Transfer::Promote] {
-                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
-                let inner = Arc::new(Direct(sim.clone()));
-                let parent = test_cell(1);
-                let child = test_cell(4);
-                lifecycle::delete(&*inner, parent, 1, 1).await.unwrap();
-                let segment = layout::flat::segment(parent, 0, 1);
-                inner
-                    .put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create)
-                    .await
-                    .unwrap();
-                let origin = Origin { parent, at: 1, epoch: 1 };
-                super::put_legacy_ephemeral_ref(&*inner, origin, 42, child).await;
-                let pages = Pages {
-                    inner: Arc::clone(&inner),
-                    origin,
-                    split: layout::origin(parent, origin.at),
-                    transfer,
-                };
-                let result = bucket_cell::collector::collect_cell(&pages, parent, 81).await;
-                assert!(
-                    matches!(result, Err(bucket_cell::Error::Lost(_))),
-                    "expected Error::Lost for lost origin under live handoff, got {result:?}"
-                );
-                assert!(
-                    inner.0.keys().contains(&segment),
-                    "collector deleted {segment} while lost origin had a live handoff"
-                );
-            }
+            let sim = SimBucket::new();
+            let inner = Arc::new(Direct(sim.clone()));
+            let parent = test_cell(1);
+            lifecycle::delete(&*inner, parent, 1, 1).await.unwrap();
+            let segment = layout::segment(parent, 0, 1);
+            inner.put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create).await.unwrap();
+            let origin = Origin { parent, at: 1, epoch: 1 };
+            put_fork(&*inner, origin, OLDER).await;
+            let pages = Pages {
+                inner: Arc::clone(&inner),
+                origin,
+                split: layout::origin(parent, origin.at),
+            };
+            let result = bucket_cell::collector::collect_cell(&pages, parent, 81).await;
+            assert!(
+                matches!(result, Err(bucket_cell::Error::Lost(_))),
+                "expected Error::Lost for lost origin under live handoff, got {result:?}"
+            );
+            assert!(
+                inner.0.keys().contains(&segment),
+                "collector deleted {segment} while lost origin had a live handoff"
+            );
         });
     }
 
@@ -879,8 +781,7 @@ mod handoff {
                 record.epoch = layout::Head::FINAL;
                 record.token = u64::MAX;
             }
-            record.paths_from = 1;
-            let (_, bytes) = record.encode_for_storage(bucket.ratchet().storage()).unwrap();
+            let bytes = record.encode().unwrap();
             bucket.put(&layout::head(child), bytes.into(), PutMode::Create).await.unwrap();
         }
 
@@ -924,11 +825,11 @@ mod handoff {
                 ),
             ];
             for (case, made, deleted, beside, pass) in cases {
-                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let sim = SimBucket::new();
                 let bucket = Direct(sim.clone());
                 let child = test_cell(4);
                 lifecycle::delete(&bucket, parent, 1, 1).await.unwrap();
-                let segment = layout::flat::segment(parent, 0, 1);
+                let segment = layout::segment(parent, 0, 1);
                 bucket
                     .put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create)
                     .await
@@ -988,36 +889,45 @@ mod handoff {
         handoffs: std::sync::Mutex<std::collections::VecDeque<PagedHandoff>>,
     }
 
-    enum PagedHandoff {
-        /// Migrates ephemeral `child` at `origin` from `from_inc` to `to_inc` (`to_inc < from_inc`).
-        Migrate { origin: Origin, child: CellId, from_inc: u64, to_inc: u64 },
+    /// The fork of `origin` to `from` gives way to one to `to`, whose key is before it.
+    struct PagedHandoff {
+        origin: Origin,
+        from: CellId,
+        to: CellId,
     }
 
     impl PagedHandoff {
         fn old_key(&self) -> String {
-            match *self {
-                Self::Migrate { origin, child, from_inc, .. } => {
-                    layout::ephemeral_reference(origin.parent, origin.at, from_inc, child)
-                }
-            }
+            layout::reference(self.origin.parent, self.origin.at, self.from)
         }
 
         fn new_key(&self) -> String {
-            match *self {
-                Self::Migrate { origin, child, to_inc, .. } => {
-                    layout::ephemeral_reference(origin.parent, origin.at, to_inc, child)
-                }
-            }
+            layout::reference(self.origin.parent, self.origin.at, self.to)
         }
 
         async fn run(self, inner: &Direct) {
-            match self {
-                Self::Migrate { origin, child, from_inc, to_inc } => {
-                    super::put_legacy_ephemeral_ref(inner, origin, to_inc, child).await;
-                    lifecycle::unrefer_ephemeral(inner, origin, from_inc, child).await.unwrap();
-                }
-            }
+            put_fork(inner, self.origin, self.to).await;
+            retire_fork(inner, self.origin, self.from).await;
         }
+    }
+
+    /// References of forks retired already, written again since, which keep nothing, and are deleted
+    /// by a pass that goes through: between those of [`PagedHandoff`]s.
+    async fn put_dead_forks(inner: &Direct, origin: Origin) {
+        for child in [41, 43].map(test_cell) {
+            let mark = layout::retired(origin.parent, origin.at, child);
+            inner.put(&mark, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+            let key = layout::reference(origin.parent, origin.at, child);
+            inner.put(&key, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+        }
+    }
+
+    fn two_handoffs(origin: Origin) -> [PagedHandoff; 2] {
+        [(44, 42), (42, 40)].map(|(from, to)| PagedHandoff {
+            origin,
+            from: test_cell(from),
+            to: test_cell(to),
+        })
     }
 
     impl PagedBucket {
@@ -1050,6 +960,13 @@ mod handoff {
     }
 
     impl Bucket for PagedBucket {
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+            self.inner.ratchet_shared()
+        }
+
         async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
             let mut out = Vec::new();
             let mut after: Option<String> = None;
@@ -1117,33 +1034,21 @@ mod handoff {
         async fn stopping(&self) {
             self.inner.stopping().await
         }
-
-        fn ratchet(&self) -> &formats::Ratchet {
-            self.inner.ratchet()
-        }
-
-        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
-            self.inner.ratchet_shared()
-        }
     }
 
     #[test]
     fn small_page_bucket_preserves_handoffs_across_all_paths() {
         block_on(async {
-            // 1. Stale pin + multi-page refs/<at>/ listing: two queued migrations (44 -> 42 during
+            // 1. Stale pin + multi-page refs/<at>/ listing: two queued handoffs (44 -> 42 during
             // passed::list, then 42 -> 40 if active_referenced were to flat-list refs/<at>/) with
-            // unretired decommissioned refs 43 and 41 in between (`most = 0` leaves them on disk).
+            // references retired, 43 and 41, in between.
             {
-                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let sim = SimBucket::new();
                 let inner = Arc::new(Direct(sim.clone()));
                 let cell = test_cell(1);
-                let child = test_cell(4);
                 let (writer, origin) = image(&inner, cell, &[VERSION]).await;
-                super::put_legacy_ephemeral_ref(&*inner, origin, 41, test_cell(9)).await;
-                super::put_legacy_ephemeral_ref(&*inner, origin, 43, test_cell(9)).await;
-                super::put_legacy_ephemeral_ref(&*inner, origin, 44, child).await;
-                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 41, 0).await.unwrap();
-                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 43, 0).await.unwrap();
+                put_dead_forks(&inner, origin).await;
+                put_fork(&*inner, origin, test_cell(44)).await;
                 reader_pin::ReaderPin::acquire(&*inner, cell, origin.at).await.unwrap();
                 reader_pin::ReaderPin::acquire(&*inner, cell, origin.at + 1).await.unwrap();
                 sim.advance(reader_pin::PIN_STALE + 1);
@@ -1157,14 +1062,7 @@ mod handoff {
                             if segment == origin.at)
                     })
                     .unwrap();
-                let paged = PagedBucket::new(
-                    Arc::clone(&inner),
-                    1,
-                    [
-                        PagedHandoff::Migrate { origin, child, from_inc: 44, to_inc: 42 },
-                        PagedHandoff::Migrate { origin, child, from_inc: 42, to_inc: 40 },
-                    ],
-                );
+                let paged = PagedBucket::new(Arc::clone(&inner), 1, two_handoffs(origin));
                 bucket_cell::collector::collect_cell(&paged, cell, 81).await.unwrap();
                 assert!(
                     inner.0.keys().contains(&checkpoint),
@@ -1176,7 +1074,7 @@ mod handoff {
             // 2. Abandon ephemeral head under 1-key pages: pending transfer to live target 42
             // protects `<child>head` when source 10 is decommissioned.
             {
-                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let sim = SimBucket::new();
                 let inner = Arc::new(Direct(sim));
                 let parent = test_cell(1);
                 let child = test_cell(4);
@@ -1206,46 +1104,34 @@ mod handoff {
                         source: held,
                         holder: 42,
                         token: 0,
-                        wal: None,
                     }],
                 )
                 .await
                 .unwrap();
-                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10).await.unwrap();
                 let paged = PagedBucket::new(Arc::clone(&inner), 1, []);
                 bucket_cell::collector::collect_cell(&paged, child, 81).await.unwrap();
                 let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
                 assert!(!head.deleted(), "abandon deleted live migrating child under 1-key pages");
             }
 
-            // 3. Lost origin (`needing`) under 1-key pages: two queued migrations (44 -> 42 during
+            // 3. Lost origin (`needing`) under 1-key pages: two queued handoffs (44 -> 42 during
             // passed::list, 42 -> 40 if needing were to flat-list refs/<at>/); pass 1 retires only
             // dead keepers without deleting data, and pass 2 returns Error::Lost preserving segment.
             {
-                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let sim = SimBucket::new();
                 let inner = Arc::new(Direct(sim));
                 let parent = test_cell(1);
-                let child = test_cell(4);
                 lifecycle::delete(&*inner, parent, 1, 1).await.unwrap();
-                let segment = layout::flat::segment(parent, 0, 1);
+                let segment = layout::segment(parent, 0, 1);
                 inner
                     .put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create)
                     .await
                     .unwrap();
                 let origin = Origin { parent, at: 1, epoch: 1 };
-                super::put_legacy_ephemeral_ref(&*inner, origin, 41, test_cell(9)).await;
-                super::put_legacy_ephemeral_ref(&*inner, origin, 43, test_cell(9)).await;
-                super::put_legacy_ephemeral_ref(&*inner, origin, 44, child).await;
-                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 41, 0).await.unwrap();
-                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 43, 0).await.unwrap();
-                let paged = PagedBucket::new(
-                    Arc::clone(&inner),
-                    1,
-                    [
-                        PagedHandoff::Migrate { origin, child, from_inc: 44, to_inc: 42 },
-                        PagedHandoff::Migrate { origin, child, from_inc: 42, to_inc: 40 },
-                    ],
-                );
+                put_dead_forks(&inner, origin).await;
+                put_fork(&*inner, origin, test_cell(44)).await;
+                let paged = PagedBucket::new(Arc::clone(&inner), 1, two_handoffs(origin));
                 let _ = bucket_cell::collector::collect_cell(&paged, parent, 81).await;
                 assert!(
                     inner.0.keys().contains(&segment),
@@ -1270,7 +1156,7 @@ mod handoff {
     #[test]
     fn abandon_promotion_reclaims_dead_staged_fork_and_parent_data() {
         block_on(async {
-            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let sim = SimBucket::new();
             let inner = Arc::new(Direct(sim));
             let parent = test_cell(1);
             let child = test_cell(4);
@@ -1302,7 +1188,7 @@ mod handoff {
             )
             .await
             .unwrap();
-            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10).await.unwrap();
             writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
             let checkpoint = inner
                 .0
@@ -1343,7 +1229,7 @@ mod handoff {
             // Case 1: live cell missing a required segment + unrelated expired reader pin on
             // another cut -> must return Err(Error::Lost).
             {
-                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let sim = SimBucket::new();
                 let inner = Arc::new(Direct(sim.clone()));
                 let cell = test_cell(1);
                 let (_writer, origin) = image(&inner, cell, &[VERSION]).await;
@@ -1370,11 +1256,11 @@ mod handoff {
             // Case 2: lost referred origin + expired pin at that origin under zero deletion
             // budget -> must return Err(Error::Lost), never Ok(Report::default()).
             {
-                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let sim = SimBucket::new();
                 let inner = Arc::new(Direct(sim.clone()));
                 let parent = test_cell(1);
                 lifecycle::delete(&*inner, parent, 1, 1).await.unwrap();
-                let segment = layout::flat::segment(parent, 0, 1);
+                let segment = layout::segment(parent, 0, 1);
                 inner
                     .put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create)
                     .await
@@ -1407,6 +1293,13 @@ mod handoff {
         }
 
         impl Bucket for MigrateOnDecommHead {
+            fn ratchet(&self) -> &formats::Ratchet {
+                self.inner.ratchet()
+            }
+            fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+                self.inner.ratchet_shared()
+            }
+
             async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
                 self.inner.list(prefix).await
             }
@@ -1436,7 +1329,6 @@ mod handoff {
                             source: held,
                             holder: 42,
                             token: 0,
-                            wal: None,
                         }],
                     )
                     .await
@@ -1474,16 +1366,10 @@ mod handoff {
             async fn stopping(&self) {
                 self.inner.stopping().await
             }
-            fn ratchet(&self) -> &formats::Ratchet {
-                self.inner.ratchet()
-            }
-            fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
-                self.inner.ratchet_shared()
-            }
         }
 
         block_on(async {
-            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let sim = SimBucket::new();
             let inner = Arc::new(Direct(sim));
             let parent = test_cell(1);
             let child = test_cell(4);
@@ -1515,7 +1401,7 @@ mod handoff {
             )
             .await
             .unwrap();
-            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10).await.unwrap();
 
             let wrapper = MigrateOnDecommHead {
                 inner: Arc::clone(&inner),
@@ -1538,11 +1424,11 @@ mod handoff {
     #[test]
     fn dry_run_matches_collect_on_lost_origin_with_dead_keeper() {
         block_on(async {
-            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let sim = SimBucket::new();
             let inner = Arc::new(Direct(sim.clone()));
             let parent = test_cell(1);
             lifecycle::delete(&*inner, parent, 1, 1).await.unwrap();
-            let segment = layout::flat::segment(parent, 0, 1);
+            let segment = layout::segment(parent, 0, 1);
             inner.put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create).await.unwrap();
             let pin = reader_pin::ReaderPin::acquire(&*inner, parent, 1).await.unwrap();
             let pin_key = pin.key().to_owned();
@@ -1566,7 +1452,7 @@ mod handoff {
         block_on(async {
             // (a) Deleted child with unmarked fork ref over lost parent origin, in both orders.
             for parent_first in [false, true] {
-                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let sim = SimBucket::new();
                 let inner = Arc::new(Direct(sim));
                 let parent = test_cell(1);
                 let child = test_cell(4);
@@ -1586,7 +1472,7 @@ mod handoff {
                         inner.delete(&key).await.unwrap();
                     }
                 }
-                let stray_seg = layout::flat::segment(parent, 0, 99);
+                let stray_seg = layout::segment(parent, 0, 99);
                 inner
                     .put(&stray_seg, bytes::Bytes::from_static(&[1]), PutMode::Create)
                     .await
@@ -1638,7 +1524,7 @@ mod handoff {
             // (b) Orphan unmarked fork ref whose child has NO head at all over lost parent origin:
             // pass 1 must retire the orphan ref (zero data deleted) so pass 2 cleans the bucket.
             {
-                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let sim = SimBucket::new();
                 let inner = Arc::new(Direct(sim));
                 let parent = test_cell(1);
                 let ghost_child = test_cell(9);
@@ -1655,14 +1541,13 @@ mod handoff {
                         inner.delete(&key).await.unwrap();
                     }
                 }
-                let stray_seg = layout::flat::segment(parent, 0, 99);
+                let stray_seg = layout::segment(parent, 0, 99);
                 inner
                     .put(&stray_seg, bytes::Bytes::from_static(&[1]), PutMode::Create)
                     .await
                     .unwrap();
                 let orphan_ref = layout::reference(parent, origin.at, ghost_child);
-                let format = layout::format_for_storage(inner.ratchet().storage()).unwrap();
-                let bytes = layout::encode(&layout::Reference::of_format(1, format));
+                let bytes = layout::encode(&layout::Reference::of(1));
                 inner.put(&orphan_ref, bytes::Bytes::from(bytes), PutMode::Create).await.unwrap();
 
                 let p1 = bucket_cell::collector::collect_cell(&*inner, parent, 81).await.expect(
@@ -1688,7 +1573,7 @@ mod handoff {
     #[test]
     fn unrecognized_direct_ref_skips_deletes_without_reporting_lost() {
         block_on(async {
-            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let sim = SimBucket::new();
             let inner = Arc::new(Direct(sim));
             let cell = test_cell(1);
             let (writer, origin) = image(&inner, cell, &[VERSION]).await;

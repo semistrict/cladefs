@@ -225,14 +225,10 @@ pub enum Refusal {
     /// another build's (board 5534). Asking again reads the same.
     #[error("its answer is not one this build reads")]
     Unreadable,
-    /// cladefs: the destination bucket is ratcheted below this build's write floor. Retrying
-    /// will not raise it; fail immediately naming the level, floor, and `cladefsctl ratchet`.
-    #[error(
-        "bucket storage version {gated} is below this build's write floor \
-         ({floor}..={}); run `cladefsctl ratchet` to raise it",
-        formats::gates::CURRENT_STORAGE
-    )]
-    BelowWriteFloor { gated: u32, floor: u32 },
+    /// cladefs: its storage version, at which this build doesn't write (doc-28): trying again
+    /// moves it no more than any other refusal here.
+    #[error(transparent)]
+    Gated(formats::GateError),
 }
 
 /// cladefs: a request of `key` that the bucket refuses for good ([`Error::Refused`]): what a call
@@ -253,9 +249,7 @@ impl Refused {
 impl From<Refused> for crate::Error {
     fn from(refused: Refused) -> Self {
         match refused.refusal {
-            Refusal::BelowWriteFloor { gated, floor } => {
-                Self::Gates(formats::GateError::BelowWriteFloor { gated, floor })
-            }
+            Refusal::Gated(error) => Self::Gates(error),
             _ => Self::Refused(refused),
         }
     }
@@ -454,15 +448,13 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         node_local::sim_random_u64().unwrap_or_else(rand::random)
     }
 
-    /// cladefs: the active storage-version ratchet for writes through this bucket (doc-28, board
-    /// 15048). Required on every `Bucket` implementation so wrappers (e.g. `Counted`, `JsBucket`,
-    /// `Watched`) must explicitly delegate or load their ratchet rather than silently falling back
-    /// to `Ratchet::default_current()`.
+    /// cladefs: the ratchet saying which storage version is written through this bucket (doc-28,
+    /// board 15048). Every implementation gives its own: a wrapper delegates or loads it, rather
+    /// than falling back, unsaid, to this build's current version.
     fn ratchet(&self) -> &formats::Ratchet;
 
-    /// cladefs: a shared handle to this bucket's live storage-version ratchet so long-lived
-    /// handles (such as an open `LocalCell`) observe monotonic ratchet advances without closing
-    /// and reopening. Required on every `Bucket` implementation alongside [`Self::ratchet`].
+    /// cladefs: [`Self::ratchet`], shared, for what outlives a call: an open `LocalCell` writes its
+    /// bucket's new version once that is ratcheted, with no reopening.
     fn ratchet_shared(&self) -> std::sync::Arc<formats::Ratchet>;
 }
 
@@ -805,18 +797,7 @@ pub enum Created {
 /// Writes `bytes` at `key` unless an object is there: held once, however often it is tried
 /// (TASK-317).
 pub async fn create(bucket: &impl Bucket, key: &str, bytes: Vec<u8>) -> Result<Created, Refused> {
-    create_refreshing(bucket, key, Bytes::from(bytes), |_| None).await
-}
-
-/// Like [`create`], invoking `refresh(&bytes)` after a transient failure before retrying so a
-/// writer whose bucket ratchet advanced during backoff upgrades the payload in place instead of
-/// retrying stale pre-ratchet bytes.
-pub(crate) async fn create_refreshing(
-    bucket: &impl Bucket,
-    key: &str,
-    mut bytes: Bytes,
-    mut refresh: impl FnMut(&Bytes) -> Option<Bytes>,
-) -> Result<Created, Refused> {
+    let bytes = Bytes::from(bytes);
     let mut failures = 0;
     loop {
         match bucket.put(key, bytes.clone(), PutMode::Create).await {
@@ -828,12 +809,7 @@ pub(crate) async fn create_refreshing(
                     return Ok(found);
                 }
             }
-            Err(error) => {
-                failed(bucket, &mut failures, error, key).await?;
-                if let Some(refreshed) = refresh(&bytes) {
-                    bytes = refreshed;
-                }
-            }
+            Err(error) => failed(bucket, &mut failures, error, key).await?,
         }
     }
 }
@@ -935,11 +911,9 @@ pub const PROBES: &str = "probe/";
 pub const PROBE_KEPT: u64 = 60 * 60 * 1000;
 
 /// cladefs: whether `key` is a probe's own object's: under [`PROBES`], its nonce alone, as
-/// `base32_id::Padded` spells it (keeping `append-` recognition so sweeps still reap legacy
-/// Fast WAL probe objects).
+/// `base32_id::Padded` spells it.
 pub fn probe(key: &str) -> bool {
-    let Some(name) = key.strip_prefix(PROBES) else { return false };
-    let nonce = name.strip_prefix("append-").unwrap_or(name);
+    let Some(nonce) = key.strip_prefix(PROBES) else { return false };
     !nonce.is_empty() && nonce.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 

@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs's extent store devices (doc-4): a guest's Fxfs, in its own kernel, keeps its
-//! filesystem as extents of a cell, which cladefs's extent daemon serves, its file data mapped
-//! into the guest through the device's DAX window from the daemon's extent cache, which the
-//! host's VMs share (doc-30).
+//! cladefs's extent store devices (doc-4): a guest's disk block device, in its own kernel, keeps
+//! its storage as extents of a cell, which cladefs's extent daemon serves, its data mapped into
+//! the guest through the device's DAX window from the daemon's extent cache, which the host's VMs
+//! share (doc-30).
 //!
 //! libmachine is a library for one large process running many machines, with one extent daemon
 //! that every machine of the process shares: an [`ExtentDaemon`], made once, which each
@@ -242,13 +242,13 @@ impl From<CellId> for ExtentCell {
     }
 }
 
-/// An extent store device of a machine: a cell of cladefs's, which the guest mounts its Fxfs
-/// from by the device's tag (`mount -t cladefs TAG DIR`).
+/// An extent store device of a machine: a cell of cladefs's exposed to the guest by the device's
+/// tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtentStore {
     /// The device's name in what libmachine says of it (errors, logs); unique in its machine.
     pub id: String,
-    /// The filesystem's name, which the guest mounts it by: 1 to 36 bytes.
+    /// The device's tag, exposed to the guest: 1 to 36 bytes.
     pub tag: String,
     /// The cell the device opens.
     pub cell: ExtentCell,
@@ -270,7 +270,7 @@ pub struct ExtentStore {
     /// `F_STREAM` and `F_STREAM_WINDOW`): unique in its machine. None: automatically assigned.
     pub stream_port: Option<u32>,
     /// When `true`, the DAX window backs the cell's block device byte for byte
-    /// (`VIRTIO_EXTENT_F_DISK`, `/dev/vextN`) instead of Fxfs extents. Requires `dax_window_size`.
+    /// (`VIRTIO_EXTENT_F_DISK`, `/dev/vextN`). Requires `dax_window_size`.
     pub disk: bool,
 }
 

@@ -39,8 +39,7 @@ no right to read it.
    under the source cell's `refs/<at>/reader-pins/<run>`, so shredding one
    consumer cannot release another consumer's protection. A cache hit still
    requires this check.
-3. On a miss, acquire a storage-v8 expiring `ReaderPin` on
-   `(origin.parent, origin.at)` (refused with `ENOTSUP` below storage v8).
+3. On a miss, acquire an expiring `ReaderPin` on `(origin.parent, origin.at)`.
    Reread the trusted name and check the cut, kind and permission again
    (releasing the pin on mismatch, expiry, error or cancellation). Start
    `PinKeeper` to refresh the pin and attach its shared `PinStatus` to
@@ -85,7 +84,7 @@ segments and transitive parents applies.
 ## Expiration and cleanup
 
 Each open acquires a disjoint `ReaderPin` (`<C>refs/<at>/reader-pins/<run>`)
-under storage ratchet v8 (`STORAGE_READER_PINS`) and runs a `PinKeeper` task
+and runs a `PinKeeper` task
 that refreshes it every `PIN_REFRESH` (~3m20s) within a local monotonic
 `PIN_LIVE` deadline (9 min — 1 min inside `PIN_STALE`, 10 min). If the
 bucket is unreachable past `PIN_LIVE` or a refresh observes that the pin was

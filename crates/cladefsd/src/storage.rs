@@ -87,8 +87,7 @@ pub(super) fn opened_cache(daemon: &Daemon) -> Option<Arc<Cache>> {
     daemon.part_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().flatten()
 }
 
-/// cladefs: `daemon`'s part cache, if it opened one (`open_part_cache_with`): never reads legacy
-/// `CLADEFSD_PART_CACHE` environment variables (board 15645).
+/// cladefs: `daemon`'s part cache, if it opened one (`open_part_cache_with`, board 15645).
 pub(super) fn part_cache(daemon: &Daemon) -> Result<Option<Arc<Cache>>, Errno> {
     Ok(opened_cache(daemon))
 }

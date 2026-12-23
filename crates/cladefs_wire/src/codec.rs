@@ -723,10 +723,6 @@ impl<'a> Request<'a> {
                         unused(&[capacity, cell, tenant])?;
                         Opening::SqliteVersion(cell_version)
                     }
-                    OPEN_CREATE => {
-                        unused(&[cell, cell_version, tenant])?;
-                        Opening::Create(capacity, Kind::RemovedFxfs)
-                    }
                     flags if flags == OPEN_CREATE | OPEN_SQLITE => {
                         unused(&[cell, cell_version, tenant])?;
                         Opening::Create(capacity, Kind::Sqlite)
@@ -738,10 +734,6 @@ impl<'a> Request<'a> {
                     flags if flags == OPEN_CREATE | OPEN_DISK => {
                         unused(&[cell, cell_version, tenant])?;
                         Opening::Create(capacity, Kind::Disk)
-                    }
-                    flags if flags == OPEN_CREATE | OPEN_EPHEMERAL => {
-                        unused(&[cell, cell_version, tenant])?;
-                        Opening::CreateEphemeral(capacity, Kind::RemovedFxfs)
                     }
                     flags if flags == OPEN_CREATE | OPEN_EPHEMERAL | OPEN_SQLITE => {
                         unused(&[cell, cell_version, tenant])?;
@@ -2179,11 +2171,9 @@ mod tests {
             open(Opening::ExistingSqlite),
             open(Opening::SqliteVersion(a.max(1))),
             open(Opening::DiskVersion(a.max(1))),
-            open(Opening::Create(a, Kind::RemovedFxfs)),
             open(Opening::Create(a, Kind::Sqlite)),
             open(Opening::Create(a, Kind::Memory)),
             open(Opening::Create(a, Kind::Disk)),
-            open(Opening::CreateEphemeral(a, Kind::RemovedFxfs)),
             open(Opening::CreateEphemeral(a, Kind::Sqlite)),
             open(Opening::CreateEphemeral(a, Kind::Memory)),
             open(Opening::CreateEphemeral(a, Kind::Disk)),
@@ -2483,7 +2473,7 @@ mod tests {
         let known = |kind: u32| -> u32 {
             match kind {
                 // Single flags valid on an otherwise empty OPEN body.
-                OPEN => OPEN_CREATE | OPEN_FORK | OPEN_SQLITE | OPEN_EPHEMERAL | OPEN_DISK,
+                OPEN => OPEN_FORK | OPEN_SQLITE | OPEN_EPHEMERAL,
                 READ => 0b1,
                 WRITE => 0b11_1111,
                 COMMIT => 0b111,
@@ -2533,6 +2523,8 @@ mod tests {
             let message = Message { header, payload: payload.to_vec(), fds: vec![] };
             assert_eq!(Request::decode(&message).err(), Some(Errno::EINVAL), "{kind}, {flags:#x}");
         };
+        refused(OPEN, OPEN_CREATE, b"store\0abc");
+        refused(OPEN, OPEN_CREATE | OPEN_EPHEMERAL, b"store\0abc");
         refused(OPEN, OPEN_CREATE | OPEN_FORK, b"store\0abc");
         // cladefs: a follower's `OPEN_READ_ONLY`, gone (board 8237).
         refused(OPEN, 1 << 2, b"store\0abc");
@@ -2745,7 +2737,7 @@ mod tests {
         refused(Header::new(MAP, 1), zeros_many.as_bytes(), vec![]);
         for (flags, body) in [
             (0, OpenBody { tenant: 1, ..Default::default() }),
-            (OPEN_CREATE, OpenBody { capacity: 4096, cell: 1, ..Default::default() }),
+            (OPEN_CREATE | OPEN_DISK, OpenBody { capacity: 4096, cell: 1, ..Default::default() }),
         ] {
             let body = OpenBody { version: VERSION, ..body };
             refused(Header::new(OPEN, 1).with_flags(flags).with_body(&body), b"s\0abc", vec![]);
@@ -2754,9 +2746,13 @@ mod tests {
         for payload in
             [&b""[..], &b"s"[..], &b"\0abc"[..], &b"s\0"[..], &b"a\0b\0c"[..], &b"s\0a\"b"[..]]
         {
-            refused(open(OPEN_CREATE), payload, vec![]);
+            refused(open(OPEN_CREATE | OPEN_DISK), payload, vec![]);
         }
-        refused(open(OPEN_CREATE), &[&b"s\0"[..], &[b'a'; MAX_BUILD + 1]].concat(), vec![]);
+        refused(
+            open(OPEN_CREATE | OPEN_DISK),
+            &[&b"s\0"[..], &[b'a'; MAX_BUILD + 1]].concat(),
+            vec![],
+        );
         refused(Header::new(FORK, 1), b"s", vec![]);
         refused(open(OPEN_FORK), b"a\0b\0c", vec![]);
         refused(

@@ -2,12 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Storage v11 / bucket layout 43 Stateright model for ephemeral cells.
+//! Stateright model for ephemeral cells.
 //!
-//! Every ephemeral cell has a `<child>head` record carrying `ephemeral_owner: Some(inc)` and ONE
+//! Every ephemeral cell has a `<child>head` record carrying `ephemeral_owner: Some(inc)` and one
 //! permanent `<parent>refs/<at>/<c>` reference written at fork and retired only after `<child>head`
-//! is deleted. Live handover uses `layout::Transfer` CAS on `<child>head` (no per-incarnation refs,
-//! no local host journal, no `accepted/` table, no `list_origin_single_page`).
+//! is deleted. Live handover uses `layout::Transfer` CAS on `<child>head`.
 
 use stateright::{Model, Property, Representative};
 

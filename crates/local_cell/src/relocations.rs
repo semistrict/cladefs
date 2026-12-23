@@ -6,7 +6,7 @@
 //! dead data inline (board 18874, `docs/design/writer-inline-cleanup.md`). At each checkpoint
 //! round the uploader:
 //!
-//! 1. Snapshots its last counted layout-39 state and in-memory candidates (`writer_counts`),
+//! 1. Snapshots its last counted state and in-memory candidates (`writer_counts`),
 //!    lists `<C>refs/` once by delimiter (`bucket_cell::cleanup::list_refs`, `writer_lists_after`),
 //!    recovers each kept origin once into [`Pins`] (both `named` and `touched`,
 //!    `writer_keeps_recovery`), and deletes dead [`bucket_cell::layout::CellData`] objects when
@@ -411,7 +411,7 @@ mod tests {
         self, Bucket, ByteRange, Error as BucketError, Listing, Meta, Object, Page, PutMode,
         Version,
     };
-    use bucket_cell::layout::{self, CellId, Keys as _};
+    use bucket_cell::layout::{self, CellId};
     use bucket_cell::testing::{Direct, SimBucket};
     use extent_device::ExtentId;
     use std::future::Future;
@@ -505,8 +505,7 @@ mod tests {
         frees: Vec<ExtentId>,
     ) -> u64 {
         let batch = SegmentBuilder::from(Commit { extents, frees, ..Commit::default() });
-        let framed =
-            batch.close(&mut writer.chain()).frame_as(writer.keys().encrypting(), writer.framing());
+        let framed = batch.close(&mut writer.chain()).frame(writer.keys().encrypting());
         let at = writer.add_segment(framed).unwrap();
         writer.upload(at).await.unwrap();
         writer.acknowledge().await.unwrap();
@@ -536,7 +535,7 @@ mod tests {
         let _s_free_tmp = commit_seg(&writer, vec![], vec![e_tmp]).await;
         writer.checkpoint().await.unwrap();
 
-        let s0_key = writer.paths().segment(cell_id, s0, writer.epoch());
+        let s0_key = layout::segment(cell_id, s0, writer.epoch());
 
         // Hook `list_delimited` of `<C>refs/`: right after the empty listing completes, a fork
         // creates `<C>refs/<s0>/<child>` AND the writer advances to `S1` (freeing `e1` and
@@ -619,7 +618,7 @@ mod tests {
         // Writer now checkpoints B (fork opens via exact checkpoint B), then frees e1/e2, writes
         // C > B, and checkpoints C.
         writer.checkpoint().await.unwrap();
-        let ckpt_b = writer.paths().checkpoint(cell_id, s_b, writer.epoch());
+        let ckpt_b = layout::checkpoint(cell_id, s_b, writer.epoch());
         assert!(bucket.head(&ckpt_b).await.is_ok(), "checkpoint B must exist");
 
         let _s_c = commit_seg(&writer, vec![(e3, vec![0x33; 4096])], vec![e1, e2]).await;

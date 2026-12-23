@@ -29,9 +29,18 @@ pub fn derive_type_fingerprint(input: proc_macro::TokenStream) -> proc_macro::To
     }
 }
 
-/// Extracts `module` from `#[serde(with = "module")]` while ignoring other serde attributes.
-fn serde_with_module(attrs: &[Attribute]) -> syn::Result<Option<Path>> {
-    let mut module = None;
+/// What a field's serde attributes say of its layout.
+#[derive(Default)]
+struct FieldLayout {
+    /// The module of its `#[serde(with = "module")]`, which fingerprints it.
+    module: Option<Path>,
+    /// Whether it is never serialized (`#[serde(skip)]`): no part of its type's layout.
+    skipped: bool,
+}
+
+/// Reads the [`FieldLayout`] of a field with `attrs`, ignoring other serde attributes.
+fn field_layout(attrs: &[Attribute]) -> syn::Result<FieldLayout> {
+    let mut layout = FieldLayout::default();
     for attr in attrs {
         if !attr.path().is_ident("serde") {
             continue;
@@ -39,7 +48,9 @@ fn serde_with_module(attrs: &[Attribute]) -> syn::Result<Option<Path>> {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("with") {
                 let lit: LitStr = meta.value()?.parse()?;
-                module = Some(lit.parse::<Path>()?);
+                layout.module = Some(lit.parse::<Path>()?);
+            } else if meta.path.is_ident("skip") {
+                layout.skipped = true;
             } else if meta.input.peek(Token![=]) {
                 let _: Expr = meta.value()?.parse()?;
             } else if meta.input.peek(syn::token::Paren) {
@@ -50,16 +61,18 @@ fn serde_with_module(attrs: &[Attribute]) -> syn::Result<Option<Path>> {
             Ok(())
         })?;
     }
-    Ok(module)
+    Ok(layout)
 }
 
-fn field_fingerprint(field: &Field) -> syn::Result<TokenStream> {
+/// The fingerprint of `field`; none for one never serialized.
+fn field_fingerprint(field: &Field) -> syn::Result<Option<TokenStream>> {
     let ty = &field.ty;
-    if let Some(module) = serde_with_module(&field.attrs)? {
-        Ok(quote! { #module::fingerprint::<#ty>() })
-    } else {
-        Ok(quote! { <#ty as ::formats::TypeFingerprint>::fingerprint() })
-    }
+    let layout = field_layout(&field.attrs)?;
+    Ok(match layout.module {
+        _ if layout.skipped => None,
+        Some(module) => Some(quote! { #module::fingerprint::<#ty>() }),
+        None => Some(quote! { <#ty as ::formats::TypeFingerprint>::fingerprint() }),
+    })
 }
 
 fn join_comma(parts: Vec<TokenStream>) -> TokenStream {
@@ -79,22 +92,19 @@ fn encode_fields(fields: &Fields) -> syn::Result<Vec<TokenStream>> {
         Fields::Named(named) => named
             .named
             .iter()
-            .map(|field| {
-                let expr = field_fingerprint(field)?;
-                if let Some(ident) = &field.ident {
-                    let name = ident.to_string();
-                    Ok(quote! { #name + ":" + &(#expr) })
-                } else {
-                    Ok(quote! { &(#expr) })
-                }
+            .filter_map(|field| {
+                let name = field.ident.as_ref().map(Ident::to_string);
+                Some(field_fingerprint(field).transpose()?.map(|expr| match name {
+                    Some(name) => quote! { #name + ":" + &(#expr) },
+                    None => quote! { &(#expr) },
+                }))
             })
             .collect(),
         Fields::Unnamed(unnamed) => unnamed
             .unnamed
             .iter()
-            .map(|field| {
-                let expr = field_fingerprint(field)?;
-                Ok(quote! { &(#expr) })
+            .filter_map(|field| {
+                Some(field_fingerprint(field).transpose()?.map(|expr| quote! { &(#expr) }))
             })
             .collect(),
     }

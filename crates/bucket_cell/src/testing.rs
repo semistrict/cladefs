@@ -114,9 +114,8 @@ impl SimBucket {
         self.inner.lock().unwrap().queue.len()
     }
 
-    /// Holds the creates of segments of `cell` by its writers of epoch `epoch` and before, cladefs:
-    /// of fast WAL segments too,
-    /// those waiting and those to come, each until a delete of an object at its key takes effect,
+    /// Holds the creates of segments of `cell` by its writers of epoch `epoch` and before, those
+    /// waiting and those to come, each until a delete of an object at its key takes effect,
     /// when it waits again: a writer taken over, whose creates are in flight while the next one's
     /// segments take their places, which the collector deletes, landing then
     /// (TASK-79.18).
@@ -534,13 +533,6 @@ impl Bucket for Direct {
     }
 }
 
-/// cladefs: the keys of the epochs of a cell: every epoch's under its own path (doc-33, Keys).
-/// Tests of a cell their writer or head names key it by that's paths instead
-/// ([`crate::Writer::paths`], [`layout::Head::paths`]).
-pub fn paths() -> layout::Paths {
-    layout::Paths::NEW
-}
-
 /// cladefs: the objects of every state of `cell`'s, of every epoch's path, sorted by their epochs
 /// and numbers (doc-33).
 pub async fn states(bucket: &impl Bucket, cell: CellId) -> Vec<crate::bucket::Meta> {
@@ -555,15 +547,13 @@ pub async fn states(bucket: &impl Bucket, cell: CellId) -> Vec<crate::bucket::Me
 }
 
 /// cladefs: the objects of `cell` of the kind `name` names ([`layout::Kind::name`]): `segment`,
-/// `checkpoint`, `extent`, `state`, `wal`; listed by the cell's prefix, both layouts' keys (doc-33,
-/// Keys), sorted by their epochs, then their numbers.
+/// `checkpoint`, `extent`, `state`; listed by the cell's prefix, sorted by their epochs, then their numbers.
 pub async fn objects(bucket: &impl Bucket, cell: CellId, name: &str) -> Vec<crate::bucket::Meta> {
     let listed = crate::bucket::list(bucket, &cell.prefix()).await.unwrap();
     crate::epochs::sorted(listed, |kind| match kind {
         Kind::Segment { cell: of, segment, epoch }
         | Kind::Checkpoint { cell: of, segment, epoch }
         | Kind::Extent { cell: of, epoch, segment, .. }
-        | Kind::Wal { cell: of, epoch, segment }
         | Kind::State { cell: of, epoch, n: segment }
             if of == cell && kind.name() == name =>
         {
@@ -573,11 +563,9 @@ pub async fn objects(bucket: &impl Bucket, cell: CellId, name: &str) -> Vec<crat
     })
 }
 
-/// cladefs: a ratchet at `storage`, for a bucket gated at a supported version (`OLDEST_STORAGE..=CURRENT_STORAGE`, doc-28).
+/// cladefs: the ratchet of a bucket at `storage` (doc-28).
 pub fn ratchet_at(storage: u32) -> Arc<formats::Ratchet> {
-    let gates =
-        formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-    Arc::new(formats::Ratchet::from_gates(gates).expect("a storage version this build reads"))
+    Arc::new(formats::Ratchet::at(storage))
 }
 
 /// cladefs: the ID of the version [`versioned`] names.
@@ -824,7 +812,7 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             continue;
         }
         let origin = record.origin();
-        // cladefs: of a record of 39, recover to its newest state's end (doc-33,
+        // cladefs: of a record, recover to its newest state's end (doc-33,
         // `collectorToStateEnd`, board 18984), matching what a collector pass must keep rather than
         // walking uncheckpointed tail segments past `record.end`.
         let Ok(recovered) = crate::recovery::recover_under_named(
@@ -931,15 +919,10 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             Kind::Decommissioned { .. } => true,
             // cladefs: as its mirror's copy says ([`uncollected_copies`]).
             Kind::Hold { .. } => true,
-            // cladefs: fast WAL objects are managed by fast-WAL tombstones, never cold GC (doc-29).
-            Kind::Wal { .. } | Kind::SharedWal { .. } => true,
             Kind::Reference { .. } => !retirable.contains(key) && !unnamed.contains(key),
             Kind::Evidence { .. } => !doomed.contains(key.as_str()),
             Kind::Unknown => {
-                key == layout::EVENTS
-                    || key == layout::FORMATS
-                    || key == layout::METADATA
-                    || probing.contains(key.as_str())
+                key == layout::EVENTS || key == layout::METADATA || probing.contains(key.as_str())
             }
             _ => false,
         };

@@ -2,20 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: a bucket's metadata ([`layout::METADATA`](crate::layout::METADATA), `metadata.json`,
-//! board 17383): its storage-version ratchet's gates (doc-28), and every storage version whose
-//! objects it may hold, as JSON.
+//! cladefs: a bucket's metadata ([`layout::METADATA`], `metadata.json`, board 17383): the storage
+//! version its hosts write (doc-28), which [`crate::gates`] reads and ratchets, and every storage
+//! version whose objects it may hold, as JSON.
 //!
 //! A field is added to it with no version of anything bumped: its readers keep what they don't
 //! know ([`Metadata::unknown`]), and write it back as they found it when they change what they
 //! do. So that this build's golden cases stay what it writes, a field added later is optional and
 //! left out while it has no value (`#[serde(default, skip_serializing_if = ...)]`), with a case of
 //! its own. [`FORMAT`]'s version rises only for a change no older reader may read past.
-//!
-//! It replaced the text `formats` (format gates v1), whose readers refuse every key they don't
-//! know, so that adding one to it locked every deployed build out of the bucket.
 
-use formats::gates::{GateError, Gates};
+use crate::layout;
+use formats::gates::{CURRENT_STORAGE, OLDEST_STORAGE};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -25,122 +23,144 @@ pub const FORMAT: formats::Format = formats::Format::new("bucket metadata", 1, 1
 /// The most a bucket's metadata is read of (64 KiB): untrusted bytes, never decoded past it.
 pub const MAX_BYTES: usize = 64 << 10;
 
+/// The storage version of a bucket that never recorded one: a build from before `metadata.json`
+/// formatted it. No build's own, and below every one's.
+pub const UNRECORDED: u32 = 0;
+
 /// A bucket's metadata, as `metadata.json` holds it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Metadata {
     /// [`FORMAT`]'s version.
     pub format: u32,
-    /// The storage version its hosts write ([`Gates::storage`]).
+    /// The storage version its hosts write ([`formats::gates`]).
     pub storage: u32,
-    /// The retired guest Fxfs version ([`Gates::removed_fxfs`]), kept as `formats` kept it.
-    pub fxfs: u32,
-    /// Every storage version whose objects it may hold: each one its gates were at, recorded as
-    /// they moved to it, so never one fewer than it holds. Only added to, for now: what rewrites
-    /// a version's objects as a later one's will take it out.
+    /// Every storage version whose objects it may hold: each one it was at, recorded as it was
+    /// ratcheted to it, so never one fewer than it holds. Only added to.
     pub storage_versions: BTreeSet<u32>,
     /// The fields of builds newer than this one, which it keeps as it found them.
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What every version of a bucket's metadata says: which it is.
+#[derive(Deserialize)]
+struct Versioned {
+    format: u32,
+}
+
 impl Metadata {
-    /// A bucket's metadata at `gates`, holding objects of `storage_versions` and of `gates`'.
-    pub fn new(gates: Gates, mut storage_versions: BTreeSet<u32>) -> Self {
-        storage_versions.insert(gates.storage);
+    /// That of a bucket at `storage`, holding objects of no other version.
+    pub fn at(storage: u32) -> Self {
         Self {
             format: FORMAT.current,
-            storage: gates.storage,
-            fxfs: gates.removed_fxfs,
-            storage_versions,
+            storage,
+            storage_versions: BTreeSet::from([storage]),
             unknown: serde_json::Map::new(),
         }
     }
 
-    /// Its gates.
-    pub fn gates(&self) -> Gates {
-        Gates { storage: self.storage, removed_fxfs: self.fxfs }
-    }
-
-    /// It, its gates moved to `to`, whose storage version it may hold from then on.
-    pub fn moved_to(&self, to: Gates) -> Self {
+    /// It, ratcheted to `storage`, whose objects it may hold from then on.
+    pub fn moved_to(&self, storage: u32) -> Self {
         let mut moved = self.clone();
-        moved.storage = to.storage;
-        moved.fxfs = to.removed_fxfs;
-        moved.storage_versions.insert(to.storage);
+        moved.storage = storage;
+        moved.storage_versions.insert(storage);
         moved
     }
 
-    /// It, with `storage_versions` replaced by `versions` (always retaining `self.storage` and
-    /// preserving `unknown` fields).
-    pub fn with_storage_versions(&self, mut versions: BTreeSet<u32>) -> Self {
-        versions.insert(self.storage);
-        let mut next = self.clone();
-        next.storage_versions = versions;
-        next
-    }
-
     /// It as `metadata.json` holds it: JSON, indented, as an operator reads it in the bucket.
-    pub fn encode(&self) -> Vec<u8> {
+    /// Refused past [`MAX_BYTES`], which no host could read back.
+    pub fn encode(&self) -> Result<Vec<u8>, Refusal> {
         let mut bytes = serde_json::to_vec_pretty(self)
             // Numbers, a set of them, and values decoded from JSON: nothing that fails to encode.
             .expect("a bucket's metadata encodes");
         bytes.push(b'\n');
-        bytes
+        if bytes.len() > MAX_BYTES {
+            return Err(Refusal::TooLarge(bytes.len()));
+        }
+        Ok(bytes)
     }
 
     /// Decodes `bytes`, untrusted, refusing what means nothing: a format this build doesn't read,
-    /// a version 0, or a storage version its gates are at that it says it holds no objects of.
+    /// or a storage version it is at that it says it holds no objects of. Whether this build reads
+    /// or writes that version is another question ([`formats::gates::check_writable_storage`]).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    pub fn decode(bytes: &[u8]) -> Result<Self, GateError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, Refusal> {
         if bytes.len() > MAX_BYTES {
-            return Err(GateError::TooLarge { len: bytes.len() });
+            return Err(Refusal::TooLarge(bytes.len()));
         }
-        let corrupt = |why: String| GateError::Corrupt(format!("{}: {why}", FORMAT.name));
-        let metadata: Self =
-            serde_json::from_slice(bytes).map_err(|err| corrupt(err.to_string()))?;
-        FORMAT.check(metadata.format)?;
-        if metadata.storage == 0 || metadata.fxfs == 0 {
-            return Err(corrupt("a version 0".to_owned()));
-        }
-        if metadata.storage_versions.contains(&0) {
-            return Err(corrupt("storage version 0 among its storage versions".to_owned()));
-        }
+        let corrupt = |err: serde_json::Error| Refusal::Corrupt(err.to_string());
+        // By itself first: another version's other fields may be any, and its refusal names it.
+        let Versioned { format } = serde_json::from_slice(bytes).map_err(corrupt)?;
+        FORMAT.check(format)?;
+        let metadata: Self = serde_json::from_slice(bytes).map_err(corrupt)?;
         if !metadata.storage_versions.contains(&metadata.storage) {
-            return Err(corrupt(format!(
-                "gated at storage version {}, which it holds no objects of",
+            return Err(Refusal::Corrupt(format!(
+                "at storage version {}, which it holds no objects of",
                 metadata.storage
             )));
         }
         Ok(metadata)
     }
+
+    /// The storage versions it may hold objects of that this build doesn't read.
+    pub fn unread(&self) -> impl Iterator<Item = u32> {
+        let read = OLDEST_STORAGE..=CURRENT_STORAGE;
+        self.storage_versions.iter().copied().filter(move |version| !read.contains(version))
+    }
+
+    /// Warns of what its bucket may hold that this build doesn't read ([`Metadata::unread`]): a
+    /// warning alone, as each such object is refused by name where it is met, and the rest of the
+    /// bucket is as good as any other's (the user, 2026-12-22, hotbed question 742).
+    pub(crate) fn warn_of_unread(&self) {
+        let unread: Vec<String> = (self.unread())
+            .map(|version| match version {
+                UNRECORDED => "never recorded".to_owned(),
+                version => version.to_string(),
+            })
+            .collect();
+        if !unread.is_empty() {
+            log::warn!(
+                "cladefs: the bucket may hold objects of storage versions {}: this build reads \
+                 {OLDEST_STORAGE} to {CURRENT_STORAGE}, and refuses each of the others where it \
+                 meets one",
+                unread.join(", ")
+            );
+        }
+    }
 }
 
-#[cfg(test)]
+/// Why a bucket's metadata, or the bucket for want of any, is refused.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("{object}: {0} bytes, more than {MAX_BYTES}", object = layout::METADATA)]
+    TooLarge(usize),
+    #[error("{object}: {0}", object = layout::METADATA)]
+    Corrupt(String),
+    #[error("{object}: {0}", object = layout::METADATA)]
+    Format(#[from] formats::Refused),
+    #[error(
+        "the bucket holds objects, but neither {} nor {}: it is no bucket of cladefs's",
+        layout::METADATA,
+        layout::IDENTITY
+    )]
+    Foreign,
+}
+
+#[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;
-    use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE, OLDEST_STORAGE};
 
     struct BucketMetadata;
-
-    /// A bucket formatted at the oldest storage version, then ratcheted to this build's.
-    fn ratcheted() -> Metadata {
-        let formatted = Gates { storage: OLDEST_STORAGE, removed_fxfs: CURRENT_REMOVED_FXFS };
-        Metadata::new(formatted, BTreeSet::new()).moved_to(Gates::current())
-    }
 
     impl formats::golden::Family for BucketMetadata {
         const FORMAT: formats::Format = FORMAT;
 
         fn write() -> Vec<(&'static str, Vec<u8>)> {
-            let formatted = Gates { storage: 1, removed_fxfs: 66 };
+            // Fixed numbers, whatever this build's storage version: the cases never change.
+            let formatted = Metadata::at(13);
             vec![
-                ("formatted", Metadata::new(formatted, BTreeSet::new()).encode()),
-                (
-                    "ratcheted",
-                    Metadata::new(formatted, BTreeSet::new())
-                        .moved_to(Gates { storage: 9, removed_fxfs: 66 })
-                        .encode(),
-                ),
+                ("formatted", formatted.encode().unwrap()),
+                ("ratcheted", formatted.moved_to(14).encode().unwrap()),
             ]
         }
 
@@ -165,7 +185,7 @@ mod tests {
     }
 
     /// What a newer build adds is read past and kept: decoded, moved and encoded again, it is
-    /// there as it was.
+    /// there as it was. So is what an older one kept there, as its retired `fxfs`.
     #[test]
     fn fields_it_does_not_know_are_kept() {
         let newer = br#"{
@@ -177,69 +197,63 @@ mod tests {
             "zones": ["a", "b"]
         }"#;
         let metadata = Metadata::decode(newer).unwrap();
-        assert_eq!(metadata.gates(), Gates { storage: 1, removed_fxfs: 66 });
-        let moved = Metadata::decode(&metadata.moved_to(Gates::current()).encode()).unwrap();
+        assert_eq!(metadata.storage, 1);
+        let moved = metadata.moved_to(CURRENT_STORAGE).encode().unwrap();
+        let moved = Metadata::decode(&moved).unwrap();
         assert_eq!(moved.unknown, metadata.unknown);
-        assert_eq!(moved.unknown.len(), 2);
+        assert_eq!(moved.unknown.len(), 3);
         assert_eq!(moved.storage_versions, BTreeSet::from([1, CURRENT_STORAGE]));
+    }
+
+    /// What a build reads alone is unread by it: every version but those of its range.
+    #[test]
+    fn versions_out_of_the_builds_range_are_unread() {
+        for storage in formats::adversarial::boundary_u32s(CURRENT_STORAGE) {
+            // Read as it says: whether this build writes it is its ratchet's to refuse.
+            let metadata = Metadata::decode(&Metadata::at(storage).encode().unwrap()).unwrap();
+            assert_eq!(metadata.storage, storage);
+            let read = (OLDEST_STORAGE..=CURRENT_STORAGE).contains(&storage);
+            assert_eq!(metadata.unread().next(), (!read).then_some(storage));
+        }
     }
 
     #[test]
     fn what_means_nothing_is_refused() {
-        let json = |format: &str, storage: &str, fxfs: &str, versions: &str| {
-            format!(
-                r#"{{"format":{format},"storage":{storage},"fxfs":{fxfs},"storage_versions":{versions}}}"#
-            )
+        let json = |format: &str, storage: &str, versions: &str| {
+            format!(r#"{{"format":{format},"storage":{storage},"storage_versions":{versions}}}"#)
         };
+        let newer = (FORMAT.current + 1).to_string();
         for bad in [
             String::new(),
             "not json".to_owned(),
             "[]".to_owned(),
-            r#"{"storage":1,"fxfs":66,"storage_versions":[1]}"#.to_owned(),
-            r#"{"format":1,"fxfs":66,"storage_versions":[1]}"#.to_owned(),
-            r#"{"format":1,"storage":1,"storage_versions":[1]}"#.to_owned(),
-            r#"{"format":1,"storage":1,"fxfs":66}"#.to_owned(),
-            json("0", "1", "66", "[1]"),
-            json("2", "1", "66", "[1]"),
-            json("4294967296", "1", "66", "[1]"),
-            json("1", "0", "66", "[0]"),
-            json("1", "1", "0", "[1]"),
-            json("1", "-1", "66", "[1]"),
-            json("1", "1.5", "66", "[1]"),
-            json("1", "4294967296", "66", "[1]"),
-            json("1", "1", "66", "[]"),
-            json("1", "2", "66", "[1]"),
-            json("1", "1", "66", "[0, 1]"),
-            json("1", "1", "66", r#"["1"]"#),
-            json("1", "1", "66", "[1, -1]"),
+            r#"{"storage":1,"storage_versions":[1]}"#.to_owned(),
+            r#"{"format":1,"storage_versions":[1]}"#.to_owned(),
+            r#"{"format":1,"storage":1}"#.to_owned(),
+            json("0", "1", "[1]"),
+            json(&newer, "1", "[1]"),
+            json("4294967296", "1", "[1]"),
+            json("1", "-1", "[1]"),
+            json("1", "1.5", "[1]"),
+            json("1", "4294967296", "[1]"),
+            json("1", "1", "[]"),
+            json("1", "2", "[1]"),
+            json("1", "1", r#"["1"]"#),
+            json("1", "1", "[1, -1]"),
         ] {
             assert!(Metadata::decode(bad.as_bytes()).is_err(), "should refuse {bad:?}");
         }
-        let unread = Metadata::decode(json("2", "1", "66", "[1]").as_bytes()).unwrap_err();
-        assert!(unread.to_string().contains("bucket metadata version 2"), "{unread}");
-        let oversized = vec![b' '; MAX_BYTES + 1];
-        assert!(matches!(Metadata::decode(&oversized), Err(GateError::TooLarge { .. })));
-    }
-
-    #[test]
-    fn edge_versions_are_read_as_they_are() {
-        for storage in formats::adversarial::boundary_u32s(CURRENT_STORAGE) {
-            let decoded = Metadata::decode(
-                format!(
-                    r#"{{"format":1,"storage":{storage},"fxfs":66,"storage_versions":[1,{storage}]}}"#
-                )
-                .as_bytes(),
-            );
-            if storage == 0 {
-                assert!(decoded.is_err());
-            } else {
-                // Read as it says: whether this build writes it is its ratchet's to refuse.
-                assert_eq!(decoded.unwrap().storage, storage);
-            }
+        // Another version's is refused by that version's name, whatever else it holds.
+        let named = format!("bucket metadata version {newer}");
+        for newer in [json(&newer, "1", "[1]"), format!(r#"{{"format":{newer},"at":[]}}"#)] {
+            let unread = Metadata::decode(newer.as_bytes()).unwrap_err();
+            assert!(unread.to_string().contains(&named), "{unread}");
         }
+        let oversized = vec![b' '; MAX_BYTES + 1];
+        assert_eq!(Metadata::decode(&oversized), Err(Refusal::TooLarge(MAX_BYTES + 1)));
         formats::adversarial::assert_decoder_survives(
             "bucket metadata",
-            &ratcheted().encode(),
+            &Metadata::at(OLDEST_STORAGE).moved_to(CURRENT_STORAGE).encode().unwrap(),
             Metadata::decode,
         );
     }
@@ -248,17 +262,17 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
 
-        const KNOWN_KEYS: [&str; 4] = ["format", "storage", "fxfs", "storage_versions"];
+        const KNOWN_KEYS: [&str; 3] = ["format", "storage", "storage_versions"];
 
-        fn edge_u32_nonzero() -> impl Strategy<Value = u32> {
+        fn edge_u32() -> impl Strategy<Value = u32> {
             prop_oneof![
+                1 => Just(UNRECORDED),
                 1 => Just(1u32),
                 1 => Just(OLDEST_STORAGE),
                 1 => Just(CURRENT_STORAGE),
-                1 => Just(CURRENT_REMOVED_FXFS),
                 1 => Just(u32::MAX - 1),
                 1 => Just(u32::MAX),
-                4 => 1u32..=u32::MAX,
+                4 => any::<u32>(),
             ]
         }
 
@@ -324,11 +338,9 @@ mod tests {
             /// fields -> encode -> decode` verbatim while known field mutations take effect.
             #[test]
             fn unknown_fields_survive_decode_mutate_reencode(
-                storage in edge_u32_nonzero(),
-                fxfs in edge_u32_nonzero(),
-                extra_versions in proptest::collection::btree_set(edge_u32_nonzero(), 0..=8),
-                new_storage in edge_u32_nonzero(),
-                new_fxfs in edge_u32_nonzero(),
+                storage in edge_u32(),
+                extra_versions in proptest::collection::btree_set(edge_u32(), 0..=8),
+                new_storage in edge_u32(),
                 unknown in unknown_map(),
             ) {
                 let mut storage_versions = extra_versions;
@@ -336,57 +348,40 @@ mod tests {
                 let meta = Metadata {
                     format: FORMAT.current,
                     storage,
-                    fxfs,
                     storage_versions: storage_versions.clone(),
                     unknown: unknown.clone(),
                 };
-                let encoded = meta.encode();
-                prop_assert!(encoded.len() <= MAX_BYTES);
+                let encoded = meta.encode().unwrap();
 
                 let decoded = Metadata::decode(&encoded).unwrap();
                 prop_assert_eq!(&decoded, &meta);
 
-                let new_gates = Gates { storage: new_storage, removed_fxfs: new_fxfs };
-                let moved = decoded.moved_to(new_gates);
-                let reencoded = moved.encode();
-                prop_assert!(reencoded.len() <= MAX_BYTES);
-
-                let roundtripped = Metadata::decode(&reencoded).unwrap();
+                let moved = decoded.moved_to(new_storage);
+                let roundtripped = Metadata::decode(&moved.encode().unwrap()).unwrap();
                 prop_assert_eq!(&roundtripped.unknown, &unknown);
-                prop_assert_eq!(roundtripped.gates(), new_gates);
+                prop_assert_eq!(roundtripped.storage, new_storage);
                 prop_assert_eq!(roundtripped.format, FORMAT.current);
                 let mut expected_versions = storage_versions;
                 expected_versions.insert(new_storage);
                 prop_assert_eq!(roundtripped.storage_versions, expected_versions);
             }
 
-            /// Invalid known metadata combinations (bad format version, zero storage/fxfs, zero
-            /// in `storage_versions`, or active `storage` missing from `storage_versions`) are
-            /// always refused even when arbitrary unknown fields are present.
+            /// Metadata of a format this build doesn't read, or at a storage version it holds no
+            /// objects of, is refused whatever unknown fields are beside.
             #[test]
             fn invalid_metadata_refused_with_unknown_fields(
-                storage in edge_u32_nonzero(),
-                fxfs in edge_u32_nonzero(),
-                bad_format in prop_oneof![Just(0u32), 2u32..=u32::MAX],
-                kind in 0u8..5,
+                storage in edge_u32(),
+                bad_format in prop_oneof![Just(0u32), FORMAT.current + 1..=u32::MAX],
+                misplaced in any::<bool>(),
                 unknown in unknown_map(),
             ) {
-                let mut obj = unknown;
-                let (fmt, st, fx, versions): (u32, u32, u32, Vec<u32>) = match kind {
-                    0 => (bad_format, storage, fxfs, vec![storage]),
-                    1 => (FORMAT.current, 0, fxfs, vec![0]),
-                    2 => (FORMAT.current, storage, 0, vec![storage]),
-                    3 => (FORMAT.current, storage, fxfs, vec![0, storage]),
-                    _ => {
-                        let other = if storage == 1 { 2 } else { 1 };
-                        (FORMAT.current, storage, fxfs, vec![other])
-                    }
-                };
-                obj.insert("format".to_owned(), serde_json::json!(fmt));
-                obj.insert("storage".to_owned(), serde_json::json!(st));
-                obj.insert("fxfs".to_owned(), serde_json::json!(fx));
-                obj.insert("storage_versions".to_owned(), serde_json::json!(versions));
-                let bytes = serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap();
+                let (format, held) =
+                    if misplaced { (FORMAT.current, storage ^ 1) } else { (bad_format, storage) };
+                let mut object = unknown;
+                object.insert("format".to_owned(), serde_json::json!(format));
+                object.insert("storage".to_owned(), serde_json::json!(storage));
+                object.insert("storage_versions".to_owned(), serde_json::json!([held]));
+                let bytes = serde_json::to_vec(&serde_json::Value::Object(object)).unwrap();
                 prop_assert!(Metadata::decode(&bytes).is_err());
             }
         }

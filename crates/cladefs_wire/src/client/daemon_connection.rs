@@ -140,8 +140,7 @@ impl DaemonConnection {
     }
 
     /// cladefs: the cell at `cell_dir`, as [`DaemonConnection::open`] has it, made, if it doesn't
-    /// exist, a SQLite cell, which the sqlite_cladefs VFS alone opens, rather
-    /// than an Fxfs one (TASK-364).
+    /// exist, a SQLite cell, which the sqlite_cladefs VFS alone opens (TASK-364).
     pub fn open_sqlite(
         self,
         cell_dir: impl AsRef<Path>,
@@ -151,7 +150,7 @@ impl DaemonConnection {
     }
 
     /// cladefs: the cell at `cell_dir`, as [`DaemonConnection::open`] has it, made, if it doesn't
-    /// exist, a memory cell, a VM's memory (TASK-456.2), rather than an Fxfs one.
+    /// exist, a memory cell, a VM's memory (TASK-456.2).
     pub fn open_memory(
         self,
         cell_dir: impl AsRef<Path>,

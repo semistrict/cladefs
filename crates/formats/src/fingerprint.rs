@@ -142,7 +142,13 @@ mod tests {
         b: Wrapped,
         #[serde(default, rename(serialize = "x", deserialize = "y"), with = "custom_serde")]
         c: u64,
+        #[serde(skip)]
+        d: Unserialized,
     }
+
+    /// No part of a layout: it has no fingerprint, and needs none.
+    #[allow(dead_code)]
+    struct Unserialized;
 
     #[allow(dead_code)]
     #[derive(TypeFingerprint)]

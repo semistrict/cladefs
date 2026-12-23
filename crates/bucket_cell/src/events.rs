@@ -418,7 +418,7 @@ pub async fn get_authoritative(bucket: &impl Bucket) -> Result<Option<EventLog>,
 /// Publishes `change` to [`layout::EVENTS`] in `bucket` using CAS create/update.
 /// Returns the updated [`EventLog`].
 pub async fn publish(bucket: &impl Bucket, change: Publish) -> Result<EventLog, crate::Error> {
-    formats::gates::check_writable_storage(bucket.ratchet().storage())?;
+    crate::gates::check_writable_or_reread(bucket).await?;
     loop {
         let now = bucket.now();
         let current = bucket::get(bucket, layout::EVENTS).await?;
@@ -490,8 +490,6 @@ mod tests {
     use object_store::memory::InMemory;
     use std::sync::Arc;
 
-    struct BucketEvents;
-
     fn sample_populated() -> EventLog {
         EventLog {
             latest_seq: 4,
@@ -536,6 +534,8 @@ mod tests {
             }],
         }
     }
+
+    struct BucketEvents;
 
     impl formats::golden::Family for BucketEvents {
         const FORMAT: formats::Format = FORMAT;

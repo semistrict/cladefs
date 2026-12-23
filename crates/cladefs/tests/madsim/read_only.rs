@@ -464,11 +464,9 @@ impl bucket_cell::Bucket for AheadBucket {
     fn stopping(&self) -> impl std::future::Future<Output = ()> + Send {
         self.inner.stopping()
     }
-
     fn ratchet(&self) -> &formats::Ratchet {
         self.inner.ratchet()
     }
-
     fn ratchet_shared(&self) -> std::sync::Arc<formats::Ratchet> {
         self.inner.ratchet_shared()
     }

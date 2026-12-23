@@ -253,20 +253,25 @@ The bucket a host keeps its own cells in (`[bucket].url`), its cloud region's; a
 _Avoid_: local bucket, own bucket for the root bucket
 
 **Formatting** (a bucket):
-Making a bucket never formatted the root bucket, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial format gates.
+Making a bucket never formatted the root bucket, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial `metadata.json`.
 
-**Format gate** / **Ratchet**:
-The monotonic `storage` number in a bucket's `metadata.json` (`formats::Gates`, `formats::Ratchet`, doc-28; its `formats` object before board 17383). Operators advance it with `cladefsctl ratchet` once the fleet supports the new writes. A host configured with `[bucket] ratchet = "latest"` advances it to its build's latest at every boot instead. The retired `fxfs` field stays at 66 for compatibility.
+**Storage version**:
+The one number for every stored format of a build (`formats::gates`, doc-28), raised by one with any change of one. A build reads from its oldest to its current, and writes its current and the one before.
+_Avoid_: format version for it (a family's own, a **Format**'s)
+
+**Ratchet**:
+The storage version a bucket's hosts write (`storage` in its `metadata.json`), which only rises; and, on a host, its copy, which every writer asks (`formats::Ratchet`). The operator raises it with `cladefsctl ratchet`, once every host runs a build that reads it (`[bucket] ratchet = "manual"`, the default); under `"latest"` a host raises its home bucket's to its build's current as it boots.
+_Avoid_: gate, format gate (the text object `formats`, retired)
 
 **Bucket metadata** (`metadata.json`):
-A bucket's JSON root object (`bucket_cell::metadata`, board 17383): its format gates and `storage_versions`, every storage version it may hold objects of. Readers keep fields they don't know, so a field is added with no version bump.
+A bucket's JSON root object (`bucket_cell::metadata`): its **ratchet** (`storage`) and `storage_versions`, every storage version it may hold objects of. Readers keep fields they don't know, so a field is added with no version bump. A bucket listing versions this build doesn't read opens with a warning, and its old cells are refused as they are read.
 
 **Bucket's clock**:
 The time by the bucket's backend, which dates its objects, as a host reads it: from the dates of the backend's responses, never the host's own clock (a bucket of files or memory dates by the host's, its own). Never ahead of the backend's, so that a window measured from an object's date closes late, never early; every collector lease and grace period is by it.
 _Avoid_: now, wall clock, host time (the host's own)
 
 **Cell**:
-A tenant's unit of placement, fencing, encryption and collection, with one writer at a time. A cell has a root, a capacity and a bucket-assigned ID. Its kind is a disk (`Kind::Disk`), a database (`Kind::Sqlite`) or a VM memory image (`Kind::Memory`). `Kind::RemovedFxfs` preserves decoding of old metadata.
+A tenant's unit of placement, fencing, encryption and collection, with one writer at a time. A cell has a root, a capacity and a bucket-assigned ID. Its kind is a disk (`Kind::Disk`), a database (`Kind::Sqlite`) or a VM memory image (`Kind::Memory`).
 _Avoid_: volume, disk, store
 
 **Cell directory**:
@@ -286,7 +291,7 @@ A read-only state of a bucket-backed cell, made by its writer with a local commi
 _Avoid_: checkpoint (recovery's)
 
 **Version reader** ([board 17046](docs/design/version-readers.md)):
-An authorized handle to one named version (`VersionReader`, `cladefsd::versions`). Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open holds an expiring storage-v8 **reader pin** (`ReaderPin` + `PinKeeper`, `ENOTSUP` below storage v8) and rechecks the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The pin refreshes in the background within its local monotonic lease (`PIN_LIVE`), lasts through outstanding reads, mapping teardown and handoff to a provisional local fork's hold, deletes on last drop, and is reaped automatically by `cladefs-gc` after `PIN_STALE` (10 min) on crash or outage. Cached metadata alone grants no access and keeps no objects alive.
+An authorized handle to one named version (`VersionReader`, `cladefsd::versions`). Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open holds an expiring **reader pin** (`ReaderPin` + `PinKeeper`) and rechecks the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The pin refreshes in the background within its local monotonic lease (`PIN_LIVE`), lasts through outstanding reads, mapping teardown and handoff to a provisional local fork's hold, deletes on last drop, and is reaped automatically by `cladefs-gc` after `PIN_STALE` (10 min) on crash or outage. Cached metadata alone grants no access and keeps no objects alive.
 _Avoid_: reader incarnation (retired: version readers now use expiring reader pins)
 
 **SQLite extension**:
@@ -294,7 +299,7 @@ _Avoid_: reader incarnation (retired: version readers now use expiring reader pi
 _Avoid_: plugin, driver (the program's SQLite binding's), embedded (the daemon in the caller's process, `create_embedded`)
 
 **Reader pin**:
-A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, storage ratchet v8 / bucket layout v41, board 16957) written by a read-only open of a cell's uploaded bucket state (`ReadOnlyCell`) or a **version reader** (`VersionReader`). Refreshed periodically by the reader daemon (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the snapshot's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
+A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, board 16957) written by a read-only open of a cell's uploaded bucket state (`ReadOnlyCell`) or a **version reader** (`VersionReader`). Refreshed periodically by the reader daemon (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the snapshot's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
 _Avoid_: lease (a collector lease), mirror pin (a cross-bucket mirror's pin under `refs/<at>/pins/`)
 
 **FUSE disk file**:
@@ -323,14 +328,14 @@ _Avoid_: clone (git's alone), restore (a VM snapshot's alone)
 The cell a fork came from, and the cell it made. Dropping a version that has children keeps its data until they go.
 
 **Ephemeral cell**:
-A host-local cell kept on one host's disk alone, never uploaded until promoted, with no versions of its own (doc-25): either forked from a parent version in a bucket (its parent's version its lower layer, held by a reference naming its host's incarnation) or standalone (parentless, e.g. a host-local ephemeral memory cell with no bucket reference). It survives what keeps the host's disk, supports host-local in-place suspend/resume, moves to another host (when forked) by hand-over, and (for disk cells) may be **promoted** into its home bucket (`PromoteEphemeralCell`, board 14975).
+A host-local cell kept on one host's disk alone, never uploaded until promoted, with no versions of its own: either forked from a parent version in a bucket (with `<child>head` recording `ephemeral_owner` and one `<parent>refs/<at>/<child>` reference) or standalone (parentless, e.g. a host-local ephemeral memory cell with no bucket reference). It survives what keeps the host's disk, supports host-local in-place suspend/resume, moves to another host (when forked) by hand-over, and (for disk cells) may be **promoted** into its home bucket (`PromoteEphemeralCell`, board 14975).
 _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), scratch, overlay, upper
 
 **Promote** (an ephemeral cell):
-Migrating an ephemeral disk cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`, board 14975): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and retiring its ephemeral reference.
+Migrating an ephemeral disk cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`, board 14975): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and clearing `promoting`.
 
 **Hand over**:
-Moving a cell's writing between hosts during live migration. An ephemeral cell's source gives the cell up and names the last commit from which the target opens it. A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token. The first cell in the group records one decision for all members (bucket layout 42, storage 10).
+Moving a cell's writing between hosts during live migration. An ephemeral cell's source gives the cell up and names the last commit from which the target opens it, committing the handover via `layout::Transfer` CAS on `<child>head`. A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token. The first cell in the group records one decision for all members.
 _Avoid_: take (a bucket cell's, by its head), failover
 
 **Post-copy** (guest memory):
@@ -340,7 +345,7 @@ Resuming a VM on a peer before all its RAM arrives. The receiving memory backend
 Moving the running VMs off a source host. The manager fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells. It limits concurrent moves. `FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination so the manager can stop that source VM. Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends. Decommissioning the host is a separate step.
 
 **Decommission** (a host):
-The VM manager's saying a host is gone for good, which retires every reference naming its incarnation, in every bucket, and leaves its tombstone there, which refuses that incarnation's references from then on.
+The VM manager's saying a host is gone for good, which writes its incarnation's tombstone in every bucket so the collector abandons that incarnation's ephemeral cells and refuses new forks from it.
 _Avoid_: forget (a shredded tenant's or cell's keys), evict
 
 **Origin**:
@@ -364,15 +369,15 @@ _Avoid_: working set, boot profile (TASK-38's per-host file, which it replaces)
 What a version's next fork will read, as its tenant's newest recordings say: every unit any of them read, the earliest read first. A host fetches it into its part cache as the fork opens, behind the guest's reads, then reads it from there into the extent cache, as the guest's page-ins would (board 6225); but for a host-mounted image (an embedded cell, a FUSE disk file's), whose device reads around the extent cache, its opening says so, and the host fetches it into the part cache alone (board 16958). The host counts how well each boot was predicted as it goes, every second (TASK-702.3, board 16958). One read of no recordings is not kept: the next fork reads it again (board 5337).
 
 **Head**:
-A reader's view of a cell (`layout::Head`): its **taking record** joined with its newest **state** — what made the cell, its keys, who writes it, the commit it ends at, its checkpoint, and its versions (doc-33). Taking the record is taking the cell. From bucket layout 44 (storage 12, `docs/design/peer-wal.md`) the record carries `wal_peer` (`Option<WalPeer>`), naming the backup peer `(epoch, incarnation, addr)` holding un-uploaded `Fsync::Wal` commits; legacy layout 40–43 records may still carry `wal` (`Option<[u8; 16]>`).
+A reader's view of a cell (`layout::Head`): its **taking record** joined with its newest **state** — what made the cell, its keys, who writes it, the commit it ends at, its checkpoint, and its versions (doc-33). Taking the record is taking the cell. The record carries `wal_peer` (`Option<WalPeer>`), naming the backup peer `(epoch, incarnation, addr)` holding un-uploaded `Fsync::Wal` commits (`docs/design/peer-wal.md`).
 
 **WAL loss declaration**:
 An immutable root bucket object at `lost-wal-volumes/<uuid>` authorizing
-all cells attached to that backup peer incarnation (or legacy WAL volume) to recover from their
+all cells attached to that backup peer incarnation to recover from their
 uploaded state after double-node loss. The operator must confirm the peer is permanently lost first.
 
 **Peer WAL**:
-Process-scoped `f = 1` primary-backup WAL replication (`local_cell::peer_wal`, `docs/design/peer-wal.md`, storage 12 / bucket layout 44). A writer replicates each `Fsync::Wal` commit over mTLS peer gRPC (`PeerWalStream`) to one backup peer's process-scoped `O_DIRECT` local NVMe scratch (`<disk>/peer-wal/`, wiped on startup with a fresh RFC 9562 UUIDv7 **peer WAL incarnation**), recording `(epoch, incarnation, addr)` in `<C>head.wal_peer`. Controlled backup `SIGTERM` drain uses make-before-break `B1 -> B2` handoff with zero `fsync` pause. Retired **WAL volume** (`local_cell::wal_volume`, `storage` 7–11 EBS/PVC) retains only its read-only frozen decoder for `formats/wal-volume/1/`.
+Process-scoped `f = 1` primary-backup WAL replication (`local_cell::peer_wal`, `docs/design/peer-wal.md`). A writer replicates each `Fsync::Wal` commit over mTLS peer gRPC (`PeerWalStream`) to one backup peer's process-scoped `O_DIRECT` local NVMe scratch (`<disk>/peer-wal/`, wiped on startup with a fresh RFC 9562 UUIDv7 **peer WAL incarnation**), recording `(epoch, incarnation, addr)` in `<C>head.wal_peer`. Controlled backup `SIGTERM` drain uses make-before-break `B1 -> B2` handoff with zero `fsync` pause.
 _Avoid_: Fast WAL (removed object-storage WAL, board 16674), POSIX WAL (retired live ring buffer), WAL volume (retired EBS/PVC WAL), durable volume, local log (a cell directory's per-cell commit log)
 
 **Taking record**:
@@ -384,7 +389,7 @@ What a writer acknowledged, as of one moment: its end, the runs of the epochs cl
 _Avoid_: snapshot, checkpoint (recovery's)
 
 **Epoch path**:
-`<C>e/<E>/`, where a cell's objects of an epoch at or past its taking record's **paths from** live: its segments, checkpoints, extents stored on their own, and states (`layout::Paths`, doc-33 Keys), so that a bucket of such cells lists only by prefixes ending in `/`, as directory buckets (S3 Express One Zone, GCS Rapid) do. Any epoch before **paths from** uses flat keys (`layout::flat`). **Paths from** is 1 for every newly created cell; a child's record names its origin's (**origin paths**), so that its recovery reads nothing of its parent's but the version's checkpoint.
+`<C>e/<E>/`, where every cell's per-epoch objects live: its segments, checkpoints, extents stored on their own, and states (doc-33 Keys), so that buckets list only by prefixes ending in `/`, as directory buckets (S3 Express One Zone, GCS Rapid) do. Ephemeral cells store local segments at epoch 0.
 _Avoid_: directory (for an epoch path), folder
 
 **Writer**:
@@ -394,12 +399,6 @@ _Avoid_: owner, leader, primary
 **Take**:
 To become a cell's writer by swapping its taking record to the next epoch (the **claim**, doc-33); the take then freezes where the epoch it goes on from ends, recovers, writes its first state and reads the taking record (the open), acknowledging nothing before. That claim is the writer's **taking**.
 _Avoid_: lease, acquire
-
-**Unborn cell** _(retired)_:
-Previously, a cell made on its host whose head was created asynchronously in the background. Retired: `CreateCell`, durable `ForkCell`, and `DeleteCell` all commit synchronously in the bucket before returning.
-
-**Making record** _(retired)_:
-Previously, the file `making` in an unborn cell's directory (`local_cell::making_record`, frozen format family `unborn making`). No longer written; `local_cell::making_record` retains only the read-only decoder and golden corpus tests for `formats/unborn-making/`.
 
 **Epoch**:
 The number of a taking: a writer's of a cell, a placement's, a pass's of its collector lease.
@@ -490,7 +489,7 @@ The guest flush policy (`FSYNC_LEVEL_WAL`) that waits for Peer WAL replication (
 _Avoid_: WAL volume (retired)
 
 **Local**:
-A commit synced to host storage. The default FUSE disk file fsync setting. The deprecated guest RPC value `FSYNC_LEVEL_LOCAL` maps to Ordered.
+A commit synced to host storage. The default FUSE disk file fsync setting.
 _Avoid_: durable, durable locally
 
 **Uploaded**:
@@ -498,7 +497,7 @@ A commit acknowledged by the home bucket. `SyncCell` waits for the cell's commit
 _Avoid_: durable
 
 **Incarnation**:
-A random number an ephemeral host's directory is made with, new when its disk is lost: ephemeral cells' references name it so a host that lost its disk retires its old references (doc-25). Erlang's node creation; BookKeeper's cookie.
+A random number an ephemeral host's directory is made with, new when its disk is lost: ephemeral cells' `<child>head` records name it in `ephemeral_owner` so a lost host can be decommissioned by tombstone. Erlang's node creation; BookKeeper's cookie.
 _Avoid_: cookie (Erlang's is a shared secret for authentication), generation
 
 **Crash bound**:
@@ -508,10 +507,10 @@ The suffix of changes recovery can lose. Ordered alone gives no fixed time guara
 The daemon's bounded shutdown on SIGTERM. It stops new work, closes open cells and waits for bucket-backed uploads. It reports failure on timeout. Ephemeral changes stay local.
 
 **Format**:
-The version an on-disk, bucket or wire format names. A **frozen** family's (doc-28) every later build reads from its oldest on, converting on read; one not frozen yet, its reader refuses every other.
+The version an on-disk, bucket or wire format names. A **frozen** family's (doc-28) every later build reads from its oldest on, converting on read; one not frozen, its reader refuses every other.
 
 **Frozen** (a format family):
-One whose golden corpus is under `formats/` (doc-28): every later build reads every version of it from its oldest on, and a change is a new version, never an edit of an old one.
+One whose golden corpus is under `formats/` (doc-28): every later build reads every version of it from its oldest on, and a change is a new version, never an edit of an old one. Each family's oldest is its version of 2026-12-22, or the one it froze at since.
 
 ### Encryption
 

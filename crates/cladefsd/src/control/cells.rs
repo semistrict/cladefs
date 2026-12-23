@@ -9,7 +9,7 @@ use super::disks_stats::disk_pool_of;
 use super::proto::*;
 use super::status::{
     bounded, cell_id, cell_status, errno, input_path, parse_cell_kind, parse_fsync_level,
-    parse_import_filesystem, reply, resolve_fork_ephemeral, saying, stat_response, status,
+    parse_import_filesystem, reply, saying, stat_response, status,
 };
 use super::{Control, ServeVmCellsStream};
 use crate::Daemon;
@@ -43,53 +43,13 @@ fn room_for_a_cell(daemon: &Daemon) -> Result<(), Status> {
 }
 
 /// cladefs: checks the requested `fsync` level (doc-12, `docs/design/peer-wal.md`).
-async fn check_fsync_level(
-    daemon: &std::sync::Arc<Daemon>,
-    fsync: i32,
-) -> Result<bucket_cell::layout::Fsync, Status> {
+fn check_fsync_level(daemon: &Daemon, fsync: i32) -> Result<bucket_cell::layout::Fsync, Status> {
     let parsed = parse_fsync_level(fsync)?;
-    if parsed == bucket_cell::layout::Fsync::Wal {
-        if daemon.peer_wal_client().is_none() {
-            return Err(saying(
-                Errno::ENOTSUP,
-                "FSYNC_LEVEL_WAL requires Peer WAL peering ([peers].address)".to_owned(),
-            ));
-        }
-        let mut gated = daemon.host.bucket_host().ratchet().storage();
-        let needed = bucket_cell::layout::STORAGE_PEER_WAL;
-        // On cache miss (`gated < STORAGE_PEER_WAL`), refresh the home bucket's live gates once so
-        // an operator's `cladefsctl ratchet` takes effect immediately without waiting for the
-        // background poller.
-        if gated < needed
-            && let Ok(bucket) = crate::storage::daemon_bucket_on(daemon)
-            && let Ok(Ok(Some(gates))) = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                bucket_cell::gates::Poller::new().poll_once(&*bucket),
-            )
-            .await
-        {
-            let host_ratchet = daemon.host.bucket_host().ratchet();
-            // Advancing a live ratchet may return Err only if gates are incompatible, in which
-            // case the stale level stays and fails below.
-            let _ = host_ratchet.advance(gates);
-            let bucket_ratchet = bucket_cell::Bucket::ratchet(&*bucket);
-            if !std::ptr::eq(bucket_ratchet, host_ratchet.as_ref()) {
-                // Same: best-effort mirror to the routed bucket ratchet.
-                let _ = bucket_ratchet.advance(gates);
-            }
-            gated = host_ratchet.storage();
-        }
-        if gated < needed {
-            let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
-                .filter(|u| !u.contains('@') && !u.contains('?'))
-                .unwrap_or_else(|| "<bucket-url>".to_owned());
-            let message = format!(
-                "bucket storage format gate is {gated}, Peer WAL (FSYNC_LEVEL_WAL) requires \
-                 storage version {needed}; run `cladefsctl ratchet {url}` to raise it"
-            );
-            log::warn!("cladefsd: FSYNC_LEVEL_WAL: {message}");
-            return Err(Status::failed_precondition(message));
-        }
+    if parsed == bucket_cell::layout::Fsync::Wal && daemon.peer_wal_client().is_none() {
+        return Err(saying(
+            Errno::ENOTSUP,
+            "FSYNC_LEVEL_WAL requires Peer WAL peering ([peers].address)".to_owned(),
+        ));
     }
     Ok(parsed)
 }
@@ -691,8 +651,8 @@ impl Control {
         let upload_interval =
             cells::parse_upload_interval_ms(upload_interval_ms).map_err(status)?;
         room_for_a_cell(&self.daemon)?;
-        let fsync = check_fsync_level(&self.daemon, fsync).await?;
-        let kind = parse_cell_kind(kind, cell != 0)?;
+        let fsync = check_fsync_level(&self.daemon, fsync)?;
+        let kind = parse_cell_kind(kind)?;
         let pool = Arc::clone(self.disk_pool()?);
         if cell != 0 {
             let target_id = cladefs_core::CellId { tenant, id: cell };
@@ -894,12 +854,10 @@ impl Control {
         request: Request<ForkCellRequest>,
     ) -> Result<Response<ForkCellResponse>, Status> {
         bucket_cell::buggify::maybe_yield("control::fork_cell").await;
-        #[allow(deprecated)]
         let ForkCellRequest {
             version,
             tenant: of_tenant,
             cell,
-            ephemeral,
             target_tenant,
             persistent,
             warm,
@@ -908,8 +866,8 @@ impl Control {
             fsync,
         } = request.into_inner();
         let of = cell_id(of_tenant, cell)?;
-        let fsync = check_fsync_level(&self.daemon, fsync).await?;
-        let is_ephemeral = resolve_fork_ephemeral(ephemeral, persistent)?;
+        let fsync = check_fsync_level(&self.daemon, fsync)?;
+        let is_ephemeral = !persistent.unwrap_or(true);
         if is_ephemeral && fsync == bucket_cell::layout::Fsync::Wal {
             return Err(status(Errno::EINVAL));
         }

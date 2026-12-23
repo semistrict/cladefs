@@ -59,8 +59,8 @@ impl BucketFaultLevel {
 /// Every real daemon knob relevant to distributed behaviour is represented explicitly here so
 /// both coverage-guided schedules and deterministic seed sweeps explore all real deployment
 /// configurations (Peer WAL, alternating AZs, scoped sites, multi-disk JBOD, NVMe part cache,
-/// zstd on/off, `defer_warm`, `inline_cleanup` on/off, storage v11 vs v12 + live ratchet, GCS
-/// regional/zonal, NVMe disk latency, BUGGIFY).
+/// zstd on/off, `defer_warm`, `inline_cleanup` on/off, a bucket of an older storage version,
+/// GCS regional/zonal, NVMe disk latency, BUGGIFY).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClusterConfig {
     /// Number of simulated hosts (`2..=4`).
@@ -93,8 +93,9 @@ pub struct ClusterConfig {
     pub inline_cleanup: bool,
     /// `[bucket].ratchet`: `Manual` vs `Latest`.
     pub ratchet_policy: RatchetPolicy,
-    /// Initial bucket storage version (`None` = fresh bucket formatted at `CURRENT_STORAGE`;
-    /// `Some(OLDEST_WRITABLE_STORAGE)` = pre-ratchet rolling-upgrade floor, ungatable via `RatchetBucket`).
+    /// The storage version an older build left the bucket at (`coverage_guards`'s
+    /// `INITIAL_STORAGE_VERSIONS`); `None` of a fresh bucket. One this build doesn't write, under
+    /// `Manual`, is ratcheted by an operator while its hosts are refusing to boot.
     pub initial_storage: Option<u32>,
     /// Enable `bucket_cell::buggify` with `madsim_seed ^ buggify_salt`.
     pub buggify: bool,
@@ -109,8 +110,8 @@ pub struct ClusterConfig {
 }
 
 impl ClusterConfig {
-    /// Canonical production-like 3-host cluster at the latest storage format (`CURRENT_STORAGE`)
-    /// with Peer WAL, alternating AZs, part cache, ephemeral support, inline cleanup, and BUGGIFY.
+    /// Canonical production-like 3-host cluster with Peer WAL, alternating AZs, part cache,
+    /// ephemeral support, inline cleanup, and BUGGIFY.
     pub const fn standard_3host() -> Self {
         Self {
             host_count: 3,
@@ -138,7 +139,10 @@ impl ClusterConfig {
     }
 
     /// Compact summary tuple for `StateTrace` novelty tracking.
-    pub fn state_key(&self) -> (u8, BucketBackend, bool, bool, bool, bool, bool, bool, bool, bool, Option<u32>, bool) {
+    pub fn state_key(
+        &self,
+    ) -> (u8, BucketBackend, bool, bool, bool, bool, bool, bool, bool, bool, Option<u32>, bool)
+    {
         (
             self.host_count,
             self.bucket,

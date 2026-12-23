@@ -639,7 +639,6 @@ impl Pages {
             for &(slot, child_pos) in &scratch.patches[patch_range] {
                 node.set(slot, Some(node_ref(child_pos)));
             }
-            format::stamp_node_version(&mut node.block);
             data.extend_from_slice(&node.block);
             owners.push(Owner::new(level, index));
             nodes.push(((level, index), Some(node)));

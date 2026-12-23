@@ -1,0 +1,12 @@
+SnapshotMeta {
+    format: 2,
+    cpu_fingerprint: "GenuineIntel 6/143/8",
+    cpu_template: None,
+    extra_disks: [],
+    has_network: false,
+    state_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    kvm: Exposure {
+        dax_window_bytes: 68719476736,
+        nesting_hidden: true,
+    },
+}

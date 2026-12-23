@@ -1,4 +1,0 @@
-Reference {
-    format: 41,
-    owner: 119,
-}

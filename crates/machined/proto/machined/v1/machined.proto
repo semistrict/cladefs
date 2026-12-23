@@ -36,13 +36,10 @@
 // or build can't do yet, saying which board task brings it, and INTERNAL for the hypervisor's
 // errors.
 //
-// Compatibility: v1 only grows, but for what the user dropped on 2026-11-27 (board 14519): the
-// calls of machines' stops, watches, execs, file transfers, snapshots, suspensions and balloon
-// targets, which hotbed, the one VM manager, never called (it calls CreateMachine, StartMachine,
-// GetMachine, ListMachines, DeleteMachine and StreamConsole). Calls and fields are added; none
-// else is removed, renamed, renumbered or given another meaning or type. A field a server doesn't
-// know of is zero, empty or false, which each says it means. A call an older machined lacks fails
-// with UNIMPLEMENTED.
+// Compatibility: v1 only grows from what it was on 2026-12-22, checked against the last build's by
+// go/compat.sh. Calls and fields are added; none is removed, renamed, renumbered or given another
+// meaning or type. A field a server doesn't know of is zero, empty or false, which each says it
+// means. A call an older machined lacks fails with UNIMPLEMENTED.
 
 syntax = "proto3";
 
@@ -168,7 +165,7 @@ message MachineSpec {
 // single-holder cell exclusivity) and must belong to the same tenant as `root`. To share a repo,
 // cache, or tool cell across multiple concurrent machines with zero data copying, snapshot a
 // version of the base cell (`MakeVersion`) and fork an O(1) ephemeral CoW cell per machine
-// (`ForkCell` with `ephemeral: true`); all forks share sealed pages in `cladefsd`'s extent cache.
+// (`ForkCell` with `persistent: false`); all forks share sealed pages in `cladefsd`'s extent cache.
 message ExtraDisk {
   // The `Kind::Disk` cell of machined's embedded daemon to attach (must have `cell != 0`, belong
   // to `root.tenant`, and not duplicate `root` or another extra disk).
@@ -502,10 +499,8 @@ message RestoreMachineRequest {
   // Unix socket path of cladefsd's ServeMemory (`Mappings`) memory backend serving the restored
   // guest RAM (mutually exclusive with `memory_path`).
   string memory_backend_socket = 4;
-  // Replacement root cell on this host's cladefsd. Required on macOS whenever the snapshot has
-  // a root extent store device, and required on Linux whenever the snapshot has secondary
-  // `extra_disks`; on Linux legacy root-only snapshots, if unset, uses the cell recorded in the
-  // snapshot.
+  // Replacement root cell on this host's cladefsd. Required whenever the snapshot has a root extent
+  // store device.
   Cell root = 5;
   // Network egress policy for the restored machine. Required when the snapshotted machine had a
   // network; must be unset otherwise.
@@ -520,9 +515,9 @@ message RestoreMachineRequest {
   // Authorized backing cells and access modes for secondary `extra_disks` in the snapshot, matched
   // by `tag`. Required on both Linux and macOS whenever the snapshot has secondary extent store
   // devices (every snapshot extra disk tag must be supplied with matching `read_only` mode, and no
-  // unknown or duplicate tags; legacy root-only snapshots omit this field). Untrusted snapshot
-  // metadata can never authorize a cell omitted here or widen a `read_only` grant to writable.
-  // If `dax_window_bytes` is non-zero it must match the snapshot's window size.
+  // unknown or duplicate tags). Untrusted snapshot metadata can never authorize a cell omitted
+  // here or widen a `read_only` grant to writable. If `dax_window_bytes` is non-zero it must match
+  // the snapshot's window size.
   repeated ExtraDisk extra_disks = 10;
 }
 

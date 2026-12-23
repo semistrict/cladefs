@@ -2750,7 +2750,7 @@ impl std::fmt::Debug for BlockDevice {
 mod tests {
     use super::*;
     use extent_device::fake_device::{FakeDevice, Op, RoundTrips};
-    use formats::gates::{GateError, OLDEST_WRITABLE_STORAGE};
+    use formats::gates::{CURRENT_STORAGE, GateError, OLDEST_WRITABLE_STORAGE};
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -2770,8 +2770,7 @@ mod tests {
         assert!(
             matches!(
                 err.downcast_ref::<GateError>(),
-                Some(GateError::BelowWriteFloor { gated, floor })
-                    if *gated == below && *floor == OLDEST_WRITABLE_STORAGE
+                Some(GateError::BelowWriteFloor { gated }) if *gated == below
             ),
             "expected BelowWriteFloor({below}), got {err:#}"
         );
@@ -2785,15 +2784,16 @@ mod tests {
         BlockDevice::open_read_only(DeviceHolder::new(ro_dev), Options::default())
             .expect("read-only open below write floor must still succeed");
 
-        let old_dev = FakeDevice::new(64, 4096).calm().with_storage_version(3);
-        let old_err = BlockDevice::open(DeviceHolder::new(old_dev), Options::default())
-            .expect_err("writable open below OLDEST_STORAGE must refuse");
+        let ahead = CURRENT_STORAGE + 1;
+        let new_dev = FakeDevice::new(64, 4096).calm().with_storage_version(ahead);
+        let new_err = BlockDevice::open(DeviceHolder::new(new_dev), Options::default())
+            .expect_err("writable open ahead of the build must refuse");
         assert!(
             matches!(
-                old_err.downcast_ref::<GateError>(),
-                Some(GateError::IncompatibleGate { knob: "storage", gated: 3, .. })
+                new_err.downcast_ref::<GateError>(),
+                Some(GateError::AheadOfBuild { gated }) if *gated == ahead
             ),
-            "expected IncompatibleGate(3), got {old_err:#}"
+            "expected AheadOfBuild({ahead}), got {new_err:#}"
         );
     }
 

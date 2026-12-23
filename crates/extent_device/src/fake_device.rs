@@ -796,16 +796,6 @@ impl FakeDevice {
         inner.stored = inner.extents.values().map(|data| data.len() as u64).sum();
     }
 
-    /// cladefs: snapshots this device's extents (sorted by ID) and root for golden corpus images
-    /// (doc-28, board 10050).
-    pub fn extents_snapshot(&self) -> (Vec<(ExtentId, Vec<u8>)>, Vec<u8>) {
-        let inner = self.inner.lock();
-        let mut extents: Vec<_> =
-            inner.extents.iter().map(|(&id, data)| (id, data.clone())).collect();
-        extents.sort_by_key(|(id, _)| *id);
-        (extents, inner.root.clone())
-    }
-
     /// What a free checks before it frees anything.
     fn free_begins(&self) -> Result<(), Error> {
         ensure!(!self.closed.load(Ordering::Relaxed));
