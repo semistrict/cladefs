@@ -81,6 +81,11 @@ struct FileData {
     durable: Vec<u8>,
     /// What changed since its last sync, in order.
     changes: Vec<FileChange>,
+    /// Of `changes`, the first ones, which a sync that failed was to make durable
+    /// ([`Fs::sync_failed`]): no later sync does, and a crash before one keeps any of them.
+    failed: usize,
+    /// Whether a sync of it ever failed: `durable` may lack what `data` holds, synced since.
+    dropped: bool,
     /// Its blocks of [`HOLE`] bytes given back, or never written: past its end once it was
     /// extended, as a file system leaves a file's extension sparse (board 15001). Written since,
     /// none.
@@ -134,6 +139,8 @@ impl FileData {
             durable: data.clone(),
             data,
             changes: Vec::new(),
+            failed: 0,
+            dropped: false,
             holes: BTreeSet::new(),
             durable_holes: BTreeSet::new(),
             // madsim supplies the virtual clock through clock_gettime and gettimeofday.
@@ -162,6 +169,31 @@ impl FileData {
         let blocks = (self.data.len() as u64).div_ceil(HOLE)..(len as u64).div_ceil(HOLE);
         self.holes.extend(blocks);
         grow(&mut self.data, len);
+    }
+
+    /// Makes its bytes durable: all of them, or, a sync of it having failed, those of the pages
+    /// written since, whole, as they are all the host's page cache holds dirty.
+    fn sync(&mut self) {
+        if !self.dropped {
+            self.durable = self.data.clone();
+        }
+        let written = std::mem::take(&mut self.changes).into_iter().skip(self.failed);
+        for change in written.filter(|_| self.dropped) {
+            match change {
+                FileChange::SetLen(len) => grow(&mut self.durable, len),
+                FileChange::Write(at, bytes) => {
+                    let page = HOLE as usize;
+                    let end = (at + bytes.len()).next_multiple_of(page).min(self.data.len());
+                    let start = (at / page * page).min(end);
+                    if self.durable.len() < end {
+                        grow(&mut self.durable, end);
+                    }
+                    self.durable[start..end].copy_from_slice(&self.data[start..end]);
+                }
+            }
+        }
+        self.failed = 0;
+        self.durable_holes = self.holes.clone();
     }
 
     fn allocated(&self) -> u64 {
@@ -576,11 +608,7 @@ impl Fs {
     /// journal, every directory made since durable (board 5748).
     pub fn sync(&mut self, inode: u64) -> io::Result<()> {
         match self.inodes.get_mut(&inode) {
-            Some(Inode::File(file)) => {
-                file.durable = file.data.clone();
-                file.durable_holes = file.holes.clone();
-                file.changes.clear();
-            }
+            Some(Inode::File(file)) => file.sync(),
             Some(Inode::Dir(dir)) => {
                 dir.durable = dir.entries.clone();
                 dir.changes.clear();
@@ -588,6 +616,16 @@ impl Fs {
             None => return Err(errno(libc::EBADF)),
         }
         self.journaled();
+        Ok(())
+    }
+
+    /// A sync of the file `inode` that failed, as Linux's page cache has it: what was written since
+    /// the last stays written, read back by whoever reads it, but counts as clean: no later sync
+    /// makes it durable, though it succeeds, but of the pages written again since; and a crash
+    /// before the next keeps any of it.
+    pub fn sync_failed(&mut self, inode: u64) -> io::Result<()> {
+        let file = self.file(inode)?;
+        (file.failed, file.dropped) = (file.changes.len(), true);
         Ok(())
     }
 

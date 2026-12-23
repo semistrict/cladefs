@@ -453,7 +453,8 @@ An existing Wal cell retains its recorded policy when reopened.
 
 Ephemeral cells accept only Ordered and never upload their changes while ephemeral. **Local**
 describes a commit synced on host storage. A [FUSE disk file](#host-and-remote-storage-interfaces)
-has its own fsync setting.
+has its own fsync setting. A resize, and a version a guest's VM process makes, of a Wal cell are
+answered on the same condition as its guest's `fsync`; of any other cell, once Local.
 
 **Uploaded** means the bucket has acknowledged the commit. The `F_DISK` driver sends dirty
 runs without the upload flag. Guest `fsync`, `sync`, `syncfs` and unmount cannot substitute for
@@ -1558,8 +1559,11 @@ build whose notes say so, all hosts and `cladefs-gc` together.
      to empty before stopping its peer gRPC service;
    - every locally open cell's uploader finishes uploading local commits to object storage,
      checkpoints if due, clears `Record::wal_peer = None`, drops its backup peer replica, and stops;
-   - Clean completion logs `"drained in ...: every store closed"` and exits `0`. Timeout logs what
-     remained and exits `1`.
+   - Clean completion logs `"drained in ...: every store closed"` and exits `0`: every commit is in
+     the bucket. Timeout logs what remained and exits `1`; so does a cell whose uploader failed with
+     commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded
+     since. **On exit `1`, keep the host's disk:** it may hold the only copy of those commits, which
+     the next daemon to open their cells there uploads.
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`,
    `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit
    using your deployment system. Boot new VMs with a matching guest driver.

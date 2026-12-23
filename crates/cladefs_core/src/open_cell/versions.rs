@@ -86,16 +86,19 @@ impl VersionInfo {
 
 impl OpenCell {
     /// cladefs: makes a version of the cell (doc-18, doc-20): a name for its state as of its
-    /// last commit, once nothing is open. One local commit closing its segment, durable here when
-    /// this returns; nothing goes to the bucket on the way: the cell's head names it once its
-    /// segment is uploaded, behind. Of the versions, the newest `keep_last` are kept then, if
-    /// given, the rest dropped. Returns its ID. `ENOTSUP` without an uploader, which names
-    /// versions.
+    /// last commit, once nothing is open. One local commit closing its segment, Wal or Local when
+    /// this returns, as the cell's level says ([`OpenCell::make_wal_or_local`]): the cell's head
+    /// names it once its segment is uploaded, behind. Of the versions, the newest `keep_last` are
+    /// kept then, if given, the rest dropped. Returns its ID. `ENOTSUP` without an uploader, which
+    /// names versions. Failing once committed, no peer nor the bucket taking a Wal one, the
+    /// version may be made all the same, as a commit that fails so may be.
     pub async fn make_version(&self, keep_last: Option<u32>) -> Result<u64, Error> {
-        Ok(self.make_version_at(keep_last).await?.0)
+        let (id, _) = self.make_version_at(keep_last).await?;
+        self.make_wal_or_local().await?;
+        Ok(id)
     }
 
-    /// Cuts a local version as [`Self::make_version`] does and returns `(version_id, commit_epoch)`,
+    /// Cuts a version, Local, as [`Self::make_version`] does and returns `(version_id, commit_epoch)`,
     /// where `commit_epoch` is the exact local commit number to wait on via
     /// [`Self::uploaded_detailed`] for the bucket to acknowledge and epoch-fence the cut.
     pub async fn make_version_at(&self, keep_last: Option<u32>) -> Result<(u64, u64), Error> {

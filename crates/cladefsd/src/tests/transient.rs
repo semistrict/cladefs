@@ -1302,9 +1302,11 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
 /// its daemon exits cleanly, and those commits with it. One cell alone is open, its commits in the
 /// segment it fills, which its uploader closes as the drain stops it: that gathering fails.
 #[test]
-#[ignore = "board 17395: a drain whose uploader fails with commits not uploaded says it is clean"]
 fn a_drain_fails_when_an_uploader_stops_with_commits_not_uploaded() {
     const WITHIN: Duration = Duration::from_secs(60);
+    let reads = Rule::stall(fault_injection::syscalls::read_calls()).threads(the_daemons());
+    let injector = Injector::install([&reads], fault_injection::seed());
+    injector.exempt();
     let bucket = Bucket::host();
     let daemon = crate::Daemon::process();
     // No uploader's timer closes the segment before the drain does.
@@ -1334,6 +1336,22 @@ fn a_drain_fails_when_an_uploader_stops_with_commits_not_uploaded() {
         !left.health && took < WITHIN,
         "the drain failed for another reason than its uploader's: {left}"
     );
+    assert_eq!((left.uploaders, left.unuploaded), (0, 1), "{left}");
+    // What a drain says of it, it says from memory: a disk that stopped answering, as may have
+    // failed the uploader, would hold it past its time. The daemon's reads of the cell's files are
+    // held, on whichever of its threads, and it answers all the same.
+    let window = injector.fault(reads.under(&dir.path().canonicalize().unwrap()));
+    let again = daemon.spawn(crate::drain::drain_daemon(daemon, WITHIN));
+    let again = daemon.block_on(async { tokio::time::timeout(ANSWERED_WITHIN, again).await });
+    let held = window.end();
+    let again = again.unwrap_or_else(|_| panic!("the drain waited for the disk: {held:?}"));
+    let left = again.unwrap().expect_err("a clean drain, the commit not uploaded since");
+    assert_eq!((left.uploaders, left.unuploaded), (0, 1), "{left}");
+    // Its directory gone, its commits with it, there is nothing left to say of it.
+    let host = daemon.host.local();
+    assert!(host.unuploaded().iter().all(|left| left.id == cell.cell()));
+    local_cell::remove_cell_dir_on(host, &dir.path().join("cell")).unwrap();
+    assert_eq!(host.unuploaded(), []);
 }
 
 /// While a `CreateCell(cell != 0)` is in flight (before publishing the canonical directory on disk),

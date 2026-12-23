@@ -2235,6 +2235,12 @@ impl BlockDevice {
         self.flush_inner_sync(Some(capacity), None, None)
     }
 
+    /// Async variant of [`BlockDevice::flush_with_capacity`].
+    #[cfg(madsim)]
+    pub async fn flush_with_capacity_async(&self, capacity: u64) -> Result<(), Error> {
+        self.flush_inner_async(Some(capacity)).await
+    }
+
     fn flush_inner_sync(
         &self,
         capacity: Option<u64>,

@@ -80,6 +80,8 @@ pub struct WalPeer {
    (`enforce_promise`), writes via `O_DIRECT` (no `fdatasync`), and replies `Ack(commit)`.
 4. `W` replies to the guest as soon as `B1` ACKs `commit` **or** S3 `Uploaded` acknowledges
    `commit`.
+   A request other than a guest's that commits, a resize or a guest's version, is answered on the
+   same condition (`OpenCell::make_wal_or_local`): `W`'s own disk is one failure domain.
 5. Background uploads continue via `EpochState` + `GET <C>head`. As S3 acknowledges segments, `W`
    sends `Trim(seg)` on the stream so `B1` unlinks them.
 6. `B1`'s ACK says that `B1` has `commit`, not the log before it, some of which `W` may never have

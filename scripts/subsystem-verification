@@ -295,7 +295,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   framed.rs frames.rs framing.rs golden.rs held.rs host.rs kept.rs layout.rs lib.rs
   making.rs mem.rs metered.rs on_disk.rs pages.rs pool.rs
   raw.rs relocations.rs seals.rs segments.rs shared.rs
-  state.rs sync.rs takings.rs timings.rs untrusted.rs upload.rs upload/encrypted.rs upload/gather.rs
+  state.rs sync.rs takings.rs timings.rs untrusted.rs unuploaded.rs upload.rs upload/encrypted.rs upload/gather.rs
   upload/open.rs upload/runtime.rs upload/shuttle_tests.rs upload/version.rs upload/wal_attach.rs
   uploads.rs wal.rs written.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_writer_crash_recovers_acked_tail_from_backup_peer

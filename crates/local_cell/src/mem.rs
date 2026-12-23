@@ -138,6 +138,7 @@ impl State {
             && self.fs.lookup(Path::new(path)).is_ok_and(|found| found == inode)
         {
             *failed += 1;
+            self.fs.sync_failed(inode)?;
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
         Ok(())
@@ -226,7 +227,8 @@ impl MemDisk {
 
     /// Makes every sync of the file at `path` fail with `EIO` from now on, as a disk failing for a
     /// while fails one: what was written before it stays written, read back by whoever opens the
-    /// file while the host is up, and at a power loss's mercy; or none, if `None`.
+    /// file while the host is up, and at a power loss's mercy, a later sync's success
+    /// notwithstanding ([`host_fs::mem::Fs::sync_failed`]); or none, if `None`.
     pub fn fail_syncs_of(&self, path: Option<&str>) {
         self.state.lock().unwrap().failing_syncs = path.map(|path| (path.to_owned(), 0));
     }

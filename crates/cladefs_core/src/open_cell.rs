@@ -1029,10 +1029,12 @@ impl OpenCell {
 
     /// Sets the most bytes the open cell's extents may hold, in a commit of its own: grows it, or
     /// shrinks it no lower than what its extents hold (`ENOSPC`). The guest's filesystem, which may
-    /// hold more, agrees to a shrink first (the extent daemon's `RESIZE` asks it).
+    /// hold more, agrees to a shrink first (the extent daemon's `RESIZE` asks it). Returns once the
+    /// commit is Wal or Local, as the cell's level says ([`OpenCell::make_wal_or_local`]).
     pub async fn set_capacity(&self, capacity: u64) -> Result<()> {
         let admitted = self.admit(Changing::Capacity)?;
-        admitted.local().set_capacity(capacity).await.map_err(errno)
+        admitted.local().set_capacity(capacity).await.map_err(errno)?;
+        self.make_wal_or_local().await
     }
 
     /// Reads the bytes at `offset` in `extent` into `buffers`, in order (`READ`). Blocks never
@@ -1381,6 +1383,18 @@ impl OpenCell {
                 .map_err(upload_errno)?;
         }
         Ok(())
+    }
+
+    /// cladefs: makes the commits ordered so far Wal, for a cell whose guests' `fsync`s are
+    /// ([`OpenCell::waits_for_wal`]): on its backup peer, or in the bucket, so that losing this host
+    /// loses none; Local, for any other. What answers a request that commits and isn't a guest's
+    /// `COMMIT`, a resize or a version, waits for: before, those of a `Wal` cell were answered
+    /// Local, and went with the host.
+    pub async fn make_wal_or_local(&self) -> Result<()> {
+        match self.waits_for_wal() {
+            true => self.sync_ordered_wal().await,
+            false => self.flush().await,
+        }
     }
 
     /// Returns whether guest `fsync` commits on this open cell wait for the distributed Peer WAL

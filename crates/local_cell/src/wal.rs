@@ -28,7 +28,9 @@
 //! - **Its start**, `wal`: the cell's commit its first segment goes on from, which the cell
 //!   writes, durably, before the segments it acknowledged leave it ([`StartFile`]): a segment a
 //!   crash brings back, its removal not durable, whose last commit is the start's or before, is
-//!   acknowledged, and goes again.
+//!   acknowledged, and goes again. A start recovery reads may be one no sync made durable, its
+//!   writer killed or its sync failed: recovery makes it so before it removes anything
+//!   ([`Removals`]), or a power loss could keep the removals and lose the start they went by.
 //!
 //! Recovering it ([`recover`]) keeps each segment whose framed file is whole, and closes again
 //! each whose framed file is not, left open, or its framing or its entry's sync stopped by a
@@ -68,6 +70,7 @@ use extent_frame::{KeyId, Salt};
 use extent_keys::{MAC_LEN, SALT_LEN};
 use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -85,21 +88,31 @@ struct Slot {
     start: Option<u64>,
 }
 
-/// The whole slots of `bytes`, the start file's. A slot whole, of a version this build doesn't
-/// read, is refused, never taken for one torn, which would leave the other's start (doc-28).
-/// Rejects an exhausted `serial == u64::MAX` at the untrusted decode boundary (board 15309).
+/// The whole slots of `bytes`, the start file's, each with its bytes there. A slot whole, of a
+/// version this build doesn't read, is refused, never taken for one torn, which would leave the
+/// other's start (doc-28); so is one out of its serial's place ([`slot_offset`]), which writing it
+/// again there would put over the other. Rejects an exhausted `serial == u64::MAX` at the untrusted
+/// decode boundary (board 15309).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn slots(bytes: &[u8]) -> Result<Vec<Slot>, Error> {
+fn slots(bytes: &[u8]) -> Result<Vec<(Slot, &[u8])>, Error> {
     let mut slots = Vec::new();
-    for slot in bytes.chunks(SLOT as usize) {
-        let (whole, _) = decode_with(slot, 0, |_, payload| Some(payload.to_vec()));
+    for (at, held) in (0u64..).step_by(SLOT as usize).zip(bytes.chunks(SLOT as usize)) {
+        let (whole, _) = decode_with(held, 0, |_, payload| Some(payload.to_vec()));
         if let Some(payload) = whole.first() {
             let slot = read_versioned::<Slot>(payload)?;
             ensure!(slot.serial < u64::MAX, "WAL start slot serial exhausted");
-            slots.push(slot);
+            let own = slot_offset(slot.serial)?;
+            ensure!(at == own, "the WAL start slot of serial {} at {at}, not {own}", slot.serial);
+            slots.push((slot, held));
         }
     }
     Ok(slots)
+}
+
+/// Where the slot the writing of `serial` goes to is in the start file: the two take turns.
+#[deny(clippy::arithmetic_side_effects)]
+fn slot_offset(serial: u64) -> Result<u64, Error> {
+    (serial & 1).checked_mul(SLOT).context("WAL start slot offset overflow")
 }
 
 /// The WAL's start, kept durably in two slots of [`START`]: each writing writes the slot the latest
@@ -107,39 +120,75 @@ fn slots(bytes: &[u8]) -> Result<Vec<Slot>, Error> {
 /// whole slot of the higher serial number; none, before the first writing. Opened for each
 /// writing, which comes with an acknowledgement, rather than held open: a host serves hundreds
 /// of cells, forks most of them, which acknowledge little.
+///
+/// A start read is the host's page cache's word, not its disk's: whoever wrote it may have been
+/// killed before its sync, or its sync may have failed. It is durable once settled
+/// ([`StartFile::settle`]), which whatever a power loss must not undo it under waits for.
 pub(crate) struct StartFile {
+    /// Whether the file is there.
     made: bool,
+    /// Whether the file's entry in its directory is durable: no slot is written before it is.
+    entered: bool,
     serial: u64,
+    /// The bytes of the slot of `serial` as read, until they are known durable.
+    unsettled: Option<Vec<u8>>,
 }
 
 impl StartFile {
-    /// The start file of the cell in `dir`, and the start it holds.
+    /// The start file of the cell in `dir`, and the start it holds, durable or not
+    /// ([`StartFile::settle`]).
     pub fn read<D: Dir>(dir: &D) -> Result<(Self, Option<u64>), Error> {
         let file = match dir.open(START, false) {
             Ok(file) => file,
-            Err(err) if not_found(&err) => return Ok((Self { made: false, serial: 0 }, None)),
+            Err(err) if not_found(&err) => {
+                let none = Self { made: false, entered: false, serial: 0, unsettled: None };
+                return Ok((none, None));
+            }
             Err(err) => return Err(Error::new(err).context("opening the WAL's start")),
         };
         let bytes = read_file(&file, crate::MAX_START_BYTES).context("reading the WAL's start")?;
         let slots = slots(&bytes).context("reading the WAL's start")?;
-        let latest = slots.into_iter().max_by_key(|slot| slot.serial);
-        let (serial, start) = latest.map_or((0, None), |slot| (slot.serial, slot.start));
-        Ok((Self { made: true, serial }, start))
+        Ok(match slots.into_iter().max_by_key(|(slot, _)| slot.serial) {
+            Some((Slot { serial, start }, held)) => {
+                let unsettled = Some(held.to_vec());
+                (Self { made: true, entered: true, serial, unsettled }, start)
+            }
+            None => (Self { made: true, entered: false, serial: 0, unsettled: None }, None),
+        })
+    }
+
+    /// Makes the start read durable, once: its slot's bytes written again where they are, then
+    /// synced. A sync alone could make nothing durable: Linux drops a page whose write-back failed
+    /// from what the next sync writes, and says so once. The same bytes written over themselves
+    /// harm none a power loss cuts short (decision-3).
+    pub fn settle<D: Dir>(&mut self, dir: &D) -> Result<(), Error> {
+        let Some(held) = &self.unsettled else { return Ok(()) };
+        let file = dir.open(START, false).context("opening the WAL's start")?;
+        file.write_at(held, slot_offset(self.serial)?).context("writing the WAL's start again")?;
+        crate::written::wrote(crate::written::Kind::Log, held.len());
+        file.sync().context("syncing the WAL's start read")?;
+        self.unsettled = None;
+        Ok(())
     }
 
     /// Writes `start`, durably, in `dir`: the file made, and its entry made durable, first if it
-    /// isn't there.
+    /// isn't; and the start read settled, as this one goes over the one before it, which a power
+    /// loss would otherwise leave alone with this one, torn.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn write<D: Dir>(&mut self, dir: &D, start: Option<u64>) -> Result<(), Error> {
+        self.settle(dir)?;
         let file = match self.made {
             true => dir.open(START, false).context("opening the WAL's start")?,
             false => {
                 let file = dir.create(START, false).context("making the WAL's start")?;
-                dir.sync_dir("")?;
                 self.made = true;
                 file
             }
         };
+        if !self.entered {
+            dir.sync_dir("").context("syncing the WAL's start's entry")?;
+            self.entered = true;
+        }
         // A test's: its disk full, as a write of the record fails then; or, `return(eio)`, failing
         // (board 5359).
         fail::fail_point!("wal::start", |arg: Option<String>| {
@@ -150,8 +199,7 @@ impl StartFile {
         let serial = self.serial.checked_add(1).context("WAL start serial overflow")?;
         let record = frame_salted(&versioned_as(&Slot { serial, start }, format_for_dir(dir)?), 0);
         assert!(record.len() as u64 <= SLOT, "a start's record fits its slot");
-        let offset = (serial & 1).checked_mul(SLOT).context("WAL start slot offset overflow")?;
-        file.write_at(&record, offset).context("writing the WAL's start")?;
+        file.write_at(&record, slot_offset(serial)?).context("writing the WAL's start")?;
         crate::written::wrote(crate::written::Kind::Log, record.len());
         file.sync().context("syncing the WAL's start")?;
         self.serial = serial;
@@ -212,13 +260,36 @@ pub(crate) mod golden {
 
     /// `bytes`, a start file, as this build reads its slots, as their `{:#?}`.
     pub(crate) fn start_said(bytes: &[u8]) -> Result<String, Error> {
-        slots(bytes).map(|slots| format!("{slots:#?}"))
+        let slots: Vec<Slot> = slots(bytes)?.into_iter().map(|(slot, _)| slot).collect();
+        Ok(format!("{slots:#?}"))
     }
 
     /// The layout of a start file's slots' types and a log's records'.
     pub(crate) fn fingerprint() -> String {
         [<Slot as TypeFingerprint>::fingerprint(), <LogRecord as TypeFingerprint>::fingerprint()]
             .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    /// A start slot whole, but where its serial's doesn't go, is refused, as recovery writes the
+    /// slot it reads again in its serial's place: over the other's, were it taken.
+    #[test]
+    fn a_start_slot_out_of_its_place_is_refused() {
+        let bytes = golden::start();
+        let (even, odd) = bytes.split_at(SLOT as usize);
+        let odd = [odd, &vec![0; SLOT as usize - odd.len()]].concat();
+        let blank = vec![0; SLOT as usize];
+        let read = |held: &[&[u8]]| slots(&held.concat()).map(|slots| slots.len());
+        assert_eq!(read(&[even, &odd]).unwrap(), 2);
+        assert_eq!(read(&[&blank, &odd]).unwrap(), 1);
+        for misplaced in [&[&*odd, even][..], &[&*odd], &[&*blank, even], &[even, &*odd, even]] {
+            let refused = read(misplaced).unwrap_err().to_string();
+            assert!(refused.contains("the WAL start slot of serial"), "{refused}");
+        }
     }
 }
 
@@ -977,6 +1048,29 @@ impl Recovered {
     }
 }
 
+/// What a recovery removes of the segments in `dir`, all of it through here: the start it read, by
+/// which it tells what to remove, is made durable before the first removal
+/// ([`StartFile::settle`]), so that no power loss keeps a removal and loses the start it went by:
+/// a segment the start acknowledged gone, the start before it back, the segments left go on from
+/// no commit the cell knows, and it never opens again. An opening that removes nothing syncs
+/// nothing. A read-only recovery removes nothing.
+struct Removals<'a, D> {
+    dir: &'a D,
+    start_file: RefCell<StartFile>,
+    read_only: bool,
+}
+
+impl<D: Dir> Removals<'_, D> {
+    /// Removes the file at `path`, unless it is gone.
+    fn remove(&self, path: &str) -> Result<(), Error> {
+        if self.read_only {
+            return Ok(());
+        }
+        self.start_file.borrow_mut().settle(self.dir)?;
+        remove(self.dir, path)
+    }
+}
+
 /// Recovers the WAL of `cell` in `dir` (see the module's docs): each segment whose framed file
 /// is whole, in order, and each whose framed file is not that its log closes again, holding
 /// commits, to the last durable commit; and nothing else of segments: raw data, logs and framed
@@ -1013,11 +1107,13 @@ fn recover_mode<D: Dir>(
     let read_only = read_only_keys.is_some();
     bucket_cell::buggify::probe("wal_recover");
     let (start_file, start) = StartFile::read(dir)?;
+    let removals = Removals { dir, start_file: RefCell::new(start_file), read_only };
     let listed = |kind| -> Result<BTreeSet<u64>, Error> {
         Ok(list_numbers(dir, &cell_dir(kind, cell.id))?.into_iter().collect())
     };
     // cladefs: framed files a crash stopped being made durable, named their own: their segments are
-    // closed again from their raw files and logs, which stay until they are (TASK-310).
+    // closed again from their raw files and logs, which stay until they are (TASK-310): they go
+    // whatever the start says.
     if !read_only {
         for name in dir.list(&cell_dir(SEGMENTS, cell.id))? {
             if name.starts_with(FRAMING) {
@@ -1052,8 +1148,8 @@ fn recover_mode<D: Dir>(
             let segment = SegmentId { cell: cell.id, number };
             dir.sync_dir(&cell_dir(SEGMENTS, cell.id))?;
             dir.barrier()?;
-            remove(dir, &open_segment_path(segment))?;
-            remove(dir, &log_path(segment))?;
+            removals.remove(&open_segment_path(segment))?;
+            removals.remove(&log_path(segment))?;
         }
         Ok(())
     };
@@ -1072,13 +1168,13 @@ fn recover_mode<D: Dir>(
             return Ok(());
         }
         let segment = SegmentId { cell: cell.id, number };
-        remove(dir, &segment_path(segment))?;
+        removals.remove(&segment_path(segment))?;
         if framed.contains(&number) && left(number) {
             dir.sync_dir(&cell_dir(SEGMENTS, cell.id))?;
             dir.barrier()?;
         }
-        remove(dir, &open_segment_path(segment))?;
-        remove(dir, &log_path(segment))
+        removals.remove(&open_segment_path(segment))?;
+        removals.remove(&log_path(segment))
     };
     // What each segment holds, in order. cladefs: its framed file, whole, only while every segment
     // before it is framed whole, or holds only commits the start acknowledged; after the first that
@@ -1276,8 +1372,8 @@ fn recover_mode<D: Dir>(
             gone(number)?;
             break;
         }
-        if !read_only && framed.contains(&number) {
-            remove(dir, &segment_path(segment))?;
+        if framed.contains(&number) {
+            removals.remove(&segment_path(segment))?;
         }
         // cladefs: framed once the cell's keys are known, its raw file and log kept until then
         // (`Recovered::close`, TASK-411.9).
@@ -1316,8 +1412,8 @@ fn recover_mode<D: Dir>(
             gone(number)?;
             continue;
         }
-        if !read_only && framed.contains(&number) {
-            remove(dir, &segment_path(segment))?;
+        if framed.contains(&number) {
+            removals.remove(&segment_path(segment))?;
         }
         let previous = segments.last().map(|(footer, _)| footer);
         segments.push((closed_again(cell, previous, &records)?, number));
@@ -1332,11 +1428,11 @@ fn recover_mode<D: Dir>(
     // go again. For an ephemeral cell, segments live locally until all their extents are freed.
     let (gone, segments): (Vec<_>, Vec<_>) =
         segments.into_iter().partition(|(footer, _)| acknowledged(footer));
-    if !read_only && ephemeral.is_none() {
+    if ephemeral.is_none() {
         for (footer, number) in gone {
-            remove(dir, &segment_path(SegmentId { cell: cell.id, number }))?;
+            removals.remove(&segment_path(SegmentId { cell: cell.id, number }))?;
             for extent in footer.own_extents() {
-                remove(dir, &extent_path(extent))?;
+                removals.remove(&extent_path(extent))?;
             }
         }
     }
@@ -1353,6 +1449,7 @@ fn recover_mode<D: Dir>(
         None => 0,
     };
     let next = after_files.max(after_through);
+    let start_file = removals.start_file.into_inner();
     Ok(Recovered { start, start_file, segments, next, closing })
 }
 

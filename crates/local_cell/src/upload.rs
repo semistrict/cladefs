@@ -1821,6 +1821,34 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.end(&mut progress, || failure);
     }
 
+    /// cladefs: the directory its cell is in on its host, whose record of the cells not uploaded
+    /// it keeps ([`crate::Host::unuploaded`]): none for a cell of a directory in memory.
+    fn on_host(&self) -> Option<(&crate::Host, &std::path::Path)> {
+        let dir = self.cell.get()?.dir().footprint()?.path()?;
+        Some((self.host.as_deref()?, dir))
+    }
+
+    /// cladefs: strikes its cell off its host's not uploaded as it stops, however it stopped, if the
+    /// bucket has every commit of the cell's, or what it lacks is the cell's no more: another
+    /// writer took the cell, or it was deleted. Before its cell is let go, which the next opening
+    /// of it waits for, and counts it anew.
+    fn account(&self) {
+        let Some((host, dir)) = self.on_host() else { return };
+        let gone = matches!(
+            self.failed(),
+            Some(Failure::Bucket(
+                bucket_cell::Error::Fenced
+                    | bucket_cell::Error::Stale
+                    | bucket_cell::Error::Deleted
+                    | bucket_cell::Error::NoCell
+            ))
+        );
+        let acknowledged = self.head_acknowledged();
+        if gone || self.cell().last_commit().is_ok_and(|last| last <= acknowledged) {
+            host.unuploaded.uploaded(dir);
+        }
+    }
+
     /// Publishes a terminal failure to progress waiters and aborts any child tasks if the uploader
     /// task is destroyed abnormally (runtime shutdown or abort) before reaching normal exit (board
     /// 14867, hotbed review 264 #1450, review 266 #1456).
@@ -1947,6 +1975,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     let urged: std::sync::Weak<dyn bucket_cell::host_disk::Urge> =
                         Arc::downgrade(self) as _;
                     disk.on_pressure(urged);
+                }
+                // cladefs: before its opener has the cell, and commits.
+                if let (Some(_), Some((host, dir))) = (&writer, self.on_host()) {
+                    host.unuploaded.opened(dir, self.cell().description().cell);
                 }
                 // cladefs: its opener gone, as an opening's future dropped, nothing waits for the
                 // cell: it stops, as it would were it dropped (TASK-685.3).

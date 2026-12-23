@@ -200,6 +200,7 @@ mod takings;
 mod timings;
 pub use timings::{DURABLE_PHASES, FLUSH_PHASES, FRAMING_PHASES, Phases, Timed, Timings, timings};
 pub mod untrusted;
+mod unuploaded;
 pub mod upload;
 mod uploads;
 mod wal;
