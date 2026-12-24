@@ -1,9 +1,7 @@
 # Fuzzing the wire's messages
 
-A target for what a VM process sends a daemon, across the trust boundary: a message's header and
-payload, decoded as each kind a daemon or a VM process reads (`Request`, `Made`, `Told`, `Stage`,
-`Opened`, `Info`, `Forked`), carrying no descriptors. Each decoder must refuse what it can't read,
-never panic, hang or allocate past what its input says.
+A target for what a VM process sends a daemon, across the trust boundary: a message's header and payload, decoded as each kind a daemon or a VM process reads (`Request`, `Made`, `Told`, `Stage`, `Opened`, `Info`, `Forked`), carrying no descriptors.
+Each decoder must refuse what it can't read, never panic, hang or allocate past what its input says.
 
 | Target | Input |
 | --- | --- |
@@ -13,8 +11,7 @@ never panic, hang or allocate past what its input says.
 
 ## Bazel-native coverage-guided fuzzing (recommended)
 
-All targets run natively through Bazel (`crates/cladefs_wire/tests/fuzz_wire.rs`, backed by
-`//crates/fuzz_engine` with `BoundedAlloc` heap limits):
+All targets run natively through Bazel (`crates/cladefs_wire/tests/fuzz_wire.rs`, backed by `//crates/fuzz_engine` with `BoundedAlloc` heap limits):
 
     # Fast seed replay + smoke mutations (runs in ordinary CI):
     bazel test //crates/cladefs_wire:cladefs_wire_fuzz_test

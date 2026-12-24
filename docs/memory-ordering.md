@@ -1,42 +1,35 @@
 # Memory orderings of the host crates' atomics
 
-For whoever changes an atomic in `crates/cladefs`, `local_cell`, `bucket_cell`,
-`virtio_extent` or the extent device in `vendor/firecracker`: what each atomic that is
-not `SeqCst` publishes, which access pairs with which, why that is enough, and which loom model
-shows it. A change to one of these orderings, or a new atomic that orders anything but itself,
-belongs here, with a model if it carries an argument.
+For whoever changes an atomic in `crates/cladefs`, `local_cell`, `bucket_cell`, `virtio_extent` or the extent device in `vendor/firecracker`: what each atomic that is not `SeqCst` publishes, which access pairs with which, why that is enough, and which loom model shows it.
+A change to one of these orderings, or a new atomic that orders anything but itself, belongs here, with a model if it carries an argument.
 
-Shuttle, which runs this repo's concurrency tests, treats every atomic as `SeqCst`, so no Shuttle
-test can see an `Acquire`, `Release` or `Relaxed` bug. loom can: its model lets a load read any
-store that happens-before doesn't hide from it. A model's verdict counts, not an audit's
-(TASK-444.2).
+Shuttle, which runs this repo's concurrency tests, treats every atomic as `SeqCst`, so no Shuttle test can see an `Acquire`, `Release` or `Relaxed` bug.
+loom can: its model lets a load read any store that happens-before doesn't hide from it.
+A model's verdict counts, not an audit's (TASK-444.2).
 
 ## How it is checked
 
-- **Models.** The protocols whose orderings carry an argument are small types the production code
-  uses, built on a `sync` module that is std's, or loom's with the crate's `loom` feature:
-  `cladefs::sync` (atomics and a `OnceLock` with std's orderings), `virtio_extent::sync`. The
-  models are `loom` test modules beside them, run by
-  `scripts/test.sh`'s shuttle part:
+- **Models.**
+  The protocols whose orderings carry an argument are small types the production code uses, built on a `sync` module that is std's, or loom's with the crate's `loom` feature: `cladefs::sync` (atomics and a `OnceLock` with std's orderings), `virtio_extent::sync`.
+  The models are `loom` test modules beside them, run by `scripts/test.sh`'s shuttle part:
 
   ```
   cargo nextest run -p cladefs --features loom --lib loom::
   cargo nextest run -p virtio_extent --features loom --lib loom::
   ```
 
-  Each runs in well under a second. None needs a preemption bound.
-- **Ordering mutants.** `crates/*/loom-mutants/*.patch` each weakens one ordering (`Release` or
-  `Acquire` to `Relaxed`) or puts a bug a model found back. `scripts/loom-mutants.sh` applies each,
-  runs the model its header names and expects it to fail. A mutant marked `# Fate: equivalent`
-  must pass instead: its site is stronger than needed. `scripts/test.sh`'s scripts part runs
-  `--check`. The whole run takes about 20 s a mutant.
-- **Classes**, after AtomVChecker: (1) an ordering too weak to publish the state related to it;
-  (2) an `AtomicPtr` whose pointee isn't synchronised; (3) an ordering stronger than needed. The
-  host crates have no `AtomicPtr`, and no `std::sync::atomic::fence` (`crate::halt`, which
-  halts a cell after a panic, is no memory fence).
+  Each runs in well under a second.
+  None needs a preemption bound.
+- **Ordering mutants.**
+  `crates/*/loom-mutants/*.patch` each weakens one ordering (`Release` or `Acquire` to `Relaxed`) or puts a bug a model found back.
+  `scripts/loom-mutants.sh` applies each, runs the model its header names and expects it to fail.
+  A mutant marked `# Fate: equivalent` must pass instead: its site is stronger than needed.
+  `scripts/test.sh`'s scripts part runs `--check`.
+  The whole run takes about 20 s a mutant.
+- **Classes**, after AtomVChecker: (1) an ordering too weak to publish the state related to it; (2) an `AtomicPtr` whose pointee isn't synchronised; (3) an ordering stronger than needed.
+  The host crates have no `AtomicPtr`, and no `std::sync::atomic::fence` (`crate::halt`, which halts a cell after a panic, is no memory fence).
 
-The count, as of 2026-11-15: 326 non-`SeqCst` accesses in the production code of these crates,
-about 90 more in their tests.
+The count, as of 2026-11-15: 326 non-`SeqCst` accesses in the production code of these crates, about 90 more in their tests.
 
 ## Protocols with an ordering argument (modelled)
 
@@ -45,16 +38,14 @@ about 90 more in their tests.
 | `cladefs::hearing::Occurrence::state`: cladefsd client's daemon-lost news (`Client::lost`) | its listener (`OnceLock`), to `happen` | `listen`: set the listener, then `fetch_or(LISTENING, Release)`. `happen`: `fetch_or(HAPPENED, Acquire)`. Two RMWs of one atomic: the later one sees the earlier one's bit and calls the listener, exactly once. If `happen` sees `LISTENING`, its Acquire reads from `listen`'s Release, so the listener's write happens before `get`. `happened()` is `Relaxed`: its readers come after a request failure, which `happen` precedes on the receiving thread. | `hearing::loom::occurrences_are_told_once` | `occurrence-happens-relaxed`, `occurrence-listens-relaxed`: killed. `occurrence-told-by-a-store-and-a-load` (TASK-444.2.1 put back): killed |
 | `virtio_extent::notices::Resizing::{capacity, asked}` | in `answered`, the ask cleared, to a driver reading the capacity it took | `answered` (under `changing`): `asked.store(0)`, then `capacity.store(c, Release)`. `Resizing::known`, the driver's read (`Device::read_config`): `capacity.load(Acquire)`, then `asked`. A read of the taken capacity is ordered after the ask's clearing, so the guest never reads the capacity it took together with the ask it answered (TASK-79.41). Nothing orders `changed`'s pair of stores against a read in this way: a read may take the new capacity with the old ask. The configuration interrupt that `changed` raises afterwards has the driver read both again. | `notices::loom::capacities_taken_are_read_with_their_asks_answered` | `answers-release-no-capacity`, `capacities-read-relaxed`: killed. `answers-clear-asks-relaxed`, `asks-read-relaxed`: equivalent (class 3) |
 
-The slabs (`cladefs::slabs`, doc-26) have no protocol of atomics: what a run was staged to is under
-a lock of its own (`PartSlab::staged`), and arenas' slots under each arena's.
+The slabs (`cladefs::slabs`, doc-26) have no protocol of atomics: what a run was staged to is under a lock of its own (`PartSlab::staged`), and arenas' slots under each arena's.
 
 ## Orderings stronger than needed (class 3)
 
-Each of these publishes nothing beyond its own value, or is already ordered by a lock or a system
-call. Weakening one to `Relaxed` is an equivalent mutant by the argument given. A loom model would
-have to model the socket, eventfd or tokio `Notify` that carries the order; TASK-444.2.3 holds that
-work. They stay as they are: weakening them would trade a model-free argument for nothing
-measurable.
+Each of these publishes nothing beyond its own value, or is already ordered by a lock or a system call.
+Weakening one to `Relaxed` is an equivalent mutant by the argument given.
+A loom model would have to model the socket, eventfd or tokio `Notify` that carries the order; TASK-444.2.3 holds that work.
+They stay as they are: weakening them would trade a model-free argument for nothing measurable.
 
 | Site | What orders it instead |
 |---|---|
@@ -90,41 +81,29 @@ measurable.
 
 ## Counters, statistics and IDs
 
-These publish nothing. Each is an RMW or a load of a value that is read as a number.
+These publish nothing.
+Each is an RMW or a load of a value that is read as a number.
 
-- cladefs: `stats::COUNTS`; `heap::{HELD, PEAK, LIMIT}` (tests' global allocator); `extents::OPEN_MAPS_REFUSED`;
-  `bucket::peers::Counters`; `dax::Gauges` (window state's gauges); `dax::uffd::{Taken, REFUSED, CHANGED}`;
-  `cladefsd::client`'s `Client::next`, `StageCosts` and `Transfer::used`; `cladefsd::metrics::Requests`;
-  `cladefsd::stats`'s `ASKS`, `IDS` and each VM's `costs`, `private` and `installed`; `cladefsd::peers::{SERVED,
-  SERVED_MISSING}`; `cladefsd::server::REFUSED`; `cladefsd::cells::{STATS_WRITTEN,
-  UPLOADS_WHEN_ASKED}`; `cladefsd::wire::AsyncSender::queued`.
-- cladefs's slabs: `Node::{populated, punching, spares, quarantined, peak, total_cap,
-  keep_spares, alloc_failed_no_mem}`, each read as a number or a hint: what reserves room against
-  the total is an RMW (`Node::reserve`), and each arena's own count is under its lock;
-  `object::create`'s `NEXT`; `cache`'s `EvictionToken`'s `NEXT`; `VmProcessId::connected`'s
-  `NEXT`.
-- local_cell: `segments`' timing statics; `written::WRITES`; `framed::{OPENED, UNPACKS}`;
-  `framing::SEEN_AHEAD`; `timings`.
-- bucket_cell: `object_bucket::Counts` (requests, bytes, failures); `client::Progress::last`;
-  `checkpoint`, `fetch` and `sweep` counters; `collector`'s; `bin/cladefs-gc-fill`'s.
+- cladefs: `stats::COUNTS`; `heap::{HELD, PEAK, LIMIT}` (tests' global allocator); `extents::OPEN_MAPS_REFUSED`; `bucket::peers::Counters`; `dax::Gauges` (window state's gauges); `dax::uffd::{Taken, REFUSED, CHANGED}`; `cladefsd::client`'s `Client::next`, `StageCosts` and `Transfer::used`; `cladefsd::metrics::Requests`; `cladefsd::stats`'s `ASKS`, `IDS` and each VM's `costs`, `private` and `installed`; `cladefsd::peers::{SERVED, SERVED_MISSING}`; `cladefsd::server::REFUSED`; `cladefsd::cells::{STATS_WRITTEN, UPLOADS_WHEN_ASKED}`; `cladefsd::wire::AsyncSender::queued`.
+- cladefs's slabs: `Node::{populated, punching, spares, quarantined, peak, total_cap, keep_spares, alloc_failed_no_mem}`, each read as a number or a hint: what reserves room against the total is an RMW (`Node::reserve`), and each arena's own count is under its lock; `object::create`'s `NEXT`; `cache`'s `EvictionToken`'s `NEXT`; `VmProcessId::connected`'s `NEXT`.
+- local_cell: `segments`' timing statics; `written::WRITES`; `framed::{OPENED, UNPACKS}`; `framing::SEEN_AHEAD`; `timings`.
+- bucket_cell: `object_bucket::Counts` (requests, bytes, failures); `client::Progress::last`; `checkpoint`, `fetch` and `sweep` counters; `collector`'s; `bin/cladefs-gc-fill`'s.
 - virtio_extent: `requests::Served`.
 
 ## Test-only atomics
 
-The atomics in test modules (`#[cfg(test)]`), in Shuttle builds (whose atomics are `SeqCst`
-whatever they ask) and in `tests/` are switches a test sets before the threads it affects start,
-or counters a test reads after joining them. Examples: `cladefs::bucket`'s `Gated` bucket (`shut`,
-`full`, `held`, `went`, `writes`), `cladefsd::tests`, `cell_table`'s and `cell_requests`' Shuttle
-tests, and `bucket_cell::{cell, collector, fetch}` tests. The join
-or channel that ends the test orders the read after the writes.
+The atomics in test modules (`#[cfg(test)]`), in Shuttle builds (whose atomics are `SeqCst` whatever they ask) and in `tests/` are switches a test sets before the threads it affects start, or counters a test reads after joining them.
+Examples: `cladefs::bucket`'s `Gated` bucket (`shut`, `full`, `held`, `went`, `writes`), `cladefsd::tests`, `cell_table`'s and `cell_requests`' Shuttle tests, and `bucket_cell::{cell, collector, fetch}` tests.
+The join or channel that ends the test orders the read after the writes.
 
 ## What the audit found
 
-- TASK-444.2.1: cladefsd's daemon-lost handoff was a store-buffering pattern. The lost flag was
-  stored and then `on_lost` loaded; `on_lost` was set and then the flag loaded. loom told the
-  listener 0 times. Under `SeqCst` alone it could also be told twice, from both threads, which
-  meant two concurrent `process::exit` calls in Firecracker's listener. Fixed by `Occurrence`.
-- TASK-444.2.2: a follower's device read the latest commit with a load after setting its
-  listener, the same pattern against the rise. loom showed a commit heard by neither. Fixed by
-  `Latest::listen`, which returned the value through an RMW (`CellClient::on_committed`
-  returned it). Both went with live followers (board 8237).
+- TASK-444.2.1: cladefsd's daemon-lost handoff was a store-buffering pattern.
+  The lost flag was stored and then `on_lost` loaded; `on_lost` was set and then the flag loaded.
+  loom told the listener 0 times.
+  Under `SeqCst` alone it could also be told twice, from both threads, which meant two concurrent `process::exit` calls in Firecracker's listener.
+  Fixed by `Occurrence`.
+- TASK-444.2.2: a follower's device read the latest commit with a load after setting its listener, the same pattern against the rise.
+  loom showed a commit heard by neither.
+  Fixed by `Latest::listen`, which returned the value through an RMW (`CellClient::on_committed` returned it).
+  Both went with live followers (board 8237).
