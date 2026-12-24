@@ -17,35 +17,97 @@ pub struct Outcome<'a> {
     /// Those that skipped themselves, each with its reason.
     pub skipped: BTreeMap<&'a str, &'a str>,
     pub failed: BTreeSet<&'a str>,
+    /// What each run said that doesn't add up, so that the rest can't be relied on.
+    unsound: Vec<String>,
 }
 
-impl<'a> Outcome<'a> {
-    pub fn read(stdout: &'a str) -> Self {
-        let mut outcome = Self::default();
-        for line in stdout.lines() {
+/// One run of `check`.
+#[derive(Default)]
+struct Run<'a> {
+    asked: BTreeSet<&'a str>,
+    reached: BTreeSet<&'a str>,
+    skipped: BTreeMap<&'a str, &'a str>,
+    /// Those its summary says skipped themselves.
+    not_run: BTreeSet<&'a str>,
+    failed: BTreeSet<&'a str>,
+    exited: Option<&'a str>,
+}
+
+impl<'a> Run<'a> {
+    /// What it said, from its [`super::ASKED`] line to the next's.
+    fn read(lines: &[&'a str]) -> Self {
+        let mut run = Self::default();
+        for line in lines {
             for (prefix, tests) in [
-                (super::ASKED, &mut outcome.asked),
-                ("Ran: ", &mut outcome.reached),
-                ("Failures: ", &mut outcome.failed),
+                (super::ASKED, &mut run.asked),
+                ("Ran: ", &mut run.reached),
+                ("Not run: ", &mut run.not_run),
+                ("Failures: ", &mut run.failed),
             ] {
                 if let Some(said) = line.strip_prefix(prefix) {
                     tests.extend(said.split_whitespace());
                 }
             }
+            if let Some(status) = line.strip_prefix(super::EXITED) {
+                run.exited = Some(status.trim());
+            }
             if let Some((test, why)) = line.split_once("[not run]")
                 && let Some(test) = test.split_whitespace().next()
             {
-                outcome.skipped.insert(test, why.trim());
+                run.skipped.insert(test, why.trim());
             }
+        }
+        run
+    }
+
+    /// What of it doesn't add up. `check` says what ran, what skipped itself and what failed one
+    /// after the other as it ends: dying in between, it leaves a list out, and its exit status
+    /// alone tells. A skip's reason stands on the test's own line, which its summary knows of.
+    fn unsound(&self) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let status = if self.failed.is_empty() { "exit status: 0" } else { "exit status: 1" };
+        if self.exited != Some(status) {
+            wrong.push(format!(
+                "check, given {:?} first, ended with {:?}, not {status:?}, {} of its tests failed",
+                self.asked.first(),
+                self.exited,
+                self.failed.len()
+            ));
+        }
+        let reasons: BTreeSet<_> = self.skipped.keys().copied().collect();
+        let differ: Vec<_> = self.not_run.symmetric_difference(&reasons).collect();
+        if !differ.is_empty() {
+            wrong.push(format!("skipped with no reason read, or not in the summary: {differ:?}"));
+        }
+        wrong
+    }
+}
+
+impl<'a> Outcome<'a> {
+    pub fn read(stdout: &'a str) -> Self {
+        let lines: Vec<&str> = stdout.lines().collect();
+        let mut outcome = Self::default();
+        for said in lines.chunk_by(|_, next| !next.starts_with(super::ASKED)) {
+            let run = Run::read(said);
+            // What came before the first, the guest's own.
+            if run.asked.is_empty() {
+                continue;
+            }
+            outcome.unsound.extend(run.unsound());
+            outcome.asked.extend(run.asked);
+            outcome.reached.extend(run.reached);
+            outcome.skipped.extend(run.skipped);
+            outcome.failed.extend(run.failed);
         }
         outcome
     }
 
-    /// Whether every test asked for was reached, those that failed are of `known`, those of
-    /// `known` that ran failed, and each skipped one's reason holds one of `skips`; else all that
-    /// isn't so. A skip for a reason nobody looked at is coverage lost unseen: board 19691.
+    /// Whether every run of `check` adds up, every test asked for was reached, those that failed are
+    /// of `known`, those of `known` that ran failed, and each skipped one's reason, or its name, a
+    /// colon and its reason, begins with one of `skips`; else all that isn't so. A skip for a reason
+    /// nobody looked at is coverage lost unseen (board 19691).
     pub fn verdict(&self, known: &[&str], skips: &[&str]) -> Result<(), String> {
-        let mut wrong = Vec::new();
+        let mut wrong = self.unsound.clone();
         if self.asked.is_empty() {
             wrong.push("the guest asked xfstests for no test".to_owned());
         }
@@ -68,8 +130,11 @@ impl<'a> Outcome<'a> {
             wrong.push(format!("known to fail, and passed: take them from the list: {passed:?}"));
         }
         let unseen: Vec<_> = (self.skipped.iter())
-            .filter(|(_, why)| !skips.iter().any(|skip| why.contains(skip)))
-            .map(|(test, why)| format!("  {test}: {why}"))
+            .map(|(test, why)| (why, format!("{test}: {why}")))
+            .filter(|(why, named)| {
+                !skips.iter().any(|skip| why.starts_with(skip) || named.starts_with(skip))
+            })
+            .map(|(_, named)| format!("  {named}"))
             .collect();
         if !unseen.is_empty() {
             wrong.push(format!("skipped for a reason not known:\n{}", unseen.join("\n")));
@@ -93,15 +158,17 @@ generic/470        [not run] This test requires a valid $LOGWRITES_DEV
 Ran: generic/001 generic/470
 Not run: generic/470
 Passed all 2 tests
+XFSTESTS_EXIT exit status: 0
 XFSTESTS_ASKED xfs/004 xfs/005
 xfs/004        - output mismatch (see /xfstests/results//xfs/004.out.bad)
 xfs/005         1s
 Ran: xfs/004 xfs/005
 Failures: xfs/004
 Failed 1 of 2 tests
+XFSTESTS_EXIT exit status: 1
 ";
     const KNOWN: [&str; 1] = ["xfs/004"];
-    const SKIPS: [&str; 1] = ["$LOGWRITES_DEV"];
+    const SKIPS: [&str; 1] = ["This test requires a valid $LOGWRITES_DEV"];
 
     fn verdict(stdout: &str, known: &[&str], skips: &[&str]) -> Result<(), String> {
         Outcome::read(stdout).verdict(known, skips)
@@ -127,13 +194,33 @@ Failed 1 of 2 tests
     }
 
     #[test]
+    fn a_skip_is_known_by_how_its_reason_begins() {
+        assert_eq!(verdict(SAID, &KNOWN, &["generic/470: This test requires"]), Ok(()));
+        for skip in ["$LOGWRITES_DEV", "generic/47: This test", "xfs/470: This test requires"] {
+            let why = verdict(SAID, &KNOWN, &[skip]).unwrap_err();
+            assert!(why.contains("generic/470: This test requires"), "{skip}: {why}");
+        }
+    }
+
+    /// Wherever the last run is cut off, or its exit alone says it died, the case fails.
+    #[test]
     fn a_check_cut_short_fails() {
-        // It died in the second batch, its summary unsaid: a mount refused, the guest gone.
-        let cut = SAID.split_once("Ran: xfs/004").unwrap().0;
-        assert_eq!(
-            verdict(cut, &KNOWN, &SKIPS),
-            Err("never reached: [\"xfs/004\", \"xfs/005\"]".to_owned())
-        );
-        assert!(verdict("", &KNOWN, &SKIPS).is_err());
+        let last = SAID.rfind("XFSTESTS_ASKED").unwrap();
+        let cuts = SAID.match_indices('\n').filter(|&(at, _)| at > last && at + 1 < SAID.len());
+        for (at, _) in cuts {
+            assert!(verdict(&SAID[..=at], &KNOWN, &SKIPS).is_err(), "cut at {:?}", &SAID[..=at]);
+        }
+        let killed = SAID.split_once("Failures: ").unwrap().0;
+        for status in ["signal: 9 (SIGKILL)", "exit status: 1"] {
+            let why = verdict(&format!("{killed}XFSTESTS_EXIT {status}\n"), &[], &SKIPS);
+            assert!(why.unwrap_err().contains(status));
+        }
+    }
+
+    #[test]
+    fn a_skip_whose_reason_is_lost_fails() {
+        let lost = SAID.replace("[not run] This test requires a valid $LOGWRITES_DEV", "");
+        let why = verdict(&lost, &KNOWN, &SKIPS).unwrap_err();
+        assert!(why.contains("no reason read, or not in the summary: [\"generic/470\"]"), "{why}");
     }
 }

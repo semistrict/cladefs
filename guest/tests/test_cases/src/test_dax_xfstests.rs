@@ -94,27 +94,29 @@ const EXCLUDED: [&str; 5] = [
 #[cfg(feature = "host")]
 const KNOWN_FAILURES: [&str; 0] = [];
 
-/// Of the reasons tests give as they skip themselves, those looked at: a test skipped for another
-/// fails its case, as it may be coverage lost.
+/// Of the reasons tests give as they skip themselves, how those looked at begin, after the test's
+/// name and a colon where they'd say as much of what we care for in another test: a test skipped
+/// for another fails its case, as it may be coverage lost.
 #[cfg(feature = "host")]
-const KNOWN_SKIPS: [&str; 54] = [
+const KNOWN_SKIPS: [&str; 55] = [
     // The guest's kernel has no device-mapper, whose targets these lose, fail or delay writes with
-    // (a kernel of the tests' own could: board 19691).
+    // (a kernel of the tests' own could: board 19711).
     "Cannot run tests with fsdax on ",
     "This test requires dm linear support",
-    "$LOGWRITES_DEV",
+    "This test requires a valid $LOGWRITES_DEV",
     // They run on XFS_DEBUG, which the release kernel is built without.
-    "CONFIG_XFS_DEBUG",
+    "Require XFS built with CONFIG_XFS_DEBUG",
+    "XFS error injection requires CONFIG_XFS_DEBUG",
     "sysfs attribute 'debug/larp' is not supported",
     // XFS on a log or realtime device of its own, or a zoned one, which no guest of ours has.
     "External volumes not in use",
-    "$SCRATCH_LOGDEV",
+    "This test requires a valid $SCRATCH_LOGDEV",
     "realtime not supported by scratch filesystem type",
     "Requires zoned file system",
     "this test requires a zoned block device",
     "cannot mkfs zoned filesystem",
     "Zoned allocator not supported",
-    "mount option not supported",
+    "xfs/642: mount option not supported",
     // What a write does through the page cache, which files under dax=always bypass.
     "test requires delayed allocation",
     // They mount without DAX, or with it by file, and the disks are mounted with dax=always.
@@ -124,7 +126,7 @@ const KNOWN_SKIPS: [&str; 54] = [
     "Kernel doesn't support the ext4 feature(s): inline_data",
     // A file under DAX can't be swapped to.
     "swapfiles are not supported",
-    "failed to swapon",
+    "generic/711: failed to swapon",
     // Features mkfs.xfs leaves off, or XFS lacks at all.
     "xfs_io exchangerange",
     "xfs_io startupdate  kernel support is missing",
@@ -133,7 +135,7 @@ const KNOWN_SKIPS: [&str; 54] = [
     "xfs does not support duplicate fsid",
     "xfs does not support cross-device copy_file_range",
     "filesystem doesn't support -o inlinecrypt",
-    "not suitable for this filesystem type: xfs",
+    "generic/679: not suitable for this filesystem type: xfs",
     "FIBMAP not supported by this filesystem",
     // Of XFS's old format, or gone from it since.
     "attr v1 not supported",
@@ -166,7 +168,7 @@ const KNOWN_SKIPS: [&str; 54] = [
     "checkbashisms utility required",
     "accton utility required",
     "userspace hibernation to swap is enabled",
-    "without WORKAREA set",
+    "Can't run find-api-violations.sh without WORKAREA set",
     "mkfs.xfs does not support -p option",
     "Cannot run this test using log MKFS_OPTIONS specified",
 ];
@@ -177,6 +179,8 @@ const ORACLE_PORT: u32 = 5083;
 const FSX_FILES: [&str; 2] = ["fsx-pmd", "fsx-unaligned"];
 /// Before a batch's tests, on a line of the guest's.
 const ASKED: &str = "XFSTESTS_ASKED ";
+/// After them, `check`'s exit status, on another.
+const EXITED: &str = "XFSTESTS_EXIT ";
 /// How many tests run between two of the oracle's barriers.
 #[cfg_attr(feature = "host", allow(dead_code))]
 const BATCH: usize = 40;
@@ -559,7 +563,7 @@ mod guest {
             std::io::stdout().flush().unwrap();
         }
         let status = check.wait().unwrap();
-        println!("XFSTESTS_EXIT {status}");
+        println!("{EXITED}{status}");
         let said = String::from_utf8_lossy(&said);
         let failed: Vec<&str> = said
             .lines()
