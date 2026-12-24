@@ -492,7 +492,10 @@ impl<F: File> Segments<F> {
             for (at, word) in [cell, epoch, next].into_iter().enumerate() {
                 bytes[at * 8..][..8].copy_from_slice(&word.to_le_bytes());
             }
-            rapidhash::rapidhash(&bytes)
+            rapidhash::v1::rapidhash_v1_inline::<true, false, false, true>(
+                &bytes,
+                &rapidhash::v1::DEFAULT_RAPID_SECRETS,
+            )
         };
         let salt = new_salt(lifetime, open);
         let (dek, key) = keys.try_encrypting()?;

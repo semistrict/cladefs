@@ -326,7 +326,9 @@ rust_library(
 rust_library(
     name = "madsim_sim",
     srcs = ["@crates//:madsim-srcs"],
-    aliases = _RAND08_ALIAS,
+    aliases = _RAND08_ALIAS | {
+        "@crates//:toml09": "toml",
+    },
     compile_data = ["@crates//:madsim-compile-data"],
     crate_features = [
         "bincode",
@@ -357,7 +359,7 @@ rust_library(
         "@crates//:naive-timer",
         "@crates//:panic-message",
         "@crates//:rand_xoshiro-0.6.0",
-        "@crates//:toml",
+        "@crates//:toml09",
     ],
 )
 

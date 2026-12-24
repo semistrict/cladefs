@@ -621,7 +621,10 @@ pub(crate) fn log_header_as(
     let mac = encryption.mac(0, &header[..at]);
     header[at..at + MAC_LEN].copy_from_slice(&mac);
     at += MAC_LEN;
-    let hash = rapidhash::rapidhash(&header[..at]);
+    let hash = rapidhash::v1::rapidhash_v1_inline::<true, false, false, true>(
+        &header[..at],
+        &rapidhash::v1::DEFAULT_RAPID_SECRETS,
+    );
     header[at..at + LOG_HASH].copy_from_slice(&hash.to_le_bytes());
     header
 }
@@ -661,7 +664,11 @@ impl LogHeader {
         let mac = fields.array()?;
         let hash = fields.u64()?;
         let (hashed, _) = header.split_first_chunk::<LOG_HASHED>()?;
-        if rapidhash::rapidhash(hashed) != hash {
+        if rapidhash::v1::rapidhash_v1_inline::<true, false, false, true>(
+            hashed,
+            &rapidhash::v1::DEFAULT_RAPID_SECRETS,
+        ) != hash
+        {
             return None;
         }
         let (signed, _) = header.split_first_chunk::<LOG_SIGNED>()?;
@@ -707,7 +714,10 @@ pub(crate) fn new_salt(lifetime: u64, segment: SegmentId) -> u64 {
     bytes[..8].copy_from_slice(&lifetime.to_le_bytes());
     bytes[8..16].copy_from_slice(&segment.cell.to_le_bytes());
     bytes[16..].copy_from_slice(&segment.number.to_le_bytes());
-    rapidhash::rapidhash(&bytes) | 1
+    rapidhash::v1::rapidhash_v1_inline::<true, false, false, true>(
+        &bytes,
+        &rapidhash::v1::DEFAULT_RAPID_SECRETS,
+    ) | 1
 }
 
 /// The log of the commits made in a segment ([`log_path`]), open, or closed since: where its next

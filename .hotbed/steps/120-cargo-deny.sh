@@ -5,10 +5,10 @@ set -euo pipefail
 # cargo-deny (MIT OR Apache-2.0), the dependency audit scripts/audit.sh runs (board 8605): its
 # release binary, checked by the digest its release publishes.
 mkdir -p "$HOTBED_BIN"
-v=0.22.0
+v=0.22.3
 case "$(uname -m)" in
-  x86_64) arch=x86_64 sum=98c56e6a408bfa5c3c60744b6015aaa6aa08f743fdeb88386d06fca035bb1786 ;;
-  aarch64) arch=aarch64 sum=4818d44cdcac285776336504fca722493ab634d3377b94a462e98aad3f41484a ;;
+  x86_64) arch=x86_64 sum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c ;;
+  aarch64) arch=aarch64 sum=7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d ;;
 esac
 if ! cargo-deny --version 2>/dev/null | grep -q " $v\$"; then
   dir=$(mktemp -d)

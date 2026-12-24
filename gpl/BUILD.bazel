@@ -112,7 +112,7 @@ filegroup(
     srcs = glob(
         [
             "unkernel/kernel/patches/linux/series",
-            "unkernel/kernel/patches/linux/*.patch",
+            "unkernel/kernel/patches/linux/**/*.patch",
         ],
         allow_empty = True,
     ),
@@ -296,7 +296,10 @@ unkernel_musl_sysroot(
     name = "wasm64-sysroot",
     srcs = [":unkernel_unikernel_srcs"],
     kit = ":unikernel-smp-kit",
-    patches = glob(["patches/unkernel/*.patch"]),
+    patches = glob(
+        ["patches/unkernel/*.patch"],
+        allow_empty = True,
+    ),
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
 )

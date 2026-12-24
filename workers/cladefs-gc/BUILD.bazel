@@ -103,7 +103,7 @@ vp_bin.vp_test(
     tags = ["worker"],
 )
 
-# Production Cloudflare Worker bundle (`cf build` writes `.cloudflare/types` itself).
+# Production Cloudflare Worker bundle (`cf build` delegates to `vp build`).
 js_run_binary(
     name = "dist",
     srcs = [
@@ -115,5 +115,5 @@ js_run_binary(
     chdir = package_name(),
     out_dirs = ["dist"],
     tags = ["worker"],
-    tool = ":cf_tool",
+    tool = ":vp_tool",
 )

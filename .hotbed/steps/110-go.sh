@@ -3,9 +3,9 @@
 # found in the LICENSE file.
 set -euo pipefail
 # Go for go/ (the control API's Go client, go/generate.sh, and scripts/test.sh's go part), as its
-# CI job has it: Go from go.dev's release, into the workspace, its modules downloaded. 1.26.11:
-# go/generate.sh's buf needs 1.26.7 or later.
-v=1.26.11
+# CI job has it: Go from go.dev's release, into the workspace, its modules downloaded. 1.27.5:
+# matches go/go.mod's Go 1.27 toolchain.
+v=1.27.5
 case $(uname -m) in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) echo "no go for $(uname -m)" >&2; exit 1 ;; esac
 dir=$XDG_DATA_HOME/go$v-$arch
 if [ ! -x "$dir/bin/go" ]; then

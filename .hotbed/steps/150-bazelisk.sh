@@ -8,7 +8,7 @@ case "$(uname -m)" in
   aarch64|arm64) arch=arm64 ;;
   *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
 esac
-version=v1.30.0
+version=v1.31.0
 if [ ! -x "$HOTBED_BIN/bazelisk" ] || ! "$HOTBED_BIN/bazelisk" --version >/dev/null 2>&1; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT

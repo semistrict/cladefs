@@ -3,12 +3,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Installs pinned Bazelisk v1.30.0 (verified by SHA-256), reusing the copy kept inside
+# Installs pinned Bazelisk v1.31.0 (verified by SHA-256), reusing the copy kept inside
 # ~/.cache/bazelisk when its checksum matches so warm CI jobs make zero GitHub release downloads,
 # and retrying transient HTTP/TLS failures on cold caches.
 set -euo pipefail
 
-version=v1.30.0
+version=v1.31.0
 os="${CLADEFS_BAZELISK_OS:-$(uname -s | tr '[:upper:]' '[:lower:]')}"
 raw_arch="${CLADEFS_BAZELISK_ARCH:-$(uname -m)}"
 case "$raw_arch" in
@@ -21,10 +21,10 @@ if [[ -n ${CLADEFS_BAZELISK_SHA256:-} ]]; then
   expected="$CLADEFS_BAZELISK_SHA256"
 else
   case "${os}-${arch}" in
-    linux-amd64)  expected=a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8 ;;
-    linux-arm64)  expected=b2bcc040c213b44586b121bda6d983c35df121b917c3a7a66fb16f2fa0df1a4f ;;
-    darwin-arm64) expected=555d2ff912ccd336d0060bdb5251ef2f62629c6f8fbadb59005a45d5625793ec ;;
-    darwin-amd64) expected=a0e6468b0c6b812f782d8cbfb05824121f6980c0bd70aaa1774fb8272bb7b2ad ;;
+    linux-amd64)  expected=37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1 ;;
+    linux-arm64)  expected=202bd85dfd6b427187ffa0cf4892dbae7796ddd37a66f69c75519260492c4aaf ;;
+    darwin-arm64) expected=c3e737c6728970d967a9b0a06d1314fe1b829224f13ffc2360b9b97dae8db0d8 ;;
+    darwin-amd64) expected=27d346ae674aed387a9b6b8f3b6ebd2aca43af9cf0f751b9544def0c95aeda67 ;;
     *) echo "unsupported platform: ${os}-${arch}" >&2; exit 1 ;;
   esac
 fi

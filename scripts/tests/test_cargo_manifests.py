@@ -114,9 +114,9 @@ class CargoManifestsTests(unittest.TestCase):
         no_source = [p["name"] for p in parsed_lock["package"] if "source" not in p]
         self.assertEqual(no_source, ["cladefs-workspace-deps"])
 
-        # External packages preserve Cargo's semver ordering (e.g. rand 0.8.8 before 0.10.3).
+        # External packages preserve Cargo's semver ordering (e.g. rand 0.8.8 before 0.10.5).
         rand_versions = [p["version"] for p in parsed_lock["package"] if p["name"] == "rand"]
-        self.assertEqual(rand_versions, ["0.8.8", "0.9.5", "0.10.3"])
+        self.assertEqual(rand_versions, ["0.8.8", "0.9.5", "0.10.5"])
 
     def test_internal_and_reused_external_dep_produce_zero_churn(self):
         base_toml, base_lock, base_members = self.bzl["_synthesize_canonical_workspace"](
@@ -191,7 +191,7 @@ class CargoManifestsTests(unittest.TestCase):
             self.assertNotIn("cargo_manifests", k)
             self.assertNotIn("cargo_member_deps", k)
 
-        crate_ext = exts["@@rules_rust+//crate_universe:extensions.bzl%crate"]["general"]
+        crate_ext = exts["@@rules_rust+//crate_universe:extensions.bzl%crate%<root>+crate"]["general"]
         file_inputs = [
             x.split(" ", 1)[0]
             for x in crate_ext["recordedInputs"]
@@ -202,6 +202,7 @@ class CargoManifestsTests(unittest.TestCase):
             [
                 "FILE:@@+cargo_manifests+cladefs_cargo_manifests//Cargo.lock",
                 "FILE:@@+cargo_manifests+cladefs_cargo_manifests//Cargo.toml",
+                "FILE:@@rules_rust++rust+rules_rust_versions//versions.json",
             ],
         )
 

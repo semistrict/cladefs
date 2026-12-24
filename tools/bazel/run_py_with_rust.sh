@@ -28,8 +28,26 @@ resolve_runfile() {
 
 cargo_abs="$(resolve_runfile "$cargo_bin")"
 rustc_abs="$(resolve_runfile "$rustc_bin")"
+sysroot="$(dirname "$(dirname "$rustc_abs")")"
+
+# rules_rust 0.76+ symlinks rust_toolchain/bin/rustc into a separate rustc-only repo while keeping
+# libstd in rust_toolchain/lib/rustlib; on Linux, rustc resolves /proc/self/exe past the symlink
+# and misses libstd unless --sysroot points at rust_toolchain explicitly.
+wrapper_dir="${TEST_TMPDIR:-/tmp}/hermetic-rustc-$$"
+mkdir -p "$wrapper_dir"
+cat > "$wrapper_dir/rustc" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    if [[ "\$arg" == "--sysroot" || "\$arg" == --sysroot=* ]]; then
+        exec "$rustc_abs" "\$@"
+    fi
+done
+exec "$rustc_abs" --sysroot "$sysroot" "\$@"
+EOF
+chmod +x "$wrapper_dir/rustc"
+
 export CARGO="$cargo_abs"
-export RUSTC="$rustc_abs"
-export PATH="$(dirname "$cargo_abs"):$(dirname "$rustc_abs"):${PATH}"
+export RUSTC="$wrapper_dir/rustc"
+export PATH="$(dirname "$cargo_abs"):$wrapper_dir:${PATH}"
 
 exec "$test_bin" "$@"

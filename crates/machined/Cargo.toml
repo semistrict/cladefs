@@ -8,7 +8,7 @@ publish = false
 
 # machined runs on Linux (Firecracker + KVM) and arm64 macOS (Hypervisor.framework).
 [target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 futures.workspace = true
 libc.workspace = true
 libcladefs.workspace = true
@@ -20,7 +20,7 @@ tokio-stream = { version = "0.1.19", features = ["net"] }
 # The workspace's tonic (madsim's, which is tonic outside the simulation; machined is never in it),
 # with TLS (rustls over aws-lc-rs) for TCP's mutual authentication, as cladefsd's peers'.
 tonic = { package = "madsim-tonic", version = "=0.6.0", features = ["tls-aws-lc"] }
-tonic-prost = "0.14.6"
+tonic-prost = "0.14.11"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 libmachine.workspace = true
@@ -36,7 +36,7 @@ socket2.workspace = true
 [target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dev-dependencies]
 cladefs_core = { workspace = true, features = ["tests-kms"] }
 cladefsd.workspace = true
-tar = { version = "0.4.46", default-features = false }
+tar = { version = "0.4.47", default-features = false }
 tempfile.workspace = true
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
