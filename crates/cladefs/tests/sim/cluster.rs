@@ -848,13 +848,14 @@ fn scenario_daemons() -> &'static Mutex<HashMap<NodeKey, Arc<Daemon>>> {
     DAEMONS.get_or_init(Default::default)
 }
 
-/// What the last boot that failed on each host said.
+/// What the last boot that failed on each host said, until one of its boots succeeds: the next may
+/// wait long before it says the same (`BUGGIFY`'s late start).
 fn scenario_boot_failures() -> &'static Mutex<HashMap<NodeKey, String>> {
     static FAILURES: OnceLock<Mutex<HashMap<NodeKey, String>>> = OnceLock::new();
     FAILURES.get_or_init(Default::default)
 }
 
-/// What the last boot of `node`'s daemon that failed said, if one did.
+/// What the last boot of `node`'s daemon said, if it failed and none succeeded since.
 pub fn boot_failure(node: madsim::task::NodeId) -> Option<String> {
     let key = (std::thread::current().id(), node);
     scenario_boot_failures().lock().unwrap().get(&key).cloned()
@@ -1023,7 +1024,6 @@ pub async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     let daemon = Daemon::new();
     let key = (std::thread::current().id(), madsim::plugin::node());
     scenario_daemons().lock().unwrap().insert(key, daemon.clone());
-    scenario_boot_failures().lock().unwrap().remove(&key);
     if let Some(bucket) = shared {
         daemon.use_bucket(bucket);
     }
@@ -1033,6 +1033,7 @@ pub async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
         node_local::exit_and_restart();
         std::future::pending::<()>().await;
     }
+    scenario_boot_failures().lock().unwrap().remove(&key);
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
     check_booted_storage(ip, &home).await;
     std::future::pending::<()>().await;

@@ -25,6 +25,8 @@ use cladefs_core::{CellId, Errno, ephemeral_host};
 use prost::Message as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+#[cfg(madsim)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -122,7 +124,59 @@ pub enum TargetFault {
 
 #[cfg(madsim)]
 pub fn target_fault(daemon: &Daemon, fault: Option<TargetFault>) {
-    *daemon.migrations.fault.lock().unwrap() = fault;
+    *daemon.migrations.fault.armed.lock().unwrap() = fault;
+}
+
+/// How many calls the fault armed on `daemon` holds now: a test waits for them by this, as how long
+/// a call takes to get there is the seed's.
+#[cfg(madsim)]
+pub fn fault_holds(daemon: &Daemon) -> usize {
+    daemon.migrations.fault.held.load(Ordering::SeqCst)
+}
+
+/// The fault armed on a daemon ([`target_fault`]).
+#[cfg(madsim)]
+#[derive(Default)]
+pub(super) struct Fault {
+    armed: Mutex<Option<TargetFault>>,
+    held: AtomicUsize,
+}
+
+#[cfg(madsim)]
+impl Fault {
+    pub(super) fn armed(&self) -> Option<TargetFault> {
+        *self.armed.lock().unwrap()
+    }
+
+    /// Returns once `fault` is not armed.
+    pub(super) async fn hold_while(&self, fault: TargetFault) {
+        if self.armed() != Some(fault) {
+            return;
+        }
+        let _held = Held::new(&self.held);
+        while self.armed() == Some(fault) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// A call that a [`Fault`] holds, until it goes on or is dropped.
+#[cfg(madsim)]
+struct Held<'a>(&'a AtomicUsize);
+
+#[cfg(madsim)]
+impl<'a> Held<'a> {
+    fn new(held: &'a AtomicUsize) -> Self {
+        held.fetch_add(1, Ordering::SeqCst);
+        Self(held)
+    }
+}
+
+#[cfg(madsim)]
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// State of an outgoing ephemeral migration tracked by canonical cell path.
@@ -145,7 +199,7 @@ struct Outgoing {
 pub(super) struct State {
     pub(super) pre_copy: handover::PreCopy,
     #[cfg(madsim)]
-    pub(super) fault: Mutex<Option<TargetFault>>,
+    pub(super) fault: Fault,
     outgoing: Mutex<BTreeMap<PathBuf, Underway>>,
     pub(super) taking: Mutex<HashMap<CellId, Arc<tokio::sync::Mutex<()>>>>,
     /// Counts the cells hand-overs brought here, for those who wait for one.
@@ -157,7 +211,7 @@ impl State {
         Self {
             pre_copy: handover::PreCopy::default(),
             #[cfg(madsim)]
-            fault: Mutex::new(None),
+            fault: Fault::default(),
             outgoing: Mutex::new(BTreeMap::new()),
             taking: Mutex::new(HashMap::new()),
             arrived: watch::channel(0u64).0,

@@ -66,7 +66,7 @@ pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
     // While `TargetFault::AfterAccept` is armed, the sweep holds off, so that a test of a crash
     // right after a move cannot race it before the target restarts (board 19223).
     #[cfg(madsim)]
-    if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::AfterAccept) {
+    if d.migrations.fault.armed() == Some(super::TargetFault::AfterAccept) {
         return;
     }
     copies::sweep_all(d).await;
@@ -93,6 +93,10 @@ const MOVE_HOLD: Duration = Duration::from_secs(3);
 const ABORT_HOLD: Duration = Duration::from_secs(3);
 fn stale() -> Status {
     errno(Errno::ESTALE)
+}
+/// The offer of `cell` ended, by a write of its head, before the cell moved.
+fn offer_ended(cell: CellId) -> Status {
+    saying(Errno::ESTALE, format!("the offer of cell {cell} ended before its move"))
 }
 fn invalid() -> Status {
     errno(Errno::EINVAL)
@@ -463,9 +467,7 @@ pub(super) async fn abort_plan(
             // Never offered here, or its marker went since: its head alone knows.
             TakenBack::NoOffer(looked) => {
                 #[cfg(madsim)]
-                while *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::AbortLooked) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+                d.migrations.fault.hold_while(super::TargetFault::AbortLooked).await;
                 if bucket_cell::buggify!(0.25) {
                     bucket_cell::buggify::hold(ABORT_HOLD).await;
                 }
@@ -826,7 +828,7 @@ pub(crate) async fn receive(
     offers: Vec<Offer>,
 ) -> Result<(Vec<u8>, u64, u64), Status> {
     #[cfg(madsim)]
-    if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::FileUnanswered) {
+    if d.migrations.fault.armed() == Some(super::TargetFault::FileUnanswered) {
         std::future::pending::<()>().await;
     }
     let p = Plan::decode(req.as_ref())?;
@@ -892,7 +894,7 @@ async fn accept(
         return Err(saying(Errno::EINVAL, "the plan moves its cells to another host".to_owned()));
     }
     #[cfg(madsim)]
-    if let Some(super::TargetFault::Refuses(refusal)) = *d.migrations.fault.lock().unwrap() {
+    if let Some(super::TargetFault::Refuses(refusal)) = d.migrations.fault.armed() {
         return Err(errno(refusal));
     }
     let b = daemon_bucket_on(d).map_err(errno)?;
@@ -908,9 +910,7 @@ async fn accept(
         staged.extend(stage(d, &b, p, peer, c, &mut counts).await?);
     }
     #[cfg(madsim)]
-    while *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::BeforeMoves) {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    d.migrations.fault.hold_while(super::TargetFault::BeforeMoves).await;
     // A target held up here has all it needs, and nothing of the cells yet.
     if bucket_cell::buggify!(0.25) {
         bucket_cell::buggify::hold(MOVE_HOLD).await;
@@ -921,7 +921,7 @@ async fn accept(
     let moves = staged.iter().map(|s| moved(&b, p, s));
     let moves = futures::future::join_all(moves).await;
     #[cfg(madsim)]
-    if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::AfterAccept) {
+    if d.migrations.fault.armed() == Some(super::TargetFault::AfterAccept) {
         return Err(Status::unavailable("interrupted after its moves"));
     }
     // Those that landed are the cells, whatever the others came to.
@@ -959,7 +959,7 @@ async fn stage<'a>(
         return Ok(None);
     }
     if !c.offer.is_live(head) || !m.at_source(head) {
-        return Err(stale());
+        return Err(offer_ended(m.cell));
     }
     refuse_a_cell_here(&copies).await?;
     let offered = Some(c.offer.swaps);
@@ -1044,9 +1044,7 @@ async fn moved(b: &ObjectBucket, p: &Plan, s: &Staged<'_>) -> Result<head::Held,
     };
     let target = Target { holder, token, copy: copy_at(&s.path) };
     move_cell(b, m.cell, offer, target).await.map_err(|err| match err {
-        bucket_cell::Error::Stale | bucket_cell::Error::NoCell => {
-            saying(Errno::ESTALE, format!("the offer of cell {} ended before its move", m.cell))
-        }
+        bucket_cell::Error::Stale | bucket_cell::Error::NoCell => offer_ended(m.cell),
         bucket_cell::Error::Decommissioned(_) => {
             saying(Errno::ESTALE, format!("moving cell {}: {err}", m.cell))
         }

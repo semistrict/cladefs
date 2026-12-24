@@ -1943,6 +1943,20 @@ async fn arm(
     .unwrap();
 }
 
+/// Waits until the fault armed on the host `node` holds `calls` calls.
+async fn held(node: &madsim::runtime::NodeHandle, calls: usize) {
+    let holds = node.spawn(async move {
+        let daemon = serving().await;
+        while cladefs::cladefsd::migration::fault_holds(&daemon) < calls {
+            madsim::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    madsim::time::timeout(Duration::from_secs(60), holds)
+        .await
+        .unwrap_or_else(|_| panic!("the fault never held {calls} calls"))
+        .unwrap();
+}
+
 /// The target dies right after its moves landed, their answer lost and the source gone with it:
 /// the cells are its own once it is back, persistent and ephemeral alike, with nothing to finish
 /// (boards 19193, 19223). Asked again, it says so, and has no use for the source.
@@ -2069,7 +2083,10 @@ async fn staged_cells_wait_for_their_offer_and_no_longer() {
     mgr.spawn(async move {
         let mut target = connect(2).await;
         let late = target.receive_cell_handover(ended).await.unwrap_err();
-        assert!(late.message().contains("ESTALE"), "an offer taken back was good still: {late}");
+        assert!(
+            late.message().contains("ended before its move"),
+            "an offer taken back was good still: {late}"
+        );
         target.receive_cell_handover(waiting).await.unwrap();
     })
     .await
@@ -2108,7 +2125,10 @@ async fn an_abort_waits_for_the_disk_that_has_the_offer() {
     abort().await.unwrap().unwrap();
     let late = mgr.spawn(async move { connect(2).await.receive_cell_handover(offered).await });
     let late = late.await.unwrap().unwrap_err();
-    assert!(late.message().contains("ESTALE"), "an offer taken back was good still: {late}");
+    assert!(
+        late.message().contains("ended before its move"),
+        "an offer taken back was good still: {late}"
+    );
     for cell in written {
         cell.check(&nodes[0]).await;
     }
@@ -2137,11 +2157,10 @@ async fn an_abort_misses_no_offer_of_a_disk_that_comes_back_beside_it() {
     nodes[0] = madsim::runtime::Handle::current().get_node(nodes[0].id()).unwrap();
     arm(&nodes[0], Some(TargetFault::AbortLooked)).await;
     let blind = abort(&plan);
-    madsim::time::sleep(Duration::from_secs(1)).await;
-    assert!(!blind.is_finished(), "nothing held the abort");
+    held(&nodes[0], 1).await;
     host_fs::faults::revive_disk(nodes[0].id(), &cells);
     let lists = abort(&other);
-    madsim::time::sleep(Duration::from_secs(1)).await;
+    held(&nodes[0], 2).await;
     arm(&nodes[0], None).await;
     lists.await.unwrap().unwrap();
     let blind = blind.await.unwrap().unwrap_err();
@@ -2149,7 +2168,10 @@ async fn an_abort_misses_no_offer_of_a_disk_that_comes_back_beside_it() {
     abort(&plan).await.unwrap().unwrap();
     let late = mgr.spawn(async move { connect(2).await.receive_cell_handover(offered).await });
     let late = late.await.unwrap().unwrap_err();
-    assert!(late.message().contains("ESTALE"), "an offer taken back was good still: {late}");
+    assert!(
+        late.message().contains("ended before its move"),
+        "an offer taken back was good still: {late}"
+    );
     for cell in written {
         cell.check(&nodes[0]).await;
     }
@@ -2176,8 +2198,7 @@ async fn cells_that_moved_and_one_that_did_not_are_told_apart() {
         let offered = mgr.spawn(start(plan.clone(), vec![])).await.unwrap();
         let receiving =
             mgr.spawn(async move { connect(2).await.receive_cell_handover(offered).await });
-        madsim::time::sleep(Duration::from_secs(5)).await;
-        assert!(!receiving.is_finished(), "nothing held the moves");
+        held(&nodes[1], 1).await;
         for cell in written.iter().filter(|cell| matches!(cell, Written::Persistent { .. })) {
             let request = DropCellRequest { tenant: 0, cell: cell.id().id };
             let dropped = mgr.spawn(async move { connect(1).await.drop_cell(request).await });
@@ -2355,7 +2376,7 @@ async fn mixed_plan_retires_its_source(split: bool) {
         let first = offered.clone();
         let receiving =
             mgr.spawn(async move { connect(2).await.receive_cell_handover(first).await });
-        madsim::time::sleep(Duration::from_secs(5)).await;
+        held(&nodes[1], 1).await;
         let id = CellId { tenant: 0, id: persistent };
         let found = head::read(&*bucket, id).await.unwrap().into_held().unwrap().unwrap();
         head::swap(&*bucket, id, &found, found.head.clone()).await.unwrap();
