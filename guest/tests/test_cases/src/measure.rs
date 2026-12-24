@@ -5,7 +5,7 @@
 //! cladefs: what a VM costs its host's memory, measured when its guest asks (TASK-164.5). The guest
 //! connects to the host over vsock, on [`PORT`], and says `measure PHASE NAME=VALUE...`, its own
 //! memory then; the host says, on its standard error, the test's log, the host's memory then, as
-//! `memory: vm=VM phase=PHASE NAME=VALUE...`, which scripts/pgbench-gate.py reads, and answers
+//! `memory: vm=VM phase=PHASE NAME=VALUE...`, and answers
 //! `ok` once the test lets the guest go on. VM 0 is none: the host before the first VM boots.
 //! Every value is in bytes, but for counts' (`pages`, `faults`, `total`) and times' (`_ns`, in
 //! nanoseconds):

@@ -28,8 +28,7 @@ With filesystem DAX, file data can be read directly from the disk window, sharin
 A write makes the affected pages private.
 The host can share the data again after committing it to new extents.
 
-The original port of Fuchsia's Fxfs and its host FUSE file-tree mount were retired.
-Linux still supports [FUSE disk files](docs/operating.md#host-and-remote-storage-interfaces), which expose a live disk image as `volume.img`.
+Linux hosts can also open a live disk image as a file, through [FUSE disk files](docs/operating.md#host-and-remote-storage-interfaces).
 
 ## Explainer films
 
@@ -37,8 +36,6 @@ Short animated films, no voice:
 
 - [How cladefs works](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-overview.mp4), 132 s
 - [Encryption at rest and shredding](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-encryption.mp4), 62 s
-- [Many regions: cells across buckets](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-regions.mp4), 72 s
-- [Shared volumes (historical)](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-shared-volumes.mp4), 72 s
 - [Container images as bases](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-images.mp4), 62 s
 
 ## Core model
@@ -74,7 +71,7 @@ Four abstractions carry the whole design ([docs/glossary.md](docs/glossary.md) d
    This waits for bucket acknowledgement.
    Guest `sync` alone gives no upload guarantee.
 
-See [architecture](docs/architecture.md) for the data path and [POSIX WAL](docs/operating.md#posix-wal) for recovery and configuration.
+See [architecture](docs/architecture.md) for the data path and [durability](docs/operating.md#durability-and-peer-wal) for recovery and configuration.
 
 ## What it does
 
@@ -86,10 +83,9 @@ See [architecture](docs/architecture.md) for the data path and [POSIX WAL](docs/
 - **Ephemeral cells:** host-local forks support live hand-over, and ephemeral disks can be promoted to bucket-backed cells.
 - **Container images as bases:** `cladefsctl import` turns an OCI image layout or `docker export` tarball into a base cell for VMs to boot forks of.
 
-### Durability, caching and multi-region
+### Durability and caching
 
 - **Writer fencing:** a new placement with a higher token can take a cell from its home bucket once any outstanding WAL ownership is resolved.
-- **Multi-region buckets:** a shared bucket registry supports cross-bucket forks and mirroring between [buckets](docs/operating.md#buckets-and-their-numbers).
 - **One memory budget and one disk governor:** every data file and cache bypasses the host OS page cache (`O_DIRECT` on Linux, `F_NOCACHE` on macOS).
   `cladefsd` manages its extent cache, cells' page cache, uploads and fetches under one memory governor, and bounds local cells and the part cache under one [disk governor](docs/operating.md#the-hosts-disk-and-jbod-pool).
 - **Peer part caches:** daemons in the same cloud region serve cached 1 MiB bucket parts to each other over the peer network before going to object storage.
@@ -98,7 +94,7 @@ See [architecture](docs/architecture.md) for the data path and [POSIX WAL](docs/
 
 - **Per-tenant isolation:** each tenant gets its own Unix socket, its own shared-memory arena (plus read-only access to the default arena for public bases), memory and disk limits, and keys.
   A VM process reaches only its own tenant's data.
-- **Encryption at rest, always:** envelope encryption with a tenant KEK in OpenBao, AWS KMS or Google Cloud KMS—or in the bucket under a master key (`CLADEFS_MASTER_KEY`).
+- **Encryption at rest, always:** envelope encryption with a tenant KEK in OpenBao, AWS KMS, Google Cloud KMS or Azure Key Vault—or in the bucket under a master key (`CLADEFS_MASTER_KEY`).
   A daemon given neither refuses to start.
   Destroying a tenant's or cell's key cryptographically shreds its data everywhere ([doc-16](<docs/design/doc-16 - Per-tenant-encryption-at-rest-tenant-KEKs-cell-KEKs-vdisk-DEKs.md>)).
 
@@ -133,8 +129,6 @@ Storage protocols fail on rare interleavings, crashes and degraded networks, so 
   Upgrade the VM process and daemon together for their exact-version wire protocol ([upgrade guide](docs/operating.md#upgrading-and-rolling-back-a-host)).
 - **Development:** the standalone daemon requires a bucket and a nonzero fencing token.
   A local directory (`file:///DIR`) can serve as the bucket.
-- **No live followers:** read-only mounts tailing a disk another VM writes were built and removed (2026-11-22, board 8237).
-- **No shared volumes:** attaching a read-only base to a running VM's cell, as an Fxfs volume over a base, was removed (2026-11-27, board 14527): cells, versions and forks serve.
 
 ## Try it
 
@@ -154,7 +148,8 @@ Use the same configuration file and put a container export at `/tmp/alpine.tar` 
 ```sh
 export CLADEFS_CONFIG=/etc/cladefs/cladefs.toml
 base=$(bazel run //crates/cladefs:cladefsctl -- import --fs xfs 1073741824 /tmp/alpine.tar)
-fork=$(bazel run //crates/cladefs:cladefsctl -- fork "$base")
+version=$(bazel run //crates/cladefs:cladefsctl -- version "$base")
+fork=$(bazel run //crates/cladefs:cladefsctl -- fork "$base" "$version")
 bazel run //crates/cladefs:cladefsctl -- stat "$fork"
 ```
 
@@ -174,6 +169,10 @@ See [testing](docs/testing.md) to run guest cases and [operating](docs/operating
 | `guest/` | The guest kernel's `virtio_extent` driver, kernel patches, and the KVM guest tests. |
 | `vendor/firecracker` | cladefs's Firecracker, a submodule. |
 | `go/` | Go clients of the daemon's APIs. |
+| `gpl/` | The unkernel helpers, which serve a cell's files on the host with Linux's own filesystem code ([gpl/README.md](gpl/README.md)). |
+| `macos/CladeFS` | The FSKit app that mounts cells on a Mac. |
+| `formats/` | The golden corpora every build must still read. |
+| `profiles/` | Benchmark and profiling records ([profiles/SCHEMA.md](profiles/SCHEMA.md)). |
 | `crates/spec_models` | Stateright models of the protocols whose bugs are rare interleavings. |
 | `docs/design/`, `docs/decisions/` | Design docs and decisions. Tasks, what remains to do included, are on the team board. |
 | `dead-ends/` | Approaches tried and given up on, each with why. |
@@ -186,13 +185,14 @@ See [testing](docs/testing.md) to run guest cases and [operating](docs/operating
 - [docs/operating.md](docs/operating.md): operator and integrator manual — host setup, memory and disk governance, buckets, encryption and shredding, VM manager integration, storage interfaces, observability, and upgrades.
 - [docs/code.md](docs/code.md) traces a disk flush through the driver, VMM and host crates.
 - [docs/testing.md](docs/testing.md) covers the suites and measurement tools.
+- [docs/tracing.md](docs/tracing.md): OpenTelemetry spans, z-pages and CPU profiles.
 - [docs/memory-ordering.md](docs/memory-ordering.md) describes atomic protocols and `loom` models.
-- [Design records](docs/design/) include the [device protocol](<docs/design/doc-4 - Virtio-extent-store-device-specification.md>), [bucket protocol](<docs/design/doc-7 - Object-storage-how-the-host-keeps-branches-in-S3-and-GCS.md>) and [frozen formats](<docs/design/doc-28 - Frozen-formats-every-later-build-reads-every-frozen-version.md>).
-  Older sections describe earlier implementations.
+- [Design documents](docs/design/README.md) include the [device protocol](<docs/design/doc-4 - Virtio-extent-store-device-specification.md>), [bucket protocol](<docs/design/doc-7 - Object-storage-how-the-host-keeps-branches-in-S3-and-GCS.md>) and [frozen formats](<docs/design/doc-28 - Frozen-formats-every-later-build-reads-every-frozen-version.md>).
+  The index says how to read the retired ones that code comments still cite.
 - [AGENTS.md](AGENTS.md): how work on cladefs is done.
 
-cladefs was fxdax (Fxfs plus DAX, the first prototype's name) until TASK-437.
-Records of what ran before, such as `docs/measurements` and tasks closed before it, keep the old name.
+cladefs was fxdax (Fxfs plus DAX, the first prototype's name) until 2026-11-15.
+Older records keep the old name.
 
 ## Licenses
 

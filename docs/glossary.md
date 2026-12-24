@@ -139,17 +139,17 @@ _Avoid_: PMM, page pool
 **Arena choice**: Where an opening can cache pages of its own extents.
 It names the tenant's arena, allows only the default tenant and public cells, or bypasses the cache and forbids mappings.
 
-**Slab**: The 1 MiB unit of an arena, a part's size, at an offset of its memory object: a part in the extent cache holds a whole one, or a run of a small slab's pages (doc-26, `cladefs_core::slabs`).
+**Slab**: The 1 MiB unit of an arena, a part's size, at an offset of its memory object: a part in the extent cache holds a whole one, or a run of a small slab's pages (`cladefs_core::slabs`).
 A whole slab freed may be kept as a **spare**, populated still, for the next whole part.
-_Avoid_: chunk (the 2 MiB unit of physmem, which slabs replaced), frame
+_Avoid_: chunk, frame
 
-**Staged** (a slab, to a VM process): Named to the VM process's window by a `STAGE_MAP` since the slab was filled: the VM processes its quarantine waits for (doc-26).
+**Staged** (a slab, to a VM process): Named to the VM process's window by a `STAGE_MAP` since the slab was filled: the VM processes its quarantine waits for.
 
-**Eviction token**: What an evicted part's slot holds while one eviction, which alone holds the slab, takes it from the windows (doc-26, `cache::EvictionToken`).
+**Eviction token**: What an evicted part's slot holds while one eviction, which alone holds the slab, takes it from the windows (`cache::EvictionToken`).
 
 **Relief**: Eviction of cached pages for an arena starved at its cap.
 
-**Quarantine**: Where a freed page waits until no VM process may still map it: since doc-26, a slab, until each VM process it was staged to acknowledged what took it away, or died.
+**Quarantine**: Where a freed slab waits until no VM process may still map it: until each VM process it was staged to acknowledged what took it away, or died.
 
 **Wedged** (a VM process): One the daemon killed that has not exited `KILLED_EXITING` after, as in uninterruptible sleep or a frozen cgroup (board 8535): what the quarantine holds for it comes back only once it exits, if ever, so shrinks and relief count it held, not on its way.
 
@@ -190,28 +190,28 @@ _Avoid_: page cache alone (that is the kernel's)
 **Bucket**: The object storage holding the uploaded state of bucket-backed cells.
 _Avoid_: remote, object store, S3
 
-**Bucket number**: A bucket's 16-bit number, which the high bits of every cell ID it gives carry, so that no two buckets give one ID (doc-23).
-Sequential from the root bucket's, 1; neither 0, the cells tests name, nor 65535.
+**Bucket number**: The 16-bit number the high bits of every cell ID a bucket gives carry (`bucket_cell::identity`): 1 in every formatted bucket.
+Neither 0, the cells tests name, nor 65535 is a bucket's.
 _Avoid_: bucket ID (the identity object's random ID), bucket index
 
-**Root bucket**: The bucket numbered 1, whose registry is the authority and whose conditional writes serialize additions.
-_Avoid_: bucket 0, home bucket (a host's own)
+**Root bucket**: A formatted bucket, by its number, 1 (`identity::ROOT`).
+_Avoid_: bucket 0
 
-**Registry** (of buckets): The record of every bucket, its number and details, in the root of every bucket: the root bucket's, and copies of it.
+**Registry** (of buckets): The object at a bucket's root that records the bucket itself: its number, random ID and details (provider, cloud region, URL, endpoint, KMS, master key's ID), never a key or a credential.
 
-**Cloud region**: A cloud provider's geographic region, which has one bucket, its hosts' home bucket, and its own KMS (doc-23).
-Peers serve parts within one alone.
+**Cloud region**: A cloud provider's geographic region, which a bucket's registry records for it.
+What bounds peering is a **peer site**, not a region.
 _Avoid_: region alone (ambiguous with a virtio shared memory region), zone
 
 **Peer site**: A locality, datacenter, or private network domain (`[peers].site`, e.g. `home-lan`, `vultr-cdg`) within which hosts sharing a bucket peer over mTLS TCP (`GetPart`, live migration; plain TCP with `[peers].insecure_disable_mtls`).
 Hosts in different peer sites sharing a bucket never peer over TCP; they share cells through the bucket alone.
 Empty/unset is the default unscoped site.
 
-**Home bucket**: The bucket a host keeps its own cells in (`[bucket].url`), its cloud region's; and, of a cell, the bucket its ID names.
-A host reaches other buckets through the registry.
-_Avoid_: local bucket, own bucket for the root bucket
+**Home bucket**: The bucket a host keeps its cells in (`[bucket].url`).
+A host has one, and reaches no other.
+_Avoid_: local bucket
 
-**Formatting** (a bucket): Making a bucket never formatted the root bucket, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial `metadata.json`.
+**Formatting** (a bucket): Preparing an empty bucket to hold cells (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial `metadata.json`.
 
 **Storage version**: The one number for every stored format of a build (`formats::gates`, doc-28), raised by one with any change of one.
 A build reads from its oldest to its current, and writes its current and the one before.
@@ -251,36 +251,35 @@ Other hosts can fork it once it has been uploaded.
 Only the writer can make or drop versions.
 _Avoid_: checkpoint (recovery's)
 
-**Version reader** ([board 17046](docs/design/version-readers.md)): An authorized handle to one named version (`VersionReader`, `cladefsd::versions`).
+**Version reader** ([design](design/version-readers.md)): An authorized handle to one named version (`VersionReader`, `cladefsd::versions`).
 Readers on a host share immutable state by bucket, cell, version ID and exact origin.
 Each open holds an expiring **reader pin** (`ReaderPin` + `PinKeeper`) and rechecks the trusted name and permission, even on a cache hit.
 Dropping the name or withdrawing a share stops new grants.
 The pin refreshes in the background within its local monotonic lease (`PIN_LIVE`), lasts through outstanding reads, mapping teardown and handoff to a provisional local fork's hold, deletes on last drop, and is reaped automatically by `cladefs-gc` after `PIN_STALE` (10 min) on crash or outage.
 Cached metadata alone grants no access and keeps no objects alive.
-_Avoid_: reader incarnation (retired: version readers now use expiring reader pins)
+_Avoid_: reader incarnation
 
 **SQLite extension**: `libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, their pages the daemon's cache's mapped into its memory.
-The program grants each cell through a C function (`sqlite_cladefs_grant` for the cell's writer; `sqlite_cladefs_grant_readonly` for a placement-free read-only snapshot of its latest uploaded bucket state without a fencing token or head write, board 16957) and opens it by the name the grant gives (`file:NAME?vfs=cladefs` or `file:NAME?vfs=cladefs&mode=ro`), a capability no SQL can make up (board 16904).
+The program grants each cell through a C function (`sqlite_cladefs_grant` for the cell's writer; `sqlite_cladefs_grant_readonly` for one of its uploaded versions, read-only, with no placement, fencing token or head write) and opens it by the name the grant gives (`file:NAME?vfs=cladefs` or `file:NAME?vfs=cladefs&mode=ro`), a capability no SQL can make up (board 16904).
 _Avoid_: plugin, driver (the program's SQLite binding's), embedded (the daemon in the caller's process, `create_embedded`)
 
-**Reader pin**: A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, board 16957) written by a read-only open of a cell's uploaded bucket state (`ReadOnlyCell`) or a **version reader** (`VersionReader`).
+**Reader pin**: A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, board 16957) written by a read-only open of an uploaded version (`ReadOnlyCell`) or a **version reader** (`VersionReader`).
 Refreshed periodically by the reader daemon (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the snapshot's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
-_Avoid_: lease (a collector lease), mirror pin (a cross-bucket mirror's pin under `refs/<at>/pins/`)
+_Avoid_: lease (a collector lease)
 
 **FUSE disk file**: On Linux, a `Kind::Disk` cell shown as a regular file on the daemon's FUSE mount, `MOUNTPOINT/TENANT/CELL/volume.img` (`[fuse].mountpoint`, `cladefsd::fuse`, board 16153): its disk image, read and written as the cell's head, beside `cell.json`, what the cell is.
 Opening it opens the cell in the daemon's process as its writer; its last file let go of closes it.
 A consumer can loop-mount the file.
-The old Fxfs file-tree mount is retired.
-_Avoid_: FUSE mount alone, volume (Fxfs's), disk image alone (the cell's contents, whatever serves them)
+_Avoid_: FUSE mount alone, volume, disk image alone (the cell's contents, whatever serves them)
 
 **9P export**: A `Kind::Disk` cell (live writable or read-only, or an immutable version, read-only through its **version reader**) the daemon exposes remotely over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`, board 16073) through a sandboxed `cladefs-unkernel-dax` helper process, an `unkernel` Wasm/Linux VM (`wasm2c`, `unkernel_host::W2cProcessVm`, boards 16258, 17372: seccomp-confined, no inherited environment, killed with it) sharing the daemon's DAX page cache, mounted by remote Linux hosts or Firecracker guests (`mount -t 9p`).
 One that fails (its helper exits, its guest stops answering) is torn down at once (board 17375).
 
-**NFS export**: A `Kind::Disk` cell (live writable or read-only, or an immutable version, read-only through its **version reader**) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed `cladefs-unkernel-dax` helper process, as a 9P export is, running Linux `knfsd` (`cladefs-nfsd`) and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
+**NFS export**: A `Kind::Disk` cell (live writable or read-only, or an immutable version, read-only through its **version reader**) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed `cladefs-unkernel-dax` helper process, as a 9P export is, running Linux `knfsd` and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
 
 **Fused guest**: An `unkernel` helper's guest built the rekernel way: the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`) and the guest program it runs (`cladefs-guest`, whose subcommands `lisafsd`, `9pd` and `nfsd` are the servers), compiled to wasm64 against unkernel's musl and linked into one module, which `wasm2c` compiles ahead of time with ThinLTO and PGO.
-A guest program's system call is a call into the kernel, and no Arm code runs (board 18844; AGENTS.md bans the `kwemu` guests it replaces).
-_Avoid_: unikernel alone (unkernel's word, which also names its Node runner), kwemu guest (what it replaces)
+A guest program's system call is a call into the kernel, and no Arm code runs (AGENTS.md bans `kwemu` guests).
+_Avoid_: unikernel alone (unkernel's word, which also names its Node runner), kwemu guest
 
 **Shared version**: A version other tenants' cells may fork.
 _Avoid_: public (public is a base's)
@@ -293,10 +292,10 @@ _Avoid_: clone (git's alone), restore (a VM snapshot's alone)
 Dropping a version that has children keeps its data until they go.
 
 **Ephemeral cell**: A host-local cell kept on one host's disk alone, never uploaded until promoted, with no versions of its own: either forked from a parent version in a bucket (with `<child>head` recording `ephemeral_owner` and one `<parent>refs/<at>/<child>` reference) or standalone (parentless, e.g. a host-local ephemeral memory cell with no bucket reference).
-It survives what keeps the host's disk, supports host-local in-place suspend/resume, moves to another host (when forked) by hand-over, and (for disk cells) may be **promoted** into its home bucket (`PromoteEphemeralCell`, board 14975).
+It survives what keeps the host's disk, supports host-local in-place suspend/resume, moves to another host (when forked) by hand-over, and may be **promoted** into its home bucket (`PromoteEphemeralCell`).
 _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), scratch, overlay, upper
 
-**Promote** (an ephemeral cell): Migrating an ephemeral disk cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`, board 14975): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and clearing `promoting`.
+**Promote** (an ephemeral cell): Migrating an ephemeral disk or memory cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and clearing `promoting`.
 
 **Hand over**: Moving a cell's writing between hosts during live migration.
 An ephemeral cell's source gives the cell up and names the last commit from which the target opens it, committing the handover via `layout::Transfer` CAS on `<child>head`.
@@ -315,7 +314,7 @@ It limits concurrent moves.
 Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends.
 Decommissioning the host is a separate step.
 
-**Decommission** (a host): The VM manager's saying a host is gone for good, which writes its incarnation's tombstone in every bucket so the collector abandons that incarnation's ephemeral cells and refuses new forks from it.
+**Decommission** (a host): The VM manager's saying a host is gone for good, which writes its incarnation's tombstone in the bucket so the collector abandons that incarnation's ephemeral cells and refuses new forks from it.
 _Avoid_: forget (a shredded tenant's or cell's keys), evict
 
 **Origin**: The cell, closed segment number and writer epoch of a version's cut.
@@ -335,42 +334,42 @@ _Avoid_: template, golden image
 
 **Read evidence**: What forks of a version read of it as they opened, each tenant's apart: a **recording** is one fork's, every MiB of the version's extents its guest read in its first 15 s and when it first did, an object beside the version, written again as it grows, every second, so that a fork whose host is gone seconds after it opened leaves what it read (TASK-702.2, board 16943).
 A VM's guest's reads count, and a host-mounted image's device reads (a FUSE disk file's), ephemeral forks' alike: every fork predicts from the forks of its version before it.
-The collector deletes it with the version, and past its tenant's newest 8.
+The collector deletes it with the version, once a week old, and past its tenant's newest 8.
 A persistent disk cell records its own boot beside it, in its image's 64 KiB chunks, as its extents change under them.
-_Avoid_: working set, boot profile (TASK-38's per-host file, which it replaces)
+_Avoid_: working set, boot profile
 
 **Prediction**: What a version's next fork will read, as its tenant's newest recordings say: every unit any of them read, the earliest read first.
 A host fetches it into its part cache as the fork opens, behind the guest's reads, then reads it from there into the extent cache, as the guest's page-ins would (board 6225); but for a host-mounted image (an embedded cell, a FUSE disk file's), whose device reads around the extent cache, its opening says so, and the host fetches it into the part cache alone (board 16958).
 The host counts how well each boot was predicted as it goes, every second (TASK-702.3, board 16958).
 One read of no recordings is not kept: the next fork reads it again (board 5337).
 
-**Head**: A reader's view of a cell (`layout::Head`): its **taking record** joined with its newest **state** — what made the cell, its keys, who writes it, the commit it ends at, its checkpoint, and its versions (doc-33).
+**Head**: A reader's view of a cell (`layout::Head`): its **taking record** joined with its newest **state** — what made the cell, its keys, who writes it, the commit it ends at, its checkpoint, and its versions.
 Taking the record is taking the cell.
-The record carries `wal_peer` (`Option<WalPeer>`), naming the backup peer `(epoch, incarnation, addr)` holding un-uploaded `Fsync::Wal` commits (`docs/design/peer-wal.md`).
+The record carries `wal_peer` (`Option<WalPeer>`), naming the backup peer `(epoch, incarnation, addr)` holding un-uploaded `Fsync::Wal` commits ([Peer WAL](design/peer-wal.md)).
 
-**WAL loss declaration**: An immutable root bucket object at `lost-wal-volumes/<uuid>` authorizing all cells attached to that backup peer incarnation to recover from their uploaded state after double-node loss.
+**WAL loss declaration**: An immutable object at `lost-wal-volumes/<uuid>` in the bucket, authorizing all cells attached to that backup peer incarnation to recover from their uploaded state after double-node loss.
 The operator must confirm the peer is permanently lost first.
 
-**Peer WAL**: Process-scoped `f = 1` primary-backup WAL replication (`local_cell::peer_wal`, `docs/design/peer-wal.md`).
+**Peer WAL**: Process-scoped `f = 1` primary-backup WAL replication (`local_cell::peer_wal`, [design](design/peer-wal.md)).
 A writer replicates each `Fsync::Wal` commit over mTLS peer gRPC (`PeerWalStream`) to one backup peer's process-scoped `O_DIRECT` local NVMe scratch (`<disk>/peer-wal/`, wiped on startup with a fresh RFC 9562 UUIDv7 **peer WAL incarnation**), recording `(epoch, incarnation, addr)` in `<C>head.wal_peer`.
 Controlled backup `SIGTERM` drain uses make-before-break `B1 -> B2` handoff with zero `fsync` pause.
 _Avoid_: Fast WAL (removed object-storage WAL, board 16674), POSIX WAL (retired live ring buffer), WAL volume (retired EBS/PVC WAL), durable volume, local log (a cell directory's per-cell commit log)
 
-**Taking record**: A cell's one mutable head object (`<C>head`, `layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen only on a take (the claim), deletion, or attaching/swapping/detaching `wal_peer`.
+**Taking record**: A cell's one mutable head object (`<C>head`, `layout::Record`): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen only on a take (the claim), deletion, or attaching/swapping/detaching `wal_peer`.
 _Avoid_: head (for the object alone), lease
 
-**State** (of an epoch): What a writer acknowledged, as of one moment: its end, the runs of the epochs closed before it, its checkpoint, versions and versions dropped (`layout::EpochState`, `<C>e/<epoch>/state/<n>`, doc-33); written once, one at a time, by its epoch's writer alone, and counted once a GET of the taking record after it finds that writer's taking.
+**State** (of an epoch): What a writer acknowledged, as of one moment: its end, the runs of the epochs closed before it, its checkpoint, versions and versions dropped (`layout::EpochState`, `<C>e/<epoch>/state/<n>`); written once, one at a time, by its epoch's writer alone, and counted once a GET of the taking record after it finds that writer's taking.
 A reader acts on states only when the record's epoch is the newest state's (**trusted**).
 _Avoid_: snapshot, checkpoint (recovery's)
 
-**Epoch path**: `<C>e/<E>/`, where every cell's per-epoch objects live: its segments, checkpoints, extents stored on their own, and states (doc-33 Keys), so that buckets list only by prefixes ending in `/`, as directory buckets (S3 Express One Zone, GCS Rapid) do.
+**Epoch path**: `<C>e/<E>/`, where every cell's per-epoch objects live: its segments, checkpoints, extents stored on their own, and states, so that buckets list only by prefixes ending in `/`, as directory buckets (S3 Express One Zone, GCS Rapid) do.
 Ephemeral cells store local segments at epoch 0.
 _Avoid_: directory (for an epoch path), folder
 
 **Writer**: The one holder of a cell's taking record, which alone commits to it and makes and drops its versions.
 _Avoid_: owner, leader, primary
 
-**Take**: To become a cell's writer by swapping its taking record to the next epoch (the **claim**, doc-33); the take then freezes where the epoch it goes on from ends, recovers, writes its first state and reads the taking record (the open), acknowledging nothing before.
+**Take**: To become a cell's writer by swapping its taking record to the next epoch (the **claim**); the take then freezes where the epoch it goes on from ends, recovers, writes its first state and reads the taking record (the open), acknowledging nothing before.
 That claim is the writer's **taking**.
 _Avoid_: lease, acquire
 
@@ -392,7 +391,7 @@ _Avoid_: fenced
 
 **Open segment**: The segment an open cell is writing, raw, with its log of commits.
 
-**Write-ahead log**: In the cell directory, the closed segments awaiting bucket acknowledgement (with pre-upload coalescing and `storage >= 9` local hole-punching).
+**Write-ahead log**: In the cell directory, the closed segments awaiting bucket acknowledgement.
 _Avoid_: log (the log is an open segment's)
 
 **Own extent**: An extent large enough to be an object of its own rather than part of a segment.
@@ -405,22 +404,22 @@ _Avoid_: packing, sealing
 
 **Upload**: Putting a write-ahead log's segment into the bucket.
 
-**Acknowledged**: Of a segment: counted by a GET of the taking record, sent after the segment and every one before it returned, finding the writer's taking still, so the bucket has it and it may leave the cell directory (doc-33).
+**Acknowledged**: Of a segment: counted by a GET of the taking record, sent after the segment and every one before it returned, finding the writer's taking still, so the bucket has it and it may leave the cell directory.
 _Avoid_: acknowledged for a VM process's taking in window changes (say **confirmed**)
 
-**Lag bound**: How far a cell's uploads may fall behind its commits before commits stall.
+**Lag bound**: How far a cell's uploads may fall behind its commits before commits wait (`local_cell::upload::Options::max_lag`).
+There is none by default: commits wait for uploads only while the disk is under pressure and the tenant past its share of it.
 
 **Checkpoint**: A cell's state as of a segment, so recovery reads from it rather than from the beginning.
 An ephemeral cell's is a **local checkpoint**, in its directory.
-_Avoid_: checkpoint for Fxfs's (say **journal checkpoint**)
 
-**Relocation**: A writer's commit copying live extents of its own cell's sparse segments into its open segment, acknowledged like any other commit: compaction, done by writers alone (doc-27; `local_cell::relocations`).
-_Avoid_: moves (the collector's, which relocations replace), cleaning
+**Relocation**: A writer's commit copying live extents of its own cell's sparse segments into its open segment, acknowledged like any other commit: compaction, done by writers alone (`local_cell::relocations`).
+_Avoid_: moves, cleaning
 
-**Inline cleanup**: A layout-39+ writer deleting its own cell's dead data objects (segments, own extents, checkpoints, and superseded per-epoch states) during its uploader's checkpoint round, and clearing predecessor-epoch leftovers its take's freeze already listed once its first state counts (`bucket_cell::cleanup`, `[bucket].inline_cleanup`, board 18874).
+**Inline cleanup**: A writer deleting its own cell's dead data objects (segments, own extents, checkpoints, and superseded per-epoch states) during its uploader's checkpoint round, and clearing predecessor-epoch leftovers its take's freeze already listed once its first state counts (`bucket_cell::cleanup`, `[bucket].inline_cleanup`).
 Uses the collector's shared `CellData` decision against a counted state and a post-count delimiter listing of `<C>refs/`; never runs on a commit's reply path and never touches keepers, taking records, evidence, or other cells.
 
-**Collector**: The asynchronous backstop that deletes from the bucket across all cells, and the only thing that removes dead cells, retires references, reaps stale reader pins, trims read evidence, or cleans objects dead before a cell's current take; it copies nothing and holds no key (doc-27, board 18874).
+**Collector**: The asynchronous backstop that deletes from the bucket across all cells, and the only thing that removes dead cells, retires references, reaps stale reader pins, trims read evidence, or cleans objects dead before a cell's current take; it copies nothing and holds no key.
 **gc** is its short name, in its binary (`cladefs-gc`), keys and metrics.
 _Avoid_: cleaner
 
@@ -492,7 +491,7 @@ _Avoid_: host alone
 
 **Job**: One hotbed command on the test host: **work** (builds, tests) or a **measurement** (`hotbed run --bench`, alone on its cores).
 
-**Run**: One job on the test host, in a worktree of its own, numbered like `r1040`.
+**Run**: One job on the test host, in a workspace of its own.
 _Avoid_: run for a case's repeats or a GitHub run, unqualified
 
 **Case**: One guest test, which boots VMs and checks what they did.
@@ -503,10 +502,6 @@ _Avoid_: test alone
 **LangSmith's pin**: The commit LangSmith runs.
 _Avoid_: pin for a toolchain, Firecracker release or tool version (say **pinned version**)
 
-**Candidate**: A commit offered to become the next pin.
-
-**Qualification**: A candidate measured against the pin on the test host, with each daemon held to its budgets.
-
 **A/B**: Two commits measured in interleaved rounds, each a **side**.
 
 **Round**: Each side of an A/B once, interleaved.
@@ -516,12 +511,6 @@ _Avoid_: round
 
 **Control**: A case with no cladefs in it, whose movement shows the test host drifted.
 
-**Contaminated**: Of a round: others wrote to its disk past the bound as it ran, so its timings are left out.
-
-**No result**: A metric, or a night, with no round kept on a side.
-
-**Count**: A metric a load beside a round cannot move, compared exactly.
-
 **Budget**: What a daemon's design bounds a cost to (memory, disk written, CPU per MiB), which a case fails past.
 
 **Soak**: A long case under faults, such as the bucket soak's slow, full and failing bucket.
@@ -529,10 +518,10 @@ _Avoid_: round
 **Fault window**: A bounded stretch in which a test fails a host's system calls (descriptors out, a disk full, failing or stalled) or its bucket's link (black-holed, reset, answering 5xx or 429, stalled), then lets them answer, and checks that every path works again with no restart (`fault_injection`, `bucket_cell::fault_proxy`, board 15000).
 _Avoid_: window alone, which is a **DAX window**
 
-**Nightly**: In historical measurements, the test host's A/B of main against the night before.
-The current **nightly suite** selects guest cases tagged `nightly` in [the registry](guest/tests/test_cases/src/lib.rs).
+**Nightly suite**: The guest cases tagged `nightly` in [the registry](../guest/tests/test_cases/src/lib.rs).
+_Avoid_: nightly alone
 
-**Perf nightly**: The bench host's measurement of main's DAX paths each night, on CI's nightly build, compared with the night before's, a metric worse past its **gate** filed as a task ([profiles/NIGHTLY.md](profiles/NIGHTLY.md), `scripts/perf_nightly.py`, hotbed schedule `perf-nightly`).
+**Perf nightly**: The bench host's measurement of main's DAX paths each night, on CI's nightly build, compared with the night before's, a metric worse past its **gate** filed as a task ([profiles/NIGHTLY.md](../profiles/NIGHTLY.md), `scripts/perf_nightly.py`, hotbed schedule `perf-nightly`).
 Its records are **nights** in R2, not the repository.
 _Avoid_: nightly alone
 
@@ -542,7 +531,7 @@ _Avoid_: nightly alone
 _Avoid_: round, which is an A/B's
 
 **Cells per host** (a cell a host holds): The number of concurrent VMs on forks of a base that a single host can sustain within its resource and latency budgets.
-For current density cases, see [measurements](docs/testing.md#measurements).
+The guest cases that measure density are listed in [measurements](testing.md#measurements).
 
 **Hunt**: The nightly CI workflow hunting bugs with seeds and faults the push CI doesn't reach.
 
@@ -562,16 +551,17 @@ A **hand mutant** is a patch paired with named tests that must fail when it is a
 
 Words that meant several things.
 Say the qualified form.
-These choices bind code identifiers too (types, protos, env vars, binaries), not prose alone; the names below that the code does not have yet are said so.
+These choices bind code identifiers too (types, protos, env vars, binaries), not prose alone.
 
 - **seal**: extents' alone; encryption is **encrypted**, in code too.
 - **remote**: retired, in code too; say **bucket** or **daemon client** (`[bucket].url`).
 - **store**: retired for a cell on a host, in code too (2026-11-21, board 5622): its directory is the **cell directory** (`cell_dir`), the cell opened from it an **open cell** (`OpenCell`), and else just the **cell**.
-  Left to the **extent store**, the component (`local_cell`, the daemon's storage), and to **object stores** in historical Fxfs records.
-  A CPU's is a **write** (a **store instruction** where a syscall's write could be meant); the object-storage backend's calls are `object_*`, its `ObjectStore` implementations `...Backend`.
-  The cell directory's files (`store`, `store.deleted`), metric names, proto fields and CLI flags keep the word until their own rename.
-- **volume**: qualify a **WAL volume** or a historical **Fxfs volume**.
-  A cell's array of blocks on an extent device, with no filesystem, is its **block device** (`block_device::BlockDevice`).
+  Left to the **extent store**, the component (`local_cell`, the daemon's storage).
+  A CPU's is a **write** (a **store instruction** where a syscall's write could be meant).
+  The cell directory's files (`store`, `store.deleted`), some metric names and proto fields keep the word.
+- **volume**: retired.
+  A cell's array of blocks, with no filesystem, is its **block device** (`block_device::BlockDevice`).
+  `lost-wal-volumes/` and a disk root's `volume.sb` keep the word.
 - **snapshot**: say **VM snapshot** for a saved VM.
   A cell's named state is a **version**; the daemon's counters are **stats** (no `GetSnapshot`).
 - **version**: a cell's past state alone; a format's is its **format**, a tool's a **pinned version**.
@@ -591,18 +581,16 @@ These choices bind code identifiers too (types, protos, env vars, binaries), not
 - **base**: a cell VMs fork.
   The WAL's is its **start**.
   **Generation** is keys' alone.
-- **super-block**: historical Fxfs record.
-  **Superblock** is the kernel's.
-- **Fxfs** / **cladefs** in the guest: Fxfs is Fuchsia's filesystem, used by the retired guest port.
-  The current guest driver is `virtio_extent`.
+- **Fxfs** / **cladefs** in the guest: Fxfs is Fuchsia's filesystem, from which cladefs's first guest was ported, since retired.
+  The guest driver is `virtio_extent`.
   Name the filesystem mounted on `/dev/vextN` (XFS or ext4).
 - **mutation**: in testing, say **mutant** or **spec mutation**.
 - **stage**: the second stage alone.
   A segment's life is its **phase**; a commit's durability, its **level**.
-- **pin**: LangSmith's commit is **LangSmith's pin**, never the candidate; a toolchain's or tool's is a **pinned version** (`pinned_version`).
+- **pin**: LangSmith's commit is **LangSmith's pin**; a toolchain's or tool's is a **pinned version**; what keeps a version's data from the collector while it is read is a **reader pin**.
 - **round**, **run**, **job**, **repeat**: as defined above, not interchangeably, in code too (`CLADEFS_E2E_REPEATS`, `repeat-K.json`).
 - **room**: a segment's free space alone.
   A tenant's is its **in-flight** budget (`SetTenantInFlight`); a peer stream's, its **credit**.
 - **type names**: two types of one name are one concept; unrelated ones get names of their own (`RingView`, `TableFooter`, `TABLE_BLOCK`).
-- **nightly**: the test host's A/B (**the nightly**); GitHub's is the **nightly suite**; Rust's, **Rust nightly**.
+- **nightly**: the bench host's is the **perf nightly**, the guest cases' the **nightly suite**, Rust's **Rust nightly**.
   Prose only: names stay.

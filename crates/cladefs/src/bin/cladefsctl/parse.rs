@@ -168,9 +168,10 @@ fn parse_set_disk(id: &str, args: &[&str]) -> anyhow::Result<Command> {
 
 fn usage() -> anyhow::Error {
     anyhow::anyhow!(
-        "usage (daemon via --config PATH / CLADEFSD_GRPC): \
-     cladefsctl create [--tenant TENANT] [--kind disk|sqlite|memory] CAPACITY | \
-     cladefsctl take [--kind disk|sqlite|memory] CAPACITY TENANT/CELL [TOKEN] | \
+        "usage (daemon via --socket PATH / --config PATH): \
+     cladefsctl create [--tenant TENANT] [--kind disk|sqlite|memory] [--fsync ordered|wal] CAPACITY | \
+     cladefsctl take [--kind disk|sqlite|memory] [--fsync ordered|wal] [--force-drop-wal] \
+     CAPACITY TENANT/CELL [TOKEN] | \
      cladefsctl place TENANT/CELL TOKEN | \
      cladefsctl sync TENANT/CELL | \
      cladefsctl import [--fs xfs|ext4|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
@@ -218,8 +219,8 @@ fn usage() -> anyhow::Error {
      cladefsctl buckets URL | cladefsctl formats URL | \
      cladefsctl ratchet URL [--storage N] | \
      cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl --version; \
-     without CLADEFSD_GRPC, bucket administration alone; \
-     global flags: [--config PATH] [--timeout SECONDS]"
+     without a daemon, bucket administration and mounts alone; \
+     global flags: [--config PATH] [--socket PATH] [--timeout SECONDS]"
     )
 }
 

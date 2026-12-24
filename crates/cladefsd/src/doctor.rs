@@ -241,7 +241,7 @@ fn examine_vm_linux(target: &str) -> Report {
         Ok(_) => Ok(format!("{} writable by current user", reclaim_path.display())),
         Err(err) => Err(format!(
             "cannot open {} for write: {err} (run cladefsd with CAP_DAC_OVERRIDE or delegate \
-             VM cgroups to cladefsd's user and set CLADEFSD_VM_CGROUP_DELEGATED=1)",
+             VM cgroups to cladefsd's user and set [memory].vm_cgroup_delegated)",
             reclaim_path.display()
         )),
     };

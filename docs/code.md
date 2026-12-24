@@ -38,7 +38,7 @@ For a runnable example see [the guest cases](../guest/tests/test_cases/src/lib.r
 ## VMMs and guest kernel
 
 - **Linux/KVM.**
-  [The Firecracker submodule](../vendor/firecracker) tracks `cladefs-v1.18.0-r9` of [semistrict/firecracker](https://github.com/semistrict/firecracker).
+  [The Firecracker submodule](../vendor/firecracker) tracks `cladefs-v1.18.0-r9-post-copy` of [semistrict/firecracker](https://github.com/semistrict/firecracker).
   The `cladefs` feature adds the extent store device.
   Use virtio-PCI, a vsock stream and a same-ID backend-served pmem device (`F_PMEM_WINDOW`).
   See [the harness VM builder](../guest/tests/test_cases/src/vm.rs) for the pairing.
@@ -75,11 +75,9 @@ It exposes a live disk cell as `volume.img` with a `cell.json` sidecar.
 
 ## Source history
 
-The original guest port of Fuchsia's Fxfs, its POSIX layer and its host FUSE file-tree mount were retired.
-No verbatim Fuchsia crates or build stand-ins remain.
-`extent_device`, `formats::fingerprint` and `formats_macros` retain Fuchsia attribution for adapted code.
-`extent_keys::xts` implements AES-256-XTS.
-Earlier design records retain the terminology and paths of the implementations they describe.
+cladefs began as a port of Fuchsia's Fxfs to the guest, since retired.
+`extent_device`, `formats::fingerprint` and `formats_macros` hold code adapted from it, and keep Fuchsia's attribution.
+Comments cite design documents of that time and since: [the index](design/README.md) says where each is.
 
 ## Formatting
 

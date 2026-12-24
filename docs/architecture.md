@@ -18,7 +18,7 @@ VM process      Firecracker on Linux/KVM     libmachine on macOS/HVF
                        │
 cladefsd        disk image (BlockDevice), open cell, shared extent cache
                        │
-host disk       cell directory, POSIX WAL, part cache
+host disk       cell directories, part cache, Peer WAL replicas
                        │ asynchronous upload for bucket-backed cells
 home bucket     segments, cell state, versions and writer fencing
 ```
@@ -91,7 +91,7 @@ They do not request upload, even when issued during guest `sync` or unmount.
 - **Ordered** is the default.
   On Linux the daemon can reply once it has copied the dirty bytes into its ordered queue, before the block device flushes.
   A daemon or host crash can lose acknowledged writes.
-  Background work can group commits into the POSIX WAL for same-host recovery without recording WAL ownership in the bucket.
+  Background work then makes them durable in the cell's directory, for recovery on the same host, and uploads them.
 - **Wal** replicates commits to a remote backup peer (`Peer WAL`) and records that peer in the bucket's taking record while uploads lag.
   A replacement host fences and reads the tail from the backup peer before clearing it.
   Upload proceeds in the background.
@@ -101,7 +101,7 @@ They do not request upload, even when issued during guest `sync` or unmount.
 To move a version to another host, make the version and wait for `SyncCell` on its source cell.
 This covers cell commits as of the call.
 It cannot flush a guest's outstanding writes.
-See [durability and WAL recovery](operating.md#posix-wal).
+See [durability and WAL recovery](operating.md#durability-and-peer-wal).
 
 ## The extent daemon
 
@@ -134,7 +134,6 @@ See [why a host upgrade requires a drain](operating.md#why-a-drain).
 - **Host access.**
   Linux can expose the live image through a [FUSE disk file](operating.md#host-and-remote-storage-interfaces) at `MOUNTPOINT/TENANT/CELL/volume.img` beside `cell.json`.
   Its open takes the cell's writer slot, excluding a VM writer.
-  The former Fxfs file-tree mount is retired.
 
 ## Ephemeral cells
 

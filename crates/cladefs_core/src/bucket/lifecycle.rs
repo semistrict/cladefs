@@ -670,7 +670,7 @@ async fn lifecycle(extents: u64, latency: Duration) {
 /// TASK-443.5, TASK-443.14: what a restore, a write, a close, a reopen, a snapshot and a deletion
 /// ask of the bucket, by phase (the module's docs), on bases of `CLADEFS_LIFECYCLE_EXTENTS` extents
 /// each (`1024,32768`), each request `CLADEFS_LIFECYCLE_LATENCY_MS` late (30). Lines `PHASE`, each
-/// followed by its requests, `TOTAL` and `DECODED`; recorded in docs/measurements.
+/// followed by its requests, `TOTAL` and `DECODED`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a benchmark (TASK-443.5): --run-ignored only, alone"]
 async fn bucket_lifecycle_by_phase() {

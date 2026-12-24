@@ -641,11 +641,10 @@ impl Odds {
 /// cladefs: an object store whose requests are ordered and failed as a seed says, before `objects`
 /// ([`Odds`]): the simulation's bucket, which the simulated hosts share (TASK-685.5, doc-24). Its
 /// requests wait in one queue until its scheduler ([`Seeded::schedule`]) lets one go, the one the
-/// seed picks of all waiting, as local_cell::sim's `SimBucket` completes its requests (board
-/// 14493): a request may wait out any number of others, a writer's taken over landing after its
-/// successor's whole take, which a delay of its own, up to 50 ms, as each had before, never let it.
-/// Its draws are its own generator's, seeded, and its waits the clock's, so that under madsim a
-/// seed's run is a function of the seed.
+/// seed picks of all waiting, (board 14493): a request may wait out any number of others, a
+/// writer's taken over landing after its successor's whole take, which a delay of its own, up to 50
+/// ms, as each had before, never let it. Its draws are its own generator's, seeded, and its waits
+/// the clock's, so that under madsim a seed's run is a function of the seed.
 #[derive(Debug)]
 pub struct Seeded {
     objects: Arc<dyn ObjectStore>,

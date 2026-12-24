@@ -18,13 +18,12 @@
 # directory, where the trees, guest kernels and artifacts go (default
 # /var/lib/fxdax-test), CLADEFS_TEST_HOST_KERNELS a cache of guest kernels that
 # outlasts it (host_kernel), and CLADEFS_TEST_HOST_IN_PLACE=1 has each tree build where
-# it is (host_tree): scripts/lib/host.sh's runs set all four.
+# it is (host_tree).
 #
-# A measurement's run is two jobs of the same work directory (scripts/lib/host.sh's
-# host_job), each a run of the host script, which CLADEFS_TEST_HOST_PHASE tells apart,
-# host_phase here: `build`, as work, its builds alone, into the work directory; then
-# `measure`, alone, under hotbed run --bench, against what the build made there, building
-# nothing (host_artifacts, host_prebuilt), which scripts/lib/measurement.sh's guard
+# A measurement's run is two jobs of the same work directory, each a run of the host script, which
+# CLADEFS_TEST_HOST_PHASE tells apart, host_phase here: `build`, as work, its builds alone, into the
+# work directory; then `measure`, alone, under hotbed run --bench, against what the build made
+# there, building nothing (host_artifacts, host_prebuilt), which scripts/lib/measurement.sh's guard
 # refuses there (host_cargo, host_kernel). Unset, `all`: one job does both.
 
 work=${CLADEFS_TEST_HOST_WORK:-/var/lib/fxdax-test}
@@ -180,10 +179,9 @@ host_need() {
 # deletes what the source lacks, as the scripts' own before (rsync -a --delete),
 # deletes it.
 #
-# With CLADEFS_TEST_HOST_IN_PLACE=1, the source is a tree of the run's own, a worktree
-# whose target directories are its own and go with it (scripts/lib/host.sh's
-# runs): it builds in place, keeping its .git, which the scripts' tests read
-# (git ls-files), and repo stays.
+# With CLADEFS_TEST_HOST_IN_PLACE=1, the source is a tree of the run's own, a worktree whose target
+# directories are its own and go with it: it builds in place, keeping its .git, which the scripts'
+# tests read (git ls-files), and repo stays.
 host_tree() {
     if [[ ${CLADEFS_TEST_HOST_IN_PLACE:-} == 1 ]]; then return 0; fi
     local tree="$work/$1" compare=--checksum
@@ -202,16 +200,15 @@ host_tree() {
 # $work/guest-kernel-KIND), its log host_kernel_log (default RESULTS/guest-kernel.log), and
 # refuses to inside a measurement (measurement.sh), and versions host_kernel_image at the
 # kernel and host_kernel_work at where it was built.
-# On an x86-64 host alone: the guests' kernel is x86-64's (a driver
-# whose run boots guests refuses another host first, scripts/lib/host.sh's host_need_arch).
+# On an x86-64 host alone: the guests' kernel is x86-64's.
 #
 # With CLADEFS_TEST_HOST_KERNELS naming a cache of kernels, as a hotbed workspace's runs do, whose
-# work directories come and go (scripts/lib/host.sh: the checkout's target/guest-kernels, which
-# scripts/guest-kernel.sh fills too), it takes the kernel of KIND built from the same sources
+# work directories come and go (the checkout's target/guest-kernels, which
+# scripts/guest-kernel.sh fills), it takes the kernel of KIND built from the same sources
 # (host_kernel_key) from there, if one was; else it builds it in the cache's work directory of
 # KIND, which keeps the last kernel's build, so that only what changed since builds, and keeps it,
 # with the last few others. One build of a KIND at a time. A coverage kernel builds in WORK alone,
-# as its counts are read against its build's notes (scripts/guest-coverage.py).
+# as its counts are read against its build's notes.
 host_kernel() {
     local kind=$1 kernel_work=${2:-$work/guest-kernel-$1} key cache built old
     local log=${host_kernel_log:-$results/guest-kernel.log}

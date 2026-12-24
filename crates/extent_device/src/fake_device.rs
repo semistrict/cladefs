@@ -403,10 +403,10 @@ const MOST_TURNS: u32 = 16;
 ///   its `next_sequence`, and half of cells, kept in a bucket, have a floor past that, which
 ///   jumps as another writer takes them over: at a crash, or a remount, of those a lease moved.
 /// - Reads, writes, frees and barriers take turns of the executor to answer, at random, so that
-///   those in flight together finish in any order. As a guest's driver holds them (`Seal` in
-///   guest/rust/cladefs-linux/src/device.rs), a barrier waits for writes in flight and keeps others
-///   out until it answers, and no one is told an extent is open from when it starts: the store
-///   would have those fall on either side of it, a write's requests on both.
+///   those in flight together finish in any order. As a guest's driver holds them, a barrier waits
+///   for writes in flight and keeps others out until it answers, and no one is told an extent is
+///   open from when it starts: the store would have those fall on either side of it, a write's
+///   requests on both.
 struct Awkward {
     rng: Mutex<StdRng>,
     /// Held by the seal in flight.

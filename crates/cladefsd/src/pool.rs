@@ -27,7 +27,7 @@ const IDLE: Duration = Duration::from_secs(10);
 /// The pool. See the module's docs.
 pub(super) struct Pool {
     /// Its threads. cladefs: none under madsim, whose one thread runs its jobs as tasks of the
-    /// simulated host's (doc-24 step 11).
+    /// simulated host's (doc-24).
     #[cfg(not(madsim))]
     threads: Arc<Threads>,
 }
@@ -76,7 +76,7 @@ impl Pool {
     /// may already, when the job waits for one. Returns false if no worker could take it.
     pub(super) fn run(&self, job: Job) -> bool {
         // cladefs: under madsim, a task of the simulated host's: its jobs block on nothing but the
-        // simulated disk, which is memory (doc-24 step 11).
+        // simulated disk, which is memory (doc-24).
         #[cfg(madsim)]
         {
             drop(tokio::spawn(async move { host_fs::blocking_async(job).await }));

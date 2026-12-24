@@ -31,15 +31,12 @@ Runs `bucket_cell::collector::Collector` compiled to `wasm32-unknown-unknown` (`
 ## Build and Test
 
 ```bash
-# 1. Build WASM via hotbed (from repo root or workers/cladefs-gc)
-./scripts/build-wasm.sh
-
-# 2. Typecheck, test against Miniflare R2, and bundle
-pnpm install
-pnpm run typecheck
-pnpm test -- --run
-pnpm run build
+bazel test //:worker_tests               # types, lint and format; tests against Miniflare's R2
+bazel build //workers/cladefs-gc:dist    # the bundle
 ```
+
+`CLADEFS_TEST_PARTS=worker scripts/test.sh` runs both, as CI does.
+To work on the TypeScript with `pnpm` (`package.json`'s scripts), `scripts/build-wasm.sh` first builds the WASM on hotbed and puts it in `src/wasm/`.
 
 ## Release
 

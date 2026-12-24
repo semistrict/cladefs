@@ -321,8 +321,7 @@ pub struct HostDisk {
     /// cladefs: of `cells`, the bytes of their data files' pages held dirty in the cell page cache,
     /// counted as written but not yet written back to the filesystem (board 5995).
     pub dirty: Count,
-    /// Pre-extended bytes allocated by POSIX WAL volumes residing on this disk's filesystem
-    /// (board 16996), refreshed on each disk governor tick.
+    /// Bytes the Peer WAL's scratch segments hold on this disk's filesystem (board 16996).
     pub wal: Count,
     /// What the governor allows the daemon to keep on it, cells and part cache together:
     /// `u64::MAX` while no governor looks at it.
@@ -538,7 +537,7 @@ impl HostDisk {
         }
     }
 
-    /// What the daemon keeps on it: its cells', its part cache's, and its POSIX WAL segments'.
+    /// What the daemon keeps on it: its cells', its part cache's, and its Peer WAL segments'.
     pub fn held(&self) -> u64 {
         self.cells.bytes().saturating_add(self.cache.get()).saturating_add(self.wal.get())
     }

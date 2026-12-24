@@ -1,4 +1,4 @@
-# Mutant (board 18881 / TLA+ passPrefixes): flat-list `<C>refs/<at>/` in active_referenced at a
+# Mutant (board 18881 / spec_models::bucket pass_prefixes): flat-list `<C>refs/<at>/` in active_referenced at a
 # stale reader pin and drop the origin when only stale pins are observed, allowing a migrating or
 # promoting keeper across listing pages to vanish so the pass deletes the live origin's checkpoint.
 # Killer: handoff::stale_pin_relist_preserves_migrating_origin

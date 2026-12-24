@@ -6,7 +6,7 @@
 # version, so that a new rustc or clippy changes nothing until a commit bumps this, fixing in the
 # same commit what its new lints find (scripts/test.sh runs clippy with -D warnings). CI installs
 # it with `rustup toolchain install`, which reads this file; scripts/lib/linux-host-setup.sh's
-# pinned_version reads its channel. guest/rust and vendor/firecracker pin their own.
+# pinned_version reads its channel. vendor/firecracker pins its own.
 [toolchain]
 channel = "1.100.0"
 components = ["clippy", "rustfmt"]

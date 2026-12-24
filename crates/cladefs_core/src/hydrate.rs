@@ -25,7 +25,7 @@
 //!   child-written extents), skips keys already complete in `PartCache` (`Cache::holds_all`),
 //!   orders by proximity to recently missed segments, and streams whole segments into `PartCache`
 //!   only (via `HostFetcher::hydrate_object` in peerless mode, or peer-aware
-//!   `HostFetcher::fetch_ahead_range` when `CLADEFSD_PEERS` is configured).
+//!   `HostFetcher::fetch_ahead_range` when `[peers].peers` names any).
 //!
 //! All hydration writes strictly to disk `PartCache` (`PartCacheOnly`), never `ExtentCache` RAM or
 //! `PartMemory`, reserves in-flight byte headroom against destination `PartCache` shards, interrupts

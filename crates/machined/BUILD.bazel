@@ -15,11 +15,6 @@ filegroup(
     srcs = glob(["Cargo.toml", "build.rs", "src/**/*", "tests/**/*", "README.md"], allow_empty = True),
 )
 
-filegroup(
-    name = "tls_testdata",
-    srcs = glob(["tests/tls/**/*"]),
-)
-
 _COMPAT = select({
     "//tools/bazel:linux_or_macos_arm64_native": [],
     "//conditions:default": ["@platforms//:incompatible"],

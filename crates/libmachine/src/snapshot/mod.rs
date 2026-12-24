@@ -949,9 +949,8 @@ impl Snapshot {
 
     /// The configuration of the machine the snapshot was taken of: its
     /// devices (its balloon, disks, and extent store devices, each on the cell
-    /// it had, which a restore may change), and no network (a machine with
-    /// one is never snapshotted). Host-side settings the snapshot does not
-    /// record, such as the extent daemon and
+    /// it had, which a restore may change), and no network. Host-side settings the snapshot does
+    /// not record, such as the extent daemon and
     /// [`serial_capture_limit`](MachineConfig::serial_capture_limit), are
     /// the defaults; a restore chooses them.
     pub fn config(&self) -> MachineConfig {
@@ -999,7 +998,7 @@ impl Snapshot {
         self.ram.as_ref().ok_or_else(|| {
             Error::Snapshot(format!(
                 "{} was opened without its RAM (Snapshot::open_without_ram): restore it onto RAM \
-                 of its own (Machine::restore_onto)",
+                 of its own (Machine::restore_with)",
                 self.path.display()
             ))
         })

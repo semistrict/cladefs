@@ -40,8 +40,7 @@ from pylib.repo import ROOT
 from pylib.stats import fields
 
 # The variables that say where a run writes, or where its kernel is, not how it runs: not knobs.
-# CLADEFS_GUEST_KERNEL is one only where CLADEFS_GUEST_KERNEL_BUILD says how to build it, as
-# scripts/lib/test-linux-host.sh does.
+# CLADEFS_GUEST_KERNEL is one only where CLADEFS_GUEST_KERNEL_BUILD says how to build it.
 WHERE = {"CLADEFS_E2E_RESULTS", "CLADEFS_BENCH_RESULTS", "CLADEFS_COVERAGE"}
 FAILED = {"fail", "timeout"}
 
@@ -68,10 +67,10 @@ def repeats_of(results, case):
 
 
 def case_logs(results_dir, case):
-    """The logs of `case` in `results_dir`, a test-host.sh results directory: each repeat's, in
+    """The logs of `case` in `results_dir`, a run's results directory: each repeat's, in
     order: its artifacts' (repeat-K/CASE/log.txt), or, of a repeat that passed, whose artifacts
     aren't kept, its whole log (repeat-K.log), which has its console and its guest's output
-    both. What scripts/pgbench-gate.py and scripts/cells-per-host.py read of a case."""
+    both. What scripts/cells-per-host.py reads of a case."""
     root = Path(results_dir) / "e2e" / case
     single = root / case / "log.txt"
     if single.exists():

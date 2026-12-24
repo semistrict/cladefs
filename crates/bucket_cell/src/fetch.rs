@@ -24,8 +24,8 @@
 //! in, as extents' data is (doc-7, Checkpoints).
 //!
 //! An extent is read where the footer of the object at its key says it is, not where the reader's
-//! index does: keys of segments name no writer, so a writer taken over, its create landing late,
-//! can create an object at a key the collector deleted, holding extents of its own. Neither CRCs
+//! index does: a writer taken over, its create landing late, can create an object at a key the
+//! collector deleted, holding other extents than a reader's index says. Neither CRCs
 //! nor keys tell such an object from the one deleted; its footer, which names what it holds, does,
 //! and an object that holds no longer what a reader's index says is read as one gone: lost there,
 //! as its cell's writer may have relocated the extent since (doc-27). The footer and the table are
@@ -917,7 +917,7 @@ impl<B: Bucket> Fetcher<B> {
         self.shared.cache.as_ref()
     }
 
-    /// Whether this fetcher is configured to query cooperative cluster peers (`CLADEFSD_PEERS`,
+    /// Whether this fetcher is configured to query cooperative cluster peers (`[peers].peers`,
     /// board 15562).
     pub fn has_peers(&self) -> bool {
         self.shared.peers.is_some()
@@ -1023,7 +1023,7 @@ impl<B: Bucket> Fetcher<B> {
     ///   still filling disk-missing parts (review 372 #2218).
     /// - Coalesces with active whole-object hydrations, active demand part flights, and
     ///   overlapping range hydrations (review 372 #2226).
-    /// - Parts owned by a remote peer (`CLADEFSD_PEERS`) are fetched from that peer over LAN
+    /// - Parts owned by a remote peer (`[peers].peers`) are fetched from that peer over LAN
     ///   with `Priority::Ahead` / `PartCacheOnly` without bypassing warm peers.
     /// - Contiguous missing parts with no remote peer owner (peerless mode, or parts owned by this
     ///   host) are coalesced into bounded multi-part range GETs (up to [`MAX_COALESCED_BYTES`]

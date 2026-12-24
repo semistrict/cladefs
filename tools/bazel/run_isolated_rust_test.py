@@ -9,8 +9,7 @@ mutate process-wide state (log::set_logger, panic hooks, global fault settings,
 or allocation caps) and advertises Bazel TEST_SHARD_STATUS_FILE support.
 
 When CLADEFS_UNIT_PROFILE=1, also applies .config/nextest.toml's [profile.unit]
-default-filter and slow-timeout per test so Bazel's `unit` part stays in parity
-with `cargo nextest run --profile unit`.
+default-filter and slow-timeout per test, for scripts/test.sh's `unit` part.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed

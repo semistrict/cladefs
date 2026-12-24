@@ -37,7 +37,7 @@ UNKERNEL_W2C_BIN=/path/to/unkernel-fs-hardened ./macos/CladeFS/scripts/build-app
 
 1. Launch `macos/CladeFS/build/CladeFS.app` (or copy it to `/Applications` and launch once).
 2. Enable **Linux File Systems** in **System Settings → General → Login Items & Extensions → File System Extensions**.
-3. Choose **Mount Linux Disk Image…** from the menu bar or mount directly from Terminal.
+3. Choose **Mount Linux Disk Image…** (**Mount Image or Cell…** once a bucket is configured) from the menu bar, on macOS 27 or later, or mount directly from Terminal.
    Local images work without an object store or a running service.
 
    ```bash

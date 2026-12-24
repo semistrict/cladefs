@@ -283,7 +283,7 @@ impl Vm {
             self.settle_active_reclaim()?;
         }
         // Complete commit-VQ fence: pause the fast path, then drain any in-flight `pending_slow`
-        // request, the full avail ring, and pending Fast WAL durability completions in one step
+        // request, the full avail ring, and pending Peer WAL durability completions in one step
         // so no racing fast-path or slow-path commit can remain outstanding during the scan.
         let paused = self.commit_vq.queues.iter().any(|q| q.region_index == index);
         if let Err(err) = self.pause_and_drain_commit_queue(index) {

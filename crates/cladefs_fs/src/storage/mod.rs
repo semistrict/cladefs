@@ -91,7 +91,7 @@ impl Storage {
     }
 
     /// The image at `path` opened on `host` with explicit `keeping` options (e.g. a daemon's
-    /// shared `CLADEFSD_PART_CACHE` and fetch budget, board 11363). Handles ephemeral cells as
+    /// shared part cache and fetch budget, board 11363). Handles ephemeral cells as
     /// [`Opening::open`] does: opened with no uploader, reading inherited extents through `keeping`'s
     /// cache and fetch budgets.
     pub async fn open_on_keeping(

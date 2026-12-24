@@ -232,11 +232,10 @@ impl cells::CellWriter for Connection {
     }
 }
 
-/// The directories `daemon` serves cells in to the default tenant's connections,
-/// `CLADEFSD_ROOTS` (separated by colons), if it names any (TASK-43.4), as [`resolve_roots_on`]
-/// resolved them, once. cladefs: a daemon refuses to start with one it can't resolve (board 8595);
-/// served without one booted, as in a test, it refuses every path then, rather than serve beyond
-/// the roots named.
+/// The directories `daemon` serves cells in to the default tenant's connections, its `[[disks]]`',
+/// if it has any (TASK-43.4), as [`resolve_roots_on`] resolved them, once. cladefs: a daemon
+/// refuses to start with one it can't resolve (board 8595); served without one booted, as in a
+/// test, it refuses every path then, rather than serve beyond the roots named.
 fn roots(daemon: &Daemon) -> Option<Arc<[PathBuf]>> {
     // Unresolved, said as it was resolved: no root, every path refused.
     resolve_roots_on(daemon).unwrap_or_else(|_| Some(Arc::from([])))
@@ -411,7 +410,8 @@ pub(super) struct Connection {
     /// (`crate::request::RequestId::store`, TASK-260).
     named: OnceLock<Arc<str>>,
     /// cladefs: the trace of its guest's reads, from its cell's opening, if the daemon writes
-    /// traces (`CLADEFSD_READ_TRACES`, TASK-702.1): written as it goes ([`finish_connection`]).
+    /// traces (`[telemetry].read_traces_dir`, TASK-702.1): written as it goes
+    /// ([`finish_connection`]).
     reads: OnceLock<crate::reads::Trace>,
     /// What says, as it drops, that the connection has: dropped after its cell, window, open
     /// extents, tenant (`pinned_version`), and hold of its cell's path (TASK-79.34, board 17360).
@@ -601,7 +601,7 @@ impl Connection {
                 let began = std::time::Instant::now();
                 let area = self.transfer.get().ok_or(Errno::EINVAL)?;
                 // cladefs: in its turn, as a fault's, as what it pages in holds memory: a read
-                // served as a future holds no thread to bound it by (TASK-149.34, doc-24 step 5).
+                // served as a future holds no thread to bound it by (TASK-149.34, doc-24).
                 let _turn = self.page_ins.acquire().await.map_err(|_| Errno::EIO)?;
                 open_cell.read(*extent, *offset, &mut [area.slice_mut(*at, *len)?]).await?;
                 self.traced(Kind::Read, began, open_cell, *extent, *offset, *len);

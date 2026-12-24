@@ -13,7 +13,7 @@ publish = false
 # Its notices' atomics and locks on loom's (`sync`), whose model then runs every interleaving of
 # their models' threads under the orderings each access asks for (docs/memory-ordering.md,
 # TASK-444.2). Only for those models, as loom's atomics work only in one:
-# `cargo nextest run -p virtio_extent --features loom --lib loom::`.
+# `bazel test //crates/virtio_extent:virtio_extent_loom_test`.
 loom = ["dep:loom"]
 
 [dependencies]

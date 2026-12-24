@@ -132,7 +132,7 @@ impl BucketRuntime {
 }
 
 /// Computes the worker thread count for the `cladefs bucket` Tokio runtime from host CPU count and
-/// an optional `CLADEFSD_BUCKET_THREADS` override (board 15560).
+/// an optional override (board 15560).
 ///
 /// Keeps `cpus.clamp(2, 8)` sizing on small hosts (<= 8 cores) so idle RSS and
 /// thread budgets stay unchanged, and scales sublinearly (`8 + (cpus - 8) / 2`, capped at 32) on

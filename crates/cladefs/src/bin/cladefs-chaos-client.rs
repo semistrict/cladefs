@@ -6346,8 +6346,7 @@ mod linux_main {
         };
         let uploaded = force_uploaded || rng.chance(65);
         let count = 1 + (rng.next_u64() % 4);
-        // Occasionally write 5..=8 blocks (20..=32 KiB) so Fast WAL hits its
-        // large-extent pre-upload threshold (`CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES=16384`).
+        // Mostly small commits, and at times one of 5..=8 blocks (20..=32 KiB).
         let blocks =
             if rng.chance(25) { 5 + (rng.next_u64() % 4) } else { 1 + (rng.next_u64() % 3) };
         let seed = rng.next_u64().max(1);

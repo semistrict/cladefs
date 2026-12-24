@@ -39,25 +39,25 @@ pub const CLADEFSD_RPCS: &[(&str, RpcCoverage)] = &[
     (
         "StartMemoryPostCopy",
         RpcCoverage::OutOfScope {
-            reason: "Linux paused VM RAM post-copy export (covered by scenarios/post_copy.rs)",
+            reason: "Linux paused VM RAM post-copy export (covered by madsim/post_copy.rs)",
         },
     ),
     (
         "ServePostCopyMemory",
         RpcCoverage::OutOfScope {
-            reason: "Linux paused VM RAM post-copy receiver (covered by scenarios/post_copy.rs)",
+            reason: "Linux paused VM RAM post-copy receiver (covered by madsim/post_copy.rs)",
         },
     ),
     (
         "WaitMemoryPostCopy",
         RpcCoverage::OutOfScope {
-            reason: "Linux paused VM RAM post-copy wait (covered by scenarios/post_copy.rs)",
+            reason: "Linux paused VM RAM post-copy wait (covered by madsim/post_copy.rs)",
         },
     ),
     (
         "EndMemoryPostCopy",
         RpcCoverage::OutOfScope {
-            reason: "Linux paused VM RAM post-copy teardown (covered by scenarios/post_copy.rs)",
+            reason: "Linux paused VM RAM post-copy teardown (covered by madsim/post_copy.rs)",
         },
     ),
     ("AllowCellPreCopy", RpcCoverage::Simulated { op: "HandoverCell" }),
@@ -70,13 +70,13 @@ pub const CLADEFSD_RPCS: &[(&str, RpcCoverage)] = &[
     (
         "FinishVmMigration",
         RpcCoverage::OutOfScope {
-            reason: "host-level VM RAM+cell migration ticket finalizer (covered by scenarios/post_copy.rs)",
+            reason: "host-level VM RAM+cell migration ticket finalizer (covered by madsim/post_copy.rs)",
         },
     ),
     (
         "FinishHostMigration",
         RpcCoverage::OutOfScope {
-            reason: "host-level migration admission close (covered by scenarios/post_copy.rs)",
+            reason: "host-level migration admission close (covered by madsim/post_copy.rs)",
         },
     ),
     ("DeleteCell", RpcCoverage::Simulated { op: "DeleteCell" }),
@@ -186,7 +186,7 @@ pub const PEER_RPCS: &[(&str, RpcCoverage)] = &[
     (
         "ReadGuestRam",
         RpcCoverage::OutOfScope {
-            reason: "Linux paused VM RAM post-copy transfer (covered by scenarios/post_copy.rs)",
+            reason: "Linux paused VM RAM post-copy transfer (covered by madsim/post_copy.rs)",
         },
     ),
     ("GetPart", RpcCoverage::Simulated { op: "GuestReadVerify" }),

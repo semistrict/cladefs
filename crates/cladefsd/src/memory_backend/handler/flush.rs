@@ -379,7 +379,7 @@ pub(super) struct FlushShared<B = CellBlocks> {
     pub(super) wake_pool: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Dedicated per-VQ-worker wakeup pipes (stored as `Weak` and pruned on ring) so `Vm` drain
     /// waiters consuming `bell` or another disk's VQ worker can never steal a wakeup from a
-    /// `CommitVqWorker` waiting for a durable Fast WAL flush.
+    /// `CommitVqWorker` waiting for a durable Peer WAL flush.
     pub(super) vq_bells: Mutex<Vec<std::sync::Weak<Bell>>>,
     /// Daemon-scoped memory tracker and relief handle governing this queue's snapshot and pooled
     /// buffers alongside all other VMs on the same daemon.

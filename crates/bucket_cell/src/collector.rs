@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! The collector (`cladefs-gc`): the only thing that deletes.
+//! The collector (`cladefs-gc`): what deletes what no cell needs, beside a writer's own cleanup of
+//! its cell's objects (`docs/design/writer-inline-cleanup.md`).
 //!
 //! cladefs: it collects a cell at a time (doc-7, Garbage collection; TASK-395): a pass over a cell
 //! takes the cell's collector lease, lists the cell's prefix, and reads and deletes what is there
@@ -48,9 +49,8 @@
 //! and its object; and its pass retires the references of its deleted children under their
 //! parents' cells, computing them from the records' origins, never listing them: the one delete a
 //! pass makes outside its cell. cladefs: its records and object go too, with its head and lease,
-//! if every record of it is a deleted root's or clone's made, of an ID an allocator gave, which
-//! no recorder makes again; and a clone's reference retires unmarked ([`Pass::removal`],
-//! TASK-455).
+//! if every record of it is a deleted root's or clone's made, which no recorder makes again; and a
+//! clone's reference retires unmarked ([`Pass::removal`], TASK-455).
 //!
 //! A fork of a version is its child's record alone (doc-20): its child names what the version
 //! names, and a pass that read the version dropped lists the records after that, and so finds
@@ -163,9 +163,7 @@ impl std::ops::AddAssign for Report {
 /// bytes of them as listed, each bounded or not. A pass takes from it what it is about to delete,
 /// all of it or none, before it deletes any of it ([`Collector::budget`]): the objects of its cell
 /// and their bytes, its dead cell's head if it removes it, and the references it retires, of no
-/// bytes; not its own lease, nor what moves rather than goes: the references a mirror it resumes
-/// copies to another bucket before it retires them, and the copies elsewhere of those it retires
-/// (`mirror::Here::retire`), counted once as the references they are. Once one take is refused, every take after it is, so that what a sweep
+/// bytes; not its own lease. Once one take is refused, every take after it is, so that what a sweep
 /// deletes stays within its bounds whatever its passes find doomed: a bug, a bucket listing short.
 /// A pass refused deletes nothing, as one fenced deletes nothing, and records nothing new: late,
 /// never wrong, the next sweep's pass decides anew.
@@ -673,8 +671,8 @@ impl Collector {
     /// cladefs: takes `cell`'s lease for a pass of `holder`, holding it as the collector's
     /// [`Holding`] says, at the epoch after the last pass's, fencing that pass, if the cell has
     /// anything a pass goes by ([`passable`]): asked only where it has no lease yet, as a pass of
-    /// this format that took one asked it then, and the format of a cell's objects never changes
-    /// (AGENTS.md: no migrations). A lease of another format, [`Error::Format`]. Unless another
+    /// this format that took one asked it then, and a cell's objects are never rewritten to convert
+    /// them (doc-28). A lease of another format, [`Error::Format`]. Unless another
     /// holds it, unexpired ([`crate::Left::Held`]), or one ended since the sweep began
     /// ([`crate::Left::Swept`]): then it leaves the cell to that pass, writing nothing.
     async fn take(
@@ -1294,10 +1292,6 @@ async fn fenced(bucket: &impl Bucket, cell: CellId, epoch: u64) -> Result<bool, 
 }
 
 /// Gives up on `cell`, its head `record`, if it is:
-/// - an unpromoted ephemeral-promotion head (`head.promoting == Some(incarnation)`) whose host
-///   incarnation has a decommissioned tombstone (board 15005, review 236 findings 1217-1219): ended
-///   via [`lifecycle::abandon_promotion`] (which leaves the head untouched if cutover already
-/// Abandons:
 /// - an ephemeral or unpromoted-promotion cell (`head.ephemeral_owner` or `head.promoting` with
 ///   `end == 0`) once `<child>head` alone shows every owning incarnation is decommissioned (for a
 ///   pending `transfer`, BOTH `owner_inc` and `target_inc` must be decommissioned; for `Abort`,
@@ -1411,12 +1405,12 @@ fn terminal(head: &Head) -> bool {
 }
 
 /// cladefs: the origins the references under `cell` name, by a delimiter listing: its origins,
-/// none of their children (doc-7, The layout), paired with any unrecognized direct entry under
-/// `<C>refs/` (e.g. a newer build's layout). What a listing shows is an origin's prefix, not a
-/// reference, and a clone's reference and its version's own share it, `<C>refs/<at>/`, the clone's
-/// written before the version's is retired; so the prefix holds a key all along, and a listing
-/// reaching it at any time shows it (a listing of the references whole would not: the clone's
-/// behind its cursor, the version's ahead, retired).
+/// none of their children (doc-7, A pass over a cell), paired with any unrecognized direct entry
+/// under `<C>refs/` (e.g. a newer build's layout). What a listing shows is an origin's prefix, not
+/// a reference, and a clone's reference and its version's own share it, `<C>refs/<at>/`, the
+/// clone's written before the version's is retired; so the prefix holds a key all along, and a
+/// listing reaching it at any time shows it (a listing of the references whole would not: the
+/// clone's behind its cursor, the version's ahead, retired).
 async fn referenced(
     bucket: &impl Bucket,
     cell: CellId,
@@ -1534,7 +1528,8 @@ async fn confirm_stale_reader_pins(
 }
 
 /// Identifies expired [`Kind::ReaderPin`]s eligible for reaping while keeping `raw_referenced`
-/// intact across the reap pass (board 16957, board 18881, TLA+ `passPrefixes`):
+/// intact across the reap pass (board 16957, board 18881, `spec_models::bucket`'s rule
+/// `pass_prefixes`):
 ///
 /// Only for origins where `objects` (from `first_listing`) saw an expired `ReaderPin`, freshly
 /// lists `<C>refs/<at>/reader-pins/` after `self.read()` so a pin that was refreshed is never
@@ -1743,7 +1738,7 @@ async fn keep_referred(
             };
             // Recovered again, after the keeper prefix was confirmed present: a fork checkpoints
             // the state at its version before writing its reference and record
-            // (`lifecycle::record_fork`), so this finds it, listing anew. What the first found
+            // (`lifecycle::finish_fork`), so this finds it, listing anew. What the first found
             // lost may be another fork at the same segment number, a writer's that a takeover's
             // dropped, the takeover's writer forking the child there since, after the first read
             // the head (TASK-462): references name an origin by its segment number alone.
@@ -2433,8 +2428,8 @@ impl Pass {
     /// Nothing anywhere then inherits from them: a fork of one of them in the cell would have a
     /// record there, and one in another cell a reference there. Without the rule that the cell's
     /// references hold them, as a test shows it needed, once each child is deleted. cladefs: each
-    /// with whether it is marked first: but a clone's made, of an ID an allocator gave
-    /// ([`Record::retires_unmarked`], TASK-455).
+    /// with whether it is marked first: but a clone's made ([`Record::retires_unmarked`],
+    /// TASK-455).
     fn retired(&self) -> Vec<(String, bool)> {
         if rules().references_held && !self.dead() {
             return Vec::new();
@@ -2465,7 +2460,7 @@ impl Pass {
     /// cladefs: what removes the cell whole, if it goes (TASK-455): dead, its listed references
     /// all stale, and every object it listed that `doomed` leaves one of a cell
     /// nothing will need again: its head, [`Head::removable`] (a root's or a clone's made,
-    /// deleted, of an ID an allocator gave), and its lease. A mark under it (of a reference
+    /// deleted), and its lease. A mark under it (of a reference
     /// retired, which a writer may write again), and anything else keep it. A cell of no head loses its lease alone, once
     /// nothing but its lease is left: one whose removal stopped before its end.
     #[deny(clippy::wildcard_enum_match_arm)]

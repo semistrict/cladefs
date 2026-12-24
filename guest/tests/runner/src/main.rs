@@ -1049,7 +1049,7 @@ const MAX_TMPDIR: usize = 40;
 
 /// cladefs: refuses a temporary directory, `dir`, too long for the cases' sockets ([`MAX_TMPDIR`]):
 /// every case then fails, each as its own sockets do, or not at all where it has none, and a run
-/// whose TMPDIR was a host run's results' (scripts/sandboxes.sh's) compared nothing for hours,
+/// whose TMPDIR was a host run's results' compared nothing for hours,
 /// its sandboxes' daemons unable to listen (TASK-330.4).
 fn sockets_fit(dir: &std::path::Path) -> anyhow::Result<()> {
     let length = dir.as_os_str().len();

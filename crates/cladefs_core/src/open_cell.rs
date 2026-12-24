@@ -380,8 +380,8 @@ fn fetch_errno(error: anyhow::Error) -> Errno {
 }
 
 /// cladefs: lets `cell` go, and, if this was its last reference, closes it ([`OpenCell::close`]),
-/// holding no thread as it waits: as every holder of the daemon's open cells lets one go (doc-24,
-/// step 9), so that whichever holds it last, a connection's teardown, a request or a fork, closes it,
+/// holding no thread as it waits: as every holder of the daemon's open cells lets one go (doc-24),
+/// so that whichever holds it last, a connection's teardown, a request or a fork, closes it,
 /// awaited, and none closes it in its drop, which blocks.
 pub async fn release(cell: Arc<OpenCell>) {
     if let Some(cell) = Arc::into_inner(cell) {
@@ -452,7 +452,7 @@ impl Drop for OpenCell {
             return;
         }
         // cladefs: the daemon closes every open cell it has, awaited ([`release`]): under madsim,
-        // an open cell dropped open is one it let go of where it couldn't wait (doc-24, step 9);
+        // an open cell dropped open is one it let go of where it couldn't wait (doc-24);
         // but for its host's dying, killed, which closes nothing, as a process killed doesn't.
         // cladefs: nor one of an incarnation killed since, whose tasks the simulation may drop
         // only as the host started again (`node_local::Incarnation`, board 14567).
@@ -1039,7 +1039,7 @@ impl OpenCell {
 
     /// Reads the bytes at `offset` in `extent` into `buffers`, in order (`READ`). Blocks never
     /// written read as zeros. cladefs: what it reads in, from the bucket or the cache's page-ins,
-    /// awaited, holding no thread (doc-24, step 5).
+    /// awaited, holding no thread (doc-24).
     pub async fn read(
         &self,
         extent: ExtentId,
@@ -1365,7 +1365,7 @@ impl OpenCell {
         }
     }
 
-    /// Makes the commits ordered so far durable on the host-shared POSIX WAL and guarantees
+    /// Makes the commits ordered so far durable on the Peer WAL and guarantees
     /// `<C>head.wal == Some(wal_id)` via CAS before returning (board 16717, board 17272), then
     /// respects local cell-disk pressure via [`Self::within_lag`] (ignoring upload lag bounds
     /// while the local disk has room).
@@ -1493,7 +1493,7 @@ impl OpenCell {
     }
 
     /// Writes `slices` at offset 0 of `extent` and immediately commits `root` (and optional
-    /// `capacity`) at `Commit::Ordered` durability (POSIX WAL when `waits_for_wal()`).
+    /// `capacity`) at `Commit::Ordered` durability (Peer WAL when `waits_for_wal()`).
     ///
     /// Holding `LocalCell`'s commit lock and write gate across both steps guarantees `slices` are
     /// the exact plaintext of `extent`, allowing the WAL encoder to copy them directly without
@@ -1713,7 +1713,7 @@ impl OpenCell {
 
     /// cladefs: returns once the open cell's commits are within the lag its uploader allows
     /// (doc-12) for non-WAL cells: a lost host costs what is past the bucket, no more, and the
-    /// host's disk holds no more (doc-14). For `Fsync::Wal` cells backed by a durable POSIX WAL
+    /// host's disk holds no more (doc-14). For `Fsync::Wal` cells backed by the Peer WAL
     /// (board 17272), `Uploader::lag` bypasses `max_lag` / `max_lag_bytes` while still enforcing
     /// cell-disk pressure and immediately surfacing any terminal uploader failure (TASK-550,
     /// TASK-582).

@@ -49,4 +49,4 @@ When adding, removing, or reordering a patch:
 1. Update the `commit` list in `scripts/build-guest-kernel.sh`.
 2. Update the patch loop in `tools/bazel/guest_kernel.bzl`.
 3. Update the **Series** table above (including the upstream commit and drop condition for `upstream` backports).
-4. Run `python3 -m unittest discover -s scripts/tests -p test_build_guest_kernel.py` to verify all lists match.
+4. Run `bazel test //scripts/tests:test_build_guest_kernel` to verify all lists match.

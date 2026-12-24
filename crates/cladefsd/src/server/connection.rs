@@ -600,7 +600,7 @@ pub(super) fn receive(
                     };
                     connection.daemon().spawn(receive(connection.clone(), receiver, gone));
                     // The task does nothing more: its receiving goes on in another. Inline under
-                    // madsim, which has one thread (`host_fs::blocking_async`, doc-24 step 11).
+                    // madsim, which has one thread (`host_fs::blocking_async`, doc-24).
                     host_fs::blocking_async(move || connection.serve_in_turn(work)).await;
                     return;
                 }
@@ -640,7 +640,7 @@ impl Connection {
 /// what it committed is durable, if it writes it.
 pub(super) async fn finish_connection(connection: Arc<Connection>) {
     if let (Some(_), Some(open_cell)) = (connection.hold(), connection.cell()) {
-        // cladefs: its disk work off the runtime's threads (doc-24, step 9).
+        // cladefs: its disk work off the runtime's threads (doc-24).
         if let Err(err) = local_cell::upload::blocking(|| open_cell.flush()).await {
             log::error!("cladefsd: making a cell's last commits durable: {err:?}");
         }
@@ -1041,7 +1041,7 @@ impl Drop for Connection {
     /// closed by then. Then what says it is gone. cladefs: in a task of its own, its cell let go
     /// awaited, closed if this was its last (`open_cell::release`): whatever drops the connection
     /// last, a request, its receiving or the control API, closes no cell in its drop, which blocks
-    /// (doc-24, step 9). Should the daemon's work through it, a fork's or a sync's, have the cell
+    /// (doc-24). Should the daemon's work through it, a fork's or a sync's, have the cell
     /// still, the cell is closing (`cell_table::Open::Closing`), which the next writer waits for,
     /// told as it closes (`cells::Closed`, board 8237).
     ///

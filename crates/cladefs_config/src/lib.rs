@@ -225,7 +225,8 @@ pub struct BucketConfig {
     /// Home bucket URL (`s3://...`, `gs://...`, `az://...`, `file:///...`, `memory:///...`).
     #[serde(default)]
     pub url: Option<String>,
-    /// Maximum bytes of in-flight upload buffers across all open cells (default 512 MiB).
+    /// Maximum bytes of in-flight upload buffers across all open cells (by default a 32nd of the
+    /// host's memory, 512 MiB to 4 GiB).
     #[serde(default)]
     pub upload_memory: Option<ByteSize>,
     /// Optional default upload interval in seconds for durable commits.
@@ -294,7 +295,8 @@ pub enum RatchetPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KmsConfig {
-    /// External KMS URL (`aws-kms://...`, `gcp-kms://...`, `openbao://...`, `local:///...`).
+    /// External KMS URL (`aws-kms://...`, `gcp-kms://...`, `azure-kv://...`, `openbao://...`,
+    /// `local:///...`).
     #[serde(default)]
     pub url: Option<String>,
     /// File holding bucket KMS master key(s) (mode 0400).

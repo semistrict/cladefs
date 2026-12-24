@@ -12,7 +12,7 @@
   words.
 - guest/linux, built into the guest's Linux kernel, is GPL-2.0 OR BSD-3-Clause, and its patches to
   the kernel GPL-2.0, as the kernel is: an SPDX line, then cladefs's copyright.
-- The parts of Rust's std imported into the guest's std (scripts/import-guest-std.py) keep Rust's
+- The parts of Rust's std imported into the guest's std keep Rust's
   copyright and its MIT OR Apache-2.0 license.
 - libkrun's test framework, which the guest tests' harness (guest/tests) came from, keeps
   libkrun's copyright and its Apache-2.0 license (guest/tests/LICENSE.libkrun), with cladefs's
@@ -173,7 +173,7 @@ def problems(path, text):
     if kind == "rust":
         spdx = SPDX.search(head)
         if not spdx or spdx.group(1) != "MIT OR Apache-2.0" or not RUST.search(head):
-            found.append("not Rust's copyright and license (scripts/import-guest-std.py)")
+            found.append("not Rust's copyright and license")
         return found
     if kind == "libkrun":
         spdx = SPDX.search(head)

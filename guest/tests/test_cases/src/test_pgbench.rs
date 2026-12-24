@@ -590,7 +590,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
         /// a copy of it, made as it boots, as bench-fork-ext4-dax-pmem's forks are: each image on
         /// the device `on` makes of it.
         fn run_images(test_setup: &TestSetup, root: &Path, on: Image) -> anyhow::Result<()> {
-            // Under `extents`, which what keeps a run's results leaves out (test-linux-host.sh).
+            // Under `extents`, which what keeps a run's results leaves out.
             let images = test_setup.tmp_dir.join("extents");
             std::fs::create_dir_all(&images)?;
             let base = images.join("base.img");
@@ -877,8 +877,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                 }
             }
             // Record pgbench TPS into `bench-<case>.json` when `CLADEFS_BENCH_RESULTS` is set so
-            // `scripts/bench.sh`, `scripts/bench-report.py`, and `scripts/qualify.sh` can report
-            // and compare XFS/ext4 pgbench runs (review 292 #1694, review 301 #1764/#1765,
+            // `scripts/perf_nightly.py` can report and compare XFS/ext4 pgbench runs (review 292 #1694, review 301 #1764/#1765,
             // review 305 #1775).
             if std::env::var_os("CLADEFS_BENCH_RESULTS").is_some() {
                 let mut measured = crate::common::Measured::new(&test_setup.test_case);

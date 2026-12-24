@@ -49,7 +49,7 @@ int sqlite_cladefs_grant(const char *socket, const char *cell, char *name, size_
  * - Requires no CreateCell / PlaceCell and no fencing token, writes nothing to the cell's head,
  *   and does not fence or signal an active writer on this host or another.
  * - Opens the exact immutable version through the daemon's shared `VersionReader` (protected while
- *   open by a non-expiring host reference; survives `DropVersions`, overwrites, and GC until the
+ *   open by a reader pin the daemon renews; survives `DropVersions`, overwrites, and GC until the
  *   last reader closes).
  * - Open with `file:NAME?vfs=cladefs&mode=ro`. Writes fail with SQLITE_READONLY even if `mode=ro`
  *   is omitted.

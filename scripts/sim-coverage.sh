@@ -19,8 +19,8 @@
 #                                          its own as scripts/test.sh runs them (Linux, as its
 #                                          daemon is)
 #
-# Needs a nightly toolchain with llvm-tools, guest/rust's dated one unless CLADEFS_COVERAGE_TOOLCHAIN
-# names another (`rustup toolchain install nightly-YYYY-MM-DD --component llvm-tools`; the one
+# Needs a nightly toolchain with llvm-tools, the dated one below unless CLADEFS_COVERAGE_TOOLCHAIN
+# names another (`rustup toolchain install nightly-2026-10-12 --component llvm-tools`; the one
 # nightly the repository pins, board 8603), and cargo-llvm-cov (MIT/Apache-2.0).
 # Note: intentionally uses Cargo because `cargo +nightly llvm-cov --branch` drives nightly LLVM
 # branch-coverage JSON export (`--branch`), which Bazel's stable rules_rust coverage does not emit.

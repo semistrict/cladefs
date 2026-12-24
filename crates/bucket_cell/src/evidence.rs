@@ -12,11 +12,11 @@
 //! a key it drew, which needs no writer of the version's cell and no merge in place, as segments
 //! need none (TASK-407). The prediction is the units any of the tenant's newest [`KEPT`] recordings
 //! read, each first where it was read first in any of them ([`Prediction`]: TASK-702.1 chose it,
-//! docs/measurements/ubu1-python-sandbox-2026-11-20T2043Z-dc6e5dff); the recordings older than
-//! those, which the collector deletes ([`doomed`]), are the decay. So are those older than
-//! [`KEPT_FOR`]: of a tenant that forks the version no more, which would otherwise stay as long as
-//! the version, a public base's for good; and of a version dropped since, which a fork made before
-//! it went may still write, as its cell's passes skip it.
+//! measuring forks of a Python sandbox); the recordings older than those, which the collector
+//! deletes ([`doomed`]), are the decay. So are those older than [`KEPT_FOR`]: of a tenant that
+//! forks the version no more, which would otherwise stay as long as the version, a public base's
+//! for good; and of a version dropped since, which a fork made before it went may still write, as
+//! its cell's passes skip it.
 //!
 //! Each tenant's forks write and read their own tenant's evidence alone, a public base's too
 //! ([`layout::evidence_of`]): what one tenant's guests read tells no other tenant anything. A

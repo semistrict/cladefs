@@ -6,7 +6,7 @@
 //! passes of the collector running over the bucket all along (TASK-291.1), under Shuttle, whose
 //! scheduler chooses every interleaving of their threads at each of the cell's locks and at each
 //! request to the bucket, and replays a failing one from its seed.
-//! `cargo nextest run -p local_cell --features shuttle --lib shuttle_tests::`.
+//! `bazel test //crates/local_cell:local_cell_shuttle_lib_test`.
 
 use super::*;
 use crate::{Description, MemDir};

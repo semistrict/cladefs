@@ -40,14 +40,14 @@
 //!
 //! **Pools.** A host wraps new cell KEKs ahead, a pool a tenant, refilled in batches on its
 //! runtime as a take leaves one low, off the fork's path ([`Pooling`]). A tenant whose KEK the KMS
-//! says is revoked or destroyed, or the control API does ([`CachingKms::revoked`]), has its pool
+//! says is revoked or destroyed, or the control API does ([`CachingKms::forget`]), has its pool
 //! dropped, and no fork inherits its keys, until the KMS answers for it again.
 //!
 //! **Generations.** A record's DEKs are a list of generations, each wrapped by a generation of its
 //! cell's KEK, which it names. New objects are encrypted under the newest ([`Ring::encrypting`]);
 //! the others stay readable. A generation is added by a conditional update of the record
 //! ([`add_generation`]); rotating a cell's KEK adds a generation of it to the cell's object, then
-//! rewraps every record's DEKs under it, each by a conditional update ([`rotate`]). Older
+//! rewraps the DEKs its head keeps under it, in one conditional update ([`rotate`]). Older
 //! generations of the cell's KEK stay in its object: a writer that read the cell before a rotation
 //! may wrap a new cell's DEK under the generation it read, after the rotation listed its
 //! records; dropping them needs that fenced first.
@@ -861,7 +861,7 @@ impl Ledger {
 }
 
 /// cladefs: the tenants whose KEKs are refused (TASK-633.6): by a KMS, as it said, until it answers
-/// a call for one again; and by every KMS, as the control API said ([`CachingKms::revoked`]), until
+/// a call for one again; and by every KMS, as the control API said ([`CachingKms::forget`]), until
 /// each answers a call for one again: so that a KMS the host has not asked since, whose cells'
 /// keys a fork would inherit, still refuses it.
 #[derive(Default)]
@@ -1932,7 +1932,7 @@ pub async fn make(
 }
 
 /// cladefs: `taken`, the head of `cell`, a new root, in its final form, already taken by its first
-/// writer (its epoch, holder, token, kind and fast WAL set by the caller), given its keys on the
+/// writer (its epoch, holder, token, kind and Peer WAL set by the caller), given its keys on the
 /// host alone (board 16305, doc-33 "Cells made off the bucket path"): its KEK from `kms`'s pool,
 /// the host's, with no KMS request while the pool holds one ([`new_cell_kek`]), and its first DEK,
 /// drawn here and wrapped under it. Writes nothing: [`lifecycle::create_taken`] creates it, once,
@@ -2089,7 +2089,7 @@ fn kept(
 
 /// Adds a generation of `cell`'s DEK, the next, by a conditional update of its head, `keys` its
 /// KEKs: new objects are encrypted under it from the next taking on, the others staying readable
-/// under theirs; its writer, if any, fails at its next swap. Returns the generation.
+/// under theirs; its writer, if any, goes on under the generation it holds. Returns the generation.
 pub async fn add_generation(
     bucket: &impl Bucket,
     keys: &CellKeys,
@@ -2133,8 +2133,8 @@ fn next_generation(cell: CellId, deks: &[Dek]) -> Result<u32, Error> {
 
 /// Rotates `cell`'s KEK: a new generation of it, wrapped by its tenant's KEK, added to its head,
 /// and its DEKs, its own and those it inherits, rewrapped under it, in one conditional update; its
-/// writer, if any, fails at its next swap. Older generations stay in its head. Returns the new
-/// generation and whether its DEKs were rewrapped.
+/// writer, if any, goes on with the DEKs it unwrapped. Older generations stay in its head. Returns
+/// the new generation and whether its DEKs were rewrapped.
 pub async fn rotate(
     bucket: &impl Bucket,
     kms: &Arc<CachingKms>,

@@ -21,8 +21,8 @@ Without it, SQLite pads each synced batch of its WAL to a sector boundary, so th
 
 cladefs assumes powersafe overwrite of the disks it runs on: a power loss during a write may leave the bytes the write changes old, new, torn or garbage, but never damages a byte the write leaves as it was, in the same sector or not.
 
-The crash models hold to it: a block cut short as garbage is garbage only in the bytes its write changes (`host_fs::sim::garbled`, and `MemDir`'s).
-Tests: `host_fs::madsim::a_crash_damages_no_byte_a_write_leaves_as_it_was` and `local_cell` `mem::tests::corrupting_crashes_damage_no_byte_written_as_it_was`.
+The crash models hold to it: a block cut short as garbage is garbage only in the bytes its write changes (`host_fs::crash::garbled`, and `MemDir`'s).
+`host_fs`'s `a_crash_damages_no_byte_a_write_leaves_as_it_was` tests it.
 
 ## Consequences
 

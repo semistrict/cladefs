@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Dirty tracking for a memory64 DAX disk. PFNs start at the end of RAM, not
-//! at the disk. V8 rearms pages *before* returning them, so the host must keep
+//! at the disk. The runtime rearms pages *before* returning them, so the host must keep
 //! the report until the backend has acknowledged the whole commit.
 
 use super::{
@@ -22,7 +22,7 @@ fn list_capacity(window: u64, private_bytes: u64) -> usize {
     (if private_bytes == 0 { pages } else { pages.min(budget) }) as usize
 }
 
-/// V8 borrows the three boxed allocations until the owning device detaches.
+/// The runtime borrows the three boxed allocations until the owning device detaches.
 /// Zeroed allocations leave untouched regions of sparse disks unpopulated.
 pub struct DirtyPages {
     layout: DaxMemoryLayout,
@@ -151,13 +151,13 @@ impl DirtyPages {
     fn report_capacity(&self) -> usize {
         let observed = self.count() as usize;
         // A shared writer can promote more pages before BeginDaxCommit takes
-        // its mutex. Overflow makes V8 scan the entire table. In both cases
+        // its mutex. Overflow makes the runtime scan the entire table. In both cases
         // reserve lazy VA for all unique disk pages before destructive rearm.
         if self.shared || observed > self.list.len() { self.disk_pfns.len() } else { observed }
     }
 }
 
-/// The VM thread is stopped in the host. Shared memory also needs V8's
+/// The VM thread is stopped in the host. Shared memory also needs the runtime's
 /// promotion freeze and quiescence of accesses already in flight.
 pub trait DirtyReport {
     fn begin(&self, pfns: &mut [u32]) -> usize;
@@ -232,7 +232,7 @@ impl DirtyCommit {
         }
         let total = report.begin(&mut self.pfns[..cap]);
         let paused = WritersPaused(report);
-        // A short report cannot be retried. V8 already rearmed the missing pages.
+        // A short report cannot be retried. The runtime already rearmed the missing pages.
         if total > cap {
             let message =
                 format!("DAX commit dirty count ({total}) exceeded buffer capacity ({cap})");

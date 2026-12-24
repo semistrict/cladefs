@@ -13,11 +13,10 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// cladefs: the device's protocol version, the configuration's first field (TASK-141.3): a change
 /// to any of its requests, flags, features, configuration or what they mean makes a new one, which
-/// the driver refuses a device of another of at probe, naming both, as AGENTS.md's rule, no
-/// migrations, has every format refuse another. Its features are not a negotiation: they say what
-/// the device is configured as (a window, its stats asked), and a driver takes every one offered, or its
-/// activation is refused ([`check_acked`]). Where it is, the configuration's first four bytes, no
-/// version moves. Its driver's is `VIRTIO_EXTENT_VERSION`
+/// the driver refuses a device of another of at probe, naming both. Its features are not a
+/// negotiation: they say what the device is configured as (a window, its stats asked), and a driver
+/// takes every one offered, or its activation is refused ([`check_acked`]). Where it is, the
+/// configuration's first four bytes, no version moves. Its driver's is `VIRTIO_EXTENT_VERSION`
 /// (guest/linux/include/linux/virtio_extent.h).
 /// cladefs: version 2 dropped the followers' `F_READ_ONLY`, `ADVANCE`, `LET_GO`, `PIN`, `UNPIN`
 /// and the configuration's `committed` (board 8237). Version 3 added `F_STREAM` and the
@@ -256,8 +255,6 @@ impl Bounds {
     }
 }
 
-/// cladefs: a request's `flags`, of type `type_`, as a device whose cache is `Unsafe` serves them
-/// (TASK-363): a `COMMIT` or a `WRITE`'s commit ordered, not uploaded.
 /// cladefs: the flags requests of `type_` may set (doc-4): `None` for a type no request is of. The
 /// device refuses a request setting any other (`EINVAL`) before anything of it is served, in one
 /// place for every type, so that a type added later is checked as the others are (board 2774).

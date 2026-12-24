@@ -62,8 +62,8 @@ pub const FRESH_FOR: Duration = Duration::from_secs(60);
 /// [`BucketKms`] on a host naming the same master-key file shares both, so a reload removing a
 /// master key fences sealing across every existing and lazily-opened bucket sharing that file.
 struct SharedKeys {
-    /// Its master keys: as given, or as a reload gave them since ([`ByBucket::reload`], board
-    /// 8487).
+    /// Its master keys: as given, or as a reload gave them since ([`HostKmses::reload`],
+    /// board 8487).
     keys: Mutex<Arc<MasterKeys>>,
     /// Held shared by each KEK object's making, from its master key taken until its create is
     /// answered, and whole by a reload removing master keys from its checks until its keys are
@@ -818,7 +818,7 @@ pub fn for_home_bucket<B: Bucket>(
 }
 
 /// cladefs: the same, of `vars`, the host's environment as it read it once ([`Vars::from_env`],
-/// board 8593), which its [`ByBucket`] keeps.
+/// board 8593), which its [`HostKmses`] keeps.
 pub fn from_vars<B: Bucket>(
     vars: &Vars,
     bucket: impl FnOnce() -> Result<Arc<B>, String>,

@@ -4,14 +4,14 @@
 
 //! A cell's writer: its commits, in segments, uploaded in parallel and acknowledged in order.
 //!
-//! A writer takes the cell's head ([`head`], doc-7, The head; TASK-407), swapping it to the
-//! epoch after its last, and recovers the state it names, anew or on from what it found before
+//! A writer takes the cell ([`head`], doc-7, The head; TASK-407), swapping its record to the epoch
+//! after its last, and recovers the state it names, anew or on from what it found before
 //! ([`Writer::open_recovered`]). Its segments are uploaded at keys naming its epoch, numbered on
 //! from the head's end, each written once; it acknowledges them, once they and every one before
-//! them are uploaded, by swapping the head to name them, with the condition that the head is still
-//! the one it last wrote: its taking's. A writer taken over fails at that swap, and stops for good
-//! ([`Writer::stopped`], [`Error::Fenced`]): what it uploaded since, no head names, nor ever will.
-//! Only a writer taking the cell anew goes on with it.
+//! them are uploaded, by a GET of the record, which must be its taking still (below). A writer
+//! taken over fails at that GET, and stops for good ([`Writer::stopped`], [`Error::Fenced`]): what
+//! it uploaded since, no head names, nor ever will. Only a writer taking the cell anew goes on with
+//! it.
 //!
 //! Its segments' footers are stamped by its chain ([`Writer::chain`]): those a local cell closed,
 //! framed, which it uploads as they are (a cell's closed segment is the object, doc-7, decision
@@ -24,18 +24,18 @@
 //! while they go: what a host's writers hold at once is bounded, however far behind they are.
 //!
 //! cladefs: a writer holds its cell's ring ([`crate::keys::Ring`], TASK-411.3): it recovers the
-//! cell reading under it, and encrypts its fences and authenticates its checkpoints under its
-//! cell's newest DEK; the segments it is given come encrypted by their cell.
+//! cell reading under it, and encrypts its checkpoints under its cell's newest DEK; the segments it
+//! is given come encrypted by their cell.
 //!
-//! cladefs: a writer whose taking is a record (doc-33, board 16319;
-//! [`crate::states`]) swaps no head. It opens its taking itself ([`Writer::holding`]): it freezes
-//! where the epoch it goes on from ends, recovers to there, writes its first state and reads the
-//! record. It acknowledges its segments, once they and every one before them are uploaded, by a
-//! GET of the record sent after the last of them returned: the prefix fixed before the GET is sent
-//! (rule `prefix_before_get`), counted only if the record is still its taking, whole. What it
-//! acknowledged, the versions cut, dropped and shared, its checkpoints and its fast WAL, it names
-//! in its states, written lazily, one at a time, each built on the one before, each counted by a
-//! GET.
+//! cladefs: a taking is a record, and what it holds since is in states beside it (doc-33, board
+//! 16319; [`crate::states`]): acknowledging swaps nothing. A writer opens its taking itself
+//! ([`Writer::holding`]): it freezes where the epoch it goes on from ends, recovers to there,
+//! writes its first state and reads the record. It acknowledges its segments, once they and every
+//! one before them are uploaded, by a GET of the record sent after the last of them returned: the
+//! prefix fixed before the GET is sent (rule `prefix_before_get`), counted only if the record is
+//! still its taking, whole. What it acknowledged, the versions cut, dropped and shared, and its
+//! checkpoints, it names in its states, written lazily, one at a time, each built on the one
+//! before, each counted by a GET.
 
 use crate::bucket::{self, Bucket, Created};
 use crate::fetch::{Budget, Limits, Priority};
@@ -1141,7 +1141,7 @@ impl<B: Bucket> Writer<B> {
 
     /// cladefs: lets go of the segments to `through`, acknowledged, applying them to its state;
     /// none once it stopped, its error then: an acknowledgement's GET answered after another of
-    /// its GETs found it taken over applies nothing (specs/bucket's `AckApplyWith`, `Ready`;
+    /// its GETs found it taken over applies nothing (`spec_models::bucket`'s `ack_apply_with`;
     /// review 738).
     fn retire_locked(&self, inner: &mut Inner, through: u64) -> Result<(), Error> {
         if let Some(error) = &inner.stopped {
@@ -1245,7 +1245,7 @@ impl<B: Bucket> Writer<B> {
             return Err(self.stop(error));
         }
         failpoint!("writer::counted");
-        // Without the rule, as specs/bucket's NoPrefixBeforeGet shows it needed: what was uploaded
+        // Without the rule, as `spec_models::bucket`'s mutations show it needed: what was uploaded
         // by the GET's answer, segments that returned after it was sent among it.
         let (through, cuts) = match rules().prefix_before_get {
             true => (through, cuts),
@@ -1366,7 +1366,7 @@ impl<B: Bucket> Writer<B> {
 
     /// cladefs: writes the writer's next state (doc-33): what `change` makes of its
     /// head as its newest state counted names it, with the segments acknowledged since, the
-    /// versions they cut but those dropped, its newest checkpoint landed, and its fast WAL switch
+    /// versions they cut but those dropped, its newest checkpoint landed, and its Peer WAL switch
     /// if acknowledged past, unless it changes nothing (or `force`, its taking's first): one at a
     /// time, under the head, each built on the one before, so that a drop, a checkpoint and a
     /// switch written at once lose no change counted. Created, then counted by a GET of the record
@@ -1411,7 +1411,7 @@ impl<B: Bucket> Writer<B> {
 
     /// cladefs: the writer's next state ([`Writer::write_state`]), what `change` makes of `held`'s
     /// head: with the segments acknowledged since, the versions they cut but those dropped, its
-    /// newest checkpoint landed, its fast WAL switch if acknowledged past, and the drops its `end`
+    /// newest checkpoint landed, its Peer WAL switch if acknowledged past, and the drops its `end`
     /// covers not; its `state` still the one counted, so that one changing nothing is `held`'s.
     fn prepare_state(
         &self,
@@ -1523,7 +1523,8 @@ impl<B: Bucket> Writer<B> {
                     })
                     .collect()
             }
-            // Without the rule, as specs/bucket's NoDroppedNamed shows it needed: none.
+            // Without the rule, as `spec_models::bucket`'s mutation of `dropped_named` shows it
+            // needed: none.
             false => Vec::new(),
         };
         next.state = held.head.state;
@@ -1550,7 +1551,7 @@ impl<B: Bucket> Writer<B> {
     /// cladefs: `prepared`, written as its `n`-th state, the writer's newest: `held`'s head, what
     /// it named let go of. None once the writer stopped, its error then:
     /// a state counted by a GET answered after another GET found it taken over names nothing
-    /// done (review 740; specs/bucket's `Ready` where a GET's answer applies).
+    /// done (review 740; `spec_models::bucket`'s `ack_apply_with`).
     fn landed_state(&self, held: &mut Held, prepared: Prepared, n: u64) -> Result<(), Error> {
         let mut inner = self.inner();
         self.landed_state_locked(&mut inner, held, prepared, n)

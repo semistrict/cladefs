@@ -72,8 +72,8 @@ pub fn rfc3339_millis(time: SystemTime) -> String {
 pub const DRIFT_PPM: u64 = 500;
 
 /// The most a bucket's clock may be off the date its backend gives an object as it is written,
-/// which a probe of the bucket checks ([`checked`]): a sixth of the shortest window measured
-/// against such dates, the collector's grace period by default (60 s, `cladefs-gc --grace`). A
+/// which a probe of the bucket checks ([`checked`]): far within the windows measured against such
+/// dates, minutes each (a collector lease, a reader pin's [`crate::reader_pin::PIN_STALE`]). A
 /// clock its backend's responses date reads within a second and a round trip of them.
 pub const SKEW: u64 = 10_000;
 
