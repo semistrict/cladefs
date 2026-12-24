@@ -88,3 +88,6 @@
 20261221000758 board 19252: the same, pre-copy Continued segment Create held 14.75 s across both BUGGIFY zombie_hold() sites
 20261223001719 board 19609: wal::peer_wal_controlled_backup_drain_zero_pause_handoff timed out its fixed 20 s wait_head_wal_peer_cleared (cleared at 21.17 s) because wind_down_clean ran checkpoint_unless_cut (6.98 s ZOMBIE_HOLD on state/0) before replicator.detach_and_close (6.82 s on head Update) after a 7.30 s seg/1 Create hold
 20261223000958 board 19609: the same (cleared at 20.25 s): seg/2 Create hit both ZOMBIE_HOLD sites (6.16 s + 6.88 s = 13.04 s) plus 7.18 s on close checkpoint / head Update, exceeding 20 s (< 3 * ZOMBIE_HOLD + 0.5 s = 24.5 s irreducible clean-close bound)
+20261223001557 board 19671: wal::peer_wal_clean_close_detaches_before_checkpoint timed out waiting 5 s for writer::checkpoint on Nightly 51431011833 (c9e3afc59) when set_wal_peer(Some) hit ZOMBIE_HOLD and a BUGGIFY periodic checkpoint (upload_site 4223) already covered seg/0 before close, so wind_down_clean legitimately skipped checkpoint_unless_cut
+20261223001244 board 19671: the same on Nightly 51431011833 (c9e3afc59) madsim-soak shard 1/2
+20261223001167 board 19671: the same on d453219c9: set_wal_peer(Some) held 7.88 s while periodic writer::checkpoint covered seg/0 at 2.56 s before close, so wind_down_clean skipped close checkpoint
