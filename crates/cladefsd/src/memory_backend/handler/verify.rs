@@ -421,18 +421,18 @@ impl Vm {
                     let abort_scan =
                         |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                             abort.store(true, Ordering::Release);
-                            if !self.peer.is_self() && !self.peer.has_exited() {
-                                // Fence any live external peer before unregistering UFFD; the peer
-                                // may already have exited.
-                                let _ = self.peer.kill();
-                            }
-                            if let Some(active) = uffd.take() {
-                                faults::unregister_and_wake_uffd(
-                                    &*active,
-                                    &self.regions,
-                                    fault_addr.map(|addr| (addr, ps)),
+                            let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let Err(err) = writer.shutdown(Shutdown::Both)
+                                && err.kind() != std::io::ErrorKind::NotConnected
+                            {
+                                log::error!(
+                                    "cladefsd: shutting a VM's memory backend socket on verify \
+                                     abort: {err}"
                                 );
-                                drop(active);
+                            }
+                            drop(writer);
+                            if let Some(active) = uffd.take() {
+                                self.teardown_uffd(active, fault_addr.map(|addr| (addr, ps)));
                             }
                         };
                     while !verifying.is_finished() {

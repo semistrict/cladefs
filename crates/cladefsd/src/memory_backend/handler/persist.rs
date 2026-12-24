@@ -493,26 +493,20 @@ impl Vm {
             let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
             let abort_scan = |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                 abort.store(true, Ordering::Release);
-                // Fence any still-live external peer BEFORE unregistering UFFD so no vCPU can
-                // resume with unregistered zero pages or dropped write protection, without waiting
-                // for exit (exit may depend on waking an `async_pf_execute` kworker below).
-                if !self.peer.is_self() && !self.peer.has_exited() {
-                    // The failed peer may already have exited.
-                    let _ = self.peer.kill();
-                }
-                // Unregister and wake all UFFD ranges BEFORE closing our duplicate fd so the
-                // kernel wakes any `process_vm_readv` or KVM `async_pf_execute` worker sleeping in
-                // `handle_userfault` (MISSING, WP, or MINOR) even when the VM process retains its
-                // own original userfaultfd descriptor (which prevents `userfaultfd_release()` on
-                // daemon close) or is a same-process test peer where `peer.kill()` is skipped
-                // (review 283 #1635, review 286 #1644, board #19695).
-                if let Some(active) = uffd.take() {
-                    faults::unregister_and_wake_uffd(
-                        &*active,
-                        &self.regions,
-                        fault_addr.map(|addr| (addr, ps)),
+                // Shut down the backend socket first so the peer observes backend loss immediately,
+                // then fence any live external peer before unregistering and waking UFFD (or defer
+                // UFFD release until exit if SIGKILL fails on a still-live peer; board #19695).
+                let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Err(err) = writer.shutdown(Shutdown::Both)
+                    && err.kind() != std::io::ErrorKind::NotConnected
+                {
+                    log::error!(
+                        "cladefsd: shutting a VM's memory backend socket on persist abort: {err}"
                     );
-                    drop(active);
+                }
+                drop(writer);
+                if let Some(active) = uffd.take() {
+                    self.teardown_uffd(active, fault_addr.map(|addr| (addr, ps)));
                 }
             };
             // No return while it runs: the scope would wait for it.
