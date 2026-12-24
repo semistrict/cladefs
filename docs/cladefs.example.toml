@@ -143,16 +143,23 @@ log_format = "json"
 # mode = "0600"        # volume.img's permission bits (default "0644")
 # allow_other = true   # every user reaches the mount, held to uid/gid/mode by the kernel
 
-# Remote 9P2000.L cell exports through sandboxed unkernel workers (board 16073).
+# Remote 9P2000.L cell exports, each a sandboxed cladefs-unkernel-dax helper process (board 16073).
 # [serve_9p]
 # enabled = true
+# kernel = "/usr/local/bin/cladefs-unkernel-dax"  # required
+# memory_mib = 256     # the guest's RAM
+# cpus = 2             # the guest's CPUs, each a thread of the helper
 # listen = "127.0.0.1:0"
 # tls_dir = "/etc/cladefs/export-tls"
 # max_connections = 64
 
-# Remote NFSv4 (knfsd) cell exports through sandboxed unkernel workers (board 16074).
+# Remote NFSv4 (knfsd) cell exports, each a sandboxed cladefs-unkernel-dax helper process
+# (board 16074).
 # [serve_nfs]
 # enabled = true
+# kernel = "/usr/local/bin/cladefs-unkernel-dax"  # required
+# memory_mib = 256
+# cpus = 2
 # listen = "127.0.0.1:0"
 # tls_dir = "/etc/cladefs/export-tls"
 # threads = 4

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! In-guest Linux `knfsd` NFSv4 controller (`cladefs-nfsd`, board 16074).
+//! In-guest Linux `knfsd` NFSv4 controller (`cladefs-guest nfsd`, board 16074).
 //!
 //! Runs inside an `unkernel` guest with `CONFIG_NFSD` + `CONFIG_NFSD_V4`, configures the kernel
 //! NFSv4 server (v4.0 for macOS `mount_nfs`, v4.1/v4.2 for Linux `mount -t nfs4`) on loopback
@@ -16,11 +16,12 @@ pub mod daemon;
 pub mod knfsd;
 pub mod sunrpc;
 
-/// Default loopback TCP port `knfsd` listens on inside the `unkernel` guest (bridged by
-/// `vm.connect(2049)`).
+/// Default loopback TCP port `knfsd` listens on inside the `unkernel` guest (bridged
+/// from vsock port [`DEFAULT_VSOCK_PORT`]).
 pub const DEFAULT_NFS_PORT: u16 = 2049;
 
-/// Default `AF_VSOCK` port on which `cladefs-nfsd` bridges NFSv4 connections to `127.0.0.1:2049`.
+/// Default `AF_VSOCK` port on which `cladefs-guest nfsd` bridges NFSv4 connections to
+/// `127.0.0.1:2049`.
 pub const DEFAULT_VSOCK_PORT: u32 = 2049;
 
 /// Default `AF_VSOCK` control port used to request clean `knfsd` stop + unmount in `--init-xfs`

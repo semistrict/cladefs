@@ -11,8 +11,8 @@
 //   and replayed on the host in `cladefs_gofer` over LISAFS + `FiemapInterceptChannel`), and
 // - `guest/tests/test_cases` (running inside Firecracker KVM guests over `/dev/vext0`).
 //
-// Uses only `std` and `libc` (no external tools) so it runs identically in Firecracker guests,
-// current `cladefs-lisafsd`, and future fused Wasm64 guests.
+// Uses only `std` and `libc` (no external tools) so it runs identically in Firecracker guests
+// and in the fused Wasm64 guest (`cladefs-guest lisafsd`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
@@ -160,8 +160,8 @@ impl ReflinkStressConfig {
     /// Profile for `unkernel` (`cladefs-unkernel-dax`) XFS `dax=always` over `/dev/kwdax0`.
     /// Exercises the full reflink matrix (including 2 MiB PMD-crossing ranges, `MAP_SHARED` CoW,
     /// multi-target `FIDEDUPERANGE`, `FICLONERANGE`, self-reflink, `copy_file_range`,
-    /// `FALLOC_FL_UNSHARE_RANGE`, and multi-file `reflink-fsx`) while staying fast under
-    /// interpreted `kwemu` until fused Wasm64 lands.
+    /// `FALLOC_FL_UNSHARE_RANGE`, and multi-file `reflink-fsx`) with smaller files
+    /// than the Firecracker profile's.
     pub fn unkernel(seed: u64, ops: usize) -> Self {
         Self {
             seed,

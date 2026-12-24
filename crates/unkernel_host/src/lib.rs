@@ -6,7 +6,7 @@
 //! `W2cLibVm`), with zero Node.js and zero V8.
 //!
 //! - [`W2cProcessVm`]: spawns a standalone OS-sandboxed GPL-2.0 `wasm2c` helper subprocess
-//!   (`unkernel-fs-hardened` for block-FD ext4/XFS mounts, or `cladefs-unkernel-dax` for
+//!   (`unkernel-fs-hardened` for block-FD XFS mounts, or `cladefs-unkernel-dax` for
 //!   zero-copy `kwdax` exports over `cladefsd`'s tenant VM socket).
 //! - [`W2cLibVm`] (`feature = "w2c_lib"`): C FFI binding to `libunkernel_w2c.a` /
 //!   `libunkernel_dax_w2c.a` used inside standalone GPL-2.0 helper binaries.

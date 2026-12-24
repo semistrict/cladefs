@@ -218,9 +218,8 @@ pub const DAX_F_RO: u32 = 1;
 /// `kwdax_submit_bio` to coalesce `REQ_PREFLUSH | REQ_FUA` writes into a single commit (board 17008).
 pub const DAX_F_ATOMIC_COMMIT: u32 = 1 << 1;
 pub const DAX_DEFAULT_BASE: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
-/// Maximum Wasm64 linear memory size supported by `arch/wasm` (`MAX_PHYSMEM_BITS = 40`), V8
-/// (`!V8_ENABLE_SANDBOX` `kSpecMaxMemory64Pages = 16,777,216`), and `//gpl:unkernel-vmlinux-dax`
-/// (board 17016).
+/// Maximum Wasm64 linear memory size supported by `arch/wasm` (`MAX_PHYSMEM_BITS = 40`; board
+/// 17016).
 pub const DAX_MAX_LINEAR_BYTES: u64 = 1u64 << 40; // 1 TiB
 pub const DAX_SECTION_SIZE: u64 = 128 * 1024 * 1024; // 128 MiB
 pub const DAX_SUBSECTION_SIZE: u64 = 2 * 1024 * 1024; // 2 MiB
@@ -299,7 +298,7 @@ pub trait DaxDevice: Send {
     }
 }
 
-/// Simple in-memory [`DaxDevice`] backed by the V8-allocated `memory64` window (for tests).
+/// Simple in-memory [`DaxDevice`] backed by the guest's `memory64` window (for tests).
 pub struct MemoryDaxDisk {
     window_len: u64,
     disk_size: u64,

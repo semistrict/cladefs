@@ -47,7 +47,7 @@ From the repository root on Linux (canonical pinned, Bazel-cached targets — do
 bazel build //gpl:cladefs-unkernel-dax
 # Output: bazel-bin/gpl/cladefs-unkernel-dax
 
-# 2. Standalone hardened ext4 + XFS wasm2c subprocess for FSKit / kwblk mounts:
+# 2. Standalone hardened XFS wasm2c subprocess for FSKit / kwblk mounts:
 bazel build //gpl:unkernel-fs-hardened
 # Output: bazel-bin/gpl/out/unkernel-fs-hardened
 ```
@@ -57,19 +57,7 @@ bazel build //gpl:unkernel-fs-hardened
 On Linux with XFS tools installed, the following test imports a file into XFS, boots both `Serve9p` and `ServeNfs` exports via `//gpl:cladefs-unkernel-dax`, and verifies reads over TCP, pinned-version isolation across deletion/GC, `EBUSY` on stop with active clients, and release on disconnect:
 
 ```sh
-(
-    set -eu
-    guests=$(mktemp -d "$PWD/.export-guests.XXXXXXXX")
-    trap 'rm -rf "$guests"' EXIT
-    bazel build --config=musl-aarch64 \
-        //crates/cladefs_9p_guest:cladefs-9pd //crates/cladefs_nfs_guest:cladefs-nfsd
-    cp -L bazel-bin/crates/cladefs_9p_guest/cladefs-9pd "$guests/"
-    cp -L bazel-bin/crates/cladefs_nfs_guest/cladefs-nfsd "$guests/"
-    bazel test --config=sim \
-        --test_env=CLADEFS_9PD_BIN="$guests/cladefs-9pd" \
-        --test_env=CLADEFS_NFSD_BIN="$guests/cladefs-nfsd" \
-        //crates/cladefsd:version_exports_test
-)
+bazel test --config=sim //crates/cladefsd:version_exports_test
 ```
 
 ---
