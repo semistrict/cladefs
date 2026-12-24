@@ -7,7 +7,7 @@ updated_date: '2026-12-22 14:00'
 ---
 # Frozen formats: every later build reads every frozen version
 
-In production a bucket holds tenants' only copy of their disks, an ephemeral host the only copy of its cells, a replica directory acked commits no bucket has yet.
+In production a bucket holds tenants' only copy of their disks, and an ephemeral host the only copy of its cells.
 None of it can be made again, so the formats that hold it are frozen (the user, 2026-11-23: "as this goes into production, we really need to finalize these formats ...
 so that we can no longer make backwards incompatible changes").
 

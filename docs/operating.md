@@ -1101,7 +1101,7 @@ There is no timeout unless one is set, because `sync`, `import`, and `fork` can 
 
 Every tenant and cell ID is in Crockford base 32 (`TENANT/CELL`).
 Version IDs are in hexadecimal, as `version` and `versions` print them.
-`CAP` and `BYTES` are plain byte counts; only `set-disk` takes units (`500GiB`, and `10%` for `--headroom`) and `none`.
+`CAP` and `BYTES` are plain byte counts; only `set-disk` takes units (`500GiB`, and `10%` for `--headroom`).
 Commands that accept `--json` emit JSON; otherwise `name value` lines.
 
 | Category | Commands |
