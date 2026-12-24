@@ -493,28 +493,18 @@ impl Vm {
             let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
             let abort_scan = |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                 abort.store(true, Ordering::Release);
-                // Unregister all UFFD ranges BEFORE closing our duplicate fd so the kernel wakes
-                // any `process_vm_readv` sleeping in `handle_userfault` even when the VM process
-                // retains its own original userfaultfd descriptor (which prevents
-                // `userfaultfd_release()` on daemon close) or is a same-process test peer where
-                // `peer.kill()` is skipped (review 283 #1635, review 286 #1644).
+                // Unregister and wake all UFFD ranges BEFORE closing our duplicate fd so the
+                // kernel wakes any `process_vm_readv` or KVM `async_pf_execute` worker sleeping in
+                // `handle_userfault` (MISSING, WP, or MINOR) even when the VM process retains its
+                // own original userfaultfd descriptor (which prevents `userfaultfd_release()` on
+                // daemon close) or is a same-process test peer where `peer.kill()` is skipped
+                // (review 283 #1635, review 286 #1644, board #19695).
                 if let Some(active) = uffd.take() {
-                    for region in &self.regions {
-                        let base = region.described.base_host_virt_addr;
-                        let size = region.described.size as u64;
-                        if active.unregister(base, size).is_err() {
-                            for (&start, &(len, _)) in &region.layout.0 {
-                                if len > 0 {
-                                    // Undo partial fault registration while preserving the original error.
-                                    let _ = active.unregister(base + start, len);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(addr) = fault_addr {
-                        // Undo partial fault registration while preserving the original error.
-                        let _ = active.unregister(addr, ps);
-                    }
+                    faults::unregister_and_wake_uffd(
+                        &*active,
+                        &self.regions,
+                        fault_addr.map(|addr| (addr, ps)),
+                    );
                     drop(active);
                 }
                 if !self.peer.is_self() {

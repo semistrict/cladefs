@@ -3051,6 +3051,11 @@ impl Drop for Vm {
             }
             self.abort_remaining_cold_faults();
             while self.cold.done_rx.try_recv().is_ok() {}
+            // Unregister and wake all UFFD ranges before closing our copy of the userfaultfd so
+            // any KVM `async_pf_execute` kworker or daemon worker blocked in `handle_userfault`
+            // unblocks even while Firecracker still holds its own dup of the descriptor open
+            // (board #19695).
+            self.close_uffd_on_dead_peer();
         }
         // Unregister windows and drain any queued window requests early, releasing every borrowed
         // `Arc<OpenCell>` asynchronously on `self.runtime` if its `GUEST_STREAM` caller already

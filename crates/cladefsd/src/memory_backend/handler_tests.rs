@@ -1872,6 +1872,148 @@ mod uffd_eagain_tests {
     }
 
     #[test]
+    fn uffd_unregister_and_wake_unblocks_waiters_while_peer_retains_dup_fd() {
+        let ps = page_size() as usize;
+        // SAFETY: `SYS_userfaultfd` with `UFFD_USER_MODE_ONLY` takes no pointer arguments.
+        let fd =
+            unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | libc::O_NONBLOCK | 1) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EPERM) {
+                eprintln!("skipping real-kernel uffd test: {err}");
+                return;
+            }
+            panic!("SYS_userfaultfd failed: {err}");
+        }
+        // SAFETY: `fd` is a newly created userfaultfd owned here.
+        let daemon_file = unsafe { File::from_raw_fd(fd as i32) };
+        let mut api = [0xaau64, 0, 0];
+        // SAFETY: `api` matches `struct uffdio_api` (three u64s).
+        assert_eq!(
+            unsafe { libc::ioctl(daemon_file.as_raw_fd(), 0xc018_aa3f_u64 as _, api.as_mut_ptr()) },
+            0,
+            "UFFDIO_API: {}",
+            std::io::Error::last_os_error()
+        );
+        // Retain a second open fd to the same kernel `userfaultfd` file, mirroring Firecracker's
+        // `memory_backend::Reader::uffd` (`board #19695`): closing `daemon_file` alone will NOT
+        // run `userfaultfd_release()`.
+        let peer_file = daemon_file.try_clone().unwrap();
+        let kernel = uffd::Kernel::new(daemon_file).unwrap();
+
+        let total = 2 * ps;
+        // SAFETY: Private anonymous mapping owned by this test and unmapped before return.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+        struct Unmap(*mut libc::c_void, usize);
+        impl Drop for Unmap {
+            fn drop(&mut self) {
+                // SAFETY: Unmaps the reservation created above.
+                unsafe { libc::munmap(self.0, self.1) };
+            }
+        }
+        let _guard = Unmap(mapping, total);
+        let base = mapping as u64;
+
+        // Register both pages for MISSING | WP (`3`).
+        let mut reg = [base, total as u64, 3u64, 0];
+        // SAFETY: `reg` matches `struct uffdio_register` (four u64s).
+        assert_eq!(
+            unsafe { libc::ioctl(peer_file.as_raw_fd(), 0xc020_aa00_u64 as _, reg.as_mut_ptr()) },
+            0,
+            "UFFDIO_REGISTER: {}",
+            std::io::Error::last_os_error()
+        );
+
+        // Pre-populate page 1 write-protected so a write triggers a real `VM_UFFD_WP` fault
+        // (which kernels prior to `3afb19d68cc5` do not wake during `UFFDIO_UNREGISTER` alone).
+        assert_eq!(
+            kernel
+                .copy_once(
+                    base + ps as u64,
+                    &vec![0x33u8; ps],
+                    uffd::Install { protected: true, wake: true },
+                )
+                .unwrap(),
+            uffd::FillOutcome::Done
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let addr0 = base as usize;
+        let tx0 = done_tx.clone();
+        // Real kernel userfaultfd waiter thread runs outside the simulation.
+        let missing_waiter = std::thread::spawn(move || {
+            // SAFETY: Reading page 0 inside our live mapping parks in `handle_userfault` (MISSING).
+            let val = unsafe { std::ptr::read_volatile(addr0 as *const u8) };
+            tx0.send(("missing", val)).unwrap();
+        });
+
+        // Read the MISSING fault so the kernel moves it from `fault_pending_wqh` to `fault_wqh`
+        // (`pending: 0, total: 1`, matching the wedged Firecracker state in board #19695).
+        let Next::Fault(f0) = kernel.next(5_000, None).unwrap() else {
+            panic!("expected MISSING fault on page 0");
+        };
+        assert_eq!(f0.address & !((ps as u64) - 1), base);
+        assert!(!f0.wp);
+
+        let addr1 = (base as usize) + ps;
+        // Real kernel userfaultfd waiter thread runs outside the simulation.
+        let wp_waiter = std::thread::spawn(move || {
+            // SAFETY: Writing page 1 inside our live mapping parks in `handle_userfault` (WP).
+            unsafe { std::ptr::write_volatile(addr1 as *mut u8, 0x77) };
+            done_tx.send(("wp", 0x77u8)).unwrap();
+        });
+        let Next::Fault(f1) = kernel.next(5_000, None).unwrap() else {
+            panic!("expected WP fault on page 1");
+        };
+        assert_eq!(f1.address & !((ps as u64) - 1), base + ps as u64);
+        assert!(f1.wp);
+
+        let regions = vec![Region {
+            described: GuestRegion {
+                base_host_virt_addr: base,
+                size: total,
+                offset: 0,
+                page_size: ps,
+                pmem_id: None,
+                guest_phys_addr: None,
+            },
+            pieces: BTreeMap::new(),
+            layout: Layout::default(),
+            image_at: 0,
+            kind: RegionKind::GuestRam { nodes: HashMap::new() },
+        }];
+
+        // Unregister + wake and drop the daemon's fd WHILE `peer_file` remains open.
+        faults::unregister_and_wake_uffd(&kernel, &regions, None);
+        drop(kernel);
+
+        let mut finished = Vec::new();
+        for _ in 0..2 {
+            finished.push(
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("waiter remained wedged in handle_userfault while peer held dup uffd"),
+            );
+        }
+        missing_waiter.join().unwrap();
+        wp_waiter.join().unwrap();
+        drop(peer_file);
+
+        finished.sort_by_key(|(kind, _)| *kind);
+        assert_eq!(finished, vec![("missing", 0u8), ("wp", 0x77u8)]);
+    }
+
+    #[test]
     fn pending_write_and_discard_overlay_separates_queued_discards_from_writes() {
         let mut s = FlushState::<()>::default();
         let disk_id = 42u64;

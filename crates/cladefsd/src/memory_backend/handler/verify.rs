@@ -422,22 +422,11 @@ impl Vm {
                         |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                             abort.store(true, Ordering::Release);
                             if let Some(active) = uffd.take() {
-                                for region in &self.regions {
-                                    let rbase = region.described.base_host_virt_addr;
-                                    let rsize = region.described.size as u64;
-                                    if active.unregister(rbase, rsize).is_err() {
-                                        for (&start, &(len, _)) in &region.layout.0 {
-                                            if len > 0 {
-                                                // Best-effort undo, keeping the original error.
-                                                let _ = active.unregister(rbase + start, len);
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(addr) = fault_addr {
-                                    // Best-effort undo while preserving the original error.
-                                    let _ = active.unregister(addr, ps);
-                                }
+                                faults::unregister_and_wake_uffd(
+                                    &*active,
+                                    &self.regions,
+                                    fault_addr.map(|addr| (addr, ps)),
+                                );
                                 drop(active);
                             }
                             if !self.peer.is_self() {

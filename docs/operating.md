@@ -142,6 +142,8 @@ ok       cachestat: cachestat(2) works
 **Linux host requirements** (the daemon refuses to start if any fails):
 
 - **Linux 6.5 or later (`SO_PEERPIDFD`):** the daemon identifies the process at the far end of a VM socket by its pidfd so it can kill a stalled VM process without PID-reuse races.
+  For KVM async page faults and `userfaultfd` stability (board 19694), run a host kernel carrying upstream commits `88b23a2e8286` (nested async-PF `KVM_REQ_EVENT`), `35f7ecd55ce7`, `3afb19d68cc5`, and `4eee9c389b07` (`userfaultfd` unregister VMA locking and waiter wakeups) — for example Ubuntu `7.0.0-56-generic` or later, mainline `7.4+`, or `6.12.y`/`6.18.y` from November 2026 onward — and keep KVM PV async PF enabled in guests (do **not** pass `no-kvmapf`, which degrades 1–2 vCPU p99 interactive latency 9–18× and slows multi-threaded cold page-in 20–69% while leaving host `async_pf_execute` kworkers active).
+  Pair that with guest kernel `6.18.65+` (carrying `81d99abe2bd8`, preventing NMI `#PF` from consuming async-PF flags).
 - **Page size from 4 KiB to 1 MiB:** required for 1 MiB part slabs.
 - **In governed mode (`[memory].bytes` unset):** Linux 6.5+ `cachestat(2)`, MGLRU enabled (`/sys/kernel/mm/lru_gen/enabled != 0`), `SwapTotal >= floor`, writable `/sys/fs/cgroup` (cgroup v2), and `CAP_DAC_OVERRIDE` (or `[memory].vm_cgroup_delegated = true` when VM cgroups are delegated to `cladefsd`'s user).
   Run `cladefsd --config /etc/cladefs/cladefs.toml --setup-host` as root (`ExecStartPre=+`) to enable MGLRU, set `lru_gen/min_ttl_ms=1000`, and provision zstd zram swap automatically.

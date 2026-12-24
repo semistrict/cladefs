@@ -34,6 +34,48 @@ pub(super) struct InstallOptions {
     pub(super) stale_fallback: bool,
 }
 
+#[cfg(target_os = "linux")]
+/// Unregisters every UFFD range across `regions` (falling back to individual layout spans if a
+/// region contains an incompatible sub-VMA) and explicitly calls `UFFDIO_WAKE` afterward.
+///
+/// Explicit `UFFDIO_WAKE` after `UFFDIO_UNREGISTER` is required even on kernels where
+/// `UFFDIO_UNREGISTER` wakes `VM_UFFD_MISSING` waiters: kernels before Linux commit `3afb19d68cc5`
+/// (e.g. Ubuntu `7.0.0-44-generic` and `6.12`/`6.14`/`6.18` before backport) do not wake
+/// `VM_UFFD_WP` or `VM_UFFD_MINOR` waiters on `UFFDIO_UNREGISTER`, and kernels before
+/// `35f7ecd55ce7` can race per-VMA fault locking against the wakeup inside `userfaultfd_unregister`
+/// (board #19695).
+pub(super) fn unregister_and_wake_uffd(
+    uffd: &dyn Userfaultfd,
+    regions: &[Region],
+    extra_page: Option<(u64, u64)>,
+) {
+    for region in regions {
+        let base = region.described.base_host_virt_addr;
+        let size = region.described.size as u64;
+        if size == 0 {
+            continue;
+        }
+        if uffd.unregister(base, size).is_err() {
+            for (&start, &(len, _)) in &region.layout.0 {
+                if len > 0 {
+                    // Best-effort teardown: peer's mm or VMA may already be gone.
+                    let _ = uffd.unregister(base + start, len);
+                }
+            }
+        }
+        // Best-effort wake of any MISSING/WP/MINOR waiters already parked on `fault_*wqh`.
+        let _ = uffd.wake(base, size);
+    }
+    if let Some((addr, len)) = extra_page
+        && len > 0
+    {
+        // Best-effort teardown of a faulted page outside a known region span.
+        let _ = uffd.unregister(addr, len);
+        // Best-effort wake of any waiter parked on the faulted page.
+        let _ = uffd.wake(addr, len);
+    }
+}
+
 impl Vm {
     /// Waits a while for a fault, which it serves, or the reader's bell, which it silences: whether
     /// it served a fault.
@@ -90,14 +132,26 @@ impl Vm {
         Ok(false)
     }
 
-    /// Closes a `Faults` userfaultfd early once `self.gone` is observed so any worker blocked in
-    /// `process_vm_readv` -> `handle_userfault` unblocks immediately, without conflating a dead
-    /// lazy VM with [`Filling::Eager`] or letting subsequent `uffd()` calls panic (review 1511
-    /// #6407, review 1513 #6419).
+    /// Unregisters and wakes every VM region on a `Faults` userfaultfd before closing our copy of
+    /// the descriptor once `self.gone` is observed (or during `Vm::drop`).
+    ///
+    /// Firecracker keeps its own dup of the userfaultfd open for atomic `mremap` staging
+    /// (`vendor/firecracker/src/vmm/src/memory_backend.rs`), so simply closing our fd leaves the
+    /// kernel file's refcount at 1 and skips `userfaultfd_release()`. Without explicit
+    /// `UFFDIO_UNREGISTER` + `UFFDIO_WAKE`, both our own workers blocked in `process_vm_readv` ->
+    /// `handle_userfault` and KVM `async_pf_execute` kworkers parked in `handle_userfault` (which
+    /// ignore `SIGKILL` and block `kvm_clear_async_pf_completion_queue` -> `cancel_work_sync` in
+    /// uninterruptible D-state until host reboot) remain wedged forever (review 1511 #6407, review
+    /// 1513 #6419, board #19695).
     #[cfg(target_os = "linux")]
     pub(super) fn close_uffd_on_dead_peer(&mut self) {
         if matches!(self.filling, Filling::Faults(_)) {
-            self.filling = Filling::Closed;
+            let Filling::Faults(uffd) = std::mem::replace(&mut self.filling, Filling::Closed)
+            else {
+                unreachable!("matched Filling::Faults above");
+            };
+            unregister_and_wake_uffd(&*uffd, &self.regions, None);
+            drop(uffd);
         }
         self.window_dispatch.pending_faults.clear();
     }
