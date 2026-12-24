@@ -67,6 +67,13 @@ def _rust_wasm64_std_impl(ctx):
         fail("{}: no cargo in the Rust toolchain".format(ctx.label))
     library = [f for f in ctx.files.library]
     lib_root = library[0].path.split("/library/")[0] + "/library"
+    host_std_rlib = None
+    for f in ctx.files._host_std:
+        if f.basename.startswith("libstd-") and f.basename.endswith(".rlib"):
+            host_std_rlib = f
+            break
+    if not host_std_rlib:
+        fail("{}: no host libstd-*.rlib in the Rust toolchain".format(ctx.label))
 
     cmd = """set -euo pipefail
 root="$PWD"
@@ -111,13 +118,42 @@ replace-with = "vendored"
 directory = "$work/library/vendor"
 EOF
 
+# rules_rust 0.76+ splits rustc and host rust_std into separate external repositories, so rustc
+# cannot locate host libstd when cargo compiles build scripts unless --sysroot points at a merged
+# sysroot combining both.
+rustc_abs="$root/{rustc}"
+rustc_root="$(dirname "$(dirname "$rustc_abs")")"
+host_std_lib_dir="$(dirname "$root/{host_std_rlib}")"
+host_triple="$(basename "$(dirname "$host_std_lib_dir")")"
+host_sysroot="$work/host-sysroot"
+mkdir -p "$host_sysroot/lib/rustlib/$host_triple"
+for item in "$rustc_root"/lib/*; do
+    base="$(basename "$item")"
+    [[ "$base" == "rustlib" ]] && continue
+    ln -sf "$item" "$host_sysroot/lib/$base"
+done
+if [[ -d "$rustc_root/lib/rustlib/$host_triple/bin" ]]; then
+    ln -sf "$rustc_root/lib/rustlib/$host_triple/bin" "$host_sysroot/lib/rustlib/$host_triple/bin"
+fi
+ln -sf "$host_std_lib_dir" "$host_sysroot/lib/rustlib/$host_triple/lib"
+cat > "$work/rustc-wrapper.sh" <<EOF
+#!/usr/bin/env bash
+for arg in "\\$@"; do
+    if [[ "\\$arg" == "--sysroot" || "\\$arg" == --sysroot=* ]]; then
+        exec "$rustc_abs" "\\$@"
+    fi
+done
+exec "$rustc_abs" --sysroot "$host_sysroot" "\\$@"
+EOF
+chmod +x "$work/rustc-wrapper.sh"
+
 # libc_unstable_musl_v1_2_3: unkernel's musl is 1.2.5.
 export RUSTFLAGS="--cfg libc_unstable_musl_v1_2_3"
 export RUSTC_BOOTSTRAP=1
 # std keeps its bitcode, for the program's link (rust_wasm64_program, -Clto=fat) to optimize with
 # its own.
 export CARGO_PROFILE_RELEASE_LTO=fat
-export RUSTC="$root/{rustc}"
+export RUSTC="$work/rustc-wrapper.sh"
 export __CARGO_TESTS_ONLY_SRC_ROOT="$work/library"
 cp "$root/{target_json}" "$work/{target}.json"
 cd "$work/stub"
@@ -150,6 +186,7 @@ cp -R "$work/library/vendor/libc-{libc_version}/." "$root/{libc_out}/"
         lib_root = lib_root,
         patches = " ".join(["'{}'".format(p.path) for p in ctx.files.patches]),
         rustc = rustc.path,
+        host_std_rlib = host_std_rlib.path,
         cargo = cargo.path,
         target_json = ctx.file._target_json.path,
         target = _TARGET,

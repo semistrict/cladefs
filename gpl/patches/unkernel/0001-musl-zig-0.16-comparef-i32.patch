@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+musl (wasm64): skip Zig 0.15 comparef.zig patch on Zig 0.16+.
+
+Zig 0.16.0 already returns `i32` directly from all soft-float comparison helpers in
+`lib/compiler_rt/comparef.zig` (removing the old `builtin.cpu.arch.isAARCH64()` `CMP_RESULT`
+branch), so only rewrite `comparef.zig` when that legacy branch is present.
+
+--- a/unikernel/musl/build-sysroot.sh
++++ b/unikernel/musl/build-sysroot.sh
+@@ -103,8 +103,8 @@
+ p = sys.argv[1]
+ s = open(p).read()
+ old = "else if (builtin.cpu.arch.isAARCH64())"
+-assert old in s, "could not find isAARCH64() in Zig's comparef.zig"
+-open(p, "w").write(s.replace(old, "else if (builtin.cpu.arch.isAARCH64() or builtin.cpu.arch == .wasm64)", 1))
++if old in s:
++    open(p, "w").write(s.replace(old, "else if (builtin.cpu.arch.isAARCH64() or builtin.cpu.arch == .wasm64)", 1))
+ PYEOF
+ 	ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$OBJ/zig-cache}" \
+ 	ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-$OBJ/zig-local}" \

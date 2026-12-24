@@ -393,3 +393,111 @@ void w2c_unkernel_wasm_hnet_wake(struct w2c_unkernel *uk, u32 cpu) {
 	(void)uk;
 	(void)cpu;
 }
+
+/*
+ * ---- Dynamic wasm programs and software MMU: refused ----
+ *
+ * A cladefs guest runs a single statically fused binary; it never execs external wasm64 modules
+ * from files or uses software-MMU fork.
+ */
+
+u32 w2c_unkernel_wasm_program_open(struct w2c_unkernel *uk, u64 key, u64 key_len, u64 size,
+                                   u64 info) {
+	(void)uk;
+	(void)key;
+	(void)key_len;
+	(void)size;
+	(void)info;
+	return (u32)-KW_ENOSYS;
+}
+
+u32 w2c_unkernel_wasm_program_write(struct w2c_unkernel *uk, u32 handle, u64 offset, u64 buf,
+                                    u64 len) {
+	(void)uk;
+	(void)handle;
+	(void)offset;
+	(void)buf;
+	(void)len;
+	return (u32)-KW_ENOSYS;
+}
+
+u32 w2c_unkernel_wasm_program_compile(struct w2c_unkernel *uk, u32 handle, u64 info) {
+	(void)uk;
+	(void)handle;
+	(void)info;
+	return (u32)-KW_ENOSYS;
+}
+
+u64 w2c_unkernel_wasm_program_start(struct w2c_unkernel *uk, u32 handle, u64 mem_base) {
+	(void)uk;
+	(void)handle;
+	(void)mem_base;
+	return (u64)-KW_ENOSYS;
+}
+
+void w2c_unkernel_wasm_program_close(struct w2c_unkernel *uk, u32 handle) {
+	(void)uk;
+	(void)handle;
+}
+
+u32 w2c_unkernel_wasm_program_clone(struct w2c_unkernel *uk, u32 parent_handle) {
+	(void)uk;
+	(void)parent_handle;
+	return (u32)-KW_ENOSYS;
+}
+
+u32 w2c_unkernel_wasm_program_publish(struct w2c_unkernel *uk, u32 handle, u64 share_id) {
+	(void)uk;
+	(void)handle;
+	(void)share_id;
+	return (u32)-KW_ENOSYS;
+}
+
+u32 w2c_unkernel_wasm_program_import(struct w2c_unkernel *uk, u64 share_id) {
+	(void)uk;
+	(void)share_id;
+	return (u32)-KW_ENOSYS;
+}
+
+void w2c_unkernel_wasm_program_unpublish(struct w2c_unkernel *uk, u64 share_id) {
+	(void)uk;
+	(void)share_id;
+}
+
+u32 w2c_unkernel_wasm_program_start_mmu(struct w2c_unkernel *uk, u32 handle, u32 pt_handle,
+                                        u64 mem_base, u64 exports_out) {
+	(void)uk;
+	(void)handle;
+	(void)pt_handle;
+	(void)mem_base;
+	(void)exports_out;
+	return (u32)-KW_ENOSYS;
+}
+
+u32 w2c_unkernel_wasm_mmu_create(struct w2c_unkernel *uk) {
+	(void)uk;
+	return (u32)-KW_ENOSYS;
+}
+
+void w2c_unkernel_wasm_mmu_destroy(struct w2c_unkernel *uk, u32 pt_handle) {
+	(void)uk;
+	(void)pt_handle;
+}
+
+void w2c_unkernel_wasm_mmu_set_pte(struct w2c_unkernel *uk, u32 pt_handle, u32 vpn, u32 r_entry,
+                                   u32 w_entry) {
+	(void)uk;
+	(void)pt_handle;
+	(void)vpn;
+	(void)r_entry;
+	(void)w_entry;
+}
+
+void w2c_unkernel_wasm_mmu_clear_range(struct w2c_unkernel *uk, u32 pt_handle, u32 vpn, u32 count,
+                                       u32 write_only) {
+	(void)uk;
+	(void)pt_handle;
+	(void)vpn;
+	(void)count;
+	(void)write_only;
+}

@@ -31,7 +31,7 @@ async-trait = { workspace = true, optional = true }
 # cladefs: the frames of where a read missed every cache, resolved only when shown (TASK-672.2).
 backtrace = { version = "0.3.77", optional = true }
 bincode.workspace = true
-bytes = "1.12.1"
+bytes = "1.12.2"
 extent_frame = { path = "../extent_frame", default-features = false }
 extent_keys = { path = "../extent_keys", default-features = false }
 # cladefs: the environment bucket options are read from, an embedder's over the process's
@@ -44,15 +44,15 @@ futures.workspace = true
 gcs_proto = { workspace = true, optional = true }
 tonic = { package = "madsim-tonic", version = "=0.6.0", features = ["tls-aws-lc", "tls-native-roots"], optional = true }
 crc-fast = { workspace = true, optional = true }
-chrono = { version = "0.4.45", default-features = false, features = ["std"], optional = true }
-prost-types = { version = "0.14.4", optional = true }
+chrono = { version = "0.4.46", default-features = false, features = ["std"], optional = true }
+prost-types = { version = "0.14.6", optional = true }
 # cladefs: HTTP date parsing and formatting for the bucket's clock and test S3 server (board 10238).
-httpdate = { version = "1.0.3", optional = true }
-hyper = { version = "1.12.0", default-features = false, optional = true }
+httpdate = { version = "1.0.4", optional = true }
+hyper = { version = "1.13.1", default-features = false, optional = true }
 # cladefs: the S3 server in memory, for other crates' tests too (`testing`, TASK-449).
 http-body-util = { version = "0.1.5", optional = true }
-hyper-util = { version = "0.1.21", features = ["tokio"], optional = true }
-imbl = { version = "7.0.2", features = ["serde"] }
+hyper-util = { version = "0.1.22", features = ["tokio"], optional = true }
+imbl = { version = "7.1.0", features = ["serde"] }
 libc = { workspace = true, optional = true }
 log.workspace = true
 object_store = { workspace = true, optional = true }
@@ -81,8 +81,8 @@ getrandom = { version = "0.2.17", features = ["js"] }
 # this crate alone, as scripts/test-azurite.sh's is, has from nothing else.
 bucket_cell = { path = ".", features = ["testing"] }
 http-body-util = "0.1.5"
-hyper = { version = "1.12.0", features = ["server", "http1"] }
-hyper-util = { version = "0.1.21", features = ["tokio"] }
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # And set its failpoints: a file system refusing to bypass the page cache (TASK-433.6).

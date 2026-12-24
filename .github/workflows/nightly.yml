@@ -79,7 +79,7 @@ jobs:
         run: |
           rustup toolchain install
           (cd vendor/firecracker && rustup toolchain install)
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny@0.22.0
       - name: Advisories against every lock
@@ -464,7 +464,7 @@ jobs:
       - name: Rust nightly for branch coverage
         run: |
           rustup toolchain install nightly-2026-10-12 --profile minimal -c llvm-tools
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest,cargo-llvm-cov
       - name: The full-stack simulation's coverage, 50 seeds

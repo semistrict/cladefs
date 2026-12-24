@@ -107,7 +107,10 @@ fn repair_salted_records(slice: &mut [u8], salt: u64) {
             break;
         }
         let payload = &slice[at + 12..at + 12 + len];
-        let expected = rapidhash::rapidhash_seeded(payload, RECORD_HASH_SEED ^ len as u64) ^ salt;
+        let secrets = rapidhash::v1::RapidSecrets::seed_cpp(RECORD_HASH_SEED ^ len as u64);
+        let expected =
+            rapidhash::v1::rapidhash_v1_inline::<true, false, false, true>(payload, &secrets)
+                ^ salt;
         slice[at + 4..at + 12].copy_from_slice(&expected.to_le_bytes());
         at += 12 + len;
     }
@@ -120,7 +123,10 @@ fn repair_cell_dir_hashes(buf: &mut Vec<u8>, rng: &mut Rng) {
         return;
     }
     if buf.starts_with(b"FXLG") && buf.len() >= LOG_HEADER_LEN {
-        let header_hash = rapidhash::rapidhash(&buf[..LOG_HASHED_LEN]);
+        let header_hash = rapidhash::v1::rapidhash_v1_inline::<true, false, false, true>(
+            &buf[..LOG_HASHED_LEN],
+            &rapidhash::v1::DEFAULT_RAPID_SECRETS,
+        );
         buf[LOG_HASHED_LEN..LOG_HEADER_LEN].copy_from_slice(&header_hash.to_le_bytes());
         if buf.len() > LOG_RECORDS_OFF {
             let salt = u64::from_le_bytes(buf[8..16].try_into().expect("8 bytes"));

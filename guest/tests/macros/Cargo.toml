@@ -6,5 +6,5 @@ edition = "2024"
 proc-macro = true
 
 [dependencies]
-syn = "2.0.96"
-quote = "1.0.38"
+syn = "3.0.10"
+quote = "1.0.47"

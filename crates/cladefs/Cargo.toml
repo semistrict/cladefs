@@ -34,9 +34,9 @@ libcladefs.workspace = true
 local_cell.workspace = true
 log.workspace = true
 rand.workspace = true
-rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std"] }
 serde_json = "1.0.157"
-tar = { version = "0.4.46", default-features = false }
+tar = { version = "0.4.47", default-features = false }
 tokio.workspace = true
 url.workspace = true
 cladefsd.workspace = true
@@ -65,7 +65,7 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
 proptest.workspace = true
 extent_device.workspace = true
 tempfile.workspace = true
-tonic-health = "0.14.6"
+tonic-health = "0.14.11"
 cladefsd = { workspace = true, features = ["failpoints", "testing", "tests-kms"] }
 
 [lints]
@@ -73,4 +73,4 @@ workspace = true
 
 [target.'cfg(madsim)'.dev-dependencies]
 sqlite_cladefs = { path = "../sqlite_cladefs" }
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }

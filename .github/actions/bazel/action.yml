@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Installs pinned Bazelisk v1.30.0 (verified by SHA-256) and, on Linux, the lld .bazelrc's exec
+# Installs pinned Bazelisk v1.31.0 (verified by SHA-256) and, on Linux, the lld .bazelrc's exec
 # links use, and configures persistent Bazel repository + disk caches via ~/.bazelrc for CI jobs.
 #
 # Cache layout (v3 repo / v3 disk):
@@ -136,7 +136,7 @@ runs:
         packages: lld
     - name: Register post-job Bazel cache pruner
       uses: ./.github/actions/bazel-prune
-    - name: Install pinned Bazelisk v1.30.0
+    - name: Install pinned Bazelisk v1.31.0
       shell: bash
       run: '"$GITHUB_ACTION_PATH/install-bazelisk.sh"'
     - name: Configure Bazel repository and disk cache

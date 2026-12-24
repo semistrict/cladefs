@@ -5,14 +5,14 @@
 """Bzlmod repository extension for building unkernel's Wasm64 DAX kernel with pinned toolchains (board 17009).
 
 Pins match `gpl/unkernel/kernel/build.sh` and `gpl/unkernel/build.zig.zon`:
-- `@unkernel_linux//:kernel.tar`: Linux 7.3.8 base commit (`5c986616994475d0e5f56f22dfddd2fadcd2c07b`)
+- `@unkernel_linux//:kernel.tar`: Linux 7.4 base commit (`87b69755cfd30f028f8f8822a7f1ea88036f7d88`)
 - `@unkernel_llvm_src//:llvm.tar`: sparse `llvmorg-22.1.8` sources for patched `wasm-ld`
 - `@unkernel_llvm_toolchain//:all`: prebuilt LLVM 22.1.8 Linux toolchain (`clang`, `clang++`, `ld.lld`, `llvm-*`)
 - `@unkernel_zig//:all`: prebuilt Zig 0.16.0 Linux toolchain for unkernel's wasm64 musl
 - `@unkernel_cmake//:all`: prebuilt CMake 3.31.6 Linux binary for building patched `wasm-ld`
 - `@unkernel_ninja//:all`: prebuilt Ninja 1.12.1 Linux binary for building patched `wasm-ld`
 - `@unkernel_musl//:musl.tar.gz`: musl 1.2.5's source, for the wasm64 sysroot fused guests link against
-- `@rust_src//:library`: Rust 1.100.0's `library/` (rust-src, with its vendored crates), from which
+- `@rust_src//:library`: Rust 1.100.1's `library/` (rust-src, with its vendored crates), from which
   the wasm64 std fused Rust guests use is built (`//tools/bazel:rust_wasm64.bzl`)
 
 All repositories are fetched lazily only when a manual `//gpl:unkernel*` target is built.
@@ -20,7 +20,7 @@ All repositories are fetched lazily only when a manual `//gpl:unkernel*` target 
 
 # Pinned to gpl/unkernel/kernel/build.sh.
 _LINUX_REPO = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
-_LINUX_BASE = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
+_LINUX_BASE = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 
 _LLVM_REPO = "https://github.com/llvm/llvm-project.git"
 _LLVM_TAG = "llvmorg-22.1.8"
@@ -122,7 +122,7 @@ exports_files(["kernel.tar"])
 _unkernel_linux_repo = repository_rule(
     implementation = _unkernel_linux_repo_impl,
     attrs = {},
-    doc = "Fetches and verifies the pinned Linux 7.3.4 base commit for unkernel.",
+    doc = "Fetches and verifies the pinned Linux 7.4 base commit for unkernel.",
 )
 
 def _unkernel_llvm_src_repo_impl(rctx):
@@ -370,14 +370,14 @@ _unkernel_musl_repo = repository_rule(
 
 # Rust's own sources for the toolchain the workspace pins (rust-toolchain.toml, MODULE.bazel's
 # rust.toolchain): a std built from another version's would not load into its rustc.
-_RUST_SRC_URL = "https://static.rust-lang.org/dist/rust-src-1.100.0.tar.xz"
-_RUST_SRC_SHA256 = "107afa7819b500c573b21a160b08f1a20bc2dfd99550717e1ffbbdb09da7ec6e"
+_RUST_SRC_URL = "https://static.rust-lang.org/dist/rust-src-1.100.1.tar.xz"
+_RUST_SRC_SHA256 = "7fa2b6310c255785f6567c5745b38a7c75070703f777d0c8c53a867019b31128"
 
 def _rust_src_repo_impl(rctx):
     rctx.download_and_extract(
         url = _RUST_SRC_URL,
         sha256 = _RUST_SRC_SHA256,
-        stripPrefix = "rust-src-1.100.0/rust-src/lib/rustlib/src/rust",
+        stripPrefix = "rust-src-1.100.1/rust-src/lib/rustlib/src/rust",
     )
     rctx.file(
         "BUILD.bazel",
@@ -394,7 +394,7 @@ filegroup(
 _rust_src_repo = repository_rule(
     implementation = _rust_src_repo_impl,
     attrs = {},
-    doc = "Downloads and verifies Rust 1.100.0's rust-src: library/ and the crates it vendors.",
+    doc = "Downloads and verifies Rust 1.100.1's rust-src: library/ and the crates it vendors.",
 )
 
 def _unkernel_deps_impl(mctx):

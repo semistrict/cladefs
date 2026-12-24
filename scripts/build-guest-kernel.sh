@@ -89,8 +89,6 @@ commit() {
 }
 commit 0003-virtio-extent.patch drivers/virtio_extent include/linux/virtio_extent.h
 commit 0011-dax-a-folio-put-for-good-keeps-no-share-count.patch
-commit 0014-fs-rotate-inodes-whose-page-cache-could-not-be-dropped.patch
-commit 0015-fs-dont-lose-inodes-another-lru-walker-is-isolating.patch
 commit 0016-dax-ops-flush-hook.patch
 commit 0017-dax-flush-dirty-entries-before-layout-break-delete.patch
 commit 0018-dax-downgrade-pmd-entry-on-pte-cow-write-fault.patch

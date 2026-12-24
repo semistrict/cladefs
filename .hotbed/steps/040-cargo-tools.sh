@@ -5,7 +5,7 @@ set -euo pipefail
 mkdir -p "$HOTBED_BIN"
 arch="$(uname -m)"
 if ! command -v cargo-nextest >/dev/null 2>&1; then
-  curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-${arch}-unknown-linux-gnu.tar.gz" | tar -xz -C "$HOTBED_BIN"
+  curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-${arch}-unknown-linux-gnu.tar.gz" | tar -xz -C "$HOTBED_BIN"
 fi
 if ! command -v cargo-mutants >/dev/null 2>&1; then
   if [ "$arch" = "x86_64" ]; then

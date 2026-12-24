@@ -49,7 +49,14 @@ impl std::fmt::Debug for Model {
             .extents
             .iter()
             .map(|(extent, data)| {
-                (extent.sequence, data.len() / BLOCK, rapidhash::rapidhash(data) as u16)
+                (
+                    extent.sequence,
+                    data.len() / BLOCK,
+                    rapidhash::v1::rapidhash_v1_inline::<true, false, false, true>(
+                        data,
+                        &rapidhash::v1::DEFAULT_RAPID_SECRETS,
+                    ) as u16,
+                )
             })
             .collect();
         write!(f, "{extents:?} root {:?}", String::from_utf8_lossy(&self.root))
@@ -434,7 +441,15 @@ fn digest(dir: &MemDir) -> Digest {
                     true => extent_frame::data(&data, &keys.of(CELL.id)).ok(),
                     false => None,
                 };
-                Some((data.len() as u64, opened.map_or(0, |data| rapidhash::rapidhash(&data))))
+                Some((
+                    data.len() as u64,
+                    opened.map_or(0, |data| {
+                        rapidhash::v1::rapidhash_v1_inline::<true, false, false, true>(
+                            &data,
+                            &rapidhash::v1::DEFAULT_RAPID_SECRETS,
+                        )
+                    }),
+                ))
             }
         };
         digest.insert(path, held);
