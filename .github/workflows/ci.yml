@@ -449,6 +449,15 @@ jobs:
       - name: The alerting rules, by promtool
         run: scripts/check-alerts.sh
 
+  # Markdown keeps a line per sentence (.rumdl.toml): a check of seconds, so it needs no path filter.
+  markdown:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: A line per sentence, by rumdl
+        run: scripts/markdown.sh
+
   # Frozen proto APIs (doc-28, board 10056): the control, mount, peer, and machined APIs only grow.
   # `scripts/format-freeze.py` runs unconditionally inside `changes`; this job runs `go/compat.sh`
   # whenever .proto/buf inputs change on PRs and on every push to main.

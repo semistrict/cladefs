@@ -6,6 +6,12 @@
 Use its terms in new code, docs and tasks; where it lists a word as ambiguous, say the qualified form.
 A new term of art, or one that changed meaning, goes into it with the change.
 
+## Markdown: a line per sentence
+
+The user's rule (2026-12-24): every Markdown file keeps each sentence on a line of its own, however long, so that a diff shows the sentences that changed.
+`scripts/markdown.sh --fix` rewraps, with rumdl (`.rumdl.toml`), and CI's `markdown` job fails on a file that isn't.
+After a merge conflict over wrapping, take either side's text and run it again.
+
 ## Crate names: underscores
 
 A crate of cladefs's own is named in lower case with underscores (`bucket_cell`, `local_cell`), and lives in the directory of that name in `crates/`: the name Rust code says (`use bucket_cell::Bucket`), so that one spelling finds a crate in code, manifests, Bazel labels and scripts (the user asked for a convention, 2026-11-27).
