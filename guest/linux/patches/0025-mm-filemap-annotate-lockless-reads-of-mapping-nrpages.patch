@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Upstream: based on [PATCH v3] "mm/filemap: annotate lockless reads of mapping->nrpages"
+# (Reviewed-by: Jan Kara, https://lore.kernel.org/all/20261012143921.283806-1-ngocthang2710.1999@gmail.com/,
+# dropped from mm-new as [to-be-updated]; not yet in mainline or 6.18 stable).
+# Board 19678; drop once upstream and in the base kernel.
+mm/filemap: annotate lockless mapping_needs_writeback() reads
+
+mapping->nrpages is updated under mapping->i_pages.xa_lock (in both page
+cache additions/deletions and fs/dax.c entry insertions/removals), while
+filemap_write_and_wait_range() and file_write_and_wait_range() check
+mapping_needs_writeback(mapping) locklessly as a fast-path hint.
+
+Under KCSAN (e.g. fdatasync(2) racing DAX page faults in grab_mapping_entry()),
+the plain read in mapping_needs_writeback() triggers:
+
+  BUG: KCSAN: data-race in file_write_and_wait_range / grab_mapping_entry
+
+The lockless check is benign: any write completed before fdatasync/fsync
+already published its mapping->nrpages increment before releasing xa_lock
+and installing the writable PTE (and DAX write(2) flushes inline without
+relying on mapping->i_pages), so a completed write that still has a dirty
+entry needing writeback is guaranteed to be seen as non-zero.  An
+unsynchronized concurrent fault (or read fault) may legitimately serialize
+either before or after the sync.
+
+Use READ_ONCE() inside mapping_needs_writeback() to prevent compiler load
+tearing/fusing, and annotate its two lockless hint callers with data_race()
+rather than putting data_race() inside the helper, so future callers that
+expect synchronized access are not silently exempted and KCSAN continues to
+check locked writers.
+
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 111111111111..222222222222 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -642,7 +642,7 @@ EXPORT_SYMBOL(filemap_fdatawait_keep_errors);
+ /* Returns true if writeback might be needed or already in progress. */
+ static bool mapping_needs_writeback(struct address_space *mapping)
+ {
+-	return mapping->nrpages;
++	return READ_ONCE(mapping->nrpages);
+ }
+ 
+ bool filemap_range_has_writeback(struct address_space *mapping,
+@@ -691,7 +691,8 @@ int filemap_write_and_wait_range(struct address_space *mapping,
+ 	if (lend < lstart)
+ 		return 0;
+ 
+-	if (mapping_needs_writeback(mapping)) {
++	/* Lockless hint; a stale value is harmless */
++	if (data_race(mapping_needs_writeback(mapping))) {
+ 		err = __filemap_fdatawrite_range(mapping, lstart, lend,
+ 						 WB_SYNC_ALL);
+ 		/*
+@@ -794,7 +795,8 @@ int file_write_and_wait_range(struct file *file, loff_t lstart, loff_t lend)
+ 	if (lend < lstart)
+ 		return 0;
+ 
+-	if (mapping_needs_writeback(mapping)) {
++	/* Lockless hint; a stale value is harmless */
++	if (data_race(mapping_needs_writeback(mapping))) {
+ 		err = __filemap_fdatawrite_range(mapping, lstart, lend,
+ 						 WB_SYNC_ALL);
+ 		/* See comment of filemap_write_and_wait() */

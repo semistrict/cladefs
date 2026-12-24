@@ -241,41 +241,57 @@ static void vext_disk_requeue_word(struct vext_disk *vd, unsigned long word, uns
 static int vext_disk_drain_locked(struct vext_disk *vd, unsigned int *n_runs, bool *sent)
 {
 	u64 run_start = 0, run_end = 0;
-	unsigned long word;
+	unsigned long n_summary = BITS_TO_LONGS(vd->nr_words);
+	unsigned long s_idx;
 	int err;
 
-	for_each_set_bit(word, vd->dirty_words, vd->nr_words) {
-		unsigned long bits;
+	/*
+	 * Scan the summary bitmap with READ_ONCE(): vext_disk_mark_dirty() may run
+	 * concurrently from dax_flush() (without vd->copying) using atomic set_bit(),
+	 * whereas for_each_set_bit() performs plain unmarked loads in _find_next_bit().
+	 */
+	for (s_idx = 0; s_idx < n_summary; s_idx++) {
+		unsigned long sw = READ_ONCE(vd->dirty_words[s_idx]);
 
-		clear_bit(word, vd->dirty_words);
-		smp_mb__after_atomic();
-		bits = xchg(&vd->dirty_pages[word], 0);
-		while (bits) {
-			unsigned int b = __ffs(bits);
-			unsigned long shifted = bits >> b;
-			unsigned int count = (shifted == ~0UL) ? (BITS_PER_LONG - b) : ffz(shifted);
-			u64 s = ((u64)word * BITS_PER_LONG + b) << PAGE_SHIFT;
-			u64 e = s + ((u64)count << PAGE_SHIFT);
+		while (sw) {
+			unsigned int bit = __ffs(sw);
+			unsigned long word = s_idx * BITS_PER_LONG + bit;
+			unsigned long bits;
 
-			if (b + count >= BITS_PER_LONG)
-				bits = 0;
-			else
-				bits &= ~(((1UL << count) - 1) << b);
+			sw &= sw - 1;
+			if (word >= vd->nr_words)
+				break;
 
-			if (run_end == s) {
-				run_end = e;
-			} else {
-				if (run_end > run_start) {
-					err = vext_disk_push_run(vd, n_runs, sent, run_start,
-								 run_end);
-					if (err) {
-						vext_disk_mark_dirty(vd, s, e - s);
-						vext_disk_requeue_word(vd, word, bits);
-						return err;
+			clear_bit(word, vd->dirty_words);
+			smp_mb__after_atomic();
+			bits = xchg(&vd->dirty_pages[word], 0);
+			while (bits) {
+				unsigned int b = __ffs(bits);
+				unsigned long shifted = bits >> b;
+				unsigned int count = (shifted == ~0UL) ? (BITS_PER_LONG - b) : ffz(shifted);
+				u64 s = ((u64)word * BITS_PER_LONG + b) << PAGE_SHIFT;
+				u64 e = s + ((u64)count << PAGE_SHIFT);
+
+				if (b + count >= BITS_PER_LONG)
+					bits = 0;
+				else
+					bits &= ~(((1UL << count) - 1) << b);
+
+				if (run_end == s) {
+					run_end = e;
+				} else {
+					if (run_end > run_start) {
+						err = vext_disk_push_run(vd, n_runs, sent, run_start,
+									 run_end);
+						if (err) {
+							vext_disk_mark_dirty(vd, s, e - s);
+							vext_disk_requeue_word(vd, word, bits);
+							return err;
+						}
 					}
+					run_start = s;
+					run_end = e;
 				}
-				run_start = s;
-				run_end = e;
 			}
 		}
 	}
