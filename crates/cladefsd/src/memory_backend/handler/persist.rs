@@ -493,6 +493,13 @@ impl Vm {
             let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
             let abort_scan = |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                 abort.store(true, Ordering::Release);
+                // Fence any still-live external peer BEFORE unregistering UFFD so no vCPU can
+                // resume with unregistered zero pages or dropped write protection, without waiting
+                // for exit (exit may depend on waking an `async_pf_execute` kworker below).
+                if !self.peer.is_self() && !self.peer.has_exited() {
+                    // The failed peer may already have exited.
+                    let _ = self.peer.kill();
+                }
                 // Unregister and wake all UFFD ranges BEFORE closing our duplicate fd so the
                 // kernel wakes any `process_vm_readv` or KVM `async_pf_execute` worker sleeping in
                 // `handle_userfault` (MISSING, WP, or MINOR) even when the VM process retains its
@@ -506,10 +513,6 @@ impl Vm {
                         fault_addr.map(|addr| (addr, ps)),
                     );
                     drop(active);
-                }
-                if !self.peer.is_self() {
-                    // The failed peer may already have exited.
-                    let _ = self.peer.kill();
                 }
             };
             // No return while it runs: the scope would wait for it.

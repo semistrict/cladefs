@@ -135,17 +135,26 @@ impl Vm {
     /// Unregisters and wakes every VM region on a `Faults` userfaultfd before closing our copy of
     /// the descriptor once `self.gone` is observed (or during `Vm::drop`).
     ///
+    /// If an external lazy peer is still alive (for example during a daemon drain or fatal queue
+    /// error), initiates `SIGKILL` through its `pidfd` BEFORE unregistering UFFD so no live vCPU
+    /// can resume on an unregistered anonymous page as zeros or lose write protection. We do NOT
+    /// wait for peer exit before `unregister_and_wake_uffd`: if a vCPU is already blocked in
+    /// `kvm_clear_async_pf_completion_queue -> cancel_work_sync` waiting on a KVM
+    /// `async_pf_execute` kworker parked in `handle_userfault` (which ignores `SIGKILL`), the peer
+    /// cannot finish exiting until `unregister_and_wake_uffd` wakes that kworker.
+    ///
     /// Firecracker keeps its own dup of the userfaultfd open for atomic `mremap` staging
     /// (`vendor/firecracker/src/vmm/src/memory_backend.rs`), so simply closing our fd leaves the
-    /// kernel file's refcount at 1 and skips `userfaultfd_release()`. Without explicit
-    /// `UFFDIO_UNREGISTER` + `UFFDIO_WAKE`, both our own workers blocked in `process_vm_readv` ->
-    /// `handle_userfault` and KVM `async_pf_execute` kworkers parked in `handle_userfault` (which
-    /// ignore `SIGKILL` and block `kvm_clear_async_pf_completion_queue` -> `cancel_work_sync` in
-    /// uninterruptible D-state until host reboot) remain wedged forever (review 1511 #6407, review
+    /// kernel file's refcount at 1 and skips `userfaultfd_release()` (review 1511 #6407, review
     /// 1513 #6419, board #19695).
     #[cfg(target_os = "linux")]
     pub(super) fn close_uffd_on_dead_peer(&mut self) {
         if matches!(self.filling, Filling::Faults(_)) {
+            if !self.peer.is_self() && !self.peer.has_exited() {
+                // Fence any still-live external lazy peer before removing UFFD handling; the peer
+                // may race to exit concurrently.
+                let _ = self.peer.kill();
+            }
             let Filling::Faults(uffd) = std::mem::replace(&mut self.filling, Filling::Closed)
             else {
                 unreachable!("matched Filling::Faults above");
