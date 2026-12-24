@@ -734,7 +734,7 @@ impl Daemon {
     /// Returns the daemon-owned host directory for `cell` in this daemon's [`super::disks::DiskPool`],
     /// if configured and known (for white-box tests inspecting encryption at rest or footprint).
     pub fn cell_path(&self, cell: cladefs_core::CellId) -> Option<PathBuf> {
-        let found = self.disk_pool.get()?.find_cell_sync(cell);
+        let found = self.disk_pool.get()?.find_sync(cell);
         found.unwrap_or_else(|errno| panic!("finding cell {cell}'s directory: {errno}"))
     }
 
@@ -968,13 +968,12 @@ impl Daemon {
                 return Err(cladefs_core::Errno::EINVAL);
             }
         }
-        let pool = Arc::clone(self.disk_pool().ok_or(cladefs_core::Errno::ENOTSUP)?);
         let lookup: Vec<_> =
             cells.into_iter().filter(|g| !versions.contains_key(&g.cell)).collect();
         let mut resolved: Vec<(cladefs_core::CellId, PathBuf, bool)> =
             Vec::with_capacity(lookup.len());
         for grant in lookup {
-            let dir = pool.find_cell(grant.cell).await?.ok_or(cladefs_core::Errno::ENOENT)?;
+            let dir = crate::cells::managed_cell_dir(self, grant.cell).await?;
             resolved.push((grant.cell, dir, grant.read_only));
         }
         let owner = match tenant {

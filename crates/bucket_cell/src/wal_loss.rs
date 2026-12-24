@@ -16,8 +16,11 @@ const FORMAT: formats::Format = formats::Format::new("wal loss", 2, 2);
 const MAX_REASON: usize = 512;
 const MAX_BYTES: usize = 64 << 10;
 
+/// What the keys of the declarations start with.
+pub(crate) const PREFIX: &str = "lost-wal-volumes/";
+
 fn path(id: [u8; 16]) -> String {
-    format!("lost-wal-volumes/{}", layout::format_wal_uuid(id))
+    format!("{PREFIX}{}", layout::format_wal_uuid(id))
 }
 
 /// A volume-loss declaration stored at `lost-wal-volumes/<uuid>` in the root bucket.

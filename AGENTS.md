@@ -70,7 +70,7 @@ commit but leaves the submodule checkout on disk at its old commit—so `git sta
 
 ## Frozen formats and storage-version ratchets: old versions stay readable, new versions wait for the ratchet
 
-The user's rule (2026-11-23, updated 2026-12-22; doc-28): every persistent on-disk and bucket format
+The user's rule (2026-11-23, updated 2026-12-24; doc-28): every persistent on-disk and bucket format
 family (bucket layout, bucket events, bucket metadata, WAL loss declarations, cell directories, cell
 records, ephemeral hosts, extent frames, block devices, all KMS backends, Firecracker snapshot
 extent state, and machine snapshot metadata) is pinned by its golden corpus under
@@ -78,16 +78,17 @@ extent state, and machine snapshot metadata) is pinned by its golden corpus unde
 bucket's metadata (`metadata.json`: `storage`, what its hosts write; `storage_versions`, every
 version the bucket may hold objects of).
 
-**The baseline is 2026-12-22.** cladefs was not in production yet, so every version before that
-day's was dropped, once (hotbed question 742): each family's `oldest` is its version then, and
-`OLDEST_STORAGE` is 13. Everything below holds from there on; that a format is young, or that
-"nothing uses it yet", is no reason to drop another version.
+**The baseline is 2026-12-24.** cladefs was not in production yet, so every version before 2026-12-22's
+was dropped, once (hotbed question 742), and then storage version 13 for 14 (hotbed question 744):
+each family's `oldest` is its version of that day, and `OLDEST_STORAGE` is 14. A bucket at 13 is
+converted, with its hosts stopped, by `cladefsctl sweep-storage` (`bucket_cell::upgrade`), the only code
+that reads it, which goes with the next storage version. Everything below holds from there on; that a
+format is young, or that "nothing uses it yet", is no reason to drop another version.
 
 - **A field added is a new version of its family.** Moving every format to keep the fields it
   doesn't know was dropped (the user, 2026-12-23; `dead-ends/unknown-fields-kept-by-every-format.md`):
-  don't start it again. Only the JSON of bucket metadata, WAL loss declarations and a record's
-  hand-over (`layout::transfer`) keeps them (`#[serde(flatten)] unknown`), so a field is added there
-  without a bump; keep that as it is. Bucket events are protobuf, but an older build drops what it
+  don't start it again. Only the JSON of bucket metadata and WAL loss declarations keeps them
+  (`#[serde(flatten)] unknown`), so a field is added there without a bump; keep that as it is. Bucket events are protobuf, but an older build drops what it
   doesn't know when it publishes, so a field there is a new version too.
 - **Do not discourage new storage versions when they are the best design — just ask the user for
   confirmation.** If bumping a storage version is the cleanest way to solve a problem, recommend it
@@ -97,7 +98,7 @@ day's was dropped, once (hotbed question 742): each family's `oldest` is its ver
   family's frozen `oldest` through `current` (`oldest..=current` of its `formats::Format`, through
   `Format::check`) and refuse any other by name. Never make backwards-incompatible changes: stored
   data from every frozen version must remain readable indefinitely, with old types and decoders
-  preserved and converted on read (e.g., `From<V45> for V46`). Nothing is rewritten in place to
+  preserved and converted on read (e.g., `From<V46> for V47`). Nothing is rewritten in place to
   convert it.
 - **New versions wait for the ratchet, and writing has a floor (the user, 2026-12-17; board 18791).**
   `format-bucket` starts a bucket at this build's `CURRENT_STORAGE`; `[bucket] ratchet = "manual"`
@@ -114,8 +115,8 @@ day's was dropped, once (hotbed question 742): each family's `oldest` is its ver
   ratcheted. Upgrading across several storage versions goes through the last build that writes
   each, or ratchets first.
 - **A bucket holding versions this build doesn't read opens with a warning (the user,
-  2026-12-22).** If `storage_versions` lists any, the daemon logs a warning and starts, once the
-  bucket is ratcheted to a version it writes: new cells work, and an old cell is refused by name
+  2026-12-22).** One still at such a version is refused (`GateError::Unread`). If one past it lists any
+  in `storage_versions`, the daemon logs a warning and starts: new cells work, and an old cell is refused by name
   (`formats::Refused`) when something reads it.
 - **The corpus is append-only.** An approved new version adds its cases (`CLADEFS_FORMATS_WRITE=1`
   on the family's corpus test writes the missing ones) and never edits, deletes or moves an old

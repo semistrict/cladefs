@@ -27,6 +27,7 @@ pub(crate) async fn place(
     let promote_guard = crate::promote::guard_delete(daemon, &key)?;
     let _guards = (held, migration_guard, promote_guard);
     let host = daemon.host.clone();
+    crate::copies::refuse_offered(daemon, &path)?;
     if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
         return Err(Errno::EBUSY.into());
     }

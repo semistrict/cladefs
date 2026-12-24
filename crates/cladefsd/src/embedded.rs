@@ -37,7 +37,8 @@ use crate::cells::{self, CellWriter, Hold};
 pub use bucket_cell::cell::Kind;
 use cladefs_core::cell_table::Writer;
 use cladefs_core::pages::Arena;
-use cladefs_core::{CellId, Errno, OpenCell};
+use cladefs_core::{CellId, CellOf, Errno, OpenCell};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -462,12 +463,12 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let disk = pool.pick_disk()?;
-            let (path, id) = cells::new_managed_cell(&daemon, &disk, tenant).await?;
-            let new = cells::New { capacity, kind, tenant, cell: Some(id), ephemeral: false };
-            let embedded =
-                embed(&daemon, &path, Some(new), arena_of(&daemon, tenant)?, false).await?;
-            pool.register_cell(id, path);
-            Ok(embedded)
+            let cell = cells::new_cell(&daemon, tenant).await?;
+            let new = cells::New { capacity, kind, of: CellOf::Minted(cell), ephemeral: false };
+            cells::make_in_new_dir(&daemon, &disk, cell, async |path: PathBuf| {
+                embed(&daemon, &path, Some(new), arena_of(&daemon, tenant)?, false).await
+            })
+            .await
         })
         .await
     }
@@ -479,8 +480,8 @@ impl Daemon {
         self.run(async move {
             #[cfg(not(madsim))]
             let _fd_guard = admit_embedded_fds(&daemon)?;
-            let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
-            let path = cells::managed_cell_dir(&pool, cell).await?;
+            daemon.disk_pool().ok_or(Errno::EINVAL)?;
+            let path = cells::managed_cell_dir(&daemon, cell).await?;
             embed_adopting(&daemon, &path, cell.tenant, false, true).await
         })
         .await
@@ -501,8 +502,8 @@ impl Daemon {
         self.run(async move {
             #[cfg(not(madsim))]
             let _fd_guard = admit_embedded_fds(&daemon)?;
-            let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
-            let path = cells::managed_cell_dir(&pool, cell).await?;
+            daemon.disk_pool().ok_or(Errno::EINVAL)?;
+            let path = cells::managed_cell_dir(&daemon, cell).await?;
             embed_adopting(&daemon, &path, cell.tenant, true, around_cache).await
         })
         .await
@@ -524,10 +525,16 @@ impl Daemon {
             let disk = pool.pick_disk()?;
             let (path, id) = cells::new_managed_cell(&daemon, &disk, tenant).await?;
             let forked = (CellId { tenant: from.tenant, id: from.cell }, from.version);
-            cells::fork_version(&daemon, forked, capacity, (&path, Some(tenant), Some(id))).await?;
-            let embedded = embed(&daemon, &path, None, arena_of(&daemon, tenant)?, false).await?;
-            pool.register_cell(id, path);
-            Ok(embedded)
+            let made = async {
+                let into = (path.as_path(), Some(tenant), Some(id));
+                cells::fork_version(&daemon, forked, capacity, into).await?;
+                embed(&daemon, &path, None, arena_of(&daemon, tenant)?, false).await
+            };
+            let made = made.await;
+            if let Err(err) = &made {
+                cells::retire_failed_fork(&daemon, id, path, &(*err).into()).await;
+            }
+            made
         })
         .await
     }

@@ -24,6 +24,7 @@ use super::rpc::{
     set_scoped_peers_req, take_cell_req,
 };
 use super::tape;
+use cladefs::cladefsd::control::errno;
 use cladefs::cladefsd::control::proto::{
     AbortCellHandoverRequest, AbortEphemeralMigrationRequest, AbortEphemeralPromotionRequest,
     AllowCellPreCopyRequest, CancelCellPreCopyRequest, CellHandover, DecommissionHostRequest,
@@ -1886,26 +1887,37 @@ impl ExecCtx {
                         )
                         .await;
                     }
-                    let new_inc = self
-                        .cluster
-                        .state
-                        .daemon(dst)
-                        .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
-                        .map_or(0, |e| e.incarnation());
-                    let c = &mut self.model.cells[idx];
-                    c.owner = dst;
-                    c.moves = c.moves.saturating_add(1);
-                    if let Some(eph) = c.ephemeral.as_mut() {
-                        eph.migrating_to = None;
-                        eph.owner_incarnation = new_inc;
-                    }
-                    self.observer().milestone("ephemeral_handed_over");
+                    self.note_ephemeral_moved(idx, dst);
                     Outcome::Done
                 }
-                Ok(Err(st)) => Outcome::refused(&st),
+                Ok(Err(st)) => {
+                    // The source has the cell, closed for this, and its migration ended.
+                    if errno(&st) == Some(Errno::EAGAIN)
+                        && let Some(eph) = self.model.cells[idx].ephemeral.as_mut()
+                    {
+                        eph.migrating_to = None;
+                    }
+                    Outcome::refused(&st)
+                }
                 Err(_) => Outcome::GaveUp,
             }
         })
+    }
+
+    /// An ephemeral cell is `dst`'s from here on.
+    fn note_ephemeral_moved(&mut self, idx: usize, dst: u8) {
+        let daemon = self.cluster.state.daemon(dst);
+        let incarnation = daemon
+            .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
+            .map_or(0, |e| e.incarnation());
+        let c = &mut self.model.cells[idx];
+        c.owner = dst;
+        c.moves = c.moves.saturating_add(1);
+        if let Some(eph) = c.ephemeral.as_mut() {
+            eph.migrating_to = None;
+            eph.owner_incarnation = incarnation;
+        }
+        self.observer().milestone("ephemeral_handed_over");
     }
 
     fn op_abort_ephemeral_migration(
@@ -1915,9 +1927,10 @@ impl ExecCtx {
     ) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
-            if self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to).is_none() {
+            let Some(dst) = self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to)
+            else {
                 return Outcome::Skipped;
-            }
+            };
             let src = self.model.cells[idx].owner;
             let cell_id = self.model.cells[idx].cell;
             let tenant = self.model.cells[idx].tenant;
@@ -1942,6 +1955,18 @@ impl ExecCtx {
                         eph.migrating_to = None;
                     }
                     self.observer().milestone("ephemeral_migration_aborted");
+                    Outcome::Done
+                }
+                Ok(Err(st)) if errno(&st) == Some(Errno::EAGAIN) => {
+                    // Closed for its hand-over, and the source's again.
+                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
+                        eph.migrating_to = None;
+                    }
+                    self.observer().milestone("ephemeral_offer_withdrawn");
+                    Outcome::Done
+                }
+                Ok(Err(st)) if errno(&st) == Some(Errno::EEXIST) => {
+                    self.note_ephemeral_moved(idx, dst);
                     Outcome::Done
                 }
                 Ok(Err(st)) => Outcome::refused(&st),
@@ -3021,17 +3046,49 @@ impl ExecCtx {
             return Outcome::Done;
         }
 
-        match madsim::time::timeout(
+        let received = madsim::time::timeout(
             STEP_RPC_TIMEOUT,
             dst_cli.receive_cell_handover(ReceiveCellHandoverRequest {
-                plan: Some(plan),
+                plan: Some(plan.clone()),
                 peer: peer(src).to_string(),
                 digests: started.digests,
+                offers: started.offers,
             }),
         )
-        .await
-        {
-            Ok(Ok(_)) => {
+        .await;
+        let outcome = match received {
+            Ok(Ok(_)) => Outcome::Done,
+            Ok(Err(st)) => Outcome::refused(&st),
+            Err(_) => Outcome::GaveUp,
+        };
+        let moved = if matches!(outcome, Outcome::Done) {
+            true
+        } else {
+            // It may have moved all the same: the source, told to keep it, says so
+            // (`docs/operating.md`).
+            let abort = AbortCellHandoverRequest { plan: Some(plan) };
+            match madsim::time::timeout(STEP_RPC_TIMEOUT, src_cli.abort_cell_handover(abort)).await
+            {
+                Ok(Ok(_)) => {
+                    self.observer().milestone("handover_taken_back");
+                    false
+                }
+                Ok(Err(st)) if errno(&st) == Some(Errno::EEXIST) => {
+                    self.observer().milestone("handover_moved_unanswered");
+                    true
+                }
+                // Nobody says where it is: placed anew, at a later token, before its next use.
+                Ok(Err(_)) | Err(_) => {
+                    let c = &mut self.model.cells[idx];
+                    c.token = target_token;
+                    c.needs_reopen = true;
+                    c.demote_ordered_to_unsure();
+                    return outcome;
+                }
+            }
+        };
+        match moved {
+            true => {
                 // Live handover transfers the local WAL peer-to-peer to `dst`'s local disk without
                 // necessarily uploading to the cold bucket, so keep `ordered_pending` local rather
                 // than falsely promoting it to cold `durable`.
@@ -3044,8 +3101,7 @@ impl ExecCtx {
                 self.observer().milestone("handover_committed");
                 Outcome::Done
             }
-            Ok(Err(st)) => Outcome::refused(&st),
-            Err(_) => Outcome::GaveUp,
+            false => outcome,
         }
     }
 

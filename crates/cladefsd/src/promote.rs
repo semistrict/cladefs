@@ -31,7 +31,7 @@ use bucket_cell::cell::Kind;
 use bucket_cell::fetch::Priority;
 use bucket_cell::keys::RingHold;
 use bucket_cell::layout::{self, CellId, Chain, Origin};
-use bucket_cell::lifecycle::{self, PromoteKeys, Promoted};
+use bucket_cell::lifecycle::{self, OnHost, PromoteKeys, Promoted};
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs_core::Errno;
 use cladefs_core::ephemeral_host;
@@ -463,6 +463,7 @@ async fn prepare_inner(
     if !meta.ephemeral {
         return Err(bucket_backed_refusal("PrepareEphemeralPromotion"));
     }
+    crate::copies::refuse_offered(daemon, &path).map_err(control_errno)?;
     if meta.promoting {
         return Err(control_errno(Errno::EBUSY));
     }
@@ -494,7 +495,7 @@ async fn prepare_inner(
         meta.cell,
         meta.kind,
         meta.origin,
-        incarnation,
+        OnHost { incarnation, copy: cladefs_core::copies::at(&path) },
         &meta.promote_keys,
     )
     .await
@@ -1320,6 +1321,7 @@ async fn promote_live_memory_inner(
         }
         return Err(bucket_backed_refusal("PromoteEphemeralCell"));
     }
+    crate::copies::refuse_offered(&daemon, &path).map_err(control_errno)?;
 
     // All validation, bucket head creation, and live own-extent pre-copy run while the VM keeps
     // running unpaused, so any failure before cutover is 100% abort-safe and zero-downtime.
@@ -1358,7 +1360,7 @@ async fn promote_live_memory_inner(
         meta.cell,
         meta.kind,
         meta.origin,
-        incarnation,
+        OnHost { incarnation, copy: cladefs_core::copies::at(&path) },
         &meta.promote_keys,
     )
     .await
@@ -1634,6 +1636,7 @@ async fn promote_inner(
         }
         return Err(bucket_backed_refusal("PromoteEphemeralCell"));
     }
+    crate::copies::refuse_offered(&daemon, &path).map_err(control_errno)?;
 
     let fs_path = path.clone();
     let d_fs = Arc::clone(&daemon);
@@ -1674,7 +1677,7 @@ async fn promote_inner(
         meta.cell,
         meta.kind,
         meta.origin,
-        incarnation,
+        OnHost { incarnation, copy: cladefs_core::copies::at(&path) },
         &meta.promote_keys,
     )
     .await

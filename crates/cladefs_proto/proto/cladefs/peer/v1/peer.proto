@@ -48,7 +48,7 @@ service Peer {
   rpc GetPart(GetPartRequest) returns (GetPartResponse);
 
   // Unified ephemeral handover peer RPCs (backing the MigrateEphemeralCell /
-  // HandOverEphemeralCell / AbortEphemeralMigration facade over bucket-fenced Transfer CAS).
+  // HandOverEphemeralCell / AbortEphemeralMigration facade over the hand-over of cells).
   rpc PeerIncarnation(PeerIncarnationRequest) returns (PeerIncarnationResponse);
   rpc PreCopyEphemeralHandover(PreCopyEphemeralHandoverRequest) returns (PreCopyEphemeralHandoverResponse);
   rpc CancelEphemeralPreCopy(CancelEphemeralPreCopyRequest) returns (CancelEphemeralPreCopyResponse);
@@ -206,11 +206,17 @@ message CancelEphemeralPreCopyRequest {
   bytes plan = 2;
 }
 message CancelEphemeralPreCopyResponse {}
+// As cladefsd.v1.CellOffer.
+message CellOffer {
+  uint64 copy = 1;
+  uint64 swaps = 2;
+}
 message ReceiveEphemeralHandoverRequest {
   string site = 1;
   bytes plan = 2;
   string peer = 3;
   repeated bytes digests = 4;
+  repeated CellOffer offers = 5; // one for each cell of the plan
 }
 message ReceiveEphemeralHandoverResponse {
   bytes receipt = 1;

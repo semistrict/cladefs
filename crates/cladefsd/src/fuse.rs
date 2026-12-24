@@ -78,7 +78,7 @@ use crate::embedded::EmbeddedCell;
 use crate::{Daemon, cells};
 use block_device::BlockDevice;
 use cladefs_config::{FuseConfig, FuseSync};
-use cladefs_core::{CellId, Errno, OpenCell};
+use cladefs_core::{CellId, Errno, OpenCell, copies};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -775,14 +775,19 @@ fn disk_cells(daemon: &Daemon, tenant: u64) -> Result<BTreeSet<CellId>, Errno> {
     let mut cells = BTreeSet::new();
     for root in roots(daemon)? {
         let dir = root.join(base32_id::Padded(tenant).to_string());
-        for id in listed(&dir, base32_id::parse_padded)? {
-            let cell = CellId { tenant, id };
-            if is_disk_at(&dir.join(base32_id::Padded(id).to_string()), cell)? {
-                cells.insert(cell);
-            }
-        }
+        let ids = listed(&dir, |name| copies::parse(name).map(|(id, _)| id))?;
+        cells.extend(ids.into_iter().map(|id| CellId { tenant, id }));
     }
-    Ok(cells)
+    // Which of a cell's directories is the cell, if any here is, the pool says.
+    let mut disks = BTreeSet::new();
+    for cell in cells {
+        match is_disk(daemon, cell) {
+            Ok(()) => disks.insert(cell),
+            Err(Errno::ENOENT) => false,
+            Err(err) => return Err(err),
+        };
+    }
+    Ok(disks)
 }
 
 /// Whether the cell directory at `path` keeps the disk cell `cell`, not a version of one, nor
@@ -819,7 +824,7 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 
 /// The directory of `cell` on the daemon's disks: `ENOENT` if none keeps it.
 fn cell_dir(daemon: &Daemon, cell: CellId) -> Result<PathBuf, Errno> {
-    daemon.disk_pool().ok_or(Errno::ENOTSUP)?.find_cell_sync(cell)?.ok_or(Errno::ENOENT)
+    daemon.disk_pool().ok_or(Errno::ENOTSUP)?.find_sync(cell)?.ok_or(Errno::ENOENT)
 }
 
 /// `Ok` if `cell` is a disk cell on the daemon's disks, else `ENOENT`.

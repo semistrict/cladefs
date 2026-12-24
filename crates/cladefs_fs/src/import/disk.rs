@@ -46,6 +46,7 @@ use crate::storage::Storage;
 use anyhow::ensure;
 use anyhow::{Context as _, bail};
 use cladefs_core::error::{Errno, Error};
+use cladefs_core::host_cell::CellOf;
 #[cfg(not(madsim))]
 use cladefs_core::memory::{PageRun, runs_of_zeros};
 use sha2::{Digest as _, Sha256};
@@ -191,11 +192,11 @@ pub async fn import_disk(
 ) -> Result<(cladefs_core::CellId, Option<u64>), Error> {
     let host = cladefs_core::Host::process();
     let keeping = cladefs_core::host_cell::keeping_on(host).map_err(Error::new)?;
-    let tenant = cladefs_core::host_cell::DEFAULT_TENANT;
+    let of = CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT);
     import_disk_keeping_on(
         host,
         path.as_ref(),
-        (disk_size, tenant),
+        (disk_size, of),
         (source, reference),
         options,
         keeping,
@@ -203,12 +204,12 @@ pub async fn import_disk(
     .await
 }
 
-/// Makes an `F_DISK` `BlockDevice` cell at `path` on `host` as [`import_disk`] does, of `tenant`'s,
-/// kept as `keeping` says.
+/// Makes an `F_DISK` `BlockDevice` cell at `path` on `host` as [`import_disk`] does, the new cell
+/// `of` says, kept as `keeping` says.
 pub async fn import_disk_keeping_on(
     host: &std::sync::Arc<cladefs_core::Host>,
     path: &Path,
-    (disk_size, tenant): (u64, u64),
+    (disk_size, of): (u64, CellOf),
     (source, reference): (&Path, Option<&str>),
     options: DiskImportOptions,
     keeping: local_cell::upload::Options,
@@ -219,7 +220,7 @@ pub async fn import_disk_keeping_on(
     validate_disk_size(disk_size, options.fs)?;
     #[cfg(madsim)]
     {
-        let _ = (host, path, tenant, source, reference, keeping);
+        let _ = (host, path, of, source, reference, keeping);
         return Err(Error::new(Errno::ENOTSUP)
             .context("block-device disk import is not supported under madsim"));
     }
@@ -227,7 +228,7 @@ pub async fn import_disk_keeping_on(
     {
         #[cfg(not(target_os = "linux"))]
         if options.fs != DiskFs::Raw {
-            let _ = (host, path, tenant, source, reference, keeping);
+            let _ = (host, path, of, source, reference, keeping);
             return Err(Error::new(Errno::ENOTSUP).context(
                 "formatting ext4/XFS disk images requires Linux; use DiskFs::Raw to import a \
                  pre-built disk image on this host",
@@ -276,7 +277,7 @@ pub async fn import_disk_keeping_on(
             Storage::create_unmade_ephemeral_kind_keeping_on(
                 host,
                 path,
-                (cell_capacity, tenant),
+                (cell_capacity, of),
                 bucket_cell::cell::Kind::Disk,
                 keeping,
             )
@@ -285,7 +286,7 @@ pub async fn import_disk_keeping_on(
             Storage::create_unmade_kind_keeping_on(
                 host,
                 path,
-                (cell_capacity, tenant),
+                (cell_capacity, of),
                 bucket_cell::cell::Kind::Disk,
                 keeping,
             )

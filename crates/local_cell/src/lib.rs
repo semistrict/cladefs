@@ -216,7 +216,7 @@ pub use cell::{
     InspectedMetadata, LastSequence, LocalCell, LocalCheckpoint, LocatedParts, NoSpace,
     NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER, PROMOTING_MARKER,
     Parent, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent, TooLong, TooSmall,
-    Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase, WriteCommitResult,
+    UNMADE, Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase, WriteCommitResult,
 };
 pub use dir::{
     Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_DESCRIPTION_BYTES,
@@ -235,14 +235,14 @@ pub use framing::{
 #[cfg(not(madsim))]
 pub use host::create_host_with;
 pub use host::{
-    DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta, RemovedAfterSyncError,
-    SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeOwnership, UploadHostStats,
-    commit_delete_host, create_cell_dir, create_cell_dir_inode, create_host_at_version_on,
-    create_host_ephemeral_on, create_host_on, create_host_owned_head_with_on,
-    create_host_owned_with_on, create_host_with_on, delete_host_on, delete_live_host_on,
-    deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell, host_deleted_bucket_cell,
-    host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral, host_kind,
-    host_local_checkpoint_on, host_token, host_version, left_unmade_on,
+    DELETED, DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta,
+    RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeOwnership,
+    UploadHostStats, commit_delete_host, create_cell_dir, create_cell_dir_inode,
+    create_host_at_version_on, create_host_ephemeral_on, create_host_on,
+    create_host_owned_head_with_on, create_host_owned_with_on, create_host_with_on, delete_host_on,
+    delete_live_host_on, deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell,
+    host_deleted_bucket_cell, host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral,
+    host_kind, host_local_checkpoint_on, host_token, host_version, left_unmade_on,
     left_unmade_with_ownership_on, live_meta_host, local_removed_despite_error, made_host_on,
     mark_promote_prepared_on, mark_promoting_on, mark_unmade_owned_head_on, place,
     place_host_local_on, place_host_local_with_hint_on, place_host_on, place_open_cell,

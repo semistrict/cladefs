@@ -86,19 +86,11 @@ impl Registry {
     }
 }
 
-/// The versions of [`layout::FORMAT`] an identity and a registry are read at: their fields have been
-/// the same since version 31, and a bucket has the ones its formatting wrote, whichever build that
-/// was. So a bucket formatted by an older build opens, for the cells made in it since (hotbed
-/// question 742).
-pub(crate) const READ: std::ops::RangeInclusive<u32> = 31..=layout::FORMAT.current;
-
-/// Decodes an identity or a registry, of a version of [`READ`], refusing trailing bytes.
+/// Decodes an identity or a registry, refusing trailing bytes.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
-    if !READ.contains(&format) {
-        return Err(Error::BucketFormat(format));
-    }
+    layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
     layout::decode(bytes)
 }
 

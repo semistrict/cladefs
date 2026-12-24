@@ -1615,7 +1615,7 @@ fn thrown_away(
         !checked.contains_key(*path)
     });
     let unaccounted = removed.filter(|path| {
-        // A cell's own files: compared as its state, above. Its tenant's staging directories are
+        // A cell's own files: compared as its state, above. Its tenant's hidden directories are
         // not a cell's.
         let of_a_cell = path.strip_prefix(&cells).ok().is_some_and(|within| {
             let mut names = within.components().skip(1);

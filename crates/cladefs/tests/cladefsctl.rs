@@ -255,186 +255,200 @@ fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
     std::fs::read_to_string(log).unwrap()
 }
 
-/// A bucket an older build wrote to opens with a warning, once an operator ratcheted it: new cells
-/// work end-to-end, opening an older-format cell fails with `ENOTSUP` naming its format, and the
-/// collector leaves old objects untouched.
+/// A bucket at the storage version before this build's is refused by everything but
+/// `cladefsctl sweep-storage`, which each refusal names, and which converts it once, resumed after
+/// it was stopped by an object it couldn't read. A daemon of this build then serves its cells, a
+/// version's fork among them, as they were left (hotbed question 744).
 #[test]
-fn older_build_bucket_boots_serves_new_cells_and_refuses_old_cell() {
-    use bucket_cell::identity::{Details, Entry, Identity, ROOT, Registry};
-    use bucket_cell::metadata::Metadata;
-    use bucket_cell::object_bucket::ObjectBucket;
-    use bucket_cell::{collector::Collector, layout, samples};
+fn a_bucket_of_the_storage_version_before_is_converted_then_served() {
+    use bucket_cell::{keys::CachingKms, layout, metadata::Metadata, object_bucket::ObjectBucket};
     use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
-    use formats::gates::{CURRENT_STORAGE, OLDEST_STORAGE};
-    use std::collections::BTreeSet;
+    use formats::gates::{CONVERTED_STORAGE, CURRENT_STORAGE};
+    use std::sync::Arc;
 
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("bucket");
-    std::fs::create_dir_all(&root).unwrap();
+    let (root, older_host) = (dir.path().join("bucket"), dir.path().join("older"));
+    let newer_host = dir.path().join("newer");
+    for made in [&root, &older_host, &newer_host] {
+        std::fs::create_dir(made).unwrap();
+    }
     let url = format!("file://{}/", root.display());
+    let master = "ab".repeat(32);
+    let env = [("CLADEFSD_BUCKET", url.as_str()), ("CLADEFS_MASTER_KEY", master.as_str())];
+    fn run(ctl: &Cladefsctl, args: &[&str]) -> Result<String, String> {
+        ctl.run(&args.iter().map(Path::new).collect::<Vec<_>>())
+    }
+    let block = |sequence: u64| vec![0x40 + sequence as u8; 64 << 10];
+    let extent = |cell: CellId, sequence| ExtentId { cell: cell.id, sequence };
 
-    let old_storage = OLDEST_STORAGE - 1;
-    let old_format = layout::FORMAT.oldest - 1;
-    let bucket_id = 0x0102_0304_0506_0708_u64;
-
-    // 1. Hand-craft a bucket from an older build: metadata.json with [12], identity + registry at
-    //    format 44, and an old cell's head (format 44) plus a segment object.
-    let old_meta = Metadata::at(old_storage).encode().unwrap();
-    std::fs::write(root.join(layout::METADATA), old_meta).unwrap();
-
-    let identity = Identity { format: old_format, number: ROOT, id: bucket_id };
-    let registry = Registry {
-        format: old_format,
-        version: 1,
-        buckets: vec![Entry { number: ROOT, id: bucket_id, details: Details::default() }],
-    };
-    std::fs::write(root.join(layout::IDENTITY), layout::encode(&identity)).unwrap();
-    std::fs::write(root.join(layout::BUCKETS), layout::encode(&registry)).unwrap();
-
-    let old_cell = CellId { tenant: 0, id: (u64::from(ROOT) << 48) | 0xcafe_0007 };
-    let mut old_head = samples::objects()
-        .into_iter()
-        .find_map(|sample| (sample.kind == samples::Object::Record).then_some(sample.bytes))
-        .expect("Record sample");
-    old_head[..4].copy_from_slice(&old_format.to_le_bytes());
-
-    let old_head_path = root.join(layout::head(old_cell));
-    std::fs::create_dir_all(old_head_path.parent().unwrap()).unwrap();
-    std::fs::write(&old_head_path, &old_head).unwrap();
-
-    let old_seg_path = root.join(layout::segment(old_cell, 0, 4));
-    std::fs::create_dir_all(old_seg_path.parent().unwrap()).unwrap();
-    std::fs::write(&old_seg_path, b"old-segment-bytes").unwrap();
-
-    // 2. Ratchet it, and boot a real daemon against it.
-    let operator = Cladefsctl { daemon: None, env: Vec::new() };
-    assert_eq!(
-        operator.run(&[Path::new("ratchet"), Path::new(&url)]).unwrap(),
-        format!("storage_from {old_storage}\nstorage {CURRENT_STORAGE}\n")
-    );
-    let ctl = Cladefsctl::through_daemon(dir.path(), &[("CLADEFSD_BUCKET", url.as_str())]);
-    let vms = dir.path().join("vms.sock");
-
-    // 3. Create a new cell, write an extent and commit, then reconnect and read it back.
-    let created = ctl.run(&[Path::new("create"), Path::new("16777216")]).unwrap();
-    let new_cell: CellId = created.trim().parse().unwrap();
-    let payload = vec![0x5a_u8; 4096];
-    let extent = ExtentId { cell: new_cell.id, sequence: 1 };
-    let open = CellClient::connect_cell(&vms, new_cell).unwrap();
-    open.write(extent, 0, &[VolatileSlice::from(&payload[..])]).unwrap();
-    open.commit(Some(b"fresh")).unwrap();
-    drop(open);
-
-    let again = {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match CellClient::connect_cell(&vms, new_cell) {
-                Ok(client) => break client,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(err) => panic!("reconnecting to new cell {new_cell}: {err}"),
-            }
+    // 1. A cell with a version, a fork of it, and what each wrote since, all in the bucket.
+    let ctl = Cladefsctl::through_daemon(&older_host, &env);
+    let vms = older_host.join("vms.sock");
+    let write = |cell: CellId, sequences: std::ops::RangeInclusive<u64>| {
+        let client = CellClient::connect_cell(&vms, cell).unwrap();
+        for sequence in sequences {
+            let bytes = block(sequence);
+            client.write(extent(cell, sequence), 0, &[VolatileSlice::from(&bytes[..])]).unwrap();
+            client.commit(Some(format!("root {sequence}").as_bytes())).unwrap();
         }
     };
-    assert_eq!(again.root().unwrap(), b"fresh");
-    let mut read_back = vec![0u8; payload.len()];
-    again.read(extent, 0, &mut [VolatileSliceMut::from(&mut read_back[..])]).unwrap();
-    assert_eq!(read_back, payload);
-    drop(again);
-    let sync_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while let Err(err) = ctl.run(&[Path::new("sync"), Path::new(created.trim())]) {
-        assert!(
-            err.contains("EBUSY") && std::time::Instant::now() < sync_deadline,
-            "sync new cell failed: {err}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let sync = |cell: CellId| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while let Err(err) = run(&ctl, &["sync", &cell.to_string()]) {
+            assert!(err.contains("EBUSY") && std::time::Instant::now() < deadline, "{err}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let base: CellId = run(&ctl, &["create", "16777216"]).unwrap().trim().parse().unwrap();
+    write(base, 1..=2);
+    sync(base);
+    let version = run(&ctl, &["version", &base.to_string()]).unwrap().trim().to_owned();
+    let fork = run(&ctl, &["fork", &base.to_string(), &version]).unwrap();
+    let fork: CellId = fork.split_whitespace().next().unwrap().parse().unwrap();
+    write(fork, 1..=1);
+    write(base, 3..=3);
+    sync(fork);
+    sync(base);
+    drop(ctl);
 
-    // 4. Opening the old cell from the bucket fails with ENOTSUP naming its format version.
-    let old_cell_str = old_cell.to_string();
-    let err = ctl
-        .run(&[Path::new("take"), Path::new("16777216"), Path::new(&old_cell_str), Path::new("2")])
-        .expect_err("taking an older-format cell must fail");
-    assert!(err.contains("ENOTSUP"), "expected ENOTSUP, got: {err}");
-    assert!(
-        err.contains(&format!("bucket layout version {old_format}")),
-        "expected refusal naming bucket layout version {old_format}, got: {err}"
-    );
-
-    // 5. Running the collector reports the unreadable cell's format error and deletes none of its
-    //    objects.
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let bucket = ObjectBucket::from_url(&url).unwrap();
-        let res = Collector::new().collect(&bucket, 99).await;
-        assert!(
-            matches!(
-                res,
-                Err(bucket_cell::Error::Format { cell, format })
-                    if cell == old_cell && format == old_format
-            ),
-            "collector must report Format error for old cell without deleting it: {res:?}"
-        );
+    // 2. As the build before wrote it.
+    let vars = extent_keys::kms::Vars::new([("CLADEFS_MASTER_KEY".to_owned(), master.clone())]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let bucket = Arc::new(ObjectBucket::from_url(&url).unwrap());
+        let kms = bucket_cell::bucket_kms::from_vars(&vars, || Ok(bucket.clone())).unwrap();
+        bucket_cell::upgrade::testing::turn_back(&*bucket, &CachingKms::new(kms.shared())).await;
     });
-    assert!(old_head_path.exists(), "collector must not delete old cell head");
-    assert!(old_seg_path.exists(), "collector must not delete old cell segment");
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.clone())] };
+    let disk = newer_host.join("disk0");
+    std::fs::create_dir(&disk).unwrap();
+    let (config, _) = build_daemon_config(&newer_host, &disk, &env[..1]);
+    let config = common::write_config(&newer_host.join("cladefs.toml"), &config);
+    let refused_all = |state: &str| {
+        let refused = boot_refusal(&newer_host, &config, &master);
+        assert!(refused.contains("cladefsctl sweep-storage"), "{state}: {refused}");
+        let refused = run(&ctl, &["ratchet", &url]).unwrap_err();
+        assert!(refused.contains("cladefsctl sweep-storage"), "{state}: {refused}");
+    };
+    refused_all("unconverted");
 
-    // 6. The bucket is at this build's storage version, and `metadata.json` still says that it may
-    //    hold objects of the old one's. So does `cladefsctl formats`.
-    let raw_meta = std::fs::read(root.join(layout::METADATA)).unwrap();
-    let meta = Metadata::decode(&raw_meta).unwrap();
-    assert_eq!(meta.storage, CURRENT_STORAGE);
-    assert_eq!(meta.storage_versions, BTreeSet::from([old_storage, CURRENT_STORAGE]));
-    let shown = ctl.run(&[Path::new("formats"), Path::new(&url)]).unwrap();
-    assert!(
-        shown.starts_with(&format!(
-            "storage {CURRENT_STORAGE}\nstorage_versions {old_storage} {CURRENT_STORAGE}\n"
-        )),
-        "{shown}"
-    );
+    // 3. A dry run says what it would do, and does none of it.
+    let stored = || {
+        let mut objects = std::collections::BTreeMap::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => dirs.push(path),
+                    false => drop(objects.insert(path.clone(), std::fs::read(&path).unwrap())),
+                }
+            }
+        }
+        objects
+    };
+    let before = stored();
+    let would = run(&ctl, &["sweep-storage", &url, "--dry-run"]).unwrap();
+    assert!(would.starts_with("done 0\nalready 0\n"), "{would}");
+    assert!(would.contains("converted head 2\n"), "{would}");
+    assert_eq!(stored(), before, "a dry run wrote to the bucket");
+
+    // 4. An object it can't read stops it before it writes any.
+    let (segment, whole) = (before.iter())
+        .find(|(path, _)| {
+            let key = path.strip_prefix(&root).unwrap().to_str().unwrap();
+            matches!(layout::kind(key), layout::Kind::Segment { .. })
+        })
+        .unwrap();
+    std::fs::write(segment, &whole[..whole.len() / 2]).unwrap();
+    let torn = stored();
+    let stopped = run(&ctl, &["sweep-storage", &url]).unwrap_err();
+    assert!(stopped.contains("1 cells or objects block it"), "{stopped}");
+    assert_eq!(stored(), torn, "it wrote to a bucket that it can't convert");
+    refused_all("blocked");
+    std::fs::write(segment, whole).unwrap();
+
+    // 5. Stopped before its last object, as if killed, its bucket stays refused. Run again, it
+    // converts the rest, and once more it finds nothing to do.
+    run(&ctl, &["sweep-storage", &url]).unwrap();
+    for left in [segment, &root.join(layout::METADATA)] {
+        std::fs::write(left, &before[left]).unwrap();
+    }
+    refused_all("half converted");
+    let report: serde_json::Value =
+        serde_json::from_str(&run(&ctl, &["sweep-storage", &url, "--json"]).unwrap()).unwrap();
+    assert_eq!(report["done"], true, "{report}");
+    assert!(report["already"].as_u64().unwrap() > 0, "{report}");
+    assert_eq!(report["converted"], serde_json::json!({ "segment": 1 }), "{report}");
+    assert_eq!(run(&ctl, &["sweep-storage", &url]).unwrap(), "done 1\nalready 0\n");
+    let metadata = std::fs::read(root.join(layout::METADATA)).unwrap();
+    let metadata = Metadata::decode(&metadata).unwrap();
+    assert_eq!(metadata.storage, CURRENT_STORAGE);
+    assert_eq!(metadata.storage_versions, [CURRENT_STORAGE].into());
+    assert_eq!(CONVERTED_STORAGE + 1, CURRENT_STORAGE);
+
+    // 6. Another host takes the cells: they read as written, and take more.
+    let ctl = Cladefsctl::through_daemon(&newer_host, &env);
+    for (cell, own, inherited, root) in [(base, 1..=3, 0, "root 3"), (fork, 1..=1, 2, "root 1")] {
+        run(&ctl, &["take", "16777216", &cell.to_string(), "2"]).unwrap();
+        let client = CellClient::connect_cell(newer_host.join("vms.sock"), cell).unwrap();
+        assert_eq!(client.root().unwrap(), root.as_bytes());
+        let own = own.map(|sequence| extent(cell, sequence));
+        for extent in own.chain((1..=inherited).map(|sequence| extent(base, sequence))) {
+            let mut read = vec![0; 64 << 10];
+            client.read(extent, 0, &mut [VolatileSliceMut::from(&mut read[..])]).unwrap();
+            assert!(read == block(extent.sequence), "{extent:?} read otherwise");
+        }
+        let next = extent(cell, 9);
+        client.write(next, 0, &[VolatileSlice::from(&block(9)[..])]).unwrap();
+        client.commit(Some(b"after")).unwrap();
+    }
 }
 
-/// `[bucket] ratchet = "manual"`, the default: a daemon refuses to boot on a bucket an older build
-/// left, naming what an operator is to run; `cladefsctl ratchet` never lowers a bucket, nor raises
-/// it past this build's own storage version.
+/// `cladefsctl ratchet` never lowers a bucket, nor raises it past this build's own storage version.
 #[test]
-fn a_daemon_leaves_the_ratchet_to_an_operator() {
-    use bucket_cell::metadata::Metadata;
+fn a_ratchet_stays_within_what_this_build_writes() {
     use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE};
 
     let dir = tempfile::tempdir().unwrap();
-    let (disk, root) = (dir.path().join("disk"), dir.path().join("bucket"));
-    std::fs::create_dir(&disk).unwrap();
-    std::fs::create_dir(&root).unwrap();
-    let url = format!("file://{}/", root.display());
-    let (mut config, _) = build_daemon_config(dir.path(), &disk, &[]);
-    config.bucket.url = Some(url.clone());
-    let config = common::write_config(&dir.path().join("cladefs.toml"), &config);
-    let master = "ab".repeat(32);
-    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.clone())] };
+    let url = format!("file://{}/", dir.path().display());
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", "ab".repeat(32))] };
     let run = |args: &[&str]| ctl.run(&args.iter().map(Path::new).collect::<Vec<_>>());
-
     run(&["format-bucket", &url]).unwrap();
-    let older = OLDEST_WRITABLE_STORAGE - 1;
-    let left = Metadata::at(older).encode().unwrap();
-    std::fs::write(root.join(bucket_cell::layout::METADATA), left).unwrap();
-
-    let refused = boot_refusal(dir.path(), &config, &master);
-    assert!(refused.contains("cladefsctl ratchet"), "{refused}");
-    let shown = run(&["formats", &url]).unwrap();
-    assert!(shown.starts_with(&format!("storage {older}\nstorage_versions {older}\n")), "{shown}");
-    for wrong in [older - 1, older, CURRENT_STORAGE + 1] {
+    for wrong in [0, OLDEST_WRITABLE_STORAGE - 1, CURRENT_STORAGE + 1, u32::MAX] {
         let refused = run(&["ratchet", &url, "--storage", &wrong.to_string()]);
         assert!(refused.is_err(), "ratcheted to {wrong}: {refused:?}");
     }
-    let ratcheted = format!("storage_from {older}\nstorage {CURRENT_STORAGE}\n");
-    assert_eq!(run(&["ratchet", &url]).unwrap(), ratcheted);
     let again = format!("storage_from {CURRENT_STORAGE}\nstorage {CURRENT_STORAGE}\n");
     assert_eq!(run(&["ratchet", &url]).unwrap(), again);
     let shown = run(&["formats", &url]).unwrap();
-    let raised = format!("storage {CURRENT_STORAGE}\nstorage_versions {older} {CURRENT_STORAGE}\n");
-    assert!(shown.starts_with(&raised), "{shown}");
+    let at = format!("storage {CURRENT_STORAGE}\nstorage_versions {CURRENT_STORAGE}\n");
+    assert!(shown.starts_with(&at), "{shown}");
+}
+
+/// A daemon refuses a disk with cell directories of a build before, which name no copy, and says
+/// which: the bucket has what they hold once their host was drained (hotbed question 744).
+#[test]
+fn a_daemon_refuses_the_cell_directories_of_a_build_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("disk");
+    let tenant = disk.join("cells").join(base32_id::Padded(0).to_string());
+    std::fs::create_dir_all(&tenant).unwrap();
+    let (config, _) = build_daemon_config(dir.path(), &disk, &[]);
+    let config = common::write_config(&dir.path().join("cladefs.toml"), &config);
+    let old = [
+        base32_id::Padded(0xcafe).to_string(),
+        ".staging-1234".to_owned(),
+        format!(".handover-{:032x}-{:016x}", 7, 0xcafe),
+    ];
+    for name in old {
+        let path = tenant.join(&name);
+        std::fs::create_dir(&path).unwrap();
+        let refused = boot_refusal(dir.path(), &config, &"ab".repeat(32));
+        assert!(refused.contains(&name), "{name}: {refused}");
+        assert!(path.exists(), "{name} was removed");
+        std::fs::remove_dir(&path).unwrap();
+    }
 }
 
 /// A non-empty bucket with neither `metadata.json` nor `identity` is refused as foreign, and a

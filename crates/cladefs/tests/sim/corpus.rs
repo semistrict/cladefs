@@ -240,7 +240,7 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
     }
 
     // 5. A bucket an older build left, under each `[bucket] ratchet`: raised by the hosts' boot, or
-    //    by an operator while they refuse to; then written, by them and after a crash.
+    //    by an operator; written before that and after, and after a crash.
     for (seed, (&policy, storage)) in (105..).zip(
         (RATCHET_POLICIES.iter())
             .flat_map(|policy| INITIAL_STORAGE_VERSIONS.map(|storage| (policy, storage))),

@@ -21,15 +21,21 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The oldest storage version this build reads. Every older one was dropped before cladefs held
-/// anyone's data (the user, 2026-12-22, hotbed question 742). It never rises again without the
-/// user's agreement.
-pub const OLDEST_STORAGE: u32 = 13;
+/// anyone's data (the user, 2026-12-22 and 2026-12-24, hotbed questions 742 and 744); a bucket at
+/// 13 is converted once, with its hosts stopped, by `cladefsctl sweep-storage`. It never rises
+/// again without the user's agreement.
+pub const OLDEST_STORAGE: u32 = 14;
+
+/// The storage version that `cladefsctl sweep-storage` converts a bucket from, to
+/// [`CURRENT_STORAGE`], and that nothing else reads (`bucket_cell::upgrade`).
+pub const CONVERTED_STORAGE: u32 = 13;
 
 /// The newest storage version this build reads and writes.
 ///
-/// 13: `bucket layout` 45, `cell directory` 22, `block device` 3, `snapshot extent state` 3,
-/// `extent frame` 3: the first, whose every earlier version was dropped.
-pub const CURRENT_STORAGE: u32 = 13;
+/// 14: `bucket layout` 46, `cell directory` 22, `block device` 3, `snapshot extent state` 3,
+/// `extent frame` 3: the first, whose every earlier version was dropped. A cell's record names the
+/// one local directory that is the cell, and a hand-over is one write of it.
+pub const CURRENT_STORAGE: u32 = 14;
 
 /// The oldest storage version this build writes: the one before its current, if it reads that
 /// (the user, 2026-12-17).
@@ -44,6 +50,12 @@ const fn write_floor(oldest: u32, current: u32) -> u32 {
 /// Why a bucket isn't written at its storage version, or isn't ratcheted to another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum GateError {
+    #[error(
+        "the bucket is at storage version {gated}, which this build doesn't read: with every host \
+         and collector of it stopped, convert it with `cladefsctl sweep-storage`, which takes one \
+         at version {CONVERTED_STORAGE}"
+    )]
+    Unread { gated: u32 },
     #[error(
         "the bucket is at storage version {gated}, and this build writes none below \
          {OLDEST_WRITABLE_STORAGE}: raise it with `cladefsctl ratchet` once every host runs a \
@@ -64,24 +76,30 @@ pub enum GateError {
     NotWritable { requested: u32 },
 }
 
-/// Checks that this build writes at storage version `gated`, a bucket's: what every writer of a
-/// stored object asks first.
-pub fn check_writable_storage(gated: u32) -> Result<(), GateError> {
+/// Checks that this build reads storage version `gated`, a bucket's: what every host opening one
+/// asks first.
+pub fn check_readable_storage(gated: u32) -> Result<(), GateError> {
     if gated > CURRENT_STORAGE {
         Err(GateError::AheadOfBuild { gated })
-    } else if gated < OLDEST_WRITABLE_STORAGE {
-        Err(GateError::BelowWriteFloor { gated })
+    } else if gated < OLDEST_STORAGE {
+        Err(GateError::Unread { gated })
     } else {
         Ok(())
     }
 }
 
+/// Checks that this build writes at storage version `gated`, a bucket's: what every writer of a
+/// stored object asks first.
+pub fn check_writable_storage(gated: u32) -> Result<(), GateError> {
+    check_readable_storage(gated)?;
+    if gated < OLDEST_WRITABLE_STORAGE { Err(GateError::BelowWriteFloor { gated }) } else { Ok(()) }
+}
+
 /// Checks that a bucket at storage version `from` may be ratcheted to `to`: one this build writes,
 /// no lower than it is at.
 pub fn check_ratchet(from: u32, to: u32) -> Result<(), GateError> {
-    if from > CURRENT_STORAGE {
-        Err(GateError::AheadOfBuild { gated: from })
-    } else if !(OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE).contains(&to) {
+    check_readable_storage(from)?;
+    if !(OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE).contains(&to) {
         Err(GateError::NotWritable { requested: to })
     } else if to < from {
         Err(GateError::CannotDowngrade { current: from, requested: to })
@@ -169,6 +187,10 @@ mod tests {
             assert_eq!(Ratchet::at(gated).check_writable(), checked.map(|()| gated));
             if (OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE).contains(&gated) {
                 assert_eq!(checked, Ok(()));
+            } else if gated < OLDEST_STORAGE {
+                assert_eq!(checked, Err(GateError::Unread { gated }));
+                let said = checked.unwrap_err().to_string();
+                assert!(said.contains("cladefsctl sweep-storage"), "{said}");
             } else if gated < OLDEST_WRITABLE_STORAGE {
                 assert_eq!(checked, Err(GateError::BelowWriteFloor { gated }));
                 let said = checked.unwrap_err().to_string();
@@ -183,7 +205,9 @@ mod tests {
     fn a_ratchet_only_rises_and_only_to_what_the_build_writes() {
         for from in crate::adversarial::boundary_u32s(CURRENT_STORAGE) {
             for to in crate::adversarial::boundary_u32s(CURRENT_STORAGE) {
-                let may = from <= to && (OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE).contains(&to);
+                let may = from >= OLDEST_STORAGE
+                    && from <= to
+                    && (OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE).contains(&to);
                 assert_eq!(check_ratchet(from, to).is_ok(), may, "{from} to {to}");
                 let ratchet = Ratchet::unread();
                 let mut at = None;

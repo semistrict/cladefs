@@ -307,18 +307,6 @@ impl Cluster {
             };
             Self::node_handle(manager).spawn(leaving).await.unwrap();
             faults.set(initial_odds);
-            if config.ratchet_policy == RatchetPolicy::Manual
-                && storage < formats::gates::OLDEST_WRITABLE_STORAGE
-            {
-                // Its hosts refuse to boot, time after time, until an operator ratchets it.
-                let ratcheted = bucket.clone();
-                let operator = Self::node_handle(manager).spawn(async move {
-                    madsim::time::sleep(Duration::from_millis(200)).await;
-                    let latest = formats::gates::CURRENT_STORAGE;
-                    bucket_cell::gates::ratchet(&*ratcheted, latest).await.unwrap();
-                });
-                background.push(operator.abort_handle());
-            }
         }
 
         if config.nvme_latency {
@@ -860,6 +848,18 @@ fn scenario_daemons() -> &'static Mutex<HashMap<NodeKey, Arc<Daemon>>> {
     DAEMONS.get_or_init(Default::default)
 }
 
+/// What the last boot that failed on each host said.
+fn scenario_boot_failures() -> &'static Mutex<HashMap<NodeKey, String>> {
+    static FAILURES: OnceLock<Mutex<HashMap<NodeKey, String>>> = OnceLock::new();
+    FAILURES.get_or_init(Default::default)
+}
+
+/// What the last boot of `node`'s daemon that failed said, if one did.
+pub fn boot_failure(node: madsim::task::NodeId) -> Option<String> {
+    let key = (std::thread::current().id(), node);
+    scenario_boot_failures().lock().unwrap().get(&key).cloned()
+}
+
 fn scenario_fenced() -> &'static Mutex<Vec<NodeKey>> {
     static FENCED: OnceLock<Mutex<Vec<NodeKey>>> = OnceLock::new();
     FENCED.get_or_init(Default::default)
@@ -1023,11 +1023,13 @@ pub async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     let daemon = Daemon::new();
     let key = (std::thread::current().id(), madsim::plugin::node());
     scenario_daemons().lock().unwrap().insert(key, daemon.clone());
+    scenario_boot_failures().lock().unwrap().remove(&key);
     if let Some(bucket) = shared {
         daemon.use_bucket(bucket);
     }
     if let Err(err) = daemon.boot_embedded(cfg).await {
         log::error!("madsim: {BOOT_FAILED}: {err:#}");
+        scenario_boot_failures().lock().unwrap().insert(key, format!("{err:#}"));
         node_local::exit_and_restart();
         std::future::pending::<()>().await;
     }

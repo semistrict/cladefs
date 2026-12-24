@@ -2,31 +2,30 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Unified bucket-fenced cell handover (storage v11 / bucket layout 43).
-//!
-//! Both persistent cells and ephemeral/promoting cells migrate through [`handover`] using
-//! `<cell>head` + `layout::Transfer` CAS as the sole commit point:
-//! 1. Pre-copy rounds stream delta files peer-to-peer (`ReadCellTail` / `PreCopyEphemeralHandover`).
-//! 2. Source quiesces, computes the closed cell manifest digest, and CASes `<cell>head` to set
-//!    `transfer = Some(Transfer::Pending { target_inc })` (`handover::start`).
-//! 3. Target stages & fsyncs files, verifies the digest, and atomically CASes `<cell>head`
-//!    (`Decision::Accept` moving `ephemeral_owner` or `promoting` to `Some(target_inc)` and
-//!    clearing `transfer = None`), then renames the staged directory into place and serves.
-//! 4. Abort CASes `<cell>head` to `Decision::Abort`; if the target won the CAS race, the source
-//!    deletes its local directory and returns `EEXIST`.
+//! The live migration of an ephemeral cell to another host, end to end between the two daemons, over
+//! the hand-over of closed cells that persistent ones share ([`handover`]):
+//! 1. Rounds copy the cell's files to the target while its guest writes it
+//!    (`PreCopyEphemeralHandover`), which reads them from this host (`ReadCellTail`).
+//! 2. Closed, the cell is offered ([`handover::start`]), and the target asked to bring the rest and
+//!    move it to itself, by one write of its head ([`handover::receive`]).
+//! 3. Its head says how that went, whatever became of the answer: the target has the cell, and what
+//!    is left of it here goes, or this host has it, once the offer ends ([`abort_on`]).
 
 use crate::Daemon;
 use crate::control::proto::{CellHandover, HandoverCell};
 use crate::control::status as control_errno;
+use crate::disks::DiskPool;
 use crate::peers::proto::{
-    CancelEphemeralPreCopyRequest, MigrateFileRequest, PeerIncarnationRequest,
+    CancelEphemeralPreCopyRequest, CellOffer, MigrateFileRequest, PeerIncarnationRequest,
     PreCopyEphemeralHandoverRequest, Range, ReceiveEphemeralHandoverRequest,
 };
+use bucket_cell::head::handover::Offer;
+use cladefs_core::cell_dir::{OFFERED, STAGED};
 use cladefs_core::{CellId, Errno, ephemeral_host};
 use prost::Message as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -41,10 +40,6 @@ pub mod fuzz_hooks {
 
     pub fn within(staged: &Path, path: &str) -> Option<PathBuf> {
         target::within(staged, path)
-    }
-
-    pub fn cell_path_in_roots(roots: &[PathBuf], to: &str) -> Option<PathBuf> {
-        target::cell_path_in_roots(roots, to)
     }
 
     pub fn max_file_len(path: &str) -> u64 {
@@ -75,6 +70,11 @@ pub mod fuzz_hooks {
 /// Chunk size for peer cell tail transfers (1 MiB).
 pub(super) const PIECE: usize = 1 << 20;
 
+/// The files at the root of a cell's directory that say what the directory is, no part of the cell:
+/// none is sent, nor taken from a peer. A cell whose making its source has not synced yet, still
+/// `unmade` there, is made here once its hand-over has synced it.
+const CONTROL: [&str; 4] = [local_cell::DELETED, local_cell::UNMADE, OFFERED, STAGED];
+
 /// Bounds the number of hole punches a peer can request in one piece.
 const HOLES_MOST: usize = 4096;
 
@@ -90,21 +90,34 @@ const PREPARE_BOUND: Duration = Duration::from_secs(45);
 /// Timeout for a target handover receive RPC (also bounds wedged-target handover wait).
 const PIECE_BOUND: Duration = Duration::from_secs(30);
 
+/// How long a simulated hand-over may be held up before it offers its cell.
+const OFFER_HOLD: Duration = Duration::from_secs(3);
+
+/// How often [`wait_hand_over_on`] reads the head again of a cell not here yet: it may end elsewhere.
+const WAIT_READ: Duration = Duration::from_secs(2);
+
 /// Result of an incoming ephemeral handover returned by [`wait_hand_over_on`].
 pub(super) struct HandedOver {
     pub(super) migration: u64,
     pub(super) cell: CellId,
 }
 
-/// Per-target fault injection for deterministic madsim handover crash/timeout tests.
+/// Per-daemon fault injection, all but one of a target's, for deterministic madsim handover crash/timeout tests.
 #[cfg(madsim)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetFault {
-    /// Interrupts the target immediately after publishing `Decision::Accept` (before local
-    /// install) and holds off `handover::reap` staging recovery while armed so restart-recovery
-    /// tests cannot race a periodic reaper tick before `restart_host` (board 19223).
+    /// Interrupts the target right after its moves landed, their directories marked `staged` still,
+    /// and holds off `handover::reap`'s sweep while armed, so that restart tests cannot race it
+    /// before `restart_host` (board 19223).
     AfterAccept,
+    /// Holds the target's moves, every cell of its plan staged, for as long as it is armed.
+    BeforeMoves,
     FileUnanswered,
+    /// Has the target refuse the cells it is asked to move.
+    Refuses(Errno),
+    /// Holds a source's aborts that found no offer, before they read the cell's head, for as long as
+    /// it is armed.
+    AbortLooked,
 }
 
 #[cfg(madsim)]
@@ -116,17 +129,16 @@ pub fn target_fault(daemon: &Daemon, fault: Option<TargetFault>) {
 enum Underway {
     Preparing,
     Moving(Arc<Outgoing>),
-    Handing(Arc<Outgoing>),
     Deleting,
 }
 
 struct Outgoing {
-    cell: CellId,
     peer: String,
     plan: CellHandover,
-    handed: std::sync::atomic::AtomicBool,
     stop: watch::Sender<bool>,
     rounds: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Whether it was aborted: a hand-over beside the abort offers the cell no more.
+    aborted: AtomicBool,
 }
 
 /// Per-daemon handover and ephemeral migration state (no process-wide statics).
@@ -136,68 +148,46 @@ pub(super) struct State {
     pub(super) fault: Mutex<Option<TargetFault>>,
     outgoing: Mutex<BTreeMap<PathBuf, Underway>>,
     pub(super) taking: Mutex<HashMap<CellId, Arc<tokio::sync::Mutex<()>>>>,
-    installed: Mutex<HashMap<CellId, u64>>,
-    installed_gen: watch::Sender<u64>,
-    pending_installs: Mutex<BTreeMap<CellId, (Arc<crate::disks::ManagedDisk>, PathBuf)>>,
+    /// Counts the cells hand-overs brought here, for those who wait for one.
+    arrived: watch::Sender<u64>,
 }
 
 impl State {
     pub(super) fn new() -> Self {
-        let (installed_gen, _) = watch::channel(0u64);
         Self {
             pre_copy: handover::PreCopy::default(),
             #[cfg(madsim)]
             fault: Mutex::new(None),
             outgoing: Mutex::new(BTreeMap::new()),
             taking: Mutex::new(HashMap::new()),
-            installed: Mutex::new(HashMap::new()),
-            installed_gen,
-            pending_installs: Mutex::new(BTreeMap::new()),
+            arrived: watch::channel(0u64).0,
         }
     }
 
-    pub(super) fn note_pending_install(
-        &self,
-        cell: CellId,
-        disk: Arc<crate::disks::ManagedDisk>,
-        stage: PathBuf,
-    ) {
-        self.pending_installs.lock().unwrap().insert(cell, (disk, stage));
-    }
-
-    pub(super) fn clear_pending_install(&self, cell: CellId) {
-        self.pending_installs.lock().unwrap().remove(&cell);
-    }
-
-    pub(super) fn pending_install(
-        &self,
-        cell: CellId,
-    ) -> Option<(Arc<crate::disks::ManagedDisk>, PathBuf)> {
-        self.pending_installs.lock().unwrap().get(&cell).cloned()
-    }
-
-    pub(super) fn note_installed(&self, cell: CellId, migration: u64) {
-        {
-            let mut installed = self.installed.lock().unwrap();
-            if installed.len() >= 1024 {
-                installed.clear();
-            }
-            installed.insert(cell, migration);
-        }
-        let next = self.installed_gen.borrow().wrapping_add(1);
-        // No waiter may be subscribed yet; watch::Sender::send fails only when no receivers exist.
-        let _ = self.installed_gen.send(next);
+    /// A cell a hand-over brought is here.
+    pub(super) fn note_arrived(&self) {
+        self.arrived.send_modify(|arrived| *arrived = arrived.wrapping_add(1));
     }
 }
 
-/// Returns the canonical cell path of an in-flight outgoing migration for `cell`, even if its
-/// local directory was just unlinked before a retried cleanup `sync_dir` failed.
-pub(super) fn outgoing_path(daemon: &Daemon, cell: CellId) -> Option<PathBuf> {
-    let map = daemon.migrations.outgoing.lock().unwrap();
-    map.iter().find_map(|(path, state)| match state {
-        Underway::Moving(out) | Underway::Handing(out) if out.cell == cell => Some(path.clone()),
-        _ => None,
-    })
+/// The migration of `cell` away from `daemon` under way, with its key: none if none is, `EBUSY` if
+/// one is only starting, or the cell is being deleted.
+fn underway(daemon: &Daemon, cell: CellId) -> Result<Option<(PathBuf, Arc<Outgoing>)>, Errno> {
+    let outgoing = daemon.migrations.outgoing.lock().unwrap();
+    let of = |path: &Path| DiskPool::cell_at(path) == Some(cell);
+    match outgoing.iter().find(|(path, _)| of(path)) {
+        Some((path, Underway::Moving(out))) => Ok(Some((path.clone(), Arc::clone(out)))),
+        Some((_, Underway::Preparing | Underway::Deleting)) => Err(Errno::EBUSY),
+        None => Ok(None),
+    }
+}
+
+/// Forgets the migration `ended` of the cell keyed `key`: one begun since is another.
+fn forget(daemon: &Daemon, key: &Path, ended: &Arc<Outgoing>) {
+    let mut outgoing = daemon.migrations.outgoing.lock().unwrap();
+    if matches!(outgoing.get(key), Some(Underway::Moving(out)) if Arc::ptr_eq(out, ended)) {
+        outgoing.remove(key);
+    }
 }
 
 /// Process-wide migration counters exported on `/metrics`.
@@ -234,10 +224,7 @@ fn count(counter: &AtomicU64, n: u64) {
 pub(super) fn under_way_on(daemon: &Daemon) -> (usize, usize, usize) {
     let outgoing = daemon.migrations.outgoing.lock().unwrap();
     let preparing = outgoing.values().filter(|u| matches!(u, Underway::Preparing)).count();
-    let moving = outgoing
-        .values()
-        .filter(|u| matches!(u, Underway::Moving(_) | Underway::Handing(_)))
-        .count();
+    let moving = outgoing.values().filter(|u| matches!(u, Underway::Moving(_))).count();
     (preparing, moving, target::being_taken(daemon))
 }
 
@@ -376,8 +363,8 @@ fn random_secret() -> [u8; 32] {
     secret
 }
 
-/// Begins live migration of an ephemeral cell at `path` to `peer` using unified bucket-fenced
-/// `Transfer` handover (`handover::allow` + background `PreCopyEphemeralHandover` rounds).
+/// Begins the live migration of the ephemeral cell at `path` to `peer`: its rounds of copies, in the
+/// background.
 pub(super) async fn migrate_on(
     daemon: &Arc<Daemon>,
     path: PathBuf,
@@ -398,6 +385,8 @@ pub(super) async fn migrate_on(
     })
     .await
     .map_err(control_errno)?;
+    // What a hand-over closed and left so, as a daemon that died, ends first ([`abort_on`]).
+    crate::copies::refuse_offered(daemon, &path).map_err(control_errno)?;
     let key = crate::cells::cell_dir_key(&path);
     let _promote_guard = crate::promote::guard_delete(daemon, &key).map_err(control_errno)?;
     let reserved = Reserved::new(daemon, &key).map_err(control_errno)?;
@@ -478,14 +467,8 @@ pub(super) async fn migrate_on(
         }
     });
 
-    let outgoing = Arc::new(Outgoing {
-        cell,
-        peer,
-        plan,
-        handed: std::sync::atomic::AtomicBool::new(false),
-        stop,
-        rounds: tokio::sync::Mutex::new(Some(handle)),
-    });
+    let rounds = tokio::sync::Mutex::new(Some(handle));
+    let outgoing = Arc::new(Outgoing { peer, plan, stop, rounds, aborted: AtomicBool::new(false) });
     reserved.begin(outgoing);
     Ok(migration)
 }
@@ -499,231 +482,187 @@ async fn stop_rounds(outgoing: &Outgoing) {
     }
 }
 
-/// Quiesces the ephemeral cell at `path`, reserves `<cell>head` with `Transfer::Pending`, and
-/// asks the target to stage, verify, CAS-commit, and rename into place.
-pub(super) async fn hand_over_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status> {
-    if bucket_backed(path.clone()).await.map_err(control_errno)? {
-        return Err(bucket_backed_refusal("HandOverEphemeralCell"));
-    }
-    let key = crate::cells::cell_dir_key(&path);
-    let outgoing = {
-        let mut map = daemon.migrations.outgoing.lock().unwrap();
-        match map.get(&key) {
-            Some(Underway::Moving(out)) | Some(Underway::Handing(out)) => {
-                let out = Arc::clone(out);
-                map.insert(key.clone(), Underway::Handing(Arc::clone(&out)));
-                out
-            }
-            Some(Underway::Preparing | Underway::Deleting) => {
-                return Err(control_errno(Errno::EBUSY));
-            }
-            None => return Err(control_errno(Errno::ENOENT)),
-        }
+/// Hands `cell`, whose migration is under way, over to its target: closed here, offered, and moved
+/// by the target. `EBUSY` if it is open, its migration going on; `EAGAIN` if the target wouldn't
+/// have it, the cell this host's still.
+pub(super) async fn hand_over_on(daemon: &Arc<Daemon>, cell: CellId) -> Result<(), Status> {
+    let Some((key, outgoing)) = underway(daemon, cell).map_err(control_errno)? else {
+        let path = crate::cells::managed_cell_dir(daemon, cell).await.map_err(control_errno)?;
+        return Err(match bucket_backed(path).await.map_err(control_errno)? {
+            true => bucket_backed_refusal("HandOverEphemeralCell"),
+            false => control_errno(Errno::ENOENT),
+        });
     };
     stop_rounds(&outgoing).await;
+    // A call before this one may have moved it, its answer lost.
+    let bucket = crate::storage::daemon_bucket_on(daemon).map_err(control_errno)?;
+    let head = bucket_cell::head::get(&*bucket, cell).await;
+    let head = head.map_err(|err| status(format_args!("reading the head of {cell}"), err))?;
+    let target = outgoing.plan.cells.first().map(|cell| cell.target_incarnation);
+    let stays = head.is_none_or(|head| head.deleted() || crate::copies::owner(&head) != target);
+    let moved = match stays {
+        true => match offered(daemon, &outgoing).await {
+            // Open, not offered: asked again once it is closed. The target's says no such thing.
+            Err(err) if crate::control::errno(&err) == Some(Errno::EBUSY) => return Err(err),
+            Ok(offered) => moved_by_target(daemon, &outgoing, offered).await,
+            Err(err) => Err(err),
+        },
+        false => Ok(()),
+    };
+    if let Err(err) = moved {
+        count(&COUNTS.refused, 1);
+        if err.code() != tonic::Code::FailedPrecondition {
+            // It may have moved all the same: the caller asks again, or aborts.
+            return Err(map_peer_transport(err));
+        }
+        let aborted = handover::abort_plan(daemon, Some(&outgoing.plan)).await?;
+        if aborted.moved.is_empty() {
+            forget(daemon, &key, &outgoing);
+            log::warn!("cladefsd: handing {cell} over to {}: {err}", outgoing.peer);
+            return Err(crate::control::saying(Errno::EAGAIN, err.message().to_owned()));
+        }
+    }
+    forget(daemon, &key, &outgoing);
+    count(&COUNTS.accepted, 1);
+    handover::sweep(daemon, cell).await;
+    Ok(())
+}
 
+/// Closes and offers the cell of `outgoing`: its digest, and the offer.
+async fn offered(
+    daemon: &Arc<Daemon>,
+    outgoing: &Outgoing,
+) -> Result<Vec<(handover::Digest32, Offer)>, Status> {
+    if bucket_cell::buggify!(0.25) {
+        bucket_cell::buggify::hold(OFFER_HOLD).await;
+    }
+    let (plan, aborted) = (Some(outgoing.plan.clone()), Some(&outgoing.aborted));
+    handover::start(daemon, plan, Vec::new(), aborted).await
+}
+
+/// Has the target of `outgoing` move its cell, `offered`.
+async fn moved_by_target(
+    daemon: &Arc<Daemon>,
+    outgoing: &Outgoing,
+    offered: Vec<(handover::Digest32, Offer)>,
+) -> Result<(), Status> {
     let own_address = crate::peers::address_on(daemon)
         .filter(|addr| !addr.is_empty())
         .ok_or_else(|| control_errno(Errno::ENOTSUP))?
         .to_owned();
-
-    // Check if an earlier retried handover already committed ownership to the target. If so, skip
-    // `handover::start` (head is already transferred) but still call `receive_ephemeral_handover`
-    // so the target finishes installing `.handover-*` into `cells/` (e.g. after a transient disk
-    // fault during post-commit rename/sync) before reporting success to the caller.
-    let bucket = crate::storage::daemon_bucket_on(daemon).map_err(control_errno)?;
-    let target_inc = outgoing.plan.cells[0].target_incarnation;
-    let already_committed = bucket_cell::head::get(&*bucket, outgoing.cell)
-        .await
-        .map_err(|e| status("reading head", e))?
-        .is_some_and(|head| {
-            head.transfer.is_none()
-                && (head.ephemeral_owner == Some(target_inc) || head.promoting == Some(target_inc))
-        });
-
-    let digests = if already_committed {
-        outgoing.handed.store(true, Ordering::Release);
-        vec![vec![0u8; 32]]
-    } else {
-        match handover::start(daemon, Some(outgoing.plan.clone()), Vec::new()).await {
-            Ok(digests) => {
-                outgoing.handed.store(true, Ordering::Release);
-                digests
-            }
-            Err(err) => {
-                // If `start` failed before reserving `<cell>head.transfer`, revert state to `Moving`
-                // so a subsequent `AbortEphemeralMigration` knows handover never fenced the cell.
-                if !outgoing.handed.load(Ordering::Acquire) {
-                    let mut map = daemon.migrations.outgoing.lock().unwrap();
-                    if matches!(map.get(&key), Some(Underway::Handing(_))) {
-                        map.insert(key.clone(), Underway::Moving(Arc::clone(&outgoing)));
-                    }
-                }
-                return Err(err);
-            }
-        }
-    };
+    let (digests, offers) = offered
+        .into_iter()
+        .map(|(digest, Offer { copy, swaps })| (digest.to_vec(), CellOffer { copy, swaps }))
+        .unzip();
     let (mut peer_client, _channel) = client(daemon, &outgoing.peer).map_err(control_errno)?;
-    let receive_req = ReceiveEphemeralHandoverRequest {
+    let receive = ReceiveEphemeralHandoverRequest {
         site: crate::peers::site_on(daemon).to_owned(),
         plan: outgoing.plan.encode_to_vec(),
         peer: own_address,
         digests,
+        offers,
     };
-    let reply = within(PIECE_BOUND, peer_client.receive_ephemeral_handover(receive_req)).await;
-    match reply {
-        Ok(resp) => {
-            count(&COUNTS.sent_bytes, resp.transferred_bytes);
-            handover::remove_local_ephemeral(daemon, outgoing.cell).await?;
-            daemon.migrations.outgoing.lock().unwrap().remove(&key);
-            count(&COUNTS.accepted, 1);
-            Ok(())
-        }
-        Err(err) if err.code() == tonic::Code::FailedPrecondition => {
-            // Target refused (or handover was already aborted): resolve `<cell>head` so we know
-            // whether target won or source keeps the cell.
-            match handover::abort(daemon, Some(outgoing.plan.clone())).await {
-                Ok(()) => {
-                    daemon.migrations.outgoing.lock().unwrap().remove(&key);
-                    count(&COUNTS.refused, 1);
-                    Err(control_errno(Errno::EAGAIN))
-                }
-                Err(abort_err) if crate::control::errno(&abort_err) == Some(Errno::EEXIST) => {
-                    daemon.migrations.outgoing.lock().unwrap().remove(&key);
-                    count(&COUNTS.accepted, 1);
-                    Ok(())
-                }
-                Err(abort_err) => Err(abort_err),
-            }
-        }
-        Err(err) => {
-            count(&COUNTS.refused, 1);
-            Err(map_peer_transport(err))
-        }
-    }
+    let received = within(PIECE_BOUND, peer_client.receive_ephemeral_handover(receive)).await?;
+    count(&COUNTS.sent_bytes, received.transferred_bytes);
+    Ok(())
 }
 
-/// Aborts an ephemeral migration at `path`. If the target already won the bucket `Transfer` CAS,
-/// deletes the source's local directory and returns `EEXIST`. If handover had already fenced
-/// `<cell>head` and the abort succeeded, returns `EAGAIN` (cell served here again).
-pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status> {
-    if bucket_backed(path.clone()).await.map_err(control_errno)? {
-        return Err(bucket_backed_refusal("AbortEphemeralMigration"));
-    }
-    let key = crate::cells::cell_dir_key(&path);
-    let outgoing = {
-        let map = daemon.migrations.outgoing.lock().unwrap();
-        match map.get(&key) {
-            Some(Underway::Moving(out)) | Some(Underway::Handing(out)) => Some(Arc::clone(out)),
-            Some(Underway::Preparing | Underway::Deleting) => {
-                return Err(control_errno(Errno::EBUSY));
-            }
-            None => None,
-        }
+/// Ends the migration of `cell` away from here, the cell this host's still: `EAGAIN` if it was
+/// closed for its hand-over, and may be opened again; `EEXIST` if its target has it.
+pub(super) async fn abort_on(daemon: &Arc<Daemon>, cell: CellId) -> Result<(), Status> {
+    let Some((key, outgoing)) = underway(daemon, cell).map_err(control_errno)? else {
+        return abort_forgotten(daemon, cell).await;
     };
-    let Some(outgoing) = outgoing else {
-        // Crash-recovery abort path: check `<cell>head` directly if no in-memory state exists.
-        let cell = host_fs::blocking_async({
-            let p = path.clone();
-            move || local_cell::host_cell(&p).map_err(|_| Errno::ENOENT)
-        })
-        .await
-        .map_err(control_errno)?;
-        let bucket = crate::storage::daemon_bucket_on(daemon).map_err(control_errno)?;
-        let my_inc = ephemeral_host::incarnation_on(&daemon.host);
-        let Some(head) =
-            bucket_cell::head::get(&*bucket, cell).await.map_err(|e| status("reading head", e))?
-        else {
-            return Err(control_errno(Errno::ENOENT));
-        };
-        if let Some(transfer) = head.transfer.as_ref() {
-            let outcome = bucket_cell::head::handover::resolve_single(
-                &*bucket,
-                cell,
-                transfer.group(),
-                bucket_cell::layout::Decision::Abort,
-                my_inc,
-                transfer.target_incarnation(),
-            )
-            .await
-            .map_err(|e| status("aborting handover", e))?;
-            if outcome == bucket_cell::layout::Decision::Accept {
-                handover::remove_local_ephemeral(daemon, cell).await?;
-                return Err(control_errno(Errno::EEXIST));
-            }
-            count(&COUNTS.aborted, 1);
-            return Err(control_errno(Errno::EAGAIN));
-        }
-        if head.ephemeral_owner != Some(my_inc) && head.promoting != Some(my_inc) && !head.deleted()
-        {
-            handover::remove_local_ephemeral(daemon, cell).await?;
-            return Err(control_errno(Errno::EEXIST));
-        }
-        return Err(control_errno(Errno::ENOENT));
-    };
-
+    outgoing.aborted.store(true, Ordering::SeqCst);
     stop_rounds(&outgoing).await;
     if let Ok((mut pc, _ch)) = client(daemon, &outgoing.peer) {
         let cancel_req = CancelEphemeralPreCopyRequest {
             site: crate::peers::site_on(daemon).to_owned(),
             plan: outgoing.plan.encode_to_vec(),
         };
-        // Best-effort cleanup of pre-copy scratch on target; bucket CAS below is authoritative.
+        // Best-effort cleanup of the target's live copy; ending the offer below is what counts.
         if let Err(err) = within(PREPARE_BOUND, pc.cancel_ephemeral_pre_copy(cancel_req)).await {
             log::debug!("cladefsd: canceling ephemeral pre-copy on {}: {err}", outgoing.peer);
         }
     }
-
-    let was_handed = outgoing.handed.load(Ordering::Acquire);
-    let res = handover::abort(daemon, Some(outgoing.plan.clone())).await;
-    daemon.migrations.outgoing.lock().unwrap().remove(&key);
-    match res {
-        Ok(()) => {
-            count(&COUNTS.aborted, 1);
-            if was_handed { Err(control_errno(Errno::EAGAIN)) } else { Ok(()) }
-        }
-        Err(err) => Err(err),
+    // Known still if that fails, so that another call has the same to end.
+    let handover::Aborted { moved, kept } =
+        handover::abort_plan(daemon, Some(&outgoing.plan)).await?;
+    forget(daemon, &key, &outgoing);
+    if !moved.is_empty() {
+        return Err(control_errno(Errno::EEXIST));
     }
+    count(&COUNTS.aborted, 1);
+    if kept { Err(control_errno(Errno::EAGAIN)) } else { Ok(()) }
 }
 
-/// Waits for an incoming ephemeral handover of `cell` (optionally matching `requested` ID) to
-/// complete on `daemon`.
+/// [`abort_on`], of a migration this daemon knows only by what it left on the disk, and in the
+/// cell's head: a daemon before began it. `ENOENT` if none did.
+async fn abort_forgotten(daemon: &Arc<Daemon>, cell: CellId) -> Result<(), Status> {
+    let found = crate::cells::find_managed_cell(daemon, cell).await.map_err(control_errno)?;
+    if let Some(path) = found
+        && bucket_backed(path).await.map_err(control_errno)?
+    {
+        return Err(bucket_backed_refusal("AbortEphemeralMigration"));
+    }
+    let taken = {
+        let _taking = target::taking(daemon, cell).await;
+        handover::take_back(daemon, cell, None).await?
+    };
+    let looked = match taken {
+        handover::TakenBack::Kept => {
+            count(&COUNTS.aborted, 1);
+            return Err(control_errno(Errno::EAGAIN));
+        }
+        handover::TakenBack::Left => {
+            handover::sweep(daemon, cell).await;
+            None
+        }
+        handover::TakenBack::NoOffer(looked) => Some(looked),
+    };
+    let bucket = crate::storage::daemon_bucket_on(daemon).map_err(control_errno)?;
+    let head = bucket_cell::head::get(&*bucket, cell).await;
+    let head = head.map_err(|err| status(format_args!("reading the head of {cell}"), err))?;
+    let here = ephemeral_host::incarnation_on(&daemon.host);
+    let head = head.filter(|head| !head.deleted());
+    let owner = head.as_ref().and_then(crate::copies::owner);
+    Err(control_errno(match (owner, &head, &looked) {
+        (Some(owner), ..) if owner != here => Errno::EEXIST,
+        (Some(_), Some(head), Some(looked)) if looked.missed(head) => Errno::EIO,
+        _ => Errno::ENOENT,
+    }))
+}
+
+/// Waits until a hand-over has moved `cell` to `daemon`, as its head says: `ENOENT` if it ended.
+/// `requested`, the migration the caller has in mind, is only said back: the cell being here is
+/// what it waits for.
 pub(super) async fn wait_hand_over_on(
     daemon: &Arc<Daemon>,
     cell: CellId,
     requested: u64,
 ) -> Result<HandedOver, Status> {
-    let mut rx = daemon.migrations.installed_gen.subscribe();
+    let mut arrived = daemon.migrations.arrived.subscribe();
     let bucket = crate::storage::daemon_bucket_on(daemon).map_err(control_errno)?;
-    let my_inc = ephemeral_host::incarnation_on(&daemon.host);
+    let here = ephemeral_host::incarnation_on(&daemon.host);
     loop {
-        if let Some(&migration) = daemon.migrations.installed.lock().unwrap().get(&cell)
-            && (requested == 0 || migration == requested)
+        arrived.mark_unchanged();
+        let head = bucket_cell::head::get(&*bucket, cell).await;
+        let head = head.map_err(|err| status(format_args!("reading the head of {cell}"), err))?;
+        let head =
+            head.filter(|head| !head.deleted()).ok_or_else(|| control_errno(Errno::ENOENT))?;
+        if crate::copies::owner(&head) == Some(here)
+            && crate::copies::settle(daemon, cell).await.map_err(control_errno)?.is_some()
         {
-            return Ok(HandedOver { migration, cell });
-        }
-        if requested == 0
-            && let Some(pool) = daemon.disk_pool()
-        {
-            handover::finish_pending_install(daemon, cell).await.map_err(control_errno)?;
-            if crate::cells::find_managed_cell(pool, cell).await.map_err(control_errno)?.is_some()
-                && let Ok(Some(head)) = bucket_cell::head::get(&*bucket, cell).await
-                && head.transfer.is_none()
-                && (head.ephemeral_owner == Some(my_inc) || head.promoting == Some(my_inc))
-            {
-                return Ok(HandedOver { migration: 0, cell });
-            }
+            return Ok(HandedOver { migration: requested, cell });
         }
         tokio::select! {
             biased;
             () = crate::drain::started(daemon) => {
                 return Err(Status::unavailable("daemon is draining"));
             }
-            changed = rx.changed() => {
-                if changed.is_err() {
-                    return Err(Status::unavailable("daemon stopped"));
-                }
-            }
+            // Its sender is the daemon's, which this holds.
+            _ = arrived.changed() => {}
+            () = tokio::time::sleep(WAIT_READ) => {}
         }
     }
 }
@@ -750,7 +689,7 @@ async fn list_cell(path: &Path, live: bool) -> std::io::Result<(Vec<String>, Vec
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
-            if matches!(relative.as_str(), "store.deleted") {
+            if CONTROL.contains(&relative.as_str()) {
                 continue;
             }
             let metadata = match entry.metadata().await {
@@ -797,8 +736,7 @@ mod description_tests {
     use super::*;
 
     #[tokio::test]
-    async fn unreadable_or_corrupt_kind_cannot_begin_hand_over_or_abort() {
-        let daemon = Daemon::new();
+    async fn an_unreadable_or_corrupt_kind_is_no_answer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_owned();
         let store = path.join("store");
@@ -810,11 +748,7 @@ mod description_tests {
                 std::fs::remove_file(&store).unwrap();
                 std::fs::create_dir(&store).unwrap();
             }
-            for result in
-                [abort_on(&daemon, path.clone()).await, hand_over_on(&daemon, path.clone()).await]
-            {
-                assert_eq!(crate::control::errno(&result.unwrap_err()), Some(Errno::EIO));
-            }
+            assert_eq!(bucket_backed(path.clone()).await, Err(Errno::EIO));
         }
     }
 }

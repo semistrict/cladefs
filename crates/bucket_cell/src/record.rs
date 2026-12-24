@@ -67,7 +67,7 @@ impl Head {
     /// Whether a writer may take the cell, and if not why: not once it is deleted; nor a fork of
     /// a version not yet made, which holds nothing and may be given up on.
     pub fn writable(&self) -> Result<(), Error> {
-        if self.transfer.is_some() || self.ephemeral_owner.is_some() {
+        if self.ephemeral_owner.is_some() {
             return Err(Error::Stale);
         }
         if self.deleted() {

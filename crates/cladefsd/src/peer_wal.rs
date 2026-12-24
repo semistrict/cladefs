@@ -891,8 +891,8 @@ async fn drain_one_orphan(
         let _ = store.drop_replica(cell, store.incarnation(), writer_epoch).await;
         return;
     }
-    if head.epoch != self_peer.epoch || head.transfer.is_some() {
-        // A replacement writer or handover already took or is taking `<C>head` while preserving
+    if head.epoch != self_peer.epoch {
+        // A replacement writer or a hand-over took `<C>head` already, preserving
         // `wal_peer` until it finishes recovering/uploading the tail. Never fence it, and keep our
         // local replica intact until `<C>head.wal_peer` is cleared.
         return;

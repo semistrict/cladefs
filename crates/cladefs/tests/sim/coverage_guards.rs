@@ -14,7 +14,7 @@
 
 use bucket_cell::cell::Kind as StorageKind;
 use bucket_cell::gcs_server::Layout as GcsLayout;
-use bucket_cell::layout::{Decision, Fsync};
+use bucket_cell::layout::Fsync;
 use cladefs::Commit;
 use cladefs::cladefsd::control::proto::{CellKind, FsyncLevel};
 use cladefs_core::config::{
@@ -215,23 +215,14 @@ pub const fn classify_drain_mode(mode: DrainMode) -> u8 {
     }
 }
 
-/// Compile-time exhaustive audit of `bucket_cell::layout::Decision`.
-pub const fn classify_handover_decision(decision: Decision) -> u8 {
-    match decision {
-        Decision::Accept => 0,
-        Decision::Abort => 1,
-    }
-}
-
 /// The storage versions a simulated bucket starts at, beside a fresh one's
-/// (`ClusterConfig::initial_storage`): the oldest this build writes, as in a rolling upgrade, and
-/// one of a build before that, refused until ratcheted.
-pub const INITIAL_STORAGE_VERSIONS: [u32; 2] =
-    [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::OLDEST_WRITABLE_STORAGE - 1];
+/// (`ClusterConfig::initial_storage`): every one this build writes, as in a rolling upgrade. It
+/// ratchets none from before.
+pub const INITIAL_STORAGE_VERSIONS: [u32; 1] = [formats::gates::OLDEST_WRITABLE_STORAGE];
 
 const _: () = {
-    assert!(formats::gates::OLDEST_WRITABLE_STORAGE <= formats::gates::CURRENT_STORAGE);
-    assert!(formats::gates::CURRENT_STORAGE >= 13);
+    let versions = formats::gates::CURRENT_STORAGE - formats::gates::OLDEST_WRITABLE_STORAGE + 1;
+    assert!(versions as usize == INITIAL_STORAGE_VERSIONS.len());
 };
 
 /// Compile-time exhaustive audit of every field in `cladefs_core::config`'s daemon configuration

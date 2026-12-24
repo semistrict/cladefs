@@ -13,6 +13,7 @@ pub mod check;
 pub mod dax_revocation;
 pub mod ephemeral;
 pub mod fdisk_reclaim;
+pub mod handover;
 pub mod host_migration;
 pub mod liveness;
 pub mod part_slabs;
@@ -20,6 +21,7 @@ pub mod peer_wal;
 pub mod placed_parts;
 pub mod promote;
 pub mod reader_pins;
+pub mod vm_move;
 
 pub const ALL_SPECS: &[&str] = &[
     "placed-parts",
@@ -31,6 +33,8 @@ pub const ALL_SPECS: &[&str] = &[
     "peer-wal",
     "reader-pins",
     "ephemeral",
+    "handover",
+    "vm-move",
     "bucket",
 ];
 
@@ -45,6 +49,8 @@ pub fn run_spec(name: &str, threads: usize) {
         "peer-wal" => peer_wal::run_all(threads),
         "reader-pins" => reader_pins::run_all(threads),
         "ephemeral" => ephemeral::run_all(threads),
+        "handover" => handover::run_all(threads),
+        "vm-move" => vm_move::run_all(threads),
         "bucket" => bucket::run_all(threads),
         other => panic!("unknown spec {other:?}; expected one of {ALL_SPECS:?}"),
     }

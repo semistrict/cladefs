@@ -273,7 +273,9 @@ mod full_ops {
         Confirmed,
     }
 
-    async fn incarnation_decommissioned(
+    /// Whether the host of `incarnation` was decommissioned, as the bucket of `child`, or that of
+    /// the cell `child` was forked from, says.
+    pub async fn incarnation_decommissioned(
         bucket: &impl Bucket,
         incarnation: u64,
         child: CellId,
@@ -291,6 +293,23 @@ mod full_ops {
         Ok(false)
     }
 
+    /// Where an ephemeral cell is: on the host of `incarnation`, in its directory `copy`
+    /// ([`Head::copy`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct OnHost {
+        pub incarnation: u64,
+        pub copy: u64,
+    }
+
+    impl OnHost {
+        /// Whether `head` has its cell here, ephemeral or being promoted: not in another directory
+        /// of this host's, which one that handed it over and got it back has too.
+        fn has(self, head: &Head) -> bool {
+            head.copy == Some(self.copy)
+                && head.ephemeral_owner.or(head.promoting) == Some(self.incarnation)
+        }
+    }
+
     /// Creates a standalone ephemeral cell `<child>head` (`PutMode::Create`, `Made::Root`,
     /// `ephemeral_owner: Some(incarnation)`, `end: 0`), with a Dekker barrier against `decommission`.
     /// When `given` is supplied, embeds the cell's wrapped KEK and initial DEK(s) in `<child>head`
@@ -301,9 +320,10 @@ mod full_ops {
         child: CellId,
         owner: u64,
         kind: crate::cell::Kind,
-        incarnation: u64,
+        on: OnHost,
         given: Option<head::Given>,
     ) -> Result<Head, Error> {
+        let incarnation = on.incarnation;
         if incarnation == 0 {
             return Err(Error::Corrupt(format!(
                 "cell {child}: ephemeral_owner incarnation must be non-zero"
@@ -315,6 +335,7 @@ mod full_ops {
         let mut head = Head::of(Made::Root, owner);
         head.kind = Some(kind);
         head.ephemeral_owner = Some(incarnation);
+        head.copy = Some(on.copy);
         if let Some(given) = given {
             head.keks.extend(given.kek);
             (head.deks, head.inherited) = given.deks.unwrap_or_default();
@@ -325,7 +346,7 @@ mod full_ops {
             head::Unwritten::Invalid(err) => err,
         })?;
         if decommissioned(bucket, incarnation, child).await? {
-            if let Err(err) = delete_ephemeral(bucket, child, incarnation, owner).await {
+            if let Err(err) = delete_ephemeral(bucket, child, on, owner).await {
                 log::warn!("cladefs: undoing standalone ephemeral head {child}: {err}");
             }
             return Err(Error::Decommissioned(incarnation));
@@ -340,7 +361,7 @@ mod full_ops {
         origin: Origin,
         owner: u64,
         kind: crate::cell::Kind,
-        (incarnation, keys): (u64, Parents<'_>),
+        (on, keys): (OnHost, Parents<'_>),
     ) -> Result<Head, Error> {
         fork_ephemeral_with(
             bucket,
@@ -349,7 +370,7 @@ mod full_ops {
             origin,
             (owner, None),
             kind,
-            (incarnation, keys),
+            (on, keys),
             CheckpointHint::Ensure,
         )
         .await
@@ -365,6 +386,9 @@ mod full_ops {
     /// 4. Ensure the parent's checkpoint at `origin.at`.
     /// 5. CAS `<child>head` from `Made::Forking` to `Made::Clone(origin)` with
     ///    `ephemeral_owner: Some(incarnation)` and `end: 0`.
+    ///
+    /// A fork made before, resumed, keeps the directory its head names: the caller goes by the
+    /// head returned.
     #[allow(clippy::too_many_arguments)]
     pub async fn fork_ephemeral_with(
         bucket: &impl Bucket,
@@ -373,9 +397,10 @@ mod full_ops {
         origin: Origin,
         (owner, mut inheriting): (u64, Option<&mut crate::keys::Inheriting>),
         kind: crate::cell::Kind,
-        (incarnation, keys): (u64, Parents<'_>),
+        (on, keys): (OnHost, Parents<'_>),
         checkpoint: CheckpointHint<'_>,
     ) -> Result<Head, Error> {
+        let incarnation = on.incarnation;
         if incarnation == 0 {
             return Err(Error::Corrupt(format!(
                 "cell {child}: ephemeral_owner incarnation must be non-zero"
@@ -409,6 +434,7 @@ mod full_ops {
         let mut head = Head::of(made, owner);
         head.kind = Some(kind);
         head.ephemeral_owner = Some(incarnation);
+        head.copy = Some(on.copy);
         // Spend the child's keys before writing `<child>head`: a revoked ring makes nothing
         // (board 14744, board 19189).
         if let Some(inheriting) = &inheriting {
@@ -437,7 +463,7 @@ mod full_ops {
         if rules().references
             && let Err(error) = refer(bucket, origin, child, owner).await
         {
-            if let Err(err) = delete_ephemeral(bucket, child, incarnation, owner).await {
+            if let Err(err) = delete_ephemeral(bucket, child, on, owner).await {
                 log::warn!("cladefs: undoing ephemeral fork {child}: {err}");
             }
             return Err(error);
@@ -496,7 +522,7 @@ mod full_ops {
         };
         if let Some(error) = refused {
             // End our unfinished `Made::Forking` head so GC retires the reference with a mark.
-            if let Err(err) = delete_ephemeral(bucket, child, incarnation, owner).await {
+            if let Err(err) = delete_ephemeral(bucket, child, on, owner).await {
                 log::warn!("cladefs: undoing ephemeral fork {child}: {err}");
             }
             return Err(error);
@@ -544,7 +570,7 @@ mod full_ops {
 
     /// Transitions an ephemeral cell's `<child>head` in ONE CAS from
     /// `ephemeral_owner: Some(incarnation)` to `ephemeral_owner: None, promoting: Some(incarnation)`
-    /// (refusing if `transfer.is_some()` or owned by a different incarnation).
+    /// (refusing one that is not `on` this host's directory), which stays the cell's.
     ///
     /// For forked cells, the permanent `<parent>refs/<at>/<child>` written at fork creation stays
     /// in place untouched.
@@ -553,9 +579,10 @@ mod full_ops {
         child: CellId,
         kind: crate::cell::Kind,
         origin: Option<Origin>,
-        incarnation: u64,
+        on: OnHost,
         keys: &PromoteKeys,
     ) -> Result<Promoted, Error> {
+        let incarnation = on.incarnation;
         if incarnation == 0 {
             return Err(Error::Corrupt(format!(
                 "cell {child}: promote_ephemeral incarnation must be non-zero"
@@ -575,7 +602,6 @@ mod full_ops {
             None => Err(Error::NoCell),
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found) if found.shredded => Err(crate::keys::shredded(child)),
-            Some(found) if found.transfer.is_some() => Err(Error::Stale),
             Some(found)
                 if found.end > 0
                     && found.promoting.is_none()
@@ -583,10 +609,10 @@ mod full_ops {
             {
                 Ok(Step::Stop(Promoted::AlreadyUploaded(found)))
             }
-            Some(found) if found.promoting == Some(incarnation) => {
+            Some(found) if on.has(&found) && found.promoting.is_some() => {
                 Ok(Step::Stop(Promoted::Ready(found)))
             }
-            Some(mut found) if found.ephemeral_owner == Some(incarnation) => {
+            Some(mut found) if on.has(&found) => {
                 if found.origin() != origin {
                     return Err(Error::IdTaken(child));
                 }
@@ -622,14 +648,14 @@ mod full_ops {
     }
 
     /// Ends an ephemeral (or unpromoted-promotion) cell `<child>head` via ONE CAS to `Head::FINAL`
-    /// iff it is currently owned by `incarnation` with no pending `transfer`.
+    /// iff it is currently owned by `incarnation`.
     pub async fn delete_ephemeral(
         bucket: &impl Bucket,
         child: CellId,
-        incarnation: u64,
+        on: OnHost,
         holder: u64,
     ) -> Result<bool, Error> {
-        if incarnation == 0 {
+        if on.incarnation == 0 {
             return Err(Error::Corrupt(format!(
                 "cell {child}: delete_ephemeral incarnation must be non-zero"
             )));
@@ -637,11 +663,7 @@ mod full_ops {
         let deleted = change(bucket, child, Start::Read, |found| match found {
             None => Ok(Step::Stop(false)),
             Some(found) if found.deleted() => Ok(Step::Stop(true)),
-            Some(found) if found.transfer.is_some() => Err(Error::Stale),
-            Some(found)
-                if found.ephemeral_owner == Some(incarnation)
-                    || (found.promoting == Some(incarnation) && found.end == 0) =>
-            {
+            Some(found) if on.has(&found) && found.end == 0 => {
                 Ok(Step::Write(ended(found, holder), true))
             }
             Some(_) => Err(Error::Stale),
@@ -666,8 +688,7 @@ mod full_ops {
     const HEADS_AT_ONCE: usize = 64;
 
     /// cladefs: every incarnation of a host that a cell's head in `bucket` names, and how many do:
-    /// that of the ephemeral cells it holds or promotes, and of those being handed over to it
-    /// (board 8521). One listing a tenant, and one GET a cell, of its taking record alone: an
+    /// that of the ephemeral cells it holds or promotes (board 8521). One listing a tenant, and one GET a cell, of its taking record alone: an
     /// operator's look. A cell of a format this build doesn't read, of a build before it, names
     /// none it can say.
     pub async fn ephemeral_hosts(bucket: &impl Bucket) -> Result<BTreeMap<u64, u64>, Error> {
@@ -685,12 +706,8 @@ mod full_ops {
         let mut hosts = BTreeMap::new();
         while let Some(head) = heads.next().await {
             let Some(head) = head? else { continue };
-            // A persistent cell's hand-over names its holders, which are no incarnations.
             let Some(holds) = head.ephemeral_owner.or(head.promoting) else { continue };
-            let takes = head.transfer.as_ref().map(layout::Transfer::target_incarnation);
-            for incarnation in std::iter::once(holds).chain(takes) {
-                *hosts.entry(incarnation).or_default() += 1;
-            }
+            *hosts.entry(holds).or_default() += 1;
         }
         Ok(hosts)
     }
@@ -1115,9 +1132,10 @@ mod full_ops {
 
 #[cfg(feature = "full")]
 pub use full_ops::{
-    CheckpointHint, PromoteKeys, Promoted, create_ephemeral, decommission, decommissioned_hosts,
-    delete_ephemeral, ephemeral_buckets, ephemeral_hosts, fork_ephemeral, fork_ephemeral_with,
-    fork_version, fork_version_keyed, fork_version_keyed_with, place_token, promote_ephemeral,
+    CheckpointHint, OnHost, PromoteKeys, Promoted, create_ephemeral, decommission,
+    decommissioned_hosts, delete_ephemeral, ephemeral_buckets, ephemeral_hosts, fork_ephemeral,
+    fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
+    incarnation_decommissioned, place_token, promote_ephemeral,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -1138,8 +1156,7 @@ pub(crate) async fn abandon(bucket: &impl Bucket, child: CellId) -> Result<Head,
 }
 
 /// Ends `cell`'s ephemeral or unpromoted-promotion head conditional on the exact pre-check
-/// `version` observed before consulting `decommissioned`, using `resolving: true` so a dead
-/// pending `transfer` (whose source and target are both decommissioned) can also be cleared.
+/// `version` observed before consulting `decommissioned`.
 /// Returns `Ok(None)` if `<cell>head` changed concurrently (caller must re-read).
 pub(crate) async fn abandon_ephemeral_at(
     bucket: &impl Bucket,
@@ -1149,7 +1166,12 @@ pub(crate) async fn abandon_ephemeral_at(
 ) -> Result<Option<Head>, Error> {
     let found = head::Read::from_observed(version.clone(), observed.clone());
     let abandoned = ended(observed.clone(), observed.holder);
-    Ok(head::abandon_record(bucket, cell, &found, abandoned).await?.map(|held| held.head))
+    match head::write(bucket, cell, &found, abandoned).await {
+        Ok(held) => Ok(Some(held.head)),
+        Err(head::Unwritten::Changed) => Ok(None),
+        Err(head::Unwritten::Refused(refused)) => Err(refused.into()),
+        Err(head::Unwritten::Invalid(err)) => Err(err),
+    }
 }
 
 /// Preview of `ended(head)` for dry-run collector surveys (`Writes::None`).
@@ -1180,7 +1202,7 @@ fn ended(mut head: Head, holder: u64) -> Head {
         inherited,
         promoting: None,
         ephemeral_owner: None,
-        transfer: None,
+        copy: None,
         wal_peer: None,
         ..head
     }

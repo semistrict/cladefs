@@ -18,6 +18,25 @@ use local_cell::{HostDir, LocalCell};
 use std::path::Path;
 use std::sync::Arc;
 
+/// The markers of a cell directory that nothing opens for its writes: closed for a hand-over, its
+/// cell offered to a target (whoever opens it withdraws the offer first), brought by one that isn't
+/// done, or being promoted (boards 11369, 14722, 14975).
+const OPENED: &[&str] = &[cell_dir::OFFERED, cell_dir::STAGED, local_cell::PROMOTING_MARKER];
+
+/// Those of [`OPENED`] of one that nothing reads either.
+const READ: &[&str] = &[cell_dir::STAGED, local_cell::PROMOTING_MARKER];
+
+/// Whether the cell directory at `path` has one of `markers`: a `stat` that fails is its error, as
+/// a directory opened that shouldn't be is a cell with two owners.
+async fn marked(path: &Path, markers: &[&str]) -> Result<bool, Error> {
+    for marker in markers {
+        if host_fs::aio::exists(path.join(marker)).await.map_err(Error::new)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Where an opening may place data. Only default-tenant and published
 /// cells may use the default arena for their own pages.
 #[derive(Clone)]
@@ -151,10 +170,9 @@ impl Opening {
         span.set_with(trace::STORE, || path.display().to_string());
         let inspected = async {
             let ephemeral = host_fs::blocking_async(|| host_cell::is_ephemeral(path)).await?;
-            let busy = host_fs::aio::exists(path.join("migrating")).await.map_err(Error::new)?
-                || host_fs::aio::exists(path.join(local_cell::PROMOTING_MARKER))
-                    .await
-                    .map_err(Error::new)?;
+            // Reading a persistent cell writes nothing to its directory, offered to a target or not.
+            let inspected = if ephemeral { OPENED } else { READ };
+            let busy = marked(path, inspected).await?;
             if busy {
                 return Err(Errno::EBUSY.into());
             }
@@ -256,15 +274,9 @@ impl Opening {
         let span = trace::Span::start("store.open");
         span.set_with(trace::STORE, || path.display().to_string());
         let opened = async {
-            // cladefs: an ephemeral cell's, with no uploader (doc-25, TASK-698.3); and any cell
-            // given up to a live migration or mid-promotion opens here no more (TASK-698.4, board
-            // 11369, board 14975). A `stat` of its marker that fails refuses the opening: a cell
-            // given up opened again here, beside its target's, is two owners (board 14722).
+            // cladefs: an ephemeral cell's, with no uploader (doc-25, TASK-698.3).
             let ephemeral = host_fs::blocking_async(|| host_cell::is_ephemeral(path)).await?;
-            let busy = host_fs::aio::exists(path.join("migrating")).await.map_err(Error::new)?
-                || host_fs::aio::exists(path.join(local_cell::PROMOTING_MARKER))
-                    .await
-                    .map_err(Error::new)?;
+            let busy = marked(path, OPENED).await?;
             if busy {
                 return Err(Errno::EBUSY.into());
             }
@@ -325,27 +337,21 @@ impl Opening {
     }
 
     /// Creates a new standalone (parentless) host-local ephemeral cell directory at `path`, of
-    /// `capacity` bytes, `tenant`, and `kind`, opened as this [`Opening`] configures: never
-    /// uploaded, no bucket reference, no versions.
+    /// `capacity` bytes, the new cell `of` says, and `kind`, opened as this [`Opening`] configures:
+    /// never uploaded, no bucket reference, no versions.
     pub async fn create_ephemeral_kind(
         self,
         path: impl AsRef<Path>,
         capacity: u64,
-        tenant: u64,
+        of: CellOf,
         kind: Kind,
     ) -> Result<OpenCell, Error> {
-        self.arena.check_creation(CellOf::New(tenant))?;
+        self.arena.check_creation(of)?;
         let path = path.as_ref();
         let creating = OpenCell::creating(path, async |span| {
-            let (local, bucket, keys) = host_cell::create_ephemeral_on(
-                &self.host,
-                path,
-                capacity,
-                tenant,
-                kind,
-                &self.keeping,
-            )
-            .await?;
+            let (local, bucket, keys) =
+                host_cell::create_ephemeral_on(&self.host, path, capacity, of, kind, &self.keeping)
+                    .await?;
             span.set_cell(local.description().cell);
             let mut opened = OpenCell::assemble(path, (local, bucket, None), None, self).await?;
             opened.keys = Some(keys);
@@ -387,13 +393,7 @@ impl Opening {
         // again (TASK-449).
         let existing = if !host_fs::aio::exists(path).await.map_err(Error::new)? {
             None
-        } else if host_fs::aio::exists(path.join("migrating")).await.map_err(Error::new)?
-            || host_fs::aio::exists(path.join(local_cell::PROMOTING_MARKER))
-                .await
-                .map_err(Error::new)?
-        {
-            // cladefs: given up to a live migration or mid-promotion, it opens or takes here no
-            // more (board 11530, board 14975).
+        } else if marked(path, OPENED).await? {
             return Err(Errno::EBUSY.into());
         } else {
             Some(
@@ -461,18 +461,18 @@ impl OpenCell {
         tenant: u64,
         opening: Opening,
     ) -> Result<Self, Error> {
-        opening.create_ephemeral_kind(path, capacity, tenant, Kind::Disk).await
+        opening.create_ephemeral_kind(path, capacity, CellOf::New(tenant), Kind::Disk).await
     }
 
     /// cladefs: a new standalone (parentless) host-local ephemeral cell directory at `path`, of
-    /// `capacity` bytes, `tenant`, and `kind`, opened as `opening` says.
+    /// `capacity` bytes, the new cell `of` says, and `kind`, opened as `opening` says.
     pub async fn create_ephemeral_kind_with(
         path: impl AsRef<Path>,
         capacity: u64,
-        (tenant, kind): (u64, Kind),
+        (of, kind): (CellOf, Kind),
         opening: Opening,
     ) -> Result<Self, Error> {
-        opening.create_ephemeral_kind(path, capacity, tenant, kind).await
+        opening.create_ephemeral_kind(path, capacity, of, kind).await
     }
 
     /// cladefs: creates a standalone (parentless) host-local ephemeral cell at `path` on `host`,
@@ -481,13 +481,13 @@ impl OpenCell {
         host: &crate::Host,
         path: impl AsRef<Path>,
         capacity: u64,
-        tenant: u64,
+        of: CellOf,
         kind: Kind,
         keeping: &local_cell::upload::Options,
     ) -> Result<CellId, Error> {
         let path = path.as_ref();
         let (local, bucket, keys) =
-            host_cell::create_ephemeral_on(host, path, capacity, tenant, kind, keeping).await?;
+            host_cell::create_ephemeral_on(host, path, capacity, of, kind, keeping).await?;
         let cell = local.description().cell;
         local.close().await.map_err(Error::new)?;
         drop((local, bucket, keys));
@@ -716,15 +716,9 @@ impl OpenCell {
         kind: Kind,
         keeping: local_cell::upload::Options,
     ) -> Result<CellId, Error> {
-        let opened = Self::made_placed_with_mode_on(
-            host,
-            path.as_ref(),
-            (capacity, of, token),
-            Some(kind),
-            keeping,
-            true,
-        )
-        .await?;
+        let opened =
+            Self::made_placed_on(host, path.as_ref(), (capacity, of, token), Some(kind), keeping)
+                .await?;
         let cell = opened.local.description().cell;
         opened.close().await;
         Ok(cell)
@@ -741,43 +735,11 @@ impl OpenCell {
         kind: Kind,
         keeping: local_cell::upload::Options,
     ) -> Result<(CellId, futures::future::BoxFuture<'static, ()>), Error> {
-        let opened = Self::made_placed_with_mode_on(
-            host,
-            path.as_ref(),
-            (capacity, of, token),
-            Some(kind),
-            keeping,
-            true,
-        )
-        .await?;
+        let opened =
+            Self::made_placed_on(host, path.as_ref(), (capacity, of, token), Some(kind), keeping)
+                .await?;
         let cell = opened.local.description().cell;
         Ok((cell, opened.closing()))
-    }
-
-    /// Like [`OpenCell::create_placed_on`], keeping `UNMADE` (carrying `owned-holder:<hex>`) on
-    /// disk when a newly minted bucket cell is staged prior to atomic publication rename so a
-    /// crash or failed rename before publication retains its retirement identity for cleanup and
-    /// startup reaping; the caller invokes `local_cell::made_host_on` once published (review 446
-    /// #2820).
-    pub async fn create_placed_staged_on(
-        host: &crate::Host,
-        path: impl AsRef<Path>,
-        (capacity, of, token): (u64, CellOf, Option<u64>),
-        kind: Kind,
-        keeping: local_cell::upload::Options,
-    ) -> Result<CellId, Error> {
-        let opened = Self::made_placed_with_mode_on(
-            host,
-            path.as_ref(),
-            (capacity, of, token),
-            Some(kind),
-            keeping,
-            false,
-        )
-        .await?;
-        let cell = opened.local.description().cell;
-        opened.close().await;
-        Ok(cell)
     }
 
     /// cladefs: makes a new cell directory at `path` on `host` as [`OpenCell::create_placed_on`]
@@ -790,81 +752,12 @@ impl OpenCell {
         expected_kind: Option<Kind>,
         keeping: local_cell::upload::Options,
     ) -> Result<host_cell::Opened, Error> {
-        Self::made_placed_with_mode_on(
-            host,
-            path,
-            (capacity, of, token),
-            expected_kind,
-            keeping,
-            true,
-        )
-        .await
-    }
-
-    /// cladefs: stages creation of a taken/placed cell at `staging`, atomically publishes its
-    /// `UNMADE`-marked directory to `final_path` before opening `LocalCell`, completes head take
-    /// and placement at `final_path`, and returns the live [`OpenCell`] bound to `final_path`
-    /// without closing and reopening from the bucket (board 16873).
-    pub async fn create_placed_open_staged_on(
-        staging: impl AsRef<Path>,
-        final_path: impl AsRef<Path>,
-        (capacity, of, token): (u64, CellOf, Option<u64>),
-        kind: Kind,
-        opening: Opening,
-    ) -> Result<Self, Error> {
-        opening.arena.check_creation(of)?;
-        let staging = staging.as_ref();
-        let final_path = final_path.as_ref();
-        let opened = Self::made_placed_with_mode_staged_on(
-            &opening.host,
-            staging,
-            Some(final_path),
-            (capacity, of, token),
-            Some(kind),
-            opening.keeping.clone(),
-            true,
-        )
-        .await?;
-        Self::new(final_path, opened, opening).await
-    }
-
-    async fn made_placed_with_mode_on(
-        host: &crate::Host,
-        path: &Path,
-        (capacity, of, token): (u64, CellOf, Option<u64>),
-        expected_kind: Option<Kind>,
-        keeping: local_cell::upload::Options,
-        mark_made: bool,
-    ) -> Result<host_cell::Opened, Error> {
-        Self::made_placed_with_mode_staged_on(
-            host,
-            path,
-            None,
-            (capacity, of, token),
-            expected_kind,
-            keeping,
-            mark_made,
-        )
-        .await
-    }
-
-    async fn made_placed_with_mode_staged_on(
-        host: &crate::Host,
-        path: &Path,
-        publish_to: Option<&Path>,
-        (capacity, of, token): (u64, CellOf, Option<u64>),
-        expected_kind: Option<Kind>,
-        keeping: local_cell::upload::Options,
-        mark_made: bool,
-    ) -> Result<host_cell::Opened, Error> {
         let keeping =
             local_cell::upload::Options { token: token.unwrap_or(keeping.token), ..keeping };
-        let final_path = publish_to.unwrap_or(path);
-        let opened = Self::creating(final_path, async |span| {
-            let opened = host_cell::create_unmade_with_kind_staged_on(
+        let opened = Self::creating(path, async |span| {
+            let opened = host_cell::create_unmade_with_kind_on(
                 host,
                 path,
-                publish_to,
                 capacity,
                 of,
                 expected_kind,
@@ -891,17 +784,14 @@ impl OpenCell {
             if let Some(token) = token {
                 opened.place(host, token).map_err(Error::new)?;
             }
-            if mark_made || !opened.owned_bucket_child {
-                opened.made().map_err(Error::new)?;
-            }
-            Ok(())
+            opened.made().map_err(Error::new)
         })
         .await;
         if let Err(err) = placed {
             opened.close().await;
             host_cell::retire_and_discard_created_on(
                 host,
-                final_path,
+                path,
                 Some(&bucket),
                 Some(expected_cell),
                 retire_token,
@@ -912,6 +802,22 @@ impl OpenCell {
             return Err(err);
         }
         Ok(opened)
+    }
+
+    /// cladefs: makes a new cell directory at `path` as [`OpenCell::create_placed_on`] does, and
+    /// returns the live [`OpenCell`] without closing and reopening from the bucket (board 16873).
+    pub async fn create_placed_open_on(
+        path: impl AsRef<Path>,
+        (capacity, of, token): (u64, CellOf, Option<u64>),
+        kind: Kind,
+        opening: Opening,
+    ) -> Result<Self, Error> {
+        opening.arena.check_creation(of)?;
+        let path = path.as_ref();
+        let kept = opening.keeping.clone();
+        let made = (capacity, of, token);
+        let opened = Self::made_placed_on(&opening.host, path, made, Some(kind), kept).await?;
+        Self::new(path, opened, opening).await
     }
 
     /// cladefs: places the cell directory at `path` on `host` at the placement whose fencing token

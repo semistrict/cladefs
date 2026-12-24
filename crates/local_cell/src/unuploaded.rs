@@ -45,15 +45,6 @@ impl Unuploaded {
         self.by_dir().remove(dir);
     }
 
-    /// The directory at `from` is at `to` from now on.
-    pub(crate) fn moved(&self, from: &Path, to: &Path) {
-        let (from, to) = (crate::deferral::key(from), crate::deferral::key(to));
-        let mut by_dir = self.by_dir();
-        if let Some(cell) = by_dir.remove(&from) {
-            by_dir.insert(to, cell);
-        }
-    }
-
     /// The cells on it, in their directories' order.
     pub(crate) fn cells(&self) -> Vec<CellId> {
         self.by_dir().values().copied().collect()

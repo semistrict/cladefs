@@ -256,7 +256,7 @@ _Avoid_: local bucket, own bucket for the root bucket
 Making a bucket never formatted the root bucket, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial `metadata.json`.
 
 **Storage version**:
-The one number for every stored format of a build (`formats::gates`, doc-28), raised by one with any change of one. A build reads from its oldest to its current, and writes its current and the one before.
+The one number for every stored format of a build (`formats::gates`, doc-28), raised by one with any change of one. A build reads from its oldest to its current, and writes its current and the one before, if it reads that.
 _Avoid_: format version for it (a family's own, a **Format**'s)
 
 **Ratchet**:
@@ -264,7 +264,7 @@ The storage version a bucket's hosts write (`storage` in its `metadata.json`), w
 _Avoid_: gate, format gate (the text object `formats`, retired)
 
 **Bucket metadata** (`metadata.json`):
-A bucket's JSON root object (`bucket_cell::metadata`): its **ratchet** (`storage`) and `storage_versions`, every storage version it may hold objects of. Readers keep fields they don't know, so a field is added with no version bump. A bucket listing versions this build doesn't read opens with a warning, and its old cells are refused as they are read.
+A bucket's JSON root object (`bucket_cell::metadata`): its **ratchet** (`storage`) and `storage_versions`, every storage version it may hold objects of. Readers keep fields they don't know, so a field is added with no version bump. A bucket at a version this build doesn't read is refused; one past it that lists such versions opens with a warning, and its old cells are refused as they are read.
 
 **Bucket's clock**:
 The time by the bucket's backend, which dates its objects, as a host reads it: from the dates of the backend's responses, never the host's own clock (a bucket of files or memory dates by the host's, its own). Never ahead of the backend's, so that a window measured from an object's date closes late, never early; every collector lease and grace period is by it.
@@ -275,7 +275,7 @@ A tenant's unit of placement, fencing, encryption and collection, with one write
 _Avoid_: volume, disk, store
 
 **Cell directory**:
-The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>`). Control RPCs identify it by tenant and cell ID.
+The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>.<COPY>`), of one **copy** of the cell. Control RPCs identify it by tenant and cell ID.
 _Avoid_: store, store directory
 
 **Open cell**:
@@ -335,8 +335,20 @@ _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), s
 Migrating an ephemeral disk cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`, board 14975): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and clearing `promoting`.
 
 **Hand over**:
-Moving a cell's writing between hosts during live migration. An ephemeral cell's source gives the cell up and names the last commit from which the target opens it, committing the handover via `layout::Transfer` CAS on `<child>head`. A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token. The first cell in the group records one decision for all members.
+Moving a cell between hosts during live migration by one conditional write of its record, for ephemeral and bucket-backed cells alike. The source closes the cell and makes an **offer** of it; the target **stages** a copy, whole and synced; the target's **move** writes the record, naming its own copy. Until the move the cell is the source's, after it the target's. The cells of a plan move one by one: some may move and others not, which the VM manager puts right.
 _Avoid_: take (a bucket cell's, by its head), failover
+
+**Copy** (of a cell):
+One local directory of a cell, `<CELL>.<COPY>`, under a random ID it is made with and keeps for good. The cell's record names the one that is the cell; any other is what a hand-over left, for the **sweep of copies** or `DropCell`.
+_Avoid_: replica (Peer WAL's), incarnation (a host's), staging directory
+
+**Offer** (of a cell):
+What a hand-over's source says of the cell it closed, good for one move: its copy and how many writes its record has had (`swaps`). Any write of the record ends it, the move itself, an abort's and an opening's on the source among them. The source's directory holds it as the record `offered`, the target's as `staged`.
+_Avoid_: reservation, ticket (post-copy's), grant (pre-copy's)
+
+**Sweep of copies**:
+A daemon's removal of the copies that no cell's record names and no offer standing may yet move to (`cladefs_core::copies`, `cladefsd::copies`). It is the only thing that removes a hand-over's leftovers, at boot and from time to time.
+_Avoid_: collection (a bucket's), reap
 
 **Post-copy** (guest memory):
 Resuming a VM on a peer before all its RAM arrives. The receiving memory backend reads faulting pages from the paused source and actively copies the remaining pages, including any that the guest never touches. The VM manager waits for completion before retiring the source.

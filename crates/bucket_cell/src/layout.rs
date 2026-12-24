@@ -48,18 +48,18 @@ pub struct Child {
 /// rotation, promotion cutover, and its WAL's backup peer's change; a writer's progress is recorded
 /// in immutable per-epoch states ([`EpochState`], [`state`]), each counted once a GET of the record
 /// after it still finds the writer's taking ([`crate::states`]). [`Record::ephemeral_owner`] and
-/// [`Record::transfer`] fence ephemeral cells, promotions, and live migrations by a CAS of the
-/// record.
+/// [`Record::copy`] fence ephemeral cells, promotions, and hand-overs by a CAS of the record.
 ///
-/// 45: as 44, without the fields, variants and flat keys that only earlier versions used: none
-/// before it is read (the user, 2026-12-22, hotbed question 742).
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 45, 45);
+/// 46: a record names the cell's local directory ([`Record::copy`]), and no pending hand-over: one
+/// is a single write ([`crate::head::handover`]). None before it is read (the user, 2026-12-24,
+/// hotbed question 744).
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 46, 46);
 
 /// The version of [`FORMAT`] written to a bucket at `storage` (doc-28), if this build writes that.
 pub fn format_for_storage(storage: u32) -> Result<u32, formats::GateError> {
     use formats::gates::{CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE, check_writable_storage};
     const _: () = assert!(
-        OLDEST_WRITABLE_STORAGE == 13 && CURRENT_STORAGE == 13 && FORMAT.current == 45,
+        OLDEST_WRITABLE_STORAGE == 14 && CURRENT_STORAGE == 14 && FORMAT.current == 46,
         "the storage versions written changed, or this format did: say which version of it each \
          writes, and drop the encoder of the one no longer written"
     );
@@ -310,8 +310,8 @@ pub struct Head {
     /// cladefs: the level its maker made the cell at, as its record names it
     /// ([`Record::level`], board 16425); none until its first writer names it.
     pub level: Option<Fsync>,
-    /// A pending hand-over. Ordinary takes must wait for its decision.
-    pub transfer: Option<Transfer>,
+    /// The local directory that is the cell ([`Record::copy`]).
+    pub copy: Option<u64>,
     /// Host incarnation owning an ephemeral cell while `end == 0` ([`Record::ephemeral_owner`]).
     pub ephemeral_owner: Option<u64>,
     /// The backup peer that may hold the cell's commits not uploaded yet ([`Record::wal_peer`]).
@@ -368,9 +368,6 @@ pub enum Fsync {
     Wal,
 }
 
-mod transfer;
-pub use transfer::{Decision, Transfer};
-
 /// cladefs: a cell's taking record (doc-33, board 16319): its head object, which holds what a take,
 /// a deletion, a shred, a key rotation, a promotion's cutover, and its WAL's backup peer's change
 /// write, with the condition every head write
@@ -401,8 +398,12 @@ pub struct Record {
     /// The level its maker made the cell at (board 16425; the user, 2026-12-06, in conversation):
     /// set by its making, and carried by every write of the record after, as `made` is.
     pub level: Option<Fsync>,
-    /// A pending hand-over. Ordinary takes must wait for its decision.
-    pub transfer: Option<Transfer>,
+    /// The one local directory that is the cell, of those any host has of it: a random number,
+    /// never 0, drawn as the directory was made, and in its name. Every other directory of the cell
+    /// is a leftover. An ephemeral cell, or one being promoted, always names one; a persistent
+    /// cell, its writer's, if that has any. A hand-over changes it for good, so that who holds a
+    /// directory tells from the record alone whether the cell left it.
+    pub copy: Option<u64>,
     /// Host incarnation owning an ephemeral cell while `end == 0`. Mutually exclusive with
     /// `promoting`, `wal_peer`, and `epoch != 0`.
     pub ephemeral_owner: Option<u64>,
@@ -457,7 +458,7 @@ impl Record {
             promoting: head.promoting,
             opened: head.opened,
             level: head.level,
-            transfer: head.transfer.clone(),
+            copy: head.copy,
             ephemeral_owner: head.ephemeral_owner,
             wal_peer: head.wal_peer.clone(),
         }
@@ -511,16 +512,25 @@ impl Record {
         if let Err(why) = record.check_owned() {
             return corrupt(why);
         }
-        if let Some(transfer) = &record.transfer {
-            transfer.check(&record)?;
-            transfer.check_cell(cell, record.swaps)?;
-        }
         Ok(record)
     }
 
-    /// Whether what it says of who holds the cell can be: its ephemeral owner and its WAL's backup
-    /// peer. Checked of what a record's bytes say, and of what is to be written.
+    /// Whether what it says of who holds the cell can be: its ephemeral owner, its copy and its
+    /// WAL's backup peer. Checked of what a record's bytes say, and of what is to be written.
     fn check_owned(&self) -> Result<(), String> {
+        // A copy: a live cell's alone, of a host's that holds it or a writer's that took it; one
+        // that only a host's directory holds names that directory.
+        let on_host = self.ephemeral_owner.is_some() || self.promoting.is_some();
+        let fits = match self.copy {
+            Some(copy) => copy != 0 && !self.deleted() && (on_host || self.epoch != 0),
+            None => !on_host,
+        };
+        if !fits {
+            return Err(format!(
+                "copy {:?} of a cell of epoch {}, ephemeral_owner {:?}, promoting {:?}",
+                self.copy, self.epoch, self.ephemeral_owner, self.promoting
+            ));
+        }
         // An ephemeral cell's owner: a non-zero incarnation, the cell never taken, nor being
         // promoted, deleted, or shredded, and made by a creation or a fork.
         if let Some(ephemeral_owner) = self.ephemeral_owner
@@ -566,9 +576,6 @@ impl Record {
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
         let format = format_for_storage(storage)?;
         self.check_owned().map_err(crate::Error::Corrupt)?;
-        if let Some(transfer) = &self.transfer {
-            transfer.check(self)?;
-        }
         Ok((format, encode(&Self { format, ..self.clone() })))
     }
 
@@ -774,7 +781,7 @@ impl Head {
             dropped: progress.dropped,
             state: from,
             level: record.level,
-            transfer: record.transfer,
+            copy: record.copy,
             ephemeral_owner: record.ephemeral_owner,
             wal_peer: record.wal_peer,
         }))
@@ -1025,10 +1032,17 @@ pub fn encode_versioned_as<T: Serialize>(value: &T, format: u32) -> Vec<u8> {
 /// checkpoint appendices.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn check_version(bytes: &[u8]) -> Result<&[u8], crate::Error> {
+    check_version_of(bytes, FORMAT)
+}
+
+/// [`check_version`], of the versions `read`: the converter of an older bucket's
+/// ([`crate::upgrade`]), and otherwise [`FORMAT`]'s.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn check_version_of(bytes: &[u8], read: formats::Format) -> Result<&[u8], crate::Error> {
     let (version, rest) =
         bytes.split_first_chunk::<4>().ok_or_else(|| crate::Error::Corrupt("no version".into()))?;
     let format = u32::from_le_bytes(*version);
-    FORMAT.check(format).map_err(|_| crate::Error::BucketFormat(format))?;
+    read.check(format).map_err(|_| crate::Error::BucketFormat(format))?;
     Ok(rest)
 }
 

@@ -217,6 +217,7 @@ fn usage() -> anyhow::Error {
      cladefsctl format-bucket URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
      cladefsctl ratchet URL [--storage N] | \
+     cladefsctl sweep-storage URL [--dry-run] [--json] | \
      cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl --version; \
      without CLADEFSD_GRPC, bucket administration alone; \
      global flags: [--config PATH] [--timeout SECONDS]"
@@ -506,6 +507,13 @@ pub(super) enum Command {
     Ratchet {
         url: String,
         storage: u32,
+    },
+    /// cladefs: converts a bucket from the storage version before this build's, which no host of
+    /// this build opens (doc-28).
+    SweepStorage {
+        url: String,
+        dry_run: bool,
+        json: bool,
     },
     DeclareWalLost {
         url: String,
@@ -862,6 +870,17 @@ impl Command {
                     .parse()
                     .with_context(|| format!("--storage takes a version, not {storage:?}"))?,
             },
+            ["sweep-storage", url, ref flags @ ..] => {
+                let (mut dry_run, mut json) = (false, false);
+                for &flag in flags {
+                    match flag {
+                        "--dry-run" => dry_run = true,
+                        "--json" => json = true,
+                        _ => bail!(usage()),
+                    }
+                }
+                Self::SweepStorage { url: url.to_owned(), dry_run, json }
+            }
             _ => bail!(usage()),
         })
     }

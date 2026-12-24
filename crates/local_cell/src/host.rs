@@ -364,11 +364,6 @@ impl Host {
         self.unuploaded.cells()
     }
 
-    /// cladefs: the directory of a cell at `from` was renamed to `to`, its cell closed.
-    pub fn moved_unuploaded(&self, from: &Path, to: &Path) {
-        self.unuploaded.moved(from, to);
-    }
-
     /// How long this host's cells' commits waited to be made durable.
     pub fn durability_lags(&self) -> crate::durability::Lags {
         crate::durability::durability_lags_on(self)
@@ -1359,7 +1354,7 @@ async fn delete_host_inner(
 
 /// The name a cell's description goes by as its directory goes ([`remove_cell_dir_on`]): its
 /// [`DESCRIPTION`]'s, `.deleted` after it.
-pub(crate) const DELETED: &str = "store.deleted";
+pub const DELETED: &str = "store.deleted";
 
 /// Forgets what `host` keeps by the path of the cell directory at `cell_dir`, which is gone: what a
 /// failed making left there, and that its cell's commits are not uploaded, which went with it. What

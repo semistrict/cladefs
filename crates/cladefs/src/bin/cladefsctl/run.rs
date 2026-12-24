@@ -9,7 +9,7 @@ use super::parse::{Command, HeadroomArg, Protocol};
 use super::render::{
     Stat, buckets_lines, counters_json, disk_json, ephemeral_hosts_lines, forgotten_lines,
     formats_lines, print_exports, print_value, print_versions, reloaded_lines, stat_json,
-    stats_json,
+    stats_json, sweep_storage_lines,
 };
 use anyhow::{Context as _, bail};
 use std::path::Path;
@@ -590,7 +590,8 @@ impl Command {
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
-            | Self::Ratchet { .. } => unreachable!("served above"),
+            | Self::Ratchet { .. }
+            | Self::SweepStorage { .. } => unreachable!("served above"),
         }
         Ok(())
     }
@@ -604,6 +605,7 @@ impl Command {
                 | Self::DeclareWalLost { .. }
                 | Self::Formats { .. }
                 | Self::Ratchet { .. }
+                | Self::SweepStorage { .. }
                 | Self::ShredTenant { bucket: Some(_), .. }
                 | Self::ShredCell { bucket: Some(_), .. }
                 | Self::SetPeers { bucket: Some(_), .. }
@@ -649,6 +651,22 @@ impl Command {
                     .map_err(printable)
                     .with_context(|| format!("ratcheting {url}"))?;
                 println!("storage_from {}\nstorage {}", ratcheted.from, ratcheted.to);
+            }
+            Self::SweepStorage { url, dry_run, json } => {
+                let options = bucket_cell::upgrade::Options { dry_run, ..Default::default() };
+                let report = cladefs::bucket::sweep_storage(&url, options)
+                    .map_err(printable)
+                    .with_context(|| format!("converting {url}"))?;
+                match json {
+                    true => println!("{}", serde_json::to_string_pretty(&report)?),
+                    false => print!("{}", sweep_storage_lines(&report)),
+                }
+                let (blocked, failed) = (report.blocked.len(), report.failed.len());
+                if blocked + failed > 0 {
+                    bail!(
+                        "{url} is not converted: {blocked} cells or objects block it, {failed} objects failed"
+                    );
+                }
             }
             Self::ShredTenant { bucket: Some(url), tenant } => {
                 let destroyed =
@@ -761,7 +779,8 @@ impl Command {
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
-            | Self::Ratchet { .. } => unreachable!("handled above"),
+            | Self::Ratchet { .. }
+            | Self::SweepStorage { .. } => unreachable!("handled above"),
         };
         bail!("{what} the extent daemon's: pass --socket PATH or --config PATH");
     }

@@ -1482,7 +1482,7 @@ mod uffd_eagain_tests {
                 daemon,
                 cell_path.clone(),
                 16 << 20,
-                cladefs_core::CellId { tenant: 0, id: 0 },
+                cladefs_core::CellOf::New(0),
                 (None, bucket_cell::cell::Kind::Disk, None, true),
             )
             .await

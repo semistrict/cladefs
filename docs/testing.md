@@ -18,7 +18,7 @@ selects platform-specific parts. Set `CLADEFS_TEST_PARTS` to run just the parts 
 The [madsim world](../crates/cladefs/tests/madsim.rs) runs multiple daemons under one seed.
 Add new simulation workloads there. For example, [the WAL workload](../crates/cladefs/tests/madsim/wal.rs)
 checks recovery across crashes and volume reattachment. [The Stateright suite](../crates/spec_models/BUILD.bazel)
-includes the [WAL](../crates/spec_models/src/wal.rs) and [ephemeral hand-over](../crates/spec_models/src/ephemeral.rs)
+includes the [Peer WAL](../crates/spec_models/src/peer_wal.rs) and [hand-over](../crates/spec_models/src/handover.rs)
 models. See also [memory ordering](memory-ordering.md).
 
 ## Guest cases

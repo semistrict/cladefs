@@ -817,7 +817,7 @@ impl<F> Default for StagedSeal<F> {
 /// cladefs: the file a cell directory holds until its maker made it whole, which opening it refuses
 /// ([`Unmade`]): written before its description, removed once whole ([`LocalCell::made`]), as an
 /// import fills it, so that a maker dying part way leaves no cell that opens (TASK-196).
-pub(crate) const UNMADE: &str = "unmade";
+pub const UNMADE: &str = "unmade";
 
 /// cladefs: the error of opening a cell whose maker never made it whole ([`UNMADE`], TASK-196).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
