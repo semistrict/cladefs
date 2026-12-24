@@ -49,11 +49,12 @@ no right to read it.
    affected reads.
 
 The [read-only device](../../crates/cladefs_fs/src/storage/device.rs) serves
-immutable mounts and the in-process 9P and NFS disks directly. There is
-no parent directory or writable export child. Live disks keep their
-existing writable path. The export holds its reader until the guest
-stops and the DAX mappings and pinned pages are released. In-flight reads
-also own their source.
+immutable mounts directly, and 9P and NFS exports through a VM socket
+scoped to the version's reader, which the export's helper process
+connects to. There is no parent directory or writable export child. Live
+disks keep their existing writable path. The export holds its reader
+until the guest stops and the DAX mappings and pinned pages are released.
+In-flight reads also own their source.
 
 A real fork still creates a child. A local fork copies the parent's
 `VersionHold` (`Arc<PinKeeper>`) into the

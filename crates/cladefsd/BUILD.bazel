@@ -121,8 +121,8 @@ cladefs_rust_test(
     deps = all_crate_deps(normal_dev = True) + ["//crates/fault_injection"],
 )
 
-# Real TCP clients against both standalone GPL-2.0 wasm2c DAX guests (`cladefs-unkernel-dax`).
-# See gpl/README.md for the two aarch64 server binaries built separately with --config=musl-aarch64.
+# Real TCP clients against both exports of the standalone GPL-2.0 wasm2c helper
+# (`cladefs-unkernel-dax`), which has both servers fused in (gpl/README.md).
 cladefs_rust_test(
     name = "version_exports_test",
     size = "large",

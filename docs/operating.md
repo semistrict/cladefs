@@ -1178,10 +1178,13 @@ On Linux hosts (including containers without kernel block devices), set
 
 Expose a `CELL_KIND_DISK` cell (live writable, live read-only, or an immutable version)
 over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`) or NFSv4
-(`ServeNfs` / `StopNfs` / `ListNfsExports`) through sandboxed in-process `unkernel` Wasm/Linux
-workers sharing the daemon's DAX page cache. Configure `[serve_9p]` / `[serve_nfs]` (`enabled =
-true`, `listen`, optional mTLS `tls_dir`, `max_connections`,
-`threads`). Helper CLI commands: `cladefsctl serve-9p|stop-9p|list-9p|mount-9p` and
+(`ServeNfs` / `StopNfs` / `ListNfsExports`). Each export is a sandboxed helper process of its own,
+`cladefs-unkernel-dax` (a Linux kernel and its file server, compiled ahead of time from
+WebAssembly), sharing the daemon's DAX page cache. Configure `[serve_9p]` / `[serve_nfs]`:
+`enabled = true`; `kernel`, the helper binary's path (required: without it an export fails with
+`ENOTSUP`); and optionally `listen`, mTLS `tls_dir`, `max_connections`, the guest's `memory_mib`
+(default 256) and `cpus` (default 2), and for NFS `threads`. CLI commands:
+`cladefsctl serve-9p|stop-9p|list-9p|mount-9p` and
 `serve-nfs|stop-nfs|list-nfs|mount-nfs`.
 
 A named version is always read-only. Mounts, 9P and NFS exports share one

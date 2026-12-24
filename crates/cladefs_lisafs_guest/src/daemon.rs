@@ -397,8 +397,8 @@ fn mount_init_dev(
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
 
-    // Ensure devtmpfs is mounted on `/dev` so `/dev/kwdax0` and `/dev/console` exist on a
-    // minimal PID 1 initramfs.
+    // Ensure devtmpfs is mounted on `/dev` so `/dev/kwdax0` and `/dev/console` exist: the
+    // fused guest has no initramfs to make them.
     std::fs::create_dir_all("/dev")?;
     let dev_src = CString::new("devtmpfs").unwrap();
     let dev_dst = CString::new("/dev").unwrap();
@@ -437,7 +437,7 @@ fn mount_init_dev(
     }
 
     // Ensure `/proc` is mounted so `cladefs-lisafsd` can reopen `O_PATH` control fds and apply
-    // `chmod`/`utimensat`/xattr operations via `/proc/self/fd/<N>` on a minimal PID 1 initramfs.
+    // `chmod`/`utimensat`/xattr operations via `/proc/self/fd/<N>`.
     std::fs::create_dir_all("/proc")?;
     let proc_src = CString::new("proc").unwrap();
     let proc_dst = CString::new("/proc").unwrap();
