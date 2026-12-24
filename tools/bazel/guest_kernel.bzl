@@ -60,7 +60,8 @@ for patch in \\
     0021-mm-page-reporting-let-nr-page-orders-pause-reporting.patch \\
     0022-dax-wait-for-folio-idle-before-disassociating.patch \\
     0023-xfs-dax-keep-page-faults-out-of-a-cow-write.patch \\
-    0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch; do
+    0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch \\
+    0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 

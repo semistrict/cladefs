@@ -3991,6 +3991,145 @@ static int run_dirty_pmd_always_cow_test(const char *dir)
 	return case_result("dirty_pmd_always_cow", failed);
 }
 
+struct fdatasync_race_ctx {
+	int fd;
+	int use_fdatasync;
+	pthread_barrier_t *start;
+	atomic_int *stop;
+	atomic_long *syncs;
+	atomic_int *err;
+};
+
+static void *fdatasync_racer_thread(void *arg)
+{
+	struct fdatasync_race_ctx *ctx = arg;
+	pthread_barrier_wait(ctx->start);
+	while (!atomic_load_explicit(ctx->stop, memory_order_relaxed)) {
+		int rc = ctx->use_fdatasync ? fdatasync(ctx->fd) : fsync(ctx->fd);
+		if (rc != 0) {
+			atomic_store(ctx->err, errno);
+			break;
+		}
+		atomic_fetch_add_explicit(ctx->syncs, 1, memory_order_relaxed);
+	}
+	return NULL;
+}
+
+/*
+ * Race fdatasync(2) / fsync(2) against 4 KiB DAX read and write page faults on
+ * the same inode (board 19678).
+ *
+ * Each round starts from a fresh file (mapping->nrpages == 0) mapped at a
+ * non-PMD-aligned offset (PAGE_SZ, length PMD_SZ - PAGE_SZ = 511 pages) so
+ * every page touch takes dax_iomap_pte_fault() -> grab_mapping_entry() and
+ * increments mapping->nrpages under xa_lock, while two peer threads spin in
+ * fdatasync()/fsync() (file_write_and_wait_range -> mapping_needs_writeback ->
+ * filemap_fdatawrite_wbc -> dax_writeback_mapping_range).
+ *
+ * Under the debug kernel (KCSAN + preempt=full), this hits the lockless read
+ * of mapping->nrpages (and nearby lockless xarray checks) reliably.
+ */
+static int run_dax_fsync_fault_race_test(const char *dir)
+{
+	const unsigned int rounds = 32;
+	const size_t map_off = PAGE_SZ;
+	const size_t map_len = PMD_SZ - PAGE_SZ;
+	const unsigned int map_pages = (unsigned int)(map_len / PAGE_SZ);
+	int failed = 0;
+	long total_syncs = 0;
+	unsigned long checksum = 0;
+
+	for (unsigned int r = 0; r < rounds && !failed; r++) {
+		int do_write = (r & 1U) != 0;
+		uint8_t salt = (uint8_t)(0x40U + r);
+		uint8_t write_val = (uint8_t)(0xa5U ^ r);
+		char path[256];
+		snprintf(path, sizeof(path), "%s/fsync_race_%u", dir, r);
+
+		int fd = create_file(path, PMD_SZ, salt);
+		int prot = do_write ? (PROT_READ | PROT_WRITE) : PROT_READ;
+		uint8_t *v = mmap(NULL, map_len, prot, MAP_SHARED, fd, (off_t)map_off);
+		if (v == MAP_FAILED) {
+			perror("mmap fsync_race");
+			exit(1);
+		}
+
+		pthread_barrier_t barrier;
+		if (pthread_barrier_init(&barrier, NULL, 3) != 0) {
+			perror("pthread_barrier_init");
+			exit(1);
+		}
+		atomic_int stop = 0;
+		atomic_long syncs = 0;
+		atomic_int sync_err = 0;
+		struct fdatasync_race_ctx ctx[2] = {
+			{ .fd = fd, .use_fdatasync = 1, .start = &barrier, .stop = &stop, .syncs = &syncs, .err = &sync_err },
+			{ .fd = fd, .use_fdatasync = (r % 4U) != 3U, .start = &barrier, .stop = &stop, .syncs = &syncs, .err = &sync_err },
+		};
+		pthread_t th[2];
+		for (int t = 0; t < 2; t++) {
+			if (pthread_create(&th[t], NULL, fdatasync_racer_thread, &ctx[t]) != 0) {
+				perror("pthread_create fsync_race");
+				exit(1);
+			}
+		}
+
+		pthread_barrier_wait(&barrier);
+		for (unsigned int p = 0; p < map_pages; p++) {
+			size_t off = (size_t)p * PAGE_SZ;
+			if (do_write) {
+				memset(v + off, write_val, PAGE_SZ);
+			} else {
+				uint8_t got = ((volatile uint8_t *)v)[off];
+				uint8_t exp = expected_byte(p + 1U, salt);
+				if (got != exp) {
+					printf("FAIL [dax_fsync_fault_race]: r=%u page=%u got 0x%02x exp 0x%02x\n",
+					       r, p + 1U, got, exp);
+					failed = 1;
+					break;
+				}
+				checksum += got;
+			}
+		}
+
+		atomic_store_explicit(&stop, 1, memory_order_relaxed);
+		for (int t = 0; t < 2; t++)
+			pthread_join(th[t], NULL);
+		pthread_barrier_destroy(&barrier);
+
+		int err = atomic_load(&sync_err);
+		if (err != 0) {
+			printf("FAIL [dax_fsync_fault_race]: r=%u fdatasync/fsync errno=%d (%s)\n",
+			       r, err, strerror(err));
+			failed = 1;
+		}
+		total_syncs += atomic_load(&syncs);
+
+		if (do_write && fdatasync(fd) != 0) {
+			printf("FAIL [dax_fsync_fault_race]: r=%u final fdatasync: %s\n",
+			       r, strerror(errno));
+			failed = 1;
+		}
+
+		munmap(v, map_len);
+		close(fd);
+
+		struct file_expect ex;
+		expect_init(&ex, "dax_fsync_fault_race", path, PMD_SZ, salt);
+		if (do_write)
+			expect_write(&ex, map_off, map_len, write_val);
+		failed = settle_files(failed, r == rounds - 1, &ex, 1);
+	}
+
+	if (!failed && total_syncs == 0) {
+		printf("FAIL [dax_fsync_fault_race]: expected >0 concurrent syncs\n");
+		failed = 1;
+	}
+	printf("[dax_fsync_fault_race] rounds=%u pages_per_round=%u syncs=%ld checksum=%lu\n",
+	       rounds, map_pages, total_syncs, checksum);
+	return case_result("dax_fsync_fault_race", failed);
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = "/mnt";
@@ -3999,6 +4138,7 @@ int main(int argc, char **argv)
 	int only_dirty_pmd = 0;
 	int only_both_mapped = 0;
 	int only_invrace = 0;
+	int only_fsync_race = 0;
 	int check_kept = 0;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--both-mapped") == 0)
@@ -4009,6 +4149,8 @@ int main(int argc, char **argv)
 			only_both_mapped = 1;
 		else if (strcmp(argv[i], "--only-invrace") == 0)
 			only_invrace = 1;
+		else if (strcmp(argv[i], "--only-fsync-race") == 0)
+			only_fsync_race = 1;
 		else if (strcmp(argv[i], "--rounds") == 0 && i + 1 < argc &&
 			 atoi(argv[i + 1]) > 0)
 			g_race_rounds = atoi(argv[++i]);
@@ -4017,7 +4159,7 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[i], "--check-kept") == 0)
 			check_kept = 1;
 		else if (strncmp(argv[i], "--", 2) == 0) {
-			fprintf(stderr, "usage: %s [--both-mapped|--dirty-pmd|--only-both-mapped|--only-invrace [--rounds N]] [--keep] [DIR]\n"
+			fprintf(stderr, "usage: %s [--both-mapped|--dirty-pmd|--only-both-mapped|--only-invrace|--only-fsync-race [--rounds N]] [--keep] [DIR]\n"
 				"       %s --check-kept [DIR] < KEEP-lines\n",
 				argv[0], argv[0]);
 			return 2;
@@ -4049,6 +4191,8 @@ int main(int argc, char **argv)
 	} else if (only_invrace) {
 		failures += run_cow_write2_invalidate_race_test(dir);
 		failures += run_cow_write2_fault_race_test(dir);
+	} else if (only_fsync_race) {
+		failures += run_dax_fsync_fault_race_test(dir);
 	} else {
 		failures += run_cow_in_pmd_test("cow_pmd_off0", dir, 0, 0);
 		failures += run_cow_in_pmd_test("cow_pmd_mid", dir, 1, 0);
@@ -4078,6 +4222,7 @@ int main(int argc, char **argv)
 		failures += run_cow_pte_oom_stale_entry_test(dir);
 		failures += run_shared_read_pingpong_test(dir);
 		failures += run_non_cow_write_in_pmd_test(dir);
+		failures += run_dax_fsync_fault_race_test(dir);
 		if (run_both_mapped)
 			failures += run_cow_in_pmd_test("cow_pmd_both_mapped", dir, 0, 1);
 	}
