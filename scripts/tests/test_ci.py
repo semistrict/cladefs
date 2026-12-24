@@ -1243,6 +1243,10 @@ class BazelAction(unittest.TestCase):
         bin_dir = tmp / "bin"
         github_path = tmp / "github_path"
         installer = ROOT / ".github" / "actions" / "bazel" / "install-bazelisk.sh"
+        version_match = re.search(r"^version=(\S+)$", installer.read_text(), re.MULTILINE)
+        self.assertIsNotNone(version_match, "version= pin missing in install-bazelisk.sh")
+        bazelisk_version = version_match.group(1)
+        cached_bin_path = cache_dir / "bin" / f"bazelisk-{bazelisk_version}-linux-amd64"
         base_env = {
             "PATH": f"{fake_bin}:{os.environ['PATH']}",
             "CURL_LOG": str(curl_log),
@@ -1283,7 +1287,7 @@ class BazelAction(unittest.TestCase):
             probe = (b"#!/usr/bin/env python3\nimport os, sys\n"
                      b"print(len(os.sched_getaffinity(0)))\n"
                      b"print(*sys.argv[1:], sep='\\n')\n")
-            cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
+            cached = cached_bin_path
             cached.write_bytes(probe)
             env["CLADEFS_BAZELISK_SHA256"] = hashlib.sha256(probe).hexdigest()
             # Model the guest independently of the test runner's cgroup. The
@@ -1307,7 +1311,7 @@ class BazelAction(unittest.TestCase):
                     self.assertIn(f"CLADEFS_BAZEL_JOBS={jobs}", github_env.read_text().splitlines())
 
         # 3) Corrupted cached binary triggers a fresh verified download.
-        cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
+        cached = cached_bin_path
         cached.write_bytes(b"corrupted")
         shutil.rmtree(bin_dir)
         done = subprocess.run(["/bin/bash", str(installer)], env=base_env, capture_output=True, text=True)
