@@ -1189,7 +1189,10 @@ async fn peer_wal_clean_close_detaches_before_checkpoint() {
     // uploaded, acknowledged, and periodically checkpointed before `g.close()` sets `stop = true`.
     faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
     close_tx.send(()).unwrap();
-    writer.await.unwrap();
+    madsim::time::timeout(Duration::from_secs(15), writer)
+        .await
+        .expect("Peer WAL ordered free commit must not block on bucket writes")
+        .unwrap();
     // Let the daemon's connection task observe EOF and set `progress.stop = true` while bucket
     // writes remain blocked, so `Slots::maybe_checkpoint` cannot start a new periodic checkpoint
     // after we arm the `writer::checkpoint` failpoint and restore the bucket.
