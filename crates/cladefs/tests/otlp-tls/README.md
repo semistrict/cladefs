@@ -1,11 +1,8 @@
 # The tests' OTLP collector credentials
 
-Known to all, never a host's: the certificate an OTLP collector of `tests/tracing.rs` serves HTTPS
-with (board 8569), so that the daemon's exporter is shown to reach an `https://` endpoint, as
-`SSL_CERT_FILE` naming `ca.crt` has it trust the collector. The CA's certificate (`ca.crt`), the
-collector's certificate for `localhost` and `127.0.0.1`, valid until 2126, for server
-authentication (`collector.crt`), and its key (`collector.key`), ECDSA P-256. The CA's key was not
-kept: to make new ones, as these were made (LibreSSL 3.3):
+Known to all, never a host's: the certificate an OTLP collector of `tests/tracing.rs` serves HTTPS with (board 8569), so that the daemon's exporter is shown to reach an `https://` endpoint, as `SSL_CERT_FILE` naming `ca.crt` has it trust the collector.
+The CA's certificate (`ca.crt`), the collector's certificate for `localhost` and `127.0.0.1`, valid until 2126, for server authentication (`collector.crt`), and its key (`collector.key`), ECDSA P-256.
+The CA's key was not kept: to make new ones, as these were made (LibreSSL 3.3):
 
 ```sh
 openssl ecparam -name prime256v1 -genkey -noout -out ca.key

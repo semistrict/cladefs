@@ -1,45 +1,38 @@
 # Peer WAL: Process-Scoped NVMe Primary-Backup Durability
 
-`Fsync::Wal` commits durably (surviving single-host failure and controlled shutdowns) without
-blocking guest `fsync` on object-storage writes and without requiring StatefulSets or persistent
-attached cloud disks (EBS / Hyperdisk / CSI PVCs).
+`Fsync::Wal` commits durably (surviving single-host failure and controlled shutdowns) without blocking guest `fsync` on object-storage writes and without requiring StatefulSets or persistent attached cloud disks (EBS / Hyperdisk / CSI PVCs).
 
 ## Requirements and Assumptions
 
-1. **Stateless compute nodes.** Hosts use ordinary local ephemeral NVMe/SSD (`[[disks]]`). No
-   StatefulSets, PVCs, or cloud-specific zonal object stores (S3 Express / GCS Rapid) are required.
-2. **Object storage is available, just slow.** Per [bucket-outage-not-a-goal], committing while
-   object storage is unreachable is not a goal. `<C>head` conditional writes (`If-Match` /
-   generation) remain the sole authority for ownership, fencing, and backup attachment; cold
-   uploads drain asynchronously via `EpochState` + `GET <C>head` (doc-33).
+1. **Stateless compute nodes.**
+   Hosts use ordinary local ephemeral NVMe/SSD (`[[disks]]`).
+   No StatefulSets, PVCs, or cloud-specific zonal object stores (S3 Express / GCS Rapid) are required.
+2. **Object storage is available, just slow.**
+   Per [bucket-outage-not-a-goal], committing while object storage is unreachable is not a goal.
+   `<C>head` conditional writes (`If-Match` / generation) remain the sole authority for ownership, fencing, and backup attachment; cold uploads drain asynchronously via `EpochState` + `GET <C>head` (doc-33).
 3. **Asymmetry between controlled shutdown and node loss.**
-   - **Controlled shutdown** (rolling deploys, scale-down, node drain): **zero pause and zero
-     slowdown** on the `fsync` hot path.
-   - **Uncontrolled node loss** (power cut, kernel panic, spot preemption): rare; brief pauses
-     and ~100 ms S3-latency fallbacks are acceptable.
-4. **`f = 1` primary-backup.** Each open `Fsync::Wal` cell replicates to **one** remote peer
-   backup (`Writer + 1 Backup` = 2 independent failure domains).
+   - **Controlled shutdown** (rolling deploys, scale-down, node drain): **zero pause and zero slowdown** on the `fsync` hot path.
+   - **Uncontrolled node loss** (power cut, kernel panic, spot preemption): rare; brief pauses and ~100 ms S3-latency fallbacks are acceptable.
+4. **`f = 1` primary-backup.**
+   Each open `Fsync::Wal` cell replicates to **one** remote peer backup (`Writer + 1 Backup` = 2 independent failure domains).
 
 ## Process-Scoped NVMe on the Backup Peer
 
-Each `cladefsd` process generates a fresh random RFC 9562 UUIDv7 `incarnation: [u8; 16]` in memory
-at startup and wipes `<disk>/peer-wal/` across its managed disks.
+Each `cladefsd` process generates a fresh random RFC 9562 UUIDv7 `incarnation: [u8; 16]` in memory at startup and wipes `<disk>/peer-wal/` across its managed disks.
 
-Treating local NVMe as process-scoped scratch (unlike `part-cache`, which persists across restarts
-to stay warm) gives the simplicity of RAM with the capacity of NVMe:
+Treating local NVMe as process-scoped scratch (unlike `part-cache`, which persists across restarts to stay warm) gives the simplicity of RAM with the capacity of NVMe:
 
-- **No persisted on-disk replica format.** Because `<disk>/peer-wal/` never survives a daemon
-  restart, it requires no restart decoder or persisted promise file.
-- **No `fdatasync` on the hot path.** A restarted backup gets a new `incarnation` and automatically
-  rejects stale writers/takers. Appends write via `host_fs::Fs` + `O_DIRECT` (4 KiB sector-aligned,
-  bypassing the OS page cache per the single-memory-budget rule) with **no `fdatasync`**, giving
-  ~50–150 µs NVMe write latency, ~0 host RAM held per peer cell, and no `fdatasync` barrier stalls
-  from other VMs on the backup host.
-- **O(1) trimming.** Each active `(cell, epoch)` stores segment-aligned append files under
-  `<disk>/peer-wal/<cell>/<epoch>/<seg>.log` (and own-extent files). When the writer piggybacks
-  `trim_through(seg)` after S3 acknowledges segments, the backup unlinks acknowledged files in O(1).
-- **Zero DEK/KMS exposure.** Writers ship already-encrypted, MAC-authenticated `LogRecord` payloads
-  (`Runs::Held` + own-extent bytes). Backups never hold cell keys.
+- **No persisted on-disk replica format.**
+  Because `<disk>/peer-wal/` never survives a daemon restart, it requires no restart decoder or persisted promise file.
+- **No `fdatasync` on the hot path.**
+  A restarted backup gets a new `incarnation` and automatically rejects stale writers/takers.
+  Appends write via `host_fs::Fs` + `O_DIRECT` (4 KiB sector-aligned, bypassing the OS page cache per the single-memory-budget rule) with **no `fdatasync`**, giving ~50–150 µs NVMe write latency, ~0 host RAM held per peer cell, and no `fdatasync` barrier stalls from other VMs on the backup host.
+- **O(1) trimming.**
+  Each active `(cell, epoch)` stores segment-aligned append files under `<disk>/peer-wal/<cell>/<epoch>/<seg>.log` (and own-extent files).
+  When the writer piggybacks `trim_through(seg)` after S3 acknowledges segments, the backup unlinks acknowledged files in O(1).
+- **Zero DEK/KMS exposure.**
+  Writers ship already-encrypted, MAC-authenticated `LogRecord` payloads (`Runs::Held` + own-extent bytes).
+  Backups never hold cell keys.
 
 ## Bucket Format
 
@@ -59,107 +52,65 @@ pub struct WalPeer {
 ```
 
 - `Record::wal_peer: Option<WalPeer>`.
-- Double-node loss (both writer and its `WalPeer` die simultaneously before S3 upload) uses an
-  immutable `lost-wal-volumes/<uuid>` operator declaration (`cladefsctl declare-wal-lost`)
-  keyed by the lost peer's `incarnation` UUIDv7, refusing silent data-loss takeover otherwise.
+- Double-node loss (both writer and its `WalPeer` die simultaneously before S3 upload) uses an immutable `lost-wal-volumes/<uuid>` operator declaration (`cladefsctl declare-wal-lost`) keyed by the lost peer's `incarnation` UUIDv7, refusing silent data-loss takeover otherwise.
 
 ## Protocol
 
 ### 1. Steady State (`Fsync::Wal` Fast Path)
 
-1. On `Take` (or first durable commit), writer `W` picks a healthy, non-draining peer `B1` from
-   `SetScopedPeers` (preferring a distinct `zone` / failure domain when configured), opens a bidirectional
-   mTLS gRPC stream (`PeerWalOpen`), and CASes `<C>head.wal_peer = Some((E, B1, I1))` **before**
-   acknowledging any commit relying on `B1` (`cas_before_ack`). On `PeerWalOpen(cell, E)`, `B1`
-   refuses if `E < promised_epoch[cell]` or an un-dropped replica of another epoch already exists
-   for `cell`, and raises `promised_epoch[cell] = max(..., E)` (`open_checks_epoch`) so a zombie
-   writer from an older epoch can never overwrite or clobber a newer epoch's replica log.
-2. On guest `fsync`, `W` captures the commit locally into `local_cell::pages` / cell directory and
-   sends the encrypted `LogRecord` on `B1`'s stream.
-3. `B1` verifies `self.incarnation == I1` (`check_incarnation`) and `E >= promised_epoch[cell]`
-   (`enforce_promise`), writes via `O_DIRECT` (no `fdatasync`), and replies `Ack(commit)`.
-4. `W` replies to the guest as soon as `B1` ACKs `commit` **or** S3 `Uploaded` acknowledges
-   `commit`.
-   A request other than a guest's that commits, a resize or a guest's version, is answered on the
-   same condition (`OpenCell::make_wal_or_local`): `W`'s own disk is one failure domain.
-5. Background uploads continue via `EpochState` + `GET <C>head`. As S3 acknowledges segments, `W`
-   sends `Trim(seg)` on the stream so `B1` unlinks them.
-6. `B1`'s ACK says that `B1` has `commit`, not the log before it, some of which `W` may never have
-   sent: a commit `W` recovered from its own disk, or one whose `fsync` gave up waiting. A taker
-   reads on from where S3's log ends, and refuses a gap. So `W` sends a record to a peer only if it
-   follows the last record that peer has, or starts a segment once S3 has the log before it
-   (`ack_only_joined`; during a handoff, S3 will have `need_cold` by the CAS that names `B2`). Any
-   other record waits for S3, whose upload `W` urges, and the next segment goes to the peer again.
-7. A wait for S3 ends with `W`'s uploader: stopped for good, another host having taken the cell, it
-   fails the `fsync` with why.
+1. On `Take` (or first durable commit), writer `W` picks a healthy, non-draining peer `B1` from `SetScopedPeers` (preferring a distinct `zone` / failure domain when configured), opens a bidirectional mTLS gRPC stream (`PeerWalOpen`), and CASes `<C>head.wal_peer = Some((E, B1, I1))` **before** acknowledging any commit relying on `B1` (`cas_before_ack`).
+   On `PeerWalOpen(cell, E)`, `B1` refuses if `E < promised_epoch[cell]` or an un-dropped replica of another epoch already exists for `cell`, and raises `promised_epoch[cell] = max(..., E)` (`open_checks_epoch`) so a zombie writer from an older epoch can never overwrite or clobber a newer epoch's replica log.
+2. On guest `fsync`, `W` captures the commit locally into `local_cell::pages` / cell directory and sends the encrypted `LogRecord` on `B1`'s stream.
+3. `B1` verifies `self.incarnation == I1` (`check_incarnation`) and `E >= promised_epoch[cell]` (`enforce_promise`), writes via `O_DIRECT` (no `fdatasync`), and replies `Ack(commit)`.
+4. `W` replies to the guest as soon as `B1` ACKs `commit` **or** S3 `Uploaded` acknowledges `commit`.
+   A request other than a guest's that commits, a resize or a guest's version, is answered on the same condition (`OpenCell::make_wal_or_local`): `W`'s own disk is one failure domain.
+5. Background uploads continue via `EpochState` + `GET <C>head`.
+   As S3 acknowledges segments, `W` sends `Trim(seg)` on the stream so `B1` unlinks them.
+6. `B1`'s ACK says that `B1` has `commit`, not the log before it, some of which `W` may never have sent: a commit `W` recovered from its own disk, or one whose `fsync` gave up waiting.
+   A taker reads on from where S3's log ends, and refuses a gap.
+   So `W` sends a record to a peer only if it follows the last record that peer has, or starts a segment once S3 has the log before it (`ack_only_joined`; during a handoff, S3 will have `need_cold` by the CAS that names `B2`).
+   Any other record waits for S3, whose upload `W` urges, and the next segment goes to the peer again.
+7. A wait for S3 ends with `W`'s uploader: stopped for good, another host having taken the cell, it fails the `fsync` with why.
 
 ### 2. Controlled Backup Shutdown (Zero-Pause Make-Before-Break Handoff)
 
 When backup `B1` receives `SIGTERM`:
 
-1. `B1` sets `draining = true` (refusing new `PeerWalOpen` calls) while continuing to serve all
-   active streams at full speed, and pushes `DrainRequested` on every active stream.
-2. Each writer `W` selects a fresh non-draining peer `B2` (`I2`), opens a stream to `B2`, and
-   records watermark `T = next_commit`:
-   - `W` **tees** every commit `>= T` to **both** `B1` and `B2`, waiting for both ACKs
-     (`dual_ack_during_handoff`, latency `max(RTT_B1, RTT_B2)` ≈ 0.5–1.5 ms — zero pause).
-   - `W` urges its background `Uploader` to upload everything `< T` to S3 (~100 ms off the hot
-     path).
-   - Only once S3 acknowledges `cold >= T - 1` (`handoff_waits_cold_watermark`)—guaranteeing `B2`
-     holds 100% of the un-uploaded tail without copying old logs from `W`—`W` issues a single
-     background CAS on `<C>head` swapping `wal_peer: B1 -> B2`, continuing to dual-ack `B1 & B2`
-     while the CAS is in flight (`dual_ack_until_cas_done`).
+1. `B1` sets `draining = true` (refusing new `PeerWalOpen` calls) while continuing to serve all active streams at full speed, and pushes `DrainRequested` on every active stream.
+2. Each writer `W` selects a fresh non-draining peer `B2` (`I2`), opens a stream to `B2`, and records watermark `T = next_commit`:
+   - `W` **tees** every commit `>= T` to **both** `B1` and `B2`, waiting for both ACKs (`dual_ack_during_handoff`, latency `max(RTT_B1, RTT_B2)` ≈ 0.5–1.5 ms — zero pause).
+   - `W` urges its background `Uploader` to upload everything `< T` to S3 (~100 ms off the hot path).
+   - Only once S3 acknowledges `cold >= T - 1` (`handoff_waits_cold_watermark`)—guaranteeing `B2` holds 100% of the un-uploaded tail without copying old logs from `W`—`W` issues a single background CAS on `<C>head` swapping `wal_peer: B1 -> B2`, continuing to dual-ack `B1 & B2` while the CAS is in flight (`dual_ack_until_cas_done`).
    - Once the CAS succeeds, `W` stops sending to `B1` and sends `Drop(cell, E)` (`drop_after_cas`).
-   - If `B2` fails *before* the CAS is issued, `W` may abort handoff and pick another `B2'`; once
-     the CAS is issued, `W` never aborts (`abort_only_before_cas`).
+   - If `B2` fails *before* the CAS is issued, `W` may abort handoff and pick another `B2'`; once the CAS is issued, `W` never aborts (`abort_only_before_cas`).
 3. Once all active streams drop (typically 150–400 ms), `B1` exits cleanly.
 
 ### 3. Controlled Writer Shutdown
 
-`W` either live-migrates VMs off the host or closes its open cells, uploads the remaining tail to
-S3 (`cold >= committed`), CASes `<C>head.wal_peer = None` once no commits are in flight
-(`detach_waits_in_flight`), sends `Drop` to `B1`, and exits cleanly.
+`W` either live-migrates VMs off the host or closes its open cells, uploads the remaining tail to S3 (`cold >= committed`), CASes `<C>head.wal_peer = None` once no commits are in flight (`detach_waits_in_flight`), sends `Drop` to `B1`, and exits cleanly.
 
 ### 4. Uncontrolled Backup Loss (Brief S3 Fallback)
 
 1. `W`'s stream to `B1` breaks (TCP reset, keepalive timeout, or `wrong incarnation`).
-2. `W` marks `B1` failed, urges immediate S3 upload, and lets waiting `fsync`s complete via S3
-   `Uploaded` (~50–150 ms).
-3. Once S3 acknowledges `cold >= max_acked_on_B1` (`failover_waits_cold_ack`), `W` opens a fresh
-   peer `B2`, CASes `<C>head.wal_peer: B1 -> B2` (not acknowledging any new commit via `B2` until
-   the CAS succeeds), and resumes sub-ms peer `fsync`.
+2. `W` marks `B1` failed, urges immediate S3 upload, and lets waiting `fsync`s complete via S3 `Uploaded` (~50–150 ms).
+3. Once S3 acknowledges `cold >= max_acked_on_B1` (`failover_waits_cold_ack`), `W` opens a fresh peer `B2`, CASes `<C>head.wal_peer: B1 -> B2` (not acknowledging any new commit via `B2` until the CAS succeeds), and resumes sub-ms peer `fsync`.
 
 ### 5. Uncontrolled Writer Loss (S3-Assisted Recovery)
 
-1. Replacement host `T` reads `<C>head` and, if `wal_peer = Some((E, B1, I1))`, **verifies/fences
-   `B1` (`inc == I1`) before bumping `<C>head.epoch`** (`check_peer_before_take`). If `B1` is
-   unreachable or has a different incarnation (and is not declared lost), `T` refuses the take
-   without touching `<C>head`—preventing a spurious takeover from fencing a live writer `W` that
-   still holds the only surviving copy of commits after a backup crash.
-2. `T` executes `Take` on `<C>head`: `epoch: E -> E+1`, **preserving**
-   `wal_peer = Some((E, B1, I1))` (`preserve_peer_on_take`).
+1. Replacement host `T` reads `<C>head` and, if `wal_peer = Some((E, B1, I1))`, **verifies/fences `B1` (`inc == I1`) before bumping `<C>head.epoch`** (`check_peer_before_take`).
+   If `B1` is unreachable or has a different incarnation (and is not declared lost), `T` refuses the take without touching `<C>head`—preventing a spurious takeover from fencing a live writer `W` that still holds the only surviving copy of commits after a backup crash.
+2. `T` executes `Take` on `<C>head`: `epoch: E -> E+1`, **preserving** `wal_peer = Some((E, B1, I1))` (`preserve_peer_on_take`).
 3. `T` calls `PeerWalFenceAndRead(cell, new_epoch = E+1, expected_incarnation = I1)` on `B1`.
-4. `B1` checks `self.incarnation == I1`, sets `promised_epoch[cell] = max(..., E+1)` **before**
-   reading (`fence_before_read`), and streams back all records past `cold`.
-5. `T` validates MACs/CRCs and **uploads the recovered tail to S3** (`EpochState` in epoch `E+1` +
-   `GET <C>head`, `upload_before_clear`).
-6. Only after S3 acknowledges the recovered tail does `T` CAS `<C>head.wal_peer` to its own fresh
-   backup (or `None`) and send `Drop(cell, E)` to `B1`.
+4. `B1` checks `self.incarnation == I1`, sets `promised_epoch[cell] = max(..., E+1)` **before** reading (`fence_before_read`), and streams back all records past `cold`.
+5. `T` validates MACs/CRCs and **uploads the recovered tail to S3** (`EpochState` in epoch `E+1` + `GET <C>head`, `upload_before_clear`).
+6. Only after S3 acknowledges the recovered tail does `T` CAS `<C>head.wal_peer` to its own fresh backup (or `None`) and send `Drop(cell, E)` to `B1`.
 
 ### 6. Orphan Self-Drain on `B1`
 
-If `W` dies and no host takes the cell (or `B1` later receives `SIGTERM` while holding an orphaned
-tail), `B1` waits a short grace period after `W`'s stream disconnects (giving a live `W` experiencing
-a transient network blip time to swap away via S3), then checks `<C>head`:
+If `W` dies and no host takes the cell (or `B1` later receives `SIGTERM` while holding an orphaned tail), `B1` waits a short grace period after `W`'s stream disconnects (giving a live `W` experiencing a transient network blip time to swap away via S3), then checks `<C>head`:
 - If `head.wal_peer != Some((E, B1, I1))`: `B1` deletes the local replica files.
-- If `head.wal_peer == Some((E, B1, I1))`: `B1` performs the standard `Take -> Fence(self) ->
-  Upload -> Clear(None) -> Drop(self)` recovery in the background, freeing its disk space and
-  closing the single-copy vulnerability window within seconds.
+- If `head.wal_peer == Some((E, B1, I1))`: `B1` performs the standard `Take -> Fence(self) -> Upload -> Clear(None) -> Drop(self)` recovery in the background, freeing its disk space and closing the single-copy vulnerability window within seconds.
 
 ## Formal Verification
 
-The full protocol—takes, zombie writers, `O_DIRECT` appends, zero-pause `B1 -> B2` handoff,
-backup crashes, writer crashes, daemon restarts (new incarnations), orphan self-drain, and operator
-loss declarations—is model-checked by `spec_models::peer_wal`
-(`bazel test //crates/spec_models:peer_wal_spec_test`), with a reachability witness and a failing
-rule-removal mutation for every protocol rule listed above.
+The full protocol—takes, zombie writers, `O_DIRECT` appends, zero-pause `B1 -> B2` handoff, backup crashes, writer crashes, daemon restarts (new incarnations), orphan self-drain, and operator loss declarations—is model-checked by `spec_models::peer_wal` (`bazel test //crates/spec_models:peer_wal_spec_test`), with a reachability witness and a failing rule-removal mutation for every protocol rule listed above.

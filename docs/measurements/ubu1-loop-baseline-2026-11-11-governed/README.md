@@ -1,25 +1,19 @@
 # After TASK-359 and TASK-358: the cache fixed, the daemon's memory a page cache
 
-> **Note (2026-11-15, TASK-397).** scripts/bench-rounds.sh then kept each run's stores, and its
-> file bucket, in the results' directory, in ubu1's home, on ZFS: the fxdax side's syncs here are
-> ZFS's as much as fxdax's. bench-fs-fxfs-guest-dax's sync-loop at 25 ms of bucket latency ran
-> 10.8/s so and 30.1/s with the store on the ext4 scratch disk and the bucket on tmpfs, the same
-> tree (TASK-371). Read sync, syncfs, freeze and the fsync workloads below as of that layout, not
-> as fxdax's on a host's disk; bench-rounds.sh keeps a run's stores on ext4 and its bucket on
-> tmpfs since.
+> **Note (2026-11-15, TASK-397).**
+> scripts/bench-rounds.sh then kept each run's stores, and its file bucket, in the results' directory, in ubu1's home, on ZFS: the fxdax side's syncs here are ZFS's as much as fxdax's.
+> bench-fs-fxfs-guest-dax's sync-loop at 25 ms of bucket latency ran 10.8/s so and 30.1/s with the store on the ext4 scratch disk and the bucket on tmpfs, the same tree (TASK-371).
+> Read sync, syncfs, freeze and the fsync workloads below as of that layout, not as fxdax's on a host's disk; bench-rounds.sh keeps a run's stores on ext4 and its bucket on tmpfs since.
 
-ubu1, 2026-11-11, 15:16–15:47Z, tree 1e5367ef. The same three interleaved rounds as
-[the first run](../ubu1-loop-baseline-2026-11-11/README.md), with two changes on the fxdax side:
+ubu1, 2026-11-11, 15:16–15:47Z, tree 1e5367ef.
+The same three interleaved rounds as [the first run](../ubu1-loop-baseline-2026-11-11/README.md), with two changes on the fxdax side:
 
-- TASK-359: the host's part cache sits on its stores' filesystem (test-e2e.sh), and a store
-  elsewhere is refused. Before, every acknowledged segment's move into the cache failed (EXDEV)
-  and reads past memory went to the bucket.
-- TASK-358: no fixed daemon memory (`FXDAX_EXTENTD_MEMORY` unset): the daemon takes what the host
-  and the run's cgroup (`fxjob --mem 16G`, both sides) have free, less a headroom (here 1.7 GiB, a
-  sixteenth of 27 GiB).
+- TASK-359: the host's part cache sits on its stores' filesystem (test-e2e.sh), and a store elsewhere is refused.
+  Before, every acknowledged segment's move into the cache failed (EXDEV) and reads past memory went to the bucket.
+- TASK-358: no fixed daemon memory (`FXDAX_EXTENTD_MEMORY` unset): the daemon takes what the host and the run's cgroup (`fxjob --mem 16G`, both sides) have free, less a headroom (here 1.7 GiB, a sixteenth of 27 GiB).
 
-Working sets are still sized by 1 GiB (the old fixed memory). Load 4.3–16.0 (runs.tsv): round 2's
-fxdax run ended at 15.96, just under the bound.
+Working sets are still sized by 1 GiB (the old fixed memory).
+Load 4.3–16.0 (runs.tsv): round 2's fxdax run ended at 15.96, just under the bound.
 
 ## Before and after
 
@@ -40,11 +34,9 @@ The bucket: ranged reads per fxdax run fell from 5,025 to 1–5 (extentd-stats.t
 
 ## Left
 
-- **sync, syncfs, freeze** (~250–330 ms each): unchanged; each waits for the bucket (upload and
-  lease), which production's JuiceFS with flushes dropped never does. Not addressed here.
+- **sync, syncfs, freeze** (~250–330 ms each): unchanged; each waits for the bucket (upload and lease), which production's JuiceFS with flushes dropped never does.
+  Not addressed here.
 - **Cold reads inside memory** still lose 2.4–4×, sequential 2.5×: DAX faults through the daemon.
-- **ws-4x round 2, 522 IOPS**: the host's load reached 16 during it; the governor gave memory back
-  as other jobs took it, and misses decompressed a 1 MiB part each from the local cache (no
-  bucket reads). A run at a quiet moment would tell whether that is the governor reacting
-  correctly to real pressure or giving back too much.
+- **ws-4x round 2, 522 IOPS**: the host's load reached 16 during it; the governor gave memory back as other jobs took it, and misses decompressed a 1 MiB part each from the local cache (no bucket reads).
+  A run at a quiet moment would tell whether that is the governor reacting correctly to real pressure or giving back too much.
 - pgbench and the fsync/metadata workloads: 1.6–2.2×, unchanged.

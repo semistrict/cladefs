@@ -2,7 +2,9 @@
 
 This directory is the single home in this repository for the **GNU General Public License v2 (GPL-2.0)** source and build rules used to produce the standalone `unkernel` AOT `wasm2c` subprocess binaries (`cladefs-unkernel-dax` and `unkernel-fs-hardened`) spawned by `cladefsd` (`Serve9p`, `ServeNfs`), `cladefs-gofer`, and `cladefs_fskit`.
 
-> **License boundary:** Nothing under `gpl/` is compiled or linked into `cladefsd`, `cladefs-gofer`, `libcladefs_fskit.dylib`, or any other BSD-3-Clause host binary. All host Rust crates (`crates/cladefsd`, `crates/cladefs_gofer`, `crates/cladefs_fskit`, `crates/unkernel_host`, `crates/cladefs_9p_guest`, `crates/cladefs_nfs_guest`, `crates/cladefs_lisafs_guest`, etc.) are licensed under the root **BSD-3-Clause** [LICENSE](../LICENSE). The GPL-2.0 AOT `wasm2c` kernels run strictly as standalone subprocesses communicating with host processes over `AF_UNIX` (`--vm-socket`, `--vsock-fd`, `--blk-fd`, `--dax-read-fd`) with zero Node.js and zero V8.
+> **License boundary:** Nothing under `gpl/` is compiled or linked into `cladefsd`, `cladefs-gofer`, `libcladefs_fskit.dylib`, or any other BSD-3-Clause host binary.
+> All host Rust crates (`crates/cladefsd`, `crates/cladefs_gofer`, `crates/cladefs_fskit`, `crates/unkernel_host`, `crates/cladefs_9p_guest`, `crates/cladefs_nfs_guest`, `crates/cladefs_lisafs_guest`, etc.) are licensed under the root **BSD-3-Clause** [LICENSE](../LICENSE).
+> The GPL-2.0 AOT `wasm2c` kernels run strictly as standalone subprocesses communicating with host processes over `AF_UNIX` (`--vm-socket`, `--vsock-fd`, `--blk-fd`, `--dax-read-fd`) with zero Node.js and zero V8.
 
 The full text of the GNU General Public License version 2 is included in [LICENSE](LICENSE).
 
@@ -27,7 +29,10 @@ No guest has an initrd: its program, `cladefs-guest` (`lisafsd`, `9pd` or `nfsd`
 
 ## Submodule Checkout
 
-Initialize both submodules at the commits pinned by cladefs. The helpers use WABT’s DAX-enabled `wasm2c` runtime. Their guest program, `cladefs-guest`, is compiled to Wasm64 and fused into the kernel (AGENTS.md; nothing runs on unkernel’s ARM64 emulator), and cladefs’s host (`host/`) runs the result, each CPU a thread. cladefs patches wabt (`patches/wabt/`), unkernel’s musl (`patches/unkernel/`) and the kernel (`patches/`).
+Initialize both submodules at the commits pinned by cladefs.
+The helpers use WABT’s DAX-enabled `wasm2c` runtime.
+Their guest program, `cladefs-guest`, is compiled to Wasm64 and fused into the kernel (AGENTS.md; nothing runs on unkernel’s ARM64 emulator), and cladefs’s host (`host/`) runs the result, each CPU a thread.
+cladefs patches wabt (`patches/wabt/`), unkernel’s musl (`patches/unkernel/`) and the kernel (`patches/`).
 
 ```sh
 git submodule update --init gpl/unkernel gpl/wabt
@@ -37,7 +42,8 @@ git submodule update --init gpl/unkernel gpl/wabt
 
 ## Rebuilding from Source
 
-The file barrier test needs only `gpl/unkernel`. Run `bazel test //gpl:fd_disk_test` on Linux or macOS to check interrupted barriers, writeback failures and the host’s sync syscall.
+The file barrier test needs only `gpl/unkernel`.
+Run `bazel test //gpl:fd_disk_test` on Linux or macOS to check interrupted barriers, writeback failures and the host’s sync syscall.
 
 From the repository root on Linux (canonical pinned, Bazel-cached targets — downloads and caches pinned Linux 7.3.8, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; zero Node.js and zero V8):
 
@@ -64,18 +70,16 @@ bazel test --config=sim //crates/cladefsd:version_exports_test
 
 ## Bundling Complete Corresponding Source for Distribution
 
-Run the bundler from the cladefs commit used for the binaries, with both submodules at
-their pinned commits. Choose a new or empty directory so archives from earlier releases
-cannot get mixed into the bundle.
+Run the bundler from the cladefs commit used for the binaries, with both submodules at their pinned commits.
+Choose a new or empty directory so archives from earlier releases cannot get mixed into the bundle.
 
 ```sh
 ./gpl/bundle-source.sh ./dist/gpl-corresponding-source
 ```
 
-Ship or host the bundle alongside the distributed helper binaries. It contains the
-cladefs source tree (including Bazel rules, Rust crates and
-overlay patches), both helper dependencies, the pinned Linux source, the license and
-a SHA-256 manifest. The patches and DAX helper source also ship as separate archives.
+Ship or host the bundle alongside the distributed helper binaries.
+It contains the cladefs source tree (including Bazel rules, Rust crates and overlay patches), both helper dependencies, the pinned Linux source, the license and a SHA-256 manifest.
+The patches and DAX helper source also ship as separate archives.
 
 To restore the source layout from inside the bundle directory, run
 
@@ -85,5 +89,5 @@ tar -xzf unkernel-src.tar.gz -C cladefs/gpl
 tar -xzf wabt-src.tar.gz -C cladefs/gpl
 ```
 
-Run the Bazel commands above from `cladefs/` on Linux. Bazel still fetches its pinned
-toolchains and external sources.
+Run the Bazel commands above from `cladefs/` on Linux.
+Bazel still fetches its pinned toolchains and external sources.

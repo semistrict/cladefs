@@ -1,8 +1,6 @@
 # Fuzzing a bucket's objects
 
-Targets for what a bucket can hold: its objects are untrusted until a MAC is checked, and the
-keyless collector checks none, so each decoder must refuse what it can't read, never panic, hang
-or allocate past what its input says.
+Targets for what a bucket can hold: its objects are untrusted until a MAC is checked, and the keyless collector checks none, so each decoder must refuse what it can't read, never panic, hang or allocate past what its input says.
 
 | Target | Input |
 | --- | --- |
@@ -12,9 +10,7 @@ or allocate past what its input says.
 
 ## Bazel-native coverage-guided fuzzing (recommended)
 
-All three targets run natively through Bazel (`crates/bucket_cell/tests/fuzz_bucket_cell.rs`,
-seeded with an object of every kind (`bucket_cell::samples`), with
-CRC-repairing fixups on `object_tail` and `checkpoint` and `BoundedAlloc` heap limits):
+All three targets run natively through Bazel (`crates/bucket_cell/tests/fuzz_bucket_cell.rs`, seeded with an object of every kind (`bucket_cell::samples`), with CRC-repairing fixups on `object_tail` and `checkpoint` and `BoundedAlloc` heap limits):
 
     # Fast seed replay + smoke mutations (runs in ordinary CI):
     bazel test //crates/bucket_cell:bucket_cell_fuzz_test
@@ -31,5 +27,4 @@ CRC-repairing fixups on `object_tail` and `checkpoint` and `BoundedAlloc` heap l
 
 The original `libfuzzer-sys` targets under `fuzz/fuzz_targets/` are retained for reference.
 
-First runs (2026-11-28, 5 min each, no findings): `object_tail` 32.2M inputs, `checkpoint` 3.7M,
-`small_objects` 2.8M.
+First runs (2026-11-28, 5 min each, no findings): `object_tail` 32.2M inputs, `checkpoint` 3.7M, `small_objects` 2.8M.

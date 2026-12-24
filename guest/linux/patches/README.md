@@ -1,10 +1,8 @@
 # Guest kernel patch series
 
-Patches applied on top of the pinned Amazon Linux 6.18 kernel release
-(`scripts/lib/guest-kernel-release.sh`) when building the cladefs guest kernel.
+Patches applied on top of the pinned Amazon Linux 6.18 kernel release (`scripts/lib/guest-kernel-release.sh`) when building the cladefs guest kernel.
 
-The apply order is duplicated in two places and checked against this table by
-`scripts/tests/test_build_guest_kernel.py`:
+The apply order is duplicated in two places and checked against this table by `scripts/tests/test_build_guest_kernel.py`:
 
 - `scripts/build-guest-kernel.sh` (native / hotbed kernel builds)
 - `tools/bazel/guest_kernel.bzl` (Bazel kernel target)
@@ -35,24 +33,14 @@ The apply order is duplicated in two places and checked against this table by
 
 ### 0018-0020 and `F_DISK` dirty tracking
 
-0018 and 0019 clear an entry's dirty marks without `dax_flush()` when a page of it carries
-`PageHWPoison`, when the device is dead, or when copy-around failed with `-EIO` (a short
-`copy_mc_to_kernel()`), recording `-EIO` on the mapping instead. With 0016's `->flush` hook
-that would drop the range from `F_DISK`'s dirty tracking, healthy pages included, as 0017's
-case did. None of them fires in cladefs's guest: `CONFIG_MEMORY_FAILURE` is off on both
-architectures, so no page carries `PageHWPoison`, and a short `copy_mc_to_kernel()` needs a
-machine check in the guest, which Firecracker never injects; a dead device has no disk left to
-track. Turning `MEMORY_FAILURE` on, or a VMM that forwards memory errors, makes them reachable:
-then record the range through the hook where the arch writeback is skipped.
+0018 and 0019 clear an entry's dirty marks without `dax_flush()` when a page of it carries `PageHWPoison`, when the device is dead, or when copy-around failed with `-EIO` (a short `copy_mc_to_kernel()`), recording `-EIO` on the mapping instead.
+With 0016's `->flush` hook that would drop the range from `F_DISK`'s dirty tracking, healthy pages included, as 0017's case did.
+None of them fires in cladefs's guest: `CONFIG_MEMORY_FAILURE` is off on both architectures, so no page carries `PageHWPoison`, and a short `copy_mc_to_kernel()` needs a machine check in the guest, which Firecracker never injects; a dead device has no disk left to track.
+Turning `MEMORY_FAILURE` on, or a VMM that forwards memory errors, makes them reachable: then record the range through the hook where the arch writeback is skipped.
 
-`dax-disk-xfs-cow` (`guest/tests/test_cases/src/test_dax_disk_cow.rs`) runs the series' own test
-program on `/dev/vext0`: all its cases on the release kernel but for fault injection; on the debug
-kernel, fault injection (failslab, fail_page_alloc) and, remounted under XFS_DEBUG's
-`always_cow`, the dirty-entry cases (`--dirty-pmd`), every case required to run. A second VM
-checks, from the host's copy, every file the cases keep (`--keep`, `--check-kept`): their last
-round's, racing and fault-injection cases' included.
-`--only-invrace` races `write(2)` with page faults on the range it is writing (0023), 200 rounds of
-each way to lose data; `--rounds N` sets how many, to measure a kernel's rate.
+`dax-disk-xfs-cow` (`guest/tests/test_cases/src/test_dax_disk_cow.rs`) runs the series' own test program on `/dev/vext0`: all its cases on the release kernel but for fault injection; on the debug kernel, fault injection (failslab, fail_page_alloc) and, remounted under XFS_DEBUG's `always_cow`, the dirty-entry cases (`--dirty-pmd`), every case required to run.
+A second VM checks, from the host's copy, every file the cases keep (`--keep`, `--check-kept`): their last round's, racing and fault-injection cases' included.
+`--only-invrace` races `write(2)` with page faults on the range it is writing (0023), 200 rounds of each way to lose data; `--rounds N` sets how many, to measure a kernel's rate.
 
 ## Maintaining this series
 

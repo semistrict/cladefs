@@ -1,10 +1,8 @@
 # The tests' TLS credentials
 
-Known to all, never a host's: what machined's tests serve TCP with (`server.crt`, for `machined`,
-server authentication) and the client certificate their callers present (`client.crt`, client
-authentication), both of the CA `ca.crt`, and `other/`, a client of another CA, which machined
-refuses. ECDSA P-256, valid until 2126. The CAs' keys were not kept: to make new ones, as these were
-made (LibreSSL 3.3), for each of `.` and `other`:
+Known to all, never a host's: what machined's tests serve TCP with (`server.crt`, for `machined`, server authentication) and the client certificate their callers present (`client.crt`, client authentication), both of the CA `ca.crt`, and `other/`, a client of another CA, which machined refuses.
+ECDSA P-256, valid until 2126.
+The CAs' keys were not kept: to make new ones, as these were made (LibreSSL 3.3), for each of `.` and `other`:
 
 ```sh
 openssl ecparam -name prime256v1 -genkey -noout -out ca.key
