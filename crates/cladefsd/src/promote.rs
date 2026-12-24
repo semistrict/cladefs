@@ -363,7 +363,7 @@ fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64,
     match ephemeral_host::host_on(&daemon.host) {
         Ok(host) => Ok(host.incarnation()),
         // Standalone ephemeral disk cells can be created and promoted on daemons without
-        // `CLADEFSD_EPHEMERAL` (board 15048, review 241 finding 1247), using the host's lazy
+        // `[disk].ephemeral_journal` (board 15048, review 241 finding 1247), using the host's lazy
         // incarnation matching `create_ephemeral`.
         Err(Errno::ENOTSUP) if origin.is_none() => Ok(ephemeral_host::incarnation_on(&daemon.host)),
         Err(err) => Err(control_errno(err)),

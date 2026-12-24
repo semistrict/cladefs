@@ -26,8 +26,8 @@ groups:
           severity: warning
         annotations:
           summary: "cladefsd on {{ $labels.instance }} restarted: its host's VMs exited 158"
-      # Its commits waited for the upload lag (1 GiB a cell) to shrink: the guests' syncs stall
-      # behind the bucket.
+      # Its commits waited for its uploads, its disk under pressure and its tenant past its share
+      # of it: the guests' syncs stall behind the bucket.
       - alert: CladefsdCommitsStalled
         expr: increase(cladefsd_upload_stalls_total{job="cladefsd"}[5m]) > 0
         labels:

@@ -7,7 +7,7 @@
 //! SQLite cell does (crates/sqlite_cladefs, TASK-300). Its reads of sealed extents are the
 //! daemon's, from its cache, which every cell and VM it serves shares; its writes, frees and
 //! commits are requests of the daemon, as a VM's device's are. Its commits and flushes are ordered
-//! (or wait for the fast WAL on a fast-WAL cell); closing it waits for the bucket.
+//! (or wait for the Peer WAL on a `Wal` cell); closing it waits for the bucket.
 
 use crate::CellClient;
 use anyhow::{Context as _, Error, ensure};

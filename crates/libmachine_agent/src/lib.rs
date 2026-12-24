@@ -5,7 +5,7 @@
 //! The wire protocol between libmachine (the host) and its guest agent, over
 //! a vsock stream: one definition, which both sides build from.
 //!
-//! # Version 4
+//! # Version 5
 //!
 //! Each connection carries one exchange. Both sides start by sending an
 //! 8-byte preamble, `lmag` and the protocol version as a little-endian

@@ -7,7 +7,7 @@
 //! interleaving of a model's threads under the orderings each access asks for: a load may read a
 //! store that happens-before doesn't hide from it, which Shuttle, seeing every atomic as `SeqCst`,
 //! never lets one do (docs/memory-ordering.md, TASK-444.2). Only for the models, as loom's atomics
-//! work only in one: `cargo nextest run -p cladefs --features loom --lib loom::`.
+//! work only in one: `bazel test //crates/cladefs_core:cladefs_core_loom_test`.
 
 #[cfg(not(feature = "loom"))]
 pub use std::sync::{OnceLock, atomic};

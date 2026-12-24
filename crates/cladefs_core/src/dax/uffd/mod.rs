@@ -626,7 +626,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
     /// faults (`memory_cell`): a load of a page installed takes no fault here, KVM finding it
     /// present, so a write that faults is the guest's but on that first page, which KVM may hand to
     /// x86's asynchronous page fault worker, whose fault is a write whatever the vCPU's access, a
-    /// load's too (docs/research/kvm-async-pf-and-shared-guest-memory.md). That page is made
+    /// load's too. That page is made
     /// private, at most one of each node's, rather than restricted for the worker until the vCPU's
     /// own access says what it was: lifted at any vCPU's failure, restrictions raced the worker's
     /// retry, which made nearly every page a guest touched private, and left a write refused until

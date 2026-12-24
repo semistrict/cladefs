@@ -34,12 +34,11 @@
 # cell's objects by kind as they found it to RESULTS/cell-SIDE-COUNT-rROUND-objects.txt, and a
 # table of them to RESULTS/gc-sweep-cell.md: the cell's objects, the pages a cell of 1,000 keys a
 # page lists them in (which cladefs-gc counts as requests, a page each, since TASK-455), the requests,
-# the seconds and the most memory of each. On the test host, scripts/gc-sweep-host.sh runs it, as a
-# measurement.
+# the seconds and the most memory of each.
 #
 # --prepare builds the binaries and fills the buckets, and stops; --prepared sweeps what a
 # --prepare of the same WORK and sides made, building nothing: a measurement's job of work, then
-# its measurement, alone (scripts/lib/gc-sweep-linux-host.sh, TASK-368). Inside a measurement
+# its measurement, alone (TASK-368). Inside a measurement
 # (hotbed run --bench), building is refused (scripts/lib/measurement.sh).
 #
 #   scripts/gc-sweep.sh [--prepare | --prepared] WORK RESULTS [SIDE=TREE...]

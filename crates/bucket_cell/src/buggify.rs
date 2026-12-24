@@ -250,7 +250,7 @@ const REWIND_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(50
 /// a site that fired: a request held back, as a slow network or a paused process holds it, so that
 /// what races it lands first. Nothing is sent, nor any lock held, while it waits, so a request its
 /// caller drops meanwhile never lands. Built normally no site fires, and none waits; nor does one
-/// on an executor with no clock, as local_cell::sim's, whose scheduler holds requests itself.
+/// on an executor with no clock.
 pub async fn hold(most: std::time::Duration) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;

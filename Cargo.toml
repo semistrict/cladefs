@@ -141,7 +141,7 @@ socket2 = "0.6.7"
 # cladefs: line tables for workspace crates and no debuginfo for third-party dependencies in dev
 # and test builds. Keeps file:line panic backtraces and perf/pprof stacks while avoiding >64 GiB
 # of duplicated DWARF across workspace test binaries (which filled 64 GiB hotbed base VM disks
-# during .hotbed/steps/050-build.sh).
+# during .hotbed/steps/160-bazel-build.sh).
 [profile.dev]
 debug = "line-tables-only"
 

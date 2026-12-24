@@ -1,4 +1,4 @@
-# Mutant (board 18874 / TLA+ writerPrefixes): list <C>refs/ flat key by key (bucket::list)
+# Mutant (board 18874 / spec_models::bucket writer_prefixes): list <C>refs/ flat key by key (bucket::list)
 # instead of by delimiter (refs::list_bounded), allowing an ephemeral migration or promotion across
 # listing pages to hide a live origin so inline cleanup deletes its checkpoint and data.
 # Killer: handoff::writer_inline_cleanup_preserves_migrating_and_promoting_origins

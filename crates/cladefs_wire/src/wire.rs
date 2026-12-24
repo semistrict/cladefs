@@ -14,9 +14,9 @@
 //!
 //! cladefs: the wire has a version, [`VERSION`], and a VM process and a daemon of different ones
 //! refuse each other as the VM process opens its cell (TASK-141.3), rather than serve with what
-//! requests both happen to know: AGENTS.md's rule, no migrations, which has a format change
-//! outright and the old one refused. Every request is required of a daemon of the VM process's
-//! version, so none is optional: a refusal of one fails the connection.
+//! requests both happen to know. doc-28 leaves the wire unfrozen: a build speaks its own version
+//! alone, as a host's daemon and VM processes are upgraded together. Every request is required of a
+//! daemon of the VM process's version, so none is optional: a refusal of one fails the connection.
 
 use std::io;
 use std::io::{Read, Write};
@@ -814,7 +814,7 @@ pub const GUEST_STREAM_WINDOW_MAX: usize = 64;
 /// cladefs: the bytes of a [`GUEST_STREAM`]'s token.
 pub const STREAM_TOKEN_LEN: usize = cladefs_core::extent_requests::protocol::STREAM_TOKEN_LEN;
 /// cladefs: how long a VM process's stage operations go uncounted at most while it makes them
-/// ([`STAGE_COUNTS`]): within a sample of the daemon's stats file (`CLADEFSD_STATS`).
+/// ([`STAGE_COUNTS`]): within a sample of the daemon's stats file (`[telemetry].stats_file`).
 pub const STAGE_COUNTS_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub const OPEN_CREATE: u32 = 1 << 0;

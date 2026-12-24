@@ -10,7 +10,7 @@
 # CLADEFS_KMS_OPENBAO_TOKEN_FILE) and the optional
 # per-boot placement fencing token (`CLADEFSD_TOKEN`) are injected via the
 # environment or systemd `LoadCredential=`. Bucket invariants
-# (identity, bucket registry including KMS / master_key_id pin, and format
+# (identity, bucket registry including KMS / master_key_id pin, and storage-version
 # ratchet) live in the bucket itself (set at `format-bucket`).
 
 # --- Daemon -------------------------------------------------------------------
@@ -26,37 +26,43 @@ drain_secs = 60
 #   "bucket" (default) — wait for all open cells to finish uploading to object storage
 #                        and Peer WAL sessions to hand off cleanly
 # drain_mode = "bucket"
-# Optional pager Tokio worker thread count (1..=32; default scales with CPU count).
+# Optional pager Tokio worker thread count (1..=64; default half the CPUs, 6 to 24).
 # pager_threads = 6
+# How often the daemon reads the bucket's control-plane events, in milliseconds.
+# events_poll_ms = 20000
 
 # --- Object storage & keys ----------------------------------------------------
 
 [bucket]
 url = "s3://my-cladefs-bucket/prod"
+# Memory for uploads in flight, across all cells (default 1/32 of host memory, 512 MiB to 4 GiB).
 upload_memory = "512MiB"
 # upload_interval_secs = 1
 # zstd_level = 1
 # Optional bucket Tokio worker thread count (1..=64; default scales with CPU count).
 # threads = 8
-# Storage-version ratchet, who raises the home bucket to the version a new build writes: "manual"
+# Storage-version ratchet, who raises the bucket to the version a new build writes: "manual"
 # (default; `cladefsctl ratchet` alone, once every host runs the new build; until then any host can
 # go back to the build before) or "latest" (each boot does, and hosts on older builds then can't
 # read what is written, so upgrade all of a bucket's hosts at once).
 # ratchet = "manual"
 # Delete each cell writer's own dead data objects (segments, own extents, checkpoints, superseded
 # states) inline during checkpoint rounds and clear predecessor leftovers after a take (default
-# true; collector sweeps still run every 6 hours as a backstop). Set false to defer all deletion
+# true; collector sweeps still run as a backstop). Set false to defer all deletion
 # to the collector.
 # inline_cleanup = true
+# Serve the control socket before the bucket's conditional writes are probed and object IDs
+# allocated, which then go on in the background (default false; for ephemeral containers).
+# defer_warm = false
 
 [kms]
-# Must match the home bucket's pinned `kms` recorded at `format-bucket` time.
+# Must match the bucket's pinned `kms` recorded at `format-bucket` time.
 url = "aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}"
 # Or bucket KMS with a master key file (never inline secret keys in TOML; or use
 # systemd LoadCredential + CLADEFS_MASTER_KEY_FILE=%d/master-key):
 # master_key_file = "/etc/cladefs/master.key"
 # openbao_token_file = "/run/credentials/cladefsd.service/openbao-token"
-# Trust allowlists for external KMS URLs recorded on member buckets in the registry:
+# Trust allowlists for the external KMS URL recorded in the bucket's registry:
 # allowed_hosts = ["vault.internal:8200"]
 # allowed_gcp_projects = ["my-kms-project"]
 # allowed_aws_accounts = ["123456789012"]
@@ -75,6 +81,9 @@ url = "aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}"
 # floor = "4GiB"
 # Set true when VM cgroups are delegated to cladefsd's user instead of granting CAP_DAC_OVERRIDE.
 # vm_cgroup_delegated = false
+# Clean private DAX pages each VM keeps when the daemon reclaims under memory pressure (0 reclaims
+# after every commit).
+# disk_private_bytes = "2GiB"
 
 [disk]
 # Optional aggregate cap across all disks (apportioned proportionally by each disk's effective cap).
@@ -95,7 +104,7 @@ part_cache = true
 # and automatically places cells on the healthiest ReadWrite disk with the most spare space.
 [[disks]]
 id = "nvme0-os"
-path = "/mnt/fxdax-scratch/cladefsd"
+path = "/mnt/nvme0/cladefsd"
 cap = "500GiB"
 headroom = "10%"
 cache_cap = "200GiB"
@@ -104,7 +113,7 @@ placement = "read_write"
 
 [[disks]]
 id = "nvme1-scratch"
-path = "/mnt/fxdax-scratch-nvme1/cladefsd"
+path = "/mnt/nvme1/cladefsd"
 cap = "1.5TiB"
 headroom = "5%"
 placement = "read_write"
@@ -135,7 +144,7 @@ log_format = "json"
 
 # --- Optional daemon services -------------------------------------------------
 
-# Every disk cell of the daemon's disks as MOUNTPOINT/TENANT/CELL/volume.img (Linux; board 16153).
+# Every disk cell of the daemon's disks as MOUNTPOINT/TENANT/CELL/volume.img (Linux).
 # [fuse]
 # mountpoint = "/run/cladefs/disks"
 # fsync = "local"      # or "uploaded", for a host whose disk doesn't outlive it
@@ -143,7 +152,7 @@ log_format = "json"
 # mode = "0600"        # volume.img's permission bits (default "0644")
 # allow_other = true   # every user reaches the mount, held to uid/gid/mode by the kernel
 
-# Remote 9P2000.L cell exports, each a sandboxed cladefs-unkernel-dax helper process (board 16073).
+# Remote 9P2000.L cell exports, each a sandboxed cladefs-unkernel-dax helper process.
 # [serve_9p]
 # enabled = true
 # kernel = "/usr/local/bin/cladefs-unkernel-dax"  # required
@@ -153,8 +162,7 @@ log_format = "json"
 # tls_dir = "/etc/cladefs/export-tls"
 # max_connections = 64
 
-# Remote NFSv4 (knfsd) cell exports, each a sandboxed cladefs-unkernel-dax helper process
-# (board 16074).
+# Remote NFSv4 (knfsd) cell exports, each a sandboxed cladefs-unkernel-dax helper process.
 # [serve_nfs]
 # enabled = true
 # kernel = "/usr/local/bin/cladefs-unkernel-dax"  # required
@@ -168,9 +176,13 @@ log_format = "json"
 # --- CLI & garbage collector --------------------------------------------------
 
 [ctl]
+# control_socket = "/run/cladefsd/control.sock"  # default: [daemon].control_socket
+# Bounds every call to the daemon, `sync`, `import` and `fork` too, which can take minutes: pass
+# those a longer `cladefsctl --timeout`. No timeout when unset.
 timeout_secs = 60
 
 [gc]
+# bucket = "s3://my-cladefs-bucket/prod"  # default: [bucket].url
 every_secs = 300
 at_once = 16
 lease_secs = 600

@@ -80,8 +80,8 @@ impl Head {
     }
 
     /// cladefs: whether the collector may remove it, with its cell, the cell dead: deleted, a
-    /// root's or a clone's made ([`Made::Clone`]), heads their makers alone make, once, of IDs an
-    /// allocator gave (doc-7, Object IDs; TASK-455). Any other stays for good: a deletion's of a
+    /// root's or a clone's made ([`Made::Clone`]), heads their makers alone make, once (doc-7,
+    /// Dead cells removed whole; TASK-455). Any other stays for good: a deletion's of a
     /// cell it found none of ([`Made::Own`]), which may be a fork's child whose head is yet to
     /// land, a dead host's; and a clone's never made, whose host may yet write its reference.
     pub fn removable(&self) -> bool {

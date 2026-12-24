@@ -1,7 +1,5 @@
-# Fuchsia's rustfmt.toml, so that code copied from Fuchsia keeps its formatting. Fuchsia also sets
-# `imports_granularity = "Module"`, which needs a nightly rustfmt.
+# As Fuchsia formats its Rust, which cladefs began from.
 
-# While Fuchsia mostly uses 2021 edition, allow use of 2024 features.
 edition = "2024"
 
 # The "Default" setting has a heuristic which splits lines too aggresively.

@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 //! cladefs: the daemon's part in the hosts sharing its bucket (TASK-406.2, `crate::bucket::peers`):
-//! it serves them parts of the bucket's objects over gRPC, at `CLADEFSD_PEER_ADDRESS`
+//! it serves them parts of the bucket's objects over gRPC, at `[peers].address`
 //! (`proto/cladefs/peer/v1/peer.proto`), and its cells' fetchers ask them for the parts they own,
-//! `CLADEFSD_PEERS` naming them at its start and the control API's `SetScopedPeers` at any time.
+//! `[peers].peers` naming them at its start and the control API's `SetScopedPeers` at any time.
 //! What it serves comes from the host's memory and part cache, which it needs, or from the bucket
 //! once, however many hosts ask at once ([`crate::bucket::serving_peers`]).
 //!
@@ -247,7 +247,7 @@ impl Prepared {
         };
         let failed = |what: &str| format!("serving peers: {what}");
         // cladefs: on `daemon`'s consolidated runtime, or under madsim a task (`super::run`,
-        // doc-24 step 12). An accept that fails for good, the listener's, stops the daemon, saying
+        // doc-24). An accept that fails for good, the listener's, stops the daemon, saying
         // so (board 8573).
         let serving = crate::run::service(&daemon, "cladefsd peers", move || async move {
             let (listening, accepting) = bound;
@@ -359,9 +359,9 @@ pub(super) async fn prepare_on(
     Ok(Prepared(Some(PreparedReady { daemon: Arc::clone(daemon), server, bound, runtime })))
 }
 
-/// Has `daemon` serve the hosts sharing its bucket, at `address` (`CLADEFSD_PEER_ADDRESS`),
+/// Has `daemon` serve the hosts sharing its bucket, at `address` (`[peers].address`),
 /// on `listening`, bound there (or, under madsim, its address on the simulated network), and its
-/// cells' fetchers ask them, `peers` at first (`CLADEFSD_PEERS`), for the parts they own: before
+/// cells' fetchers ask them, `peers` at first (`[peers].peers`), for the parts they own: before
 /// any cell opens. It needs the host's part cache, which keeps what it serves. Under madsim only
 /// its tests call it; the simulation's hosts start through [`prepare_on`].
 #[cfg_attr(all(madsim, not(test)), allow(dead_code))]
@@ -555,7 +555,7 @@ pub(super) fn counts_on(
     Some((counts, served))
 }
 
-/// `daemon`'s line in its stats file (`CLADEFSD_STATS`): its [`counts_on`].
+/// `daemon`'s line in its stats file (`[telemetry].stats_file`): its [`counts_on`].
 pub(super) fn line_on(daemon: &Daemon) -> Option<String> {
     let (counts, served) = counts_on(daemon)?;
     let cladefs_core::bucket::peers::Counts { asked, given, given_bytes, missing, failed } = counts;
@@ -752,7 +752,7 @@ where
 
 /// cladefs: how the daemon's peer service and its clients authenticate each other (board 8437,
 /// hotbed question 486): by mutual TLS, each side's certificate signed by the hosts' CA, for
-/// [`PEER_NAME`], from the directory `CLADEFSD_PEER_TLS` names: `ca.crt`, the CA's certificate,
+/// [`PEER_NAME`], from the directory `[peers].tls_dir` names: `ca.crt`, the CA's certificate,
 /// `peer.crt` and `peer.key`, the host's certificate and key, in PEM. Required of a daemon serving
 /// peers, unless `[peers].insecure_disable_mtls` ([`Security::Plaintext`]): none, or none that
 /// parse, refuses its start, as no call of a peer's is served or made in the clear. GetPart's too:
@@ -917,7 +917,7 @@ fn endpoint_on(daemon: &Daemon, address: &str) -> Result<Endpoint, String> {
     #[cfg(madsim)]
     {
         // Under madsim `Credentials` is a non-Drop unit struct; `security_on` above still
-        // enforces `CLADEFSD_PEER_TLS`.
+        // enforces `[peers].tls_dir`.
         let _ = security;
         Endpoint::from_shared(format!("http://{address}"))
             .map_err(|err| format!("peer {address:?}: {err}"))

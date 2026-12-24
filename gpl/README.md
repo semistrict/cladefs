@@ -17,7 +17,8 @@ Whenever `cladefs-unkernel-dax` or `unkernel-fs-hardened` is distributed to thir
 | Artifact | Component | License | Source Location / Upstream Pin |
 | --- | --- | --- | --- |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **Linux 7.3.8** kernel base | GPL-2.0 | Upstream commit `5c986616994475d0e5f56f22dfddd2fadcd2c07b` on `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` (pinned in `gpl/unkernel/kernel/build.sh` as `LINUX_BASE`) |
-| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **unkernel** `arch/wasm` (SMP unikernel), `kwdax`, `kwblk`, `kwvsock`, XFS-DAX, `knfsd`, its wasm64 musl, + cladefs patches; cladefs's host (`host/`) | GPL-2.0-or-later | `gpl/unkernel/`, `gpl/patches/`, `gpl/host/`, `gpl/cladefs_unkernel_dax/` |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **unkernel** `arch/wasm` (SMP unikernel), `kwdax`, `kwblk`, `kwvsock`, XFS-DAX, `knfsd`, its wasm64 musl, + cladefs patches | GPL-2.0-or-later | `gpl/unkernel/`, `gpl/patches/` |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | cladefs's host of the fused guest and its DAX device | GPL-2.0 OR BSD-3-Clause | `gpl/host/`, `gpl/cladefs_unkernel_dax/` |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **`cladefs-guest`** (fused into the kernel) and Rust's std for wasm64 | BSD-3-Clause; MIT OR Apache-2.0 | `crates/cladefs_guest/`, `crates/cladefs_*_guest/`, `tools/rust_wasm64/`, Rust 1.100.0's rust-src |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **wabt (`wasm2c` runtime with `WASM_RT_DAX`)** | Apache-2.0 | `gpl/wabt/` |
 
@@ -42,7 +43,6 @@ git submodule update --init gpl/unkernel gpl/wabt
 
 ## Rebuilding from Source
 
-The file barrier test needs only `gpl/unkernel`.
 Run `bazel test //gpl:fd_disk_test` on Linux or macOS to check interrupted barriers, writeback failures and the host’s sync syscall.
 
 From the repository root on Linux (canonical pinned, Bazel-cached targets — downloads and caches pinned Linux 7.3.8, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; zero Node.js and zero V8):
@@ -53,7 +53,8 @@ From the repository root on Linux (canonical pinned, Bazel-cached targets — do
 bazel build //gpl:cladefs-unkernel-dax
 # Output: bazel-bin/gpl/cladefs-unkernel-dax
 
-# 2. Standalone hardened XFS wasm2c subprocess for FSKit / kwblk mounts:
+# 2. Standalone hardened XFS wasm2c subprocess for FSKit / kwblk mounts, as a Linux executable (no
+#    target builds the macOS one that CladeFS.app bundles):
 bazel build //gpl:unkernel-fs-hardened
 # Output: bazel-bin/gpl/out/unkernel-fs-hardened
 ```

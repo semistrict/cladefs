@@ -4,7 +4,7 @@
 exclude_globs = [
     "crates/cladefs/src/bin/cladefs-gets.rs",
     "**/shuttle_tests.rs",
-    "crates/cladefs/src/import/testing.rs",
+    "crates/cladefs_fs/src/import/testing.rs",
 ]
 # The same modules written inline.
 exclude_re = ["shuttle_tests::"]

@@ -9,8 +9,7 @@
 # its bucket s3://cladefs/e2e (CLADEFSD_BUCKET), its address and credentials in AWS_*, which
 # the cases' own daemons find it by too; stopped at the end. Its objects are in CLADEFS_RUSTFS_DATA,
 # a directory, if set, else in one of its own. What test-e2e.sh takes from the environment
-# passes through. The nightly's guest suites run so on GitHub's runners (TASK-284), and
-# scripts/sandboxes.sh's (TASK-330.1).
+# passes through. The nightly's guest suites run so on GitHub's runners (TASK-284).
 #
 # Exits test-e2e.sh's status, or 2 if the server couldn't be started.
 set -euo pipefail

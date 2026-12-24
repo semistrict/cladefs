@@ -6,8 +6,8 @@
 #   cargo +nightly fuzz run net_frames
 #   cargo +nightly fuzz run dns_query
 #
-# The same harnesses run over seeds and mutations in libmachine's own tests
-# (net::fuzz), so plain `cargo test` keeps them working.
+# CI and the nightly hunt run the same harnesses through Bazel
+# (`bazel test --config=fuzz //crates/machine_net:machine_net_fuzz_test`).
 [package]
 name = "libmachine-fuzz"
 version = "0.0.0"

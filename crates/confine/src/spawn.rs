@@ -13,7 +13,7 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 
 /// The only variables of this process's environment a child is given, unless its spawner adds
 /// others: where it finds the programs it runs, diagnostics and [`crate::STRICT_ENV`], never a
-/// credential (the daemon's `AWS_SECRET_ACCESS_KEY`, `CLADEFSD_BUCKET_*`, KMS settings).
+/// credential (the daemon's `AWS_SECRET_ACCESS_KEY`, its token, KMS settings).
 pub const CHILD_ENV: &[&str] = &[
     "PATH",
     "RUST_BACKTRACE",

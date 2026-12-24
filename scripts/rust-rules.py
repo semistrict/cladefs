@@ -983,9 +983,9 @@ def flat_refs_list(path, text):
     """Flat key-by-key listing under `<C>refs/` or `<C>refs/<at>/` outside tests: ephemeral
     migration, ephemeral promotion, and mirror-pin handoffs write the new key under `<C>refs/<at>/`
     before retiring the old key, so a multi-page flat listing can miss both (boards 18881, 18894;
-    TLA+ `writerPrefixes` / `passPrefixes`). Use `bucket_cell::refs::{list, list_bounded, has_any}`
-    (delimiter listing of `<C>refs/`) instead, or explain why a flat listing is safe with a
-    `flat-refs-list:` comment on the line or above."""
+    `spec_models::bucket`'s rules `writer_prefixes`, `pass_prefixes`). Use
+    `bucket_cell::refs::{list, list_bounded, has_any}` (delimiter listing of `<C>refs/`) instead, or
+    explain why a flat listing is safe with a `flat-refs-list:` comment on the line or above."""
     posix = path.as_posix()
     if "/src/" not in posix or "/tests/" in posix or "/src/bin/" in posix \
             or posix.endswith(("/tests.rs", "_tests.rs", "/testing.rs")) \

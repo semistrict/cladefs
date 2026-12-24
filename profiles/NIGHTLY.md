@@ -15,7 +15,8 @@ Each metric is the median of its samples, kept beside it (`samples`, schema v2):
 ## How it runs
 
 `hotbed schedule perf-nightly` runs `scripts/perf_nightly.py run` under `--bench` on amd64, which puts it on ubu1's measurement CPUs (the only amd64 node that has them), isolated from other work.
-The schedule names that host in `PERF_NIGHTLY_BENCH_HOST`, which `run` requires: a command in a workspace VM can't yet tell it is a measurement (hotbed board 17533), so the schedule's word is what says so.
+The schedule names that host in `PERF_NIGHTLY_BENCH_HOST`, which `run` requires and records.
+`run` looks for hotbed's own word that it is a measurement (`HOTBED_BENCH=1`) too, and only warns without it.
 
 - **What it measures: CI's build.**
   A measurement builds nothing (`scripts/lib/measurement.sh`), and a scheduled command can't build as work before it measures: a workspace has no `hotbed` to start a measurement from (hotbed board 17503).

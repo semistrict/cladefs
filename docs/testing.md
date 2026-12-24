@@ -18,8 +18,8 @@ Set `CLADEFS_TEST_PARTS` to run just the parts you need.
 
 The [madsim world](../crates/cladefs/tests/madsim.rs) runs multiple daemons under one seed.
 Add new simulation workloads there.
-For example, [the WAL workload](../crates/cladefs/tests/madsim/wal.rs) checks recovery across crashes and volume reattachment.
-[The Stateright suite](../crates/spec_models/BUILD.bazel) includes the [WAL](../crates/spec_models/src/wal.rs) and [ephemeral hand-over](../crates/spec_models/src/ephemeral.rs) models.
+For example, [the WAL workload](../crates/cladefs/tests/madsim/wal.rs) checks recovery across crashes, backup hand-offs and the loss of either host.
+[The Stateright suite](../crates/spec_models/BUILD.bazel) includes the [Peer WAL](../crates/spec_models/src/peer_wal.rs) and [ephemeral hand-over](../crates/spec_models/src/ephemeral.rs) models.
 See also [memory ordering](memory-ordering.md).
 
 ## Guest cases
@@ -104,4 +104,4 @@ The XFS forked, density, profile, locks and no-fsync variants are separate cases
 Set `CLADEFS_E2E_REPEATS` to a positive count for repeated runs.
 [guest_results.py](../scripts/guest_results.py) records each repeat in `CASE/repeat-K.json` and the run in `summary.json`.
 [budgets.py](../scripts/budgets.py) checks daemon memory and write budgets.
-[Earlier measurements](measurements/) document the workloads and drivers used at the time.
+Benchmark and profiling runs worth keeping are recorded in [profiles/](../profiles/SCHEMA.md).

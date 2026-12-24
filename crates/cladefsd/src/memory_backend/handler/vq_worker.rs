@@ -385,7 +385,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     return Ok(());
                 };
                 if Instant::now() >= deadline {
-                    let err = "timed out waiting for durable Fast WAL disk flush".to_owned();
+                    let err = "timed out waiting for durable Peer WAL disk flush".to_owned();
                     *broken_err = Some(VqDetachError::Broken(err.clone()));
                     cfg.vq_broken.store(true, Ordering::Release);
                     cfg.vm_bell.ring();
@@ -1170,7 +1170,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
 
     let mut need_drain_ring = false;
     loop {
-        // Complete any durable Fast WAL flushes and answered slow-path commits before checking
+        // Complete any durable Peer WAL flushes and answered slow-path commits before checking
         // control commands.
         if broken_err.is_none() && !pending_durable.is_empty() {
             // Failure is recorded through broken_err.

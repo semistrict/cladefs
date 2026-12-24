@@ -24,7 +24,7 @@ On Apple Silicon, see [DAX on macOS](architecture.md#dax-on-macos) for the libma
   - [The daemon's memory](#the-daemons-memory)
   - [The host's disk and JBOD pool](#the-hosts-disk-and-jbod-pool)
   - [Multi-node buckets, placements, and fencing tokens](#multi-node-buckets-placements-and-fencing-tokens)
-  - [POSIX WAL](#posix-wal)
+  - [Durability and Peer WAL](#durability-and-peer-wal)
   - [Encryption, KMS backends, and shredding](#encryption-kms-backends-and-shredding)
   - [Peer networking and sites](#peer-networking-and-sites)
 - [Part III: Integrator Guide](#part-iii-integrator-guide)
@@ -54,10 +54,10 @@ On Apple Silicon, see [DAX on macOS](architecture.md#dax-on-macos) for the libma
 Configuration is strictly separated into three tiers (`crates/cladefs_config/src/lib.rs`):
 
 1. **Bucket (at format time):** bucket-wide invariants whose accidental mismatch across nodes could corrupt data or render keys unreadable live in the bucket itself (`identity`, the `buckets` registry including the bucket's pinned `kms` or `master_key_id`, and the `metadata.json` storage-version ratchet).
-   `cladefsctl format-bucket` records them, and `cladefsd` enforces the home bucket's pinned KMS and settles its ratchet at boot.
+   `cladefsctl format-bucket` records them, and `cladefsd` enforces the bucket's pinned KMS and settles its ratchet at boot.
 2. **TOML (`cladefs.toml`):** all host-local daemon, CLI, and GC settings live in a single TOML file passed via `--config PATH` / `-c PATH` or `CLADEFS_CONFIG=PATH` (strictly validated with `#[serde(deny_unknown_fields)]` so typos fail hard on boot).
    See [`docs/cladefs.example.toml`](cladefs.example.toml) for every section and option.
-3. **Environment variables:** strictly reserved for external ecosystem standards (`AWS_*`, `GOOGLE_*`, `AZURE_*`, `OTEL_*`, `SSL_CERT_FILE`, HTTP proxies), secret/credential injection (`CLADEFS_MASTER_KEY`, `CLADEFS_MASTER_KEY_FILE`, `CLADEFS_KMS_OPENBAO_TOKEN`, `CLADEFS_KMS_OPENBAO_TOKEN_FILE`, `CLADEFS_KMS_GCP_TOKEN`, `CLADEFS_KMS_AZURE_TOKEN`), bootstrap (`CLADEFS_CONFIG`, `CLADEFSD_TOKEN`, and for `cladefsctl`, `CLADEFSD_GRPC` / `CLADEFSCTL_TIMEOUT`), and test/chaos hooks (`FAILPOINTS`, `CLADEFS_FAULT_SEED`, `CLADEFS_BUCKET_LATENCY_MS`, `CLADEFS_BUCKET_FAULTS`).
+3. **Environment variables:** strictly reserved for external ecosystem standards (`AWS_*`, `GOOGLE_*`, `AZURE_*`, `OTEL_*`, `SSL_CERT_FILE`, HTTP proxies), secret/credential injection (`CLADEFS_MASTER_KEY`, `CLADEFS_MASTER_KEY_FILE`, `CLADEFS_KMS_OPENBAO_TOKEN`, `CLADEFS_KMS_OPENBAO_TOKEN_FILE`, `CLADEFS_KMS_GCP_TOKEN`, `CLADEFS_KMS_AZURE_TOKEN`), bootstrap (`CLADEFS_CONFIG`, `CLADEFSD_TOKEN`), and test/chaos hooks (`FAILPOINTS`, `CLADEFS_FAULT_SEED`, `CLADEFS_BUCKET_LATENCY_MS`, `CLADEFS_BUCKET_LATENCY_MODEL`, `CLADEFS_BUCKET_FAULTS`).
 
 ```sh
 cladefsd --config /etc/cladefs/cladefs.toml
@@ -149,7 +149,7 @@ ok       cachestat: cachestat(2) works
   - At least one disk in `[[disks]]`, each locked exclusively at startup (refusing a second daemon or duplicate path), pointing to an existing directory.
   - A working part cache when `[disk].part_cache = true`: `<disk>/part-cache` on a filesystem that supports bypassing the OS page cache (`O_DIRECT` on Linux, `F_NOCACHE` on macOS).
   - Non-zero placement fencing token (`[daemon].token`, `--token`, or `CLADEFSD_TOKEN`) and `[daemon].vm_socket`.
-  - Valid bucket URL, KMS configuration matching the home bucket's pinned KMS, and a bucket at a [storage version](#frozen-formats-and-storage-version-ratchets) this build writes, or, under `[bucket] ratchet = "latest"`, one it can raise.
+  - Valid bucket URL, KMS configuration matching the bucket's pinned KMS, and a bucket at a [storage version](#frozen-formats-and-storage-version-ratchets) this build writes, or, under `[bucket] ratchet = "latest"`, one it can raise.
 
 Run `cladefsd --doctor --vm <firecracker-pid|cgroup-path>` as `cladefsd`'s service user (or root) to verify end-to-end that a live VM lives in its own cgroup v2 leaf (not `/` or `cladefsd`'s cgroup) with `+memory`, observable `memory.pressure` (PSI), non-zero effective `memory.swap.max`, and writable `memory.reclaim`.
 
@@ -158,8 +158,10 @@ Run `cladefsd --doctor --vm <firecracker-pid|cgroup-path>` as `cladefsd`'s servi
 - **ext4 (`ImportImage` with `IMPORT_FILESYSTEM_EXT4` / `cladefsctl import --fs ext4`):** builds the filesystem by streaming the image's tree as a tar into `mke2fs -d -`.
   Requires **e2fsprogs 1.47.1 or later** and **libarchive** (`libarchive.so.13`, Debian/Ubuntu `libarchive13t64`, which `e2fsprogs` only suggests).
   Ubuntu 24.04 ships 1.47.0 (too old); Debian 13 ships 1.47.2.
-  Before an ext4 import, `cladefsd` checks `mke2fs` on `PATH` (then `/usr/sbin` and `/sbin`) and refuses with `ENOTSUP` naming what is missing.
+  Before an ext4 import, `cladefsd` checks `mke2fs` on `PATH` (then `/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/sbin`, `/usr/bin` and `/bin`) and refuses with `ENOTSUP` naming what is missing.
 - **XFS (`IMPORT_FILESYSTEM_XFS` / `--fs xfs`):** requires `xfsprogs` (`mkfs.xfs`, `xfs_db`); minimum capacity 300 MiB.
+  A daemon running as root with `CAP_SYS_ADMIN` and `/dev/loop-control` fills the image through a private loopback mount.
+  Any other fills it with `mkfs.xfs -p`, and refuses with `ENOTSUP` an image holding what that can't express.
 - **Raw sparse disk image (`IMPORT_FILESYSTEM_RAW` / `--fs raw`):** requires no host `mkfs` tools; streams allocated extents directly via `SEEK_DATA`/`SEEK_HOLE` (regular file, non-zero page multiple `<= capacity`, `reference` empty).
 
 ## Access to `/dev/userfaultfd`
@@ -210,7 +212,7 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
 - **Pressure response:** on a soft `MemAvailable` dip without kernel PSI pressure, the governor sheds derived caches, spare slabs, and idle (unmapped) extents and stops growing without evicting actively mapped DAX extents.
   It shrinks mapped extents gradually only under own-cgroup limits, real Linux PSI pressure, or emergency shortage (`< headroom / 4`), backing off above emergency if refault thrashing is detected.
 - **Cold-slab harvesting:** a budgeted background worker polls `cachestat(2)` outside extent locks and harvests individual parts MGLRU has completely paged out to swap on two consecutive scans (never during thrashing).
-- **Proactive VM reclaim (TMO):** when raw host `MemAvailable < headroom` and host swap has room above reserve (`max(SwapTotal / 8, 256 MiB)`), the governor discovers connected VM cgroups race-free via `SO_PEERPIDFD` and writes deficit-budgeted `memory.reclaim` (`swappiness=max`) only to VMs with low PSI (`some avg10 < 1%`, `full avg10 == 0`), holding cache growth for 5 s after progress.
+- **Proactive VM reclaim (TMO):** when raw host `MemAvailable < headroom` (plus what the daemon lacks while it holds less than 1.25 × its floor) and host swap has room above reserve (`max(SwapTotal / 8, 256 MiB)`), the governor discovers connected VM cgroups race-free via `SO_PEERPIDFD` and writes deficit-budgeted `memory.reclaim` (`swappiness=max`) only to VMs with low PSI (`some avg10 < 1%`, `full avg10 == 0`), holding cache growth for 5 s after progress.
 - **Linux private DAX reclaim target:** `[memory].disk_private_bytes` (default `2 GiB`; `0` reclaims eagerly after every commit) sets a target for clean private pages under host or VM-cgroup memory pressure.
   Private memory can exceed it.
 
@@ -218,7 +220,7 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
 
 Setting `[memory].bytes` fixes the daemon's caches' memory (useful for tests or dedicated sizing): the governor holds the extent cache, the cells' page cache and every other cache it trims within it, as within an allowance that never changes, and its tenants' bytes in flight within a quarter of it (a 64 MiB payload at least).
 Past it, a page-in fails (`ENOMEM`) once nothing can be evicted, as past a control API limit: a fixed budget never grows, so nothing would come to wait for.
-The bounds of its work that a governed daemon takes from the host's memory are scaled to it (`cladefsd::governor::FixedBudget`, board 17698): its uploads to `[bucket].upload_memory`, by default `[memory].bytes` itself (64 MiB at least, 512 MiB at most), and its cells' dirty pages to a fifth of it (8 MiB at least).
+The bounds of its work that a governed daemon takes from the host's memory are scaled to it (`cladefsd::governor::FixedBudget`): its uploads to `[bucket].upload_memory`, by default `[memory].bytes` itself (64 MiB at least, 512 MiB at most), and its cells' dirty pages to a fifth of it (8 MiB at least).
 In either mode:
 
 - `SetMemoryLimit` / `SetMemoryWeight` bound and weight each tenant's arena and the total cache at runtime.
@@ -256,11 +258,12 @@ The disk governor samples each filesystem every 100 ms (`fstatvfs`) and immediat
 - **Accounting:** each file in a cell directory is counted by its length rounded up to 4 KiB (once, regardless of hard links; punched holes on ephemeral cells use allocated blocks), counted as the cell page cache accepts writes.
   No periodic directory walk is done.
 - **Reserves & admission:** before accepting a write, a cell admits both the write and the reserve its own background work (commits, logs, framing copies) may still add so commits and framing never fail with `ENOSPC`.
-  For a bucket-backed cell, reserve is 3× unframed bytes plus open extents and 64 KiB per open cell — so uncommitted data weighs 7× until committed, 4× until framed, and 1× until uploaded (ephemeral cells frame in place and reserve next to nothing).
+  For a bucket-backed cell, reserve is 1× its unframed bytes plus 2× its open extents, up to 256 KiB for what its log records hold and 64 KiB per open cell — so data weighs 4× until committed, 2× until framed, and 1× until uploaded.
+  An ephemeral cell frames in place: it reserves 1× its open extents and 1/16 of its unframed bytes.
   Commits and frees proceed even when a disk is full so data can finish uploading and free space.
-- **Pressure and tenant bounds:** within `headroom` of the allowance, the disk enters pressure: uploaders close and upload open segments immediately, and each tenant's writes are bounded to its weighted share (`SetDiskWeight`, default 1).
+- **Pressure and tenant bounds:** within `headroom` of the allowance, the disk enters pressure: uploaders close and upload open segments immediately, each tenant's writes are bounded to its weighted share (`SetDiskWeight`, default 1), and commits of a tenant past its share wait for its uploads.
   Past the allowance (or past a tenant's hard `SetDiskLimit`), writes fail with `ENOSPC` (seen by the guest as a full disk) while the daemon and all cells continue running.
-  Size tenant disk limits above the upload lag bound (~1 GiB per active cell) plus its open segment and reserve.
+  Size tenant disk limits for the backlog a slow or unreachable bucket may build up, plus each active cell's open segment and reserve.
   Do **not** use filesystem directory quotas: they refuse background framing/flush writes rather than admitting guest writes up front.
 
 ## Multi-node buckets, placements, and fencing tokens
@@ -274,7 +277,7 @@ For local development or tests, use `file:///DIR` (persists across restarts and 
 A bucket-backed cell has **one writer at a time**, enforced by conditional writes on `<C>head` (its **taking record**):
 
 - Every placement of a cell on a host carries a monotonic non-zero `u64` **fencing token** from the control plane (either the daemon's configured `[daemon].token`, or a per-cell token set via `PlaceCell` / `CreateCell.token` / `ForkCell.token` / `PromoteEphemeralCell.token`).
-- When a host takes `<C>head` to write, the bucket check requires `token >= head.token` (`bucket_cell::head::check_takeable_for`):
+- When a host takes `<C>head` to write, the bucket check requires `token >= head.token` (`bucket_cell::head::check_takeable`):
   - If `token < head.token`, the take fails with `ESTALE` (`Error::Stale`).
   - If `token >= head.token`, the host advances `head.epoch` and writes its `token` into the head, fencing any earlier placement with a lower token so a partitioned host can never reclaim or delete the cell.
   - Because `>=` is allowed, the same placement can reopen its cell after a VM or daemon restart using the same token; moving a cell to another host requires a strictly greater token.
@@ -302,7 +305,7 @@ cladefsctl buckets s3://ROOT       # prints registry version and bucket entry
   Configure a bucket lifecycle rule deleting `.cladefs-staging/` objects older than 1 day to clean up objects left behind by crashed hosts.
 - `GOOGLE_BASE_URL` overrides the API endpoint (default `https://storage.googleapis.com`; supports `http://HOST:PORT` for emulators).
 
-## POSIX WAL
+## Durability and Peer WAL
 
 ### Choosing what a guest flush waits for
 
@@ -334,7 +337,10 @@ Compute nodes run purely on stateless ephemeral local NVMe over the existing mTL
 
 - **Process-scoped backup scratch:** on every startup, `cladefsd` mints a fresh random RFC 9562 UUIDv7 incarnation (`GetStatsResponse.wal_id`) and wipes `<disk>/peer-wal/` on its local NVMe.
   Backup replicas are written with `O_DIRECT` (no `fdatasync`), keeping the simplicity of RAM with the capacity of local NVMe and no persisted on-disk replica format.
-- **Failure-domain placement (`[peers].zone`):** configure each host's availability zone or rack under `[peers]` so writers automatically prefer a backup peer in a different zone:
+  A host needs `[peers].address` to create, take or fork a cell at this level (`ENOTSUP` otherwise).
+  An ephemeral cell can't use it (`EINVAL`).
+- **Failure-domain placement (`[peers].zone`):** configure each host's availability zone or rack under `[peers]`, and give every peer's `zone` in `SetScopedPeers`, so that writers prefer a backup peer in a different zone.
+  `cladefsctl set-peers` and `[peers].peers` give no zone, so writers can't prefer among the peers they name:
 
 ```toml
 [[disks]]
@@ -378,7 +384,9 @@ When another host takes an affected cell, the daemon warns, clears `wal_peer` in
 ## Encryption, KMS backends, and shredding
 
 Every cell is always encrypted at rest (in the bucket, cell directories, and part cache) under a cell DEK wrapped by its cell KEK, wrapped by its tenant KEK.
-`cladefsd` refuses to start unless `[kms].url` or a bucket KMS master key (`[kms].master_key_file`, `CLADEFS_MASTER_KEY`, or `CLADEFS_MASTER_KEY_FILE`) is configured, and refuses to start if the configuration contradicts the home bucket's pinned `kms` / `master_key_id` recorded at `format-bucket` time.
+`cladefsd` takes its KMS from `[kms].url`, or from a bucket KMS master key (`[kms].master_key_file`, `CLADEFS_MASTER_KEY`, or `CLADEFS_MASTER_KEY_FILE`).
+With neither, it uses the external KMS the bucket's registry pins, if the [trust allowlists](#kms-trust-allowlists) let it, and otherwise refuses to start.
+It also refuses to start if the configuration contradicts the bucket's pinned `kms` / `master_key_id` recorded at `format-bucket` time.
 A tenant with no KEK in the KMS gets no cell (`EACCES`).
 
 ### KMS backends
@@ -391,7 +399,7 @@ A tenant with no KEK in the KMS gets no cell (`EACCES`).
 - **OpenBao Transit:** `[kms].url = "openbao://HOST[:PORT]/MOUNT?key=cladefs-tenant-{tenant}"` (`openbaos://` for TLS; `&ca=FILE`, `&namespace=NS`, `&keys=FILE`).
   `{tenant}` expands to the tenant ID in Crockford base 32.
   Token comes from `CLADEFS_KMS_OPENBAO_TOKEN`, `CLADEFS_KMS_OPENBAO_TOKEN_FILE`, or `[kms].openbao_token_file` (re-read automatically on auth refusal when OpenBao Agent renews it).
-  Grant `update` on `MOUNT/encrypt/*` and `MOUNT/decrypt/*` and `read` on `MOUNT/keys/*` — never `create`.
+  Grant `update` on `MOUNT/encrypt/*` and `MOUNT/decrypt/*`, `read` on `MOUNT/keys/*` and on `auth/token/lookup-self` — never `create`.
 - **AWS KMS:** `[kms].url = "aws-kms://REGION?key=alias/cladefs-tenant-{tenant}"` (`&keys=FILE` with `TENANT KEY_ARN` lines for BYOK; `&endpoint=URL` for VPC endpoints or `local-kms`).
   Uses the standard AWS credential chain; requires `kms:Encrypt` and `kms:Decrypt` only.
   Every call carries encryption context `cladefs-tenant=<tenant base32>` for key-policy binding.
@@ -413,12 +421,13 @@ Because KMS URLs read from the bucket registry are treated as untrusted (`Origin
 - **Live reload (`cladefsctl kms reload` / `ReloadKms`):** reloads `&keys=FILE` overrides and `[kms].master_key_file` / `CLADEFS_MASTER_KEY_FILE` atomically with no restart.
   Fails cleanly on syntax errors (`EINVAL`) or if renaming an active tenant's key or dropping a master key still referenced by a KEK object or registry (`EBUSY`).
   Changing `[kms].url` or `CLADEFS_MASTER_KEY` requires a restart.
-- **Shredding a cell (`cladefsctl shred-cell TENANT/CELL` / `ShredCell`):** removes all wrapped KEK generations from `<C>head` and marks it shredded, then tells hosts to forget the cell's keys.
-  Run against every host's daemon (or once with `--bucket URL` plus `ForgetTenantKeys` / cell forgetting on hosts).
+- **Shredding a cell (`cladefsctl shred-cell TENANT/CELL` / `ShredCell`):** removes all wrapped KEK generations from `<C>head`, marks it shredded and publishes the event other daemons forget the cell's keys on.
+  Run it once, against one host's daemon or with `--bucket URL`: the others read the bucket's events every 20 s (`[daemon].events_poll_ms`).
 - **Shredding a tenant:**
   - *External KMS:* destroy/schedule-delete the tenant's KEK in the KMS, then run `cladefsctl forget-tenant-keys TENANT` (`ForgetTenantKeys`) on every host.
-  - *Bucket KMS:* run `cladefsctl shred-tenant TENANT` (`ShredTenant`) against every host's daemon.
-    This replaces `tenants/<tenant>/kek` with a tombstone across all bucket-KMS buckets (within 30 s per bucket; retry if a bucket was unreachable) and forgets keys locally (other hosts stop unwrapping within a minute).
+  - *Bucket KMS:* run `cladefsctl shred-tenant TENANT` (`ShredTenant`) once, against one host's daemon.
+    This replaces `tenants/<tenant>/kek` with a tombstone (retry if the bucket was unreachable for 30 s), forgets the tenant's keys there, and publishes the event the other daemons forget them on.
+    It is refused under an external KMS (`ENOTSUP`) and for tenant 0 (`EINVAL`).
 - **Effect on open cells:** forgetting or shredding halts open cells (`EACCES`) and drops their keys and cached pages (halted cells release their in-memory keys once their VM process closes).
 - **Bucket versioning note:** shredding a cell (`<C>head`) or bucket-KMS tenant (`tenants/<tenant>/kek`) is only final once non-current object versions are gone.
   On versioned S3 buckets configure `NoncurrentVersionExpiration`; on GCS either disable versioning or expire non-current versions (`isLive: false` / `daysSinceNoncurrentTime`).
@@ -435,7 +444,7 @@ Hosts sharing a bucket can serve cached parts to one another (`GetPart`) and liv
 - **Peer sites (`[peers].site`):** optional locality label (1–64 ASCII chars `[A-Za-z0-9._-]`, e.g. `"vultr-cdg"`, `"home-lan"`; empty = default unscoped site).
   Direct TCP peering is strictly intra-site; hosts in different sites sharing a bucket exchange data through the bucket alone.
   Update peer lists dynamically with `SetScopedPeers`, which names each peer's `site` and keeps those of the daemon's own, or with `cladefsctl set-peers`, whose addresses are all of the site of the daemon it asks.
-- **`[peers].migration_idle_secs`:** seconds before an idle incoming ephemeral migration is timed out and cleaned up (default 300 in the example config).
+- **`[peers].migration_idle_secs`:** seconds before an idle incoming ephemeral migration is timed out and cleaned up (default 300).
 
 ---
 
@@ -464,9 +473,8 @@ It can use a bucket-backed memory cell with `ServeMemory` in either case.
 | Stop and save memory | Pause the VM, [take a persistent snapshot](#snapshotting-and-restoring-across-hosts) and keep the Firecracker state file. Wait for `SyncCell` on both disk and memory before relying on the bucket for restore. |
 | Live migration (required behavior) | Resume the same running VM on a peer. Transfer live RAM directly between hosts. Migration alone must never cause a RAM upload, even after resume. Disk uploads can continue in the background. |
 
-**Current limitation.**
-[Bucket-backed migration](#live-migration-of-bucket-backed-cells) can upload a memory version and waits for outstanding disk uploads.
-It does not yet meet the LangSmith live migration contract.
+[Moving a VM through the bucket](#moving-through-the-bucket) does not meet the live migration row: it can upload a memory version and waits for outstanding disk uploads.
+Use the [direct transfer](#retiring-a-source-host) for it, whose pause has no established bound.
 
 The `cladefsd` memory governor budgets the shared pages that back guest mappings.
 Private pages count against the VM process.
@@ -563,15 +571,13 @@ Send `PUT /pmem/disk` with this body.
 #### Attach an uploaded disk version read-only
 
 Use `"path_on_host": "<TENANT>/<CELL>@<VERSION>"` on the extent device.
-Keep the usual base32 tenant and cell IDs and append the decimal ID returned by `MakeVersion`.
-Call `SyncCell` on the writer before attaching from another host.
+Keep the usual base32 tenant and cell IDs and append the decimal ID returned by `MakeVersion`, which returns once the version is uploaded, so any host can attach it.
 Keep `disk` true and supply the matching pmem device as above.
 The version determines the disk size.
 Firecracker marks the pmem slots read-only and the guest registers a read-only disk.
 Mount a clean filesystem read-only.
 
 On a `ServeVmCells` socket, set `version_cell` to the source cell ID, leave `cell` zero and send `read_only: true` with the same nonzero `version`.
-Older daemons reject the zero live cell ID.
 This grant allows only that version.
 Omitting `version` grants the live cell, whose bytes can change.
 VMs on the host share the version reader.
@@ -580,8 +586,8 @@ No fork or cleanup RPC is needed.
 VM snapshot and migration are unavailable while a version disk is attached.
 
 > **Firecracker snapshot format versions:** snapshots containing a backend-served pmem device (`size_mib`) or any extent device are written in Firecracker snapshot format `13.0.0`, and restoring one with a backend-served pmem device requires `mem_backend.backend_type` of `"Mappings"` or `"Uffd"`.
-> Snapshots with only file-backed pmem devices (and no extent devices) are written in format `12.0.0`.
-> Firecracker loads both `12.x` and `13.0.0`.
+> Snapshots with only file-backed pmem devices (and no extent devices) are written in format `12.0.0`, and those with virtio-fs devices in `13.1.0`.
+> Firecracker loads `12.x`, `13.0.x` and `13.1.x`.
 
 ## Snapshotting and restoring across hosts
 
@@ -614,7 +620,7 @@ There are two ways to capture the memory cell version:
 
 ### 2. Before restoring on another host
 
-Versions are created locally and uploaded in the background.
+The versions a snapshot or an `ImportMemory` makes are created locally and uploaded in the background (only `MakeVersion` waits for the upload).
 Before restoring on any other host, call `SyncCell` on each snapshotted cell (both disk and memory):
 
 ```text
@@ -657,19 +663,19 @@ Every guest agent talking over vsock must:
 
 ## Forking a base on any number of hosts at once
 
-Forking a live cell (rather than a version) is a commit on that cell, so only its single writer can do it.
-To fork a base image concurrently on many hosts, make a version once and fork the version:
+A fork is always of a version: `ForkCell` without one is refused (`EINVAL`).
+To fork a base image concurrently on many hosts, make a version once and fork it on each.
+`MakeVersion` returns once the version is uploaded:
 
 ```text
 # On the base's host, once nothing has it open:
 version = MakeVersion(tenant, cell).version
-SyncCell(tenant, cell)
 
 # Then, concurrently on any number of hosts:
 ForkCell(tenant=tenant, cell=cell, version=version)
 ```
 
-Or from a shell: `cladefsctl version TENANT/CELL` + `cladefsctl sync TENANT/CELL`, then `cladefsctl fork-version TENANT/CELL VERSION`.
+Or from a shell: `cladefsctl version TENANT/CELL`, then `cladefsctl fork TENANT/CELL VERSION`.
 `WarmVersion` can pre-warm a version's read prediction on a host ahead of forks.
 
 ## Ephemeral cells: suspend/resume, peer migration, and promotion
@@ -699,15 +705,18 @@ Ephemeral disk cells forked from a parent version can migrate directly between s
 - `AbortEphemeralMigration` → cancels an in-progress migration so the cell remains on the source.
 
 Peer live migration serves **ephemeral cells only** and refuses bucket-backed cells with `FAILED_PRECONDITION` (`ENOTSUP`).
-If a host holding ephemeral cells is lost permanently, call `DecommissionHost(incarnation)` (discoverable via `ListEphemeralHosts`, which counts the cells each owns) to write its tombstone in all buckets so the collector abandons its ephemeral cells.
+If a host holding ephemeral cells is lost permanently, call `DecommissionHost(incarnation)` (discoverable via `ListEphemeralHosts`, which counts the cells each owns) to write its tombstone in the bucket so the collector abandons its ephemeral cells.
 An incarnation no cell names is refused with `ENOENT`, as it is most likely mistyped; `--none-ok` (`none_ok`) tombstones it anyway, for a host that may have made none.
+The daemon's own incarnation is refused with `EINVAL`.
 
 ### Promoting an ephemeral cell to bucket-backed
 
-An ephemeral disk cell (or memory cell) can be promoted into its home bucket while preserving its cell ID and encryption keys:
+An ephemeral disk or memory cell can be promoted into the bucket while preserving its cell ID and encryption keys.
+A memory cell that `ServeMemory` serves is promoted in place, its VM running on.
+A disk cell must be released first (`EBUSY` otherwise):
 
 - `PrepareEphemeralPromotion(tenant, cell, [token])` — optionally pre-copies sealed live extents into the bucket while the VM continues running.
-- `PromoteEphemeralCell(tenant, cell, [token])` — at a paused/quiesced cutover (with the extent device `Released`), uploads the delta, atomically swaps the bucket head and initial checkpoint, converts the local cell directory to bucket-backed, and clears `promoting`.
+- `PromoteEphemeralCell(tenant, cell, [token])` — at a paused/quiesced cutover (a disk's extent device `Released`), uploads the delta, atomically swaps the bucket head and initial checkpoint, converts the local cell directory to bucket-backed, and clears `promoting`.
 - `AbortEphemeralPromotion(tenant, cell)` — cancels a prepared promotion cleanly.
 
 ## Live migration of bucket-backed cells
@@ -729,21 +738,19 @@ For a host drain with direct transfer, see [Retiring a source host](#retiring-a-
 3. **Upload remaining commits on the source:**
    - Call `SyncCell(tenant, cell)` on the source daemon for each released disk cell (and the memory cell if migrated via a memory version).
 4. **Take the cell at a higher fencing token and load on the target:**
-   - On the target daemon, call `CreateCell(tenant, cell, capacity, token=<new_fencing_token>)` (or `CreateCell` followed by `PlaceCell(tenant, cell, token=<new_fencing_token>)`), where `<new_fencing_token>` is strictly greater than the source's placement token.
+   - On the target daemon, call `CreateCell(tenant, cell, capacity, kind, token=<new_fencing_token>)`, where `<new_fencing_token>` is strictly greater than the source's placement token.
+     If the target already has a local copy of the cell (`EEXIST`), call `PlaceCell(tenant, cell, token=<new_fencing_token>)` instead.
    - Fork and `ServeMemory` the memory cell (with `diff_files` if using diff overlays).
    - Call `PUT /snapshot/load` with `cladefs_overrides` referencing `"TENANT/CELL"` (opening with `version == 0`, taking `<C>head` at the new fencing token and fencing the source), `vsock_override`, and `mem_backend`.
 5. **Clean up (or abort before step 4):**
    - Call `DropCell(tenant, cell)` on the source daemon to remove its local cell directory (leaving the bucket cell intact) and stop the paused source VM process.
    - To **abort** before step 4, reopen the released cell on the paused source VM with `PATCH /cladefs/{id}` `{"state": "Open"}` and resume (`PATCH /vm` `{"state": "Resumed"}`).
 
-Storage version 10 adds the taking record for a pending group hand-over.
-Upgrade all readers and writers before advancing a bucket to 10.
-Each member's home bucket must be at 10 before preparation.
-The reservation preserves the current holder and WAL while blocking ordinary takes, including a forced WAL takeover.
-The first member's record carries the group decision until all other placements have been published.
+The direct path below moves a VM's cells as one group.
+Each member's taking record in the bucket holds a reservation, which preserves the current holder and WAL while blocking ordinary takes, including a forced WAL takeover.
+The first member's record carries the group's decision, acceptance or abort, until all other placements have been published.
 While the decision is pending, keep the source paused.
 A timeout leaves the outcome unknown.
-The direct path below uses the same bucket record to choose between acceptance and abort.
 
 ### Transferring live RAM directly between Linux hosts
 
@@ -813,8 +820,6 @@ For **each VM**, use the following sequence.
    No two plans may claim the same cell.
    Use a fresh secret of 32 random bytes, one tenant, and 1–64 disk and SQLite cells in increasing ID order.
    Include each current placement token and a strictly higher target token.
-   For WAL cells supply the destination disk's WAL UUID from `ListDisks` as 16 bytes.
-   Leave it empty for Ordered.
    Keep secrets, tickets, and receipts out of logs.
    Give the plan to exactly one destination.
 2. **While the VM is running**, call `AllowCellPreCopy` on the source with that plan.
@@ -848,8 +853,8 @@ For **each VM**, use the following sequence.
 5. Send that plan, the digests and the source peer address to `ReceiveCellHandover` on the destination.
    The receiver asks for chunks it lacks or whose contents changed, including writes captured at the pause.
    It removes files that disappeared during upload, verifies the entire reconstructed directory against each closed source digest and syncs it to disk.
-   It publishes acceptance once for the group, installs all directories, then settles the placements and WAL identities.
-   The source WAL remains authoritative until acceptance.
+   It publishes acceptance once for the group, installs all directories, then settles the placements.
+   The source stays authoritative until acceptance.
    The destination holds a durable copy by then.
    No `SyncCell` or `CreateCell` is needed for those disks.
    Existing bucket data stays in the bucket.
@@ -881,7 +886,7 @@ A fresh daemon cannot certify a previous drain, even if it has no live VMs.
 This revokes the grant and discards staging without changing the bucket head.
 Live grants and temporary files expire after `[peers].migration_idle_secs` of inactivity (five minutes by default) or a daemon restart.
 Repeat pre-copy with a fresh grant before pausing if staging was lost.
-Use the same secret, cell list, tokens and target WALs when filling in the writer barriers.
+Use the same secret, cell list and tokens when filling in the writer barriers.
 
 If a receive times out or the destination restarts, retry the same receive with the original plan and digests before opening any cells.
 After acceptance the destination can finish installation from its own disk.
@@ -905,9 +910,7 @@ Use the existing ephemeral hand-over for supported forks.
 
 ## Host and remote storage interfaces
 
-These interfaces serve different kinds of data.
-The former Fxfs file-tree mount and its Mount service are retired.
-The Linux FUSE disk files below remain available.
+These interfaces give programs outside a VM access to a cell.
 
 ### 1. Disk cells as files (FUSE, `[fuse]`)
 
@@ -940,7 +943,7 @@ Mounts, 9P and NFS exports share one [version reader](design/version-readers.md)
 Dropping the name prevents new opens; existing readers can still fetch untouched blocks while their pin lease remains live, and halt with `ESTALE` if the bucket is unreachable past the 9-minute local lease deadline.
 Closing the last reader deletes the pin, and `cladefs-gc` automatically reaps orphaned pins after 10 minutes on crash (no reader journal or `DecommissionHost` is required).
 
-### 4. SQLite loadable extension (`libsqlite_cladefs_ext.so`)
+### 3. SQLite loadable extension (`libsqlite_cladefs_ext.so`)
 
 Build with `bazel build //crates/sqlite_cladefs_ext`.
 Any host program can load it into SQLite (Linux, SQLite >= 3.21; requires `/dev/userfaultfd` access and same build as `cladefsd`, as the intra-build wire requires an exact version match and mismatches fail with `EPROTONOSUPPORT`):
@@ -954,17 +957,17 @@ Any host program can load it into SQLite (Linux, SQLite >= 3.21; requires `/dev/
   `SQLITE_CLADEFS_WAL` waits for commits to reach Peer WAL (`[peers].address`).
   `SQLITE_CLADEFS_DROP_WAL` takes over from what the bucket holds when another host's WAL is lost.
   Move a cell by syncing on the old host (closing alone uploads nothing), then taking at a later token on the new host; drop a stale local copy only if taking/holding refuses `ESTALE`.
-- **Placement-free read-only opens:** call `sqlite_cladefs_grant_readonly(socket, cell, name, len)` and open `file:NAME?vfs=cladefs&mode=ro`.
+- **Placement-free read-only opens:** call `sqlite_cladefs_grant_readonly(socket, "TENANT/CELL@VERSION", name, len)`, with the decimal ID of a version as `MakeVersion` returns it (`cladefsctl` prints it in hexadecimal), and open `file:NAME?vfs=cladefs&mode=ro`.
   Requires no `CreateCell`, no `PlaceCell`, no fencing token, no local cell directory, and no write to `<C>head`; any number of hosts can read concurrently while a writer keeps writing.
   Any write statement fails with `SQLITE_READONLY`.
-  Each open snapshots the latest **uploaded** bucket state (reopen after closing the last connection to see newer commits; call `SyncCell` on the writer if you need to observe a specific commit).
+  The database is that version for good: to see newer commits, make a version and grant that.
   While open, `cladefsd` maintains an expiring GC pin (`<C>refs/<at>/reader-pins/<run>`, 10-minute bucket-clock TTL, refreshed every ~3m20s, deleted on close).
   If refresh cannot be confirmed within the 9-minute safety deadline or the pin is reaped, the daemon halts that open (`ESTALE`); close and reopen.
+- **A daemon in the program's own process (Linux):** `sqlite_cladefs_boot` starts one, and `sqlite_cladefs_grant_embedded`, `_durable`, `_hold` and `_release` open its cells and wait for their commits.
+  The header is their manual.
 
 ## Limits and sizing
 
-- **Forks of a live cell:** forking a cell without a `version` commits on that cell, so only its writer host can do it.
-  To fork concurrently across hosts, make a version first.
 - **Linux VM memory and cgroups.**
   The VM process's cgroup accounts for private DAX pages until reclaimed, including clean private pages retained across flushes.
   Size each VM's cgroup for guest RAM + private pages together, leave `memory.swap.max` non-zero (e.g. `max`) so `cladefsd`'s memory governor can proactively swap cold anonymous RAM into zram under pressure.
@@ -1032,6 +1035,7 @@ Only one CPU profile runs at a time (`409 Conflict` while one is active); hangin
 
 - Per-cell families (`cladefsd_vm_*`, `cladefsd_vm_build_info`, `cladefsd_upload_*`, `cladefsd_cell_disk_*`) label cells uniformly as `cell="TENANT/CELL"` in Crockford base 32 so they join cleanly.
   Because forks come and go, aggregate them with `sum without (cell)` or recording rules rather than retaining high-cardinality series.
+  `cladefsd_vm_reclaim_*` and `cladefsd_vm_processes_wedged` are the host's, with no `cell`.
   No family is per connection, and unknown gRPC methods collapse to `method="unknown"`.
 - `cladefsd_process_*` gauges are sampled on every scrape from boot; object-storage and part-cache families report 0 until a cell opens them.
 
@@ -1075,7 +1079,7 @@ curl -X POST http://ZPAGES/z/log    # reset to startup filter
 |---|---|---|
 | `CladefsdDown` | critical | Scrape fails for 1m: the host's VMs have exited 158. |
 | `CladefsdRestarted` | warning | `cladefsd_process_cpu_seconds_total` reset in 15m: daemon restarted and VMs exited 158. |
-| `CladefsdCommitsStalled` | critical | `cladefsd_upload_stalls_total` increased in 5m: guest syncs are stalling at the upload lag bound. |
+| `CladefsdCommitsStalled` | critical | `cladefsd_upload_stalls_total` increased in 5m: commits wait for uploads, the disk under pressure and the tenant past its share of it. |
 | `CladefsdUploadsBehind` | warning | `cladefsd_upload_oldest_pending_seconds > 60` for 5m. |
 | `CladefsdBucketFailing` | warning | `cladefsd_object_storage_failures_total` rising for 10m. |
 | `CladefsdMemoryExhausted` | critical | `cladefsd_memory_exhausted_arenas > 0` for 5m: reads failing with `ENOMEM`. |
@@ -1091,29 +1095,31 @@ curl -X POST http://ZPAGES/z/log    # reset to startup filter
 
 ## `cladefsctl`: the control API from a shell
 
-`cladefsctl` connects to `cladefsd` via `--socket PATH`, `--config PATH` (or `CLADEFS_CONFIG`), or `CLADEFSD_GRPC`.
-Prefix any daemon command with `--timeout SECONDS` (or `[ctl].timeout_secs` / `CLADEFSCTL_TIMEOUT`) to bound connection + RPC latency (fails with `ETIMEDOUT`; the daemon still finishes the operation in the background).
-No default timeout is applied because `sync`, `import`, and `fork` can take minutes.
+`cladefsctl` finds `cladefsd`'s control socket with `--socket PATH`, or in the config given by `--config PATH` or `CLADEFS_CONFIG` (`[ctl].control_socket`, else `[daemon].control_socket`).
+Prefix any daemon command with `--timeout SECONDS` (or set `[ctl].timeout_secs`) to bound connection + RPC latency (fails with `ETIMEDOUT`; the daemon still finishes the operation in the background).
+There is no timeout unless one is set, because `sync`, `import`, and `fork` can take minutes: a `timeout_secs` in the config bounds those too, so pass them a longer `--timeout`.
 
 Every tenant and cell ID is in Crockford base 32 (`TENANT/CELL`).
-Commands that accept `--json` emit a single JSON object; otherwise `name value` lines.
+Version IDs are in hexadecimal, as `version` and `versions` print them.
+`CAP` and `BYTES` are plain byte counts; only `set-disk` takes units (`500GiB`, and `10%` for `--headroom`).
+Commands that accept `--json` emit JSON; otherwise `name value` lines.
 
 | Category | Commands |
 |---|---|
 | Cell lifecycle | `create [--tenant T] [--kind disk\|sqlite\|memory] [--fsync ordered\|wal] CAP`, `take [--kind ...] [--fsync ordered\|wal] [--force-drop-wal] CAP T/C [TOKEN]`, `place T/C TOKEN`, `sync T/C`, `resize T/C CAP`, `delete T/C`, `drop T/C`, `public T/C`, `stat [--json] T/C` |
-| Images & versions | `import [--fs xfs\|ext4\|raw] [--version] [--ephemeral] [--tenant T] CAP IMAGE [REF]`, `import-memory [--version] [--tenant T] FILE`, `fork [--ephemeral] [--tenant T] T/C VER` (alias `fork-version`), `version T/C`, `versions T/C`, `drop-versions T/C VER...`, `share T/C VER`, `unshare T/C VER` |
+| Images & versions | `import [--fs xfs\|ext4\|raw] [--version] [--ephemeral] [--tenant T] CAP IMAGE [REF]`, `import-memory [--version] [--tenant T] FILE`, `fork [--ephemeral] [--tenant T] T/C VER`, `version T/C`, `versions T/C`, `drop-versions T/C VER...`, `share T/C VER`, `unshare T/C VER` |
 | Host & tenant inspection/limits | `stats [--json] [--wait S] [--leave-out histograms\|guests\|vms]...`, `cells [--json]`, `counters [--json]`, `disks [--json]`, `set-disk ID [--cap ...] [--cache-cap ...] [--headroom ...] [--dirty-budget ...] [--placement read_write\|drain\|read_only]`, `memory-limit [--tenant T] BYTES\|none`, `memory-weight T WEIGHT`, `in-flight [--tenant T] BYTES\|default`, `shrink-memory [--tenant T] TARGET`, `disk-limit [--tenant T] BYTES\|none`, `disk-weight T WEIGHT`, `tenant-disk [--tenant T] [--json]` |
 | Tenants, peers & KMS | `grant T [UID [GID]]`, `revoke T`, `set-peers [--bucket URL] [ADDR...]`, `kms reload`, `shred-cell [--bucket URL] T/C`, `forget-tenant-keys T`, `shred-tenant [--bucket URL] T` |
 | Ephemeral cells | `migrate-ephemeral T/C PEER`, `hand-over-ephemeral T/C`, `wait-ephemeral-hand-over [--migration ID] T/C`, `abort-ephemeral-migration T/C`, `prepare-promote-ephemeral [--token N] T/C`, `promote-ephemeral [--token N] T/C`, `abort-promote-ephemeral T/C`, `ephemeral-hosts`, `decommission-host [--none-ok] INCARNATION` |
-| Mounts & exports | `serve-9p [--ro] [--listen ADDR] T/C [VER]`, `stop-9p [--force] T/C [VER]`, `list-9p [--json]`, `mount-9p ...`, `serve-nfs [--ro] [--listen ADDR] T/C [VER]`, `stop-nfs [--force] T/C [VER]`, `list-nfs [--json]`, `mount-nfs ...` |
-| Bucket admin (no daemon required) | `format-bucket URL [DETAILS]`, `buckets URL`, `formats URL`, `ratchet URL [--storage N]` |
+| Mounts & exports | `serve-9p [--ro] [--listen ADDR] T/C [VER]`, `stop-9p [--force] T/C [VER]`, `list-9p [--json]`, `mount-9p [--ro] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT`, `serve-nfs [--ro] [--listen ADDR] T/C [VER]`, `stop-nfs [--force] T/C [VER]`, `list-nfs [--json]`, `mount-nfs [--ro] [--vers 4\|4.0\|4.1\|4.2] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT` |
+| Bucket admin (no daemon required) | `format-bucket URL [--region R] [--endpoint URL] [--kms URL] [--master-key-id ID]`, `buckets URL`, `formats URL`, `ratchet URL [--storage N]`, `declare-wal-lost URL UUID [REASON]` |
 
 ## Explaining collection
 
 Live cell writers delete their own dead data objects (segments, own extents, checkpoints, and superseded per-epoch states) inline during checkpoint rounds and clear predecessor leftovers after a take by default (`[bucket].inline_cleanup = true`; set `inline_cleanup = false` under `[bucket]` to defer all deletion to the collector).
-`cladefs-gc` sweeps continue on their 6-hour cadence as a backstop for deleted cells, unmounted bases, expired reader pins, retired references, and any dead candidates exceeding a writer's in-memory tracking cap.
+`cladefs-gc` sweeps (every `[gc].every_secs`; the Cloudflare Worker in `workers/cladefs-gc`, every 6 hours) continue as a backstop for deleted cells, unmounted bases, expired reader pins, retired references, and any dead candidates exceeding a writer's in-memory tracking cap.
 
-Run against the cell's home bucket with bucket operator read credentials.
+Run against the bucket with bucket operator read credentials.
 Cell IDs use Crockford base 32.
 Copy the hexadecimal ID of an uploaded version from `cladefsctl versions`.
 
@@ -1124,33 +1130,32 @@ cladefs-gc URL --explain 1/2f --drop-version a
 
 Both commands are read-only.
 The second models removing just the name `a`.
-Neither command contacts the writer, takes a collector lease, writes a probe, starts a mirror, or sweeps.
+Neither command contacts the writer, takes a collector lease, writes a probe, or sweeps.
 Each prints one JSON object.
 To find what keeps a segment, look up its key under `objects`.
 
 - `data` names the states with live extents there.
   `recovery` shows which states need the object for recovery.
-  `evidence_for` identifies a boot recording’s head or named origin.
+  `evidence_for` identifies a boot recording's head or named origin.
   A writer may still publish an object marked `in_flight`.
 - Match a source such as `{"origin":7}` to `states` for all version names at that segment and to `references` with the selected cell as `parent` and `at` equal to 7.
   Follow `child` to its references for nested forks.
   Even a deleted child can retain its parent through a grandchild.
   A standing reference keeps the whole origin regardless of what its child has since freed.
 - A decommissioned host's reference or a reference marked retired still keeps the origin during the pass that retires it.
-  A mirror hold keeps the original until the copy's collector releases it.
   Another tenant's child is shown as `other tenant` and its descendants are omitted.
   Another tenant's recording has a null key.
 - `capacity_bytes` is the configured limit when recorded.
   `logical_bytes` sums live extent lengths, including `inherited_logical_bytes`, without charging sparse holes.
   The physical totals cover this cell's own objects once each.
-  Inherited objects belong to their ancestors' passes and mirror copies to their own buckets.
+  Inherited objects belong to their ancestors' passes.
 
 In `drop`, `reclaimable_bytes` sums the stored sizes of objects newly marked `reclaimable`, including checkpoints and read evidence.
 `already_collectible` objects would go anyway.
 Publishing a drop can supersede a writer state (`replaced_state`), whose replacement also costs space.
 Neither contributes to the savings.
 `shared_physical_bytes` counts objects that still contain live extents.
-`recovery_only_physical_bytes` counts the version’s data objects kept solely for replay.
+`recovery_only_physical_bytes` counts the version's data objects kept solely for replay.
 Another name for the same origin can keep all the data (`origin_kept` is true).
 
 A segment with even one surviving extent stays whole.
@@ -1160,7 +1165,7 @@ Only a writer relocating the surviving extents can make that space collectible w
 These logical counts cannot predict compressed sizes or be added to physical savings.
 
 The estimate assumes one unrestricted pass at the observed roots.
-There is no atomic snapshot across listings or buckets.
+There is no atomic snapshot across listings.
 Concurrent uploads, expiry, subsequent retirements and local changes can alter the result.
 The command fails without an estimate on a detected change to the cell's listing, an unsettled take, a missing version, a required read failure, more than 4096 cells in the visible fork traversal, or a read phase exceeding two minutes.
 Retry at a quiet cut.
@@ -1195,9 +1200,8 @@ cladefsctl ratchet s3://ROOT             # raise it to this build's current (or 
 - **Who raises it** is `[bucket] ratchet` in `cladefs.toml`:
   - `"manual"` (the default): only `cladefsctl ratchet` does.
     A new build goes on writing the version the bucket is at, so old and new hosts run side by side, and a host can go back to the build before, until the operator ratchets.
-  - `"latest"`: each `cladefsd` raises its **home** bucket to its build's current as it boots, and says so in its log.
+  - `"latest"`: each `cladefsd` raises its bucket to its build's current as it boots, and says so in its log.
     Hosts of an older build then can't read what is written, so upgrade all of a bucket's hosts at once.
-- **Other buckets** (a bucket copied to or read from by its URL) are never raised by a boot: run `cladefsctl ratchet URL` for each.
 - **It only rises.**
   Running hosts follow a ratchet within seconds, with no restart.
 - **Refused:** writing to a bucket below what the build writes, by `cladefsd`, `cladefs-gc` or `cladefsctl` alike, until it is ratcheted; and any use of one past the build's current.
@@ -1244,12 +1248,12 @@ Host by host if every host has `[bucket] ratchet = "manual"`, the default; under
    Confirm `/metrics` reports `cladefsd_connections 0`.
 3. **Stop `cladefsd` with `SIGTERM`:** the daemon executes its clean drain (`crates/cladefsd/src/drain.rs`) within `[daemon].drain_secs` (default 60 s):
    - health service reports `NOT_SERVING` (bounded to 1 s);
-   - VM sockets, control API (`UNAVAILABLE`), remote exports (`Serve9p`/`ServeNfs`), and FUSE disk files stop accepting new work and flush/close;
-   - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control calls finish, and open fork versions close;
-   - if this host holds any Peer WAL backup replicas for remote writers, it signals `DrainRequested` on every active `PeerWalStream` (so writers perform zero-pause `B1 -> B2` handoff), self-drains any orphaned replicas from crashed writers to object storage, and waits for its Peer WAL store to empty before stopping its peer gRPC service;
+   - if this host holds any Peer WAL backup replicas for remote writers, it signals `DrainRequested` on every active `PeerWalStream` (so writers perform zero-pause `B1 -> B2` handoff), self-drains any orphaned replicas from crashed writers to object storage, and waits for its Peer WAL store to empty, its peer gRPC service still up;
+   - VM sockets and the control API (`UNAVAILABLE`) stop accepting new work, then remote exports (`Serve9p`/`ServeNfs`) and FUSE disk files flush and close;
+   - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control and peer calls finish, and promotions stop;
    - every locally open cell's uploader finishes uploading local commits to object storage, checkpoints if due, clears `Record::wal_peer = None`, drops its backup peer replica, and stops;
-   - Clean completion logs `"drained in ...: every store closed"` and exits `0`: every commit is in the bucket.
-     Timeout logs what remained and exits `1`; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since.
+   - clean completion logs `drained in ...: every cell closed` and exits `0`: every commit is in the bucket.
+     Timeout logs what remained and exits `1`; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since, and an export or FUSE disk file that didn't close.
      **On exit `1`, keep the host's disk:** it may hold the only copy of those commits, which the next daemon to open their cells there uploads.
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`, `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit using your deployment system.
    Boot new VMs with a matching guest driver.

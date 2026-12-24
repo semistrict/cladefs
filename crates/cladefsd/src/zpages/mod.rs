@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: the daemon's z-pages, under `/z/` on the address `CLADEFSD_METRICS` names
+//! cladefs: the daemon's z-pages, under `/z/` on the address `[telemetry].metrics` names
 //! (`super::http`), as Census's were at Google: pages of what a running daemon does, for whoever
 //! looks into it (TASK-672). `/z/` lists them:
 //!
@@ -13,7 +13,7 @@
 //!   environment said (board 8571): a target raised to debug on a daemon serving its VMs, which a
 //!   restart would crash (hotbed question 503).
 //!
-//! cladefs: `CLADEFSD_ZPAGES` serves them apart from the metrics, or nowhere (`super::http`,
+//! cladefs: `[telemetry].zpages` serves them apart from the metrics, or nowhere (`super::http`,
 //! board 8559).
 
 pub mod pprof;

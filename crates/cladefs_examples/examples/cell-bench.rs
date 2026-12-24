@@ -7,7 +7,7 @@
 //! issues were measured by, before and after their changes. Say:
 //!
 //! ```sh
-//! cargo run --release -p cladefs_examples --example cell-bench -- CASE [N]
+//! bazel run --config=release //crates/cladefs_examples:cell-bench -- CASE [N]
 //! ```
 //!
 //! cladefs's, not local_cell's, whose examples have the cell's audit, from its dev-dependency on

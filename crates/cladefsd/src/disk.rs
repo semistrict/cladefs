@@ -11,7 +11,7 @@
 //! has, and its directories, counted as its cell writes them. One rule for what is shared: a
 //! cell is the tenant's whose directory holds it, and one in no tenant's directory is no
 //! tenant's. A fork's directory holds what the fork wrote; what it shares of its base is in the
-//! bucket, and read through the host's part cache (`CLADEFSD_PART_CACHE`), which is no tenant's:
+//! bucket, and read through the host's part cache (`[disk].part_cache`), which is no tenant's:
 //! copies of the bucket's objects that any tenant's cells read, which the disk governor bounds. A
 //! tenant's reads can't fill the disk through it, and no tenant's limit depends on what another
 //! read. The default tenant, of the daemon's own socket, has no directory, and is not counted.
@@ -325,9 +325,9 @@ pub fn tenants() -> Vec<TenantDisk> {
 /// filesystem, and the most the daemon keeps on all of them together, if fixed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiskConfig {
-    /// `CLADEFSD_DISK_HEADROOM`'s, if set ([`super::governor::disk_headroom`]).
+    /// `[disk].headroom`, if set ([`super::governor::disk_headroom`]).
     pub headroom: Option<DiskHeadroom>,
-    /// `CLADEFSD_DISK_BYTES`, if set: cells and part cache together, on every disk.
+    /// `[disk].cap`, if set: cells and part cache together, on every disk.
     pub fixed: Option<u64>,
 }
 
@@ -361,7 +361,7 @@ pub(super) fn start_on(daemon: &Arc<Daemon>, config: DiskConfig) -> Result<(), S
     };
     let every = crate::governor::INTERVAL;
     let woken = move |within| host_disk::wait_for_governor_on(&bucket_host, within);
-    // cladefs: a thread of its own, or under madsim a task (`super::run`, doc-24 step 12).
+    // cladefs: a thread of its own, or under madsim a task (`super::run`, doc-24).
     crate::run::every_async("disk governor", every, woken, governing)
         .map_err(|err| format!("starting the disk governor: {err}"))
 }
@@ -578,7 +578,7 @@ pub(super) fn host_disks_on(
         ("cladefsd_host_disk_cache_bytes", "What the part cache keeps on a disk.", |disk, _| {
             Some(disk.cache.get())
         }),
-        ("cladefsd_host_disk_wal_bytes", "What POSIX WAL segments hold on a disk.", |disk, _| {
+        ("cladefsd_host_disk_wal_bytes", "What Peer WAL segments hold on a disk.", |disk, _| {
             Some(disk.wal.get())
         }),
         (

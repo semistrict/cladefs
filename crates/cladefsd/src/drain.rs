@@ -31,7 +31,7 @@
 //!    with any, it fails, saying which. A host whose disk goes with it is ended once its daemon
 //!    says it drained, and those commits would go with it.
 //!
-//! All of it within a bound, `CLADEFSD_DRAIN` seconds ([`bound`]): past it, what is left is
+//! All of it within a bound, `[daemon].drain_secs` seconds ([`bound`]): past it, what is left is
 //! logged, and the daemon exits anyway, failing; its cells' commits that weren't durable are
 //! lost, as at a crash, and those durable that weren't uploaded are uploaded by the next daemon to
 //! open their cells. cladefs: the daemon's last spans, if it exports them, are exported in what is
@@ -163,7 +163,7 @@ impl std::fmt::Display for Left {
 /// Drains `daemon`, as the module says, within `within`: `Err` with what is left past it, or
 /// if the health service never said it stopped serving.
 /// cladefs: a future, awaited where the daemon is told to drain, its signal's thread blocking on it
-/// there, its outermost entry (doc-24 step 12).
+/// there, its outermost entry (doc-24).
 pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), Left> {
     let began = tokio::time::Instant::now();
     let reported = tokio::time::timeout(REPORTING.min(within), daemon.stop_serving()).await;

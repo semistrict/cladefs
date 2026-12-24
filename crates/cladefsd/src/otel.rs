@@ -7,7 +7,7 @@
 //! forks, its page-ins, its uploads and their bucket requests, and its relief of memory
 //! (`bucket_cell::trace`, which makes them).
 //!
-//! Tracing is enabled by `CLADEFSD_TRACES=otlp` ([`from_env`]). The exporter uses
+//! Tracing is enabled by `[telemetry].otlp = true` ([`configure`]). The exporter uses
 //! `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) for the collector,
 //! with HTTP and protobuf (`http://localhost:4318` by default), and `OTEL_SERVICE_NAME` for the
 //! service (`cladefsd` by default).
@@ -40,12 +40,12 @@ use std::time::Duration;
 /// nothing.
 pub const OPTION: &str = "CLADEFSD_TRACES";
 
-/// What the daemon does with its spans, as `CLADEFSD_TRACES` says ([`from_env`]).
+/// What the daemon does with its spans ([`configure`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tracing {
-    /// None made (`off` or unset).
+    /// None made: the default.
     Off,
-    /// Sampled traces exported over OTLP (`otlp`).
+    /// Sampled traces exported over OTLP.
     Exported,
 }
 

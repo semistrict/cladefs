@@ -7,7 +7,7 @@
 //! node of its own on the simulated network ([`GcsServer::serve`]); outside madsim, on a port of
 //! 127.0.0.1 ([`GcsServer::start`]). It serves buckets regional and zonal ([`Layout`]).
 //!
-//! What it does, as Cloud Storage documents it (`docs/research/gcs-grpc.md`):
+//! What it does, as Cloud Storage documents it:
 //!
 //! - Objects have generations, increasing, in microseconds; a write's or a delete's or a read's
 //!   `if_generation_match` failing is `FAILED_PRECONDITION` (0: no object there); a read's

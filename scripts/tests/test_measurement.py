@@ -24,7 +24,7 @@ def refusal(what):
     """What the guard says, refusing `what` in the bench's cgroup."""
     return (f"{what} would build inside a measurement (hotbed run --bench, {BENCH}), holding its "
             "CPUs from every other measurement for as long as it builds: build first as work (a "
-            "command without --bench; scripts/lib/host.sh's host_job, test-e2e.sh's "
+            "command without --bench; test-e2e.sh's "
             "CLADEFS_E2E_BUILD_ONLY), then measure what it built (CLADEFS_E2E_PREBUILT) "
             "(TASK-368)\n")
 

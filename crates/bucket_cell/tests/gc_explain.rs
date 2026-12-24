@@ -606,8 +606,8 @@ mod handoff {
         });
     }
 
-    /// Board 18874 / TLA+ rule `writerPrefixes`: a writer inline cleanup round over a paged
-    /// `<C>refs/` listing must list by delimiter so a concurrent handoff across
+    /// Board 18874, `spec_models::bucket`'s rule `writer_prefixes`: a writer inline cleanup round
+    /// over a paged `<C>refs/` listing must list by delimiter so a concurrent handoff across
     /// pages never hides the origin and deletes its checkpoint or data.
     #[test]
     fn writer_inline_cleanup_preserves_a_handed_off_origin() {

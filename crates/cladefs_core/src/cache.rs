@@ -1540,10 +1540,9 @@ impl CachedExtent {
     }
 
     /// Reads its bytes at `offset` into `data`, reading in its parts that aren't in memory, as a
-    /// read of the extent that maps nothing does, awaiting them, holding no thread (doc-24, step
-    /// 5). Past its end, zeros. cladefs: a part in memory is read from its slab as it is found,
-    /// allocating nothing; one not, brought in first (`Source::bring_in`, a future boxed),
-    /// TASK-453.
+    /// read of the extent that maps nothing does, awaiting them, holding no thread (doc-24). Past
+    /// its end, zeros. cladefs: a part in memory is read from its slab as it is found, allocating
+    /// nothing; one not, brought in first (`Source::bring_in`, a future boxed), TASK-453.
     pub async fn read(self: &Arc<Self>, offset: u64, data: &mut [u8]) -> Result<()> {
         let ps = page_size();
         let held = self.len.saturating_sub(offset).min(data.len() as u64) as usize;

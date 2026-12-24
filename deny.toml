@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 # What cargo-deny holds every lock file's dependencies to (scripts/audit.sh, board 8605): the
-# workspace's, guest/rust's, guest/tests' and vendor/firecracker.lock. CI checks licences, bans and
+# workspace's, guest/tests' and vendor/firecracker.lock. CI checks licences, bans and
 # sources on each push; the nightly checks advisories, so that one published overnight fails no
 # unrelated push.
 

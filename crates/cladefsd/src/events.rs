@@ -6,7 +6,7 @@
 //! (`bucket_cell::events`).
 //!
 //! Every extent daemon polls `events` via conditional GET (`If-None-Match` -> 304 Not Modified)
-//! every [`DEFAULT_POLL`] (~20 s, overridable with `CLADEFSD_EVENTS_POLL_MS` for tests) and
+//! every [`DEFAULT_POLL`] (~20 s, or `[daemon].events_poll_ms`) and
 //! applies global control-plane state without host fan-out:
 //! - `shredded_tenants` -> [`crate::bucket::forget`] for each newly observed shredded tenant;
 //! - `CellShredded` events -> [`crate::bucket::forget`] for the shredded cell;

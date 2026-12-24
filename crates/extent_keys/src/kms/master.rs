@@ -172,8 +172,7 @@ impl MasterKeys {
         Self::from_vars(&Vars::from_env()?)
     }
 
-    /// cladefs: the same, of `vars` (TASK-633.6): a bucket's own over the host's
-    /// ([`Vars::numbered`]).
+    /// cladefs: the same, of `vars` (TASK-633.6).
     #[cfg(feature = "crypto")]
     pub fn from_vars(vars: &Vars) -> Result<Option<Self>, String> {
         match (vars.get(MASTER_KEY_VAR), vars.get(MASTER_KEY_FILE_VAR)) {

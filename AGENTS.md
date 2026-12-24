@@ -6,6 +6,12 @@
 Use its terms in new code, docs and tasks; where it lists a word as ambiguous, say the qualified form.
 A new term of art, or one that changed meaning, goes into it with the change.
 
+## Markdown: a line per sentence
+
+The user's rule (2026-12-24): every Markdown file keeps each sentence on a line of its own, however long, so that a diff shows the sentences that changed.
+`scripts/markdown.sh --fix` rewraps, with rumdl (`.rumdl.toml`), and CI's `markdown` job fails on a file that isn't.
+After a merge conflict over wrapping, take either side's text and run it again.
+
 ## Crate names: underscores
 
 A crate of cladefs's own is named in lower case with underscores (`bucket_cell`, `local_cell`), and lives in the directory of that name in `crates/`: the name Rust code says (`use bucket_cell::Bucket`), so that one spelling finds a crate in code, manifests, Bazel labels and scripts (the user asked for a convention, 2026-11-27).
@@ -19,7 +25,7 @@ The user's rule (2026-12-07): **always use `bazel`** for building, testing, runn
 Direct `cargo` invocations (`cargo build`, `cargo check`, `cargo test`, `cargo nextest`, `cargo clippy`, `cargo run`) are banned.
 
 Keep `Cargo.toml`/`Cargo.lock` and `BUILD.bazel`/`MODULE.bazel` in sync whenever adding or moving a crate, binary, test, or dependency (`_MEMBER_MANIFESTS` in `MODULE.bazel` for new workspace crates), since Bazel's `crate_universe` resolves Rust dependencies from `Cargo.toml`/`Cargo.lock`.
-Common configs live in `.bazelrc` (`--config=clippy-cladefs`, `--config=madsim`, `--config=sim`, `--config=release`, `--config=musl-x86_64`, `--config=musl-aarch64`, `--config=v8`) and top-level bundles in `BUILD.bazel` (`//:release_bins`, `//:vmm_bins`, `//crates/...`, `//go/...`, `//guide/...`, `//scripts/...`); a setting a build needs goes into `.bazelrc`, not a command line.
+Common configs live in `.bazelrc` (`--config=clippy-cladefs`, `--config=madsim`, `--config=sim`, `--config=release`, `--config=musl-x86_64`, `--config=musl-aarch64`) and top-level bundles in `BUILD.bazel` (`//:release_bins`, `//:vmm_bins`, `//crates/...`, `//go/...`, `//scripts/...`); a setting a build needs goes into `.bazelrc`, not a command line.
 
 **Linkers (2026-12-09):** every Linux build (glibc, static musl `x86_64`/`aarch64`, `madsim`, and `rewind`/`rewind-sancov`) links with **`lld`** — via `//tools/bazel:rust_lld` (`LINUX_LLD_LINK_DEPS`, which exposes `@rules_rust`'s hermetic `gcc-ld/ld.lld` to both glibc GCC and `toolchains_musl` cross-GCC) plus `build:linux --host_linkopt=-fuse-ld=lld` for Linux exec tools/proc-macros, which takes the system's `ld.lld`: `scripts/host-packages.txt` installs it on hotbed and the test hosts, and in CI `.github/actions/bazel` alone does, for every Bazel job (no job lists it; board 17457).
 GNU `ld.bfd` is single-threaded and OOMs constrained hosts (2–3 GiB RSS, >60 s per large link; board 16820), while `mold` does not support the `SECTIONS` linker script (`tools/bazel/rewind-cov.ld`) needed by `--config=rewind-sancov`; `lld` is fast, uniform across every Linux target, and bundled hermetically with `rustc`.
@@ -159,7 +165,7 @@ Every tool below runs through Bazel (never raw `cargo`):
   Inject rare interleavings in production code with `bucket_cell::buggify!` / `buggify::hold(...)` (enabled via `buggify::enable(seed)`), and record protocol violations with `buggify::violated(...)`.
 - **Stateright (`bazel test //crates/spec_models:all_specs` or `//crates/spec_models:<name>_spec_test`):** Model-checked protocol specs in `crates/spec_models/` (with `SYMMETRY`/`VIEW` reduction via `Representative` and exact `WF`/`SF` liveness checking in `liveness.rs`).
   Every rule/guard must ship with a failing mutation (`check_mutation`) and reachability witness (`check_reaches`).
-- **Shuttle (`bazel test --config=shuttle ...`):** Deterministic thread-interleaving explorer for concurrent lock, lifecycle, and drain state machines without requiring special kernel devices.
+- **Shuttle (`bazel test //:shuttle_loom_unit_tests`, `bazel test --config=sim //crates/local_cell:shuttle_test`):** Deterministic thread-interleaving explorer for concurrent lock, lifecycle, and drain state machines without requiring special kernel devices.
 - **Loom (`//crates/...:*_loom_test`, `scripts/loom-mutants.sh --check`):** Exhaustive atomic memory ordering verification for lock-free / atomic hot paths.
 - **Hand mutants (`crates/*/mutants.sh --check`):** Intentional bug patches pinned to specific killer tests so regressions stay caught (`scripts/test.sh` validates patch syntax).
 - **Fault injection & crash testing (`host_fs::Fs`, `fault_injection`, `bucket_cell::fault_proxy`):** Seccomp syscall faults/stalls (`cladefsd`'s `tests::transient`), S3 proxy outages/5xx/resets, and `host_fs::crash` power-loss recovery.
@@ -182,7 +188,7 @@ Any new daemon subsystem, storage path, or kernel interface ships with its verif
 - **Fault, crash, and simulation.**
   Wire new multi-host or bucket-backed subsystems into the `madsim` world (`crates/cladefs/tests/madsim.rs`) with `bucket_cell::fault_proxy` outage windows, `SetScopedPeers` churn, crash/restart, and `SIGTERM` drain oracles.
 - **Concurrency and drain interleavings.**
-  Put kernel/OS backends (such as `ublk`) behind a trait so `shuttle` tests exercise concurrent lifecycle calls, error paths (`ENOSPC`/partial failures), and `SIGTERM` drain deterministically without requiring special host devices.
+  Put kernel/OS backends behind a trait so `shuttle` tests exercise concurrent lifecycle calls, error paths (`ENOSPC`/partial failures), and `SIGTERM` drain deterministically without requiring special host devices.
 - **Hostile bounds, budgets, and integrity.**
   Add writer↔decoder edge `proptest`s (`0`, `1`, `MAX`, `MAX+1`, duplicates, corrupt/byzantine peers, disk bit-flips, key collisions), sparse/oversized recovery checks under `cladefs_core::heap::Bounded`, and a tight-cap density test (small RAM, disk, and `RLIMIT_NOFILE`) asserting `O(1)` open FDs and post-eviction fallback.
 - **Kernel/`unsafe` I/O lifetimes.**
@@ -216,7 +222,7 @@ So:
     Accept or dismiss every finding as you act on it and share `hotbed review link <id>` with the user.
   - Keep fixes in separate commits between rounds.
     Review only the new commits, with at most four rounds in total.
-  - Load-bearing changes (`virtio_extent` and the `fs/dax.c` patches, the POSIX WAL and `BlockDevice` journal, the extent store's and bucket's commit paths, frozen formats/ratchets, unsafe code, atomics) must pass review before landing.
+  - Load-bearing changes (`virtio_extent` and the `fs/dax.c` patches, the Peer WAL and `BlockDevice` journal, the extent store's and bucket's commit paths, frozen formats/ratchets, unsafe code, atomics) must pass review before landing.
     A finding counts once its reproducer is written and red.
 
 ## Every bug exposes a blind spot: close it, then look around it
@@ -314,17 +320,17 @@ An emulator costs every operation a tenant makes an Arm interpreter's work, and 
 ## libmachine: the library VMM for the Mac beside Firecracker
 
 `crates/libmachine` (with `libmachine_agent`, `libmachine_firecracker` and `machined`) is a VMM linked into its caller's process on Hypervisor.framework, imported from semistrict/libmachine on 2026-11-26 (board 13054) and cut down on 2026-11-27 (the user, board 14519) to what the Mac path needs: cladefs's guests on an Apple Silicon Mac (`crates/libmachine_firecracker`, a Firecracker-compatible VMM on libmachine, which cladefs's guest tests run as `CLADEFS_FIRECRACKER`; DAX included), and a Mac build worker's VMM (`crates/machined`, whose calls its client makes are CreateMachine, StartMachine, GetMachine, ListMachines, DeleteMachine and StreamConsole).
-The KVM and x86-64 backend, suspension, the `Sandbox` layer, the Python bindings and machined's other calls are gone: Firecracker is the production VMM on Linux, and what the two share lives once, in crates of this workspace (`virtio_extent`, the guest kernel).
-doc-30 is libmachine's architecture, doc-31 the decisions it made before.
+The KVM and x86-64 backend, suspension, the `Sandbox` layer and the Python bindings are gone: Firecracker is the production VMM on Linux, and what the two share lives once, in crates of this workspace (`virtio_extent`, the guest kernel).
+Its architecture (doc-30) and the decisions it made before (doc-31) are retired documents, which `docs/design/README.md` says how to read.
 Its tasks are `tag.libmachine=yes` on the board; those from its Backlog carry `libmachine=TASK-N`, never cited as `TASK-N` (cladefs's own numbers): cite them by board ID.
 
 - **Formats are not frozen** (the user, 2026-11-26): libmachine's snapshot files and its agent's wire protocol stay outside `formats/`.
   Each changes outright when the design is better, with its version bumped; the new code refuses every other version by name, with no migration, conversion or dual reader.
   machined's API is held to its client's by `go/compat.sh`.
-- **Guest code in tests is assembly, never raw bytes:** Rust tests and examples use dynasm (`crates/libmachine/tests/common`).
+- **Guest code in tests is assembly, never raw bytes:** Rust tests and examples use dynasm.
 - **Guests.**
   Its tests boot cladefs's arm64 kernel and a small initramfs with libmachine's agent (`crates/libmachine/scripts/arm64-guest.sh` builds both on Linux and fetches them into `target/arm64-guest`); a test that needs the guest skips itself with a note, and `scripts/test.sh`'s `hvf` part fails on any such note.
-- **Tests run on a Mac:** every macOS executable is signed with the hypervisor entitlement as it links (`scripts/macos-link.sh`).
+- **Tests run on a Mac:** Bazel signs each executable that uses the hypervisor with its entitlement (`hvf_entitlement = True`, `tools/bazel/rust.bzl`).
   A process has one HVF VM, so the tests take turns.
 - **Tenancy.**
   One libmachine process may run VMs for several tenants (doc-30, "Security and tenancy"), unlike Firecracker's one jailed VM per process: an accepted risk, its callers' choice.

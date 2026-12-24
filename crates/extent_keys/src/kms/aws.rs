@@ -103,8 +103,8 @@ enum Credentials {
 
 impl Credentials {
     /// The credentials `vars` give. The process's own, and a bucket's taking the host's, are the
-    /// standard chain's, which reads them the same. A bucket's own ([`Vars::numbered`]) are read
-    /// from them alone, never the process's environment, which the chain would read first: a key's (`AWS_ACCESS_KEY_ID`,
+    /// standard chain's, which reads them the same. A bucket's own are read from them alone, never
+    /// the process's environment, which the chain would read first: a key's (`AWS_ACCESS_KEY_ID`,
     /// `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`), a web identity's (`AWS_WEB_IDENTITY_TOKEN_FILE`,
     /// `AWS_ROLE_ARN`, `AWS_ROLE_SESSION_NAME`) or a profile's (`AWS_PROFILE`, `AWS_CONFIG_FILE`,
     /// `AWS_SHARED_CREDENTIALS_FILE`); none of them, the chain's, its container's or instance's. A

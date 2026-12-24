@@ -47,7 +47,7 @@ pub struct Sample {
 /// (arenas' memfds, `crate::slabs`), bounded by `MEMORY_BYTES`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AnonBudget {
-    /// Its uploads': its upload memory, `CLADEFSD_UPLOAD_MEMORY` (`crate::bucket::UPLOADS`),
+    /// Its uploads': its upload memory, `[bucket].upload_memory` (`crate::bucket::UPLOADS`),
     /// every cell's PUTs holding their objects within it, once each however often each is tried.
     pub uploads: u64,
     /// Its framings': [`FRAMING`] for each cell written at once, the most so far.

@@ -1,24 +1,25 @@
 # `cladefs-gofer`
 
-Per-sandbox gVisor LISAFS/flipcall gofer attaching a CladeFS XFS cell to an unmodified gVisor (`runsc`) sandbox with zero changes to `cladefsd` or gVisor's Sentry.
+A per-sandbox gVisor gofer (LISAFS over a Unix socket, `flipcall` channels) that attaches the XFS of a cladefs cell to an unmodified gVisor (`runsc`) sandbox.
+It needs no change to `cladefsd` or to gVisor's Sentry.
 
 ## Architecture
 
-1. **Tenant boundary & GPL-2.0 isolation (same as Firecracker):** `cladefs-gofer` runs as a BSD-3-Clause per-sandbox host process and spawns the standalone GPL-2.0 AOT `wasm2c` helper (`//gpl:cladefs-unkernel-dax`, built from `gpl/unkernel` and `gpl/wabt` with zero Node.js and zero V8).
-   Inside `cladefs-unkernel-dax`, `ExternalDaxDisk` connects to `cladefsd`'s existing tenant VM socket (`cladefs_wire::CellClient` + `CustomStage`) and maps sealed tenant slab arenas zero-copy into `wasm2c`'s 1 TiB `WASM_RT_DAX` linear memory up to `cladefs_core::protocol::MAX_WINDOW` (512 GiB; board 17016).
-2. **A fused guest, no initramfs:** the in-guest LISAFS server (`cladefs-guest lisafsd`, Rust compiled for wasm64) is linked into the unkernel kernel and compiled with it by `wasm2c`, so `cladefs-unkernel-dax` boots straight into `cladefs-guest lisafsd --init-xfs /dev/kwdax0` on its CPUs (each a thread of the helper; `--cpus`), mounts XFS `dax=always`, automatically grows the XFS to `/dev/kwdax0`'s capacity when mounted RW (matching Firecracker guests' `xfs_growfs` on `/dev/vext0`; board 17006), and serves LISAFS over `AF_VSOCK`.
-   No initramfs, BusyBox, Arm binary, Node.js, or V8 runtime is involved.
-3. **Host-side `FIEMAP` direct-read bypass:** `cladefs-gofer` caches verified `STATX_ATTR_DAX` physical extent maps (`FS_IOC_FIEMAP`) per inode (globally bounded to 131,072 extents / ~4 MiB) and satisfies regular-file `PRead`s directly from the helper's zero-copy DAX mapping (`--dax-read-fd`) without touching the guest kernel, while XFS inside `unkernel` remains the single source of truth for metadata, writes, and `fsync`.
-4. **Single-commit atomic `fsync`:** `ExternalDaxDisk` advertises `DAX_F_ATOMIC_COMMIT` so `kwdax` coalesces XFS's `REQ_PREFLUSH | REQ_FUA` iclog writes into one atomic `cladefsd` commit per `fsync` (board 17008).
+1. **Tenant boundary and GPL-2.0 isolation, as with Firecracker:** `cladefs-gofer` is a BSD-3-Clause host process, one per sandbox, that spawns the standalone GPL-2.0 helper `cladefs-unkernel-dax` (`//gpl:cladefs-unkernel-dax`, built from `gpl/unkernel` and `gpl/wabt`).
+   In the helper, `ExternalDaxDisk` connects to `cladefsd`'s tenant VM socket (`cladefs_wire::CellClient` with a `CustomStage`) and maps the tenant's sealed slab arenas zero-copy into its 1 TiB linear memory (`WASM_RT_DAX`), up to `cladefs_core::protocol::MAX_WINDOW` (512 GiB).
+2. **A fused guest, no initramfs:** the in-guest LISAFS server (`cladefs-guest lisafsd`, Rust compiled for wasm64) is linked into the unkernel kernel and compiled with it by `wasm2c`.
+   The helper boots straight into `cladefs-guest lisafsd --init-xfs /dev/kwdax0` on its CPUs (`--cpus`, each a thread of the helper), mounts the XFS `dax=always`, grows it to `/dev/kwdax0`'s capacity when mounted read-write (as Firecracker guests run `xfs_growfs` on `/dev/vext0`), and serves LISAFS over `AF_VSOCK`.
+3. **Host-side `FIEMAP` direct reads:** the gofer caches verified `STATX_ATTR_DAX` physical extent maps (`FS_IOC_FIEMAP`) per inode, 131,072 extents (about 4 MiB) at most in all, and serves regular files' `PRead`s from the helper's zero-copy DAX mapping (`--dax-read-fd`) without entering the guest kernel.
+   The XFS in the guest stays the single source of truth for metadata, writes and `fsync`.
+4. **One atomic commit per `fsync`:** `ExternalDaxDisk` advertises `DAX_F_ATOMIC_COMMIT`, so that `kwdax` coalesces XFS's `REQ_PREFLUSH | REQ_FUA` iclog writes into one `cladefsd` commit per `fsync`.
 
 ## Building
 
 ```sh
-# 1. BSD-3-Clause host gofer binary (zero V8 / zero Node.js)
+# 1. The host gofer (BSD-3-Clause)
 bazel build --config=release //crates/cladefs_gofer:cladefs-gofer
 
-# 2. Standalone GPL-2.0 AOT wasm2c DAX helper, with the in-guest LISAFS server
-#    (`cladefs-guest lisafsd`, Wasm64) fused into its kernel
+# 2. The GPL-2.0 DAX helper, with the in-guest LISAFS server fused into its kernel
 git submodule update --init gpl/unkernel gpl/wabt
 bazel build //gpl:cladefs-unkernel-dax
 
@@ -29,7 +30,7 @@ bazel test --config=release //crates/cladefs_gofer:gofer_vm_e2e_test
 ## Running
 
 ```sh
-# Serve a CladeFS XFS cell over a LISAFS Unix socket (or pass --io-fd N for a pre-connected socketpair)
+# Serve a cell's XFS over a LISAFS Unix socket (or pass --io-fd N for a pre-connected socketpair)
 cladefs-gofer \
   --vm-socket /run/cladefsd/vm.sock \
   --cell 0000000000000000/cell-id \
@@ -37,18 +38,20 @@ cladefs-gofer \
   --listen /run/sandbox/cladefs-data.sock
 ```
 
-It confines itself once its endpoint is open and its helper is running (see "Confinement" below).
+`--cell TENANT/CELL@VERSION` serves a version of the cell, and requires `--read-only`.
 
-Attach the socket to unmodified `runsc` (`--platform=systrap --directfs=false`) by passing the connected client end of `/run/sandbox/cladefs-data.sock` in `sandbox.Args.IOFiles` alongside `lisafs:none` in `GoferMountConfs` (matching `runsc`'s standard gofer mount convention).
+The gofer confines itself once its endpoint is open and its helper is running (see "Confinement" below).
+
+Attach the socket to unmodified `runsc` (`--platform=systrap --directfs=false`) by passing the connected client end of `/run/sandbox/cladefs-data.sock` in `sandbox.Args.IOFiles` alongside `lisafs:none` in `GoferMountConfs`, `runsc`'s standard gofer mount convention.
 
 Set `CLADEFS_GOFER_STATS=1` to log cold-boot stage timings (`vm_init_ms`, `guest_ready_ms`) and `FIEMAP` bypass counters on exit.
 
-## Confinement (board 17799)
+## Confinement
 
 The gofer parses what a tenant controls: LISAFS from its client (the sandbox's Sentry), LISAFS from `cladefs-guest lisafsd` in a guest that a crafted XFS can take over, and `FIEMAP` extent maps that drive its DAX reads.
 So it confines itself, as its helper does, and a compromised gofer reaches neither another tenant's sandbox nor the host:
 
-1. **First, before it opens anything**, it closes every descriptor it was handed except `--io-fd`.
+1. **First, before it opens anything**, it closes every descriptor it was handed except `--io-fd` and the helper's binary, if `--kernel` names it as a descriptor (`/proc/self/fd/N` or `/dev/fd/N`), which it closes once the helper is spawned.
 2. **Once its endpoint is open** (`--listen` bound, or `--io-fd` taken) **and its helper is spawned**, before the guest mounts the tenant's disk and speaks, every thread of it is held for good to a seccomp allowlist (`confine::Role::Gofer`, `crates/confine`), with `PR_SET_NO_NEW_PRIVS` set.
    The allowlist covers I/O on what it holds, sealed shared memory, its own threads, `accept` on its listener alone, signalling its helper through the pidfd it opened when it spawned it (never by pid, which a recycled pid would aim at another process), and reaping its own children.
    Everything else fails with `EPERM`:
@@ -79,25 +82,24 @@ What a launcher still owes it: an environment without credentials.
 The gofer can't scrub what it was started with from its own memory.
 It hands its helper none of it.
 
-## Memory bounds and cgroup `memory.max` (board 17007)
+## Memory bounds and cgroup `memory.max`
 
-`cladefs-gofer` bounds every major per-sandbox memory consumer internally:
+The gofer and its helper bound each large consumer of a sandbox's memory:
 
 | Component | Default bound | Notes |
 | --- | ---: | --- |
-| Base process + V8 runtime + compiled `unkernel` Wasm + `WasmJitPool` | ~110–140 MiB | V8 JS heap capped at 64 MiB (`ConfigureDefaultsFromHeapSize`); Wasm code space ~50–80 MiB |
-| Guest RAM (`--memory-mib`) | 256 MiB | Demand-paged lazily (~15–40 MiB typical; hard ceiling = `--memory-mib`) |
-| Anonymous/private DAX pages (`--dax-private-mib`) | 64 MiB | Combined clean private COW/zero + uncommitted dirty DAX bytes are bounded to `--dax-private-mib`: clean pages are reclaimed back to `PROT_NONE` off the `fsync` path first (re-faulted zero-copy from `cladefsd`'s shared read-only arenas on read), and uncommitted dirty bursts past the cap flush and reclaim down to 75% (`0` disables reclaim) |
-| DAX metadata (`state_table`, `dirty_list`, `commit_pfns`) | Lazy `alloc_zeroed` | Untouched disk capacity consumes 0 bytes RSS |
-| Host transport & caches (`flipcall` 4×1 MiB, `FIEMAP` cache <= 4 MiB, `cladefs_wire` 32 MiB transfer budget) | <= 48 MiB | Shared `cladefsd` arena pages are read-only file-backed mappings charged to `cladefsd`'s cgroup, not the gofer's |
+| Guest RAM (`--memory-mib`) | 256 MiB | Paged in on demand (typically 15–40 MiB) |
+| Private DAX pages (`--dax-private-mib`) | 64 MiB | Clean private pages and uncommitted dirty bytes together. Past the cap, clean pages are reclaimed first, off the `fsync` path (a read faults them in again zero-copy from `cladefsd`'s shared arenas), and dirty bursts are flushed and reclaimed down to 75% of it. `0` disables reclaim |
+| DAX metadata (`state_table`, `dirty_list`, `commit_pfns`) | Lazy `alloc_zeroed` | Disk capacity never touched costs no RSS |
+| Host transport and caches | <= 48 MiB | `flipcall` 4×1 MiB, `FIEMAP` cache <= 4 MiB, `cladefs_wire`'s 32 MiB transfer budget. Shared arena pages are read-only file-backed mappings charged to `cladefsd`'s cgroup, not the gofer's |
 
-**Recommended host cgroup `memory.max`:**
+Set the sandbox's cgroup to at least (`cladefs-gofer --help` says the same):
 
 ```text
 memory.max >= memory_mib + dax_private_mib + 320 MiB
 ```
 
-The `320 MiB` overhead covers the ~140 MiB base V8/Wasm runtime, <= 48 MiB transport/FIEMAP caches, plus ~130 MiB of headroom for single-turn write bursts before reclaim runs, DAX metadata bookkeeping, and kernel page tables.
+The 320 MiB covers the helper's compiled guest and runtime, the transport and caches, a single turn's burst of writes before reclaim runs, the DAX metadata and the kernel's page tables.
 
 - Default flags (`--memory-mib 256 --dax-private-mib 64`): **`memory.max = 640 MiB`**.
 - Compact sandboxes (`--memory-mib 128 --dax-private-mib 64`): **`memory.max = 512 MiB`**.

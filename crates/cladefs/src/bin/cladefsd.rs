@@ -3,143 +3,33 @@
 // found in the LICENSE file.
 
 //! cladefsd, cladefs's daemon, one a host (TASK-475): serves the cells of the VMs on this
-//! host, from one memory, to VM processes that connect to its socket (`cladefs::cladefsd`); and, if
-//! told to, mounts tenants' cells with FUSE (`cladefs::cladefsd::mount`). A cell is held
-//! by this one process, whichever serves them.
+//! host, from one memory, to the VM processes that connect to its sockets, and its control API to
+//! the host's VM manager. A cell is held by this one process, whichever serves it.
 //!
 //! ```sh
-//! cladefsd SOCKET [MEMORY_BYTES]
+//! cladefsd --config PATH [--token N]
+//! cladefsd --setup-host [--config PATH]
+//! cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>]
 //! ```
 //!
-//! Its memory, which the sealed extents it caches are kept in, and VMs' DAX windows map read-only,
-//! is a page cache (`cladefs::cladefsd::governor`, TASK-358): as much of the host's as is free,
-//! less a headroom (`CLADEFSD_HEADROOM` bytes, by default a sixteenth of the host's or cgroup's
-//! limit, 1 GiB at least and half the limit at most), never below a shared working-set floor
-//! (`CLADEFSD_MEMORY_FLOOR` bytes, by default an eighth of the limit), shedding derived caches and
-//! idle extents on soft headroom dips and shrinking mapped extents gradually under real kernel
-//! memory pressure while backing off on refault thrashing, each tenant kept its share by weight
-//! (`SetMemoryWeight`). MEMORY_BYTES, if given, fixes it at that instead, ungoverned, as a test's
-//! daemon may have it. A cell's private pages, which copy-on-write DAX gives a VM's writes, are of
-//! the VM's memory, not of it (backlog doc-13). Out of it, or past a limit the control API sets,
-//! the daemon evicts the cached extents asked for longest ago, and fails what it cannot make room
-//! for with ENOMEM, rather than stop (TASK-50.3); but a page-in while the host's memory is full
-//! waits for room (board 5662). A VMM's extent device connects to the socket its configuration
-//! names (cladefs's Firecracker's `cladefsd_socket`).
+//! It is configured by one TOML file, `--config`'s or the one `CLADEFS_CONFIG` names: every key is
+//! described in `cladefs_config`, shown in `docs/cladefs.example.toml`, and explained for operators
+//! in `docs/operating.md`. The environment gives it secrets and what each placement changes alone:
+//! `CLADEFSD_TOKEN` (the fencing token, as `--token` or `[daemon].token`), the object storage's
+//! credentials (`AWS_*`, `GOOGLE_*`, `AZURE_*`), the KMS's, and OpenTelemetry's `OTEL_*`
+//! (`docs/tracing.md`). Without a bucket, a disk to keep cells on and a token that isn't zero, it
+//! refuses to start.
 //!
-//! It runs as a host of cladefs's multi-node system: `CLADEFSD_BUCKET` names the bucket its
-//! their cells are kept in, and `CLADEFSD_TOKEN` its placement's fencing token, which
-//! the system's control plane gives it, and which fences earlier placements' writes and deletes;
-//! without them, it refuses to start (`cladefs::bucket::Host`, TASK-45). Tests and development use
-//! an in-memory bucket (`memory:///NAME`).
+//! `--setup-host` sets what of the host the memory governor needs, and `--doctor` checks the host
+//! as the daemon does as it starts: both exit then.
 //!
-//! One daemon serves every VM on a host. Connections to SOCKET are of the default tenant: with
-//! `CLADEFSD_ROOTS` naming directories, separated by colons, they name cells in them alone
-//! (`cladefs::cladefsd`, Isolation). SOCKET is the daemon's user's alone, mode 0600: a VM process
-//! of another user, as a jail's, connects to a tenant's socket, granted to its user, and never to
-//! this one, mounted or not (TASK-155). The VM manager runs jails as another user than the
-//! daemon's, and hands them SOCKET's path no more than it does the control socket's.
-//!
-//! With `CLADEFSD_GRPC` naming a path, the daemon serves its control API there too, gRPC over a
-//! Unix socket (`cladefs::cladefsd::control`;
-//! `crates/cladefs_proto/proto/cladefs/cladefsd/v1/cladefsd.proto`), through which the host's VM manager
-//! makes, forks, syncs and deletes cells, and grants tenants VM sockets of their own: whoever
-//! connects may do all of it, so that it is the daemon's user's alone, mode 0600, as SOCKET is,
-//! whatever the umask (TASK-159): the VM manager runs as that user, or as root. The tenants'
-//! sockets go in the directory `CLADEFSD_TENANTS` names, or `tenants` beside the control socket,
-//! each mode 0660 from the first. The control socket serves the standard gRPC health service too
-//! (`grpc.health.v1.Health`, TASK-48): SERVING while the daemon accepts VM processes, NOT_SERVING
-//! as it starts and as it stops.
-//!
-//! SIGTERM drains it, and it exits (`cladefs::cladefsd::drain`, TASK-141.4); cladefs: and so do
-//! SIGINT, as Ctrl-C in its terminal sends, and SIGHUP, as its terminal or ssh session closing
-//! does, which ended it at once before, a crash for every cell (board 8567; hotbed question
-//! 502). A second signal, its drain under way, changes nothing: SIGKILL ends it at once.
-//! Once the health
-//! service reports NOT_SERVING, it takes no more VM processes nor control calls (`UNAVAILABLE`),
-//! closes every VM process's connection, whose VM goes as at the daemon's exit, and closes their
-//! cells, durable, and the rest it has open, and waits for their uploads: within `CLADEFSD_DRAIN`
-//! seconds (60 by default), exiting 0; past them, it logs what is left and exits 1. A host is
-//! upgraded so, its VMs moved off or stopped first (`docs/operating.md`).
-//!
-//! With `CLADEFSD_METRICS` naming an address (`HOST:PORT`), the daemon serves its metrics
-//! there, over HTTP, at `/metrics`, in Prometheus' text format (`cladefs::cladefsd::metrics`,
-//! TASK-47); cladefs: and its z-pages under `/z/`, its spans by latency, CPU profiles and what it
-//! logs, which `POST /z/log?level=LEVELS` changes while it runs (`cladefs::cladefsd::zpages`,
-//! TASK-672, board 8571): an address to bind to localhost, or a network only operators reach.
-//! `CLADEFSD_ZPAGES` serves the z-pages elsewhere: `off`, nowhere; an address, there alone, the
-//! metrics' address serving `/metrics` alone, for a scraper that may not profile the daemon nor
-//! change its log (board 8559).
-//!
-//! `CLADEFSD_BUCKET` names the bucket (`s3://bucket/prefix`, `gs://bucket/prefix`,
-//! `az://container/prefix`) each cell it opens keeps its cell in (backlog doc-7), with credentials
-//! from the environment's `AWS_*`, `GOOGLE_*` or `AZURE_*` variables: durable commits are uploaded
-//! behind them, within a second. With `CLADEFSD_PART_CACHE` naming one or more colon-separated
-//! directories (or glob patterns such as `/mnt/nvme*/cladefsd/part-cache`) across JBOD disks,
-//! what cells read from the bucket is kept there, sparse, weighted by disk capacity with
-//! zero-copy rename adoption onto the cell's own disk, as much as its cells leave of each
-//! filesystem, and kept across the daemon's restarts: one daemon at a time locks each directory.
-//! `CLADEFSD_PART_CACHE_BYTES` caps what it keeps across all shards combined, in bytes
-//! (TASK-406.1): those read least recently go first.
-//!
-//! The host's disks are governed as its memory is (backlog doc-22): every filesystem the daemon
-//! keeps cells or its part cache on is its but for a headroom (`CLADEFSD_DISK_HEADROOM`, bytes or
-//! `N%`; by default a twentieth of the filesystem, 4 GiB at least, half of it at most), and no more
-//! than `CLADEFSD_DISK_BYTES` on all of them together, if set. The cells come first, the part cache
-//! taking what they leave and giving it back at once; near the allowance, the cells' uploaders are
-//! urged and each tenant held to its share by weight; past it, guests' writes are refused with
-//! ENOSPC, while every cell goes on committing (`docs/operating.md`).
-//!
-//! With `CLADEFSD_PEER_ADDRESS` naming this host's `HOST:PORT` among the hosts sharing its
-//! bucket, and `CLADEFSD_PART_CACHE` a cache, the daemon serves them parts of the bucket's objects
-//! there, over gRPC (`proto/cladefs/peer/v1/peer.proto`), and its cells' fetchers ask the host that
-//! owns a part, by rendezvous hashing over them, before the bucket (TASK-406.2): a part many hosts
-//! read comes from the bucket about once for them all. `CLADEFSD_PEERS` names them at start,
-//! comma-separated, each spelled as it names itself; the control API's `SetScopedPeers` replaces them.
-//! cladefs: peers authenticate each other by mutual TLS (board 8437): `CLADEFSD_PEER_TLS` names a
-//! directory of the hosts' credentials, `ca.crt` (the hosts' CA), `peer.crt` and `peer.key` (this
-//! host's certificate, for `cladefs-peer`, and its key, PEM), without which a daemon serving peers
-//! refuses to start; every call, served or made, is of a peer whose certificate the CA signed.
-//! `[peers].insecure_disable_mtls = true` instead serves and makes peer calls in the clear,
-//! unauthenticated, with no credentials: for a network every host of which is trusted, set alike
-//! on every host sharing the bucket. What
-//! a peer gives is checked against the CRCs of the asker's own tail of the object; on any
-//! failure a part comes from the bucket, and the peer is asked nothing for 30 seconds. cladefs:
-//! peers are of one cloud region (TASK-633.4, backlog doc-23): a host's region is its home
-//! bucket, and a peer refuses one of another region, or another system of buckets, which then
-//! asks it nothing again, nor counts it among a part's owners, whatever its list says; within the
-//! region, parts of any bucket are served, those of another region's buckets fetched from there
-//! once by their owner here.
-//! However far behind the bucket its cells fall, what waits for it is on the host's disk, each
-//! cell's write-ahead log, bounded by its lag (backlog doc-7, Uploads); what of it the daemon
-//! holds in memory is what it uploads at once, `CLADEFSD_UPLOAD_MEMORY` bytes at most (512 MiB
-//! by default, 64 MiB at least: an extent, which goes alone), every cell's together (TASK-317).
-//! With `CLADEFSD_STATS` naming a file too, the daemon keeps there what it did with the
-//! bucket, its requests by kind and its bytes up and down
-//! (`bucket_cell::object_bucket::Stats::line`), what serving the
-//! cells cost it (`cladefs::stats::Stats`), and the VM processes' requests it served, by kind,
-//! rewritten as they change.
-//!
-//! With `CLADEFSD_READ_TRACES` naming a directory, the daemon writes there a trace of what each VM
-//! read of its cell in its first two minutes, its `READ`s and its DAX window's faults, as its VM
-//! process goes (`cladefs::cladefsd::reads`, TASK-702.1): what `scripts/read_prediction.py`
-//! compares predictions of a version's reads on.
-//!
-//! With `CLADEFSD_TRACES` set to `otlp`, the daemon exports spans of what it does, over OTLP,
-//! to the collector `OTEL_EXPORTER_OTLP_ENDPOINT` names, OpenTelemetry's variables configuring
-//! them (`cladefs::cladefsd::otel`, TASK-258; `docs/tracing.md`): off otherwise.
-//!
-//! It logs to standard error, a line a record (`cladefs::cladefsd::logging`): text by default, its
-//! time first and its control characters escaped (board 8571), or, with `CLADEFS_LOG_FORMAT=json`,
-//! a JSON object a line, of the record's `timestamp`, `level`, `target`, `message` and key-values
-//! (TASK-259), and its span's `trace_id` and `span_id`. SIGQUIT logs its threads' stacks
-//! (`cladefs::stacks`), on Linux.
+//! SIGTERM, SIGINT and SIGHUP drain it (`cladefs::cladefsd::drain`; board 8567, hotbed question
+//! 502), within `[daemon].drain_secs`. A second signal, its drain under way, changes nothing:
+//! SIGKILL ends it at once. SIGQUIT logs its threads' stacks (`cladefs::stacks`), on Linux.
 //!
 //! cladefs: it is a thin binary over libcladefs, the daemon a process embeds (board 13471), which
-//! runs on Linux and macOS (board 13065): on macOS, without the FUSE mount, the memory governor's
-//! cgroups and pressure, and VM processes' DAX windows (board 13069). `CLADEFS_LOG_LEVEL` says how much, `info` by
-//! default, by target too: `info,bucket_cell::object_bucket=debug` logs each request of object
-//! storage. A record about a VM's request names it, `request_id`, the guest's number of it, with
-//! its `store` (TASK-260).
+//! runs on Linux and macOS (board 13065): on macOS, without the memory governor's cgroups and
+//! pressure.
 
 // cladefs: Linux release binaries of cladefsd are static musl builds only (with mimalloc) so one
 // binary per architecture runs across Ubuntu, Debian, Fedora Asahi, etc. with zero glibc version
