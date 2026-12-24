@@ -351,7 +351,7 @@ mod host {
             eprintln!(
                 "xfstests on {}: {} ran, {} skipped themselves, {} failed",
                 self.fs.tag(),
-                outcome.reached.len() - outcome.skipped.len(),
+                outcome.ran(),
                 outcome.skipped.len(),
                 outcome.failed.len(),
             );

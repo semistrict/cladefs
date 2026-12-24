@@ -22,7 +22,7 @@ pub struct Outcome<'a> {
 }
 
 /// One run of `check`.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Run<'a> {
     asked: BTreeSet<&'a str>,
     reached: BTreeSet<&'a str>,
@@ -30,7 +30,8 @@ struct Run<'a> {
     /// Those its summary says skipped themselves.
     not_run: BTreeSet<&'a str>,
     failed: BTreeSet<&'a str>,
-    exited: Option<&'a str>,
+    /// Its exit status: two, if the next run's [`super::ASKED`] line was lost.
+    exits: Vec<&'a str>,
 }
 
 impl<'a> Run<'a> {
@@ -49,7 +50,7 @@ impl<'a> Run<'a> {
                 }
             }
             if let Some(status) = line.strip_prefix(super::EXITED) {
-                run.exited = Some(status.trim());
+                run.exits.push(status.trim());
             }
             if let Some((test, why)) = line.split_once("[not run]")
                 && let Some(test) = test.split_whitespace().next()
@@ -65,12 +66,15 @@ impl<'a> Run<'a> {
     /// alone tells. A skip's reason stands on the test's own line, which its summary knows of.
     fn unsound(&self) -> Vec<String> {
         let mut wrong = Vec::new();
+        if self.asked.is_empty() {
+            wrong.push(format!("check ran {:?}, asked for by no line", self.reached));
+        }
         let status = if self.failed.is_empty() { "exit status: 0" } else { "exit status: 1" };
-        if self.exited != Some(status) {
+        if self.exits != [status] {
             wrong.push(format!(
-                "check, given {:?} first, ended with {:?}, not {status:?}, {} of its tests failed",
+                "check, given {:?} first, ended with {:?}, not [{status:?}], {} of its tests failed",
                 self.asked.first(),
-                self.exited,
+                self.exits,
                 self.failed.len()
             ));
         }
@@ -90,7 +94,7 @@ impl<'a> Outcome<'a> {
         for said in lines.chunk_by(|_, next| !next.starts_with(super::ASKED)) {
             let run = Run::read(said);
             // What came before the first, the guest's own.
-            if run.asked.is_empty() {
+            if run == Run::default() {
                 continue;
             }
             outcome.unsound.extend(run.unsound());
@@ -100,6 +104,11 @@ impl<'a> Outcome<'a> {
             outcome.failed.extend(run.failed);
         }
         outcome
+    }
+
+    /// How many tests ran, and didn't skip themselves.
+    pub fn ran(&self) -> usize {
+        self.reached.iter().filter(|test| !self.skipped.contains_key(*test)).count()
     }
 
     /// Whether every run of `check` adds up, every test asked for was reached, those that failed are
@@ -139,7 +148,7 @@ impl<'a> Outcome<'a> {
         if !unseen.is_empty() {
             wrong.push(format!("skipped for a reason not known:\n{}", unseen.join("\n")));
         }
-        if self.reached.len() == self.skipped.len() {
+        if self.ran() == 0 {
             wrong.push("every test skipped itself".to_owned());
         }
         if wrong.is_empty() { Ok(()) } else { Err(wrong.join("\n")) }
@@ -214,6 +223,16 @@ XFSTESTS_EXIT exit status: 1
         for status in ["signal: 9 (SIGKILL)", "exit status: 1"] {
             let why = verdict(&format!("{killed}XFSTESTS_EXIT {status}\n"), &[], &SKIPS);
             assert!(why.unwrap_err().contains(status));
+        }
+    }
+
+    /// A run whose list of tests is lost is neither passed over nor taken for a part of the last.
+    #[test]
+    fn a_run_whose_list_is_lost_fails() {
+        for asked in ["XFSTESTS_ASKED generic/001 generic/470\n", "XFSTESTS_ASKED xfs/004 xfs/005\n"] {
+            let lost = SAID.replace(asked, "");
+            assert_ne!(lost, SAID);
+            assert!(verdict(&lost, &KNOWN, &SKIPS).is_err(), "without {asked}");
         }
     }
 
