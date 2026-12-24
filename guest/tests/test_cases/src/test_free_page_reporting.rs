@@ -110,7 +110,7 @@ mod host {
             let mut vm = Vm::new(1, 512)?;
             vm.guest_kernel()?;
             vm.balloon(true);
-            vm.module_param(&CString::new(format!(
+            vm.kernel_param(&CString::new(format!(
                 "page_reporting.page_reporting_order={PAUSED}"
             ))?);
             vm.vsock(&uds);

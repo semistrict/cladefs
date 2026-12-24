@@ -12,6 +12,8 @@ check covering a data loss bug had been switched off on DAX). So each of these s
 - A test .config/nextest.toml names (`test(=path::name)`, its slow tests', the unit profile leaves
   out): one there is, a `fn name` of cladefs's. A test deleted or renamed left its filter behind,
   matching nothing, and its successor ran where it was meant not to (board 10525).
+- What the guest tests' xfstests cases leave out or let fail (XFSTESTS_LISTS: tests excluded, known
+  failures, skips' reasons): each entry under a comment.
 
 A task is cited as `board 812`, or, for a task from Backlog.md, as its TASK-N (its label `task` on
 the board). It is open while the board has it waiting, ready, claimed or blocked: completed,
@@ -35,6 +37,9 @@ from pylib.layout import EXCLUSION_LISTS as KNOWN_LISTS, rust_sources
 from pylib.repo import ROOT
 
 NEXTEST = ".config/nextest.toml"
+# xfstests' cases, and their lists of what they leave out or let fail.
+XFSTESTS = "guest/tests/test_cases/src/test_dax_xfstests.rs"
+XFSTESTS_LISTS = ("EXCLUDED", "KNOWN_FAILURES", "KNOWN_SKIPS")
 # Where cladefs's Rust tests are: not vendor/, Firecracker's and the guest kernel's sources.
 RUST = ["crates", "guest/tests"]
 
@@ -146,12 +151,12 @@ def known_list(path, text, states):
     return problems
 
 
-def xfstests_known(path, text, states):
-    """What is wrong with KNOWN_FAILURES in `text`, xfstests' case at `path`: a failure under no
+def xfstests_list(path, name, text, states):
+    """What is wrong with the list NAME in `text`, xfstests' cases at `path`: an entry under no
     comment saying why, or a comment naming a task not open."""
-    match = re.search(r"const KNOWN_FAILURES: \[&str; \d+\] = \[(.*?)\n\s*\];", text, re.S)
+    match = re.search(rf"const {name}: \[&str; \d+\] =\s*\[(.*?)\];", text, re.S)
     if not match:
-        return [f"{path}: no KNOWN_FAILURES"]
+        return [f"{path}: no {name}"]
     start = text[: match.start(1)].count("\n") + 1
     problems, why = [], None
     for offset, line in enumerate(match.group(1).splitlines()):
@@ -159,7 +164,7 @@ def xfstests_known(path, text, states):
         if line.startswith("//"):
             why = line if why is None else f"{why} {line}"
             for task in closed(line, states):
-                problems.append(f"{path}:{number}: a known failure's task isn't open ({task})")
+                problems.append(f"{path}:{number}: {name}: a task isn't open ({task})")
         elif line.startswith('"'):
             if why is None:
                 problems.append(f"{path}:{number}: {line.rstrip(',')} is under no comment saying why")
@@ -207,6 +212,9 @@ def check(root, states):
             problems += bare_ignores(path.relative_to(root), text)
             fns.update(TEST_FN.findall(text))
     problems += nextest_names(NEXTEST, (root / NEXTEST).read_text(), fns)
+    xfstests = (root / XFSTESTS).read_text()
+    for name in XFSTESTS_LISTS:
+        problems += xfstests_list(XFSTESTS, name, xfstests, states)
     for name in KNOWN_LISTS:
         problems += known_list(name, (root / name).read_text(), states)
     return problems

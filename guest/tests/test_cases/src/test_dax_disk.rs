@@ -132,6 +132,7 @@ RUN apk add --no-cache e2fsprogs util-linux
                     &[cell],
                     role,
                     std::time::Duration::from_secs(120),
+                    crate::dax_oracle::BARRIER_TIMEOUT,
                     1,
                 )?;
                 return Ok(());
