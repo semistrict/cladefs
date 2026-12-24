@@ -4,9 +4,9 @@
 
 // machined's API (board 13467): what a host's VM manager asks of machined, the server that runs
 // many machines, each a Linux guest: with Firecracker on Linux, and with libmachine
-// (crates/libmachine, doc-30) on an arm64 Mac. It embeds cladefs's extent daemon, shared by them all, and serves that daemon's own API
-// (cladefs.cladefsd.v1.Cladefsd) on the same endpoint, through which the caller makes the cells
-// machines' roots are on (board 13471).
+// (crates/libmachine, doc-30) on an arm64 Mac. It embeds cladefs's extent daemon, shared by them
+// all, and serves that daemon's own API (cladefs.cladefsd.v1.Cladefsd) on the same endpoint,
+// through which the caller makes the cells machines' roots are on (board 13471).
 //
 // It is served over a Unix socket, its user's alone (mode 0600, whatever the umask), whose callers
 // are checked by their peer credentials too (machined's own user or root); and, if asked, over TCP
