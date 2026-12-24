@@ -214,7 +214,10 @@ unkernel_wasm_ld(
 unkernel_wabt(
     name = "wabt",
     srcs = [":unkernel_wabt_srcs"],
-    patches = glob(["patches/wabt/*.patch"]),
+    patches = glob(
+        ["patches/wabt/*.patch"],
+        allow_empty = True,
+    ),
     strip_prefix = "gpl/wabt",
     tags = ["manual"],
 )
