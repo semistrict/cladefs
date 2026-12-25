@@ -19,7 +19,7 @@ use bucket_cell::layout::Head;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
     AbortEphemeralMigrationRequest, DropCellRequest, HandOverEphemeralCellRequest,
-    SetDiskLimitRequest, SetMemoryLimitRequest, SyncCellRequest,
+    ListDisksRequest, SetDiskLimitRequest, SetMemoryLimitRequest, SyncCellRequest,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
@@ -104,12 +104,31 @@ impl ExecCtx {
             self.start_host(h).await;
         }
         for h in 1..=self.host_count() {
+            self.bring_disks_back(h).await;
             let mut cli = self.control_healed(h).await;
             let memory = SetMemoryLimitRequest { tenant: None, bytes: None };
             cli.set_memory_limit(memory).await.expect("lifting a healed host's memory limit");
             let disk = SetDiskLimitRequest { tenant: None, bytes: None };
             cli.set_disk_limit(disk).await.expect("lifting a healed host's disk limit");
         }
+    }
+
+    /// Starts `host` again if it booted without one of its disks, as its operator must: a daemon that
+    /// found a disk failing as it started never looks for it again (board 19699), and answers `EIO`
+    /// for each cell it doesn't find on the others. One that failed since comes back by itself.
+    async fn bring_disks_back(&mut self, host: u8) {
+        let mut cli = self.control_healed(host).await;
+        let disks =
+            cli.list_disks(ListDisksRequest {}).await.expect("listing a healed host's disks");
+        // One that never opened is of no device.
+        if disks.into_inner().disks.iter().all(|disk| !disk.device.is_empty()) {
+            return;
+        }
+        self.close_all_guests_on_host(host).await;
+        self.cluster.crash_host(host, false, true).await;
+        self.model.on_host_crash(host, false, 0);
+        self.model.on_host_restart(host);
+        self.observer().milestone("daemon_restarted_for_its_disk");
     }
 
     /// Ends each ephemeral migration still under way, as its caller would who gives it up: its rounds
