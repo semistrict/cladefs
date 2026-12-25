@@ -773,8 +773,8 @@ impl Install {
     ) -> Result<Counts, Status> {
         // A step of the target's failing with the errno given, as its disk's would.
         fail::fail_point!("cladefsd::staging_handover", |errno| {
-            let errno = errno.and_then(|errno| errno.parse().ok());
-            Err(failed(Errno::from_raw(errno.expect("staging_handover=return(ERRNO)"))))
+            let errno = errno.expect("cladefsd::staging_handover=return(ERRNO)");
+            Err(failed(Errno::from_raw(errno.parse().expect("an errno's number"))))
         });
         let mut counts = Counts::default();
         let m = self.placement;
