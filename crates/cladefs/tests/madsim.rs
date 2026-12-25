@@ -1147,13 +1147,28 @@ fn forks_of_deleted_bases_keep_what_they_inherit() {
 }
 
 #[test]
-fn uploaded_commits_survive_peer_changes_and_drains() {
-    run_seed_profile(sim::SeedProfile::PeerWal);
+fn uploaded_commits_survive_memory_and_disk_pressure() {
+    run_seed_profile(sim::SeedProfile::Pressure);
 }
 
 #[test]
-fn uploaded_commits_survive_memory_and_disk_pressure() {
-    run_seed_profile(sim::SeedProfile::Swarm);
+fn a_collector_beside_the_hosts_keeps_what_is_live() {
+    run_seed_profile(sim::SeedProfile::Collected);
+}
+
+#[test]
+fn collections_killed_midway_keep_what_is_live() {
+    run_seed_profile(sim::SeedProfile::CollectorDies);
+}
+
+#[test]
+fn zombie_writers_lose_nothing_told() {
+    run_seed_profile(sim::SeedProfile::Zombies);
+}
+
+#[test]
+fn cells_dropped_and_taken_again_keep_what_was_told() {
+    run_seed_profile(sim::SeedProfile::Recreated);
 }
 
 #[test]
@@ -1223,14 +1238,11 @@ fn search_named_rule() {
         "gcs_grpc_zonal" => sim::SeedProfile::GcsGrpcZonal,
         "zombies" => sim::SeedProfile::Zombies,
         "recreated" => sim::SeedProfile::Recreated,
-        "stale" => sim::SeedProfile::Stale,
-        "late" => sim::SeedProfile::Late,
         "forks" => sim::SeedProfile::Forks,
         "freed" => sim::SeedProfile::Freed,
         "collector_dies" => sim::SeedProfile::CollectorDies,
-        "forked_late" => sim::SeedProfile::ForkedLate,
-        "abandoning" => sim::SeedProfile::Abandoning,
         "cutting" => sim::SeedProfile::Cutting,
+        "pressure" => sim::SeedProfile::Pressure,
         "inline_cleanup" => sim::SeedProfile::InlineCleanup,
         "ephemeral" => sim::SeedProfile::Ephemeral,
         other => panic!("no profile {other}"),

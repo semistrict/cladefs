@@ -11,6 +11,7 @@ use super::cluster::{Cluster, ClusterState, HostSeat, boot_cluster_host};
 use super::config::{BucketFaultLevel, ClusterConfig};
 use super::coverage_guards::SimCellKind;
 use super::executor::{ExecCtx, connect_guest_of, open_cell_of};
+use super::model::is_loss_error;
 use super::observer::Outcome;
 use bucket_cell::cell::Kind;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -44,6 +45,15 @@ pub struct Disks {
     pub roots: Vec<PathBuf>,
     /// The part cache's directory on each disk, in its shards' order.
     pub part_cache: Vec<PathBuf>,
+    /// Whether a cell may be being made or received as they are compared, or what a failed one
+    /// left cleared later: a staging directory is then no finding yet. Whoever says so checks that
+    /// none stays ([`is_staging`]).
+    pub still_staging: bool,
+}
+
+/// Whether `path` is the directory of a cell being made or received, not yet where it belongs.
+pub fn is_staging(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".staging-"))
 }
 
 /// A daemon booted on a copy of a live host's disk and bucket.
@@ -200,7 +210,8 @@ impl Disks {
             true => vec![root.join("nvme-part-cache")],
             false => roots.iter().map(|disk| disk.join("part-cache")).collect(),
         };
-        Self { roots, part_cache }
+        // `heal.rs` checks that none stays.
+        Self { roots, part_cache, still_staging: true }
     }
 }
 
@@ -246,6 +257,10 @@ impl ExecCtx {
         // Its disk fails nothing: what it finds is the live one's state, not the faults'.
         host_fs::faults::set(host_fs::faults::Odds::NONE);
         writing.await;
+
+        // Its cells fail by the faults about it, never by what it lost.
+        let lost: Vec<_> = held.failed.iter().filter(|(_, why)| is_loss_error(why)).collect();
+        assert!(lost.is_empty(), "host {h} lost what its cells held: {lost:?}");
 
         let left_out = self.not_reopened(h, &bucket, &held).await;
         held.cells.retain(|cell, _| !left_out.contains(cell));
@@ -627,8 +642,16 @@ fn thrown_away(
                 })
             })
         });
+        let staged = disks.still_staging && path.ancestors().any(is_staging);
         let of_a_peer = peer_wals.iter().any(|dir| path.starts_with(dir));
-        !(of_a_cell || kept || uninitialized || cache_busy || in_wal || of_a_peer || evicted)
+        !(of_a_cell
+            || kept
+            || uninitialized
+            || cache_busy
+            || in_wal
+            || of_a_peer
+            || evicted
+            || staged)
     });
     // A directory removed with what it held: said once.
     let mut said: Vec<&PathBuf> = Vec::new();

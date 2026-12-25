@@ -144,6 +144,7 @@ Most sites hold a request, to open a race's window.
 A profile (`SeedProfile`) draws a schedule from a seed.
 `Swarm` draws every operation and every configuration.
 The others aim at one area, as most seeds of a swarm reach any one race seldom.
+Each has a test, and draws what no other does.
 
 A rule search turns a protocol rule off and runs seeds until one loses what a guest was told.
 It shows that the rule is needed and that the oracle would notice.
@@ -179,7 +180,8 @@ A fault lowers what may be expected by exactly what the level promises:
 
 - told `Uploaded`: reads back exactly, whatever was lost;
 - told `Wal`: reads back unless both the writer and its backup are lost.
-  Then the cell must refuse to open until the operator declares the loss;
+  Then the cell refuses every host, its writer's own too, until the operator declares the loss: a crash may have cost the writer's disk what it had not synced.
+  Declared, a writer up since still holds it all in its own log, and must give it back;
 - told `Ordered`: may be lost with its host;
 - a commit whose answer never came: its exact bytes or nothing, and never anything else;
 - freed: must read as absent.
@@ -192,6 +194,7 @@ Every host serves again.
 Every cell opens where the model has it, or is taken, on another host if its own crashed, and is read whole.
 A Peer WAL whose writer and backup are both lost must refuse the take; only then is the loss declared.
 Every persistent cell then syncs, and leaves no Peer WAL behind.
+No host keeps the staging directory of a making or a hand-over that failed.
 A cell the model can't decide (never told durable and its host lost, or a deletion that gave no answer) is counted by a milestone of its own, `final_cell_*`, not passed over.
 
 Some schedules then hold the collector to both its promises.

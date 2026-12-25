@@ -12,12 +12,14 @@
 use super::cluster::{Cluster, STARTED_WITHIN};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
-use super::model::is_loss_error;
+use super::model::{Publicness, is_loss_error};
 use super::observer::{CoverageReport, Outcome};
+use super::reopening::is_staging;
 use bucket_cell::layout::Head;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
-    HandOverEphemeralCellRequest, SetDiskLimitRequest, SetMemoryLimitRequest, SyncCellRequest,
+    DropCellRequest, HandOverEphemeralCellRequest, SetDiskLimitRequest, SetMemoryLimitRequest,
+    SyncCellRequest,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
@@ -63,6 +65,8 @@ impl ExecCtx {
             Box::pin(self.verify_versions(idx)).await;
         }
 
+        self.verify_nothing_staged().await;
+
         self.cluster.stop_collecting();
         if self.schedule.verify_gc_quiet {
             Box::pin(self.verify_gc_quiet()).await;
@@ -100,6 +104,24 @@ impl ExecCtx {
             cli.set_memory_limit(memory).await.expect("lifting a healed host's memory limit");
             let disk = SetDiskLimitRequest { tenant: None, bytes: None };
             cli.set_disk_limit(disk).await.expect("lifting a healed host's disk limit");
+        }
+    }
+
+    /// No host keeps what a making or a hand-over that failed left on its disk: healed, each clears
+    /// it with no restart (board 19734).
+    async fn verify_nothing_staged(&self) {
+        let healing = madsim::time::Instant::now();
+        for h in 1..=self.host_count() {
+            loop {
+                let disk = host_fs::walk_disk(self.cluster.host_node(h));
+                let staged: Vec<_> = disk.into_keys().filter(|path| is_staging(path)).collect();
+                if staged.is_empty() {
+                    break;
+                }
+                let waited = healing.elapsed();
+                assert!(waited < HEALED_WITHIN, "host {h}, healed, keeps {staged:?}");
+                madsim::time::sleep(AGAIN_AFTER).await;
+            }
         }
     }
 
@@ -205,6 +227,15 @@ impl ExecCtx {
                 self.observer().milestone("final_ephemeral_verified");
             }
             Err(_) if cell.maybe_deleted => self.observer().milestone("final_cell_maybe_deleted"),
+            // Handed over for all its source knows, to a host whose disk was lost since.
+            Err(_)
+                if cell
+                    .ephemeral
+                    .as_ref()
+                    .is_some_and(|e| e.maybe_on.is_some() && e.target_lost) =>
+            {
+                self.observer().milestone("final_ephemeral_lost_with_target");
+            }
             Err(errno) => panic!("ephemeral cell opens not, healed ({errno:?}): {cell:?}"),
         }
     }
@@ -279,36 +310,63 @@ impl ExecCtx {
     /// another host if it can, so that what is read back came from the bucket and the Peer WAL,
     /// not from the owner's files.
     async fn reopen_healed(&mut self, idx: usize) -> Guest {
-        let cell = self.model.cells[idx].clone();
-        if !cell.needs_reopen && !cell.contested && !cell.public {
-            let opened = self.open_healed(idx).await;
-            return opened.unwrap_or_else(|errno| {
-                let daemon = self.cluster.state.daemon(cell.owner).expect("a healed host");
-                let failed = daemon.held().failed;
-                panic!(
-                    "cell opens not on its owner, healed ({errno:?}; failed there: {failed:?}): \
-                     {cell:?}"
-                )
-            });
+        let mut cell = self.model.cells[idx].clone();
+        let its_owners = !cell.needs_reopen && !cell.contested;
+        if its_owners && cell.public != Publicness::Yes {
+            match self.open_healed(idx).await {
+                Ok(guest) => return guest,
+                // Made one after all.
+                Err(Errno::EPERM) if cell.public == Publicness::Maybe => {
+                    cell.public = Publicness::Yes;
+                    self.model.cells[idx].public = cell.public;
+                }
+                // Up since it told what its log holds, the owner is refused all the same: board 19745.
+                // Declared, it must have it all.
+                Err(Errno::EBUSY) if self.held_by_dead_peer(idx).await => {
+                    self.observer().milestone("final_wal_held_from_live_owner");
+                    return self.reopen_declared_lost(idx, cell.owner).await;
+                }
+                Err(errno) => {
+                    let daemon = self.cluster.state.daemon(cell.owner).expect("a healed host");
+                    let failed = daemon.held().failed;
+                    panic!(
+                        "cell opens not on its owner, healed ({errno:?}; failed there: \
+                         {failed:?}): {cell:?}"
+                    )
+                }
+            }
         }
-        if cell.public && !cell.needs_reopen && !cell.contested {
+        if its_owners && cell.public == Publicness::Yes {
             // No writer opens a public base where it is one, which opening it asserts.
             assert!(self.open_guest_on_cell(idx).await.is_err());
             self.sync_healed(idx).await;
             self.observer().milestone("final_public_base");
         }
-        let elsewhere = self.pick_other_host(cell.owner, cell.owner);
+        let elsewhere = match cell.wal.sole_copy {
+            // Its backup declared lost: taken by another host, it goes on from the bucket.
+            true => cell.owner,
+            false => self.pick_other_host(cell.owner, cell.owner),
+        };
         if let Ok(guest) = self.take_healed(idx, elsewhere).await {
             return guest;
         }
-        // Its last commits are in its owner's files alone, the backup peer that kept them gone.
+        // The backup peer that kept its last commits is gone. Its owner is refused as well, whatever
+        // its files hold: what a crash left of them may lack what was told.
         self.observer().milestone("final_wal_held");
         if !cell.disk_lost
             && let Ok(guest) = self.take_healed(idx, cell.owner).await
         {
             return guest;
         }
-        // Both copies gone: the operator's to declare, and only then.
+        // Its owner's files go on from what they hold, all that was told if it was up since.
+        let holding = if cell.disk_lost { elsewhere } else { cell.owner };
+        self.reopen_declared_lost(idx, holding).await
+    }
+
+    /// Declares the backup of cell `idx` lost, as its operator may once no host serves it and only
+    /// then, and takes the cell on `host`.
+    async fn reopen_declared_lost(&mut self, idx: usize, host: u8) -> Guest {
+        let cell = self.model.cells[idx].clone();
         let id = bucket_cell::layout::CellId { tenant: cell.tenant, id: cell.cell };
         let head = self.head_healed(id).await;
         let peer = head.and_then(|head| head.wal_peer).expect("a cell held names its Peer WAL");
@@ -317,14 +375,10 @@ impl ExecCtx {
             daemon.and_then(|d| d.peer_wal_incarnation()) == Some(peer.incarnation)
         });
         assert_eq!(keeping, None, "refused as WAL-held, its backup serving: {peer:?}, {cell:?}");
-        assert!(
-            cell.disk_lost || cell.contested,
-            "refused as WAL-held on the owner whose disk has its commits: {cell:?}"
-        );
         let declared = self.do_declare_wal_lost(idx, peer.incarnation).await;
         assert_eq!(declared, Outcome::Done, "declaring a dead backup lost, healed: {cell:?}");
         self.observer().milestone("final_wal_declared_lost");
-        let taken = self.take_healed(idx, elsewhere).await;
+        let taken = self.take_healed(idx, host).await;
         taken.unwrap_or_else(|WalHeld| panic!("WAL-held after its loss was declared: {cell:?}"))
     }
 
@@ -411,6 +465,9 @@ impl ExecCtx {
     /// live cell needs ([`bucket_cell::testing::uncollected`]), and every cell and version reads
     /// back after them.
     async fn verify_gc_quiet(&mut self) {
+        for idx in 0..self.model.cells.len() {
+            self.drop_left_copies(idx).await;
+        }
         // No writer left, nor anything of one in flight: each host drained, then down.
         for h in 1..=self.host_count() {
             let drained = self.cluster.drain_host(h, DRAINED_WITHIN).await;
@@ -445,6 +502,32 @@ impl ExecCtx {
             self.verify_versions(idx).await;
         }
         self.observer().milestone("gc_quiet_verified");
+    }
+
+    /// Drops what cell `idx` left on hosts it is on no more, as its manager must: a host drains
+    /// only once the bucket has every commit on its disk, which it will never take from a copy that
+    /// the cell moved on from.
+    async fn drop_left_copies(&mut self, idx: usize) {
+        let cell = self.model.cells[idx].clone();
+        if cell.is_ephemeral() {
+            return;
+        }
+        for h in (1..=self.host_count()).filter(|&h| cell.deleted || h != cell.owner) {
+            let mut cli = self.control_healed(h).await;
+            let healing = madsim::time::Instant::now();
+            loop {
+                let dropping = DropCellRequest { tenant: cell.tenant, cell: cell.cell };
+                match cli.drop_cell(dropping).await {
+                    Ok(_) => break self.observer().milestone("final_left_copy_dropped"),
+                    Err(status) if status.code() == tonic::Code::NotFound => break,
+                    Err(status) => assert!(
+                        healing.elapsed() < HEALED_WITHIN,
+                        "host {h} drops not the copy left there, healed ({status}): {cell:?}"
+                    ),
+                }
+                madsim::time::sleep(AGAIN_AFTER).await;
+            }
+        }
     }
 
     /// Reads every version of cell `idx` the model knows is there.

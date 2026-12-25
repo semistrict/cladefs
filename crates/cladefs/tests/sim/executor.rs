@@ -13,7 +13,8 @@ use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, control, peer};
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::model::{
-    BlockSpec, CellModel, ClusterModel, Handing, PinnedReader, VersionSnapshot, is_loss_error,
+    BlockSpec, CellModel, ClusterModel, Handing, PinnedReader, Publicness, VersionSnapshot,
+    is_loss_error,
 };
 use super::observer::{
     ActiveFaults, CoverageReport, Outcome, ProtocolObserver, StepObservation, WalPhase, steps_told,
@@ -29,24 +30,24 @@ use super::tape;
 use cladefs::cladefsd::Daemon;
 use cladefs::cladefsd::control::proto::{
     AbortCellHandoverRequest, AbortEphemeralMigrationRequest, AbortEphemeralPromotionRequest,
-    AllowCellPreCopyRequest, CancelCellPreCopyRequest, CellHandover, DecommissionHostRequest,
-    DeleteCellRequest, DiskPlacementMode, DropCellRequest, DropVersionsRequest,
-    ForgetTenantKeysRequest, GetCellDiskUsageRequest, GetCountersRequest, GetStatsRequest,
-    GetTenantDiskRequest, GrantRequest, HandOverEphemeralCellRequest, HandoverCell,
-    ListCellsRequest, ListDisksRequest, ListEphemeralHostsRequest, ListVersionsRequest,
-    MakePublicRequest, MakeVersionRequest, MigrateEphemeralCellRequest, PlaceCellRequest,
-    PreCopyCellHandoverRequest, PrepareEphemeralPromotionRequest, PromoteEphemeralCellRequest,
-    QuiesceCellHandoverRequest, ReceiveCellHandoverRequest, ResizeCellRequest, RevokeRequest,
-    SetDiskLimitRequest, SetDiskWeightRequest, SetMemoryLimitRequest, SetMemoryWeightRequest,
-    SetTenantInFlightRequest, ShareVersionRequest, ShredCellRequest, ShrinkMemoryRequest,
-    StartCellHandoverRequest, StatCellRequest, SyncCellRequest, WaitEphemeralHandOverRequest,
-    WarmVersionRequest,
+    AllowCellPreCopyRequest, CancelCellPreCopyRequest, CellHandover, CreateCellRequest,
+    DecommissionHostRequest, DeleteCellRequest, DiskPlacementMode, DropCellRequest,
+    DropVersionsRequest, ForgetTenantKeysRequest, GetCellDiskUsageRequest, GetCountersRequest,
+    GetStatsRequest, GetTenantDiskRequest, GrantRequest, HandOverEphemeralCellRequest,
+    HandoverCell, ListCellsRequest, ListDisksRequest, ListEphemeralHostsRequest,
+    ListVersionsRequest, MakePublicRequest, MakeVersionRequest, MigrateEphemeralCellRequest,
+    PlaceCellRequest, PreCopyCellHandoverRequest, PrepareEphemeralPromotionRequest,
+    PromoteEphemeralCellRequest, QuiesceCellHandoverRequest, ReceiveCellHandoverRequest,
+    ResizeCellRequest, RevokeRequest, SetDiskLimitRequest, SetDiskWeightRequest,
+    SetMemoryLimitRequest, SetMemoryWeightRequest, SetTenantInFlightRequest, ShareVersionRequest,
+    ShredCellRequest, ShrinkMemoryRequest, StartCellHandoverRequest, StatCellRequest,
+    SyncCellRequest, WaitEphemeralHandOverRequest, WarmVersionRequest,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::{CellId, Errno, ExtentId};
 use fuzz_engine::StateTrace;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const STEP_RPC_TIMEOUT: Duration = Duration::from_secs(8);
@@ -76,6 +77,22 @@ impl Drop for ThreadStateCleanup {
 pub(super) struct OpenGuest {
     pub(super) host: u8,
     pub(super) guest: Guest,
+}
+
+/// What a guest's burst of commits told.
+#[derive(Default)]
+struct Burst {
+    /// The writes of each commit told done, in order.
+    told: Vec<(SimCommit, Vec<(ExtentId, BlockSpec)>)>,
+    /// Those asked for since the last one.
+    asked: Vec<(ExtentId, BlockSpec)>,
+}
+
+impl Burst {
+    /// A commit of `commit` was told, of all asked for before it.
+    fn told(&mut self, commit: SimCommit) {
+        self.told.push((commit, std::mem::take(&mut self.asked)));
+    }
 }
 
 /// Live open `VersionReader` guest handle pinned across mutations/GC.
@@ -199,17 +216,18 @@ impl ExecCtx {
     }
 
     /// Whether nothing now excuses a read that fails. Packets lost or slow don't, nor NVMe latency:
-    /// a read within [`STEP_RPC_TIMEOUT`] outlasts them.
+    /// a read within [`STEP_RPC_TIMEOUT`] outlasts them. Crash cuts armed do: they kill the host.
     fn fault_free(&self) -> bool {
         self.bucket_fault_level == BucketFaultLevel::Healthy
             && !self.net_partitioned
             && !self.disk_faults_on
+            && !self.crash_cuts_on
     }
 
     /// Starts `host`, down, with its disk as it is.
     pub(super) async fn start_host(&mut self, host: u8) {
         self.cluster.restart_host(host).await;
-        self.model.on_host_restart(host, !self.model.host_disk_lost[usize::from(host - 1)]);
+        self.model.on_host_restart(host);
     }
 
     /// Tells the model of the hosts whose process died unasked since the last step: by a crash cut
@@ -231,7 +249,7 @@ impl ExecCtx {
             self.model.on_host_crash(h, false, 0);
             match exited {
                 true => self.start_host(h).await,
-                false => self.model.on_host_restart(h, true),
+                false => self.model.on_host_restart(h),
             }
             self.observer().milestone("host_died_unasked");
         }
@@ -321,13 +339,29 @@ impl ExecCtx {
     }
 
     pub(super) async fn open_guest_on_cell(&mut self, cell_idx: usize) -> Result<Guest, Errno> {
-        let opened = self.open_guest_on(cell_idx, self.model.cells[cell_idx].owner).await;
+        let owner = self.model.cells[cell_idx].owner;
+        let mut opened = self.open_guest_on(cell_idx, owner).await;
+        // It moved on from the copy it was placed on, which only the opening compares with the
+        // bucket: its manager drops the copy, as when the placing itself is refused.
+        if matches!(opened, Err(Errno::ESTALE)) && self.model.cells[cell_idx].on_left_copy {
+            let token = self.model.alloc_token();
+            let made = self.make_again(cell_idx, owner, token, false).await;
+            let cell = &mut self.model.cells[cell_idx];
+            cell.maybe_dropped();
+            if made.is_ok() {
+                cell.taken(owner, token);
+                opened = self.open_guest_on(cell_idx, owner).await;
+            }
+        }
         // A public base opens to no writer, on the host that made it one, and nothing else does so.
-        let cell = &self.model.cells[cell_idx];
+        let cell = &mut self.model.cells[cell_idx];
+        if opened.is_ok() {
+            (cell.opened_by_owner, cell.on_left_copy) = (true, false);
+        }
         if cell.settings_told {
             let refused = matches!(opened, Err(Errno::EPERM));
             assert!(
-                if cell.public { opened.is_err() } else { !refused },
+                if cell.public == Publicness::Yes { opened.is_err() } else { !refused },
                 "opened to write: {:?}; public as told: {cell:?}",
                 opened.as_ref().map(|_| ())
             );
@@ -725,22 +759,17 @@ impl ExecCtx {
         self.settle_handing(idx).await.map_err(|_| None)?;
         let mut cli = self.connect_on_manager(host).await.map_err(|_| None)?;
         let cell = &mut self.model.cells[idx];
-        let taking = take_cell_req(TakeSpec {
-            tenant: cell.tenant,
-            cell: cell.cell,
-            capacity: cell.capacity,
-            kind: cell.kind,
-            fsync: cell.fsync,
-            token,
-            force_drop_wal,
-        });
-        match told(cli.create_cell(taking.clone())).await {
+        match told(cli.create_cell(taking(cell, token, force_drop_wal))).await {
             Err(Some(st)) if st.code() == tonic::Code::AlreadyExists => {
                 if host == cell.owner && force_drop_wal {
                     return Err(Some(st));
                 }
             }
-            taken => return taken.map(drop),
+            taken => {
+                taken?;
+                cell.on_left_copy = false;
+                return Ok(());
+            }
         }
         if !force_drop_wal {
             let (tenant, cell_id) = (cell.tenant, cell.cell);
@@ -751,14 +780,34 @@ impl ExecCtx {
                     // Its owner's, for all the model knows: another host may have the cell.
                     if host == cell.owner {
                         cell.demote_ordered_to_unsure();
+                        cell.owner_files_left();
                     }
                 }
-                placed => return placed.map(drop),
+                placed => {
+                    placed?;
+                    cell.on_left_copy |= left;
+                    return Ok(());
+                }
             }
         }
+        self.make_again(idx, host, token, force_drop_wal).await
+    }
+
+    /// Drops the copy of cell `idx` that it left on `host`, and has the cell made there again.
+    async fn make_again(
+        &mut self,
+        idx: usize,
+        host: u8,
+        token: u64,
+        force_drop_wal: bool,
+    ) -> Result<(), Option<tonic::Status>> {
+        let mut cli = self.connect_on_manager(host).await.map_err(|_| None)?;
+        let cell = &mut self.model.cells[idx];
         told(cli.drop_cell(DropCellRequest { tenant: cell.tenant, cell: cell.cell })).await?;
+        told(cli.create_cell(taking(cell, token, force_drop_wal))).await?;
+        cell.on_left_copy = false;
         self.observer().milestone("stale_copy_dropped");
-        told(cli.create_cell(taking)).await.map(drop)
+        Ok(())
     }
 
     fn op_take_cell(
@@ -794,9 +843,7 @@ impl ExecCtx {
                     // was uploaded before: its WAL's commits are still expected, and read back.
                     let mut wal_milestone = None;
                     if force_drop_wal {
-                        c.demote_wal_to_unsure();
-                        c.wal.declared_lost = true;
-                        c.wal.phase = WalPhase::DeclaredLost;
+                        c.wal_dropped();
                         wal_milestone = Some("wal_force_dropped");
                     }
                     c.taken(dst, new_token);
@@ -839,9 +886,7 @@ impl ExecCtx {
                         c.demote_ordered_to_unsure();
                     }
                     if force_drop_wal {
-                        c.demote_wal_to_unsure();
-                        c.wal.declared_lost = true;
-                        c.wal.phase = WalPhase::DeclaredLost;
+                        c.wal_dropped();
                     }
                     Outcome::GaveUp
                 }
@@ -905,11 +950,9 @@ impl ExecCtx {
             .await
             {
                 Ok(Ok(_)) => {
-                    // Its files gone from its host, as with the host's disk.
                     let c = &mut self.model.cells[idx];
                     c.needs_reopen = true;
-                    c.disk_lost = true;
-                    c.demote_ordered_to_unsure();
+                    c.dropped();
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
@@ -1010,7 +1053,8 @@ impl ExecCtx {
                     let c = &self.model.cells[idx];
                     assert_eq!((stat.tenant, stat.cell), (c.tenant, c.cell));
                     if c.settings_told {
-                        let (told, says) = ((c.capacity, c.public), (stat.capacity, stat.public));
+                        let public = c.public == Publicness::Yes;
+                        let (told, says) = ((c.capacity, public), (stat.capacity, stat.public));
                         assert_eq!(says, told, "StatCell of cell {:x}: {stat:?}", c.cell);
                     }
                     Outcome::Done
@@ -1068,15 +1112,15 @@ impl ExecCtx {
             };
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.make_public(req)).await {
                 Ok(Ok(_)) => {
-                    self.model.cells[idx].public = true;
+                    self.model.cells[idx].public = Publicness::Yes;
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
-                    self.model.cells[idx].settings_told = false;
+                    self.model.cells[idx].maybe_made_public();
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].settings_told = false;
+                    self.model.cells[idx].maybe_made_public();
                     Outcome::GaveUp
                 }
             }
@@ -1103,34 +1147,18 @@ impl ExecCtx {
             };
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.make_version(req)).await {
                 Ok(Ok(resp)) => {
-                    let ver_id = resp.into_inner().version;
-                    let c = &mut self.model.cells[idx];
-                    c.promote_all_to_cold();
-                    let snap = c.snapshot_version(ver_id);
-                    c.versions.push(snap);
-                    if keep_last % 4 > 0 {
-                        let keep = usize::from(keep_last % 4);
-                        let live_count = c.versions.iter().filter(|v| !v.dropped).count();
-                        if live_count > keep {
-                            let mut to_drop = live_count - keep;
-                            for v in &mut c.versions {
-                                if !v.dropped && to_drop > 0 {
-                                    v.dropped = true;
-                                    to_drop -= 1;
-                                }
-                            }
-                        }
-                    }
+                    let made = resp.into_inner().version;
+                    self.model.cells[idx].version_made(made, keep_last % 4);
                     self.observer().milestone("version_made");
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
                     assert!(!is_loss_error(st.message()), "MakeVersion loss error: {st}");
-                    self.model.cells[idx].maybe_kept_last(keep_last % 4);
+                    self.model.cells[idx].version_maybe_made(keep_last % 4);
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].maybe_kept_last(keep_last % 4);
+                    self.model.cells[idx].version_maybe_made(keep_last % 4);
                     Outcome::GaveUp
                 }
             }
@@ -1588,16 +1616,18 @@ impl ExecCtx {
             let byte_len = size.byte_len();
             self.model.cells[idx].at_rest = false;
             let node = Cluster::node_handle(self.cluster.host_node(owner));
+            // Kept here, not on the host: what it told before it died, it told.
+            let burst = Arc::new(Mutex::new(Burst::default()));
+            let telling = burst.clone();
             let run_res = node
                 .spawn(async move {
-                    let mut written: Vec<(ExtentId, BlockSpec)> = Vec::new();
                     for i in 0..count {
                         let seq = match madsim::time::timeout(STEP_RPC_TIMEOUT, g.next_sequence())
                             .await
                         {
                             Ok(Ok(s)) => s,
-                            Ok(Err(e)) => return (g, written, Err((false, e))),
-                            Err(_) => return (g, written, Err((false, Errno::ETIMEDOUT))),
+                            Ok(Err(e)) => return (g, Err((false, e))),
+                            Err(_) => return (g, Err((false, Errno::ETIMEDOUT))),
                         };
                         let ext = ExtentId { cell: cell_id, sequence: seq };
                         let spec = BlockSpec {
@@ -1606,63 +1636,49 @@ impl ExecCtx {
                             len: byte_len,
                             salt: salt.wrapping_add(i),
                         };
+                        telling.lock().unwrap().asked.push((ext, spec));
                         let payload = spec.bytes();
                         match madsim::time::timeout(STEP_RPC_TIMEOUT, g.write(ext, 0, &payload))
                             .await
                         {
                             Ok(Ok(())) => {}
-                            Ok(Err(e)) => return (g, written, Err((false, e))),
-                            Err(_) => return (g, written, Err((false, Errno::ETIMEDOUT))),
+                            Ok(Err(e)) => return (g, Err((false, e))),
+                            Err(_) => return (g, Err((false, Errno::ETIMEDOUT))),
                         }
-                        written.push((ext, spec));
                         // Commit each burst item when burst > 1 so WAL/local pipeline queues multiple commits.
                         let is_last = i + 1 == count;
-                        let barrier =
-                            if is_last { eff_commit.to_commit() } else { cladefs::Commit::Ordered };
-                        match madsim::time::timeout(STEP_RPC_TIMEOUT, g.commit(barrier)).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => return (g, written, Err((true, e))),
-                            Err(_) => return (g, written, Err((true, Errno::ETIMEDOUT))),
+                        let commit = if is_last { eff_commit } else { SimCommit::Ordered };
+                        let committing = g.commit(commit.to_commit());
+                        match madsim::time::timeout(STEP_RPC_TIMEOUT, committing).await {
+                            Ok(Ok(())) => telling.lock().unwrap().told(commit),
+                            Ok(Err(e)) => return (g, Err((true, e))),
+                            Err(_) => return (g, Err((true, Errno::ETIMEDOUT))),
                         }
                     }
-                    (g, written, Ok(()))
+                    (g, Ok(()))
                 })
                 .await;
+            let c = &mut self.model.cells[idx];
+            let Burst { told, asked } = std::mem::take(&mut *burst.lock().unwrap());
+            let last = told.iter().flat_map(|(_, written)| written).chain(&asked).next_back();
+            if let Some((extent, _)) = last {
+                c.next_seq = c.next_seq.max(extent.sequence + 1);
+            }
+            for (commit, written) in told {
+                c.told_written(written, commit);
+            }
+            // Its commit may have landed all the same.
+            c.maybe_written(asked);
 
             match run_res {
-                Ok((g, written, Ok(()))) => {
+                Ok((g, Ok(()))) => {
                     if had_open {
                         self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
                     } else {
                         let _ = node.spawn(async move { g.close() }).await;
                     }
-                    let c = &mut self.model.cells[idx];
+                    let c = &self.model.cells[idx];
                     let (kind, fsync, of_tenant) = (c.kind, c.fsync, c.tenant != 0);
-                    for (ext, spec) in written {
-                        if ext.sequence >= c.next_seq {
-                            c.next_seq = ext.sequence + 1;
-                        }
-                        match (eff_commit, is_wal) {
-                            (SimCommit::Uploaded, _) => {
-                                c.freed.remove(&ext);
-                                c.unsure.remove(&ext);
-                                c.durable.insert(ext, spec);
-                            }
-                            (SimCommit::Ordered, true) => {
-                                c.wal_freed.remove(&ext);
-                                c.unsure.remove(&ext);
-                                c.wal_durable.insert(ext, spec);
-                            }
-                            (SimCommit::Ordered, false) => {
-                                c.ordered_freed.remove(&ext);
-                                c.unsure.remove(&ext);
-                                c.ordered_pending.insert(ext, spec);
-                            }
-                        }
-                    }
-                    if eff_commit == SimCommit::Uploaded {
-                        c.promote_all_to_cold();
-                    }
                     self.observer().note_committed(kind, fsync);
                     if of_tenant {
                         self.observer().milestone("tenant_cell_committed");
@@ -1675,16 +1691,11 @@ impl ExecCtx {
                     }
                     Outcome::Committed { uploaded: eff_commit == SimCommit::Uploaded, wal: is_wal }
                 }
-                Ok((g, written, Err((at_commit, errno)))) => {
+                Ok((g, Err((at_commit, errno)))) => {
                     if had_open {
                         self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
                     } else {
                         let _ = node.spawn(async move { g.close() }).await;
-                    }
-                    // Any extent whose commit may have landed before the error goes into `unsure`.
-                    let c = &mut self.model.cells[idx];
-                    for (ext, spec) in written {
-                        c.unsure.insert(ext, spec);
                     }
                     Outcome::Failed { at_commit, errno: errno.raw() }
                 }
@@ -1757,25 +1768,7 @@ impl ExecCtx {
                     } else {
                         let _ = node.spawn(async move { g.close() }).await;
                     }
-                    let c = &mut self.model.cells[idx];
-                    match (eff_commit, is_wal) {
-                        (SimCommit::Uploaded, _) => {
-                            c.durable.remove(&ext);
-                            c.wal_durable.remove(&ext);
-                            c.ordered_pending.remove(&ext);
-                            c.unsure.remove(&ext);
-                            c.freed.insert(ext);
-                            c.promote_all_to_cold();
-                        }
-                        (SimCommit::Ordered, true) => {
-                            c.wal_durable.remove(&ext);
-                            c.wal_freed.insert(ext);
-                        }
-                        (SimCommit::Ordered, false) => {
-                            c.ordered_pending.remove(&ext);
-                            c.ordered_freed.insert(ext);
-                        }
-                    }
+                    self.model.cells[idx].told_freed(ext, eff_commit);
                     Outcome::Committed { uploaded: eff_commit == SimCommit::Uploaded, wal: is_wal }
                 }
                 Ok((g, Err((at_commit, errno)))) => {
@@ -2172,7 +2165,7 @@ impl ExecCtx {
             let inc = 0;
             self.model.on_host_crash(h, false, inc);
             if restart_after {
-                self.model.on_host_restart(h, true);
+                self.model.on_host_restart(h);
                 // Wait briefly for restarted host to come back.
                 let _ = self.connect_on_manager(h).await;
             }
@@ -2648,7 +2641,8 @@ impl ExecCtx {
             let settled = self.model.cells.iter().enumerate().filter(|(_, cell)| {
                 cell.owner == h
                     && cell.at_rest
-                    && !(cell.deleted || cell.maybe_deleted || cell.needs_reopen || cell.public)
+                    && !(cell.deleted || cell.maybe_deleted || cell.needs_reopen)
+                    && cell.public == Publicness::No
                     && !self.open_guests.contains_key(&cell.cell)
             });
             let settled: Vec<usize> = settled.map(|(idx, _)| idx).collect();
@@ -2696,7 +2690,7 @@ impl ExecCtx {
                 self.observer().milestone("host_crashed");
             }
             if restart_now {
-                self.model.on_host_restart(h, !lose_disk);
+                self.model.on_host_restart(h);
             }
             Outcome::Done
         })
@@ -2984,9 +2978,7 @@ impl ExecCtx {
                 // `inc` lost authorizes recovery to skip `inc` for EVERY cell attached to it!
                 for (i, c) in self.model.cells.iter_mut().enumerate() {
                     if i == idx || c.wal.attached_incarnation == Some(inc) {
-                        c.demote_wal_to_unsure();
-                        c.wal.declared_lost = true;
-                        c.wal.phase = WalPhase::DeclaredLost;
+                        c.backup_declared_lost();
                     }
                 }
                 self.observer().milestone("wal_declared_lost");
@@ -3346,6 +3338,19 @@ async fn told<T>(
         Ok(answered) => answered.map(tonic::Response::into_inner).map_err(Some),
         Err(_) => Err(None),
     }
+}
+
+/// The request that takes `cell` with `token`, wherever it is asked.
+fn taking(cell: &CellModel, token: u64, force_drop_wal: bool) -> CreateCellRequest {
+    take_cell_req(TakeSpec {
+        tenant: cell.tenant,
+        cell: cell.cell,
+        capacity: cell.capacity,
+        kind: cell.kind,
+        fsync: cell.fsync,
+        token,
+        force_drop_wal,
+    })
 }
 
 /// What `call`, an RPC of a step's, answered; or the step's outcome, `call` refused or unanswered.

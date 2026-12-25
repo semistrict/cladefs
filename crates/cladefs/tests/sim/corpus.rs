@@ -18,6 +18,7 @@ use super::ops::{
     DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk, WriteSize,
 };
 use super::tape;
+use cladefs_core::config::RatchetPolicy;
 
 fn base_schedule(seed: u64, config: ClusterConfig, ops: Vec<Op>) -> Schedule {
     Schedule { madsim_seed: seed, buggify_salt: 0x1234, config, ops, verify_gc_quiet: false }
@@ -241,7 +242,8 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
 
     // 5. A bucket an older build left, under each `[bucket] ratchet`: raised by the hosts' boot, or
     //    by an operator while they refuse to; then written, by them and after a crash. A cell is
-    //    made before the operator's raise, where the hosts serve by then, and after it.
+    //    made before the operator's raise, where the hosts serve by then, and after it. No operator
+    //    raises it for hosts that are to: they would hide hosts that can't.
     for (seed, (&policy, storage)) in (105..).zip(
         (RATCHET_POLICIES.iter())
             .flat_map(|policy| INITIAL_STORAGE_VERSIONS.map(|storage| (policy, storage))),
@@ -267,7 +269,10 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
                 burst_len: 2,
                 salt: 41,
             },
-            Op::RatchetBucket,
+            match policy {
+                RatchetPolicy::Manual => Op::RatchetBucket,
+                RatchetPolicy::Latest => Op::AdvanceTime { millis: 500 },
+            },
             create,
             Op::GuestWriteCommit {
                 cell_idx: 0,
@@ -666,16 +671,18 @@ pub fn core_and_config_seeds() -> Vec<Vec<u8>> {
             write(SimCommit::Uploaded, 2, 131),
             Op::DiskFault { io_faults: true, nvme_latency: true, crash_cut: true },
         ];
-        for salt in 0..6 {
+        // Enough system calls that some are cut and some fail whatever the draws, which any change of
+        // the daemon's shifts.
+        for salt in 0..12 {
             ops.push(write(SimCommit::Ordered, 3, 140 + salt));
-            ops.push(write(SimCommit::Uploaded, 3, 150 + salt));
+            ops.push(write(SimCommit::Uploaded, 3, 160 + salt));
             ops.push(Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false });
         }
         ops.extend([
             Op::DiskFault { io_faults: false, nvme_latency: true, crash_cut: false },
             Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false },
             Op::GuestOpen { cell_idx: 0 },
-            write(SimCommit::Uploaded, 2, 160),
+            write(SimCommit::Uploaded, 2, 180),
             Op::CheckReopenEquivalence { host: 1 },
             Op::NetworkFault { kind: NetFaultKind::Lossy { rate_pct: 5, latency_ms: 10 } },
             Op::GuestReadVerify { cell_idx: 0 },
