@@ -108,7 +108,7 @@ const KNOWN_FAILURES: [&str; 0] = [];
 /// name and a colon where they'd say as much of what we care for in another test: a test skipped
 /// for another fails its case, as it may be coverage lost.
 #[cfg(feature = "host")]
-const KNOWN_SKIPS: [&str; 50] = [
+const KNOWN_SKIPS: [&str; 51] = [
     // The guest's kernel has no device-mapper, whose targets these lose, fail or delay writes with
     // (a kernel of the tests' own could: board 19711).
     "Cannot run tests with fsdax on ",
@@ -166,9 +166,11 @@ const KNOWN_SKIPS: [&str; 50] = [
     // They want 16 GiB of scratch, or 10 free: disks that large cost every other test their time.
     "scratch device too small",
     "This test requires at least 10GB free",
-    // Of the tests' own surroundings, no file system's: manual pages, a shell linter, process
-    // accounting, hibernation, the source tree, and options of mkfs.xfs.
+    // Of the tests' own surroundings, no file system's: manual pages, the repairer that health
+    // monitoring calls, which no xfsprogs package has yet, a shell linter, process accounting,
+    // hibernation, the source tree, and options of mkfs.xfs.
     "man utility required",
+    "xfs_healer utility required",
     "checkbashisms utility required",
     "accton utility required",
     "userspace hibernation to swap is enabled",
