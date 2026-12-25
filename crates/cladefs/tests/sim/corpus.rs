@@ -329,6 +329,8 @@ fn far_behind_bucket_seeds() -> Vec<Vec<u8>> {
                     burst_len: 1,
                     salt: 50,
                 },
+                // The first commit its peer answers attaches it, which writes the cell's head.
+                write(WriteSize::Block4K, 1, 49),
                 Op::BucketFault { level: BucketFaultLevel::BlackHole },
             ];
             ops.extend((0..bursts).map(|burst| write(size, 4, 51 + burst)));
