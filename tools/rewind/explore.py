@@ -2,11 +2,11 @@
 # Copyright 2026 The cladefs Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Coverage-guided Falsum exploration of unmodified cladefs, one suite a run.
+"""Coverage-guided Falsim exploration of unmodified cladefs, one suite a run.
 
-Boots a Falsum cluster (a bucket node running cladefs-rewind-s3, two cladefsd hosts, a driver)
+Boots a Falsim cluster (a bucket node running cladefs-rewind-s3, two cladefsd hosts, a driver)
 and explores it with `Cluster.explore(mode="guided")`:
-  - `/dev/falsum-cov` BUGGIFY wired into cladefs's `bucket_cell::buggify!()` sites (`--config=rewind-x86_64`)
+  - `/dev/falsim-cov` BUGGIFY wired into cladefs's `bucket_cell::buggify!()` sites (`--config=rewind-x86_64`)
   - named probes, continuous `probe_max` counters, cross-node pairs and switch features
   - optional LLVM SanCov 8-bit edge counters (`--config=rewind-sancov-x86_64`, `--sancov-nodes`)
   - a nemesis (partitions, heals, pauses, hard crashes and cold restarts)
@@ -14,10 +14,10 @@ and explores it with `Cluster.explore(mode="guided")`:
   - failure recording and lineage minimization
 
 tools/rewind/run_kvm_explore.sh builds everything and runs this once a suite; run by hand, give it
-the Falsum binary, its guest kernel and initrd, and the rootfs (flags or FALSUM_* variables), from
-the Falsum SDK's environment (--run-once runs one branch and prints its nodes' logs instead):
+the Falsim binary, its guest kernel and initrd, and the rootfs (flags or FALSIM_* variables), from
+the Falsim SDK's environment (--run-once runs one branch and prints its nodes' logs instead):
 
-  uv run --directory "$FALSUM_REPO/sdk/python" python -u tools/rewind/explore.py \\
+  uv run --directory "$FALSIM_REPO/sdk/python" python -u tools/rewind/explore.py \\
       --suite full_chaos --time-budget-s 90 --branches 500
 """
 
@@ -31,7 +31,7 @@ import sys
 import time
 from pathlib import Path
 
-from falsum import Cluster, DiskFaults
+from falsim import Cluster, DiskFaults
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GUEST_DIR = REPO_ROOT / "tools" / "rewind" / "guest"
@@ -115,13 +115,13 @@ def guest_script(name: str) -> str:
 
 def rootfs_from_args(args: argparse.Namespace) -> Path:
     """Checks the artifacts and points the SDK's Cluster at the hypervisor and its guest."""
-    falsum_bin = artifact(args.falsum_bin, "FALSUM_BIN", "Falsum binary")
-    kernel = artifact(args.kernel, "FALSUM_KERNEL", "guest kernel")
-    initrd = artifact(args.initrd, "FALSUM_INITRD", "guest initrd")
-    rootfs = artifact(args.rootfs, "FALSUM_ROOTFS", "rootfs image")
-    os.environ["FALSUM_BIN"] = str(falsum_bin)
-    os.environ["FALSUM_KERNEL"] = str(kernel)
-    os.environ["FALSUM_INITRD"] = str(initrd)
+    falsim_bin = artifact(args.falsim_bin, "FALSIM_BIN", "Falsim binary")
+    kernel = artifact(args.kernel, "FALSIM_KERNEL", "guest kernel")
+    initrd = artifact(args.initrd, "FALSIM_INITRD", "guest initrd")
+    rootfs = artifact(args.rootfs, "FALSIM_ROOTFS", "rootfs image")
+    os.environ["FALSIM_BIN"] = str(falsim_bin)
+    os.environ["FALSIM_KERNEL"] = str(kernel)
+    os.environ["FALSIM_INITRD"] = str(initrd)
     return rootfs
 
 
@@ -352,13 +352,13 @@ def why_unexplored(report: dict, buggify: bool) -> list[str]:
     if not report.get("passed"):
         reasons.append("no branch passed: the cluster never came up, or every branch hung")
     # cladefs's shim (bucket_cell::buggify) does without a coverage region it can't open or whose
-    # layout it doesn't know, so branches pass without either when its names aren't Falsum's.
+    # layout it doesn't know, so branches pass without either when its names aren't Falsim's.
     if DAEMON_PROBES.isdisjoint(report.get("probes", [])):
-        reasons.append("cladefsd reached none of its probes: it did not find Falsum's coverage region")
+        reasons.append("cladefsd reached none of its probes: it did not find Falsim's coverage region")
     if buggify and not report.get("buggify_sites"):
         reasons.append("no BUGGIFY site was drawn: there were no faults to inject")
     if report.get("aborted_reason"):
-        reasons.append(f"Falsum stopped it early: {report['aborted_reason']}")
+        reasons.append(f"Falsim stopped it early: {report['aborted_reason']}")
     return reasons
 
 
@@ -529,10 +529,10 @@ async def run_once(args: argparse.Namespace) -> int:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--suite", choices=sorted(CHAOS_CLIENT_SUITES) + list(ORACLE_SUITES), default="full_chaos")
-    p.add_argument("--falsum-bin", default=None, help="Falsum binary (default: $FALSUM_BIN)")
-    p.add_argument("--kernel", default=None, help="Falsum guest kernel (default: $FALSUM_KERNEL)")
-    p.add_argument("--initrd", default=None, help="Falsum guest initrd (default: $FALSUM_INITRD)")
-    p.add_argument("--rootfs", default=None, help="cladefs EROFS rootfs (default: $FALSUM_ROOTFS)")
+    p.add_argument("--falsim-bin", default=None, help="Falsim binary (default: $FALSIM_BIN)")
+    p.add_argument("--kernel", default=None, help="Falsim guest kernel (default: $FALSIM_KERNEL)")
+    p.add_argument("--initrd", default=None, help="Falsim guest initrd (default: $FALSIM_INITRD)")
+    p.add_argument("--rootfs", default=None, help="cladefs EROFS rootfs (default: $FALSIM_ROOTFS)")
     p.add_argument(
         "--report-out",
         default=None,
