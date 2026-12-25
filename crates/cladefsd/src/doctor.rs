@@ -228,7 +228,7 @@ fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
     };
     check("VM cgroup PSI", Severity::Required, psi_check);
 
-    let swap_room = cgroup::swap_room(&dir);
+    let swap_room = cgroup::swap_room(&path);
     let swap_check = match swap_room {
         Some(0) => Err(format!(
             "effective memory.swap.max headroom is 0 bytes on {} or an ancestor: set \
@@ -265,7 +265,7 @@ fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
             swap.total >> 20
         ))
     } else if let Some(current_bytes) = current_bytes {
-        let share = vm_share(VmCgroup { current_bytes, swap_room, psi }, swap);
+        let share = vm_share(VmCgroup { current_bytes, swap_room, psi }).min(swap.room());
         if share > 0 {
             Ok(format!("up to {} MiB a second, as the host runs short", share >> 20))
         } else if current_bytes <= MIN_RESIDENT {

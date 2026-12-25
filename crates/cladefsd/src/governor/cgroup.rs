@@ -52,6 +52,14 @@ pub(crate) fn dir(path: &str) -> PathBuf {
     }
 }
 
+/// The directories of the cgroup at `path` and of each over it, up to the root, which has limits of
+/// its own where it is a cgroup namespace's.
+#[cfg(target_os = "linux")]
+pub(crate) fn up_from(path: &str) -> impl Iterator<Item = PathBuf> {
+    std::iter::successors(Some(dir(path)), |dir| dir.parent().map(Path::to_owned))
+        .take_while(|dir| dir.starts_with(ROOT))
+}
+
 /// The names of the cgroups in the one at `dir`: none if it is a leaf.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub(crate) fn children(dir: &Path) -> Result<Vec<String>, String> {
@@ -152,22 +160,16 @@ pub(crate) fn read_limit(path: &Path) -> Option<Option<u64>> {
     Some(Some(trimmed.parse().ok()?))
 }
 
-/// What the cgroup at `leaf` may still swap out: the least `memory.swap.max` leaves, its own and
-/// each ancestor's; none if none limits it.
+/// What the cgroup at `path` may still swap out: the least `memory.swap.max` leaves, its own and
+/// each one's over it; none if none limits it.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub(crate) fn swap_room(leaf: &Path) -> Option<u64> {
-    let mut dir = leaf.to_path_buf();
-    let mut tightest: Option<u64> = None;
-    loop {
-        if let Some(Some(max)) = read_limit(&dir.join("memory.swap.max")) {
-            let held = read_u64(&dir.join("memory.swap.current")).unwrap_or(0);
-            let room = max.saturating_sub(held);
-            tightest = Some(tightest.map_or(room, |best| best.min(room)));
-        }
-        if !dir.pop() || dir == Path::new(ROOT) || dir == Path::new("/sys/fs") {
-            return tightest;
-        }
-    }
+pub(crate) fn swap_room(path: &str) -> Option<u64> {
+    let room = |dir: PathBuf| {
+        let max = read_limit(&dir.join("memory.swap.max"))??;
+        let held = read_u64(&dir.join("memory.swap.current")).unwrap_or(0);
+        Some(max.saturating_sub(held))
+    };
+    up_from(path).filter_map(room).min()
 }
 
 #[cfg(test)]

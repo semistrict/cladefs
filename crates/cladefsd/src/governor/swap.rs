@@ -17,9 +17,11 @@ pub fn devices_of(proc_swaps: &str) -> impl Iterator<Item = &str> {
 /// The number of the zram device at `path`, `/dev/zram<N>`, if it is one.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn zram_of(path: &str) -> Option<u32> {
-    let number = path.strip_prefix("/dev/zram")?;
+    let name = path.strip_prefix("/dev/zram")?;
     // Another device, whose name only starts like zram's.
-    number.bytes().all(|byte| byte.is_ascii_digit()).then(|| number.parse().ok()).flatten()
+    let number: u32 = name.parse().ok()?;
+    // As the kernel writes it: `/dev/zram01`, or `+1`, is none of zram's.
+    (number.to_string() == name).then_some(number)
 }
 
 /// The host's swap devices, every one zram that writes to no disk: or which aren't, and what to do.
@@ -79,7 +81,14 @@ mod tests {
         assert_eq!(devices.into_iter().map(zram_of).collect::<Vec<_>>(), [Some(0), None, None]);
         assert_eq!(devices_of("").count(), 0);
         assert_eq!(devices_of("Filename Type Size Used Priority\n").count(), 0);
-        for other in ["/dev/zram", "/dev/zram+1", "/dev/zram0p1", "/dev/zram4294967296", "zram0"] {
+        for other in [
+            "/dev/zram",
+            "/dev/zram+1",
+            "/dev/zram01",
+            "/dev/zram0p1",
+            "/dev/zram4294967296",
+            "zram0",
+        ] {
             assert_eq!(zram_of(other), None, "{other}");
         }
     }

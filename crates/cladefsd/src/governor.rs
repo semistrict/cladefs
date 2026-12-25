@@ -268,19 +268,14 @@ pub(crate) fn pid_cgroup_pressured(pid: libc::pid_t) -> bool {
     let Ok(cgroups) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
         return false;
     };
-    let Some(mut dir) = cgroup::path_of(&cgroups).map(cgroup::dir) else {
+    let Some(path) = cgroup::path_of(&cgroups) else {
         return false;
     };
-    loop {
-        if let Ok(Some((max, room))) = cgroup::max_and_room(&dir)
-            && room < disk_reclaim_watermark(max)
-        {
-            return true;
-        }
-        if !dir.pop() || dir == std::path::Path::new("/sys/fs") {
-            return false;
-        }
-    }
+    cgroup::up_from(path).any(|dir| {
+        let limited = cgroup::max_and_room(&dir);
+        limited
+            .is_ok_and(|limit| limit.is_some_and(|(max, room)| room < disk_reclaim_watermark(max)))
+    })
 }
 
 #[cfg(all(target_os = "linux", madsim))]
@@ -434,17 +429,13 @@ pub fn memory_sample() -> std::io::Result<MemorySample> {
     let mut cgroup_available: Option<u64> = None;
     let mut cgroup_psi: Option<MemoryPressure> = None;
     if let Some(path) = cgroup::path_of(&cgroups) {
-        let mut dir = cgroup::dir(path);
         // The root's is the whole host's.
         if !path.is_empty() {
-            cgroup_psi = read_psi(&dir.join("memory.pressure"));
+            cgroup_psi = read_psi(&cgroup::dir(path).join("memory.pressure"));
         }
-        loop {
+        for dir in cgroup::up_from(path) {
             if let Some(room) = cgroup::room(&dir)? {
                 cgroup_available = Some(cgroup_available.map_or(room, |best| best.min(room)));
-            }
-            if !dir.pop() || dir == std::path::Path::new("/sys/fs") {
-                break;
             }
         }
     }
@@ -1353,9 +1344,8 @@ impl GovernorLoop {
                 // By the host's own `MemAvailable`, never the room in the daemon's cgroup, if
                 // limited: what is swapped out elsewhere makes none there.
                 let watermark = reclaim::watermark(self.headroom, self.floor, held);
-                let pass_budget = reclaim::pass_budget(watermark, sample.host_available);
-                if pass_budget > 0 && sample.swap.room() > 0 {
-                    reclaim::spawn(daemon, pass_budget);
+                if reclaim::pass_budget(watermark, sample.host_available, sample.swap) > 0 {
+                    reclaim::spawn(daemon, watermark);
                 }
             }
         }

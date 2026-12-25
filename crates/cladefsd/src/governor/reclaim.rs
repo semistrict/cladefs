@@ -119,39 +119,38 @@ pub fn watermark(headroom: u64, floor: u64, held: u64) -> u64 {
 }
 
 /// The most a pass may ask for: what the host's available memory lacks of `watermark`, within
-/// [`PASS_MAX`].
+/// [`PASS_MAX`] and what of `swap` may be filled.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn pass_budget(watermark: u64, host_available: u64) -> u64 {
-    worth_asking(watermark.saturating_sub(host_available).min(PASS_MAX))
+pub fn pass_budget(watermark: u64, host_available: u64, swap: HostSwap) -> u64 {
+    worth_asking(watermark.saturating_sub(host_available).min(PASS_MAX).min(swap.room()))
 }
 
 /// What one VM adds to a pass: an eighth of its resident memory, unless it is under pressure, or
 /// can't be told to be free of it.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn vm_share(vm: VmCgroup, swap: HostSwap) -> u64 {
+pub fn vm_share(vm: VmCgroup) -> u64 {
     let Some(psi) = vm.psi else { return 0 };
     if psi.some_avg10_bps >= PSI_LIMIT_BPS || psi.full_avg10_bps > 0 {
         return 0;
     }
     let above_floor = vm.current_bytes.saturating_sub(MIN_RESIDENT);
     let share = (vm.current_bytes / 8).min(above_floor).min(STEP_MAX);
-    worth_asking(share.min(vm.swap_room.unwrap_or(u64::MAX)).min(swap.room()))
+    worth_asking(share.min(vm.swap_room.unwrap_or(u64::MAX)))
 }
 
 /// What a pass asks for, of the daemon and its VMs together: what each of `vms` adds
-/// ([`vm_share`]), within `pass_budget` and the swap there is for it. Takes no more of `vms`, each
-/// read from the kernel, once they add up to that.
+/// ([`vm_share`]), within `pass_budget`. Takes no more of `vms`, each read from the kernel, once
+/// they add up to that.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn amount(vms: impl IntoIterator<Item = VmCgroup>, swap: HostSwap, pass_budget: u64) -> u64 {
-    let most = pass_budget.min(swap.room());
+pub fn amount(vms: impl IntoIterator<Item = VmCgroup>, pass_budget: u64) -> u64 {
     let mut vms = vms.into_iter();
     let mut added = 0u64;
-    while added < most
+    while added < pass_budget
         && let Some(vm) = vms.next()
     {
-        added = added.saturating_add(vm_share(vm, swap));
+        added = added.saturating_add(vm_share(vm));
     }
-    worth_asking(added.min(most))
+    worth_asking(added.min(pass_budget))
 }
 
 /// `bytes` in whole slabs, or none if under [`STEP_MIN`].
@@ -232,10 +231,11 @@ pub(super) fn holds_growth(daemon: &Daemon, now: Instant) -> bool {
     reclaim.busy.load(Ordering::Acquire) || reclaim.pace.lock().unwrap().holds_growth(now)
 }
 
-/// Makes a pass of at most `pass_budget` bytes on a blocking worker, as the kernel reclaims in the
-/// call: the thread that evicts never waits for it. None while another runs.
+/// Makes a pass on a blocking worker, as the kernel reclaims in the call: the thread that evicts
+/// never waits for it. None while another runs. `watermark` is what the host's available memory is
+/// to be brought to.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub(super) fn spawn(daemon: &Arc<Daemon>, pass_budget: u64) {
+pub(super) fn spawn(daemon: &Arc<Daemon>, watermark: u64) {
     super::spawn_non_overlapping(
         daemon,
         |daemon| &daemon.governor.reclaim.busy,
@@ -244,7 +244,7 @@ pub(super) fn spawn(daemon: &Arc<Daemon>, pass_budget: u64) {
             if reclaim.pace.lock().unwrap().puts_off(Instant::now()) {
                 return;
             }
-            let met = match pass(daemon, pass_budget) {
+            let met = match pass(daemon, watermark) {
                 // Nothing to ask for, which says nothing of what the kernel would have taken.
                 Ok(None) => return,
                 Ok(Some(met)) => met,
@@ -262,7 +262,7 @@ pub(super) fn spawn(daemon: &Arc<Daemon>, pass_budget: u64) {
 /// was nothing to ask for. An error if it refused one, or how much and of which cgroup can't be
 /// told.
 #[cfg(all(target_os = "linux", not(madsim)))]
-fn pass(daemon: &Daemon, pass_budget: u64) -> Result<Option<bool>, String> {
+fn pass(daemon: &Daemon, watermark: u64) -> Result<Option<bool>, String> {
     let reclaim = &daemon.governor.reclaim;
     let own = cgroup::of_process(None)?;
     let vms = crate::server::connected_vm_cgroups(daemon)?;
@@ -275,19 +275,21 @@ fn pass(daemon: &Daemon, pass_budget: u64) -> Result<Option<bool>, String> {
             Some(VmCgroup {
                 // Gone since, as its VM exited: it adds nothing.
                 current_bytes: cgroup::read_u64(&dir.join("memory.current"))?,
-                swap_room: cgroup::swap_room(&dir),
+                swap_room: cgroup::swap_room(vm),
                 psi: super::read_psi(&dir.join("memory.pressure")),
             })
         });
-    let mut left = amount(shares, host_swap()?, pass_budget);
+    let (available, swap) = host_memory()?;
+    let mut left = amount(shares, pass_budget(watermark, available, swap));
     let file = cgroup::dir(&cgroup::common(&own, &vms)).join("memory.reclaim");
     let mut met = None;
     // From here, however long the VMs took to look at.
     let started = Instant::now();
-    while left > 0 && started.elapsed() < INTERVAL {
-        // What is free now: VMs, and the kernel's own reclaim, fill it meanwhile.
-        let swap = host_swap()?;
-        let step = worth_asking(left.min(STEP_MAX).min(swap.room()));
+    while started.elapsed() < INTERVAL {
+        // What the host lacks now, and has of swap: a process that exits ends the shortage, and VMs
+        // and the kernel's own reclaim fill the swap.
+        let (available, swap) = host_memory()?;
+        let step = left.min(STEP_MAX).min(pass_budget(watermark, available, swap));
         if step == 0 {
             break;
         }
@@ -298,7 +300,8 @@ fn pass(daemon: &Daemon, pass_budget: u64) -> Result<Option<bool>, String> {
             Ok(()) => reclaim.took(step),
             // It took less, or was interrupted: what it took shows only in the swap filled since.
             Err(err) if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) => {
-                reclaim.took(swap.free.saturating_sub(host_swap()?.free).min(step));
+                let (_, after) = host_memory()?;
+                reclaim.took(swap.free.saturating_sub(after.free).min(step));
                 return Ok(Some(false));
             }
             Err(err) => return Err(format!("{}: {err}", file.display())),
@@ -358,13 +361,14 @@ impl SharedReclaim {
     }
 }
 
-/// The host's swap now.
+/// The host's available memory, and its swap, now.
 #[cfg(all(target_os = "linux", not(madsim)))]
-fn host_swap() -> Result<HostSwap, String> {
+fn host_memory() -> Result<(u64, HostSwap), String> {
     // The real kernel's procfs, outside the simulation, as the cfg above says.
     let meminfo = std::fs::read_to_string("/proc/meminfo")
         .map_err(|err| format!("reading /proc/meminfo: {err}"))?;
-    Ok(HostSwap::of(&meminfo))
+    let (_, available) = super::meminfo_of(&meminfo).ok_or("/proc/meminfo: no MemAvailable")?;
+    Ok((available, HostSwap::of(&meminfo)))
 }
 
 #[cfg(test)]
@@ -386,36 +390,35 @@ mod tests {
     /// The brake: only VMs known not to stall on memory add to what is asked for.
     #[test]
     fn a_vm_under_pressure_adds_nothing() {
-        assert_eq!(amount([calm(512 * MIB)], SWAP, PASS_MAX), 64 * MIB);
-        assert_eq!(amount([calm(512 * MIB), pressed(100, 0)], SWAP, PASS_MAX), 64 * MIB);
-        assert_eq!(amount([pressed(99, 0)], SWAP, PASS_MAX), 64 * MIB);
+        assert_eq!(amount([calm(512 * MIB)], PASS_MAX), 64 * MIB);
+        assert_eq!(amount([calm(512 * MIB), pressed(100, 0)], PASS_MAX), 64 * MIB);
+        assert_eq!(amount([pressed(99, 0)], PASS_MAX), 64 * MIB);
         for busy in [pressed(100, 0), pressed(0, 1), VmCgroup { psi: None, ..calm(1 << 30) }] {
-            assert_eq!(amount([busy, busy], SWAP, PASS_MAX), 0, "{busy:?}");
+            assert_eq!(amount([busy, busy], PASS_MAX), 0, "{busy:?}");
         }
     }
 
     #[test]
     fn a_pass_stays_within_its_bounds() {
         // Of the VM: its working set, and what it may swap.
-        assert_eq!(amount([calm(MIN_RESIDENT + STEP_MIN - 1)], SWAP, PASS_MAX), 0);
-        assert_eq!(amount([calm(MIN_RESIDENT + STEP_MIN)], SWAP, PASS_MAX), STEP_MIN);
+        assert_eq!(amount([calm(MIN_RESIDENT + STEP_MIN - 1)], PASS_MAX), 0);
+        assert_eq!(amount([calm(MIN_RESIDENT + STEP_MIN)], PASS_MAX), STEP_MIN);
         let limited = |room| VmCgroup { swap_room: Some(room), ..calm(1 << 30) };
-        assert_eq!(amount([limited(0)], SWAP, PASS_MAX), 0);
-        assert_eq!(amount([limited(9 * MIB + 1)], SWAP, PASS_MAX), 9 * MIB);
-        // Of the pass, however many VMs or large.
-        let many = std::iter::repeat_n(calm(u64::MAX), 1000);
-        assert_eq!(amount(many.clone(), SWAP, PASS_MAX), PASS_MAX);
-        assert_eq!(amount(many.clone(), SWAP, 100 * MIB), 100 * MIB);
-        // Which are looked at no further than it takes: these never end.
-        assert_eq!(amount(std::iter::repeat(calm(u64::MAX)), SWAP, PASS_MAX), PASS_MAX);
-        // Of the host's swap, its reserve left.
+        assert_eq!(amount([limited(0)], PASS_MAX), 0);
+        assert_eq!(amount([limited(9 * MIB + 1)], PASS_MAX), 9 * MIB);
+        // Of the pass, however many VMs or large: these never end.
+        let endless = std::iter::repeat(calm(u64::MAX));
+        assert_eq!(amount(endless.clone(), PASS_MAX), PASS_MAX);
+        assert_eq!(amount(endless, 100 * MIB), 100 * MIB);
+        // Of the host's shortage.
+        assert_eq!(pass_budget(u64::MAX, 0, SWAP), PASS_MAX);
+        assert_eq!(pass_budget(10 * MIB, 10 * MIB - STEP_MIN, SWAP), STEP_MIN);
+        assert_eq!(pass_budget(10 * MIB, 11 * MIB, SWAP), 0);
+        // Of its swap, the reserve left.
         let reserve = SWAP.reserve();
-        assert_eq!(amount(many.clone(), HostSwap { free: reserve, ..SWAP }, PASS_MAX), 0);
+        assert_eq!(pass_budget(u64::MAX, 0, HostSwap { free: reserve, ..SWAP }), 0);
         let nearly = HostSwap { free: reserve + 10 * MIB, ..SWAP };
-        assert_eq!(amount(many, nearly, PASS_MAX), 10 * MIB);
-        assert_eq!(pass_budget(u64::MAX, 0), PASS_MAX);
-        assert_eq!(pass_budget(10 * MIB, 10 * MIB - STEP_MIN), STEP_MIN);
-        assert_eq!(pass_budget(10 * MIB, 11 * MIB), 0);
+        assert_eq!(pass_budget(u64::MAX, 0, nearly), 10 * MIB);
     }
 
     /// A pass the kernel doesn't meet puts the next off for twice as long, though it took
