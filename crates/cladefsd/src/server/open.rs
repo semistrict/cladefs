@@ -326,7 +326,8 @@ impl Connection {
                         (final_path, how, Some(cell), Some(cell), false)
                     }
                     codec::Opening::CreateEphemeral(capacity, kind) => {
-                        let staging = crate::disks::DiskPool::staging_path(&disk, req_cell.tenant).await?;
+                        let staging =
+                            crate::disks::DiskPool::staging_path(&disk, req_cell.tenant).await?;
                         let made = cells::create(
                             daemon,
                             staging.clone(),
