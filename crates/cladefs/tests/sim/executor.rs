@@ -1937,7 +1937,7 @@ impl ExecCtx {
         })
     }
 
-    fn op_abort_ephemeral_migration(
+    pub(super) fn op_abort_ephemeral_migration(
         &mut self,
         target_cell: Option<usize>,
         try_handover_first: bool,

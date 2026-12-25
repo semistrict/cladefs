@@ -31,6 +31,10 @@ use std::time::Duration;
 /// ([`bucket_cell::object_bucket::ZOMBIE_HOLD`]).
 const HEALED_WITHIN: Duration =
     Duration::from_secs(3 * bucket_cell::object_bucket::ZOMBIE_HOLD.as_secs() + 60);
+/// How long a host may keep a staging directory, healed: a pre-copy's whose source is gone it keeps
+/// for as long as the source may come back, and looks four times in that.
+const STAGED_WITHIN: Duration =
+    Duration::from_secs(cladefs::cladefsd::migration::IDLE.as_secs() * 5 / 4 + 60);
 /// How long between tries.
 const AGAIN_AFTER: Duration = Duration::from_millis(200);
 /// How long a host's drain may take before the last sweeps.
@@ -65,6 +69,7 @@ impl ExecCtx {
             Box::pin(self.verify_versions(idx)).await;
         }
 
+        self.end_migrations().await;
         self.verify_nothing_staged().await;
 
         self.cluster.stop_collecting();
@@ -107,6 +112,19 @@ impl ExecCtx {
         }
     }
 
+    /// Ends each ephemeral migration still under way, as its caller would who gives it up: its rounds
+    /// go on for as long as nobody does.
+    async fn end_migrations(&mut self) {
+        for idx in 0..self.model.cells.len() {
+            let ended = self.op_abort_ephemeral_migration(Some(idx), false).await;
+            assert!(
+                matches!(ended, Outcome::Done | Outcome::Skipped),
+                "a migration ends not, healed ({ended:?}): {:?}",
+                self.model.cells[idx]
+            );
+        }
+    }
+
     /// No host keeps what a making or a hand-over that failed left on its disk: healed, each clears
     /// it with no restart (board 19734).
     async fn verify_nothing_staged(&self) {
@@ -119,7 +137,7 @@ impl ExecCtx {
                     break;
                 }
                 let waited = healing.elapsed();
-                assert!(waited < HEALED_WITHIN, "host {h}, healed, keeps {staged:?}");
+                assert!(waited < STAGED_WITHIN, "host {h}, healed, keeps {staged:?}");
                 madsim::time::sleep(AGAIN_AFTER).await;
             }
         }

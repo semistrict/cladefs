@@ -672,10 +672,10 @@ pub fn core_and_config_seeds() -> Vec<Vec<u8>> {
             Op::DiskFault { io_faults: true, nvme_latency: true, crash_cut: true },
         ];
         // Enough system calls that some are cut and some fail whatever the draws, which any change of
-        // the daemon's shifts.
-        for salt in 0..12 {
-            ops.push(write(SimCommit::Ordered, 3, 140 + salt));
-            ops.push(write(SimCommit::Uploaded, 3, 160 + salt));
+        // the daemon's shifts: as many as a tape holds.
+        for salt in 0..9 {
+            ops.push(write(SimCommit::Ordered, 6, 140 + salt));
+            ops.push(write(SimCommit::Uploaded, 6, 160 + salt));
             ops.push(Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false });
         }
         ops.extend([
