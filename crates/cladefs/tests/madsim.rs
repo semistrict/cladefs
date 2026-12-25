@@ -2118,6 +2118,16 @@ async fn migrating(source: u8, target: u8, cell: u64) -> Result<u64, tonic::Stat
     .map(|migrated| migrated.into_inner().migration)
 }
 
+/// Has host 1 hand the ephemeral `cell` over, asked again as in [`answering`] while its target fails
+/// by a moment's trouble: what it answered, by its errno.
+async fn handed_over(cell: u64) -> Result<(), Option<cladefs::Errno>> {
+    use cladefs::cladefsd::control::proto::HandOverEphemeralCellRequest;
+    let request = HandOverEphemeralCellRequest { tenant: 0, cell };
+    let answer =
+        answering(1, || async move { connect(1).await.hand_over_ephemeral_cell(request).await });
+    answer.await.map(drop).map_err(|status| cladefs::cladefsd::control::errno(&status))
+}
+
 /// An ephemeral cell forked on host 1, `host`, of a version of a base there whose block it
 /// inherits (`block_of(99, 1)`), its calls from `manager`: the base's cell, and the ephemeral
 /// one's.
@@ -2237,21 +2247,23 @@ async fn recover_staged_promotion(restart: bool) {
     let source = head.promoting.unwrap();
     let target = daemon_on(nodes[1].id()).unwrap();
     target_fault(&target, Some(TargetFault::AfterAccept));
-    let result = manager
-        .spawn(async move {
-            connect(1)
-                .await
-                .hand_over_ephemeral_cell(HandOverEphemeralCellRequest { tenant: 0, cell: child })
-                .await
-                .map_err(|s| cladefs::cladefsd::control::errno(&s))
-        })
-        .await
-        .unwrap();
+    // The target may fail before its moves too, which answers the same: asked again until one landed.
+    let mut moved = false;
+    while !moved {
+        let request = HandOverEphemeralCellRequest { tenant: 0, cell: child };
+        let answered = manager
+            .spawn(async move { connect(1).await.hand_over_ephemeral_cell(request).await })
+            .await
+            .unwrap();
+        let errno = cladefs::cladefsd::control::errno(&answered.unwrap_err());
+        assert_eq!(errno, Some(cladefs::Errno::ENOTCONN));
+        let head = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
+        moved = head.promoting != Some(source);
+    }
     if !restart {
         target_fault(&target, None);
     }
     drop(target);
-    assert_eq!(result.unwrap_err(), Some(cladefs::Errno::ENOTCONN));
     kill_down(nodes[0].id()).await;
     if restart {
         restart_host(nodes[1].id()).await;
@@ -2417,7 +2429,7 @@ async fn a_cell_its_target_refuses_is_the_sources_again() {
         assert!(!offered.await.unwrap(), "offered still, refused {refusal}");
     }
     manager.spawn(migrating(1, 2, child)).await.unwrap().unwrap();
-    hand_over().await.unwrap().unwrap();
+    manager.spawn(handed_over(child)).await.unwrap().unwrap();
 }
 
 /// Board 8577: a target that takes a migration's files and never answers (failpoint
@@ -2544,7 +2556,7 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
     assert_eq!(left, Vec::new(), "the cell, or its staging, left on the target");
 
     manager.spawn(migrate()).await.unwrap().unwrap();
-    manager.spawn(hand_over()).await.unwrap().unwrap();
+    manager.spawn(handed_over(child)).await.unwrap().unwrap();
     assert_eq!(read_all(1).await.unwrap(), (child, written));
 }
 

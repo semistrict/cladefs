@@ -120,6 +120,10 @@ pub enum TargetFault {
     /// Holds a source's aborts that found no offer, before they read the cell's head, for as long as
     /// it is armed.
     AbortLooked,
+    /// Holds a source's first call to migrate a cell, its directory found and nothing begun.
+    MigrationAsked,
+    /// Holds a source's first call to hand a cell over, its migration found and nothing offered.
+    HandOverAsked,
 }
 
 #[cfg(madsim)]
@@ -160,6 +164,16 @@ impl Fault {
     }
 }
 
+#[cfg(madsim)]
+impl Fault {
+    /// [`hold_while`](Self::hold_while), of one call alone: those after it go on.
+    async fn hold_first(&self, fault: TargetFault) {
+        if self.held.load(Ordering::SeqCst) == 0 {
+            self.hold_while(fault).await;
+        }
+    }
+}
+
 /// A call that a [`Fault`] holds, until it goes on or is dropped.
 #[cfg(madsim)]
 struct Held<'a>(&'a AtomicUsize);
@@ -195,7 +209,7 @@ pub(super) struct Outgoing {
     plan: CellHandover,
     stop: watch::Sender<bool>,
     rounds: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Whether it was aborted: a hand-over beside the abort offers the cell no more.
+    /// Whether it is over: a hand-over beside the call that ended it offers the cell no more.
     aborted: AtomicBool,
 }
 
@@ -286,48 +300,63 @@ pub(super) fn under_way_on(daemon: &Daemon) -> (usize, usize, usize) {
     (preparing, moving, target::being_taken(daemon))
 }
 
-/// A cell's entry in [`State::outgoing`], held while something of it begins: gone once this is,
-/// unless a migration took its place.
+/// A cell's entry in [`State::outgoing`], held while something of it begins, and gone once this is.
 pub(super) struct Reserved {
     daemon: Arc<Daemon>,
-    cell: CellId,
+    /// None once a migration took the entry's place ([`begin`](Self::begin)).
+    cell: Option<CellId>,
 }
 
 impl Reserved {
     /// Keeps the cell at `path` from any other migration: `EBUSY` if one is under way, none if the
     /// directory is none of the disks', whose cells alone migrate.
-    fn new(daemon: &Arc<Daemon>, path: &Path, to: Underway) -> Result<Option<Self>, Errno> {
+    async fn new(daemon: &Arc<Daemon>, path: &Path, to: Underway) -> Result<Option<Self>, Errno> {
         let Some(cell) = DiskPool::cell_at(path) else { return Ok(None) };
-        let mut outgoing = daemon.migrations.outgoing.lock().unwrap();
-        match outgoing.get(&cell) {
-            None => {}
-            // It moved the cell, which is back since: whoever asked for it learned so elsewhere.
-            Some(Underway::Moving(out))
-                if *out.stop.borrow() && out.copy != cladefs_core::copies::at(path) => {}
-            Some(_) => return Err(Errno::EBUSY),
+        let copy = cladefs_core::copies::at(path);
+        loop {
+            let other = {
+                let mut outgoing = daemon.migrations.outgoing.lock().unwrap();
+                match outgoing.get(&cell) {
+                    None => {
+                        outgoing.insert(cell, to);
+                        return Ok(Some(Self { daemon: Arc::clone(daemon), cell: Some(cell) }));
+                    }
+                    Some(Underway::Moving(out)) if out.copy != copy => Arc::clone(out),
+                    Some(_) => return Err(Errno::EBUSY),
+                }
+            };
+            // Of the two directories one is the cell's no more. The migration's, if it moved the cell,
+            // which is back since: whoever asked for it learned so elsewhere. Or the caller's, which
+            // looked the cell up before all that.
+            let now = crate::cells::find_managed_cell(daemon, cell).await?;
+            if now.is_none_or(|now| cladefs_core::copies::at(&now) != copy) {
+                return Err(Errno::EBUSY);
+            }
+            other.aborted.store(true, Ordering::SeqCst);
+            // Its rounds may have ended already: nobody listens then.
+            let _ = other.stop.send(true);
+            forget(daemon, cell, &other);
         }
-        outgoing.insert(cell, to);
-        Ok(Some(Self { daemon: Arc::clone(daemon), cell }))
     }
 
-    fn begin(self, migration: Arc<Outgoing>) {
+    fn begin(mut self, migration: Arc<Outgoing>) {
+        let Some(cell) = self.cell.take() else { return };
         let mut outgoing = self.daemon.migrations.outgoing.lock().unwrap();
-        outgoing.insert(self.cell, Underway::Moving(migration));
+        outgoing.insert(cell, Underway::Moving(migration));
     }
 }
 
 impl Drop for Reserved {
     fn drop(&mut self) {
-        let mut outgoing = self.daemon.migrations.outgoing.lock().unwrap();
-        if matches!(outgoing.get(&self.cell), Some(Underway::Preparing | Underway::Kept)) {
-            outgoing.remove(&self.cell);
+        if let Some(cell) = self.cell {
+            self.daemon.migrations.outgoing.lock().unwrap().remove(&cell);
         }
     }
 }
 
 /// Keeps the cell at `path` from migrating until the guard is dropped: `EBUSY` if it migrates.
-pub(super) fn keep(daemon: &Arc<Daemon>, path: &Path) -> Result<Option<Reserved>, Errno> {
-    Reserved::new(daemon, path, Underway::Kept)
+pub(super) async fn keep(daemon: &Arc<Daemon>, path: &Path) -> Result<Option<Reserved>, Errno> {
+    Reserved::new(daemon, path, Underway::Kept).await
 }
 
 fn status(what: impl std::fmt::Display, err: impl std::fmt::Display) -> Status {
@@ -432,7 +461,10 @@ pub(super) async fn migrate_on(
     })
     .await
     .map_err(control_errno)?;
-    let reserved = Reserved::new(daemon, &path, Underway::Preparing).map_err(control_errno)?;
+    #[cfg(madsim)]
+    daemon.migrations.fault.hold_first(TargetFault::MigrationAsked).await;
+    let reserved =
+        Reserved::new(daemon, &path, Underway::Preparing).await.map_err(control_errno)?;
     let reserved = reserved.ok_or_else(|| control_errno(Errno::EINVAL))?;
     // Not before: a hand-over may have closed the cell since, or moved it, and can't any more.
     if crate::cells::managed_cell_dir(daemon, cell).await.map_err(control_errno)? != path {
@@ -569,6 +601,8 @@ pub(super) async fn hand_over_on(daemon: &Arc<Daemon>, cell: CellId) -> Result<(
             // It may have moved all the same: the caller asks again, or aborts.
             return Err(map_peer_transport(err));
         }
+        // Another call for the same may be under way, and must not offer the cell after this.
+        outgoing.aborted.store(true, Ordering::SeqCst);
         let aborted = handover::abort_plan(daemon, Some(&outgoing.plan)).await?;
         if aborted.moved.is_empty() {
             forget(daemon, cell, &outgoing);
@@ -594,6 +628,8 @@ async fn offered(
     daemon: &Arc<Daemon>,
     outgoing: &Outgoing,
 ) -> Result<Vec<(handover::Digest32, Offer)>, Status> {
+    #[cfg(madsim)]
+    daemon.migrations.fault.hold_first(TargetFault::HandOverAsked).await;
     if bucket_cell::buggify!(0.25) {
         bucket_cell::buggify::hold(OFFER_HOLD).await;
     }

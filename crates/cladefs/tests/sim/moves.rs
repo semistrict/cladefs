@@ -401,12 +401,14 @@ impl ExecCtx {
     /// Asks once more for the hand-over of an ephemeral cell under way: whether it was asked.
     async fn ask_again(&mut self, idx: usize) -> bool {
         let CellId { tenant, id: cell } = self.cell_of(idx);
-        let Some(m) = self.moves.last_mut().filter(|m| m.plan.is_none()) else { return false };
-        m.twice = true;
-        let src = m.src;
-        let Ok(mut cli) = self.connect_on_manager(src).await else { return false };
+        let Some(at) = self.moves.iter().position(|m| m.plan.is_none() && m.cells == [idx]) else {
+            return false;
+        };
+        let Ok(mut cli) = self.connect_on_manager(self.moves[at].src).await else { return false };
+        self.moves[at].twice = true;
         let again = cli.hand_over_ephemeral_cell(HandOverEphemeralCellRequest { tenant, cell });
-        drop(madsim::time::timeout(STEP_RPC_TIMEOUT, again).await);
+        let answered = madsim::time::timeout(STEP_RPC_TIMEOUT, again).await.ok();
+        self.moves[at].heard(answered.map(|said| said.map(drop).map_err(Refused::from)));
         true
     }
 
@@ -442,7 +444,7 @@ impl ExecCtx {
         // Held up perhaps, with a whole copy that is no cell's: its daemon stops, and finds it.
         if opened.is_err() && self.stop_process(dst).await {
             opened = self.open_as_it_comes(idx, dst).await;
-            if opened.is_err() && self.has_staged(dst, idx) {
+            if matches!(opened, Err(Errno::ENOENT)) && self.has_staged(dst, idx) {
                 self.observer().milestone("staged_copy_is_no_cell");
             }
         }
@@ -611,11 +613,9 @@ impl ExecCtx {
             let lost = self.disk_losses(m.src) != m.src_losses;
             m.ended(if lost { Said::Nothing } else { said });
         }
-        // The hand-over that the abort ended says so too, soon.
-        if let Some(mut answer) = m.answer.take()
-            && let Ok(answered) = madsim::time::timeout(Duration::from_secs(1), &mut answer).await
-        {
-            m.heard(answered.ok().flatten());
+        // The hand-over that the abort ended says so too, or nothing by its caller's own bound.
+        if let Some(answer) = m.answer.take() {
+            m.heard(answer.await.ok().flatten());
         }
         let mut places = Vec::with_capacity(m.cells.len());
         for &cell in &m.cells {
@@ -900,9 +900,11 @@ impl ExecCtx {
         self.observer().milestone("ephemeral_promoted");
     }
 
-    /// Learns what became of the cells whose promotion got no answer as their host crashed.
+    /// Learns what the crashes since took: of the writers' logs, and of the cells whose promotion got
+    /// no answer as their host crashed.
     pub(super) async fn settle_crashes(&mut self) {
         for idx in 0..self.model.cells.len() {
+            self.settle_log(idx).await;
             let c = &self.model.cells[idx];
             if c.deleted || c.moving || c.crash.is_none() {
                 continue;
@@ -1228,6 +1230,22 @@ impl ExecCtx {
         (!(1..=self.host_count()).any(runs)).then_some(peer)
     }
 
+    /// Of what was told Wal by a writer that lost power since, its disk may have some: more than
+    /// nothing, and no more is promised once the backup is no more either. Which backup that was, the
+    /// head alone knows: the writer may have replaced one that failed. With the writer's disk gone
+    /// too, the log is held, and a taking refused.
+    async fn settle_log(&mut self, idx: usize) {
+        let c = &self.model.cells[idx];
+        let told = !c.wal_durable.is_empty() || !c.wal_freed.is_empty();
+        if c.deleted || !told || !c.wal.log_unsynced || c.wal.wal_held_expected {
+            return;
+        }
+        if self.dead_backup(idx).await.is_some() {
+            self.model.cells[idx].demote_wal_to_unsure();
+            self.observer().milestone("unsynced_log_lost_its_backup");
+        }
+    }
+
     /// Everything healed: whether the disk of the cell's last writer has the one copy of its log, its
     /// backup being no more. It is opened there then: taken elsewhere, the log would be given up. What
     /// neither is sure to have is not expected any more, which a step may have been too blind to say:
@@ -1311,7 +1329,7 @@ impl ExecCtx {
                     self.model.cells[idx].token = self.take_healed(idx, host).await;
                 }
                 // Its host's copy may be dropped, unanswered: it is in the bucket.
-                Err(Errno::ENOENT) if std::mem::take(&mut self.model.cells[idx].drop_tried) => {
+                Err(Errno::ENOENT) if self.model.cells[idx].drop_tried.take().is_some() => {
                     self.model.cells[idx].demote_ordered_to_unsure();
                     let host = self.model.cells[idx].owner;
                     self.model.cells[idx].token = self.take_healed(idx, host).await;

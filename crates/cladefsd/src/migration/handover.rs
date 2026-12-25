@@ -364,7 +364,7 @@ pub(crate) async fn start(
         }
         // Until it is marked as offered, which keeps it from both.
         let _kept = match migration.is_none() && m.is_ephemeral() {
-            true => Some(kept_from_others(d, m.cell, &path)?),
+            true => Some(kept_from_others(d, m.cell, &path).await?),
             false => None,
         };
         offered.push(offer(d, &b, &p, m, &path).await?);
@@ -379,9 +379,13 @@ pub(crate) async fn start(
 
 /// Keeps `cell`, at `path`, from migrating and from being promoted: `EBUSY` if it does either, which
 /// ends first. A migration left behind would go on once the cell is back.
-fn kept_from_others(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<impl Sized, Status> {
+async fn kept_from_others(
+    d: &Arc<Daemon>,
+    cell: CellId,
+    path: &Path,
+) -> Result<impl Sized + use<>, Status> {
     let busy = |doing| move |err| saying(err, format!("cell {cell} {doing}, not aborted yet"));
-    let migration = super::keep(d, path).map_err(busy("migrates"))?;
+    let migration = super::keep(d, path).await.map_err(busy("migrates"))?;
     let key = cells::cell_dir_key(path);
     let promotion = crate::promote::guard_delete(d, &key).map_err(busy("is being promoted"))?;
     Ok((migration, promotion))
@@ -534,7 +538,7 @@ pub(super) struct Looked {
     copies: Vec<CellCopy>,
     /// Whether every disk was listed by then.
     whole: bool,
-    /// Whether the offer was found, and its cell had left by then: it is in no other directory.
+    /// Whether an offer was found whose cell had left by then.
     spent: bool,
 }
 
@@ -562,8 +566,11 @@ impl Looked {
             // Its source opened it again since, which ended the offer.
             (false, _) if m.at_source_token(head) => Some(false),
             (false, Some(_)) => Some(true),
-            // Its move may land yet, or it is the source's at another token since.
-            (at_source, _) => (self.whole || self.spent).then_some(!at_source),
+            // The directory that the head names was not looked at. Its move may land yet, whatever
+            // another says: the cell may have come back, and the same plan been asked again.
+            (true, _) => self.whole.then_some(false),
+            // Persistent, at another token since: tokens never go back, so the plan's move can't land.
+            (false, None) => (self.whole || self.spent).then_some(true),
         }
     }
 }
@@ -1224,4 +1231,37 @@ pub async fn stalled_pre_copy(
     .await?
     .into_inner();
     Ok(move || stream.is_closed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The directory that the head names is on a disk that couldn't be read, or was looked at: an
+    /// abort says that the cell stays only in the second case, whatever a spent offer in another of
+    /// its directories says. The move of an offer it didn't see may land yet.
+    #[test]
+    fn an_abort_says_nothing_of_a_directory_it_did_not_see() {
+        const HERE: u64 = 5;
+        let cell = CellId { tenant: 0, id: 9 };
+        let copy = |copy, state| CellCopy {
+            path: cladefs_core::copies::path(Path::new("/cells"), cell, copy),
+            state,
+        };
+        let ephemeral = Mode::Ephemeral { source_inc: HERE, target_inc: 6 };
+        let persistent = Mode::Persistent { source_token: 10, target_token: 12 };
+        for (mode, owner) in [(ephemeral, Some(HERE)), (persistent, None)] {
+            let m = Placement { cell, committed: 0, writer_epoch: 0, mode };
+            let head =
+                Head { copy: Some(70), ephemeral_owner: owner, token: 10, ..Head::default() };
+            for spent in [false, true] {
+                let left = copy(80, CopyState::Offered);
+                let blind = Looked { copies: vec![left.clone()], whole: false, spent };
+                assert_eq!(blind.left(&m, &head, HERE), None, "spent: {spent}");
+                let copies = vec![left, copy(70, CopyState::Cell)];
+                let seen = Looked { copies, whole: false, spent };
+                assert_eq!(seen.left(&m, &head, HERE), Some(false), "spent: {spent}");
+            }
+        }
+    }
 }

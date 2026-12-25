@@ -158,6 +158,15 @@ pub enum Crash {
     DiskLost,
 }
 
+/// A `DropCell` that didn't say whether it dropped the host's copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropTried {
+    /// It failed on its way, and does no more.
+    Failed,
+    /// No answer: it may be under way for as long as that boot of `host`'s daemon runs.
+    Unanswered { host: u8, boots: u64 },
+}
+
 /// Model of one cell's linearizable & durable state across hosts, faults, crashes, Peer WAL
 /// replication/failover, ephemeral migrations/promotions, versions, and forks.
 #[derive(Clone, Debug)]
@@ -181,8 +190,8 @@ pub struct CellModel {
     pub moving: bool,
     /// True once its deletion was asked for, answered or not.
     pub delete_tried: bool,
-    /// True once its host was asked to drop its copy, and didn't say that it did.
-    pub drop_tried: bool,
+    /// Its host was asked to drop its copy, and may have, or may yet.
+    pub drop_tried: Option<DropTried>,
     /// The worst crash of its host's since a hand-over or a promotion of it left its place unknown.
     pub crash: Option<Crash>,
     /// Tokens of takings that got no answer, or a refusal: any may have landed, or land yet.
@@ -277,7 +286,7 @@ impl CellModel {
             needs_reopen: false,
             moving: false,
             delete_tried: false,
-            drop_tried: false,
+            drop_tried: None,
             crash: None,
             takes_unanswered: BTreeSet::new(),
             promotion_unfinished: false,
@@ -643,12 +652,6 @@ impl ClusterModel {
                         }
                     }
                 }
-            }
-            // Of what was told Wal, the writer's disk may have some: more than nothing, and no more is
-            // promised. With that disk gone, it is held, and a taking refused.
-            let backup_failed = cell.wal.phase == WalPhase::BackupFailed;
-            if cell.wal.log_unsynced && backup_failed && !cell.wal.wal_held_expected {
-                cell.demote_wal_to_unsure();
             }
         }
     }

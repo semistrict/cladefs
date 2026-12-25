@@ -597,7 +597,7 @@ pub(super) async fn delete_alone(
     // Refuse deleting a cell with an active outgoing migration (preparing, moving, or handing
     // over) or active promotion and prevent any new migration/promotion until removal completes
     // (board 5376, board 14975).
-    let deleting = crate::migration::keep(daemon, &key)?;
+    let deleting = crate::migration::keep(daemon, &key).await?;
     let deleting_promote = crate::promote::guard_delete(daemon, &key)?;
     // Refuse deleting a cell that already flipped to bucket-backed while `PROMOTING_MARKER` is
     // still on disk (board 14975, board 15089, review 323 #1893). An ephemeral cell still carrying

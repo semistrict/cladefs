@@ -23,7 +23,7 @@ pub(crate) async fn place(
     // Serialize against outgoing migrations and promotions in the same lock order as
     // `delete_alone` (`hold_alone` -> `migration::keep` -> `promote::guard_delete`,
     // board 15726).
-    let migration_guard = crate::migration::keep(daemon, &key)?;
+    let migration_guard = crate::migration::keep(daemon, &key).await?;
     let promote_guard = crate::promote::guard_delete(daemon, &key)?;
     let _guards = (held, migration_guard, promote_guard);
     let host = daemon.host.clone();

@@ -431,7 +431,7 @@ async fn prepare_inner(
     let daemon = &daemon;
     let path = crate::cells::cell_dir_key(&path);
     // Serialize against outgoing peer migrations.
-    let mig_guard = crate::migration::keep(daemon, &path).map_err(control_errno)?;
+    let mig_guard = crate::migration::keep(daemon, &path).await.map_err(control_errno)?;
     let slot = SlotGuard::new(daemon, path.clone(), Entry::Preparing).map_err(control_errno)?;
     let _token = resolve_token(daemon, requested_token)?;
 
@@ -1283,7 +1283,7 @@ async fn promote_live_memory_inner(
     requested_token: u64,
     live: crate::memory_backend::LiveBackendHandle,
 ) -> Result<PromoteResult, Status> {
-    let _mig_guard = crate::migration::keep(&daemon, &path).map_err(control_errno)?;
+    let _mig_guard = crate::migration::keep(&daemon, &path).await.map_err(control_errno)?;
     let (_slot, active) = SlotGuard::take_over(&daemon, path.clone()).map_err(control_errno)?;
 
     if let Some(ref promo) = active {
@@ -1577,7 +1577,7 @@ async fn promote_inner(
     // asynchronously via `open_cell::release` (review 231 #1174), `hold_cell_alone` cannot stall
     // behind a bucket PUT and fails fast with `EBUSY` if a VM is open without disturbing the
     // active pre-copy.
-    let _mig_guard = crate::migration::keep(&daemon, &path).map_err(control_errno)?;
+    let _mig_guard = crate::migration::keep(&daemon, &path).await.map_err(control_errno)?;
     let (_taking, _hold) = hold_for_promote(&daemon, &path).await.map_err(control_errno)?;
     let (_slot, active) = SlotGuard::take_over(&daemon, path.clone()).map_err(control_errno)?;
 

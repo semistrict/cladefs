@@ -12,7 +12,9 @@
 use super::cluster::{Cluster, Cut, DISK_FAULTS, control, peer};
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
-use super::model::{BlockSpec, CellModel, ClusterModel, Crash, PinnedReader, is_loss_error};
+use super::model::{
+    BlockSpec, CellModel, ClusterModel, Crash, DropTried, PinnedReader, is_loss_error,
+};
 use super::observer::{
     ActiveFaults, CoverageReport, Outcome, ProtocolObserver, StepObservation, WalPhase,
 };
@@ -302,7 +304,19 @@ impl ExecCtx {
     pub(super) async fn open_guest_on_cell(&mut self, cell_idx: usize) -> Result<Guest, Errno> {
         let cell = &self.model.cells[cell_idx];
         let (host, kind) = (cell.owner, cell.kind);
-        self.open_guest_on(host, CellId { tenant: cell.tenant, id: cell.cell }, kind).await
+        let cell_id = CellId { tenant: cell.tenant, id: cell.cell };
+        let opened = self.open_guest_on(host, cell_id, kind).await?;
+        // It is there: a drop of it that isn't under way still dropped nothing.
+        let under_way = DropTried::Unanswered { host, boots: self.cluster.state.boots(host) };
+        let tried = &mut self.model.cells[cell_idx].drop_tried;
+        *tried = tried.filter(|&tried| tried == under_way);
+        Ok(opened)
+    }
+
+    /// A drop of the cell by `host` got no answer: it may land for as long as that daemon runs.
+    fn drop_unanswered(&mut self, idx: usize, host: u8) {
+        let boots = self.cluster.state.boots(host);
+        self.model.cells[idx].drop_tried = Some(DropTried::Unanswered { host, boots });
     }
 
     /// Opens `cell_id`, of `kind`, to write, on `host`.
@@ -950,11 +964,16 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
-                    self.model.cells[idx].drop_tried = true;
+                    match errno(&st) {
+                        // Before anything went.
+                        Some(Errno::EBUSY | Errno::ENOENT | Errno::EINVAL | Errno::ENOTSUP) => {}
+                        Some(_) => self.model.cells[idx].drop_tried = Some(DropTried::Failed),
+                        None => self.drop_unanswered(idx, h),
+                    }
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].drop_tried = true;
+                    self.drop_unanswered(idx, h);
                     Outcome::GaveUp
                 }
             }
