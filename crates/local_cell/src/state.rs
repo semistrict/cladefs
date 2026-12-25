@@ -201,9 +201,9 @@ pub(crate) struct Refused {
     raw: Option<i32>,
     kind: std::io::ErrorKind,
     message: String,
-    /// Whether it was refused as often as work is before its cell fails, and is tried still for the
-    /// cell's sake alone, whose commits aren't all local (`Framer::again`, board 19668): so that
-    /// nothing says when it ends, and what waits for it is told why instead.
+    /// Whether it was refused so often that nothing says when it ends, and what waits for it is told
+    /// why instead: tried still, as a full disk may have room again, and, on one that seems to fail
+    /// for good, for the cell's last commits (`Framer::again`, board 19668).
     pub overdue: bool,
 }
 

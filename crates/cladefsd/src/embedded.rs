@@ -410,7 +410,6 @@ impl CellWriter for EmbeddedCell {
             if open_cell.kind() == Some(Kind::Disk) {
                 return Err(Errno::EBUSY);
             }
-            open_cell.check_gone_on()?;
             open_cell.set_capacity(capacity).await
         })
     }

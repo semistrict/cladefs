@@ -1671,8 +1671,6 @@ impl Vm {
             #[cfg(target_os = "linux")]
             post_copy::Endpoint::for_vm(&vm),
         )?);
-        // It has the cell from here on, as it opened, whatever its last close lost: told so, it runs.
-        vm.cell().goes_on_without_lost();
         {
             let writer = vm.writer.lock().unwrap();
             send_within(
@@ -1684,6 +1682,8 @@ impl Vm {
                 vm.tenant.daemon(),
             )?;
         }
+        // Told, it runs, and has the cell from here on, as it opened, whatever its last close lost.
+        vm.cell().goes_on_without_lost();
         vm.handshake_deadline = None;
         Ok(vm)
     }

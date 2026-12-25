@@ -14,10 +14,12 @@
 //! (`hundreds_of_writers_flush_on_threads_they_share`, board 744).
 //!
 //! What the pool runs never waits for a job queued behind it, so that a pool all of whose threads
-//! are busy only delays work, never deadlocks: a cell's jobs ([`spawn_turns`]) wait for no
-//! other job within a turn, only for the cell's lock, which none holds across a wait; and what a job does on
-//! threads beside its own ([`help`]) it does on its own thread too, on as many others as are free
-//! then, never waiting for one to be.
+//! are busy only delays work, never deadlocks: a cell's job ([`spawn_turns`]) that waits for another,
+//! or for its disk, ends its turn, and its thread runs others until its next, so that cells whose
+//! disk fails hold none of what a healthy one's cells need (board 19668); within a turn it waits only
+//! for the cell's lock, which none holds across a wait; and what a job does on threads beside its own
+//! ([`help`]) it does on its own thread too, on as many others as are free then, never waiting for
+//! one to be.
 //!
 //! Under madsim, which runs one thread, none: a cell's job is a simulated task, and the caller
 //! does what it would have had help with (doc-24). Under Shuttle, the pool's threads are Shuttle's,
@@ -32,6 +34,8 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 #[cfg(not(madsim))]
 use std::sync::Arc;
+#[cfg(not(madsim))]
+use std::time::Instant;
 
 /// How many threads the pool has at most: as many as every flush's syncs share
 /// ([`crate::durability::HELPERS`]), which wait on the disk, and one for each of the host's CPUs,
@@ -53,18 +57,19 @@ pub const NAME: &str = "store pool";
 /// What a job run in turns ([`spawn_turns`]) says at the end of one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Turn {
-    /// To be run again, after [`BETWEEN_TURNS`]: what it waits for is another job's, or the host's.
+    /// To be run again, [`BETWEEN_TURNS`] later, its thread another job's meanwhile: what it waits
+    /// for is another job's, or the host's.
     Again,
     Done,
 }
 
 /// How long a job waits between its turns (board 15015).
-#[cfg(not(feature = "shuttle"))]
 const BETWEEN_TURNS: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Runs `turn` on one of the pool's threads, once one is free, until it is done; or returns `false`,
-/// if the pool has none and the host refuses it one, as a thread of its own was refused before: for
-/// work that must be done, which the caller then does itself (TASK-79.80).
+/// Runs `turn` on the pool's threads, once one is free, until it is done; or returns `false`, if the
+/// pool has none and the host refuses it one, as a thread of its own was refused before: for work
+/// that must be done, which the caller then does itself (TASK-79.80). Never refused to a job of the
+/// pool's, on a thread of it.
 ///
 /// Under madsim, `turn` runs in a task of the simulated host's, which the simulation runs at a later
 /// turn, as it chooses: so the cell's waits for this work find it pending, and await it, as they do
@@ -84,35 +89,16 @@ pub(crate) fn spawn_turns(turn: impl FnMut() -> Turn + Send + 'static) -> bool {
     }
     #[cfg(not(madsim))]
     {
-        spawn_or_return(turn, take_turns).is_none()
+        let pool = pool();
+        let mut state = pool.state.lock().unwrap();
+        if !pool.place(&mut state, true) {
+            drop(state);
+            log::warn!("extent store: running on the caller's thread, the host refusing one");
+            return false;
+        }
+        state.queue.push_back(Box::new(turn));
+        true
     }
-}
-
-/// Runs `turn` on the calling thread until it is done: for one refused a thread, as none is under
-/// madsim. Under Shuttle, yields to the deterministic scheduler between turns instead of sleeping
-/// real wall-clock time (board 14753).
-pub(crate) fn take_turns(mut turn: impl FnMut() -> Turn) {
-    while turn() == Turn::Again {
-        #[cfg(feature = "shuttle")]
-        thread::yield_now();
-        #[cfg(not(feature = "shuttle"))]
-        std::thread::sleep(BETWEEN_TURNS);
-    }
-}
-
-/// Runs `run` of `work` on one of the pool's threads, once one is free; or gives `work` back, if
-/// the pool has none and the host refuses it one.
-#[cfg(not(madsim))]
-fn spawn_or_return<T: Send + 'static>(work: T, run: impl FnOnce(T) + Send + 'static) -> Option<T> {
-    let pool = pool();
-    let mut state = pool.state.lock().unwrap();
-    if !pool.place(&mut state, true) {
-        drop(state);
-        log::warn!("extent store: running on the caller's thread, the host refusing one");
-        return Some(work);
-    }
-    state.queue.push_back(Box::new(move || run(work)));
-    None
 }
 
 /// Runs `mine` on the calling thread, and `work` beside it on as many as `most` of the pool's
@@ -151,7 +137,10 @@ pub(crate) fn help<M, R: Send + 'static>(
             while slots.len() < most && pool.place(&mut state, false) {
                 let (index, call, work) = (slots.len(), call.clone(), Work(work.0));
                 slots.push(Slot::Offered);
-                state.queue.push_back(Box::new(move || call.run(index, work)));
+                state.queue.push_back(Box::new(move || {
+                    call.run(index, &work);
+                    Turn::Done
+                }));
             }
         }
         let mine = mine();
@@ -159,9 +148,9 @@ pub(crate) fn help<M, R: Send + 'static>(
     }
 }
 
-/// A job queued.
+/// A job queued, which runs in turns.
 #[cfg(not(madsim))]
-type Job = Box<dyn FnOnce() + Send>;
+type Job = Box<dyn FnMut() -> Turn + Send>;
 
 #[cfg(not(madsim))]
 struct Pool {
@@ -173,10 +162,39 @@ struct Pool {
 #[cfg(not(madsim))]
 struct State {
     queue: VecDeque<Job>,
+    /// Jobs between their turns, and when each is to be queued for its next: in that order.
+    parked: VecDeque<(Instant, Job)>,
     /// Those started, running.
     threads: usize,
     /// Those of them waiting for a job, each to take the next queued once woken.
     idle: usize,
+}
+
+#[cfg(not(madsim))]
+impl State {
+    const EMPTY: Self =
+        Self { queue: VecDeque::new(), parked: VecDeque::new(), threads: 0, idle: 0 };
+
+    /// Has `job`, its turn over, run again later: under Shuttle, which has no time, behind the jobs
+    /// queued.
+    fn park(&mut self, job: Job) {
+        match cfg!(feature = "shuttle") {
+            true => self.queue.push_back(job),
+            false => self.parked.push_back((Instant::now() + BETWEEN_TURNS, job)),
+        }
+    }
+
+    /// Queues the first job parked, if it is time for its next turn: behind those queued, so that
+    /// jobs trying again never keep others waiting. Returns how long until it is, if it isn't yet.
+    fn unpark(&mut self) -> Option<std::time::Duration> {
+        let (due, _) = self.parked.front()?;
+        let left = due.saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            return Some(left);
+        }
+        self.queue.extend(self.parked.pop_front().map(|(_, job)| job));
+        None
+    }
 }
 
 /// The process's pool; with the `shuttle` feature, each Shuttle execution's own, so that its
@@ -186,17 +204,14 @@ fn pool() -> &'static Pool {
     #[cfg(not(feature = "shuttle"))]
     {
         // The process's worker threads; under madsim the caller does the work and none start.
-        static POOL: Pool = Pool {
-            state: Mutex::new(State { queue: VecDeque::new(), threads: 0, idle: 0 }),
-            ready: Condvar::new(),
-        };
+        static POOL: Pool = Pool { state: Mutex::new(State::EMPTY), ready: Condvar::new() };
         &POOL
     }
     #[cfg(feature = "shuttle")]
     {
         shuttle::lazy_static! {
             static ref POOL: Pool = Pool {
-                state: Mutex::new(State { queue: VecDeque::new(), threads: 0, idle: 0 }),
+                state: Mutex::new(State::EMPTY),
                 ready: Condvar::new(),
             };
         }
@@ -229,15 +244,36 @@ impl Pool {
     }
 
     /// A thread of the pool's: takes the jobs queued, one after another, waiting for one while none
-    /// is; under Shuttle, ending then.
+    /// is; under Shuttle, ending then. While any is parked, a thread waits for its time, unless as
+    /// many as the pool may have run jobs, each of which looks as its job's turn is over.
     fn take_jobs(&'static self) {
         let panicking = Panicking(self);
         let mut state = self.state.lock().unwrap();
         loop {
-            if let Some(job) = state.queue.pop_front() {
+            let next_due = state.unpark();
+            if let Some(mut job) = state.queue.pop_front() {
+                if !state.parked.is_empty() {
+                    // This one waits for their time no more.
+                    self.place(&mut state, false);
+                }
                 drop(state);
-                job();
+                let again = match job() {
+                    Turn::Again => Some(job),
+                    // Dropped holding no lock: it may be the last to hold its cell's.
+                    Turn::Done => {
+                        drop(job);
+                        None
+                    }
+                };
+                #[cfg(feature = "shuttle")]
+                if again.is_some() {
+                    // What it waits for is another thread's (board 14753).
+                    thread::yield_now();
+                }
                 state = self.state.lock().unwrap();
+                if let Some(job) = again {
+                    state.park(job);
+                }
                 continue;
             }
             // One fewer as the lock that says none is queued is held still: a job queued after
@@ -250,7 +286,10 @@ impl Pool {
                 return;
             }
             state.idle += 1;
-            state = self.ready.wait(state).unwrap();
+            state = match next_due {
+                Some(left) => self.ready.wait_timeout(state, left).unwrap().0,
+                None => self.ready.wait(state).unwrap(),
+            };
             state.idle -= 1;
         }
     }
@@ -270,7 +309,7 @@ impl Drop for Panicking {
         }
         let mut state = self.0.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.threads -= 1;
-        if !state.queue.is_empty() {
+        if !state.queue.is_empty() || !state.parked.is_empty() {
             self.0.place(&mut state, false);
         }
     }
@@ -305,7 +344,7 @@ unsafe impl<R> Send for Work<R> {}
 #[cfg(not(madsim))]
 impl<R> Call<R> {
     /// Helper `index`'s run of `work`, unless it was let go.
-    fn run(&self, index: usize, work: Work<R>) {
+    fn run(&self, index: usize, work: &Work<R>) {
         {
             let mut slots = self.slots.lock().unwrap();
             // Let go, or taken out by its caller's return, which let it go.
@@ -390,11 +429,11 @@ mod tests {
         let started = Arc::new(std::sync::Barrier::new(threads() + 1));
         for _ in 0..threads() {
             let (released, started) = (released.clone(), started.clone());
-            let refused = spawn_or_return((), move |()| {
+            assert!(spawn_turns(move || {
                 started.wait();
                 let _ = released.lock().unwrap().recv();
-            });
-            assert!(refused.is_none());
+                Turn::Done
+            }));
         }
         started.wait();
         let runs = AtomicUsize::new(0);
@@ -426,11 +465,11 @@ mod tests {
         let (done, finished) = std::sync::mpsc::channel();
         for job in 0..jobs {
             let done = done.clone();
-            let refused = spawn_or_return(job, move |job| {
+            assert!(spawn_turns(move || {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 done.send(job).unwrap();
-            });
-            assert!(refused.is_none());
+                Turn::Done
+            }));
         }
         let mut ran: Vec<_> = (0..jobs).map(|_| finished.recv().unwrap()).collect();
         ran.sort();
@@ -438,5 +477,32 @@ mod tests {
         let state = pool().state.lock().unwrap();
         assert!(state.threads <= threads(), "{} threads", state.threads);
         assert!(state.threads > 0);
+    }
+    /// Jobs waiting for one queued behind them hold no thread it needs, however many they are: as
+    /// framers wait for their segments to be made durable, and for a disk that fails (board 19668).
+    #[test]
+    fn jobs_between_their_turns_hold_no_thread() {
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (done, finished) = std::sync::mpsc::channel();
+        let waiting = 2 * threads();
+        for _ in 0..waiting {
+            let (released, done) = (released.clone(), done.clone());
+            assert!(spawn_turns(move || match released.load(Ordering::Acquire) {
+                true => {
+                    done.send(()).unwrap();
+                    Turn::Done
+                }
+                false => Turn::Again,
+            }));
+        }
+        assert!(spawn_turns(move || {
+            released.store(true, Ordering::Release);
+            Turn::Done
+        }));
+        for _ in 0..waiting {
+            finished
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("jobs wait for one behind them, which has no thread");
+        }
     }
 }

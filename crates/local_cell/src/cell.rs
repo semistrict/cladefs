@@ -501,10 +501,11 @@ fn is_eio_io(error: &Error) -> bool {
         .any(|err| err.raw_os_error() == Some(libc::EIO))
 }
 
-/// Maximum consecutive transient `EIO` retries in background framing / durable-sync loops so
-/// permanent disk failures terminate instead of looping forever (board 15015, review 245), once no
-/// commit waits for a flush (`Framer::again`).
-const MAX_FRAMING_EIO_RETRIES: u32 = 20;
+/// How often background framing and durable syncing try again what the host refuses before what
+/// waits for it is told; and, refused with `EIO`, before the cell fails, so that a permanent disk
+/// failure ends rather than loops forever (board 15015, review 245), once no commit waits for a flush
+/// (`Framer::again`).
+const MAX_FRAMING_RETRIES: u32 = 20;
 
 /// cladefs: the bytes what a flush took sealed, its footprint's reserve covering what the flush
 /// may hold of them in its log's records until it goes: the flush done, or failed permanently

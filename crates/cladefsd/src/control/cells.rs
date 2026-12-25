@@ -1279,9 +1279,36 @@ mod tests {
     use cladefs_core::{ExtentId, VolatileSlice};
     use std::time::Duration;
 
+    /// A VM process's handshake with the memory served at `socket`, over a connection that takes
+    /// nothing more once its memory is laid out: so not `Ready`.
+    #[cfg(target_os = "linux")]
+    fn hang_up_before_ready(socket: &Path) -> std::os::unix::net::UnixStream {
+        use cladefs_wire::memory_backend::{FromVmm, GuestRegion, ToVmm, recv, send};
+        let page = cladefs_core::pages::page_size() as usize;
+        let region = GuestRegion {
+            // Never touched: no page of it is served.
+            base_host_virt_addr: page as u64,
+            size: page,
+            offset: 0,
+            page_size: page,
+            pmem_id: None,
+            guest_phys_addr: Some(0),
+        };
+        let stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        send(&stream, &FromVmm::Handshake { regions: vec![region] }, &[]).unwrap();
+        let (ToVmm::Map { id, .. }, _) = recv::<ToVmm>(&stream).unwrap() else {
+            panic!("its memory is laid out first")
+        };
+        stream.shutdown(std::net::Shutdown::Read).unwrap();
+        send(&stream, &FromVmm::Mapped { id }, &[]).unwrap();
+        stream
+    }
+
     /// Board 19668: what is left of a memory cell that closed without commits it answered for is the
-    /// cell only once a VM has it. Served to one that never connects, it lacks them still, for a
-    /// hand-over to refuse; and nothing resizes it for another meanwhile.
+    /// cell only once a VM has it. Served to one that never connects, or, on Linux, that hangs up
+    /// before it is told it may run, it lacks them still, for a hand-over to refuse; and nothing
+    /// resizes it for another meanwhile.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_memory_cell_that_lost_commits_waits_for_its_vm_to_go_on() {
         crate::tests::host();
@@ -1321,6 +1348,17 @@ mod tests {
         };
         let mut serving = serve_memory_handle(daemon, 0, &path, served).await.unwrap();
         assert_eq!(cells::resize(daemon, path.clone(), 32 << 20).await, Err(Errno::EIO));
+        #[cfg(target_os = "linux")]
+        {
+            let socket = root.join("socket");
+            let ended = tokio::task::spawn_blocking(move || {
+                let _hung_up = hang_up_before_ready(&socket);
+                serving.join_result()
+            });
+            let error = ended.await.unwrap().expect_err("a VM that hung up is told to run");
+            assert!(error.contains("Broken pipe"), "{error}");
+        }
+        #[cfg(not(target_os = "linux"))]
         tokio::task::spawn_blocking(move || serving.abort_and_join()).await.unwrap();
         assert!(lost().is_some(), "no VM went on without them");
         let copied = cells::check_whole(daemon, &path).await;

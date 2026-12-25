@@ -1101,6 +1101,8 @@ impl OpenCell {
     /// hold more, agrees to a shrink first (the extent daemon's `RESIZE` asks it). Returns once the
     /// commit is Wal or Local, as the cell's level says ([`OpenCell::make_wal_or_local`]).
     pub async fn set_capacity(&self, capacity: u64) -> Result<()> {
+        // Whoever has it open: its VM's writer, one that only reads it, or the daemon for another.
+        self.check_gone_on()?;
         let admitted = self.admit(Changing::Capacity)?;
         admitted.local().set_capacity(capacity).await.map_err(errno)?;
         self.make_wal_or_local().await

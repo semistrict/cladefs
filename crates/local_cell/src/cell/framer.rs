@@ -45,6 +45,14 @@ impl<D: Dir> Clone for Framer<D> {
     }
 }
 
+/// How often a framer, or a syncer, tried what it does next, the host refusing it each time.
+#[derive(Default)]
+struct Tries {
+    refused: u32,
+    /// With `EIO`, as a disk that fails for good does.
+    eio: u32,
+}
+
 impl<D: Dir> Framer<D> {
     fn lock(&self) -> Locked<'_, D::File> {
         Locked::new(self.state.with(Mutex::lock))
@@ -54,16 +62,11 @@ impl<D: Dir> Framer<D> {
         self.stop_retries.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// What failed with `error`, to be tried again, if it is, having failed with `EIO`
-    /// `eio_attempts` times: not once the disk seems to fail for good, which fails the cell. But for
-    /// the cell's last commits: failed, it could make no more local, and they were answered for, so
-    /// that it is tried still, overdue, while some aren't (board 19668).
-    fn again(
-        &self,
-        state: &State<D::File>,
-        error: &Error,
-        eio_attempts: &mut u32,
-    ) -> Option<Refused> {
+    /// What failed with `error`, to be tried again, if it is, `tries` counting it: not once the disk
+    /// seems to fail for good, with `EIO` that often, which fails the cell. But for the cell's last
+    /// commits: failed, it could make no more local, and they were answered for, so that it is tried
+    /// still while some aren't (board 19668). Refused that often, whatever the error, it is overdue.
+    fn again(&self, state: &State<D::File>, error: &Error, tries: &mut Tries) -> Option<Refused> {
         if self.retries_stopped()
             || state.standing.whole().is_err()
             || state.standing.is_closed()
@@ -71,21 +74,21 @@ impl<D: Dir> Framer<D> {
         {
             return None;
         }
-        let overdue = is_eio_io(error) && *eio_attempts >= MAX_FRAMING_EIO_RETRIES;
-        if overdue && !self.durability.with(Mutex::lock).pending() {
-            return None;
+        tries.refused = tries.refused.saturating_add(1);
+        if is_eio_io(error) {
+            tries.eio = tries.eio.saturating_add(1);
+            if tries.eio > MAX_FRAMING_RETRIES && !self.durability.with(Mutex::lock).pending() {
+                return None;
+            }
         }
-        if is_eio_io(error) && !overdue {
-            *eio_attempts += 1;
-        }
-        Some(Refused::with(error, overdue))
+        Some(Refused::with(error, tries.refused > MAX_FRAMING_RETRIES))
     }
 
     /// The framer's thread: frames the segments queued, one after another, and looks ahead at the
     /// parts queued between, until none is; its turn over early if the host refused it one, or as it
-    /// waits for those framed to be made durable, by another thread's turns. It never goes with a
+    /// waits for those framed to be made durable, by another job's turns. It never goes with a
     /// segment queued, so that what waits for a framing needs start none.
-    fn frame_queued(&self, eio_attempts: &mut u32) -> Turn {
+    fn frame_queued(&self, tries: &mut Tries) -> Turn {
         let mut state = self.lock();
         loop {
             // Always bound queued + in-flight unsynced framed segments (even on the first sync
@@ -122,10 +125,10 @@ impl<D: Dir> Framer<D> {
             });
             state = self.lock();
             if framed.is_ok() {
-                *eio_attempts = 0;
+                *tries = Tries::default();
                 state.framing.clear_frame_requeued();
             } else if let Err(ref error) = framed
-                && let Some(refused) = self.again(&state, error, eio_attempts)
+                && let Some(refused) = self.again(&state, error, tries)
             {
                 log::warn!("extent store: framing segment {number:?}: {error:#}: trying again");
                 state.framing.mark_frame_requeued(refused);
@@ -135,13 +138,7 @@ impl<D: Dir> Framer<D> {
             } else {
                 state.framing.clear_frame_requeued();
             }
-            if self.wrote(&mut state, number, framed) {
-                // The host refused a thread to make it durable: on this one, as it would.
-                drop(state);
-                let mut eio_attempts = 0;
-                crate::pool::take_turns(|| self.make_written_durable(&mut eio_attempts));
-                state = self.lock();
-            }
+            self.wrote(&mut state, number, framed);
         }
         state.framing.running = false;
         self.idle.notify(usize::MAX);
@@ -237,15 +234,14 @@ impl<D: Dir> Framer<D> {
     }
 
     /// Segment `number`'s framing wrote its framed file, `framed`, in `state`: to be made durable
-    /// with those framed meanwhile, on a thread that this starts if none runs. Or its writing
-    /// failed, which ends its framing. Returns whether the host refused the thread, which the
-    /// caller is to be then.
+    /// with those framed meanwhile, by a job that this queues if none runs. Or its writing failed,
+    /// which ends its framing.
     fn wrote(
         &self,
         state: &mut State<D::File>,
         number: SegmentId,
         framed: Result<Arc<Framed<D::File>>, Error>,
-    ) -> bool {
+    ) {
         let framed = match framed {
             Ok(framed) => framed,
             Err(error) => {
@@ -254,7 +250,7 @@ impl<D: Dir> Framer<D> {
                 if let Some(wake) = self.segment_written.get() {
                     wake.notify_one();
                 }
-                return false;
+                return;
             }
         };
         state.segments.written(number, framed.clone());
@@ -264,30 +260,30 @@ impl<D: Dir> Framer<D> {
         if let Some(wake) = self.segment_written.get() {
             wake.notify_one();
         }
-        if std::mem::replace(&mut state.framing.syncing, true) {
-            return false;
+        if !std::mem::replace(&mut state.framing.syncing, true) {
+            let spawned = self.spawn_syncer();
+            assert!(spawned, "a job of the pool's is refused no other");
         }
-        !self.spawn_syncer()
     }
 
     /// Has a thread frame the segments queued, `Framing::running` said: `false` if the host refuses
     /// one.
     fn spawn_framer(&self) -> bool {
-        let (framer, mut eio_attempts) = (self.clone(), 0);
-        spawn_turns(move || framer.frame_queued(&mut eio_attempts))
+        let (framer, mut tries) = (self.clone(), Tries::default());
+        spawn_turns(move || framer.frame_queued(&mut tries))
     }
 
     /// Has a thread make the segments framed durable, `Framing::syncing` said: `false` if the host
     /// refuses one.
     fn spawn_syncer(&self) -> bool {
-        let (syncer, mut eio_attempts) = (self.clone(), 0);
-        spawn_turns(move || syncer.make_written_durable(&mut eio_attempts))
+        let (syncer, mut tries) = (self.clone(), Tries::default());
+        spawn_turns(move || syncer.make_written_durable(&mut tries))
     }
 
     /// The thread making the segments framed durable: those written since it last did, together,
     /// until none is left, each of whose framings it ends; its turn over early if the host refused
     /// it. It never goes with one left, as the framer.
-    fn make_written_durable(&self, eio_attempts: &mut u32) -> Turn {
+    fn make_written_durable(&self, tries: &mut Tries) -> Turn {
         let mut state = self.lock();
         while !state.framing.written.is_empty() {
             let (written, since) = state.framing.take_written();
@@ -301,9 +297,9 @@ impl<D: Dir> Framer<D> {
                 whole.and_then(|()| self.make_durable(&written, &entries, &logged, since));
             state = self.lock();
             if durable.is_ok() {
-                *eio_attempts = 0;
+                *tries = Tries::default();
             } else if let Err(ref error) = durable
-                && let Some(refused) = self.again(&state, error, eio_attempts)
+                && let Some(refused) = self.again(&state, error, tries)
             {
                 log::warn!("extent store: making framed segments durable: {error:#}: trying again");
                 state.framing.put_back_written(written, since, refused);
@@ -617,8 +613,10 @@ impl<D: Dir> LocalCell<D> {
     /// cladefs: waits, holding no lock, for the cell's framings, until `done` says of its state what
     /// came of those its caller waits for. Fails, saying why, if none may come of them for now: put
     /// off by the caller-thread path, no thread to try them again (board 15015); or refused by the
-    /// host for so long that they are tried still for the cell's last commits alone, which the
-    /// caller may hold up itself, as the flush that waits to checkpoint does (board 19668).
+    /// host for so long that nothing says when they end, which the caller may hold up itself, as the
+    /// flush that waits to checkpoint holds up the commits after it, and its connection's end, and so
+    /// what would free a full disk (board 19668): with what the last try met, the next one's time
+    /// not come yet.
     pub(super) async fn wait_for_framings<T>(
         &self,
         done: impl Fn(&State<D::File>) -> Option<T>,
@@ -635,9 +633,8 @@ impl<D: Dir> LocalCell<D> {
                 if !state.framing.running && !state.framing.syncing {
                     return Err(deferred.unwrap_or_else(|| anyhow!("deferred framing")));
                 }
-                // With no commit to make local, or its retries stopped, the next try is the last.
+                // Its retries stopped, the next try is the last.
                 if let Some(overdue) = state.framing.overdue()
-                    && self.flush_pending()
                     && !self.stop_retries.load(std::sync::atomic::Ordering::Acquire)
                 {
                     return Err(overdue);
