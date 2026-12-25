@@ -492,6 +492,14 @@ pub(super) async fn delete_alone(
     path: PathBuf,
     delete_bucket: bool,
 ) -> DeleteResult {
+    match torn_unmade_removed(daemon, &path, delete_bucket).await {
+        Ok(false) => {}
+        Ok(true) => {
+            use cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata;
+            return DeleteResult { outcome: Ok(LocalRemovedMissingMetadata), local_removed: true };
+        }
+        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
+    }
     // Acquire `taking(child)` BEFORE `hold_alone(path)` (matching `target::take_over`,
     // `target::give_up`, and `target::reap_idle`) so ephemeral deletion and retirement are
     // serialized by child ID against `target::prepare` without lock-order inversion (review 331
@@ -606,6 +614,30 @@ pub(super) async fn delete_alone(
     }
     let outcome = deleted.map_err(|err| error_of(format_args!("deleting {}", path.display()), err));
     DeleteResult { outcome, local_removed }
+}
+
+/// Removes the cell directory at `path` if a crash cut its making short with its description torn,
+/// and says whether it did. It names no cell for a deletion to go by, as one with no description at
+/// all doesn't, and holds nothing (board 19787).
+async fn torn_unmade_removed(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    delete_bucket: bool,
+) -> Result<bool, Errno> {
+    let torn = || async {
+        let described = host_fs::blocking_async(|| unmade_described(&daemon.host, path)).await?;
+        Ok::<_, Errno>(matches!(described, Some(local_cell::UnmadeDescription::Torn(_))))
+    };
+    if !torn().await? {
+        return Ok(false);
+    }
+    let _held = hold_for_removal(daemon, path, delete_bucket).await?;
+    // Made anew, or cleared, before it was held.
+    if !torn().await? {
+        return Ok(false);
+    }
+    remove_unmade_bucket_cell(daemon, path).await?;
+    Ok(true)
 }
 
 /// Whether `path` holds an ephemeral cell's description (`store`). Returns `Ok(false)` if `store`

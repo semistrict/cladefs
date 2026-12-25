@@ -832,19 +832,31 @@ async fn leftover_cells_cleared(
 /// caller's, whose next opening makes it anew.
 fn made_for_nobody(host: &cladefs_core::Host, path: &Path) -> Result<bool, Errno> {
     use local_cell::UnmadeDescription;
-    let failed = |err: &dyn std::fmt::Display| {
-        log::warn!("cladefsd: reading {}, unmade: {err}", path.display());
-        Errno::EIO
-    };
-    if !unmade_on(host, path)? || local_cell::deleting_host(path).map_err(|err| failed(&err))? {
-        return Ok(false);
-    }
-    Ok(match local_cell::unmade_description_host(path).map_err(|err| failed(&err))? {
-        UnmadeDescription::Whole(described) => {
-            let marked = local_cell::unmade_ownership_host(path).map_err(|err| failed(&err))?;
+    Ok(match unmade_described(host, path)? {
+        None => false,
+        Some(UnmadeDescription::Whole(described)) => {
+            let marked =
+                local_cell::unmade_ownership_host(path).map_err(|err| stat_failed(path, err))?;
             described.ephemeral && marked.is_owned()
         }
-        UnmadeDescription::Absent | UnmadeDescription::Torn(_) => true,
+        Some(UnmadeDescription::Absent | UnmadeDescription::Torn(_)) => true,
+    })
+}
+
+/// What the description of the cell directory at `path` says, if it is unmade, and not one a
+/// deletion is under way of.
+pub(super) fn unmade_described(
+    host: &cladefs_core::Host,
+    path: &Path,
+) -> Result<Option<local_cell::UnmadeDescription>, Errno> {
+    if !unmade_on(host, path)?
+        || local_cell::deleting_host(path).map_err(|err| stat_failed(path, err))?
+    {
+        return Ok(None);
+    }
+    local_cell::unmade_description_host(path).map(Some).map_err(|err| {
+        log::warn!("cladefsd: reading unmade cell description at {}: {err:#}", path.display());
+        Errno::EIO
     })
 }
 
