@@ -617,7 +617,12 @@ impl<D: Dir> LocalCell<D> {
             if let Some(marker) = unmade_marker {
                 unmade.write_at(marker, 0)?;
             }
-            unmade.sync()?;
+            // Its name too, at once with its bytes: a crash that kept what follows and not it would
+            // leave a directory that nothing says is unmade.
+            let mut marking = Making::new(dir);
+            marking.file(UNMADE, unmade);
+            marking.dir_entries("");
+            marking.sync()?;
             // Unmade from here on, durably: what follows is synced at once, its description too.
             let mut making = Making::new(dir);
             extra(&mut making)?;
