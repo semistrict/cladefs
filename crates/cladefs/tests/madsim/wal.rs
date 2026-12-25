@@ -17,8 +17,8 @@
 
 use super::device::MadsimGuestDevice;
 use super::{
-    Bound, Kept, block_of, connect, daemon_on, guest, hosts_keeping, kill_down, manager, peer,
-    within, world, world_of_objects,
+    Bound, Cuts, Kept, block_of, connect, daemon_on, guest, hosts_keeping, kill_down, manager,
+    peer, within, world, world_of_objects,
 };
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -133,14 +133,8 @@ async fn open_cell_retrying(g: &cladefs::cladefsd::guest::Guest, cell: u64) -> b
     false
 }
 
-async fn take_wal_cell(
-    host: u8,
-    cell: u64,
-    token: u64,
-    force_drop_wal: bool,
-) -> Result<(), tonic::Status> {
-    let mut client = connect(host).await;
-    let req = CreateCellRequest {
+fn take_wal_request(cell: u64, token: u64, force_drop_wal: bool) -> CreateCellRequest {
+    CreateCellRequest {
         tenant: 0,
         cell,
         capacity: 64 << 20,
@@ -149,7 +143,17 @@ async fn take_wal_cell(
         fsync: FsyncLevel::Wal as i32,
         force_drop_wal,
         ..CreateCellRequest::default()
-    };
+    }
+}
+
+async fn take_wal_cell(
+    host: u8,
+    cell: u64,
+    token: u64,
+    force_drop_wal: bool,
+) -> Result<(), tonic::Status> {
+    let mut client = connect(host).await;
+    let req = take_wal_request(cell, token, force_drop_wal);
     let mut last_err = None;
     for _ in 0..80 {
         match client.create_cell(req.clone()).await {
@@ -892,16 +896,24 @@ async fn peer_wal_backup_crash_falls_back_to_bucket_and_swaps_to_new_peer() {
     let b1 = host_index_for_addr(&first_peer.addr, 3);
     let b2 = if b1 == 2 { 3 } else { 2 };
 
-    // Kill backup peer B1 while Host 1 is still alive.
-    kill_down(nodes[(b1 - 1) as usize].id()).await;
-
-    // A spurious takeover attempt while B1 is unreachable must be refused (FAILED_PRECONDITION)
-    // before fencing the live writer on Host 1.
+    // A spurious takeover by a host that can't reach B1, which holds the cell for its live writer,
+    // must be refused (FAILED_PRECONDITION) before fencing that writer on Host 1. B1 is cut off
+    // from the taker alone: once it is dead, the writer has the bucket take what it held and its
+    // head name another, and nothing refuses a takeover.
+    let cuts = Cuts::default();
+    let cut = cuts.both_ways(nodes[(b1 - 1) as usize].id(), nodes[(b2 - 1) as usize].id());
     let err = mgr
-        .spawn(async move { take_wal_cell(b2, cell, 15, false).await.unwrap_err() })
+        .spawn(async move {
+            let take = take_wal_request(cell, 15, false);
+            connect(b2).await.create_cell(take).await.map(drop).unwrap_err()
+        })
         .await
         .unwrap();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition, "expected WalHeld refusal, got {err}");
+    drop(cut);
+
+    // Kill backup peer B1 while Host 1 is still alive.
+    kill_down(nodes[(b1 - 1) as usize].id()).await;
 
     // Host 1 keeps committing: detects B1 crash, falls back to S3, swaps to B2, and finishes cleanly.
     continue_tx.send(()).unwrap();

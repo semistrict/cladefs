@@ -14,6 +14,8 @@
 //!   `cold >= max_peer_acked`, clear `B1`, and attach a fresh peer `B2`.
 //! - Clean writer shutdown (`Detach`): wait for `cold >= committed`, clear `wal_peer = None`,
 //!   and `Drop(B1)`.
+//! - A peer holds no more of the cell than a taker reads (`bounded_backlog`): a record past that
+//!   waits for the bucket to have some of what the peer holds, or the record itself ([`Backlog`]).
 //! - The cell's uploader stopped for good ([`PeerWalReplicator::uploads_ended`]): every wait for S3
 //!   fails with why.
 
@@ -21,6 +23,7 @@ use super::{PeerWalClient, PeerWalError, PeerWalStream, Placed};
 use crate::upload::Failure;
 use bucket_cell::layout::{CellId, WalPeer};
 use futures::future::BoxFuture;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::Notify;
@@ -73,6 +76,49 @@ impl<B: bucket_cell::Bucket + 'static> WalPeerHead for WriterWalHead<B> {
 /// `wanted_commit` (used during handoff, failover, and clean detach).
 pub type UrgeUpload = Arc<dyn Fn(u64) + Send + Sync>;
 
+/// The most that a peer may hold of the cell, in bytes of its files, by segment: each record from
+/// before it is sent until the peer is told, on the same stream, that the bucket has its segment.
+/// The peer does what the stream says in order, so it never holds more than this.
+#[derive(Default)]
+struct Backlog {
+    segments: BTreeMap<u64, u64>,
+    /// The records being sent, each its segment and bytes: a trim may go before one of them.
+    sending: Vec<(u64, u64)>,
+    /// The last segment the bucket has, if the peer couldn't be told so yet.
+    owed: Option<u64>,
+}
+
+impl Backlog {
+    fn held(&self) -> u64 {
+        let sending = self.sending.iter().map(|(_, bytes)| bytes);
+        self.segments.values().chain(sending).sum()
+    }
+}
+
+/// A record being sent to a peer, until its append is answered or given up on: what the peer has of
+/// it isn't known then, and it stays in the [`Backlog`] as sent.
+struct Sending {
+    to: Arc<TrackedStream>,
+    record: (u64, u64),
+}
+
+impl Sending {
+    /// Sends `record`, which this counts.
+    async fn append(self, record: &Placed) -> Result<(), PeerWalError> {
+        self.to.stream.append(Arc::clone(&record.record)).await
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        let mut backlog = self.to.backlog();
+        if let Some(at) = backlog.sending.iter().position(|sending| *sending == self.record) {
+            let (segment, bytes) = backlog.sending.swap_remove(at);
+            *backlog.segments.entry(segment).or_default() += bytes;
+        }
+    }
+}
+
 /// Active backup peer stream, and how far it has the writer's log without a gap.
 ///
 /// What a peer has is worth its ack only joined to the bucket: a taker reads the log on from where
@@ -85,11 +131,42 @@ struct TrackedStream {
     /// The place ([`Placed`]) of the last record it has of those it has without a gap; none if it
     /// has none, or an append failed.
     last: Mutex<Option<u64>>,
+    backlog: Mutex<Backlog>,
 }
 
 impl TrackedStream {
     fn new(stream: Arc<dyn PeerWalStream>) -> Arc<Self> {
-        Arc::new(Self { stream, last: Mutex::new(None) })
+        Arc::new(Self { stream, last: Mutex::new(None), backlog: Mutex::default() })
+    }
+
+    fn backlog(&self) -> std::sync::MutexGuard<'_, Backlog> {
+        self.backlog.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The bucket has the segments up to `through`: tells the peer, now or, if it can't be told
+    /// now, the next time this is called or a record asks for room.
+    fn trim(&self, through: Option<u64>) {
+        let mut backlog = self.backlog();
+        backlog.owed = backlog.owed.max(through);
+        if let Some(through) = backlog.owed
+            && self.stream.trim(through)
+        {
+            backlog.owed = None;
+            backlog.segments.retain(|segment, _| *segment > through);
+        }
+    }
+
+    /// Whether the peer, holding `bytes` more, holds no more than `limit`.
+    fn has_room(&self, bytes: u64, limit: u64) -> bool {
+        self.trim(None);
+        self.backlog().held().saturating_add(bytes) <= limit
+    }
+
+    /// Counts `bytes` of `record` as the peer's, about to be sent to it.
+    fn sending(self: &Arc<Self>, record: &Placed, bytes: u64) -> Sending {
+        let record = (record.record.segment, bytes);
+        self.backlog().sending.push(record);
+        Sending { to: Arc::clone(self), record }
     }
 
     fn peer(&self) -> &WalPeer {
@@ -111,10 +188,6 @@ impl TrackedStream {
     /// An append failed: what this peer has of it is not known.
     fn note_failed(&self) {
         *self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    fn append(&self, record: &Placed) -> BoxFuture<'static, Result<(), PeerWalError>> {
-        self.stream.append(Arc::clone(&record.record))
     }
 
     fn drain_requested(&self) -> BoxFuture<'static, bool> {
@@ -158,10 +231,18 @@ enum Ctrl {
 
 enum ReplicatePlan {
     NeedAttach,
-    Attached(Arc<TrackedStream>),
-    HandoffDual { old: Arc<TrackedStream>, new_stream: Arc<TrackedStream> },
-    HandoffOldOnly { old: Arc<TrackedStream>, urge: bool },
+    Attached(Sending),
+    HandoffDual {
+        old: Sending,
+        new_stream: Sending,
+    },
+    HandoffOldOnly {
+        old: Sending,
+        urge: bool,
+    },
     ColdOnly,
+    /// A peer the record goes to has no room for it yet.
+    Full,
 }
 
 struct Shared {
@@ -170,6 +251,9 @@ struct Shared {
     max_peer_acked: u64,
     /// Highest commit number submitted to `replicate`.
     last_submitted: u64,
+    /// The last segment that the bucket has all of, and all before it: what a peer has of them, one
+    /// attached from now on too, which may hold what an earlier stream of this writer's left on it.
+    segments_in_bucket: Option<u64>,
     /// True once `detach_and_close` has begun.
     closing: bool,
 }
@@ -267,6 +351,7 @@ impl PeerWalReplicator {
                 ctrl: Ctrl::Detached,
                 max_peer_acked: initial_cold,
                 last_submitted: initial_cold,
+                segments_in_bucket: None,
                 closing: false,
             }),
             transition_lock: tokio::sync::Mutex::new(()),
@@ -280,20 +365,21 @@ impl PeerWalReplicator {
     /// Trims are queued BEFORE waking `cold` waiters so a `B1 -> B2` handoff never issues its
     /// head CAS while an already-uploaded segment's trim is still unqueued.
     pub fn note_cold_ack(&self, cold_commit: u64, through_segment: Option<u64>) {
-        if let Some(seg) = through_segment {
-            let streams = {
-                let g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                match &g.ctrl {
-                    Ctrl::Attached { stream } => vec![Arc::clone(stream)],
-                    Ctrl::Handoff { old, new_stream, .. } => {
-                        vec![Arc::clone(old), Arc::clone(new_stream)]
-                    }
-                    Ctrl::Detached | Ctrl::Failover { .. } => Vec::new(),
+        if through_segment.is_some() {
+            let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.segments_in_bucket = g.segments_in_bucket.max(through_segment);
+            let through = g.segments_in_bucket;
+            match &g.ctrl {
+                Ctrl::Attached { stream } => stream.trim(through),
+                Ctrl::Handoff { old, new_stream, .. } => {
+                    old.trim(through);
+                    new_stream.trim(through);
                 }
-            };
-            for stream in streams {
-                stream.stream.trim(seg);
+                Ctrl::Detached | Ctrl::Failover { .. } => {}
             }
+            drop(g);
+            // A record may wait for the room.
+            self.state_changed.notify_waiters();
         }
         self.cold.advance(cold_commit);
         self.note_durable(cold_commit);
@@ -407,6 +493,7 @@ impl PeerWalReplicator {
                 if g.closing {
                     true
                 } else {
+                    stream.trim(g.segments_in_bucket);
                     g.ctrl = Ctrl::Attached { stream: Arc::clone(&stream) };
                     false
                 }
@@ -424,23 +511,31 @@ impl PeerWalReplicator {
         }
     }
 
-    fn spawn_drain_watcher(self: &Arc<Self>, stream: &TrackedStream) {
+    /// Hands the cell off once `stream`'s peer asks it to, or fails it over once the peer answers
+    /// nothing more: no append may wait to hear of that, and the peer can't drain while the cell's
+    /// head names it.
+    fn spawn_drain_watcher(self: &Arc<Self>, stream: &Arc<TrackedStream>) {
         let weak = Arc::downgrade(self);
+        let watched = Arc::downgrade(stream);
         let watched_peer = stream.peer().clone();
         // Obtain the `'static` drain-wait future before spawning so this task never retains
         // `Arc<TrackedStream>` (whose sender keeps the gRPC stream open on the backup peer) or a
         // strong `Arc<PeerWalReplicator>` after an aborted/fenced close.
         let drain_fut = stream.drain_requested();
         drop(tokio::spawn(async move {
-            if drain_fut.await
-                && let Some(this) = weak.upgrade()
-            {
+            let draining = drain_fut.await;
+            let Some(this) = weak.upgrade() else { return };
+            if draining {
                 this.handle_drain_requested(watched_peer).await;
+            } else if let Some(ended) = watched.upgrade() {
+                this.enter_failover(&ended, 0);
             }
         }));
     }
 
-    fn plan_replicate(&self, record: &Placed, allow_attach: bool) -> ReplicatePlan {
+    /// Where `record`, of `bytes` in a peer's file, goes now.
+    fn plan_replicate(&self, record: &Placed, bytes: u64, allow_attach: bool) -> ReplicatePlan {
+        let limit = self.client.recovery_limit();
         let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let seq = record.record.commit_seq;
         g.last_submitted = g.last_submitted.max(seq);
@@ -455,10 +550,12 @@ impl PeerWalReplicator {
             }
             Ctrl::Failover { .. } => ReplicatePlan::ColdOnly,
             Ctrl::Attached { stream } => {
-                if stream.joins(record, in_bucket) {
-                    ReplicatePlan::Attached(Arc::clone(stream))
-                } else {
+                if !stream.joins(record, in_bucket) {
                     ReplicatePlan::ColdOnly
+                } else if stream.has_room(bytes, limit) {
+                    ReplicatePlan::Attached(stream.sending(record, bytes))
+                } else {
+                    ReplicatePlan::Full
                 }
             }
             Ctrl::Handoff { old, new_stream, watermark, need_cold, cas_issued } => {
@@ -467,24 +564,69 @@ impl PeerWalReplicator {
                 // the CAS makes it do.
                 let by_cas = if *cas_issued { in_bucket } else { in_bucket.max(*need_cold) };
                 if seq >= *watermark && new_stream.joins(record, by_cas) {
-                    if old_joins {
+                    if !old_joins {
+                        ReplicatePlan::ColdOnly
+                    } else if old.has_room(bytes, limit) && new_stream.has_room(bytes, limit) {
                         ReplicatePlan::HandoffDual {
-                            old: Arc::clone(old),
-                            new_stream: Arc::clone(new_stream),
+                            old: old.sending(record, bytes),
+                            new_stream: new_stream.sending(record, bytes),
                         }
                     } else {
-                        ReplicatePlan::ColdOnly
+                        ReplicatePlan::Full
                     }
+                } else if old_joins && !*cas_issued && !old.has_room(bytes, limit) {
+                    ReplicatePlan::Full
                 } else if old_joins && !*cas_issued {
                     // Mid-segment continuation of a segment started before `new_stream` attached
                     // (or `seq < watermark`): replicate to `old` alone (zero pause!) and extend
                     // `need_cold` atomically so S3 holds this entire segment before CAS swaps to
                     // `new_stream` and drops `old` (review #1552 #6510).
                     *need_cold = (*need_cold).max(seq);
-                    ReplicatePlan::HandoffOldOnly { old: Arc::clone(old), urge: seq >= *watermark }
+                    let urge = seq >= *watermark;
+                    ReplicatePlan::HandoffOldOnly { old: old.sending(record, bytes), urge }
                 } else {
                     ReplicatePlan::ColdOnly
                 }
+            }
+        }
+    }
+
+    /// Where `record` goes, once each peer it goes to has room for it (rule `bounded_backlog`); none
+    /// if the bucket has it first, which it is asked for meanwhile, with all that the peers hold.
+    async fn plan_with_room(
+        self: &Arc<Self>,
+        record: &Placed,
+        bytes: u64,
+    ) -> Result<Option<ReplicatePlan>, Failure> {
+        let seq = record.record.commit_seq;
+        let mut waited = false;
+        loop {
+            let changed = self.state_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let plan = match self.plan_replicate(record, bytes, true) {
+                ReplicatePlan::NeedAttach => {
+                    if self.ensure_attached().await? {
+                        self.plan_replicate(record, bytes, false)
+                    } else {
+                        ReplicatePlan::ColdOnly
+                    }
+                }
+                other => other,
+            };
+            if !matches!(plan, ReplicatePlan::Full) {
+                bucket_cell::buggify::sometimes("peer_wal.sent_after_waiting_for_room", waited);
+                return Ok(Some(plan));
+            }
+            if !waited {
+                waited = true;
+                bucket_cell::buggify::probe("peer_wal.waited_for_room");
+                (self.urge_upload)(seq);
+            }
+            tokio::select! {
+                biased;
+                uploaded = self.cold.wait_for(seq) => return uploaded.map(|()| None),
+                () = changed => {}
             }
         }
     }
@@ -500,23 +642,22 @@ impl PeerWalReplicator {
             return Ok(());
         }
 
-        let plan = match self.plan_replicate(&record, true) {
-            ReplicatePlan::NeedAttach => {
-                if self.ensure_attached().await? {
-                    self.plan_replicate(&record, false)
-                } else {
-                    ReplicatePlan::ColdOnly
-                }
+        // Too large for a peer to hold in any case, it waits for the bucket as any without room.
+        let bytes = record.record.frame_bytes().map_err(|err| Failure::msg(err.to_string()))?;
+        let Some(plan) = self.plan_with_room(&record, bytes).await? else {
+            if completes_commit {
+                self.note_durable(seq);
             }
-            other => other,
+            return Ok(());
         };
 
         match plan {
-            ReplicatePlan::Attached(stream) => {
+            ReplicatePlan::Attached(sending) => {
+                let stream = Arc::clone(&sending.to);
                 if bucket_cell::buggify!(0.15) {
                     bucket_cell::buggify::hold(std::time::Duration::from_millis(200)).await;
                 }
-                let peer_fut = stream.append(&record);
+                let peer_fut = sending.append(&record);
                 let cold_fut = self.cold.wait_for(seq);
                 tokio::select! {
                     biased;
@@ -540,19 +681,19 @@ impl PeerWalReplicator {
                                 stream.peer().addr,
                                 self.cell
                             );
-                            let failed_peer = stream.peer().clone();
-                            self.enter_failover(failed_peer, seq);
+                            self.enter_failover(&stream, seq);
                             self.cold.wait_for(seq).await
                         }
                     }
                 }
             }
-            ReplicatePlan::HandoffDual { old, new_stream } => {
+            ReplicatePlan::HandoffDual { old: to_old, new_stream: to_new } => {
+                let (old, new_stream) = (Arc::clone(&to_old.to), Arc::clone(&to_new.to));
                 // Rule `dual_ack_until_cas_done`: tee commits `>= watermark` whose segment
                 // `new_stream` holds from its 4 KiB header to BOTH `old` and `new_stream` and wait
                 // for BOTH ACKs (still 1 peer RTT — zero pause!).
                 let dual_fut =
-                    futures::future::join(old.append(&record), new_stream.append(&record));
+                    futures::future::join(to_old.append(&record), to_new.append(&record));
                 let cold_fut = self.cold.wait_for(seq);
                 tokio::select! {
                     biased;
@@ -601,11 +742,12 @@ impl PeerWalReplicator {
                     }
                 }
             }
-            ReplicatePlan::HandoffOldOnly { old, urge } => {
+            ReplicatePlan::HandoffOldOnly { old: sending, urge } => {
+                let old = Arc::clone(&sending.to);
                 if urge {
                     (self.urge_upload)(seq);
                 }
-                let peer_fut = old.append(&record);
+                let peer_fut = sending.append(&record);
                 let cold_fut = self.cold.wait_for(seq);
                 tokio::select! {
                     biased;
@@ -634,7 +776,7 @@ impl PeerWalReplicator {
                     }
                 }
             }
-            ReplicatePlan::NeedAttach | ReplicatePlan::ColdOnly => {
+            ReplicatePlan::NeedAttach | ReplicatePlan::ColdOnly | ReplicatePlan::Full => {
                 (self.urge_upload)(seq);
                 self.cold.wait_for(seq).await?;
                 if completes_commit {
@@ -739,6 +881,7 @@ impl PeerWalReplicator {
                 false
             } else {
                 let watermark = g.last_submitted.max(g.max_peer_acked).saturating_add(1);
+                new_stream.trim(g.segments_in_bucket);
                 g.ctrl = Ctrl::Handoff {
                     old: Arc::clone(&old),
                     new_stream: Arc::clone(&new_stream),
@@ -867,25 +1010,29 @@ impl PeerWalReplicator {
         }
     }
 
-    /// Transitions to `Failover` after uncontrolled failure of `failed_peer`, spawns background
-    /// S3 drain + re-attach (`failover_waits_cold_ack`). Keeps `old_stream` open in `Failover`
-    /// until `<C>head.wal_peer` is cleared so a draining `B1` does not observe an early disconnect
-    /// and fence the live writer (review #1550 #6509).
-    fn enter_failover(self: &Arc<Self>, failed_peer: WalPeer, urge_seq: u64) {
+    /// Transitions to `Failover` after uncontrolled failure of `failed`, if commits still go to it,
+    /// spawns background S3 drain + re-attach (`failover_waits_cold_ack`). Keeps `failed` open in
+    /// `Failover` until `<C>head.wal_peer` is cleared so a draining `B1` does not observe an early
+    /// disconnect and fence the live writer (review #1550 #6509).
+    fn enter_failover(self: &Arc<Self>, failed: &Arc<TrackedStream>, urge_seq: u64) {
+        let failed_peer = failed.peer().clone();
         let should_spawn = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match &g.ctrl {
-                Ctrl::Attached { stream } if stream.peer() == &failed_peer => {
-                    let old_stream = Arc::clone(stream);
-                    g.ctrl =
-                        Ctrl::Failover { old: failed_peer.clone(), old_stream: Some(old_stream) };
+                Ctrl::Attached { stream } if Arc::ptr_eq(stream, failed) => {
+                    let old_stream = Some(Arc::clone(stream));
+                    g.ctrl = Ctrl::Failover { old: failed_peer.clone(), old_stream };
                     true
                 }
                 _ => false,
             }
         };
-        (self.urge_upload)(urge_seq);
+        if urge_seq != 0 {
+            (self.urge_upload)(urge_seq);
+        }
         if should_spawn {
+            // A record may wait for room on it.
+            self.state_changed.notify_waiters();
             let this = Arc::clone(self);
             drop(tokio::spawn(async move {
                 this.run_failover(failed_peer, true).await;
@@ -930,12 +1077,18 @@ impl PeerWalReplicator {
                 _ => None,
             }
         };
-        // Best-effort drop on `failed_peer` AFTER CAS clears it (`drop_after_cas`).
-        if let Some(stream) = old_stream {
-            stream.close(true).await;
+        // Drop on `failed_peer` AFTER CAS clears it (`drop_after_cas`): on the stream, if this
+        // writer has one, and never by its epoch, as that drop may come late, once another stream
+        // of the epoch is open and has answered commits. A peer the stream can't tell drops the
+        // replica itself, whose stream ended and which the head doesn't name.
+        match old_stream {
+            Some(stream) => stream.close(true).await,
+            None => {
+                // An earlier epoch's, which no stream opens again. Best-effort: the peer may be
+                // down.
+                let _ = self.client.drop_replica(self.cell, &failed_peer).await;
+            }
         }
-        // Best-effort RPC drop: peer may already be down or dropped via `old_stream.close(true)`.
-        let _ = self.client.drop_replica(self.cell, &failed_peer).await;
         // When recovering a predecessor's peer on open (`!reattach`), stay `Detached` until the
         // next commit instead of eagerly bumping `<C>head` on an idle or drain-only open; after
         // a live backup crash/handoff failure (`reattach`), eagerly attach a healthy replacement
@@ -1062,8 +1215,17 @@ mod tests {
         peer: WalPeer,
         appended: Mutex<Vec<u64>>,
         dropped: AtomicBool,
+        /// By its epoch, not on the stream.
+        dropped_by_epoch: AtomicBool,
         fail_next: AtomicBool,
-        drain_tx: crate::peer_wal::DrainSender,
+        /// What is appended is never answered.
+        hangs: AtomicBool,
+        trims: Mutex<Vec<u64>>,
+        /// Its queue takes no trim.
+        no_trims: AtomicBool,
+        /// None once the peer answers nothing more.
+        drain_tx: Mutex<Option<crate::peer_wal::DrainSender>>,
+        drain_rx: crate::peer_wal::DrainReceiver,
     }
 
     impl PeerWalStream for MockStream {
@@ -1078,11 +1240,20 @@ mod tests {
                 return Box::pin(async { Err(PeerWalError::Unavailable("peer died".into())) });
             }
             self.appended.lock().unwrap().push(record.commit_seq);
+            if self.hangs.load(Ordering::Acquire) {
+                return Box::pin(std::future::pending());
+            }
             Box::pin(async { Ok(()) })
         }
-        fn trim(&self, _through_segment: u64) {}
+        fn trim(&self, through_segment: u64) -> bool {
+            let takes = !self.no_trims.load(Ordering::Acquire);
+            if takes {
+                self.trims.lock().unwrap().push(through_segment);
+            }
+            takes
+        }
         fn drain_requested(&self) -> BoxFuture<'static, bool> {
-            let rx = self.drain_tx.subscribe();
+            let rx = self.drain_rx.clone();
             Box::pin(async move { rx.wait_draining().await })
         }
         fn close(&self, drop_replica: bool) -> BoxFuture<'static, ()> {
@@ -1096,9 +1267,13 @@ mod tests {
     struct MockClient {
         peers: Vec<String>,
         streams: Mutex<HashMap<String, Arc<MockStream>>>,
+        recovery_limit: u64,
     }
 
     impl PeerWalClient for MockClient {
+        fn recovery_limit(&self) -> u64 {
+            self.recovery_limit
+        }
         fn pick_peer(&self, exclude: &[String]) -> Option<String> {
             self.peers.iter().find(|p| !exclude.contains(p)).cloned()
         }
@@ -1124,7 +1299,7 @@ mod tests {
             _base_commit: u64,
             addr: &str,
         ) -> BoxFuture<'static, Result<Arc<dyn PeerWalStream>, PeerWalError>> {
-            let (drain_tx, _) = crate::peer_wal::drain_channel();
+            let (drain_tx, drain_rx) = crate::peer_wal::drain_channel();
             let stream = Arc::new(MockStream {
                 peer: WalPeer {
                     epoch: writer_epoch,
@@ -1133,8 +1308,13 @@ mod tests {
                 },
                 appended: Mutex::new(Vec::new()),
                 dropped: AtomicBool::new(false),
+                dropped_by_epoch: AtomicBool::new(false),
                 fail_next: AtomicBool::new(false),
-                drain_tx,
+                hangs: AtomicBool::new(false),
+                trims: Mutex::new(Vec::new()),
+                no_trims: AtomicBool::new(false),
+                drain_tx: Mutex::new(Some(drain_tx)),
+                drain_rx,
             });
             self.streams.lock().unwrap().insert(addr.to_owned(), Arc::clone(&stream));
             Box::pin(async move { Ok(stream as Arc<dyn PeerWalStream>) })
@@ -1146,6 +1326,7 @@ mod tests {
         ) -> BoxFuture<'static, Result<(), PeerWalError>> {
             if let Some(s) = self.streams.lock().unwrap().get(&peer.addr) {
                 s.dropped.store(true, Ordering::Release);
+                s.dropped_by_epoch.store(true, Ordering::Release);
             }
             Box::pin(async { Ok(()) })
         }
@@ -1175,6 +1356,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let urged = Arc::new(Mutex::new(Vec::new()));
             let urge_clone = Arc::clone(&urged);
@@ -1194,7 +1376,7 @@ mod tests {
             assert_eq!(*s1.appended.lock().unwrap(), vec![1]);
 
             // Trigger controlled shutdown drain on peer1!
-            s1.drain_tx.trigger();
+            s1.drain_tx.lock().unwrap().as_ref().unwrap().trigger();
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
 
@@ -1230,6 +1412,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
                 CellId { tenant: 1, id: 8 },
@@ -1243,7 +1426,7 @@ mod tests {
             let s1 = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
 
             // Trigger drain with no replacement peer (review #1540 #6486).
-            s1.drain_tx.trigger();
+            s1.drain_tx.lock().unwrap().as_ref().unwrap().trigger();
             for _ in 0..5 {
                 tokio::task::yield_now().await;
             }
@@ -1280,6 +1463,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
                 CellId { tenant: 1, id: 9 },
@@ -1324,6 +1508,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
                 CellId { tenant: 1, id: 10 },
@@ -1338,7 +1523,7 @@ mod tests {
 
             // Inject swap_wal_peer returning Ok(false) during handoff (review #1540 #6490).
             head.fail_next_swap.store(true, Ordering::Release);
-            s1.drain_tx.trigger();
+            s1.drain_tx.lock().unwrap().as_ref().unwrap().trigger();
             for _ in 0..5 {
                 tokio::task::yield_now().await;
             }
@@ -1362,6 +1547,9 @@ mod tests {
             release: Arc<tokio::sync::Notify>,
         }
         impl PeerWalClient for GatedOpenClient {
+            fn recovery_limit(&self) -> u64 {
+                self.inner.recovery_limit()
+            }
             fn pick_peer(&self, exclude: &[String]) -> Option<String> {
                 self.inner.pick_peer(exclude)
             }
@@ -1418,6 +1606,7 @@ mod tests {
                 inner: MockClient {
                     peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                     streams: Mutex::new(HashMap::new()),
+                    recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
                 },
                 gate_addr: "peer2:9100".into(),
                 entered: Arc::clone(&entered),
@@ -1435,7 +1624,7 @@ mod tests {
             let s1 = client.inner.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
 
             // Trigger drain on B1 and pause B2's `open_stream` in flight (review #1550 #6507).
-            s1.drain_tx.trigger();
+            s1.drain_tx.lock().unwrap().as_ref().unwrap().trigger();
             entered.notified().await;
 
             // Commits 2 and 3 ACK on B1 alone while B2's `open_stream` is still in flight.
@@ -1485,6 +1674,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into(), "peer2:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
                 CellId { tenant: 1, id: 12 },
@@ -1500,7 +1690,7 @@ mod tests {
             let s1 = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
 
             // B1 triggers drain -> enters Handoff with B2 (initial watermark = 2, need_cold = 1).
-            s1.drain_tx.trigger();
+            s1.drain_tx.lock().unwrap().as_ref().unwrap().trigger();
             for _ in 0..10 {
                 tokio::task::yield_now().await;
             }
@@ -1552,6 +1742,7 @@ mod tests {
             let client = Arc::new(MockClient {
                 peers: vec!["peer1:9100".into()],
                 streams: Mutex::new(HashMap::new()),
+                recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
             });
             let rep = PeerWalReplicator::new(
                 CellId { tenant: 1, id: 13 },
@@ -1583,5 +1774,141 @@ mod tests {
             rep.replicate(rec_in_seg(4, 2, false)).await.unwrap();
             assert_eq!(*s1.appended.lock().unwrap(), vec![3, 4]);
         });
+    }
+
+    /// A replicator whose peer has room for two of [`rec`]'s records, attached to it, and what it
+    /// urged uploaded.
+    async fn with_room_for_two() -> (Arc<PeerWalReplicator>, Arc<MockStream>, Arc<Mutex<Vec<u64>>>)
+    {
+        let client = Arc::new(MockClient {
+            peers: vec!["peer1:9100".into()],
+            streams: Mutex::new(HashMap::new()),
+            recovery_limit: 2 * rec(1).record.frame_bytes().unwrap(),
+        });
+        let urged = Arc::new(Mutex::new(Vec::new()));
+        let urges = Arc::clone(&urged);
+        let rep = PeerWalReplicator::new(
+            CellId { tenant: 1, id: 14 },
+            1,
+            0,
+            client.clone(),
+            Arc::new(MockHead::default()),
+            Arc::new(move |through| urges.lock().unwrap().push(through)),
+        );
+        assert!(rep.ensure_attached().await.unwrap());
+        let stream = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
+        (rep, stream, urged)
+    }
+
+    /// Commit `seq` as it is replicated, given the time to be if it can be yet.
+    async fn replicating(
+        rep: &Arc<PeerWalReplicator>,
+        seq: u64,
+    ) -> tokio::task::JoinHandle<Result<(), Failure>> {
+        let rep = Arc::clone(rep);
+        let replicating = tokio::spawn(async move { rep.replicate(rec(seq)).await });
+        settle().await;
+        replicating
+    }
+
+    async fn settle() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Room on a peer is what the peer was told to drop, not what the bucket has: the trim must be
+    /// on its way before the record is. The peer refuses nothing meanwhile, and stays attached.
+    #[tokio::test]
+    async fn a_record_without_room_is_sent_only_after_the_trim_that_makes_it() {
+        let (rep, stream, urged) = with_room_for_two().await;
+        rep.replicate(rec(1)).await.unwrap();
+        rep.replicate(rec(2)).await.unwrap();
+        assert!(urged.lock().unwrap().is_empty());
+        let third = replicating(&rep, 3).await;
+        assert!(!third.is_finished() && *stream.appended.lock().unwrap() == [1, 2]);
+        assert_eq!(*urged.lock().unwrap(), [3], "the bucket has to be asked for the room");
+
+        stream.no_trims.store(true, Ordering::Release);
+        rep.note_cold_ack(1, Some(1));
+        settle().await;
+        assert!(!third.is_finished() && *stream.appended.lock().unwrap() == [1, 2]);
+        // The trim is sent once it can be, by whatever looks for room next.
+        stream.no_trims.store(false, Ordering::Release);
+        rep.state_changed.notify_waiters();
+        third.await.unwrap().unwrap();
+        assert_eq!(*stream.trims.lock().unwrap(), [1]);
+        assert_eq!(*stream.appended.lock().unwrap(), [1, 2, 3]);
+
+        // The bucket has the record itself before there is room: it goes to no peer.
+        let fourth = replicating(&rep, 4).await;
+        assert!(!fourth.is_finished());
+        rep.note_cold_ack(4, None);
+        fourth.await.unwrap().unwrap();
+        assert_eq!(rep.durable_through(), 4);
+        assert_eq!(*stream.appended.lock().unwrap(), [1, 2, 3]);
+        assert!(!stream.dropped.load(Ordering::Acquire), "the peer was given up on");
+    }
+
+    /// A record whose answer nobody waits for any more may reach the peer after the trim of its
+    /// own segment, and be held until the next.
+    #[tokio::test]
+    async fn a_trim_makes_no_room_of_a_record_still_being_sent() {
+        let (rep, stream, _) = with_room_for_two().await;
+        stream.hangs.store(true, Ordering::Release);
+        let first = replicating(&rep, 1).await;
+        rep.note_cold_ack(1, Some(1));
+        first.await.unwrap().unwrap();
+        stream.hangs.store(false, Ordering::Release);
+        rep.replicate(rec(2)).await.unwrap();
+        let third = replicating(&rep, 3).await;
+        assert!(!third.is_finished(), "the peer may hold commits 1 and 2");
+        rep.note_cold_ack(2, Some(2));
+        third.await.unwrap().unwrap();
+        assert_eq!(*stream.appended.lock().unwrap(), [1, 2, 3]);
+    }
+
+    /// A peer an earlier stream of the writer's left records on holds them still, attached again.
+    #[tokio::test]
+    async fn a_peer_attached_is_told_what_the_bucket_has() {
+        let client = Arc::new(MockClient {
+            peers: vec!["peer1:9100".into()],
+            streams: Mutex::new(HashMap::new()),
+            recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+        });
+        let head = Arc::new(MockHead::default());
+        let id = CellId { tenant: 1, id: 15 };
+        let rep = PeerWalReplicator::new(id, 1, 0, client.clone(), head, Arc::new(|_| {}));
+        rep.note_cold_ack(5, Some(4));
+        assert!(rep.ensure_attached().await.unwrap());
+        let stream = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
+        assert_eq!(*stream.trims.lock().unwrap(), [4]);
+    }
+
+    /// A peer may refuse a record the bucket had first, which no commit then waits to hear of, and
+    /// the writer be idle after: the head must not go on naming it, or it can't drain.
+    #[tokio::test]
+    async fn a_peer_that_answers_no_more_is_failed_over_with_no_commit_waiting() {
+        let client = Arc::new(MockClient {
+            peers: vec!["peer1:9100".into(), "peer2:9100".into()],
+            streams: Mutex::new(HashMap::new()),
+            recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+        });
+        let head = Arc::new(MockHead::default());
+        let id = CellId { tenant: 1, id: 16 };
+        let rep = PeerWalReplicator::new(id, 1, 0, client.clone(), head.clone(), Arc::new(|_| {}));
+        rep.replicate(rec(1)).await.unwrap();
+        let stream = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
+        drop(stream.drain_tx.lock().unwrap().take());
+        settle().await;
+        let named = || head.current_wal_peer().map(|peer| peer.addr);
+        assert_eq!(named().as_deref(), Some("peer1:9100"), "it alone has commit 1");
+        assert!(!stream.dropped.load(Ordering::Acquire));
+        rep.note_cold_ack(1, Some(1));
+        settle().await;
+        assert_eq!(named().as_deref(), Some("peer2:9100"));
+        assert!(stream.dropped.load(Ordering::Acquire));
+        let late = stream.dropped_by_epoch.load(Ordering::Acquire);
+        assert!(!late, "a drop that may reach a later stream's replica");
     }
 }
