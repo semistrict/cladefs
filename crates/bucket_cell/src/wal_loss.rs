@@ -17,7 +17,7 @@ const MAX_REASON: usize = 512;
 const MAX_BYTES: usize = 64 << 10;
 
 fn path(id: [u8; 16]) -> String {
-    format!("lost-wal-volumes/{}", layout::format_wal_uuid(id))
+    format!("{}{}", layout::LOST_WAL_VOLUMES, layout::format_wal_uuid(id))
 }
 
 /// A volume-loss declaration stored at `lost-wal-volumes/<uuid>` in the root bucket.
