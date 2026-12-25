@@ -1218,6 +1218,37 @@ fn a_random_ephemeral_run_needs_a_hand_over() {
     }
 }
 
+/// A copy whole on its target, its move not made and nobody at it, is no cell: asked for there, it
+/// is not found, and is swept once the hand-over ends. Too rare in random runs to find out there.
+#[test]
+fn a_copy_held_up_on_its_target_is_no_cell() {
+    const MOST: u64 = 400;
+    let mut met = 0;
+    let runs = (1..=MOST).find(|&seed| {
+        let mut trace = fuzz_engine::StateTrace::default();
+        let report = sim::run_schedule(&sim::corpus::asked_for_on_its_target(seed), &mut trace);
+        met += u64::from(report.milestone_counts.contains_key("staged_copy_is_no_cell"));
+        met == 5
+    });
+    assert!(runs.is_some(), "{met} of {MOST} runs had a copy held up on its target");
+}
+
+/// A cell is in one hand-over at a time. A plan once moved one that migrated elsewhere: back on its
+/// source, it was handed over to the host of that migration, not the one asked for since, or was
+/// copied there for good. Steps in this order are too rare in random runs (1 in 600).
+#[test]
+fn a_plan_moves_no_cell_that_migrates() {
+    let mut met = std::collections::BTreeSet::<&str>::new();
+    for seed in 1..=40 {
+        let mut trace = fuzz_engine::StateTrace::default();
+        let report = sim::run_schedule(&sim::corpus::moved_while_it_migrates(seed), &mut trace);
+        met.extend(report.milestone_counts.into_keys());
+    }
+    for milestone in ["plan_refused_a_migrating_cell", "migration_ended_for_a_plan"] {
+        assert!(met.contains(milestone), "no run reached {milestone}: {met:?}");
+    }
+}
+
 /// Negative rule search ported from `local_cell::sim`: disabling `wal_follows` allows a stale local
 /// upload WAL on a restarted host to rebase past a diverged bucket head, losing or corrupting the
 /// newer writer's acknowledged state.

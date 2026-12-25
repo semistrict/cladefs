@@ -47,10 +47,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tonic::Status;
@@ -147,15 +144,20 @@ impl Placement {
         let whole = !head.deleted() && !head.shredded;
         whole
             && match self.mode {
-                Mode::Persistent { source_token, .. } => {
-                    copies::owner(head).is_none()
-                        && head.token == source_token
+                Mode::Persistent { .. } => {
+                    self.at_source_token(head)
                         && (self.writer_epoch == 0 || head.epoch == self.writer_epoch)
                 }
                 Mode::Ephemeral { source_inc, .. } => {
                     copies::owner(head) == Some(source_inc) && head.end == 0
                 }
             }
+    }
+
+    /// Whether `head` has a persistent cell at the plan's source's token, whoever wrote it since.
+    fn at_source_token(&self, head: &Head) -> bool {
+        let source = |source_token| copies::owner(head).is_none() && head.token == source_token;
+        matches!(self.mode, Mode::Persistent { source_token, .. } if source(source_token))
     }
 
     /// Whether `head` has the cell where the plan moves it to.
@@ -325,13 +327,14 @@ async fn validate(
 
 /// Closes the cells of the plan `req` and offers each to its target, `transfer` the ticket of the
 /// memory that goes with them: returns their files' digests, and the offers, which the target needs
-/// to [`receive`] them. Asked again, it returns the same. Once `aborted`, it offers none: whoever
-/// sets that ends the offers standing after it ([`abort_plan`]).
+/// to [`receive`] them. Asked again, it returns the same. For the ephemeral `migration` whose
+/// hand-over this is, if it is one's, it offers none once that is aborted: whoever sets that ends the
+/// offers standing after it ([`abort_plan`]). For any other plan, a cell that migrates is `EBUSY`.
 pub(crate) async fn start(
     d: &Arc<Daemon>,
     req: Option<CellHandover>,
     transfer: Vec<u8>,
-    aborted: Option<&AtomicBool>,
+    migration: Option<&super::Outgoing>,
 ) -> Result<Vec<(Digest32, Offer)>, Status> {
     let p = Plan::decode(req.as_ref())?;
     match (p.memory, transfer.as_slice()) {
@@ -351,10 +354,20 @@ pub(crate) async fn start(
     for m in &p.cells {
         // Held by the abort too, while it looks for the cell's offer.
         let _taking = target::taking(d, m.cell).await;
-        if aborted.is_some_and(|aborted| aborted.load(Ordering::SeqCst)) {
+        if migration.is_some_and(|out| out.aborted.load(Ordering::SeqCst)) {
             return Err(saying(Errno::ESTALE, "aborted before its move".to_owned()));
         }
-        offered.push(offer(d, &b, &p, m).await?);
+        let path = cells::managed_cell_dir(d, m.cell).await.map_err(errno)?;
+        // Moved by an earlier call, and back since, it is not that migration's to hand over.
+        if migration.is_some_and(|out| out.copy != copy_at(&path)) {
+            return Err(stale());
+        }
+        // Until it is marked as offered, which keeps it from both.
+        let _kept = match migration.is_none() && m.is_ephemeral() {
+            true => Some(kept_from_others(d, m.cell, &path)?),
+            false => None,
+        };
+        offered.push(offer(d, &b, &p, m, &path).await?);
     }
     #[cfg(any(target_os = "linux", madsim))]
     if !transfer.is_empty() {
@@ -364,21 +377,32 @@ pub(crate) async fn start(
     Ok(offered)
 }
 
-/// Offers the cell of `m`, closed, which stays closed until its offer ends ([`copies::reclaim`]).
+/// Keeps `cell`, at `path`, from migrating and from being promoted: `EBUSY` if it does either, which
+/// ends first. A migration left behind would go on once the cell is back.
+fn kept_from_others(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<impl Sized, Status> {
+    let busy = |doing| move |err| saying(err, format!("cell {cell} {doing}, not aborted yet"));
+    let migration = super::keep(d, path).map_err(busy("migrates"))?;
+    let key = cells::cell_dir_key(path);
+    let promotion = crate::promote::guard_delete(d, &key).map_err(busy("is being promoted"))?;
+    Ok((migration, promotion))
+}
+
+/// Offers the cell of `m`, closed, its directory at `path`: it stays closed until its offer ends
+/// ([`copies::reclaim`]).
 async fn offer(
     d: &Arc<Daemon>,
     b: &ObjectBucket,
     p: &Plan,
     m: &Placement,
+    path: &Path,
 ) -> Result<(Digest32, Offer), Status> {
-    let path = cells::managed_cell_dir(d, m.cell).await.map_err(errno)?;
-    let _hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
+    let _hold = cells::hold_cell_alone(d, path).await.map_err(errno)?;
     let head = held(b, m.cell).await?.head;
     let offer = Offer::of(&head).map_err(|_| stale())?;
-    if offer.copy != copy_at(&path) || !m.at_source(&head) {
+    if offer.copy != copy_at(path) || !m.at_source(&head) {
         return Err(stale());
     }
-    let standing = HandOver::of(&path, OFFERED).await.map_err(errno)?;
+    let standing = HandOver::of(path, OFFERED).await.map_err(errno)?;
     if let Some(said) = standing.filter(|said| said.swaps == Some(offer.swaps)) {
         // One offer at a time: which move a head's write was tells no one but its target.
         if said.plan != p.id {
@@ -389,21 +413,21 @@ async fn offer(
         }
         // Read, and not durable yet perhaps, if the call that wrote it failed as it synced it.
         let digest = said.digest;
-        mark(d, &path, OFFERED, said).await?;
+        mark(d, path, OFFERED, said).await?;
         return Ok((digest, offer));
     }
     let token = match m.mode {
         Mode::Persistent { source_token, .. } => Some(source_token),
         Mode::Ephemeral { .. } => None,
     };
-    validate(d, &path, m.cell, token, m.is_ephemeral()).await?.check(m)?;
-    let digest = walk(&path, Pass::Source).await?;
+    validate(d, path, m.cell, token, m.is_ephemeral()).await?.check(m)?;
+    let digest = walk(path, Pass::Source).await?;
     let target = m.target_incarnation();
     let said = HandOver { plan: p.id, swaps: Some(offer.swaps), target, digest };
     // Known as offered from before it is marked, so that a marker whose writing failed half-way
     // is taken out by the next opening ([`copies::reclaim`]) rather than refuse every one.
-    pool(d)?.set(m.cell, &path, CopyState::Offered);
-    mark(d, &path, OFFERED, said).await?;
+    pool(d)?.set(m.cell, path, CopyState::Offered);
+    mark(d, path, OFFERED, said).await?;
     Ok((digest, offer))
 }
 
@@ -463,8 +487,7 @@ pub(super) async fn abort_plan(
                 aborted.kept = true;
                 false
             }
-            TakenBack::Left => true,
-            // Never offered here, or its marker went since: its head alone knows.
+            // Never offered here, or moved, or its marker went since: its head alone knows.
             TakenBack::NoOffer(looked) => {
                 #[cfg(madsim)]
                 d.migrations.fault.hold_while(super::TargetFault::AbortLooked).await;
@@ -473,7 +496,7 @@ pub(super) async fn abort_plan(
                 }
                 let head = head::get(&*b, m.cell).await.map_err(failed)?;
                 match head.filter(|head| !head.deleted()) {
-                    None => false,
+                    None => looked.spent,
                     Some(head) => looked.left(m, &head, here).unwrap_or_else(|| {
                         unseen.push(Short(m.cell.id).to_string());
                         false
@@ -501,9 +524,7 @@ pub(super) async fn abort_plan(
 pub(super) enum TakenBack {
     /// The cell is here, offered to no one.
     Kept,
-    /// It was moved, or ended, before.
-    Left,
-    /// No offer of it, in the directories it looked at.
+    /// No offer of it stands, in the directories it looked at: its head says where it is.
     NoOffer(Looked),
 }
 
@@ -513,6 +534,8 @@ pub(super) struct Looked {
     copies: Vec<CellCopy>,
     /// Whether every disk was listed by then.
     whole: bool,
+    /// Whether the offer was found, and its cell had left by then: it is in no other directory.
+    spent: bool,
 }
 
 impl Looked {
@@ -536,9 +559,11 @@ impl Looked {
         }
         match (m.at_source(head), copies::owner(head)) {
             (true, _) if !m.may_be_from(here) => Some(false),
+            // Its source opened it again since, which ended the offer.
+            (false, _) if m.at_source_token(head) => Some(false),
             (false, Some(_)) => Some(true),
             // Its move may land yet, or it is the source's at another token since.
-            (at_source, _) => self.whole.then_some(!at_source),
+            (at_source, _) => (self.whole || self.spent).then_some(!at_source),
         }
     }
 }
@@ -555,6 +580,7 @@ pub(super) async fn take_back(
     // In this order: what a disk has is known before the disk counts as listed.
     let whole = !pool.partial();
     let copies = pool.copies(cell);
+    let mut spent = false;
     for CellCopy { path, state } in &copies {
         if *state != CopyState::Offered {
             continue;
@@ -564,12 +590,13 @@ pub(super) async fn take_back(
         let Some(said) = said.filter(|said| plan.is_none_or(|plan| *plan == said.plan)) else {
             continue;
         };
-        return Ok(match copies::take_back(d, cell, path, &said).await.map_err(errno)? {
-            Some(()) => TakenBack::Kept,
-            None => TakenBack::Left,
-        });
+        if copies::take_back(d, cell, path, &said).await.map_err(errno)?.is_some() {
+            return Ok(TakenBack::Kept);
+        }
+        // The cell left this directory, and may be in another here since, offered again.
+        spent = true;
     }
-    Ok(TakenBack::NoOffer(Looked { copies, whole }))
+    Ok(TakenBack::NoOffer(Looked { copies, whole, spent }))
 }
 
 /// Sweeps `cell`'s directories here ([`copies::sweep`]): what fails is left for the next sweep of
@@ -928,6 +955,10 @@ async fn accept(
     let (mut counts, mut staged) = (Counts::default(), Vec::new());
     for c in coming {
         staged.extend(stage(d, &b, p, peer, c, &mut counts).await?);
+    }
+    // One that fails here leaves whole copies that are no cell's, and no one's hold on them.
+    if bucket_cell::buggify!(0.3) {
+        return Err(Status::unavailable("buggify: failed before its moves"));
     }
     #[cfg(madsim)]
     d.migrations.fault.hold_while(super::TargetFault::BeforeMoves).await;

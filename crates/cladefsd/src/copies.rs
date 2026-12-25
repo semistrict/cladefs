@@ -397,11 +397,15 @@ mod tests {
         /// A directory goes only if no head names it, nor ever will, and nobody may need it.
         #[test]
         fn a_directory_goes_only_once_nobody_needs_it(
-            named: bool, ephemeral: bool, deleted: bool, gone: bool, dead: bool,
+            named: bool, ephemeral: bool, dead: bool,
+            deleted in proptest::bool::weighted(0.2), gone in proptest::bool::weighted(0.2),
             swaps in edge(),
             offered in proptest::option::of(edge()),
             staged in proptest::option::of(proptest::option::of(edge())),
+            unmoved: bool,
         ) {
+            // The very record that the copy was offered from: its move may land yet.
+            let staged = if unmoved { staged.map(|at| at.map(|_| swaps)) } else { staged };
             let copy = if named { COPY } else { OTHER };
             let found = head(copy, ephemeral.then_some(3), swaps, deleted);
             let found = (!gone).then_some(&found);

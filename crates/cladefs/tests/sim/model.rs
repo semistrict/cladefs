@@ -124,6 +124,10 @@ pub struct WalModel {
     pub attached_incarnation: Option<[u8; 16]>,
     /// True once `DeclareWalLost` or `TakeCell(force_drop_wal: true)` explicitly gave up WAL.
     pub declared_lost: bool,
+    /// True once the writer's host lost power, its log written without a sync
+    /// (`docs/design/peer-wal.md`): the backup alone is sure to have what was told Wal, until
+    /// another taking.
+    pub log_unsynced: bool,
     /// True when the writer lost local disk AND the attached backup is down/lost, meaning normal
     /// `TakeCell(force_drop_wal: false)` must refuse with `WalHeld` until backup returns or
     /// `DeclareWalLost` is invoked.
@@ -137,9 +141,21 @@ impl Default for WalModel {
             attached_backup: None,
             attached_incarnation: None,
             declared_lost: false,
+            log_unsynced: false,
             wal_held_expected: false,
         }
     }
+}
+
+/// What a host lost as it went down, each with what is before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Crash {
+    /// What its daemon had in memory: its kernel stays, and so all that was written.
+    Stopped,
+    /// What was written and not synced.
+    PowerLost,
+    /// Its disks.
+    DiskLost,
 }
 
 /// Model of one cell's linearizable & durable state across hosts, faults, crashes, Peer WAL
@@ -165,6 +181,12 @@ pub struct CellModel {
     pub moving: bool,
     /// True once its deletion was asked for, answered or not.
     pub delete_tried: bool,
+    /// True once its host was asked to drop its copy, and didn't say that it did.
+    pub drop_tried: bool,
+    /// The worst crash of its host's since a hand-over or a promotion of it left its place unknown.
+    pub crash: Option<Crash>,
+    /// Tokens of takings that got no answer, or a refusal: any may have landed, or land yet.
+    pub takes_unanswered: BTreeSet<u64>,
     /// Its host has it back with the log it had before another host took it: one that the other's
     /// commits overtook opens only once it is dropped (doc-14, "Opening a cell").
     pub log_may_diverge: bool,
@@ -255,6 +277,9 @@ impl CellModel {
             needs_reopen: false,
             moving: false,
             delete_tried: false,
+            drop_tried: false,
+            crash: None,
+            takes_unanswered: BTreeSet::new(),
             promotion_unfinished: false,
             log_may_diverge: false,
             deleted: false,
@@ -389,6 +414,15 @@ impl CellModel {
         }
     }
 
+    /// It is the host's still that crashed meanwhile, if one did.
+    pub fn settle_crash(&mut self) {
+        match self.crash.take() {
+            Some(Crash::DiskLost) if self.is_ephemeral() => self.deleted = true,
+            Some(_) => self.demote_ordered_to_unsure(),
+            None => {}
+        }
+    }
+
     /// The extent may be freed, or not.
     pub fn unsure_of(&mut self, extent: ExtentId) {
         let told = [&mut self.ordered_pending, &mut self.wal_durable, &mut self.durable];
@@ -397,8 +431,8 @@ impl CellModel {
         }
     }
 
-    /// Demote `wal_durable` / `wal_freed` to `unsure` (ONLY permitted after explicit
-    /// `DeclareWalLost`, `TakeCell(force_drop_wal: true)`, or when testing disabled WAL rules).
+    /// Demote `wal_durable` / `wal_freed` to `unsure` (ONLY permitted once writer and backup both lost
+    /// power, or after explicit `DeclareWalLost`, `TakeCell(force_drop_wal: true)`, or when testing disabled WAL rules).
     pub fn demote_wal_to_unsure(&mut self) {
         for (extent, spec) in std::mem::take(&mut self.wal_durable) {
             self.unsure.insert(extent, spec);
@@ -537,8 +571,9 @@ impl ClusterModel {
         usize::from(host.saturating_sub(1))
     }
 
-    /// Record a host crash (`lose_disk = true` wipes local NVMe/ephemeral data on `host`).
-    pub fn on_host_crash(&mut self, host: u8, lose_disk: bool, ephemeral_incarnation: u64) {
+    /// Record a host crash (`Crash::DiskLost` wipes local NVMe/ephemeral data on `host`).
+    pub fn on_host_crash(&mut self, host: u8, crash: Crash, ephemeral_incarnation: u64) {
+        let lose_disk = crash == Crash::DiskLost;
         let h = Self::host_idx(host);
         if h < self.host_down.len() {
             self.host_down[h] = true;
@@ -571,18 +606,24 @@ impl ClusterModel {
             }
             if cell.owner == host {
                 cell.guest_open = false;
-                if cell.is_ephemeral() {
-                    // On a wiped disk it is lost for good (no cold copy), unless a hand-over had
-                    // moved it by then, which its settling tells.
-                    if lose_disk && !cell.moving {
-                        cell.deleted = true;
-                    }
-                    // On a disk kept, it is there once its host is up again, at what was durable.
+                let unanswered = cell.ephemeral.as_ref().is_some_and(|e| e.promotion_unanswered);
+                let unknown = cell.moving || (lose_disk && unanswered);
+                if unknown {
+                    // Its new host has all of it, or the bucket: known once it is settled.
+                    cell.crash = cell.crash.max(Some(crash));
+                }
+                // Closed before it was handed over, it lost nothing if it moved.
+                if !cell.moving {
                     cell.demote_ordered_to_unsure();
+                }
+                if cell.is_ephemeral() {
+                    // On a wiped disk it is lost for good, with no cold copy; on one kept, it is
+                    // there once its host is up again, at what was durable.
+                    cell.deleted = lose_disk && !unknown;
                     continue;
                 }
                 cell.needs_reopen = true;
-                cell.demote_ordered_to_unsure();
+                cell.wal.log_unsynced |= cell.is_wal() && crash >= Crash::PowerLost;
                 if cell.is_wal() && lose_disk {
                     if !cell.wal_durable.is_empty() || !cell.wal_freed.is_empty() {
                         // A Peer WAL backup store is process-scoped: once the backup host crashed
@@ -602,6 +643,12 @@ impl ClusterModel {
                         }
                     }
                 }
+            }
+            // Of what was told Wal, the writer's disk may have some: more than nothing, and no more is
+            // promised. With that disk gone, it is held, and a taking refused.
+            let backup_failed = cell.wal.phase == WalPhase::BackupFailed;
+            if cell.wal.log_unsynced && backup_failed && !cell.wal.wal_held_expected {
+                cell.demote_wal_to_unsure();
             }
         }
     }

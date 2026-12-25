@@ -20,6 +20,71 @@ use super::ops::{
 };
 use super::tape;
 
+/// An ephemeral cell handed over twice, asked for on its target each time before it has it.
+pub fn asked_for_on_its_target(seed: u64) -> Schedule {
+    let mut cfg = ClusterConfig::standard_3host();
+    cfg.ephemeral = true;
+    let beside = Beside { after: 5, during: During::OpenOnTarget };
+    let ops = vec![
+        Op::CreateCell {
+            host: 0,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: true,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Uploaded,
+            size: WriteSize::Block4K,
+            burst_len: 2,
+            salt: 17,
+        },
+        Op::HandOverEphemeral { cell_idx: 0, target_host: 2, beside },
+        Op::HandoverCell {
+            cell_idx: 0,
+            target_host: 3,
+            action: HandoverAction::CommitWithoutPreCopy,
+            with_others: false,
+            beside,
+        },
+        Op::GuestReadVerify { cell_idx: 0 },
+    ];
+    base_schedule(seed, cfg, ops)
+}
+
+/// An ephemeral cell that a plan moves while it migrates to another host, that comes back, and is
+/// handed over once more: to the host asked for last.
+pub fn moved_while_it_migrates(seed: u64) -> Schedule {
+    let mut cfg = ClusterConfig::standard_3host();
+    cfg.ephemeral = true;
+    let moved_to = |target_host| Op::HandoverCell {
+        cell_idx: 0,
+        target_host,
+        action: HandoverAction::CommitWithoutPreCopy,
+        with_others: false,
+        beside: Beside::WAIT,
+    };
+    let ops = vec![
+        Op::CreateCell {
+            host: 0,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: true,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::MigrateEphemeral { cell_idx: 0, target_host: 3 },
+        moved_to(2),
+        moved_to(1),
+        Op::HandOverEphemeral { cell_idx: 0, target_host: 2, beside: Beside::WAIT },
+    ];
+    base_schedule(seed, cfg, ops)
+}
+
 fn base_schedule(seed: u64, config: ClusterConfig, ops: Vec<Op>) -> Schedule {
     Schedule { madsim_seed: seed, buggify_salt: 0x1234, config, ops, verify_gc_quiet: false }
 }

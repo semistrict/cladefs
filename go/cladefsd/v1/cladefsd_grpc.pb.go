@@ -227,7 +227,8 @@ type CladefsdClient interface {
 	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
 	// Offer the closed cells from the source. No SyncCell is required, and the bucket isn't
 	// written: an offer is good for one move, until the cell is next opened here or anything else
-	// writes its head. One offer of a cell at a time (EBUSY).
+	// writes its head. One offer of a cell at a time, and none of an ephemeral cell that migrates
+	// (MigrateEphemeralCell) or is being promoted, until that ends (EBUSY).
 	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
 	// On the destination, pull every cell whole and sync it, then move each with one write of its
 	// head. The cells of a plan do not move together: after an error, some may be here and the rest
@@ -1271,7 +1272,8 @@ type CladefsdServer interface {
 	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
 	// Offer the closed cells from the source. No SyncCell is required, and the bucket isn't
 	// written: an offer is good for one move, until the cell is next opened here or anything else
-	// writes its head. One offer of a cell at a time (EBUSY).
+	// writes its head. One offer of a cell at a time, and none of an ephemeral cell that migrates
+	// (MigrateEphemeralCell) or is being promoted, until that ends (EBUSY).
 	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
 	// On the destination, pull every cell whole and sync it, then move each with one write of its
 	// head. The cells of a plan do not move together: after an error, some may be here and the rest

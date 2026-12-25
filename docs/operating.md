@@ -737,6 +737,7 @@ What to do with each outcome:
   A VM manager that starts the guest on the source before it knows the outcome gets the cell or an error, never a stale copy.
 - **One hand-over of a cell at a time.**
   Another is refused with `EBUSY` until the first moved the cell or was aborted.
+  A migration under way counts: `StartCellHandover` of a cell that `MigrateEphemeralCell` was asked for is refused until `AbortEphemeralMigration`, and so is one of a cell being promoted, until `AbortEphemeralPromotion`.
 
 The source removes its copy of the cell once the head names another host.
 It keeps it for as long as the winner is decommissioned (`DecommissionHost`, below), as its copy may be the last.

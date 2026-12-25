@@ -21,9 +21,9 @@ pub(crate) async fn place(
     let held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
     let key = cell_dir_key(&path);
     // Serialize against outgoing migrations and promotions in the same lock order as
-    // `delete_alone` (`hold_alone` -> `migration::guard_delete` -> `promote::guard_delete`,
+    // `delete_alone` (`hold_alone` -> `migration::keep` -> `promote::guard_delete`,
     // board 15726).
-    let migration_guard = crate::migration::guard_delete(daemon, &key)?;
+    let migration_guard = crate::migration::keep(daemon, &key)?;
     let promote_guard = crate::promote::guard_delete(daemon, &key)?;
     let _guards = (held, migration_guard, promote_guard);
     let host = daemon.host.clone();

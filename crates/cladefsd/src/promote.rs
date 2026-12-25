@@ -111,32 +111,14 @@ struct Progress {
     bytes: u64,
 }
 
-/// RAII guard preventing promotion from racing with cell deletion (`DeleteCell` / `DropCell`).
-pub(super) type DeleteGuard = crate::cells::PathSlot<Deleting>;
-
-/// Only this module can construct a reservation for this registry.
-pub(super) struct Deleting(());
-
-pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGuard, Errno> {
-    let mut entries = daemon.promotions.entries.lock().unwrap();
-    if entries.contains_key(path) {
-        return Err(Errno::EBUSY);
-    }
-    entries.insert(path.to_owned(), Entry::Deleting);
-    Ok(DeleteGuard::new(daemon, path, Deleting(())))
+/// Keeps the cell at `path` from being promoted until the guard is dropped, as it is deleted, or
+/// begins to move: `EBUSY` if it is being promoted.
+pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<SlotGuard, Errno> {
+    SlotGuard::new(daemon, path.to_owned(), Entry::Deleting)
 }
 
-impl crate::cells::DeleteReservation for Deleting {
-    fn release_delete(&self, daemon: &Daemon, path: &Path) {
-        let mut entries = daemon.promotions.entries.lock().unwrap();
-        if let Some(Entry::Deleting) = entries.get(path) {
-            entries.remove(path);
-        }
-    }
-}
-
-/// RAII guard for a transient `Preparing` or `Promoting` entry in `daemon.promotions`.
-struct SlotGuard {
+/// RAII guard for a transient entry in `daemon.promotions`, any but `Active`.
+pub(super) struct SlotGuard {
     daemon: Arc<Daemon>,
     path: PathBuf,
     armed: bool,
@@ -449,7 +431,7 @@ async fn prepare_inner(
     let daemon = &daemon;
     let path = crate::cells::cell_dir_key(&path);
     // Serialize against outgoing peer migrations.
-    let mig_guard = crate::migration::guard_delete(daemon, &path).map_err(control_errno)?;
+    let mig_guard = crate::migration::keep(daemon, &path).map_err(control_errno)?;
     let slot = SlotGuard::new(daemon, path.clone(), Entry::Preparing).map_err(control_errno)?;
     let _token = resolve_token(daemon, requested_token)?;
 
@@ -1301,7 +1283,7 @@ async fn promote_live_memory_inner(
     requested_token: u64,
     live: crate::memory_backend::LiveBackendHandle,
 ) -> Result<PromoteResult, Status> {
-    let _mig_guard = crate::migration::guard_delete(&daemon, &path).map_err(control_errno)?;
+    let _mig_guard = crate::migration::keep(&daemon, &path).map_err(control_errno)?;
     let (_slot, active) = SlotGuard::take_over(&daemon, path.clone()).map_err(control_errno)?;
 
     if let Some(ref promo) = active {
@@ -1587,7 +1569,7 @@ async fn promote_inner(
         return promote_live_memory_inner(daemon, path, requested_token, live).await;
     }
 
-    // Serialize against migrations and deletes first (`migration::guard_delete`), then acquire
+    // Serialize against migrations and deletes first (`migration::keep`), then acquire
     // `taking(child)` -> `hold_cell_alone(path)` (matching `cells::delete_alone` and
     // `migration::hold_outgoing`) before stopping pre-copy so cutover and `retire_if_noted` cannot
     // race concurrent `finish_accepted` / `release` retries (review 357 #2108). Because
@@ -1595,7 +1577,7 @@ async fn promote_inner(
     // asynchronously via `open_cell::release` (review 231 #1174), `hold_cell_alone` cannot stall
     // behind a bucket PUT and fails fast with `EBUSY` if a VM is open without disturbing the
     // active pre-copy.
-    let _mig_guard = crate::migration::guard_delete(&daemon, &path).map_err(control_errno)?;
+    let _mig_guard = crate::migration::keep(&daemon, &path).map_err(control_errno)?;
     let (_taking, _hold) = hold_for_promote(&daemon, &path).await.map_err(control_errno)?;
     let (_slot, active) = SlotGuard::take_over(&daemon, path.clone()).map_err(control_errno)?;
 
@@ -1749,7 +1731,7 @@ async fn drain_uploads(
 
 /// Runs blocking filesystem work while transferring ownership of `guard` into the blocking closure
 /// and returning it on completion, so cancelling the awaiting RPC future can never drop a
-/// `SlotGuard` / `DeleteGuard` before the blocking write finishes (review 231 #1173, review 241
+/// `SlotGuard` before the blocking write finishes (review 231 #1173, review 241
 /// #1257, board 15127 / review 243 #1274).
 async fn blocking_guarded<G, T>(
     guard: G,

@@ -604,18 +604,54 @@ async fn a_fork_and_its_local_tail_outlive_the_same_source_as_ram() {
 
 use cladefs::cladefsd::control::proto::{
     CellHandover, CellKind, FsyncLevel, HandoverCell, QuiesceCellHandoverRequest,
-    QuiesceCellHandoverResponse, ReceiveCellHandoverRequest, StartCellHandoverRequest,
+    QuiesceCellHandoverResponse, ReceiveCellHandoverRequest, ReceiveCellHandoverResponse,
+    StartCellHandoverRequest,
 };
 
 /// Host 1 closes the cells of `plan` and offers them: what host 2 is asked for, to move them.
 async fn start(plan: CellHandover, transfer: Vec<u8>) -> ReceiveCellHandoverRequest {
+    start_at(1, plan, transfer).await
+}
+
+/// [`start`], of cells on `host`.
+async fn start_at(host: u8, plan: CellHandover, transfer: Vec<u8>) -> ReceiveCellHandoverRequest {
     let start = StartCellHandoverRequest { plan: Some(plan.clone()), transfer };
-    let started = connect(1).await.start_cell_handover(start).await.unwrap().into_inner();
+    let started = connect(host).await.start_cell_handover(start).await.unwrap().into_inner();
     ReceiveCellHandoverRequest {
         plan: Some(plan),
-        peer: peer(1).to_string(),
+        peer: peer(host).to_string(),
         digests: started.digests,
         offers: started.offers,
+    }
+}
+
+/// What a host answered of the cells it received.
+#[derive(Debug)]
+struct Received {
+    answer: ReceiveCellHandoverResponse,
+    /// It was asked once: of more, the last found the cells staged, and counts none of their bytes.
+    at_once: bool,
+}
+
+/// Has host 2 receive the cells of `offered`, asked again, as a manager does, while it fails by a
+/// moment's trouble with nothing moved.
+async fn receive_cells(offered: ReceiveCellHandoverRequest) -> Result<Received, tonic::Status> {
+    receive_cells_at(2, offered).await
+}
+
+/// [`receive_cells`], by `host`.
+async fn receive_cells_at(
+    host: u8,
+    offered: ReceiveCellHandoverRequest,
+) -> Result<Received, tonic::Status> {
+    let mut at_once = true;
+    loop {
+        match connect(host).await.receive_cell_handover(offered.clone()).await {
+            Err(status) if status.message().contains("failed before its moves") => at_once = false,
+            answered => {
+                return answered.map(|answer| Received { answer: answer.into_inner(), at_once });
+            }
+        }
     }
 }
 
@@ -891,7 +927,7 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
             let mut offered = start(cancelled, Vec::new()).await;
             offered.digests.last_mut().unwrap()[0] ^= 1;
             let plan = offered.plan.clone();
-            assert!(target.receive_cell_handover(offered).await.is_err());
+            assert!(receive_cells(offered).await.is_err());
             let abort = AbortCellHandoverRequest { plan };
             source.abort_cell_handover(abort.clone()).await.unwrap();
             source.abort_cell_handover(abort.clone()).await.unwrap();
@@ -934,11 +970,10 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
                 .unwrap();
             let req = offered.clone();
             mgr.spawn(async move {
-                let mut target = connect(2).await;
                 let mut wrong = req.clone();
                 wrong.digests.last_mut().unwrap()[0] ^= 1;
-                assert!(target.receive_cell_handover(wrong).await.is_err());
-                let err = target.receive_cell_handover(req).await.unwrap_err();
+                assert!(receive_cells(wrong).await.is_err());
+                let err = receive_cells(req).await.unwrap_err();
                 assert!(err.message().contains("interrupted after its moves"), "{err}");
             })
             .await
@@ -1005,27 +1040,25 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
                     source.finish_vm_migration(early.clone()).await.is_err(),
                     "RAM alone retired the source"
                 );
-                let mut target = connect(2).await;
                 let mut req = offered;
                 if n == 1 {
                     // Moved already, before the restart: with no access to the source.
                     req.peer = "10.0.0.99:7001".into();
                 }
                 req.digests[0][0] ^= 1;
-                let wrong = target.receive_cell_handover(req.clone()).await;
+                let wrong = receive_cells(req.clone()).await;
                 req.digests[0][0] ^= 1;
                 // Cells that moved are here, whatever is asked of them, but what is said of other
                 // bytes than were offered retires nothing.
                 assert_eq!(wrong.is_ok(), n == 1);
                 if let Ok(wrong) = wrong {
-                    let receipt = wrong.into_inner().receipt;
+                    let receipt = wrong.answer.receipt;
                     let wrong = FinishVmMigrationRequest { receipt, ..early };
                     let refused = source.finish_vm_migration(wrong).await;
                     assert!(refused.is_err(), "a wrong digest retired the source");
                 }
-                let installed =
-                    target.receive_cell_handover(req.clone()).await.unwrap().into_inner();
-                let retry = target.receive_cell_handover(req).await.unwrap().into_inner();
+                let installed = receive_cells(req.clone()).await.unwrap().answer;
+                let retry = receive_cells(req).await.unwrap().answer;
                 assert_eq!(installed.receipt, retry.receipt);
                 assert_eq!((retry.transferred_bytes, retry.reused_bytes), (0, 0));
                 assert!(
@@ -1196,8 +1229,10 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
                 g.close();
                 Arc::into_inner(sqlite).unwrap().close();
                 let offered = start(plan, vec![]).await;
-                let installed = target.receive_cell_handover(offered).await.unwrap().into_inner();
-                assert!(installed.reused_bytes > 0 && installed.transferred_bytes > 0);
+                let Received { answer: installed, at_once } = receive_cells(offered).await.unwrap();
+                assert!(
+                    !at_once || (installed.reused_bytes > 0 && installed.transferred_bytes > 0)
+                );
                 assert!(target.pre_copy_cell_handover(req).await.is_err());
                 (first, last)
             })
@@ -1306,20 +1341,17 @@ async fn a_restarted_receiver_rechecks_every_member_before_accepting() {
     let request = mgr
         .spawn(async move {
             let req = start(plan, vec![]).await;
-            let err = connect(2).await.receive_cell_handover(req.clone()).await.unwrap_err();
+            let err = receive_cells(req.clone()).await.unwrap_err();
             assert!(err.message().contains("staged cell differs from source"), "{err}");
             req
         })
         .await
         .unwrap();
     assert_eq!(head::get(&*bucket, first).await.unwrap().unwrap().token, 10, "moved alone");
-    let installed = mgr
-        .spawn(async move {
-            connect(2).await.receive_cell_handover(request).await.unwrap().into_inner()
-        })
-        .await
-        .unwrap();
-    assert!(installed.transferred_bytes > 0 && installed.transferred_bytes < cold.unwrap());
+    let Received { answer: installed, at_once } =
+        mgr.spawn(async move { receive_cells(request).await.unwrap() }).await.unwrap();
+    assert!(!at_once || installed.transferred_bytes > 0);
+    assert!(installed.transferred_bytes < cold.unwrap());
     for id in [first.id, bad] {
         let h = head::get(&*bucket, CellId { tenant: 0, id }).await.unwrap().unwrap();
         assert_eq!(h.token, 12);
@@ -1395,7 +1427,7 @@ async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
                 })
                 .await
                 .unwrap();
-                let err = dst.receive_cell_handover(req.clone()).await.unwrap_err();
+                let err = receive_cells(req.clone()).await.unwrap_err();
                 if placement == DiskPlacementMode::DiskPlacementReadWrite {
                     assert!(err.message().contains("reserved control file"), "{err}");
                 } else {
@@ -1416,7 +1448,7 @@ async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
     let h = head::get(&*bucket, CellId { tenant: 0, id: cell }).await.unwrap().unwrap();
     assert_eq!(h.token, 10, "moved with neither its disk nor its files as they must be");
     mgr.spawn(async move {
-        connect(2).await.receive_cell_handover(request).await.unwrap();
+        receive_cells(request).await.unwrap();
     })
     .await
     .unwrap();
@@ -1975,8 +2007,7 @@ async fn moved_cells_outlive_a_target_that_died_before_it_answered() {
         let offered = mgr
             .spawn(async move {
                 let offered = start(plan, vec![]).await;
-                let err =
-                    connect(2).await.receive_cell_handover(offered.clone()).await.unwrap_err();
+                let err = receive_cells(offered.clone()).await.unwrap_err();
                 assert!(err.message().contains("interrupted after its moves"), "{err}");
                 offered
             })
@@ -1993,9 +2024,8 @@ async fn moved_cells_outlive_a_target_that_died_before_it_answered() {
         // Opened before it is asked again, or after.
         let asking = async {
             mgr.spawn(async move {
-                let mut target = connect(2).await;
-                let first = target.receive_cell_handover(again.clone()).await.unwrap().into_inner();
-                let second = target.receive_cell_handover(again).await.unwrap().into_inner();
+                let first = receive_cells(again.clone()).await.unwrap().answer;
+                let second = receive_cells(again).await.unwrap().answer;
                 assert_eq!(first.receipt, second.receipt);
                 assert_eq!((first.transferred_bytes, first.reused_bytes), (0, 0));
             })
@@ -2048,7 +2078,7 @@ async fn staged_cells_wait_for_their_offer_and_no_longer() {
                 let offered = start(plan, vec![]).await;
                 let mut bad = offered.clone();
                 bad.digests[2][0] ^= 1;
-                let err = connect(2).await.receive_cell_handover(bad).await.unwrap_err();
+                let err = receive_cells(bad).await.unwrap_err();
                 assert!(err.message().contains("digest mismatch"), "{err}");
                 offered
             })
@@ -2081,13 +2111,12 @@ async fn staged_cells_wait_for_their_offer_and_no_longer() {
 
     let [waiting, ended] = <[_; 2]>::try_from(offers).unwrap();
     mgr.spawn(async move {
-        let mut target = connect(2).await;
-        let late = target.receive_cell_handover(ended).await.unwrap_err();
+        let late = receive_cells(ended).await.unwrap_err();
         assert!(
             late.message().contains("ended before its move"),
             "an offer taken back was good still: {late}"
         );
-        target.receive_cell_handover(waiting).await.unwrap();
+        receive_cells(waiting).await.unwrap();
     })
     .await
     .unwrap();
@@ -2123,7 +2152,7 @@ async fn an_abort_waits_for_the_disk_that_has_the_offer() {
     assert_eq!(blind.code(), tonic::Code::Internal, "{blind}");
     host_fs::faults::revive_disk(nodes[0].id(), &cells);
     abort().await.unwrap().unwrap();
-    let late = mgr.spawn(async move { connect(2).await.receive_cell_handover(offered).await });
+    let late = mgr.spawn(async move { receive_cells(offered).await });
     let late = late.await.unwrap().unwrap_err();
     assert!(
         late.message().contains("ended before its move"),
@@ -2166,7 +2195,7 @@ async fn an_abort_misses_no_offer_of_a_disk_that_comes_back_beside_it() {
     let blind = blind.await.unwrap().unwrap_err();
     assert_eq!(blind.code(), tonic::Code::Internal, "{blind}");
     abort(&plan).await.unwrap().unwrap();
-    let late = mgr.spawn(async move { connect(2).await.receive_cell_handover(offered).await });
+    let late = mgr.spawn(async move { receive_cells(offered).await });
     let late = late.await.unwrap().unwrap_err();
     assert!(
         late.message().contains("ended before its move"),
@@ -2174,6 +2203,53 @@ async fn an_abort_misses_no_offer_of_a_disk_that_comes_back_beside_it() {
     );
     for cell in written {
         cell.check(&nodes[0]).await;
+    }
+}
+
+/// A cell that came back to the host it left, which has the directory of its first offer still. That
+/// spent offer hides nothing from an abort: the late one of its own plan says that the cell is here,
+/// and one of whatever is under way finds the offer that stands, and ends it.
+#[madsim::test]
+async fn a_spent_offer_hides_neither_the_cell_nor_its_next_offer() {
+    use cladefs::cladefsd::control::proto::{
+        AbortCellHandoverRequest, AbortEphemeralMigrationRequest,
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    for offered_again in [false, true] {
+        let (there, written) = written_plan(&nodes, &mgr, &[true], FsyncLevel::Ordered).await;
+        let cell = written[0].id().id;
+        let mut back = there.clone();
+        back.secret[0] ^= 1;
+        let HandoverCell { source_incarnation, target_incarnation, .. } = &mut back.cells[0];
+        std::mem::swap(source_incarnation, target_incarnation);
+        let mut again = there.clone();
+        again.secret[0] ^= 2;
+        mgr.spawn(async move {
+            let offered = start(there.clone(), vec![]).await;
+            receive_cells(offered).await.unwrap();
+            let offered = start_at(2, back, vec![]).await;
+            receive_cells_at(1, offered).await.unwrap();
+            if offered_again {
+                let offered = start(again, vec![]).await;
+                let request = AbortEphemeralMigrationRequest { tenant: 0, cell };
+                let ended = connect(1).await.abort_ephemeral_migration(request).await.unwrap_err();
+                assert!(ended.message().contains("EAGAIN"), "not taken back: {ended}");
+                let late = receive_cells(offered).await.unwrap_err();
+                assert!(late.message().contains("ended before its move"), "{late}");
+            } else {
+                let request = AbortCellHandoverRequest { plan: Some(there) };
+                let late = connect(1).await.abort_cell_handover(request).await;
+                late.expect("the cell is on its source, and was said to have left");
+            }
+        })
+        .await
+        .unwrap();
+        for cell in written {
+            cell.check(&nodes[0]).await;
+        }
     }
 }
 
@@ -2196,8 +2272,7 @@ async fn cells_that_moved_and_one_that_did_not_are_told_apart() {
         let (plan, mut written) = written_plan(&nodes, &mgr, &mixed, FsyncLevel::Wal).await;
         arm(&nodes[1], Some(TargetFault::BeforeMoves)).await;
         let offered = mgr.spawn(start(plan.clone(), vec![])).await.unwrap();
-        let receiving =
-            mgr.spawn(async move { connect(2).await.receive_cell_handover(offered).await });
+        let receiving = mgr.spawn(async move { receive_cells(offered).await });
         held(&nodes[1], 1).await;
         for cell in written.iter().filter(|cell| matches!(cell, Written::Persistent { .. })) {
             let request = DropCellRequest { tenant: 0, cell: cell.id().id };
@@ -2374,8 +2449,7 @@ async fn mixed_plan_retires_its_source(split: bool) {
         // One's head is written with all of them staged, which ends its offer alone.
         arm(&nodes[1], Some(TargetFault::BeforeMoves)).await;
         let first = offered.clone();
-        let receiving =
-            mgr.spawn(async move { connect(2).await.receive_cell_handover(first).await });
+        let receiving = mgr.spawn(async move { receive_cells(first).await });
         held(&nodes[1], 1).await;
         let id = CellId { tenant: 0, id: persistent };
         let found = head::read(&*bucket, id).await.unwrap().into_held().unwrap().unwrap();
@@ -2392,16 +2466,14 @@ async fn mixed_plan_retires_its_source(split: bool) {
             rest.secret = vec![0x43; 32];
             rest.cells.retain(|cell| cell.cell == persistent);
             let offered = start(rest, vec![]).await;
-            connect(2).await.receive_cell_handover(offered).await.unwrap();
+            receive_cells(offered).await.unwrap();
         })
         .await
         .unwrap();
     }
 
     let receipt = mgr
-        .spawn(async move {
-            connect(2).await.receive_cell_handover(offered).await.unwrap().into_inner().receipt
-        })
+        .spawn(async move { receive_cells(offered).await.unwrap().answer.receipt })
         .await
         .unwrap();
 
