@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Deterministic workload and verification driver for RewindVM Tier 1 cladefs simulation tests.
+//! Deterministic workload and verification driver for Falsum Tier 1 cladefs simulation tests.
 //!
-//! Runs inside a RewindVM Linux guest against unmodified `cladefsd`, `cladefsctl`, `cladefs-gc`,
+//! Runs inside a Falsum Linux guest against unmodified `cladefsd`, `cladefsctl`, `cladefs-gc`,
 //! and `rustfs`. Provides deterministic, checksum-verified extent workloads (`Ordered` / `Uploaded`
 //! commits, rolling frees for GC & disk-governor pressure), SQLite-over-cladefs (`sqlite_cladefs`)
 //! workloads with `PRAGMA integrity_check`, and a dependency-free S3 SigV4 bucket initializer.
@@ -2676,7 +2676,7 @@ mod linux_main {
                 .env("AWS_DEFAULT_REGION", "us-east-1")
                 .env("AWS_ENDPOINT", "http://10.0.0.1:9000")
                 .env("AWS_ALLOW_HTTP", "true")
-                .env("PATH", "/bin:/rewind/tools:/rewind/tools/bin")
+                .env("PATH", "/bin:/falsum/tools:/falsum/tools/bin")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -3656,7 +3656,7 @@ mod linux_main {
     }
 
     fn op_memory_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
-        const MEM_BYTES: usize = 1024 * 1024; // 1 MiB = 256 pages (fast under RewindVM!)
+        const MEM_BYTES: usize = 1024 * 1024; // 1 MiB = 256 pages (fast under Falsum!)
         if st.mem_base.is_none() {
             let Some(host) = st.pick_live_host(up, rng) else {
                 return;
