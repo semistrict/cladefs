@@ -11,6 +11,7 @@ node, whatever happened.
     intel-checks.py                      rent a node, run every part, delete the node
     intel-checks.py guest:3/4            one part of them (test-cpu.sh's names)
     intel-checks.py --node HOST          on a node already there, which is left as it is
+    intel-checks.py --node HOST --vendor amd    a rehearsal, free, on an AMD node
 
 It costs money: `hotbed cloud offers --provider aws` has the prices, and the node's is printed as it
 is ordered. If this is killed outright, hotbed deletes the node once it has been idle for IDLE, and
@@ -138,7 +139,7 @@ def delete(host):
         time.sleep(POLL_SECS)
 
 
-def run_part(host, part, output):
+def run_part(host, vendor, part, output):
     """Runs `part` on `host` in a session of its own, which it ends; whether it passed."""
     name = part.replace(":", "-").replace("/", "-")
     session = hotbed("session", "start", "-p", "cladefs", "--omit-memories", "--omit-skills")["id"]
@@ -147,8 +148,8 @@ def run_part(host, part, output):
             status = subprocess.run(
                 ["hotbed", "run", "--node", host, "--kvm", "--wait", "0", "--soft-limit", "0", "--mem", "8G",
                  "--keep-idle", "--kind", "test", "--env", f"CLADEFS_CPU_RESULTS={RESULTS}",
-                 "-d", f"cladefs's CPU-dependent checks on Intel: {part}",
-                 "--", "scripts/test-cpu.sh", "intel", part],
+                 "-d", f"cladefs's CPU-dependent checks on {vendor}: {part}",
+                 "--", "scripts/test-cpu.sh", vendor, part],
                 cwd=ROOT, env={**os.environ, "HOTBED_SESSION": session}, stdout=log,
                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
         try:
@@ -165,11 +166,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("parts", nargs="*", metavar="PART", help=f"default: {' '.join(PARTS)}")
     parser.add_argument("--node", help="run on this node, neither rented nor deleted")
+    parser.add_argument("--vendor", choices=("intel", "amd"), default="intel", help="the CPU's, of --node's")
     parser.add_argument("--plan", default=PLAN)
     parser.add_argument("--region", default=REGION)
     parser.add_argument("--max-lifetime", default="3h")
     parser.add_argument("--output", type=Path, help="where the logs go (default: a new directory)")
     args = parser.parse_args(argv)
+    if args.vendor != "intel" and not args.node:
+        parser.error("--vendor goes with --node: the nodes rented are Intel's")
     output = (args.output or Path(tempfile.mkdtemp(prefix="intel-checks."))).resolve()
     output.mkdir(parents=True, exist_ok=True)
     # Terminated, it still deletes the node, as it does interrupted.
@@ -187,7 +191,7 @@ def main(argv=None):
                     print(f"ordered {host} ({args.plan}, ${node.get('hourlyUsd', 0):.2f}/h, deleted in "
                           f"{args.max_lifetime} at the latest)", flush=True)
                     wait_ready(host)
-                passed = list(pool.map(lambda part: run_part(host, part, output), args.parts or PARTS))
+                passed = list(pool.map(lambda part: run_part(host, args.vendor, part, output), args.parts or PARTS))
             finally:
                 if host and not args.node:
                     delete(host)
