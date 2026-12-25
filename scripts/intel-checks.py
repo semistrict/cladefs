@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Runs this checkout's CPU-dependent checks (scripts/test-cpu.sh) on an Intel machine, as production
+has and no usual test host or CI runner does: rents a hotbed cloud node on AWS, runs the parts on it
+side by side, each in a session and workspace of its own, brings their logs back, and deletes the
+node, whatever happened.
+
+    intel-checks.py                      rent a node, run every part, delete the node
+    intel-checks.py guest:3/4            one part of them (test-cpu.sh's names)
+    intel-checks.py --node HOST          on a node already there, which is left as it is
+
+It costs money: `hotbed cloud offers --provider aws` has the prices, and the node's is printed as it
+is ordered. If this is killed outright, hotbed deletes the node once it has been idle for IDLE, and
+after --max-lifetime whatever runs on it.
+
+Exits 0 if every part passed, 1 if one failed, 2 if the node couldn't be had. The logs are in
+--output: PART.log, as the run printed it, and PART/logs.tar.gz, the guest cases' own.
+"""
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+# The guest suite in shares, as it is most of the time: side by side, each in a VM of its own.
+PARTS = ("unit", "firecracker", "guest:1/4", "guest:2/4", "guest:3/4", "guest:4/4")
+PLAN = "r8id.4xlarge"
+REGION = "us-east-2"
+IDLE = "30m"
+RESULTS = "/var/tmp/cladefs-cpu"
+# How long a node may take from its order to its first run; and how often to ask.
+READY_SECS = 30 * 60
+POLL_SECS = 10
+
+COMING_UP = ("CLOUD_NODE_STATE_CREATING", "CLOUD_NODE_STATE_BOOTING")
+
+
+class NoNode(Exception):
+    """No Intel node to run on."""
+
+
+def hotbed(*args, session=None):
+    """What `hotbed ARGS --json` answers, its `data`. Outside the checkout and this thread, whose
+    session it would otherwise answer with in place of a new one."""
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("T3CODE_THREAD_ID", "HOTBED_SESSION")}
+    if session:
+        env["HOTBED_SESSION"] = session
+    ran = subprocess.run(["hotbed", *args, "--json"], cwd=tempfile.gettempdir(), env=env,
+                         capture_output=True, text=True)
+    try:
+        answer = json.loads(ran.stdout)
+    except ValueError:
+        answer = {}
+    if ran.returncode or not answer.get("ok"):
+        why = answer.get("error", {}).get("message") or ran.stderr.strip() or ran.stdout.strip()
+        raise NoNode(f"hotbed {' '.join(args[:2])}: {why}")
+    return answer["data"]
+
+
+def cloud_node(host):
+    """The cloud node named `host`, as `hotbed cloud ls` has it, or None."""
+    return next((node for node in hotbed("cloud", "ls").get("nodes", []) if node["hostname"] == host), None)
+
+
+def rent(args):
+    """Orders a node; its host name."""
+    made = hotbed("cloud", "create", "--provider", "aws", "--plan", args.plan, "--region", args.region,
+                  "--max-lifetime", args.max_lifetime, "--idle-destroy-after", IDLE)
+    node = made.get("node", made)
+    print(f"ordered {node['hostname']} ({args.plan}, ${node.get('hourlyUsd', 0):.2f}/h, deleted in "
+          f"{args.max_lifetime} at the latest)", flush=True)
+    return node["hostname"]
+
+
+def wait_ready(host):
+    deadline = time.monotonic() + READY_SECS
+    while True:
+        node = cloud_node(host)
+        state = node["state"] if node else "gone"
+        if state == "CLOUD_NODE_STATE_READY":
+            return
+        if state not in COMING_UP or time.monotonic() > deadline:
+            raise NoNode(f"{host} is {state} {(node or {}).get('detail', '')}".rstrip())
+        time.sleep(POLL_SECS)
+
+
+def delete(host):
+    try:
+        hotbed("cloud", "destroy", host, "--force")
+    except NoNode as error:
+        raise NoNode(f"{host} may still be running, at a cost: hotbed cloud destroy {host} ({error})") from error
+    print(f"deleted {host}", flush=True)
+
+
+def run_part(host, part, output):
+    """Runs `part` on `host` in a session of its own, which it ends; whether it passed."""
+    name = part.replace(":", "-").replace("/", "-")
+    session = hotbed("session", "start", "-p", "cladefs", "--omit-memories", "--omit-skills")["id"]
+    try:
+        with open(output / f"{name}.log", "w") as log:
+            status = subprocess.run(
+                ["hotbed", "run", "--node", host, "--kvm", "--wait", "0", "--soft-limit", "0", "--mem", "8G",
+                 "--keep-idle", "--kind", "test", "--env", f"CLADEFS_CPU_RESULTS={RESULTS}",
+                 "-d", f"cladefs's CPU-dependent checks on Intel: {part}",
+                 "--", "scripts/test-cpu.sh", "intel", part],
+                cwd=ROOT, env={**os.environ, "HOTBED_SESSION": session}, stdout=log,
+                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+        try:
+            hotbed("workspace", "download", f"{RESULTS}/logs.tar.gz", "-o", str(output / name), session=session)
+        except NoNode as error:
+            print(f"{part}: its cases' logs didn't come back: {error}", flush=True)
+    finally:
+        hotbed("session", "end", session=session)
+    print(f"{part}: {'passed' if status == 0 else f'failed ({status})'}: {output / name}.log", flush=True)
+    return status == 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("parts", nargs="*", metavar="PART", help=f"default: {' '.join(PARTS)}")
+    parser.add_argument("--node", help="run on this node, neither rented nor deleted")
+    parser.add_argument("--plan", default=PLAN)
+    parser.add_argument("--region", default=REGION)
+    parser.add_argument("--max-lifetime", default="3h")
+    parser.add_argument("--output", type=Path, help="where the logs go (default: a new directory)")
+    args = parser.parse_args(argv)
+    output = args.output or Path(tempfile.mkdtemp(prefix="intel-checks."))
+    output.mkdir(parents=True, exist_ok=True)
+    # Terminated, it still deletes the node, as it does interrupted.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    host = args.node
+    try:
+        # The node goes before the pool waits for its runs: interrupted, they end with it.
+        with ThreadPoolExecutor(len(args.parts or PARTS)) as pool:
+            try:
+                if not args.node:
+                    host = rent(args)
+                    wait_ready(host)
+                passed = list(pool.map(lambda part: run_part(host, part, output), args.parts or PARTS))
+            finally:
+                if host and not args.node:
+                    delete(host)
+    except NoNode as error:
+        print(f"intel-checks: {error}", file=sys.stderr)
+        return 2
+    return 0 if all(passed) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

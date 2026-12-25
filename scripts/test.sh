@@ -172,6 +172,12 @@ if part unit; then
         tag_filters+=",-fuse"
         unit_bazel_args+=(--test_env=CLADEFS_SKIP_FUSE=1)
     fi
+    # CLADEFS_TEST_HERE=1 runs every test on this host now: Bazel's cache takes a pass made on another
+    # CPU for one of this one's, and hotbed's remote execution runs a test on whichever node is free
+    # (scripts/test-cpu.sh).
+    if [[ ${CLADEFS_TEST_HERE:-0} == 1 ]]; then
+        unit_bazel_args+=(--nocache_test_results --strategy=TestRunner=sandboxed,local)
+    fi
     (
         cd "$root"
         selection=("--test_tag_filters=$tag_filters" -- "${unit_targets[@]}")

@@ -77,6 +77,17 @@ Use matching artifacts and kernel.
 The [nightly workflow](../.github/workflows/nightly.yml) runs shards with [scripts/test-e2e-rustfs.sh](../scripts/test-e2e-rustfs.sh) against S3 on RustFS.
 For kernel-only builds on Linux, use `bazel build //guest/linux:vmlinux` (x86-64) or `bazel build //guest/linux:Image` (arm64).
 
+### On Intel, as production
+
+Production runs on Intel Xeon 6, while CI's runners and the usual test hosts are AMD.
+Run [scripts/intel-checks.py](../scripts/intel-checks.py) for a change to what the CPU's vendor can decide: KVM's use, the VMM, CPU templates, the guest kernel, or encryption and checksums.
+It rents an Intel node on AWS through `hotbed cloud`, runs the checkout's unit tests, the VMM's own tests and the nightly guest suite there, brings back their logs, and deletes the node.
+It costs a few dollars at most, and `hotbed cloud offers --provider aws` has the prices.
+
+On an Intel KVM host of your own, run what it runs there with `scripts/test-cpu.sh intel`, which refuses any other vendor's CPU.
+[scripts/test-cpu.sh](../scripts/test-cpu.sh) says why each check is in it, and why the simulations, models and lints are not.
+A rented node is itself a virtual machine, so its guests are nested a level deeper than production's: it finds failures, but its timings say nothing about production's.
+
 ### Apple Silicon and Hypervisor.framework
 
 The HVF part of [scripts/test.sh](../scripts/test.sh) runs libmachine, its Firecracker-compatible VMM and machined tests.
@@ -110,6 +121,6 @@ The `pgbench-ext4-dax-pmem` and virtio-blk cases use different devices.
 The XFS forked, density, profile, locks and no-fsync variants are separate cases in [test_pgbench.rs](../guest/tests/test_cases/src/test_pgbench.rs).
 
 Set `CLADEFS_E2E_REPEATS` to a positive count for repeated runs.
-[guest_results.py](../scripts/guest_results.py) records each repeat in `CASE/repeat-K.json` and the run in `summary.json`.
+[guest_results.py](../scripts/guest_results.py) records each repeat in `CASE/repeat-K.json`, the run in `summary.json`, and its host's CPU in `run.json`.
 [budgets.py](../scripts/budgets.py) checks daemon memory and write budgets.
 Benchmark and profiling runs worth keeping are recorded in [profiles/](../profiles/SCHEMA.md).

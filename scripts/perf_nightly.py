@@ -44,6 +44,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import profiles  # noqa: E402
 
+from pylib import host_cpu
 from pylib.repo import ROOT
 
 CONFIG = ROOT / "profiles" / "nightly.json"
@@ -262,18 +263,13 @@ def results_cases(results_dirs):
 
 def environment(host, build_config):
     """The bench VM's environment, as the record says it: its host, the hardware it sees."""
-    cpu_model = "unknown"
-    for line in Path("/proc/cpuinfo").read_text().splitlines():
-        if line.startswith("model name"):
-            cpu_model = line.split(":", 1)[1].strip()
-            break
     uname = os.uname()
     return {
         "host": host,
         "arch": uname.machine,
         "os": uname.sysname,
         "kernel": uname.release,
-        "cpu_model": cpu_model,
+        "cpu_model": host_cpu.model(),
         "cpus": os.cpu_count() or 1,
         "filesystem": "xfs on a RAM-backed loop device (results, cells, part cache); file bucket on tmpfs",
         # The schedule's --bench, which PERF_NIGHTLY_BENCH_HOST declares (cmd_run).
