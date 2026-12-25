@@ -196,10 +196,6 @@ pub(super) struct PageChanges {
     /// Whether this host page's VMA is currently unfilled `Memory::Anonymous` (either because it
     /// is `stale` or because `trim()` coalesced multiple stale VMAs into one anonymous span).
     pub(super) anon_vma: bool,
-    /// Whether this partially-private host page in a `process_writes` window (`MemoryCell`) is
-    /// mapped write-protected in [`PrivateMemory`] so the next guest write faults and promotes
-    /// `private_mask` to all mapped sub-pages.
-    pub(super) wp_partial: bool,
     /// Bitmask of logical `unit`-sized sub-pages currently mapped by the daemon in this host page.
     pub(super) mapped_mask: u16,
     /// cladefs: bitmask of logical `unit`-sized sub-pages that are private (backlog doc-13):
@@ -338,10 +334,6 @@ pub(super) struct Pages {
     /// Maximal contiguous runs of pages currently mapped as unfilled `Memory::Anonymous`
     /// (`PageChanges::anon_vma`), counted toward `held()` so stale VMAs stay within the VMA budget.
     pub(super) anon_runs: usize,
-    /// Partially-private host pages on `process_writes` (`MemoryCell`) windows mapped
-    /// write-protected (`PageChanges::wp_partial`), each splitting adjacent `PrivateMemory` VMAs
-    /// and therefore counted toward `held()`.
-    pub(super) wp_partials: usize,
     /// cladefs: the pages a fault restricted, the first restricted first, some unrestricted
     /// since: what a trim lifts, as it must, the oldest first ([`UffdSecondStage::trim`]).
     pub(super) restricted_order: VecDeque<usize>,
@@ -392,15 +384,14 @@ impl Pages {
         (run.end > at).then_some(start)
     }
 
-    /// cladefs: the runs installed, the pages restricted, the anonymous stale runs, and the
-    /// write-protected partial pages: what its mappings take of its share (board 8493).
+    /// cladefs: the runs installed, the pages restricted, and the anonymous stale runs: what its
+    /// mappings take of its share (board 8493).
     pub(super) fn held(&self) -> usize {
-        self.runs.len() + self.restrictions + self.anon_runs + self.wp_partials
+        self.runs.len() + self.restrictions + self.anon_runs
     }
 
     /// Changes the pages of `range` with `change`, keeping the runs installed, the count of pages
-    /// restricted, the count of anonymous stale runs, and the count of write-protected partial
-    /// pages as they are after it. cladefs: a page
+    /// restricted, and the count of anonymous stale runs as they are after it. cladefs: a page
     /// starts a run, or follows on in one, by itself and its predecessor alone, so only at the
     /// pages of `range` and the one after it can a run start or end anew: the runs there, and the
     /// one before it reaching them, are taken out, and made again from what those pages are now,
@@ -417,9 +408,7 @@ impl Pages {
             return change(&mut self.pages[range]);
         }
         let count = |pages: &[PageChanges]| pages.iter().filter(|page| page.restricts()).count();
-        let count_wp = |pages: &[PageChanges]| pages.iter().filter(|page| page.wp_partial).count();
         let restricted = count(&self.pages[range.clone()]);
-        let wp_before = count_wp(&self.pages[range.clone()]);
         let last = end.min(self.pages.len() - 1);
         let anon_starts = |pages: &[PageChanges]| -> usize {
             (first..=last)
@@ -438,8 +427,7 @@ impl Pages {
             self.runs.remove(start);
         }
         change(&mut self.pages[range.clone()]);
-        self.restrictions = self.restrictions - restricted + count(&self.pages[range.clone()]);
-        self.wp_partials = self.wp_partials - wp_before + count_wp(&self.pages[range]);
+        self.restrictions = self.restrictions - restricted + count(&self.pages[range]);
         self.anon_runs = self.anon_runs - before_anon + anon_starts(&self.pages);
         // The run reaching the range from before it, if it still does.
         let mut open =
@@ -538,7 +526,6 @@ impl Pages {
                     if remain == 0 {
                         stale_ended |= std::mem::take(&mut page.stale);
                         stale_ended |= std::mem::take(&mut page.anon_vma);
-                        stale_ended |= std::mem::take(&mut page.wp_partial);
                         page.private_mask = 0;
                         ended_private += 1;
                         match private_runs.last_mut() {
@@ -553,11 +540,9 @@ impl Pages {
                             }
                             page.stale = true;
                             page.anon_vma = true;
-                            page.wp_partial = false;
                             keep_stale.push(at);
-                        } else if page.anon_vma || page.wp_partial {
-                            // Preserve existing `PrivateMemory` + `UFFDIO_REGISTER_MODE_WP` VMAs
-                            // when `leave_out_emptying` runs on neighbouring installed pages
+                        } else if page.anon_vma {
+                            // Preserve existing anonymous VMAs when `leave_out_emptying` runs on neighbouring installed pages
                             // (board 15175).
                             keep_stale.push(at);
                         }
@@ -569,9 +554,8 @@ impl Pages {
                         }
                         page.stale = true;
                         page.anon_vma = true;
-                        page.wp_partial = false;
                         keep_stale.push(at);
-                    } else if page.anon_vma || page.wp_partial {
+                    } else if page.anon_vma {
                         keep_stale.push(at);
                     }
                 } else if page.anon_vma {

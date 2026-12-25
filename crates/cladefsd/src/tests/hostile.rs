@@ -1057,6 +1057,13 @@ impl Alice {
         self.pages.iter().filter(|page| matches!(page, Page::Private(_))).count()
     }
 
+    /// Checks that her window holds host memory for her private pages alone: a page that is private
+    /// no more has given its memory back (board 8497).
+    fn check_private_memory(&self) -> Result<(), String> {
+        let held = self.client.private_memory_held().unwrap();
+        expect("private memory", held, self.private_pages() as u64 * page_size())
+    }
+
     /// The window's pages `at`, and so many after as `pages` says, within it.
     fn range(at: u8, pages: u8) -> std::ops::Range<usize> {
         let at = at as usize % ALICE_PAGES;
@@ -1240,7 +1247,7 @@ impl Alice {
         let unmapped = self.client.unmap(0, ALICE_PAGES as u64 * ps);
         expect("a case's first unmap", unmapped, Ok(()))?;
         self.pages.fill(Page::Unmapped);
-        Ok(())
+        self.check_private_memory()
     }
 
     /// `error`, at her op `index`, with what her window and model hold.
@@ -1267,7 +1274,8 @@ impl Alice {
     fn case(&mut self, ops: &[AliceOp]) -> Result<(), String> {
         self.begin()?;
         for (index, op) in ops.iter().enumerate() {
-            self.run(*op).map_err(|error| self.explained(index, error))?;
+            (self.run(*op).and_then(|()| self.check_private_memory()))
+                .map_err(|error| self.explained(index, error))?;
         }
         let ps = page_size() as usize;
         for at in 0..ALICE_PAGES {
@@ -2462,7 +2470,25 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
     // disconnect it before its final commit. Run two more cases through the same checks,
     // after the seeded cases so that their numbering doesn't change.
     // Fill past the disk limit and commit what fit, then restore and page in cold extents.
-    for (opens, acts) in [(Opens::Own, vec![Act::Fill { extents: 8 }]), (Opens::Restores, vec![])] {
+    // Alice meanwhile ends private pages of hers in each way one ends, so that every run checks
+    // that it gives its memory back, whatever the seeded cases drew.
+    let ends_private_pages = vec![
+        AliceOp::Write { blocks: 1 },
+        AliceOp::Commit { durable: false, root: false },
+        // Four pages private, then each but the last ended alone.
+        AliceOp::Zeros { at: 0, pages: 3 },
+        AliceOp::Private { at: 0, pages: 3 },
+        AliceOp::Unmap { at: 0, pages: 0 },
+        AliceOp::Zeros { at: 1, pages: 0 },
+        AliceOp::Map { pick: 0, page: 0, pages: 0, at: 2 },
+        // One her guest's write made so: the first mapped, page 1.
+        AliceOp::GuestWrite { at: 0, byte: 1 },
+        AliceOp::Unmap { at: 1, pages: 0 },
+    ];
+    for (opens, acts, ops) in [
+        (Opens::Own, vec![Act::Fill { extents: 8 }], ends_private_pages),
+        (Opens::Restores, vec![], vec![AliceOp::Write { blocks: 1 }]),
+    ] {
         let writer = Hostile {
             opens,
             window: (WINDOW_BYTES, true),
@@ -2474,7 +2500,7 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
             last_words: LastWords::Nothing,
         };
         let before = commits.load(Ordering::Relaxed);
-        check_hostile_case((vec![writer], vec![AliceOp::Write { blocks: 1 }])).unwrap();
+        check_hostile_case((vec![writer], ops)).unwrap();
         assert_eq!(commits.load(Ordering::Relaxed), before + 1, "{opens:?} did not commit");
     }
     // What it says reaches past the checks, beside the openings each case holds to what they

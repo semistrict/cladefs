@@ -56,10 +56,8 @@ const SAFE_YIELD_FAILPOINTS: &[&str] = &[
     "cell_dir::inherit_public",
     "slabs::memory_object",
     "collect::pass",
-    // cladefs_wire (3)
+    // cladefs_wire (1)
     "client::requests_failed",
-    "memory_cell::spawn_mapper",
-    "memory_cell::mapping",
     // cladefsd (3)
     "cladefsd::import",
     "cladefsd::fork_uploaded",
