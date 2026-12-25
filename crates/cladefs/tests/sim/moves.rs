@@ -852,8 +852,7 @@ impl ExecCtx {
                 // than falsely promoting it to cold `durable`.
                 let c = &mut self.model.cells[idx];
                 c.stale_tokens.push(c.token);
-                c.owner = m.dst;
-                c.token = token;
+                c.taken(m.dst, token);
                 c.crash = None;
                 c.needs_reopen = rebooted;
                 c.moves = c.moves.saturating_add(1);
@@ -895,7 +894,7 @@ impl ExecCtx {
         let lost = c.crash.take() == Some(Crash::DiskLost);
         c.promotion_unfinished = !lost;
         c.needs_reopen |= lost;
-        c.token = token;
+        c.fenced(token);
         c.promote_all_to_cold();
         self.observer().milestone("ephemeral_promoted");
     }
@@ -1277,8 +1276,8 @@ impl ExecCtx {
         true
     }
 
-    /// Everything healed: takes a persistent cell on `host`, which must succeed: at which token.
-    pub(super) async fn take_healed(&mut self, idx: usize, host: u8) -> u64 {
+    /// Everything healed: takes a persistent cell on `host`, which must succeed.
+    pub(super) async fn take_healed(&mut self, idx: usize, host: u8) {
         let token = self.model.alloc_token();
         let req = self.model.cells[idx].taking(token);
         let deadline = madsim::time::Instant::now() + HEALED_TIMEOUT;
@@ -1287,7 +1286,7 @@ impl ExecCtx {
             if let Ok(mut cli) = self.connect_on_manager(host).await {
                 let taken = cli.create_cell(req.clone());
                 match madsim::time::timeout(ANSWER_TIMEOUT, taken).await {
-                    Ok(Ok(_)) => return token,
+                    Ok(Ok(_)) => return self.model.cells[idx].taken(host, token),
                     Ok(Err(st)) => {
                         assert!(
                             !is_loss_error(st.message()),
@@ -1326,13 +1325,13 @@ impl ExecCtx {
                     }
                     self.model.cells[idx].demote_ordered_to_unsure();
                     let host = self.model.cells[idx].owner;
-                    self.model.cells[idx].token = self.take_healed(idx, host).await;
+                    self.take_healed(idx, host).await;
                 }
                 // Its host's copy may be dropped, unanswered: it is in the bucket.
                 Err(Errno::ENOENT) if self.model.cells[idx].drop_tried.take().is_some() => {
                     self.model.cells[idx].demote_ordered_to_unsure();
                     let host = self.model.cells[idx].owner;
-                    self.model.cells[idx].token = self.take_healed(idx, host).await;
+                    self.take_healed(idx, host).await;
                     self.observer().milestone("dropped_unanswered_taken_again");
                 }
                 // Its writer may write it no more, and what forks it reads it.

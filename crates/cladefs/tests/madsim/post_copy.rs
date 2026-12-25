@@ -1707,15 +1707,15 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     // `wal_peer` (epoch < current writer epoch) once `sync_cell` lands cold ack.
     // Wait for that predecessor cleanup to settle before snapshotting `swaps_live_a`
     // so only `abort_cell_handover` could bump `<C>head` during the abort window.
-    let settle_deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    let settling = Bound::new(Duration::from_secs(10));
     let swaps_live_a = loop {
         let h = head::get(&*bucket, id_a).await.unwrap().unwrap();
         if h.wal_peer.as_ref().is_none_or(|p| p.epoch == h.epoch) {
             break h.swaps;
         }
         assert!(
-            madsim::time::Instant::now() < settle_deadline,
-            "reopened cell_a did not clear predecessor wal_peer: {:?}",
+            !settling.passed(),
+            "reopened cell_a did not clear predecessor wal_peer, {settling}: {:?}",
             h.wal_peer
         );
         madsim::time::sleep(Duration::from_millis(20)).await;
@@ -1735,7 +1735,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     );
     done_tx.send(()).unwrap();
     writer_a.await.unwrap();
-    let deadline_a = madsim::time::Instant::now() + Duration::from_secs(10);
+    let closing_a = Bound::new(Duration::from_secs(10));
     let final_a = loop {
         mgr.spawn(async move {
             connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell: cell_a }).await.unwrap();
@@ -1746,7 +1746,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
         if h.wal_peer.is_none() && h.swaps > swaps_live_a {
             break h;
         }
-        assert!(madsim::time::Instant::now() < deadline_a, "cell_a close did not detach wal_peer");
+        assert!(!closing_a.passed(), "cell_a close did not detach wal_peer: {closing_a}");
         madsim::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(final_a.swaps > swaps_live_a);
@@ -1815,7 +1815,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     );
     done_tx.send(()).unwrap();
     writer_b.await.unwrap();
-    let deadline_b = madsim::time::Instant::now() + Duration::from_secs(10);
+    let closing_b = Bound::new(Duration::from_secs(10));
     let final_b = loop {
         mgr.spawn(async move {
             connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell: cell_b }).await.unwrap();
@@ -1826,7 +1826,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
         if h.wal_peer.is_none() && h.swaps > swaps_live_b {
             break h;
         }
-        assert!(madsim::time::Instant::now() < deadline_b, "cell_b close did not detach wal_peer");
+        assert!(!closing_b.passed(), "cell_b close did not detach wal_peer: {closing_b}");
         madsim::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(final_b.swaps > swaps_live_b);

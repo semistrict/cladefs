@@ -840,10 +840,7 @@ impl ExecCtx {
                     } else if c.is_wal() && c.wal.phase == WalPhase::WriterLostLocal {
                         wal_milestone = Some("wal_remote_recovered");
                     }
-                    c.owner = dst;
-                    c.token = new_token;
-                    c.needs_reopen = false;
-                    c.wal.log_unsynced = false;
+                    c.taken(dst, new_token);
                     c.head_durable = true;
                     if let Some(m) = wal_milestone {
                         self.observer().milestone(m);
@@ -877,9 +874,7 @@ impl ExecCtx {
                         c.demote_ordered_to_unsure();
                     }
                     if force_drop_wal {
-                        c.demote_wal_to_unsure();
-                        c.wal.declared_lost = true;
-                        c.wal.phase = WalPhase::DeclaredLost;
+                        c.forced_take_timed_out();
                     }
                     Outcome::GaveUp
                 }
@@ -908,7 +903,7 @@ impl ExecCtx {
                 Ok(Ok(_)) => {
                     let old = self.model.cells[idx].token;
                     self.model.cells[idx].stale_tokens.push(old);
-                    self.model.cells[idx].token = new_token;
+                    self.model.cells[idx].fenced(new_token);
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
@@ -1697,26 +1692,7 @@ impl ExecCtx {
                     self.leave_open_if(had_open, cell_id, owner, g).await;
                     let c = &mut self.model.cells[idx];
                     for (ext, spec) in written {
-                        if ext.sequence >= c.next_seq {
-                            c.next_seq = ext.sequence + 1;
-                        }
-                        match (commit, is_wal) {
-                            (SimCommit::Uploaded, _) => {
-                                c.freed.remove(&ext);
-                                c.unsure.remove(&ext);
-                                c.durable.insert(ext, spec);
-                            }
-                            (SimCommit::Ordered, true) => {
-                                c.wal_freed.remove(&ext);
-                                c.unsure.remove(&ext);
-                                c.wal_durable.insert(ext, spec);
-                            }
-                            (SimCommit::Ordered, false) => {
-                                c.ordered_freed.remove(&ext);
-                                c.unsure.remove(&ext);
-                                c.ordered_pending.insert(ext, spec);
-                            }
-                        }
+                        c.write_acknowledged(ext, spec, commit);
                     }
                     if commit == SimCommit::Uploaded {
                         c.promote_all_to_cold();
@@ -1802,34 +1778,20 @@ impl ExecCtx {
                 Ok((g, Ok(()))) => {
                     self.leave_open_if(had_open, cell_id, owner, g).await;
                     let c = &mut self.model.cells[idx];
-                    match (commit, is_wal) {
-                        (SimCommit::Uploaded, _) => {
-                            c.durable.remove(&ext);
-                            c.wal_durable.remove(&ext);
-                            c.ordered_pending.remove(&ext);
-                            c.unsure.remove(&ext);
-                            c.freed.insert(ext);
-                            c.promote_all_to_cold();
-                        }
-                        (SimCommit::Ordered, true) => {
-                            c.wal_durable.remove(&ext);
-                            c.wal_freed.insert(ext);
-                        }
-                        (SimCommit::Ordered, false) => {
-                            c.ordered_pending.remove(&ext);
-                            c.ordered_freed.insert(ext);
-                        }
+                    c.free_acknowledged(ext, commit);
+                    if commit == SimCommit::Uploaded {
+                        c.promote_all_to_cold();
                     }
                     Outcome::Committed { uploaded: commit == SimCommit::Uploaded, wal: is_wal }
                 }
                 Ok((g, Err((at_commit, errno)))) => {
                     self.leave_open_if(had_open, cell_id, owner, g).await;
-                    self.model.cells[idx].unsure_of(ext);
+                    self.model.cells[idx].free_interrupted(ext);
                     Outcome::Failed { at_commit, errno: errno.raw() }
                 }
                 // Its host rebooted under it: the extent is there or not.
                 Err(_) => {
-                    self.model.cells[idx].unsure_of(ext);
+                    self.model.cells[idx].free_interrupted(ext);
                     Outcome::GaveUp
                 }
             }
@@ -1873,22 +1835,7 @@ impl ExecCtx {
                 verify_extents_on_guest(&node, g, cell_id, expected, freed, unsure, fault_free)
                     .await;
             if fault_free && self.model.cells[idx].head_durable {
-                // Observing an `unsure` extent on the live owner proves it is currently
-                // present/absent on that host, NOT that it has already been uploaded to the
-                // cold bucket. Settle into `ordered_pending`/`ordered_freed` so subsequent
-                // reads on this host still check it, while a disk-losing crash before upload
-                // properly demotes it back to `unsure`.
-                let c = &mut self.model.cells[idx];
-                for (ext, spec) in settled_present {
-                    c.unsure.remove(&ext);
-                    c.ordered_freed.remove(&ext);
-                    c.ordered_pending.insert(ext, spec);
-                }
-                for ext in settled_absent {
-                    c.unsure.remove(&ext);
-                    c.ordered_pending.remove(&ext);
-                    c.ordered_freed.insert(ext);
-                }
+                self.model.cells[idx].settle(settled_present, settled_absent);
             }
             let Some(g) = g else { return Outcome::GaveUp };
             self.leave_open_if(had_open, cell_id, owner, g).await;
@@ -2692,11 +2639,8 @@ impl ExecCtx {
                     let c = &mut self.model.cells[idx];
                     c.stale_tokens.push(old_tok);
                     c.demote_ordered_to_unsure();
-                    c.owner = rival;
                     c.log_may_diverge = false;
-                    c.token = new_tok;
-                    c.needs_reopen = false;
-                    c.wal.log_unsynced = false;
+                    c.taken(rival, new_tok);
                     c.moves = c.moves.saturating_add(1);
                     self.observer().milestone("rival_take_succeeded");
                     Outcome::Done
@@ -3002,10 +2946,7 @@ impl ExecCtx {
 
             let cell = self.model.cells[idx].clone();
             if cell.needs_reopen || verify_host != cell.owner {
-                self.model.cells[idx].token = self.take_healed(idx, verify_host).await;
-                self.model.cells[idx].owner = verify_host;
-                self.model.cells[idx].needs_reopen = false;
-                self.model.cells[idx].wal.log_unsynced = false;
+                self.take_healed(idx, verify_host).await;
                 if verify_host != cell.owner {
                     self.model.cells[idx].demote_ordered_to_unsure();
                 }

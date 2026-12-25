@@ -1,0 +1,244 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-09-workerd-traffic-embedded-file",
+  "recorded_at": "2026-12-09T17:51:58Z",
+  "kind": "benchmark",
+  "title": "workerd evicting traffic with embedded cells on a file bucket over 160 s",
+  "tags": [
+    "workerd",
+    "traffic",
+    "embedded",
+    "opt",
+    "sqlite-cells",
+    "shared-wal"
+  ],
+  "source": {
+    "commit": "8bb65adab0ef5d95cf034f2812b869201389408b",
+    "branch": "t3/workerd-sqlite-cells",
+    "dirty": false,
+    "pr": 26,
+    "board_task": 16889,
+    "baseline_id": "2026-12-09-workerd-traffic-cluster"
+  },
+  "environment": {
+    "host": "vultr-cdg-c174",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "unrecorded",
+    "cpus": 32,
+    "filesystem": "Hotbed workspace (type unrecorded)",
+    "isolated_bench": false,
+    "build_config": "bazel -c opt"
+  },
+  "command": "OUT=\"$PWD/.bench-clean\" && mkdir -p \"$OUT\" && bazel run -c opt //tools/workerd:density -- -- --workload=traffic --modes=embedded --cells-bucket=file --upload-interval=600 --steps=2000,5000 --warmup-seconds=20 --measure-seconds=160 --dir=\"$OUT\" --out=\"$OUT/traffic-embedded-file.json\"",
+  "cases": [
+    {
+      "suite": "workerd-traffic",
+      "name": "objects-2000",
+      "parameters": {
+        "objects": 2000,
+        "hotbed_command": "clean-opt-ooax",
+        "workerd_commit": "c8232b2aee19be590a43af5d29a4e9fdd5ca6c31",
+        "mode": "embedded",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "vm_mem_total_kib": 171942128,
+        "wal_layout": "shared",
+        "cells_memory_gib": 4,
+        "cells_bucket": "file",
+        "upload_interval_s": 600,
+        "hot_objects": 100,
+        "hot_rate_per_s": 300,
+        "warm_fraction": 0.05,
+        "warm_period_s": 5,
+        "cold_period_s": 600,
+        "write_fraction": 0.2,
+        "warmup_seconds": 20,
+        "measure_seconds": 160,
+        "warm_p99_slo_ms": 200,
+        "max_inflight": 4096
+      },
+      "metrics": [
+        {
+          "name": "hot_p50",
+          "value": 0.86,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "hot_p99",
+          "value": 5.45,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_p50",
+          "value": 1.25,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_p99",
+          "value": 7.05,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_p50",
+          "value": 1.76,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_p99",
+          "value": 47.36,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_fds",
+          "value": 4350,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_rss_kib_per_object",
+          "value": 379.772,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "host_kib_per_object",
+          "value": 174.957,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "hot_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "workerd-traffic",
+      "name": "objects-5000",
+      "parameters": {
+        "objects": 5000,
+        "hotbed_command": "clean-opt-ooax",
+        "workerd_commit": "c8232b2aee19be590a43af5d29a4e9fdd5ca6c31",
+        "mode": "embedded",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "vm_mem_total_kib": 171942128,
+        "wal_layout": "shared",
+        "cells_memory_gib": 4,
+        "cells_bucket": "file",
+        "upload_interval_s": 600,
+        "hot_objects": 100,
+        "hot_rate_per_s": 300,
+        "warm_fraction": 0.05,
+        "warm_period_s": 5,
+        "cold_period_s": 600,
+        "write_fraction": 0.2,
+        "warmup_seconds": 20,
+        "measure_seconds": 160,
+        "warm_p99_slo_ms": 200,
+        "max_inflight": 4096
+      },
+      "metrics": [
+        {
+          "name": "hot_p50",
+          "value": 0.93,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "hot_p99",
+          "value": 2221.42,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_p50",
+          "value": 1.26,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_p99",
+          "value": 884.97,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_p50",
+          "value": 2.6,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_p99",
+          "value": 3920.89,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_fds",
+          "value": 5614,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_rss_kib_per_object",
+          "value": 234.841,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "host_kib_per_object",
+          "value": 171.518,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "hot_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Historical single-threaded workerd sweep from PR #26, before per-disk WAL. The timestamp is the Hotbed job start. Only measured steps are included. After the eviction and SQLite close fixes. The 5,000-object step exceeded the warm p99 SLO despite zero request failures."
+}

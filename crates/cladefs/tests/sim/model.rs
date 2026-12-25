@@ -6,7 +6,7 @@
 //! Peer WAL `Fsync::Wal`, ephemeral + live migration + promotion, versions, forks, and pinned
 //! `VersionReader`s).
 
-use super::coverage_guards::{SimCellKind, SimFsync};
+use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::observer::{CellAbstractState, WalPhase};
 use super::rpc::{TakeSpec, take_cell_req};
 use cladefs::cladefsd::control::proto::CreateCellRequest;
@@ -132,6 +132,11 @@ pub struct WalModel {
     /// `TakeCell(force_drop_wal: false)` must refuse with `WalHeld` until backup returns or
     /// `DeclareWalLost` is invoked.
     pub wal_held_expected: bool,
+    /// True from a `TakeCell(force_drop_wal: true)` that timed out until a later take or placement
+    /// succeeds.
+    /// The timed-out take may still land, and drops then whatever the WAL alone holds, writes
+    /// acknowledged after the timeout included; a later token fences it off.
+    pub forced_take_in_flight: bool,
 }
 
 impl Default for WalModel {
@@ -143,6 +148,7 @@ impl Default for WalModel {
             declared_lost: false,
             log_unsynced: false,
             wal_held_expected: false,
+            forced_take_in_flight: false,
         }
     }
 }
@@ -380,6 +386,111 @@ impl CellModel {
         CellAbstractState { bits, wal_phase: self.wal.phase }
     }
 
+    /// `owner` took the cell at `token`.
+    pub fn taken(&mut self, owner: u8, token: u64) {
+        self.owner = owner;
+        self.needs_reopen = false;
+        self.wal.log_unsynced = false;
+        self.fenced(token);
+    }
+
+    /// The cell is at `token`, taken or placed: what still comes with an older one is refused.
+    pub fn fenced(&mut self, token: u64) {
+        self.token = token;
+        self.wal.forced_take_in_flight = false;
+    }
+
+    /// A take that was to drop the WAL was given up on, and may yet land.
+    pub fn forced_take_timed_out(&mut self) {
+        self.demote_wal_to_unsure();
+        self.wal.declared_lost = true;
+        self.wal.phase = WalPhase::DeclaredLost;
+        self.wal.forced_take_in_flight = true;
+    }
+
+    /// Whether what this cell's WAL alone holds may be dropped, as asked, at any moment.
+    fn wal_may_be_dropped(&self) -> bool {
+        self.is_wal() && self.wal.forced_take_in_flight
+    }
+
+    /// The write of `extent` was acknowledged by a commit of `commit`.
+    pub fn write_acknowledged(&mut self, extent: ExtentId, spec: BlockSpec, commit: SimCommit) {
+        self.next_seq = self.next_seq.max(extent.sequence + 1);
+        if commit == SimCommit::Ordered && self.wal_may_be_dropped() {
+            self.unsure.insert(extent, spec);
+            return;
+        }
+        self.unsure.remove(&extent);
+        match commit {
+            SimCommit::Uploaded => {
+                self.freed.remove(&extent);
+                self.durable.insert(extent, spec);
+            }
+            SimCommit::Ordered if self.is_wal() => {
+                self.wal_freed.remove(&extent);
+                self.wal_durable.insert(extent, spec);
+            }
+            SimCommit::Ordered => {
+                self.ordered_freed.remove(&extent);
+                self.ordered_pending.insert(extent, spec);
+            }
+        }
+    }
+
+    /// The free of `extent` was acknowledged by a commit of `commit`. An `Ordered` one leaves the
+    /// extent in `durable`, for losing the free brings the uploaded extent back.
+    pub fn free_acknowledged(&mut self, extent: ExtentId, commit: SimCommit) {
+        if commit == SimCommit::Ordered && self.wal_may_be_dropped() {
+            self.free_interrupted(extent);
+            return;
+        }
+        // A Peer WAL cell has extents in `ordered_pending` too: `settle` puts them there.
+        self.wal_durable.remove(&extent);
+        self.ordered_pending.remove(&extent);
+        match commit {
+            SimCommit::Uploaded => {
+                self.durable.remove(&extent);
+                self.unsure.remove(&extent);
+                self.freed.insert(extent);
+            }
+            SimCommit::Ordered if self.is_wal() => {
+                self.wal_freed.insert(extent);
+            }
+            SimCommit::Ordered => {
+                self.ordered_freed.insert(extent);
+            }
+        }
+    }
+
+    /// The free of `extent` failed, or its commit did: it may have landed all the same.
+    pub fn free_interrupted(&mut self, extent: ExtentId) {
+        let held = [&mut self.durable, &mut self.wal_durable, &mut self.ordered_pending]
+            .map(|extents| extents.remove(&extent));
+        if let Some(spec) = held.into_iter().flatten().next() {
+            self.unsure.insert(extent, spec);
+        }
+    }
+
+    /// Settles `unsure` extents by what the live owner read. That proves an extent present or
+    /// absent on that host, NOT that the cold bucket has it so: it goes into `ordered_pending` or
+    /// `ordered_freed`, which later reads on this host check, and which a crash that loses the
+    /// disk before the upload demotes back to `unsure`.
+    pub fn settle(&mut self, present: Vec<(ExtentId, BlockSpec)>, absent: Vec<ExtentId>) {
+        if self.wal_may_be_dropped() {
+            return;
+        }
+        for (extent, spec) in present {
+            self.unsure.remove(&extent);
+            self.ordered_freed.remove(&extent);
+            self.ordered_pending.insert(extent, spec);
+        }
+        for extent in absent {
+            self.unsure.remove(&extent);
+            self.ordered_pending.remove(&extent);
+            self.ordered_freed.insert(extent);
+        }
+    }
+
     /// Promote all `ordered_pending` and `wal_durable` extents to cold-storage `durable`
     /// (after `Commit::Uploaded`, `SyncCell`, `MakeVersion`, or `PromoteEphemeral`).
     pub fn promote_all_to_cold(&mut self) {
@@ -432,14 +543,6 @@ impl CellModel {
         }
     }
 
-    /// The extent may be freed, or not.
-    pub fn unsure_of(&mut self, extent: ExtentId) {
-        let told = [&mut self.ordered_pending, &mut self.wal_durable, &mut self.durable];
-        if let Some(prev) = told.into_iter().find_map(|of| of.remove(&extent)) {
-            self.unsure.insert(extent, prev);
-        }
-    }
-
     /// Demote `wal_durable` / `wal_freed` to `unsure` (ONLY permitted once writer and backup both lost
     /// power, or after explicit `DeclareWalLost`, `TakeCell(force_drop_wal: true)`, or when testing disabled WAL rules).
     pub fn demote_wal_to_unsure(&mut self) {
@@ -475,7 +578,8 @@ impl CellModel {
         expected
     }
 
-    /// Returns every extent currently guaranteed to be absent (`ENOENT`).
+    /// Returns every extent currently guaranteed to be absent (`ENOENT`): freed, and not to be read
+    /// by [`Self::must_read_extents`], which leaves out what is freed but still in `durable`.
     pub fn must_be_freed(&self, include_local_ordered: bool) -> BTreeSet<ExtentId> {
         let mut freed = self.freed.clone();
         for k in &self.wal_freed {
@@ -486,15 +590,7 @@ impl CellModel {
                 freed.insert(*k);
             }
         }
-        for k in self.durable.keys().chain(self.wal_durable.keys()) {
-            freed.remove(k);
-        }
-        if include_local_ordered {
-            for k in self.ordered_pending.keys() {
-                freed.remove(k);
-            }
-        }
-        for k in self.unsure.keys() {
+        for k in self.must_read_extents(include_local_ordered).keys().chain(self.unsure.keys()) {
             freed.remove(k);
         }
         freed

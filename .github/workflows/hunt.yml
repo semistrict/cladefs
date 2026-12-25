@@ -107,8 +107,11 @@ jobs:
           echo "# At $GITHUB_SHA: bazel test --test_env=PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED --test_env=CLADEFS_HOSTILE_CASES=$CLADEFS_HOSTILE_CASES --test_filter=$test //crates/cladefsd:cladefsd_test" > hunt/replay
           status=0
           bazel_run_filtered_tests --nocapture "^${test}\$" //crates/cladefsd:cladefsd_test_bin > hunt/test.log 2>&1 || status=$?
-          # What failed alone: a failing case's output is its every connection's log.
-          grep -E '^ *(PASS|FAIL|SIG[A-Z]+|ABORT|TIMEOUT) |Fail\(Reason|bytes held, of at most|bazel_run_filtered_tests:' \
+          # What failed alone: a failing case's output is its every connection's log. A panic's
+          # message is on the line after its place, and the case that failed first says how to
+          # start from it.
+          grep -E --no-group-separator -A1 \
+            '^ *(PASS|FAIL|SIG[A-Z]+|ABORT|TIMEOUT) |^FAILED \(|panicked at|Fail\(Reason|bytes held, of at most|bazel_run_filtered_tests:' \
             hunt/test.log | cut -c1-2000 || true
           {
             echo "### cladefsd hostile: $again"
@@ -459,7 +462,23 @@ jobs:
           mkdir -p hunt
           seed_list="$(seq 1 "$XFS_SEEDS" | tr '\n' ' ')"
           status=0
-          {
+          # Each stage's output in a log of its own, whose end is printed if it failed: the end of
+          # them all was the last stage's, whichever had failed.
+          stage() {
+            local log="hunt/unkernel-$1.log" failed=0
+            "stage_$1" > "$log" 2>&1 || failed=1
+            grep -hE '^===|^---|PASSED|FAILED|FUSED-XFS-FUZZ-OK|ABI-TORTURE-OK|TRAP|ERROR:' "$log" > "$log.said" || true
+            cat "$log.said" >> hunt/said
+            if (( failed )); then
+              status=1
+              tail -n 200 "$log"
+            else
+              cat "$log.said"
+            fi
+          }
+          # shellcheck disable=SC2329 # Called by its name, in stage.
+          stage_debug() {
+            local status=0
             echo "=== 1/3: --config=unkernel-debug (XFS_DEBUG/UBSAN/DEBUG_VM) ==="
             bazel test --config=unkernel-debug --test_timeout=3600 --test_output=errors \
               --nocache_test_results \
@@ -481,7 +500,10 @@ jobs:
                 --test_env="CLADEFS_REFLINK_OPS=$XFS_OPS" \
                 //crates/cladefs_gofer:gofer_vm_e2e_test || status=1
             done
-
+            return "$status"
+          }
+          # shellcheck disable=SC2329 # Called by its name, in stage.
+          stage_asan() {
             echo "=== 2/3: --config=unkernel-asan ==="
             bazel test --config=unkernel-asan --test_timeout=3600 --test_output=errors \
               --nocache_test_results \
@@ -492,8 +514,10 @@ jobs:
               --test_env="CLADEFS_XFS_FUZZ_OPS=$XFS_OPS" \
               --test_env="CLADEFS_XFS_CRASH_ROUNDS=$CRASH_ROUNDS" \
               --test_env="CLADEFS_XFS_CORRUPT_CASES=$CORRUPT_CASES" \
-              //gpl:fused_diff_test //gpl:fused_xfs_fuzz_test || status=1
-
+              //gpl:fused_diff_test //gpl:fused_xfs_fuzz_test
+          }
+          # shellcheck disable=SC2329 # Called by its name, in stage.
+          stage_tsan() {
             echo "=== 3/3: --config=unkernel-tsan ==="
             bazel test --config=unkernel-tsan --test_timeout=1800 --test_output=errors \
               --nocache_test_results \
@@ -504,15 +528,16 @@ jobs:
               --test_env="CLADEFS_XFS_FUZZ_OPS=60" \
               --test_env="CLADEFS_XFS_CRASH_ROUNDS=1" \
               --test_env="CLADEFS_XFS_CORRUPT_CASES=4" \
-              //gpl:fused_diff_test //gpl:fused_xfs_fuzz_test || status=1
-          } > hunt/unkernel-torture.log 2>&1
+              //gpl:fused_diff_test //gpl:fused_xfs_fuzz_test
+          }
+          : > hunt/said
+          for of in debug asan tsan; do stage "$of"; done
           {
             echo "### Unkernel torture soak (seed=$SEED, ABI=${ABI_SECS}s, XFS=$XFS_SEEDS x $XFS_OPS, crashes=$CRASH_ROUNDS, corrupt=$CORRUPT_CASES, gofer=$GOFER_ROUNDS)"
             echo '```'
-            grep -E '===|---|PASSED|FAILED|FUSED-XFS-FUZZ-OK|ABI-TORTURE-OK|TRAP|ERROR:' hunt/unkernel-torture.log || true
+            cat hunt/said
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          tail -n 120 hunt/unkernel-torture.log
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
