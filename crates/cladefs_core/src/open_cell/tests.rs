@@ -307,12 +307,12 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     one.guest_read(extent, 3 * UNIT, 1, at(1));
     one.guest_read(extent, UNIT, 1, at(2));
     one.guest_read(freed, 0, 1, at(3));
-    one.close().await;
+    one.close().await.unwrap();
     let worked_on =
         Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&second).await.unwrap();
     worked_on.free(freed).unwrap();
     worked_on.commit(None).await.unwrap();
-    worked_on.close().await;
+    worked_on.close().await.unwrap();
 
     // The next, opened where the host keeps the parts it fetches, fetches the two ahead.
     crate::evidence::forget();
@@ -329,7 +329,7 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     // Its boot reads one of them, and a unit not predicted.
     two.guest_read(extent, 3 * UNIT, 1, at(1));
     two.guest_read(extent, 2 * UNIT, 1, at(2));
-    two.close().await;
+    two.close().await.unwrap();
     let counted = stats::stats().since(&before);
     let measured = (
         counted.predicted_units,
@@ -339,7 +339,7 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     );
     // Its prediction's units are those it read, and those it did not (board 16968).
     assert_eq!(measured, (3, 1, 2, 1));
-    version.close().await;
+    version.close().await.unwrap();
 }
 
 /// Board 18895: `OpenCell::create_at_version` (used by `cladefs_fskit`) must hold a keeper under
@@ -387,8 +387,8 @@ async fn create_at_version_holds_keeper_against_drop_and_gc() {
         bytes,
         "board 18895: live OpenCell::create_at_version lost its extent to GC after version drop"
     );
-    version.close().await;
-    base.close().await;
+    version.close().await.unwrap();
+    base.close().await.unwrap();
 }
 
 /// Board 18895: closing an at-version `OpenCell` cleanly deletes its reader pin before `close`
@@ -446,7 +446,7 @@ async fn create_at_version_clean_close_removes_keeper_and_allows_reclaim() {
     assert_eq!(read(&version, extent, 0, BLOCK).await.unwrap(), bytes);
 
     // Clean close must delete the pin synchronously before returning.
-    version.close().await;
+    version.close().await.unwrap();
     assert!(
         bucket.head(&pin_key).await.is_err(),
         "reader pin {pin_key} must be deleted before OpenCell::close returns"
@@ -466,7 +466,7 @@ async fn create_at_version_clean_close_removes_keeper_and_allows_reclaim() {
         segs_after_close.len() < segs_while_open.len(),
         "dropped origin segment must be reclaimed after clean close: before={segs_while_open:?}, after={segs_after_close:?}"
     );
-    base.close().await;
+    base.close().await.unwrap();
 }
 
 /// Board 18895: opening a version must fail hard (no fallback to an unheld read) when a read-only
@@ -637,7 +637,7 @@ async fn create_at_version_refuses_unwritable_buckets() {
         "expected open to fail at reader-pin PUT under refs/, refused paths: {refused:?}"
     );
 
-    base.close().await;
+    base.close().await.unwrap();
 }
 
 /// Board 18895: an at-version open racing `drop_versions` must check the trusted head AFTER
@@ -723,7 +723,7 @@ async fn create_at_version_race_with_drop_holds_or_fails_never_reads_garbage() {
         .filter(|m| matches!(layout::kind(&m.key), Kind::ReaderPin { .. }))
         .collect();
     assert!(leftover_pins.is_empty(), "failed version open leaked reader pins: {leftover_pins:?}");
-    base.close().await;
+    base.close().await.unwrap();
 }
 
 /// Review 1478 #6349: cancelling an at-version open via `caller::detached` after `ReaderPin`
@@ -906,7 +906,7 @@ async fn create_at_version_cancel_after_pin_releases_keeper() {
         leftover_pins.is_empty(),
         "cancelled version open must release its acquired pin in wind_up: {leftover_pins:?}"
     );
-    base.close().await;
+    base.close().await.unwrap();
 }
 
 /// Review 1478 #6353: read-only version inspection (`inspect_for_read_on`) writes no keeper; if
@@ -1063,7 +1063,7 @@ async fn inspect_for_read_version_race_with_drop_and_gc_returns_version_dropped(
     write(&base, e2, 0, &pattern(32, BLOCK)).await.unwrap();
     base.commit(None).await.unwrap();
     base.make_uploaded().await.unwrap();
-    base.close().await;
+    base.close().await.unwrap();
     let mut gc = Collector::new();
     let _ = gc.collect(&*rw_bucket, 1).await.unwrap();
 
@@ -1113,7 +1113,7 @@ async fn fork_freeing_inherited_extent_during_read_ahead_does_not_fail_sibling()
     let fork_b_path = dir.path().join("fork_b");
     version.fork_to(&fork_a_path, host_cell::named(5)).await.unwrap();
     version.fork_to(&fork_b_path, host_cell::named(5)).await.unwrap();
-    version.close().await;
+    version.close().await.unwrap();
 
     let tenant = ArenaChoice::Tenant(Arena::new().unwrap());
     let fork_a = Opening::here(tenant.clone()).unwrap().open(&fork_a_path).await.unwrap();
@@ -1193,6 +1193,56 @@ async fn fork_freeing_inherited_extent_during_read_ahead_does_not_fail_sibling()
     assert!(ra.await.unwrap() <= 1);
     assert_eq!(read(&fork_b, extent, 0, data.len()).await.unwrap(), data);
 
-    fork_a.close().await;
-    fork_b.close().await;
+    fork_a.close().await.unwrap();
+    fork_b.close().await.unwrap();
+}
+
+/// Board 19668: a flush that panicked has the commits it took in no queue any more. The cell fails,
+/// so that no later flush, of a later commit, says they are local; and closing without them, its
+/// host remembers them lost, if a VM was answered for them, until a VM has the cell again and goes on
+/// without. What only answers its caller, as a resize does, says that it failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_a_panicked_flush_took_are_lost_and_remembered_if_answered_for() {
+    use futures::FutureExt as _;
+
+    struct ClearFailpoint;
+    impl Drop for ClearFailpoint {
+        fn drop(&mut self) {
+            fail::remove("cell::flushing");
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    for answered in [false, true] {
+        let path = dir.path().join(format!("answered-{answered}"));
+        let cell = made(&path, 64 << 20).await;
+        let host = cell.host.clone();
+        cell.flush().await.unwrap();
+        if answered {
+            cell.answers_for_commits();
+        }
+        // Other tests' cells flush meanwhile, on their threads.
+        let here = std::thread::current().id();
+        fail::cfg_callback("cell::flushing", move || {
+            assert_ne!(std::thread::current().id(), here, "a test's flush panics");
+        })
+        .unwrap();
+        let clear = ClearFailpoint;
+        write(&cell, id(&cell, 1), 0, &pattern(1, BLOCK)).await.unwrap();
+        cell.commit_ordered(None).await.unwrap();
+        let flushed = std::panic::AssertUnwindSafe(cell.flush()).catch_unwind().await;
+        assert!(flushed.is_err(), "{flushed:?}");
+        drop(clear);
+        assert!(cell.commit_ordered(None).await.is_err() || cell.flush().await.is_err());
+        assert!(cell.close().await.is_err());
+        assert_eq!(host.local().lost_commits(&path).is_some(), answered);
+
+        let again = Opening::here(crate::ArenaChoice::PublicOnly).unwrap().open(&path).await;
+        let again = again.unwrap();
+        again.answers_for_commits();
+        assert_eq!(host.local().lost_commits(&path).is_some(), answered, "before a VM has it");
+        again.goes_on_without_lost();
+        assert!(host.local().lost_commits(&path).is_none());
+        again.close().await.unwrap();
+    }
 }

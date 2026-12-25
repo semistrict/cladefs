@@ -157,6 +157,7 @@ compile_error!(
      workspace, whose dev-dependencies turn it on (TASK-320)"
 );
 
+mod by_dir;
 mod cached;
 mod dir;
 mod durability;
@@ -180,6 +181,8 @@ pub use making::Making;
 mod layout;
 #[cfg(any(test, feature = "testing"))]
 pub use layout::LocalPunchTail;
+mod lost;
+pub use lost::LostCommits;
 mod mem;
 mod metered;
 pub use metered::{Metered, MeteredFile};
@@ -213,10 +216,11 @@ pub use cached::{CachedDir, CachedFile};
 pub use cell::UNKEPT_DEK;
 pub use cell::{
     BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralDelta, EphemeralOpening, Info,
-    InspectedMetadata, LastSequence, LocalCell, LocalCheckpoint, LocatedParts, NoSpace,
-    NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER, PROMOTING_MARKER,
-    Parent, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent, TooLong, TooSmall,
-    Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase, WriteCommitResult,
+    InspectedMetadata, LastFlushError, LastSequence, LocalCell, LocalCheckpoint, LocatedParts,
+    NoSpace, NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER,
+    PROMOTING_MARKER, Parent, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent,
+    TooLong, TooSmall, Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase,
+    WriteCommitResult,
 };
 pub use dir::{
     Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_DESCRIPTION_BYTES,

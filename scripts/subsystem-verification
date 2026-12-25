@@ -72,6 +72,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   lib.rs
 
 crate cladefs_core production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/close_flush.rs a_framing_that_fails_at_the_close_loses_nothing
+  open_cell/last_commits.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   bucket.rs bucket/lifecycle.rs bucket/peer_wal.rs bucket/peers.rs bucket/write_budgets.rs
   cache.rs
@@ -289,6 +291,8 @@ hostile //crates/libmachine_firecracker:libmachine_firecracker_test libmachine_f
   backend.rs hvf.rs main.rs
 
 crate local_cell production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/close_flush.rs a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it
+  by_dir.rs lost.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   cached.rs cell.rs cell/commit.rs cell/ephemeral.rs cell/flush.rs cell/framer.rs
   cell/handoff.rs cell/opening.rs cell/punch.rs cell/write.rs deferral.rs dir.rs durability.rs extents.rs footprint.rs

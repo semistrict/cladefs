@@ -183,6 +183,10 @@ fn wait_blocking(released: EventListener, deadline: Option<Instant>) -> bool {
 pub trait SaysClosed {
     /// Has `closed` called once it is closed: dropped, its close done or not.
     fn when_closed(&self, closed: Box<dyn FnOnce() + Send>);
+
+    /// Has `stuck` called, with why, whenever its close can't end for now, nor may for long: what
+    /// waits for it is told so, rather than wait (board 19668).
+    fn when_stuck(&self, stuck: Box<dyn Fn(Errno) + Send + Sync>);
 }
 
 /// A connection writing a cell.
@@ -208,6 +212,10 @@ struct Inner<C: ?Sized, S, P> {
     /// woken as its holder lets it go, and none of another's, as every cell's were, at each
     /// cell's letting go (TASK-92.5). From the first that waits until then.
     waiting: HashMap<PathBuf, Event>,
+    /// The cells whose closes can't end for now, their hosts' disks refusing their last commits,
+    /// and why ([`SaysClosed::when_stuck`]), by their keys, each until it says it closed: every
+    /// claim of one fails with that, but a deletion's, which has it close without them.
+    stuck: HashMap<PathBuf, (Weak<S>, Errno)>,
     /// Under Shuttle: live [`Hold`]s per key and whether any key ever had two at once (board
     /// 10956). Counted under `inner`'s lock where holds are issued and released: counting outside
     /// it lets a releasing holder decrement before `Hold::drop` takes the lock, or a claim passing
@@ -427,6 +435,11 @@ impl<C: ?Sized, S, P> Entry<C, S, P> {
 }
 
 impl<C: ?Sized, S, P> Inner<C, S, P> {
+    /// Why the close of the cell `key` names can't end for now, if it can't.
+    fn stuck(&self, key: &Path) -> Option<Errno> {
+        self.stuck.get(key).map(|&(_, errno)| errno)
+    }
+
     /// Drops the stale entries, an `Unheld` closing's closed among them, and wakes those waiting
     /// to hold the cell `key` names.
     fn wake(&mut self, key: &Path) {
@@ -507,6 +520,7 @@ impl<C: ?Sized, S, P> CellTable<C, S, P> {
             inner: Arc::new(Mutex::new(Inner {
                 entries: HashMap::new(),
                 waiting: HashMap::new(),
+                stuck: HashMap::new(),
                 #[cfg(all(test, feature = "shuttle"))]
                 live_holds: HashMap::new(),
                 #[cfg(all(test, feature = "shuttle"))]
@@ -621,6 +635,9 @@ impl<C: ?Sized, S, P> CellTable<C, S, P> {
     fn closed_cell(&self, key: &Path, cell: &Weak<S>) {
         let mut inner = self.inner.lock().unwrap();
         let is_it = |open: &Weak<S>| Weak::ptr_eq(open, cell);
+        if inner.stuck.get(key).is_some_and(|(stuck, _)| is_it(stuck)) {
+            inner.stuck.remove(key);
+        }
         let unheld = match inner.entries.get_mut(key) {
             Some(Entry::Writer { cell: open, .. }) if is_it(open) => {
                 *open = Weak::new();
@@ -638,6 +655,17 @@ impl<C: ?Sized, S, P> CellTable<C, S, P> {
             inner.entries.remove(key);
         }
         inner.wake(key);
+    }
+
+    /// cladefs: the close of `cell`, a writer's opened at `key`, can't end for now, for `errno`, as
+    /// it says ([`SaysClosed::when_stuck`]): those waiting for it look again, and are told.
+    fn stuck_cell(&self, key: &Path, cell: &Weak<S>, errno: Errno) {
+        let mut inner = self.inner.lock().unwrap();
+        let is_open = (inner.entries.get(key).and_then(Entry::instance))
+            .is_some_and(|open| Weak::ptr_eq(open, cell));
+        if is_open && inner.stuck.insert(key.to_owned(), (cell.clone(), errno)).is_none() {
+            inner.wake(key);
+        }
     }
 
     /// Lets the cell `key` names go, its hold dropped: what is open of it stays, but a cell none
@@ -784,7 +812,7 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         C: Writer,
         FutW: std::future::Future<Output = Result<(), Errno>>,
         FutO: std::future::Future<Output = Result<H, Errno>>,
-        FutC: std::future::Future<Output = ()>,
+        FutC: std::future::Future<Output = Result<(), Errno>>,
     {
         let hold = match rules().through_holder {
             true => match self.writer_or_hold(key)? {
@@ -799,8 +827,8 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
             Ok(_) => set(&handle, new_capacity).await,
             Err(errno) => Err(errno),
         };
-        close(handle).await;
-        set_result
+        let closed = close(handle).await;
+        set_result.and(closed)
     }
 
     /// Acquires a handle to fork the cell at `key`: through its open writer if a connection writes
@@ -860,7 +888,8 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
 
     /// Claims the cell `key` names for `claim` now; or, if its holder lets it go soon and
     /// `can_wait` is true, says what tells it did: `EBUSY` if `can_wait` is false or a connection
-    /// not going writes it.
+    /// not going writes it; or why its cell can't close for now ([`SaysClosed::when_stuck`]), but to
+    /// a deletion.
     fn try_claim(
         &self,
         key: &Path,
@@ -868,6 +897,11 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         can_wait: bool,
     ) -> Result<Result<Claimed<C, P>, EventListener>, Errno> {
         let mut inner = self.inner.lock().unwrap();
+        if let Some(errno) = inner.stuck(key)
+            && !matches!(claim, Claim::Delete)
+        {
+            return Err(errno);
+        }
         let (tried, refused, wanted) = match inner.claim(key, claim) {
             Ok(claimed) => (Ok(Ok(claimed)), None, None),
             Err(Refused::Wait(going, wanted)) if can_wait => {
@@ -1049,6 +1083,8 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
                 _ => return Err(Errno::EBUSY),
             }
         }
+        let (table, key, stuck) = (self.table.clone(), self.key.clone(), opened.clone());
+        cell.when_stuck(Box::new(move |errno| table.stuck_cell(&key, &stuck, errno)));
         let (table, key) = (self.table.clone(), self.key.clone());
         cell.when_closed(Box::new(move || table.closed_cell(&key, &opened)));
         Ok(())
@@ -1163,13 +1199,19 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
     }
 
     /// Waits for any closing cell under this daemon hold to finish closing (`Open::Nothing`)
-    /// without releasing the hold (review 541 #3502, board 16200).
+    /// without releasing the hold (review 541 #3502, board 16200). Fails with why it can't for now
+    /// ([`SaysClosed::when_stuck`]), but for a deletion, which has it close all the same.
     pub async fn wait_closed_async(&self, wait: Duration) -> Result<(), Errno> {
         #[cfg(not(feature = "shuttle"))]
         let mut deadline: Option<Option<tokio::time::Instant>> = None;
         loop {
             let listener = {
                 let mut inner = self.table.inner.lock().unwrap();
+                if let Some(errno) = inner.stuck(&self.key)
+                    && self.close_request != CloseRequest::Delete
+                {
+                    return Err(errno);
+                }
                 match inner.entries.get(&self.key) {
                     Some(Entry::Daemon(open)) if open.is_closed() => return Ok(()),
                     Some(Entry::Daemon(_)) => {
@@ -1502,6 +1544,8 @@ mod shuttle_tests {
         fn when_closed(&self, closed: Box<dyn FnOnce() + Send>) {
             *self.on_close.lock().unwrap() = Some(closed);
         }
+
+        fn when_stuck(&self, _: Box<dyn Fn(Errno) + Send + Sync>) {}
     }
 
     impl Drop for ModelCell {
@@ -1928,6 +1972,7 @@ mod shuttle_tests {
 
         impl SaysClosed for () {
             fn when_closed(&self, _: Box<dyn FnOnce() + Send>) {}
+            fn when_stuck(&self, _: Box<dyn Fn(Errno) + Send + Sync>) {}
         }
         type ModelHold = Hold<Conn, (), ()>;
 
@@ -2053,6 +2098,7 @@ mod shuttle_tests {
                     |(model, hold)| async move {
                         model.close();
                         drop(hold);
+                        Ok(())
                     },
                 )
                 .await
@@ -2359,6 +2405,7 @@ mod tests {
     /// The tests' cells, which say nothing as they close: the tests say it ([`CellTable::closed`]).
     impl SaysClosed for &'static str {
         fn when_closed(&self, _: Box<dyn FnOnce() + Send>) {}
+        fn when_stuck(&self, _: Box<dyn Fn(Errno) + Send + Sync>) {}
     }
 
     /// Holds `key` for `connection` to write it, at once.

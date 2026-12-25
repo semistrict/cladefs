@@ -637,12 +637,13 @@ impl Connection {
 }
 
 /// Lets the cell of `connection`, whose VM process is gone and whose requests are done, go: once
-/// what it committed is durable, if it writes it.
+/// what it committed is durable, if it writes it. Should its disk refuse that now, the cell's close
+/// tries again (`OpenCell::answers_for_commits`).
 pub(super) async fn finish_connection(connection: Arc<Connection>) {
     if let (Some(_), Some(open_cell)) = (connection.hold(), connection.cell()) {
         // cladefs: its disk work off the runtime's threads (doc-24).
-        if let Err(err) = local_cell::upload::blocking(|| open_cell.flush()).await {
-            log::error!("cladefsd: making a cell's last commits durable: {err:?}");
+        if let Err(err) = local_cell::upload::blocking(|| open_cell.flush_commits()).await {
+            log::warn!("cladefsd: making a cell's last commits durable, not yet: {err:?}");
         }
     }
     // cladefs: the trace of its guest's reads, if it keeps one, its requests done (TASK-702.1).
@@ -845,15 +846,15 @@ impl Answer {
     }
 
     /// Replies with `reply`, `payload` and `fds`, if `result` says the request succeeded, or its
-    /// error.
+    /// error: whether the reply is on its way, the connection shut otherwise.
     pub(super) fn send(
         mut self,
         result: Result<(), Errno>,
         reply: Header,
         payload: Vec<u8>,
         fds: Vec<std::os::fd::BorrowedFd<'_>>,
-    ) {
-        self.reply(result, reply, payload, fds);
+    ) -> bool {
+        self.reply(result, reply, payload, fds)
     }
 
     pub(super) fn reply(
@@ -862,7 +863,7 @@ impl Answer {
         mut reply: Header,
         mut payload: Vec<u8>,
         mut fds: Vec<std::os::fd::BorrowedFd<'_>>,
-    ) {
+    ) -> bool {
         self.sent = true;
         let header = self.request;
         if let Err(errno) = result {
@@ -908,12 +909,14 @@ impl Answer {
         drop(std::mem::replace(&mut self.span, trace::Span::none()));
         // cladefs: and its tenant's, which its reply's bytes are counted in as they're queued.
         drop(self.charge.take());
-        if let Err(err) = self.connection.peer.sender.send(reply, payload, &fds) {
+        let sent = self.connection.peer.sender.send(reply, payload, &fds);
+        if let Err(err) = &sent {
             log::warn!("cladefsd: replying to a VM process: {err}");
             // Shut the connection down so a VM process whose reply failed to queue (e.g.
             // `EMFILE` cloning reply fds) observes EOF rather than hanging forever (board 15394).
             self.connection.peer.sender.shutdown();
         }
+        sent.is_ok()
     }
 }
 
@@ -1070,7 +1073,9 @@ impl Drop for Connection {
         let closing_ro = read_only_cell.and_then(Arc::into_inner);
         drop(self.tenant.daemon.spawn(async move {
             if let Some(cell) = closing {
-                cell.close().await;
+                // Logged by the close itself, its VM process gone, and what it lost kept by its
+                // host, for what takes the cell next (`local_cell::Host::lost_commits`).
+                let _ = cell.close().await;
             }
             if let Some(cell) = closing_ro {
                 cell.close().await;
@@ -1379,7 +1384,7 @@ impl Connection {
     pub(super) async fn serve_message(self: Arc<Self>, message: Message, answer: Answer) {
         let refuse = |answer: Answer, errno| {
             let reply = answer.reply_header();
-            answer.send(Err(errno), reply, Vec::new(), Vec::new())
+            answer.send(Err(errno), reply, Vec::new(), Vec::new());
         };
         if self.peer_gone.load(Ordering::Acquire) && !Request::header_might_mutate(&message.header)
         {
