@@ -104,11 +104,21 @@ const EXCLUDED_WITHOUT_SCRUB: [&str; 1] = [
 #[cfg(feature = "host")]
 const KNOWN_FAILURES: [&str; 0] = [];
 
+/// [`KNOWN_FAILURES`]' of the xfs-debug kernel, whose XFS can be checked while mounted.
+#[cfg(feature = "host")]
+const KNOWN_FAILURES_WITH_SCRUB: [&str; 2] = [
+    // They want no warning of a name with letters of both directions, which xfs_scrub gives until
+    // xfsprogs's "xfs_scrub: drop the warning about mixed bidirectional codepoints in names" (May
+    // 2026), newer than Fedora 43's. Everything else they check passes.
+    "generic/453",
+    "generic/454",
+];
+
 /// Of the reasons tests give as they skip themselves, how those looked at begin, after the test's
 /// name and a colon where they'd say as much of what we care for in another test: a test skipped
 /// for another fails its case, as it may be coverage lost.
 #[cfg(feature = "host")]
-const KNOWN_SKIPS: [&str; 51] = [
+const KNOWN_SKIPS: [&str; 56] = [
     // The guest's kernel has no device-mapper, whose targets these lose, fail or delay writes with
     // (a kernel of the tests' own could: board 19711).
     "Cannot run tests with fsdax on ",
@@ -125,6 +135,7 @@ const KNOWN_SKIPS: [&str; 51] = [
     "xfs/642: mount option not supported",
     // What a write does through the page cache, which files under dax=always bypass.
     "test requires delayed allocation",
+    "test requires pagecache access",
     // They mount without DAX, or with it by file, and the disks are mounted with dax=always.
     "mount option \"dax\" not allowed in this test",
     // ext4 mounts no filesystem that may hold inline data under dax=always, which the test takes for
@@ -133,8 +144,11 @@ const KNOWN_SKIPS: [&str; 51] = [
     // A file under DAX can't be swapped to.
     "swapfiles are not supported",
     "generic/711: failed to swapon",
-    // Features mkfs.xfs leaves off, or XFS lacks at all.
+    // Features mkfs.xfs leaves off, or XFS lacks at all. Online repair of attributes needs the first,
+    // to exchange the file's for those it built.
     "xfs_io exchangerange",
+    "online xattr repair not supported",
+    "xfs_io parent ",
     "xfs_io startupdate  kernel support is missing",
     "No encryption support for xfs",
     "xfs does not support casefold feature",
@@ -151,13 +165,14 @@ const KNOWN_SKIPS: [&str; 51] = [
     "struct size checks moved to libxfs/xfs_ondisk.h",
     "This test is only valid on 32 bit machines",
     // The guest's kernel is built without fs-verity, scsi_debug and SELinux's policy, and 6.18 has no
-    // health monitor, media verification or delegations by fcntl yet.
+    // health monitor, media verification, delegations by fcntl or this error to inject yet.
     "fsverity utility required",
     "scsi_debug module not found",
     "Require selinux to be enabled",
     "xfs_io healthmon -p support is missing",
     "xfs_io verifymedia  support is missing",
     "Require fcntl setdeleg support",
+    "XFS error injection force_zero_range unknown on this kernel",
     // The disk writes no more than a page at once untorn, nor zeroes without writing.
     "write atomic not supported by this block device",
     "multi-block atomic writes not supported by this filesystem",
@@ -166,6 +181,8 @@ const KNOWN_SKIPS: [&str; 51] = [
     // They want 16 GiB of scratch, or 10 free: disks that large cost every other test their time.
     "scratch device too small",
     "This test requires at least 10GB free",
+    // It corrupts what XFS_DEBUG would stop at; the kernels without it run the test.
+    "Require XFS built without CONFIG_XFS_DEBUG",
     // Of the tests' own surroundings, no file system's: manual pages, the repairer that health
     // monitoring calls, which no xfsprogs package has yet, a shell linter, process accounting,
     // hibernation, the source tree, and options of mkfs.xfs.
@@ -376,10 +393,13 @@ mod host {
             let stdout = without_kernel_lines(&String::from_utf8_lossy(&stdout));
             let outcome = Outcome::read(&stdout);
             let mut skips = KNOWN_SKIPS.to_vec();
-            if !xfs_debug_kernel() {
+            let mut failures = KNOWN_FAILURES.to_vec();
+            if xfs_debug_kernel() {
+                failures.extend(KNOWN_FAILURES_WITH_SCRUB);
+            } else {
                 skips.extend(KNOWN_SKIPS_WITHOUT_XFS_DEBUG);
             }
-            let tests = outcome.verdict(&KNOWN_FAILURES, &skips);
+            let tests = outcome.verdict(&failures, &skips);
             let read_back = verify_read_back(&stdout, self.fs.tag(), self.suite);
             let why: Vec<String> = [tests, read_back].into_iter().filter_map(Result::err).collect();
             eprintln!(
