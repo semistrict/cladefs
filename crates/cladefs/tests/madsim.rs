@@ -827,7 +827,8 @@ fn run_seed_profile(profile: sim::SeedProfile) {
     let seed = active_seed();
     let schedule = profile.generate(seed);
     let mut trace = fuzz_engine::StateTrace::default();
-    let _ = sim::run_schedule(&schedule, &mut trace);
+    let report = sim::run_schedule(&schedule, &mut trace);
+    println!("{profile:?} seed {seed} reached {:?}", report.milestone_counts);
 }
 
 fn run_seed_profile_nvme(profile: sim::SeedProfile) {
@@ -835,7 +836,8 @@ fn run_seed_profile_nvme(profile: sim::SeedProfile) {
     let mut schedule = profile.generate(seed);
     schedule.config.nvme_latency = true;
     let mut trace = fuzz_engine::StateTrace::default();
-    let _ = sim::run_schedule(&schedule, &mut trace);
+    let report = sim::run_schedule(&schedule, &mut trace);
+    println!("{profile:?} seed {seed} reached {:?}", report.milestone_counts);
 }
 
 // ================================================================================================
@@ -893,6 +895,17 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "ephemeral_created",
         "ephemeral_migration_started",
         "ephemeral_handed_over",
+        "hand_over_disturbed",
+        "ephemeral_moved_unanswered",
+        "ephemeral_offer_withdrawn",
+        "group_handover_settled",
+        "stray_abort_changed_nothing",
+        "disk_taken_out",
+        "daemon_stopped",
+        "moved_cell_opened_on_target",
+        "move_to_decommissioned_refused",
+        "final_ephemeral_cell_verified",
+        "final_public_cell_verified",
         "ephemeral_promoted",
         "handover_committed",
         "version_made",
@@ -1170,10 +1183,44 @@ fn ephemeral_cells_survive_crashes_and_migrations_with_disk_latency() {
 }
 
 /// Positive case ported from `local_cell::sim`: with `Rules::ALL`, a restarted host holding a
-/// diverged local upload WAL discards its stale WAL cleanly on rebase without losing newer commits.
+/// diverged local upload WAL refuses to open the cell until an operator drops the log, and then has
+/// it whole, with the newer commits.
 #[test]
 fn logs_put_after_takeovers() {
     run_seed_profile(sim::SeedProfile::WalFollows);
+}
+
+/// The random runs of ephemeral cells do hand cells over, disturb it, and check them at their end:
+/// for months hardly one did, and all passed whatever became of a moved cell (board 19680).
+#[test]
+fn a_random_ephemeral_run_needs_a_hand_over() {
+    use sim::SeedProfile::{Ephemeral, EphemeralAborts, EphemeralDisk};
+    const SEEDS: u64 = 20;
+    for profile in [Ephemeral, EphemeralDisk, EphemeralAborts] {
+        let mut runs = std::collections::BTreeMap::<String, u64>::new();
+        for seed in 1..=SEEDS {
+            let mut trace = fuzz_engine::StateTrace::default();
+            let report = sim::run_schedule(&profile.generate(seed), &mut trace);
+            for (milestone, _) in report.milestone_counts {
+                *runs.entry(milestone.to_string()).or_default() += 1;
+            }
+        }
+        // Well below what they reach, for a change of the schedules not to trip it.
+        for (milestone, at_least) in [
+            ("ephemeral_handed_over", SEEDS / 3),
+            ("hand_over_disturbed", SEEDS / 3),
+            ("final_ephemeral_cell_verified", SEEDS / 3),
+            ("ephemeral_offer_withdrawn", 1),
+            ("ephemeral_moved_unanswered", 1),
+        ] {
+            let reached = runs.get(milestone).copied().unwrap_or(0);
+            assert!(
+                reached >= at_least,
+                "{reached} of {SEEDS} runs of {profile:?} reached {milestone}, not {at_least}: \
+                 {runs:?}"
+            );
+        }
+    }
 }
 
 /// Negative rule search ported from `local_cell::sim`: disabling `wal_follows` allows a stale local

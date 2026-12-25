@@ -8,6 +8,8 @@
 
 use super::coverage_guards::{SimCellKind, SimFsync};
 use super::observer::{CellAbstractState, WalPhase};
+use super::rpc::{TakeSpec, take_cell_req};
+use cladefs::cladefsd::control::proto::CreateCellRequest;
 use cladefs_core::ExtentId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -106,6 +108,8 @@ pub struct EphemeralModel {
     pub migrating_to: Option<u8>,
     /// True after `PrepareEphemeralPromotion` staged cold data before `PromoteEphemeral`.
     pub promotion_prepared: bool,
+    /// True after `PromoteEphemeral` got no answer, or a refusal: it may have landed.
+    pub promotion_unanswered: bool,
     /// Host ephemeral incarnation (`GetStatsResponse.incarnation`) that owns local state.
     pub owner_incarnation: u64,
 }
@@ -157,15 +161,25 @@ pub struct CellModel {
     pub ephemeral: Option<EphemeralModel>,
     /// True after the owning host crashed/restarted and the cell must be taken/reopened.
     pub needs_reopen: bool,
+    /// True while a hand-over of it isn't settled: the source has it, or the destination.
+    pub moving: bool,
+    /// True once its deletion was asked for, answered or not.
+    pub delete_tried: bool,
+    /// Its host has it back with the log it had before another host took it: one that the other's
+    /// commits overtook opens only once it is dropped (doc-14, "Opening a cell").
+    pub log_may_diverge: bool,
+    /// Its promotion landed, and wasn't answered: it opens nowhere until it is asked for again.
+    pub promotion_unfinished: bool,
     /// True if the cell has been permanently deleted or shredded.
     pub deleted: bool,
     /// True if the cell was shredded (cryptographically erased; reads must fail).
     pub shredded: bool,
-    /// True if `MakePublic` was called on this cell.
+    /// True if `MakePublic` was asked of this cell: its host may refuse to open it to write.
     pub public: bool,
     /// True if a long-lived guest session is currently open on `owner`.
     pub guest_open: bool,
-    /// Extents acknowledged durable in cold storage (survive any crash/takeover).
+    /// Extents acknowledged durable in cold storage (survive any crash/takeover): of an ephemeral
+    /// cell, on its host's disk (survive any crash but one that loses the disk).
     pub durable: BTreeMap<ExtentId, BlockSpec>,
     /// Extents durably freed in cold storage.
     pub freed: BTreeSet<ExtentId>,
@@ -194,6 +208,19 @@ pub struct CellModel {
 }
 
 impl CellModel {
+    /// The request that takes the cell at `token`, dropping no log of it.
+    pub fn taking(&self, token: u64) -> CreateCellRequest {
+        take_cell_req(TakeSpec {
+            tenant: self.tenant,
+            cell: self.cell,
+            capacity: self.capacity,
+            kind: self.kind,
+            fsync: self.fsync,
+            token,
+            force_drop_wal: false,
+        })
+    }
+
     pub fn new(
         cell: u64,
         tenant: u64,
@@ -222,9 +249,14 @@ impl CellModel {
             ephemeral: ephemeral_incarnation.map(|owner_incarnation| EphemeralModel {
                 migrating_to: None,
                 promotion_prepared: false,
+                promotion_unanswered: false,
                 owner_incarnation,
             }),
             needs_reopen: false,
+            moving: false,
+            delete_tried: false,
+            promotion_unfinished: false,
+            log_may_diverge: false,
             deleted: false,
             shredded: false,
             public: false,
@@ -354,6 +386,14 @@ impl CellModel {
             } else if let Some(prev) = self.wal_durable.remove(&extent) {
                 self.unsure.insert(extent, prev);
             }
+        }
+    }
+
+    /// The extent may be freed, or not.
+    pub fn unsure_of(&mut self, extent: ExtentId) {
+        let told = [&mut self.ordered_pending, &mut self.wal_durable, &mut self.durable];
+        if let Some(prev) = told.into_iter().find_map(|of| of.remove(&extent)) {
+            self.unsure.insert(extent, prev);
         }
     }
 
@@ -532,13 +572,13 @@ impl ClusterModel {
             if cell.owner == host {
                 cell.guest_open = false;
                 if cell.is_ephemeral() {
-                    if lose_disk {
-                        // Ephemeral cell on a wiped disk is permanently lost (no cold copy).
+                    // On a wiped disk it is lost for good (no cold copy), unless a hand-over had
+                    // moved it by then, which its settling tells.
+                    if lose_disk && !cell.moving {
                         cell.deleted = true;
-                    } else {
-                        cell.needs_reopen = true;
-                        cell.demote_ordered_to_unsure();
                     }
+                    // On a disk kept, it is there once its host is up again, at what was durable.
+                    cell.demote_ordered_to_unsure();
                     continue;
                 }
                 cell.needs_reopen = true;

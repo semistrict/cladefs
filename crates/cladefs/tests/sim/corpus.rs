@@ -15,7 +15,8 @@ use super::coverage_guards::{
     BucketBackend, INITIAL_STORAGE_VERSIONS, RATCHET_POLICIES, SimCellKind, SimCommit, SimFsync,
 };
 use super::ops::{
-    DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk, WriteSize,
+    Beside, DiskGovAction, During, HandoverAction, NetFaultKind, Op, PressureAction, Schedule,
+    StaleAsk, WriteSize,
 };
 use super::tape;
 
@@ -317,7 +318,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 burst_len: 1,
                 salt: 52,
             },
-            Op::HandOverEphemeral { cell_idx: 0 },
+            Op::HandOverEphemeral { cell_idx: 0, target_host: 2, beside: Beside::WAIT },
             Op::GuestReadVerify { cell_idx: 0 },
             Op::PrepareEphemeralPromotion { cell_idx: 0 },
             Op::PromoteEphemeral { cell_idx: 0 },
@@ -349,7 +350,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 salt: 61,
             },
             Op::MigrateEphemeral { cell_idx: 0, target_host: 1 },
-            Op::AbortEphemeralMigration { cell_idx: 0, try_handover_first: false },
+            Op::AbortEphemeralMigration { cell_idx: 0, on_host: 1, try_handover_first: false },
             Op::PrepareEphemeralPromotion { cell_idx: 0 },
             Op::AbortEphemeralPromotion { cell_idx: 0 },
             Op::CrashHost { host: 0, lose_disk: true, restart_now: true },
@@ -357,6 +358,53 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
             Op::InspectHost { host: 1 },
         ];
         out.push(tape::encode_schedule(&base_schedule(202, cfg, ops)));
+    }
+
+    // 2b. Hand-overs disturbed in each way, each cell written before it, of either kind, moved
+    // alone and in groups.
+    for (seed, during) in (0u8..).zip(During::ALL) {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.ephemeral = true;
+        let create = |kind, ephemeral| Op::CreateCell {
+            host: 0,
+            tenant: 0,
+            kind,
+            fsync: SimFsync::Ordered,
+            ephemeral,
+            large_cap: false,
+            short_upload_interval: false,
+        };
+        let write = |cell_idx, commit| Op::GuestWriteCommit {
+            cell_idx,
+            commit,
+            size: WriteSize::Block4K,
+            burst_len: 2,
+            salt: 90 + seed,
+        };
+        // The target is given up before it has the cell.
+        let after = if during == During::DecommissionTarget { 1 } else { 5 + seed % 5 };
+        let beside = Beside { after, during };
+        let kind = if seed % 2 == 0 { SimCellKind::Disk } else { SimCellKind::Memory };
+        let ops = vec![
+            create(kind, true),
+            create(SimCellKind::Disk, true),
+            create(SimCellKind::Disk, false),
+            write(0, SimCommit::Uploaded),
+            write(1, SimCommit::Uploaded),
+            write(2, SimCommit::Uploaded),
+            Op::HandOverEphemeral { cell_idx: 0, target_host: 2, beside },
+            Op::GuestReadVerify { cell_idx: 0 },
+            Op::HandoverCell {
+                cell_idx: 1,
+                target_host: 3,
+                action: HandoverAction::CommitWithoutPreCopy,
+                with_others: true,
+                beside,
+            },
+            Op::AbortEphemeralMigration { cell_idx: 0, on_host: 3, try_handover_first: false },
+            Op::GuestReadVerify { cell_idx: 1 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(210 + u64::from(seed), cfg, ops)));
     }
 
     // 3. Persistent cell handover: PreCopyAndCancel, StartAndAbort, PreCopyAndCommit, CommitWithoutPreCopy.
@@ -383,18 +431,30 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 cell_idx: 0,
                 target_host: 1,
                 action: HandoverAction::PreCopyAndCancel,
+                with_others: false,
+                beside: Beside::WAIT,
             },
-            Op::HandoverCell { cell_idx: 0, target_host: 1, action: HandoverAction::StartAndAbort },
+            Op::HandoverCell {
+                cell_idx: 0,
+                target_host: 1,
+                action: HandoverAction::StartAndAbort,
+                with_others: false,
+                beside: Beside::WAIT,
+            },
             Op::HandoverCell {
                 cell_idx: 0,
                 target_host: 1,
                 action: HandoverAction::PreCopyAndCommit,
+                with_others: false,
+                beside: Beside::WAIT,
             },
             Op::GuestReadVerify { cell_idx: 0 },
             Op::HandoverCell {
                 cell_idx: 0,
                 target_host: 2,
                 action: HandoverAction::CommitWithoutPreCopy,
+                with_others: false,
+                beside: Beside::WAIT,
             },
             Op::GuestReadVerify { cell_idx: 0 },
         ];
@@ -744,10 +804,16 @@ pub fn op_dictionary() -> Vec<Vec<u8>> {
         },
         Op::CollectPass { cell_idx: 0, one_cell: false, kill_midway: false },
         Op::MigrateEphemeral { cell_idx: 0, target_host: 2 },
-        Op::HandOverEphemeral { cell_idx: 0 },
+        Op::HandOverEphemeral { cell_idx: 0, target_host: 2, beside: Beside::WAIT },
         Op::PrepareEphemeralPromotion { cell_idx: 0 },
         Op::PromoteEphemeral { cell_idx: 0 },
-        Op::HandoverCell { cell_idx: 0, target_host: 2, action: HandoverAction::PreCopyAndCommit },
+        Op::HandoverCell {
+            cell_idx: 0,
+            target_host: 2,
+            action: HandoverAction::PreCopyAndCommit,
+            with_others: false,
+            beside: Beside::WAIT,
+        },
         Op::NetworkFault { kind: NetFaultKind::CutHost { host: 1 } },
         Op::NetworkFault { kind: NetFaultKind::Heal },
     ];

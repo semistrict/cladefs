@@ -12,7 +12,8 @@ use super::coverage_guards::{
     BucketBackend, INITIAL_STORAGE_VERSIONS, SimCellKind, SimCommit, SimFsync,
 };
 use super::ops::{
-    DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk, WriteSize,
+    Beside, DiskGovAction, During, HandoverAction, NetFaultKind, Op, PressureAction, Schedule,
+    StaleAsk, WriteSize,
 };
 use cladefs_core::config::RatchetPolicy;
 
@@ -45,6 +46,14 @@ impl Rng {
     fn range(&mut self, lo: usize, hi: usize) -> usize {
         if hi <= lo { lo } else { lo + (self.next_u64() as usize % (hi - lo)) }
     }
+}
+
+/// A hand-over waited for a third of the time, else with whatever may come upon it.
+fn beside(rng: &mut Rng) -> Beside {
+    if rng.chance(1, 3) {
+        return Beside::WAIT;
+    }
+    Beside { after: rng.next_u8().max(1), during: During::from_index(rng.next_u8()) }
 }
 
 /// Feature profile controlling what [`generate_schedule`] mixes into a seeded run.
@@ -109,7 +118,8 @@ impl SeedProfile {
         let config = self.build_config(&mut rng);
         let op_count = match self {
             Self::Swarm => rng.range(18, 32),
-            Self::PeerWal | Self::Ephemeral | Self::InlineCleanup => rng.range(16, 26),
+            Self::PeerWal | Self::InlineCleanup => rng.range(16, 26),
+            Self::Ephemeral | Self::EphemeralDisk | Self::EphemeralAborts => rng.range(18, 30),
             _ => rng.range(14, 24),
         };
         let mut ops = Vec::with_capacity(op_count + 4);
@@ -400,43 +410,57 @@ impl SeedProfile {
                 },
                 _ => Op::AdvanceTime { millis: 250 },
             },
-            Self::Ephemeral | Self::EphemeralDisk | Self::EphemeralAborts => match r % 14 {
+            Self::Ephemeral | Self::EphemeralDisk | Self::EphemeralAborts => match r % 20 {
                 0 => Op::CreateCell {
                     host: a,
                     tenant: 0,
-                    kind: if b % 4 == 0 { SimCellKind::Memory } else { SimCellKind::Disk },
+                    kind: SimCellKind::from_index(b),
                     fsync: SimFsync::Ordered,
-                    ephemeral: true,
+                    // Some persistent, for a plan to move beside the others.
+                    ephemeral: !b.is_multiple_of(5),
                     large_cap: false,
                     short_upload_interval: false,
                 },
-                1..=3 => Op::GuestWriteCommit {
+                1..=4 => Op::GuestWriteCommit {
                     cell_idx: a,
-                    commit: SimCommit::Ordered,
+                    commit: SimCommit::from_index(b),
                     size: WriteSize::Block4K,
                     burst_len: (b % 2) + 1,
                     salt: r,
                 },
-                4 => Op::MigrateEphemeral { cell_idx: a, target_host: b },
-                5 => {
-                    if self == Self::EphemeralAborts && b % 2 == 0 {
-                        Op::AbortEphemeralMigration { cell_idx: a, try_handover_first: b % 4 == 0 }
-                    } else {
-                        Op::HandOverEphemeral { cell_idx: a }
-                    }
-                }
-                6 => Op::PrepareEphemeralPromotion { cell_idx: a },
-                7 => {
-                    if self == Self::EphemeralAborts && b % 2 == 0 {
-                        Op::AbortEphemeralPromotion { cell_idx: a }
-                    } else {
-                        Op::PromoteEphemeral { cell_idx: a }
-                    }
-                }
-                8 => Op::GuestReadVerify { cell_idx: a },
-                9 => Op::CrashHost { host: a, lose_disk: true, restart_now: true },
-                10 => Op::DecommissionHost { inc_idx: a },
-                11 => Op::DiskGovernance {
+                5 => Op::GuestFreeCommit { cell_idx: a, commit: SimCommit::from_index(b) },
+                6 => Op::MigrateEphemeral { cell_idx: a, target_host: b },
+                7..=9 => Op::HandOverEphemeral { cell_idx: a, target_host: b, beside: beside(rng) },
+                10 => Op::HandoverCell {
+                    cell_idx: a,
+                    target_host: b,
+                    action: match b % 8 {
+                        0 => HandoverAction::StartAndAbort,
+                        1 => HandoverAction::PreCopyAndCancel,
+                        2 | 3 => HandoverAction::PreCopyAndCommit,
+                        _ => HandoverAction::CommitWithoutPreCopy,
+                    },
+                    with_others: b % 4 != 0,
+                    beside: beside(rng),
+                },
+                11 if self == Self::EphemeralAborts || b % 4 == 0 => Op::AbortEphemeralMigration {
+                    cell_idx: a,
+                    on_host: b,
+                    try_handover_first: b % 8 < 4,
+                },
+                // A cell promoted is ephemeral no more: seldom, for the others to be moved.
+                12 => match b % 6 {
+                    0 | 1 => Op::PrepareEphemeralPromotion { cell_idx: a },
+                    2 | 3 => Op::AbortEphemeralPromotion { cell_idx: a },
+                    _ => Op::PromoteEphemeral { cell_idx: a },
+                },
+                13 => Op::CrashHost { host: a, lose_disk: b % 4 == 0, restart_now: b % 3 != 0 },
+                14 => match b % 3 {
+                    0 => Op::DecommissionHost { inc_idx: a },
+                    1 => Op::RestartHost { host: a },
+                    _ => Op::PauseHost { host: a, millis: 150 },
+                },
+                15 => Op::DiskGovernance {
                     host: a,
                     action: match b % 4 {
                         0 => DiskGovAction::ListOnly,
@@ -445,15 +469,29 @@ impl SeedProfile {
                         _ => DiskGovAction::CapAndClear,
                     },
                 },
-                12 => Op::GovernorPressure {
+                16 => Op::GovernorPressure {
                     host: a,
-                    action: if b % 2 == 0 {
+                    action: if b % 4 == 0 {
                         PressureAction::TightDisk { mib: 32 }
                     } else {
                         PressureAction::LiftAll
                     },
                 },
-                _ => Op::InspectHost { host: a },
+                17 => match b % 4 {
+                    0 => Op::NetworkFault { kind: NetFaultKind::CutHost { host: a } },
+                    1 => Op::BucketFault { level: BucketFaultLevel::Light },
+                    2 => Op::BucketFault { level: BucketFaultLevel::Healthy },
+                    _ => Op::NetworkFault { kind: NetFaultKind::Heal },
+                },
+                18 => {
+                    let disk = self == Self::EphemeralDisk;
+                    Op::DiskFault {
+                        io_faults: disk && b % 4 == 0,
+                        nvme_latency: b % 2 == 0,
+                        crash_cut: b % 4 == 1,
+                    }
+                }
+                _ => Op::GuestReadVerify { cell_idx: a },
             },
             Self::InlineCleanup | Self::Forks => match r % 12 {
                 0..=2 => Op::GuestWriteCommit {
@@ -513,8 +551,12 @@ impl SeedProfile {
                 8 => Op::GuestReadVerify { cell_idx: a },
                 _ => Op::SyncCell { cell_idx: a },
             },
+            // What `Cutting` is for: a daemon's disk cut off at a write, under whatever comes next.
+            Self::Cutting if r.is_multiple_of(6) => {
+                Op::DiskFault { io_faults: false, nvme_latency: a % 2 == 0, crash_cut: b % 4 != 0 }
+            }
             // Comprehensive Swarm & all other profiles draw across the full Op surface!
-            _ => match r % 33 {
+            _ => match r % 36 {
                 0 => Op::CreateCell {
                     host: a,
                     tenant: b % 3,
@@ -561,9 +603,11 @@ impl SeedProfile {
                         2 => HandoverAction::CommitWithoutPreCopy,
                         _ => HandoverAction::StartAndAbort,
                     },
+                    with_others: b & 4 != 0,
+                    beside: beside(rng),
                 },
                 19 => Op::MigrateEphemeral { cell_idx: a, target_host: b },
-                20 => Op::HandOverEphemeral { cell_idx: a },
+                20 => Op::HandOverEphemeral { cell_idx: a, target_host: b, beside: beside(rng) },
                 21 => Op::PromoteEphemeral { cell_idx: a },
                 22 => Op::CollectPass {
                     cell_idx: a,
@@ -610,6 +654,22 @@ impl SeedProfile {
                 29 => Op::RivalTake { cell_idx: a, rival_host: b },
                 30 => Op::CheckReopenEquivalence { host: a },
                 31 => Op::RatchetBucket,
+                32 => Op::DiskFault {
+                    io_faults: false,
+                    nvme_latency: a % 2 == 0,
+                    crash_cut: b % 4 == 0,
+                },
+                33 => match b % 4 {
+                    0 => Op::PrepareEphemeralPromotion { cell_idx: a },
+                    1 => Op::AbortEphemeralPromotion { cell_idx: a },
+                    2 => Op::DecommissionHost { inc_idx: a },
+                    _ => Op::PauseHost { host: a, millis: 150 },
+                },
+                34 => Op::AbortEphemeralMigration {
+                    cell_idx: a,
+                    on_host: b,
+                    try_handover_first: b % 2 == 0,
+                },
                 _ => Op::InspectHost { host: a },
             },
         }

@@ -944,7 +944,7 @@ What to do with each outcome:
 | It fails otherwise, or never answers | As its head says | Call `AbortEphemeralMigration` on the source, as often as it takes to get one of the answers below. |
 | `AbortEphemeralMigration` succeeds | On the source: it was not handed over yet | Go on there. |
 | It fails with `EAGAIN` | On the source: a hand-over was taken back, and can't land any more | Open it on the source. |
-| It fails with `EEXIST` | On the target | Open it there. |
+| It, or `HandOverEphemeralCell`, fails with `EEXIST` | Not on the source: on the target, unless another hand-over moved it first, or on from there | Open it there. If that fails, `StatCell` on each host says who has it. |
 | It fails with `ENOENT` | No migration of it is known | `StatCell` on each host says who has it. |
 | It fails with `EIO` | On the source, on a disk that can't be read, and may move yet | Bring the disk back, then ask again. |
 

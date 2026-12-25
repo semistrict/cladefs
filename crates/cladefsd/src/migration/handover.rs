@@ -429,7 +429,7 @@ fn holder(key: &[u8], digest: &Digest32) -> Result<u64, Status> {
 /// What became of a plan's cells that [`abort_plan`] ended the offers of.
 #[derive(Default)]
 pub(super) struct Aborted {
-    /// Those no longer here: their moves landed first.
+    /// Those no longer here: their moves landed first, or another hand-over's did.
     pub moved: Vec<CellId>,
     /// Whether any was closed for the hand-over, and may be opened here again.
     pub kept: bool,
@@ -472,12 +472,13 @@ pub(super) async fn abort_plan(
                     bucket_cell::buggify::hold(ABORT_HOLD).await;
                 }
                 let head = head::get(&*b, m.cell).await.map_err(failed)?;
-                let may_be_offered =
-                    |head: &Head| m.may_be_from(here) && m.at_source(head) && looked.missed(head);
-                if head.as_ref().is_some_and(may_be_offered) {
-                    unseen.push(Short(m.cell.id).to_string());
+                match head.filter(|head| !head.deleted()) {
+                    None => false,
+                    Some(head) => looked.left(m, &head, here).unwrap_or_else(|| {
+                        unseen.push(Short(m.cell.id).to_string());
+                        false
+                    }),
                 }
-                head.is_some_and(|head| m.at_target(&head))
             }
         };
         if moved {
@@ -520,6 +521,25 @@ impl Looked {
     pub(super) fn missed(&self, head: &Head) -> bool {
         let named = |copy: &CellCopy| head.copy == Some(copy_at(&copy.path));
         !self.whole && !self.copies.iter().any(named)
+    }
+
+    /// Whether the cell of `m` left the plan's source, as its live `head` says: by the plan, or by
+    /// another move before or since. `None` if a disk that was out, on this host of the incarnation
+    /// `here`, may have it.
+    fn left(&self, m: &Placement, head: &Head, here: u64) -> Option<bool> {
+        let named = |copy: &CellCopy| head.copy == Some(copy_at(&copy.path));
+        if m.at_target(head) {
+            return Some(true);
+        }
+        if self.copies.iter().any(named) {
+            return Some(false);
+        }
+        match (m.at_source(head), copies::owner(head)) {
+            (true, _) if !m.may_be_from(here) => Some(false),
+            (false, Some(_)) => Some(true),
+            // Its move may land yet, or it is the source's at another token since.
+            (at_source, _) => self.whole.then_some(!at_source),
+        }
     }
 }
 

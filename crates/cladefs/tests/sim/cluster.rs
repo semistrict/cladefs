@@ -194,15 +194,22 @@ impl Drop for Cut {
 pub struct ClusterState {
     daemons: Mutex<HashMap<u8, Arc<Daemon>>>,
     fenced: Mutex<BTreeSet<madsim::task::NodeId>>,
+    boots: Mutex<HashMap<u8, u64>>,
 }
 
 impl ClusterState {
     pub fn register(&self, host: u8, daemon: Arc<Daemon>) {
+        *self.boots.lock().unwrap().entry(host).or_default() += 1;
         self.daemons.lock().unwrap().insert(host, daemon);
     }
 
     pub fn daemon(&self, host: u8) -> Option<Arc<Daemon>> {
         self.daemons.lock().unwrap().get(&host).cloned()
+    }
+
+    /// How often `host`'s daemon has begun to boot.
+    pub fn boots(&self, host: u8) -> u64 {
+        self.boots.lock().unwrap().get(&host).copied().unwrap_or(0)
     }
 
     pub fn forget(&self, host: u8) {
@@ -240,6 +247,8 @@ pub struct Cluster {
     pub background: Vec<madsim::task::AbortHandle>,
     pub down_hosts: BTreeSet<u8>,
     pub lost_ephemeral_incarnations: BTreeSet<u64>,
+    /// The boots each host is to have had, but for those nobody asked for.
+    pub expected_boots: Vec<u64>,
 }
 
 impl Cluster {
@@ -391,6 +400,7 @@ impl Cluster {
             background,
             down_hosts: BTreeSet::new(),
             lost_ephemeral_incarnations: BTreeSet::new(),
+            expected_boots: vec![1; usize::from(host_count)],
         }
     }
 
@@ -483,8 +493,9 @@ impl Cluster {
         if restart_now {
             self.state.unfence(node);
             self.down_hosts.remove(&host);
-            node_local::start(node);
+            self.start(host);
         } else {
+            self.expected_boots[usize::from(host - 1)] = self.state.boots(host);
             self.down_hosts.insert(host);
         }
     }
@@ -496,7 +507,12 @@ impl Cluster {
         self.down_hosts.remove(&host);
         let _ = node_local::kill(node).await;
         self.state.forget(host);
-        node_local::start(node);
+        self.start(host);
+    }
+
+    fn start(&mut self, host: u8) {
+        self.expected_boots[usize::from(host - 1)] = self.state.boots(host) + 1;
+        node_local::start(self.host_node(host));
     }
 
     /// Performs a controlled `SIGTERM` daemon drain on `host` (triggering Peer WAL make-before-break

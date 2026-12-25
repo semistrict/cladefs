@@ -124,7 +124,7 @@ impl Guest {
 
     /// Opens an existing managed cell `cell` (hotbed question 547).
     pub async fn open_cell(&self, cell: cladefs_core::CellId) -> Result<u64, Errno> {
-        self.open(Path::new(&cell.to_string()), 0).await
+        self.opening(Path::new(&cell.to_string()), Opening::Existing).await
     }
 
     /// Open an uploaded version through the VM wire without placing its cell.

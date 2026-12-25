@@ -71,6 +71,69 @@ pub enum HandoverAction {
     StartAndAbort,
 }
 
+/// What happens to a hand-over while it is under way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum During {
+    Nothing,
+    /// The host loses power, its disk kept.
+    CrashSource,
+    CrashTarget,
+    /// The host is lost with its disk, another taking its place.
+    LoseSource,
+    LoseTarget,
+    /// The daemon dies alone, all it wrote kept, synced or not.
+    StopSource,
+    StopTarget,
+    /// The disk the cell is on, or is to be on, is gone until it is brought back.
+    SourceDiskOut,
+    TargetDiskOut,
+    CutPeers,
+    /// Its caller asks for its end.
+    Abort,
+    /// Its caller asks for it once more.
+    Again,
+    OpenOnSource,
+    OpenOnTarget,
+    /// An operator takes the target's host for lost, and then it is.
+    DecommissionTarget,
+}
+
+impl During {
+    pub const ALL: [Self; 15] = [
+        Self::Nothing,
+        Self::CrashSource,
+        Self::CrashTarget,
+        Self::LoseSource,
+        Self::LoseTarget,
+        Self::StopSource,
+        Self::StopTarget,
+        Self::SourceDiskOut,
+        Self::TargetDiskOut,
+        Self::CutPeers,
+        Self::Abort,
+        Self::Again,
+        Self::OpenOnSource,
+        Self::OpenOnTarget,
+        Self::DecommissionTarget,
+    ];
+
+    pub fn from_index(i: u8) -> Self {
+        Self::ALL[usize::from(i) % Self::ALL.len()]
+    }
+}
+
+/// How a hand-over goes beside other steps: `during` comes a while `after` it was asked for, and
+/// it is left under way. [`Beside::WAIT`], and its answer is waited for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Beside {
+    pub after: u8,
+    pub during: During,
+}
+
+impl Beside {
+    pub const WAIT: Self = Self { after: 0, during: During::Nothing };
+}
+
 /// Governor pressure / limit actions (`SetMemoryLimit`, `SetMemoryWeight`, `SetTenantInFlight`,
 /// `ShrinkMemory`, `SetDiskLimit`, `SetDiskWeight`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -207,11 +270,16 @@ pub enum Op {
         cell_idx: u8,
         target_host: u8,
     },
+    /// Of a cell that isn't being migrated, its migration to `target_host` first.
     HandOverEphemeral {
         cell_idx: u8,
+        target_host: u8,
+        beside: Beside,
     },
+    /// Of a cell that isn't being migrated, asked of `on_host`.
     AbortEphemeralMigration {
         cell_idx: u8,
+        on_host: u8,
         try_handover_first: bool,
     },
     PrepareEphemeralPromotion {
@@ -232,6 +300,9 @@ pub enum Op {
         cell_idx: u8,
         target_host: u8,
         action: HandoverAction,
+        /// Whether the host's other cells of the tenant go with it, of either kind.
+        with_others: bool,
+        beside: Beside,
     },
 
     // --- Peer WAL & cluster control ---

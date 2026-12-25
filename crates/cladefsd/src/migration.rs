@@ -575,6 +575,13 @@ pub(super) async fn hand_over_on(daemon: &Arc<Daemon>, cell: CellId) -> Result<(
             log::warn!("cladefsd: handing {cell} over to {}: {err}", outgoing.peer);
             return Err(crate::control::saying(Errno::EAGAIN, err.message().to_owned()));
         }
+        // Gone, but not by this hand-over perhaps: another plan's may have come first.
+        let head = bucket_cell::head::get(&*bucket, cell).await;
+        let head = head.map_err(|err| status(format_args!("reading the head of {cell}"), err))?;
+        if head.is_none_or(|head| crate::copies::owner(&head) != target) {
+            forget(daemon, &key, &outgoing);
+            return Err(control_errno(Errno::EEXIST));
+        }
     }
     forget(daemon, &key, &outgoing);
     count(&COUNTS.accepted, 1);
