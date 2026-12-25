@@ -290,7 +290,8 @@ async fn a_framing_that_fails_at_the_close_loses_nothing() {
     assert!(open.flush_pending(), "the last commits are local already");
     drop(open);
     let memory = vm.goes();
-    madsim::time::sleep(Duration::from_millis(20)).await;
+    // Past the framing's next try, 50 ms after its last.
+    madsim::time::sleep(Duration::from_millis(100)).await;
     scene.disk_recovers_at("segments");
     scene.disk_recovers();
     scene.migrate().await;

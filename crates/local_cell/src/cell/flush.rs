@@ -201,13 +201,6 @@ impl<D: Dir> LocalCell<D> {
             self.remove_raw(raw);
             self.let_logs_go(logs);
             timed.phases.took(flush::RAW, started);
-            // Framings deferred for the commits that weren't durable (`Framer::again`), which no
-            // other flush may follow to start again.
-            let mut state = self.lock();
-            if state.framing.has_retry_backlog() {
-                // An error it defers again is kept, for what waits for the framing.
-                let _ = self.kick_framing(&mut state);
-            }
             Ok(())
         })
         .await
@@ -604,22 +597,14 @@ impl<D: Dir> LocalCell<D> {
         segments: impl IntoIterator<Item = SegmentId>,
     ) -> Result<(), Error> {
         let segments: Vec<SegmentId> = segments.into_iter().collect();
-        // Kick any caller-thread framing work deferred by a prior transient failure; if it still
-        // fails transiently with no background thread running, surface that error to the caller so
-        // it can back off and retry instead of hanging on `idle` (board 15015, review 245).
-        let deferred_err = crate::upload::blocking(|| {
-            let mut state = self.lock();
-            self.kick_framing(&mut state)
-        });
-        if let Some(err) = deferred_err
-            && segments.iter().any(|&number| self.lock().segments.is_writing(number))
-        {
-            return Err(err);
-        }
-        let state = self
-            .lock_when(|state| !(segments.iter().any(|&number| state.segments.is_writing(number))))
-            .await;
-        match segments.iter().find_map(|&number| state.segments.framing_failure(number)) {
+        let failure = self
+            .wait_for_framings(|state| {
+                let written = !segments.iter().any(|&number| state.segments.is_writing(number));
+                let failed = || segments.iter().find_map(|&n| state.segments.framing_failure(n));
+                written.then(|| failed().map(str::to_owned))
+            })
+            .await?;
+        match failure {
             Some(error) => bail!("framing a segment: {error}"),
             None => Ok(()),
         }

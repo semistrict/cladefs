@@ -1249,33 +1249,16 @@ impl<D: Dir> LocalCell<D> {
     /// whose raw file is gone (TASK-92.16). Returns whether it closed.
     pub async fn close_now(&self) -> Result<bool, Error> {
         let Some(number) = self.close_between_commits(false).await? else { return Ok(false) };
-        let mut waited = false;
-        loop {
-            enum Step<W> {
-                Done(Option<String>),
-                Err(Error),
-                Wait(W),
-            }
-            let step = crate::upload::blocking(|| {
-                let mut state = self.lock();
-                let deferred_err = self.kick_awaited_framing(&mut state, waited);
-                if !state.segments.is_framing(number) {
-                    return Step::Done(state.segments.framing_failure(number).map(str::to_owned));
-                }
-                if !state.framing.running && !state.framing.syncing {
-                    let err = deferred_err
-                        .unwrap_or_else(|| anyhow!("deferred framing for segment {number:?}"));
-                    return Step::Err(err);
-                }
-                Step::Wait(self.idle.listen())
-            });
-            match step {
-                Step::Done(Some(error)) => bail!("closing the open segment: framing it: {error}"),
-                Step::Done(None) => return Ok(true),
-                Step::Err(err) => return Err(err.context("closing the open segment: framing it")),
-                Step::Wait(ready) => ready.await,
-            }
-            waited = true;
+        let failure = self
+            .wait_for_framings(|state| {
+                let ended = !state.segments.is_framing(number);
+                ended.then(|| state.segments.framing_failure(number).map(str::to_owned))
+            })
+            .await
+            .context("closing the open segment: framing it")?;
+        match failure {
+            Some(error) => bail!("closing the open segment: framing it: {error}"),
+            None => Ok(true),
         }
     }
 

@@ -19,7 +19,7 @@ use crate::layout::{
     segment_path, spare_path,
 };
 use crate::making::Making;
-use crate::pool::spawn_or_return;
+use crate::pool::{Turn, spawn_turns};
 use crate::raw::{RawEncryption, RawFile};
 use crate::seals;
 use crate::segments::{
@@ -499,21 +499,6 @@ fn is_eio_io(error: &Error) -> bool {
         .chain()
         .filter_map(|cause| cause.downcast_ref::<io::Error>())
         .any(|err| err.raw_os_error() == Some(libc::EIO))
-}
-
-/// How long background framing / durable-sync threads back off before retrying a transient OS
-/// error (board 15015).
-#[cfg(not(any(feature = "shuttle", madsim)))]
-const FRAMING_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Backoff before retrying transient framing/sync errors or waiting on pending sync pressure.
-/// Under Shuttle, yields to the deterministic scheduler instead of sleeping real wall-clock time
-/// (board 14753); and under madsim, whose time stands still meanwhile.
-fn framing_retry_backoff() {
-    #[cfg(any(feature = "shuttle", madsim))]
-    crate::sync::thread::yield_now();
-    #[cfg(not(any(feature = "shuttle", madsim)))]
-    std::thread::sleep(FRAMING_RETRY_BACKOFF);
 }
 
 /// Maximum consecutive transient `EIO` retries in background framing / durable-sync loops so
@@ -1579,6 +1564,12 @@ impl<D: Dir> LocalCell<D> {
         }
         log::error!("extent store: {lost}");
         Some(lost)
+    }
+
+    /// cladefs: what the cell's last opening closed without, which nobody goes on without yet
+    /// ([`LocalCell::go_on_without_lost`]), if anything.
+    pub fn lost_before(&self) -> Option<crate::LostCommits> {
+        self.dir.host()?.lost.get(self.dir.footprint()?.path()?)
     }
 
     /// cladefs: its user goes on from the state it opened with, as after a crash of its host: what

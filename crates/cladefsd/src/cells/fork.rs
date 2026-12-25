@@ -630,6 +630,11 @@ pub(super) async fn with_cell_detailed<T>(
     path: &Path,
     work: impl AsyncFnOnce(&OpenCell) -> Result<T, CellError>,
 ) -> Result<T, CellError> {
+    // Opened by its VM, or here for one yet to come, which hasn't gone on without what it lost.
+    let work = async |open_cell: &OpenCell| {
+        open_cell.check_gone_on()?;
+        work(open_cell).await
+    };
     if let Some((writer, open_cell)) = writer_by_connection(daemon, path) {
         let done = match writer {
             Some(writer) => match writer.drain_pending().await {

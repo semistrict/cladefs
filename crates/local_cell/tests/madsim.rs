@@ -5,8 +5,167 @@
 //! TASK-685.3: under madsim, a wait on another task's work fails at once, naming itself
 //! (`local_cell::blocks!`), rather than stopping the simulation's one thread for good. Built with
 //! `RUSTFLAGS="--cfg madsim"`.
+//!
+//! And a cell's framings on a disk in trouble while commits wait for a flush (board 19668): they are
+//! tried for as long as those commits aren't local, and what waits for one is told so.
 
 #![cfg(madsim)]
+
+use extent_device::ExtentId;
+use local_cell::{CellId, Description, Host, HostDir, LocalCell, Options};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+const CELL: CellId = CellId { tenant: 0, id: 7 };
+
+/// Of segments that fill soon.
+const OPTIONS: Options = Options {
+    max_extent: 48 << 10,
+    segment_size: 16 << 10,
+    segment_age: Duration::from_secs(3600),
+    large_extent: 24 << 10,
+    open_files: 3,
+    held_most: 8 << 10,
+};
+
+/// An extent that fills a segment, which its commit then closes.
+const FILLING: usize = 16 << 10;
+
+/// One that doesn't.
+const SMALL: usize = 4 << 10;
+
+/// Longer than a cell tries a framing that its disk refuses before it would fail.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// A cell on a host whose disk fails as its test says, with no daemon to flush it.
+struct Cell {
+    cell: Arc<LocalCell<HostDir>>,
+    node: madsim::task::NodeId,
+    dir: PathBuf,
+    written: u64,
+    /// Which its cell is on.
+    _host: Arc<Host>,
+}
+
+impl Cell {
+    fn new(node: madsim::task::NodeId) -> Self {
+        let dir = Path::new("/disk/cell").to_owned();
+        let host = Host::new();
+        let cell = host_fs::may_block(|| {
+            host_fs::create_dir_all(&dir).unwrap();
+            let description = Description { cell: CELL, block_size: 4096, capacity: 64 << 20 };
+            LocalCell::create(HostDir::new_on(&host, &dir).unwrap(), description, OPTIONS).unwrap()
+        });
+        Self { cell: Arc::new(cell), node, dir, written: 0, _host: host }
+    }
+
+    /// Writes `extents` more of `len` bytes each, and commits them, not local yet.
+    async fn commit(&mut self, extents: u64, len: usize) {
+        for sequence in self.written..self.written + extents {
+            let extent = ExtentId { cell: CELL.id, sequence };
+            self.cell.write(extent, 0, &vec![sequence as u8; len]).await.unwrap();
+        }
+        self.written += extents;
+        self.cell.commit_ordered(None).await.unwrap();
+        assert!(self.cell.flush_pending());
+    }
+
+    /// Closes the open segment, its framing to go on behind, begun as its test next waits.
+    async fn close_segment(&self) {
+        let mut closing = std::pin::pin!(self.cell.close_now());
+        assert!(futures::poll!(closing.as_mut()).is_pending());
+        assert_eq!(self.cell.framing().len(), 1);
+    }
+
+    fn disk_fails_at(&self, name: &str) {
+        host_fs::faults::kill_disk(self.node, &self.dir.join(name));
+    }
+
+    fn disk_recovers_at(&self, name: &str) {
+        host_fs::faults::revive_disk(self.node, &self.dir.join(name));
+    }
+}
+
+/// Runs `test` on a simulated host.
+fn on_a_host<F: std::future::Future<Output = ()> + Send + 'static>(
+    test: impl FnOnce(madsim::task::NodeId) -> F,
+) {
+    let runtime = madsim::runtime::Runtime::new();
+    let host = runtime.create_node().name("host");
+    let host = host.ip(std::net::Ipv4Addr::new(10, 0, 0, 1).into()).build();
+    runtime.block_on(host.spawn(test(host.id()))).unwrap();
+}
+
+async fn promptly<T>(wait: impl std::future::Future<Output = T>) -> T {
+    madsim::time::timeout(PATIENCE, wait).await.expect("it waits for good")
+}
+
+fn refused(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|error| error.raw_os_error() == Some(libc::EIO))
+}
+
+/// A commit closes more segments than may wait to be made durable: the framer waits for what makes
+/// them durable, a task of the same simulated host's.
+#[test]
+fn a_commit_of_many_segments_is_framed() {
+    on_a_host(async |node| {
+        let mut cell = Cell::new(node);
+        cell.commit(40, FILLING).await;
+        assert!(cell.cell.framing().len() > 4, "{:?}", cell.cell.framing());
+        promptly(cell.cell.wait_framed()).await.unwrap();
+        cell.cell.close().await.unwrap();
+    });
+}
+
+/// The uploader's wait for a segment whose framed file the disk refuses, a commit after it not local
+/// yet: it is told, and its next finds the segment, once the disk takes it.
+#[test]
+fn a_wait_for_a_framing_refused_for_long_says_so() {
+    on_a_host(async |node| {
+        let mut cell = Cell::new(node);
+        cell.commit(1, SMALL).await;
+        cell.cell.flush().await.unwrap();
+        cell.disk_fails_at("segments");
+        cell.close_segment().await;
+        cell.commit(1, SMALL).await;
+        let error = promptly(cell.cell.closed(1)).await.err().expect("the segment is framed");
+        assert!(refused(&error), "{error:#}");
+        cell.disk_recovers_at("segments");
+        madsim::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(promptly(cell.cell.closed(1)).await.unwrap().len(), 1);
+        cell.cell.close().await.unwrap();
+    });
+}
+
+/// Segments framed that the disk refuses to make durable, as many as may wait for that, so that the
+/// framer waits too: what waits for them, as a flush does before it checkpoints, is told, rather than
+/// keep the next flush waiting, which alone would make the commit after them local.
+#[test]
+fn a_wait_for_framed_segments_never_made_durable_says_so() {
+    on_a_host(async |node| {
+        let mut cell = Cell::new(node);
+        cell.commit(1, SMALL).await;
+        // Where the segment's framed file goes once durable.
+        let first = PathBuf::from("segments")
+            .join(base32_id::Padded(CELL.id).to_string())
+            .join(base32_id::Padded(0).to_string());
+        cell.disk_fails_at(first.to_str().unwrap());
+        cell.close_segment().await;
+        cell.commit(40, FILLING).await;
+        assert!(cell.cell.framing().len() > 4, "{:?}", cell.cell.framing());
+        let error = promptly(cell.cell.wait_framed()).await.expect_err("they are durable");
+        assert!(refused(&error), "{error:#}");
+        assert!(cell.cell.flush_pending());
+        cell.disk_recovers_at(first.to_str().unwrap());
+        cell.cell.flush().await.unwrap();
+        promptly(cell.cell.wait_framed()).await.unwrap();
+        cell.cell.close().await.unwrap();
+    });
+}
 
 /// The bucket runtime's `block_on`, which the daemon's paths are rid of step by step (doc-24).
 #[test]

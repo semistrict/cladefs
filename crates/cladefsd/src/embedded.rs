@@ -410,6 +410,7 @@ impl CellWriter for EmbeddedCell {
             if open_cell.kind() == Some(Kind::Disk) {
                 return Err(Errno::EBUSY);
             }
+            open_cell.check_gone_on()?;
             open_cell.set_capacity(capacity).await
         })
     }
@@ -481,7 +482,9 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let path = cells::managed_cell_dir(&pool, cell).await?;
-            embed_adopting(&daemon, &path, cell.tenant, false, true).await
+            let embedded = embed_adopting(&daemon, &path, cell.tenant, false, true).await?;
+            embedded.open_cell().goes_on_without_lost();
+            Ok(embedded)
         })
         .await
     }
@@ -492,6 +495,8 @@ impl Daemon {
     /// cell's writer, so that none slips in between and leaves the image's size behind its cell's.
     /// Read around the extent cache if `around_cache`, a device's this process mounts a filesystem
     /// on, as a FUSE disk file's; through it if not, an in-process DAX guest's (board 16958).
+    /// Commits lost at its last close it still lacks for others until its caller, the image open,
+    /// goes on without them ([`OpenCell::goes_on_without_lost`]).
     pub(crate) async fn open_embedded_image(
         self: &Arc<Self>,
         cell: CellId,
@@ -755,9 +760,7 @@ async fn embed_adopting(
             Errno::EIO
         })?,
     };
-    let embedded = embed_into(daemon, path, None, arena, embedded, hold, around_cache).await?;
-    embedded.open_cell().goes_on_without_lost();
-    Ok(embedded)
+    embed_into(daemon, path, None, arena, embedded, hold, around_cache).await
 }
 
 /// Opens the cell at `path` into `embedded`, read around the extent cache if `around_cache`

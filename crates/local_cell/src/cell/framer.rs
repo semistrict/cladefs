@@ -5,6 +5,8 @@
 //! Background framing and waits for closed segments.
 
 use super::*;
+use crate::state::Refused;
+use std::ops::ControlFlow;
 
 /// cladefs: what a cell's segments are framed with, behind what closed them
 /// ([`LocalCell::frame_behind`]): its directory, its state, which each framing ends itself in, and
@@ -24,14 +26,6 @@ struct Framer<D: Dir> {
     stop_retries: Arc<std::sync::atomic::AtomicBool>,
     durability: Arc<SharedLock<Mutex<Durability<Pending<D::File>>>>>,
     bucket_ratchet: Option<Arc<formats::Ratchet>>,
-}
-
-/// When a framing its disk refused, or the making durable of one, is tried again.
-enum Again {
-    /// By the same thread, after a while.
-    Now,
-    /// By the next thread a flush starts ([`LocalCell::kick_framing`]).
-    ByAFlush,
 }
 
 impl<D: Dir> Clone for Framer<D> {
@@ -60,17 +54,16 @@ impl<D: Dir> Framer<D> {
         self.stop_retries.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// When what failed with `error` is tried again, if it is, having failed with `EIO`
+    /// What failed with `error`, to be tried again, if it is, having failed with `EIO`
     /// `eio_attempts` times: not once the disk seems to fail for good, which fails the cell. But for
-    /// its last commits: failed, it could make no more local, and they were answered for, so that
-    /// it doesn't fail while some aren't, each flush's try at them trying it again too (board
-    /// 19668).
+    /// the cell's last commits: failed, it could make no more local, and they were answered for, so
+    /// that it is tried still, overdue, while some aren't (board 19668).
     fn again(
         &self,
         state: &State<D::File>,
         error: &Error,
         eio_attempts: &mut u32,
-    ) -> Option<Again> {
+    ) -> Option<Refused> {
         if self.retries_stopped()
             || state.standing.whole().is_err()
             || state.standing.is_closed()
@@ -78,20 +71,22 @@ impl<D: Dir> Framer<D> {
         {
             return None;
         }
-        if is_eio_io(error) {
-            if *eio_attempts >= MAX_FRAMING_EIO_RETRIES {
-                return self.durability.with(Mutex::lock).pending().then_some(Again::ByAFlush);
-            }
+        let overdue = is_eio_io(error) && *eio_attempts >= MAX_FRAMING_EIO_RETRIES;
+        if overdue && !self.durability.with(Mutex::lock).pending() {
+            return None;
+        }
+        if is_eio_io(error) && !overdue {
             *eio_attempts += 1;
         }
-        Some(Again::Now)
+        Some(Refused::with(error, overdue))
     }
 
     /// The framer's thread: frames the segments queued, one after another, and looks ahead at the
-    /// parts queued between, until none is.
-    fn frame_queued(&self) {
+    /// parts queued between, until none is; its turn over early if the host refused it one, or as it
+    /// waits for those framed to be made durable, by another thread's turns. It never goes with a
+    /// segment queued, so that what waits for a framing needs start none.
+    fn frame_queued(&self, eio_attempts: &mut u32) -> Turn {
         let mut state = self.lock();
-        let mut eio_attempts: u32 = 0;
         loop {
             // Always bound queued + in-flight unsynced framed segments (even on the first sync
             // before any retry) so open `Framed` FDs cannot exhaust descriptors needed by
@@ -102,10 +97,7 @@ impl<D: Dir> Framer<D> {
                 && state.standing.whole().is_ok()
                 && !state.standing.is_closed()
             {
-                drop(state);
-                framing_retry_backoff();
-                state = self.lock();
-                continue;
+                return Turn::Again;
             }
             let Some(job) = state.framing.queue.pop_front() else {
                 break;
@@ -130,33 +122,30 @@ impl<D: Dir> Framer<D> {
             });
             state = self.lock();
             if framed.is_ok() {
-                eio_attempts = 0;
+                *eio_attempts = 0;
                 state.framing.clear_frame_requeued();
             } else if let Err(ref error) = framed
-                && let Some(again) = self.again(&state, error, &mut eio_attempts)
+                && let Some(refused) = self.again(&state, error, eio_attempts)
             {
                 log::warn!("extent store: framing segment {number:?}: {error:#}: trying again");
-                state.framing.mark_frame_requeued(error);
+                state.framing.mark_frame_requeued(refused);
                 state.framing.queue.push_front(Job::Frame(unframed));
-                if matches!(again, Again::ByAFlush) {
-                    break;
-                }
-                drop(state);
-                framing_retry_backoff();
-                state = self.lock();
-                continue;
+                self.idle.notify(usize::MAX);
+                return Turn::Again;
             } else {
                 state.framing.clear_frame_requeued();
             }
             if self.wrote(&mut state, number, framed) {
                 // The host refused a thread to make it durable: on this one, as it would.
                 drop(state);
-                self.make_written_durable();
+                let mut eio_attempts = 0;
+                crate::pool::take_turns(|| self.make_written_durable(&mut eio_attempts));
                 state = self.lock();
             }
         }
         state.framing.running = false;
         self.idle.notify(usize::MAX);
+        Turn::Done
     }
 
     /// cladefs: looks ahead at part `part` of segment `number`, written whole, holding no lock, as
@@ -278,15 +267,28 @@ impl<D: Dir> Framer<D> {
         if std::mem::replace(&mut state.framing.syncing, true) {
             return false;
         }
-        let syncer = self.clone();
-        spawn_or_return((), move |()| syncer.make_written_durable()).is_some()
+        !self.spawn_syncer()
+    }
+
+    /// Has a thread frame the segments queued, `Framing::running` said: `false` if the host refuses
+    /// one.
+    fn spawn_framer(&self) -> bool {
+        let (framer, mut eio_attempts) = (self.clone(), 0);
+        spawn_turns(move || framer.frame_queued(&mut eio_attempts))
+    }
+
+    /// Has a thread make the segments framed durable, `Framing::syncing` said: `false` if the host
+    /// refuses one.
+    fn spawn_syncer(&self) -> bool {
+        let (syncer, mut eio_attempts) = (self.clone(), 0);
+        spawn_turns(move || syncer.make_written_durable(&mut eio_attempts))
     }
 
     /// The thread making the segments framed durable: those written since it last did, together,
-    /// until none is left, each of whose framings it ends.
-    fn make_written_durable(&self) {
+    /// until none is left, each of whose framings it ends; its turn over early if the host refused
+    /// it. It never goes with one left, as the framer.
+    fn make_written_durable(&self, eio_attempts: &mut u32) -> Turn {
         let mut state = self.lock();
-        let mut eio_attempts: u32 = 0;
         while !state.framing.written.is_empty() {
             let (written, since) = state.framing.take_written();
             let entries =
@@ -299,19 +301,14 @@ impl<D: Dir> Framer<D> {
                 whole.and_then(|()| self.make_durable(&written, &entries, &logged, since));
             state = self.lock();
             if durable.is_ok() {
-                eio_attempts = 0;
+                *eio_attempts = 0;
             } else if let Err(ref error) = durable
-                && let Some(again) = self.again(&state, error, &mut eio_attempts)
+                && let Some(refused) = self.again(&state, error, eio_attempts)
             {
                 log::warn!("extent store: making framed segments durable: {error:#}: trying again");
-                state.framing.put_back_written(written, since, error);
-                if matches!(again, Again::ByAFlush) {
-                    break;
-                }
-                drop(state);
-                framing_retry_backoff();
-                state = self.lock();
-                continue;
+                state.framing.put_back_written(written, since, refused);
+                self.idle.notify(usize::MAX);
+                return Turn::Again;
             }
             Self::made_durable(&mut state, written, &entries, &durable);
             let excess_raw = state.segments.excess_raw_handles();
@@ -348,6 +345,7 @@ impl<D: Dir> Framer<D> {
         }
         state.framing.syncing = false;
         self.idle.notify(usize::MAX);
+        Turn::Done
     }
 
     /// On the caller's thread, holding `state`, as before TASK-41, if the directory's I/O is its
@@ -412,7 +410,7 @@ impl<D: Dir> Framer<D> {
                         "extent store: framing segment {number:?} on caller thread: {error:#}: \
                          deferring retry"
                     );
-                    state.framing.mark_frame_requeued(&error);
+                    state.framing.mark_frame_requeued(Refused::with(&error, false));
                     state.framing.queue.push_front(Job::Frame(unframed));
                     // Drop speculative look-ahead jobs queued behind the deferred frame so
                     // idle waiters need no progress from the deferred `Job::Frame`
@@ -459,7 +457,7 @@ impl<D: Dir> Framer<D> {
                     "extent store: making framed segments durable on caller thread: {error:#}: \
                      deferring retry"
                 );
-                state.framing.put_back_written(written, since, &error);
+                state.framing.put_back_written(written, since, Refused::with(&error, false));
                 Some(error)
             }
             durable => {
@@ -589,11 +587,8 @@ impl<D: Dir> LocalCell<D> {
             return None;
         }
         let framer = self.framer();
-        if self.dir.concurrent() {
-            let thread = framer.clone();
-            if spawn_or_return((), move |()| thread.frame_queued()).is_none() {
-                return None;
-            }
+        if self.dir.concurrent() && framer.spawn_framer() {
+            return None;
         }
         framer.frame_here(state)
     }
@@ -606,11 +601,8 @@ impl<D: Dir> LocalCell<D> {
         if !state.framing.written.is_empty() && !std::mem::replace(&mut state.framing.syncing, true)
         {
             let framer = self.framer();
-            if self.dir.concurrent() {
-                let thread = framer.clone();
-                if spawn_or_return((), move |()| thread.make_written_durable()).is_none() {
-                    return deferred;
-                }
+            if self.dir.concurrent() && framer.spawn_syncer() {
+                return deferred;
             }
             let sync_err = framer.make_written_durable_here(state);
             state.framing.syncing = false;
@@ -622,18 +614,40 @@ impl<D: Dir> LocalCell<D> {
         deferred
     }
 
-    /// [`LocalCell::kick_framing`], for what waits for framings, `waited` for them already: work
-    /// deferred since is not kicked again, but its error returned, as of the caller-thread path's.
-    pub(super) fn kick_awaited_framing(
+    /// cladefs: waits, holding no lock, for the cell's framings, until `done` says of its state what
+    /// came of those its caller waits for. Fails, saying why, if none may come of them for now: put
+    /// off by the caller-thread path, no thread to try them again (board 15015); or refused by the
+    /// host for so long that they are tried still for the cell's last commits alone, which the
+    /// caller may hold up itself, as the flush that waits to checkpoint does (board 19668).
+    pub(super) async fn wait_for_framings<T>(
         &self,
-        state: &mut State<D::File>,
-        waited: bool,
-    ) -> Option<Error> {
-        match state.framing.retry_error() {
-            Some(error) if waited && !state.framing.running && !state.framing.syncing => {
-                Some(error)
+        done: impl Fn(&State<D::File>) -> Option<T>,
+    ) -> Result<T, Error> {
+        loop {
+            // Kicked under the lock that looks, so that a deferred caller-thread job never stalls
+            // it; and listened for under it, so that no change after the look is missed.
+            let changed = crate::upload::blocking(|| {
+                let mut state = self.lock();
+                let deferred = self.kick_framing(&mut state);
+                if let Some(done) = done(&state) {
+                    return Ok(ControlFlow::Break(done));
+                }
+                if !state.framing.running && !state.framing.syncing {
+                    return Err(deferred.unwrap_or_else(|| anyhow!("deferred framing")));
+                }
+                // With no commit to make local, or its retries stopped, the next try is the last.
+                if let Some(overdue) = state.framing.overdue()
+                    && self.flush_pending()
+                    && !self.stop_retries.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(overdue);
+                }
+                Ok(ControlFlow::Continue(self.idle.listen()))
+            });
+            match changed? {
+                ControlFlow::Break(done) => return Ok(done),
+                ControlFlow::Continue(changed) => changed.await,
             }
-            _ => self.kick_framing(state),
         }
     }
 
@@ -684,37 +698,17 @@ impl<D: Dir> LocalCell<D> {
     pub(super) async fn wait_framed_through(&self, number: u64) -> Result<(), Error> {
         let framing =
             |segment: &SegmentId| segment.cell == self.cell.id && segment.number <= number;
-        let mut waited = false;
-        loop {
-            enum Step<W> {
-                Done(Option<String>),
-                Err(Error),
-                Wait(W),
-            }
-            let step = crate::upload::blocking(|| {
-                let mut state = self.lock();
-                let deferred_err = self.kick_awaited_framing(&mut state, waited);
-                if !state.segments.framings().iter().any(framing) {
-                    let segment = SegmentId { cell: self.cell.id, number };
-                    return Step::Done(state.segments.framing_failure(segment).map(str::to_owned));
-                }
-                if !state.framing.running && !state.framing.syncing {
-                    let err = deferred_err.unwrap_or_else(|| {
-                        anyhow!("deferred framing for segment {}", Short(number))
-                    });
-                    return Step::Err(err);
-                }
-                Step::Wait(self.idle.listen())
-            });
-            match step {
-                Step::Done(Some(error)) => bail!("framing segment {}: {error}", Short(number)),
-                Step::Done(None) => return Ok(()),
-                Step::Err(err) => {
-                    return Err(err.context(format!("framing segment {}", Short(number))));
-                }
-                Step::Wait(ready) => ready.await,
-            }
-            waited = true;
+        let failure = self
+            .wait_for_framings(|state| {
+                let segment = SegmentId { cell: self.cell.id, number };
+                let ended = !state.segments.framings().iter().any(framing);
+                ended.then(|| state.segments.framing_failure(segment).map(str::to_owned))
+            })
+            .await
+            .with_context(|| format!("framing segment {}", Short(number)))?;
+        match failure {
+            Some(error) => bail!("framing segment {}: {error}", Short(number)),
+            None => Ok(()),
         }
     }
 
@@ -724,63 +718,21 @@ impl<D: Dir> LocalCell<D> {
     /// flush, if their commits are durable. The uploader waits for no more than their framed files
     /// written (`LocalCell::closed`, TASK-384).
     pub async fn wait_framed(&self) -> Result<(), Error> {
-        // Snapshot target segments BEFORE kicking under the same state lock so a permanent
-        // caller-thread framing failure during the kick is still observed in `framing_failure`
-        // and `standing.whole()` (review 255 #1390, review 256 #1402).
-        let framing = {
-            let mut state = self.state()?;
-            let framing = state.segments.framings().clone();
-            let deferred_err = crate::upload::blocking(|| self.kick_framing(&mut state));
-            if let Some(error) =
-                framing.iter().find_map(|&number| state.segments.framing_failure(number))
-            {
-                bail!("framing a segment: {error}");
-            }
-            state.standing.whole()?;
+        // Taken before the framings are kicked, so that a permanent caller-thread failure during the
+        // kick is still found among them (review 255 #1390, review 256 #1402).
+        let framing = self.state()?.segments.framings().clone();
+        self.wait_for_framings(|state| {
             let still_framing = framing.iter().any(|&number| state.segments.is_framing(number));
-            if still_framing && !state.framing.running && !state.framing.syncing {
-                let err = deferred_err.unwrap_or_else(|| anyhow!("deferred framing"));
-                return Err(err.context("framing a segment"));
-            }
-            framing
-        };
-        // Wait for all snapshotted segments and the syncer thread to finish, kicking under the
-        // same lock on each iteration so a deferred caller-thread job never stalls forever.
-        let mut waited = false;
-        loop {
-            enum Step<W> {
-                Done(Result<(), Error>),
-                Err(Error),
-                Wait(W),
-            }
-            let step = crate::upload::blocking(|| {
-                let mut state = self.lock();
-                let deferred_err = self.kick_awaited_framing(&mut state, waited);
-                let still_framing = framing.iter().any(|&number| state.segments.is_framing(number));
-                if !still_framing && !state.framing.syncing {
-                    let failed = framing
-                        .iter()
-                        .find_map(|&number| state.segments.framing_failure(number))
-                        .map(|error| anyhow!("framing a segment: {error}"));
-                    let res = match failed {
-                        Some(err) => Err(err),
-                        None => state.standing.whole(),
-                    };
-                    return Step::Done(res);
+            // And the syncer done, its writebacks too.
+            (!still_framing && !state.framing.syncing).then(|| {
+                match framing.iter().find_map(|&number| state.segments.framing_failure(number)) {
+                    Some(error) => Err(anyhow!("framing a segment: {error}")),
+                    None => state.standing.whole(),
                 }
-                if !state.framing.running && !state.framing.syncing {
-                    let err = deferred_err.unwrap_or_else(|| anyhow!("deferred framing"));
-                    return Step::Err(err);
-                }
-                Step::Wait(self.idle.listen())
-            });
-            match step {
-                Step::Done(res) => return res,
-                Step::Err(err) => return Err(err.context("framing a segment")),
-                Step::Wait(ready) => ready.await,
-            }
-            waited = true;
-        }
+            })
+        })
+        .await
+        .context("framing a segment")?
     }
 
     /// cladefs: waits, holding no lock, until the cell does nothing to its directory off its
@@ -791,36 +743,13 @@ impl<D: Dir> LocalCell<D> {
     /// [`LocalCell::close`], until its callers, or its uploader, do something more (TASK-463).
     /// Fails if the cell failed.
     pub async fn wait_idle(&self) -> Result<(), Error> {
-        let idle = |state: &State<D::File>| {
-            state.segments.framings().is_empty()
+        self.wait_for_framings(|state| {
+            let idle = state.segments.framings().is_empty()
                 && !state.framing.syncing
-                && !state.framing.looks_ahead()
-        };
-        let mut waited = false;
-        loop {
-            enum Step<W> {
-                Done(Result<(), Error>),
-                Err(Error),
-                Wait(W),
-            }
-            let step = crate::upload::blocking(|| {
-                let mut state = self.lock();
-                let deferred_err = self.kick_awaited_framing(&mut state, waited);
-                if idle(&state) {
-                    return Step::Done(state.standing.whole());
-                }
-                if !state.framing.running && !state.framing.syncing && !state.framing.looking {
-                    let err = deferred_err.unwrap_or_else(|| anyhow!("deferred framing"));
-                    return Step::Err(err);
-                }
-                Step::Wait(self.idle.listen())
-            });
-            match step {
-                Step::Done(res) => return res,
-                Step::Err(err) => return Err(err.context("waiting for cell idle")),
-                Step::Wait(ready) => ready.await,
-            }
-            waited = true;
-        }
+                && !state.framing.looks_ahead();
+            idle.then(|| state.standing.whole())
+        })
+        .await
+        .context("waiting for cell idle")?
     }
 }

@@ -583,6 +583,19 @@ impl OpenCell {
         }
     }
 
+    /// cladefs: fails (`EIO`) if the cell closed without commits before, and its VM doesn't have it
+    /// yet ([`OpenCell::goes_on_without_lost`]): what works on the cell for another, through this
+    /// opening, would take what is left of it for the cell.
+    pub fn check_gone_on(&self) -> Result<()> {
+        match self.local.lost_before() {
+            None => Ok(()),
+            Some(lost) => {
+                log::error!("cladefs: no VM goes on from what is left of it yet: {lost}");
+                Err(Errno::EIO)
+            }
+        }
+    }
+
     /// cladefs: returns why its close, which may outlive the cell's last holder, can't end for now,
     /// once it can't ([`last_commits`]): for a call that awaits the close and is to be answered
     /// meanwhile. Never, if it isn't stuck.

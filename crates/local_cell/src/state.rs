@@ -165,10 +165,10 @@ pub(crate) struct Framing<F> {
     pub since: Option<Instant>,
     pub syncing: bool,
     /// Last transient OS error that requeued a frame job (`frame_as`) for retry (review 256 #1399).
-    pub frame_requeued: Option<(Option<i32>, std::io::ErrorKind, String)>,
+    pub frame_requeued: Option<Refused>,
     /// Last transient OS error that requeued `written` for retry; used to bound pending durable
     /// segments and apply commit backpressure preserving the OS errno (review 255 #1392).
-    pub sync_requeued: Option<(Option<i32>, std::io::ErrorKind, String)>,
+    pub sync_requeued: Option<Refused>,
 }
 
 /// cladefs: what a cell's framer does ([`Framing`]), in order: a look ahead at a part of a segment,
@@ -196,19 +196,34 @@ impl<F> Default for Framing<F> {
     }
 }
 
-fn capture_io_error(error: &Error) -> (Option<i32>, std::io::ErrorKind, String) {
-    let io = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>());
-    let raw = io.and_then(std::io::Error::raw_os_error);
-    let kind = io.map_or(std::io::ErrorKind::Other, std::io::Error::kind);
-    (raw, kind, format!("{error:#}"))
+/// cladefs: work of a framing's that the host refused with a transient OS error, queued again.
+pub(crate) struct Refused {
+    raw: Option<i32>,
+    kind: std::io::ErrorKind,
+    message: String,
+    /// Whether it was refused as often as work is before its cell fails, and is tried still for the
+    /// cell's sake alone, whose commits aren't all local (`Framer::again`, board 19668): so that
+    /// nothing says when it ends, and what waits for it is told why instead.
+    pub overdue: bool,
 }
 
-fn rebuild_io_error((raw, kind, msg): &(Option<i32>, std::io::ErrorKind, String)) -> Error {
-    let io = match raw {
-        Some(code) => std::io::Error::from_raw_os_error(*code),
-        None => std::io::Error::new(*kind, msg.clone()),
-    };
-    Error::new(io).context(msg.clone())
+impl Refused {
+    /// With `error`.
+    pub fn with(error: &Error, overdue: bool) -> Self {
+        let io = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>());
+        let raw = io.and_then(std::io::Error::raw_os_error);
+        let kind = io.map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+        Self { raw, kind, message: format!("{error:#}"), overdue }
+    }
+
+    /// The error, its raw errno / `ErrorKind` preserved.
+    fn error(&self) -> Error {
+        let io = match self.raw {
+            Some(code) => std::io::Error::from_raw_os_error(code),
+            None => std::io::Error::new(self.kind, self.message.clone()),
+        };
+        Error::new(io).context(self.message.clone())
+    }
 }
 
 impl<F> Framing<F> {
@@ -239,8 +254,8 @@ impl<F> Framing<F> {
     }
 
     /// Records a transient OS error that requeued a `frame_as` job (review 256 #1399).
-    pub fn mark_frame_requeued(&mut self, error: &Error) {
-        self.frame_requeued = Some(capture_io_error(error));
+    pub fn mark_frame_requeued(&mut self, refused: Refused) {
+        self.frame_requeued = Some(refused);
     }
 
     /// Clears `frame_requeued` once framing progresses or fails permanently.
@@ -254,13 +269,13 @@ impl<F> Framing<F> {
         &mut self,
         mut written: Vec<(SegmentId, Arc<Framed<F>>)>,
         since: Instant,
-        error: &Error,
+        refused: Refused,
     ) {
         self.in_flight_sync = self.in_flight_sync.saturating_sub(written.len());
         written.append(&mut self.written);
         self.written = written;
         self.since = Some(since);
-        self.sync_requeued = Some(capture_io_error(error));
+        self.sync_requeued = Some(refused);
     }
 
     /// Records that `count` in-flight sync segments finished (`Ok` or permanent `Err`).
@@ -276,13 +291,19 @@ impl<F> Framing<F> {
 
     /// Reconstructs the transient OS error that backed up durable segment syncing.
     pub fn sync_error(&self) -> Option<Error> {
-        self.sync_requeued.as_ref().map(rebuild_io_error)
+        self.sync_requeued.as_ref().map(Refused::error)
+    }
+
+    /// cladefs: why framing or durable syncing is overdue, if either is ([`Refused::overdue`]).
+    pub fn overdue(&self) -> Option<Error> {
+        let mut refused = self.sync_requeued.iter().chain(&self.frame_requeued);
+        refused.find(|refused| refused.overdue).map(Refused::error)
     }
 
     /// Reconstructs the transient OS error that backed up framing or durable syncing, preserving
     /// its raw errno / `ErrorKind` for callers (review 255 #1392, review 256 #1399).
     pub fn retry_error(&self) -> Option<Error> {
-        self.sync_requeued.as_ref().or(self.frame_requeued.as_ref()).map(rebuild_io_error)
+        self.sync_requeued.as_ref().or(self.frame_requeued.as_ref()).map(Refused::error)
     }
 }
 

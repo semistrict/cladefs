@@ -188,7 +188,6 @@ async fn serve_memory_handle_with_limits(
         log::warn!("cladefsd: listening for a VM's memory at {}: {err}", socket.display());
         err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
     })?;
-    embedded.open_cell().goes_on_without_lost();
     // It serves until the VM process goes, and says how that went.
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listening = crate::memory_backend::Listening { listener, socket };
@@ -1271,5 +1270,60 @@ impl Control {
         _request: Request<VerifyDiskDaxRequest>,
     ) -> Result<Response<VerifyDiskDaxResponse>, Status> {
         Err(status(Errno::ENOTSUP))
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos"), not(madsim)))]
+mod tests {
+    use super::*;
+    use cladefs_core::{ExtentId, VolatileSlice};
+    use std::time::Duration;
+
+    /// Board 19668: what is left of a memory cell that closed without commits it answered for is the
+    /// cell only once a VM has it. Served to one that never connects, it lacks them still, for a
+    /// hand-over to refuse; and nothing resizes it for another meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_memory_cell_that_lost_commits_waits_for_its_vm_to_go_on() {
+        crate::tests::host();
+        let daemon = Daemon::process();
+        let dir = tempfile::tempdir().unwrap();
+        let root = host_fs::may_block(|| host_fs::canonicalize(dir.path())).unwrap();
+        let path = root.join("memory");
+        let new = cladefs_core::CellId { tenant: 0, id: 0 };
+        let making = (None, Kind::Memory, None, true);
+        let cell = cells::create(daemon, path.clone(), 16 << 20, new, making).await.unwrap();
+
+        // Its last flush panics, and its close finds the commits gone.
+        let arena = crate::server::default_tenant().unwrap().memory_arena().clone();
+        let embedded = crate::embedded::embed_at(daemon, &path, arena).await.unwrap();
+        fail::cfg("cell::flushing", "panic").unwrap();
+        let extent = ExtentId { cell: cell.id, sequence: 1 };
+        let open_cell = embedded.open_cell();
+        open_cell.write(extent, 0, &[VolatileSlice::from(&[7; 4096][..])]).await.unwrap();
+        open_cell.commit_ordered(None).await.unwrap();
+        drop(embedded);
+        let lost = || host_fs::may_block(|| daemon.host.local().lost_commits(&path));
+        let closed = tokio::time::timeout(Duration::from_secs(60), async {
+            while lost().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        closed.await.expect("the close lost no commit");
+        fail::remove("cell::flushing");
+
+        let served = MemoryServed {
+            socket: root.join("socket"),
+            owner: (None, None),
+            connect_deadline: None,
+            persist_deadline: None,
+            diff_files: Vec::new(),
+            source: None,
+        };
+        let mut serving = serve_memory_handle(daemon, 0, &path, served).await.unwrap();
+        assert_eq!(cells::resize(daemon, path.clone(), 32 << 20).await, Err(Errno::EIO));
+        tokio::task::spawn_blocking(move || serving.abort_and_join()).await.unwrap();
+        assert!(lost().is_some(), "no VM went on without them");
+        let copied = cells::check_whole(daemon, &path).await;
+        assert_eq!(copied.map_err(|err| err.errno), Err(Errno::EIO));
     }
 }

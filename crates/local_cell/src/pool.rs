@@ -14,8 +14,8 @@
 //! (`hundreds_of_writers_flush_on_threads_they_share`, board 744).
 //!
 //! What the pool runs never waits for a job queued behind it, so that a pool all of whose threads
-//! are busy only delays work, never deadlocks: a cell's jobs ([`spawn_or_return`]) wait for no
-//! other job, only for the cell's lock, which none holds across a wait; and what a job does on
+//! are busy only delays work, never deadlocks: a cell's jobs ([`spawn_turns`]) wait for no
+//! other job within a turn, only for the cell's lock, which none holds across a wait; and what a job does on
 //! threads beside its own ([`help`]) it does on its own thread too, on as many others as are free
 //! then, never waiting for one to be.
 //!
@@ -50,34 +50,69 @@ pub fn threads() -> usize {
 /// queued their jobs (TASK-369).
 pub const NAME: &str = "store pool";
 
-/// Runs `run` of `work` on one of the pool's threads, once one is free; or gives `work` back, if
-/// the pool has none and the host refuses it one, as a thread of its own was refused before: for
+/// What a job run in turns ([`spawn_turns`]) says at the end of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// To be run again, after [`BETWEEN_TURNS`]: what it waits for is another job's, or the host's.
+    Again,
+    Done,
+}
+
+/// How long a job waits between its turns (board 15015).
+#[cfg(not(feature = "shuttle"))]
+const BETWEEN_TURNS: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Runs `turn` on one of the pool's threads, once one is free, until it is done; or returns `false`,
+/// if the pool has none and the host refuses it one, as a thread of its own was refused before: for
 /// work that must be done, which the caller then does itself (TASK-79.80).
-pub(crate) fn spawn_or_return<T: Send + 'static>(
-    work: T,
-    run: impl FnOnce(T) + Send + 'static,
-) -> Option<T> {
-    // Under madsim, a task of the simulated host's, which the simulation runs at a later turn, as
-    // it chooses: so the cell's waits for this work find it pending, and await it, as they do for
-    // the pool's built normally, rather than finding it done, as when it ran on the caller's
-    // thread (doc-24).
+///
+/// Under madsim, `turn` runs in a task of the simulated host's, which the simulation runs at a later
+/// turn, as it chooses: so the cell's waits for this work find it pending, and await it, as they do
+/// for the pool's built normally, rather than finding it done, as when it ran on the caller's thread
+/// (doc-24). Between turns the simulation's time goes on, and its other tasks, which `turn` may wait
+/// for: a job waiting within a turn would stop them all.
+pub(crate) fn spawn_turns(turn: impl FnMut() -> Turn + Send + 'static) -> bool {
     #[cfg(madsim)]
     {
-        drop(tokio::spawn(async move { host_fs::blocking_async(|| run(work)).await }));
-        None
+        let mut turn = turn;
+        drop(tokio::spawn(async move {
+            while host_fs::blocking_async(&mut turn).await == Turn::Again {
+                tokio::time::sleep(BETWEEN_TURNS).await;
+            }
+        }));
+        true
     }
     #[cfg(not(madsim))]
     {
-        let pool = pool();
-        let mut state = pool.state.lock().unwrap();
-        if !pool.place(&mut state, true) {
-            drop(state);
-            log::warn!("extent store: running on the caller's thread, the host refusing one");
-            return Some(work);
-        }
-        state.queue.push_back(Box::new(move || run(work)));
-        None
+        spawn_or_return(turn, take_turns).is_none()
     }
+}
+
+/// Runs `turn` on the calling thread until it is done: for one refused a thread, as none is under
+/// madsim. Under Shuttle, yields to the deterministic scheduler between turns instead of sleeping
+/// real wall-clock time (board 14753).
+pub(crate) fn take_turns(mut turn: impl FnMut() -> Turn) {
+    while turn() == Turn::Again {
+        #[cfg(feature = "shuttle")]
+        thread::yield_now();
+        #[cfg(not(feature = "shuttle"))]
+        std::thread::sleep(BETWEEN_TURNS);
+    }
+}
+
+/// Runs `run` of `work` on one of the pool's threads, once one is free; or gives `work` back, if
+/// the pool has none and the host refuses it one.
+#[cfg(not(madsim))]
+fn spawn_or_return<T: Send + 'static>(work: T, run: impl FnOnce(T) + Send + 'static) -> Option<T> {
+    let pool = pool();
+    let mut state = pool.state.lock().unwrap();
+    if !pool.place(&mut state, true) {
+        drop(state);
+        log::warn!("extent store: running on the caller's thread, the host refusing one");
+        return Some(work);
+    }
+    state.queue.push_back(Box::new(move || run(work)));
+    None
 }
 
 /// Runs `mine` on the calling thread, and `work` beside it on as many as `most` of the pool's

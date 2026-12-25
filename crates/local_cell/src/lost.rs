@@ -17,15 +17,17 @@
 use crate::by_dir::ByDir;
 use bucket_cell::layout::CellId;
 
-/// The commits a cell answered for and closed without.
+/// The commits a cell closed without, whose user was answered for its commits. The last of them may
+/// have been answered with an error, its flush the one that failed: counted too, as its user knows
+/// no more than that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "cell {cell} closed without its last commits: it had answered for them up to {committed}, and \
-     its directory holds them up to {local}"
+    "cell {cell} closed without its last commits: it had made them up to {committed}, and its \
+     directory holds them up to {local}"
 )]
 pub struct LostCommits {
     pub cell: CellId,
-    /// The last commit it answered for.
+    /// The last commit it made.
     pub committed: u64,
     /// The last its directory holds.
     pub local: u64,
