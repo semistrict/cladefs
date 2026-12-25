@@ -33,6 +33,11 @@ pub(super) trait GuestMemory: Send + Sync {
     /// Writes `buf` at `addr`, all of it, faulting in what its userfaultfd has yet to install.
     fn write(&self, addr: u64, buf: &[u8]) -> io::Result<()>;
 
+    /// Zeroes `ranges`, pages it holds, faulting none in, so that the thread that serves its
+    /// userfaultfd may call it: false if one was missing or write-protected after all, some of the
+    /// others zeroed.
+    fn zero_held(&self, ranges: &[Range<u64>]) -> io::Result<bool>;
+
     /// Its private pages' map, opened for scans: what [`PrivatePages::runs`] reads.
     fn private_pages(&self) -> io::Result<Box<dyn PrivatePages>>;
 }
@@ -168,6 +173,25 @@ impl GuestMemory for ProcessMemory {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Through `/proc/<pid>/mem`, which fails `EIO` rather than wait on a userfaultfd.
+    fn zero_held(&self, ranges: &[Range<u64>]) -> io::Result<bool> {
+        static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+        let Some(mem) = self.mem.as_ref() else {
+            return Ok(false);
+        };
+        for range in ranges {
+            for at in range.clone().step_by(ZEROS.len()) {
+                let len = (range.end - at).min(ZEROS.len() as u64) as usize;
+                match mem.write_all_at(&ZEROS[..len], at) {
+                    Ok(()) => {}
+                    Err(err) if err.raw_os_error() == Some(libc::EIO) => return Ok(false),
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Its pagemap, opened, checked to be its own.

@@ -106,12 +106,6 @@ impl HostMemory for ModelMemory {
         });
     }
 
-    fn write_unprotect(&self, addr: usize, len: usize) {
-        self.pages(addr, len, |page| {
-            page.write_protected = false;
-        });
-    }
-
     fn wake(&self, _addr: usize, _len: usize) {}
 
     fn private_memory(&self, len: usize) -> std::io::Result<OwnedFd> {

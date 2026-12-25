@@ -225,7 +225,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Explicit record-mutation operators tracked with MOpt-style adaptive win-rate weighting
-/// (adapted from Falsum's `MutOp` scheduler).
+/// (adapted from Falsim's `MutOp` scheduler).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RecordMutOp {
     /// Append or insert a canonical record from the dictionary after the locked prefix.
@@ -361,7 +361,7 @@ fn mutate_byte_in_place(byte: &mut u8, rng: &mut Rng) {
 }
 
 /// Applies one guided [`RecordMutOp`] to `buf`, preserving `header_bytes + lock_prefix * record_bytes`
-/// intact when `lock_prefix > 0` (Antithesis/Falsum prefix-preserving tail branching).
+/// intact when `lock_prefix > 0` (Antithesis/Falsim prefix-preserving tail branching).
 #[allow(clippy::too_many_arguments)]
 pub fn mutate_records_guided(
     buf: &mut Vec<u8>,

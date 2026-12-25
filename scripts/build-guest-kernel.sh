@@ -19,7 +19,7 @@
 # configuration. CLADEFS_GUEST_KERNEL_PROFILE (below) builds one for profiling,
 # CLADEFS_GUEST_KERNEL_LOCK_STAT one counting locks' contention, CLADEFS_GUEST_KERNEL_DEBUG one
 # checking its locking and races, CLADEFS_GUEST_KERNEL_KASAN one checking its memory accesses and
-# undefined behaviour.
+# undefined behaviour, CLADEFS_GUEST_KERNEL_XFS_DEBUG one whose XFS checks itself.
 # CLADEFS_GUEST_KERNEL_JOBS is make's jobs (default: the CPUs), fewer on a host others share.
 set -euo pipefail
 
@@ -100,6 +100,7 @@ commit 0023-xfs-dax-keep-page-faults-out-of-a-cow-write.patch
 commit 0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch
 commit 0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch
 commit 0026-xfs-dont-read-ahead-past-the-end-of-the-target-in-log-recovery.patch
+commit 0027-xfs-assert-a-new-size-of-the-data-fork-alone.patch
 rm -f "$index"
 kgit reset -q --hard "$series"
 rm -f "$out"/patches/*.patch
@@ -137,6 +138,14 @@ if [[ ${CLADEFS_GUEST_KERNEL_KASAN:-} == 1 ]]; then
         --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable DEBUG_VM --disable KCSAN \
         --disable PVH
 fi
+# cladefs: with CLADEFS_GUEST_KERNEL_XFS_DEBUG=1, a kernel for xfstests: XFS's own checks, each fatal,
+# and its error injection (XFS_DEBUG), and its checking and repairing a mounted filesystem, which
+# xfstests then does after every test (XFS_ONLINE_SCRUB, XFS_ONLINE_REPAIR; board 19711). Without the
+# debug kernel's checks, whose cost would leave the nightly fewer tests.
+if [[ ${CLADEFS_GUEST_KERNEL_XFS_DEBUG:-} == 1 ]]; then
+    "$src/scripts/config" --file "$src/.config" --enable XFS_DEBUG --enable XFS_ASSERT_FATAL \
+        --enable XFS_ONLINE_SCRUB --enable XFS_ONLINE_REPAIR
+fi
 # cladefs: with CLADEFS_GUEST_KERNEL_LOCK_STAT=1, a kernel that counts each lock's contention in
 # /proc/lock_stat.
 if [[ ${CLADEFS_GUEST_KERNEL_LOCK_STAT:-} == 1 ]]; then
@@ -162,6 +171,12 @@ if [[ ${CLADEFS_GUEST_KERNEL_KASAN:-} == 1 ]]; then
     for option in KASAN KFENCE UBSAN UBSAN_BOUNDS UBSAN_SHIFT PROVE_LOCKING DEBUG_VM; do
         grep -q "^CONFIG_$option=y" "$src/.config" ||
             { echo "the KASAN kernel has no CONFIG_$option" >&2; exit 1; }
+    done
+fi
+if [[ ${CLADEFS_GUEST_KERNEL_XFS_DEBUG:-} == 1 ]]; then
+    for option in XFS_DEBUG XFS_ASSERT_FATAL XFS_ONLINE_SCRUB XFS_ONLINE_REPAIR; do
+        grep -q "^CONFIG_$option=y" "$src/.config" ||
+            { echo "the xfs-debug kernel has no CONFIG_$option" >&2; exit 1; }
     done
 fi
 if [[ ${CLADEFS_GUEST_KERNEL_COVERAGE:-} == 1 ]]; then

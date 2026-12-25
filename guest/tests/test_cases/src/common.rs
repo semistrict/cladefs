@@ -68,10 +68,10 @@ pub fn fault_injection_should_run() -> ShouldRun {
 pub fn guest_kernel_slowness() -> anyhow::Result<f64> {
     match std::env::var("CLADEFS_GUEST_KERNEL_BUILD").unwrap_or_default().as_str() {
         "" | "release" => Ok(1.0),
-        "debug" | "rust-checks" | "coverage" => Ok(1.5),
+        "debug" | "rust-checks" | "coverage" | "xfs-debug" => Ok(1.5),
         "kasan" => Ok(4.0),
         kind => anyhow::bail!(
-            "CLADEFS_GUEST_KERNEL_BUILD is release, debug, kasan, coverage or rust-checks, not {kind:?}"
+            "CLADEFS_GUEST_KERNEL_BUILD is release, debug, kasan, xfs-debug, coverage or rust-checks, not {kind:?}"
         ),
     }
 }

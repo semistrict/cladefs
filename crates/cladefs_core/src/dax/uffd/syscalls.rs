@@ -31,9 +31,6 @@ pub trait HostMemory: Send + Sync + 'static {
     /// Write-protects the `len` bytes at `addr` with userfaultfd.
     fn write_protect(&self, addr: usize, len: usize);
 
-    /// Lifts userfaultfd write protection on the `len` bytes at `addr`.
-    fn write_unprotect(&self, addr: usize, len: usize);
-
     /// Wakes the threads faulting on the `len` bytes at `addr`.
     fn wake(&self, addr: usize, len: usize);
 
@@ -96,13 +93,6 @@ impl HostMemory for Syscalls {
         let mut write_protect = UffdioWriteprotect { range, mode: UFFDIO_WRITEPROTECT_MODE_WP };
         ioctl(&self.uffd, UFFDIO_WRITEPROTECT, &mut write_protect)
             .unwrap_or_else(|err| panic!("write-protect {addr:#x} with userfaultfd: {err}"));
-    }
-
-    fn write_unprotect(&self, addr: usize, len: usize) {
-        let range = UffdioRange { start: addr as u64, len: len as u64 };
-        let mut write_protect = UffdioWriteprotect { range, mode: 0 };
-        ioctl(&self.uffd, UFFDIO_WRITEPROTECT, &mut write_protect)
-            .unwrap_or_else(|err| panic!("write-unprotect {addr:#x} with userfaultfd: {err}"));
     }
 
     fn wake(&self, addr: usize, len: usize) {

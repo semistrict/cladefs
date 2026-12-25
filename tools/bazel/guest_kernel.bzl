@@ -35,6 +35,7 @@ def _guest_linux_kernel_impl(ctx):
     profile = "1" if ctx.attr.profile[BuildSettingInfo].value else "0"
     debug = "1" if ctx.attr.debug[BuildSettingInfo].value else "0"
     kasan = "1" if ctx.attr.kasan[BuildSettingInfo].value else "0"
+    xfs_debug = "1" if ctx.attr.xfs_debug[BuildSettingInfo].value else "0"
     lock_stat = "1" if ctx.attr.lock_stat[BuildSettingInfo].value else "0"
     coverage = "1" if ctx.attr.coverage[BuildSettingInfo].value else "0"
 
@@ -60,7 +61,8 @@ for patch in \\
     0023-xfs-dax-keep-page-faults-out-of-a-cow-write.patch \\
     0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch \\
     0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch \\
-    0026-xfs-dont-read-ahead-past-the-end-of-the-target-in-log-recovery.patch; do
+    0026-xfs-dont-read-ahead-past-the-end-of-the-target-in-log-recovery.patch \\
+    0027-xfs-assert-a-new-size-of-the-data-fork-alone.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 
@@ -92,6 +94,10 @@ if [[ "{kasan}" == "1" ]]; then
         --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable DEBUG_VM --disable KCSAN \\
         --disable PVH
 fi
+if [[ "{xfs_debug}" == "1" ]]; then
+    "$src/scripts/config" --file "$src/.config" --enable XFS_DEBUG --enable XFS_ASSERT_FATAL \\
+        --enable XFS_ONLINE_SCRUB --enable XFS_ONLINE_REPAIR
+fi
 if [[ "{lock_stat}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable LOCK_STAT
 fi
@@ -119,6 +125,11 @@ fi
 if [[ "{debug}" == "1" || "{kasan}" == "1" ]]; then
     grep -qx 'CONFIG_DEBUG_VM=y' "$src/.config" || {{ echo 'missing CONFIG_DEBUG_VM=y' >&2; exit 1; }}
 fi
+if [[ "{xfs_debug}" == "1" ]]; then
+    for opt in XFS_DEBUG XFS_ASSERT_FATAL XFS_ONLINE_SCRUB XFS_ONLINE_REPAIR; do
+        grep -qx "CONFIG_${{opt}}=y" "$src/.config" || {{ echo "missing CONFIG_${{opt}}=y" >&2; exit 1; }}
+    done
+fi
 grep -q '^CONFIG_PANIC_TIMEOUT=-1' "$src/.config"
 if [[ "{arch}" == "x86_64" ]]; then
     grep -q '^CONFIG_KVM_AMD=y' "$src/.config"
@@ -141,6 +152,7 @@ cp "$src/{image_path}" "$root/{out_image}"
         profile = profile,
         debug = debug,
         kasan = kasan,
+        xfs_debug = xfs_debug,
         lock_stat = lock_stat,
         coverage = coverage,
         status_file = ctx.info_file.path,
@@ -179,6 +191,7 @@ guest_linux_kernel = rule(
         "profile": attr.label(default = "//guest/linux:profile", providers = [BuildSettingInfo]),
         "debug": attr.label(default = "//guest/linux:debug", providers = [BuildSettingInfo]),
         "kasan": attr.label(default = "//guest/linux:kasan", providers = [BuildSettingInfo]),
+        "xfs_debug": attr.label(default = "//guest/linux:xfs_debug", providers = [BuildSettingInfo]),
         "lock_stat": attr.label(default = "//guest/linux:lock_stat", providers = [BuildSettingInfo]),
         "coverage": attr.label(default = "//guest/linux:coverage", providers = [BuildSettingInfo]),
     },

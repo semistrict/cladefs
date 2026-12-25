@@ -16,6 +16,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::hash::Hash;
 
+/// Whether a run says each step it takes and what came of it, for reading a red seed.
+pub fn steps_told() -> bool {
+    std::env::var_os("CLADEFS_SIM_STEPS").is_some()
+}
+
 /// Coarse outcome classification for one executed [`Op`].
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Outcome {
@@ -79,7 +84,8 @@ pub struct StepObservation {
 /// every active mode, op family, Peer WAL phase, and `BUGGIFY` site.
 #[derive(Clone, Debug, Default)]
 pub struct CoverageReport {
-    pub ops_executed: BTreeSet<u8>,
+    /// The tags of the ops that did what they say, not refused, failed or skipped alone.
+    pub ops_done: BTreeSet<u8>,
     pub fsync_modes: BTreeSet<SimFsync>,
     pub cell_kinds: BTreeSet<SimCellKind>,
     pub bucket_backends: BTreeSet<BucketBackend>,
@@ -107,7 +113,7 @@ impl CoverageReport {
     }
 
     pub fn merge(&mut self, other: &Self) {
-        self.ops_executed.extend(other.ops_executed.iter().copied());
+        self.ops_done.extend(other.ops_done.iter().copied());
         self.fsync_modes.extend(other.fsync_modes.iter().copied());
         self.cell_kinds.extend(other.cell_kinds.iter().copied());
         self.bucket_backends.extend(other.bucket_backends.iter().copied());
@@ -162,7 +168,7 @@ impl CoverageReport {
             skip = self.ops_skipped,
             refused = self.ops_refused,
             failed = self.ops_failed,
-            uops = self.ops_executed.len(),
+            uops = self.ops_done.len(),
             total_ops = super::ops::Op::VARIANT_COUNT,
             ms = self.milestones.len(),
         );
@@ -252,13 +258,17 @@ impl<'a> ProtocolObserver<'a> {
     }
 
     pub fn milestone(&mut self, name: &'static str) {
+        if steps_told() {
+            eprintln!("  {name}");
+        }
         self.report.milestones.insert(name);
         let c = self.report.milestone_counts.entry(name).or_default();
         *c = c.saturating_add(1);
         self.trace.observe(("milestone", name));
     }
 
-    pub fn note_cell_created(&mut self, kind: SimCellKind, fsync: SimFsync) {
+    /// A commit told of a cell of `kind`, whose commits wait for `fsync`.
+    pub fn note_committed(&mut self, kind: SimCellKind, fsync: SimFsync) {
         self.report.cell_kinds.insert(kind);
         self.report.fsync_modes.insert(fsync);
     }
@@ -273,14 +283,20 @@ impl<'a> ProtocolObserver<'a> {
         if step.outcome == Outcome::Skipped {
             self.report.ops_skipped = self.report.ops_skipped.saturating_add(1);
             stat.1 = stat.1.saturating_add(1);
-            // Signal-pure StateTrace (`libvoidstar`/Falsum discipline): never emit state tuples
+            // Signal-pure StateTrace (`libvoidstar`/Falsim discipline): never emit state tuples
             // or transitions for `Outcome::Skipped` no-ops, which otherwise flood `StateMap` with
             // rarity-1 noise and dilute genuinely rare protocol milestones.
             return;
         }
+        assert!(usize::from(op.tag()) < Op::VARIANT_COUNT, "{}'s tag", op.name());
         self.report.ops_effective = self.report.ops_effective.saturating_add(1);
         stat.0 = stat.0.saturating_add(1);
-        self.report.ops_executed.insert(op.tag());
+        if matches!(
+            step.outcome,
+            Outcome::Done | Outcome::Committed { .. } | Outcome::Forked { .. }
+        ) {
+            self.report.ops_done.insert(op.tag());
+        }
         match step.outcome {
             Outcome::Refused(_) | Outcome::WalHeldRefused => {
                 self.report.ops_refused = self.report.ops_refused.saturating_add(1);
@@ -296,7 +312,7 @@ impl<'a> ProtocolObserver<'a> {
         if let Some(after) = step.after {
             self.report.wal_phases.insert(after.wal_phase);
         }
-        // Compact, high-signal protocol observations (Antithesis/Falsum discipline):
+        // Compact, high-signal protocol observations (Antithesis/Falsim discipline):
         // Avoid Cartesian `(prev_op, curr_op)` pairs across 52 op tags (which explode to millions
         // of trivial tuples and bloat the corpus to >50% admission). Instead observe:
         // 1. `(op_tag, outcome)` — every distinct operation outcome reached;
@@ -336,6 +352,9 @@ impl<'a> ProtocolObserver<'a> {
     pub fn drain_production_guidance(&mut self) {
         let (counts, max_values, sometimes) = bucket_cell::buggify::drain_guidance();
         for (name, count) in counts {
+            if name == "peer_wal.waited_for_room" {
+                self.milestone("wal_waited_for_room");
+            }
             self.trace.observe_probe(("prod_probe", name), count);
         }
         for (name, val) in max_values {

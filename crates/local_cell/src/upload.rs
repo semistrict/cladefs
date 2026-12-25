@@ -67,7 +67,7 @@ use std::time::{Duration, SystemTime};
 /// happens.
 macro_rules! failing {
     // `upload::bucket_runtime` is unwrapped by `wait_on_host().expect("the bucket runtime")`:
-    // keep it under explicit `fail` control only so Falsum BUGGIFY never panics daemon startup.
+    // keep it under explicit `fail` control only so Falsim BUGGIFY never panics daemon startup.
     ("upload::bucket_runtime") => {
         fail::fail_point!("upload::bucket_runtime", |_| Err(Failure::msg(
             "failpoint upload::bucket_runtime"
@@ -2871,10 +2871,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         writer.cell(),
                         peer.addr
                     );
-                    Failure::from(bucket_cell::Error::WalHeld {
-                        cell: writer.cell(),
-                        wal: peer.incarnation,
-                    })
+                    Failure::from(err.refusing_take(writer.cell(), peer))
                 })?;
             let cell_id = writer.cell();
             let keys_clone = keys.clone();

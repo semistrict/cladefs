@@ -1,0 +1,22 @@
+<template>
+  <style>#root { position: absolute; inset: 0; }</style>
+  <link rel="stylesheet" href="assets/overlay.css" />
+  <div id="root" data-composition-id="s4" data-width="1920" data-height="1080">
+    <div id="s4-a">
+      <div class="rail-title">Taking a cell? <span class="accent">One KMS call.</span></div>
+      <div class="kms-box"><div class="kms-name">KMS</div><div class="kms-copy">Unwrap the cell KEK.<br>Then get to work.</div></div>
+    </div>
+    <div id="s4-b">
+      <div class="rail-title">No KMS? <span class="accent">No start.</span></div>
+      <div class="big-state">The host refuses to start.</div>
+      <div class="plaintext-state">There is no<br>plaintext mode.</div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#s4-a", { opacity: 0, x: 34 }, { opacity: 1, x: 0, duration: 0.4, ease: "power2.out" }, 0.1);
+    tl.to("#s4-a", { opacity: 0, x: -24, duration: 0.25, ease: "power2.in" }, 2.95);
+    tl.fromTo("#s4-b", { opacity: 0, x: 34 }, { opacity: 1, x: 0, duration: 0.4, ease: "power2.out" }, 3.25);
+    window.__timelines["s4"] = tl;
+  </script>
+</template>

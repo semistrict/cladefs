@@ -575,7 +575,7 @@ const _: () = {
 /// `F_DISK` (macOS HVF) validates persisted image size and computes uninitialized disk capacity
 /// authoritatively during the stream handshake before guest config space is read (board 15963).
 /// Version 37: [`LIVE_SINCE`] enumerates live own extent sequence numbers at or past `since` in
-/// bounded pages of at most [`MAX_LIVE_SINCE`] entries so `DaemonDevice` (`MemoryCell`) performs
+/// bounded pages of at most [`MAX_LIVE_SINCE`] entries so `DaemonDevice` performs
 /// exact orphan recovery matching `OpenCellDevice` (review 550 #3555).
 /// Version 39: [`OPEN_SQLITE`] alone opens an existing cell only if it is a SQLite cell
 /// (`codec::Opening::ExistingSqlite`, board 16904).

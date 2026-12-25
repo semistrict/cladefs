@@ -29,6 +29,10 @@ pub const MAX_TAPE_OPS: usize = 40;
 /// Maximum byte length of a fuzz tape (`HEADER_LEN + MAX_TAPE_OPS * RECORD_LEN`).
 pub const MAX_TAPE_BYTES: usize = HEADER_LEN + MAX_TAPE_OPS * RECORD_LEN;
 
+/// Of the header's storage byte, past the ratchet policy and the version the bucket started at.
+const LOW_RECOVERY_LIMIT_BIT: u8 = 0x08;
+const _: () = assert!(INITIAL_STORAGE_VERSIONS.len() < 4);
+
 /// Decodes `input` into a deterministic [`Schedule`].
 pub fn decode_schedule(input: &[u8]) -> Schedule {
     let mut cur = InputCursor::new(input);
@@ -93,6 +97,7 @@ pub fn decode_schedule(input: &[u8]) -> Schedule {
         nvme_latency,
         memory_mib: 96,
         background_collector,
+        low_recovery_limit: (storage_byte & LOW_RECOVERY_LIMIT_BIT) != 0,
     };
 
     let tail = if input.len() > HEADER_LEN { &input[HEADER_LEN..] } else { &[] };
@@ -258,6 +263,12 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
 /// Encodes a [`Schedule`] into the canonical fixed-width byte tape format so hand-crafted Rust
 /// seeds and regression scenarios feed directly into `fuzz_engine`.
 pub fn encode_schedule(schedule: &Schedule) -> Vec<u8> {
+    let ops = schedule.ops.len();
+    assert!(
+        ops <= MAX_TAPE_OPS,
+        "schedule {}: {ops} ops, decoded as {MAX_TAPE_OPS}",
+        schedule.madsim_seed
+    );
     let c = &schedule.config;
     let mut out = Vec::with_capacity(HEADER_LEN + schedule.ops.len() * RECORD_LEN);
     out.extend_from_slice(&(schedule.madsim_seed as u32).to_le_bytes());
@@ -330,7 +341,8 @@ pub fn encode_schedule(schedule: &Schedule) -> Vec<u8> {
         INITIAL_STORAGE_VERSIONS.iter().position(|&of| of == storage).expect("one of those drawn")
     });
     let started = started.unwrap_or(INITIAL_STORAGE_VERSIONS.len()) as u8;
-    out.push(classify_ratchet_policy(c.ratchet_policy) | (started << 1));
+    let low_limit = if c.low_recovery_limit { LOW_RECOVERY_LIMIT_BIT } else { 0 };
+    out.push(classify_ratchet_policy(c.ratchet_policy) | (started << 1) | low_limit);
     debug_assert_eq!(out.len(), HEADER_LEN);
 
     for op in &schedule.ops {

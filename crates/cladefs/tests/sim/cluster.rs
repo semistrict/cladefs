@@ -41,6 +41,19 @@ pub const ODDS: bucket_cell::faults::Odds = bucket_cell::faults::Odds {
 };
 /// Default host disk fault odds.
 pub const DISK_FAULTS: host_fs::faults::Odds = host_fs::faults::Odds { fail: 0.002, reads: 0.002 };
+/// The odds `Op::DiskFault { io_faults }` sets: a schedule is short, and at [`DISK_FAULTS`], which
+/// suit the long scenarios, one in seventeen met a failed call at all (board 19684).
+pub const SCHEDULE_DISK_FAULTS: host_fs::faults::Odds =
+    host_fs::faults::Odds { fail: 0.03, reads: 0.03 };
+/// The mid-syscall crash cuts `Op::DiskFault { crash_cut }` arms: often enough that a few commits
+/// under them meet one, few enough that a schedule goes on past them.
+pub const CRASH_CUTS: host_fs::faults::CrashCut = host_fs::faults::CrashCut {
+    nodes: Vec::new(),
+    crash_odds: 0.02,
+    yield_odds: 0.05,
+    max_crashes: 3,
+    cooldown: Duration::from_secs(3),
+};
 /// How long a host's control API may take to come up across disk-faulted boot retries + BUGGIFY.
 pub const STARTED_WITHIN: Duration = Duration::from_secs(60);
 /// Maximum time a fuzz schedule waits for a control API / guest connection.
@@ -194,10 +207,36 @@ impl Drop for Cut {
 pub struct ClusterState {
     daemons: Mutex<HashMap<u8, Arc<Daemon>>>,
     fenced: Mutex<BTreeSet<madsim::task::NodeId>>,
+    boots: Mutex<Boots>,
+}
+
+/// Which hosts' next boot the harness asked for, and which booted unasked: a host whose process
+/// died of itself (a disk crash cut, a failed boot), started again by its supervisor.
+#[derive(Default)]
+struct Boots {
+    asked: BTreeSet<u8>,
+    unasked: BTreeSet<u8>,
 }
 
 impl ClusterState {
+    /// The harness starts `host`: its next boot is asked for.
+    pub fn ask_boot(&self, host: u8) {
+        let mut boots = self.boots.lock().unwrap();
+        boots.asked.insert(host);
+        boots.unasked.remove(&host);
+    }
+
+    /// Whether `host` booted unasked since the last call or start of the harness's.
+    pub fn take_unasked_boot(&self, host: u8) -> bool {
+        self.boots.lock().unwrap().unasked.remove(&host)
+    }
+
     pub fn register(&self, host: u8, daemon: Arc<Daemon>) {
+        let mut boots = self.boots.lock().unwrap();
+        if !boots.asked.remove(&host) {
+            boots.unasked.insert(host);
+        }
+        drop(boots);
         self.daemons.lock().unwrap().insert(host, daemon);
     }
 
@@ -236,8 +275,11 @@ pub struct Cluster {
     pub manager: madsim::task::NodeId,
     pub collector: madsim::task::NodeId,
     pub gcs_node: Option<madsim::task::NodeId>,
+    pub gcs_server: Option<Arc<bucket_cell::gcs_server::GcsServer>>,
     pub extra_nodes: Vec<madsim::task::NodeId>,
     pub background: Vec<madsim::task::AbortHandle>,
+    /// The collector sweeping beside the schedule, if one does ([`Self::stop_collecting`]).
+    collecting: Option<madsim::task::AbortHandle>,
     pub down_hosts: BTreeSet<u8>,
     pub lost_ephemeral_incarnations: BTreeSet<u64>,
 }
@@ -249,7 +291,7 @@ impl Cluster {
         let initial_odds = config.initial_bucket_faults.odds();
         let mut background = Vec::new();
 
-        let (bucket, faults, objects, gcs_node) = match config.bucket {
+        let (bucket, faults, objects, gcs) = match config.bucket {
             BucketBackend::InMemory => {
                 let objs = Arc::new(object_store::memory::InMemory::new());
                 let (b, g, sched) =
@@ -284,9 +326,11 @@ impl Cluster {
                 background.push(sched);
                 server.gate("cells", gate.clone());
                 let b = Arc::new(server.reached("cells", ""));
-                (b, gate, None, Some(node.id()))
+                (b, gate, None, Some((node.id(), server)))
             }
         };
+
+        let (gcs_node, gcs_server) = gcs.unzip();
 
         let manager = madsim::runtime::Handle::current()
             .create_node()
@@ -335,14 +379,17 @@ impl Cluster {
             let root_init = root.clone();
             let bucket_init = bucket.clone();
             let state_init = state.clone();
+            state.ask_boot(host);
+            let seat = HostSeat::of(host, &config);
             let node = node_local::build_node(
                 |b| b.name(format!("host{host}")).ip(host_ip(host)),
                 move || {
                     let root = root_init.clone();
                     let bucket = bucket_init.clone();
                     let state = state_init.clone();
+                    let seat = seat.clone();
                     async move {
-                        boot_cluster_host(host, &root, bucket, config, state).await;
+                        boot_cluster_host(seat, &root, bucket, config, state).await;
                     }
                 },
             );
@@ -370,6 +417,7 @@ impl Cluster {
         )
         .id();
 
+        let mut collecting = None;
         if config.background_collector {
             let bg_bucket = bucket.clone();
             let col_handle = Self::node_handle(collector);
@@ -381,10 +429,12 @@ impl Cluster {
                     ));
                     madsim::time::sleep(pause).await;
                     let mut gc = bucket_cell::collector::Collector::new();
+                    // A pass a faulty bucket failed leaves its garbage to the next: what is never
+                    // collected, the quiet pass after the heal finds.
                     let _ = gc.collect(&*bg_bucket, holder).await;
                 }
             });
-            background.push(task.abort_handle());
+            collecting = Some(task.abort_handle());
         }
 
         Self {
@@ -399,8 +449,10 @@ impl Cluster {
             manager,
             collector,
             gcs_node,
+            gcs_server,
             extra_nodes: Vec::new(),
             background,
+            collecting,
             down_hosts: BTreeSet::new(),
             lost_ephemeral_incarnations: BTreeSet::new(),
         }
@@ -495,6 +547,7 @@ impl Cluster {
         if restart_now {
             self.state.unfence(node);
             self.down_hosts.remove(&host);
+            self.state.ask_boot(host);
             node_local::start(node);
         } else {
             self.down_hosts.insert(host);
@@ -506,8 +559,10 @@ impl Cluster {
         let node = self.host_node(host);
         self.state.unfence(node);
         self.down_hosts.remove(&host);
+        // Down still or started again meanwhile, it is killed again by its start.
         let _ = node_local::kill(node).await;
         self.state.forget(host);
+        self.state.ask_boot(host);
         node_local::start(node);
     }
 
@@ -538,36 +593,60 @@ impl Cluster {
         ratcheting.await.map_err(|join| format!("ratcheting to {storage}: {join}"))?
     }
 
-    /// Heals all bucket, network, and disk faults and restarts every stopped host.
-    pub async fn heal_all(&mut self) {
+    /// Heals the network: every cut mended, and no packet lost or slowed ([`Self::lossy`]).
+    pub fn heal_network(&self) {
+        madsim::net::NetSim::current().update_config(|c| *c = madsim::net::Config::default());
+        self.cuts.mend_all(&self.all_reachable_nodes());
+    }
+
+    /// Loses `loss` of the packets and slows each by `latency`, until [`Self::heal_network`].
+    pub fn lossy(&self, loss: f64, latency: std::ops::Range<Duration>) {
+        madsim::net::NetSim::current().update_config(|c| {
+            c.packet_loss_rate = loss;
+            c.send_latency = latency;
+        });
+    }
+
+    /// Whether packets are lost, or slowed past a healthy network's latency.
+    pub fn is_lossy(&self) -> bool {
+        let (mut lossy, healthy) = (false, madsim::net::Config::default());
+        madsim::net::NetSim::current().update_config(|c| {
+            lossy = c.packet_loss_rate > healthy.packet_loss_rate
+                || c.send_latency != healthy.send_latency;
+        });
+        lossy
+    }
+
+    /// Stops the collector that sweeps beside the schedule, wherever its pass is.
+    pub fn stop_collecting(&mut self) {
+        if let Some(collecting) = self.collecting.take() {
+            collecting.abort();
+        }
+    }
+
+    /// Arms mid-syscall crash cuts ([`host_fs::faults::CrashCut`]) on every host, or disarms them.
+    pub fn arm_crash_cuts(&self, armed: bool) {
+        host_fs::faults::set_crash_cut(match armed {
+            true => host_fs::faults::CrashCut { nodes: self.host_nodes.clone(), ..CRASH_CUTS },
+            false => host_fs::faults::CrashCut::NONE,
+        });
+    }
+
+    /// Ends every fault of the bucket, the disks and the network. Hosts that are down stay so.
+    pub fn heal_faults(&self) {
         self.faults.set(bucket_cell::faults::Odds::NONE);
         host_fs::faults::set(host_fs::faults::Odds::NONE);
-        host_fs::faults::set_crash_cut(host_fs::faults::CrashCut::NONE);
-        madsim::net::NetSim::current().update_config(|c| *c = madsim::net::Config::default());
-        let all = self.all_reachable_nodes();
-        self.cuts.mend_all(&all);
-        let down: Vec<u8> = self.down_hosts.iter().copied().collect();
-        for host in down {
-            self.restart_host(host).await;
-        }
-        let handle = madsim::runtime::Handle::current();
-        for h in 1..=self.config.host_count {
-            let node = self.host_node(h);
-            if handle.is_exit(node) {
-                self.restart_host(h).await;
-            }
-        }
+        host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
+        self.arm_crash_cuts(false);
+        self.heal_network();
     }
 
     /// Cleanly tears down all nodes, aborts background tasks, resets thread-local fault hooks,
     /// and drains `exit_and_restart` supervisor timers so repeated runs in one process leak zero
     /// daemons or sockets.
     pub async fn teardown(mut self) {
-        self.faults.set(bucket_cell::faults::Odds::NONE);
-        host_fs::faults::set(host_fs::faults::Odds::NONE);
-        host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
-        host_fs::faults::set_crash_cut(host_fs::faults::CrashCut::NONE);
-        madsim::net::NetSim::current().update_config(|c| *c = madsim::net::Config::default());
+        self.heal_faults();
+        self.stop_collecting();
         for abort in self.background.drain(..) {
             abort.abort();
         }
@@ -590,14 +669,34 @@ impl Cluster {
     }
 }
 
-async fn boot_cluster_host(
-    host: u8,
+/// Where a daemon of the cluster boots: `host`'s own seat, or a shadow's of `host`
+/// (`reopening.rs`), at an address of its own and with no peer but itself.
+#[derive(Clone, Debug)]
+pub struct HostSeat {
+    pub host: u8,
+    pub ip: IpAddr,
+    pub peers: Vec<IpAddr>,
+}
+
+impl HostSeat {
+    pub fn of(host: u8, config: &ClusterConfig) -> Self {
+        let peers = (1..=config.host_count).map(host_ip).collect();
+        Self { host, ip: host_ip(host), peers }
+    }
+
+    pub fn shadow(host: u8, ip: IpAddr) -> Self {
+        Self { host, ip, peers: vec![ip] }
+    }
+}
+
+pub async fn boot_cluster_host(
+    seat: HostSeat,
     root: &Path,
     bucket: Arc<ObjectBucket>,
     config: ClusterConfig,
     state: Arc<ClusterState>,
 ) {
-    let ip = host_ip(host);
+    let HostSeat { host, ip, peers } = seat;
     node_local::starting();
     if state.is_fenced(madsim::plugin::node()) {
         std::future::pending::<()>().await;
@@ -665,7 +764,8 @@ async fn boot_cluster_host(
     }
     if config.peers {
         cfg.peers.address = Some(SocketAddr::new(ip, PEERS).to_string());
-        cfg.peers.peers = (1..=config.host_count).map(|h| peer(h).to_string()).collect();
+        cfg.peers.peers =
+            peers.into_iter().map(|ip| SocketAddr::new(ip, PEERS).to_string()).collect();
         if config.scoped_site {
             cfg.peers.site = Some("site-a".to_owned());
         }
@@ -678,6 +778,9 @@ async fn boot_cluster_host(
 
     node_local::env::set_vars([("CLADEFS_MASTER_KEY", master_key())]);
     let daemon = Daemon::new();
+    if config.low_recovery_limit {
+        daemon.set_recovery_limit_for_test(super::config::LOW_RECOVERY_LIMIT);
+    }
     state.register(host, daemon.clone());
     daemon.use_bucket(bucket.clone());
 

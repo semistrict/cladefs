@@ -29,7 +29,7 @@ mod transfer;
 pub use connection::spawn_on_replies;
 use connection::{Client, blocking};
 pub use daemon_connection::DaemonConnection;
-pub use stage::{CustomStage, Unmapped};
+pub use stage::CustomStage;
 use stage::{DaemonFaults, FaultHandle};
 use transfer::{LazyTransfer, TransferShape};
 

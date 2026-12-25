@@ -16,3 +16,4 @@ macos/CladeFS/CladeFS.xcodeproj/**/xcuserdata/
 macos/CladeFS/CladeFS.xcodeproj/xcuserdata/
 # Local git patch-queue checkout created by gpl/patch-queue.sh.
 .gpl-patch-queue/
+/.wrangler/
