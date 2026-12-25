@@ -3,14 +3,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Builds the EROFS rootfs Falsum exploration's guests boot (tools/rewind/explore.py): what
-# //:rewind_bins holds, static (musl) with Falsum's probes, BUGGIFY and failpoints
+# Builds the EROFS rootfs Falsim exploration's guests boot (tools/rewind/explore.py): what
+# //:rewind_bins holds, static (musl) with Falsim's probes, BUGGIFY and failpoints
 # (--config=rewind-x86_64; --config=rewind-sancov-x86_64 with SANCOV=1), a static busybox, and
 # e2fsprogs + xfsprogs with their shared libraries. Linux x86_64 only; run_kvm_explore.sh runs it.
 #
 # Environment:
 #   SANCOV         1 for LLVM SanCov edge counters on top of the probes (default 0)
-#   FALSUM_INITRD  Falsum's guest initrd, whose static busybox the rootfs takes when it has one
+#   FALSIM_INITRD  Falsim's guest initrd, whose static busybox the rootfs takes when it has one
 #                  (default: busybox-static from apt)
 #   OUT_DIR        where the image goes (default <repo>/target/rewind-artifacts)
 #   CACHE_DIR      where the collected fs tools are kept between runs (default /work/.hotbed when
@@ -27,7 +27,7 @@ if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
 fi
 
 SANCOV="${SANCOV:-0}"
-FALSUM_INITRD="${FALSUM_INITRD:-}"
+FALSIM_INITRD="${FALSIM_INITRD:-}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/target/rewind-artifacts}"
 if [ -z "${CACHE_DIR:-}" ]; then
     if mkdir -p /work/.hotbed 2>/dev/null && [ -w /work/.hotbed ]; then
@@ -157,17 +157,17 @@ if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
     cp /etc/ssl/certs/ca-certificates.crt "$STAGE/etc/ssl/certs/ca-certificates.crt"
 fi
 
-# busybox: Falsum's own when its initrd holds an x86-64 one, else Debian's static build.
-if [ -n "$FALSUM_INITRD" ] && [ -f "$FALSUM_INITRD" ]; then
+# busybox: Falsim's own when its initrd holds an x86-64 one, else Debian's static build.
+if [ -n "$FALSIM_INITRD" ] && [ -f "$FALSIM_INITRD" ]; then
     BB_TMP="$(mktemp -d)"
     trap 'rm -rf "$BB_TMP"' EXIT
-    if gzip -t "$FALSUM_INITRD" 2>/dev/null; then
-        (cd "$BB_TMP" && gzip -dc "$FALSUM_INITRD" | cpio -id --quiet "falsum/tools/busybox" "./falsum/tools/busybox" 2>/dev/null) || true
+    if gzip -t "$FALSIM_INITRD" 2>/dev/null; then
+        (cd "$BB_TMP" && gzip -dc "$FALSIM_INITRD" | cpio -id --quiet "falsim/tools/busybox" "./falsim/tools/busybox" 2>/dev/null) || true
     else
-        (cd "$BB_TMP" && cpio -id --quiet "falsum/tools/busybox" "./falsum/tools/busybox" < "$FALSUM_INITRD" 2>/dev/null) || true
+        (cd "$BB_TMP" && cpio -id --quiet "falsim/tools/busybox" "./falsim/tools/busybox" < "$FALSIM_INITRD" 2>/dev/null) || true
     fi
-    if [ -f "$BB_TMP/falsum/tools/busybox" ] && readelf -h "$BB_TMP/falsum/tools/busybox" | grep -q 'X86-64'; then
-        cp "$BB_TMP/falsum/tools/busybox" "$STAGE/bin/busybox"
+    if [ -f "$BB_TMP/falsim/tools/busybox" ] && readelf -h "$BB_TMP/falsim/tools/busybox" | grep -q 'X86-64'; then
+        cp "$BB_TMP/falsim/tools/busybox" "$STAGE/bin/busybox"
     fi
 fi
 if [ ! -f "$STAGE/bin/busybox" ]; then

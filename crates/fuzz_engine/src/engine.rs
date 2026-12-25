@@ -124,7 +124,7 @@ impl FuzzConfig {
 
     /// Configures record-aligned schedule mutations, record-first crash minimization, and
     /// defaults SanCov edge bucketing to [`EdgeBuckets::Presence`] to prevent polling/retry loop
-    /// hit-count jitter from bloating the corpus (Falsum's default for distributed simulators).
+    /// hit-count jitter from bloating the corpus (Falsim's default for distributed simulators).
     pub fn record_layout(mut self, header_bytes: usize, record_bytes: usize) -> Self {
         self.record_layout =
             (record_bytes > 0).then_some(RecordLayout { header_bytes, record_bytes });
@@ -266,7 +266,7 @@ where
 
 /// One input the corpus keeps, with the state tuples its execution reached, the earliest step
 /// index where it discovered something novel (for prefix-preserving tail branching), and
-/// Falsum-style pick/win counters for pick-decayed rarity scheduling.
+/// Falsim-style pick/win counters for pick-decayed rarity scheduling.
 struct Entry {
     input: Vec<u8>,
     states: Vec<u64>,
@@ -586,7 +586,7 @@ where
                 None
             };
             if let Some(layout) = config.record_layout {
-                // Antithesis/Falsum prefix-preserving tail branching:
+                // Antithesis/Falsim prefix-preserving tail branching:
                 // - On short cold-start tapes (<= 8 ops) or mid-tape discoveries (`k + 1 < n`),
                 //   lock `0..=k` so multi-step chains grow 1 -> 2 -> 3 -> 4 -> 5 cleanly.
                 // - On already-long tapes where discovery occurred at the end, lock an interior
@@ -747,7 +747,7 @@ struct SelectedParent {
     max_key: Option<u64>,
 }
 
-/// Three-tier frontier parent selector (adapted from Falsum's `pick_target`):
+/// Three-tier frontier parent selector (adapted from Falsim's `pick_target`):
 /// 1. Continuous numeric guidance (`MaxFrontier` Pareto skyline) ~30% when non-trivial peaks exist.
 /// 2. Pick-decayed rarity over discrete `StateMap` states (`rarity * (1 + wins) / (1 + picks)^2`)
 ///    ~45% when state feedback is active.
@@ -864,7 +864,7 @@ fn select_frontier_parent(
     SelectedParent { entry: idx, branch_step: corpus[idx].discovery_step, max_key: None }
 }
 
-/// Falsum-style pick-decayed rarity selection with AFL++-style execution-time attenuation:
+/// Falsim-style pick-decayed rarity selection with AFL++-style execution-time attenuation:
 /// rare state tuples that haven't been forked heavily yet dominate selection, then decay smoothly
 /// as `(1 + picks)^2`, while fast frontier entries earn proportionally more wall-clock energy
 /// (capped at 8x attenuation so slow `LargeExtent`/`GCS` entries are never starved).

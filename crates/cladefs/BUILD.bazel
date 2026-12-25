@@ -142,7 +142,7 @@ cladefs_rust_binary(
     deps = _PROD_BIN_DEPS,
 )
 
-# Falsum exploration's harness (tools/rewind, //:rewind_bins): the chaos client and its agent, the
+# Falsim exploration's harness (tools/rewind, //:rewind_bins): the chaos client and its agent, the
 # memory-cell driver, the bucket audit and the fast S3 server the explorer's guests run.
 [
     cladefs_rust_binary(

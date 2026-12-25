@@ -11,7 +11,7 @@
 //!   prefix-preserving tail branching.
 //! - Explicit AFL-bucketed probes (`observe_probe`) so named protocol checkpoints retain full
 //!   8-bit hit-count bucketing even when SanCov edges run in `EdgeBuckets::Presence` mode.
-//! - Continuous numeric guidance (`observe_max`, Antithesis `guidance::maximize` / Falsum
+//! - Continuous numeric guidance (`observe_max`, Antithesis `guidance::maximize` / Falsim
 //!   `MaxFrontier` Pareto skyline `(value, at_step)`) with trivial-counter suppression.
 //! - Antithesis `sometimes!` reachability tracking (`observe_sometimes`) so unhit reachability
 //!   goals are prioritized and reported.
@@ -248,7 +248,7 @@ impl StateMap {
 }
 
 /// One Pareto-optimal `(value, at_step)` stepping stone for a `observe_max` guidance key
-/// (adapted from Falsum's `MaxFrontier`).
+/// (adapted from Falsim's `MaxFrontier`).
 #[derive(Clone, Debug)]
 pub(crate) struct MaxPoint {
     pub value: u64,
