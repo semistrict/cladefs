@@ -411,6 +411,33 @@ fn a_pass_keeps_what_a_writer_uploads_as_it_lists() {
     explore(RandomScheduler::new(runs() / 10), || listed_while_committing().unwrap());
 }
 
+/// One schedule: a segment that closed with no one waiting uploads, its acknowledgement put off to
+/// be coalesced with later ones, on a clock that never comes to it. A commit after it is waited for
+/// until uploaded: were its acknowledgement put off too, the waiter would wait for ever.
+fn waited_for_as_an_acknowledgement_is_put_off() {
+    let bucket = Turns::new();
+    let mut session = Session::open(&bucket, CELL, 1);
+    session.write(0, 1);
+    shuttle::future::block_on(session.open_cell.commit(None)).unwrap();
+    session.open_cell.close_segment().unwrap();
+    shuttle::future::block_on(session.open_cell.commit(None)).unwrap();
+    shuttle::future::block_on(session.open_cell.flush()).unwrap();
+    session.write(1, 1);
+    shuttle::future::block_on(session.open_cell.commit_ordered(None)).unwrap();
+    session.ask();
+    let waiting = Waiting::For(Awaited::Uploaded, session.open_cell.last_commit().unwrap());
+    shuttle::future::block_on(session.uploader.wait(&waiting)).unwrap();
+    session.end().unwrap();
+}
+
+/// Board 19944: a commit waited for is acknowledged at once, whatever earlier acknowledgement ends
+/// while its own segment is still framing.
+#[test]
+fn a_waited_for_commit_is_not_coalesced() {
+    explore(RandomScheduler::new(runs()), waited_for_as_an_acknowledgement_is_put_off);
+    explore(PctScheduler::new(3, runs()), waited_for_as_an_acknowledgement_is_put_off);
+}
+
 /// One schedule: a writer with `checkpoint_every: 1` and `inline_cleanup: true` writes and frees
 /// extents so checkpoint-round inline cleanup runs concurrently with either a clean close
 /// (`cut == false`) or an abrupt drain (`cut == true`).
