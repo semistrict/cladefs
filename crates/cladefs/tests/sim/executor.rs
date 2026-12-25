@@ -381,7 +381,7 @@ impl ExecCtx {
         }
     }
 
-    async fn close_all_guests_on_host(&mut self, host: u8) {
+    pub(super) async fn close_all_guests_on_host(&mut self, host: u8) {
         let ids: Vec<u64> = self
             .open_guests
             .iter()
