@@ -14,6 +14,10 @@
 //! ([`crate::cell_table::SaysClosed::when_stuck`]), as is a call that let it go last, whose close goes
 //! on behind it ([`super::OpenCell::close_stuck`]).
 //!
+//! A VM's daemon may have commits it answered for that the cell doesn't have yet, on a block image's
+//! queue. It tries them again as the close does its own, before it lets the cell go
+//! ([`super::OpenCell::tries_again`], board 19753).
+//!
 //! It gives up only as the cell is deleted, which may be how a full disk gets room, or once the
 //! disk's error is none that passes. The commits are lost then, and the cell's host says so of its
 //! directory ([`local_cell::Host::lost_commits`]).
@@ -36,6 +40,30 @@ pub const FLUSH_RETRY_MOST: Duration = Duration::from_millis(250);
 const STUCK_AFTER: Duration = Duration::from_secs(1);
 
 type Stuck = Box<dyn Fn(Errno) + Send + Sync>;
+
+/// The tries of commits someone was answered for that a cell's disk refuses, from the first refused.
+pub struct Tries {
+    began: tokio::time::Instant,
+    wait: Duration,
+}
+
+impl Tries {
+    /// Refused just now, once.
+    #[expect(clippy::new_without_default, reason = "it starts a clock")]
+    pub fn new() -> Self {
+        Self { began: tokio::time::Instant::now(), wait: FLUSH_RETRY_FIRST }
+    }
+
+    /// How long they have been refused.
+    pub fn lasted(&self) -> Duration {
+        self.began.elapsed()
+    }
+
+    /// Whether that is past a blip of the disk's, and what waits for them is to be told.
+    pub fn are_stuck(&self) -> bool {
+        self.lasted() >= STUCK_AFTER
+    }
+}
 
 /// What of an open cell's close its last commits hold up.
 #[derive(Clone, Copy)]
@@ -123,6 +151,23 @@ impl LastCommits {
         }
     }
 
+    /// Waits to try again what the disk refused, for `refused`, saying that the close is stuck once
+    /// it is, if the cell is `closing`. False once it is to be given up.
+    pub(super) async fn again(&self, tries: &mut Tries, refused: Errno, closing: bool) -> bool {
+        // Listened for before the look, so that giving up is never missed.
+        let woken = self.woken.listen();
+        if self.given_up.load(Ordering::Acquire) {
+            return false;
+        }
+        if closing && tries.are_stuck() {
+            self.say_stuck(refused);
+        }
+        // Woken or not, it looks again.
+        let _ = tokio::time::timeout(tries.wait, woken).await;
+        tries.wait = (tries.wait * 2).min(FLUSH_RETRY_MOST);
+        !self.given_up.load(Ordering::Acquire)
+    }
+
     /// Does `step` with `local`, trying again as long as its disk refuses its last commits as it
     /// may for a moment, unless it is to give them up.
     async fn until_done(
@@ -130,17 +175,8 @@ impl LastCommits {
         step: Step,
         local: &LocalCell<HostDir>,
     ) -> Result<(), anyhow::Error> {
-        let began = tokio::time::Instant::now();
-        let mut wait = FLUSH_RETRY_FIRST;
-        loop {
-            // Listened for before the look, so that giving up is never missed.
-            let woken = self.woken.listen();
-            if self.given_up.load(Ordering::Acquire) {
-                return match step {
-                    Step::MakeLocal => Ok(()),
-                    Step::Close => local.close_without().await,
-                };
-            }
+        let mut tries = None;
+        while !self.given_up.load(Ordering::Acquire) {
             let done = match step {
                 Step::MakeLocal => local.flush_commits().await,
                 Step::Close => local.try_close().await,
@@ -150,22 +186,25 @@ impl LastCommits {
                 Err(LastFlushError::Failed(error)) => return Err(error),
                 Err(LastFlushError::NotYet(error)) => error,
             };
-            if wait == FLUSH_RETRY_FIRST {
+            let tries = tries.get_or_insert_with(|| {
                 log::warn!(
                     "cladefs: cell {}'s last commits are not local, and its close tries again: \
                      {refused:#}",
                     local.description().cell
                 );
+                Tries::new()
+            });
+            let errno = match super::full_disk(&refused) {
+                true => Errno::ENOSPC,
+                false => Errno::EIO,
+            };
+            if !self.again(tries, errno, true).await {
+                break;
             }
-            if began.elapsed() >= STUCK_AFTER {
-                self.say_stuck(match super::full_disk(&refused) {
-                    true => Errno::ENOSPC,
-                    false => Errno::EIO,
-                });
-            }
-            // Woken or not, it looks again.
-            let _ = tokio::time::timeout(wait, woken).await;
-            wait = (wait * 2).min(FLUSH_RETRY_MOST);
+        }
+        match step {
+            Step::MakeLocal => Ok(()),
+            Step::Close => local.close_without().await,
         }
     }
 

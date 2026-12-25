@@ -2584,7 +2584,7 @@ fn compaction_free_preserves_live_mapped_pages_and_uncommitted_writes() {
 
             // 3. Drive 70 synchronous flushes across `DYING_KEPT` (64) so `cladefsd`'s `BlockImage`
             //    flusher compacts `E_old`, remaps live `DaxWindow` entries with `Private::Keep`,
-            //    and frees `E_old` via `reclaim_dying_safely`.
+            //    and frees `E_old` via `remap_dying`.
             for round in 0..70u8 {
                 let mut offs = Vec::new();
                 for hp in 2..20u64 {

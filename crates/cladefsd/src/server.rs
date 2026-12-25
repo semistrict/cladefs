@@ -464,6 +464,11 @@ impl Connection {
         let image = self.block_image();
         if let Some(image) = image {
             image.close().await;
+            if image.lost_commits()
+                && let Some(open_cell) = self.cell()
+            {
+                open_cell.lose_unmade_commits();
+            }
             let failed = image.failed();
             let mut slot = self.block_image.lock().unwrap_or_else(PoisonError::into_inner);
             *slot = match failed {

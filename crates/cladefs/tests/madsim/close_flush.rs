@@ -404,3 +404,180 @@ async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     left.0.extend(memory.0.into_iter().filter(|&(sequence, _)| sequence == 1));
     scene.arrives_with(&left).await;
 }
+
+/// A VM process with the cell's block image attached, whose commits the daemon answers from a queue
+/// of its own, before they are the cell's (`cladefsd`'s `block_image`; board 19753).
+struct BlockVm {
+    guest: cladefs::cladefsd::guest::Guest,
+    memory: Memory,
+}
+
+impl BlockVm {
+    /// How many blocks its image has: every commit says the same size.
+    const BLOCKS: u64 = 64;
+
+    async fn on(scene: &Scene, host: usize) -> Self {
+        let Vm { guest, memory, .. } = scene.vm(host).await;
+        guest.attach_block_image().await.unwrap();
+        Self { guest, memory }
+    }
+
+    async fn commit(&mut self, sync: bool) -> Result<(), Errno> {
+        let sequence = self.memory.0.len() as u64 + 1;
+        let block = block_of(1, sequence);
+        let size = Self::BLOCKS * 4096;
+        self.guest.commit_blocks(sequence * 4096, &block, size, sync).await?;
+        self.memory.0.insert(sequence, block);
+        Ok(())
+    }
+
+    /// Writes the next block and commits it, answered from the daemon's queue.
+    async fn write(&mut self) {
+        self.commit(false).await.unwrap();
+    }
+
+    async fn missing(&self, memory: &Memory) -> Vec<u64> {
+        let mut missing = Vec::new();
+        for (&sequence, block) in &memory.0 {
+            if self.guest.read_blocks(sequence * 4096, 4096).await.as_ref() != Ok(block) {
+                missing.push(sequence);
+            }
+        }
+        missing
+    }
+
+    fn goes(self) -> Memory {
+        self.guest.close();
+        self.memory
+    }
+}
+
+impl Scene {
+    /// [`Self::arrives_with`], of a cell with a block image.
+    async fn image_arrives_with(&self, memory: &Memory) {
+        self.hand_over().await.unwrap();
+        assert_eq!((self.has_directory(1).await, self.has_directory(2).await), (false, true));
+        assert_eq!(BlockVm::on(self, 2).await.missing(memory).await, [0; 0]);
+    }
+}
+
+/// The disk fails from before a VM's last commits to its block image until after it went: those on
+/// the daemon's queue, answered, are in the cell that is handed over, and it says so meanwhile.
+#[madsim::test]
+async fn a_block_image_waits_for_its_disk_and_says_so_meanwhile() {
+    let scene = Scene::new().await;
+    let mut vm = BlockVm::on(&scene, 1).await;
+    vm.write().await;
+    scene.migrate().await;
+    madsim::time::sleep(SETTLED).await;
+    scene.disk_fails();
+    // The cell takes the first, whose flush the disk refuses, and none after it.
+    vm.write().await;
+    madsim::time::sleep(FLUSH_EVERY * 2).await;
+    vm.write().await;
+    let memory = vm.goes();
+    madsim::time::sleep(SETTLED).await;
+    let refused = promptly(scene.hand_over()).await.unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(Errno::EIO), "{refused:?}");
+    assert_eq!(promptly(scene.try_vm(1)).await.err(), Some(Errno::EIO));
+    scene.disk_recovers();
+    madsim::time::sleep(SETTLED).await;
+    scene.image_arrives_with(&memory).await;
+}
+
+/// The disk fails for a while as a VM runs, its block image's commits on the daemon's queue: they
+/// are kept, and those after them refused, not queued behind them, until the disk works again.
+#[madsim::test]
+async fn a_block_image_goes_on_once_its_disk_does() {
+    let scene = Scene::new().await;
+    let mut vm = BlockVm::on(&scene, 1).await;
+    vm.write().await;
+    madsim::time::sleep(SETTLED).await;
+    scene.disk_fails();
+    vm.write().await;
+    madsim::time::sleep(FLUSH_EVERY * 2).await;
+    vm.write().await;
+    madsim::time::sleep(SETTLED).await;
+    for sync in [false, true] {
+        assert_eq!(promptly(vm.commit(sync)).await, Err(Errno::EIO));
+    }
+    assert_eq!(promptly(vm.guest.read_blocks(4096, 4096)).await, Err(Errno::EIO));
+    scene.disk_recovers();
+    madsim::time::sleep(SETTLED).await;
+    assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
+    vm.commit(true).await.unwrap();
+    vm.write().await;
+    let memory = vm.goes();
+    scene.migrate().await;
+    scene.image_arrives_with(&memory).await;
+}
+
+/// A commit in two parts, whose end was answered, is kept whole while the disk is in trouble. One
+/// whose end is refused leaves nothing, not its first part with the next commit either.
+#[madsim::test]
+async fn a_block_images_commit_in_parts_is_made_whole_or_not_at_all() {
+    const PART: u64 = 40 * 4096;
+    let scene = Scene::new().await;
+    let mut vm = BlockVm::on(&scene, 1).await;
+    vm.write().await;
+    for end_is_answered in [true, false] {
+        madsim::time::sleep(SETTLED).await;
+        scene.disk_fails();
+        // The cell takes the first, whose flush the disk refuses, and none after it.
+        vm.write().await;
+        madsim::time::sleep(FLUSH_EVERY * 2).await;
+        if !end_is_answered {
+            vm.write().await;
+        }
+        let part = block_of(2, u64::from(end_is_answered));
+        vm.guest.send_part(PART, &part).await.unwrap();
+        if end_is_answered {
+            vm.write().await;
+            madsim::time::sleep(SETTLED).await;
+        } else {
+            madsim::time::sleep(SETTLED).await;
+            assert_eq!(promptly(vm.commit(false)).await, Err(Errno::EIO));
+        }
+        scene.disk_recovers();
+        madsim::time::sleep(SETTLED).await;
+        vm.write().await;
+        let kept = block_of(2, 1);
+        assert_eq!(vm.guest.read_blocks(PART, 4096).await, Ok(kept), "{end_is_answered}");
+    }
+    let memory = vm.goes();
+    scene.migrate().await;
+    scene.image_arrives_with(&memory).await;
+}
+
+/// A deletion has a block image give up the commits its disk refuses, and then fails itself, as in
+/// [`a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it`]: what the cell never had is
+/// lost as what it had and no flush made local is.
+#[madsim::test]
+async fn a_block_image_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
+    let scene = Scene::new().await;
+    let mut vm = BlockVm::on(&scene, 1).await;
+    vm.write().await;
+    madsim::time::sleep(SETTLED).await;
+    scene.disk_fails();
+    // The cell takes the first, whose flush the disk refuses, and none after it.
+    vm.write().await;
+    madsim::time::sleep(FLUSH_EVERY * 2).await;
+    vm.write().await;
+    let memory = vm.goes();
+    madsim::time::sleep(SETTLED).await;
+    scene.disk_fails_at(local_cell::PROMOTING_MARKER);
+    let request = DeleteCellRequest { tenant: 0, cell: scene.child };
+    let deleting = async move { connect(1).await.delete_cell(request).await };
+    promptly(scene.manager.spawn(deleting)).await.unwrap().unwrap_err();
+    scene.disk_recovers_at(local_cell::PROMOTING_MARKER);
+    scene.disk_recovers();
+    madsim::time::sleep(SETTLED).await;
+
+    scene.migrate().await;
+    let refused = scene.hand_over().await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::DataLoss, "{refused:?}");
+    assert!(refused.message().contains("was to make more"), "{refused:?}");
+
+    let vm = BlockVm::on(&scene, 1).await;
+    assert_eq!(vm.missing(&memory).await, [2, 3]);
+}

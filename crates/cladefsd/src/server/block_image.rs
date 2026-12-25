@@ -8,6 +8,14 @@
 //! Moves `BlockDevice` (radix tree, v3 delta journal, sparse compaction, dying-extent reclamation)
 //! and coalesced asynchronous `Ordered` commits into `cladefsd`, matching Firecracker's `F_DISK`
 //! pipeline for direct SQLite (`sqlite_cladefs`) and unkernel DAX (`cladefs_gofer`) clients.
+//!
+//! An `Ordered` commit is answered once it is on the queue ([`BlockQueue`]), before the cell has it.
+//! The queue keeps it from then on, as the cell keeps those it has until they are local (board
+//! 19753): refused by the host's disk, it is tried again until the disk takes it, its client there
+//! or gone, whose connection lets the cell go only then. Meanwhile, past a blip, other commits are
+//! refused with the disk's error, none queued behind it. The queue gives up as the cell is deleted,
+//! or on an error that doesn't pass, and the commits it had are lost then, which the cell's host
+//! says of it ([`BlockImage::lost_commits`]).
 
 use super::*;
 use block_device::ranges::{add_range, sub_range};
@@ -51,14 +59,10 @@ const COALESCE_COMMITS: usize = 64;
 /// Queued dirty bytes that trigger an immediate coalesced flush without lingering.
 const COALESCE_BYTES: usize = 8 << 20;
 
-/// Backoff before retrying an already-acknowledged async batch after a transient `ENOSPC` while
-/// un-uploaded local segments are draining to object storage or another writer frees disk space.
-const ENOSPC_RETRY_DELAY: Duration = Duration::from_millis(50);
-
-/// Maximum time an already-acknowledged async batch retries `ENOSPC` when no local uploads are
-/// pending before failing the image with `EIO` (so transient external disk-full windows recover
-/// while permanent disk-full never hangs `drain()` or wedges clients retrying `ENOSPC` forever).
-const MAX_ENOSPC_RETRY_WITHOUT_UPLOADS: Duration = Duration::from_secs(5);
+/// How long a batch is tried again that the cell itself may have no room for, with no uploads under
+/// way to make some: nothing else of the image's can, as all of it waits behind the batch, and the
+/// cell could never close. A disk that is full is waited for.
+const FULL_CELL_TRIES: Duration = Duration::from_secs(5);
 
 /// Maximum coalesced disjoint discard ranges queued between `BLOCK_DISCARD` and `BLOCK_COMMIT`.
 const MAX_PENDING_DISCARDS: usize = 4096;
@@ -77,39 +81,66 @@ const IDLE_SHRINK_DELAY: Duration = Duration::from_secs(2);
 /// Extracts the most specific POSIX errno from a `BlockDevice` error chain so `ENOSPC` stays
 /// `ENOSPC` rather than collapsing to `EIO`.
 fn block_commit_errno(err: &anyhow::Error) -> Errno {
+    cell_errno(err).unwrap_or(Errno::EIO)
+}
+
+/// The errno the cell failed the `BlockDevice` with, if it is the cell's that `err` says, not the
+/// block device's own, as of an image it can't make out.
+fn cell_errno(err: &anyhow::Error) -> Option<Errno> {
     for cause in err.chain() {
         if let Some(&errno) = cause.downcast_ref::<Errno>() {
-            return errno;
+            return Some(errno);
         }
         if cause.downcast_ref::<local_cell::footprint::DiskFull>().is_some() {
-            return Errno::ENOSPC;
+            return Some(Errno::ENOSPC);
         }
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
             && let Some(raw) = io_err.raw_os_error()
         {
             if raw == libc::ENOSPC {
-                return Errno::ENOSPC;
+                return Some(Errno::ENOSPC);
             }
             if raw == libc::EIO {
-                return Errno::EIO;
+                return Some(Errno::EIO);
             }
         }
     }
-    Errno::EIO
+    None
+}
+
+/// Why `open_cell` refused `blocks` a batch, `err`, if it may take it yet: neither failed, nor
+/// halted, its errno one a disk or a bucket in trouble gives, which passes.
+fn refused_for_now(
+    err: &anyhow::Error,
+    blocks: &BlockDevice,
+    open_cell: &OpenCell,
+) -> Option<Errno> {
+    if blocks.is_failed() || open_cell.halted().is_some() || open_cell.committed().is_err() {
+        return None;
+    }
+    cell_errno(err).filter(|&errno| {
+        [Errno::EIO, Errno::ENOSPC, Errno::ENOMEM, Errno::EAGAIN, Errno::ETIMEDOUT].contains(&errno)
+    })
+}
+
+/// Whether `open_cell`, and not its host's disk, may be what has no room for a batch of `bytes`: if
+/// it has less left than the batch takes at most, a node of the tree for each block of it, and the
+/// nodes above.
+fn may_be_full(open_cell: &OpenCell, bytes: u64) -> bool {
+    let most = bytes.saturating_mul(4).saturating_add(1 << 20);
+    open_cell.info().is_ok_and(|info| info.available < most)
 }
 
 fn disk_headroom_tight(open_cell: &OpenCell, total_bytes: u64) -> bool {
     open_cell.disk_headroom_tight(total_bytes, HEADROOM_MARGIN)
 }
 
-fn can_retry_enospc(blocks: &BlockDevice, open_cell: &OpenCell) -> bool {
-    !blocks.is_failed()
-        && open_cell.halted().is_none()
-        && matches!(
-            (open_cell.committed(), open_cell.upload_status()),
-            (Ok(last), Ok(Some(status))) if status.pending_bytes > 0 && status.uploaded < last
-        )
-        && open_cell.is_within_lag().is_ok()
+/// Whether uploads under way are to make room, on the disk and in the cell.
+fn uploads_make_room(open_cell: &OpenCell) -> bool {
+    matches!(
+        (open_cell.committed(), open_cell.upload_status()),
+        (Ok(last), Ok(Some(status))) if status.pending_bytes > 0 && status.uploaded < last
+    ) && open_cell.is_within_lag().is_ok()
 }
 
 fn urge_upload(open_cell: &OpenCell) {
@@ -141,6 +172,13 @@ impl BudgetedBuf {
         let mut buf = Vec::new();
         buf.reserve_exact(min_cap);
         Self { buf, charged: 0, in_flight }
+    }
+
+    /// Charges a buffer its caller covered, which goes on without it, room or not.
+    fn charge(&mut self) {
+        let actual = self.buf.capacity() as u64;
+        self.in_flight.add(actual.saturating_sub(self.charged));
+        self.charged = self.charged.max(actual);
     }
 
     fn try_alloc(in_flight: &Arc<crate::in_flight::InFlight>, min_cap: usize) -> Option<Self> {
@@ -220,6 +258,21 @@ fn add_discard_range(ranges: &mut Vec<Range<u64>>, range: Range<u64>) -> Result<
     Ok(())
 }
 
+/// What a commit asked for changes, but its bytes.
+struct Asked<'a> {
+    runs: &'a [BlockRun],
+    size: Option<u64>,
+    /// Whether it ends the commit: not a part with more to come (`BLOCK_COMMIT_MORE`).
+    flush: bool,
+}
+
+/// One change a commit makes to the image.
+enum Change<'a> {
+    Discard(&'a Range<u64>),
+    Write(u64, &'a [u8]),
+    Resize(u64),
+}
+
 struct QueuedCommit {
     seq: u64,
     enqueued_at: tokio::time::Instant,
@@ -228,7 +281,27 @@ struct QueuedCommit {
     bytes: BudgetedBuf,
     size: Option<u64>,
     flush: bool,
-    sync_reply: Option<tokio::sync::oneshot::Sender<Result<(), Errno>>>,
+    sync_reply: Option<Replying>,
+}
+
+type Replying = tokio::sync::oneshot::Sender<Result<(), Errno>>;
+
+impl QueuedCommit {
+    /// Its changes, in their order.
+    fn changes(&self) -> impl Iterator<Item = Change<'_>> {
+        let writes = self.runs.iter().scan(0usize, move |at, run| {
+            let from = *at;
+            *at += run.len as usize;
+            Some(Change::Write(run.offset, &self.bytes.buf[from..*at]))
+        });
+        self.discards.iter().map(Change::Discard).chain(writes).chain(self.size.map(Change::Resize))
+    }
+
+    /// Whether it is a commit someone was answered for, or refused, and not a part of one: what is
+    /// lost with it.
+    fn is_answered(&self) -> bool {
+        self.flush && self.sync_reply.is_none()
+    }
 }
 
 struct QueueState {
@@ -236,13 +309,23 @@ struct QueueState {
     queued_bytes: usize,
     in_flight: bool,
     in_flight_bytes: usize,
+    /// Whether what is in flight is a part of a commit, not its end.
+    part_in_flight: bool,
     next_seq: u64,
     enqueued_seq: u64,
     flushed_seq: u64,
     urgent: usize,
     closing: bool,
     failed: Option<Errno>,
+    /// Why the disk refuses the batch in flight, past a blip: commits are refused with it.
+    stuck: Option<Errno>,
+    /// Whether the flusher gave up, and takes nothing more.
+    given_up: bool,
+    /// Whether commits someone was answered for were given up.
+    lost: bool,
     has_staged: bool,
+    /// Whether the parts of a commit the flusher took are to go, as one after them was refused.
+    drop_parts: bool,
     pending_discards: Vec<Range<u64>>,
     buf_pool: Vec<BudgetedBuf>,
     buf_pool_cap: usize,
@@ -255,13 +338,18 @@ impl Default for QueueState {
             queued_bytes: 0,
             in_flight: false,
             in_flight_bytes: 0,
+            part_in_flight: false,
             next_seq: 1,
             enqueued_seq: 0,
             flushed_seq: 0,
             urgent: 0,
             closing: false,
             failed: None,
+            stuck: None,
+            given_up: false,
+            lost: false,
             has_staged: false,
+            drop_parts: false,
             pending_discards: Vec::new(),
             buf_pool: Vec::new(),
             buf_pool_cap: 0,
@@ -316,6 +404,57 @@ impl QueueState {
             || (self.queue.is_empty() && !self.in_flight)
     }
 
+    /// Why a request is refused now, if it is.
+    fn refusal(&self) -> Option<Errno> {
+        self.failed.or(self.closing.then_some(Errno::EIO)).or(self.stuck)
+    }
+
+    /// Why a commit asked for now is refused, if it is. If it is a part of one, or its end, the
+    /// parts before it are dropped, lest the next commit make them.
+    fn refuse_commit(&mut self) -> Option<Errno> {
+        let refusal = self.refusal()?;
+        self.drop_open_commit();
+        Some(refusal)
+    }
+
+    /// Drops the parts taken of a commit whose end is not to come.
+    fn drop_open_commit(&mut self) {
+        while let Some(part) = self.queue.pop_back_if(|last| !last.flush) {
+            self.queued_bytes = self.queued_bytes.saturating_sub(part.bytes.buf.len());
+        }
+        if self.queue.is_empty() {
+            self.drop_parts |= match self.in_flight {
+                true => self.part_in_flight,
+                false => self.has_staged,
+            };
+        }
+    }
+
+    /// Whether the part of a commit in flight has no end to come: one after it was refused, or its
+    /// client went.
+    fn drops_part_in_flight(&self) -> bool {
+        self.part_in_flight
+            && (self.drop_parts || (self.closing && !self.queue.iter().any(|next| next.flush)))
+    }
+
+    /// Puts what was `asked` for on the queue, its bytes in `bytes`, after the discards pending.
+    fn enqueue(&mut self, asked: &Asked<'_>, bytes: BudgetedBuf, sync_reply: Option<Replying>) {
+        let seq = self.next_seq;
+        self.next_seq = seq.wrapping_add(1).max(1);
+        self.enqueued_seq = seq;
+        self.queued_bytes = self.queued_bytes.saturating_add(bytes.buf.len());
+        self.queue.push_back(QueuedCommit {
+            seq,
+            enqueued_at: tokio::time::Instant::now(),
+            discards: std::mem::take(&mut self.pending_discards),
+            runs: asked.runs.to_vec(),
+            bytes,
+            size: asked.size,
+            flush: asked.flush,
+            sync_reply,
+        });
+    }
+
     fn should_flush_now(&self) -> bool {
         self.closing
             || self.urgent > 0
@@ -343,8 +482,61 @@ impl BlockQueue {
     }
 
     fn has_pending(&self) -> bool {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.enqueued_seq > s.flushed_seq || s.in_flight || !s.pending_discards.is_empty()
+        let s = self.lock();
+        !s.queue.is_empty() || s.in_flight || !s.pending_discards.is_empty()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Room for `len` bytes, waited for ([`BudgetedBuf::alloc_waiting`]) unless the commit they are
+    /// for is refused meanwhile, as what holds the room may be stuck.
+    async fn alloc_waiting(&self, len: usize, own_charge: u64) -> Result<BudgetedBuf, Errno> {
+        tokio::select! {
+            biased;
+            errno = self.refused() => Err(errno),
+            buf = BudgetedBuf::alloc_waiting(&self.in_flight, len, own_charge) => Ok(buf),
+        }
+    }
+
+    /// Returns why a commit is refused, which waits for room or memory, once it is.
+    async fn refused(&self) -> Errno {
+        loop {
+            // Listened for before the look, so that none is missed.
+            let flushed = self.flushed.listen();
+            let refusal = self.lock().refuse_commit();
+            if let Some(errno) = refusal {
+                return errno;
+            }
+            flushed.await;
+        }
+    }
+
+    /// The disk refuses the batch in flight, for `errno`, past a blip: tells those that wait. Their
+    /// commits stay where they are, behind it, made once it is, as a write that failed may be.
+    fn say_stuck(&self, errno: Errno) {
+        let mut told = Vec::new();
+        {
+            let mut s = self.lock();
+            s.stuck = Some(errno);
+            let mut of_a_part = false;
+            for waiting in &mut s.queue {
+                if let Some(reply) = waiting.sync_reply.take() {
+                    waiting.bytes.charge();
+                    of_a_part = !waiting.flush;
+                    told.push(reply);
+                }
+            }
+            if of_a_part {
+                s.drop_open_commit();
+            }
+        }
+        for reply in told {
+            // Its caller gone, there is nobody to tell.
+            let _ = reply.send(Err(errno));
+        }
+        self.flushed.notify(usize::MAX);
     }
 }
 
@@ -462,7 +654,7 @@ impl BlockImage {
         let Some(queue) = &self.queue else {
             return Err(Errno::EROFS);
         };
-        let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = queue.lock();
         if let Some(err) = s.failed {
             return Err(err);
         }
@@ -495,33 +687,16 @@ impl BlockImage {
             return None;
         }
         {
-            let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(err) = s.failed {
+            let mut s = queue.lock();
+            if let Some(err) = s.refuse_commit() {
                 return Some(Err(err));
-            }
-            if s.closing {
-                return Some(Err(Errno::EIO));
             }
             if !s.has_room(bytes.len()) {
                 return None;
             }
             let mut bbuf = s.try_take_buf(&queue.in_flight, bytes.len())?;
-            let seq = s.next_seq;
-            s.next_seq = seq.wrapping_add(1).max(1);
-            s.enqueued_seq = seq;
-            let discards = std::mem::take(&mut s.pending_discards);
             bytes.copy_into(&mut bbuf.buf);
-            s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
-            s.queue.push_back(QueuedCommit {
-                seq,
-                enqueued_at: tokio::time::Instant::now(),
-                discards,
-                runs: runs.to_vec(),
-                bytes: bbuf,
-                size,
-                flush: true,
-                sync_reply: None,
-            });
+            s.enqueue(&Asked { runs, size, flush: true }, bbuf, None);
         }
         queue.wake.notify_one();
         Some(Ok(()))
@@ -557,35 +732,20 @@ impl BlockImage {
         let headroom_tight = disk_headroom_tight(open_cell, total_bytes);
         let can_async = !sync && !waits_for_wal && within_lag && !headroom_tight;
 
+        let asked = Asked { runs, size, flush: !more };
+        let bytes = CommitBytes::Transfer(bytes);
+
         if can_async {
             let enqueued = {
-                let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(err) = s.failed {
+                let mut s = queue.lock();
+                if let Some(err) = s.refuse_commit() {
                     return Err(err);
-                }
-                if s.closing {
-                    return Err(Errno::EIO);
                 }
                 if s.has_room(bytes.len())
                     && let Some(mut bbuf) = s.try_take_buf(&queue.in_flight, bytes.len())
                 {
-                    let seq = s.next_seq;
-                    s.next_seq = seq.wrapping_add(1).max(1);
-                    s.enqueued_seq = seq;
-                    let discards = std::mem::take(&mut s.pending_discards);
-                    bbuf.buf.resize(bytes.len(), 0);
-                    bytes.copy_to(&mut bbuf.buf);
-                    s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
-                    s.queue.push_back(QueuedCommit {
-                        seq,
-                        enqueued_at: tokio::time::Instant::now(),
-                        discards,
-                        runs: runs.to_vec(),
-                        bytes: bbuf,
-                        size,
-                        flush: !more,
-                        sync_reply: None,
-                    });
+                    bytes.copy_into(&mut bbuf.buf);
+                    s.enqueue(&asked, bbuf, None);
                     true
                 } else {
                     false
@@ -610,7 +770,7 @@ impl BlockImage {
             }
         }
         {
-            let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = queue.lock();
             s.urgent += 1;
         }
         let _urgent = UrgentGuard(queue);
@@ -621,35 +781,17 @@ impl BlockImage {
             loop {
                 let listener = queue.flushed.listen();
                 let (enqueued, need_budget) = {
-                    let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(err) = s.failed {
+                    let mut s = queue.lock();
+                    if let Some(err) = s.refuse_commit() {
                         return Err(err);
-                    }
-                    if s.closing {
-                        return Err(Errno::EIO);
                     }
                     if s.has_room(bytes.len()) {
                         let bbuf = held_buf
                             .take()
                             .or_else(|| s.try_take_buf(&queue.in_flight, bytes.len()));
                         if let Some(mut bbuf) = bbuf {
-                            let seq = s.next_seq;
-                            s.next_seq = seq.wrapping_add(1).max(1);
-                            s.enqueued_seq = seq;
-                            let discards = std::mem::take(&mut s.pending_discards);
-                            bbuf.buf.resize(bytes.len(), 0);
-                            bytes.copy_to(&mut bbuf.buf);
-                            s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
-                            s.queue.push_back(QueuedCommit {
-                                seq,
-                                enqueued_at: tokio::time::Instant::now(),
-                                discards,
-                                runs: runs.to_vec(),
-                                bytes: bbuf,
-                                size,
-                                flush: !more,
-                                sync_reply: None,
-                            });
+                            bytes.copy_into(&mut bbuf.buf);
+                            s.enqueue(&asked, bbuf, None);
                             (true, false)
                         } else {
                             (false, true)
@@ -671,9 +813,7 @@ impl BlockImage {
                         // synchronous path where the receive charge covers the buffer directly.
                         break;
                     }
-                    held_buf = Some(
-                        BudgetedBuf::alloc_waiting(&queue.in_flight, bytes.len(), own_charge).await,
-                    );
+                    held_buf = Some(queue.alloc_waiting(bytes.len(), own_charge).await?);
                 } else {
                     listener.await;
                 }
@@ -690,12 +830,9 @@ impl BlockImage {
         let mut tx = Some(tx);
         loop {
             let enqueued = {
-                let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(err) = s.failed {
+                let mut s = queue.lock();
+                if let Some(err) = s.refuse_commit() {
                     return Err(err);
-                }
-                if s.closing {
-                    return Err(Errno::EIO);
                 }
                 let bbuf = if already_charged {
                     Some(BudgetedBuf::covered_by_caller(bytes.len(), Arc::clone(&queue.in_flight)))
@@ -703,23 +840,8 @@ impl BlockImage {
                     prealloc.take().or_else(|| s.try_take_buf(&queue.in_flight, bytes.len()))
                 };
                 if let Some(mut bbuf) = bbuf {
-                    let seq = s.next_seq;
-                    s.next_seq = seq.wrapping_add(1).max(1);
-                    s.enqueued_seq = seq;
-                    let discards = std::mem::take(&mut s.pending_discards);
-                    bbuf.buf.resize(bytes.len(), 0);
-                    bytes.copy_to(&mut bbuf.buf);
-                    s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
-                    s.queue.push_back(QueuedCommit {
-                        seq,
-                        enqueued_at: tokio::time::Instant::now(),
-                        discards,
-                        runs: runs.to_vec(),
-                        bytes: bbuf,
-                        size,
-                        flush: !more,
-                        sync_reply: tx.take(),
-                    });
+                    bytes.copy_into(&mut bbuf.buf);
+                    s.enqueue(&asked, bbuf, tx.take());
                     true
                 } else {
                     false
@@ -729,8 +851,7 @@ impl BlockImage {
                 break;
             }
             queue.wake.notify_one();
-            prealloc =
-                Some(BudgetedBuf::alloc_waiting(&queue.in_flight, bytes.len(), own_charge).await);
+            prealloc = Some(queue.alloc_waiting(bytes.len(), own_charge).await?);
         }
         queue.wake.notify_one();
         rx.await.map_err(|_| Errno::EIO)??;
@@ -753,25 +874,13 @@ impl BlockImage {
             }
         }
         let target = {
-            let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(err) = s.failed {
+            let mut s = queue.lock();
+            if let Some(err) = s.failed.or(s.stuck) {
                 return Err(err);
             }
             if !s.closing && !s.pending_discards.is_empty() {
-                let seq = s.next_seq;
-                s.next_seq = seq.wrapping_add(1).max(1);
-                s.enqueued_seq = seq;
-                let discards = std::mem::take(&mut s.pending_discards);
-                s.queue.push_back(QueuedCommit {
-                    seq,
-                    enqueued_at: tokio::time::Instant::now(),
-                    discards,
-                    runs: Vec::new(),
-                    bytes: BudgetedBuf::empty(Arc::clone(&queue.in_flight)),
-                    size: None,
-                    flush: true,
-                    sync_reply: None,
-                });
+                let bytes = BudgetedBuf::empty(Arc::clone(&queue.in_flight));
+                s.enqueue(&Asked { runs: &[], size: None, flush: true }, bytes, None);
             }
             s.urgent += 1;
             s.enqueued_seq
@@ -781,14 +890,11 @@ impl BlockImage {
         loop {
             let listener = queue.flushed.listen();
             {
-                let s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(err) = s.failed {
+                let s = queue.lock();
+                if let Some(err) = s.failed.or(s.stuck) {
                     return Err(err);
                 }
-                if s.flushed_seq >= target && !s.in_flight {
-                    return Ok(());
-                }
-                if s.closing && s.queue.is_empty() && !s.in_flight {
+                if !s.in_flight && (s.flushed_seq >= target || s.queue.is_empty()) {
                     return Ok(());
                 }
             }
@@ -801,12 +907,17 @@ impl BlockImage {
         self.queue.as_ref()?.state.lock().unwrap_or_else(|e| e.into_inner()).failed
     }
 
+    /// Whether commits someone was answered for were given up, never made.
+    pub(super) fn lost_commits(&self) -> bool {
+        self.queue.as_ref().is_some_and(|queue| queue.lock().lost)
+    }
+
     /// Stops the background flusher after draining all acknowledged commits (and aborting any
     /// incomplete `BLOCK_COMMIT_MORE` staged batch) so no `OpenCell` reference lingers on teardown.
     pub(super) async fn close(&self) {
         if let Some(queue) = &self.queue {
             {
-                let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut s = queue.lock();
                 s.closing = true;
                 // Uncommitted discards without a trailing BLOCK_COMMIT are dropped on teardown,
                 // never queued after the flusher begins exiting.
@@ -820,9 +931,10 @@ impl BlockImage {
         {
             log::error!("cladefsd: block image flusher exited abnormally: {err}");
             if let Some(queue) = &self.queue {
-                let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut s = queue.lock();
                 s.in_flight = false;
                 s.failed.get_or_insert(Errno::EIO);
+                s.lost = true;
             }
         }
         if let Some(queue) = &self.queue {
@@ -941,7 +1053,7 @@ impl BlockImage {
                         // Retry failed while holding a prior pin for potentially stale mappings:
                         // best-effort revoke of our range before dropping `prev_pin`. Ignoring an
                         // `unmap` error is safe because `unmap` only fails if the window/cell is
-                        // already torn down, and `reclaim_dying_safely` still checks
+                        // already torn down, and `remap_dying` still checks
                         // `mapped_ranges_of_extents` and remaps any live mappings before freeing.
                         let _ = open_cell.unmap(offset, len);
                         peer.acks.made_taking().await;
@@ -954,7 +1066,7 @@ impl BlockImage {
         if let BlockTarget::Live(open_cell, peer) = target {
             // Exhausted retries under continuous concurrent flushes: best-effort revoke of our
             // range before releasing `prev_pin`. Ignoring an `unmap` error is safe because `unmap`
-            // only fails if the window/cell is already torn down, and `reclaim_dying_safely` still
+            // only fails if the window/cell is already torn down, and `remap_dying` still
             // remaps any surviving mapped dying extents before freeing them.
             let _ = open_cell.unmap(offset, len);
             peer.acks.made_taking().await;
@@ -1081,89 +1193,84 @@ async fn read_block_device(
     Ok(buf)
 }
 
-/// Applies a batch of entries to `blocks` and either stages (`!do_flush`) or flushes (`do_flush`)
-/// while holding a `PinnedRuns` lease so dying extents cannot be freed while mapped in `DaxWindow`.
+/// A batch of the queue's entries, and how many of its changes the image has.
+struct Batch {
+    entries: Vec<QueuedCommit>,
+    /// Those made, which a try that failed after them leaves in the image, and the next goes on
+    /// from: made again, a write might be past an end the batch's resize set since.
+    made: usize,
+    /// Whether it ends a commit, or else is a part of one.
+    flush: bool,
+}
+
+/// Makes the changes of `batch` left in `blocks`, and either flushes or stages them, as it ends a
+/// commit or not, holding a `PinnedRuns` lease so dying extents cannot be freed while mapped in
+/// `DaxWindow`. Returned with the batch, to be tried again.
 #[cfg(not(madsim))]
 async fn apply_and_flush_batch(
     blocks: Arc<BlockDevice>,
-    batch: Vec<QueuedCommit>,
-    do_flush: bool,
-) -> (Result<Option<block_device::PinnedRuns>, anyhow::Error>, Vec<QueuedCommit>) {
+    batch: Batch,
+) -> (Result<Option<block_device::PinnedRuns>, anyhow::Error>, Batch) {
+    let flush = batch.flush;
     // outside the simulation: `#[cfg(not(madsim))]` runs blocking `BlockDevice` I/O on Tokio's blocking pool.
-    let res = tokio::task::spawn_blocking(move || {
-        let apply = (|| -> anyhow::Result<Option<block_device::PinnedRuns>> {
-            for entry in &batch {
-                for range in &entry.discards {
-                    blocks.discard(range.start, range.end - range.start)?;
+    let applied = tokio::task::spawn_blocking(move || {
+        let Batch { entries, mut made, flush } = batch;
+        let mut apply = || -> anyhow::Result<Option<block_device::PinnedRuns>> {
+            for change in entries.iter().flat_map(QueuedCommit::changes).skip(made) {
+                match change {
+                    Change::Discard(range) => {
+                        blocks.discard(range.start, range.end - range.start)?;
+                    }
+                    Change::Write(offset, bytes) => blocks.write(offset, bytes)?,
+                    Change::Resize(size) => blocks.resize(size)?,
                 }
-                let mut at = 0usize;
-                for run in &entry.runs {
-                    let len = run.len as usize;
-                    blocks.write(run.offset, &entry.bytes.buf[at..at + len])?;
-                    at += len;
-                }
-                if let Some(new_size) = entry.size {
-                    blocks.resize(new_size)?;
-                }
+                made += 1;
             }
-            if do_flush {
-                let pin = blocks.pin_runs();
-                if let Err(err) = blocks.flush() {
-                    drop(pin);
-                    return Err(err);
-                }
-                Ok(Some(pin))
-            } else {
+            if !flush {
                 blocks.stage()?;
-                Ok(None)
+                return Ok(None);
             }
-        })();
-        (apply, batch)
+            let pin = blocks.pin_runs();
+            blocks.flush()?;
+            Ok(Some(pin))
+        };
+        let applied = apply();
+        (applied, Batch { entries, made, flush })
     })
     .await;
-    match res {
-        Ok(pair) => pair,
-        Err(join_err) => {
-            (Err(anyhow::anyhow!("block image flush panicked: {join_err}")), Vec::new())
-        }
-    }
+    applied.unwrap_or_else(|panicked| {
+        let error = anyhow::anyhow!("block image flush panicked: {panicked}");
+        (Err(error), Batch { entries: Vec::new(), made: 0, flush })
+    })
 }
 
 #[cfg(madsim)]
 async fn apply_and_flush_batch(
     blocks: Arc<BlockDevice>,
-    batch: Vec<QueuedCommit>,
-    do_flush: bool,
-) -> (Result<Option<block_device::PinnedRuns>, anyhow::Error>, Vec<QueuedCommit>) {
-    let apply = async {
-        for entry in &batch {
-            for range in &entry.discards {
-                blocks.discard_async(range.start, range.end - range.start).await?;
+    batch: Batch,
+) -> (Result<Option<block_device::PinnedRuns>, anyhow::Error>, Batch) {
+    let Batch { entries, mut made, flush } = batch;
+    let applied = async {
+        for change in entries.iter().flat_map(QueuedCommit::changes).skip(made) {
+            match change {
+                Change::Discard(range) => {
+                    blocks.discard_async(range.start, range.end - range.start).await?;
+                }
+                Change::Write(offset, bytes) => blocks.write_async(offset, bytes).await?,
+                Change::Resize(size) => blocks.resize_async(size).await?,
             }
-            let mut at = 0usize;
-            for run in &entry.runs {
-                let len = run.len as usize;
-                blocks.write_async(run.offset, &entry.bytes.buf[at..at + len]).await?;
-                at += len;
-            }
-            if let Some(new_size) = entry.size {
-                blocks.resize_async(new_size).await?;
-            }
+            made += 1;
         }
-        if do_flush {
-            let pin = blocks.pin_runs();
-            if let Err(err) = blocks.flush_async().await {
-                drop(pin);
-                return Err(err);
-            }
-            Ok(Some(pin))
-        } else {
+        if !flush {
             blocks.stage_async().await?;
-            Ok(None)
+            return Ok(None);
         }
+        let pin = blocks.pin_runs();
+        blocks.flush_async().await?;
+        Ok(Some(pin))
     }
     .await;
-    (apply, batch)
+    (applied, Batch { entries, made, flush })
 }
 
 #[cfg(not(madsim))]
@@ -1178,18 +1285,17 @@ async fn abort_staged_blocks(blocks: Arc<BlockDevice>) -> bool {
     blocks.abort_staged_async().await.is_ok()
 }
 
-/// Remaps any live `DaxWindow` ranges referencing `dying` extents before releasing `pin` and
-/// reclaiming those dying extents (matching `disk_macos.rs`'s board 16110 sequence).
-async fn reclaim_dying_safely(
+/// Remaps any live `DaxWindow` ranges referencing dying extents, whose pin the caller holds, so that
+/// they may be reclaimed once it lets go of it (matching `disk_macos.rs`'s board 16110 sequence):
+/// whether there are any.
+async fn remap_dying(
     blocks: &Arc<BlockDevice>,
     open_cell: &Arc<OpenCell>,
     peer: &Arc<Peer>,
-    pin: block_device::PinnedRuns,
-) -> Result<(), Errno> {
+) -> Result<bool, Errno> {
     let dying = blocks.ready_dying_extents();
     if dying.is_empty() {
-        drop(pin);
-        return Ok(());
+        return Ok(false);
     }
     let ranges = open_cell.mapped_ranges_of_extents(&dying)?;
     if !ranges.is_empty() {
@@ -1226,19 +1332,137 @@ async fn reclaim_dying_safely(
             peer.acks.made_taking().await;
         }
     }
-    drop(pin);
-    #[cfg(not(madsim))]
+    Ok(true)
+}
+
+/// Reclaims the dying extents nothing pins, which no window maps any more ([`remap_dying`]).
+#[cfg(not(madsim))]
+async fn reclaim_dying(blocks: &Arc<BlockDevice>) {
+    let blocks = Arc::clone(blocks);
+    // outside the simulation: best-effort deferred reclamation on Tokio's blocking pool; any
+    // unfreed extents stay listed in the durable root for later reclamation.
+    let _ = tokio::task::spawn_blocking(move || {
+        let cancel = AtomicBool::new(false);
+        blocks.reclaim_deferred_dying(&cancel);
+    })
+    .await;
+}
+
+/// Left to the block device's later flushes.
+#[cfg(madsim)]
+async fn reclaim_dying(_: &Arc<BlockDevice>) {}
+
+/// What came of a batch.
+#[derive(Clone, Copy)]
+enum Outcome {
+    /// The cell has it, or, a part of a commit, the image; its window couldn't be mapped anew, for
+    /// an errno, if one is given.
+    Made(Option<Errno>),
+    /// A part of a commit whose end is not to come, dropped.
+    Dropped,
+    /// Refused, for good or by an answer to who waits for it.
+    Failed(Errno),
+}
+
+/// Makes `batch` in the image, and the cell, as often as it takes, if someone was answered for it:
+/// until its cell has it, or is to do without (see the module's docs).
+async fn make_batch(
+    queue: &BlockQueue,
+    blocks: &Arc<BlockDevice>,
+    open_cell: &Arc<OpenCell>,
+    peer: &Arc<Peer>,
+    mut batch: Batch,
+    unmapped: &mut Option<block_device::PinnedRuns>,
+) -> (Outcome, Vec<QueuedCommit>) {
+    let is_answered = batch.entries.iter().all(|entry| entry.sync_reply.is_none());
+    let bytes: u64 = batch.entries.iter().map(|entry| entry.bytes.buf.len() as u64).sum();
+    let mut tries = None;
+    let outcome = loop {
+        let (applied, tried) = apply_and_flush_batch(Arc::clone(blocks), batch).await;
+        batch = tried;
+        let err = match applied {
+            Ok(None) => break Outcome::Made(None),
+            // The window maps what it couldn't be made to let go of: nothing is reclaimed any more.
+            Ok(Some(_pin)) if unmapped.is_some() => break Outcome::Made(None),
+            Ok(Some(pin)) => match remap_dying(blocks, open_cell, peer).await {
+                Ok(any) => {
+                    drop(pin);
+                    if any {
+                        reclaim_dying(blocks).await;
+                    }
+                    break Outcome::Made(None);
+                }
+                Err(errno) => {
+                    *unmapped = Some(pin);
+                    break Outcome::Made(Some(errno));
+                }
+            },
+            Err(err) => err,
+        };
+        let refused = refused_for_now(&err, blocks, open_cell).filter(|_| is_answered);
+        let Some(errno) = refused else {
+            log::error!("cladefsd: block image flush failed: {err:#}");
+            break Outcome::Failed(block_commit_errno(&err));
+        };
+        let tries = tries.get_or_insert_with(|| {
+            log::warn!("cladefsd: block image flush refused, to be tried again: {err:#}");
+            cladefs_core::open_cell::Tries::new()
+        });
+        let (closing, dropped) = {
+            let s = queue.lock();
+            (s.closing, s.drops_part_in_flight())
+        };
+        if dropped {
+            break Outcome::Dropped;
+        }
+        let mut waits_for_uploads = false;
+        if errno == Errno::ENOSPC {
+            urge_upload(open_cell);
+            waits_for_uploads = uploads_make_room(open_cell);
+            if !waits_for_uploads
+                && tries.lasted() >= FULL_CELL_TRIES
+                && may_be_full(open_cell, bytes)
+            {
+                log::error!("cladefsd: a block image's cell has no room for it: {err:#}");
+                break Outcome::Failed(errno);
+            }
+        }
+        if tries.are_stuck() && !waits_for_uploads {
+            queue.say_stuck(errno);
+        }
+        if !open_cell.tries_again(tries, errno, closing).await {
+            log::error!("cladefsd: block image flush given up, its cell deleted: {err:#}");
+            break Outcome::Failed(errno);
+        }
+    };
+    (outcome, batch.entries)
+}
+
+/// Gives up on what is on the queue, the image failed for `errno`: lost, if someone was answered for
+/// any of it, or for the batch in flight, as `answered` says.
+fn give_up(queue: &BlockQueue, errno: Errno, answered: bool) {
+    let mut waiting = Vec::new();
+    // Never permanently poison `failed` with `ENOSPC`: clients treat `ENOSPC` as transient and keep
+    // retrying, whereas a dead flusher cannot recover without reconnecting, so report `EIO` once
+    // unrecoverable.
+    let fatal = if errno == Errno::ENOSPC { Errno::EIO } else { errno };
     {
-        let b = Arc::clone(blocks);
-        // outside the simulation: best-effort deferred reclamation on Tokio's blocking pool; any
-        // unfreed extents stay listed in the durable root for later reclamation.
-        let _ = tokio::task::spawn_blocking(move || {
-            let cancel = AtomicBool::new(false);
-            b.reclaim_deferred_dying(&cancel);
-        })
-        .await;
+        let mut s = queue.lock();
+        s.in_flight = false;
+        s.in_flight_bytes = 0;
+        s.given_up = true;
+        s.failed.get_or_insert(fatal);
+        s.lost |= answered || s.queue.iter().any(QueuedCommit::is_answered);
+        waiting.extend(s.queue.drain(..).filter_map(|mut entry| entry.sync_reply.take()));
+        s.queued_bytes = 0;
+        s.buf_pool.clear();
+        s.buf_pool_cap = 0;
     }
-    Ok(())
+    for reply in waiting {
+        // Waiters may have dropped if connection disconnected.
+        let _ = reply.send(Err(fatal));
+    }
+    queue.flushed.notify(usize::MAX);
 }
 
 /// Background coalescing flusher for one attached writable [`BlockImage`].
@@ -1248,10 +1472,21 @@ async fn run_flusher(
     open_cell: Arc<OpenCell>,
     peer: Arc<Peer>,
 ) {
+    // The extents dying that a window still maps, as it couldn't be mapped anew: none is freed.
+    let mut unmapped: Option<block_device::PinnedRuns> = None;
     loop {
+        // The parts taken of a commit whose end was refused go first.
+        let drop_parts = std::mem::take(&mut queue.lock().drop_parts);
+        if drop_parts {
+            if !abort_staged_blocks(Arc::clone(&blocks)).await {
+                give_up(&queue, Errno::EIO, false);
+                break;
+            }
+            queue.lock().has_staged = false;
+        }
         // Wait for work or shutdown.
         let linger_deadline = {
-            let s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            let s = queue.lock();
             if s.queue.is_empty() {
                 if s.closing {
                     break;
@@ -1267,13 +1502,13 @@ async fn run_flusher(
         match linger_deadline {
             None => {
                 let has_pool = {
-                    let s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let s = queue.lock();
                     !s.buf_pool.is_empty()
                 };
                 if has_pool {
                     if tokio::time::timeout(IDLE_SHRINK_DELAY, queue.wake.notified()).await.is_err()
                     {
-                        let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut s = queue.lock();
                         if s.queue.is_empty() {
                             s.buf_pool.clear();
                             s.buf_pool_cap = 0;
@@ -1299,8 +1534,8 @@ async fn run_flusher(
 
         // Pop the next batch: coalesce consecutive async-acked `flush: true` entries, but keep
         // `sync_reply` entries and `flush: false` staged chunks isolated on their own boundaries.
-        let (batch, do_flush, max_seq, is_sync, had_staged) = {
-            let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (batch, max_seq) = {
+            let mut s = queue.lock();
             if s.queue.is_empty() {
                 if s.closing {
                     break;
@@ -1312,7 +1547,6 @@ async fn run_flusher(
             let first = s.queue.pop_front().expect("checked non-empty");
             let first_sync = first.sync_reply.is_some();
             let first_flush = first.flush;
-            let had_staged = s.has_staged;
             let mut max_seq = first.seq;
             batch_bytes = batch_bytes.saturating_add(first.bytes.buf.len());
             batch.push(first);
@@ -1334,133 +1568,64 @@ async fn run_flusher(
             s.queued_bytes = s.queued_bytes.saturating_sub(batch_bytes);
             s.in_flight = true;
             s.in_flight_bytes = batch_bytes;
-            (batch, first_flush, max_seq, first_sync, had_staged)
+            s.part_in_flight = !first_flush;
+            (Batch { entries: batch, made: 0, flush: first_flush }, max_seq)
         };
 
-        // Run the batch (retrying transient `ENOSPC` for already-acknowledged async batches while
-        // uploads can release local space or within a short grace window for transient external
-        // disk pressure, unless prior `BLOCK_COMMIT_MORE` chunks are staged and cannot be replayed
-        // after `abort_staged`).
-        let mut current_batch = batch;
-        let mut enospc_since: Option<tokio::time::Instant> = None;
-        let outcome = loop {
-            let (res, returned_batch) =
-                apply_and_flush_batch(Arc::clone(&blocks), current_batch, do_flush).await;
-            current_batch = returned_batch;
-            match res {
-                Ok(pin) => {
-                    if let Some(pin) = pin {
-                        if let Err(errno) =
-                            reclaim_dying_safely(&blocks, &open_cell, &peer, pin).await
-                        {
-                            break Err(errno);
-                        }
-                    }
-                    break Ok(());
-                }
-                Err(err) => {
-                    let errno = block_commit_errno(&err);
-                    let closing = queue.state.lock().unwrap_or_else(|e| e.into_inner()).closing;
-                    if !is_sync
-                        && !had_staged
-                        && !closing
-                        && errno == Errno::ENOSPC
-                        && !blocks.is_failed()
-                        && open_cell.halted().is_none()
-                    {
-                        let retryable = can_retry_enospc(&blocks, &open_cell)
-                            || enospc_since.get_or_insert_with(tokio::time::Instant::now).elapsed()
-                                < MAX_ENOSPC_RETRY_WITHOUT_UPLOADS;
-                        if retryable {
-                            urge_upload(&open_cell);
-                            // Best-effort rollback before retrying transient ENOSPC.
-                            let _ = abort_staged_blocks(Arc::clone(&blocks)).await;
-                            tokio::select! {
-                                biased;
-                                () = queue.wake.notified() => {}
-                                () = tokio::time::sleep(ENOSPC_RETRY_DELAY) => {}
-                            }
-                            continue;
-                        }
-                    }
-                    log::error!("cladefsd: block image flush failed ({errno:?}): {err:#}");
-                    break Err(errno);
-                }
+        let is_part = !batch.flush;
+        let (outcome, mut entries) =
+            make_batch(&queue, &blocks, &open_cell, &peer, batch, &mut unmapped).await;
+        let sync_reply = entries.last_mut().and_then(|entry| entry.sync_reply.take());
+        // A synchronous commit's failure is its caller's to hear of, and no other's, if the image is
+        // as good as it was, its changes undone (board 17396); as is a dropped part's.
+        let undone = match &outcome {
+            Outcome::Made(_) => false,
+            Outcome::Failed(_) if sync_reply.is_none() || open_cell.halted().is_some() => false,
+            Outcome::Failed(_) | Outcome::Dropped => {
+                !blocks.is_failed() && abort_staged_blocks(Arc::clone(&blocks)).await
             }
         };
-
-        let mut sync_reply = current_batch.last_mut().and_then(|e| e.sync_reply.take());
-        match outcome {
-            Ok(()) => {
-                {
-                    let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
-                    s.in_flight = false;
-                    s.in_flight_bytes = 0;
-                    s.flushed_seq = max_seq;
-                    s.has_staged = !do_flush;
-                    for entry in current_batch {
-                        s.recycle_buf(entry.bytes);
-                    }
-                }
-                if let Some(tx) = sync_reply.take() {
-                    // Caller may have dropped if connection disconnected.
-                    let _ = tx.send(Ok(()));
-                }
-                queue.flushed.notify(usize::MAX);
+        let answer = match outcome {
+            Outcome::Made(None) => Ok(()),
+            Outcome::Made(Some(unmapped)) => Err(unmapped),
+            Outcome::Dropped => Err(Errno::EIO),
+            Outcome::Failed(errno) => Err(errno),
+        };
+        if undone || matches!(outcome, Outcome::Made(_)) {
+            let mut s = queue.lock();
+            s.in_flight = false;
+            s.in_flight_bytes = 0;
+            s.flushed_seq = max_seq;
+            s.stuck = None;
+            s.has_staged = is_part && !undone;
+            s.drop_parts &= !undone;
+            if let (Outcome::Made(Some(errno)), false) = (&outcome, s.closing) {
+                // The window shows what is no more there: it is of no use to its client, but what
+                // it was answered for is made.
+                s.failed.get_or_insert(*errno);
             }
-            Err(errno) => {
-                // For a synchronous commit whose root did not fail uncertainly, abort staged state
-                // and return the exact errno without permanently poisoning the image (board 17396).
-                let recoverable = is_sync
-                    && !blocks.is_failed()
-                    && open_cell.halted().is_none()
-                    && abort_staged_blocks(Arc::clone(&blocks)).await;
-                // Never permanently poison `s.failed` with `ENOSPC`: clients treat `ENOSPC` as
-                // transient and keep retrying, whereas a dead flusher cannot recover without
-                // reconnecting, so report `EIO` once unrecoverable.
-                let fatal = if errno == Errno::ENOSPC { Errno::EIO } else { errno };
-                let mut dropped_waiters = Vec::new();
-                {
-                    let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
-                    s.in_flight = false;
-                    s.in_flight_bytes = 0;
-                    if recoverable {
-                        s.flushed_seq = max_seq;
-                        s.has_staged = false;
-                        for entry in current_batch {
-                            s.recycle_buf(entry.bytes);
-                        }
-                    } else {
-                        s.failed = Some(fatal);
-                        while let Some(mut entry) = s.queue.pop_front() {
-                            if let Some(tx) = entry.sync_reply.take() {
-                                dropped_waiters.push(tx);
-                            }
-                        }
-                        s.queued_bytes = 0;
-                        s.buf_pool.clear();
-                        s.buf_pool_cap = 0;
-                        drop(current_batch);
-                    }
-                }
-                if let Some(tx) = sync_reply.take() {
-                    // Caller may have dropped if connection disconnected.
-                    let _ = tx.send(Err(if recoverable { errno } else { fatal }));
-                }
-                for tx in dropped_waiters {
-                    // Waiters may have dropped if connection disconnected.
-                    let _ = tx.send(Err(fatal));
-                }
-                queue.flushed.notify(usize::MAX);
-                if !recoverable {
-                    break;
-                }
+            for entry in entries {
+                s.recycle_buf(entry.bytes);
             }
+        } else {
+            let answered = entries.is_empty() || entries.iter().any(QueuedCommit::is_answered);
+            // Before its caller is answered, whose charge may cover them.
+            drop(entries);
+            give_up(&queue, answer.err().unwrap_or(Errno::EIO), answered && sync_reply.is_none());
+        }
+        if let Some(reply) = sync_reply {
+            let answer = queue.lock().failed.map_or(answer, Err);
+            // Caller may have dropped if connection disconnected.
+            let _ = reply.send(answer);
+        }
+        queue.flushed.notify(usize::MAX);
+        if queue.lock().given_up {
+            break;
         }
     }
 
     // Roll back any incomplete `BLOCK_COMMIT_MORE` staged batch left on disconnect.
-    let needs_abort = queue.state.lock().unwrap_or_else(|e| e.into_inner()).has_staged;
+    let needs_abort = queue.lock().has_staged;
     if needs_abort && !blocks.is_failed() {
         // Best-effort rollback on disconnect: reopen orphan recovery also cleans staged extents.
         let _ = abort_staged_blocks(blocks).await;

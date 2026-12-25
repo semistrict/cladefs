@@ -22,8 +22,9 @@ use bucket_cell::layout::CellId;
 /// no more than that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "cell {cell} closed without its last commits: it had made them up to {committed}, and its \
-     directory holds them up to {local}"
+    "cell {cell} closed without its last commits: it had made them up to {committed}{}, and its \
+     directory holds them up to {local}",
+    and_unmade(.unmade)
 )]
 pub struct LostCommits {
     pub cell: CellId,
@@ -31,6 +32,16 @@ pub struct LostCommits {
     pub committed: u64,
     /// The last its directory holds.
     pub local: u64,
+    /// Whether its user was answered for commits it never made
+    /// ([`crate::LocalCell::lose_unmade_commits`]).
+    pub unmade: bool,
+}
+
+fn and_unmade(unmade: &bool) -> &'static str {
+    match unmade {
+        true => ", and was to make more",
+        false => "",
+    }
 }
 
 /// What the cells of a host closed without, of the commits they had answered for, by their

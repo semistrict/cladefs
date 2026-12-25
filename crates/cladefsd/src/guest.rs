@@ -10,7 +10,9 @@
 //! of it, its stats and a shrink, it answers as a VM process without a guest of its own would.
 
 use crate::Daemon;
-use crate::codec::{Data, Forked, Opened, Opening, ReadInto, Request, Told};
+use crate::codec::{
+    BlockAttached, BlockRun, Data, Forked, Opened, Opening, ReadInto, Request, Told,
+};
 use crate::wire::{AsyncReceiver, AsyncSender, Header, Message, REPLY};
 use bucket_cell::cell::Kind;
 use cladefs_core::{Commit, Errno, ExtentId, WriteBarriers};
@@ -226,6 +228,56 @@ impl Guest {
     pub async fn make_version(&self) -> Result<u64, Errno> {
         Ok(Forked::decode(&self.call(&Request::Version { require_frozen: false }).await?.header)?
             .version)
+    }
+
+    /// Attaches its cell's block image, which the daemon keeps for it (`BLOCK_ATTACH`): its size.
+    pub async fn attach_block_image(&self) -> Result<u64, Errno> {
+        let reply = self.call(&Request::BlockAttach).await?;
+        Ok(BlockAttached::decode(&reply.header)?.size)
+    }
+
+    /// Writes `data` at `offset` in the block image, made `size` bytes, and commits it
+    /// (`BLOCK_COMMIT`), with the parts sent before it: answered once it is on the daemon's queue,
+    /// or in the cell if `sync`.
+    pub async fn commit_blocks(
+        &self,
+        offset: u64,
+        data: &[u8],
+        size: u64,
+        sync: bool,
+    ) -> Result<(), Errno> {
+        self.send_blocks(offset, data, Some(size), sync, false).await
+    }
+
+    /// Sends `data`, to go at `offset` in the block image, as a part of the commit
+    /// [`Guest::commit_blocks`] makes next (`BLOCK_COMMIT_MORE`).
+    pub async fn send_part(&self, offset: u64, data: &[u8]) -> Result<(), Errno> {
+        self.send_blocks(offset, data, None, false, true).await
+    }
+
+    async fn send_blocks(
+        &self,
+        offset: u64,
+        data: &[u8],
+        size: Option<u64>,
+        sync: bool,
+        more: bool,
+    ) -> Result<(), Errno> {
+        let runs = [BlockRun { offset, len: data.len() as u64 }];
+        let commit = Request::BlockCommit {
+            runs: std::borrow::Cow::Borrowed(&runs),
+            data: Data::Inline(data),
+            size,
+            sync,
+            uploaded: false,
+            more,
+        };
+        self.call(&commit).await.map(drop)
+    }
+
+    /// `len` bytes at `offset` in the block image, once what is on the daemon's queue is in it.
+    pub async fn read_blocks(&self, offset: u64, len: u64) -> Result<Vec<u8>, Errno> {
+        Ok(self.call(&Request::BlockFault { offset, len, read: true }).await?.payload)
     }
 
     /// Quiesces its cell, as a VM paused to be migrated, or to release its cells, does before its
