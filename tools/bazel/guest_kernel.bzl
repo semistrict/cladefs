@@ -50,8 +50,6 @@ tar -xf "$root/{kernel_tar}" -C "$src"
 for patch in \\
     0003-virtio-extent.patch \\
     0011-dax-a-folio-put-for-good-keeps-no-share-count.patch \\
-    0014-fs-rotate-inodes-whose-page-cache-could-not-be-dropped.patch \\
-    0015-fs-dont-lose-inodes-another-lru-walker-is-isolating.patch \\
     0016-dax-ops-flush-hook.patch \\
     0017-dax-flush-dirty-entries-before-layout-break-delete.patch \\
     0018-dax-downgrade-pmd-entry-on-pte-cow-write-fault.patch \\
@@ -60,7 +58,8 @@ for patch in \\
     0021-mm-page-reporting-let-nr-page-orders-pause-reporting.patch \\
     0022-dax-wait-for-folio-idle-before-disassociating.patch \\
     0023-xfs-dax-keep-page-faults-out-of-a-cow-write.patch \\
-    0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch; do
+    0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch \\
+    0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 

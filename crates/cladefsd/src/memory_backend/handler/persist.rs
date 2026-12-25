@@ -493,33 +493,25 @@ impl Vm {
             let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
             let abort_scan = |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                 abort.store(true, Ordering::Release);
-                // Unregister all UFFD ranges BEFORE closing our duplicate fd so the kernel wakes
-                // any `process_vm_readv` sleeping in `handle_userfault` even when the VM process
-                // retains its own original userfaultfd descriptor (which prevents
-                // `userfaultfd_release()` on daemon close) or is a same-process test peer where
-                // `peer.kill()` is skipped (review 283 #1635, review 286 #1644).
-                if let Some(active) = uffd.take() {
-                    for region in &self.regions {
-                        let base = region.described.base_host_virt_addr;
-                        let size = region.described.size as u64;
-                        if active.unregister(base, size).is_err() {
-                            for (&start, &(len, _)) in &region.layout.0 {
-                                if len > 0 {
-                                    // Undo partial fault registration while preserving the original error.
-                                    let _ = active.unregister(base + start, len);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(addr) = fault_addr {
-                        // Undo partial fault registration while preserving the original error.
-                        let _ = active.unregister(addr, ps);
-                    }
-                    drop(active);
+                let peer_disconnected = self.gone.load(Ordering::Acquire);
+                // Shut down the backend socket first so the peer observes backend loss immediately,
+                // then fence any live external peer before unregistering and waking UFFD (or defer
+                // UFFD release until exit if SIGKILL fails on a still-live peer; board #19695).
+                let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Err(err) = writer.shutdown(Shutdown::Both)
+                    && err.kind() != std::io::ErrorKind::NotConnected
+                {
+                    log::error!(
+                        "cladefsd: shutting a VM's memory backend socket on persist abort: {err}"
+                    );
                 }
-                if !self.peer.is_self() {
-                    // The failed peer may already have exited.
-                    let _ = self.peer.kill();
+                drop(writer);
+                if let Some(active) = uffd.take() {
+                    self.teardown_uffd(
+                        active,
+                        fault_addr.map(|addr| (addr, ps)),
+                        peer_disconnected,
+                    );
                 }
             };
             // No return while it runs: the scope would wait for it.

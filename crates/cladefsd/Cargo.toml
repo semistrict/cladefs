@@ -15,7 +15,7 @@ tests-kms = ["testing", "cladefs_core/tests-kms", "cladefs_fs/tests-kms", "clade
 
 [dependencies]
 anyhow.workspace = true
-async-task = "4.7.1"
+async-task = "4.8.0"
 async-trait.workspace = true
 base32_id.workspace = true
 block_device.workspace = true
@@ -34,7 +34,7 @@ formats.workspace = true
 futures.workspace = true
 host_fs.workspace = true
 http-body = "1.1.0"
-hyper-util = { version = "0.1.21", features = ["tokio"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 libc.workspace = true
 local_cell.workspace = true
 log.workspace = true
@@ -44,9 +44,9 @@ opentelemetry-otlp = { version = "0.33.1", default-features = false, features = 
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
 pin-project-lite.workspace = true
 pprof = { version = "0.15.0", default-features = false, features = ["frame-pointer"] }
-prost = "0.14.4"
+prost = "0.14.6"
 rand.workspace = true
-rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std"] }
 serde.workspace = true
 serde_json = "1.0.157"
 sha2.workspace = true
@@ -54,7 +54,7 @@ extent_device.workspace = true
 tokio.workspace = true
 tokio-stream = { version = "0.1.19", features = ["net"] }
 tonic = { package = "madsim-tonic", version = "=0.6.0", features = ["tls-aws-lc"] }
-tonic-health = "0.14.6"
+tonic-health = "0.14.11"
 tower = "0.5.3"
 unkernel_host.workspace = true
 url.workspace = true
@@ -65,7 +65,7 @@ libmimalloc-sys.workspace = true
 mimalloc = { workspace = true, features = ["extended"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser = "0.19.0"
+fuser = "0.23.0"
 
 [dev-dependencies]
 bucket_cell = { workspace = true, features = ["testing"] }

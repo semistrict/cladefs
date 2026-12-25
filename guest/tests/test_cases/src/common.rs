@@ -60,7 +60,7 @@ pub fn fault_injection_should_run() -> ShouldRun {
 }
 
 /// cladefs: how many times slower than a release one the guest kernel is, by its kind,
-/// CLADEFS_GUEST_KERNEL_BUILD's, as scripts/lib/test-linux-host.sh built it (a release one if
+/// CLADEFS_GUEST_KERNEL_BUILD's (a release one if
 /// unset): what a test's time limits scale by (TASK-168). The debug kernel's measured: its checks
 /// of a second or more took 1.37 times the release kernel's at most (GCE r561, r562 against r560,
 /// r563). The others' guessed, KASAN's from its outrunning the checks' 180 s where the release
@@ -248,7 +248,7 @@ pub fn resident(pid: u32) -> u64 {
 }
 
 /// cladefs: a case's measurements, in the fs bench's shape (test_fs_bench.rs), which
-/// scripts/bench-ab.py compares two sides' rounds of (TASK-330.4): each a workload of one value
+/// scripts/perf_nightly.py reads (TASK-330.4): each a workload of one value
 /// a run, its unit and whether higher is better; and the checks the case failed, how many of each
 /// kind and what each said. [`Measured::save`] writes them to CLADEFS_BENCH_RESULTS, if set, as
 /// `bench-CASE.json`.

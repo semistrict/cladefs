@@ -13,8 +13,8 @@ pub const PAGER_THREADS: usize = 6;
 /// Maximum automatic worker thread count for [`pager_threads`] (board 15560).
 pub(super) const PAGER_THREADS_MAX: usize = 24;
 
-/// Computes the pager runtime worker count from host CPU count and an optional
-/// `CLADEFSD_PAGER_THREADS` override (board 15560).
+/// Computes the pager runtime worker count from host CPU count and an optional override (board
+/// 15560).
 ///
 /// Preserves [`PAGER_THREADS`] (`6`) on small hosts (<= 12 cores) so small-host RSS and buffer
 /// budgets stay unchanged, and scales as `cpus / 2` up to 24 workers on larger multi-core hosts.

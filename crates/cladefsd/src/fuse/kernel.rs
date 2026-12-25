@@ -190,27 +190,17 @@ impl Filesystem for Files {
         &self,
         _req: &Request,
         ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<fuser::TimeOrNow>,
-        _mtime: Option<fuser::TimeOrNow>,
-        _ctime: Option<std::time::SystemTime>,
+        changes: fuser::SetAttr,
         _fh: Option<FileHandle>,
-        _crtime: Option<std::time::SystemTime>,
-        _chgtime: Option<std::time::SystemTime>,
-        _bkuptime: Option<std::time::SystemTime>,
-        _flags: Option<fuser::BsdFileFlags>,
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let set = self.with(|daemon| {
             let attr = super::getattr(daemon, ino.0)?;
-            if mode.is_some() || uid.is_some() || gid.is_some() {
+            if changes.mode.is_some() || changes.uid.is_some() || changes.gid.is_some() {
                 return Err(Errno::EPERM);
             }
-            if size.is_some_and(|size| size != attr.size || attr.dir) {
+            if changes.size.is_some_and(|size| size != attr.size || attr.dir) {
                 return Err(Errno::EPERM);
             }
             Ok(file_attr(daemon, attr))
@@ -372,10 +362,10 @@ impl Filesystem for Files {
         fh: FileHandle,
         offset: u64,
         length: u64,
-        mode: i32,
+        mode: fuser::FallocateFlags,
         reply: ReplyEmpty,
     ) {
-        match self.with(|daemon| super::fallocate(daemon, fh.0, offset, length, mode)) {
+        match self.with(|daemon| super::fallocate(daemon, fh.0, offset, length, mode.bits())) {
             // FUSE reply.ok sends success and returns no Result.
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(err)),

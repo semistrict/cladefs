@@ -32,8 +32,7 @@ vm-superio.workspace = true
 zerocopy.workspace = true
 
 [features]
-# The fuzz harness (libmachine::net::fuzz), for the cargo-fuzz targets in
-# fuzz/.
+# The fuzz harness (libmachine::net::fuzz).
 fuzzing = ["machine_net/fuzzing"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]

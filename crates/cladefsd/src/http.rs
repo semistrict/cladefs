@@ -2,14 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! The daemon's HTTP server, on the address `CLADEFSD_METRICS` names: its metrics, `GET /metrics`,
-//! for whoever scrapes them (TASK-47, `super::metrics`); cladefs: and its z-pages, under `/z/`, for
-//! whoever looks into it (TASK-672, `super::zpages`). A server of its own, small, as what it
-//! answers is a few requests, each on a thread of its own, within deadlines that no client holds
-//! past.
+//! The daemon's HTTP server, on the address `[telemetry].metrics` names: its metrics, `GET
+//! /metrics`, for whoever scrapes them (TASK-47, `super::metrics`); cladefs: and its z-pages, under
+//! `/z/`, for whoever looks into it (TASK-672, `super::zpages`). A server of its own, small, as
+//! what it answers is a few requests, each on a thread of its own, within deadlines that no client
+//! holds past.
 //!
-//! cladefs: `CLADEFSD_ZPAGES` says where the z-pages are served (board 8559): unset, with the
-//! metrics, on `CLADEFSD_METRICS`' address; `off`, nowhere; an address (`HOST:PORT`), there alone,
+//! cladefs: `[telemetry].zpages` says where the z-pages are served (board 8559): unset, with the
+//! metrics, on `metrics`' address; `off`, nowhere; an address (`HOST:PORT`), there alone,
 //! the metrics' address serving `/metrics` alone. Whoever may reach the z-pages may profile the
 //! daemon's CPU and change what it logs, which whoever scrapes its metrics need not
 //! (hotbed question 501).
@@ -69,15 +69,15 @@ impl Response {
 /// cladefs: what a server answers (board 8559): the metrics, the z-pages, or both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pages {
-    /// `/metrics` and `/z/`, on one address: `CLADEFSD_ZPAGES` unset.
+    /// `/metrics` and `/z/`, on one address: `[telemetry].zpages` unset.
     All,
     /// `/metrics` alone: the z-pages served on an address of their own, or nowhere.
     Metrics,
-    /// `/z/` alone, on `CLADEFSD_ZPAGES`' address.
+    /// `/z/` alone, on `[telemetry].zpages`' address.
     Zpages,
 }
 
-/// cladefs: where the z-pages are served, as `CLADEFSD_ZPAGES` says (board 8559).
+/// cladefs: where the z-pages are served, as `[telemetry].zpages` says (board 8559).
 #[cfg(not(madsim))]
 enum Zpages {
     /// With the metrics: unset.

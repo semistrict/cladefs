@@ -2,14 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Hunts for bugs the seeds CI replays on every push don't reach (TASK-160.28): each night, guest/sim's
-# zloop over 20,000 seeds of interleave and failures it hasn't run, from a first seed that moves
-# with the run's number, fxfs-posix's model and corruption tests at 50 times their cases, and
-# cladefsd's compromised VM process beside other tenants at 160 times its (TASK-149.17), from seeds
-# of the run's own; and cladefsd against a degraded bucket for half an hour (TASK-330.3). CPU alone,
-# no secrets. What failed is kept, a run's artifact, with how to
-# run it again; an open bug's failure, as guest/sim/known-failures and crates/fxfs-posix/known-panics
-# list them, doesn't fail a hunt.
+# Hunts for bugs the seeds CI replays on every push don't reach (TASK-160.28): each night,
+# cladefsd's compromised VM process beside other tenants (TASK-149.17), cladefsd against a degraded
+# bucket (TASK-330.3), the coverage-guided and Go fuzzers, the F_DISK shadow fuzzer, the workspace's
+# proptests and the unkernel torture soak, from seeds of the run's own. CPU alone, no secrets. What
+# failed is kept, a run's artifact, with how to run it again.
 #
 # It runs on GitHub's runners and as hotbed's registered `hunt` (board 17468), each at its scale
 # (the `plan` job, scripts/hunt-scale.py): on hotbed's nodes, hours of fuzzing a night, each

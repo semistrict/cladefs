@@ -13,7 +13,7 @@ tests-kms = ["testing", "cladefs_core/tests-kms"]
 
 [dependencies]
 anyhow.workspace = true
-async-task = "4.7.1"
+async-task = "4.8.0"
 async-trait.workspace = true
 # cladefs: a VM's memory as a cell (`memory_cell`).
 block_device.workspace = true

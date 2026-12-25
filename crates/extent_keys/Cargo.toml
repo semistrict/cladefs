@@ -17,7 +17,7 @@ aws-lc-rs = { workspace = true, optional = true }
 # associated data given a piece at a time (`Aead::tag`, board 10553), which aws-lc-rs takes whole.
 aws-lc-sys = { workspace = true, optional = true }
 # cladefs: pure-Rust SHA-256 and CSPRNG for `pure-crypto` wasm32 builds (board 15939).
-getrandom = { version = "0.4.3", features = ["wasm_js"], optional = true }
+getrandom = { version = "0.4.4", features = ["wasm_js"], optional = true }
 sha2 = { workspace = true, optional = true }
 # cladefs: atexit(3), which stops random draws as the process exits (src/random.rs, TASK-650).
 formats.workspace = true
@@ -35,7 +35,7 @@ aws-sdk-kms = { workspace = true, optional = true }
 # their bodies' buffers zeroed (bytes, MIT), its URL parsed by url (MIT OR Apache-2.0). Each is in
 # the build already, through object_store and bucket_cell.
 base64 = { workspace = true, optional = true }
-bytes = { version = "1.12.1", optional = true }
+bytes = { version = "1.12.2", optional = true }
 # cladefs: Google Cloud KMS's REST API (TASK-411.18), each in the build already through object_store
 # and bucket_cell: reqwest (MIT OR Apache-2.0) over rustls, serde_json (MIT OR Apache-2.0),
 # base64 (MIT OR Apache-2.0), crc-fast's CRC32C (MIT OR Apache-2.0) for its integrity fields,
@@ -56,7 +56,7 @@ serde_json = { version = "1.0.157", optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 # tokio itself, outside the madsim simulation (doc-24).
-tokio = { version = "=1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync"], optional = true }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync"], optional = true }
 url = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["serde"], optional = true }
 
@@ -66,7 +66,7 @@ proptest.workspace = true
 tempfile.workspace = true
 # The fake HTTP services of the HTTP backends' tests (kms/fake_http.rs) read and write their
 # sockets.
-tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["io-util"] }
 
 [lints]
 workspace = true

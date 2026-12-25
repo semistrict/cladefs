@@ -17,7 +17,7 @@
 //!   scales to half the remaining room while FUSE cells are attached so multi-file reads don't
 //!   thrash zstd decompression (board 12313).
 //!
-//! - Flushing commits the cell ordered (or waits for the fast WAL on a fast-WAL cell), within its
+//! - Flushing commits the cell ordered (or waits for the Peer WAL on a `Wal` cell), within its
 //!   uploader's lag; closing commits it uploaded, as a closed image's cell is whole in its bucket.
 //! - Its commits run on the bucket runtime, off Fxfs's executor threads, as their disk work's
 //!   `block_in_place` hands that runtime's other tasks on (board 5614).

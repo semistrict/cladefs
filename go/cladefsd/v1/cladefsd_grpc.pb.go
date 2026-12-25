@@ -4,9 +4,10 @@
 
 // The extent daemon's control API (TASK-43.3): what the host's VM manager, which launches the
 // VMMs, asks cladefsd to do with the VMs' disks, the extent stores it serves them. It is
-// served over a Unix socket (`CLADEFSD_GRPC`), the daemon's user's alone, mode 0600 whatever
-// its umask (TASK-159), as every caller may do everything. VM processes do not use it: they keep
-// the extent protocol on the daemon's VM sockets, which carries their memory as file descriptors.
+// served over a Unix socket (`[daemon].control_socket`), the daemon's user's alone, mode 0600
+// whatever its umask (TASK-159), as every caller may do everything. VM processes do not use it:
+// they keep the extent protocol on the daemon's VM sockets, which carries their memory as file
+// descriptors.
 //
 // Tenants (Grant, Revoke) are defence in depth, should a guest escape into its VMM: a tenant's
 // VM processes connect to the tenant's own socket, through which they name cells in the
@@ -365,10 +366,10 @@ type CladefsdClient interface {
 	// Shreds a cell (TASK-411.7, doc-16 Shredding): takes every wrapped KEK out of its object in the
 	// daemon's bucket, by a conditional update, so that its keys unwrap no more and no host
 	// takes it again; then forgets what this host holds of its keys, as ForgetTenantKeys does for a
-	// tenant. Call it on every host that may hold the cell or serve it: the first call
-	// shreds it, the others find it shredded and forget. Only as strong as the bucket keeps no older
-	// version of the cell's object: with versioning on, a lifecycle rule must expire non-current
-	// versions. A cell with no object, NOT_FOUND (ENOENT).
+	// tenant. One call is enough: every other host forgets them as it next reads the bucket's
+	// `events`. Only as strong as the bucket keeps no older version of the cell's object: with
+	// versioning on, a lifecycle rule must expire non-current versions. A cell with no object,
+	// NOT_FOUND (ENOENT).
 	ShredCell(ctx context.Context, in *ShredCellRequest, opts ...grpc.CallOption) (*ShredCellResponse, error)
 	// Has the daemon forget what it holds of a tenant's keys (TASK-411.7, doc-16 Shredding), once
 	// the tenant's KEK is destroyed (the tenant shredded), or revoked, in the KMS: its cells open
@@ -382,8 +383,8 @@ type CladefsdClient interface {
 	// Shreds a tenant under the bucket KMS (TASK-411.27, doc-16 The bucket KMS): replaces its KEK
 	// object in the daemon's bucket (tenants/<tenant>/kek) by a tombstone, so that no key its KEK
 	// wrapped unwraps on any host and none is made it again; then forgets what this host holds of its
-	// keys, as ForgetTenantKeys does. Call it on every host: the first call shreds it, the others
-	// find it shredded and forget; hosts not told refuse the tenant once they read its KEK object
+	// keys, as ForgetTenantKeys does. One call is enough: every other host forgets them as it next
+	// reads the bucket's `events`, and refuses the tenant, told or not, once it reads its KEK object
 	// again, within a minute. Only as strong as the bucket keeps no older version of the KEK object:
 	// with versioning on, a lifecycle rule must expire non-current versions. A daemon whose KMS is
 	// not the bucket KMS (CLADEFS_KMS names one) shreds nothing: FAILED_PRECONDITION (ENOTSUP); destroy
@@ -391,7 +392,7 @@ type CladefsdClient interface {
 	ShredTenant(ctx context.Context, in *ShredTenantRequest, opts ...grpc.CallOption) (*ShredTenantResponse, error)
 	// Reloads what of the daemon's KMS configuration reloads live (board 8487, doc-16 What
 	// reloads): the key overrides file of each KMS named by a URL (its keys=FILE), and the master
-	// keys of each bucket KMS (CLADEFS_MASTER_KEY_FILE's, or CLADEFSD_BUCKET_<N>_'s for bucket N's),
+	// keys of each bucket KMS (CLADEFS_MASTER_KEY_FILE's),
 	// each read again as at the start, so that a tenant onboarded with a key of its own (BYOK), or a
 	// master key added, takes effect without a restart. Applied whole or not at all, a refusal
 	// changing nothing: a file not to be read, or holding a line that is not one, INVALID_ARGUMENT
@@ -400,7 +401,7 @@ type CladefsdClient interface {
 	// while it has cells in a bucket under that KMS, which would open no more, or a master key
 	// removed while the registry of buckets records it as its bucket's or a tenant's KEK object is
 	// under it; a bucket to check out of reach, INTERNAL (EIO); a daemon with no bucket of its own
-	// (CLADEFSD_BUCKET) to check against, FAILED_PRECONDITION (ENOTSUP). Each KMS's URL, credentials,
+	// ([bucket].url) to check against, FAILED_PRECONDITION (ENOTSUP). Each KMS's URL, credentials,
 	// and which KMS each bucket is under, stay the daemon's start's. Call it on every host.
 	ReloadKms(ctx context.Context, in *ReloadKmsRequest, opts ...grpc.CallOption) (*ReloadKmsResponse, error)
 	// Decommissions a host gone for good, of the incarnation given (backlog doc-25): its tombstone
@@ -1409,10 +1410,10 @@ type CladefsdServer interface {
 	// Shreds a cell (TASK-411.7, doc-16 Shredding): takes every wrapped KEK out of its object in the
 	// daemon's bucket, by a conditional update, so that its keys unwrap no more and no host
 	// takes it again; then forgets what this host holds of its keys, as ForgetTenantKeys does for a
-	// tenant. Call it on every host that may hold the cell or serve it: the first call
-	// shreds it, the others find it shredded and forget. Only as strong as the bucket keeps no older
-	// version of the cell's object: with versioning on, a lifecycle rule must expire non-current
-	// versions. A cell with no object, NOT_FOUND (ENOENT).
+	// tenant. One call is enough: every other host forgets them as it next reads the bucket's
+	// `events`. Only as strong as the bucket keeps no older version of the cell's object: with
+	// versioning on, a lifecycle rule must expire non-current versions. A cell with no object,
+	// NOT_FOUND (ENOENT).
 	ShredCell(context.Context, *ShredCellRequest) (*ShredCellResponse, error)
 	// Has the daemon forget what it holds of a tenant's keys (TASK-411.7, doc-16 Shredding), once
 	// the tenant's KEK is destroyed (the tenant shredded), or revoked, in the KMS: its cells open
@@ -1426,8 +1427,8 @@ type CladefsdServer interface {
 	// Shreds a tenant under the bucket KMS (TASK-411.27, doc-16 The bucket KMS): replaces its KEK
 	// object in the daemon's bucket (tenants/<tenant>/kek) by a tombstone, so that no key its KEK
 	// wrapped unwraps on any host and none is made it again; then forgets what this host holds of its
-	// keys, as ForgetTenantKeys does. Call it on every host: the first call shreds it, the others
-	// find it shredded and forget; hosts not told refuse the tenant once they read its KEK object
+	// keys, as ForgetTenantKeys does. One call is enough: every other host forgets them as it next
+	// reads the bucket's `events`, and refuses the tenant, told or not, once it reads its KEK object
 	// again, within a minute. Only as strong as the bucket keeps no older version of the KEK object:
 	// with versioning on, a lifecycle rule must expire non-current versions. A daemon whose KMS is
 	// not the bucket KMS (CLADEFS_KMS names one) shreds nothing: FAILED_PRECONDITION (ENOTSUP); destroy
@@ -1435,7 +1436,7 @@ type CladefsdServer interface {
 	ShredTenant(context.Context, *ShredTenantRequest) (*ShredTenantResponse, error)
 	// Reloads what of the daemon's KMS configuration reloads live (board 8487, doc-16 What
 	// reloads): the key overrides file of each KMS named by a URL (its keys=FILE), and the master
-	// keys of each bucket KMS (CLADEFS_MASTER_KEY_FILE's, or CLADEFSD_BUCKET_<N>_'s for bucket N's),
+	// keys of each bucket KMS (CLADEFS_MASTER_KEY_FILE's),
 	// each read again as at the start, so that a tenant onboarded with a key of its own (BYOK), or a
 	// master key added, takes effect without a restart. Applied whole or not at all, a refusal
 	// changing nothing: a file not to be read, or holding a line that is not one, INVALID_ARGUMENT
@@ -1444,7 +1445,7 @@ type CladefsdServer interface {
 	// while it has cells in a bucket under that KMS, which would open no more, or a master key
 	// removed while the registry of buckets records it as its bucket's or a tenant's KEK object is
 	// under it; a bucket to check out of reach, INTERNAL (EIO); a daemon with no bucket of its own
-	// (CLADEFSD_BUCKET) to check against, FAILED_PRECONDITION (ENOTSUP). Each KMS's URL, credentials,
+	// ([bucket].url) to check against, FAILED_PRECONDITION (ENOTSUP). Each KMS's URL, credentials,
 	// and which KMS each bucket is under, stay the daemon's start's. Call it on every host.
 	ReloadKms(context.Context, *ReloadKmsRequest) (*ReloadKmsResponse, error)
 	// Decommissions a host gone for good, of the incarnation given (backlog doc-25): its tombstone

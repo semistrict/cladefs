@@ -468,7 +468,7 @@ pub struct DirEntry {
 /// Bounded metadata cache for immutable read-only volumes. Checked under a shared `RwLock` before
 /// taking [`MountedVolume::state`] so Finder's repeated `getattr`, `lookup` (including `.DS_Store`
 /// and `._*` misses), `stat_child`, `readdir`, `readlink`, and `getxattr`/`listxattr` probes never
-/// block on V8.
+/// block on the guest.
 ///
 /// Lock hierarchy invariant: fast-path readers take `ro_cache.read()` only; every `ro_cache.write()`
 /// mutation/eviction runs while holding `self.state` so `reclaim`/`unmount` can never race with

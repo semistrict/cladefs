@@ -2,16 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! TASK-685.9 (doc-24): cladefsd under madsim, built with `RUSTFLAGS="--cfg madsim"`: two daemons
-//! booted as simulated hosts, each its own node with its own environment, sharing a bucket in
-//! memory, their control APIs on the simulated network. A cell made on one, its commits synced, is
-//! taken by the other at a later placement's token. TASK-685.5: the bucket's requests ordered and
-//! failed, before or after landing, and the bucket out of reach for stretches, as the seed says
-//! (`bucket_cell::faults::Seeded`), which the daemons' retries ride out. TASK-685.7: fault
-//! profiles, each a family of FoundationDB's (partitions one way, both and shifting, loss, peers
-//! changed, drains, frees and the collector, bases forked and deleted, memory and disk pressure),
-//! a swarm of them per seed, and a search per rule of the protocol's and the open cells' that the
-//! profiles reach, which finds it needed.
+//! cladefsd under madsim (doc-24, TASK-685.9), built with `--config=madsim`: daemons booted as
+//! simulated hosts, each its own node with its own environment, sharing a bucket in memory, their
+//! control and peer APIs on the simulated network, and the bucket's requests ordered and failed as
+//! the seed says (`bucket_cell::faults::Seeded`). Here are the scenarios a test spells out, each
+//! over many seeds; the worlds the fuzzer draws are `sim`'s, which `madsim_fuzz.rs` runs too.
 
 #![cfg(madsim)]
 

@@ -33,7 +33,7 @@
 //!
 //! cladefs: the host's disk, governed alike (backlog doc-22, TASK-539.9): each filesystem the
 //! daemon keeps cells or its part cache on, a disk (`bucket_cell::host_disk`), is the daemon's but
-//! for a headroom ([`disk_headroom`]), and no more than `CLADEFSD_DISK_BYTES` of all of them
+//! for a headroom ([`disk_headroom`]), and no more than `[disk].cap` of all of them
 //! together, if that is set. Its cells come first; the part cache takes what they leave, evicted at
 //! once as they need it; then, its cells near the allowance ([`pressured`]), their uploaders are
 //! urged, and past it their guests' writes refused. The policy is here, its look at the disks in
@@ -51,7 +51,7 @@ use std::time::Duration;
 pub const INTERVAL: Duration = Duration::from_millis(100);
 
 /// What the governor leaves free of the memory available to the daemon:
-/// `CLADEFSD_HEADROOM` bytes, or a sixteenth of the memory the daemon may have, `limit`
+/// `[memory].headroom` bytes, or a sixteenth of the memory the daemon may have, `limit`
 /// ([`limit`]), 1 GiB at least and half of `limit` at most: room for VMs' memory to grow into
 /// between looks, and for the host's own (board 8357).
 /// Typed memory governor configuration from TOML `[memory]` (board 15645).
@@ -928,8 +928,8 @@ pub(super) fn start_on(daemon: &Arc<Daemon>, cfg: MemoryGovernorConfig) -> Resul
 /// The host's support for governed mode on Linux (board 14217's doctor runs these, every one, before
 /// the daemon starts, refusing if any fails): `cachestat(2)`; MGLRU enabled; host swap
 /// (`SwapTotal >= floor`); and cgroup v2 reclaim permissions, a writable cgroup2 `/sys/fs/cgroup`
-/// plus either `CAP_DAC_OVERRIDE` or explicit `CLADEFSD_VM_CGROUP_DELEGATED=1` when VM cgroups are
-/// delegated to the daemon's user. Each check's name, and what it found, or what is wrong.
+/// plus either `CAP_DAC_OVERRIDE` or explicit `[memory].vm_cgroup_delegated = true` when VM cgroups
+/// are delegated to the daemon's user. Each check's name, and what it found, or what is wrong.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub fn governed_checks(
     floor: u64,
@@ -2037,15 +2037,15 @@ fn reclaim_connected_vms(
     }
 }
 
-/// cladefs: what the disk governor leaves free of a filesystem, as `CLADEFSD_DISK_HEADROOM` or
-/// TOML `[disk].headroom` / `[[disks]].headroom` says.
+/// cladefs: what the disk governor leaves free of a filesystem, as `[disk].headroom` or
+/// `[[disks]].headroom` says.
 pub use bucket_cell::host_disk::DiskHeadroom;
 
-/// cladefs: the headroom `CLADEFSD_DISK_HEADROOM` gives, if any: bytes, or `N%` of each
-/// filesystem; refused otherwise, naming the variable.
+/// cladefs: the headroom `value` gives, if any: bytes, or `N%` of each filesystem; refused
+/// otherwise.
 pub fn disk_headroom_of(value: Option<&str>) -> Result<Option<DiskHeadroom>, String> {
     let Some(value) = value.filter(|value| !value.is_empty()) else { return Ok(None) };
-    let refused = || format!("CLADEFSD_DISK_HEADROOM is bytes or N%, not {value:?}");
+    let refused = || format!("[disk].headroom is bytes or N%, not {value:?}");
     match value.strip_suffix('%') {
         Some(percent) => match percent.parse() {
             Ok(percent) if percent < 100 => Ok(Some(DiskHeadroom::Percent(percent))),

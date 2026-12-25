@@ -9,7 +9,7 @@
 //! acknowledged in the bucket, whose collector takes it back (TASK-165.8).
 //!
 //! Every cell directory keeps its cell in a bucket, which its description names (TASK-165.6): one
-//! made on a host of cladefs's system, this host's (`CLADEFSD_BUCKET`); one made elsewhere, as an
+//! made on a host of cladefs's system, this host's (`[bucket].url`); one made elsewhere, as an
 //! image of the cladefs CLI's or a test's is, a file bucket of its own, beside its directory, which
 //! its forks share ([`create`]). Opening a cell directory opens its bucket ([`Opened`]), the one
 //! this process has of that URL ([`bucket`]). A cell directory made by older code, of an older
@@ -763,7 +763,7 @@ pub async fn create_unmade_with_kind_on(
         created_cell = Some(cell);
         // Pre-generate and persist our non-zero taking `holder` into `UNMADE` BEFORE writing
         // `store` and BEFORE calling `head::take`, so a failure or crash after the epoch-1 take
-        // (including Fast WAL activation or `made()` failure) still matches `OwnedBy { holder }`
+        // (including Peer WAL activation or `made()` failure) still matches `OwnedBy { holder }`
         // and never wedges with `ESTALE`, while any other writer's take is still rejected (review
         // 444 #2813).
         let intended_holder = owned_bucket_child.then(next_holder);
@@ -1512,7 +1512,7 @@ pub fn on_host(host: &crate::Host, path: &Path) -> OnHost {
 /// cladefs: creates a standalone (parentless) host-local ephemeral cell of `kind` and `capacity`
 /// bytes, the new cell `of` says ([`CellOf::New`] or [`CellOf::Minted`]), at `path` on `host`, unmade until the caller marks it whole: encrypted under
 /// a tenant-wrapped cell KEK via the host's KMS, writing nothing to the bucket and holding no
-/// bucket reference or `CLADEFSD_EPHEMERAL` journal entry.
+/// bucket reference or `[disk].ephemeral_journal` entry.
 pub async fn create_ephemeral_unmade_on(
     host: &crate::Host,
     path: &Path,

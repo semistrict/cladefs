@@ -135,7 +135,7 @@ pub const CHECKPOINT_EVERY: u64 = 64;
 /// question 535).
 pub const CHECKPOINT_MIN_ON_CLOSE: u64 = 8;
 
-/// Default window for coalescing S3/R2 head-swap acknowledgements when no waiter is blocked on
+/// Default window for coalescing bucket acknowledgements when no waiter is blocked on
 /// durability ([`Options::ack_coalesce`], hotbed question 535).
 pub const ACK_COALESCE: Duration = Duration::from_millis(1500);
 
@@ -271,7 +271,7 @@ pub struct Options {
     /// checkpoint when no extents were freed since the last checkpoint (hotbed question 535).
     /// Freed extents still trigger a clean-close checkpoint so `cladefs-gc` can reclaim them.
     pub checkpoint_min_on_close: u64,
-    /// cladefs: how long to coalesce bucket head-swap acknowledgements after a segment upload
+    /// cladefs: how long to coalesce bucket acknowledgements after a segment upload
     /// completes when no waiter (`SyncCell`, `COMMIT_UPLOADED`, fork, lag stall, disk pressure,
     /// or clean shutdown) is blocked on durability (hotbed question 535). Zero acknowledges
     /// immediately.

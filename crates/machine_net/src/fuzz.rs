@@ -15,10 +15,10 @@
 //! ([`TcpGuest`]), so that data moves both ways; every byte that reaches
 //! either end is checked against what the other sent.
 //!
-//! The cargo-fuzz targets in `crates/libmachine/fuzz` call
-//! [`guest_frames`] and [`dns_query`] (with the `fuzzing` feature); the
-//! tests below run the same harness over seeds and their mutations, so
-//! that every `cargo test` exercises it.
+//! `tests/fuzz_machine_net.rs` calls [`guest_frames`] and [`dns_query`]
+//! (with the `fuzzing` feature) under `bazel test --config=fuzz`; the tests
+//! below run the same harness over seeds and their mutations in
+//! `//crates/machine_net:machine_net_test`.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};

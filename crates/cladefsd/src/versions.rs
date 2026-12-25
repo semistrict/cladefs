@@ -7,8 +7,7 @@
 //! Each live [`VersionReader`] holds an expiring storage-v8 [`ReaderPin`] managed by
 //! [`PinKeeper`] (matching [`cladefs_core::read_only::ReadOnlyCell`]). An upgraded weak pointer
 //! shares that reader across concurrent callers after re-authorizing against the trusted head;
-//! once the last `Arc<VersionReader>` (and any provisional local fork holding its
-//! [`local_cell::upload::VersionHold`]) drops, [`PinKeeper`] releases the pin with a bounded
+//! once the last `Arc<VersionReader>` drops, [`PinKeeper`] releases the pin with a bounded
 //! best-effort `DELETE`, and the collector reaps any pin orphaned by a crash or outage after
 //! `PIN_STALE` (10 min).
 

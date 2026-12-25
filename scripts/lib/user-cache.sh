@@ -8,7 +8,7 @@
 # HOME or XDG_CACHE_HOME kept (as test-host and Hotbed jobs run) drops back to SUDO_UID:SUDO_GID
 # to run `mkdir -p`, rather than making directories as root and chowning them afterwards: that
 # covers both ~/.cache/cladefs and external XDG_CACHE_HOME (e.g. /work/.hotbed/cache/cladefs,
-# which otherwise broke non-root runs like .hotbed/steps/190-tlx.sh), avoids privileged symlink
+# which otherwise broke non-root runs), avoids privileged symlink
 # traversal, and works on both Linux and macOS (board 2720). Fails naming the directory it couldn't
 # make.
 _user_cache_uid() {

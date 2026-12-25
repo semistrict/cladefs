@@ -1,14 +1,11 @@
 # Structured Profiling Store (`profiles/`)
 
-`profiles/` is cladefs's structured, machine-comparable repository store for benchmark, latency,
-throughput, allocation, and CPU/phase profiling runs. Every run lives in its own JSON file under
-`profiles/runs/<id>.json` so branches never collide on one append-only log, while
-`scripts/profiles.py` validates every record and compares runs side by side.
+`profiles/` is cladefs's structured, machine-comparable repository store for benchmark, latency, throughput, allocation, and CPU/phase profiling runs.
+Every run lives in its own JSON file under `profiles/runs/<id>.json` so branches never collide on one append-only log, while `scripts/profiles.py` validates every record and compares runs side by side.
 
 ## Current Schema Version: `2`
 
-The machine-readable schema lives in [`schema.json`](schema.json) and is enforced in CI by
-`scripts/profiles.py validate` (tested via `//scripts/tests:test_profiles`).
+The machine-readable schema lives in [`schema.json`](schema.json) and is enforced in CI by `scripts/profiles.py validate` (tested via `//scripts/tests:test_profiles`).
 
 ### Top-Level Fields
 
@@ -49,23 +46,18 @@ The machine-readable schema lives in [`schema.json`](schema.json) and is enforce
 
 ## Evolution & Full-Rewrite Rule (Mandatory for All Agents)
 
-This schema is **living**, not frozen (unlike `formats/`): it is expected to evolve as cladefs adds
-new kinds of profiling (hardware PMU counters, flamegraph trees, multi-node cluster timelines,
-memory-growth curves, lock-contention profiles, kernel ftrace/bpftrace histograms, etc.).
+This schema is **living**, not frozen (unlike `formats/`): it is expected to evolve as cladefs adds new kinds of profiling (hardware PMU counters, flamegraph trees, multi-node cluster timelines, memory-growth curves, lock-contention profiles, kernel ftrace/bpftrace histograms, etc.).
 
 Whenever a new profiling need does not fit cleanly into the current schema:
 
-1. **Evolve the schema explicitly** instead of stuffing structured data into `notes` or weakening
-   validation:
+1. **Evolve the schema explicitly** instead of stuffing structured data into `notes` or weakening validation:
    - Increment `CURRENT_SCHEMA_VERSION` in `scripts/profiles.py`.
    - Update `profiles/schema.json` and this `profiles/SCHEMA.md` (including the changelog below).
    - Update `scripts/profiles.py` validation and comparison logic to understand the new structure.
-2. **Rewrite ALL existing records in `profiles/runs/*.json` in the same commit** to conform to the
-   new `schema_version`:
+2. **Rewrite ALL existing records in `profiles/runs/*.json` in the same commit** to conform to the new `schema_version`:
    - Never leave older `schema_version` records behind.
    - Never keep multi-version legacy compatibility branches in `scripts/profiles.py validate`.
-   - Preserve every historical measurement losslessly (fill new optional fields as omitted/`null` or
-     derive new required fields deterministically).
+   - Preserve every historical measurement losslessly (fill new optional fields as omitted/`null` or derive new required fields deterministically).
 3. **Validate before committing**:
    - Run `python3 scripts/profiles.py validate` and `bazel test //scripts/tests:test_profiles`.
 
@@ -88,10 +80,6 @@ python3 scripts/profiles.py compare <baseline-id> <candidate-id> --suite wal-ben
 
 ## Schema Changelog
 
-- **v2 (2026-12-15, board 17470):** `Metric.samples`, the repeats' values behind a summarised
-  `value`, so that a comparison can tell a change from noise (the perf nightly's gates); `compare`
-  reports each side's spread. Every v1 record became v2 unchanged but for its `schema_version`
-  (none had samples).
-- **v1 (2026-12-08):** Initial structured profiling format supporting scalar typed `metrics`,
-  per-case `parameters`, phase latency `breakdown`, profiler `hotspots`, explicit `source`
-  provenance + `baseline_id` lineage, and `environment` metadata for cross-run comparison.
+- **v2 (2026-12-15, board 17470):** `Metric.samples`, the repeats' values behind a summarised `value`, so that a comparison can tell a change from noise (the perf nightly's gates); `compare` reports each side's spread.
+  Every v1 record became v2 unchanged but for its `schema_version` (none had samples).
+- **v1 (2026-12-08):** Initial structured profiling format supporting scalar typed `metrics`, per-case `parameters`, phase latency `breakdown`, profiler `hotspots`, explicit `source` provenance + `baseline_id` lineage, and `environment` metadata for cross-run comparison.

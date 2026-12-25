@@ -218,7 +218,7 @@ pub fn ephemeral_hosts(bucket: u16) -> String {
 }
 
 /// cladefs: the tombstone of incarnation `incarnation` in the bucket numbered `bucket` (board
-/// 8519): there once its decommissioning began, for good, in every bucket.
+/// 8519): there once its decommissioning began, for good.
 pub fn decommissioned(bucket: u16, incarnation: u64) -> String {
     format!("{}{}.{DECOMMISSIONED}", ephemeral_hosts(bucket), Padded(incarnation))
 }

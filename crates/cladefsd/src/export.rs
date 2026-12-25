@@ -31,10 +31,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Remote filesystem protocol served by an export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Protocol {
-    /// 9P2000.L served by `cladefs-9pd` inside the `unkernel` guest over `AF_VSOCK`.
+    /// 9P2000.L served by `cladefs-guest 9pd` inside the `unkernel` guest over `AF_VSOCK`.
     NineP,
-    /// NFSv4 (v4.0/v4.1/v4.2) served by Linux `knfsd` (`cladefs-nfsd`) inside the `unkernel`
-    /// guest over loopback TCP port 2049.
+    /// NFSv4 (v4.0/v4.1/v4.2) served by Linux `knfsd` (`cladefs-guest nfsd`) inside the
+    /// `unkernel` guest over loopback TCP port 2049.
     Nfs4,
 }
 

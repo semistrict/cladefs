@@ -1299,8 +1299,8 @@ fn api_socket_has_live_listener(path: &Path) -> std::io::Result<bool> {
     let addr = UnixAddr::new(path).map_err(std::io::Error::from)?;
     let sock = socket(AddressFamily::Unix, SockType::Stream, SockFlag::empty(), None)
         .map_err(std::io::Error::from)?;
-    fcntl(sock.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(std::io::Error::from)?;
-    fcntl(sock.as_raw_fd(), FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(std::io::Error::from)?;
+    fcntl(&sock, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(std::io::Error::from)?;
+    fcntl(&sock, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(std::io::Error::from)?;
     match connect(sock.as_raw_fd(), &addr) {
         Ok(()) | Err(Errno::EAGAIN) | Err(Errno::EINPROGRESS) => Ok(true),
         Err(Errno::ECONNREFUSED) | Err(Errno::ENOENT) => Ok(false),

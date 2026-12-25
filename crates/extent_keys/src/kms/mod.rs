@@ -8,11 +8,12 @@
 //! band in its KMS, so they are not in [`Kms`]. Backends, each a module of its own, named by
 //! [`from_url`]'s scheme: [`LocalKms`] (`local`), a fake for tests and development, its KEKs files
 //! in a directory; OpenBao's Transit engine (`openbao`, TASK-411.16), AWS KMS (`aws-kms`,
-//! TASK-411.17) and Google Cloud KMS (`gcp-kms`, TASK-411.18), the real ones (the user's choice of
-//! 2026-11-14), each naming a tenant's KEK as [`KeyNames`] says. The bucket KMS (TASK-411.27), its
-//! tenants' KEKs kept in the bucket wrapped by a master key, has its keys and formats here
-//! ([`bucket`], [`master`]) and its objects in `bucket_cell::bucket_kms`, where buckets are known:
-//! it is named by no URL, but chosen where `CLADEFS_KMS` names none and a master key is given.
+//! TASK-411.17), Google Cloud KMS (`gcp-kms`, TASK-411.18) and Azure Key Vault (`azure-kv`,
+//! TASK-633.6), the real ones, each naming a tenant's KEK as [`KeyNames`] says. The bucket KMS
+//! (TASK-411.27), its tenants' KEKs kept in the bucket wrapped by a master key, has its keys and
+//! formats here ([`bucket`], [`master`]) and its objects in `bucket_cell::bucket_kms`, where
+//! buckets are known: it is named by no URL, but chosen where `CLADEFS_KMS` names none and a master
+//! key is given.
 
 use crate::Unauthentic;
 #[cfg(feature = "crypto")]
@@ -207,7 +208,7 @@ pub fn from_url(url: &str) -> Result<Shared, String> {
 }
 
 /// cladefs: the same, its credentials those `vars` give, never the process's environment behind
-/// them (board 8485): a bucket's own over the host's ([`Vars::numbered`]); and the URL of
+/// them (board 8485); and the URL of
 /// `origin`, which, one the registry of buckets records, reaches what the host allows alone
 /// (board 8525, [`trust`]), refused before any file or connection is opened.
 #[cfg(feature = "crypto")]

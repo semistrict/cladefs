@@ -5,8 +5,8 @@
 // What the extent daemons of hosts sharing a bucket serve each other (TASK-406.2): parts of the
 // bucket's objects, each owned by one of them, which a host asks its owner for before the bucket,
 // so that a part many hosts read comes from the bucket about once for them all. Served over TCP at
-// each daemon's CLADEFSD_PEER_ADDRESS, the service and its clients authenticating each other by
-// mutual TLS, each certificate the hosts' CA's, for cladefs-peer (CLADEFSD_PEER_TLS, board 8437):
+// each daemon's [peers].address, the service and its clients authenticating each other by
+// mutual TLS, each certificate the hosts' CA's, for cladefs-peer ([peers].tls_dir, board 8437):
 // no call of an unauthenticated peer's is served, GetPart's neither, each a fetch from the bucket
 // this host makes for it. A host holds so many connections of a peer, so many streams on each, and
 // each call's messages to what it needs (OUT_OF_RANGE past it). A refusal names nothing of this
@@ -108,7 +108,7 @@ message MigrateFileRequest {
 
 // A part asked for.
 message GetPartRequest {
-  // The URL of the asker's bucket, as it names it (CLADEFSD_BUCKET): compared with this host's
+  // The URL of the asker's bucket, as it names it ([bucket].url): compared with this host's
   // only while either has no region.
   string bucket = 1;
   // The object's key.

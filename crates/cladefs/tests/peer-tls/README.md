@@ -1,11 +1,8 @@
 # The tests' peer credentials
 
-Known to all, never a host's: the credentials the tests' daemons authenticate each other with
-(`CLADEFSD_PEER_TLS`, board 8437), which `.cargo/config.toml` names for every process Cargo runs,
-and a second set, `other/`, of another CA, which the hosts' refuse. Each is the CA's certificate
-(`ca.crt`), a host's certificate for `cladefs-peer`, valid until 2126, for both server and client
-authentication (`peer.crt`), and its key (`peer.key`), ECDSA P-256. The CAs' keys were not kept:
-to make new ones, as these were made (LibreSSL 3.3):
+Known to all, never a host's: the credentials the tests' daemons authenticate each other with (`CLADEFSD_PEER_TLS`, board 8437), which `CLADEFS_TEST_ENV` (`tools/bazel/rust.bzl`) names for every Rust test, and a second set, `other/`, of another CA, which the hosts' refuse.
+Each is the CA's certificate (`ca.crt`), a host's certificate for `cladefs-peer`, valid until 2126, for both server and client authentication (`peer.crt`), and its key (`peer.key`), ECDSA P-256.
+The CAs' keys were not kept: to make new ones, as these were made (LibreSSL 3.3):
 
 ```sh
 openssl ecparam -name prime256v1 -genkey -noout -out ca.key

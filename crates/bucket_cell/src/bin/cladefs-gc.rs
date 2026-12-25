@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 //! cladefs's collector (backlog doc-7, Garbage collection): reclaims what no live cell in a bucket
-//! can reach. Only it deletes; it coordinates with cells'
-//! writers, and with other collectors, through the bucket alone.
+//! can reach. It coordinates with cells' writers, which delete what their own cells no longer need,
+//! and with other collectors, through the bucket alone.
 //!
 //! ```sh
 //! cladefs-gc URL [--cell TENANT/CELL] [--every SECONDS] [--at-once PASSES]

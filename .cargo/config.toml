@@ -6,7 +6,7 @@ rustflags = ["-Cforce-frame-pointers=yes"]
 
 # cladefs: Linux uses lld everywhere (never GNU ld.bfd, which is single-threaded and uses
 # 2.0-3.0 GiB private RssAnon / >60 s per large Rust link, and not mold, which rejects the
-# SECTIONS linker script in tools/rewind/rewind-cov.ld); macOS stays on Apple ld via
+# SECTIONS linker script in tools/bazel/rewind-cov.ld); macOS stays on Apple ld via
 # scripts/macos-link.sh below.
 # rustc 1.100.0 already defaults to its bundled rust-lld on x86_64-unknown-linux-gnu and native
 # *-unknown-linux-musl, while aarch64-unknown-linux-gnu still falls back to GNU ld.bfd

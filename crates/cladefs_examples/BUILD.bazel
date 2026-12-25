@@ -57,7 +57,7 @@ cladefs_rust_binary(
     deps = _EXAMPLE_DEPS,
 )
 
-# Mandatory POSIX WAL write-path microbenchmark and phase profiler.
+# Peer WAL write-path microbenchmark and phase profiler.
 cladefs_rust_binary(
     name = "wal-bench",
     srcs = [

@@ -1915,7 +1915,7 @@ async fn walk<B: Bucket>(
 /// alone, so that a pass over the fork's cell lists nothing of `cell`'s ([`state_at`],
 /// TASK-395.4). Written, create-only, at the key of the epoch of that segment's writer, by
 /// whoever records such a fork, before its reference and its record
-/// ([`crate::lifecycle::record_fork`]), from the newest checkpoint up to there and the segments
+/// ([`crate::lifecycle::fork_version`]), from the newest checkpoint up to there and the segments
 /// after: the state any reader finds there, its extents named where they were sealed, never
 /// further along their moves than a reader names them. One there stands, any writer's (TASK-407.6).
 /// [`Error::Lost`] if the state there is gone: no reader recovers a fork from there either.

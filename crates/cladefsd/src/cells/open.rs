@@ -373,7 +373,7 @@ pub(super) async fn open_here_detailed(
 }
 
 /// Inspects a closed cell's metadata strictly read-only without taking its bucket head, mutating
-/// local disk, fencing an active writer/Fast WAL, or constructing an [`OpenCell`] (board 16190,
+/// local disk, fencing an active writer, or constructing an [`OpenCell`] (board 16190,
 /// review 724 #4453–#4461). Runs in a daemon-owned task holding `hold` + `cleanup_work` while
 /// inheriting caller cancellation so dropping the outer future never releases `hold` prematurely.
 pub(super) async fn inspect_closed(

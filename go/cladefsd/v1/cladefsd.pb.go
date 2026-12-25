@@ -4,9 +4,10 @@
 
 // The extent daemon's control API (TASK-43.3): what the host's VM manager, which launches the
 // VMMs, asks cladefsd to do with the VMs' disks, the extent stores it serves them. It is
-// served over a Unix socket (`CLADEFSD_GRPC`), the daemon's user's alone, mode 0600 whatever
-// its umask (TASK-159), as every caller may do everything. VM processes do not use it: they keep
-// the extent protocol on the daemon's VM sockets, which carries their memory as file descriptors.
+// served over a Unix socket (`[daemon].control_socket`), the daemon's user's alone, mode 0600
+// whatever its umask (TASK-159), as every caller may do everything. VM processes do not use it:
+// they keep the extent protocol on the daemon's VM sockets, which carries their memory as file
+// descriptors.
 //
 // Tenants (Grant, Revoke) are defence in depth, should a guest escape into its VMM: a tenant's
 // VM processes connect to the tenant's own socket, through which they name cells in the
@@ -1720,11 +1721,12 @@ type DiskInfo struct {
 	UnderPressure bool `protobuf:"varint,15,opt,name=under_pressure,json=underPressure,proto3" json:"under_pressure,omitempty"`
 	// Configured per-disk dirty-page hard ceiling in bytes (0 if auto-divided).
 	DirtyBudgetBytes uint64 `protobuf:"varint,16,opt,name=dirty_budget_bytes,json=dirtyBudgetBytes,proto3" json:"dirty_budget_bytes,omitempty"`
-	// Persistent RFC 9562 UUIDv7 of this disk's POSIX WAL (empty if offline/unset).
+	// The daemon's Peer WAL incarnation, an RFC 9562 UUIDv7 made anew at each start (empty if the
+	// disk is offline or the daemon has no Peer WAL).
 	WalId string `protobuf:"bytes,17,opt,name=wal_id,json=walId,proto3" json:"wal_id,omitempty"`
-	// Pre-extended bytes allocated across live POSIX WAL segments for this disk.
+	// Bytes the Peer WAL's segments hold on this disk.
 	WalUsedBytes uint64 `protobuf:"varint,18,opt,name=wal_used_bytes,json=walUsedBytes,proto3" json:"wal_used_bytes,omitempty"`
-	// Configured or auto-sized soft byte budget for this disk's POSIX WAL (0 if uncapped).
+	// Always 0: the Peer WAL's segments have no budget of their own.
 	WalMaxBytes   uint64 `protobuf:"varint,19,opt,name=wal_max_bytes,json=walMaxBytes,proto3" json:"wal_max_bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2201,7 +2203,7 @@ func (x *WaitEphemeralHandOverResponse) GetCell() uint64 {
 // A host's incarnation to decommission.
 type DecommissionHostRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The incarnation of the host's ephemeral cells' directory (CLADEFSD_EPHEMERAL).
+	// The incarnation of the host's ephemeral cells' directory ([disk].ephemeral_journal).
 	Incarnation uint64 `protobuf:"varint,1,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
 	// Whether to decommission it though no cell's head names it: a host that kept no ephemeral cell.
 	NoneOk        bool `protobuf:"varint,2,opt,name=none_ok,json=noneOk,proto3" json:"none_ok,omitempty"`
@@ -5317,15 +5319,13 @@ type GetStatsResponse struct {
 	Gauges map[string]uint64 `protobuf:"bytes,4,rep,name=gauges,proto3" json:"gauges,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
 	// Its VM processes that opened a cell, in the order they connected.
 	Vms []*VmStats `protobuf:"bytes,5,rep,name=vms,proto3" json:"vms,omitempty"`
-	// The incarnation of its ephemeral cells' directory (CLADEFSD_EPHEMERAL), which their
+	// The incarnation of its ephemeral cells' directory ([disk].ephemeral_journal), which their
 	// references name and DecommissionHost takes (board 8521): 0 if it keeps none.
 	Incarnation uint64 `protobuf:"varint,6,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
-	// Hyphenated RFC 9562 UUIDv7 of this daemon's primary (first) open POSIX WAL (boards 16717,
-	// 16996), or empty if no POSIX WAL is open.
+	// This daemon's Peer WAL incarnation, a hyphenated RFC 9562 UUIDv7 made anew at each start, or
+	// empty if it has no Peer WAL.
 	WalId string `protobuf:"bytes,7,opt,name=wal_id,json=walId,proto3" json:"wal_id,omitempty"`
-	// Hyphenated RFC 9562 UUIDv7s of all open durable volumes on this daemon (one per healthy
-	// durable disk by default, or one shared volume when `[disk].shared_volume_dir` is configured;
-	// board 16996).
+	// `wal_id` alone, or nothing if it is empty.
 	WalIds        []string `protobuf:"bytes,8,rep,name=wal_ids,json=walIds,proto3" json:"wal_ids,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -24,9 +24,8 @@
 //!
 //! cladefs: no bucket's number is 0 ([`identity::NAMED`]): IDs under it are those tests name, as a
 //! guest might ([`named`]), which no allocator gives (TASK-455). An ID of a block taken is
-//! [`given`] to one making alone, which no fork names (doc-7, Object IDs): a root's or a clone's
-//! record of one, deleted, goes with its dead cell, no recorder making it again
-//! (`record::Record::removable`).
+//! [`given`] to one making alone (doc-7, Object IDs), so that a dead cell's record goes with it, no
+//! recorder making it again (`record::Record::removable`).
 
 #[cfg(feature = "full")]
 use crate::bucket::{self, Bucket, Created};

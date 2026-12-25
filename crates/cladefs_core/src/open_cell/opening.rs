@@ -154,7 +154,7 @@ impl Opening {
     }
 
     /// Inspects metadata of the closed cell at `path` strictly read-only without taking its bucket
-    /// head, mutating local disk, fencing an active writer/Fast WAL, or returning an [`OpenCell`]
+    /// head, mutating local disk, fencing an active writer, or returning an [`OpenCell`]
     /// (board 16190, review 724 #4453–#4461).
     pub async fn inspect(self, path: impl AsRef<Path>) -> Result<InspectedCell, Error> {
         self.inspect_for_read(path).await?.ok_or_else(|| Errno::ESTALE.into())

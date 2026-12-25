@@ -283,7 +283,7 @@ impl Vm {
             self.settle_active_reclaim()?;
         }
         // Complete commit-VQ fence: pause the fast path, then drain any in-flight `pending_slow`
-        // request, the full avail ring, and pending Fast WAL durability completions in one step
+        // request, the full avail ring, and pending Peer WAL durability completions in one step
         // so no racing fast-path or slow-path commit can remain outstanding during the scan.
         let paused = self.commit_vq.queues.iter().any(|q| q.region_index == index);
         if let Err(err) = self.pause_and_drain_commit_queue(index) {
@@ -421,28 +421,23 @@ impl Vm {
                     let abort_scan =
                         |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                             abort.store(true, Ordering::Release);
-                            if let Some(active) = uffd.take() {
-                                for region in &self.regions {
-                                    let rbase = region.described.base_host_virt_addr;
-                                    let rsize = region.described.size as u64;
-                                    if active.unregister(rbase, rsize).is_err() {
-                                        for (&start, &(len, _)) in &region.layout.0 {
-                                            if len > 0 {
-                                                // Best-effort undo, keeping the original error.
-                                                let _ = active.unregister(rbase + start, len);
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(addr) = fault_addr {
-                                    // Best-effort undo while preserving the original error.
-                                    let _ = active.unregister(addr, ps);
-                                }
-                                drop(active);
+                            let peer_disconnected = self.gone.load(Ordering::Acquire);
+                            let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let Err(err) = writer.shutdown(Shutdown::Both)
+                                && err.kind() != std::io::ErrorKind::NotConnected
+                            {
+                                log::error!(
+                                    "cladefsd: shutting a VM's memory backend socket on verify \
+                                     abort: {err}"
+                                );
                             }
-                            if !self.peer.is_self() {
-                                // The peer may already have exited.
-                                let _ = self.peer.kill();
+                            drop(writer);
+                            if let Some(active) = uffd.take() {
+                                self.teardown_uffd(
+                                    active,
+                                    fault_addr.map(|addr| (addr, ps)),
+                                    peer_disconnected,
+                                );
                             }
                         };
                     while !verifying.is_finished() {

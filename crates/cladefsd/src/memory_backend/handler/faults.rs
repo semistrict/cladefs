@@ -34,6 +34,183 @@ pub(super) struct InstallOptions {
     pub(super) stale_fallback: bool,
 }
 
+/// Address spans of a region needed for UFFD teardown (`base`, `size`, and layout spans) so an
+/// async exit-fence task can hold `Box<dyn Userfaultfd>` without retaining open cells or disks.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub(super) struct UffdRegionSpans {
+    pub(super) base: u64,
+    pub(super) size: u64,
+    pub(super) layout_spans: Vec<(u64, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+impl UffdRegionSpans {
+    pub(super) fn of_regions(regions: &[Region]) -> Vec<Self> {
+        regions
+            .iter()
+            .filter(|r| r.described.size > 0)
+            .map(|r| Self {
+                base: r.described.base_host_virt_addr,
+                size: r.described.size as u64,
+                layout_spans: r.layout.0.iter().map(|(&start, &(len, _))| (start, len)).collect(),
+            })
+            .collect()
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Unregisters every UFFD range across `spans` (falling back to individual layout spans if a
+/// region contains an incompatible sub-VMA) and explicitly calls `UFFDIO_WAKE` afterward.
+///
+/// Explicit `UFFDIO_WAKE` after `UFFDIO_UNREGISTER` is required even on kernels where
+/// `UFFDIO_UNREGISTER` wakes `VM_UFFD_MISSING` waiters: kernels before Linux commit `3afb19d68cc5`
+/// (e.g. Ubuntu `7.0.0-44-generic` and `6.12`/`6.14`/`6.18` before backport) do not wake
+/// `VM_UFFD_WP` or `VM_UFFD_MINOR` waiters on `UFFDIO_UNREGISTER`, and kernels before
+/// `35f7ecd55ce7` can race per-VMA fault locking against the wakeup inside `userfaultfd_unregister`
+/// (board #19695).
+pub(super) fn unregister_and_wake_spans(
+    uffd: &dyn Userfaultfd,
+    spans: &[UffdRegionSpans],
+    extra_page: Option<(u64, u64)>,
+) {
+    for region in spans {
+        if region.size == 0 {
+            continue;
+        }
+        if uffd.unregister(region.base, region.size).is_err() {
+            for &(start, len) in &region.layout_spans {
+                if len > 0 {
+                    // Best-effort teardown: peer's mm or VMA may already be gone.
+                    let _ = uffd.unregister(region.base + start, len);
+                }
+            }
+        }
+        // Best-effort wake of any MISSING/WP/MINOR waiters already parked on `fault_*wqh`.
+        let _ = uffd.wake(region.base, region.size);
+    }
+    if let Some((addr, len)) = extra_page
+        && len > 0
+    {
+        // Best-effort teardown of a faulted page outside a known region span.
+        let _ = uffd.unregister(addr, len);
+        // Best-effort wake of any waiter parked on the faulted page.
+        let _ = uffd.wake(addr, len);
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Fences a peer before removing its lazy UFFD fault handling.
+///
+/// - Same-process test peers (`is_self`), peers that already closed their memory backend socket
+///   (`peer_disconnected`, e.g. clean VM shutdown), and already-exited peers (`has_exited`) do not
+///   need `SIGKILL` — sending `SIGKILL` to a peer that cleanly shut down its backend socket would
+///   kill it with signal 9 before it finishes exiting cleanly.
+/// - Still-connected live external peers receive `SIGKILL` (retrying transient `EINTR`/`EAGAIN`
+///   briefly).
+///   - `Ok(())`, `ESRCH`, or a concurrent exit confirms termination is initiated or complete, so
+///     the caller may immediately run `UFFDIO_UNREGISTER` + `UFFDIO_WAKE` without waiting for
+///     exit (a vCPU blocked in `kvm_clear_async_pf_completion_queue -> cancel_work_sync` cannot
+///     exit until `unregister_and_wake_spans` wakes its parked `async_pf_execute` kworker).
+///   - Any other error (`EPERM`, etc.) returns `Err(err)` so the caller retains UFFD fault
+///     handling until termination succeeds or the peer exits.
+pub(super) fn fence_peer_for_uffd_teardown(
+    is_self: bool,
+    peer_disconnected: bool,
+    has_exited: impl Fn() -> bool,
+    mut kill: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if is_self || peer_disconnected || has_exited() {
+        return Ok(());
+    }
+    const MAX_ATTEMPTS: usize = 3;
+    for attempt in 0..MAX_ATTEMPTS {
+        match kill() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.raw_os_error() == Some(libc::ESRCH) || has_exited() => return Ok(()),
+            Err(err)
+                if matches!(err.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN))
+                    && attempt + 1 < MAX_ATTEMPTS => {}
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
+#[cfg(target_os = "linux")]
+/// Runs [`fence_peer_for_uffd_teardown`] and, when fenced, immediately unregisters, wakes, and
+/// drops `uffd` (returning `None`). When fencing fails on a still-live peer, logs the error and
+/// returns `Some(uffd)` untouched so fault handling stays intact until the peer exits.
+pub(super) fn teardown_uffd_with_fence(
+    is_self: bool,
+    peer_disconnected: bool,
+    has_exited: impl Fn() -> bool,
+    kill: impl FnMut() -> std::io::Result<()>,
+    uffd: Box<dyn Userfaultfd>,
+    spans: &[UffdRegionSpans],
+    extra_page: Option<(u64, u64)>,
+) -> Option<Box<dyn Userfaultfd>> {
+    match fence_peer_for_uffd_teardown(is_self, peer_disconnected, has_exited, kill) {
+        Ok(()) => {
+            unregister_and_wake_spans(&*uffd, spans, extra_page);
+            drop(uffd);
+            None
+        }
+        Err(err) => {
+            log::error!(
+                "cladefsd: refusing to unregister userfaultfd while live peer could not be \
+                 fenced with SIGKILL: {err}"
+            );
+            Some(uffd)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Retains `uffd` (keeping UFFD fault handling intact so live vCPUs cannot resolve unregistered
+/// pages as zeros or lose write protection) until `peer` exits or a retried `SIGKILL` succeeds,
+/// then unregisters, wakes, and drops `uffd`.
+fn fence_uffd_until_exit(
+    runtime: &tokio::runtime::Handle,
+    peer: Peer,
+    uffd: Box<dyn Userfaultfd>,
+    spans: Vec<UffdRegionSpans>,
+    extra_page: Option<(u64, u64)>,
+) {
+    runtime.spawn(async move {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+        let mut logged_wait_err = false;
+        loop {
+            if fence_peer_for_uffd_teardown(false, false, || peer.has_exited(), || peer.kill())
+                .is_ok()
+            {
+                unregister_and_wake_spans(&*uffd, &spans, extra_page);
+                drop(uffd);
+                return;
+            }
+            match tokio::time::timeout(RETRY_INTERVAL, peer.exited()).await {
+                Ok(Ok(())) => {
+                    unregister_and_wake_spans(&*uffd, &spans, extra_page);
+                    drop(uffd);
+                    return;
+                }
+                Ok(Err(err)) => {
+                    if !logged_wait_err {
+                        log::warn!(
+                            "cladefsd: waiting for unfenced lazy VM {} to exit: {err}; retrying",
+                            peer.pid()
+                        );
+                        logged_wait_err = true;
+                    }
+                    tokio::time::sleep(RETRY_INTERVAL).await;
+                }
+                // Retry timeout elapsed: loop back to re-check peer exit and retry SIGKILL.
+                Err(_) => {}
+            }
+        }
+    });
+}
+
 impl Vm {
     /// Waits a while for a fault, which it serves, or the reader's bell, which it silences: whether
     /// it served a fault.
@@ -90,14 +267,55 @@ impl Vm {
         Ok(false)
     }
 
-    /// Closes a `Faults` userfaultfd early once `self.gone` is observed so any worker blocked in
-    /// `process_vm_readv` -> `handle_userfault` unblocks immediately, without conflating a dead
-    /// lazy VM with [`Filling::Eager`] or letting subsequent `uffd()` calls panic (review 1511
-    /// #6407, review 1513 #6419).
+    /// Fences a still-connected live peer, then unregisters, wakes, and closes `uffd` (or defers
+    /// closing it to an async exit fence if `SIGKILL` fails on a still-live external peer).
+    #[cfg(target_os = "linux")]
+    pub(super) fn teardown_uffd(
+        &self,
+        uffd: Box<dyn Userfaultfd>,
+        extra_page: Option<(u64, u64)>,
+        peer_disconnected: bool,
+    ) {
+        let spans = UffdRegionSpans::of_regions(&self.regions);
+        if let Some(retained) = teardown_uffd_with_fence(
+            self.peer.is_self(),
+            peer_disconnected,
+            || self.peer.has_exited(),
+            || self.peer.kill(),
+            uffd,
+            &spans,
+            extra_page,
+        ) {
+            fence_uffd_until_exit(&self.runtime, self.peer.clone(), retained, spans, extra_page);
+        }
+    }
+
+    /// Unregisters and wakes every VM region on a `Faults` userfaultfd before closing our copy of
+    /// the descriptor once `self.gone` is observed.
     #[cfg(target_os = "linux")]
     pub(super) fn close_uffd_on_dead_peer(&mut self) {
+        self.close_uffd_for_teardown(self.gone.load(Ordering::Acquire));
+    }
+
+    /// Unregisters and wakes every VM region on a `Faults` userfaultfd before closing our copy of
+    /// the descriptor during teardown.
+    ///
+    /// When `peer_disconnected` is false (daemon-initiated teardown such as drain or fatal handler
+    /// error), fences any still-live external lazy peer with `SIGKILL` BEFORE unregistering UFFD
+    /// so no live vCPU can resume on an unregistered anonymous page as zeros or lose write
+    /// protection. When `peer_disconnected` is true (peer already closed its memory backend socket
+    /// or exited), skips `SIGKILL` so a cleanly shutting-down VM process exits with status 0 while
+    /// still unregistering and waking UFFD so no KVM `async_pf_execute` kworker can wedge in
+    /// `handle_userfault` while Firecracker holds its dup fd open (review 1511 #6407, review 1513
+    /// #6419, board #19695).
+    #[cfg(target_os = "linux")]
+    pub(super) fn close_uffd_for_teardown(&mut self, peer_disconnected: bool) {
         if matches!(self.filling, Filling::Faults(_)) {
-            self.filling = Filling::Closed;
+            let Filling::Faults(uffd) = std::mem::replace(&mut self.filling, Filling::Closed)
+            else {
+                unreachable!("matched Filling::Faults above");
+            };
+            self.teardown_uffd(uffd, None, peer_disconnected);
         }
         self.window_dispatch.pending_faults.clear();
     }

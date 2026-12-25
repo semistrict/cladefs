@@ -63,6 +63,12 @@ fn wal_block(tag: u64, seq: u64, len: usize) -> Vec<u8> {
     out
 }
 
+/// Worst-case simulated duration for a Peer WAL writer to attach a backup peer
+/// (`head::swap` `Update` = 1 * `ZOMBIE_HOLD` = 8 s + 500 ms replicator hold + headroom,
+/// board 19671 / board 17594).
+const ATTACH_WITHIN: Duration =
+    Duration::from_secs(bucket_cell::object_bucket::ZOMBIE_HOLD.as_secs() + 5);
+
 /// Worst-case simulated duration for a closing Peer WAL writer to upload its final segment
 /// (`Upload::Segments` `Create` crosses two independent `ZOMBIE_HOLD` sites = 16 s) and clear
 /// `<C>head.wal_peer` (`head::swap` `Update` = 8 s + 500 ms replicator hold), plus scheduling
@@ -310,7 +316,7 @@ async fn peer_wal_steady_state_commits_without_bucket_writes() {
 
     let (s1, b1) = attached_rx.await.unwrap();
     expected.insert(s1, b1);
-    let attached = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+    let attached = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
     assert_eq!(attached.addr, peer(2).to_string());
     assert_eq!(bucket_cell::layout::format_wal_uuid(attached.incarnation), inc2);
 
@@ -624,7 +630,7 @@ async fn peer_wal_controlled_backup_drain_zero_pause_handoff() {
     });
 
     started_rx.await.unwrap();
-    let first_peer = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+    let first_peer = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
     let b1 = host_index_for_addr(&first_peer.addr, 3);
     assert!(b1 == 2 || b1 == 3);
     let b2 = if b1 == 2 { 3 } else { 2 };
@@ -726,7 +732,7 @@ async fn peer_wal_handoff_mid_segment_crash_recovers_from_replacement_peer() {
     });
 
     started_rx.await.unwrap();
-    let first_peer = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+    let first_peer = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
     let b1 = host_index_for_addr(&first_peer.addr, 3);
     assert!(b1 == 2 || b1 == 3);
     let b2 = if b1 == 2 { 3 } else { 2 };
@@ -826,7 +832,7 @@ async fn peer_wal_writer_crash_recovers_acked_tail_from_backup_peer() {
     });
 
     attached_rx.await.unwrap();
-    let backup = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+    let backup = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
     let b1 = host_index_for_addr(&backup.addr, 3);
     // Pick the OTHER surviving host (not B1) as the replacement host so recovery exercises
     // remote gRPC `PeerWalCheck` + `PeerWalFenceAndRead` + `PeerWalDrop`.
@@ -898,7 +904,7 @@ async fn peer_wal_backup_crash_falls_back_to_bucket_and_swaps_to_new_peer() {
     });
 
     attached_rx.await.unwrap();
-    let first_peer = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+    let first_peer = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
     let b1 = host_index_for_addr(&first_peer.addr, 3);
     let b2 = if b1 == 2 { 3 } else { 2 };
 
@@ -968,7 +974,7 @@ async fn peer_wal_orphan_self_drain_on_backup_shutdown() {
     });
 
     attached_rx.await.unwrap();
-    let _ = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+    let _ = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
     faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
     tail_tx.send(()).unwrap();
     let expected = done_rx.await.unwrap();
@@ -1044,7 +1050,7 @@ async fn peer_wal_double_node_loss_requires_declare_wal_lost() {
     });
 
     let (s1, b1) = baseline_rx.await.unwrap();
-    let backup = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+    let backup = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
     let b1_host = host_index_for_addr(&backup.addr, 3);
     let survivor = if b1_host == 2 { 3 } else { 2 };
 
@@ -1117,7 +1123,7 @@ async fn peer_wal_prefers_cross_zone_backup_peer() {
     });
 
     done_rx.await.unwrap();
-    let attached = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+    let attached = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
     assert_eq!(
         attached.addr,
         peer(2).to_string(),
@@ -1157,16 +1163,40 @@ async fn peer_wal_clean_close_detaches_before_checkpoint() {
         let s1 = g.next_sequence().await.unwrap();
         let b1 = wal_block(801, s1, 4096);
         g.write(cladefs::ExtentId { cell, sequence: s1 }, 0, &b1).await.unwrap();
+        let s_free = g.next_sequence().await.unwrap();
+        let b_free = wal_block(802, s_free, 4096);
+        g.write(cladefs::ExtentId { cell, sequence: s_free }, 0, &b_free).await.unwrap();
         g.commit(cladefs::Commit::Ordered).await.unwrap();
-        attached_tx.send((s1, b1)).unwrap();
+        attached_tx.send((s1, b1, s_free)).unwrap();
         close_rx.await.unwrap();
+        // Free `s_free` while bucket writes are blocked (Peer WAL still acknowledges
+        // `Commit::Ordered`) and close immediately. That guarantees `wind_down_clean` has an
+        // uncovered `state.freed` segment and therefore MUST enter `checkpoint_unless_cut` ->
+        // `writer::checkpoint` on every seed, even if a `BUGGIFY` periodic checkpoint already
+        // covered the initial attach commit while `set_wal_peer(Some)` sat in `ZOMBIE_HOLD`
+        // (board 19671).
+        g.free(cladefs::ExtentId { cell, sequence: s_free }).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
         g.close();
     });
 
-    let (s1, b1) = attached_rx.await.unwrap();
+    let (s1, b1, s_free) = attached_rx.await.unwrap();
     let mut expected = BTreeMap::new();
     expected.insert(s1, b1);
-    let _ = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+    let _ = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
+
+    // Block bucket writes before freeing `s_free` and closing so the free segment cannot be
+    // uploaded, acknowledged, and periodically checkpointed before `g.close()` sets `stop = true`.
+    faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
+    close_tx.send(()).unwrap();
+    madsim::time::timeout(Duration::from_secs(15), writer)
+        .await
+        .expect("Peer WAL ordered free commit must not block on bucket writes")
+        .unwrap();
+    // Let the daemon's connection task observe EOF and set `progress.stop = true` while bucket
+    // writes remain blocked, so `Slots::maybe_checkpoint` cannot start a new periodic checkpoint
+    // after we arm the `writer::checkpoint` failpoint and restore the bucket.
+    madsim::time::sleep(Duration::from_millis(50)).await;
 
     struct RemoveFailpoint(&'static str);
     impl Drop for RemoveFailpoint {
@@ -1174,10 +1204,7 @@ async fn peer_wal_clean_close_detaches_before_checkpoint() {
             fail::remove(self.0);
         }
     }
-    let checkpoint_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let wal_cleared_before_cp = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let fired_cb = Arc::clone(&checkpoint_fired);
-    let cleared_cb = Arc::clone(&wal_cleared_before_cp);
+    let (cp_tx, mut cp_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
     let objects_cb = Arc::clone(&objects);
     let head_path = object_store::path::Path::from(bucket_cell::layout::head(cell_id));
     let simulation = std::thread::current().id();
@@ -1186,10 +1213,7 @@ async fn peer_wal_clean_close_detaches_before_checkpoint() {
     fail::cfg_callback("writer::checkpoint", move || {
         use futures::FutureExt as _;
         use object_store::ObjectStore as _;
-        if std::thread::current().id() == simulation
-            && madsim::plugin::node() == n0
-            && !fired_cb.swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        if std::thread::current().id() == simulation && madsim::plugin::node() == n0 {
             let bytes = objects_cb
                 .get_opts(&head_path, object_store::GetOptions::default())
                 .now_or_never()
@@ -1201,37 +1225,47 @@ async fn peer_wal_clean_close_detaches_before_checkpoint() {
                 .expect("head bytes must read");
             let record = bucket_cell::layout::Record::decode(cell_id, &bytes)
                 .expect("head record must decode");
-            if record.wal_peer.is_none() {
-                cleared_cb.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
+            // Receiver may already be dropped once the test has checked the close checkpoint.
+            let _ = cp_tx.send(record.wal_peer.is_none());
         }
     })
     .unwrap();
 
-    close_tx.send(()).unwrap();
-    writer.await.unwrap();
-    wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
-    // Wait briefly for `checkpoint_unless_cut` (immediately after detach in `wind_down_clean`)
-    // to reach `writer::checkpoint` so the ordering assertion always exercises the close checkpoint.
-    let cp_deadline = madsim::time::Instant::now() + Duration::from_secs(5);
-    while !checkpoint_fired.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(
-            madsim::time::Instant::now() < cp_deadline,
-            "close checkpoint never reached writer::checkpoint"
-        );
-        madsim::time::sleep(Duration::from_millis(20)).await;
-    }
+    // Restore bucket writes and wait directly for `wind_down_clean`'s close checkpoint to reach
+    // `writer::checkpoint`. Worst case: final segment `Create` (up to `2 * ZOMBIE_HOLD`, in
+    // parallel with any pre-close periodic checkpoint `ckpt` + `state` `Create`s = `2 * ZOMBIE_HOLD`)
+    // plus `detach_and_close`'s `head::swap` `Update` (`1 * ZOMBIE_HOLD` + 500 ms), bounded by
+    // `CLEAN_DETACH_WITHIN`.
+    faults.set(Odds::NONE);
+    let wal_cleared_before_cp = madsim::time::timeout(CLEAN_DETACH_WITHIN, cp_rx.recv())
+        .await
+        .expect("close checkpoint never reached writer::checkpoint within CLEAN_DETACH_WITHIN")
+        .expect("writer::checkpoint callback sender dropped unexpectedly");
     drop(_clear_cp);
 
     assert!(
-        wal_cleared_before_cp.load(std::sync::atomic::Ordering::SeqCst),
+        wal_cleared_before_cp,
         "head.wal_peer was still set when wind_down_clean entered writer::checkpoint"
     );
+    wait_head_wal_peer_cleared(&bucket, cell, CLEAN_DETACH_WITHIN).await.unwrap();
     let head = bucket_cell::head::get(&*bucket, cell_id).await.unwrap().unwrap();
     assert!(head.wal_peer.is_none(), "head.wal_peer must stay cleared: {:?}", head.wal_peer);
 
     mgr.spawn(async move { take_wal_cell(2, cell, 10, false).await.unwrap() }).await.unwrap();
     verify_blocks(nodes[1].clone(), cell, expected).await;
+    nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            assert!(open_cell_retrying(&g, cell).await, "open cell {cell} to check freed extent");
+            let err = g
+                .read(cladefs::ExtentId { cell, sequence: s_free }, 0, 4096)
+                .await
+                .expect_err("freed extent must not be readable after clean close");
+            assert_eq!(err, cladefs::Errno::ENOENT);
+            g.close();
+        })
+        .await
+        .unwrap();
 }
 
 /// Regression test for review #1651 #6781: if the bucket suffers an outage while
@@ -1272,7 +1306,7 @@ async fn peer_wal_cut_short_interrupts_stalled_detach() {
     let (s1, b1) = attached_rx.await.unwrap();
     let mut expected = BTreeMap::new();
     expected.insert(s1, b1);
-    let attached = wait_for_attached_peer(&bucket, cell, Duration::from_secs(10)).await;
+    let attached = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
 
     struct RemoveFailpoint(&'static str);
     impl Drop for RemoveFailpoint {

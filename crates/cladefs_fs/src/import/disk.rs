@@ -3242,7 +3242,7 @@ fn find_tool(name: &str) -> anyhow::Result<PathBuf> {
         }
     }
     Err(anyhow::Error::new(Errno::ENOENT)
-        .context(format!("required host tool `{name}` not found in PATH or /usr/sbin:/sbin")))
+        .context(format!("required host tool `{name}` not found in PATH or the system's bin")))
 }
 
 /// Filters non-fatal `libedit`/`libtinfo` termcap fallback notices from `xfs_db` stderr while

@@ -3,15 +3,15 @@
 // found in the LICENSE file.
 
 //! cladefs: traces of what VMs read of their cells (TASK-702.1), the evidence a prediction of a
-//! version's reads is to be chosen from. With `CLADEFSD_READ_TRACES` naming a directory, each VM
-//! process's connection records, from its cell's opening and for [`WINDOW`], every `READ` its guest
-//! makes, every `MAP` of an extent into its DAX window, and every fault of the window the daemon
-//! resolves: when, since the opening, what of which extent, and how long the guest waited for it. A
-//! `MAP` is the guest's mapping of a file's range it touches; a fault, a VM's first touch of a page
-//! mapped that is not in memory. A warm host installs a `MAP`'s pages in memory already, and its VM
-//! faults on none of them, so the `MAP`s say what a VM read on a warm host, and the faults which of
-//! the pages it touched on a cold one; a page-in would say neither what a warm host's VM read nor
-//! which reads were read-ahead's.
+//! version's reads is to be chosen from. With `[telemetry].read_traces_dir` naming a directory,
+//! each VM process's connection records, from its cell's opening and for [`WINDOW`], every `READ`
+//! its guest makes, every `MAP` of an extent into its DAX window, and every fault of the window the
+//! daemon resolves: when, since the opening, what of which extent, and how long the guest waited
+//! for it. A `MAP` is the guest's mapping of a file's range it touches; a fault, a VM's first touch
+//! of a page mapped that is not in memory. A warm host installs a `MAP`'s pages in memory already,
+//! and its VM faults on none of them, so the `MAP`s say what a VM read on a warm host, and the
+//! faults which of the pages it touched on a cold one; a page-in would say neither what a warm
+//! host's VM read nor which reads were read-ahead's.
 //!
 //! A trace is written once, as its connection goes (`server::finish_connection`, off the runtime
 //! through the daemon's seam), to `<cell>-<opened>.reads` in the directory, the cell in base 32
@@ -20,7 +20,7 @@
 //! EXTENT_LEN OFFSET LEN WAITED_US`: times in decimal microseconds, the extent's ID in base 32, its
 //! length (0 where the cell can't say, as for an attached base's) and the range read in
 //! hexadecimal, and the kind `read` (a `READ`), `map` (a `MAP`) or `fault` (a fault, a read's, or
-//! a write's its VM process copies the page for, doc-26). `scripts/read_prediction.py` reads them.
+//! a write's its VM process copies the page for).
 
 use crate::Daemon;
 use base32_id::Short;

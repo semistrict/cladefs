@@ -176,7 +176,7 @@ pub struct Daemon {
     pub(super) max_lag_bytes: OnceLock<u64>,
     /// The daemon's bucket handle, initialized on first use or injected in tests.
     pub(super) bucket: OnceLock<Arc<ObjectBucket>>,
-    /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
+    /// The daemon's part cache, opened once, unless `[disk].part_cache` is off.
     pub(super) part_cache: Mutex<Option<Option<Arc<Cache>>>>,
     /// Process-scoped NVMe backup store for distributed Peer WAL (`f = 1`, `storage` v12).
     pub(super) peer_wal_store: OnceLock<Arc<local_cell::peer_wal::PeerWalStore>>,
@@ -193,7 +193,7 @@ pub struct Daemon {
     /// `Arc<server::Tenant>` avoids a strong `Daemon -> default_tenant -> Tenant.daemon -> Daemon`
     /// reference cycle that pinned every daemon, its page-cache slabs, and its bucket forever.
     pub(super) default_tenant_memory: OnceLock<Arc<server::Memory>>,
-    /// Resolved `CLADEFSD_ROOTS` directories, if configured.
+    /// The resolved directories of its `[[disks]]`, if it has any.
     pub(super) roots: OnceLock<Result<Option<Arc<[PathBuf]>>, String>>,
     /// Concurrency semaphore for background cell flushes (`server::FLUSHES`).
     pub(super) flush_turns: Semaphore,
@@ -246,7 +246,7 @@ pub struct Daemon {
     pub(super) peers_served: peers::PartsServed,
     /// cladefs: this host's peer site (`[peers].site`), empty for the default unscoped site.
     pub(super) peer_site: OnceLock<String>,
-    /// cladefs: this host's peer address (`CLADEFSD_PEER_ADDRESS`) once peering starts.
+    /// cladefs: this host's peer address (`[peers].address`) once peering starts.
     pub(super) peer_address: OnceLock<String>,
     /// Idle timeout for incoming ephemeral cell migrations (`[peers].migration_idle_secs`).
     pub(super) migration_idle: OnceLock<std::time::Duration>,
@@ -271,7 +271,7 @@ pub struct Daemon {
     pub(super) stats_reports: Mutex<Vec<Weak<stats::Report>>>,
     /// Process memory budget and RSS/CPU sample state.
     pub(super) process: Mutex<process::State>,
-    /// Pages dirtied writing the periodic stats file (`CLADEFSD_STATS`).
+    /// Pages dirtied writing the periodic stats file (`[telemetry].stats_file`).
     pub(super) stats_written: AtomicU64,
     /// Guest stream listener accepts backed off and retried on transient resource exhaustion
     /// (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, board 14983).
@@ -589,7 +589,7 @@ impl Daemon {
         self.peer_wal_store().map(|s| s.incarnation())
     }
 
-    /// The daemon's opened part cache, if configured (`CLADEFSD_PART_CACHE`), for tests.
+    /// The daemon's opened part cache, if it has one (`[disk].part_cache`), for tests.
     #[cfg(any(test, feature = "testing"))]
     pub fn part_cache(&self) -> Option<Arc<Cache>> {
         crate::storage::opened_cache(self)
@@ -613,8 +613,8 @@ impl Daemon {
     }
 
     /// Its metrics as of now, in Prometheus' text format: what `GET /metrics` answers
-    /// (`CLADEFSD_METRICS`), for a process that embeds the daemon and serves them itself, and for
-    /// the simulation, whose hosts each say their own.
+    /// (`[telemetry].metrics`), for a process that embeds the daemon and serves them itself, and
+    /// for the simulation, whose hosts each say their own.
     pub fn metrics(&self) -> String {
         crate::metrics::render_on(self)
     }

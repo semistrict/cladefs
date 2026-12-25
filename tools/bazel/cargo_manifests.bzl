@@ -60,7 +60,7 @@ _SYNTHETIC_EXTRA_DEPS = [
     ("shuttle", "shuttle", "0.9.", True, []),
     ("spin", "spin", "0.9.", True, []),
     ("tokio-util", "tokio-util", "0.7.", True, ["codec"]),
-    ("toml", "toml", "0.9.", True, []),
+    ("toml09", "toml", "0.9.", True, []),
     ("tracing", "tracing", "0.1.", True, []),
     ("tracing-subscriber", "tracing-subscriber", "0.3.", True, []),
 ]

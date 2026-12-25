@@ -226,9 +226,8 @@ async fn retire_one(bucket: &impl Bucket, key: &str) -> Result<(), Error> {
 }
 
 /// cladefs: whether the host of incarnation `incarnation` was decommissioned, as the bucket of
-/// `parent` says: its tombstone there ([`layout::decommissioned`], board 8519). Its decommissioning writes one in
-/// every bucket, and buckets added later copy the root's tombstones
-/// before their identity is written (board 9966, hotbed question 543).
+/// `parent` says: its tombstone there ([`layout::decommissioned`], board 8519). Its decommissioning
+/// writes it.
 pub async fn decommissioned(
     bucket: &impl Bucket,
     incarnation: u64,
@@ -757,11 +756,11 @@ mod full_ops {
     /// made ([`Made::Forking`]), then its reference to its origin, then the cell's head read, which
     /// must name the version there ([`Error::Deleted`] otherwise, the version dropped or the cell
     /// deleted), shared if `child` is of another tenant's cell ([`Error::NotShared`]), then the fork
-    /// made, a clone ([`Made::Clone`]). Forked again, its head being made, it resumes the fork as
-    /// another would ([`resume_version_fork`]). For a child of another cell than the cell's, the
-    /// cell's checkpoint at the version's segment too, before the fork is made, made if none is
-    /// there, sealed under `keys` (`recovery::checkpoint_at`): the child's recovery reads its parent
-    /// across cells by that key alone, and only the first restore into another cell writes it.
+    /// made, a clone ([`Made::Clone`]). Forked again, its head being made, it resumes the fork. For
+    /// a child of another cell than the cell's, the cell's checkpoint at the version's segment too,
+    /// before the fork is made, made if none is there, sealed under `keys`
+    /// (`recovery::checkpoint_at`): the child's recovery reads its parent across cells by that key
+    /// alone, and only the first restore into another cell writes it.
     pub async fn fork_version(
         bucket: &impl Bucket,
         child: CellId,

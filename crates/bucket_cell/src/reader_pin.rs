@@ -48,7 +48,7 @@ pub const PIN_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const BUGGIFY_HOLD: Duration = Duration::from_secs(2);
 
 /// How long, in milliseconds by the bucket's clock, a reader pin stands unrefreshed before the
-/// collector considers it stale and reaps it (10 minutes, matching `mirror::PIN_STALE`).
+/// collector considers it stale and reaps it: 10 minutes.
 pub const PIN_STALE: u64 = 10 * 60 * 1000;
 
 /// Safety margin subtracted from [`PIN_STALE`] for the reader's local monotonic lease deadline

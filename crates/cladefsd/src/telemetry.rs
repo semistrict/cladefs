@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: periodic stats-file reporting and bucket request logging (`CLADEFSD_STATS`), separated
-//! from cell lifecycle and registry (`super::cells`).
+//! cladefs: periodic stats-file reporting and bucket request logging (`[telemetry].stats_file`),
+//! separated from cell lifecycle and registry (`super::cells`).
 
 use crate::Daemon;
 use bucket_cell::object_bucket::{ObjectBucket, Stats};
@@ -25,10 +25,10 @@ const PROCESS_EVERY: Duration = Duration::from_secs(1);
 /// (`bucket_cell::object_bucket::Stats::line`), what serving the cells cost ([`daemon_line`]), the
 /// requests served (`super::metrics::requests_line`), what its uploads hold ([`uploads_line`]) and
 /// what its process holds and spent (`super::process::line_on`, sampled every poll, as the metrics
-/// report it, file or not), while `daemon` and `bucket` live: in the file `CLADEFSD_STATS` names,
-/// if it names one, a line each, rewritten whole within [`STATS_POLL`] of each change, which the
-/// bench reports (`scripts/bench-report.py`); and the bucket's in the log every [`STATS_EVERY`]
-/// that it changed.
+/// report it, file or not), while `daemon` and `bucket` live: in the file
+/// `[telemetry].stats_file` names, if it names one, a line each, rewritten whole within
+/// [`STATS_POLL`] of each change; and the
+/// bucket's in the log every [`STATS_EVERY`] that it changed.
 pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<ObjectBucket>) {
     let file = daemon
         .upgrade()

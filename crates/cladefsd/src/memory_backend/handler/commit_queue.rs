@@ -206,8 +206,8 @@ pub(super) enum RevokeOutcome {
 #[cfg(target_os = "linux")]
 pub(super) enum VqWorkerCtrl {
     /// Wait for any in-flight fast-path copy/enqueue to complete (does not drain new avail
-    /// entries). When `wait_durable` is `true`, also waits for all pending Fast WAL durability
-    /// completions; `false` is used by background reclaim so a slow Fast WAL flush on a disjoint
+    /// entries). When `wait_durable` is `true`, also waits for all pending Peer WAL durability
+    /// completions; `false` is used by background reclaim so a slow Peer WAL flush on a disjoint
     /// range cannot stall or time out the VM backend (review 852 #4992).
     Barrier { wait_durable: bool, reply: mpsc::SyncSender<Result<(), Error>> },
     /// Drain any in-flight `pending_slow` request, the full available ring, and all pending Fast
@@ -395,7 +395,7 @@ impl Vm {
     }
 
     /// Pauses the fast path on `region_index`'s commit queue (if attached) and waits for any
-    /// in-flight fast-path copy and pending Fast WAL durability completions to finish so `Vm` can
+    /// in-flight fast-path copy and pending Peer WAL durability completions to finish so `Vm` can
     /// safely execute a full barrier operation (`ResizeDisk`, `Discard`, `vsock commit_disk`, or
     /// `Persist`).
     #[cfg(target_os = "linux")]

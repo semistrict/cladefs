@@ -24,8 +24,8 @@
 //! unencrypted, authenticated by HMAC-SHA256 under a second subkey from the same salt, which a
 //! reader holding the key checks ([`Keys`]), and one holding none does not.
 //!
-//! Parts are bound to their object by its salt, not by its key in object storage, as doc-16 first
-//! had it: a segment's framed file is uploaded as it is, or with its footer stamped anew
+//! Parts are bound to their object by its salt, not by its key in object storage:
+//! a segment's framed file is uploaded as it is, or with its footer stamped anew
 //! ([`restamp`]), at the key of the number and epoch its writer's chain gives it then, which a
 //! takeover may change after it was framed (doc-14; `wal::rebase`), and the extents stored on their
 //! own its footer names go to keys naming that number and epoch too. A part moved to another

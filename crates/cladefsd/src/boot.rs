@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Boots `daemon` from a validated TOML [`cladefs_config::Config`] (hotbed question 547, board
-/// 15645): opens its managed [`super::disks::DiskPool`], part-cache shards, Fast WAL, per-disk
+/// 15645): opens its managed [`super::disks::DiskPool`], part-cache shards, Peer WAL, per-disk
 /// governor, peers, control API, HTTP metrics/z-pages, and VM socket.
 pub(super) async fn boot_with_config(
     daemon: &Arc<Daemon>,

@@ -10,10 +10,11 @@
 //! cladefs: and its KMS ([`kms`], TASK-411.3), which every process of the host's opening open cells
 //! chooses alike, the extent daemon, the cladefs CLI's mounts and `cladefsctl`
 //! (`bucket_cell::bucket_kms::from_env`): the one `CLADEFS_KMS` names (doc-16: `local:///DIR`,
-//! OpenBao, AWS KMS, Google Cloud KMS); else, given a master key (`CLADEFS_MASTER_KEY` or
-//! `CLADEFS_MASTER_KEY_FILE`), the bucket KMS, tenants' KEKs kept in the host's bucket
-//! (`CLADEFSD_BUCKET`), made on each tenant's first use (TASK-411.27); else none, which every
-//! such process refuses to start with ([`require_kms`], TASK-411.28): every cell is encrypted.
+//! OpenBao, AWS KMS, Google Cloud KMS, Azure Key Vault); else, given a master key
+//! (`CLADEFS_MASTER_KEY` or `CLADEFS_MASTER_KEY_FILE`), the bucket KMS, tenants' KEKs kept in the
+//! host's bucket (`[bucket].url`), made on each tenant's first use (TASK-411.27); else none, which
+//! every such process refuses to start with ([`require_kms`], TASK-411.28): every cell is
+//! encrypted.
 
 use crate::Errno;
 use bucket_cell::bucket_kms::{BucketKms, HostKmses, Unreloaded};
@@ -1067,8 +1068,8 @@ fn finish_tenant_shred<T>(
     Ok((destroyed, extra))
 }
 
-/// cladefs: shreds `tenant` under `host`'s bucket KMS of every bucket `host` reaches (doc-16, The
-/// bucket KMS; TASK-411.27, TASK-633.6), publishes `TenantShredded` to the root bucket's `events`
+/// cladefs: shreds `tenant` under `host`'s bucket KMS, in its home bucket (doc-16, The bucket KMS;
+/// TASK-411.27, TASK-633.6), publishes `TenantShredded` to the root bucket's `events`
 /// object, and forgets `tenant`'s keys on `host` once at least one bucket was tombstoned (board
 /// 5552). Refuses the default tenant 0 (`EINVAL`), non-bucket KMS (`ENOTSUP`), and unreachable or
 /// failing buckets (`EIO`, board 5394).
@@ -1106,8 +1107,8 @@ pub async fn shred_tenant_on(
         &shredded,
         || {
             format!(
-                "tenant {tenant}: this host's KMS is not the bucket KMS (CLADEFS_MASTER_KEY, no \
-                 CLADEFS_KMS): destroy the tenant's KEK in its KMS, then have every host forget \
+                "tenant {tenant}: this host's KMS is not the bucket KMS ([kms].master_key_file, \
+                 no [kms].url): destroy the tenant's KEK in its KMS, then have every host forget \
                  its keys"
             )
         },
@@ -1119,8 +1120,8 @@ pub async fn shred_tenant_on(
     )
 }
 
-/// cladefs: shreds `tenant` under the bucket KMS of every bucket the host reaches (doc-16, The
-/// bucket KMS; TASK-411.27, TASK-633.6).
+/// cladefs: shreds `tenant` under the host's bucket KMS, in its home bucket (doc-16, The bucket
+/// KMS; TASK-411.27, TASK-633.6).
 #[cfg(not(madsim))]
 pub async fn shred_tenant(
     tenant: u64,
@@ -1128,11 +1129,10 @@ pub async fn shred_tenant(
     shred_tenant_on(crate::Host::process(), tenant).await
 }
 
-/// cladefs: standalone, keyless tenant shred directly against the bucket at `url` (and every
-/// bucket in its registry), needing neither a running extent daemon nor `CLADEFS_MASTER_KEY`.
-/// Tombstones `tenants/<tenant>/kek` in every bucket-KMS bucket and publishes `TenantShredded` to
-/// the root bucket's `events` object so all extent daemons halt open cells and `cladefs-gc` reaps
-/// the tenant's cells.
+/// cladefs: standalone, keyless tenant shred directly against the bucket at `url`, needing neither
+/// a running extent daemon nor `CLADEFS_MASTER_KEY`. Tombstones `tenants/<tenant>/kek` there and
+/// publishes `TenantShredded` to its `events` object so all extent daemons halt open cells and
+/// `cladefs-gc` reaps the tenant's cells.
 #[cfg(not(madsim))]
 pub fn shred_tenant_bucket(
     url: &str,
@@ -1256,10 +1256,10 @@ pub async fn reload_kms_on(
 }
 
 /// cladefs: reloads what of the host's KMS configuration reloads live (board 8487; doc-16, What
-/// reloads), as [`ByBucket::reload`] does, whole or not at all; then has its pools of new cell KEKs
-/// of each tenant renamed dropped, wrapped under the old name as they are
+/// reloads), as [`HostKmses::reload`] does, whole or not at all; then has its pools of new cell
+/// KEKs of each tenant renamed dropped, wrapped under the old name as they are
 /// ([`keys::CachingKms::renamed`]). Refused, changing nothing, by a host with no KMSes by bucket
-/// (no `CLADEFSD_BUCKET`, or no KMS at all), which has no bucket to check renames against.
+/// (no bucket of its own, or no KMS at all), which has no bucket to check renames against.
 #[cfg(not(madsim))]
 pub async fn reload_kms() -> Result<bucket_cell::bucket_kms::Reloaded, Unreloaded> {
     reload_kms_on(crate::Host::process()).await
@@ -1348,7 +1348,7 @@ pub fn set_default_upload_memory_on(host: &crate::Host, bytes: u64) {
 }
 
 /// cladefs: has the host's uploads hold at most `bytes` of the objects they upload at once
-/// (TASK-317): cladefsd's `CLADEFSD_UPLOAD_MEMORY`. However far behind the bucket its open cells
+/// (TASK-317): cladefsd's `[bucket].upload_memory`. However far behind the bucket its open cells
 /// fall, what waits for it is on the host's disk, their write-ahead logs, and what of it is in
 /// memory is what this lets upload at once. Before any open cell opens; no less than the largest
 /// object an open cell uploads, an extent's of 64 MiB, which goes alone.
@@ -1479,7 +1479,7 @@ impl HostFetcher {
     }
 
     /// cladefs: the runtime its reads run on, which what fetches ahead for an open cell, and writes
-    /// its guest's boot behind it, runs on too (doc-24, step 5; `crate::evidence`).
+    /// its guest's boot behind it, runs on too (doc-24; `crate::evidence`).
     pub fn runtime(&self) -> &tokio::runtime::Handle {
         &self.runtime
     }
@@ -1692,7 +1692,7 @@ impl HostFetcher {
         self.parts.cache()
     }
 
-    /// Whether this fetcher is configured to query cooperative cluster peers (`CLADEFSD_PEERS`,
+    /// Whether this fetcher is configured to query cooperative cluster peers (`[peers].peers`,
     /// board 15562).
     pub fn has_peers(&self) -> bool {
         self.parts.has_peers()

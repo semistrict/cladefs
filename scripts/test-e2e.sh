@@ -24,14 +24,14 @@
 # artifacts: the runner, the guest agent, the extent daemon, cladefsctl, cladefs-gc and Firecracker;
 # it runs no test, and, under a seccomp filter, Firecracker's jailer. CLADEFS_E2E_PREBUILT=DIR runs
 # the cases with DIR's artifacts, building nothing, nor running the VMM's tests first: so that an
-# A/B of two trees (scripts/bench-ab-host.sh) alternates between their builds, each made once, its
+# A/B of two trees alternates between their builds, each made once, its
 # rounds the cases' time alone (TASK-276), and jobs of a matrix share one build, jailed as
 # CLADEFS_FIRECRACKER_JAIL says (the nightly's, TASK-284). Neither takes
 # CLADEFS_FIRECRACKER_SECCOMP=log, whose filter is built per run. With CLADEFS_E2E_PREBUILT,
 # CLADEFS_E2E_HARNESS=DIR takes the harness, the runner and the guest agent, from DIR's artifacts,
 # and what it tests, the extent daemon and its tools and Firecracker, from CLADEFS_E2E_PREBUILT's:
 # so that one harness, a tree's whose cases LangSmith's pin from before them lacks, drives the
-# pin's build and the candidate's alike, a qualification's A/B (scripts/qualify.sh, TASK-330.4).
+# pin's build and the candidate's alike, an A/B across versions (TASK-330.4).
 # CLADEFS_E2E_ROOT names the tree whose code it builds and boots, and whose helpers it runs (default:
 # this script's), so that this script's modes serve a tree of before them, an A/B's base.
 #
@@ -527,7 +527,7 @@ else
 fi
 echo "encryption: $(cat "$results/encryption.txt")" >&2
 # A host keeps cells in a bucket, CLADEFSD_BUCKET's or a file bucket in memory, on tmpfs,
-# as of placement 1 unless one is named; what it did with it scripts/bench-report.py reports. Not
+# as of placement 1 unless one is named. Not
 # one in the daemon's memory: the cases open the cells it made in processes of their own (cladefs's
 # Storage), which keep a cell in the bucket its description names (TASK-165.6).
 # cladefs: what its cells read from the bucket it keeps in a part cache of its own on disk, as
@@ -692,7 +692,7 @@ mkdir -m 700 "$CLADEFS_ROOTFS_IMAGES"
 status=0
 for test in "${tests[@]}"; do
     for (( repeat = 1; repeat <= repeats; repeat++ )); do
-        # A single repeat's logs in the case's directory, where scripts/pgbench-gate.py reads them;
+        # A single repeat's logs in the case's directory;
         # each of several repeats' in one of its own.
         base="$results/$test"
         (( repeats == 1 )) || base+="/repeat-$repeat"

@@ -353,7 +353,7 @@ impl Stats {
         self.uploaded[upload as usize]
     }
 
-    /// The stats as one line, which `scripts/bench-report.py` reads from the extent daemon's log:
+    /// The stats as one line of the extent daemon's log:
     /// `object-store:`, then `NAME=COUNT` for each kind of request, `up-NAME=BYTES` for each kind
     /// of object, `down=BYTES`, `NAME-ns=NANOSECONDS` for each kind of request, and cladefs's
     /// `failed-NAME=COUNT` for each kind of request (TASK-314).

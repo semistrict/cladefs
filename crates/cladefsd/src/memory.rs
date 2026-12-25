@@ -1225,14 +1225,6 @@ pub(super) fn reserved_connections_left_on(daemon: &Daemon, reserved: usize) -> 
 /// unmaps it as it is freed ([`return_large_allocations`], TASK-317).
 pub const MMAP_THRESHOLD: usize = 1 << 20;
 
-/// cladefs: mimalloc v3's `mi_option_t` indices used by [`return_large_allocations`] on musl
-/// (from `libmimalloc-sys`'s bundled `v3/include/mimalloc.h`, which `libmimalloc-sys` does not
-/// re-export as named constants). Verified by `tests::large_buffers_freed_go_back` on musl.
-#[cfg(target_env = "musl")]
-const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
-#[cfg(target_env = "musl")]
-const MI_OPTION_ARENA_MAX_OBJECT_SIZE: libmimalloc_sys::mi_option_t = 45;
-
 /// cladefs: has the process's allocator give back what the daemon frees of its large buffers at
 /// once, each allocation of [`MMAP_THRESHOLD`] or more mapped on its own (glibc's
 /// `M_MMAP_THRESHOLD`; on musl, mimalloc's `mi_option_arena_max_object_size` and
@@ -1265,8 +1257,11 @@ pub fn return_large_allocations() {
         // SAFETY: Called from `main` before worker threads start (and idempotently in tests);
         // `mi_option_set` writes mimalloc's process-wide option table for subsequent allocations.
         unsafe {
-            libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_MAX_OBJECT_SIZE, MAX_ARENA_OBJECT_KIB);
-            libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 10);
+            libmimalloc_sys::mi_option_set(
+                libmimalloc_sys::mi_option_arena_max_object_size,
+                MAX_ARENA_OBJECT_KIB,
+            );
+            libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_purge_delay, 10);
         }
     }
 }

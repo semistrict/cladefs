@@ -7,7 +7,7 @@
 //! Caches XFS physical extent maps (`FS_IOC_FIEMAP`) per `(dev_major, dev_minor, ino)` in
 //! `cladefs-gofer` and satisfies `MID_PREAD` directly out of [`DaxHostReader`] (the host-mapped
 //! `ExternalDaxDisk` window) in parallel across all host CPUs — completely bypassing `AF_VSOCK`
-//! and single-vCPU Wasm64 V8 execution on the read path while keeping XFS as the single source of
+//! and the guest on the read path while keeping XFS as the single source of
 //! truth for all metadata, allocation, writes, and `fsync`.
 //!
 //! Coherency invariants:

@@ -26,7 +26,7 @@
 //! are installed with it, ahead of the guest's touches: KVM resolves a load of a page installed on
 //! the vCPU, with no fault here, where a page not installed it hands to x86's asynchronous page
 //! fault worker, whose fault is a write, a load's too, which the window can only take for a guest
-//! write, a private copy (docs/research/kvm-async-pf-and-shared-guest-memory.md). So every write to
+//! write, a private copy. So every write to
 //! the window is a guest write, and a node's first page alone may be made private for a load. Its
 //! private pages are the guest's memory, reserved nowhere in the daemon: the VM process's cgroup
 //! limits them.

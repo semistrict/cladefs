@@ -1000,7 +1000,7 @@ impl Plan {
     }
 
     /// Like [`Plan::write_with_capacity`], forwarding `on_durable` to the final `POST_BARRIER`
-    /// write so single-extent checkpoints can reply as soon as the POSIX WAL syncs.
+    /// write so single-extent checkpoints can reply as soon as the Peer WAL has it.
     pub async fn write_with_capacity_and_cb(
         &self,
         device: &dyn Device,

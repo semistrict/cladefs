@@ -304,6 +304,42 @@ class Ci(unittest.TestCase):
         self.assertTrue(CI_MATRIX.compute("workflow_dispatch", [])["run_firecracker_series"])
         self.assertFalse(CI_MATRIX.compute("workflow_dispatch", [])["run_proto_compat"])
 
+    def test_what_a_fused_guest_is_made_of_is_checked_under_every_sanitizer(self):
+        """Board 19722: bumps of gpl/'s submodules and of the toolchains, tried on
+        --config=unkernel-fast alone, broke the unkernel-tsan build, which only Hunt ran."""
+        def runs(event, *files):
+            return CI_MATRIX.compute(event, list(files))["run_unkernel_sanitizers"]
+
+        # A submodule's bump is a change to its path alone.
+        for path in ("gpl/unkernel", "gpl/wabt", "gpl/host/devices.c", "gpl/BUILD.bazel",
+                     "gpl/patches/0001-wasm-cladefs-fused-config.patch",
+                     "tools/bazel/unkernel.bzl", "tools/bazel/unkernel_kernel.bzl",
+                     "tools/bazel/wasm_function_names.py", ".bazelrc"):
+            self.assertTrue(runs("pull_request", path), path)
+        # Every tool of this repository's that the rules take, a new one too.
+        rules = (ROOT / "tools" / "bazel" / "unkernel_kernel.bzl").read_text()
+        tools = {f"{package}/{name}" for package, name in
+                 re.findall(r'default = "//([\w/]+):([^"]+)"', rules)}
+        self.assertLessEqual({"tools/bazel/unkernel_kit_lds.py", "tools/bazel/wasm_function_names.py",
+                              "crates/fused_guest/fused-guest-localize"}, tools)
+        for path in tools:
+            self.assertTrue(runs("pull_request", path), path)
+        for path in ("crates/cladefsd/src/daemon.rs", "guest/linux/config", "MODULE.bazel",
+                     "docs/operating.md"):
+            self.assertFalse(runs("pull_request", path), path)
+        self.assertTrue(runs("schedule"))
+        self.assertFalse(runs("push"))  # its pull request ran it
+
+        # The job tests every sanitizer gpl/BUILD.bazel has a build for: a new one is added to it.
+        body = workflow_job(CI.read_text(), "unkernel-sanitizers")
+        sanitizers = re.search(r"^_W2C_SANITIZER = select\(\{\n(.*?)^\}\)",
+                               (ROOT / "gpl" / "BUILD.bazel").read_text(), re.M | re.S).group(1)
+        names = re.findall(r'": "(\w+)",', sanitizers)
+        self.assertLessEqual({"asan", "tsan"}, set(names))
+        for name in names:
+            self.assertRegex(body, rf"run: bazel test --config=unkernel-{name} .*"
+                                   r"//gpl:fused_diff_test //gpl:fused_xfs_fuzz_test\n")
+
     def test_every_check_runs_nightly_in_full(self):
         """The user, 2026-12-15: every check a pull request's or a push's CI runs, nightly too, on
         main as it is, so that what rots without a push shows within a day."""
@@ -730,6 +766,7 @@ class Ci(unittest.TestCase):
             ("ops-examples", "run_ops_examples"),
             ("formats", "run_proto_compat"),
             ("firecracker-series", "run_firecracker_series"),
+            ("unkernel-sanitizers", "run_unkernel_sanitizers"),
         ]:
             body = workflow_job(text, gated)
             self.assertIn("needs: [changes]", body, gated)
@@ -1243,6 +1280,10 @@ class BazelAction(unittest.TestCase):
         bin_dir = tmp / "bin"
         github_path = tmp / "github_path"
         installer = ROOT / ".github" / "actions" / "bazel" / "install-bazelisk.sh"
+        version_match = re.search(r"^version=(\S+)$", installer.read_text(), re.MULTILINE)
+        self.assertIsNotNone(version_match, "version= pin missing in install-bazelisk.sh")
+        bazelisk_version = version_match.group(1)
+        cached_bin_path = cache_dir / "bin" / f"bazelisk-{bazelisk_version}-linux-amd64"
         base_env = {
             "PATH": f"{fake_bin}:{os.environ['PATH']}",
             "CURL_LOG": str(curl_log),
@@ -1283,7 +1324,7 @@ class BazelAction(unittest.TestCase):
             probe = (b"#!/usr/bin/env python3\nimport os, sys\n"
                      b"print(len(os.sched_getaffinity(0)))\n"
                      b"print(*sys.argv[1:], sep='\\n')\n")
-            cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
+            cached = cached_bin_path
             cached.write_bytes(probe)
             env["CLADEFS_BAZELISK_SHA256"] = hashlib.sha256(probe).hexdigest()
             # Model the guest independently of the test runner's cgroup. The
@@ -1307,7 +1348,7 @@ class BazelAction(unittest.TestCase):
                     self.assertIn(f"CLADEFS_BAZEL_JOBS={jobs}", github_env.read_text().splitlines())
 
         # 3) Corrupted cached binary triggers a fresh verified download.
-        cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
+        cached = cached_bin_path
         cached.write_bytes(b"corrupted")
         shutil.rmtree(bin_dir)
         done = subprocess.run(["/bin/bash", str(installer)], env=base_env, capture_output=True, text=True)

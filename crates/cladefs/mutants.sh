@@ -10,7 +10,7 @@
 # (`# Killer: TEST`, of cladefs's library, ignored or not: the soak is) against it, and takes it out:
 # killed if the test fails, MISSED if it passes, BROKEN if the patch doesn't apply or the tree
 # doesn't build. A killer may be a script of the repository's instead, with its arguments
-# (`# Killer: scripts/sandboxes.sh short`, guests on KVM, TASK-330.1), which builds what it runs:
+# (`# Killer: scripts/NAME ARGS...`), which builds what it runs:
 # killed if it exits 1, a run that failed, MISSED if 0, BROKEN otherwise, a run it couldn't set
 # up; its fate says the checks it says failed. A test killer is built with the features its
 # header names, if any (`# Features: shuttle`, for a Shuttle model). This fails unless each is

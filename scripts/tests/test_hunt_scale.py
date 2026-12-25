@@ -331,7 +331,9 @@ class Scales(unittest.TestCase):
             github_env = root / "github_env"
             github_env.write_text("")
             payload = b"#!/bin/sh\necho fake-bazelisk\n"
-            cached = cache / "bin" / "bazelisk-v1.30.0-linux-amd64"
+            ver_match = re.search(r"^version=(\S+)$", installer.read_text(), re.MULTILINE)
+            self.assertIsNotNone(ver_match, "install-bazelisk.sh missing version=")
+            cached = cache / "bin" / f"bazelisk-{ver_match.group(1)}-linux-amd64"
             cached.write_bytes(payload)
             cached.chmod(0o755)
             env = {

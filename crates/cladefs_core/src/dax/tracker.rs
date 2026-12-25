@@ -1174,9 +1174,9 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
             if hp_idx != prev_hp {
                 // Only record `hp_idx` as private if it is still backed or mapped: a concurrent
                 // reclaim or full-page discard may have transitioned it to PROT_NONE while disk
-                // I/O ran outside `stage_lock` (caught by `DaxRevocation.tla`), while a page
-                // COW-broken by `STAGE_UNMAP(Private::End)` remains mapped in `state_table` and
-                // must be re-tracked as private for future reclaim.
+                // I/O ran outside `stage_lock` (caught by `spec_models::dax_revocation`), while a
+                // page COW-broken by `STAGE_UNMAP(Private::End)` remains mapped in `state_table`
+                // and must be re-tracked as private for future reclaim.
                 if st.is_page_backed(hp_idx) || self.is_host_page_mapped(hp_idx * self.host_ps) {
                     st.insert_private(hp_idx);
                 }
@@ -2303,8 +2303,8 @@ mod tests {
         assert!(table.all_zero());
     }
 
-    /// Regression test for the bug caught by `DaxRevocation.tla`: if a host page is reclaimed or
-    /// discarded to `PROT_NONE` while commit I/O is in flight outside `stage_lock`,
+    /// Regression test for the bug caught by `spec_models::dax_revocation`: if a host page is
+    /// reclaimed or discarded to `PROT_NONE` while commit I/O is in flight outside `stage_lock`,
     /// `finish_commit_handoff` must NOT re-insert the unmapped page into `private_hps`, or a
     /// subsequent `publish_mapped_pages` would publish `state_table = 1` over `PROT_NONE` and
     /// fault readers (`SIGSEGV`).

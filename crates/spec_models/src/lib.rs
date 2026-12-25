@@ -7,6 +7,9 @@
 //! Each module models one protocol along with its intact configurations,
 //! rule-removal mutations (`No*`), reachability witnesses (`Reaches*`), and
 //! (where applicable) exact TLA+ `WF`/`SF` liveness properties.
+//!
+//! Most were translated from TLA+ specs, whose names for models, rules and invariants their
+//! comments keep (`specs/<module>/*.tla` and `*.cfg`, deleted in `7b5cd1d39`).
 
 pub mod bucket;
 pub mod check;

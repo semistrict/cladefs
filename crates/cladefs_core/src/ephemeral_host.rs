@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: host incarnation identity for ephemeral cells (`CLADEFSD_EPHEMERAL`).
+//! cladefs: host incarnation identity for ephemeral cells (`[disk].ephemeral_journal`).
 //!
 //! Ephemeral cell ownership, promotion, and live migration are fenced in the bucket via
 //! `<C>head` (`Record::ephemeral_owner` / `Record::promoting`). The local
@@ -22,7 +22,7 @@ pub struct Host {
 }
 
 /// Per-host state holding the opened ephemeral identity directory (board 10962) and a lazy
-/// fallback incarnation for standalone ephemeral cells on hosts without `CLADEFSD_EPHEMERAL`.
+/// fallback incarnation for standalone ephemeral cells on hosts without one configured.
 pub struct State {
     host: Mutex<Option<Arc<Host>>>,
     standalone: AtomicU64,
@@ -94,14 +94,14 @@ pub fn said(incarnation: u64) -> base32_id::Short {
     base32_id::Short(incarnation)
 }
 
-/// `host_ctx`'s opened ephemeral identity, or `ENOTSUP` if `CLADEFSD_EPHEMERAL` is not configured.
+/// `host_ctx`'s opened ephemeral identity, or `ENOTSUP` if `[disk].ephemeral_journal` is not set.
 pub fn host_on(host_ctx: &crate::Host) -> Result<Arc<Host>, crate::Errno> {
     host_ctx.ephemeral.host.lock().unwrap().clone().ok_or(crate::Errno::ENOTSUP)
 }
 
 /// Returns a guaranteed non-zero odd incarnation for `host_ctx`: the persisted incarnation if
 /// [`open_on`] was called, or a lazily generated per-`Host` incarnation for standalone ephemeral
-/// cells running without an explicit `CLADEFSD_EPHEMERAL` directory.
+/// cells running without an explicit `[disk].ephemeral_journal`.
 pub fn incarnation_on(host_ctx: &crate::Host) -> u64 {
     if let Ok(host) = host_on(host_ctx) {
         return host.incarnation();

@@ -8,7 +8,7 @@ build-essential pkg-config python3 curl ca-certificates git rsync e2fsprogs sqli
 # it. Its -dev package, named alike across their releases, unlike the library's own.
 libarchive-dev
 # mkfs.xfs, for the guest tests' own kernel XFS, which they make as root (script_run's Loop): a
-# jailed run's are root's (scripts/lib/test-linux-host.sh).
+# jailed run's are root's.
 xfsprogs
 # Clang builds Firecracker's bindings. Linux builds link with lld, and libclang-rt-dev
 # provides sanitizer headers and runtimes.

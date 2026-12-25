@@ -160,11 +160,12 @@ pub struct Config {
     /// Every disk cell of the daemon's disks as a file of a FUSE mount (`volume.img`, board 16153).
     #[serde(default)]
     pub fuse: FuseConfig,
-    /// Remote 9P2000.L cell exports (`Serve9p`, board 16073), served through `unkernel` workers.
+    /// Remote 9P2000.L cell exports (`Serve9p`, board 16073), each served by a
+    /// `cladefs-unkernel-dax` helper process.
     #[serde(default)]
     pub serve_9p: Serve9pConfig,
-    /// Remote NFSv4 (`knfsd`) cell exports (`ServeNfs`, board 16074), served through `unkernel`
-    /// workers.
+    /// Remote NFSv4 (`knfsd`) cell exports (`ServeNfs`, board 16074), each served by a
+    /// `cladefs-unkernel-dax` helper process.
     #[serde(default)]
     pub serve_nfs: ServeNfsConfig,
     /// `cladefsctl` client defaults.
@@ -224,7 +225,8 @@ pub struct BucketConfig {
     /// Home bucket URL (`s3://...`, `gs://...`, `az://...`, `file:///...`, `memory:///...`).
     #[serde(default)]
     pub url: Option<String>,
-    /// Maximum bytes of in-flight upload buffers across all open cells (default 512 MiB).
+    /// Maximum bytes of in-flight upload buffers across all open cells (by default a 32nd of the
+    /// host's memory, 512 MiB to 4 GiB).
     #[serde(default)]
     pub upload_memory: Option<ByteSize>,
     /// Optional default upload interval in seconds for durable commits.
@@ -293,7 +295,8 @@ pub enum RatchetPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KmsConfig {
-    /// External KMS URL (`aws-kms://...`, `gcp-kms://...`, `openbao://...`, `local:///...`).
+    /// External KMS URL (`aws-kms://...`, `gcp-kms://...`, `azure-kv://...`, `openbao://...`,
+    /// `local:///...`).
     #[serde(default)]
     pub url: Option<String>,
     /// File holding bucket KMS master key(s) (mode 0400).
@@ -548,7 +551,7 @@ pub struct GcConfig {
     pub max_refused_passes: Option<usize>,
 }
 
-/// Shared `unkernel` Wasm/Linux runtime paths used by in-process remote filesystem exports
+/// The `cladefs-unkernel-dax` helper process that serves each remote filesystem export
 /// (`[serve_9p]` and `[serve_nfs]`; boards 16073, 16074, 16258).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -557,7 +560,7 @@ pub struct UnkernelRuntimeConfig {
     /// fused into it, compiled by `wasm2c`.
     #[serde(default)]
     pub kernel: Option<PathBuf>,
-    /// Guest RAM per export VM in MiB (default 512).
+    /// Guest RAM per export VM in MiB (default 256).
     #[serde(default)]
     pub memory_mib: Option<u32>,
     /// The guest's CPUs per export VM, each a thread of its helper (1..=32, default 2).
@@ -582,7 +585,7 @@ pub struct Serve9pConfig {
     /// Maximum concurrent TCP client connections per export (default 64).
     #[serde(default)]
     pub max_connections: Option<u32>,
-    /// Runtime paths for spawning `unkernel` workers.
+    /// The helper process each export spawns.
     #[serde(default, flatten)]
     pub runtime: UnkernelRuntimeConfig,
 }
@@ -708,7 +711,7 @@ pub struct ServeNfsConfig {
     /// Maximum concurrent TCP client connections per export (default 64).
     #[serde(default)]
     pub max_connections: Option<u32>,
-    /// Runtime paths for spawning `unkernel` workers.
+    /// The helper process each export spawns.
     #[serde(default, flatten)]
     pub runtime: UnkernelRuntimeConfig,
 }

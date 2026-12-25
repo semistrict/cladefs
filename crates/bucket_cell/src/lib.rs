@@ -5,13 +5,12 @@
 //! cladefs's own: cells kept in object storage (backlog doc-7, TASK-28).
 //!
 //! A cell is a VM's filesystem: extents its guest wrote, in segments whose footers say what
-//! each commit did, with checkpoints of its index. A writer holds the cell's head; its segments,
-//! created only where none is, are numbered without gaps, and each names the one it follows, so a
-//! writer taken over can add nothing to the cell once the next one's first segment, its fence,
-//! is in it. Forks
-//! record where they were made, and inherit the parent's extents without copying them. The
-//! collector, alone, deletes: what no live cell can reach. It compacts nothing and holds no key:
-//! writers relocate what their cells keep (doc-27).
+//! each commit did, with checkpoints of its index. A writer takes the cell's head; its segments,
+//! numbered without gaps, are at keys naming its epoch, and count once a GET finds the head its
+//! taking still, so a writer taken over can add nothing to the cell. Forks record the version they
+//! were made of, and inherit the parent's extents without copying them. The collector deletes what
+//! no live cell can reach, and a writer what its own cell no longer needs. The collector compacts
+//! nothing and holds no key: writers relocate what their cells keep (doc-27).
 //!
 //! The object store is anything with conditional writes ([`Bucket`]): S3 and GCS through the
 //! `object_store` crate ([`object_bucket::ObjectBucket`]) over cladefs's HTTP client ([`client`]),
@@ -403,10 +402,10 @@ macro_rules! rules {
 }
 
 rules! {
-    /// A writer acknowledges what it uploaded only by swapping the cell's head to name it, with
-    /// the condition that the head is its own taking still ([`head::swap`]): written whatever is
-    /// there, a writer taken over writes the head over its successor's, whose acknowledged commits
-    /// it then names not (TASK-407).
+    /// A writer acknowledges what it uploaded only once a GET sent after it finds the cell's record
+    /// its own taking still ([`states::count`]), and swaps the record only on that condition
+    /// ([`head::swap`]): counted whatever is there, a writer taken over acknowledges commits its
+    /// successor never sees (TASK-407, doc-33).
     /// Spec: `bucket/NoHeadSwap` (`crates/spec_models/src/bucket.rs`).
     head_swap,
     /// A segment's and a checkpoint's key names its writer's epoch ([`layout::segment`],
@@ -501,10 +500,10 @@ rules! {
     /// are gone though no writer dropped them.
     /// Spec: `bucket/NoVersionsCarried` (`crates/spec_models/src/bucket.rs`).
     versions_carried,
-    /// cladefs: a writer's head names a version only with the segment cutting it, as its
+    /// cladefs: a writer's state names a version only with the segment cutting it, as its
     /// acknowledgement names that segment ([`writer::Writer::acknowledge`]). Without it, as a test
     /// shows it needed, an acknowledgement names every version taken, those of segments it doesn't
-    /// name among them, at a segment the head does not hold.
+    /// name among them, at a segment the state does not hold.
     /// Spec: `bucket/NoVersionsAcked` (`crates/spec_models/src/bucket.rs`).
     versions_acked,
     /// cladefs: the segments an acknowledgement names are fixed before its GET of the record is

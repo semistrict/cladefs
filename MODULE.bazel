@@ -10,22 +10,22 @@ module(
 # Core Bazel 9 rulesets (latest stable BCR versions).
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "platforms", version = "1.1.0")
-bazel_dep(name = "rules_cc", version = "0.2.28")
-bazel_dep(name = "rules_rust", version = "0.75.0")
-bazel_dep(name = "rules_go", version = "0.65.0")
+bazel_dep(name = "rules_cc", version = "0.2.31")
+bazel_dep(name = "rules_rust", version = "0.76.2")
+bazel_dep(name = "rules_go", version = "0.66.0")
 bazel_dep(name = "gazelle", version = "0.54.0")
-bazel_dep(name = "protobuf", version = "36.2")
+bazel_dep(name = "protobuf", version = "37.1")
 bazel_dep(name = "rules_shell", version = "0.10.0")
-bazel_dep(name = "rules_python", version = "2.5.1")
-bazel_dep(name = "rules_pkg", version = "1.3.0")
+bazel_dep(name = "rules_python", version = "2.5.2")
+bazel_dep(name = "rules_pkg", version = "1.4.0")
 bazel_dep(name = "toolchains_musl", version = "0.2.0")
 bazel_dep(name = "rules_nodejs", version = "6.7.7")
 bazel_dep(name = "aspect_rules_js", version = "3.6.1")
-bazel_dep(name = "abseil-cpp", version = "20250814.1")
-bazel_dep(name = "highway", version = "1.3.0.bcr.1")
+bazel_dep(name = "abseil-cpp", version = "20260817.0")
+bazel_dep(name = "highway", version = "1.4.0.bcr.1")
 
 # -----------------------------------------------------------------------------
-# Rust Toolchains (pinned to rust-toolchain.toml: 1.100.0, edition 2024)
+# Rust Toolchains (pinned to rust-toolchain.toml: 1.100.1, edition 2024)
 # Replace Linux repository sets so glibc targets require //tools/platforms:gnu
 # and musl targets require //tools/platforms:musl (zero ambiguity in toolchain
 # resolution on both Linux and macOS hosts).
@@ -44,7 +44,7 @@ rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
             "//tools/platforms:gnu",
         ],
         target_triple = "x86_64-unknown-linux-gnu",
-        versions = ["1.100.0"],
+        versions = ["1.100.1"],
     )
     for repo_name, host_triple, host_constraints in [
         ("rust_linux_x86_64", "x86_64-unknown-linux-gnu", ["@platforms//os:linux", "@platforms//cpu:x86_64"]),
@@ -85,7 +85,7 @@ rust.repository_set(
         "@platforms//cpu:aarch64",
     ],
     target_triple = "aarch64-apple-darwin",
-    versions = ["1.100.0"],
+    versions = ["1.100.1"],
 )
 
 rust.repository_set(
@@ -119,7 +119,7 @@ rust.repository_set(
 
 rust.toolchain(
     edition = "2024",
-    versions = ["1.100.0"],
+    versions = ["1.100.1"],
 )
 use_repo(rust, "rust_toolchains")
 register_toolchains("@rust_toolchains//:all")
@@ -221,7 +221,7 @@ _SUPPORTED_TRIPLES = [
     "wasm32-unknown-unknown",
 ]
 
-crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
 crate.render_config(
     platforms_template = "@@//tools/platforms:{triple}",
 )
@@ -253,6 +253,7 @@ crate.from_cargo(
 exports_files(["src/lib.rs"])
 filegroup(name = "crate_srcs", srcs = glob(["**/*.rs"]))
 filegroup(name = "crate_compile_data", srcs = glob(["**"], exclude = ["**/* *", "BUILD", "BUILD.bazel", "WORKSPACE", "WORKSPACE.bazel"]))
+alias(name = "cargo_toml_env_vars", actual = "//cargo_manifest:env")
 """,
         crate = crate_name,
         extra_aliased_targets = {
@@ -291,6 +292,7 @@ crate.annotation(
 exports_files(["src/lib.rs"])
 filegroup(name = "crate_srcs", srcs = glob(["**/*.rs"]))
 filegroup(name = "crate_compile_data", srcs = glob(["**"], exclude = ["**/* *", "BUILD", "BUILD.bazel", "WORKSPACE", "WORKSPACE.bazel"]))
+alias(name = "cargo_toml_env_vars", actual = "//cargo_manifest:env")
 """,
     crate = "getrandom",
     extra_aliased_targets = {
@@ -310,7 +312,7 @@ crate.spec(
     features = ["derive"],
     package = "clap",
     repositories = ["guest_tests_crates"],
-    version = "=4.5.27",
+    version = "=4.6.10",
 )
 crate.spec(
     features = [
@@ -324,7 +326,7 @@ crate.spec(
     ],
     package = "nix",
     repositories = ["guest_tests_crates"],
-    version = "=0.29.0",
+    version = "=0.32.0",
 )
 crate.spec(
     package = "tempdir",
@@ -343,14 +345,14 @@ crate.from_specs(
     ],
 )
 
-# Bazel-built wasm-bindgen CLI pinned to Cargo.lock's exact wasm-bindgen crate version (0.2.129)
+# Bazel-built wasm-bindgen CLI pinned to Cargo.lock's exact wasm-bindgen crate version (0.2.130)
 # so `//workers/cladefs-gc:wasm` never depends on a host wasm-bindgen installation or risks an
 # ABI mismatch. (Resolved via crate.from_specs like guest_tests_crates; transitive dependency
 # locking is tracked separately.)
 crate.spec(
     package = "wasm-bindgen-cli",
     repositories = ["wasm_bindgen_crates"],
-    version = "=0.2.129",
+    version = "=0.2.130",
 )
 crate.annotation(
     crate = "wasm-bindgen-cli",
@@ -471,7 +473,7 @@ sashiko_crate.annotation(
 use_repo(sashiko_crate, "sashiko_crates")
 
 # -----------------------------------------------------------------------------
-# Go Toolchain & Dependencies (pinned via go/go.mod: Go 1.26.0)
+# Go Toolchain & Dependencies (pinned via go/go.mod: Go 1.27.0)
 # -----------------------------------------------------------------------------
 go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
 go_sdk.from_file(go_mod = "//go:go.mod")
@@ -517,7 +519,7 @@ amazon_linux_kernel = use_extension("//tools/bazel:kernel.bzl", "amazon_linux_ke
 use_repo(amazon_linux_kernel, "amazon_linux_kernel")
 
 # -----------------------------------------------------------------------------
-# Pinned Dependencies for unkernel's Wasm64 DAX Kernel (//gpl:unkernel-vmlinux-dax)
+# Pinned Dependencies for unkernel's Wasm64 DAX Kernel (//gpl:unkernel-unikernel-smp)
 # Fetched lazily only when manual //gpl:unkernel* targets are built (board 17009).
 # -----------------------------------------------------------------------------
 unkernel_deps = use_extension("//tools/bazel:unkernel.bzl", "unkernel_deps")

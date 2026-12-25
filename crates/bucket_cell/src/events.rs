@@ -18,8 +18,9 @@
 //!   per bucket without fanning out `SetPeers` to every daemon.
 //!
 //! Wire format ([`FORMAT`], frozen): `b"fxev"` magic (4 bytes) || version (`u32` LE, 4 bytes) ||
-//! Protobuf-encoded [`EventLog`]. New control-plane event kinds and durable state fields are added
-//! as new Protobuf tags without bumping [`FORMAT`].
+//! Protobuf-encoded [`EventLog`]. An older build drops the fields it doesn't know when it
+//! publishes, so a new event kind or durable state field is a new version of [`FORMAT`]
+//! (AGENTS.md).
 
 use crate::bucket::{self, Bucket, Created, IfChanged, Updated, Version};
 use crate::layout::{self, CellId};

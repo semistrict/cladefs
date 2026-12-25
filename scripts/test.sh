@@ -11,7 +11,7 @@
 # their guests on Hypervisor.framework (the part hvf). All Rust, Go, guest, Firecracker, macOS, and
 # Cloudflare Worker parts build and run via Bazel.
 # CLADEFS_TEST_PARTS names the parts to run, separated by spaces (default: all of clippy, workspace,
-# sim, madsim, shuttle, scripts, go, and guest and firecracker on Linux, hvf and guest on an arm64
+# madsim, shuttle, scripts, go, and guest and firecracker on Linux, hvf and guest on an arm64
 # Mac). The part unit, in no default, runs the workspace's unit tests alone, about a minute: the
 # workspace part's tests minus the slow ones the unit profile leaves out (.config/nextest.toml). The
 # part worker, in no default, builds the Cloudflare Worker collector (workers/cladefs-gc) for wasm32
@@ -30,7 +30,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 # keep, rather than the terminal they have none of: an abort said nothing else (TASK-100).
 export LIBC_FATAL_STDERR_=1
 
-parts="clippy workspace sim madsim shuttle scripts go"
+parts="clippy workspace madsim shuttle scripts go"
 [[ $(uname) != Linux ]] || parts+=" guest firecracker"
 [[ $(uname -sm) != "Darwin arm64" ]] || parts+=" hvf guest"
 parts=${CLADEFS_TEST_PARTS:-$parts}

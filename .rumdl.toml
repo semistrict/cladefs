@@ -1,0 +1,12 @@
+# Markdown keeps a line per sentence, however long, so that a diff shows the sentences that changed.
+# scripts/markdown.sh checks it, and CI's `markdown` job; `scripts/markdown.sh --fix` rewraps.
+
+[global]
+enable = ["MD013"]
+
+[MD013]
+line-length = 0
+reflow = true
+reflow-mode = "sentence-per-line"
+# Many of cladefs's sentences start with a name in lower case: cladefsd, libmachine, madsim.
+require-sentence-capital = false

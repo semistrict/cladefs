@@ -5,8 +5,8 @@
 """Bzlmod repository extension for the pinned Amazon Linux 6.18 guest kernel sources."""
 
 # Matches scripts/lib/guest-kernel-release.sh (board 8601).
-_KERNEL_TAG = "kernel6.18-6.18.62-127.179.amzn2023"
-_KERNEL_COMMIT = "b7522fb67989bd879de78486e9e253fd2f21f1dd"
+_KERNEL_TAG = "kernel6.18-6.18.65-133.195.amzn2023"
+_KERNEL_COMMIT = "c36107358d4a7f8b8bce9be53358626408586df2"
 _KERNEL_URL = "https://github.com/amazonlinux/linux.git"
 _KERNEL_BUILD_DATE = "2026-04-08T00:00:00Z"
 

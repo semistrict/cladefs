@@ -36,8 +36,8 @@
 //! (crash.rs).
 //!
 //! Each rule the cell relies on for these ([`Rules`]) is turned off by a test that expects a
-//! failure: a check that never fails proves nothing. Run with the `shuttle` feature:
-//! `cargo nextest run -p local_cell --features shuttle --test shuttle`.
+//! failure: a check that never fails proves nothing. Run with
+//! `bazel test --config=sim //crates/local_cell:shuttle_test`.
 
 #![cfg(feature = "shuttle")]
 

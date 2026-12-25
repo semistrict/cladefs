@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! The daemon's metrics, in Prometheus' text exposition format, served over HTTP to whoever scrapes
-//! them (TASK-47): `GET /metrics` on the address `CLADEFSD_METRICS` names (`super::http`).
+//! them (TASK-47): `GET /metrics` on the address `[telemetry].metrics` names (`super::http`).
 //!
 //! cladefs: a cell is labelled one way in every family, `cell="TENANT/CELL"`, each in base 32, as
 //! cells name it (`CellId`'s display; board 8563): `cladefsd_vm_*` joins `cladefsd_upload_*` and
@@ -83,7 +83,7 @@
 //!   bucket), and how many members do (doc-21, Degraded; TASK-537.3.5).
 //! - cladefs: `cladefsd_upload_held_bytes`, `cladefsd_upload_held_max_bytes` and
 //!   `cladefsd_upload_memory_bytes`: the bytes of objects the cells' uploads hold in memory,
-//!   every cell's together, now and at most, and their budget, `CLADEFSD_UPLOAD_MEMORY`
+//!   every cell's together, now and at most, and their budget, `[bucket].upload_memory`
 //!   (`crate::bucket::upload_memory`, TASK-317).
 //! - cladefs (board 17254): host-wide upload dispatch, stall, framing, and commit-seal metrics
 //!   with zero per-cell or per-sandbox labels: `cladefsd_upload_puts_in_flight`,
@@ -93,7 +93,7 @@
 //!   `cladefsd_segment_framings_total{mode}`, `cladefsd_segment_framing_bytes_total{mode}`,
 //!   `cladefsd_commit_sealed_extents_total{kind}`, and `cladefsd_commit_sealed_bytes_total{kind}`.
 //! - cladefs: `cladefsd_part_cache_bytes` and `cladefsd_part_cache_capacity_bytes`: what
-//!   the host's part cache keeps and its budget, `CLADEFSD_PART_CACHE_BYTES` (TASK-406.1): 0
+//!   the host's part cache keeps and its budget, `[disk].cache_cap` (TASK-406.1): 0
 //!   until a cell opens it, or if the daemon keeps none (board 8561).
 //! - cladefs: `cladefsd_peer_parts_total{outcome}`: the parts the cells' fetchers asked the
 //!   peers that own them for, by what came of it (`given`, `missing`, `failed`), and

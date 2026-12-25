@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A VM's memory served as Firecracker's `Mappings` memory backend (board 14630,
-//! docs/research/guest-ram-mapping-list.md): the daemon tells the VM process which mappings make
+//! A VM's memory served as Firecracker's `Mappings` memory backend (board 14630):
+//! the daemon tells the VM process which mappings make
 //! its guest memory, and serves the faults on them itself.
 //!
 //! Its memory cell's image is guest memory: each run of data its extent's pages, of the daemon's

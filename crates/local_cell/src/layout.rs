@@ -601,7 +601,10 @@ const HEADER: usize = 4 + 8;
 const SEED: u64 = 0x6678_6461_7832_0001;
 
 fn hash(payload: &[u8]) -> u64 {
-    rapidhash::rapidhash_seeded(payload, SEED ^ payload.len() as u64)
+    // Frozen format hash (doc-28): keep rapidhash v1 (including 1.x's 48-byte `V1_BUG = true`
+    // behavior and default C++ secrets) so existing on-disk cell records stay readable.
+    let secrets = rapidhash::v1::RapidSecrets::seed_cpp(SEED ^ payload.len() as u64);
+    rapidhash::v1::rapidhash_v1_inline::<true, false, false, true>(payload, &secrets)
 }
 
 /// cladefs: `record` as a file of a cell directory holds it: the version it is of (`format`),

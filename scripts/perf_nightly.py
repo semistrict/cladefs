@@ -531,8 +531,8 @@ def config():
 
 def measuring():
     """Whether hotbed says this process runs in a measurement: its bench slice on a host
-    (scripts/lib/measurement.sh), or HOTBED_BENCH, which a workspace VM, whose cgroup is its own,
-    needs (hotbed board 17533, which sets none yet)."""
+    (scripts/lib/measurement.sh), or HOTBED_BENCH, which it sets in a workspace VM, whose cgroup
+    is its own."""
     if os.environ.get("HOTBED_BENCH") == "1":
         return True
     try:

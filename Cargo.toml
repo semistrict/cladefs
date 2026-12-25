@@ -18,51 +18,51 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 ] }
 
 [workspace.dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 # High-performance allocator for static musl binaries: musl's default mallocng contends heavily
 # under multi-threaded allocation, and mimalloc detects the OS page size at runtime so one arm64
 # binary runs across both 4 KiB (Ubuntu/Debian) and 16 KiB (Fedora Asahi) kernels (MIT).
-mimalloc = { version = "0.1.52", default-features = false }
-libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
-libc = { version = "0.2.189", features = ["extra_traits"] }
-aes = "0.9.1"
+mimalloc = { version = "3.7.3", default-features = false }
+libmimalloc-sys = { version = "3.7.3", default-features = false }
+libc = { version = "0.2.192", features = ["extra_traits"] }
+aes = "0.9.4"
 # AES-256-GCM, AES-KW, HKDF and HMAC for encryption at rest (aws/aws-lc-rs, ISC AND (Apache-2.0 OR
 # ISC); backlog doc-16). Already in the build through object_store and rustls.
-aws-lc-rs = "1.18.2"
+aws-lc-rs = "1.20.0"
 # aws-lc's own bindings, at the version aws-lc-rs builds (ISC AND Apache-2.0 AND MIT AND
 # BSD-3-Clause, and choices of those): for extent_keys' tests to check its AES-256-XTS against
 # aws-lc's, an implementation of its own (TASK-411.5). A dev-dependency alone.
-aws-lc-sys = "0.46.0"
+aws-lc-sys = "0.48.0"
 assert_matches = "1.5.0"
 # AWS KMS as a KMS backend (TASK-411.17): AWS's own SDK, Apache-2.0, for its client of KMS's
 # Encrypt and Decrypt and for the standard credential chain (env, shared profile, SSO,
 # credential_process, web identity, ECS, IMDSv2), which aws-config keeps as AWS changes it. Its
 # HTTPS client hyper 1's over rustls 0.23 (`default-https-client`), as the build's is: not the
 # SDK's default `rustls`, its legacy client over hyper 0.14 and rustls 0.21.
-aws-config = "1.13.2"
-aws-sdk-kms = { version = "1.131.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-config = "1.15.0"
+aws-sdk-kms = { version = "1.139.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 async-trait = "0.1.92"
-base64 = "0.22.1"
+base64 = "0.23.1"
 event-listener = "5.4.2"
-log = { version = "0.4.29", features = ["kv", "std"] }
-proptest = "1.11.0"
+log = { version = "0.4.35", features = ["kv", "std"] }
+proptest = "1.12.0"
 # cladefs: protobuf encoding for the global bucket control-plane events object (`bucket_cell::events`).
-prost = "0.14.4"
-rand = "0.10.2"
-object_store = { version = "0.14.2", features = ["aws", "azure", "gcp"] }
+prost = "0.14.6"
+rand = "0.10.5"
+object_store = { version = "0.14.3", features = ["aws", "azure", "gcp"] }
 crc-fast = "1.10.0"
-zstd = { version = "0.14.3", default-features = false }
+zstd = { version = "0.14.6", default-features = false }
 # cladefs: pure-Rust zstd decoder (MIT) for keyless wasm32 GC builds (`extent_frame/pure-zstd`).
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # cladefs: WebAssembly / JS bindings (MIT OR Apache-2.0) for the Cloudflare Worker GC crate (`gc_wasm`).
-js-sys = "0.3.106"
-wasm-bindgen = "0.2.129"
-wasm-bindgen-futures = "0.4.79"
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
 url = "2.5.9"
-sha2 = "0.11.0"
+sha2 = "0.11.3"
 # Controlled schedules for concurrency tests (awslabs/shuttle, Apache-2.0): cladefs's crates' `shuttle`
 # features (backlog doc-8 testing 2).
-shuttle = "0.9.7"
+shuttle = "0.9.12"
 # Every interleaving of a model's threads, under the weak orderings each atomic access asks for,
 # which Shuttle, seeing every atomic as SeqCst, can't (tokio-rs/loom, MIT): the models of the
 # protocols of atomics that cladefs's and virtio_extent's `loom` features build on loom's
@@ -71,30 +71,30 @@ loom = "0.7.3"
 # Explicit-state Rust model checker (stateright/stateright, MIT): protocol models and their
 # rule-removal mutations in crates/spec_models.
 stateright = "0.31.0"
-siphasher = "1.0.3"
-thiserror = "2.0.20"
-tempfile = "3.2"
+siphasher = "1.0.5"
+thiserror = "2.0.24"
+tempfile = "3.27.0"
 bincode = "1.3.3"
-memchr = "2.8.3"
-rapidhash = { version = "1.4.0", features = ["unsafe"] }
-rustc-hash = "2.1.3"
+memchr = "2.8.4"
+rapidhash = { version = "4.5.1", features = ["unsafe"] }
+rustc-hash = "2.1.5"
 serde = { version = "1.0.230", features = ["derive"] }
-toml = "0.9.12"
-test-case = "3.3.1"
-bitflags = { version = "2.13.0", features = ["serde", "std"] }
-flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
+toml = "1.2.3"
+test-case = "3.4.1"
+bitflags = { version = "2.13.2", features = ["serde", "std"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 futures = "=0.3.34"
-pin-project-lite = "0.2.17"
+pin-project-lite = "0.2.19"
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0.47"
-smallvec = { version = "1.15.2", features = ["const_generics", "const_new", "union"] }
-syn = { version = "2.0.119", features = ["full", "visit", "visit-mut", "extra-traits"] }
+smallvec = { version = "1.16.7", features = ["const_generics", "const_new", "union"] }
+syn = { version = "3.0.10", features = ["full", "visit", "visit-mut", "extra-traits"] }
 # madsim's tokio (doc-24, TASK-685.1): tokio itself, built normally, which madsim-tokio re-exports;
 # madsim's simulated one under `--cfg madsim`. Crates outside the simulation (the KMS backends over
-# HTTP) name tokio itself, at the version Cargo.lock holds: 1.54.1.
+# HTTP) name tokio itself, at the version Cargo.lock holds: 1.55.0.
 tokio = { package = "madsim-tokio", version = "=0.2.30", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
-zerocopy = { version = "0.8.48", features = ["derive", "simd"] }
-zeroize = "1.9.1"
+zerocopy = { version = "0.8.66", features = ["derive", "simd"] }
+zeroize = "1.9.2"
 
 extent_device = { path = "crates/extent_device" }
 block_device = { path = "crates/block_device" }
@@ -136,12 +136,12 @@ vm-superio = "0.8.2"
 vm-fdt = "0.3.0"
 # The network stack libmachine's guests reach the host through (0BSD).
 smoltcp = { version = "0.12.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"] }
-socket2 = "0.6.5"
+socket2 = "0.6.7"
 
 # cladefs: line tables for workspace crates and no debuginfo for third-party dependencies in dev
 # and test builds. Keeps file:line panic backtraces and perf/pprof stacks while avoiding >64 GiB
 # of duplicated DWARF across workspace test binaries (which filled 64 GiB hotbed base VM disks
-# during .hotbed/steps/050-build.sh).
+# during .hotbed/steps/160-bazel-build.sh).
 [profile.dev]
 debug = "line-tables-only"
 

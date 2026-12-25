@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! cladefs: where the daemon's work runs, the one seam between its threads and the simulation's one
-//! (doc-24 steps 11 and 12, TASK-685.3). The daemon's code is the same in both: what differs is
+//! (doc-24, TASK-685.3). The daemon's code is the same in both: what differs is
 //! the executor. In production, its async services share the daemon's consolidated Tokio runtime
 //! (`Daemon::runtime`), each supervised so a panic aborts the daemon (`Awaited`); its periodic
 //! blocking work runs on threads that sleep between turns; and work that blocks on the host's disk

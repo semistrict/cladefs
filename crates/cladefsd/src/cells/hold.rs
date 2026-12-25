@@ -228,7 +228,7 @@ impl HeldCell {
 
     /// cladefs: lets it go: its cell, closed if this was its last reference ([`release`]), and then
     /// what it lets go of once that is closed, in the order its drop would (TASK-79.34), holding no
-    /// thread (doc-24, step 9).
+    /// thread (doc-24).
     pub(super) async fn close(self) {
         let HeldCell { open_cell, _then } = self;
         release(open_cell).await;
@@ -303,7 +303,7 @@ impl Here {
 pub(super) const LINGER: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Identifies when a parked [`Kept`] `OpenCell` (freshly taken by `CreateCell(cell != 0)` or
-/// opened by the startup POSIX WAL drainer) can be adopted in-place by an embedded or VM opener
+/// opened by the startup Peer WAL drainer) can be adopted in-place by an embedded or VM opener
 /// without closing and reopening from the bucket (boards 16873, 17273).
 pub(crate) struct AdoptableFor {
     pub(super) tenant: u64,

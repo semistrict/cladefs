@@ -24,7 +24,7 @@
 # that finished. CLADEFS_MUTANTS_JOBS mutants build and run at once (default 3).
 # It takes about a day for all four crates: bucket_cell's simulation takes
 # some 77 s a mutant, and the whole sweep has some 3,600 mutants. Run it on a
-# host of its own (scripts/mutants-host.sh), in shards: CLADEFS_MUTANTS_SHARD=K/N
+# host of its own, in shards: CLADEFS_MUTANTS_SHARD=K/N
 # runs the Kth of N (cargo-mutants' --shard), and the Shuttle pass over its
 # missed.
 # CLADEFS_MUTANTS_LIST names a file of mutants, one a line as `cargo mutants --list`
