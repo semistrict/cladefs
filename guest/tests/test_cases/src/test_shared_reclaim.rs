@@ -80,6 +80,7 @@ mod host {
         use crate::measure::{HostMemory, meminfo, metrics_address};
         use crate::vm::Vm;
         use anyhow::{Context as _, ensure};
+        use cladefs::cladefsd::governor;
         use std::ffi::{CString, OsStr};
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::os::unix::fs::PermissionsExt as _;
@@ -99,9 +100,11 @@ mod host {
         const SPARED: u64 = 16 * MIB;
         /// What the host leaves unused while the shortage isn't made.
         const SLACK: u64 = 2048 * MIB;
-        /// How long the governor may take: a VM whose memory comes back is under memory pressure
-        /// first, for which nothing is reclaimed, and the kernel says so for tens of seconds.
+        /// How long the governor may take, no VM stalling on memory.
         const WITHIN: Duration = Duration::from_secs(120);
+        /// How long the kernel may say a VM stalls after it last did: an average over 10 s falls
+        /// from all of the time to under the 0.01% it says in 92 s.
+        const CALMS: Duration = Duration::from_secs(120);
         /// Past two of the governor's harvests of the cache (`governor::COLD_HARVEST_INTERVAL`).
         const HARVESTS: Duration = Duration::from_secs(12);
 
@@ -158,6 +161,22 @@ mod host {
                 Ok(swapped.trim().parse()?)
             }
 
+            /// Waits until the kernel no longer says that it stalls on memory, for which the
+            /// governor asks nothing on its account.
+            fn until_calm(&self) -> anyhow::Result<()> {
+                let started = Instant::now();
+                loop {
+                    let said = std::fs::read_to_string(self.0.join("memory.pressure"))?;
+                    let psi = governor::psi_of(&said).context("no memory pressure")?;
+                    if !governor::reclaim::stalls(psi) {
+                        eprintln!("shared-reclaim: calm in {:?}", started.elapsed());
+                        return Ok(());
+                    }
+                    ensure!(started.elapsed() < CALMS, "still stalls on memory: {said}");
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+
             /// Its bytes brought back from swap so far.
             fn brought_back(&self) -> anyhow::Result<u64> {
                 let stat = std::fs::read_to_string(self.0.join("memory.stat"))?;
@@ -166,10 +185,14 @@ mod host {
             }
         }
 
+        /// What the daemon's metric `name` says.
+        fn metric(daemon: &HostMemory, name: &str) -> anyhow::Result<u64> {
+            daemon.gauges()?.get(name).copied().with_context(|| format!("no {name}"))
+        }
+
         /// The daemon's cache's bytes evicted so far as the kernel had swapped them out.
         fn harvested(daemon: &HostMemory) -> anyhow::Result<u64> {
-            const NAME: &str = "cladefsd_memory_kernel_cold_harvested_bytes_total";
-            daemon.gauges()?.get(NAME).copied().with_context(|| format!("no {NAME}"))
+            metric(daemon, "cladefsd_memory_kernel_cold_harvested_bytes_total")
         }
 
         /// Keeps `shortage` until `taken` says at least [`TAKEN`]. Says what else gave: `others`'
@@ -295,10 +318,13 @@ mod host {
             let mut shortage = Shortage::new(headroom - SHORT)?;
             until_taken("the VM's RAM", &mut shortage, &others, || ram.swapped())?;
             std::thread::sleep(HARVESTS);
+            let asked = metric(&cache, "cladefsd_vm_reclaim_bytes_total")?;
+            ensure!(asked >= TAKEN, "the daemon says it reclaimed {} MiB", asked / MIB);
             let evicted = harvested(&cache)?;
             ensure!(evicted <= SPARED, "{} MiB of the cache evicted, in use", evicted / MIB);
 
             guest.use_only("ram")?;
+            ram.until_calm()?;
             let brought_back = ram.brought_back()?;
             shortage.again = 0;
             until_taken("the daemon's cache", &mut shortage, &others, || {

@@ -133,7 +133,9 @@ fn vm_cgroup_path(raw: &str) -> Result<String, String> {
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
-    use crate::governor::reclaim::{HostSwap, MIN_RESIDENT, PSI_LIMIT_BPS, VmCgroup, vm_share};
+    use crate::governor::reclaim::{
+        HostSwap, MIN_RESIDENT, PSI_LIMIT_BPS, VmCgroup, stalls, vm_share,
+    };
     use crate::governor::{cgroup, read_psi};
 
     let mut findings = Vec::new();
@@ -274,7 +276,7 @@ fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
                 current_bytes >> 20,
                 MIN_RESIDENT >> 20
             ))
-        } else if psi.is_some_and(|p| p.some_avg10_bps >= PSI_LIMIT_BPS || p.full_avg10_bps > 0) {
+        } else if psi.is_some_and(stalls) {
             Ok(format!("none now, as it is under memory pressure (from {limit:.2}%)"))
         } else {
             Ok("none, as it is too small, or may swap too little".into())

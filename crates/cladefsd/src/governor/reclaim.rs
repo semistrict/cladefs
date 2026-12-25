@@ -125,12 +125,16 @@ pub fn pass_budget(watermark: u64, host_available: u64, swap: HostSwap) -> u64 {
     worth_asking(watermark.saturating_sub(host_available).min(PASS_MAX).min(swap.room()))
 }
 
+/// Whether a VM of the memory pressure `psi` stalls on memory, and so adds nothing to a pass.
+pub fn stalls(psi: MemoryPressure) -> bool {
+    psi.some_avg10_bps >= PSI_LIMIT_BPS || psi.full_avg10_bps > 0
+}
+
 /// What one VM adds to a pass: an eighth of its resident memory, unless it is under pressure, or
 /// can't be told to be free of it.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn vm_share(vm: VmCgroup) -> u64 {
-    let Some(psi) = vm.psi else { return 0 };
-    if psi.some_avg10_bps >= PSI_LIMIT_BPS || psi.full_avg10_bps > 0 {
+    if vm.psi.is_none_or(stalls) {
         return 0;
     }
     let above_floor = vm.current_bytes.saturating_sub(MIN_RESIDENT);
