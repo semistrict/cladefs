@@ -287,8 +287,66 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 
+    out.extend(far_behind_bucket_seeds());
     out.extend(model_bookkeeping_seeds());
     out.extend(uploaded_extent_freed_seeds());
+    out
+}
+
+/// A writer whose bucket takes nothing goes as far ahead of it as its peer has room for, many small
+/// commits or few large ones, then waits; lost there, its cell is another host's with every commit
+/// answered, and, not lost, it goes on once the bucket is back (board 19613).
+fn far_behind_bucket_seeds() -> Vec<Vec<u8>> {
+    let write = |size, burst_len, salt| Op::GuestWriteCommit {
+        cell_idx: 0,
+        commit: SimCommit::Ordered,
+        size,
+        burst_len,
+        salt,
+    };
+    let taken = [
+        Op::CrashHost { host: 1, lose_disk: true, restart_now: false },
+        Op::BucketFault { level: BucketFaultLevel::Healthy },
+        Op::TakeCell { cell_idx: 0, target_host: 3, force_drop_wal: false },
+    ];
+    let goes_on = [
+        Op::BucketFault { level: BucketFaultLevel::Healthy },
+        Op::SyncCell { cell_idx: 0 },
+        write(WriteSize::Block4K, 4, 59),
+    ];
+    let mut out = Vec::new();
+    for (size, bursts) in [(WriteSize::Block4K, 5), (WriteSize::MultiPart96K, 1)] {
+        for ending in [&taken, &goes_on] {
+            let mut cfg = ClusterConfig::standard_3host();
+            cfg.low_recovery_limit = true;
+            let mut ops = vec![
+                Op::CreateCell {
+                    host: 1,
+                    tenant: 0,
+                    kind: SimCellKind::Disk,
+                    fsync: SimFsync::Wal,
+                    ephemeral: false,
+                    large_cap: false,
+                    short_upload_interval: false,
+                },
+                Op::GuestOpen { cell_idx: 0 },
+                Op::GuestWriteCommit {
+                    cell_idx: 0,
+                    commit: SimCommit::Uploaded,
+                    size: WriteSize::Block4K,
+                    burst_len: 1,
+                    salt: 50,
+                },
+                // The first commit its peer answers attaches it, which writes the cell's head.
+                write(WriteSize::Block4K, 1, 49),
+                Op::BucketFault { level: BucketFaultLevel::BlackHole },
+            ];
+            ops.extend((0..bursts).map(|burst| write(size, 4, 51 + burst)));
+            ops.extend_from_slice(ending);
+            ops.push(Op::GuestReadVerify { cell_idx: 0 });
+            out.push(tape::encode_schedule(&base_schedule(120 + out.len() as u64, cfg, ops)));
+        }
+    }
     out
 }
 

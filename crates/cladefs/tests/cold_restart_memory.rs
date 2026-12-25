@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 
-/// The daemon's caches' memory, as Falsum exploration's hosts give theirs.
+/// The daemon's caches' memory, as Falsim exploration's hosts give theirs.
 const MEMORY: u64 = 64 * MIB;
 
 /// The cells written before the kill, each this much in extents of [`EXTENT`], committed every

@@ -843,9 +843,9 @@ fn run_seed_profile_nvme(profile: sim::SeedProfile) {
 /// Proves the unified simulator's programmatic corpus reaches every active durability mode
 /// (`Ordered`, `Wal`), cell kind (`Disk`, `Memory`, `Sqlite`), bucket backend (`InMemory`,
 /// `InMemorySpaced`, `GcsRegional`, `GcsZonal`), Peer WAL lifecycle milestone (cross-AZ attach,
-/// 96 KiB multi-part under bucket BlackHole, backup drain, writer NVMe loss remote recovery,
-/// double-loss `WalHeld` + `declare-wal-lost`), ephemeral migration & promotion, persistent
-/// handover, pinned `VersionReader`, GC, shred, and live SanCov edges.
+/// 96 KiB multi-part under bucket BlackHole, a peer with no room left, backup drain, writer NVMe
+/// loss remote recovery, double-loss `WalHeld` + `declare-wal-lost`), ephemeral migration &
+/// promotion, persistent handover, pinned `VersionReader`, GC, shred, and live SanCov edges.
 #[test]
 fn sim_corpus_reaches_all_modes_and_buggify_sites() {
     let (report, covered_edges) = sim::replay_corpus_and_report();
@@ -891,6 +891,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "wal_cell_created",
         "wal_attached_cross_zone",
         "wal_multipart_commit",
+        "wal_waited_for_room",
         "wal_backup_draining",
         "wal_remote_recovered",
         "wal_held_refused_naming_incarnation",

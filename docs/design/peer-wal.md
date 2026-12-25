@@ -59,11 +59,17 @@ See [operating.md](../operating.md#permanent-double-node-loss-declare-wal-lost).
    A request other than a guest's that commits, a resize or a guest's version, is answered on the same condition (`OpenCell::make_wal_or_local`): `W`'s own disk is one failure domain.
 5. Background uploads continue.
    As S3 acknowledges segments, `W` sends `Trim(seg)` on the stream so `B1` unlinks them.
+   A `Trim` the stream has no room for is sent later, before the next record that needs what it frees.
 6. `B1`'s ACK says that `B1` has `commit`, not the log before it, some of which `W` may never have sent: a commit `W` recovered from its own disk, or one whose `fsync` gave up waiting.
    A taker reads on from where S3's log ends, and refuses a gap.
    So `W` sends a record to a peer only if it follows the last record that peer has, or starts a segment once S3 has the log before it (`ack_only_joined`; during a handoff, S3 will have `need_cold` by the CAS that names `B2`).
    Any other record waits for S3, whose upload `W` urges, and the next segment goes to the peer again.
-7. A wait for S3 ends with `W`'s uploader: stopped for good, another host having taken the cell, it fails the `fsync` with why.
+7. `B1` holds no more of a cell than a taker reads off it, the **recovery limit** (256 MiB of `B1`'s files, `MAX_RECOVERY_BYTES`), or no host could take the cell and what `B1` acknowledged would be lost with `W` (`bounded_backlog`).
+   `W` counts each record against it from before it is sent until the `Trim` of its segment is on the stream, after which `B1` drops the segment before it reads anything sent later.
+   A record past the limit waits, its upload and that of all before it urged, until a `Trim` makes room for it or S3 has it.
+   So a cell committing faster than its bucket takes segments slows to the bucket's speed once 256 MiB ahead of it, and a commit larger than the limit is S3's alone.
+   `B1` refuses a record past the limit too, for a writer of an older build, which counts nothing and then falls back to S3 (section 4).
+8. A wait for S3 ends with `W`'s uploader: stopped for good, another host having taken the cell, it fails the `fsync` with why.
 
 ### 2. Controlled Backup Shutdown (Zero-Pause Make-Before-Break Handoff)
 
@@ -93,6 +99,7 @@ When backup `B1` receives `SIGTERM`:
 ### 4. Uncontrolled Backup Loss (Brief S3 Fallback)
 
 1. An append to `B1` fails: the stream broke, `B1` refused it, or no ACK came within 5 s.
+   Or `B1`'s end of the stream ends with no append waiting, which an idle `W` hears too: `B1` can't drain while `<C>head` names it.
 2. `W` marks `B1` failed, urges immediate S3 upload, and lets waiting `fsync`s complete via S3 `Uploaded` (~50–150 ms).
 3. Once S3 acknowledges `cold >= max_acked_on_B1` (`failover_waits_cold_ack`), `W` CASes `<C>head.wal_peer: B1 -> None`, attaches a fresh peer `B2` as in the steady state (no commit acknowledged via `B2` until the CAS naming it succeeds), and resumes sub-ms peer `fsync`.
 
@@ -107,11 +114,15 @@ When backup `B1` receives `SIGTERM`:
 6. Only after S3 acknowledges the recovered tail does `T` CAS `<C>head.wal_peer` to `None` and send `Drop` to `B1`.
    Until then its own commits wait for S3; after, the next one attaches a fresh backup.
 
+A take whose `B1` is there but can't give what it holds is refused with what `B1` answered (`WalUnreadable`), as waiting for `B1` to come back changes nothing.
+
 ### 6. Orphan Self-Drain on `B1`
 
+A `W` whose record `B1` refused isn't dead: `B1` answers nothing more on its stream, but reads on, its `Trim`s and `Drop` included, and takes `W` for lost only once the stream itself ends.
+`W` may have opened another stream to `B1` in the same epoch by then: the last one opened alone appends to the replica, trims it, drops it or leaves it lost, whatever the earlier ones still say.
 If `W` dies and no host takes the cell, `B1` holds the only copy of its tail.
 So `B1` waits a grace period after `W`'s stream disconnects, 60 s, long enough that it doesn't fence a live `W` paused for a live migration or reopening (2 s once `B1` is itself draining), then checks `<C>head`:
-- If `head.wal_peer != Some((E, B1, I1))`: `B1` deletes the local replica files.
+- If `head.wal_peer != Some((E, B1, I1))`: `B1` deletes the local replica files, unless `W` opened another stream to it meanwhile.
 - If it does, but `head.epoch` is past `E` or a hand-over is under way: another host has the cell or is taking it, and recovers the tail.
   `B1` keeps the replica and leaves the head alone.
 - Else `B1` performs the standard `Take -> Fence(self) -> Upload -> Clear(None) -> Drop(self)` recovery in the background, freeing its disk space and closing the single-copy vulnerability window.

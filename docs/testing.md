@@ -53,6 +53,8 @@ The runner, agent and harness originated in libkrun ([license](../guest/tests/LI
 
 The xfstests cases fail on any failure not in their `KNOWN_FAILURES`, on a listed test that passes, and on a test that skips itself for a reason not in `KNOWN_SKIPS`.
 Never list a bug of ours there, nor one we are likely to hit that upstream has a patch for: fix the one, and backport the other's patch into [the guest kernel's series](../guest/linux/patches/README.md).
+The nightly runs the broad cases on the `xfs-debug` guest kernel too, whose XFS checks itself (`XFS_DEBUG`) and can check and repair a mounted filesystem (online scrub), which xfstests then does after each test.
+To run one so, build the kernel with `scripts/guest-kernel.sh xfs-debug`, name its path in `CLADEFS_GUEST_KERNEL`, and set `CLADEFS_GUEST_KERNEL_BUILD=xfs-debug`.
 Set `CLADEFS_XFSTESTS` to run other tests or groups in one of them, such as `CLADEFS_XFSTESTS=generic/013,clone`.
 
 ### Linux and KVM

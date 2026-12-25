@@ -43,7 +43,7 @@ bool_flag(
     build_setting_default = False,
 )
 
-# Enables /dev/falsum-cov BUGGIFY, named probes, and rewind fault hooks (--config=rewind).
+# Enables /dev/falsim-cov BUGGIFY, named probes, and rewind fault hooks (--config=rewind).
 bool_flag(
     name = "rewind_cov",
     build_setting_default = False,

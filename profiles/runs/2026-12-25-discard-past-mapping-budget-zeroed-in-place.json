@@ -1,0 +1,68 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-25-discard-past-mapping-budget-zeroed-in-place",
+  "recorded_at": "2026-12-25T16:20:00Z",
+  "kind": "e2e",
+  "title": "4 KiB discards past the mapping budget: zeroed in place",
+  "tags": [
+    "discard",
+    "dax",
+    "xfs",
+    "optimized"
+  ],
+  "source": {
+    "commit": "90e1dd269",
+    "branch": "t3/discard-in-place",
+    "dirty": false,
+    "board_task": 19798,
+    "baseline_id": "2026-12-25-discard-past-mapping-budget-baseline"
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+ (hotbed workspace VM); guest 6.18.65 xfs-debug",
+    "cpu_model": "AMD EPYC",
+    "cpus": 48,
+    "filesystem": "guest XFS dax=always on F_DISK",
+    "isolated_bench": false,
+    "build_config": "bazel release musl cladefsd"
+  },
+  "command": "CLADEFS_GUEST_KERNEL_BUILD=xfs-debug CLADEFS_XFSTESTS=generic/176,generic/180 scripts/test-e2e.sh dax-disk-xfstests-xfs-broad-3",
+  "cases": [
+    {
+      "suite": "xfstests-generic-176",
+      "name": "discards",
+      "parameters": {
+        "discard_bytes": 4096
+      },
+      "metrics": [
+        {
+          "name": "discards_total",
+          "value": 49.46698463,
+          "unit": "s",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 95.9,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "xfstests-generic-176",
+      "name": "daemon-memory",
+      "metrics": [
+        {
+          "name": "anon_peak",
+          "value": 679.5,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "The same test, one run alone to its end, 515,810 discards; generic/180 ran after it in the same guest."
+}
