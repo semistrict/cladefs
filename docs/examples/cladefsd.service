@@ -26,8 +26,8 @@ AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE
 
 # Its sockets in a directory of its own, which systemd removes as the daemon stops, a crash
-# included: a daemon started over a dead one's sockets refuses them (board 5227). The VM manager
-# finds the VM socket, the control socket and the tenants' there.
+# included. A daemon also replaces a dead one's sockets itself, but refuses any other file at their
+# paths (board 5227). The VM manager finds the VM socket, the control socket and the tenants' there.
 RuntimeDirectory=cladefsd
 RuntimeDirectoryMode=0750
 # Its cell directories, part cache, and ephemeral journal, which outlive it.

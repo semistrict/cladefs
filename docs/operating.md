@@ -117,7 +117,7 @@ So the VMs must have moved before the signal reaches it.
 3. **At its own deadline, `sandbox-host` stops the VMs that are left.**
    That deadline is `terminationGracePeriodSeconds`, less `[daemon].drain_secs`, less a margin.
    Those VMs lose their RAM, and the control plane starts them elsewhere from their disks once the drain has uploaded them.
-   Never leave one half moved: finish or abort its hand-over first.
+   It settles the moves still under way [as below](#a-move-cut-short), without waiting for a peer that doesn't answer: the time that is left is the drain's, for every other VM's disks.
 4. **`sandbox-host` exits, and only then does `cladefsd` get `SIGTERM`.**
    It drains within `drain_secs` and exits, and the pod goes, its disk too.
 
@@ -127,7 +127,27 @@ The same goes for a forced deletion, a node that dies, and a pod evicted for goi
 **An exit status of `1` can't be repaired afterwards.**
 The disk that held the commits is gone with the pod.
 The daemon's log names the cells (`draining: commits of cells ... are on this host's disk alone`): a `WAL` cell's next host reads the tail from its backup peer, and an `ORDERED` cell goes on from its last upload.
-So ship the logs off the pod, and alert on that line.
+Other failures name no cell: a commit lost earlier (`draining: ...` lines of their own), a replica not released, or a connection left past the bound.
+So ship the logs off the pod, and alert on every ended host whose `cladefsd` log lacks the line `drained in ...: every cell closed`.
+That is the one sign of a clean drain, and its absence also covers a daemon killed before it could say anything.
+
+### A move cut short
+
+A VM's disks change hands at one point, the destination's **acceptance** in `ReceiveCellHandover`, and its RAM only later.
+At the deadline, the control plane finds out which side of that point each unfinished move is on, by calling `AbortCellHandover` on the source with the move's plan.
+The bucket decides, so the call needs no answer from the destination.
+
+- **It succeeds:** the disks are the source's.
+  Stop the VM there, and let the drain upload them.
+- **It fails with `ESTALE`:** the destination has accepted, and the disks are its own.
+  Never start the VM on the source again.
+  If the RAM hasn't all arrived (`WaitMemoryPostCopy` hasn't succeeded) it goes with the source: stop the VM on the destination and start it there from its disks, as after a crash.
+  Retry `ReceiveCellHandover` on the destination first if its answer was lost.
+- **It fails otherwise,** as with the bucket out of reach: nobody knows.
+  Start the VM nowhere until the call has been answered.
+  Once the source is gone, make it on the destination.
+
+`FinishVmMigration` needs the live receiver, so don't wait for it here, nor for `FinishHostMigration`.
 
 ### The reference Deployment
 
@@ -138,6 +158,9 @@ So ship the logs off the pod, and alert on that line.
   Two plain containers get the signal together, and the drain then cuts off the VMs being moved.
 - **`terminationGracePeriodSeconds`** covers the whole of the host's end.
   There is no built-in bound on how long moving a VM takes: size it from moves you have measured on your largest cells, with as many at a time as you allow.
+- **`sandbox-host` is ready only once VMs can move to it:** registered with the control plane, its `cladefsd` told its peers.
+  Kubernetes takes a container without a readiness probe for ready as soon as it runs, and then ends an old host whose VMs have nowhere to go.
+  The probe's path and port are the example's: `sandbox-host` must serve them.
 - **`maxUnavailable: 0`** with a surge, so that new hosts are up before old ones end.
   A PodDisruptionBudget limits node drains and other evictions, not a rollout.
 - **One pod a node.**
@@ -145,7 +168,7 @@ So ship the logs off the pod, and alert on that line.
   Two daemons on a node would also each count its free disk and memory as their own.
   A surge then needs a node to go to.
 - **`shareProcessNamespace: true`**, as `cladefsd` serves a VM process only if it may signal it.
-- **`[peers].address` is the pod's IP**, written into `cladefs.toml` as the pod starts: the daemon binds it, and peers know it by it.
+- **The `cladefs.toml` is a pod's**, not the fixed host's of [`docs/cladefs.example.toml`](cladefs.example.toml): one disk on the pod's volume, no peers named, and `[peers].address` the pod's IP, written in as the pod starts, which the daemon binds and peers know it by.
 - **The disk is an `emptyDir` on local NVMe.**
   Set each `[[disks]].cap` well under its `sizeLimit`, as Kubernetes evicts a pod past the limit.
   Don't use a `hostPath` directory shared by one pod after another.
@@ -1027,11 +1050,14 @@ For **each VM**, use the following sequence.
    The copies left there are out of date, and [its drain would count them as not uploaded](#known-limits).
    Other VMs can still be running or copying.
 
-After all source VMs have exited, call **`FinishHostMigration`** on the source with the RAM tickets from the entire inventory, once each in any order.
+Once every VM of the source has exited, and at least one moved this way, call **`FinishHostMigration`** on the source with the RAM tickets of all the finished moves, once each in any order.
 The daemon checks the tickets against its completed moves, requires no live memory backends or active exports and closes admission under the same lock as registration.
 It does no peer or bucket I/O.
-Only success permits shutting down the source daemon: `sandbox-host` exits after it, which has Kubernetes send `cladefsd` its `SIGTERM`.
+After it succeeds `sandbox-host` exits, which has Kubernetes send `cladefsd` its `SIGTERM`.
 Retry while the last backend unregisters.
+It is a check, not a step of the drain, and says nothing of a VM that was stopped instead of moved.
+A host none of whose VMs moved live, an empty one included, gets `EBUSY` for good: don't call it there.
+What every host needs before `sandbox-host` exits is that its VM processes have exited, no VM can be placed there any more, and each unfinished move is [settled](#a-move-cut-short).
 A source daemon restart loses volatile RAM, tickets and completion records.
 A fresh daemon cannot certify a previous drain, even if it has no live VMs.
 
