@@ -12,6 +12,7 @@
 use super::tests::{Gated, idle, kept_in, pattern, reopened, write};
 use crate::heap::Snapshot;
 use crate::{CellId, Errno, Error, ExtentId, OpenCell, VolatileSliceMut};
+use bucket_cell::host_disk::HostDisk;
 use bucket_cell::layout::{Fsync, WalPeer};
 use bucket_cell::object_bucket::ObjectBucket;
 use futures::future::BoxFuture;
@@ -142,6 +143,8 @@ struct Cluster {
     gated: Arc<Gated>,
     bucket: Arc<ObjectBucket>,
     peer: Arc<Peer>,
+    /// The peer's.
+    disk: Arc<HostDisk>,
     cell: CellId,
 }
 
@@ -157,11 +160,9 @@ impl Cluster {
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "peer-wal"));
         let root = dir.path().join("peer");
         aio::create_dir(&root).await.unwrap();
-        let disk = root.clone();
-        let host_disk =
-            host_fs::blocking_async(move || bucket_cell::host_disk::HostDisk::of(&disk)).await;
-        let host_disk = host_disk.unwrap();
-        let disks = vec![PeerWalDisk { root, host_disk }];
+        let of = root.clone();
+        let disk = host_fs::blocking_async(move || HostDisk::of(&of)).await.unwrap();
+        let disks = vec![PeerWalDisk { root, host_disk: disk.clone() }];
         let store = PeerWalStore::open(disks, limit).await.unwrap();
         let client = InProcessPeerWalClient::new("peer:1", store);
         let peer = Arc::new(Peer {
@@ -173,7 +174,7 @@ impl Cluster {
             empty_for: 0.into(),
             peak: Arc::default(),
         });
-        Self { dir, gated, bucket, peer, cell: crate::host_cell::new_alone() }
+        Self { dir, gated, bucket, peer, disk, cell: crate::host_cell::new_alone() }
     }
 
     fn keeping(&self) -> local_cell::upload::Options {
@@ -434,6 +435,18 @@ async fn a_refused_taker_is_told_what_the_peer_answered() {
     assert!(said.contains(GARBLED) && !said.contains("come back"), "{said}");
 }
 
+/// `len` bytes that no compression makes fewer, those of `seed`.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15 ^ (seed << 32);
+    let words = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    });
+    words.take(len.div_ceil(8)).flatten().take(len).collect()
+}
+
 /// A host takes a cell whose peer has more of it than the host may hold in memory, and more than
 /// it could once read off a peer at all.
 #[tokio::test(flavor = "multi_thread")]
@@ -446,16 +459,18 @@ async fn a_takeover_takes_no_more_memory_the_more_its_peer_has() {
     open.commit(Some(&[1])).await.unwrap();
     cluster.gated.no_segments.store(true, Relaxed);
     for n in 2..2 + COMMITS {
-        write(&open, n, &pattern(n as u8, COMMIT)).await;
+        write(&open, n, &noise(n, COMMIT)).await;
         timeout(SOON, open.commit_ordered(Some(&[n as u8]))).await.unwrap().unwrap();
     }
+    let held = cluster.disk.wal.get();
+    assert!(held > MAX_RECOVERY_BYTES, "the peer has but {} MiB", held >> 20);
     let taken = cluster.opened_by("taker").await.unwrap();
     assert_eq!(taken.root(), Ok(vec![1 + COMMITS as u8]));
     let mut data = vec![0; COMMIT];
     for n in 2..2 + COMMITS {
         let extent = ExtentId { cell: cluster.cell.id, sequence: n };
         taken.read(extent, 0, &mut [VolatileSliceMut::from(&mut data[..])]).await.unwrap();
-        assert!(data == pattern(n as u8, COMMIT), "commit {n} is not what was written");
+        assert!(data == noise(n, COMMIT), "commit {n} is not what was written");
     }
     // A few copies of a record, on their way from the peer's disk to the taker's.
     let peak = cluster.peer.peak.load(Relaxed);
