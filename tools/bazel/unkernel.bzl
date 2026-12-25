@@ -403,7 +403,7 @@ _rust_src_repo = repository_rule(
 # there, and this commit moved. Its other patches are for programs run from files, not fused ones.
 # gpl/bundle-source.sh reads both pins.
 _REKERNEL_REPO = "https://github.com/semistrict/rekernel"
-_REKERNEL_COMMIT = "c4c80f08662d39211e33bfdf08ed1130c1bc200b"
+_REKERNEL_COMMIT = "a1c4fe4666e20ada78751b529b3216eec1e926ca"
 _REKERNEL_RUST_PATCHES = {
     "libc/0001-Add-wasm64-unknown-linux-musl-target-definitions-aar.patch": "297ad06083b9258010d22074a15e5b09b1d4d74621fcbdfb9441b8f9bf513aa6",
     "rust-std/0001-Add-wasm64-unknown-linux-musl-to-std-unwind-backtrac.patch": "675dde36596f472ec40c1aa81100e8e8a6752f282d2fb4a68b802b6c5ed9f5cb",
