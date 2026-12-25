@@ -67,7 +67,7 @@ use std::time::{Duration, SystemTime};
 /// happens.
 macro_rules! failing {
     // `upload::bucket_runtime` is unwrapped by `wait_on_host().expect("the bucket runtime")`:
-    // keep it under explicit `fail` control only so RewindVM BUGGIFY never panics daemon startup.
+    // keep it under explicit `fail` control only so Falsum BUGGIFY never panics daemon startup.
     ("upload::bucket_runtime") => {
         fail::fail_point!("upload::bucket_runtime", |_| Err(Failure::msg(
             "failpoint upload::bucket_runtime"

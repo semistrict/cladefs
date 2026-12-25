@@ -36,7 +36,7 @@ pub fn fires(_file: &'static str, _line: u32, _p: f64) -> bool {
     false
 }
 
-/// Whether the site at `file:line` fires, backed by RewindVM's `/dev/rewind-cov` BUGGIFY region
+/// Whether the site at `file:line` fires, backed by Falsum's `/dev/falsum-cov` BUGGIFY region
 /// when built with `--config=rewind-sancov`.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn fires(file: &'static str, line: u32, p: f64) -> bool {
@@ -75,7 +75,7 @@ pub fn below(_bound: u64) -> u64 {
     0
 }
 
-/// Deterministic draw below `bound` backed by `/dev/rewind-cov`'s branch seed under `rewind-sancov`.
+/// Deterministic draw below `bound` backed by `/dev/falsum-cov`'s branch seed under `rewind-sancov`.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn below(bound: u64) -> u64 {
     rewind_cov_impl::below(bound)
@@ -89,13 +89,13 @@ pub fn below(bound: u64) -> u64 {
     RUN.with(|run| run.borrow_mut().as_mut().map_or(0, |run| run.next() % bound.max(1)))
 }
 
-/// Counts a named coverage probe in `/dev/rewind-cov` (RewindVM) or in-process `fuzz_engine`
+/// Counts a named coverage probe in `/dev/falsum-cov` (Falsum) or in-process `fuzz_engine`
 /// state feedback (MadSim/tests); zero-cost no-op in production builds.
 #[cfg(not(any(test, feature = "testing", all(rewind_cov, target_os = "linux"))))]
 #[inline(always)]
 pub fn probe(_name: &str) {}
 
-/// Counts a named coverage probe in `/dev/rewind-cov` (zero VM exits).
+/// Counts a named coverage probe in `/dev/falsum-cov` (zero VM exits).
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn probe(name: &str) {
     rewind_cov_impl::probe(name);
@@ -120,7 +120,7 @@ pub fn probe(name: &str) {
 #[inline(always)]
 pub fn probe_max(_name: &str, _value: u64) {}
 
-/// Records the maximum `u64` value seen at a continuous progress probe in `/dev/rewind-cov`.
+/// Records the maximum `u64` value seen at a continuous progress probe in `/dev/falsum-cov`.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn probe_max(name: &str, value: u64) {
     rewind_cov_impl::probe_max(name, value);
@@ -150,7 +150,7 @@ pub fn probe_max(name: &str, value: u64) {
 #[inline(always)]
 pub fn sometimes(_id: &'static str, _cond: bool) {}
 
-/// Records an Antithesis-style `sometimes!(cond, id)` reachability goal under RewindVM.
+/// Records an Antithesis-style `sometimes!(cond, id)` reachability goal under Falsum.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn sometimes(id: &'static str, cond: bool) {
     if cond {
@@ -171,19 +171,19 @@ pub fn sometimes(id: &'static str, cond: bool) {
     });
 }
 
-/// Reports a hard property violation to RewindVM's `/dev/rewind` device (and logs it).
+/// Reports a hard property violation to Falsum's `/dev/falsum` device (and logs it).
 #[cfg(not(all(rewind_cov, target_os = "linux")))]
 #[inline(always)]
 pub fn always_fail(_id: &str, _msg: &str) {}
 
-/// Reports a hard property violation to RewindVM's `/dev/rewind` device so `rewind cluster explore`
+/// Reports a hard property violation to Falsum's `/dev/falsum` device so `falsum cluster explore`
 /// immediately stops and minimizes the failing lineage.
 #[cfg(all(rewind_cov, target_os = "linux"))]
 pub fn always_fail(id: &str, msg: &str) {
     rewind_cov_impl::sdk_line("always fail", id, msg);
 }
 
-/// RewindVM-only named fault injection point (`--config=rewind-sancov` on Linux, outside tests).
+/// Falsum-only named fault injection point (`--config=rewind-sancov` on Linux, outside tests).
 /// Returns `false` as a compile-time constant in production and in unit/madsim tests so zero
 /// existing tests are disturbed.
 #[macro_export]
@@ -196,7 +196,7 @@ macro_rules! buggify_fault {
     };
 }
 
-/// Whether the named RewindVM fault site `name` fires: never outside `--config=rewind-sancov` on
+/// Whether the named Falsum fault site `name` fires: never outside `--config=rewind-sancov` on
 /// Linux, and never in unit/madsim tests.
 #[cfg(not(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing")))))]
 #[inline(always)]
@@ -204,7 +204,7 @@ pub fn fires_named(_name: &str, _p: f64) -> bool {
     false
 }
 
-/// Whether the named RewindVM fault site `name` fires, backed by `/dev/rewind-cov`'s site table
+/// Whether the named Falsum fault site `name` fires, backed by `/dev/falsum-cov`'s site table
 /// when built with `--config=rewind-sancov` on Linux outside tests.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn fires_named(name: &str, p: f64) -> bool {
@@ -217,7 +217,7 @@ pub fn fires_named(name: &str, p: f64) -> bool {
 #[inline(always)]
 pub async fn maybe_yield(_name: &'static str) {}
 
-/// Async scheduling perturbation seam: yields the current Tokio task when RewindVM BUGGIFY
+/// Async scheduling perturbation seam: yields the current Tokio task when Falsum BUGGIFY
 /// activates and fires `name`.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub async fn maybe_yield(name: &'static str) {
@@ -232,7 +232,7 @@ pub async fn maybe_yield(name: &'static str) {
 #[inline(always)]
 pub fn maybe_yield_sync(_name: &'static str) {}
 
-/// Synchronous scheduling perturbation seam: yields the current OS thread when RewindVM BUGGIFY
+/// Synchronous scheduling perturbation seam: yields the current OS thread when Falsum BUGGIFY
 /// activates and fires `name`.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn maybe_yield_sync(name: &'static str) {
@@ -241,10 +241,10 @@ pub fn maybe_yield_sync(name: &'static str) {
     }
 }
 
-/// Maximum `buggify::hold` duration under RewindVM (`--config=rewind-sancov` outside tests): long
+/// Maximum `buggify::hold` duration under Falsum (`--config=rewind-sancov` outside tests): long
 /// enough to reorder concurrent requests and trigger races without causing 45-second wall timeouts.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
-const REWIND_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
+const FALSUM_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// cladefs: waits a while, up to `most` of the clock's time, as the run's draws say ([`below`]), for
 /// a site that fired: a request held back, as a slow network or a paused process holds it, so that
@@ -256,7 +256,7 @@ pub async fn hold(most: std::time::Duration) {
         return;
     }
     #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
-    let most = most.min(REWIND_MAX_HOLD);
+    let most = most.min(FALSUM_MAX_HOLD);
     let millis = u64::try_from(most.as_millis()).unwrap_or(u64::MAX);
     tokio::time::sleep(std::time::Duration::from_millis(below(millis))).await;
 }
@@ -270,7 +270,7 @@ pub async fn hold(most: std::time::Duration) {
 #[inline(always)]
 pub fn violated(_what: impl FnOnce() -> String) {}
 
-/// Reports protocol violations straight to RewindVM's `/dev/rewind` under `--config=rewind-sancov`.
+/// Reports protocol violations straight to Falsum's `/dev/falsum` under `--config=rewind-sancov`.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn violated(what: impl FnOnce() -> String) {
     let msg = what();
@@ -417,11 +417,11 @@ mod rewind_cov_impl {
     use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    const DEVICE: &str = "/dev/rewind-cov";
-    const SDK_DEVICE: &str = "/dev/rewind";
+    const DEVICE: &str = "/dev/falsum-cov";
+    const SDK_DEVICE: &str = "/dev/falsum";
     const SIZE: usize = 4 << 20;
     const CONTROL_LEN: usize = 0x28000;
-    const MAGIC: u32 = u32::from_le_bytes(*b"RCOV");
+    const MAGIC: u32 = u32::from_le_bytes(*b"FCOV");
     const VERSION: u32 = 3;
     const BUGGIFY_ENABLED: usize = 8;
     const BUGGIFY_ACTIVATE_PPM: usize = 12;
@@ -510,9 +510,9 @@ mod rewind_cov_impl {
     #[derive(Clone, Copy)]
     struct Region(*mut u8);
 
-    // SAFETY: `/dev/rewind-cov` is a process-lifetime shared mapping accessed solely via atomics.
+    // SAFETY: `/dev/falsum-cov` is a process-lifetime shared mapping accessed solely via atomics.
     unsafe impl Send for Region {}
-    // SAFETY: `/dev/rewind-cov` is a process-lifetime shared mapping accessed solely via atomics.
+    // SAFETY: `/dev/falsum-cov` is a process-lifetime shared mapping accessed solely via atomics.
     unsafe impl Sync for Region {}
 
     impl Region {
@@ -536,7 +536,7 @@ mod rewind_cov_impl {
     /// before any read touches the mapping (board 16111).
     ///
     /// On Linux 7.2 aarch64 under HVF (`virtiofs dax=always`), reading an unfaulted
-    /// `/dev/rewind-cov` page first installs a clean RO DAX PTE whose subsequent write traps into
+    /// `/dev/falsum-cov` page first installs a clean RO DAX PTE whose subsequent write traps into
     /// `fuse_dax_pfn_mkwrite` and livelocks. `madvise(MADV_POPULATE_WRITE)` aborts with `EFAULT`
     /// on page 0 because Linux GUP rejects struct-page-less `virtiofs` DAX BAR PFNs, leaving
     /// pages `1..` unfaulted. Direct atomic writes take hardware write-translation faults
@@ -554,10 +554,10 @@ mod rewind_cov_impl {
     }
 
     fn map_region() -> Option<Region> {
-        // RewindVM coverage device sits outside the simulation (real guest Linux `/dev/rewind-cov`);
-        // when absent outside RewindVM, return None and disable coverage instrumentation cleanly.
+        // Falsum coverage device sits outside the simulation (real guest Linux `/dev/falsum-cov`);
+        // when absent outside Falsum, return None and disable coverage instrumentation cleanly.
         let file = std::fs::OpenOptions::new().read(true).write(true).open(DEVICE).ok()?;
-        // SAFETY: Fresh shared mapping of `/dev/rewind-cov` with kernel-chosen address.
+        // SAFETY: Fresh shared mapping of `/dev/falsum-cov` with kernel-chosen address.
         let p = unsafe {
             mmap(
                 std::ptr::null_mut(),
@@ -579,7 +579,7 @@ mod rewind_cov_impl {
     }
 
     fn region() -> Option<Region> {
-        // One process-wide `/dev/rewind-cov` mapping per guest OS process (outside the simulation).
+        // One process-wide `/dev/falsum-cov` mapping per guest OS process (outside the simulation).
         static REGION: OnceLock<Option<Region>> = OnceLock::new();
         *REGION.get_or_init(map_region)
     }
@@ -790,10 +790,10 @@ mod rewind_cov_impl {
 
     pub fn sdk_line(kind: &str, id: &str, msg: &str) {
         let clean = msg.replace(['\n', '\r'], " ");
-        let line = format!("rewind-sdk 1 {kind} {id} {clean}\n");
-        // RewindVM host channel `/dev/rewind` sits outside the simulation; ignore if absent.
+        let line = format!("falsum-sdk 1 {kind} {id} {clean}\n");
+        // Falsum host channel `/dev/falsum` sits outside the simulation; ignore if absent.
         if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(SDK_DEVICE) {
-            // Best-effort diagnostic write to `/dev/rewind` when running inside RewindVM.
+            // Best-effort diagnostic write to `/dev/falsum` when running inside Falsum.
             let _ = f.write_all(line.as_bytes());
         }
     }
@@ -921,7 +921,7 @@ mod rewind_cov_impl {
     }
 
     fn claim_module(r: Region, fd: c_int, key: u64, len: u32) -> Option<usize> {
-        // Process-wide lock serializing `/dev/rewind-cov` module registration (outside the simulation).
+        // Process-wide lock serializing `/dev/falsum-cov` module registration (outside the simulation).
         static MODULE_LOCK: Mutex<()> = Mutex::new(());
         let _guard = MODULE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !module_lock(fd, F_WRLCK) {
@@ -951,7 +951,7 @@ mod rewind_cov_impl {
         if found.is_none() {
             r.u32(MODULES_FULL).fetch_add(1, Ordering::Relaxed);
         }
-        // Best-effort unlock of byte-1 advisory lock on `/dev/rewind-cov`.
+        // Best-effort unlock of byte-1 advisory lock on `/dev/falsum-cov`.
         let _ = module_lock(fd, F_UNLCK);
         found
     }
@@ -963,9 +963,9 @@ mod rewind_cov_impl {
             return;
         }
         // Allow harness helper processes (chaos agents, audit, CLI tools) to skip mapping their
-        // own SanCov edge counters into `/dev/rewind-cov` while keeping probes and BUGGIFY
+        // own SanCov edge counters into `/dev/falsum-cov` while keeping probes and BUGGIFY
         // active via `region()`, so coverage guidance focuses purely on the SUT (`cladefsd`,
-        // `cladefs-gc`) and avoids exhausting the `/dev/rewind-cov` counter arena.
+        // `cladefs-gc`) and avoids exhausting the `/dev/falsum-cov` counter arena.
         if std::env::var_os("CLADEFS_REWIND_NO_SANCOV").is_some_and(|v| v == "1") {
             return;
         }
@@ -990,7 +990,7 @@ mod rewind_cov_impl {
         if first < last {
             lost = ((first - start) + (stop - last)) as u64;
             let len = (last - first) as u32;
-            // RewindVM coverage device sits outside the simulation; if opening fails, counters stay
+            // Falsum coverage device sits outside the simulation; if opening fails, counters stay
             // process-local and `SANCOV_LOST` records the unmapped bytes.
             let mapped =
                 std::fs::OpenOptions::new().read(true).write(true).open(DEVICE).ok().is_some_and(
@@ -1005,7 +1005,7 @@ mod rewind_cov_impl {
                                 }
                                 let off = r.u32(e + MOD_OFFSET).load(Ordering::Relaxed) as usize;
                                 // SAFETY: `[first, last)` spans whole pages isolated by `rewind-cov.ld`
-                                // holding only sanitizer counters, which we replace with `/dev/rewind-cov`.
+                                // holding only sanitizer counters, which we replace with `/dev/falsum-cov`.
                                 let p = unsafe {
                                     mmap(
                                         first as *mut c_void,

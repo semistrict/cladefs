@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! High-throughput in-process concurrent async chaos driver for RewindVM exploration (board 15730).
+//! High-throughput in-process concurrent async chaos driver for Falsum exploration (board 15730).
 //!
 //! Replaces the serial `/bin/sh` + `cladefsctl` shell-out loop with two subcommands:
 //! - `agent`: runs alongside `cladefsd` on each host VM, maintaining a reconnecting persistent
@@ -11,7 +11,7 @@
 //!   zero subprocess spawning.
 //! - `orchestrate`: runs on the `driver` VM, spawning `--workers` concurrent async tasks sharing
 //!   an `Arc<Mutex<SharedModel>>` over a small high-contention set of 2–3 shared cells across both
-//!   hosts, emitting RewindVM coverage probes, enforcing strict corruption/data-loss/size-regression
+//!   hosts, emitting Falsum coverage probes, enforcing strict corruption/data-loss/size-regression
 //!   invariants via `bucket_cell::buggify::always_fail`, and writing `--model-out` on completion.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -6070,7 +6070,7 @@ mod linux_main {
             tmp_ctx.cfg.hosts
         );
         bucket_cell::buggify::probe("cluster_ready");
-        // Short pause so RewindVM warm_ms snapshot lands cleanly before per-branch urandom seeding.
+        // Short pause so Falsum warm_ms snapshot lands cleanly before per-branch urandom seeding.
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let budget_ms = tmp_ctx.cfg.budget_ms;

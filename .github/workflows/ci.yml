@@ -25,6 +25,14 @@
 #   proto compat, a push's alone (it compares its commits); the soak also on PRs touching what it
 #   checks (`soak` in ci-matrix.py, board 17466); macos (madsim/shuttle) and 2,000-seed madsim
 #   soak run in nightly.yml; 30m soak runs in hunt.yml.
+#
+# GitHub Actions runs this workflow, and runs every job every time. hotbed, which ran it until
+# 2026-12-19 and still can (`hotbed ci run`), reuses a job's pass on the same Git tree. There a job
+# that names its run's commit or event (`github.*`, GITHUB_SHA) runs every time, as does one given
+# another value by `changes`: such a name goes on the job that needs it, never in an `env:` over
+# all of them (scripts/tests/test_workflows.py lists the jobs that have one). Jobs that draw random
+# cases or measure time are reused like the others: new seeds are the nightly's and Hunt's, whose
+# scheduled runs reuse nothing.
 name: CI
 
 # Nightly, every check a pull request's and a push's run, in full, on main as it is (the user,
@@ -54,10 +62,6 @@ concurrency:
 # that what CI runs changes by a commit alone (scripts/tests/test_workflows.py).
 permissions:
   contents: read
-
-env:
-  # Stamp builds directly from github.sha in CI instead of invoking `git status` inside build.rs.
-  CLADEFS_BUILD_COMMIT: ${{ github.sha }}
 
 jobs:
   # Compute dynamic Linux/macOS test matrices and per-job gate flags from changed paths (PRs) or
@@ -578,6 +582,9 @@ jobs:
     if: needs.changes.outputs.run_musl_release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      # What the release binaries say they were built from.
+      CLADEFS_BUILD_COMMIT: ${{ github.sha }}
     strategy:
       fail-fast: false
       matrix:

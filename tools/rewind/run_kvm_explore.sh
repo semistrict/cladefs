@@ -3,24 +3,25 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# RewindVM coverage-guided exploration of cladefs on a Linux x86_64 KVM host: the nightly hotbed
+# Falsum coverage-guided exploration of cladefs on a Linux x86_64 KVM host: the nightly hotbed
 # schedule `rewind-explore-nightly` runs it, and so can `hotbed run --arch amd64`. Builds (or
-# reuses) RewindVM and its guest kernel and initrd, builds the cladefs rootfs
+# reuses) Falsum and its guest kernel and initrd, builds the cladefs rootfs
 # (tools/rewind/build_rootfs.sh), runs tools/rewind/explore.py once a suite, prints a summary, and
-# exits non-zero when any suite failed, found a failure, or passed no branch.
+# exits non-zero when any suite failed, found a failure, or explored nothing (no branch passed, none
+# of cladefsd's probes reached, no BUGGIFY site drawn).
 #
 # Usage:
 #   tools/rewind/run_kvm_explore.sh
 #   EXPLORE_SUITES="full_chaos same_path_crash" EXPLORE_BUDGET_S=60 tools/rewind/run_kvm_explore.sh
 #
 # Environment:
-#   REWIND_CACHE_DIR   RewindVM checkout, with its binary and guest cached in it
-#                      (default /work/.hotbed/rewindvm)
-#   REWIND_GIT_URL     RewindVM's remote (default https://github.com/semistrict/rewindvm.git)
-#   REWIND_REV         RewindVM commit to build (default: the pinned one below; `main` follows it)
-#   REWIND_REBUILD     1 to rebuild RewindVM and its guest even when cached (default 0)
-#   REWIND_KERNEL      a guest kernel to use instead of building one (with REWIND_INITRD)
-#   REWIND_INITRD      a guest initrd to use instead of building one (with REWIND_KERNEL)
+#   FALSUM_CACHE_DIR   Falsum checkout, with its binary and guest cached in it
+#                      (default /work/.hotbed/falsum)
+#   FALSUM_GIT_URL     Falsum's remote (default https://github.com/semistrict/falsum.git)
+#   FALSUM_REV         Falsum commit to build (default: the pinned one below; `main` follows it)
+#   FALSUM_REBUILD     1 to rebuild Falsum and its guest even when cached (default 0)
+#   FALSUM_KERNEL      a guest kernel to use instead of building one (with FALSUM_INITRD)
+#   FALSUM_INITRD      a guest initrd to use instead of building one (with FALSUM_KERNEL)
 #   SKIP_ROOTFS_BUILD  1 to reuse an existing rootfs image (default 0)
 #   SANCOV             1 for the SanCov rootfs (--config=rewind-sancov-x86_64; default 0)
 #   EXPLORE_SUITES     suites to run, space or comma separated (default: the chaos client's six)
@@ -47,13 +48,14 @@ if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     exit 1
 fi
 
-# semistrict/rewindvm main as of 2026-12-12 (#30), the RewindVM this exploration last ran against.
-PINNED_REWIND_REV=54596b0f4a4b0e306da925b55c139469123104ac
-REWIND_CACHE_DIR="${REWIND_CACHE_DIR:-/work/.hotbed/rewindvm}"
-REWIND_REPO="$REWIND_CACHE_DIR"
-REWIND_GIT_URL="${REWIND_GIT_URL:-https://github.com/semistrict/rewindvm.git}"
-REWIND_REV="${REWIND_REV:-$PINNED_REWIND_REV}"
-REWIND_REBUILD="${REWIND_REBUILD:-0}"
+# semistrict/falsum main as of 2026-12-25, the Falsum this exploration last ran against. Falsum is
+# RewindVM's hard fork and successor (semistrict/rewindvm is archived).
+PINNED_FALSUM_REV=297465e80936a1785d00cc51ea7ebe1e75ed558b
+FALSUM_CACHE_DIR="${FALSUM_CACHE_DIR:-/work/.hotbed/falsum}"
+FALSUM_REPO="$FALSUM_CACHE_DIR"
+FALSUM_GIT_URL="${FALSUM_GIT_URL:-https://github.com/semistrict/falsum.git}"
+FALSUM_REV="${FALSUM_REV:-$PINNED_FALSUM_REV}"
+FALSUM_REBUILD="${FALSUM_REBUILD:-0}"
 SKIP_ROOTFS_BUILD="${SKIP_ROOTFS_BUILD:-0}"
 SANCOV="${SANCOV:-0}"
 
@@ -68,66 +70,59 @@ if [ -z "${EXPLORE_JOBS:-}" ]; then
     [ "$EXPLORE_JOBS" -gt 12 ] && EXPLORE_JOBS=12
 fi
 
-# 1. RewindVM at REWIND_REV: checkout and release binary, cached by commit.
-if [ ! -d "$REWIND_REPO/.git" ]; then
-    echo "=== Cloning RewindVM into $REWIND_REPO ==="
-    rm -rf "$REWIND_REPO"
-    mkdir -p "$(dirname "$REWIND_REPO")"
-    git clone --quiet "$REWIND_GIT_URL" "$REWIND_REPO"
+# 1. Falsum at FALSUM_REV: checkout and release binary, cached by commit.
+if [ ! -d "$FALSUM_REPO/.git" ]; then
+    echo "=== Cloning Falsum into $FALSUM_REPO ==="
+    rm -rf "$FALSUM_REPO"
+    mkdir -p "$(dirname "$FALSUM_REPO")"
+    git clone --quiet "$FALSUM_GIT_URL" "$FALSUM_REPO"
 fi
-if [ "$REWIND_REV" = main ] || ! git -C "$REWIND_REPO" cat-file -e "$REWIND_REV^{commit}" 2>/dev/null; then
-    git -C "$REWIND_REPO" fetch --quiet origin
+if [ "$FALSUM_REV" = main ] || ! git -C "$FALSUM_REPO" cat-file -e "$FALSUM_REV^{commit}" 2>/dev/null; then
+    git -C "$FALSUM_REPO" fetch --quiet origin
 fi
-if [ "$REWIND_REV" = main ]; then
-    git -C "$REWIND_REPO" checkout --quiet --detach origin/main
+if [ "$FALSUM_REV" = main ]; then
+    git -C "$FALSUM_REPO" checkout --quiet --detach origin/main
 else
-    git -C "$REWIND_REPO" checkout --quiet --detach "$REWIND_REV"
+    git -C "$FALSUM_REPO" checkout --quiet --detach "$FALSUM_REV"
 fi
-CUR_REV="$(git -C "$REWIND_REPO" rev-parse HEAD)"
+CUR_REV="$(git -C "$FALSUM_REPO" rev-parse HEAD)"
 
-REWIND_BIN="$REWIND_REPO/target/release/rewind"
-BUILT_REV_FILE="$REWIND_REPO/target/release/.rewind-built-rev"
-if [ ! -x "$REWIND_BIN" ] || [ "$CUR_REV" != "$(cat "$BUILT_REV_FILE" 2>/dev/null)" ] || [ "$REWIND_REBUILD" = 1 ]; then
-    if ! command -v protoc >/dev/null 2>&1; then
-        sudo apt-get update -qq
-        sudo apt-get install -y -qq --no-install-recommends protobuf-compiler >/dev/null
-    fi
-    # RewindVM is its own project, built its own way (cladefs's Bazel-only rule is for cladefs).
-    echo "=== Building RewindVM ${CUR_REV:0:12} ==="
-    (cd "$REWIND_REPO" && cargo build --release --bin rewind)
+FALSUM_BIN="$FALSUM_REPO/target/release/falsum"
+BUILT_REV_FILE="$FALSUM_REPO/target/release/.falsum-built-rev"
+if [ ! -x "$FALSUM_BIN" ] || [ "$CUR_REV" != "$(cat "$BUILT_REV_FILE" 2>/dev/null)" ] || [ "$FALSUM_REBUILD" = 1 ]; then
+    # Falsum is its own project, built its own way (cladefs's Bazel-only rule is for cladefs).
+    echo "=== Building Falsum ${CUR_REV:0:12} ==="
+    (cd "$FALSUM_REPO" && cargo build --release --locked --bin falsum)
     printf '%s\n' "$CUR_REV" > "$BUILT_REV_FILE"
 else
-    echo "=== Reusing RewindVM ${CUR_REV:0:12} ($REWIND_BIN) ==="
+    echo "=== Reusing Falsum ${CUR_REV:0:12} ($FALSUM_BIN) ==="
 fi
 
-# 2. RewindVM's x86_64 guest kernel and initrd, built by its flake at the same commit.
-if [ -n "${REWIND_KERNEL:-}" ] && [ -n "${REWIND_INITRD:-}" ]; then
-    echo "=== Using the given REWIND_KERNEL and REWIND_INITRD ==="
+# 2. Falsum's x86_64 guest kernel and initrd, built by its flake at the same commit.
+if [ -n "${FALSUM_KERNEL:-}" ] && [ -n "${FALSUM_INITRD:-}" ]; then
+    echo "=== Using the given FALSUM_KERNEL and FALSUM_INITRD ==="
 else
-    GUEST_DIR="$REWIND_CACHE_DIR/guest-x86_64"
+    GUEST_DIR="$FALSUM_CACHE_DIR/guest-x86_64"
     GUEST_REV_FILE="$GUEST_DIR/.guest-built-rev"
-    REWIND_KERNEL="$GUEST_DIR/vmlinux"
-    REWIND_INITRD="$GUEST_DIR/initrd"
-    if [ ! -f "$REWIND_KERNEL" ] || [ ! -f "$REWIND_INITRD" ] \
-        || [ "$CUR_REV" != "$(cat "$GUEST_REV_FILE" 2>/dev/null)" ] || [ "$REWIND_REBUILD" = 1 ]; then
+    FALSUM_KERNEL="$GUEST_DIR/vmlinux"
+    FALSUM_INITRD="$GUEST_DIR/initrd"
+    if [ ! -f "$FALSUM_KERNEL" ] || [ ! -f "$FALSUM_INITRD" ] \
+        || [ "$CUR_REV" != "$(cat "$GUEST_REV_FILE" 2>/dev/null)" ] || [ "$FALSUM_REBUILD" = 1 ]; then
         if ! command -v nix >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends nix-bin ca-certificates xz-utils >/dev/null
         fi
-        sudo mkdir -p /nix/var/nix /nix/store /etc/nix
+        sudo mkdir -p /nix/var/nix /nix/store
         sudo chown -R "$(id -u):$(id -g)" /nix
-        if ! grep -q rewindvm.cachix.org /etc/nix/nix.conf 2>/dev/null; then
-            sudo tee /etc/nix/nix.conf >/dev/null <<'NIXEOF'
-experimental-features = nix-command flakes
+        # No binary cache but Nix's own, whatever the host's nix.conf names: the guest kernel is
+        # compiled here, from the pinned source.
+        export NIX_CONFIG='extra-experimental-features = nix-command flakes
 sandbox = false
-substituters = https://cache.nixos.org https://rewindvm.cachix.org
-trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= rewindvm.cachix.org-1:N5gL5fQTxBxim2HQNlYVWNYLK1ttOmMU1GP43eo4V5g=
-NIXEOF
-        fi
-        echo "=== Building RewindVM's x86_64 guest kernel and initrd (${CUR_REV:0:12}) ==="
+substituters = https://cache.nixos.org'
+        echo "=== Building Falsum's x86_64 guest kernel and initrd (${CUR_REV:0:12}) ==="
         mkdir -p "$GUEST_DIR"
         (
-            cd "$REWIND_REPO"
+            cd "$FALSUM_REPO"
             nix build .#kernel -o "$GUEST_DIR/kernel-out"
             nix build .#initrd -o "$GUEST_DIR/initrd-out"
         )
@@ -141,28 +136,28 @@ NIXEOF
         BUILT_K="$(first_file "$GUEST_DIR/kernel-out" vmlinux bzImage 'vmlinuz*')"
         BUILT_I="$(first_file "$GUEST_DIR/initrd-out" initrd initrd.img 'initrd.*' 'initramfs*')"
         if [ -z "$BUILT_K" ] || [ -z "$BUILT_I" ]; then
-            echo "error: RewindVM's nix build gave no kernel or initrd under $GUEST_DIR" >&2
+            echo "error: Falsum's nix build gave no kernel or initrd under $GUEST_DIR" >&2
             ls -la "$GUEST_DIR/kernel-out" "$GUEST_DIR/initrd-out" >&2 || true
             exit 1
         fi
-        cp -fL "$BUILT_K" "$REWIND_KERNEL"
-        cp -fL "$BUILT_I" "$REWIND_INITRD"
+        cp -fL "$BUILT_K" "$FALSUM_KERNEL"
+        cp -fL "$BUILT_I" "$FALSUM_INITRD"
         printf '%s\n' "$CUR_REV" > "$GUEST_REV_FILE"
     else
-        echo "=== Reusing RewindVM's guest kernel and initrd (${CUR_REV:0:12}) ==="
+        echo "=== Reusing Falsum's guest kernel and initrd (${CUR_REV:0:12}) ==="
     fi
 fi
-for f in "$REWIND_KERNEL" "$REWIND_INITRD"; do
+for f in "$FALSUM_KERNEL" "$FALSUM_INITRD"; do
     [ -f "$f" ] || { echo "error: $f does not exist" >&2; exit 1; }
 done
-echo "=== Guest kernel: $REWIND_KERNEL | initrd: $REWIND_INITRD ==="
+echo "=== Guest kernel: $FALSUM_KERNEL | initrd: $FALSUM_INITRD ==="
 
-# 3. The RewindVM Python SDK's environment: uv's, or python3's when it already has the SDK.
-SDK="$REWIND_REPO/sdk/python"
-export PYTHONPATH="$SDK:$SDK/src${PYTHONPATH:+:$PYTHONPATH}"
+# 3. The Falsum Python SDK's environment: uv's, or python3's when it already has the SDK.
+SDK="$FALSUM_REPO/sdk/python"
+export PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}"
 if command -v uv >/dev/null 2>&1; then
     PYTHON=(uv run --directory "$SDK" python)
-elif python3 -c "import grpc, google.protobuf, rewind" >/dev/null 2>&1; then
+elif python3 -c "from falsum import Cluster, DiskFaults" >/dev/null 2>&1; then
     PYTHON=(python3)
 else
     echo "=== Installing uv into $HOME/.local/bin ==="
@@ -180,13 +175,13 @@ else
     ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-rewind-x86_64.erofs"
 fi
 if [ "$SKIP_ROOTFS_BUILD" != 1 ] || [ ! -f "$ROOTFS" ]; then
-    SANCOV="$SANCOV" REWIND_INITRD="$REWIND_INITRD" OUT_DIR="$ARTIFACTS_DIR" \
+    SANCOV="$SANCOV" FALSUM_INITRD="$FALSUM_INITRD" OUT_DIR="$ARTIFACTS_DIR" \
         "$REPO_ROOT/tools/rewind/build_rootfs.sh"
 else
     echo "=== Reusing $ROOTFS (SKIP_ROOTFS_BUILD=1) ==="
 fi
 
-# 5. Each suite, its report kept. RewindVM's explore sometimes never returns (board 17626): a
+# 5. Each suite, its report kept. Falsum's explore sometimes never returns (board 17626): a
 # suite gets its budget, one branch's wall timeout beyond it, and a margin, then its whole process
 # group (the SDK, its server, the workers) is killed and the suite counted HUNG.
 SUITE_LIMIT_S=$(( EXPLORE_BUDGET_S + EXPLORE_WALL_TIMEOUT_S + 180 ))
@@ -239,9 +234,9 @@ for suite in "${SUITES[@]}"; do
     set +e
     bounded "$SUITE_LIMIT_S" "${PYTHON[@]}" -u "$REPO_ROOT/tools/rewind/explore.py" \
         --suite "$suite" \
-        --rewind-bin "$REWIND_BIN" \
-        --kernel "$REWIND_KERNEL" \
-        --initrd "$REWIND_INITRD" \
+        --falsum-bin "$FALSUM_BIN" \
+        --kernel "$FALSUM_KERNEL" \
+        --initrd "$FALSUM_INITRD" \
         --rootfs "$ROOTFS" \
         --time-budget-s "$EXPLORE_BUDGET_S" \
         --branches "$EXPLORE_BRANCHES" \
@@ -263,7 +258,7 @@ import os
 import sys
 
 headers = ("suite", "branches", "passed", "real_failures", "max_depth", "bps",
-           "features", "sys_feat", "sys_drop", "probes")
+           "features", "sys_feat", "sys_drop", "probes", "buggify")
 rows = []
 any_failure = False
 for item in sys.argv[1:]:
@@ -271,16 +266,14 @@ for item in sys.argv[1:]:
     rc = int(rc_str)
     if not os.path.exists(report_path):
         any_failure = True
-        rows.append((suite, "-", "-", "HUNG" if rc == 124 else f"ERR(rc={rc})") + ("-",) * 6)
+        rows.append((suite, "-", "-", "HUNG" if rc == 124 else f"ERR(rc={rc})") + ("-",) * 7)
         continue
     with open(report_path, encoding="utf-8") as f:
         report = json.load(f)
     outcomes = report.get("outcomes", [])
-    real_failures = sum(
-        1 for o in outcomes if not o.get("passed", True) and o.get("stop") != "max_virtual_time"
-    )
-    # No branch passed: the suite explored nothing, whatever its branches reported.
-    if real_failures or rc != 0 or not report.get("passed"):
+    real_failures = report["real_failures_count"]
+    # explore.py's status covers a suite that explored nothing, whatever its branches reported.
+    if real_failures or rc != 0:
         any_failure = True
     rows.append((
         suite,
@@ -293,6 +286,7 @@ for item in sys.argv[1:]:
         str(report.get("syscall_features", 0)),
         str(report.get("syscalls_dropped", 0)),
         str(len(report.get("probes", []))),
+        str(report.get("buggify_sites", 0)),
     ))
 
 widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(len(headers))]

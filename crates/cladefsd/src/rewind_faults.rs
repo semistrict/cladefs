@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Bridges safe existing `fail::fail_point!` sites across the workspace into RewindVM's
-//! `/dev/rewind-cov` BUGGIFY scheduler perturbation layer (board 15731).
+//! Bridges safe existing `fail::fail_point!` sites across the workspace into Falsum's
+//! `/dev/falsum-cov` BUGGIFY scheduler perturbation layer (board 15731).
 //!
 //! Because `fail 0.5.1`'s `cfg_callback` runs a `Fn()` side-effect and returns `None` (continuing
 //! normal execution without early return, panic, or pause), registering BUGGIFY-gated
@@ -19,7 +19,7 @@
 //! - crate-local error failpoints already bridged directly to real error returns in
 //!   `bucket_cell::failpoint!` and `local_cell::upload::failing!`.
 
-/// Safe existing `fail::fail_point!` sites bridged to RewindVM BUGGIFY `std::thread::yield_now()`
+/// Safe existing `fail::fail_point!` sites bridged to Falsum BUGGIFY `std::thread::yield_now()`
 /// callbacks.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 const SAFE_YIELD_FAILPOINTS: &[&str] = &[
@@ -66,14 +66,14 @@ const SAFE_YIELD_FAILPOINTS: &[&str] = &[
     "cladefsd::forked",
 ];
 
-/// Installs RewindVM BUGGIFY scheduling-perturbation callbacks on safe existing `fail_point!`
+/// Installs Falsum BUGGIFY scheduling-perturbation callbacks on safe existing `fail_point!`
 /// sites. Zero-cost no-op outside `--config=rewind-sancov` Linux daemon builds (including all
 /// production builds and unit/madsim tests).
 #[cfg(not(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing")))))]
 #[inline(always)]
 pub fn install() {}
 
-/// Installs RewindVM BUGGIFY scheduling-perturbation callbacks on safe existing `fail_point!`
+/// Installs Falsum BUGGIFY scheduling-perturbation callbacks on safe existing `fail_point!`
 /// sites once per process when `fail` is built with its `failpoints` feature
 /// (`--//tools/bazel:failpoints=true` in Bazel or `--features failpoints` in Cargo).
 ///
@@ -103,7 +103,7 @@ pub fn install() {
             }
         }
         log::info!(
-            "cladefsd: rewind_faults bridged {registered}/{} failpoints to RewindVM BUGGIFY",
+            "cladefsd: rewind_faults bridged {registered}/{} failpoints to Falsum BUGGIFY",
             SAFE_YIELD_FAILPOINTS.len()
         );
     });
