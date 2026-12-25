@@ -63,9 +63,9 @@ pub const PSI_LIMIT_BPS: u32 = 100;
 /// The least of the host's swap left free, for the kernel's own reclaim (256 MiB).
 pub const MIN_SWAP_FREE: u64 = 256 << 20;
 
-/// The most asked for in one pass (512 MiB, a pass a second), so that a burst of VMs starting
-/// compresses cold memory before `allowance()` finds the host full; the shortage bounds it further
-/// ([`pass_budget`]).
+/// The most asked for in a second, by samples and of VMs together (512 MiB), so that a burst of VMs
+/// starting compresses cold memory before `allowance()` finds the host full; the shortage bounds it
+/// further ([`pass_budget`]).
 pub const PASS_MAX: u64 = 512 << 20;
 
 /// How far past the watermark passes bring the host ([`target`]): 128 MiB, about what a VM just
@@ -232,6 +232,8 @@ pub(super) struct SharedReclaim {
     form: AtomicUsize,
     #[cfg(all(target_os = "linux", not(madsim)))]
     pace: Mutex<Pace>,
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    asked: Mutex<Asked>,
 }
 
 /// Who may be asked now, and for how much of it, and when the daemon's cache may grow.
@@ -262,6 +264,12 @@ impl Pace {
             self.sampled = 0;
         }
         self.short_at = Some(now);
+    }
+
+    /// What each of `vms`, with `swapped` bytes in swap, has there but for what it gave alone.
+    fn given_together(&self, vms: &[Vm], swapped: &[u64]) -> Vec<i64> {
+        let alone = |vm: &Vm| self.vms.get(&vm.path).map_or(0, |vm| vm.took);
+        vms.iter().zip(swapped).map(|(vm, swapped)| *swapped as i64 - alone(vm) as i64).collect()
     }
 }
 
@@ -345,6 +353,40 @@ impl Given {
 struct Took {
     bytes: u64,
     met: bool,
+}
+
+/// What is asked of the kernel, by samples and of VMs together, which run at once.
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[derive(Default)]
+struct Asked {
+    /// The bytes of the requests it hasn't answered, which the host's memory and swap don't show
+    /// in full yet.
+    outstanding: u64,
+    /// When the last second of requests began, and the bytes asked for in it.
+    second: Option<(Instant, u64)>,
+}
+
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+impl Asked {
+    /// How much of `most` to ask for `now`, outstanding from here until [`Self::answered`]: what a
+    /// host of `available` memory and `swap`, both read since the last call, lacks of `target`,
+    /// within [`PASS_MAX`] a second, whoever asks.
+    fn ask(&mut self, now: Instant, most: u64, target: u64, available: u64, swap: HostSwap) -> u64 {
+        let available = available.saturating_add(self.outstanding);
+        let swap = HostSwap { free: swap.free.saturating_sub(self.outstanding), ..swap };
+        let (since, spent) = (self.second)
+            .filter(|(since, _)| now.saturating_duration_since(*since) < INTERVAL)
+            .unwrap_or((now, 0));
+        let left = PASS_MAX.saturating_sub(spent);
+        let bytes = worth_asking(most.min(pass_budget(target, available, swap)).min(left));
+        self.second = Some((since, spent.saturating_add(bytes)));
+        self.outstanding = self.outstanding.saturating_add(bytes);
+        bytes
+    }
+
+    fn answered(&mut self, bytes: u64) {
+        self.outstanding = self.outstanding.saturating_sub(bytes);
+    }
 }
 
 /// How the kernel is asked for memory it swaps out alone, or, on one that doesn't know how, for
@@ -442,6 +484,12 @@ impl Cgroups {
         let (available, swap) = host_memory()?;
         Ok(amount(self.vms.iter().map(Vm::share), pass_budget(target, available, swap)))
     }
+
+    /// The bytes each VM has in swap: read before [`Pace`] is locked, which the governor's loop
+    /// waits for.
+    fn vms_swapped(&self) -> Vec<u64> {
+        self.vms.iter().map(|vm| swapped(&vm.dir)).collect()
+    }
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
@@ -494,28 +542,25 @@ fn sample(daemon: &Daemon, target: u64) -> Result<Met, String> {
         }
         daemon_gives
     };
-    let out_of = |vms: &[Vm], pace: &Pace| -> Vec<i64> {
-        // But for what it gave alone meanwhile.
-        let took = |vm: &Vm| pace.vms.get(&vm.path).map_or(0, |vm| vm.took);
-        vms.iter().map(|vm| swapped(&vm.dir) as i64 - took(vm) as i64).collect()
-    };
-    let mut vms_out = out_of(&cgroups.vms, &reclaim.pace.lock().unwrap());
+    let vms_swapped = cgroups.vms_swapped();
+    let mut before = reclaim.pace.lock().unwrap().given_together(&cgroups.vms, &vms_swapped);
     let (mut left, mut size, mut of_daemon) = (cgroups.amount(target)?, SAMPLE, 0u64);
     while let Some(took) = reclaim.take(&cgroups.over, left.min(size), target)? {
         let own_now = swapped(&cgroups.own);
         let daemon_gave = own_now.saturating_sub(std::mem::replace(&mut own_swapped, own_now));
         of_daemon = of_daemon.saturating_add(daemon_gave);
+        let vms_swapped = cgroups.vms_swapped();
         let gave = {
             let mut pace = reclaim.pace.lock().unwrap();
-            let now = out_of(&cgroups.vms, &pace);
+            let now = pace.given_together(&cgroups.vms, &vms_swapped);
             let mut gave = daemon_gave;
-            for ((vm, now), before) in cgroups.vms.iter().zip(&now).zip(&vms_out) {
+            for ((vm, now), before) in cgroups.vms.iter().zip(&now).zip(&before) {
                 let vm = pace.vms.entry(vm.path.clone()).or_default();
                 vm.sampled = now.saturating_sub(*before).max(0) as u64;
                 gave = gave.saturating_add(vm.sampled);
             }
             pace.sampled = gave;
-            vms_out = now;
+            before = now;
             gave
         };
         if !took.met {
@@ -542,16 +587,17 @@ fn sample(daemon: &Daemon, target: u64) -> Result<Met, String> {
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn ask_vms(daemon: &Daemon, target: u64) -> Result<Met, String> {
     let reclaim = &daemon.governor.reclaim;
-    let mut cgroups = Cgroups::of(daemon)?;
+    let cgroups = Cgroups::of(daemon)?;
     let rest = cgroups.amount(target)?;
+    let vms_swapped = cgroups.vms_swapped();
     let (sampled, mut gave) = {
         let now = Instant::now();
         let mut pace = reclaim.pace.lock().unwrap();
         pace.vms.retain(|path, _| cgroups.vms.iter().any(|vm| vm.path == *path));
-        let mut gave = Vec::with_capacity(cgroups.vms.len());
-        for vm in cgroups.vms.drain(..) {
+        let mut gave = Vec::with_capacity(vms_swapped.len());
+        for (vm, swapped) in cgroups.vms.into_iter().zip(vms_swapped) {
             let of = pace.vms.entry(vm.path.clone()).or_default();
-            let gives = of.given.may_give(now, swapped(&vm.dir) as i64);
+            let gives = of.given.may_give(now, swapped as i64);
             gave.push((vm, of.sampled, gives));
         }
         (pace.sampled, gave)
@@ -589,14 +635,19 @@ impl SharedReclaim {
     /// `target`, or that is too little to ask for.
     fn take(&self, dir: &Path, most: u64, target: u64) -> Result<Option<Took>, String> {
         // What the host lacks now, and has of swap: a process that exits ends the shortage, and VMs
-        // and the kernel's own reclaim fill the swap.
-        let (available, swap) = host_memory()?;
-        let bytes = worth_asking(most.min(pass_budget(target, available, swap)));
+        // and the kernel's own reclaim fill the swap. Read with `asked` locked, so that a request
+        // shows either there or as outstanding.
+        let (bytes, swap) = {
+            let mut asked = self.asked.lock().unwrap();
+            let (available, swap) = host_memory()?;
+            (asked.ask(Instant::now(), most, target, available, swap), swap)
+        };
         if bytes == 0 {
             return Ok(None);
         }
         let file = dir.join("memory.reclaim");
         let asked = self.ask(&file, bytes);
+        self.asked.lock().unwrap().answered(bytes);
         self.attempts.fetch_add(1, Ordering::Relaxed);
         let took = match asked {
             // The kernel says so only once it took `bytes` at least.
@@ -717,6 +768,41 @@ mod tests {
         assert_eq!(pass_budget(u64::MAX, 0, HostSwap { free: reserve, ..SWAP }), 0);
         let nearly = HostSwap { free: reserve + 10 * MIB, ..SWAP };
         assert_eq!(pass_budget(u64::MAX, 0, nearly), 10 * MIB);
+    }
+
+    /// Samples are taken while VMs are asked: neither sees in the host's memory what the other's
+    /// request is still to take, and together they are to keep to the shortage, the swap's reserve
+    /// and the most a second.
+    #[test]
+    fn requests_at_once_share_one_budget() {
+        let now = Instant::now();
+        let ask = |asked: &mut Asked, now, most, swap| asked.ask(now, most, 100 * MIB, 0, swap);
+        // The shortage, of which nothing shows in the host's memory yet.
+        let mut asked = Asked::default();
+        assert_eq!(ask(&mut asked, now, 64 * MIB, SWAP), 64 * MIB);
+        assert_eq!(ask(&mut asked, now, 64 * MIB, SWAP), 36 * MIB);
+        assert_eq!(ask(&mut asked, now, 64 * MIB, SWAP), 0);
+        asked.answered(36 * MIB);
+        assert_eq!(ask(&mut asked, now, 64 * MIB, SWAP), 36 * MIB);
+        // The swap's reserve.
+        let mut asked = Asked::default();
+        let nearly = HostSwap { free: SWAP.reserve() + 16 * MIB, ..SWAP };
+        assert_eq!(ask(&mut asked, now, 16 * MIB, nearly), 16 * MIB);
+        assert_eq!(ask(&mut asked, now, 16 * MIB, nearly), 0);
+        // The most a second, answered or not, and the next second's.
+        let mut asked = Asked::default();
+        let mut second = |now| {
+            let mut all = 0;
+            for _ in 0..2 * PASS_MAX / STEP_MAX {
+                let bytes = asked.ask(now, STEP_MAX, u64::MAX, 0, SWAP);
+                asked.answered(bytes);
+                all += bytes;
+            }
+            all
+        };
+        assert_eq!(second(now), PASS_MAX);
+        assert_eq!(second(now + INTERVAL - Duration::from_millis(1)), 0);
+        assert_eq!(second(now + INTERVAL), PASS_MAX);
     }
 
     /// Reclaim ends past where the host stops being full, not at it: whatever the daemon holds, a
