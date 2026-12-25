@@ -9,7 +9,7 @@
 //! not open, a take, a sync or a sweep that fails is a finding, and each cell the model can't
 //! decide ends in a milestone (`final_cell_*`) that says why.
 
-use super::cluster::{Cluster, STARTED_WITHIN, unmade_cells};
+use super::cluster::{Cluster, STARTED_WITHIN};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
 use super::model::{Publicness, is_loss_error};
@@ -71,7 +71,6 @@ impl ExecCtx {
 
         self.end_migrations().await;
         self.verify_nothing_staged().await;
-        self.verify_cut_short_retired().await;
 
         self.cluster.stop_collecting();
         if self.schedule.verify_gc_quiet {
@@ -174,35 +173,6 @@ impl ExecCtx {
                     healing.elapsed() < STARTED_WITHIN,
                     "host {host} serves not, healed: {err}"
                 ),
-            }
-        }
-    }
-
-    /// A making that a crash cut short, of a cell no caller was ever told of, leaves no head once
-    /// its directory is gone: the directory alone said that the head is nobody's (board 19787).
-    async fn verify_cut_short_retired(&self) {
-        let known: Vec<_> = self.model.cells.iter().map(|cell| (cell.tenant, cell.cell)).collect();
-        let healing = madsim::time::Instant::now();
-        for &(h, cell) in &self.cluster.state.cut_short() {
-            if known.contains(&(cell.tenant, cell.id)) {
-                continue;
-            }
-            loop {
-                // Its directory first: it goes only after its head.
-                let kept = unmade_cells(self.cluster.host_node(h)).contains(&cell);
-                if kept {
-                    // A persistent one's, whose maker may still ask again.
-                    break self.observer().milestone("cut_short_making_kept");
-                }
-                let head = self.head_healed(cell).await;
-                if head.as_ref().is_none_or(|head| head.deleted()) {
-                    break self.observer().milestone("cut_short_making_retired");
-                }
-                assert!(
-                    healing.elapsed() < STAGED_WITHIN,
-                    "host {h}, healed, cleared cell {cell}'s directory and left its head: {head:?}"
-                );
-                madsim::time::sleep(AGAIN_AFTER).await;
             }
         }
     }

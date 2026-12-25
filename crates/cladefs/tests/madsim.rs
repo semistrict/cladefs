@@ -1319,6 +1319,8 @@ async fn boot_recovers_abandoned_migration_staging() {
 
 /// Board 19197: failed or crash-interrupted storage-v11 ephemeral cell creation must retire its
 /// bucket `<child>head` rather than leaking a live `ephemeral_owner` head until host decommission.
+/// So must one whose description the crash tore, which its directory's path alone names (board
+/// 19787).
 #[madsim::test]
 async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
     use bucket_cell::Bucket as _;
@@ -1330,7 +1332,7 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
     let host1 = handle.get_node(nodes[0].id()).unwrap();
     let root = roots[0].clone();
 
-    let (inc, staging_cell, canonical_cell, staging_path, canonical_path) = host1
+    let (inc, unmade_cells, unmade_paths) = host1
         .spawn({
             let root = root.clone();
             async move {
@@ -1405,18 +1407,40 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
                 assert!(canonical_local.close().await.is_ok());
                 drop(canonical_local);
 
-                (inc, staging_cell, canonical_cell, staging_path, canonical_path)
+                // 4. Crash-interrupted cell at its own path, whose description the crash tore.
+                let making_path = tenant_dir.join("0000000making");
+                let (torn_local, _, _hold3) = cladefs_core::host_cell::create_ephemeral_unmade_on(
+                    daemon.host(),
+                    &making_path,
+                    8 << 20,
+                    0,
+                    bucket_cell::cell::Kind::Disk,
+                    &keeping,
+                )
+                .await
+                .unwrap();
+                let torn_cell = torn_local.description().cell;
+                assert!(torn_local.close().await.is_ok());
+                drop(torn_local);
+                let torn_path = tenant_dir.join(base32_id::Padded(torn_cell.id).to_string());
+                host_fs::aio::rename(&making_path, &torn_path).await.unwrap();
+                let torn = host_fs::aio::File::create(torn_path.join("store")).await.unwrap();
+                torn.sync_all().await.unwrap();
+                host_fs::aio::sync_dir(&tenant_dir).await.unwrap();
+
+                let cells = [staging_cell, canonical_cell, torn_cell];
+                (inc, cells, [staging_path, canonical_path, torn_path])
             }
         })
         .await
         .unwrap();
 
-    // Every head in the bucket other than the two deliberately unmade cells must already be
+    // Every head in the bucket other than the deliberately unmade cells' must already be
     // deleted (in particular, the rolled-back head from step 1's `create_cell_dir` failure).
     for meta in bucket.list("tenants/").await.unwrap() {
         if let bucket_cell::layout::Kind::Head { cell } = bucket_cell::layout::kind(&meta.key) {
             let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
-            if cell == staging_cell || cell == canonical_cell {
+            if unmade_cells.contains(&cell) {
                 assert_eq!(head.ephemeral_owner, Some(inc));
                 assert!(!head.deleted());
             } else {
@@ -1428,8 +1452,8 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
         }
     }
 
-    // Crash and reboot host 1: boot recovery must retire BOTH unmade ephemeral heads under the
-    // host's persisted incarnation and remove both unmade local directories.
+    // Crash and reboot host 1: boot recovery must retire every unmade ephemeral head under the
+    // host's persisted incarnation and remove every unmade local directory.
     kill_down(nodes[0].id()).await;
     node_local::start(nodes[0].id());
     handle
@@ -1442,19 +1466,18 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
                 }
                 madsim::time::sleep(Duration::from_millis(10)).await;
             }
-            assert!(
-                !host_fs::aio::exists(&staging_path).await.unwrap(),
-                "boot recovery must remove unmade .staging-* ephemeral dir"
-            );
-            assert!(
-                !host_fs::aio::exists(&canonical_path).await.unwrap(),
-                "boot recovery must remove unmade canonical ephemeral dir"
-            );
+            for path in unmade_paths {
+                assert!(
+                    !host_fs::aio::exists(&path).await.unwrap(),
+                    "boot recovery must remove the unmade ephemeral {}",
+                    path.display()
+                );
+            }
         })
         .await
         .unwrap();
 
-    for cell in [staging_cell, canonical_cell] {
+    for cell in unmade_cells {
         let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
         assert!(
             head.deleted(),
