@@ -183,138 +183,55 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
         if !unmade_on(&host, &inspected_path)? {
             return Ok(UnmadeBucket::Skip);
         }
-        let not_found = |err: &anyhow::Error| {
-            err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-            })
-        };
         // Only retire a bucket head if `unmade` explicitly carries an owned-child marker written
         // for newly created/forked children. An interrupted `Taken`/`Named` attach (or an
         // unmarked 0-byte `unmade` file) is cleaned up strictly locally without
         // touching the existing bucket cell or creating `store.deleted`, avoiding both `ESTALE`
-        // wedges and live production cell deletion; non-`NotFound` errors reading `store` are
-        // propagated so transient I/O errors never silently drop reconciliation identity (board
-        // 15718, review 437 #2763/#2764/#2772, review 439 #2793/#2798).
-        let expected = match local_cell::unmade_ownership_host(&inspected_path) {
-            Ok(ownership) => match ownership.unmade_head() {
-                Some(expected) => expected,
-                None if ownership == local_cell::UnmadeOwnership::Absent => {
-                    return Ok(UnmadeBucket::LocalOnly { dir_inode });
-                }
-                None => {
-                    match local_cell::host_cell(&inspected_path) {
-                        Ok(cell) => {
-                            log::warn!(
-                                "cladefsd: cleaning unmarked unmade directory at {} locally \
-                                 without retiring bucket cell {cell} (interrupted Taken attach)",
-                                inspected_path.display()
-                            );
-                        }
-                        Err(err) if not_found(&err) => {}
-                        Err(err) => {
-                            log::warn!(
-                                "cladefsd: reading unmarked unmade cell id at {}: {err:#}",
-                                inspected_path.display()
-                            );
-                            return Err(Errno::EIO);
-                        }
-                    }
-                    return Ok(UnmadeBucket::LocalOnly { dir_inode });
-                }
-            },
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: reading unmade marker at {}: {err}",
-                    inspected_path.display()
-                );
-                return Err(Errno::EIO);
+        // wedges and live production cell deletion; errors reading `store` are propagated so
+        // transient I/O errors never silently drop reconciliation identity (board 15718, review
+        // 437 #2763/#2764/#2772, review 439 #2793/#2798).
+        let shown = inspected_path.display();
+        let ownership = local_cell::unmade_ownership_host(&inspected_path).map_err(|err| {
+            log::warn!("cladefsd: reading unmade marker at {shown}: {err}");
+            Errno::EIO
+        })?;
+        if ownership == local_cell::UnmadeOwnership::Absent {
+            return Ok(UnmadeBucket::LocalOnly { dir_inode });
+        }
+        let described = local_cell::unmade_description_host(&inspected_path).map_err(|err| {
+            log::warn!("cladefsd: reading unmade cell description at {shown}: {err:#}");
+            Errno::EIO
+        })?;
+        let described = match described {
+            local_cell::UnmadeDescription::Absent => {
+                return Ok(UnmadeBucket::LocalOnly { dir_inode });
             }
+            // Its maker's crash tore it: it will never name its cell, so that keeping the
+            // directory for a later try would keep it for good (board 19787).
+            local_cell::UnmadeDescription::Torn(why) => {
+                log::warn!(
+                    "cladefsd: removing {shown}, whose making a crash cut short ({ownership:?}), \
+                     its description torn: {why}"
+                );
+                return Ok(UnmadeBucket::LocalOnly { dir_inode });
+            }
+            local_cell::UnmadeDescription::Whole(described) => described,
         };
-        let ephemeral = match local_cell::host_ephemeral(&inspected_path) {
-            Ok(ephemeral) => ephemeral,
-            Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: reading unmade cell description at {}: {err:#}",
-                    inspected_path.display()
-                );
-                return Err(Errno::EIO);
-            }
+        let local_cell::UnmadeCell { cell, bucket: bucket_url, version, ephemeral, token } =
+            described;
+        let Some(expected) = ownership.unmade_head() else {
+            log::warn!(
+                "cladefsd: cleaning unmarked unmade directory at {shown} locally without \
+                 retiring bucket cell {cell} (interrupted Taken attach)"
+            );
+            return Ok(UnmadeBucket::LocalOnly { dir_inode });
         };
         if ephemeral {
-            let cell = match local_cell::host_cell(&inspected_path) {
-                Ok(cell) => cell,
-                Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-                Err(err) => {
-                    log::warn!(
-                        "cladefsd: reading unmade ephemeral cell id at {}: {err:#}",
-                        inspected_path.display()
-                    );
-                    return Err(Errno::EIO);
-                }
-            };
-            let bucket_url = match local_cell::host_bucket(&inspected_path) {
-                Ok(url) => url,
-                Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-                Err(err) => {
-                    log::warn!(
-                        "cladefsd: reading unmade ephemeral cell bucket at {}: {err:#}",
-                        inspected_path.display()
-                    );
-                    return Err(Errno::EIO);
-                }
-            };
             return Ok(UnmadeBucket::RetireEphemeral { cell, bucket_url, dir_inode });
         }
-        let version = match local_cell::host_version(&inspected_path) {
-            Ok(version) => version,
-            Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: reading unmade cell version at {}: {err:#}",
-                    inspected_path.display()
-                );
-                return Err(Errno::EIO);
-            }
-        };
         if version.is_some() {
             return Ok(UnmadeBucket::LocalOnly { dir_inode });
         }
-        let cell = match local_cell::host_cell(&inspected_path) {
-            Ok(cell) => cell,
-            Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: reading unmade cell id at {}: {err:#}",
-                    inspected_path.display()
-                );
-                return Err(Errno::EIO);
-            }
-        };
-        let token = match local_cell::host_token(&inspected_path) {
-            Ok(token) => token,
-            Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: reading unmade cell token at {}: {err:#}",
-                    inspected_path.display()
-                );
-                return Err(Errno::EIO);
-            }
-        };
-        let bucket_url = match local_cell::host_bucket(&inspected_path) {
-            Ok(url) => url,
-            Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: reading unmade cell bucket at {}: {err:#}",
-                    inspected_path.display()
-                );
-                return Err(Errno::EIO);
-            }
-        };
         Ok(UnmadeBucket::Retire { cell, token, bucket_url, expected, dir_inode })
     })
     .await?;

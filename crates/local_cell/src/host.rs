@@ -555,13 +555,18 @@ pub enum UnmadeOwnership {
     OwnedUntaken,
     /// `UNMADE` exists and carries `owned-holder:<hex>\n` (bound to creator `holder`).
     OwnedHolder(u64),
+    /// `UNMADE` exists and carries what is no marker: a crash tore its first writing, before its
+    /// sync (board 19787). So its cell, if it has one, was minted here and never taken: a making
+    /// writes the description once the marker is durable, and an opening makes its holder's
+    /// durable before it takes the cell, whole or not at all ([`replace_marker`]).
+    Torn,
 }
 
 impl UnmadeOwnership {
     /// Whether this `UNMADE` state positively identifies an owned bucket child created/forked by
     /// this directory.
     pub fn is_owned(self) -> bool {
-        matches!(self, Self::OwnedUntaken | Self::OwnedHolder(_))
+        matches!(self, Self::OwnedUntaken | Self::OwnedHolder(_) | Self::Torn)
     }
 
     /// Maps an owned `UNMADE` state to the exact [`bucket_cell::lifecycle::UnmadeHead`] CAS
@@ -569,7 +574,7 @@ impl UnmadeOwnership {
     pub fn unmade_head(self) -> Option<bucket_cell::lifecycle::UnmadeHead> {
         match self {
             Self::Absent | Self::Unmarked => None,
-            Self::OwnedUntaken => Some(bucket_cell::lifecycle::UnmadeHead::Untaken),
+            Self::OwnedUntaken | Self::Torn => Some(bucket_cell::lifecycle::UnmadeHead::Untaken),
             Self::OwnedHolder(holder) => {
                 Some(bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder })
             }
@@ -586,38 +591,45 @@ fn encode_unmade_marker(head: bucket_cell::lifecycle::UnmadeHead) -> Vec<u8> {
     }
 }
 
+/// What a marker is written as, before it is renamed over the one there ([`replace_marker`]).
+const UNMADE_NEW: &str = "unmade.new";
+/// [`UNMADE_NEW`], as `openat` takes it.
+#[cfg(all(unix, not(madsim)))]
+const UNMADE_NEW_C: &std::ffi::CStr = c"unmade.new";
+
+/// Makes `head`'s marker the `UNMADE` file of the cell directory at `path`, whole or not at all: a
+/// write of it that fails, or a crash, leaves the one there before, as one torn would say nothing
+/// of what the directory owns (board 19787). Durable once the directory is synced, which is its
+/// caller's to do.
+fn replace_marker(path: &Path, head: bucket_cell::lifecycle::UnmadeHead) -> std::io::Result<()> {
+    use host_fs::OpenOptionsExt as _;
+    use std::io::Write as _;
+    let new = path.join(UNMADE_NEW);
+    // One a write that stopped left.
+    remove(host_fs::remove_file(&new))?;
+    let mut file = host_fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&new)?;
+    file.write_all(&encode_unmade_marker(head))?;
+    file.sync_all()?;
+    host_fs::rename(&new, path.join(UNMADE))
+}
+
 /// Marks `path`'s `UNMADE` file as owning a newly created/forked bucket child without following
 /// symlinks or blocking on special files (board 15718, review 437 #2764, review 439 #2793).
 pub fn mark_unmade_owned_head_on(
     path: &Path,
     head: bucket_cell::lifecycle::UnmadeHead,
 ) -> std::io::Result<()> {
-    use host_fs::OpenOptionsExt as _;
-    use std::io::Write as _;
-    let payload = encode_unmade_marker(head);
-    let unmade_path = path.join(UNMADE);
-    let mut file = host_fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&unmade_path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{} is not a regular file", unmade_path.display()),
-        ));
-    }
-    file.write_all(&payload)?;
-    file.set_len(payload.len() as u64)?;
-    file.sync_all()?;
+    replace_marker(path, head)?;
     host_fs::sync_dir(path)
 }
 
 /// Inspects `path`'s `UNMADE` marker file safely (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, regular
 /// file check) and classifies it as absent, empty/unmarked, or one of the owned marker variants,
-/// returning `InvalidData` on non-regular files or unrecognized non-empty payloads (board 15718,
-/// review 437 #2764, review 439 #2793).
+/// returning `InvalidData` on non-regular files (board 15718, review 437 #2764, review 439 #2793).
 pub fn unmade_ownership_host(path: &Path) -> std::io::Result<UnmadeOwnership> {
     use host_fs::OpenOptionsExt as _;
     use std::io::Read as _;
@@ -653,10 +665,7 @@ pub fn unmade_ownership_host(path: &Path) -> std::io::Result<UnmadeOwnership> {
     {
         Ok(UnmadeOwnership::OwnedHolder(holder))
     } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("unrecognized unmade marker payload in {}", unmade_path.display()),
-        ))
+        Ok(UnmadeOwnership::Torn)
     }
 }
 
@@ -814,7 +823,6 @@ pub fn left_unmade_with_ownership_on(
     owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
 ) {
     use host_fs::OpenOptionsExt as _;
-    use std::io::Write as _;
     // Bind the in-memory entry to the directory's identity (generation or pinned fd) so a later
     // replacement at `path`—even on a recycled inode—is never misclassified as unmade (review 446
     // #2819, board 16814, review 959 #5484).
@@ -852,8 +860,12 @@ pub fn left_unmade_with_ownership_on(
             .insert(crate::deferral::key(path), Arc::new(LeftUnmadeEntry));
     }
     let marked = (|| -> std::io::Result<()> {
+        if let Some(head) = owned_head {
+            replace_marker(path, head)?;
+            return host_fs::sync_dir(path);
+        }
         let unmade_path = path.join(UNMADE);
-        let mut file = host_fs::OpenOptions::new()
+        let file = host_fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
@@ -864,11 +876,6 @@ pub fn left_unmade_with_ownership_on(
                 std::io::ErrorKind::InvalidData,
                 format!("{} is not a regular file", unmade_path.display()),
             ));
-        }
-        if let Some(head) = owned_head {
-            let payload = encode_unmade_marker(head);
-            file.write_all(&payload)?;
-            file.set_len(payload.len() as u64)?;
         }
         file.sync_all()?;
         host_fs::sync_dir(path)
@@ -2765,7 +2772,7 @@ fn read_bounded_description_at(
         meta.len(),
         format_args!("{}/{}", display_dir.display(), DELETED),
     )
-    .map(Some)
+    .and_then(|bytes| Ok(Some(String::from_utf8(bytes).context("decoding a description")?)))
 }
 
 #[cfg(all(unix, not(madsim)))]
@@ -3000,12 +3007,21 @@ fn write_unmade_marker_at(
     use std::io::Write as _;
     use std::os::fd::FromRawFd as _;
 
-    // SAFETY: `dir_fd` is a valid open directory fd and `c"unmade"` is NUL-terminated.
+    // An owner's marker replaces the one there whole or not at all, as [`replace_marker`]'s does;
+    // none leaves the one there as it is.
+    let (name, how) = match owned_head {
+        Some(_) => {
+            unlinkat_ignore_enoent(dir_fd, UNMADE_NEW_C, 0)?;
+            (UNMADE_NEW_C, libc::O_EXCL)
+        }
+        None => (c"unmade", libc::O_NONBLOCK),
+    };
+    // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
     let raw = unsafe {
         libc::openat(
             dir_fd,
-            c"unmade".as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | how,
             0o666 as libc::c_uint,
         )
     };
@@ -3023,11 +3039,16 @@ fn write_unmade_marker_at(
         ));
     }
     if let Some(head) = owned_head {
-        let payload = encode_unmade_marker(head);
-        file.write_all(&payload)?;
-        file.set_len(payload.len() as u64)?;
+        file.write_all(&encode_unmade_marker(head))?;
     }
     file.sync_all()?;
+    if owned_head.is_some() {
+        // SAFETY: `dir_fd` is a valid open directory fd and both names are NUL-terminated.
+        let renamed = unsafe { libc::renameat(dir_fd, name.as_ptr(), dir_fd, c"unmade".as_ptr()) };
+        if renamed < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     // SAFETY: `dir_fd` is a valid open directory fd.
     if unsafe { libc::fsync(dir_fd) } < 0 {
         return Err(std::io::Error::last_os_error());
@@ -3171,6 +3192,60 @@ pub fn host_ephemeral(path: &Path) -> Result<bool, Error> {
     Ok(cell_file(path)?.ephemeral)
 }
 
+/// What the description of an unmade cell directory says ([`unmade_description_host`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnmadeDescription {
+    /// There is none: the making stopped before it.
+    Absent,
+    /// It is no whole description, for the reason said: a crash tore it before the making synced
+    /// it (board 19787). It names no cell for certain, nor will it later: the directory is of no
+    /// use but to be removed. A making publishes its cell once its description is durable, but
+    /// where its durability is deferred ([`crate::defer_durability_on`]): what the bucket holds of
+    /// such a one's cell nothing here can name.
+    Torn(String),
+    /// It is whole.
+    Whole(UnmadeCell),
+}
+
+/// The cell of an unmade directory, as its description names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnmadeCell {
+    pub cell: CellId,
+    /// The URL of the bucket it is kept in, if it names one.
+    pub bucket: Option<String>,
+    /// The version of its cell it is at, if it is one.
+    pub version: Option<u64>,
+    /// Whether it is an ephemeral cell's.
+    pub ephemeral: bool,
+    /// The fencing token of its placement, if it was placed.
+    pub token: Option<u64>,
+}
+
+/// What the description of the unmade cell directory at `path` says. Fails if it can't be read
+/// now, or if it is of a version this build doesn't read ([`crate::Format`]), another build's to
+/// clear.
+pub fn unmade_description_host(path: &Path) -> Result<UnmadeDescription, Error> {
+    let bytes = match read_bounded_bytes(&path.join(DESCRIPTION)) {
+        Ok(bytes) => bytes,
+        Err(err) if is_not_found(&err) => return Ok(UnmadeDescription::Absent),
+        Err(err) => {
+            return Err(err.context(format!("reading {}'s description", path.display())));
+        }
+    };
+    Ok(match CellFile::parse_unmade(&bytes)? {
+        Ok(CellFile { cell, bucket, version, ephemeral, token, .. }) => {
+            UnmadeDescription::Whole(UnmadeCell { cell, bucket, version, ephemeral, token })
+        }
+        Err(torn) => UnmadeDescription::Torn(format!("{torn:#}")),
+    })
+}
+
+/// Whether `err` is of a file that isn't there.
+fn is_not_found(err: &Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// cladefs: the kind of the cell at `path`, if its description names one (doc-20).
 pub fn host_kind(path: &Path) -> Result<Option<Kind>, Error> {
     Ok(cell_file(path)?.kind)
@@ -3214,6 +3289,12 @@ pub fn create_host_ephemeral_on(
 /// non-regular files and files exceeding [`crate::MAX_DESCRIPTION_BYTES`] before allocating or
 /// parsing (review 333 #1980).
 fn read_bounded_description(path: &Path) -> Result<String, Error> {
+    let bytes = read_bounded_bytes(path)?;
+    String::from_utf8(bytes).with_context(|| format!("decoding {} as UTF-8", path.display()))
+}
+
+/// The bytes of the description at `path`, read as [`read_bounded_description`] does.
+fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, Error> {
     use host_fs::OpenOptionsExt as _;
     let file = host_fs::OpenOptions::new()
         .read(true)
@@ -3228,7 +3309,7 @@ fn read_description(
     regular: bool,
     len: u64,
     path: impl std::fmt::Display,
-) -> Result<String, Error> {
+) -> Result<Vec<u8>, Error> {
     use std::io::Read as _;
     if !regular {
         anyhow::bail!("{} is not a regular file", path);
@@ -3246,7 +3327,7 @@ fn read_description(
     if bytes.len() as u64 > crate::MAX_DESCRIPTION_BYTES {
         anyhow::bail!("{} grew past {} byte description limit", path, crate::MAX_DESCRIPTION_BYTES);
     }
-    String::from_utf8(bytes).with_context(|| format!("decoding {} as UTF-8", path))
+    Ok(bytes)
 }
 
 /// The description of the cell whose directory is `cell_dir`.

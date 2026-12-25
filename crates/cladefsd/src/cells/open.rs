@@ -448,14 +448,12 @@ pub(super) async fn made_cell(
                 .map_err(|err| stat_failed(&checked, err))?
                 .is_owned();
             if owned {
-                match local_cell::host_cell(&checked) {
-                    Ok(existing_cell) if existing_cell != cell => return Ok(true),
+                match local_cell::unmade_description_host(&checked) {
+                    Ok(local_cell::UnmadeDescription::Whole(existing)) if existing.cell != cell => {
+                        return Ok(true);
+                    }
+                    // One torn names no cell to retire (board 19787).
                     Ok(_) => {}
-                    Err(err)
-                        if err.chain().any(|c| {
-                            c.downcast_ref::<std::io::Error>()
-                                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                        }) => {}
                     Err(err) => {
                         log::warn!(
                             "cladefsd: reading unmade cell id at {}: {err:#}",
