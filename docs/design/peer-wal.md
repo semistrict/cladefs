@@ -99,6 +99,7 @@ When backup `B1` receives `SIGTERM`:
 ### 4. Uncontrolled Backup Loss (Brief S3 Fallback)
 
 1. An append to `B1` fails: the stream broke, `B1` refused it, or no ACK came within 5 s.
+   Or `B1`'s end of the stream ends with no append waiting, which an idle `W` hears too: `B1` can't drain while `<C>head` names it.
 2. `W` marks `B1` failed, urges immediate S3 upload, and lets waiting `fsync`s complete via S3 `Uploaded` (~50–150 ms).
 3. Once S3 acknowledges `cold >= max_acked_on_B1` (`failover_waits_cold_ack`), `W` CASes `<C>head.wal_peer: B1 -> None`, attaches a fresh peer `B2` as in the steady state (no commit acknowledged via `B2` until the CAS naming it succeeds), and resumes sub-ms peer `fsync`.
 
@@ -118,6 +119,7 @@ A take whose `B1` is there but can't give what it holds is refused with what `B1
 ### 6. Orphan Self-Drain on `B1`
 
 A `W` whose record `B1` refused isn't dead: `B1` answers nothing more on its stream, but reads on, its `Trim`s and `Drop` included, and takes `W` for lost only once the stream itself ends.
+`W` may have opened another stream to `B1` in the same epoch by then: the last one opened alone appends to the replica, trims it, drops it or leaves it lost, whatever the earlier ones still say.
 If `W` dies and no host takes the cell, `B1` holds the only copy of its tail.
 So `B1` waits a grace period after `W`'s stream disconnects, 60 s, long enough that it doesn't fence a live `W` paused for a live migration or reopening (2 s once `B1` is itself draining), then checks `<C>head`:
 - If `head.wal_peer != Some((E, B1, I1))`: `B1` deletes the local replica files.

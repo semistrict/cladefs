@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -471,8 +471,32 @@ impl DrainReceiver {
     }
 }
 
+/// A writer's stream as its backup peer's store knows it ([`PeerWalStore::open_replica`]). A writer
+/// that gave a stream up may open another in the same epoch: what the earlier one still says by
+/// then, or its end, is nothing to the later one's replica.
+#[derive(Clone, Debug)]
+pub struct ReplicaSession {
+    cell: CellId,
+    writer_epoch: u64,
+    /// Of all that the store opened, which one.
+    id: u64,
+    drain: DrainReceiver,
+}
+
+impl ReplicaSession {
+    /// Signalled once the peer drains ([`PeerWalStore::start_drain`]).
+    pub fn drain(&self) -> &DrainReceiver {
+        &self.drain
+    }
+}
+
 struct ActiveReplica {
     writer_epoch: u64,
+    /// The [`ReplicaSession`] it is of: the last one opened.
+    session: u64,
+    /// It was a session's before, and holds what that one left, which the writer of this one
+    /// doesn't count.
+    reopened: bool,
     end_commit: u64,
     disk_idx: usize,
     dir: PathBuf,
@@ -494,13 +518,29 @@ struct CellBackup {
     active: Option<ActiveReplica>,
     /// Per-cell async I/O lock serializing `append` writes against `fence_and_read` so a fenced
     /// writer can never obtain `Ok(())` for a frame that recovery missed, nor expose unwritten
-    /// zeroes on an existing segment (review #1540 #6485, #6493).
+    /// zeroes on an existing segment (review #1540 #6485, #6493); and against `open_replica` and
+    /// `drop_replica`, so that neither a write nor a removal of an earlier replica's directory
+    /// touches the files of the next, which has the same path.
     io_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for CellBackup {
     fn default() -> Self {
         Self { promised_epoch: 0, active: None, io_lock: Arc::new(tokio::sync::Mutex::new(())) }
+    }
+}
+
+impl CellBackup {
+    /// The replica, if it is `session`'s.
+    fn of(&mut self, session: &ReplicaSession) -> Result<&mut ActiveReplica, PeerWalError> {
+        let ReplicaSession { cell, writer_epoch, id, .. } = *session;
+        if writer_epoch < self.promised_epoch {
+            return Err(PeerWalError::Fenced { writer_epoch, promised_epoch: self.promised_epoch });
+        }
+        self.active
+            .as_mut()
+            .filter(|active| active.session == id)
+            .ok_or(PeerWalError::NotOpen { cell, writer_epoch })
     }
 }
 
@@ -511,6 +551,8 @@ pub struct PeerWalStore {
     disks: Vec<PeerWalDisk>,
     draining: AtomicBool,
     cells: Mutex<BTreeMap<CellId, CellBackup>>,
+    /// The last [`ReplicaSession`]'s number.
+    sessions: AtomicU64,
     empty_event: Event,
     drain_event: Event,
 }
@@ -552,6 +594,7 @@ impl PeerWalStore {
             disks,
             draining: AtomicBool::new(false),
             cells: Mutex::new(BTreeMap::new()),
+            sessions: AtomicU64::new(0),
             empty_event: Event::new(),
             drain_event: Event::new(),
         }))
@@ -578,15 +621,14 @@ impl PeerWalStore {
         expected_inc == self.incarnation
     }
 
-    /// Opens a backup session for `(cell, writer_epoch)` starting after `base_commit`.
-    /// Enforces `open_checks_epoch` and returns a [`DrainReceiver`] that signals when
-    /// [`Self::start_drain`] is called.
+    /// Opens a backup session for `(cell, writer_epoch)` starting after `base_commit`, which any
+    /// before it of the same epoch has no say in from then on. Enforces `open_checks_epoch`.
     pub async fn open_replica(
         &self,
         cell: CellId,
         writer_epoch: u64,
         base_commit: u64,
-    ) -> Result<DrainReceiver, PeerWalError> {
+    ) -> Result<ReplicaSession, PeerWalError> {
         if writer_epoch == 0 {
             return Err(PeerWalError::Invalid("writer_epoch must be non-zero".into()));
         }
@@ -595,10 +637,12 @@ impl PeerWalStore {
         }
         let disk_idx = self.pick_disk()?;
         let dir = replica_dir(&self.disks[disk_idx].root, cell, writer_epoch);
+        let io_lock = Arc::clone(&self.lock_cells().entry(cell).or_default().io_lock);
+        let _io_guard = io_lock.lock().await;
 
         // Check epoch / promise rules before touching disk.
-        let drain_rx = {
-            let mut cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = {
+            let mut cells = self.lock_cells();
             if self.is_draining() {
                 return Err(PeerWalError::Draining);
             }
@@ -609,6 +653,7 @@ impl PeerWalStore {
                     promised_epoch: entry.promised_epoch,
                 });
             }
+            let id = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(active) = &mut entry.active {
                 if active.writer_epoch != writer_epoch {
                     return Err(PeerWalError::EpochConflict {
@@ -616,14 +661,19 @@ impl PeerWalStore {
                     });
                 }
                 // Idempotent re-attach of the same writer epoch on reconnect.
+                active.session = id;
+                active.reopened = true;
                 active.stream_connected = true;
                 active.disconnected_at = None;
-                return Ok(active.drain_tx.subscribe());
+                let drain = active.drain_tx.subscribe();
+                return Ok(ReplicaSession { cell, writer_epoch, id, drain });
             }
             entry.promised_epoch = entry.promised_epoch.max(writer_epoch);
-            let (drain_tx, drain_rx) = drain_channel();
+            let (drain_tx, drain) = drain_channel();
             entry.active = Some(ActiveReplica {
                 writer_epoch,
+                session: id,
+                reopened: false,
                 end_commit: base_commit,
                 disk_idx,
                 dir: dir.clone(),
@@ -633,48 +683,42 @@ impl PeerWalStore {
                 disconnected_at: None,
                 drain_tx,
             });
-            drain_rx
+            ReplicaSession { cell, writer_epoch, id, drain }
         };
 
         if let Err(err) = host_fs::aio::create_dir_all(&dir).await {
-            let mut cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cells.get_mut(&cell)
-                && entry.active.as_ref().is_some_and(|a| a.writer_epoch == writer_epoch)
-            {
+            let mut cells = self.lock_cells();
+            if let Some(entry) = cells.get_mut(&cell) {
                 entry.active = None;
             }
             self.notify_if_empty(&cells);
             return Err(PeerWalError::Io(format!("creating {}: {err}", dir.display())));
         }
-        Ok(drain_rx)
+        Ok(session)
+    }
+
+    fn lock_cells(&self) -> std::sync::MutexGuard<'_, BTreeMap<CellId, CellBackup>> {
+        self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Appends one `ReplicaRecord` via 4 KiB-aligned `O_DIRECT` `pwrite` (no `fdatasync`).
-    /// Enforces `check_incarnation` and `enforce_promise`, serialized per cell against
-    /// [`Self::fence_and_read`] via `CellBackup::io_lock` so an append never races a fence or
-    /// advances `seg.offset` before the `O_DIRECT` write succeeds (review #1540 #6485, #6493).
+    /// Enforces `enforce_promise`, serialized per cell against [`Self::fence_and_read`] via
+    /// `CellBackup::io_lock` so an append never races a fence or advances `seg.offset` before the
+    /// `O_DIRECT` write succeeds (review #1540 #6485, #6493).
     pub async fn append(
         &self,
-        cell: CellId,
-        expected_inc: [u8; 16],
-        writer_epoch: u64,
+        session: &ReplicaSession,
         record: &ReplicaRecord,
     ) -> Result<(), PeerWalError> {
-        if expected_inc != self.incarnation {
-            return Err(PeerWalError::WrongIncarnation);
-        }
+        let ReplicaSession { cell, writer_epoch, .. } = *session;
+        let not_open = PeerWalError::NotOpen { cell, writer_epoch };
         let buf = encode_frame(record)?;
         let write_len = buf.bytes().len() as u64;
 
         let io_lock = {
-            let cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = cells.get(&cell).ok_or(PeerWalError::NotOpen { cell, writer_epoch })?;
-            if writer_epoch < entry.promised_epoch {
-                return Err(PeerWalError::Fenced {
-                    writer_epoch,
-                    promised_epoch: entry.promised_epoch,
-                });
-            }
+            let mut cells = self.lock_cells();
+            let entry = cells.get_mut(&cell).ok_or_else(|| not_open.clone())?;
+            entry.of(session)?;
             Arc::clone(&entry.io_lock)
         };
         let _io_guard = io_lock.lock().await;
@@ -682,26 +726,17 @@ impl PeerWalStore {
         // Validate session, reserve disk budget, and snapshot the current append offset WITHOUT
         // advancing `seg.offset` until after the `O_DIRECT` write succeeds.
         let (file, offset, disk_idx, seg_path, created_file) = {
-            let mut cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = cells.get_mut(&cell).ok_or(PeerWalError::NotOpen { cell, writer_epoch })?;
-            if writer_epoch < entry.promised_epoch {
-                return Err(PeerWalError::Fenced {
-                    writer_epoch,
-                    promised_epoch: entry.promised_epoch,
-                });
-            }
-            let active =
-                entry.active.as_mut().ok_or(PeerWalError::NotOpen { cell, writer_epoch })?;
-            if active.writer_epoch != writer_epoch {
-                return Err(PeerWalError::NotOpen { cell, writer_epoch });
-            }
+            let mut cells = self.lock_cells();
+            let active = cells.get_mut(&cell).ok_or_else(|| not_open.clone())?.of(session)?;
             // A writer waits for room itself (`PeerWalReplicator`): this holds one that doesn't, of
             // an older build, to what a taker reads (rule `bounded_backlog`).
             let held = active.bytes_charged;
             if held.saturating_add(write_len) > self.recovery_limit {
                 let limit = self.recovery_limit;
                 let refused = PeerWalError::BacklogFull { held, needed: write_len, limit };
-                bucket_cell::buggify::violated(|| format!("a writer of {cell}: {refused}"));
+                if !active.reopened {
+                    bucket_cell::buggify::violated(|| format!("a writer of {cell}: {refused}"));
+                }
                 return Err(refused);
             }
             let disk = &self.disks[active.disk_idx];
@@ -743,83 +778,48 @@ impl PeerWalStore {
         })
         .await;
 
-        match write_result {
-            Ok(opened_file) => {
-                let mut cells =
-                    self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(entry) = cells.get_mut(&cell) else {
-                    self.disks[disk_idx].host_disk.wal.sub(write_len);
-                    return Err(PeerWalError::NotOpen { cell, writer_epoch });
-                };
-                if writer_epoch < entry.promised_epoch {
-                    if let Some(active) = entry.active.as_mut()
-                        && active.writer_epoch == writer_epoch
-                    {
-                        active.bytes_charged = active.bytes_charged.saturating_sub(write_len);
-                    }
-                    self.disks[disk_idx].host_disk.wal.sub(write_len);
-                    return Err(PeerWalError::Fenced {
-                        writer_epoch,
-                        promised_epoch: entry.promised_epoch,
-                    });
-                }
-                let Some(active) = entry.active.as_mut() else {
-                    self.disks[disk_idx].host_disk.wal.sub(write_len);
-                    return Err(PeerWalError::NotOpen { cell, writer_epoch });
-                };
-                if active.writer_epoch != writer_epoch {
-                    self.disks[disk_idx].host_disk.wal.sub(write_len);
-                    return Err(PeerWalError::NotOpen { cell, writer_epoch });
-                }
-                if created_file {
-                    active.segments.insert(
-                        record.segment,
-                        SegmentFile { path: seg_path, file: opened_file, offset: write_len },
-                    );
-                } else if let Some(seg) = active.segments.get_mut(&record.segment) {
+        // Still the session's, as `io_lock` keeps fences, opens and drops out: only a trim may have
+        // run meanwhile.
+        let mut cells = self.lock_cells();
+        let active = cells.get_mut(&cell).ok_or(not_open)?.of(session)?;
+        let written = match write_result {
+            Ok(opened_file) if created_file => {
+                active.segments.insert(
+                    record.segment,
+                    SegmentFile { path: seg_path, file: opened_file, offset: write_len },
+                );
+                Ok(true)
+            }
+            Ok(_) => match active.segments.get_mut(&record.segment) {
+                Some(seg) => {
                     seg.offset = seg.offset.saturating_add(write_len);
-                } else {
-                    // Segment was trimmed concurrently while this append ran; refund its charge.
-                    active.bytes_charged = active.bytes_charged.saturating_sub(write_len);
-                    self.disks[disk_idx].host_disk.wal.sub(write_len);
+                    Ok(true)
                 }
-                active.end_commit = active.end_commit.max(record.commit_seq);
-                Ok(())
-            }
-            Err(err) => {
-                // `seg.offset` was never advanced, so no zero-filled gap can be left behind.
-                // Roll back the reserved disk charge on I/O error.
-                let mut cells =
-                    self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(entry) = cells.get_mut(&cell)
-                    && let Some(active) = entry.active.as_mut()
-                    && active.writer_epoch == writer_epoch
-                {
-                    active.bytes_charged = active.bytes_charged.saturating_sub(write_len);
-                }
-                self.disks[disk_idx].host_disk.wal.sub(write_len);
-                Err(PeerWalError::Io(format!("writing {}: {err}", seg_path.display())))
-            }
+                // Trimmed concurrently while this append ran.
+                None => Ok(false),
+            },
+            // `seg.offset` was never advanced, so no zero-filled gap can be left behind.
+            Err(err) => Err(PeerWalError::Io(format!("writing {}: {err}", seg_path.display()))),
+        };
+        if !matches!(written, Ok(true)) {
+            active.bytes_charged = active.bytes_charged.saturating_sub(write_len);
+            self.disks[disk_idx].host_disk.wal.sub(write_len);
         }
+        written?;
+        active.end_commit = active.end_commit.max(record.commit_seq);
+        Ok(())
     }
 
-    /// Unlinks acknowledged segment files `<= through_segment` in O(1) and releases `HostDisk::wal`.
-    pub async fn trim(
-        &self,
-        cell: CellId,
-        expected_inc: [u8; 16],
-        writer_epoch: u64,
-        through_segment: u64,
-    ) -> Result<(), PeerWalError> {
-        if expected_inc != self.incarnation {
-            return Err(PeerWalError::WrongIncarnation);
-        }
-        let (to_remove, disk_idx) = {
-            let mut cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = cells.get_mut(&cell) else { return Ok(()) };
-            let Some(active) = entry.active.as_mut() else { return Ok(()) };
-            if active.writer_epoch != writer_epoch {
-                return Ok(());
+    /// Unlinks acknowledged segment files `<= through_segment` in O(1) and releases
+    /// `HostDisk::wal`; nothing, for a session whose replica is dropped or another's.
+    pub async fn trim(&self, session: &ReplicaSession, through_segment: u64) {
+        let to_remove = {
+            let mut cells = self.lock_cells();
+            let Some(active) = cells.get_mut(&session.cell).and_then(|e| e.active.as_mut()) else {
+                return;
+            };
+            if active.session != session.id {
+                return;
             }
             let keys: Vec<u64> =
                 active.segments.range(..=through_segment).map(|(&seg, _)| seg).collect();
@@ -833,14 +833,12 @@ impl PeerWalStore {
             }
             active.bytes_charged = active.bytes_charged.saturating_sub(freed);
             self.disks[active.disk_idx].host_disk.wal.sub(freed);
-            (paths, active.disk_idx)
+            paths
         };
-        let _ = disk_idx;
         for path in to_remove {
             // Best-effort unlink of trimmed scratch file; missing file is already gone.
             let _ = host_fs::aio::remove_file(&path).await;
         }
-        Ok(())
     }
 
     /// Atomically fences `cell` at `new_epoch` (`fence_before_read`) and reads back every stored
@@ -858,14 +856,14 @@ impl PeerWalStore {
             return Err(PeerWalError::WrongIncarnation);
         }
         let io_lock = {
-            let mut cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cells = self.lock_cells();
             Arc::clone(&cells.entry(cell).or_default().io_lock)
         };
         let _io_guard = io_lock.lock().await;
 
         // sync host_fs: clones of `O_DIRECT` file handles read inside `host_fs::blocking_async`.
         let files_to_read: Vec<(u64, Arc<host_fs::File>, u64, PathBuf)> = {
-            let mut cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cells = self.lock_cells();
             let entry = cells.entry(cell).or_default();
             // Rule `fence_before_read`: raise promise BEFORE reading any bytes.
             if new_epoch > entry.promised_epoch {
@@ -935,34 +933,42 @@ impl PeerWalStore {
         if expected_inc != self.incarnation {
             return Err(PeerWalError::WrongIncarnation);
         }
+        self.drop_if(cell, |active| active.writer_epoch == writer_epoch).await;
+        Ok(())
+    }
+
+    /// Drops the replica of `session` ([`Self::drop_replica`]), unless it is dropped or another's.
+    pub async fn drop_session(&self, session: &ReplicaSession) {
+        self.drop_if(session.cell, |active| active.session == session.id).await;
+    }
+
+    async fn drop_if(&self, cell: CellId, which: impl Fn(&ActiveReplica) -> bool) {
+        let Some(io_lock) = self.lock_cells().get(&cell).map(|entry| Arc::clone(&entry.io_lock))
+        else {
+            return;
+        };
+        let _io_guard = io_lock.lock().await;
         let removed = {
-            let mut cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let removed = if let Some(entry) = cells.get_mut(&cell)
-                && entry.active.as_ref().is_some_and(|a| a.writer_epoch == writer_epoch)
-            {
-                let active = entry.active.take().expect("checked active");
+            let mut cells = self.lock_cells();
+            let active = cells.get_mut(&cell).and_then(|entry| entry.active.take_if(|a| which(a)));
+            if let Some(active) = &active {
                 self.disks[active.disk_idx].host_disk.wal.sub(active.bytes_charged);
-                Some(active.dir)
-            } else {
-                None
-            };
+            }
             self.notify_if_empty(&cells);
-            removed
+            active.map(|active| active.dir)
         };
         if let Some(dir) = removed {
             // Best-effort recursive removal of dropped scratch dir; wiped again on next boot.
             let _ = host_fs::aio::remove_dir_all(&dir).await;
         }
-        Ok(())
     }
 
-    /// Marks the active writer stream for `(cell, writer_epoch)` disconnected without `Drop`, so
-    /// the orphan self-drainer can reclaim it if the writer died.
-    pub fn mark_stream_disconnected(&self, cell: CellId, writer_epoch: u64) {
-        let mut cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = cells.get_mut(&cell)
-            && let Some(active) = entry.active.as_mut()
-            && active.writer_epoch == writer_epoch
+    /// Marks the stream of `session` disconnected without `Drop`, so the orphan self-drainer can
+    /// reclaim its replica if the writer died.
+    pub fn mark_stream_disconnected(&self, session: &ReplicaSession) {
+        let mut cells = self.lock_cells();
+        if let Some(active) = cells.get_mut(&session.cell).and_then(|entry| entry.active.as_mut())
+            && active.session == session.id
         {
             active.stream_connected = false;
             active.disconnected_at = Some(Instant::now());
@@ -974,7 +980,7 @@ impl PeerWalStore {
     /// perform a zero-pause `B1 -> B2` handoff.
     pub fn start_drain(&self) {
         self.draining.store(true, Ordering::Release);
-        let cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cells = self.lock_cells();
         for entry in cells.values() {
             if let Some(active) = &entry.active {
                 active.drain_tx.trigger();
@@ -991,7 +997,7 @@ impl PeerWalStore {
 
     /// Number of active un-dropped replica sessions currently held on this host.
     pub fn active_count(&self) -> usize {
-        let cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cells = self.lock_cells();
         cells.values().filter(|e| e.active.is_some()).count()
     }
 
@@ -1012,7 +1018,7 @@ impl PeerWalStore {
     /// Skips replicas already fenced by a higher `promised_epoch` (`fence_and_read`), since a
     /// legitimate replacement writer is already uploading the recovered tail (review #1550 #6508).
     pub fn is_disconnected(&self, cell: CellId, writer_epoch: u64) -> bool {
-        let cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cells = self.lock_cells();
         cells.get(&cell).is_some_and(|e| {
             e.promised_epoch <= writer_epoch
                 && e.active
@@ -1026,7 +1032,7 @@ impl PeerWalStore {
     /// (candidates for orphan self-drain; review #1550 #6508).
     pub fn orphaned_since(&self, min_age: Duration) -> Vec<(CellId, u64)> {
         let now = Instant::now();
-        let cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cells = self.lock_cells();
         let mut out = Vec::new();
         for (&cell, entry) in &*cells {
             if let Some(active) = &entry.active
@@ -1093,7 +1099,8 @@ pub trait PeerWalStream: Send + Sync {
     #[must_use]
     fn trim(&self, through_segment: u64) -> bool;
     /// Resolves `true` once the backup peer signals controlled shutdown (`DrainRequested`), or
-    /// `false` if the stream closed without a controlled drain signal (backup crash/disconnect).
+    /// `false` once it answers nothing more without that signal: it refused a record, crashed or
+    /// was disconnected, which no append may be there to hear.
     fn drain_requested(&self) -> BoxFuture<'static, bool>;
     /// Closes the stream, optionally sending `Drop` to delete the peer's replica files.
     fn close(&self, drop_replica: bool) -> BoxFuture<'static, ()>;
@@ -1158,10 +1165,9 @@ impl InProcessPeerWalClient {
 }
 
 struct InProcessStream {
-    cell: CellId,
     peer: WalPeer,
     store: Arc<PeerWalStore>,
-    drain_rx: DrainReceiver,
+    session: ReplicaSession,
     /// The last segment trimmed, which each append trims through first, as the task that trims may
     /// not have run yet.
     trimmed: Arc<Mutex<Option<u64>>>,
@@ -1173,17 +1179,14 @@ impl PeerWalStream for InProcessStream {
     }
 
     fn append(&self, record: Arc<ReplicaRecord>) -> BoxFuture<'static, Result<(), PeerWalError>> {
-        let store = Arc::clone(&self.store);
-        let cell = self.cell;
-        let inc = self.peer.incarnation;
-        let epoch = self.peer.epoch;
+        let (store, session) = (Arc::clone(&self.store), self.session.clone());
         let trimmed = Arc::clone(&self.trimmed);
         Box::pin(async move {
             let through = *trimmed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(through) = through {
-                store.trim(cell, inc, epoch, through).await?;
+                store.trim(&session, through).await;
             }
-            store.append(cell, inc, epoch, &record).await
+            store.append(&session, &record).await
         })
     }
 
@@ -1193,33 +1196,23 @@ impl PeerWalStream for InProcessStream {
                 self.trimmed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             *trimmed = (*trimmed).max(Some(through_segment));
         }
-        let store = Arc::clone(&self.store);
-        let cell = self.cell;
-        let inc = self.peer.incarnation;
-        let epoch = self.peer.epoch;
-        drop(tokio::spawn(async move {
-            // Best-effort trim in-process; already dropped/fenced replicas are a no-op.
-            let _ = store.trim(cell, inc, epoch, through_segment).await;
-        }));
+        let (store, session) = (Arc::clone(&self.store), self.session.clone());
+        drop(tokio::spawn(async move { store.trim(&session, through_segment).await }));
         true
     }
 
     fn drain_requested(&self) -> BoxFuture<'static, bool> {
-        let rx = self.drain_rx.clone();
-        Box::pin(async move { rx.wait_draining().await })
+        let drain = self.session.drain.clone();
+        Box::pin(async move { drain.wait_draining().await })
     }
 
     fn close(&self, drop_replica: bool) -> BoxFuture<'static, ()> {
-        let store = Arc::clone(&self.store);
-        let cell = self.cell;
-        let inc = self.peer.incarnation;
-        let epoch = self.peer.epoch;
+        let (store, session) = (Arc::clone(&self.store), self.session.clone());
         Box::pin(async move {
             if drop_replica {
-                // Best-effort drop on stream close; already dropped/fenced replicas are a no-op.
-                let _ = store.drop_replica(cell, inc, epoch).await;
+                store.drop_session(&session).await;
             } else {
-                store.mark_stream_disconnected(cell, epoch);
+                store.mark_stream_disconnected(&session);
             }
         })
     }
@@ -1264,10 +1257,10 @@ impl PeerWalClient for InProcessPeerWalClient {
         let store = Arc::clone(&self.store);
         let addr = addr.to_owned();
         Box::pin(async move {
-            let drain_rx = store.open_replica(cell, writer_epoch, base_commit).await?;
+            let session = store.open_replica(cell, writer_epoch, base_commit).await?;
             let peer = WalPeer { epoch: writer_epoch, incarnation: store.incarnation(), addr };
             let trimmed = Arc::default();
-            Ok(Arc::new(InProcessStream { cell, peer, store, drain_rx, trimmed })
+            Ok(Arc::new(InProcessStream { peer, store, session, trimmed })
                 as Arc<dyn PeerWalStream>)
         })
     }
@@ -1348,12 +1341,12 @@ mod tests {
             let cell = CellId { tenant: 1, id: 42 };
 
             // Open epoch 2 and append two segments.
-            let drain_rx = store.open_replica(cell, 2, 0).await.unwrap();
-            assert!(!drain_rx.is_draining());
+            let session = store.open_replica(cell, 2, 0).await.unwrap();
+            assert!(!session.drain().is_draining());
             let r1 = sample_record(1, 0);
             let r2 = sample_record(2, 1);
-            store.append(cell, inc1, 2, &r1).await.unwrap();
-            store.append(cell, inc1, 2, &r2).await.unwrap();
+            store.append(&session, &r1).await.unwrap();
+            store.append(&session, &r2).await.unwrap();
             assert!(host_disk.wal.get() >= 2 * DIRECT_BLOCK);
 
             // Rule `open_checks_epoch`: zombie epoch 1 refused and cannot clobber epoch 2!
@@ -1365,19 +1358,19 @@ mod tests {
             let mut wrong_inc = inc1;
             wrong_inc[15] ^= 1;
             assert_eq!(
-                store.append(cell, wrong_inc, 2, &r1).await.unwrap_err(),
+                store.drop_replica(cell, wrong_inc, 2).await.unwrap_err(),
                 PeerWalError::WrongIncarnation
             );
 
             // Trim segment 0 frees its bytes.
             let before_trim = host_disk.wal.get();
-            store.trim(cell, inc1, 2, 0).await.unwrap();
+            store.trim(&session, 0).await;
             assert!(host_disk.wal.get() < before_trim);
 
             // Controlled drain notifies active stream and rejects new opens.
             store.start_drain();
-            assert!(drain_rx.wait_draining().await);
-            assert!(drain_rx.is_draining());
+            assert!(session.drain().wait_draining().await);
+            assert!(session.drain().is_draining());
             assert_eq!(
                 store.open_replica(CellId { tenant: 1, id: 99 }, 1, 0).await.unwrap_err(),
                 PeerWalError::Draining
@@ -1387,7 +1380,7 @@ mod tests {
             let recovered = store.fence_and_read(cell, 3, inc1).await.unwrap();
             assert_eq!(recovered, vec![r2]);
             assert_eq!(
-                store.append(cell, inc1, 2, &sample_record(3, 1)).await.unwrap_err(),
+                store.append(&session, &sample_record(3, 1)).await.unwrap_err(),
                 PeerWalError::Fenced { writer_epoch: 2, promised_epoch: 3 }
             );
 
@@ -1421,15 +1414,15 @@ mod tests {
 
             for trial in 0..16u64 {
                 let cell = CellId { tenant: 2, id: 100 + trial };
-                let _rx = store.open_replica(cell, 1, 0).await.unwrap();
+                let session = store.open_replica(cell, 1, 0).await.unwrap();
                 // Pre-create segment 0 on even trials to test existing-segment race; leave empty on
                 // odd trials to test new-segment race (review #1540 #6485).
                 if trial % 2 == 0 {
-                    store.append(cell, inc, 1, &sample_record(1, 0)).await.unwrap();
+                    store.append(&session, &sample_record(1, 0)).await.unwrap();
                 }
                 let r_race = sample_record(2, 0);
                 let (app_res, rec_res) = tokio::join!(
-                    store.append(cell, inc, 1, &r_race),
+                    store.append(&session, &r_race),
                     store.fence_and_read(cell, 2, inc),
                 );
                 let recovered = rec_res.expect("fence_and_read must never fail on unwritten zeros");
@@ -1457,9 +1450,9 @@ mod tests {
             let inc = store.incarnation();
             let cell = CellId { tenant: 3, id: 77 };
 
-            let _rx = store.open_replica(cell, 1, 0).await.unwrap();
-            store.append(cell, inc, 1, &sample_record(1, 0)).await.unwrap();
-            store.mark_stream_disconnected(cell, 1);
+            let session = store.open_replica(cell, 1, 0).await.unwrap();
+            store.append(&session, &sample_record(1, 0)).await.unwrap();
+            store.mark_stream_disconnected(&session);
 
             assert!(store.is_disconnected(cell, 1));
             assert_eq!(store.orphaned_since(Duration::ZERO), vec![(cell, 1)]);
@@ -1470,5 +1463,37 @@ mod tests {
             assert!(!store.is_disconnected(cell, 1));
             assert!(store.orphaned_since(Duration::ZERO).is_empty());
         });
+    }
+
+    /// A writer that gave a stream up opens another in its epoch while the first one's end is
+    /// still on its way, dropped by its writer or not: nothing it says reaches what the second
+    /// holds, answered commits the bucket may lack.
+    #[tokio::test]
+    async fn an_earlier_stream_has_no_say_in_what_a_later_one_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let host_disk = HostDisk::of(&root).unwrap();
+        let disks = vec![PeerWalDisk { root, host_disk }];
+        let store = PeerWalStore::open(disks, MAX_RECOVERY_BYTES).await.unwrap();
+        let inc = store.incarnation();
+        for dropped in [false, true] {
+            let cell = CellId { tenant: 4, id: u64::from(dropped) };
+            let earlier = store.open_replica(cell, 1, 0).await.unwrap();
+            store.append(&earlier, &sample_record(1, 0)).await.unwrap();
+            if dropped {
+                store.drop_replica(cell, inc, 1).await.unwrap();
+            }
+            let later = store.open_replica(cell, 1, 1).await.unwrap();
+            store.append(&later, &sample_record(2, 1)).await.unwrap();
+
+            store.trim(&earlier, 1).await;
+            store.mark_stream_disconnected(&earlier);
+            store.drop_session(&earlier).await;
+            let appended = store.append(&earlier, &sample_record(3, 1)).await;
+            assert_eq!(appended, Err(PeerWalError::NotOpen { cell, writer_epoch: 1 }));
+            assert!(!store.is_disconnected(cell, 1), "a live writer is taken for lost");
+            let held = store.fence_and_read(cell, 2, inc).await.unwrap();
+            assert_eq!(held.last(), Some(&sample_record(2, 1)), "dropped: {dropped}");
+        }
     }
 }

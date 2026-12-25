@@ -5,7 +5,7 @@
 # Killer: bucket::peer_wal::a_taker_finds_every_commit_answered_however_far_behind_the_bucket_is
 --- a/crates/local_cell/src/peer_wal/mod.rs
 +++ b/crates/local_cell/src/peer_wal/mod.rs
-@@ -698,7 +698,7 @@
+@@ -731,7 +731,7 @@
              // A writer waits for room itself (`PeerWalReplicator`): this holds one that doesn't, of
              // an older build, to what a taker reads (rule `bounded_backlog`).
              let held = active.bytes_charged;
@@ -13,7 +13,7 @@
 +            if held.saturating_add(write_len) > self.recovery_limit.max(u64::MAX) {
                  let limit = self.recovery_limit;
                  let refused = PeerWalError::BacklogFull { held, needed: write_len, limit };
-                 bucket_cell::buggify::violated(|| format!("a writer of {cell}: {refused}"));
+                 if !active.reopened {
 --- a/crates/local_cell/src/peer_wal/replicator.rs
 +++ b/crates/local_cell/src/peer_wal/replicator.rs
 @@ -159,7 +159,7 @@

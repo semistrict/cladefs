@@ -46,6 +46,8 @@ pub struct ReplicaLog {
     pub base: u8,
     pub end: u8,
     pub held_mask: u8,
+    /// The writer had it drop commits the bucket has (kept for a witness alone).
+    pub trimmed: bool,
 }
 
 impl ReplicaLog {
@@ -1263,6 +1265,7 @@ impl Model for PeerWalModel {
                     base: last.cold,
                     end: last.cold,
                     held_mask: 0,
+                    trimmed: false,
                 });
                 s.writer[idx(h)] = Some(WriterPhase::Serving {
                     epoch,
@@ -1391,7 +1394,7 @@ impl Model for PeerWalModel {
                             s.replica[idx(b)] = Some(log);
                         }
                     } else if log.writer_epoch == epoch && seq == log.end + 1 {
-                        if self.track_witnesses && self.recovery_limit != 0 && log.base > 0 {
+                        if self.track_witnesses && log.trimmed {
                             s.w_append_after_trim = true;
                         }
                         log.end = seq;
@@ -1401,6 +1404,7 @@ impl Model for PeerWalModel {
             }
             Action::TrimPeer { b, .. } => {
                 let log = s.replica[idx(b)].as_mut()?;
+                log.trimmed |= self.track_witnesses && last.cold > log.base && log.end > log.base;
                 log.base = last.cold;
                 log.end = log.end.max(last.cold);
             }
@@ -1501,6 +1505,7 @@ impl Model for PeerWalModel {
                     base: committed,
                     end: committed,
                     held_mask: 0,
+                    trimmed: false,
                 });
                 s.writer[idx(h)] = Some(WriterPhase::Serving {
                     epoch,

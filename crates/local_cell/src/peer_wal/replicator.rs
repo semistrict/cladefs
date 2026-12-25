@@ -511,18 +511,24 @@ impl PeerWalReplicator {
         }
     }
 
-    fn spawn_drain_watcher(self: &Arc<Self>, stream: &TrackedStream) {
+    /// Hands the cell off once `stream`'s peer asks it to, or fails it over once the peer answers
+    /// nothing more: no append may wait to hear of that, and the peer can't drain while the cell's
+    /// head names it.
+    fn spawn_drain_watcher(self: &Arc<Self>, stream: &Arc<TrackedStream>) {
         let weak = Arc::downgrade(self);
+        let watched = Arc::downgrade(stream);
         let watched_peer = stream.peer().clone();
         // Obtain the `'static` drain-wait future before spawning so this task never retains
         // `Arc<TrackedStream>` (whose sender keeps the gRPC stream open on the backup peer) or a
         // strong `Arc<PeerWalReplicator>` after an aborted/fenced close.
         let drain_fut = stream.drain_requested();
         drop(tokio::spawn(async move {
-            if drain_fut.await
-                && let Some(this) = weak.upgrade()
-            {
+            let draining = drain_fut.await;
+            let Some(this) = weak.upgrade() else { return };
+            if draining {
                 this.handle_drain_requested(watched_peer).await;
+            } else if let Some(ended) = watched.upgrade() {
+                this.enter_failover(&ended, 0);
             }
         }));
     }
@@ -675,8 +681,7 @@ impl PeerWalReplicator {
                                 stream.peer().addr,
                                 self.cell
                             );
-                            let failed_peer = stream.peer().clone();
-                            self.enter_failover(failed_peer, seq);
+                            self.enter_failover(&stream, seq);
                             self.cold.wait_for(seq).await
                         }
                     }
@@ -1005,25 +1010,29 @@ impl PeerWalReplicator {
         }
     }
 
-    /// Transitions to `Failover` after uncontrolled failure of `failed_peer`, spawns background
-    /// S3 drain + re-attach (`failover_waits_cold_ack`). Keeps `old_stream` open in `Failover`
-    /// until `<C>head.wal_peer` is cleared so a draining `B1` does not observe an early disconnect
-    /// and fence the live writer (review #1550 #6509).
-    fn enter_failover(self: &Arc<Self>, failed_peer: WalPeer, urge_seq: u64) {
+    /// Transitions to `Failover` after uncontrolled failure of `failed`, if commits still go to it,
+    /// spawns background S3 drain + re-attach (`failover_waits_cold_ack`). Keeps `failed` open in
+    /// `Failover` until `<C>head.wal_peer` is cleared so a draining `B1` does not observe an early
+    /// disconnect and fence the live writer (review #1550 #6509).
+    fn enter_failover(self: &Arc<Self>, failed: &Arc<TrackedStream>, urge_seq: u64) {
+        let failed_peer = failed.peer().clone();
         let should_spawn = {
             let mut g = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match &g.ctrl {
-                Ctrl::Attached { stream } if stream.peer() == &failed_peer => {
-                    let old_stream = Arc::clone(stream);
-                    g.ctrl =
-                        Ctrl::Failover { old: failed_peer.clone(), old_stream: Some(old_stream) };
+                Ctrl::Attached { stream } if Arc::ptr_eq(stream, failed) => {
+                    let old_stream = Some(Arc::clone(stream));
+                    g.ctrl = Ctrl::Failover { old: failed_peer.clone(), old_stream };
                     true
                 }
                 _ => false,
             }
         };
-        (self.urge_upload)(urge_seq);
+        if urge_seq != 0 {
+            (self.urge_upload)(urge_seq);
+        }
         if should_spawn {
+            // A record may wait for room on it.
+            self.state_changed.notify_waiters();
             let this = Arc::clone(self);
             drop(tokio::spawn(async move {
                 this.run_failover(failed_peer, true).await;
@@ -1206,7 +1215,9 @@ mod tests {
         trims: Mutex<Vec<u64>>,
         /// Its queue takes no trim.
         no_trims: AtomicBool,
-        drain_tx: crate::peer_wal::DrainSender,
+        /// None once the peer answers nothing more.
+        drain_tx: Mutex<Option<crate::peer_wal::DrainSender>>,
+        drain_rx: crate::peer_wal::DrainReceiver,
     }
 
     impl PeerWalStream for MockStream {
@@ -1234,7 +1245,7 @@ mod tests {
             takes
         }
         fn drain_requested(&self) -> BoxFuture<'static, bool> {
-            let rx = self.drain_tx.subscribe();
+            let rx = self.drain_rx.clone();
             Box::pin(async move { rx.wait_draining().await })
         }
         fn close(&self, drop_replica: bool) -> BoxFuture<'static, ()> {
@@ -1280,7 +1291,7 @@ mod tests {
             _base_commit: u64,
             addr: &str,
         ) -> BoxFuture<'static, Result<Arc<dyn PeerWalStream>, PeerWalError>> {
-            let (drain_tx, _) = crate::peer_wal::drain_channel();
+            let (drain_tx, drain_rx) = crate::peer_wal::drain_channel();
             let stream = Arc::new(MockStream {
                 peer: WalPeer {
                     epoch: writer_epoch,
@@ -1293,7 +1304,8 @@ mod tests {
                 hangs: AtomicBool::new(false),
                 trims: Mutex::new(Vec::new()),
                 no_trims: AtomicBool::new(false),
-                drain_tx,
+                drain_tx: Mutex::new(Some(drain_tx)),
+                drain_rx,
             });
             self.streams.lock().unwrap().insert(addr.to_owned(), Arc::clone(&stream));
             Box::pin(async move { Ok(stream as Arc<dyn PeerWalStream>) })
@@ -1354,7 +1366,7 @@ mod tests {
             assert_eq!(*s1.appended.lock().unwrap(), vec![1]);
 
             // Trigger controlled shutdown drain on peer1!
-            s1.drain_tx.trigger();
+            s1.drain_tx.lock().unwrap().as_ref().unwrap().trigger();
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
 
@@ -1404,7 +1416,7 @@ mod tests {
             let s1 = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
 
             // Trigger drain with no replacement peer (review #1540 #6486).
-            s1.drain_tx.trigger();
+            s1.drain_tx.lock().unwrap().as_ref().unwrap().trigger();
             for _ in 0..5 {
                 tokio::task::yield_now().await;
             }
@@ -1501,7 +1513,7 @@ mod tests {
 
             // Inject swap_wal_peer returning Ok(false) during handoff (review #1540 #6490).
             head.fail_next_swap.store(true, Ordering::Release);
-            s1.drain_tx.trigger();
+            s1.drain_tx.lock().unwrap().as_ref().unwrap().trigger();
             for _ in 0..5 {
                 tokio::task::yield_now().await;
             }
@@ -1602,7 +1614,7 @@ mod tests {
             let s1 = client.inner.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
 
             // Trigger drain on B1 and pause B2's `open_stream` in flight (review #1550 #6507).
-            s1.drain_tx.trigger();
+            s1.drain_tx.lock().unwrap().as_ref().unwrap().trigger();
             entered.notified().await;
 
             // Commits 2 and 3 ACK on B1 alone while B2's `open_stream` is still in flight.
@@ -1668,7 +1680,7 @@ mod tests {
             let s1 = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
 
             // B1 triggers drain -> enters Handoff with B2 (initial watermark = 2, need_cold = 1).
-            s1.drain_tx.trigger();
+            s1.drain_tx.lock().unwrap().as_ref().unwrap().trigger();
             for _ in 0..10 {
                 tokio::task::yield_now().await;
             }
@@ -1861,5 +1873,30 @@ mod tests {
         assert!(rep.ensure_attached().await.unwrap());
         let stream = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
         assert_eq!(*stream.trims.lock().unwrap(), [4]);
+    }
+
+    /// A peer may refuse a record the bucket had first, which no commit then waits to hear of, and
+    /// the writer be idle after: the head must not go on naming it, or it can't drain.
+    #[tokio::test]
+    async fn a_peer_that_answers_no_more_is_failed_over_with_no_commit_waiting() {
+        let client = Arc::new(MockClient {
+            peers: vec!["peer1:9100".into(), "peer2:9100".into()],
+            streams: Mutex::new(HashMap::new()),
+            recovery_limit: crate::peer_wal::MAX_RECOVERY_BYTES,
+        });
+        let head = Arc::new(MockHead::default());
+        let id = CellId { tenant: 1, id: 16 };
+        let rep = PeerWalReplicator::new(id, 1, 0, client.clone(), head.clone(), Arc::new(|_| {}));
+        rep.replicate(rec(1)).await.unwrap();
+        let stream = client.streams.lock().unwrap().get("peer1:9100").unwrap().clone();
+        drop(stream.drain_tx.lock().unwrap().take());
+        settle().await;
+        let named = || head.current_wal_peer().map(|peer| peer.addr);
+        assert_eq!(named().as_deref(), Some("peer1:9100"), "it alone has commit 1");
+        assert!(!stream.dropped.load(Ordering::Acquire));
+        rep.note_cold_ack(1, Some(1));
+        settle().await;
+        assert_eq!(named().as_deref(), Some("peer2:9100"));
+        assert!(stream.dropped.load(Ordering::Acquire));
     }
 }

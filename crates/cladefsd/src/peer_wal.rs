@@ -83,6 +83,10 @@ fn parse_incarnation(bytes: &[u8]) -> Result<[u8; 16], Status> {
     Ok(arr)
 }
 
+/// What the status of a peer's failed read or write starts with: `INTERNAL` alone may be the
+/// connection's.
+const IO: &str = "peer_wal: io: ";
+
 fn peer_wal_err_to_status(err: PeerWalError) -> Status {
     match err {
         PeerWalError::Draining => Status::unavailable("peer_wal: draining"),
@@ -101,7 +105,7 @@ fn peer_wal_err_to_status(err: PeerWalError) -> Status {
         PeerWalError::ResourceExhausted => Status::resource_exhausted("peer_wal: disk full"),
         PeerWalError::BacklogFull { .. } => Status::resource_exhausted(format!("peer_wal: {err}")),
         PeerWalError::Invalid(msg) => Status::invalid_argument(msg),
-        PeerWalError::Io(msg) => Status::internal(msg),
+        PeerWalError::Io(msg) => Status::internal(format!("{IO}{msg}")),
         PeerWalError::Unavailable(msg) => Status::unavailable(msg),
     }
 }
@@ -112,6 +116,9 @@ fn status_to_peer_wal_err(status: Status) -> PeerWalError {
         Code::Unavailable if msg.contains("draining") => PeerWalError::Draining,
         Code::ResourceExhausted if msg.contains("disk full") => PeerWalError::ResourceExhausted,
         Code::InvalidArgument => PeerWalError::Invalid(msg.to_owned()),
+        Code::Internal if let Some(failed) = msg.strip_prefix(IO) => {
+            PeerWalError::Io(failed.to_owned())
+        }
         Code::FailedPrecondition if msg.contains("wrong_incarnation") => {
             PeerWalError::WrongIncarnation
         }
@@ -205,7 +212,7 @@ pub(crate) async fn serve_stream(
     )?;
     let cell = parse_cell(open.tenant, open.cell)?;
     let writer_epoch = open.writer_epoch;
-    let drain_rx = store
+    let session = store
         .open_replica(cell, writer_epoch, open.base_commit)
         .await
         .map_err(peer_wal_err_to_status)?;
@@ -219,7 +226,7 @@ pub(crate) async fn serve_stream(
         })),
     };
     if tx.send(Ok(opened)).await.is_err() {
-        store.mark_stream_disconnected(cell, writer_epoch);
+        store.mark_stream_disconnected(&session);
         return Ok(Response::new(ReceiverStream::new(rx)));
     }
 
@@ -234,7 +241,7 @@ pub(crate) async fn serve_stream(
         loop {
             tokio::select! {
                 biased;
-                draining = drain_rx.wait_draining(), if !drain_sent && !refused => {
+                draining = session.drain().wait_draining(), if !drain_sent && !refused => {
                     drain_sent = true;
                     if draining {
                         let msg = proto::PeerWalServerMsg {
@@ -272,7 +279,7 @@ pub(crate) async fn serve_stream(
                             );
                             let appended = match rec {
                                 Ok(rec) => store
-                                    .append(cell, incarnation, writer_epoch, &rec)
+                                    .append(&session, &rec)
                                     .await
                                     .map_err(peer_wal_err_to_status),
                                 Err(status) => Err(status),
@@ -296,19 +303,11 @@ pub(crate) async fn serve_stream(
                             }
                         }
                         Some(proto::peer_wal_client_msg::Body::Trim(trim)) => {
-                            if let Err(err) = store
-                                .trim(cell, incarnation, writer_epoch, trim.through_segment)
-                                .await
-                            {
-                                // Stream is terminating; ignore send error if peer disconnected.
-                                let _ = tx.send(Err(peer_wal_err_to_status(err))).await;
-                                break;
-                            }
+                            store.trim(&session, trim.through_segment).await;
                         }
                         Some(proto::peer_wal_client_msg::Body::Drop(_)) => {
                             dropped_cleanly = true;
-                            // Best-effort cleanup; if already dropped or fenced, store is clean.
-                            let _ = store.drop_replica(cell, incarnation, writer_epoch).await;
+                            store.drop_session(&session).await;
                             break;
                         }
                         Some(proto::peer_wal_client_msg::Body::Open(_)) | None => {
@@ -323,7 +322,7 @@ pub(crate) async fn serve_stream(
             }
         }
         if !dropped_cleanly {
-            store.mark_stream_disconnected(cell, writer_epoch);
+            store.mark_stream_disconnected(&session);
         }
     };
     drop(tokio::spawn(task));
@@ -791,6 +790,9 @@ impl PeerWalClient for GrpcPeerWalClient {
                 let reason = err_reason
                     .unwrap_or_else(|| PeerWalError::Unavailable("peer stream ended".into()));
                 unanswered_bg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).end(reason);
+                // Tells who watches for a drain that the peer is gone, whether an append waits or
+                // not.
+                drop(drain_tx);
                 // A peer that refused an append serves the stream on, and takes this writer for
                 // lost once it ends: dropping `inbound` would end it, as madsim's tonic does.
                 // Never sent, only dropped.
