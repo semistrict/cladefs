@@ -1871,6 +1871,486 @@ mod uffd_eagain_tests {
         assert!(slice8.iter().all(|&b| b == 0x55));
     }
 
+    /// Connects a real lazy `Vm` over a temporary Unix socket with the given `uffd` fd and single
+    /// guest RAM region, returning `(vm, client_socket, tempdir)` after `ToVmm::Ready`.
+    fn connect_lazy_vm_for_test(
+        base: u64,
+        total: usize,
+        ps: usize,
+        daemon_uffd: File,
+    ) -> (Vm, UnixStream, tempfile::TempDir) {
+        use cladefs_wire::memory_backend::{FromVmm, ToVmm, recv, send};
+        crate::tests::host();
+        let daemon = crate::Daemon::process();
+        let tenant = crate::server::default_tenant().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cell_path = dir.path().join("mem-cell");
+        // Linux-only unit test, outside the simulation.
+        let embedded = daemon.block_on(async {
+            crate::cells::create(
+                daemon,
+                cell_path.clone(),
+                16 << 20,
+                cladefs_core::CellId { tenant: 0, id: 0 },
+                (None, bucket_cell::cell::Kind::Memory, None, true),
+            )
+            .await
+            .unwrap();
+            crate::embedded::embed_at(daemon, &cell_path, tenant.memory_arena().clone())
+                .await
+                .unwrap()
+        });
+        let sock_path = dir.path().join("vm.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let region = GuestRegion {
+            base_host_virt_addr: base,
+            size: total,
+            offset: 0,
+            page_size: ps,
+            pmem_id: None,
+            guest_phys_addr: Some(0),
+        };
+        let connect_path = sock_path.clone();
+        // Real handshake peer thread runs outside the simulation.
+        let client = std::thread::spawn(move || {
+            let stream = UnixStream::connect(&connect_path).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            send(
+                &stream,
+                &FromVmm::Handshake { regions: vec![region] },
+                &[daemon_uffd.as_raw_fd()],
+            )
+            .unwrap();
+            drop(daemon_uffd);
+            let (ToVmm::Map { id, .. }, _) = recv::<ToVmm>(&stream).unwrap() else {
+                panic!("expected initial ToVmm::Map");
+            };
+            send(&stream, &FromVmm::Mapped { id }, &[]).unwrap();
+            assert!(matches!(recv::<ToVmm>(&stream).unwrap().0, ToVmm::Ready));
+            stream
+        });
+        let vm = Vm::connect(
+            Listening { listener, socket: sock_path },
+            tenant,
+            embedded,
+            Limits { connect: Duration::from_secs(5), ..Default::default() },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let stream = client.join().unwrap();
+        (vm, stream, dir)
+    }
+
+    #[test]
+    fn uffd_unregister_and_wake_unblocks_waiters_while_peer_retains_dup_fd() {
+        let ps = page_size() as usize;
+        // SAFETY: `SYS_userfaultfd` with `UFFD_USER_MODE_ONLY` takes no pointer arguments.
+        let fd =
+            unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | libc::O_NONBLOCK | 1) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EPERM) {
+                eprintln!("skipping real-kernel uffd test: {err}");
+                return;
+            }
+            panic!("SYS_userfaultfd failed: {err}");
+        }
+        // SAFETY: `fd` is a newly created userfaultfd owned here.
+        let daemon_file = unsafe { File::from_raw_fd(fd as i32) };
+        let mut api = [0xaau64, 0, 0];
+        // SAFETY: `api` matches `struct uffdio_api` (three u64s).
+        assert_eq!(
+            unsafe { libc::ioctl(daemon_file.as_raw_fd(), 0xc018_aa3f_u64 as _, api.as_mut_ptr()) },
+            0,
+            "UFFDIO_API: {}",
+            std::io::Error::last_os_error()
+        );
+        // Retain a second open fd to the same kernel `userfaultfd` file, mirroring Firecracker's
+        // `memory_backend::Reader::uffd` (`board #19695`): closing `daemon_file` alone will NOT
+        // run `userfaultfd_release()`.
+        let peer_file = daemon_file.try_clone().unwrap();
+
+        let total = 2 * ps;
+        // SAFETY: Private anonymous mapping owned by `CleanupGuard` and unmapped only after every
+        // waiter thread has exited (even on panic or timeout).
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+
+        // Declared BEFORE `vm` so on unwind `vm` drops first (releasing the daemon's uffd), then
+        // `CleanupGuard::drop` closes `peer_file` (forcing `userfaultfd_release()` to wake any
+        // wedged waiter) and joins every waiter thread BEFORE unmapping `mapping`.
+        struct CleanupGuard {
+            mapping: *mut libc::c_void,
+            total: usize,
+            peer_file: Option<File>,
+            waiters: Vec<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                drop(self.peer_file.take());
+                for handle in self.waiters.drain(..) {
+                    // Best-effort join on unwind so no waiter can dereference unmapped RAM.
+                    let _ = handle.join();
+                }
+                // SAFETY: Every waiter thread has exited above before unmapping.
+                unsafe { libc::munmap(self.mapping, self.total) };
+            }
+        }
+        let mut guard =
+            CleanupGuard { mapping, total, peer_file: Some(peer_file), waiters: Vec::new() };
+        let base = mapping as u64;
+        let page1 = base + ps as u64;
+        let peer_fd = guard.peer_file.as_ref().unwrap().as_raw_fd();
+
+        // Register page 0 for MISSING-only (`1`) and pre-populate page 1 then register it for
+        // WP-only (`2`). Separate VMAs ensure `userfaultfd_missing(vma)` is FALSE on page 1 so
+        // kernels prior to Linux `3afb19d68cc5` do NOT wake page 1 during `UFFDIO_UNREGISTER`
+        // alone and strictly require explicit `UFFDIO_WAKE`.
+        let mut reg_missing = [base, ps as u64, 1u64, 0];
+        // SAFETY: `reg_missing` matches `struct uffdio_register` (four u64s).
+        assert_eq!(
+            unsafe { libc::ioctl(peer_fd, 0xc020_aa00_u64 as _, reg_missing.as_mut_ptr()) },
+            0,
+            "UFFDIO_REGISTER (MISSING): {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: Page 1 is an unregistered private anonymous page inside our live mapping.
+        unsafe { std::ptr::write_volatile(page1 as usize as *mut u8, 0x33) };
+        let mut reg_wp = [page1, ps as u64, 2u64, 0];
+        // SAFETY: `reg_wp` matches `struct uffdio_register` (four u64s).
+        assert_eq!(
+            unsafe { libc::ioctl(peer_fd, 0xc020_aa00_u64 as _, reg_wp.as_mut_ptr()) },
+            0,
+            "UFFDIO_REGISTER (WP-only): {}",
+            std::io::Error::last_os_error()
+        );
+        let mut wp = [page1, ps as u64, 1u64];
+        // SAFETY: `wp` matches `struct uffdio_writeprotect` (`range{start,len}, mode=WP`).
+        assert_eq!(
+            unsafe { libc::ioctl(peer_fd, 0xc018_aa06_u64 as _, wp.as_mut_ptr()) },
+            0,
+            "UFFDIO_WRITEPROTECT: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let (vm, _client_stream, _dir) = connect_lazy_vm_for_test(base, total, ps, daemon_file);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let addr0 = base as usize;
+        let tx0 = done_tx.clone();
+        // Real kernel userfaultfd waiter thread runs outside the simulation.
+        guard.waiters.push(std::thread::spawn(move || {
+            // SAFETY: Reading page 0 inside our live mapping parks in `handle_userfault` (MISSING).
+            let val = unsafe { std::ptr::read_volatile(addr0 as *const u8) };
+            // Receiver may have been dropped if an earlier assertion panicked.
+            let _ = tx0.send(("missing", val));
+        }));
+
+        // Read the MISSING fault so the kernel moves it from `fault_pending_wqh` to `fault_wqh`
+        // (`pending: 0, total: 1`, matching the wedged Firecracker state in board #19695).
+        let Next::Fault(f0) = vm.uffd().next(5_000, None).unwrap() else {
+            panic!("expected MISSING fault on page 0");
+        };
+        assert_eq!(f0.address & !((ps as u64) - 1), base);
+        assert!(!f0.wp);
+
+        let addr1 = page1 as usize;
+        // Real kernel userfaultfd waiter thread runs outside the simulation.
+        guard.waiters.push(std::thread::spawn(move || {
+            // SAFETY: Writing page 1 inside our live mapping parks in `handle_userfault` (WP-only).
+            unsafe { std::ptr::write_volatile(addr1 as *mut u8, 0x77) };
+            // Receiver may have been dropped if an earlier assertion panicked.
+            let _ = done_tx.send(("wp", 0x77u8));
+        }));
+        let Next::Fault(f1) = vm.uffd().next(5_000, None).unwrap() else {
+            panic!("expected WP fault on page 1");
+        };
+        assert_eq!(f1.address & !((ps as u64) - 1), page1);
+        assert!(f1.wp);
+
+        // Exercise `Vm::drop` directly WHILE `guard.peer_file` remains open.
+        drop(vm);
+
+        let mut finished = Vec::new();
+        for _ in 0..2 {
+            finished.push(
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("waiter remained wedged in handle_userfault while peer held dup uffd"),
+            );
+        }
+        for handle in guard.waiters.drain(..) {
+            handle.join().unwrap();
+        }
+        drop(guard);
+
+        finished.sort_by_key(|(kind, _)| *kind);
+        assert_eq!(finished, vec![("missing", 0u8), ("wp", 0x77u8)]);
+    }
+
+    #[test]
+    fn uffd_vm_drop_shuts_down_socket_then_unregisters_and_wakes_with_layout_fallback() {
+        use std::io::Read as _;
+
+        let ps = page_size() as usize;
+        let total = 3 * ps;
+        let base = 0x4000_0000u64;
+
+        struct RecordingUffd {
+            events: Arc<Mutex<Vec<(&'static str, u64, u64)>>>,
+            fail_region_range: Option<(u64, u64)>,
+            peer_stream: Option<Mutex<UnixStream>>,
+        }
+        impl Userfaultfd for RecordingUffd {
+            fn next(
+                &self,
+                _timeout_ms: i32,
+                _also: Option<BorrowedFd<'_>>,
+            ) -> std::io::Result<Next> {
+                Ok(Next::Nothing)
+            }
+            fn zero_once(&self, _start: u64, _len: u64) -> std::io::Result<uffd::FillOutcome> {
+                Ok(uffd::FillOutcome::Done)
+            }
+            fn copy_once(
+                &self,
+                _start: u64,
+                _bytes: &[u8],
+                _install: uffd::Install,
+            ) -> std::io::Result<uffd::FillOutcome> {
+                Ok(uffd::FillOutcome::Done)
+            }
+            fn continue_once(
+                &self,
+                _start: u64,
+                _len: u64,
+                _install: uffd::Install,
+            ) -> std::io::Result<uffd::FillOutcome> {
+                Ok(uffd::FillOutcome::Done)
+            }
+            fn writeprotect_once(
+                &self,
+                _start: u64,
+                _len: u64,
+                _protected: bool,
+            ) -> std::io::Result<bool> {
+                Ok(true)
+            }
+            fn register_wp(&self, _start: u64, _len: u64) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn unregister(&self, start: u64, len: u64) -> std::io::Result<()> {
+                if let Some(peer) = &self.peer_stream {
+                    let mut s = peer.lock().unwrap();
+                    let mut byte = [0u8; 1];
+                    // `Vm::drop` must shut down the backend socket BEFORE unregistering UFFD.
+                    let n = s.read(&mut byte).unwrap();
+                    assert_eq!(n, 0, "expected backend socket EOF before UFFDIO_UNREGISTER");
+                }
+                self.events.lock().unwrap().push(("unregister", start, len));
+                if self.fail_region_range == Some((start, len)) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                Ok(())
+            }
+            fn wake(&self, start: u64, len: u64) -> std::io::Result<()> {
+                self.events.lock().unwrap().push(("wake", start, len));
+                Ok(())
+            }
+        }
+
+        // Case 1: `Vm::drop` shuts down the socket first, then calls `unregister` before `wake`.
+        // SAFETY: `SYS_userfaultfd` with `UFFD_USER_MODE_ONLY` takes no pointer arguments.
+        let fd =
+            unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | libc::O_NONBLOCK | 1) };
+        if fd >= 0 {
+            // SAFETY: `fd` is a newly created userfaultfd owned here.
+            let daemon_file = unsafe { File::from_raw_fd(fd as i32) };
+            let mut api = [0xaau64, 0, 0];
+            // SAFETY: `api` matches `struct uffdio_api` (three u64s).
+            assert_eq!(
+                unsafe {
+                    libc::ioctl(daemon_file.as_raw_fd(), 0xc018_aa3f_u64 as _, api.as_mut_ptr())
+                },
+                0
+            );
+            let (mut vm, client_stream, _dir) =
+                connect_lazy_vm_for_test(base, total, ps, daemon_file);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            vm.filling = Filling::Faults(Box::new(RecordingUffd {
+                events: Arc::clone(&events),
+                fail_region_range: None,
+                peer_stream: Some(Mutex::new(client_stream)),
+            }));
+            drop(vm);
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![("unregister", base, total as u64), ("wake", base, total as u64)]
+            );
+        }
+
+        // Case 2: region-level `unregister` failure falls back to layout spans BEFORE `wake`,
+        // and `extra_page` also unregisters before waking.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let rec = RecordingUffd {
+            events: Arc::clone(&events),
+            fail_region_range: Some((base, total as u64)),
+            peer_stream: None,
+        };
+        let mut layout = Layout::default();
+        layout.0.insert(0, (ps as u64, VmaKind::Uffd));
+        layout.0.insert((2 * ps) as u64, (ps as u64, VmaKind::Uffd));
+        let regions = vec![Region {
+            described: GuestRegion {
+                base_host_virt_addr: base,
+                size: total,
+                offset: 0,
+                page_size: ps,
+                pmem_id: None,
+                guest_phys_addr: None,
+            },
+            pieces: BTreeMap::new(),
+            layout,
+            image_at: 0,
+            kind: RegionKind::GuestRam { nodes: HashMap::new() },
+        }];
+        let extra = base + (10 * ps) as u64;
+        let spans = faults::UffdRegionSpans::of_regions(&regions);
+        faults::unregister_and_wake_spans(&rec, &spans, Some((extra, ps as u64)));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ("unregister", base, total as u64),
+                ("unregister", base, ps as u64),
+                ("unregister", base + (2 * ps) as u64, ps as u64),
+                ("wake", base, total as u64),
+                ("unregister", extra, ps as u64),
+                ("wake", extra, ps as u64),
+            ]
+        );
+
+        // Case 3: failed `SIGKILL` (`EPERM`) against a still-connected live external peer MUST
+        // retain the UFFD descriptor untouched (zero `unregister` or `wake` calls) so live vCPUs
+        // never resolve unregistered pages as zeros or lose write protection.
+        let eperm_events = Arc::new(Mutex::new(Vec::new()));
+        let mut kill_calls = 0usize;
+        let retained = faults::teardown_uffd_with_fence(
+            false,
+            false,
+            || false,
+            || {
+                kill_calls += 1;
+                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+            },
+            Box::new(RecordingUffd {
+                events: Arc::clone(&eperm_events),
+                fail_region_range: None,
+                peer_stream: None,
+            }),
+            &spans,
+            None,
+        );
+        assert!(retained.is_some(), "failed SIGKILL on live peer must retain UFFD");
+        assert_eq!(kill_calls, 1);
+        assert!(
+            eperm_events.lock().unwrap().is_empty(),
+            "failed SIGKILL must not unregister or wake a live peer's UFFD"
+        );
+
+        // Case 4: transient `EINTR` followed by `Ok(())` on `SIGKILL` against a still-connected
+        // live peer retries and proceeds straight to `unregister` -> `wake` without waiting for
+        // exit.
+        let retry_events = Arc::new(Mutex::new(Vec::new()));
+        let mut retry_calls = 0usize;
+        let dropped = faults::teardown_uffd_with_fence(
+            false,
+            false,
+            || false,
+            || {
+                retry_calls += 1;
+                if retry_calls == 1 {
+                    Err(std::io::Error::from_raw_os_error(libc::EINTR))
+                } else {
+                    Ok(())
+                }
+            },
+            Box::new(RecordingUffd {
+                events: Arc::clone(&retry_events),
+                fail_region_range: None,
+                peer_stream: None,
+            }),
+            &spans,
+            None,
+        );
+        assert!(dropped.is_none());
+        assert_eq!(retry_calls, 2);
+        assert_eq!(
+            *retry_events.lock().unwrap(),
+            vec![("unregister", base, total as u64), ("wake", base, total as u64)]
+        );
+
+        // Case 5: `ESRCH` on `SIGKILL` confirms the peer exited concurrently and unregisters +
+        // wakes immediately.
+        let esrch_events = Arc::new(Mutex::new(Vec::new()));
+        let dropped = faults::teardown_uffd_with_fence(
+            false,
+            false,
+            || false,
+            || Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
+            Box::new(RecordingUffd {
+                events: Arc::clone(&esrch_events),
+                fail_region_range: None,
+                peer_stream: None,
+            }),
+            &spans,
+            None,
+        );
+        assert!(dropped.is_none());
+        assert_eq!(
+            *esrch_events.lock().unwrap(),
+            vec![("unregister", base, total as u64), ("wake", base, total as u64)]
+        );
+
+        // Case 6: a cleanly-disconnected external peer (`peer_disconnected = true`) that has not
+        // yet finished exiting (`has_exited = false`) must NOT receive `SIGKILL`, while still
+        // unregistering and waking UFFD immediately so no kworker can wedge.
+        let clean_events = Arc::new(Mutex::new(Vec::new()));
+        let mut clean_kill_calls = 0usize;
+        let dropped = faults::teardown_uffd_with_fence(
+            false,
+            true,
+            || false,
+            || {
+                clean_kill_calls += 1;
+                Ok(())
+            },
+            Box::new(RecordingUffd {
+                events: Arc::clone(&clean_events),
+                fail_region_range: None,
+                peer_stream: None,
+            }),
+            &spans,
+            None,
+        );
+        assert!(dropped.is_none());
+        assert_eq!(clean_kill_calls, 0, "cleanly disconnected peer must not be SIGKILLed");
+        assert_eq!(
+            *clean_events.lock().unwrap(),
+            vec![("unregister", base, total as u64), ("wake", base, total as u64)]
+        );
+    }
+
     #[test]
     fn pending_write_and_discard_overlay_separates_queued_discards_from_writes() {
         let mut s = FlushState::<()>::default();

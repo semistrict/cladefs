@@ -151,6 +151,12 @@ ok       cachestat: cachestat(2) works
   - Non-zero placement fencing token (`[daemon].token`, `--token`, or `CLADEFSD_TOKEN`) and `[daemon].vm_socket`.
   - Valid bucket URL, KMS configuration matching the bucket's pinned KMS, and a bucket at a [storage version](#frozen-formats-and-storage-version-ratchets) this build writes, or, under `[bucket] ratchet = "latest"`, one it can raise.
 
+**Recommended host and guest kernels for KVM and `userfaultfd`** (not enforced at daemon startup; board 19694):
+
+- **Host kernel:** run a build carrying upstream commits `88b23a2e8286` (nested async-PF `KVM_REQ_EVENT`), `35f7ecd55ce7`, `3afb19d68cc5`, and `4eee9c389b07` (`userfaultfd` unregister VMA locking and waiter wakeups) — for example Ubuntu `7.0.0-56-generic` or later, mainline `7.4+`, or `6.12.y`/`6.18.y` from November 2026 onward.
+- **Guest kernel and KVM async PF:** pair that with guest kernel `6.18.65+` (carrying `81d99abe2bd8`, preventing NMI `#PF` from consuming async-PF flags) and keep KVM PV async PF enabled in guests.
+  Do **not** pass `no-kvmapf`: host KVM still dispatches `async_pf_execute` kworkers via `KVM_REQ_APF_HALT`, while disabling guest PV async PF degrades 1–2 vCPU p99 interactive latency by 9–18× at 20 ms bucket-fetch latency (4–6× at 50 µs zram/cache latency) and slows 8-thread cold page-in by 12–69% across 50 µs, 1 ms, and 20 ms fault tiers on 1–4 vCPUs (20–47% at 20 ms, up to 59% at 1 ms, up to 69% at 50 µs).
+
 Run `cladefsd --doctor --vm <firecracker-pid|cgroup-path>` as `cladefsd`'s service user (or root) to verify end-to-end that a live VM lives in its own cgroup v2 leaf (not `/` or `cladefsd`'s cgroup) with `+memory`, observable `memory.pressure` (PSI), non-zero effective `memory.swap.max`, and writable `memory.reclaim`.
 
 ## Disk import host dependencies
