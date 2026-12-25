@@ -19,7 +19,8 @@ from pathlib import Path
 from script import SCRIPTS
 
 # A fake hotbed: its node is `state` as cloud ls has it, each run exits as RUNS says of its part
-# (0 unless named; "hang" waits), and cloud destroy fails if DESTROY_FAILS.
+# (0 unless named; "hang" waits), and the node goes when asked to unless FAKE_STAYS;
+# FAKE_DESTROY_FAILS refuses the asking.
 HOTBED = r'''#!/usr/bin/env python3
 import json, os, sys, time
 args = sys.argv[1:]
@@ -35,10 +36,23 @@ if args[0] == "run":
                 sys.exit(1)
             time.sleep(0.05)
     sys.exit(outcome)
-data = {"cloud create": node, "cloud ls": {"nodes": [node]}, "session start": {"id": f"s-{os.getpid()}"}}
+asked = open(os.environ["FAKE_LOG"]).read()
+if args[:2] == ["cloud", "create"]:
+    if os.environ.get("FAKE_UNCONFIRMED"):
+        print(json.dumps({"ok": False, "error": {"message": "AWS did not answer", "suggestion": "aws-1 may exist"}}))
+        sys.exit(1)
+    time.sleep(float(os.environ.get("FAKE_ORDER_SECS", 0)))
 if args[:2] == ["cloud", "destroy"] and os.environ.get("FAKE_DESTROY_FAILS"):
     print(json.dumps({"ok": False, "error": {"message": "the provider said no"}}))
     sys.exit(1)
+if '"destroy"' in asked and args[:2] == ["cloud", "ls"]:
+    if os.environ.get("FAKE_STAYS"):
+        node.update(state="CLOUD_NODE_STATE_DESTROYING", detail="AWS refused: asking again")
+    else:
+        node["state"] = "CLOUD_NODE_STATE_DESTROYED"
+if args[:2] == ["workspace", "download"]:
+    os.makedirs(args[args.index("-o") + 1], exist_ok=True)
+data = {"cloud create": node, "cloud ls": {"nodes": [node]}, "session start": {"id": f"s-{os.getpid()}"}}
 print(json.dumps({"ok": True, "data": data.get(" ".join(args[:2]), {})}))
 '''
 
@@ -56,7 +70,8 @@ class IntelChecks(unittest.TestCase):
 
     def environment(self, **fake):
         return {**os.environ, "PATH": f"{self.tmp}:{os.environ['PATH']}", "FAKE_LOG": str(self.log),
-                "HOTBED_SESSION": "the-callers", **fake}
+                "HOTBED_SESSION": "the-callers", "INTEL_CHECKS_POLL_SECS": "0.05",
+                "INTEL_CHECKS_GONE_SECS": "0.5", **fake}
 
     def run_it(self, *args, **fake):
         return subprocess.run(self.command(*args), env=self.environment(**fake), text=True,
@@ -96,20 +111,47 @@ class IntelChecks(unittest.TestCase):
         self.assertEqual(self.asked("run"), [])
         self.assert_deleted()
 
-    def test_terminated_it_deletes_the_node_without_waiting_for_its_runs(self):
-        with subprocess.Popen(self.command("unit"), env=self.environment(FAKE_RUNS='{"unit": "hang"}'),
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as running:
+    def terminated_after(self, *asked, **fake):
+        """Terminates a run once it has asked hotbed for `asked`; what it then prints on stderr."""
+        with subprocess.Popen(self.command("unit"), env=self.environment(**fake), text=True,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as running:
             deadline = time.monotonic() + 20
-            while not self.asked("run") and time.monotonic() < deadline:
-                time.sleep(0.05)
+            while not self.asked(*asked) and time.monotonic() < deadline:
+                time.sleep(0.02)
             running.send_signal(signal.SIGTERM)
-            self.assertEqual(running.wait(timeout=20), 143)
+            _, said = running.communicate(timeout=20)
+            self.assertEqual(running.returncode, 143, said)
+
+    def test_terminated_it_deletes_the_node_without_waiting_for_its_runs(self):
+        self.terminated_after("run", FAKE_RUNS='{"unit": "hang"}')
         self.assert_deleted()
 
+    def test_terminated_as_it_orders_it_deletes_what_it_ordered(self):
+        self.terminated_after("cloud", "create", FAKE_ORDER_SECS="1")
+        self.assertEqual(self.asked("run"), [])
+        self.assert_deleted()
+
+    def test_an_order_aws_did_not_confirm_names_the_node(self):
+        ran = self.run_it("unit", FAKE_UNCONFIRMED="1")
+        self.assertEqual(ran.returncode, 2)
+        self.assertIn("aws-1 may exist", ran.stderr)
+
     def test_a_node_that_could_not_be_deleted_is_named(self):
-        ran = self.run_it("unit", FAKE_DESTROY_FAILS="1")
+        ran = self.run_it("unit", FAKE_DESTROY_FAILS="1", FAKE_STAYS="1")
         self.assertEqual(ran.returncode, 2)
         self.assertIn("hotbed cloud destroy aws-1", ran.stderr)
+
+    def test_a_node_that_stays_is_named_not_said_to_be_deleted(self):
+        ran = self.run_it("unit", FAKE_STAYS="1")
+        self.assertEqual(ran.returncode, 2)
+        self.assertNotIn("deleted aws-1", ran.stdout)
+        self.assertIn("hotbed cloud destroy aws-1 (AWS refused", ran.stderr)
+
+    def test_a_relative_output_is_the_callers(self):
+        ran = subprocess.run([sys.executable, str(SCRIPTS / "intel-checks.py"), "--output", "out", "unit"],
+                             cwd=self.tmp, env=self.environment(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual({path.name for path in (self.tmp / "out").iterdir()}, {"unit", "unit.log"})
 
     def test_a_node_given_is_neither_rented_nor_deleted(self):
         self.assertEqual(self.run_it("--node", "mine", "unit").returncode, 0)

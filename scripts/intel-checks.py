@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +41,9 @@ IDLE = "30m"
 RESULTS = "/var/tmp/cladefs-cpu"
 # How long a node may take from its order to its first run; and how often to ask.
 READY_SECS = 30 * 60
-POLL_SECS = 10
+POLL_SECS = float(os.environ.get("INTEL_CHECKS_POLL_SECS", 10))
+# How long its deletion may take (45 s or so, measured).
+GONE_SECS = float(os.environ.get("INTEL_CHECKS_GONE_SECS", 300))
 
 COMING_UP = ("CLOUD_NODE_STATE_CREATING", "CLOUD_NODE_STATE_BOOTING")
 
@@ -63,8 +66,10 @@ def hotbed(*args, session=None):
     except ValueError:
         answer = {}
     if ran.returncode or not answer.get("ok"):
-        why = answer.get("error", {}).get("message") or ran.stderr.strip() or ran.stdout.strip()
-        raise NoNode(f"hotbed {' '.join(args[:2])}: {why}")
+        error = answer.get("error", {})
+        why = error.get("message") or ran.stderr.strip() or ran.stdout.strip()
+        # What to do about it: of an order AWS never confirmed, the only place its node is named.
+        raise NoNode("\n  ".join(filter(None, (f"hotbed {' '.join(args[:2])}: {why}", error.get("suggestion")))))
     return answer["data"]
 
 
@@ -73,14 +78,24 @@ def cloud_node(host):
     return next((node for node in hotbed("cloud", "ls").get("nodes", []) if node["hostname"] == host), None)
 
 
+@contextmanager
+def uninterrupted():
+    """Holds an interrupt back until the block ends, from the hotbed it runs too, which inherits it."""
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
 def rent(args):
-    """Orders a node; its host name."""
-    made = hotbed("cloud", "create", "--provider", "aws", "--plan", args.plan, "--region", args.region,
-                  "--max-lifetime", args.max_lifetime, "--idle-destroy-after", IDLE)
-    node = made.get("node", made)
-    print(f"ordered {node['hostname']} ({args.plan}, ${node.get('hourlyUsd', 0):.2f}/h, deleted in "
-          f"{args.max_lifetime} at the latest)", flush=True)
-    return node["hostname"]
+    """Orders a node, as `hotbed cloud create` answers."""
+    try:
+        made = hotbed("cloud", "create", "--provider", "aws", "--plan", args.plan, "--region", args.region,
+                      "--max-lifetime", args.max_lifetime, "--idle-destroy-after", IDLE)
+        return made.get("node", made)
+    except NoNode as error:
+        raise NoNode(f"{error}\n  See `hotbed cloud ls` before ordering again: AWS may have made it.") from error
 
 
 def wait_ready(host):
@@ -96,11 +111,27 @@ def wait_ready(host):
 
 
 def delete(host):
+    """Deletes the node, and waits to see it gone: asked, hotbed answers before AWS has done it, and
+    goes on asking if AWS refuses."""
+    why = "it is still there"
     try:
-        hotbed("cloud", "destroy", host, "--force")
+        with uninterrupted():
+            hotbed("cloud", "destroy", host, "--force")
     except NoNode as error:
-        raise NoNode(f"{host} may still be running, at a cost: hotbed cloud destroy {host} ({error})") from error
-    print(f"deleted {host}", flush=True)
+        why = str(error)
+    deadline = time.monotonic() + GONE_SECS
+    while True:
+        try:
+            node = cloud_node(host)
+            if node is None or node["state"] == "CLOUD_NODE_STATE_DESTROYED":
+                print(f"deleted {host}", flush=True)
+                return
+            why = node.get("detail") or why
+        except NoNode as error:
+            why = str(error)
+        if time.monotonic() > deadline:
+            raise NoNode(f"{host} may still be running, at a cost: hotbed cloud destroy {host} ({why})")
+        time.sleep(POLL_SECS)
 
 
 def run_part(host, part, output):
@@ -135,17 +166,22 @@ def main(argv=None):
     parser.add_argument("--max-lifetime", default="3h")
     parser.add_argument("--output", type=Path, help="where the logs go (default: a new directory)")
     args = parser.parse_args(argv)
-    output = args.output or Path(tempfile.mkdtemp(prefix="intel-checks."))
+    output = (args.output or Path(tempfile.mkdtemp(prefix="intel-checks."))).resolve()
     output.mkdir(parents=True, exist_ok=True)
     # Terminated, it still deletes the node, as it does interrupted.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    for ending in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(ending, lambda number, _: sys.exit(128 + number))
     host = args.node
     try:
         # The node goes before the pool waits for its runs: interrupted, they end with it.
         with ThreadPoolExecutor(len(args.parts or PARTS)) as pool:
             try:
                 if not args.node:
-                    host = rent(args)
+                    with uninterrupted():
+                        node = rent(args)
+                        host = node["hostname"]
+                    print(f"ordered {host} ({args.plan}, ${node.get('hourlyUsd', 0):.2f}/h, deleted in "
+                          f"{args.max_lifetime} at the latest)", flush=True)
                     wait_ready(host)
                 passed = list(pool.map(lambda part: run_part(host, part, output), args.parts or PARTS))
             finally:

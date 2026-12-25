@@ -14,7 +14,8 @@
 #   compression's libraries pick their instructions as they run (AES-NI or VAES, PCLMULQDQ,
 #   AVX-512). Run here and now, never a pass from Bazel's cache or another node's CPU
 #   (CLADEFS_TEST_HERE).
-# - firecracker: the VMM's own tests that cladefs adds to (scripts/test.sh's part).
+# - firecracker: every test of the VMM's (scripts/test.sh's part, with CLADEFS_FIRECRACKER_TESTS=all),
+#   its CPU templates', CPUID's and MSRs' among them, which upstream writes per vendor.
 # - guest, or guest:K/N, the Kth of N shares of it: the nightly guest suite as nightly.yml runs it,
 #   Firecracker jailed under its seccomp filter, cells in S3. KVM's second stage (EPT or NPT), its
 #   dirty logging and interrupts, and what the guest kernel does for the vendor's CPUs at boot.
@@ -57,6 +58,12 @@ if [[ $vendor != "$want" ]]; then
     exit 2
 fi
 
+# scripts/test.sh leaves out the VMM's tests that need KVM where it can't have it.
+if [[ " ${parts[*]}" != " unit" && ! ( -r /dev/kvm && -w /dev/kvm ) ]]; then
+    echo "test-cpu.sh: ${parts[*]} need read and write access to /dev/kvm" >&2
+    exit 2
+fi
+
 results=${CLADEFS_CPU_RESULTS:-$(mktemp -d /var/tmp/cladefs-cpu.XXXXXX)}
 mkdir -p "$results"
 results=$(cd "$results" && pwd)
@@ -88,7 +95,7 @@ for part in "${parts[@]}"; do
     started=$SECONDS status=0
     case $part in
         unit) CLADEFS_TEST_HERE=1 CLADEFS_TEST_PARTS=unit "$root/scripts/test.sh" ;;
-        firecracker) CLADEFS_TEST_PARTS=firecracker "$root/scripts/test.sh" ;;
+        firecracker) CLADEFS_FIRECRACKER_TESTS=all CLADEFS_TEST_PARTS=firecracker "$root/scripts/test.sh" ;;
         guest) guest ;;
         guest:*) guest "${part#guest:}" ;;
     esac 2>&1 | tee "$log" || status=$?
@@ -100,9 +107,13 @@ for part in "${parts[@]}"; do
     fi
 done
 # What the parts said, but for the cells, images and artifacts: to bring back from a rented node.
-(cd "$results" && find . -name tmp -prune -o -name artifacts -prune -o \
-    \( -name '*.txt' -o -name '*.log' -o -name '*.json' \) -type f -print0 2> /dev/null |
-    sudo tar --null -T - -czf logs.tar.gz)
+# As root, whose the guests' files are, some in directories no one else may read.
+as_root() { if (( EUID == 0 )); then "$@"; else sudo -n "$@"; fi; }
+# shellcheck disable=SC2016 # $1 is the inner shell's
+as_root bash -c 'set -o pipefail; cd "$1" && find . \( -name tmp -o -name artifacts \) -prune -o \
+    \( -name "*.txt" -o -name "*.log" -o -name "*.json" \) -type f -print0 |
+    tar --null -T - -czf logs.tar.gz' _ "$results" ||
+    echo "test-cpu.sh: logs.tar.gz is missing or not whole" >&2
 if (( ${#failed[@]} )); then
     echo "test-cpu.sh: failed on $vendor: ${failed[*]} (logs in $results)" >&2
     exit 1
