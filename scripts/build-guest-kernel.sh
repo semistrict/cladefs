@@ -101,6 +101,7 @@ commit 0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch
 commit 0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch
 commit 0026-xfs-dont-read-ahead-past-the-end-of-the-target-in-log-recovery.patch
 commit 0027-xfs-assert-a-new-size-of-the-data-fork-alone.patch
+commit 0028-kvm-x86-keep-a-pv-kick-across-an-async-page-ready.patch
 rm -f "$index"
 kgit reset -q --hard "$series"
 rm -f "$out"/patches/*.patch

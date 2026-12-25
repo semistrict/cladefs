@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Not yet upstream (board 19089): Linux 7.4-rc and kvm-x86/next still lose the kick.
+KVM: x86: Keep a pending PV kick across an async page-ready
+
+A PV spinlock waiter checks the lock, then executes HLT, with interrupts
+off if it took them off before. If the holder unlocks in between, its
+KVM_HC_KICK_CPU sets the waiter's pv_unhalted, so that the HLT doesn't
+block: nothing but an NMI would end it otherwise.
+
+kvm_arch_async_page_present() sets the vCPU RUNNABLE, which it nearly
+always is already, as vcpu_enter_guest() handles KVM_REQ_APF_READY. Since
+commit e9cb61055fee ("KVM: x86: Clear pv_unhalted on all transitions to
+KVM_MP_STATE_RUNNABLE"), in 6.15, that also clears pv_unhalted. So a page
+that comes in between the kick and the HLT takes the kick with it, and the
+vCPU halts for good with interrupts off. The other vCPUs then spin on what
+it holds, or wait for it to answer a TLB flush's IPI: soft lockups.
+
+The window is a few instructions, but as wide as a page fault of the
+host's when the HLT's own page is swapped out or served by userfaultfd,
+which is also when pages come in. The guest need not use async page
+faults: KVM halts a vCPU artificially for a page without them, and
+completes it here too.
+
+A page's arrival consumes no kick, so set the state alone, as the
+function did before that commit.
+
+Fixes: e9cb61055fee ("KVM: x86: Clear pv_unhalted on all transitions to KVM_MP_STATE_RUNNABLE")
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -13242,7 +13242,12 @@ void kvm_arch_async_page_present(struct kvm_vcpu *vcpu,
+ 	}
+ 
+ 	vcpu->arch.apf.halted = false;
+-	kvm_set_mp_state(vcpu, KVM_MP_STATE_RUNNABLE);
++	/*
++	 * Not kvm_set_mp_state(), which clears pv_unhalted too: a PV kick that
++	 * came before the vCPU's HLT is still to be consumed by that HLT, which
++	 * nothing else would end if the guest has interrupts off.
++	 */
++	vcpu->arch.mp_state = KVM_MP_STATE_RUNNABLE;
+ }
+ 
+ void kvm_arch_async_page_present_queued(struct kvm_vcpu *vcpu)

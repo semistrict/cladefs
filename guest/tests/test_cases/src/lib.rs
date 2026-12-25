@@ -52,6 +52,8 @@ mod test_live_migration_full;
 use test_live_migration_full::{TestLiveMigrationEphemeralMultiHop, TestLiveMigrationOversizedRam};
 mod test_extent_guest;
 use test_extent_guest::{TestExtentGuestBadConfig, TestExtentGuestOtherVersion};
+mod test_nested_kvm;
+use test_nested_kvm::TestNestedKvmPvKick;
 mod test_pgbench;
 use test_pgbench::{Database as PgbenchDatabase, Probe, Storage as PgbenchStorage, TestPgbench};
 mod test_runner_deadlock;
@@ -61,6 +63,10 @@ use test_sqlite::TestSqlite;
 
 // cladefs: what a VM costs its host's memory, measured when its guest asks (TASK-164.5).
 mod measure;
+
+// Whether a kernel's KVM keeps a PV spinlock's kick: the host's, and the guest's own.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod kvm_pv_kick;
 
 // What the guest's checks print as they fail.
 #[cfg(feature = "guest")]
@@ -459,6 +465,11 @@ pub fn test_cases() -> Vec<TestCase> {
             &[Tag::E2e, Tag::Nightly],
             Box::new(TestFreePageReporting),
         ),
+        TestCase::new(
+            "nested-kvm-pv-kick",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestNestedKvmPvKick),
+        ),
     ]
 }
 
@@ -751,6 +762,7 @@ mod tests {
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),
                 ("ext4-loop-persists", looped),
                 ("free-page-reporting-paused", "Firecracker's balloon metrics"),
+                ("nested-kvm-pv-kick", "KVM's async page faults"),
             ]
         );
     }

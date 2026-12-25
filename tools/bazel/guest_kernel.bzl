@@ -62,7 +62,8 @@ for patch in \\
     0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch \\
     0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch \\
     0026-xfs-dont-read-ahead-past-the-end-of-the-target-in-log-recovery.patch \\
-    0027-xfs-assert-a-new-size-of-the-data-fork-alone.patch; do
+    0027-xfs-assert-a-new-size-of-the-data-fork-alone.patch \\
+    0028-kvm-x86-keep-a-pv-kick-across-an-async-page-ready.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 

@@ -154,6 +154,8 @@ ok       cachestat: cachestat(2) works
 **Recommended host and guest kernels for KVM and `userfaultfd`** (not enforced at daemon startup; board 19694):
 
 - **Host kernel:** run a build carrying upstream commits `88b23a2e8286` (nested async-PF `KVM_REQ_EVENT`), `35f7ecd55ce7`, `3afb19d68cc5`, and `4eee9c389b07` (`userfaultfd` unregister VMA locking and waiter wakeups) — for example Ubuntu `7.0.0-56-generic` or later, mainline `7.4+`, or `6.12.y`/`6.18.y` from November 2026 onward.
+  From 6.15 on, every one of these but `6.12.y` can still lose a guest's PV spinlock kick when one of its pages comes in (upstream `e9cb61055fee`; board 19089): a guest with 2 or more vCPUs then soft-locks, a vCPU halted for good with interrupts off.
+  No upstream release has the fix as of 2026-12-25: carry `guest/linux/patches/0028-kvm-x86-keep-a-pv-kick-across-an-async-page-ready.patch` in the host's kernel.
 - **Guest kernel and KVM async PF:** pair that with guest kernel `6.18.65+` (carrying `81d99abe2bd8`, preventing NMI `#PF` from consuming async-PF flags) and keep KVM PV async PF enabled in guests.
   Do **not** pass `no-kvmapf`: host KVM still dispatches `async_pf_execute` kworkers via `KVM_REQ_APF_HALT`, while disabling guest PV async PF degrades 1–2 vCPU p99 interactive latency by 9–18× at 20 ms bucket-fetch latency (4–6× at 50 µs zram/cache latency) and slows 8-thread cold page-in by 12–69% across 50 µs, 1 ms, and 20 ms fault tiers on 1–4 vCPUs (20–47% at 20 ms, up to 59% at 1 ms, up to 69% at 50 µs).
 
