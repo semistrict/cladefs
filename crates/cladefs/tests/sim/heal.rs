@@ -197,11 +197,16 @@ impl ExecCtx {
     async fn verify_surviving_cell(&mut self, idx: usize) {
         let healing = madsim::time::Instant::now();
         while let Err(why) = self.settle_handing(idx).await {
-            assert!(
-                healing.elapsed() < HEALED_WITHIN,
-                "a hand-over settles not, healed ({why}): {:?}",
-                self.model.cells[idx]
-            );
+            if healing.elapsed() >= HEALED_WITHIN {
+                assert!(
+                    self.stranded(idx, &why).await,
+                    "a hand-over settles not, healed ({why}): {:?}",
+                    self.model.cells[idx]
+                );
+                self.model.cells[idx].handing_stranded();
+                self.observer().milestone("handover_stranded");
+                break;
+            }
             madsim::time::sleep(AGAIN_AFTER).await;
         }
         let cell = self.model.cells[idx].clone();
@@ -242,6 +247,21 @@ impl ExecCtx {
         self.verify_healed(idx, guest).await;
         self.sync_healed(idx).await;
         self.observer().milestone("final_cell_verified");
+    }
+
+    /// Whether the hand-over of cell `idx`, which settles not for `why` though its target was asked
+    /// again and again with nothing failing, is stranded: accepted by a target whose disk, lost
+    /// since it began, held the only copy of what it was to install. Excused while board 19887 is
+    /// open.
+    async fn stranded(&self, idx: usize, why: &str) -> bool {
+        let cell = &self.model.cells[idx];
+        let id = CellId { tenant: cell.tenant, id: cell.cell };
+        let target_lost = cell.handing.as_ref().is_some_and(|handing| handing.target_lost);
+        let head = self.head_healed(id).await;
+        let decision = head.and_then(|head| head.transfer?.decision());
+        target_lost
+            && decision == Some(bucket_cell::layout::Decision::Accept)
+            && why.contains("No such file or directory")
     }
 
     /// Holds an ephemeral cell against the model: on its host's disk alone.

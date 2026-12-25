@@ -1669,7 +1669,10 @@ impl ExecCtx {
             if let Some((extent, _)) = last {
                 c.next_seq = c.next_seq.max(extent.sequence + 1);
             }
+            // An uploaded commit, the last of a burst if any is, takes all before it to the bucket.
+            let uploaded = told.last().is_some_and(|(last, _)| *last == SimCommit::Uploaded);
             for (commit, written) in told {
+                let commit = if uploaded { SimCommit::Uploaded } else { commit };
                 for (extent, spec) in written {
                     c.write_acknowledged(extent, spec, commit);
                 }
@@ -3167,17 +3170,6 @@ impl ExecCtx {
         let head = head.map_err(|err| format!("{refused}; its head: {err}"))?;
         let target_token = handing.plan.cells[0].target_token;
         match head {
-            // Excused while board 19887 is open: accepted by a target that lost its disk before it
-            // settled the head, the cell is any host's no more.
-            Some(head)
-                if handing.target_lost
-                    && head.transfer.as_ref().and_then(|transfer| transfer.decision())
-                        == Some(bucket_cell::layout::Decision::Accept) =>
-            {
-                self.model.cells[idx].handing_stranded();
-                self.observer().milestone("handover_stranded");
-                Ok(())
-            }
             Some(head) if head.transfer.is_some() => Err(format!("{refused}; {head:?}")),
             Some(head) if head.token == target_token => {
                 // Excused while board 19633 is open: a target that lost its disk since accepts still.
