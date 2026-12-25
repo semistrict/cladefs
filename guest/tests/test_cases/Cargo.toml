@@ -23,7 +23,7 @@ name = "test_cases"
 
 [dependencies]
 macros = { path = "../macros" }
-nix = { version = "0.32.0", features = ["fs", "socket", "ioctl"] }
+nix = { version = "0.32.0", features = ["fs", "ioctl", "signal", "socket"] }
 anyhow = "1.0.105"
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }

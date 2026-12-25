@@ -20,13 +20,23 @@ mod host {
     use crate::vm::Vm;
     use crate::{ShouldRun, Test, TestSetup};
 
-    /// Whether the host's KVM lets its guests run VMs.
-    fn nested() -> bool {
-        ["kvm_amd", "kvm_intel"].iter().any(|module| {
+    /// Why the host's KVM can't have its guests run [`crate::kvm_pv_kick`]'s VM, if it can't.
+    fn cannot_nest() -> Option<&'static str> {
+        let on = |parameter: &str| {
             // Not found: the module of the other vendor's CPUs.
-            std::fs::read_to_string(format!("/sys/module/{module}/parameters/nested"))
-                .is_ok_and(|nested| ["1", "Y"].contains(&nested.trim()))
-        })
+            std::fs::read_to_string(format!("/sys/module/{parameter}"))
+                .is_ok_and(|on| ["1", "Y"].contains(&on.trim()))
+        };
+        if on("kvm_amd/parameters/nested") {
+            None
+        } else if !on("kvm_intel/parameters/nested") {
+            Some("the host's KVM has nested virtualization off")
+        } else if !on("kvm_intel/parameters/unrestricted_guest") {
+            // Nor has a guest's KVM any then.
+            Some("the host's KVM has no unrestricted guests, for real mode")
+        } else {
+            None
+        }
     }
 
     impl Test for TestNestedKvmPvKick {
@@ -38,8 +48,8 @@ mod host {
             if !cfg!(target_arch = "x86_64") {
                 return ShouldRun::No("only x86-64's KVM has async page faults and PV kicks");
             }
-            if !nested() {
-                return ShouldRun::No("the host's KVM has nested virtualization off");
+            if let Some(why) = cannot_nest() {
+                return ShouldRun::No(why);
             }
             cladefs_guest_should_run()
         }

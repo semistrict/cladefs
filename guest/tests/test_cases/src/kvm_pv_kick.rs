@@ -12,14 +12,20 @@
 //! [`probe`] has one vCPU do the three in order, so that no timing is in it: it kicks itself, has
 //! KVM complete an async page fault, and halts. The completion is the one that KVM queues when a
 //! guest turns async page faults on (`MSR_KVM_ASYNC_PF_EN`), which wakes every waiter, and goes the
-//! way of any other: KVM handles it as it enters the guest again, before the `HLT`.
+//! way of any other: KVM handles it as it enters the guest again, before the `HLT`. Whether that
+//! blocked is what KVM says of the vCPU (`KVM_GET_MP_STATE`) once a signal has ended its run.
+//!
+//! The guest runs in real mode, which an Intel CPU without unrestricted guests can't: KVM emulates
+//! it there, its hypercalls not among what it emulates.
 
-use anyhow::{Context as _, ensure};
+use anyhow::{Context as _, anyhow, ensure};
+use nix::errno::Errno;
 use nix::libc;
+use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
-use std::sync::mpsc;
+use std::os::unix::thread::JoinHandleExt as _;
 use std::time::Duration;
 
 /// What KVM does with a kick that a page-ready follows.
@@ -31,9 +37,8 @@ pub enum Kick {
     Lost,
 }
 
-/// How long an `HLT` that ends does so within, and one that hasn't by then blocks: one that ends
-/// takes microseconds.
-const BLOCKED: Duration = Duration::from_secs(3);
+/// How often the vCPU's run is interrupted, to see whether it is halted: no verdict hangs on it.
+const LOOK: Duration = Duration::from_millis(20);
 
 /// The guest's only memory, the last 64 KiB below 4 GiB: a vCPU starts 16 bytes from its end, in
 /// real mode, interrupts off, `CS` over all of it.
@@ -99,6 +104,8 @@ unsafe extern "C" {
 const KVMIO: u8 = 0xae;
 /// `KVM_EXIT_IO`.
 const EXIT_IO: u32 = 2;
+/// `KVM_MP_STATE_HALTED`: a vCPU that `HLT` blocks.
+const HALTED: u32 = 3;
 /// The local APIC's spurious-interrupt vector register, and in it, the APIC enabled.
 const APIC_SVR: usize = 0xf0;
 const APIC_ENABLED: u32 = 0x1ff;
@@ -140,11 +147,11 @@ nix::ioctl_write_int_bad!(kvm_create_vcpu, nix::request_code_none!(KVMIO, 0x41))
 nix::ioctl_write_ptr!(kvm_set_user_memory_region, KVMIO, 0x46, MemoryRegion);
 nix::ioctl_write_int_bad!(kvm_create_irqchip, nix::request_code_none!(KVMIO, 0x60));
 nix::ioctl_write_int_bad!(kvm_run, nix::request_code_none!(KVMIO, 0x80));
+nix::ioctl_read!(kvm_get_mp_state, KVMIO, 0x98, u32);
 nix::ioctl_read!(kvm_get_lapic, KVMIO, 0x8e, Lapic);
 nix::ioctl_write_ptr!(kvm_set_lapic, KVMIO, 0x8f, Lapic);
 
-/// `len` bytes of zeroed memory, or of `file`'s, shared, mapped for as long as the process lives: a
-/// vCPU that blocks for good may use it until then.
+/// `len` bytes of zeroed memory, or of `file`'s, shared, mapped for as long as the process lives.
 fn map(len: usize, file: Option<&File>) -> anyhow::Result<*mut u8> {
     let (flags, fd) = match file {
         Some(file) => (libc::MAP_SHARED, file.as_raw_fd()),
@@ -156,6 +163,11 @@ fn map(len: usize, file: Option<&File>) -> anyhow::Result<*mut u8> {
     ensure!(at != libc::MAP_FAILED, "mmap: {}", io::Error::last_os_error());
     Ok(at.cast())
 }
+
+/// The signal that ends a vCPU's run, and does nothing else.
+const INTERRUPT: Signal = Signal::SIGUSR2;
+
+extern "C" fn interrupted(_: libc::c_int) {}
 
 /// Runs the guest, which kicks itself first if `kick`: whether it got past its `HLT`.
 fn halts_through(kick: bool) -> anyhow::Result<bool> {
@@ -202,32 +214,45 @@ fn halts_through(kick: bool) -> anyhow::Result<bool> {
         (vm, vcpu, run)
     };
 
-    // On a thread of its own, left behind, with the VM, if its HLT blocks.
     let run = run as usize;
-    let (exited, exit) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _vm = vm;
-        // SAFETY: the vCPU is this thread's alone, and `run` its mapping, KVM's own until KVM_RUN
-        // is back.
-        let exit = unsafe {
-            kvm_run(vcpu.as_raw_fd(), 0).map(|_| {
-                let run = &*(run as *const Run);
-                (run.exit_reason, run.io_port)
-            })
-        };
-        // The receiver is gone if the HLT was taken to block, and this comes too late to matter.
-        let _ = exited.send(exit);
-    });
-    let through = match exit.recv_timeout(BLOCKED) {
-        Ok(exit) => {
-            let exit = exit.context("KVM_RUN")?;
-            ensure!(exit == (EXIT_IO, PAST_HLT), "the vCPU left the guest for {exit:?}");
-            true
+    let vcpu = std::thread::spawn(move || {
+        loop {
+            // SAFETY: the vCPU is this thread's alone, and `run` its mapping, KVM's own until
+            // KVM_RUN is back.
+            let exit = unsafe {
+                kvm_run(vcpu.as_raw_fd(), 0).map(|_| {
+                    let run = &*(run as *const Run);
+                    (run.exit_reason, run.io_port)
+                })
+            };
+            match exit {
+                Ok(exit) => {
+                    ensure!(exit == (EXIT_IO, PAST_HLT), "the vCPU left the guest for {exit:?}");
+                    return Ok(true);
+                }
+                // Interrupted: at its HLT for good, or not there yet, and it goes on.
+                Err(Errno::EINTR) => {
+                    let mut state = 0;
+                    // SAFETY: KVM writes the state, a u32, to `state`.
+                    unsafe { kvm_get_mp_state(vcpu.as_raw_fd(), &mut state) }
+                        .context("KVM_GET_MP_STATE")?;
+                    if state == HALTED {
+                        return Ok(false);
+                    }
+                }
+                Err(err) => return Err(err).context("KVM_RUN"),
+            }
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => false,
-        Err(err) => return Err(err).context("the vCPU's thread"),
-    };
-    // SAFETY: within `memory`, aligned; KVM wrote it before the guest's HLT.
+    });
+    while !vcpu.is_finished() {
+        std::thread::sleep(LOOK);
+        // SAFETY: the thread isn't joined yet, so that its ID is good even if it has just ended.
+        let err = unsafe { libc::pthread_kill(vcpu.as_pthread_t() as _, INTERRUPT as libc::c_int) };
+        ensure!([0, libc::ESRCH].contains(&err), "interrupting the vCPU: {}", Errno::from_raw(err));
+    }
+    let through = vcpu.join().map_err(|_| anyhow!("the vCPU's thread panicked"))??;
+    drop(vm);
+    // SAFETY: within `memory`, aligned; KVM wrote it on the vCPU's thread, which has ended.
     let token = unsafe { memory.add(APF_DATA + 4).cast::<u32>().read_volatile() };
     ensure!(token == !0, "KVM completed no async page fault: token {token:#x}");
     Ok(through)
@@ -235,6 +260,10 @@ fn halts_through(kick: bool) -> anyhow::Result<bool> {
 
 /// What this kernel's KVM does with a kick that a page-ready follows.
 pub fn probe() -> anyhow::Result<Kick> {
+    let nothing =
+        SigAction::new(SigHandler::Handler(interrupted), SaFlags::empty(), SigSet::empty());
+    // SAFETY: the handler does nothing.
+    unsafe { sigaction(INTERRUPT, &nothing) }.context("sigaction")?;
     // Without a kick, the HLT blocks: neither the page-ready nor its interrupt ends it, so that
     // only the kick can below.
     ensure!(!halts_through(false)?, "an HLT with interrupts off and no kick doesn't block");
