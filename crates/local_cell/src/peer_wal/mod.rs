@@ -484,6 +484,11 @@ pub struct ReplicaSession {
 }
 
 impl ReplicaSession {
+    /// The cell, and its writer's epoch.
+    pub fn writer(&self) -> (CellId, u64) {
+        (self.cell, self.writer_epoch)
+    }
+
     /// Signalled once the peer drains ([`PeerWalStore::start_drain`]).
     pub fn drain(&self) -> &DrainReceiver {
         &self.drain
@@ -508,6 +513,14 @@ struct ActiveReplica {
     disconnected_at: Option<Instant>,
     /// Notifies the active writer stream when this backup enters controlled `SIGTERM` drain.
     drain_tx: DrainSender,
+}
+
+impl ActiveReplica {
+    /// The session it is of, `cell`'s.
+    fn session_of(&self, cell: CellId) -> ReplicaSession {
+        let (writer_epoch, id) = (self.writer_epoch, self.session);
+        ReplicaSession { cell, writer_epoch, id, drain: self.drain_tx.subscribe() }
+    }
 }
 
 struct CellBackup {
@@ -640,8 +653,9 @@ impl PeerWalStore {
         let io_lock = Arc::clone(&self.lock_cells().entry(cell).or_default().io_lock);
         let _io_guard = io_lock.lock().await;
 
-        // Check epoch / promise rules before touching disk.
-        let session = {
+        // Check epoch / promise rules before touching disk. `io_lock` keeps what they find so.
+        let id = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
+        {
             let mut cells = self.lock_cells();
             if self.is_draining() {
                 return Err(PeerWalError::Draining);
@@ -653,7 +667,6 @@ impl PeerWalStore {
                     promised_epoch: entry.promised_epoch,
                 });
             }
-            let id = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(active) = &mut entry.active {
                 if active.writer_epoch != writer_epoch {
                     return Err(PeerWalError::EpochConflict {
@@ -665,36 +678,35 @@ impl PeerWalStore {
                 active.reopened = true;
                 active.stream_connected = true;
                 active.disconnected_at = None;
-                let drain = active.drain_tx.subscribe();
-                return Ok(ReplicaSession { cell, writer_epoch, id, drain });
+                return Ok(active.session_of(cell));
             }
-            entry.promised_epoch = entry.promised_epoch.max(writer_epoch);
-            let (drain_tx, drain) = drain_channel();
-            entry.active = Some(ActiveReplica {
-                writer_epoch,
-                session: id,
-                reopened: false,
-                end_commit: base_commit,
-                disk_idx,
-                dir: dir.clone(),
-                segments: BTreeMap::new(),
-                bytes_charged: 0,
-                stream_connected: true,
-                disconnected_at: None,
-                drain_tx,
-            });
-            ReplicaSession { cell, writer_epoch, id, drain }
-        };
-
-        if let Err(err) = host_fs::aio::create_dir_all(&dir).await {
-            let mut cells = self.lock_cells();
-            if let Some(entry) = cells.get_mut(&cell) {
-                entry.active = None;
-            }
-            self.notify_if_empty(&cells);
-            return Err(PeerWalError::Io(format!("creating {}: {err}", dir.display())));
         }
-        Ok(session)
+        host_fs::aio::create_dir_all(&dir)
+            .await
+            .map_err(|err| PeerWalError::Io(format!("creating {}: {err}", dir.display())))?;
+
+        // Only now, with nothing left to wait for: an opening given up on before leaves no replica
+        // that has no stream, which no drain would end.
+        let mut cells = self.lock_cells();
+        if self.is_draining() {
+            return Err(PeerWalError::Draining);
+        }
+        let entry = cells.entry(cell).or_default();
+        entry.promised_epoch = entry.promised_epoch.max(writer_epoch);
+        let active = entry.active.insert(ActiveReplica {
+            writer_epoch,
+            session: id,
+            reopened: false,
+            end_commit: base_commit,
+            disk_idx,
+            dir,
+            segments: BTreeMap::new(),
+            bytes_charged: 0,
+            stream_connected: true,
+            disconnected_at: None,
+            drain_tx: drain_channel().0,
+        });
+        Ok(active.session_of(cell))
     }
 
     fn lock_cells(&self) -> std::sync::MutexGuard<'_, BTreeMap<CellId, CellBackup>> {
@@ -1027,10 +1039,10 @@ impl PeerWalStore {
         })
     }
 
-    /// Returns `(cell, writer_epoch)` pairs whose writer stream disconnected at least `min_age`
-    /// ago without dropping the replica and without being fenced by a replacement writer
-    /// (candidates for orphan self-drain; review #1550 #6508).
-    pub fn orphaned_since(&self, min_age: Duration) -> Vec<(CellId, u64)> {
+    /// Returns the sessions whose writer stream disconnected at least `min_age` ago without
+    /// dropping the replica and without being fenced by a replacement writer (candidates for
+    /// orphan self-drain; review #1550 #6508). A writer back since has another session.
+    pub fn orphaned_since(&self, min_age: Duration) -> Vec<ReplicaSession> {
         let now = Instant::now();
         let cells = self.lock_cells();
         let mut out = Vec::new();
@@ -1042,7 +1054,7 @@ impl PeerWalStore {
                     .disconnected_at
                     .is_some_and(|at| now.saturating_duration_since(at) >= min_age)
             {
-                out.push((cell, active.writer_epoch));
+                out.push(active.session_of(cell));
             }
         }
         out
@@ -1455,7 +1467,8 @@ mod tests {
             store.mark_stream_disconnected(&session);
 
             assert!(store.is_disconnected(cell, 1));
-            assert_eq!(store.orphaned_since(Duration::ZERO), vec![(cell, 1)]);
+            let orphans = store.orphaned_since(Duration::ZERO);
+            assert_eq!(orphans.iter().map(ReplicaSession::writer).collect::<Vec<_>>(), [(cell, 1)]);
 
             // Once a replacement writer fences at epoch 2, the orphan drainer must skip this
             // replica so it never fences the recovering taker (review #1550 #6508).
@@ -1472,7 +1485,8 @@ mod tests {
     async fn an_earlier_stream_has_no_say_in_what_a_later_one_holds() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
-        let host_disk = HostDisk::of(&root).unwrap();
+        let path = root.clone();
+        let host_disk = host_fs::blocking_async(move || HostDisk::of(&path)).await.unwrap();
         let disks = vec![PeerWalDisk { root, host_disk }];
         let store = PeerWalStore::open(disks, MAX_RECOVERY_BYTES).await.unwrap();
         let inc = store.incarnation();
@@ -1480,6 +1494,9 @@ mod tests {
             let cell = CellId { tenant: 4, id: u64::from(dropped) };
             let earlier = store.open_replica(cell, 1, 0).await.unwrap();
             store.append(&earlier, &sample_record(1, 0)).await.unwrap();
+            store.mark_stream_disconnected(&earlier);
+            let orphans = store.orphaned_since(Duration::ZERO);
+            let orphan = orphans.iter().find(|orphan| orphan.writer() == (cell, 1)).unwrap();
             if dropped {
                 store.drop_replica(cell, inc, 1).await.unwrap();
             }
@@ -1489,11 +1506,33 @@ mod tests {
             store.trim(&earlier, 1).await;
             store.mark_stream_disconnected(&earlier);
             store.drop_session(&earlier).await;
+            store.drop_session(orphan).await;
             let appended = store.append(&earlier, &sample_record(3, 1)).await;
             assert_eq!(appended, Err(PeerWalError::NotOpen { cell, writer_epoch: 1 }));
             assert!(!store.is_disconnected(cell, 1), "a live writer is taken for lost");
             let held = store.fence_and_read(cell, 2, inc).await.unwrap();
-            assert_eq!(held.last(), Some(&sample_record(2, 1)), "dropped: {dropped}");
+            let kept = if dropped { None } else { Some(sample_record(1, 0)) };
+            let expected: Vec<_> = kept.into_iter().chain([sample_record(2, 1)]).collect();
+            assert_eq!(held, expected, "dropped: {dropped}");
         }
+    }
+
+    /// A writer that gives up on a peer slow to open leaves nothing there: a replica no stream
+    /// ends would keep the peer from draining, and refuse the cell's next writer.
+    #[tokio::test]
+    async fn an_opening_given_up_on_leaves_no_replica() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let path = root.clone();
+        let host_disk = host_fs::blocking_async(move || HostDisk::of(&path)).await.unwrap();
+        let disks = vec![PeerWalDisk { root, host_disk }];
+        let store = PeerWalStore::open(disks, MAX_RECOVERY_BYTES).await.unwrap();
+        let cell = CellId { tenant: 5, id: 1 };
+        {
+            let mut opening = Box::pin(store.open_replica(cell, 1, 0));
+            assert!(futures::poll!(&mut opening).is_pending(), "it waits for its directory");
+        }
+        assert_eq!(store.active_count(), 0);
+        store.open_replica(cell, 2, 0).await.unwrap();
     }
 }

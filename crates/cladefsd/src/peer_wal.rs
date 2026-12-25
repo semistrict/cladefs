@@ -18,7 +18,7 @@ use cladefs_core::bucket::peers::{Region, admits_site};
 use futures::future::BoxFuture;
 use local_cell::peer_wal::{
     DrainReceiver, MAX_RECOVERY_RECORDS, PeerWalClient, PeerWalError, PeerWalStore, PeerWalStream,
-    ReplicaRecord, drain_channel,
+    ReplicaRecord, ReplicaSession, drain_channel,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
@@ -225,7 +225,8 @@ pub(crate) async fn serve_stream(
             site: own_site,
         })),
     };
-    if tx.send(Ok(opened)).await.is_err() {
+    // Without waiting, as a call given up on here would leave the session with no stream.
+    if tx.try_send(Ok(opened)).is_err() {
         store.mark_stream_disconnected(&session);
         return Ok(Response::new(ReceiverStream::new(rx)));
     }
@@ -870,8 +871,8 @@ pub(crate) fn spawn_orphan_drainer(daemon: Arc<Daemon>, store: Arc<PeerWalStore>
             // `start_cell_handover`) or reopening across `ZOMBIE_HOLD` delays.
             let grace = if store.is_draining() { DRAIN_ORPHAN_GRACE } else { ORPHAN_GRACE };
             let orphans = store.orphaned_since(grace);
-            for (cell, writer_epoch) in orphans {
-                drain_one_orphan(&daemon_bg, &store, cell, writer_epoch).await;
+            for orphan in orphans {
+                drain_one_orphan(&daemon_bg, &store, &orphan).await;
             }
             if crate::drain::draining(&daemon_bg) && store.active_count() == 0 {
                 return;
@@ -894,9 +895,9 @@ pub(crate) fn spawn_orphan_drainer(daemon: Arc<Daemon>, store: Arc<PeerWalStore>
 async fn drain_one_orphan(
     daemon: &Arc<Daemon>,
     store: &Arc<PeerWalStore>,
-    cell: CellId,
-    writer_epoch: u64,
+    orphan: &ReplicaSession,
 ) {
+    let (cell, writer_epoch) = orphan.writer();
     let Some(self_addr) = peers::address_on(daemon).map(str::to_owned) else {
         return;
     };
@@ -919,8 +920,8 @@ async fn drain_one_orphan(
     let head = match read.head() {
         Ok(Some(head)) if !head.deleted() => head,
         Ok(_) => {
-            // Cell deleted or absent: best-effort drop of orphaned local replica.
-            let _ = store.drop_replica(cell, store.incarnation(), writer_epoch).await;
+            // Cell deleted or absent.
+            store.drop_session(orphan).await;
             return;
         }
         Err(err) => {
@@ -929,8 +930,9 @@ async fn drain_one_orphan(
         }
     };
     if head.wal_peer.as_ref() != Some(&self_peer) {
-        // Already superseded, detached, or replaced: safe to drop our local replica.
-        let _ = store.drop_replica(cell, store.incarnation(), writer_epoch).await;
+        // Already superseded, detached, or replaced: safe to drop our local replica, unless the
+        // writer opened another stream to it while the head was read, which names it next.
+        store.drop_session(orphan).await;
         return;
     }
     if head.epoch != self_peer.epoch || head.transfer.is_some() {

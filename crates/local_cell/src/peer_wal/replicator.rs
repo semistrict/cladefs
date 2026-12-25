@@ -1077,12 +1077,18 @@ impl PeerWalReplicator {
                 _ => None,
             }
         };
-        // Best-effort drop on `failed_peer` AFTER CAS clears it (`drop_after_cas`).
-        if let Some(stream) = old_stream {
-            stream.close(true).await;
+        // Drop on `failed_peer` AFTER CAS clears it (`drop_after_cas`): on the stream, if this
+        // writer has one, and never by its epoch, as that drop may come late, once another stream
+        // of the epoch is open and has answered commits. A peer the stream can't tell drops the
+        // replica itself, whose stream ended and which the head doesn't name.
+        match old_stream {
+            Some(stream) => stream.close(true).await,
+            None => {
+                // An earlier epoch's, which no stream opens again. Best-effort: the peer may be
+                // down.
+                let _ = self.client.drop_replica(self.cell, &failed_peer).await;
+            }
         }
-        // Best-effort RPC drop: peer may already be down or dropped via `old_stream.close(true)`.
-        let _ = self.client.drop_replica(self.cell, &failed_peer).await;
         // When recovering a predecessor's peer on open (`!reattach`), stay `Detached` until the
         // next commit instead of eagerly bumping `<C>head` on an idle or drain-only open; after
         // a live backup crash/handoff failure (`reattach`), eagerly attach a healthy replacement
@@ -1209,6 +1215,8 @@ mod tests {
         peer: WalPeer,
         appended: Mutex<Vec<u64>>,
         dropped: AtomicBool,
+        /// By its epoch, not on the stream.
+        dropped_by_epoch: AtomicBool,
         fail_next: AtomicBool,
         /// What is appended is never answered.
         hangs: AtomicBool,
@@ -1300,6 +1308,7 @@ mod tests {
                 },
                 appended: Mutex::new(Vec::new()),
                 dropped: AtomicBool::new(false),
+                dropped_by_epoch: AtomicBool::new(false),
                 fail_next: AtomicBool::new(false),
                 hangs: AtomicBool::new(false),
                 trims: Mutex::new(Vec::new()),
@@ -1317,6 +1326,7 @@ mod tests {
         ) -> BoxFuture<'static, Result<(), PeerWalError>> {
             if let Some(s) = self.streams.lock().unwrap().get(&peer.addr) {
                 s.dropped.store(true, Ordering::Release);
+                s.dropped_by_epoch.store(true, Ordering::Release);
             }
             Box::pin(async { Ok(()) })
         }
@@ -1898,5 +1908,7 @@ mod tests {
         settle().await;
         assert_eq!(named().as_deref(), Some("peer2:9100"));
         assert!(stream.dropped.load(Ordering::Acquire));
+        let late = stream.dropped_by_epoch.load(Ordering::Acquire);
+        assert!(!late, "a drop that may reach a later stream's replica");
     }
 }
