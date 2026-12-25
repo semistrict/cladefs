@@ -211,22 +211,24 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
             // its cell, so that keeping the directory for a later try would keep it for good
             // (board 19787). A fork's head is published before its directory is made, or, its
             // durability deferred, before that is durable: at its cell's own path, the path names
-            // it, of whichever kind.
+            // it, of whichever kind. A marker of no bytes is an attach's, or a making's whose crash
+            // kept its name alone: only an ephemeral head says itself that it is this host's, and
+            // no attach is to one, so that kind alone is ended (board 19828).
             unnamed => {
                 log::warn!(
                     "cladefsd: removing {shown}, whose making a crash cut short: marked \
                      {ownership:?}, described {unnamed:?}, its path naming {named:?}"
                 );
-                return Ok(match (named, expected) {
-                    (Some(cell), Some(expected)) => UnmadeBucket::Retire {
+                return Ok(match named {
+                    Some(cell) => UnmadeBucket::Retire {
                         cell,
                         described: false,
                         bucket_url: None,
-                        persistent: Some((None, expected)),
+                        persistent: expected.map(|expected| (None, expected)),
                         ephemeral: true,
                         dir_inode,
                     },
-                    _ => UnmadeBucket::LocalOnly { dir_inode },
+                    None => UnmadeBucket::LocalOnly { dir_inode },
                 });
             }
         };
@@ -507,7 +509,7 @@ pub(super) async fn delete_alone(
     // `target::give_up`, and `target::reap_idle`) so ephemeral deletion and retirement are
     // serialized by child ID against `target::prepare` without lock-order inversion (review 331
     // #1953/#1957).
-    let (taking, held) = loop {
+    let (child, taking, held) = loop {
         let child = match peek_ephemeral_child(&path).await {
             Ok(child) => child,
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
@@ -532,7 +534,7 @@ pub(super) async fn delete_alone(
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         };
         match peek_ephemeral_child(&path).await {
-            Ok(now) if now == child => break (taking, held),
+            Ok(now) if now == child => break (child, taking, held),
             Ok(_) => {}
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         }
@@ -548,63 +550,45 @@ pub(super) async fn delete_alone(
         Ok(guard) => guard,
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
-    // Refuse deleting a cell given up to a live migration, an unaccepted incoming migration
-    // (`Migrating::Receiving`), or a cell that already flipped to bucket-backed while
-    // `PROMOTING_MARKER` is still on disk (board 11530, board 14975, board 15089, review 323
-    // #1893). An ephemeral cell still carrying `PROMOTING_MARKER` after a failed promotion proceeds
-    // into `OpenCell::delete_on`, which ends any unpromoted `Head` (`end == 0`) or refuses with
-    // `EBUSY` if the bucket `Head` was already promoted (`end > 0`) (board 15065).
+    // Refused: a cell given up to a live migration, or an unaccepted incoming one
+    // (`Migrating::Receiving`; board 11530, board 15089, review 323 #1893). One whose promotion was
+    // cut short is not, whatever its marker says (board 19835): before its head is swapped,
+    // `OpenCell::delete_on` ends the head; from then on the bucket holds every commit of the cell,
+    // and a drop removes the copy alone ([`promoted_beside`]); once `store` says so too, it is any
+    // persistent cell's. But a deletion between the two is, until its promotion is asked for again.
     let ephemeral_on_disk = match is_ephemeral_dir(&path).await {
         Ok(ephemeral) => ephemeral,
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
     let is_ephemeral = ephemeral_on_disk || taking.is_some();
-    let promoting_blocks = match async {
-        if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
-            if exists(&path.join(local_cell::DESCRIPTION)).await? {
-                let check = path.clone();
-                blocking(move || match local_cell::host_ephemeral(&check) {
-                    Ok(ephemeral) => Ok(!ephemeral),
-                    Err(err) => {
-                        log::warn!("cladefsd: reading {} description: {err:#}", check.display());
-                        Err(Errno::EIO)
-                    }
-                })
-                .await
-            } else {
-                // Once `delete_on` has passed `delete_unpromoted` and renamed `store` to
-                // `store.deleted`, a leftover `PROMOTING_MARKER` must not block retries from
-                // finishing removal (review 337 #2009).
-                let check = path.clone();
-                blocking(move || {
-                    Ok(!local_cell::deleting_host(&check)
-                        .map_err(|err| stat_failed(&check, err))?)
-                })
-                .await
-            }
-        } else {
-            Ok(false)
+    match promoting_undescribed(&path).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false };
         }
-    }
-    .await
-    {
-        Ok(blocked) => blocked,
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
-    };
-    if promoting_blocks {
-        return DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false };
     }
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
     let _guards = (taking, held, deleting, deleting_promote);
     // Ephemeral cells have no durable copy outside this host, so `DropCell` destroys them and must
     // end `<child>head` in the bucket just like `DeleteCell` (storage v11).
-    let bucket = if delete_bucket || is_ephemeral {
-        match bucket_of(daemon, &path).await {
-            Ok(bucket) => Some(bucket),
-            Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
+    let ending = async {
+        if !delete_bucket && !is_ephemeral {
+            return Ok(None);
         }
-    } else {
-        None
+        let bucket = bucket_of(daemon, &path).await?;
+        let left = match child {
+            Some(cell) if !delete_bucket => promoted_beside(&path, &bucket, cell).await?,
+            _ => false,
+        };
+        Ok((!left).then_some(bucket))
+    };
+    let bucket = match ending.await {
+        Ok(bucket) => bucket,
+        Err(errno) => {
+            let errno: Errno = errno;
+            return DeleteResult { outcome: Err(errno.into()), local_removed: false };
+        }
     };
     let deleted = OpenCell::delete_on_outcome(&daemon.host, &path, bucket.as_deref()).await;
     // Clear path-local upload interval ONLY when local directory removal succeeded (including
@@ -622,6 +606,47 @@ pub(super) async fn delete_alone(
     }
     let outcome = deleted.map_err(|err| error_of(format_args!("deleting {}", path.display()), err));
     DeleteResult { outcome, local_removed }
+}
+
+/// Whether the cell directory at `path` is marked as one being promoted and holds no description,
+/// with no deletion of it under way (review 337 #2009): what it is can't be told.
+async fn promoting_undescribed(path: &Path) -> Result<bool, Errno> {
+    if !exists(&path.join(local_cell::PROMOTING_MARKER)).await?
+        || exists(&path.join(local_cell::DESCRIPTION)).await?
+    {
+        return Ok(false);
+    }
+    let path = path.to_owned();
+    blocking(move || Ok(!local_cell::deleting_host(&path).map_err(|err| stat_failed(&path, err))?))
+        .await
+}
+
+/// Whether the ephemeral cell `cell`, whose directory at `path` still says it is ephemeral, was
+/// promoted: a promotion, which marks the directory once all of it is uploaded and nothing may
+/// commit to it any more, was cut short after it swapped the cell's head in `bucket`. The directory
+/// is a left copy then, wherever the cell went on to; as is one whose drop, having found that, was
+/// itself cut short.
+async fn promoted_beside(
+    path: &Path,
+    bucket: &bucket_cell::object_bucket::ObjectBucket,
+    cell: CellId,
+) -> Result<bool, Errno> {
+    let deleting = path.to_owned();
+    if !exists(&path.join(local_cell::PROMOTING_MARKER)).await?
+        && !blocking(move || {
+            local_cell::deleting_host(&deleting).map_err(|err| stat_failed(&deleting, err))
+        })
+        .await?
+    {
+        return Ok(false);
+    }
+    let head = bucket_cell::head::get(bucket, cell).await.map_err(|err| {
+        log::warn!("cladefsd: the head of {cell}, whose copy is dropped: {err:#}");
+        cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
+    })?;
+    Ok(head.is_some_and(|head| {
+        !head.deleted() && head.ephemeral_owner.is_none() && head.promoting.is_none()
+    }))
 }
 
 /// Removes the cell directory at `path` if a crash cut its making short with its description torn,

@@ -10,6 +10,7 @@
 
 use super::config::{BucketFaultLevel, ClusterConfig};
 use super::coverage_guards::BucketBackend;
+use bucket_cell::layout::CellId;
 use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket};
 use cladefs::cladefsd::Daemon;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
@@ -208,6 +209,7 @@ pub struct ClusterState {
     daemons: Mutex<HashMap<u8, Arc<Daemon>>>,
     fenced: Mutex<BTreeSet<madsim::task::NodeId>>,
     boots: Mutex<Boots>,
+    cut_short: Mutex<BTreeSet<(u8, CellId)>>,
 }
 
 /// Which hosts' next boot the harness asked for, and which booted unasked: a host whose process
@@ -259,6 +261,30 @@ impl ClusterState {
     pub fn unfence(&self, node: madsim::task::NodeId) {
         self.fenced.lock().unwrap().remove(&node);
     }
+
+    /// The cells whose making a crash of their host cut short, as each boot found their directories
+    /// ([`unmade_cells`]), but for those of a disk lost since.
+    pub fn cut_short(&self) -> BTreeSet<(u8, CellId)> {
+        self.cut_short.lock().unwrap().clone()
+    }
+}
+
+/// The cells `node`'s disk has an unmade directory of at its own path, as that names them.
+pub fn unmade_cells(node: madsim::task::NodeId) -> BTreeSet<CellId> {
+    cells_marked(node, "unmade")
+}
+
+/// The cells whose directory on `node`'s disk, at its own path, which names them, has the file
+/// `marker`.
+pub fn cells_marked(node: madsim::task::NodeId, marker: &str) -> BTreeSet<CellId> {
+    let named = |marker: PathBuf| {
+        let cell = marker.parent()?;
+        let id = base32_id::parse_padded(cell.file_name()?.to_str()?)?;
+        let tenant = base32_id::parse_padded(cell.parent()?.file_name()?.to_str()?)?;
+        Some(CellId { tenant, id })
+    };
+    let files = host_fs::walk_disk(node).into_keys();
+    files.filter(|path| path.ends_with(marker)).filter_map(named).collect()
 }
 
 /// One self-contained simulated cluster of 2..=4 hosts, a manager node, optional GCS & collector
@@ -543,6 +569,7 @@ impl Cluster {
         self.state.forget(host);
         if lose_disk {
             host_fs::lose(node);
+            self.state.cut_short.lock().unwrap().retain(|&(of, _)| of != host);
         }
         if restart_now {
             self.state.unfence(node);
@@ -702,6 +729,9 @@ pub async fn boot_cluster_host(
         std::future::pending::<()>().await;
     }
     host_fs::may_block(|| while host_fs::create_dir_all_durably(root).is_err() {});
+    // Past its disk's first call, which finds it as the crash left it.
+    let unmade = unmade_cells(madsim::plugin::node()).into_iter().map(|cell| (host, cell));
+    state.cut_short.lock().unwrap().extend(unmade);
 
     let mut cfg = Config::default();
     cfg.daemon.vm_socket = Some(root.join("vms.sock"));
