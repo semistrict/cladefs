@@ -268,7 +268,7 @@ pub(crate) fn pid_cgroup_pressured(pid: libc::pid_t) -> bool {
     let Ok(cgroups) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
         return false;
     };
-    let Some(mut dir) = cgroup::dir_of(&cgroups) else {
+    let Some(mut dir) = cgroup::path_of(&cgroups).map(cgroup::dir) else {
         return false;
     };
     loop {
@@ -428,14 +428,17 @@ pub fn memory_sample() -> std::io::Result<MemorySample> {
             "/proc/meminfo: no MemTotal, MemAvailable",
         )
     })?;
-    let swap = HostSwap { free: swap_free_of(&meminfo), total: swap_total_of(&meminfo) };
+    let swap = HostSwap::of(&meminfo);
     // Reading Linux /proc/self/cgroup runs outside the simulation.
     let cgroups = std::fs::read_to_string("/proc/self/cgroup")?;
     let mut cgroup_available: Option<u64> = None;
     let mut cgroup_psi: Option<MemoryPressure> = None;
     if let Some(path) = cgroup::path_of(&cgroups) {
         let mut dir = cgroup::dir(path);
-        cgroup_psi = read_psi(&dir.join("memory.pressure"));
+        // The root's is the whole host's.
+        if !path.is_empty() {
+            cgroup_psi = read_psi(&dir.join("memory.pressure"));
+        }
         loop {
             if let Some(room) = cgroup::room(&dir)? {
                 cgroup_available = Some(cgroup_available.map_or(room, |best| best.min(room)));
@@ -1352,7 +1355,7 @@ impl GovernorLoop {
                 let watermark = reclaim::watermark(self.headroom, self.floor, held);
                 let pass_budget = reclaim::pass_budget(watermark, sample.host_available);
                 if pass_budget > 0 && sample.swap.room() > 0 {
-                    reclaim::spawn(daemon, sample.swap, pass_budget);
+                    reclaim::spawn(daemon, pass_budget);
                 }
             }
         }

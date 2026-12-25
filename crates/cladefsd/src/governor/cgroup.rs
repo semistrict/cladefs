@@ -12,28 +12,34 @@ use std::path::{Path, PathBuf};
 /// Where cgroup v2 is mounted, which governed mode requires (`super::governed_checks`).
 pub const ROOT: &str = "/sys/fs/cgroup";
 
-/// The path of the cgroup `/proc/<pid>/cgroup` names (`0::/<path>`): none for the root, and none
-/// for one outside this process's cgroup namespace (`/../..`).
+/// The path of the cgroup `/proc/<pid>/cgroup` names (`0::/<path>`), the root's for `0::/`, as in
+/// a container in a cgroup namespace of its own, limited there (review 461 #2934): none for one
+/// outside this process's cgroup namespace (`/../..`), or a malformed path.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn path_of(proc_cgroup: &str) -> Option<&str> {
-    let path = proc_cgroup.lines().find_map(|line| line.strip_prefix("0::"))?.trim();
-    let trimmed = path.trim_matches('/');
-    if trimmed.is_empty() || trimmed.split('/').any(|part| part.is_empty() || part == "..") {
-        return None;
-    }
-    Some(trimmed)
+    let named = proc_cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let path = named.trim().strip_prefix('/')?;
+    let known = path.is_empty() || !path.split('/').any(|name| name.is_empty() || name == "..");
+    known.then_some(path)
 }
 
-/// The path of process `pid`'s cgroup, this one's if none is given: `None` for the root.
+/// The path of process `pid`'s cgroup, this one's if none is given.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub(crate) fn of_process(pid: Option<libc::pid_t>) -> Result<Option<String>, String> {
+pub(crate) fn of_process(pid: Option<libc::pid_t>) -> Result<String, String> {
     let file = match pid {
         Some(pid) => format!("/proc/{pid}/cgroup"),
         None => "/proc/self/cgroup".to_owned(),
     };
     // The real kernel's procfs, outside the simulation, as the cfg above says.
     let raw = std::fs::read_to_string(&file).map_err(|err| format!("reading {file}: {err}"))?;
-    Ok(path_of(&raw).map(str::to_owned))
+    let path = path_of(&raw).ok_or_else(|| out_of_view(&file, &raw))?;
+    Ok(path.to_owned())
+}
+
+/// What to say of the `/proc/<pid>/cgroup` at `file`, `raw`, which names no cgroup under [`ROOT`].
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(crate) fn out_of_view(file: &str, raw: &str) -> String {
+    format!("{file} names no cgroup v2 in this process's cgroup namespace: {:?}", raw.trim())
 }
 
 /// The directory of the cgroup at `path`.
@@ -46,18 +52,19 @@ pub(crate) fn dir(path: &str) -> PathBuf {
     }
 }
 
-/// The directory of the cgroup `/proc/<pid>/cgroup` names, the root's for `0::/`, so that a
-/// container in a cgroup namespace of its own, limited there, is looked at (review 461 #2934):
-/// none for one outside the namespace, or a malformed path.
+/// The names of the cgroups in the one at `dir`: none if it is a leaf.
 #[cfg(all(target_os = "linux", not(madsim)))]
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub(super) fn dir_of(proc_cgroup: &str) -> Option<PathBuf> {
-    let path = proc_cgroup.lines().find_map(|line| line.strip_prefix("0::"))?.trim();
-    match path {
-        "/" => Some(PathBuf::from(ROOT)),
-        path if path.starts_with('/') => path_of(proc_cgroup).map(dir),
-        _ => None,
+pub(crate) fn children(dir: &Path) -> Result<Vec<String>, String> {
+    let said = |err: std::io::Error| format!("listing {}: {err}", dir.display());
+    let mut children = Vec::new();
+    // cgroupfs, outside the simulation, as the cfg above says.
+    for entry in std::fs::read_dir(dir).map_err(said)? {
+        let entry = entry.map_err(said)?;
+        if entry.file_type().map_err(said)?.is_dir() {
+            children.push(entry.file_name().to_string_lossy().into_owned());
+        }
     }
+    Ok(children)
 }
 
 /// Whether the cgroup at `path` is the one at `other`, or over it.
@@ -66,13 +73,15 @@ pub(crate) fn holds(path: &str, other: &str) -> bool {
     std::path::Path::new(other).starts_with(path)
 }
 
-/// The path of the lowest cgroup over the one at `own`, the root if none, and every one of
-/// `others`: whole names compared, so that `a/b` isn't over `a/bc`.
+/// The path of the lowest cgroup over the one at `own` and every one of `others`: whole names
+/// compared, so that `a/b` isn't over `a/bc`.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn common<S: AsRef<str>>(own: Option<&str>, others: &[S]) -> String {
-    let mut common: Vec<&str> = own.map_or_else(Vec::new, |own| own.split('/').collect());
+pub fn common<S: AsRef<str>>(own: &str, others: &[S]) -> String {
+    // The root's path has no name in it, where a split gives an empty one.
+    let names = |path| str::split(path, '/').filter(|name| !name.is_empty());
+    let mut common: Vec<&str> = names(own).collect();
     for other in others {
-        let shared = common.iter().zip(other.as_ref().split('/')).take_while(|(a, b)| *a == b);
+        let shared = common.iter().zip(names(other.as_ref())).take_while(|(a, b)| *a == b);
         common.truncate(shared.count());
     }
     common.join("/")
@@ -163,31 +172,51 @@ pub(crate) fn swap_room(leaf: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::common;
+    use super::{common, path_of};
 
     #[test]
     fn the_common_cgroup_is_found_by_whole_names() {
         const NONE: &[&str] = &[];
         for (own, others, over) in [
             // Production's: the daemon a service, its VMs in a tree of the VM manager's.
-            (Some("cladefs.slice/cladefsd.service"), &["vms/a", "vms/b"][..], ""),
+            ("cladefs.slice/cladefsd.service", &["vms/a", "vms/b"][..], ""),
             (
-                Some("cladefs.slice/cladefsd.service"),
+                "cladefs.slice/cladefsd.service",
                 &["cladefs.slice/vms/a", "cladefs.slice/vms/b"],
                 "cladefs.slice",
             ),
             // Names that start alike are not one.
-            (Some("a/b"), &["a/bc"], "a"),
-            (Some("ab"), &["a"], ""),
+            ("a/b", &["a/bc"], "a"),
+            ("ab", &["a"], ""),
             // One of them over the rest is it.
-            (Some("a/b"), &["a/b/c", "a/b"], "a/b"),
-            (Some("a/b/c"), &["a/b"], "a/b"),
-            // The daemon in the root, or alone.
-            (None, &["vms/a"], ""),
-            (None, NONE, ""),
-            (Some("a/b"), NONE, "a/b"),
+            ("a/b", &["a/b/c", "a/b"], "a/b"),
+            ("a/b/c", &["a/b"], "a/b"),
+            // A VM in the root, or the daemon there, or alone.
+            ("a/b", &["a/c", ""], ""),
+            ("", &["vms/a"], ""),
+            ("", NONE, ""),
+            ("a/b", NONE, "a/b"),
         ] {
             assert_eq!(common(own, others), over, "{own:?} and {others:?}");
+        }
+    }
+
+    /// The root is a cgroup, one out of view is not: taken for none, a VM in the root would be
+    /// left out of what [`common`] is over.
+    #[test]
+    fn the_root_is_told_from_a_cgroup_out_of_view() {
+        for (proc_cgroup, path) in [
+            ("0::/\n", Some("")),
+            ("0::/vms/a\n", Some("vms/a")),
+            ("1:cpu:/x\n0::/vms/a\n", Some("vms/a")),
+            ("0::/../vms/a\n", None),
+            ("0::/..\n", None),
+            ("0::vms\n", None),
+            ("0::/a//b\n", None),
+            ("1:memory:/x\n", None),
+            ("", None),
+        ] {
+            assert_eq!(path_of(proc_cgroup), path, "{proc_cgroup:?}");
         }
     }
 }

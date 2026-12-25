@@ -18,7 +18,7 @@
      /// anew.
      Failed(Errno),
 @@ -2072,16 +2072,17 @@
-                 if !matches!(slot, PartSlot::Present(_)) {
+                 if !matches!(slot, PartSlot::Present(slab) if goes(slab)) {
                      continue;
                  }
 -                let token = EvictionToken::new();

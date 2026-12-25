@@ -326,7 +326,6 @@ mod guest {
     use std::ffi::CString;
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::os::fd::AsRawFd as _;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     const DEVICE: &str = "/dev/vext0";
@@ -345,9 +344,6 @@ mod guest {
         base: *const u8,
         salt: u64,
     }
-
-    // SAFETY: a mapping that is only read, and never unmapped.
-    unsafe impl Sync for Region {}
 
     impl Region {
         fn map(flags: libc::c_int, prot: libc::c_int, fd: libc::c_int, salt: u64) -> Self {
@@ -429,48 +425,44 @@ mod guest {
         assert_eq!(ret, 0, "umount: {}", std::io::Error::last_os_error());
     }
 
+    /// Whether the host says something, or hung up, within `wait`.
+    fn host_speaks(host: &std::fs::File, wait: Duration) -> bool {
+        let mut polled = libc::pollfd { fd: host.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one pollfd, alive for the call.
+        let ready = unsafe { libc::poll(&mut polled, 1, wait.as_millis() as libc::c_int) };
+        assert!(ready >= 0, "poll: {}", std::io::Error::last_os_error());
+        ready > 0
+    }
+
+    /// Uses one of the two over and over, the one the host said last. One thread does both, so that
+    /// a page found wrong, or the host gone, ends the guest, and the host's wait for it.
     fn use_as_told() {
         mount();
-        let regions = [Region::file(), Region::ram()];
-        for region in &regions {
-            region.sweep();
-        }
+        let (file, ram) = (Region::file(), Region::ram());
+        file.sweep();
+        ram.sweep();
         let mut host = crate::guest_dax::try_vsock_connect(PORT).expect("the host's listener");
-        let told = BufReader::new(host.try_clone().unwrap()).lines();
+        let mut told = BufReader::new(host.try_clone().unwrap());
         writeln!(host, "ready").unwrap();
 
-        const NONE: usize = usize::MAX;
-        let (using, sweeps) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while let Some(region) = regions.get(using.load(Ordering::SeqCst)) {
-                    region.sweep();
-                    sweeps.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            });
-            for line in told {
-                let line = line.unwrap();
-                using.store(
-                    match line.as_str() {
-                        "file" => 0,
-                        "ram" => 1,
-                        "done" => NONE,
-                        other => panic!("the host said {other:?}"),
-                    },
-                    Ordering::SeqCst,
-                );
-                if line == "done" {
-                    break;
-                }
-                // The sweep under way may be the other's: the one after it isn't.
-                let before = sweeps.load(Ordering::SeqCst);
-                while sweeps.load(Ordering::SeqCst) < before + 2 {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                writeln!(host, "{line}").unwrap();
+        let mut using = &file;
+        loop {
+            using.sweep();
+            // The host waits for each answer before it says more, so that none of it is in `told`.
+            if !host_speaks(&host, Duration::from_millis(50)) {
+                continue;
             }
-        });
+            let mut line = String::new();
+            told.read_line(&mut line).unwrap();
+            using = match line.trim_end() {
+                "file" => &file,
+                "ram" => &ram,
+                "done" => return,
+                other => panic!("the host said {other:?}"),
+            };
+            using.sweep();
+            host.write_all(line.as_bytes()).unwrap();
+        }
     }
 
     impl Test for TestSharedReclaim {

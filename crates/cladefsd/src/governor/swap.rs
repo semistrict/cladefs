@@ -34,14 +34,22 @@ pub(super) fn on_zram_alone() -> Result<String, String> {
             refused.push(format!("{device} is no zram"));
             continue;
         };
-        let backing = format!("/sys/block/zram{number}/backing_dev");
+        let block = format!("/sys/block/zram{number}");
+        let backing = format!("{block}/backing_dev");
         // The real kernel's sysfs, outside the simulation, as the cfg above says.
         match std::fs::read_to_string(&backing) {
             Ok(disk) if disk.trim() == "none" => {}
             Ok(disk) => refused.push(format!("{device} writes back to {}", disk.trim())),
-            // A kernel whose zram can't write back (no CONFIG_ZRAM_WRITEBACK).
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("reading {backing}: {err}")),
+            // A kernel whose zram can't write back (no CONFIG_ZRAM_WRITEBACK): the device is there
+            // without that file. Without the device either, nothing says what is swapped to.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && std::path::Path::new(&block).is_dir() => {}
+            Err(err) => {
+                return Err(format!(
+                    "can't tell what {device} writes to: reading {backing}: {err}"
+                ));
+            }
         }
     }
     if !refused.is_empty() {

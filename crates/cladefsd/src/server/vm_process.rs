@@ -712,8 +712,11 @@ impl VmProcess {
 /// Live unified cgroup v2 relative paths of external VM processes currently connected to `daemon`,
 /// resolved race-free by holding each peer's `SO_PEERPIDFD` open across `/proc/<pid>/cgroup` and
 /// re-checking `fdinfo` `Pid:` afterwards so a recycled PID can never target an unrelated cgroup.
+/// An error if one is in a cgroup this process can't name: the lowest cgroup over them all is then
+/// unknown.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub(crate) fn connected_vm_cgroups(daemon: &Daemon) -> Vec<String> {
+pub(crate) fn connected_vm_cgroups(daemon: &Daemon) -> Result<Vec<String>, String> {
+    use crate::governor::cgroup;
     let peers: Vec<Arc<Peer>> = daemon.vm_peers.lock().unwrap().clone();
     let mut paths = Vec::new();
     for peer in peers {
@@ -721,20 +724,20 @@ pub(crate) fn connected_vm_cgroups(daemon: &Daemon) -> Vec<String> {
         let Some(pid_before) = process.pid() else { continue };
         // Real Linux procfs cgroup lookup for a connected VM process, outside the simulation;
         // unreadable if the process exited concurrently, so skip it.
-        let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid_before}/cgroup")) else {
+        let file = format!("/proc/{pid_before}/cgroup");
+        let Ok(raw) = std::fs::read_to_string(&file) else {
             continue;
         };
         // Re-verify the pidfd still points to the same live PID after reading `/proc/<pid>/cgroup`.
         if process.pid() != Some(pid_before) {
             continue;
         }
-        if let Some(rel) = crate::governor::cgroup::path_of(&raw) {
-            paths.push(rel.to_owned());
-        }
+        let path = cgroup::path_of(&raw).ok_or_else(|| cgroup::out_of_view(&file, &raw))?;
+        paths.push(path.to_owned());
     }
     paths.sort();
     paths.dedup();
-    paths
+    Ok(paths)
 }
 
 /// cladefs: the process at the other end of `stream`, as a pidfd, unless it is this one: the

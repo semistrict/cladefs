@@ -200,6 +200,8 @@ The [reference unit](examples/cladefsd.service) configures the following setting
 - **`OOMScoreAdjust=-900`:** instructs the kernel OOM killer to take individual VMs before the daemon.
 - **Capabilities (`CAP_CHOWN`, `CAP_FOWNER`, `CAP_KILL`, `CAP_DAC_OVERRIDE` — and no others):** `CAP_CHOWN` + `CAP_FOWNER` let `Grant` give a tenant's socket to its jails' uid/gid; `CAP_KILL` lets the daemon verify it can signal jailed VM processes (`Peer::connected`); `CAP_DAC_OVERRIDE` lets the memory governor write the `memory.reclaim` of the lowest cgroup over the daemon and its VMs, which root owns.
   To drop `CAP_DAC_OVERRIDE`, give `User=cladefsd` that one file (`chown cladefsd <cgroup>/memory.reclaim`, at each boot, before the daemon starts) and set `[memory].vm_cgroup_delegated = true`; delegating the VMs' own cgroups is not enough.
+  Which cgroup is the lowest goes by the VMs connected at the time: with the daemon in `/cladefs/daemon` and VMs in `/cladefs/vms/<vm>` it is always `/cladefs`, while with VMs in `/cladefs/vms/<vm>` and in `/other/<vm>` it is `/cladefs` or the root.
+  So have every VM's cgroup branch off from the daemon's at the same cgroup, as in the first case, or delegate each cgroup it can be.
 - **`SupplementaryGroups=kvm`, `LoadCredential`, `EnvironmentFile`:** `kvm` grants `/dev/userfaultfd`; pass the bucket KMS master key via `LoadCredential=master-key:...` + `CLADEFS_MASTER_KEY_FILE=%d/master-key`; keep cloud credentials and optional `CLADEFSD_TOKEN` in a root-owned `0600` `EnvironmentFile`.
 - **Sandboxing:** `NoNewPrivileges=yes`, `ProtectSystem=strict` (with `ReadWritePaths` covering disk roots, state, runtime, and `/sys/fs/cgroup`), `ProtectHome=yes`, `PrivateTmp=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`.
   Do **not** attach a seccomp filter or AppArmor profile: blocking an infrequent syscall kills the daemon and every VM on the host.
@@ -224,15 +226,16 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
   Only the kernel sees both used: VMs use the cache's pages directly, without the daemon.
   - **When:** the host's own `MemAvailable` is under `headroom` (plus what the daemon lacks while it holds less than 1.25 × its floor), and swap has room above its reserve (`max(SwapTotal / 8, 256 MiB)`).
   - **From where:** the lowest cgroup over the daemon and every connected VM, by its `memory.reclaim` (`swappiness=max`).
+    A VM in a cgroup the daemon can't see, as when the daemon runs in a cgroup namespace of its own, stops it for all of them, as an error.
     With the daemon in `system.slice` and the VMs elsewhere that is the root cgroup, so the cold memory of the host's other services is swapped out too.
     To keep them out of it, put the daemon's slice and the VMs' in one parent slice of their own; to keep one service's memory in place, set `MemorySwapMax=0` on it.
   - **How much:** at most the shortage, 512 MiB a second, and an eighth of each VM's resident memory (64 MiB at most), counting only VMs in a cgroup of their own that don't stall on memory (PSI `some avg10 < 1%`, `full avg10 == 0`).
     If every VM stalls, nothing is reclaimed so.
     If the kernel finds less than asked, the governor waits before it asks again, 2 s at first and up to 32 s; the cache doesn't grow for 5 s after a reclaim.
-- **Cold cache is evicted for good:** every 5 s the governor evicts the cache's parts (1 MiB each) at least half swapped out, 512 MiB at most a time, never while the cache thrashes.
+- **Cold cache is evicted for good:** while the host is under memory pressure or has less than twice `headroom` available, the governor evicts every 5 s the cache's parts (1 MiB each) at least half swapped out, 512 MiB at most a time, never while the cache thrashes.
   Their data is in the part cache or the bucket, so keeping them in zram would only cost memory.
 - **Set no `memory.min`, `memory.low`, `memory.high` or `memory.max` on the daemon's cgroup:** each splits what must be weighed together.
-  Measured with four VMs and a cache of the same size (Linux 6.18): asked of all together, the kernel took only cold memory (over 99%), whichever side was cold.
+  Measured with four VMs beside a cache they used (Linux 6.18): asked of all together, the kernel took only cold memory (over 99%), whichever side was cold.
   With the cache cold and the VMs' RAM hot, protecting the daemon with `memory.low` made everything taken hot RAM, and so did asking each VM's cgroup, as cladefs did before.
   With the cache hot and the VMs' RAM cold, limiting the daemon with `memory.max` made everything taken hot cache, and a pass over it in a guest went from 5.5 ms to 42 s.
 - **Linux private DAX reclaim target:** `[memory].disk_private_bytes` (default `2 GiB`; `0` reclaims eagerly after every commit) sets a target for clean private pages under host or VM-cgroup memory pressure.
@@ -1284,7 +1287,7 @@ Host by host if every host has `[bucket] ratchet = "manual"`, the default; under
    - Turn every swap off but zram's ([how](#host-prerequisites-and-cladefsd---doctor)): the new daemon refuses to start beside one on a disk.
    - Remove `MemoryLow=`, `MemoryMin=`, `MemoryHigh=` and `MemoryMax=` from the daemon's unit, its drop-ins and its slice, then `systemctl daemon-reload`.
    - If `[memory].vm_cgroup_delegated = true`, give the daemon's user the `memory.reclaim` of the lowest cgroup over the daemon and its VMs, where the VMs' own was enough before.
-   - If that cgroup is the root (`cladefsd --doctor --daemon PID --vm PID` names it), set `MemorySwapMax=0` on any other service of the host whose memory must not be swapped out.
+   - If that cgroup is the root (the new build's `cladefsd --doctor --daemon PID --vm PID` names it, beside the old daemon too), set `MemorySwapMax=0` on any other service of the host whose memory must not be swapped out.
 5. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`, `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit using your deployment system.
    Boot new VMs with a matching guest driver.
 6. **Start `cladefsd` and verify:** run `cladefsd --doctor` with the daemon's config, check health (`SERVING`), `cladefsd_build_info{commit="..."} 1` on `/metrics`, and `cladefsctl formats <BUCKET_URL>`.

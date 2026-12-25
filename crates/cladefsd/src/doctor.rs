@@ -134,7 +134,7 @@ fn vm_cgroup_path(raw: &str) -> Result<String, String> {
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
     use crate::governor::reclaim::{HostSwap, MIN_RESIDENT, PSI_LIMIT_BPS, VmCgroup, vm_share};
-    use crate::governor::{cgroup, read_psi, swap_free_of, swap_total_of};
+    use crate::governor::{cgroup, read_psi};
 
     let mut findings = Vec::new();
     let mut check = |check, severity, found| findings.push(Finding { check, severity, found });
@@ -146,7 +146,7 @@ fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
             return Report { findings };
         }
     };
-    let own_dir = cgroup::dir(own.as_deref().unwrap_or_default());
+    let own_dir = cgroup::dir(&own);
     let whose = match daemon {
         Some(pid) => format!("process {pid}'s"),
         None => "this process's: name a running daemon's with --daemon PID".to_owned(),
@@ -156,14 +156,7 @@ fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
     let path = match target.parse::<libc::pid_t>() {
         // No process ID is a cgroup's path.
         Err(_) => vm_cgroup_path(target),
-        Ok(pid) => cgroup::of_process(Some(pid)).and_then(|path| {
-            path.ok_or_else(|| {
-                format!(
-                    "PID {pid} is in the root cgroup (/), or in none of cgroup v2: place each VM \
-                     in its own leaf cgroup v2"
-                )
-            })
-        }),
+        Ok(pid) => cgroup::of_process(Some(pid)).and_then(|path| vm_cgroup_path(&path)),
     };
     let path = match path {
         Ok(path) => path,
@@ -174,9 +167,21 @@ fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
     };
 
     let dir = cgroup::dir(&path);
-    let leaf_check = if !dir.is_dir() {
-        Err(format!("{} does not exist or is not a directory", dir.display()))
-    } else if own.as_deref().is_some_and(|own| cgroup::holds(&path, own)) {
+    let within = match cgroup::children(&dir) {
+        Ok(within) => within,
+        Err(err) => {
+            check("VM cgroup v2 leaf", Severity::Required, Err(err));
+            return Report { findings };
+        }
+    };
+    let leaf_check = if !within.is_empty() {
+        Err(format!(
+            "{} has cgroups of its own ({}): each VM must be in a leaf cgroup of its own, whose \
+             memory pressure is the VM's alone",
+            dir.display(),
+            within.join(", ")
+        ))
+    } else if cgroup::holds(&path, &own) {
         Err(format!(
             "{} is the daemon's own cgroup, or over it ({}): each VM must be in a leaf cgroup of \
              its own, whose memory pressure is the VM's alone",
@@ -235,7 +240,7 @@ fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
     };
     check("VM swap headroom", Severity::Required, swap_check);
 
-    let reclaim = cgroup::dir(&cgroup::common(own.as_deref(), &[&path])).join("memory.reclaim");
+    let reclaim = cgroup::dir(&cgroup::common(&own, &[&path])).join("memory.reclaim");
     // cladefs: outside the simulation: cgroupfs, and none of this is built under madsim.
     let reclaim_access = match std::fs::OpenOptions::new().write(true).open(&reclaim) {
         Ok(_) => Ok(format!("{} writable by the current user", reclaim.display())),
@@ -250,7 +255,7 @@ fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
 
     // cladefs: outside the simulation: procfs, and none of this is built under madsim.
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let swap = HostSwap { free: swap_free_of(&meminfo), total: swap_total_of(&meminfo) };
+    let swap = HostSwap::of(&meminfo);
     let share = if swap.room() == 0 {
         Err(format!(
             "host SwapFree={} MiB <= reserve={} MiB (SwapTotal={} MiB): nothing is reclaimed until \
@@ -460,10 +465,7 @@ fn swap_sizing() -> Result<String, String> {
 #[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
 fn own_memory_limits(daemon: Option<libc::pid_t>) -> Result<String, String> {
     use crate::governor::cgroup;
-    let Some(path) = cgroup::of_process(daemon)? else {
-        return Ok("none, in the root cgroup".into());
-    };
-    let dir = cgroup::dir(&path);
+    let dir = cgroup::dir(&cgroup::of_process(daemon)?);
     let set = |file: &str, unset: Option<u64>| {
         let limit = cgroup::read_limit(&dir.join(file)).filter(|limit| *limit != unset)?;
         Some(limit.map_or_else(|| format!("{file}=max"), |bytes| format!("{file}={bytes}")))

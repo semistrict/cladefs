@@ -1451,14 +1451,10 @@ impl CachedExtent {
             if !residency.is_some_and(|slab| slab.half_swapped_out()) {
                 continue;
             }
-            // Evicted and read in anew since, it is another slab's answer.
-            let same = matches!(
-                &self.parts.with(Mutex::lock).slots[part],
-                PartSlot::Present(slab) if slab.same_range(off, len)
-            );
-            if same {
-                evicted += self.evict_pages_with_cause(self.part_pages(part), true);
-            }
+            // Evicted and read in anew since, it is another slab's answer. Read in to the very
+            // same range, it goes too: it is read in once more.
+            let asked = |slab: &PartSlab| slab.same_range(off, len);
+            evicted += self.evict_pages_if(self.part_pages(part), true, asked);
         }
         evicted
     }
@@ -2063,6 +2059,17 @@ impl CachedExtent {
     }
 
     fn evict_pages_with_cause(&self, pages: Range<u64>, by_governor: bool) -> u64 {
+        self.evict_pages_if(pages, by_governor, |_| true)
+    }
+
+    /// [`CachedExtent::evict_pages`], of those parts whose slab `goes` says goes: asked under the
+    /// extent's lock, that it is the slab evicted.
+    fn evict_pages_if(
+        &self,
+        pages: Range<u64>,
+        by_governor: bool,
+        goes: impl Fn(&PartSlab) -> bool,
+    ) -> u64 {
         let (evictions, windows) = {
             let mut parts = self.parts.with(Mutex::lock);
             let mut evictions = Vec::new();
@@ -2073,7 +2080,7 @@ impl CachedExtent {
                     continue;
                 }
                 let slot = &mut parts.slots[part];
-                if !matches!(slot, PartSlot::Present(_)) {
+                if !matches!(slot, PartSlot::Present(slab) if goes(slab)) {
                     continue;
                 }
                 let token = EvictionToken::new();
