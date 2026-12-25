@@ -27,7 +27,7 @@ use crate::wal::{LOG_HEADER, LOG_RECORDS, LogHeader, LogRecord, StartFile};
 use crate::{MAX_LOG_BYTES, Recovering};
 use anyhow::{Context as _, Error, ensure};
 use bucket_cell::keys::Ring;
-use bucket_cell::layout::{CellId, WalPeer};
+use bucket_cell::layout::{CellId, WalPeer, decode_own_extent_footer};
 use extent_device::ExtentId;
 use extent_frame::segment::epoch_of;
 use futures::StreamExt as _;
@@ -72,35 +72,57 @@ impl Takeover<'_> {
     /// has. With the last commit the peer holds all of, zero if none past the bucket's: one it
     /// holds a part of was answered to nobody, and nothing may wait for it.
     ///
-    /// Failing, it leaves the log it found, or none.
+    /// Failing, it leaves the log it found, or none, and nothing of what the peer gave.
     pub async fn recover<D: Dir>(
         &self,
         mut recovering: Recovering<D>,
     ) -> Result<(Recovering<D>, u64), Failure> {
+        let mut seen = 0;
         if recovering.has_wal() {
             let local = recovering.last_commit_held().map_or(0, epoch_of);
             if local > self.in_bucket.map_or(0, epoch_of) {
-                let last = self.read(Restoring::<D>::new(self, None)).await?;
-                if local >= last {
-                    return Ok((recovering, last));
+                seen = self.read(Restoring::<D>::new(self, None, 0)).await?;
+                if local >= seen {
+                    return Ok((recovering, seen));
                 }
             }
             host_fs::blocking_async(|| recovering.drop_wal()).await?;
         }
-        let restored = self.read(Restoring::new(self, Some(recovering.dir()))).await;
-        let reloaded = host_fs::blocking_async(|| {
-            // What it left of a log goes: nothing here would upload it, nor let go of it.
-            recovering.reload_wal()?;
-            if restored.is_err() { recovering.drop_wal() } else { Ok(()) }
-        });
-        let reloaded = reloaded.await;
-        // Its failure, whatever became of what it left, which the cell's next opening removes too.
-        if let (Err(_), Err(err)) = (&restored, &reloaded) {
-            log::warn!("cladefs: removing what a takeover of cell {} left: {err:#}", self.cell);
+        // Those of a takeover that a crash stopped, which the peer may never give again.
+        host_fs::blocking_async(|| recovering.drop_unlogged_extents()).await?;
+        let made = match self.read(Restoring::new(self, Some(recovering.dir()), seen)).await {
+            Ok(last) => {
+                let reloaded = host_fs::blocking_async(|| self.reload(&mut recovering, last)).await;
+                reloaded.map(|()| last).map_err(Failure::from)
+            }
+            Err(failure) => Err(failure),
+        };
+        if made.is_err() {
+            // Nothing here would upload what it left of a log, nor let go of it.
+            let removed = host_fs::blocking_async(|| {
+                recovering.reload_wal()?;
+                recovering.drop_wal()?;
+                recovering.drop_unlogged_extents()
+            });
+            // The takeover fails for its own reason; the cell's next removes what is left.
+            if let Err(err) = removed.await {
+                log::warn!("cladefs: removing what a takeover of cell {} left: {err:#}", self.cell);
+            }
         }
-        let last = restored?;
-        reloaded?;
-        Ok((recovering, last))
+        made.map(|last| (recovering, last))
+    }
+
+    /// Has `recovering` hold the log made of what the peer has, up to its commit `last`: refused,
+    /// if it doesn't, as recovery cuts a log short of a commit that something before it lacks.
+    fn reload<D: Dir>(&self, recovering: &mut Recovering<D>, last: u64) -> Result<(), Error> {
+        recovering.reload_wal()?;
+        let held = recovering.last_commit_held().map_or(0, epoch_of);
+        ensure!(
+            held >= last,
+            "the backup peer's log of cell {} breaks off at commit {held}, before its last, {last}",
+            self.cell
+        );
+        Ok(())
     }
 
     /// Fences the peer and gives `restoring` each record it holds: the last commit of theirs.
@@ -136,6 +158,8 @@ struct Restoring<'a, D: Dir> {
     own_extents: u64,
     /// The last commit of theirs they hold all of.
     last: u64,
+    /// The last the peer was found to hold all of before, which it must again.
+    seen: u64,
     /// The bytes that came of segments that can't be read, which nothing says are the cell's.
     unread: u64,
 }
@@ -173,10 +197,11 @@ struct Files<F> {
 }
 
 impl<'a, D: Dir> Restoring<'a, D> {
-    fn new(takeover: &Takeover<'a>, dir: Option<&'a D>) -> Self {
+    fn new(takeover: &Takeover<'a>, dir: Option<&'a D>, seen: u64) -> Self {
         let Takeover { cell, keys, in_bucket, .. } = *takeover;
         let (segment, kept) = (None, Vec::new());
-        Self { cell, keys, in_bucket, dir, segment, kept, own_extents: 0, last: 0, unread: 0 }
+        let (own_extents, last, unread) = (0, 0, 0);
+        Self { cell, keys, in_bucket, dir, segment, kept, own_extents, last, seen, unread }
     }
 
     fn bucket_epoch(&self) -> u64 {
@@ -237,7 +262,7 @@ impl<'a, D: Dir> Restoring<'a, D> {
     }
 
     /// Keeps `segment`, all of whose records came, unless the bucket has it: refused, if it can't
-    /// be read, or what is between the bucket's commits and its own is missing.
+    /// be read, or a commit between its own and those before it is missing.
     fn end(&mut self, segment: Segment<D::File>) -> Result<(), Error> {
         let Segment { id, through, log } = segment;
         let in_bucket = self.bucket_epoch();
@@ -249,13 +274,12 @@ impl<'a, D: Dir> Restoring<'a, D> {
             return Ok(());
         }
         let log = log.with_context(|| format!("reading {id:?} off the backup peer"))?;
-        if self.kept.is_empty()
-            && let Some(first) = log.first
-        {
+        if let Some(first) = log.first {
+            let before = self.last.max(in_bucket);
             ensure!(
-                first <= in_bucket.saturating_add(1),
+                first <= before.saturating_add(1),
                 "peer WAL gap for cell {}: the bucket has commits up to {in_bucket}, and the peer \
-                 from {first}",
+                 none between {before} and {first}",
                 self.cell
             );
         }
@@ -273,6 +297,13 @@ impl<'a, D: Dir> Restoring<'a, D> {
     /// holds all of.
     fn finish(mut self) -> Result<u64, Error> {
         self.end_current()?;
+        ensure!(
+            self.last >= self.seen,
+            "the backup peer has commits of cell {} up to {}, and had them up to {}",
+            self.cell,
+            self.last,
+            self.seen
+        );
         let (Some(dir), false) = (self.dir, self.kept.is_empty()) else { return Ok(self.last) };
         bucket_cell::buggify::probe("peer_wal.recovery_staged");
         bucket_cell::buggify::probe_max("peer_wal.recovery_segments", self.kept.len() as u64);
@@ -349,15 +380,17 @@ impl<F: crate::File> Log<F> {
             self.last = contents.commits.last().copied().map(epoch_of).or(self.last);
             through = commits().last().unwrap_or(0).max(through);
         }
-        let named = records.iter().flat_map(|record| &record.contents.own);
+        let named = records.iter().flat_map(|record| &record.contents.own).copied();
+        let own = record.own_extents.iter().map(|(sequence, bytes)| {
+            let extent = ExtentId { cell: segment.cell, sequence: *sequence };
+            let len = own_extent_len(extent, bytes, keys)
+                .with_context(|| format!("the backup peer's {extent:?}"))?;
+            Ok::<_, Error>((extent.sequence, len))
+        });
         ensure!(
-            named.map(|(sequence, _)| sequence).eq(record.own_extents.iter().map(|(own, _)| own)),
+            named.eq(own.collect::<Result<Vec<_>, _>>()?),
             "{segment:?}'s log: a record came without the extents it names, or with others"
         );
-        for (sequence, bytes) in &record.own_extents {
-            extent_frame::footer(bytes, &keys.of(segment.cell))
-                .with_context(|| format!("the backup peer's extent {}/{sequence}", segment.cell))?;
-        }
         Ok(through)
     }
 
@@ -408,6 +441,15 @@ impl<F: crate::File> Files<F> {
     }
 }
 
+/// The length of the data of `extent`, which `bytes` are the object of, whole and authentic under
+/// `keys`: refused, if they are another's.
+fn own_extent_len(extent: ExtentId, bytes: &[u8], keys: &Ring) -> Result<u64, Error> {
+    let keys = &keys.of(extent.cell);
+    let named = decode_own_extent_footer(extent_frame::footer(bytes, keys)?)?;
+    ensure!(named == extent, "its object is {named:?}'s");
+    Ok(extent_frame::check_under(bytes, keys)?)
+}
+
 /// The file at `path`, new: one there before is of a takeover that stopped.
 fn create<D: Dir>(dir: &D, path: &str, data: bool) -> Result<D::File, Error> {
     match dir.remove(path) {
@@ -437,9 +479,13 @@ mod tests {
 
     const BLOCK: u64 = 4096;
 
-    fn own_extent(commit: u64) -> Vec<u8> {
-        let (dek, key) = encrypting(CELL);
-        extent_frame::framed(&vec![commit as u8; 3 * BLOCK as usize], b"an extent", (dek, key))
+    /// The data of the extent of its own of `commit`.
+    fn own_data(commit: u64) -> Vec<u8> {
+        vec![commit as u8; 3 * BLOCK as usize]
+    }
+
+    fn own_extent(extent: ExtentId, data: &[u8]) -> Vec<u8> {
+        bucket_cell::layout::own_extent(extent, data, encrypting(CELL))
     }
 
     /// Segment `number` as its writer's backup peer holds it, of `commits`: each a block of an
@@ -470,7 +516,12 @@ mod tests {
                 segment: number,
                 log_header: std::mem::take(&mut log_header),
                 framed_record,
-                own_extents: own.iter().map(|&(own, _)| (own, own_extent(commit))).collect(),
+                own_extents: own
+                    .iter()
+                    .map(|&(own, _)| {
+                        (own, own_extent(ExtentId::new(CELL.id, own), &own_data(commit)))
+                    })
+                    .collect(),
                 completes_commit: true,
             });
         }
@@ -504,6 +555,7 @@ mod tests {
             kept: Vec::new(),
             own_extents: 0,
             last: 0,
+            seen: 0,
             unread: 0,
         }
     }
@@ -521,17 +573,19 @@ mod tests {
     /// The commits the cell's write-ahead log in `dir` holds, all of whose extents are there.
     fn recovered(dir: &MemDir) -> Vec<u64> {
         let recovered = crate::wal::recover(dir, CELL, None).unwrap();
-        let mut commits = Vec::new();
+        let ring = bucket_cell::testing::ring([CELL]);
         for (footer, _) in &recovered.segments {
-            commits.extend(footer.contents.commits.iter().copied().map(epoch_of));
             for extent in footer.own_extents() {
                 let file = dir.open(&extent_path(extent), true).unwrap();
                 let mut bytes = vec![0; file.size().unwrap() as usize];
                 file.read_at(&mut bytes, 0).unwrap();
-                assert!(bytes == own_extent(extent.sequence / 2), "{extent:?} is torn");
+                let data = extent_frame::data(&bytes, &ring.of(CELL.id)).unwrap();
+                assert!(data == own_data(extent.sequence / 2), "{extent:?} is another's");
             }
         }
-        commits
+        // Not its footers', which name each segment's last alone.
+        let records = recovered.closing.values().flatten();
+        records.flat_map(|record| &record.commits).copied().map(epoch_of).collect()
     }
 
     /// The host loses power after any of a takeover's writes: the cell's log has none of what the
@@ -569,6 +623,7 @@ mod tests {
         type Tamper = fn(&mut Vec<ReplicaRecord>);
         let tampers: &[(&str, Tamper)] = &[
             ("the first segment missing", |held| drop(held.drain(..3))),
+            ("a segment missing", |held| drop(held.drain(3..6))),
             ("a segment without its header", |held| held[3].log_header.clear()),
             ("a segment without its first record", |held| drop(held.remove(3))),
             ("a header of another segment", |held| held[3].log_header = held[0].log_header.clone()),
@@ -580,12 +635,20 @@ mod tests {
             ("segments in another order", |held| held.rotate_left(3)),
             ("a segment twice", |held| held.extend_from_within(..3)),
             ("a flipped bit", |held| *held[4].framed_record.last_mut().unwrap() ^= 1),
-            ("a torn record", |held| drop(held[4].framed_record.pop())),
+            ("a torn record", |held| held[4].framed_record.truncate(100)),
             ("bytes after a record", |held| held[4].framed_record.push(0)),
             ("an extent missing", |held| held[4].own_extents.clear()),
             ("an extent of another number", |held| held[4].own_extents[0].0 += 1),
             ("an extent no commit names", |held| held[5].own_extents = held[4].own_extents.clone()),
             ("a corrupt extent", |held| *held[4].own_extents[0].1.last_mut().unwrap() ^= 1),
+            ("a corrupt extent's data", |held| held[4].own_extents[0].1[100] ^= 1),
+            ("another's extent", |held| {
+                held[4].own_extents[0].1 = held[2].own_extents[0].1.clone();
+            }),
+            ("a shorter extent", |held| {
+                let own = &mut held[4].own_extents[0];
+                own.1 = own_extent(ExtentId::new(CELL.id, own.0), &[7; BLOCK as usize]);
+            }),
             ("no extent at all", |held| held[4].own_extents[0].1.clear()),
         ];
         for (what, tamper) in tampers {

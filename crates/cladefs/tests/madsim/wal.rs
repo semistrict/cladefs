@@ -768,7 +768,7 @@ async fn peer_wal_handoff_mid_segment_crash_recovers_from_replacement_peer() {
     host_fs::lose(nodes[0].id());
     faults.set(Odds::NONE);
 
-    // Take on B2: fence_and_read(B2) + stage_recovered_records must verify every segment header
+    // Take on B2: `Takeover` must verify every segment header
     // and MAC and recover every acknowledged commit byte-for-byte.
     mgr.spawn(async move { take_wal_cell(b2, cell, 20, false).await.unwrap() }).await.unwrap();
     verify_blocks(nodes[(b2 - 1) as usize].clone(), cell, expected).await;
@@ -790,7 +790,7 @@ struct LostWriter {
 
 impl LostWriter {
     /// The bucket has the cell's first commit, and the peer one more of each of `lens` bytes.
-    async fn after(lens: impl IntoIterator<Item = usize> + Send + 'static) -> Self {
+    async fn after(lens: Vec<usize>) -> Self {
         let (bucket, faults) = world();
         faults.set(Odds::NONE);
         let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::peer_wal(3));
@@ -869,7 +869,7 @@ impl LostWriter {
 async fn peer_wal_writer_crash_recovers_acked_tail_from_backup_peer() {
     let _latency = WalLatencyGuard::nvme();
     // Both small and multi-part (96 KiB) commits.
-    LostWriter::after([4096, 16 * 1024, 96 * 1024, 8192]).await.is_taken_whole().await;
+    LostWriter::after(vec![4096, 16 * 1024, 96 * 1024, 8192]).await.is_taken_whole().await;
 }
 
 /// The peer answers no more, at some moment of a takeover: it ends all the same, and once the peer
@@ -877,7 +877,7 @@ async fn peer_wal_writer_crash_recovers_acked_tail_from_backup_peer() {
 #[madsim::test]
 async fn peer_wal_takeover_cut_off_from_its_peer_midway_ends_and_is_made_again() {
     let _latency = WalLatencyGuard::nvme();
-    let lost = LostWriter::after((0..24).map(|n| 4096 << (n % 5))).await;
+    let lost = LostWriter::after((0..24).map(|n| 4096 << (n % 5)).collect()).await;
     let LostWriter { cell, backup, replacement, .. } = lost;
     let taking = lost.mgr.spawn(async move {
         connect(replacement).await.create_cell(take_wal_request(cell, 15, false)).await.map(drop)

@@ -355,11 +355,9 @@ fn decode_frame(bytes: &[u8]) -> Result<Frame, PeerWalError> {
 pub type ReplicaRecords = BoxStream<'static, Result<ReplicaRecord, PeerWalError>>;
 
 /// A segment's file of a fenced replica, which grows no more, read from `at` on. Trimmed or dropped
-/// meanwhile, it is read all the same, as it is open.
+/// meanwhile, it is read all the same, as it is open, and counted until then.
 struct Reading {
-    // sync host_fs: a clone of an `O_DIRECT` handle, read inside `host_fs::blocking_async`.
-    file: Arc<host_fs::File>,
-    path: PathBuf,
+    file: Arc<ReplicaFile>,
     at: u64,
     len: u64,
 }
@@ -374,14 +372,15 @@ impl Reading {
         let mut records = Vec::new();
         while records.is_empty() && wanted != 0 {
             if wanted > left {
-                let (path, at) = (self.path.display(), self.at);
+                let (path, at) = (self.file.path.display(), self.at);
                 return Err(PeerWalError::Invalid(format!("{path}: its frame at {at} is torn")));
             }
             let len = usize::try_from(wanted)
                 .map_err(|_| PeerWalError::Invalid("frame length overflow".into()))?;
             let mut buf = direct::Buffer::new(len);
-            let read = self.file.read_exact_at(buf.bytes_mut(), self.at);
-            read.map_err(|e| PeerWalError::Io(format!("reading {}: {e}", self.path.display())))?;
+            let ReplicaFile { file, path, .. } = &*self.file;
+            let read = file.read_exact_at(buf.bytes_mut(), self.at);
+            read.map_err(|e| PeerWalError::Io(format!("reading {}: {e}", path.display())))?;
             let mut bytes = buf.bytes();
             while !bytes.is_empty() {
                 match decode_frame(bytes)? {
@@ -424,11 +423,42 @@ pub struct PeerWalDisk {
     pub host_disk: Arc<HostDisk>,
 }
 
-struct SegmentFile {
+/// Bytes of a disk counted as replicas' ([`HostDisk::wal`]), until dropped.
+struct Charge {
+    disk: Arc<HostDisk>,
+    bytes: AtomicU64,
+}
+
+impl Charge {
+    fn of(disk: &Arc<HostDisk>, bytes: u64) -> Self {
+        disk.wal.add(bytes);
+        Self { disk: Arc::clone(disk), bytes: AtomicU64::new(bytes) }
+    }
+
+    /// Counts what `other` does in its place.
+    fn take(&self, other: Self) {
+        self.bytes.fetch_add(other.bytes.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.disk.wal.sub(*self.bytes.get_mut());
+    }
+}
+
+/// A segment's file of a replica, counted on its disk for as long as anything has it open: trimmed
+/// or dropped, it takes its room until whoever reads it is done.
+struct ReplicaFile {
+    /// Open `O_DIRECT` handle.
+    // sync host_fs: accessed exclusively inside `host_fs::blocking_async`.
+    file: host_fs::File,
     path: PathBuf,
-    /// Open `O_DIRECT` file handle (kept open while active, closed & unlinked on trim/drop).
-    // sync host_fs: O_DIRECT handle accessed exclusively inside `host_fs::blocking_async`.
-    file: Arc<host_fs::File>,
+    charge: Charge,
+}
+
+struct SegmentFile {
+    file: Arc<ReplicaFile>,
     /// Current 4 KiB-aligned append offset.
     offset: u64,
 }
@@ -541,7 +571,6 @@ struct ActiveReplica {
     disk_idx: usize,
     dir: PathBuf,
     segments: BTreeMap<u64, SegmentFile>,
-    bytes_charged: u64,
     /// Stream currently connected? When `false`, `disconnected_at` records when it dropped so the
     /// orphan self-drainer can reclaim it after a grace period.
     stream_connected: bool,
@@ -551,6 +580,11 @@ struct ActiveReplica {
 }
 
 impl ActiveReplica {
+    /// The bytes it holds.
+    fn held(&self) -> u64 {
+        self.segments.values().map(|segment| segment.offset).sum()
+    }
+
     /// The session it is of, `cell`'s.
     fn session_of(&self, cell: CellId) -> ReplicaSession {
         let (writer_epoch, id) = (self.writer_epoch, self.session);
@@ -634,7 +668,6 @@ impl PeerWalStore {
             host_fs::aio::create_dir_all(&dir)
                 .await
                 .with_context(|| format!("creating peer-wal dir {}", dir.display()))?;
-            disk.host_disk.wal.set(0);
         }
         Ok(Arc::new(Self {
             incarnation: new_wal_uuid_v7(),
@@ -736,7 +769,6 @@ impl PeerWalStore {
             disk_idx,
             dir,
             segments: BTreeMap::new(),
-            bytes_charged: 0,
             stream_connected: true,
             disconnected_at: None,
             drain_tx: drain_channel().0,
@@ -772,12 +804,12 @@ impl PeerWalStore {
 
         // Validate session, reserve disk budget, and snapshot the current append offset WITHOUT
         // advancing `seg.offset` until after the `O_DIRECT` write succeeds.
-        let (file, offset, disk_idx, seg_path, created_file) = {
+        let (file, offset, charge, seg_path) = {
             let mut cells = self.lock_cells();
             let active = cells.get_mut(&cell).ok_or_else(|| not_open.clone())?.of(session)?;
             // A writer waits for room itself (`PeerWalReplicator`): this holds one that doesn't, of
             // an older build, to what every taker reads (rule `bounded_backlog`).
-            let held = active.bytes_charged;
+            let held = active.held();
             if held.saturating_add(write_len) > self.recovery_limit {
                 let limit = self.recovery_limit;
                 let refused = PeerWalError::BacklogFull { held, needed: write_len, limit };
@@ -790,37 +822,33 @@ impl PeerWalStore {
             if !self.admit_bytes(&disk.host_disk, write_len) {
                 return Err(PeerWalError::ResourceExhausted);
             }
-            disk.host_disk.wal.add(write_len);
-            active.bytes_charged = active.bytes_charged.saturating_add(write_len);
-
-            if let Some(seg) = active.segments.get(&record.segment) {
-                (Some(Arc::clone(&seg.file)), seg.offset, active.disk_idx, seg.path.clone(), false)
-            } else {
-                let path = active.dir.join(format!("{:020}.log", record.segment));
-                (None, 0, active.disk_idx, path, true)
+            let charge = Charge::of(&disk.host_disk, write_len);
+            let path = active.dir.join(format!("{:020}.log", record.segment));
+            match active.segments.get(&record.segment) {
+                Some(seg) => (Some(Arc::clone(&seg.file)), seg.offset, charge, path),
+                None => (None, 0, charge, path),
             }
         };
 
         let write_result = host_fs::blocking_async({
-            let seg_path = seg_path.clone();
+            let path = seg_path.clone();
             // sync host_fs: O_DIRECT open/write inside `host_fs::blocking_async`.
-            move || -> io::Result<Arc<host_fs::File>> {
-                let file = match file {
-                    Some(f) => f,
-                    None => {
-                        // sync host_fs: `direct::bypass` requires a synchronous `host_fs::File`.
-                        let f = host_fs::OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .create(true)
-                            .truncate(true)
-                            .open(&seg_path)?;
-                        direct::bypass(&f, &seg_path)?;
-                        Arc::new(f)
-                    }
-                };
+            move || -> io::Result<Arc<ReplicaFile>> {
+                if let Some(written) = file {
+                    written.file.write_all_at(buf.bytes(), offset)?;
+                    written.charge.take(charge);
+                    return Ok(written);
+                }
+                // sync host_fs: `direct::bypass` requires a synchronous `host_fs::File`.
+                let file = host_fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)?;
+                direct::bypass(&file, &path)?;
                 file.write_all_at(buf.bytes(), offset)?;
-                Ok(file)
+                Ok(Arc::new(ReplicaFile { file, path, charge }))
             }
         })
         .await;
@@ -829,36 +857,21 @@ impl PeerWalStore {
         // run meanwhile.
         let mut cells = self.lock_cells();
         let active = cells.get_mut(&cell).ok_or(not_open)?.of(session)?;
-        let written = match write_result {
-            Ok(opened_file) if created_file => {
-                active.segments.insert(
-                    record.segment,
-                    SegmentFile { path: seg_path, file: opened_file, offset: write_len },
-                );
-                Ok(true)
-            }
-            Ok(_) => match active.segments.get_mut(&record.segment) {
-                Some(seg) => {
-                    seg.offset = seg.offset.saturating_add(write_len);
-                    Ok(true)
-                }
-                // Trimmed concurrently while this append ran.
-                None => Ok(false),
-            },
-            // `seg.offset` was never advanced, so no zero-filled gap can be left behind.
-            Err(err) => Err(PeerWalError::Io(format!("writing {}: {err}", seg_path.display()))),
-        };
-        if !matches!(written, Ok(true)) {
-            active.bytes_charged = active.bytes_charged.saturating_sub(write_len);
-            self.disks[disk_idx].host_disk.wal.sub(write_len);
+        // Failed, `seg.offset` was never advanced, so no zero-filled gap can be left behind.
+        let file = write_result
+            .map_err(|err| PeerWalError::Io(format!("writing {}: {err}", seg_path.display())))?;
+        if offset == 0 {
+            active.segments.insert(record.segment, SegmentFile { file, offset: write_len });
+        } else if let Some(seg) = active.segments.get_mut(&record.segment) {
+            // Else trimmed while this append ran.
+            seg.offset = seg.offset.saturating_add(write_len);
         }
-        written?;
         active.end_commit = active.end_commit.max(record.commit_seq);
         Ok(())
     }
 
-    /// Unlinks acknowledged segment files `<= through_segment` in O(1) and releases
-    /// `HostDisk::wal`; nothing, for a session whose replica is dropped or another's.
+    /// Unlinks acknowledged segment files `<= through_segment` in O(1), which count no more once
+    /// nobody reads them ([`ReplicaFile`]); nothing, for a session whose replica is dropped or another's.
     pub async fn trim(&self, session: &ReplicaSession, through_segment: u64) {
         let to_remove = {
             let mut cells = self.lock_cells();
@@ -870,21 +883,12 @@ impl PeerWalStore {
             }
             let keys: Vec<u64> =
                 active.segments.range(..=through_segment).map(|(&seg, _)| seg).collect();
-            let mut paths = Vec::with_capacity(keys.len());
-            let mut freed: u64 = 0;
-            for seg in keys {
-                if let Some(sf) = active.segments.remove(&seg) {
-                    freed = freed.saturating_add(sf.offset);
-                    paths.push(sf.path);
-                }
-            }
-            active.bytes_charged = active.bytes_charged.saturating_sub(freed);
-            self.disks[active.disk_idx].host_disk.wal.sub(freed);
-            paths
+            let removed = keys.iter().filter_map(|seg| active.segments.remove(seg));
+            removed.map(|segment| segment.file).collect::<Vec<_>>()
         };
-        for path in to_remove {
+        for file in to_remove {
             // Best-effort unlink of trimmed scratch file; missing file is already gone.
-            let _ = host_fs::aio::remove_file(&path).await;
+            let _ = host_fs::aio::remove_file(&file.path).await;
         }
     }
 
@@ -914,12 +918,7 @@ impl PeerWalStore {
         entry.promised_epoch = entry.promised_epoch.max(new_epoch);
         let segments = entry.active.iter().flat_map(|active| active.segments.values());
         let files: VecDeque<Reading> = segments
-            .map(|segment| Reading {
-                file: Arc::clone(&segment.file),
-                path: segment.path.clone(),
-                at: 0,
-                len: segment.offset,
-            })
+            .map(|segment| Reading { file: Arc::clone(&segment.file), at: 0, len: segment.offset })
             .collect();
         let (held, limit) = (files.iter().map(|file| file.len).sum::<u64>(), self.recovery_limit);
         if held > limit {
@@ -931,8 +930,8 @@ impl PeerWalStore {
         Ok(records_of(files))
     }
 
-    /// Drops the replica for `(cell, writer_epoch)`, deleting its process-scoped NVMe directory
-    /// and releasing all `HostDisk::wal` charges.
+    /// Drops the replica for `(cell, writer_epoch)`, deleting its process-scoped NVMe directory,
+    /// whose files count no more once nobody reads them ([`ReplicaFile`]).
     pub async fn drop_replica(
         &self,
         cell: CellId,
@@ -960,15 +959,13 @@ impl PeerWalStore {
         let removed = {
             let mut cells = self.lock_cells();
             let active = cells.get_mut(&cell).and_then(|entry| entry.active.take_if(|a| which(a)));
-            if let Some(active) = &active {
-                self.disks[active.disk_idx].host_disk.wal.sub(active.bytes_charged);
-            }
             self.notify_if_empty(&cells);
-            active.map(|active| active.dir)
+            active
         };
-        if let Some(dir) = removed {
+        // With its files, which count until they are gone.
+        if let Some(active) = removed {
             // Best-effort recursive removal of dropped scratch dir; wiped again on next boot.
-            let _ = host_fs::aio::remove_dir_all(&dir).await;
+            let _ = host_fs::aio::remove_dir_all(&active.dir).await;
         }
     }
 
@@ -1402,8 +1399,13 @@ mod tests {
                 PeerWalError::Fenced { writer_epoch: 2, promised_epoch: 3 }
             );
 
-            // Drop releases all disk charges.
+            // Drop releases all disk charges, but those of what a taker still reads.
+            let held = host_disk.wal.get();
+            let mut reading = store.fence_and_read(cell, 3, inc1).await.unwrap();
             store.drop_replica(cell, inc1, 2).await.unwrap();
+            assert_eq!(host_disk.wal.get(), held);
+            assert_eq!(reading.next().await.unwrap().unwrap(), sample_record(2, 1));
+            drop(reading);
             assert_eq!(host_disk.wal.get(), 0);
             assert_eq!(store.active_count(), 0);
 

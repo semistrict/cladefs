@@ -112,11 +112,13 @@ When backup `B1` receives `SIGTERM`:
 2. `T` executes `Take` on `<C>head`: `epoch: E -> E+1`, **preserving** `wal_peer = Some((E, B1, I1))` (`preserve_peer_on_take`).
 3. `T` calls `PeerWalFenceAndRead(cell, new_epoch = E+1, expected_incarnation = I1)` on `B1`.
 4. `B1` checks `self.incarnation == I1`, sets `promised_epoch[cell] = max(..., E+1)` **before** reading (`fence_before_read`), and streams back all records it holds, reading each as `T` takes it.
-5. `T` validates every record's MAC under the cell's keys as it comes, skips the segments S3 has, refuses a gap between S3's log and `B1`'s, and writes the rest to its cell directory.
+5. `T` validates every record's MAC under the cell's keys as it comes, and that each extent stored on its own is the one the record names, whole; skips the segments S3 has; refuses a gap, between S3's log and `B1`'s or within `B1`'s; and writes the rest to its cell directory.
    Neither host holds more than a few records in memory, however far S3 is behind.
    - The records go where their segments' logs are, without the logs' headers, which are written last, in order, once `T` has every record and all of it is durable.
      A log without its header is none, so a takeover that a crash or `B1`'s loss cuts short leaves nothing that `T`'s next opening of the cell takes for the cell's.
-   - A log of the cell that `T` has already stays until `T` knows that `B1` has more: `T` reads all of `B1`'s once first, only checking it.
+   - A log of the cell that `T` has already stays until `T` knows that `B1` has more: `T` reads all of `B1`'s once first, only checking it, and then refuses a `B1` that gives less when read again.
+   - Whatever ends a takeover, `T` removes what it wrote; what a crash leaves goes before the next reads `B1`.
+   - `B1` counts a segment's file on its disk until nobody reads it, so that one dropped or trimmed while a slow `T` reads it doesn't make room that isn't there.
    - A record that doesn't come for 30 s ends the takeover, which is refused as for a `B1` that is away; the takeover as a whole has no deadline.
 6. `T` **uploads the recovered tail to S3** in epoch `E+1` (`upload_before_clear`).
 7. Only after S3 acknowledges the recovered tail does `T` CAS `<C>head.wal_peer` to `None` and send `Drop` to `B1`.

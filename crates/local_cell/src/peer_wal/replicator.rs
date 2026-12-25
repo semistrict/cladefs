@@ -122,7 +122,7 @@ impl Drop for Sending {
 /// Active backup peer stream, and how far it has the writer's log without a gap.
 ///
 /// What a peer has is worth its ack only joined to the bucket: a taker reads the log on from where
-/// the bucket's ends, and refuses a gap (`stage_recovered_records`). It also needs each segment
+/// the bucket's ends, and refuses a gap ([`super::Takeover`]). It also needs each segment
 /// from its start, its 4 KiB `LogHeader` first (review #1552 #6510). So a peer takes a record that
 /// follows the last it has, or one that starts a segment, once the bucket has the log before it
 /// (rule `ack_only_joined`).

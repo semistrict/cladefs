@@ -8,7 +8,7 @@
 @@ -731,7 +731,7 @@
              // A writer waits for room itself (`PeerWalReplicator`): this holds one that doesn't, of
              // an older build, to what every taker reads (rule `bounded_backlog`).
-             let held = active.bytes_charged;
+             let held = active.held();
 -            if held.saturating_add(write_len) > self.recovery_limit {
 +            if held.saturating_add(write_len) > self.recovery_limit.max(u64::MAX) {
                  let limit = self.recovery_limit;

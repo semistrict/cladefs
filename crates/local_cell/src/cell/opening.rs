@@ -24,6 +24,14 @@ impl<D: Dir> Recovering<D> {
         Ok(())
     }
 
+    /// Removes the extents stored on their own, its write-ahead log holding nothing: no log names
+    /// them, as a takeover's that stopped before it made one.
+    pub(crate) fn drop_unlogged_extents(&self) -> Result<(), Error> {
+        ensure!(!self.has_wal(), "cell {}'s log may name extents of their own", self.file.cell);
+        let none = Extents::over(bucket_cell::recovery::Extents::new(), None, self.file.cell);
+        remove_unheld(&*self.dir, self.file.cell.id, &none, &BTreeSet::new())
+    }
+
     /// The cell.
     pub fn cell(&self) -> CellId {
         self.file.cell
