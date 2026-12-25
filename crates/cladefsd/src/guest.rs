@@ -275,6 +275,11 @@ impl Guest {
         self.call(&commit).await.map(drop)
     }
 
+    /// Discards `len` bytes at `offset` in the block image, with its next commit (`BLOCK_DISCARD`).
+    pub async fn discard_blocks(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        self.call(&Request::BlockDiscard { offset, len }).await.map(drop)
+    }
+
     /// `len` bytes at `offset` in the block image, once what is on the daemon's queue is in it.
     pub async fn read_blocks(&self, offset: u64, len: u64) -> Result<Vec<u8>, Errno> {
         Ok(self.call(&Request::BlockFault { offset, len, read: true }).await?.payload)

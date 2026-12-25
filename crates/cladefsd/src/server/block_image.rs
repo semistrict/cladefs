@@ -64,6 +64,10 @@ const COALESCE_BYTES: usize = 8 << 20;
 /// cell could never close. A disk that is full is waited for.
 const FULL_CELL_TRIES: Duration = Duration::from_secs(5);
 
+/// How long no upload ends before those that are to make room for a batch are taken to be stalled, as
+/// the bucket is out of reach, and what waits behind the batch is told that there is no room.
+const UPLOADS_STALLED_AFTER: Duration = Duration::from_secs(5);
+
 /// Maximum coalesced disjoint discard ranges queued between `BLOCK_DISCARD` and `BLOCK_COMMIT`.
 const MAX_PENDING_DISCARDS: usize = 4096;
 
@@ -109,13 +113,18 @@ fn cell_errno(err: &anyhow::Error) -> Option<Errno> {
 }
 
 /// Why `open_cell` refused `blocks` a batch, `err`, if it may take it yet: neither failed, nor
-/// halted, its errno one a disk or a bucket in trouble gives, which passes.
+/// halted, nor its uploader stopped for good, its errno one a disk or a bucket in trouble gives,
+/// which passes.
 fn refused_for_now(
     err: &anyhow::Error,
     blocks: &BlockDevice,
     open_cell: &OpenCell,
 ) -> Option<Errno> {
-    if blocks.is_failed() || open_cell.halted().is_some() || open_cell.committed().is_err() {
+    if blocks.is_failed()
+        || open_cell.halted().is_some()
+        || open_cell.committed().is_err()
+        || open_cell.uploading().is_err()
+    {
         return None;
     }
     cell_errno(err).filter(|&errno| {
@@ -135,12 +144,35 @@ fn disk_headroom_tight(open_cell: &OpenCell, total_bytes: u64) -> bool {
     open_cell.disk_headroom_tight(total_bytes, HEADROOM_MARGIN)
 }
 
-/// Whether uploads under way are to make room, on the disk and in the cell.
-fn uploads_make_room(open_cell: &OpenCell) -> bool {
-    matches!(
-        (open_cell.committed(), open_cell.upload_status()),
-        (Ok(last), Ok(Some(status))) if status.pending_bytes > 0 && status.uploaded < last
-    ) && open_cell.is_within_lag().is_ok()
+/// The uploads that are to make room, on the disk and in the cell, as a batch waits for it.
+#[derive(Default)]
+struct Uploads {
+    /// The last commit uploaded, and since when it is.
+    last: Option<(u64, tokio::time::Instant)>,
+}
+
+impl Uploads {
+    /// Whether any are left to make room.
+    fn are_pending(&mut self, open_cell: &OpenCell) -> bool {
+        let uploaded = match (open_cell.committed(), open_cell.upload_status()) {
+            (Ok(last), Ok(Some(status))) if status.pending_bytes > 0 && status.uploaded < last => {
+                status.uploaded
+            }
+            _ => {
+                self.last = None;
+                return false;
+            }
+        };
+        if self.last.is_none_or(|(last, _)| last != uploaded) {
+            self.last = Some((uploaded, tokio::time::Instant::now()));
+        }
+        true
+    }
+
+    /// Whether those pending got somewhere of late, so that what waits for room may wait for them.
+    fn get_on(&self) -> bool {
+        self.last.is_some_and(|(_, since)| since.elapsed() < UPLOADS_STALLED_AFTER)
+    }
 }
 
 fn urge_upload(open_cell: &OpenCell) {
@@ -422,12 +454,30 @@ impl QueueState {
         while let Some(part) = self.queue.pop_back_if(|last| !last.flush) {
             self.queued_bytes = self.queued_bytes.saturating_sub(part.bytes.buf.len());
         }
-        if self.queue.is_empty() {
-            self.drop_parts |= match self.in_flight {
-                true => self.part_in_flight,
-                false => self.has_staged,
-            };
+        // Those the flusher took, if it took any.
+        self.drop_parts |= self.has_open_commit();
+    }
+
+    /// Whether the last commit asked for has parts and no end yet.
+    fn has_open_commit(&self) -> bool {
+        match self.queue.back() {
+            Some(last) => !last.flush,
+            None if self.drop_parts => false,
+            None if self.in_flight => self.part_in_flight,
+            None => self.has_staged,
         }
+    }
+
+    /// Whether the flusher has nothing in hand: the image is as the commits it took left it, with
+    /// no part of one refused.
+    fn is_settled(&self) -> bool {
+        !self.in_flight && !self.drop_parts
+    }
+
+    /// The parts the flusher took are out of the image.
+    fn parts_dropped(&mut self) {
+        self.has_staged = false;
+        self.drop_parts = false;
     }
 
     /// Whether the part of a commit in flight has no end to come: one after it was refused, or its
@@ -481,9 +531,14 @@ impl BlockQueue {
         }
     }
 
-    fn has_pending(&self) -> bool {
+    /// Whether the image isn't what its client is to read, before [`BlockImage::drain`] makes it
+    /// so, or says why it can't: ever, once the queue failed, whose commits it may lack.
+    fn is_behind(&self) -> bool {
         let s = self.lock();
-        !s.queue.is_empty() || s.in_flight || !s.pending_discards.is_empty()
+        s.failed.is_some()
+            || !s.queue.is_empty()
+            || !s.is_settled()
+            || !s.pending_discards.is_empty()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
@@ -614,10 +669,10 @@ impl BlockImage {
             (None, None)
         } else {
             let queue = Arc::new(BlockQueue::new(in_flight));
-            let q = Arc::clone(&queue);
+            let flushing = Flushing::of(&queue);
             let b = Arc::clone(&blocks);
             let c = open_cell.clone();
-            let handle = daemon.spawn(run_flusher(q, b, c, peer));
+            let handle = daemon.spawn(run_flusher(flushing, b, c, peer));
             (Some(queue), Some(handle))
         };
         let image = Arc::new(Self { blocks, read_only, queue, flusher: Mutex::new(flusher) });
@@ -880,7 +935,9 @@ impl BlockImage {
             }
             if !s.closing && !s.pending_discards.is_empty() {
                 let bytes = BudgetedBuf::empty(Arc::clone(&queue.in_flight));
-                s.enqueue(&Asked { runs: &[], size: None, flush: true }, bytes, None);
+                // A part of the commit under way, if one is, whose end is its client's to send.
+                let flush = !s.has_open_commit();
+                s.enqueue(&Asked { runs: &[], size: None, flush }, bytes, None);
             }
             s.urgent += 1;
             s.enqueued_seq
@@ -894,7 +951,7 @@ impl BlockImage {
                 if let Some(err) = s.failed.or(s.stuck) {
                     return Err(err);
                 }
-                if !s.in_flight && (s.flushed_seq >= target || s.queue.is_empty()) {
+                if s.is_settled() && (s.flushed_seq >= target || s.queue.is_empty()) {
                     return Ok(());
                 }
             }
@@ -929,13 +986,8 @@ impl BlockImage {
         if let Some(handle) = handle
             && let Err(err) = handle.await
         {
+            // What it left is given up ([`Flushing`]).
             log::error!("cladefsd: block image flusher exited abnormally: {err}");
-            if let Some(queue) = &self.queue {
-                let mut s = queue.lock();
-                s.in_flight = false;
-                s.failed.get_or_insert(Errno::EIO);
-                s.lost = true;
-            }
         }
         if let Some(queue) = &self.queue {
             queue.flushed.notify(usize::MAX);
@@ -946,7 +998,7 @@ impl BlockImage {
     /// `BLOCK_FAULT_READ`), draining pending commits first if any are queued.
     pub(super) async fn fault_read(&self, offset: u64, len: u64) -> Result<Vec<u8>, Errno> {
         if let Some(queue) = &self.queue
-            && queue.has_pending()
+            && queue.is_behind()
         {
             self.drain().await?;
         }
@@ -974,7 +1026,7 @@ impl BlockImage {
         for attempt in 0..MAX_FAULT_RETRIES {
             let step: Result<Option<Vec<u8>>, Errno> = async {
                 if let Some(queue) = &self.queue
-                    && queue.has_pending()
+                    && queue.is_behind()
                 {
                     self.drain().await?;
                 }
@@ -1377,6 +1429,7 @@ async fn make_batch(
     let is_answered = batch.entries.iter().all(|entry| entry.sync_reply.is_none());
     let bytes: u64 = batch.entries.iter().map(|entry| entry.bytes.buf.len() as u64).sum();
     let mut tries = None;
+    let mut uploads = Uploads::default();
     let outcome = loop {
         let (applied, tried) = apply_and_flush_batch(Arc::clone(blocks), batch).await;
         batch = tried;
@@ -1418,11 +1471,9 @@ async fn make_batch(
         let mut waits_for_uploads = false;
         if errno == Errno::ENOSPC {
             urge_upload(open_cell);
-            waits_for_uploads = uploads_make_room(open_cell);
-            if !waits_for_uploads
-                && tries.lasted() >= FULL_CELL_TRIES
-                && may_be_full(open_cell, bytes)
-            {
+            let are_pending = uploads.are_pending(open_cell);
+            waits_for_uploads = are_pending && uploads.get_on();
+            if !are_pending && tries.lasted() >= FULL_CELL_TRIES && may_be_full(open_cell, bytes) {
                 log::error!("cladefsd: a block image's cell has no room for it: {err:#}");
                 break Outcome::Failed(errno);
             }
@@ -1465,24 +1516,50 @@ fn give_up(queue: &BlockQueue, errno: Errno, answered: bool) {
     queue.flushed.notify(usize::MAX);
 }
 
+/// The flusher's hold of its queue. Dropped before the flusher is done, which panicked or was cut
+/// short, it gives up what is on the queue: nothing else would answer who waits for it, before whom
+/// the connection doesn't close its image, nor say what is lost.
+struct Flushing {
+    queue: Arc<BlockQueue>,
+    is_done: bool,
+}
+
+impl Flushing {
+    fn of(queue: &Arc<BlockQueue>) -> Self {
+        Self { queue: Arc::clone(queue), is_done: false }
+    }
+}
+
+impl Drop for Flushing {
+    fn drop(&mut self) {
+        if !self.is_done {
+            // Whether the cell has the batch in flight is not known: said to be lost.
+            let in_flight = self.queue.lock().in_flight;
+            give_up(&self.queue, Errno::EIO, in_flight);
+        }
+    }
+}
+
 /// Background coalescing flusher for one attached writable [`BlockImage`].
 async fn run_flusher(
-    queue: Arc<BlockQueue>,
+    mut flushing: Flushing,
     blocks: Arc<BlockDevice>,
     open_cell: Arc<OpenCell>,
     peer: Arc<Peer>,
 ) {
+    let queue = Arc::clone(&flushing.queue);
     // The extents dying that a window still maps, as it couldn't be mapped anew: none is freed.
     let mut unmapped: Option<block_device::PinnedRuns> = None;
     loop {
         // The parts taken of a commit whose end was refused go first.
-        let drop_parts = std::mem::take(&mut queue.lock().drop_parts);
+        let drop_parts = queue.lock().drop_parts;
         if drop_parts {
             if !abort_staged_blocks(Arc::clone(&blocks)).await {
                 give_up(&queue, Errno::EIO, false);
                 break;
             }
-            queue.lock().has_staged = false;
+            queue.lock().parts_dropped();
+            queue.flushed.notify(usize::MAX);
         }
         // Wait for work or shutdown.
         let linger_deadline = {
@@ -1629,5 +1706,52 @@ async fn run_flusher(
     if needs_abort && !blocks.is_failed() {
         // Best-effort rollback on disconnect: reopen orphan recovery also cleans staged extents.
         let _ = abort_staged_blocks(blocks).await;
+    }
+    queue.lock().parts_dropped();
+    flushing.is_done = true;
+}
+
+#[cfg(all(test, not(madsim)))]
+mod tests {
+    use super::*;
+
+    fn a_queue() -> Arc<BlockQueue> {
+        let budget = crate::in_flight::DefaultBudget::Fixed(1 << 20);
+        Arc::new(BlockQueue::new(Arc::new(crate::in_flight::InFlight::made(budget))))
+    }
+
+    /// A part of a commit in the flusher's hands as its end is refused, which the image takes after
+    /// all, is read by nobody until it is out again. No scenario of the simulation gets there: what
+    /// it fails refuses a cell's commits, not the writes a part is.
+    #[test]
+    fn a_refused_commits_part_is_not_read_before_it_is_dropped() {
+        let queue = a_queue();
+        {
+            let mut s = queue.lock();
+            (s.in_flight, s.part_in_flight, s.stuck) = (true, true, Some(Errno::EIO));
+            assert_eq!(s.refuse_commit(), Some(Errno::EIO));
+            (s.in_flight, s.has_staged, s.stuck) = (false, true, None);
+        }
+        assert!(queue.is_behind() && !queue.lock().is_settled());
+        queue.lock().parts_dropped();
+        assert!(!queue.is_behind() && queue.lock().is_settled());
+    }
+
+    /// A flusher that panics, or whose task is cut short, answers who waits behind it, and the
+    /// commits it was to make are lost, which nothing else would say.
+    #[tokio::test]
+    async fn a_flusher_cut_short_gives_up_its_queue() {
+        let queue = a_queue();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        for reply in [None, Some(reply)] {
+            let bytes = BudgetedBuf::empty(Arc::clone(&queue.in_flight));
+            queue.lock().enqueue(&Asked { runs: &[], size: None, flush: true }, bytes, reply);
+        }
+        let flushing = Flushing::of(&queue);
+        // Never polled, which is cut short sooner than any other.
+        drop(async move { drop(flushing) });
+        assert_eq!(answer.await, Ok(Err(Errno::EIO)));
+        let s = queue.lock();
+        assert_eq!((s.failed, s.lost), (Some(Errno::EIO), true));
     }
 }

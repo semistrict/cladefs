@@ -113,6 +113,12 @@ impl Scene {
         self.disk_fails_at("logs");
     }
 
+    /// [`Self::disk_fails`], full.
+    fn disk_fills(&self) {
+        let logs = self.directory(1).join("logs");
+        host_fs::faults::fail_disk(self.nodes[0].id(), &logs, libc::ENOSPC);
+    }
+
     fn disk_recovers(&self) {
         self.disk_recovers_at("logs");
     }
@@ -436,10 +442,17 @@ impl BlockVm {
         self.commit(false).await.unwrap();
     }
 
+    /// Whether the block at `offset` was never written, or else has `block`: nothing else is right.
+    async fn lacks(&self, offset: u64, block: &[u8]) -> bool {
+        let read = promptly(self.guest.read_blocks(offset, 4096)).await.unwrap();
+        assert!(read == block || read == [0; 4096], "what no commit wrote at {offset}");
+        read != block
+    }
+
     async fn missing(&self, memory: &Memory) -> Vec<u64> {
         let mut missing = Vec::new();
         for (&sequence, block) in &memory.0 {
-            if self.guest.read_blocks(sequence * 4096, 4096).await.as_ref() != Ok(block) {
+            if self.lacks(sequence * 4096, block).await {
                 missing.push(sequence);
             }
         }
@@ -453,11 +466,13 @@ impl BlockVm {
 }
 
 impl Scene {
-    /// [`Self::arrives_with`], of a cell with a block image.
-    async fn image_arrives_with(&self, memory: &Memory) {
+    /// [`Self::arrives_with`], of a cell with a block image: its VM on host 2.
+    async fn image_arrives_with(&self, memory: &Memory) -> BlockVm {
         self.hand_over().await.unwrap();
         assert_eq!((self.has_directory(1).await, self.has_directory(2).await), (false, true));
-        assert_eq!(BlockVm::on(self, 2).await.missing(memory).await, [0; 0]);
+        let vm = BlockVm::on(self, 2).await;
+        assert_eq!(vm.missing(memory).await, [0; 0]);
+        vm
     }
 }
 
@@ -505,6 +520,7 @@ async fn a_block_image_goes_on_once_its_disk_does() {
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
     assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
+    assert!(vm.lacks(4 * 4096, &block_of(1, 4)).await, "a commit refused was made");
     vm.commit(true).await.unwrap();
     vm.write().await;
     let memory = vm.goes();
@@ -539,9 +555,17 @@ async fn a_block_images_commit_in_parts_is_made_whole_or_not_at_all() {
             assert_eq!(promptly(vm.commit(false)).await, Err(Errno::EIO));
         }
         scene.disk_recovers();
-        madsim::time::sleep(SETTLED).await;
-        vm.write().await;
+        // Read all the while, so that a part no commit has is not seen for a moment either.
         let kept = block_of(2, 1);
+        let recovered = madsim::time::Instant::now();
+        while recovered.elapsed() < SETTLED {
+            match promptly(vm.guest.read_blocks(PART, 4096)).await {
+                Ok(read) => assert!(read == kept, "{end_is_answered}"),
+                Err(errno) => assert_eq!(errno, Errno::EIO),
+            }
+            madsim::time::sleep(Duration::from_millis(1)).await;
+        }
+        vm.write().await;
         assert_eq!(vm.guest.read_blocks(PART, 4096).await, Ok(kept), "{end_is_answered}");
     }
     let memory = vm.goes();
@@ -580,4 +604,95 @@ async fn a_block_image_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it
 
     let vm = BlockVm::on(&scene, 1).await;
     assert_eq!(vm.missing(&memory).await, [2, 3]);
+}
+
+/// A discard, and a read that waits for it, between the parts of a commit don't end it: gone
+/// without having sent its end, a VM committed none of it.
+#[madsim::test]
+async fn a_block_images_discard_does_not_end_a_commit_in_parts() {
+    const PART: u64 = 40 * 4096;
+    let scene = Scene::new().await;
+    let mut vm = BlockVm::on(&scene, 1).await;
+    vm.write().await;
+    vm.write().await;
+    vm.guest.send_part(PART, &block_of(2, 1)).await.unwrap();
+    vm.guest.discard_blocks(4096, 4096).await.unwrap();
+    assert!(vm.lacks(4096, &block_of(1, 1)).await, "discarded");
+    let memory = vm.goes();
+    scene.migrate().await;
+    let vm = scene.image_arrives_with(&memory).await;
+    assert!(vm.lacks(PART, &block_of(2, 1)).await, "a commit without its end was made");
+}
+
+/// Uploads are to make room on a full disk, but the bucket is out of reach: what waits behind the
+/// commits the disk has no room for is told so, not left waiting for the bucket.
+#[madsim::test]
+async fn a_block_image_says_its_disk_is_full_though_uploads_are_to_make_room() {
+    let scene = Scene::kept_in_the_bucket().await;
+    let mut vm = BlockVm::on(&scene, 1).await;
+    vm.write().await;
+    madsim::time::sleep(SETTLED).await;
+    scene.bucket.set(Odds { fail_before: 1.0, ..Odds::NONE });
+    vm.write().await;
+    madsim::time::sleep(SETTLED).await;
+    scene.disk_fills();
+    // The cell takes the first, whose flush the disk refuses, and none after it.
+    vm.write().await;
+    madsim::time::sleep(FLUSH_EVERY * 2).await;
+    vm.write().await;
+    madsim::time::sleep(SETTLED * 4).await;
+    assert_eq!(promptly(vm.commit(true)).await, Err(Errno::ENOSPC));
+    scene.bucket.set(Odds::NONE);
+    scene.disk_recovers();
+    madsim::time::sleep(SETTLED).await;
+    assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
+}
+
+/// A cell's uploader panicked while its disk refused its block image's commits: the cell takes none
+/// from then on, so they are given up once the disk works again. No read shows the image as it was
+/// before them, and the cell is let go of as its VM goes.
+#[madsim::test]
+async fn a_block_image_gives_up_once_its_cells_uploader_stopped_for_good() {
+    let scene = Scene::kept_in_the_bucket().await;
+    let mut vm = BlockVm::on(&scene, 1).await;
+    vm.write().await;
+    madsim::time::sleep(SETTLED).await;
+    scene.disk_fails();
+    // The cell takes the first, whose flush the disk refuses, and none after it.
+    vm.write().await;
+    madsim::time::sleep(FLUSH_EVERY * 2).await;
+    vm.write().await;
+    let panics = PanicsAt::on(&scene, "upload::turn");
+    let synced = promptly(scene.sync()).await;
+    synced.unwrap_err();
+    drop(panics);
+    scene.disk_recovers();
+    madsim::time::sleep(SETTLED).await;
+    let read = promptly(vm.guest.read_blocks(3 * 4096, 4096)).await;
+    assert_eq!(read, Err(Errno::EIO), "the image without a commit it answered for");
+    let memory = vm.goes();
+    madsim::time::sleep(SETTLED).await;
+    assert_eq!(BlockVm::on(&scene, 1).await.missing(&memory).await, [3]);
+}
+
+/// The first host's tasks panic at a failpoint, until it is dropped: no other test's do.
+struct PanicsAt(&'static str);
+
+impl PanicsAt {
+    fn on(scene: &Scene, name: &'static str) -> Self {
+        let (simulation, host) = (std::thread::current().id(), scene.nodes[0].id());
+        fail::cfg_callback(name, move || {
+            if std::thread::current().id() == simulation && madsim::plugin::node() == host {
+                panic!("{name}");
+            }
+        })
+        .unwrap();
+        Self(name)
+    }
+}
+
+impl Drop for PanicsAt {
+    fn drop(&mut self) {
+        fail::remove(self.0);
+    }
 }
