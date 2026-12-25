@@ -367,6 +367,9 @@ zone = "us-east-1a"               # optional failure-domain hint for cross-AZ ba
   - If the **writer** crashes, the replacement host reads `<C>head.wal_peer`, verifies `B1`'s incarnation via `PeerWalCheck`, takes `<C>head`, fences and streams the replicated tail from `B1` via `PeerWalFenceAndRead`, verifies all MACs, uploads the tail to object storage, clears `wal_peer`, and drops `B1`.
   - If the **backup peer** crashes while the writer is alive, the writer transparently falls back to object storage for in-flight commits, drains its tail, clears the dead peer, and attaches a fresh backup peer `B2`.
 
+A backup peer holds at most 256 MiB of a cell that object storage lacks, as much as a replacement host reads off it.
+A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead, rather than go on to where no host could take it over.
+
 #### Permanent double-node loss (`declare-wal-lost`)
 
 If **both** the writer and its backup peer are permanently lost simultaneously before the tail reached object storage, takeover safely refuses with `FAILED_PRECONDITION` (`WalHeld`) naming the lost backup peer's incarnation UUID.

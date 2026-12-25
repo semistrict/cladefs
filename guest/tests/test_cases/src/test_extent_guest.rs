@@ -50,7 +50,7 @@ mod host {
             vm.new_cell("extents", 64 << 20, 0)?;
             let device = cladefs::extent_requests::protocol::VIRTIO_EXTENT_VERSION;
             let param = format!("virtio_extent.version={}", device + 1);
-            vm.module_param(&std::ffi::CString::new(param)?);
+            vm.kernel_param(&std::ffi::CString::new(param)?);
             vm.env(&std::ffi::CString::new(format!("{DEVICE_VERSION}={device}"))?);
             vm.enter(&setup_rootfs(&test_setup)?, &test_setup.test_case)
         }
@@ -74,7 +74,7 @@ mod host {
             vm.guest_kernel()?;
             vm.new_cell("extents", 64 << 20, 0)?;
             let param = format!("virtio_extent.config_fault={}", self.fault);
-            vm.module_param(&std::ffi::CString::new(param)?);
+            vm.kernel_param(&std::ffi::CString::new(param)?);
             vm.enter(&setup_rootfs(&test_setup)?, &test_setup.test_case)
         }
 

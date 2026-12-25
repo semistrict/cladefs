@@ -1,0 +1,32 @@
+<template>
+  <style>#root { position: absolute; inset: 0; }</style>
+  <link rel="stylesheet" href="assets/overlay.css" />
+  <div id="root" data-composition-id="s3" data-width="1920" data-height="1080">
+    <div id="s3-title" class="rail-title">Three keys. <span class="accent">One chain.</span></div>
+    <div id="s3-dek" class="key-row" style="top:320px">
+      <svg class="key-icon" viewBox="0 0 100 100" data-layout-ignore><circle cx="28" cy="32" r="18" fill="none" stroke="#D7B56D" stroke-width="7"/><path d="M41 45 L78 82 M59 64 L70 53 M69 74 L80 63" fill="none" stroke="#D7B56D" stroke-width="7" stroke-linecap="square"/></svg>
+      <div><div class="key-name">cell DEK</div><div class="key-role">unlocks the data</div></div>
+    </div>
+    <div id="s3-link-1" class="chain-link" style="top:456px"></div>
+    <div id="s3-kek" class="key-row" style="top:510px">
+      <svg class="key-icon" viewBox="0 0 100 100" data-layout-ignore><circle cx="28" cy="32" r="18" fill="none" stroke="#D7B56D" stroke-width="7"/><path d="M41 45 L78 82 M59 64 L70 53 M69 74 L80 63" fill="none" stroke="#D7B56D" stroke-width="7" stroke-linecap="square"/></svg>
+      <div><div class="key-name">cell KEK</div><div class="key-role">locks the DEK</div></div>
+    </div>
+    <div id="s3-link-2" class="chain-link" style="top:646px"></div>
+    <div id="s3-tenant" class="key-row" style="top:700px">
+      <svg class="key-icon" viewBox="0 0 100 100" data-layout-ignore><circle cx="28" cy="32" r="18" fill="none" stroke="#D7B56D" stroke-width="7"/><path d="M41 45 L78 82 M59 64 L70 53 M69 74 L80 63" fill="none" stroke="#D7B56D" stroke-width="7" stroke-linecap="square"/></svg>
+      <div><div class="key-name">tenant KEK</div><div class="key-role">locks the cell KEK</div></div>
+    </div>
+    <div id="s3-kms" class="rail-note" style="top:900px">The tenant KEK lives in a KMS.</div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#s3-title", { clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0% 0 0)", duration: 0.45, ease: "power2.out" }, 0.05);
+    ["#s3-dek", "#s3-kek", "#s3-tenant"].forEach((row, i) => {
+      tl.fromTo(row, { opacity: 0, scale: 0.86, x: 30 }, { opacity: 1, scale: 1, x: 0, duration: 0.42, ease: "back.out(1.4)" }, [1.45, 3.5, 5.35][i]);
+    });
+    ["#s3-link-1", "#s3-link-2"].forEach((link, i) => tl.fromTo(link, { opacity: 0, scaleY: 0, transformOrigin: "50% 0%" }, { opacity: 1, scaleY: 1, duration: 0.3, ease: "power2.out" }, [3.3, 5.15][i]));
+    tl.fromTo("#s3-kms", { opacity: 0, x: 24 }, { opacity: 1, x: 0, duration: 0.35, ease: "power2.out" }, 7.35);
+    window.__timelines["s3"] = tl;
+  </script>
+</template>

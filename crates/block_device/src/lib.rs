@@ -24,6 +24,7 @@ mod block_device;
 mod format;
 mod memory;
 mod pages;
+pub mod ranges;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod window;

@@ -33,7 +33,7 @@ use test_dax_disk_fsx::TestDaxDiskFsx;
 mod test_dax_disk_go_link;
 use test_dax_disk_go_link::TestDaxDiskGoLinkRepro;
 mod test_dax_xfstests;
-use test_dax_xfstests::{TestDaxXfstests, XfstestsFs};
+use test_dax_xfstests::{Suite as XfstestsSuite, TestDaxXfstests, XfstestsFs};
 mod test_dax_disk_import;
 use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
 mod test_dax_disk_lmdb_crash;
@@ -202,10 +202,23 @@ impl std::str::FromStr for Shard {
 }
 
 impl Shard {
-    /// The cases of `cases` in this part.
-    pub fn of(self, cases: Vec<TestCase>) -> Vec<TestCase> {
-        cases.into_iter().skip(self.index - 1).step_by(self.count).collect()
+    /// The `index`th part of `count`, from 1.
+    pub const fn new(index: usize, count: usize) -> Shard {
+        assert!(1 <= index && index <= count, "a shard is its Kth part of N");
+        Shard { index, count }
     }
+
+    /// Those of `items`, cases or a case's own tests, in this part.
+    pub fn of<T>(self, items: Vec<T>) -> Vec<T> {
+        items.into_iter().skip(self.index - 1).step_by(self.count).collect()
+    }
+}
+
+/// xfstests' wider groups on XFS ([`XfstestsSuite::Broad`]), the `part`th part of
+/// [`test_dax_xfstests::BROAD_PARTS`].
+fn broad_xfstests(name: &'static str, part: usize) -> TestCase {
+    let suite = XfstestsSuite::Broad(Shard::new(part, test_dax_xfstests::BROAD_PARTS));
+    TestCase::new(name, &[Tag::Nightly], Box::new(TestDaxXfstests { fs: XfstestsFs::Xfs, suite }))
 }
 
 pub fn test_cases() -> Vec<TestCase> {
@@ -225,13 +238,18 @@ pub fn test_cases() -> Vec<TestCase> {
         TestCase::new(
             "dax-disk-xfstests-xfs",
             &[Tag::Nightly],
-            Box::new(TestDaxXfstests { fs: XfstestsFs::Xfs }),
+            Box::new(TestDaxXfstests { fs: XfstestsFs::Xfs, suite: XfstestsSuite::Dax }),
         ),
         TestCase::new(
             "dax-disk-xfstests-ext4",
             &[Tag::Nightly],
-            Box::new(TestDaxXfstests { fs: XfstestsFs::Ext4 }),
+            Box::new(TestDaxXfstests { fs: XfstestsFs::Ext4, suite: XfstestsSuite::Dax }),
         ),
+        // One after another, so that the nightly's shards, every Nth case each, run them apart.
+        broad_xfstests("dax-disk-xfstests-xfs-broad-1", 1),
+        broad_xfstests("dax-disk-xfstests-xfs-broad-2", 2),
+        broad_xfstests("dax-disk-xfstests-xfs-broad-3", 3),
+        broad_xfstests("dax-disk-xfstests-xfs-broad-4", 4),
         TestCase::new("dax-disk-sparse", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Sparse)),
         // How many VMs on XFS-DAX forks of one base a host holds (board 5581), each boot's cell work
         // within its budget: scripts/gcs-budgets.sh runs the first against real GCS (board 16307).

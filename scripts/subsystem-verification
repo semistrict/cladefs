@@ -10,7 +10,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 crate block_device production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   block_device.rs format.rs lib.rs memory.rs pages/journal.rs pages/mod.rs pages/owners.rs
-  pages/plan.rs pages/tree.rs testing.rs window.rs
+  pages/plan.rs pages/tree.rs ranges.rs testing.rs window.rs
 
 crate bucket_cell production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
@@ -91,7 +91,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   slabs/relief.rs slabs/shuttle_tests.rs slabs/sync.rs stacks.rs stats.rs sync.rs
   test_checkpoints.rs test_data.rs testing.rs thread.rs window_slot.rs
 shuttle //crates/cladefs_core:cladefs_core_shuttle_test cladefs_core/src/dax/shuttle_tests.rs faults_wait_for_the_pager_randomly
-  dax.rs dax/failures.rs dax/hvf.rs dax/hvf/ram.rs dax/shuttle_tests.rs
+  dax.rs dax/failures.rs dax/hvf.rs dax/shuttle_tests.rs
   dax/uffd/ioctl.rs dax/uffd/mod.rs dax/uffd/pages.rs dax/uffd/rules.rs dax/uffd/shuttle_tests.rs
   dax/uffd/syscalls.rs
 shuttle //crates/cladefs_core:cladefs_core_shuttle_test cladefs_core/src/dax/tracker/shuttle_tests.rs demand_fault_publication_races_revocation_random
@@ -142,7 +142,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 crate cladefs_wire production
 hostile //crates/cladefs_wire:cladefs_wire_test cladefs_wire/src/codec.rs requests_malformed_otherwise_are_refused
   client.rs client/connection.rs client/daemon_connection.rs client/stage.rs client/transfer.rs
-  codec.rs device.rs lib.rs memory_backend.rs memory_cell.rs scm.rs wire.rs
+  codec.rs device.rs lib.rs memory_backend.rs scm.rs wire.rs
 
 crate cladefsd production
 e2e //crates/cladefs:migration_test cladefs/tests/migration.rs ephemeral_cells_migrate_live_between_hosts
@@ -202,7 +202,7 @@ transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_
   events.rs external.rs fuse.rs fuse/kernel.rs gates.rs governor.rs grants.rs grpc.rs guest.rs held.rs
   http.rs lib.rs logging.rs memory.rs metrics.rs otel.rs otel/batch.rs peers.rs pool.rs
   process.rs promote.rs quota.rs reads.rs rewind_faults.rs run.rs stats.rs storage.rs telemetry.rs
-  testing_control.rs tests.rs tests/f_disk.rs tests/hostile.rs tests/soak.rs tests/stream.rs
+  testing_control.rs tests.rs tests/f_disk.rs tests/hostile.rs tests/peer_wal.rs tests/soak.rs tests/stream.rs
   tests/surfaces.rs tests/transient.rs zpages/mod.rs zpages/pprof.rs
 
 crate confine production

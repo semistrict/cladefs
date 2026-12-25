@@ -79,6 +79,9 @@ const WINDOW_LEN: u64 = 24 << 20;
 /// Initial logical disk size: 12 MiB (non-multiple of `NODE_BYTES`, leaving a partial tail node).
 const INITIAL_DISK_SIZE: u64 = 12 << 20;
 
+/// The seed of a run given none.
+const DEFAULT_SEED: u64 = 0x5eed_f015_1738_6001;
+
 /// `F_COMMIT_VQ` ring size and guest-physical addresses inside Region 0.
 const VQ_SIZE: u16 = doc4::VIRTIO_EXTENT_COMMIT_VQ_SIZE;
 const VQ_DESC_GPA: u64 = 0x0000;
@@ -2055,8 +2058,15 @@ fn run_concurrent_phase(
                         .min(disk_size);
                         let max_pages = (disk_size - len) / ps;
                         let at = rng.range(0, max_pages + 1) * ps;
+                        // The guest touches its pages meanwhile: a fault served halfway must not
+                        // put back what they held, for the read below to find (board 19798).
                         shadow
-                            .discard(at, len, |a, l| stream.lock().unwrap().discard(a, l))
+                            .discard(at, len, |at, len| {
+                                let pages = (at..at + len).step_by(ps as usize);
+                                raced_by_reads(pmem_base, pages, || {
+                                    stream.lock().unwrap().discard(at, len)
+                                })
+                            })
                             .unwrap_or_else(|e| {
                                 panic!("ORACLE 2 VIOLATION: DISCARD({at:#x}, {len:#x}) failed: {e:?}")
                             });
@@ -2129,10 +2139,11 @@ enum FinalCommit {
 fn run_reclaim_budget_and_cold_restore(
     test_name: &str,
     budget: u64,
+    mappings: Budget,
     phase: usize,
     final_commit: FinalCommit,
 ) {
-    let seed = env_u64("CLADEFS_FDISK_FUZZ_SEED", 0x5eed_f015_1738_6001);
+    let seed = env_u64("CLADEFS_FDISK_FUZZ_SEED", DEFAULT_SEED);
     let num_seeds = env_u64("CLADEFS_FDISK_FUZZ_SEEDS", 1);
     assert!(num_seeds > 0, "expected at least one F_DISK seed");
     if num_seeds > 1 {
@@ -2177,7 +2188,14 @@ fn run_reclaim_budget_and_cold_restore(
 
     let session_dir = root.path().join(format!("sess-p{phase}"));
     std::fs::create_dir_all(&session_dir).unwrap();
-    let session = AttachedSession::attach(&daemon, disk_cell, budget, &session_dir, None);
+    let session = AttachedSession::attach_with_budget(
+        &daemon,
+        disk_cell,
+        budget,
+        mappings,
+        &session_dir,
+        None,
+    );
     assert_eq!(session.attached_size, INITIAL_DISK_SIZE);
 
     run_concurrent_phase(
@@ -2289,6 +2307,7 @@ fn fdisk_shadow_fuzz_dirty_runs_and_cold_restore() {
     run_reclaim_budget_and_cold_restore(
         "fdisk_shadow_fuzz_dirty_runs_and_cold_restore",
         1 << 20,
+        Budget::host(),
         3,
         FinalCommit::DirtyRuns,
     );
@@ -2299,6 +2318,7 @@ fn fdisk_shadow_fuzz_reclaim_budget_0_and_cold_restore() {
     run_reclaim_budget_and_cold_restore(
         "fdisk_shadow_fuzz_reclaim_budget_0_and_cold_restore",
         0,
+        Budget::host(),
         0,
         FinalCommit::Uploaded,
     );
@@ -2309,6 +2329,7 @@ fn fdisk_shadow_fuzz_reclaim_budget_1mib_and_cold_restore() {
     run_reclaim_budget_and_cold_restore(
         "fdisk_shadow_fuzz_reclaim_budget_1mib_and_cold_restore",
         1 << 20,
+        Budget::host(),
         1,
         FinalCommit::Ordered,
     );
@@ -2319,8 +2340,24 @@ fn fdisk_shadow_fuzz_reclaim_budget_4mib_and_cold_restore() {
     run_reclaim_budget_and_cold_restore(
         "fdisk_shadow_fuzz_reclaim_budget_4mib_and_cold_restore",
         4 << 20,
+        Budget::host(),
         2,
         FinalCommit::Uploaded,
+    );
+}
+
+/// A window past its mapping budget much of the time, as a fragmented disk's is: a discard then
+/// zeroes pages in place or collapses their nodes, rather than map zeros over them (board 19798).
+/// The seed says how tight: too tight for any node to be mapped by its files, or for some.
+#[test]
+fn fdisk_shadow_fuzz_tight_mappings_and_cold_restore() {
+    let windows = 4 + (env_u64("CLADEFS_FDISK_FUZZ_SEED", DEFAULT_SEED) % 21) as usize;
+    run_reclaim_budget_and_cold_restore(
+        "fdisk_shadow_fuzz_tight_mappings_and_cold_restore",
+        4 << 20,
+        Budget { memory: 1024, windows },
+        4,
+        FinalCommit::Ordered,
     );
 }
 
@@ -2334,6 +2371,33 @@ impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
+}
+
+/// Does `work` while the guest touches the bytes at `offsets` of its window over and over, so that
+/// their faults come at any moment of it. Call it with their pages locked: these are plain reads.
+fn raced_by_reads<T>(
+    pmem_base: usize,
+    offsets: impl Iterator<Item = u64> + Clone + Send,
+    work: impl FnOnce() -> T,
+) -> T {
+    let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
+    let started = &std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let stopped = stop.0.clone();
+        scope.spawn(move || {
+            started.wait();
+            while !stopped.load(Ordering::Acquire) {
+                for offset in offsets.clone() {
+                    // SAFETY: Inside the window, mapped as long as the session; any value will do.
+                    unsafe { std::ptr::read_volatile((pmem_base + offset as usize) as *const u8) };
+                }
+            }
+        });
+        // Dropped as `work` ends, by a panic too: the scope waits for the reader.
+        let _stop = stop;
+        started.wait();
+        work()
+    })
 }
 
 #[test]
@@ -3092,8 +3156,8 @@ fn fdisk_shadow_fuzz_mm_gremlin() {
 /// 2. `verify_disk_dax_incremental`: must report the uncommitted zero-overwrite mismatch.
 /// 3. Full `PAGEMAP_SCAN` commit (`guest_runs: None`, ORACLE 3): must durably commit the zeros.
 /// 4. `> 4 MiB` `commit_runs` (`LARGE_DIRTY_CLAIM_BYTES`): must not drop guest-claimed zero pages.
-/// 5. `collapse_discarded_nodes`: over-budget discard must preserve surviving `PAGE_IS_PFNZERO`
-///    pages rather than restoring stale `BlockDevice` bytes.
+/// 5. A discard past the mapping budget, which zeroes pages in place, must preserve the
+///    `PAGE_IS_PFNZERO` pages around them rather than restoring stale `BlockDevice` bytes.
 #[test]
 fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
     cladefs::userfaultfd_accessible().expect("/dev/userfaultfd must be accessible on Linux");
@@ -3289,12 +3353,12 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
     daemon.sync_cell(disk_cell2).expect("sync_cell after 6 MiB zero commit failed");
     session2.detach_and_verify(&daemon, disk_cell2);
 
-    // --- Part 3: `collapse_discarded_nodes` (over VMA budget) preserves `PAGE_IS_PFNZERO` ---
+    // --- Part 3: an over-budget discard inside `Entry::Zeros` preserves `PAGE_IS_PFNZERO` ---
     let disk_cell3 = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
     let sess3_dir = root.path().join("sess-thp-zero-collapse");
     std::fs::create_dir_all(&sess3_dir).unwrap();
-    // `windows: 2` is already at capacity (1 `Entry::Zeros` + 1 `Entry::None` tail), so any
-    // sub-range discard inside `Entry::Zeros` forces `collapse_discarded_nodes`.
+    // `windows: 2` is already at capacity (1 `Entry::Zeros` + 1 `Entry::None` tail), so no
+    // sub-range discard inside `Entry::Zeros` can map zeros of its own.
     let session3 = AttachedSession::attach_with_budget(
         &daemon,
         disk_cell3,
@@ -3319,49 +3383,35 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
         .expect("collapse setup commit failed");
     shadow3.write_live(pmem_base3, c_start, &vec![0u8; c_zero_len as usize]);
     force_shared_zero_pages((pmem_base3 as u64) + c_start, c_zero_len, "part3-collapse");
-    // Discard only the last page of `c_node`, forcing `collapse_discarded_nodes` on `c_node`.
+    // Only the last page of `c_node`.
     shadow3
         .discard(c_end - ps, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
-        .expect("over-budget discard triggering collapse_discarded_nodes failed");
-    shadow3.read_and_verify_live(pmem_base3, c_start, NODE_BYTES, "thp-zero-after-collapse");
-    // Also verify Finding #6713: after `collapse_discarded_nodes` installed `c_node` into a
-    // UFFD-registered `Entry::Lazy` anonymous VMA, dropping a clean page via `MADV_DONTNEED`
-    // and issuing another over-budget discard in the same node must NOT self-deadlock calling
-    // `guest.read` on the missing UFFD page, and must still reload the dropped page from storage.
-    let drop_off = c_start + c_zero_len;
-    // SAFETY: Page-aligned address inside the materialized `c_node` in `WINDOW_LEN`.
-    let dn = unsafe {
-        libc::madvise(
-            ((pmem_base3 as u64) + drop_off) as *mut libc::c_void,
-            ps_usize,
-            libc::MADV_DONTNEED,
-        )
-    };
-    assert_eq!(
-        dn,
-        0,
-        "MADV_DONTNEED on materialized Entry::Lazy failed: {}",
-        io::Error::last_os_error()
-    );
-    shadow3
-        .discard(c_end - 2 * ps, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
-        .expect("second over-budget discard after MADV_DONTNEED must not deadlock");
-    shadow3.read_and_verify_live(
-        pmem_base3,
-        c_start,
-        NODE_BYTES,
-        "lazy-madv-dontneed-after-collapse",
-    );
+        .expect("over-budget discard inside Entry::Zeros failed");
+    shadow3.read_and_verify_live(pmem_base3, c_start, NODE_BYTES, "thp-zero-after-discard");
 
     // --- Part 4: Explicit `PAGE_IS_PFNZERO` inside `VmaKind::Uffd` (`unregistered_zeros` empty) ---
-    // After Part 3's collapse, `0..INITIAL_DISK_SIZE` is a `VmaKind::Uffd` (`Entry::Lazy`) VMA, so
-    // `unregistered_zeros` is completely empty: `zero_rel` (`PAGE_IS_PFNZERO`) is the ONLY signal
-    // distinguishing a zero-overwritten page from an unpopulated `MADV_DONTNEED` UFFD sibling that
-    // must retain its committed storage backing.
+    // Attached again with all of it written, the disk is one `VmaKind::Uffd` (`Entry::Lazy`) VMA,
+    // whose nodes the budget has installed in place, so `unregistered_zeros` is completely empty:
+    // `zero_rel` (`PAGE_IS_PFNZERO`) is the ONLY signal distinguishing a zero-overwritten page from
+    // an unpopulated `MADV_DONTNEED` UFFD sibling that must retain its committed storage backing.
+    shadow3.write_live(pmem_base3, 0, &vec![0xEEu8; INITIAL_DISK_SIZE as usize]);
     shadow3
         .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
         .expect("commit_full before Part 4 failed");
-    let u_va = thp_va3 + THP_BYTES;
+    session3.detach_and_verify(&daemon, disk_cell3);
+    let sess3_dir = root.path().join("sess-thp-zero-lazy");
+    std::fs::create_dir_all(&sess3_dir).unwrap();
+    let session3 = AttachedSession::attach_with_budget(
+        &daemon,
+        disk_cell3,
+        16 << 20,
+        Budget { memory: 1024, windows: 2 },
+        &sess3_dir,
+        None,
+    );
+    let pmem_base3 = session3.peer.pmem_base();
+    shadow3.read_and_verify_live(pmem_base3, 0, INITIAL_DISK_SIZE, "lazy-before-part4");
+    let u_va = ((pmem_base3 as u64) + THP_BYTES).next_multiple_of(THP_BYTES);
     let u_off = u_va - (pmem_base3 as u64);
     let u_node = u_off.div_ceil(NODE_BYTES);
     let u_start = u_node * NODE_BYTES;
@@ -3420,10 +3470,12 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
         .expect("Part 4 verify_disk_dax(allow_mismatch=false) after commit_full failed");
     assert_eq!(p4_clean.mismatched_pages, 0);
     shadow3.read_and_verify_live(pmem_base3, u_start, NODE_BYTES, "uffd-pfnzero-after-commit-full");
-    // 3. Over-budget discard (`collapse_discarded_nodes`): restore page 0 to `0xEE`, re-create
+    // 3. Over-budget discards: restore page 0 to `0xEE`, re-create
     //    `PAGE_IS_PFNZERO` on page 0 + `MADV_DONTNEED` on page 1 (while `u_va..u_va + THP_BYTES`
     //    is still one contiguous `VmaKind::Uffd` VMA), then discard `u_end - ps` and verify page 0
-    //    stays all-zero AND unpopulated page 1 reloads `0xEE` from storage.
+    //    stays all-zero AND unpopulated page 1 reloads `0xEE` from storage. A page discarded while
+    //    unpopulated must read zeros, not what storage still holds, and not block the daemon's
+    //    thread, which would serve its fault (Finding #6713).
     shadow3.write_live(pmem_base3, u_start, &vec![0xEEu8; ps_usize]);
     shadow3
         .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
@@ -3448,53 +3500,32 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
     if collapsed2 == 0 {
         assert!(
             is_shared_zero_page((pmem_base3 as u64) + u_start),
-            "expected PAGE_IS_PFNZERO inside VmaKind::Uffd before collapse_discarded_nodes"
+            "expected PAGE_IS_PFNZERO inside VmaKind::Uffd before the discard"
         );
     }
     shadow3
         .discard(u_end - ps, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
         .expect("Part 4 over-budget discard inside VmaKind::Uffd failed");
-    shadow3.read_and_verify_live(pmem_base3, u_start, NODE_BYTES, "uffd-pfnzero-after-collapse");
+    shadow3.read_and_verify_live(pmem_base3, u_start, NODE_BYTES, "uffd-pfnzero-after-discard");
+    let gone = u_start + 2 * ps;
+    // SAFETY: A page-aligned address inside `u_va..u_va + THP_BYTES`.
+    let dropped = unsafe {
+        libc::madvise(
+            ((pmem_base3 as u64) + gone) as *mut libc::c_void,
+            ps_usize,
+            libc::MADV_DONTNEED,
+        )
+    };
+    assert_eq!(dropped, 0, "MADV_DONTNEED: {}", io::Error::last_os_error());
+    shadow3
+        .discard(gone, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
+        .expect("over-budget discard of an unpopulated page failed");
+    shadow3.read_and_verify_live(pmem_base3, u_start, NODE_BYTES, "uffd-unpopulated-discarded");
     shadow3
         .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
         .expect("Part 4 final commit_full failed");
     session3.detach_and_verify(&daemon, disk_cell3);
 
-    // --- Part 5: Idle tight commit budget refuses oversized collapse with ENOMEM ---
-    // Enforce that `collapse_discarded_nodes` cannot bypass the daemon's `DiskCommitMemory`
-    // limit when idle (`active_bytes == 0`), safely undoes its UFFD-WP write freeze, and leaves
-    // all surviving guest data intact and writable.
-    daemon.inner.set_disk_commit_limit_for_test(1 << 20);
-    let disk_cell4 = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
-    let sess4_dir = root.path().join("sess-collapse-over-cap");
-    std::fs::create_dir_all(&sess4_dir).unwrap();
-    let session4 = AttachedSession::attach_with_budget(
-        &daemon,
-        disk_cell4,
-        16 << 20,
-        Budget { memory: 1024, windows: 2 },
-        &sess4_dir,
-        None,
-    );
-    let shadow4 = ShadowDisk::new(INITIAL_DISK_SIZE);
-    let pmem_base4 = session4.peer.pmem_base();
-    // Write 2 MiB of surviving dirty data (> 1 MiB commit cap) plus a distinct marker at 4 MiB.
-    shadow4.write_live(pmem_base4, 0, &vec![0xBBu8; 2 << 20]);
-    shadow4.write_live(pmem_base4, 4 << 20, &vec![0xCCu8; ps_usize]);
-    let over_cap_err = session4
-        .stream
-        .lock()
-        .unwrap()
-        .discard(4 << 20, ps)
-        .expect_err("over-cap discard collapse must fail with ENOMEM");
-    assert_eq!(over_cap_err, Errno::ENOMEM);
-    // UFFD-WP freeze must be cleanly undone (writes succeed without wedging) and all surviving
-    // bytes — including the refused discard target — must remain intact.
-    shadow4.read_and_verify_live(pmem_base4, 0, 2 << 20, "collapse-over-cap-surviving-data");
-    shadow4.read_and_verify_live(pmem_base4, 4 << 20, ps, "collapse-over-cap-target-intact");
-    shadow4.write_live(pmem_base4, 0, &vec![0x77u8; ps_usize]);
-    shadow4.read_and_verify_live(pmem_base4, 0, ps, "collapse-over-cap-unprotected-writable");
-    session4.detach_and_verify(&daemon, disk_cell4);
     drop(daemon);
 
     // Cold-restore check verifying Part 1 (`commit_full`), Part 2 (`> 4 MiB commit_dirty`), and
@@ -3519,4 +3550,108 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
     }
     assert_eq!(open_maps_refused(), 0, "ORACLE 2 VIOLATION: open_maps_refused > 0");
     eprintln!("fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify PASSED");
+}
+
+/// A discard past the mapping budget copies nothing of the mapping around it. One page's took all
+/// of the `Entry::Zeros` mapping's dirty pages into the daemon's memory, 10.5 GiB of a 10 GiB disk
+/// just written, or was refused with `ENOMEM` past the commit limit (board 19848).
+#[test]
+fn fdisk_over_budget_discard_copies_nothing() {
+    cladefs::userfaultfd_accessible().expect("/dev/userfaultfd must be accessible on Linux");
+    let _bucket = BucketEnv::start();
+    let root = tempfile::tempdir().unwrap();
+    let ps = page_size();
+    let ps_usize = ps as usize;
+    let daemon = TestDaemon::start_cold(root.path(), "over-budget-discard");
+    daemon.inner.set_disk_commit_limit_for_test(1 << 20);
+    let disk_cell = daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
+    let session_dir = root.path().join("sess");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let session = AttachedSession::attach_with_budget(
+        &daemon,
+        disk_cell,
+        16 << 20,
+        Budget { memory: 1024, windows: 2 },
+        &session_dir,
+        None,
+    );
+    let shadow = ShadowDisk::new(INITIAL_DISK_SIZE);
+    let pmem_base = session.peer.pmem_base();
+    // Write 2 MiB of surviving dirty data (> 1 MiB commit cap) plus a distinct marker at 4 MiB.
+    shadow.write_live(pmem_base, 0, &vec![0xBBu8; 2 << 20]);
+    shadow.write_live(pmem_base, 4 << 20, &vec![0xCCu8; ps_usize]);
+    let whole_node = 8 * NODE_BYTES;
+    shadow.write_live(pmem_base, whole_node - ps, &vec![0xDDu8; (NODE_BYTES + 2 * ps) as usize]);
+    for (at, len) in [(4 << 20, ps), (whole_node, NODE_BYTES), (ps, ps)] {
+        shadow
+            .discard(at, len, |at, len| session.stream.lock().unwrap().discard(at, len))
+            .unwrap_or_else(|err| panic!("over-budget discard({at:#x}, {len:#x}): {err:?}"));
+    }
+    assert_eq!(
+        daemon.inner.disk_commit_peak_bytes_for_test(),
+        0,
+        "an over-budget discard held guest pages in the daemon's memory"
+    );
+    shadow.read_and_verify_live(pmem_base, 0, INITIAL_DISK_SIZE, "over-budget-discards");
+    shadow.write_live(pmem_base, 0, &vec![0x77u8; 2 * ps_usize]);
+    shadow.read_and_verify_live(pmem_base, 0, 2 * ps, "written-after-over-budget-discards");
+    session.detach_and_verify(&daemon, disk_cell);
+}
+
+/// A discard past the mapping budget that collapses a node mapped by its files, while the guest
+/// touches the nodes before it, discarded too and not in memory yet: what the first keeps stays, and
+/// the others read zeros, not what storage still holds (board 19798). The collapse serves faults as
+/// it copies what it keeps, a moment that random discards and reads nearly never meet.
+#[test]
+fn fdisk_over_budget_collapse_races_a_fault_in_the_discard() {
+    /// How many nodes a discard reaches: the last of them it leaves all but a page of.
+    const NODES: u64 = 12;
+    cladefs::userfaultfd_accessible().expect("/dev/userfaultfd must be accessible on Linux");
+    let _bucket = BucketEnv::start();
+    let root = tempfile::tempdir().unwrap();
+    let ps = page_size();
+    let daemon = TestDaemon::start_cold(root.path(), "collapse-race");
+    let disk_cell = daemon.create_cell(0, WINDOW_LEN, CellKind::Disk, Some(1));
+    let shadow = ShadowDisk::new(WINDOW_LEN);
+    let attach = |name: String, windows: usize| {
+        let session_dir = root.path().join(name);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        AttachedSession::attach_with_budget(
+            &daemon,
+            disk_cell,
+            16 << 20,
+            Budget { memory: 1024, windows },
+            &session_dir,
+            None,
+        )
+    };
+    let fill = |session: AttachedSession| {
+        shadow.write_live(session.peer.pmem_base(), 0, &vec![0xEEu8; WINDOW_LEN as usize]);
+        shadow
+            .commit_full(|| session.stream.lock().unwrap().commit_full(true))
+            .expect("committing the disk's contents failed");
+        session.detach_and_verify(&daemon, disk_cell);
+    };
+    fill(attach("fill".into(), 64));
+    // How many mappings one node's files take isn't this test's to know: one of these budgets has
+    // room for them, and none for the discard's.
+    for windows in 2..=7 {
+        let session = attach(format!("windows-{windows}"), windows);
+        let base = session.peer.pmem_base();
+        for block in 0..WINDOW_LEN / (NODES * NODE_BYTES) {
+            let at = block * NODES * NODE_BYTES;
+            let kept = at + (NODES - 1) * NODE_BYTES;
+            shadow.write_live(base, kept, &vec![0xA5u8; NODE_BYTES as usize]);
+            shadow
+                .discard(at, kept + ps - at, |at, len| {
+                    // One node after another, so that some fault comes as the kept one is copied.
+                    let nodes = (at..kept).step_by(NODE_BYTES as usize);
+                    raced_by_reads(base, nodes, || session.stream.lock().unwrap().discard(at, len))
+                })
+                .expect("over-budget discard raced by faults failed");
+            let ctx = format!("collapse-race windows={windows} kept={kept:#x}");
+            shadow.read_and_verify_live(base, at, kept + NODE_BYTES - at, &ctx);
+        }
+        fill(session);
+    }
 }

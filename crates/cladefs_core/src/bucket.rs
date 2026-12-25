@@ -371,7 +371,7 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
     match err {
         Error::Fenced | Error::Deleted => Some(Errno::EROFS),
         Error::Stale | Error::Diverged => Some(Errno::ESTALE),
-        Error::WalHeld { .. } => Some(Errno::EBUSY),
+        Error::WalHeld { .. } | Error::WalUnreadable { .. } => Some(Errno::EBUSY),
         Error::WalUnavailable { .. } => Some(Errno::ENOTSUP),
         Error::NoCell => Some(Errno::ENOENT),
         Error::IdTaken(_) | Error::OtherKind(_) => Some(Errno::EEXIST),
@@ -2228,7 +2228,9 @@ mod tests {
             ) -> BoxFuture<'static, Result<(), PeerWalError>> {
                 Box::pin(async { Ok(()) })
             }
-            fn trim(&self, _through_segment: u64) {}
+            fn trim(&self, _through_segment: u64) -> bool {
+                true
+            }
             fn drain_requested(&self) -> BoxFuture<'static, bool> {
                 Box::pin(std::future::pending())
             }
@@ -2238,6 +2240,9 @@ mod tests {
         }
         struct StubPeerWalClient([u8; 16]);
         impl PeerWalClient for StubPeerWalClient {
+            fn recovery_limit(&self) -> u64 {
+                local_cell::peer_wal::MAX_RECOVERY_BYTES
+            }
             fn pick_peer(&self, exclude: &[String]) -> Option<String> {
                 let addr = "127.0.0.1:9999".to_owned();
                 (!exclude.contains(&addr)).then_some(addr)

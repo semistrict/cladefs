@@ -3,9 +3,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Falsum coverage-guided exploration of cladefs on a Linux x86_64 KVM host: the nightly hotbed
+# Falsim coverage-guided exploration of cladefs on a Linux x86_64 KVM host: the nightly hotbed
 # schedule `rewind-explore-nightly` runs it, and so can `hotbed run --arch amd64`. Builds (or
-# reuses) Falsum and its guest kernel and initrd, builds the cladefs rootfs
+# reuses) Falsim and its guest kernel and initrd, builds the cladefs rootfs
 # (tools/rewind/build_rootfs.sh), runs tools/rewind/explore.py once a suite, prints a summary, and
 # exits non-zero when any suite failed, found a failure, or explored nothing (no branch passed, none
 # of cladefsd's probes reached, no BUGGIFY site drawn).
@@ -15,13 +15,13 @@
 #   EXPLORE_SUITES="full_chaos same_path_crash" EXPLORE_BUDGET_S=60 tools/rewind/run_kvm_explore.sh
 #
 # Environment:
-#   FALSUM_CACHE_DIR   Falsum checkout, with its binary and guest cached in it
-#                      (default /work/.hotbed/falsum)
-#   FALSUM_GIT_URL     Falsum's remote (default https://github.com/semistrict/falsum.git)
-#   FALSUM_REV         Falsum commit to build (default: the pinned one below; `main` follows it)
-#   FALSUM_REBUILD     1 to rebuild Falsum and its guest even when cached (default 0)
-#   FALSUM_KERNEL      a guest kernel to use instead of building one (with FALSUM_INITRD)
-#   FALSUM_INITRD      a guest initrd to use instead of building one (with FALSUM_KERNEL)
+#   FALSIM_CACHE_DIR   Falsim checkout, with its binary and guest cached in it
+#                      (default /work/.hotbed/falsim)
+#   FALSIM_GIT_URL     Falsim's remote (default https://github.com/semistrict/falsim.git)
+#   FALSIM_REV         Falsim commit to build (default: the pinned one below; `main` follows it)
+#   FALSIM_REBUILD     1 to rebuild Falsim and its guest even when cached (default 0)
+#   FALSIM_KERNEL      a guest kernel to use instead of building one (with FALSIM_INITRD)
+#   FALSIM_INITRD      a guest initrd to use instead of building one (with FALSIM_KERNEL)
 #   SKIP_ROOTFS_BUILD  1 to reuse an existing rootfs image (default 0)
 #   SANCOV             1 for the SanCov rootfs (--config=rewind-sancov-x86_64; default 0)
 #   EXPLORE_SUITES     suites to run, space or comma separated (default: the chaos client's six)
@@ -48,14 +48,14 @@ if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     exit 1
 fi
 
-# semistrict/falsum main as of 2026-12-25, the Falsum this exploration last ran against. Falsum is
-# RewindVM's hard fork and successor (semistrict/rewindvm is archived).
-PINNED_FALSUM_REV=297465e80936a1785d00cc51ea7ebe1e75ed558b
-FALSUM_CACHE_DIR="${FALSUM_CACHE_DIR:-/work/.hotbed/falsum}"
-FALSUM_REPO="$FALSUM_CACHE_DIR"
-FALSUM_GIT_URL="${FALSUM_GIT_URL:-https://github.com/semistrict/falsum.git}"
-FALSUM_REV="${FALSUM_REV:-$PINNED_FALSUM_REV}"
-FALSUM_REBUILD="${FALSUM_REBUILD:-0}"
+# semistrict/falsim main as of 2026-12-25, the Falsim this exploration last ran against. Falsim is
+# RewindVM's hard fork and successor (semistrict/rewindvm is archived), named Falsum until that day.
+PINNED_FALSIM_REV=2b11f8ce40464e91ae6c0c10a4e6843d868f4c7f
+FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
+FALSIM_REPO="$FALSIM_CACHE_DIR"
+FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
+FALSIM_REV="${FALSIM_REV:-$PINNED_FALSIM_REV}"
+FALSIM_REBUILD="${FALSIM_REBUILD:-0}"
 SKIP_ROOTFS_BUILD="${SKIP_ROOTFS_BUILD:-0}"
 SANCOV="${SANCOV:-0}"
 
@@ -70,44 +70,44 @@ if [ -z "${EXPLORE_JOBS:-}" ]; then
     [ "$EXPLORE_JOBS" -gt 12 ] && EXPLORE_JOBS=12
 fi
 
-# 1. Falsum at FALSUM_REV: checkout and release binary, cached by commit.
-if [ ! -d "$FALSUM_REPO/.git" ]; then
-    echo "=== Cloning Falsum into $FALSUM_REPO ==="
-    rm -rf "$FALSUM_REPO"
-    mkdir -p "$(dirname "$FALSUM_REPO")"
-    git clone --quiet "$FALSUM_GIT_URL" "$FALSUM_REPO"
+# 1. Falsim at FALSIM_REV: checkout and release binary, cached by commit.
+if [ ! -d "$FALSIM_REPO/.git" ]; then
+    echo "=== Cloning Falsim into $FALSIM_REPO ==="
+    rm -rf "$FALSIM_REPO"
+    mkdir -p "$(dirname "$FALSIM_REPO")"
+    git clone --quiet "$FALSIM_GIT_URL" "$FALSIM_REPO"
 fi
-if [ "$FALSUM_REV" = main ] || ! git -C "$FALSUM_REPO" cat-file -e "$FALSUM_REV^{commit}" 2>/dev/null; then
-    git -C "$FALSUM_REPO" fetch --quiet origin
+if [ "$FALSIM_REV" = main ] || ! git -C "$FALSIM_REPO" cat-file -e "$FALSIM_REV^{commit}" 2>/dev/null; then
+    git -C "$FALSIM_REPO" fetch --quiet origin
 fi
-if [ "$FALSUM_REV" = main ]; then
-    git -C "$FALSUM_REPO" checkout --quiet --detach origin/main
+if [ "$FALSIM_REV" = main ]; then
+    git -C "$FALSIM_REPO" checkout --quiet --detach origin/main
 else
-    git -C "$FALSUM_REPO" checkout --quiet --detach "$FALSUM_REV"
+    git -C "$FALSIM_REPO" checkout --quiet --detach "$FALSIM_REV"
 fi
-CUR_REV="$(git -C "$FALSUM_REPO" rev-parse HEAD)"
+CUR_REV="$(git -C "$FALSIM_REPO" rev-parse HEAD)"
 
-FALSUM_BIN="$FALSUM_REPO/target/release/falsum"
-BUILT_REV_FILE="$FALSUM_REPO/target/release/.falsum-built-rev"
-if [ ! -x "$FALSUM_BIN" ] || [ "$CUR_REV" != "$(cat "$BUILT_REV_FILE" 2>/dev/null)" ] || [ "$FALSUM_REBUILD" = 1 ]; then
-    # Falsum is its own project, built its own way (cladefs's Bazel-only rule is for cladefs).
-    echo "=== Building Falsum ${CUR_REV:0:12} ==="
-    (cd "$FALSUM_REPO" && cargo build --release --locked --bin falsum)
+FALSIM_BIN="$FALSIM_REPO/target/release/falsim"
+BUILT_REV_FILE="$FALSIM_REPO/target/release/.falsim-built-rev"
+if [ ! -x "$FALSIM_BIN" ] || [ "$CUR_REV" != "$(cat "$BUILT_REV_FILE" 2>/dev/null)" ] || [ "$FALSIM_REBUILD" = 1 ]; then
+    # Falsim is its own project, built its own way (cladefs's Bazel-only rule is for cladefs).
+    echo "=== Building Falsim ${CUR_REV:0:12} ==="
+    (cd "$FALSIM_REPO" && cargo build --release --locked --bin falsim)
     printf '%s\n' "$CUR_REV" > "$BUILT_REV_FILE"
 else
-    echo "=== Reusing Falsum ${CUR_REV:0:12} ($FALSUM_BIN) ==="
+    echo "=== Reusing Falsim ${CUR_REV:0:12} ($FALSIM_BIN) ==="
 fi
 
-# 2. Falsum's x86_64 guest kernel and initrd, built by its flake at the same commit.
-if [ -n "${FALSUM_KERNEL:-}" ] && [ -n "${FALSUM_INITRD:-}" ]; then
-    echo "=== Using the given FALSUM_KERNEL and FALSUM_INITRD ==="
+# 2. Falsim's x86_64 guest kernel and initrd, built by its flake at the same commit.
+if [ -n "${FALSIM_KERNEL:-}" ] && [ -n "${FALSIM_INITRD:-}" ]; then
+    echo "=== Using the given FALSIM_KERNEL and FALSIM_INITRD ==="
 else
-    GUEST_DIR="$FALSUM_CACHE_DIR/guest-x86_64"
+    GUEST_DIR="$FALSIM_CACHE_DIR/guest-x86_64"
     GUEST_REV_FILE="$GUEST_DIR/.guest-built-rev"
-    FALSUM_KERNEL="$GUEST_DIR/vmlinux"
-    FALSUM_INITRD="$GUEST_DIR/initrd"
-    if [ ! -f "$FALSUM_KERNEL" ] || [ ! -f "$FALSUM_INITRD" ] \
-        || [ "$CUR_REV" != "$(cat "$GUEST_REV_FILE" 2>/dev/null)" ] || [ "$FALSUM_REBUILD" = 1 ]; then
+    FALSIM_KERNEL="$GUEST_DIR/vmlinux"
+    FALSIM_INITRD="$GUEST_DIR/initrd"
+    if [ ! -f "$FALSIM_KERNEL" ] || [ ! -f "$FALSIM_INITRD" ] \
+        || [ "$CUR_REV" != "$(cat "$GUEST_REV_FILE" 2>/dev/null)" ] || [ "$FALSIM_REBUILD" = 1 ]; then
         if ! command -v nix >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends nix-bin ca-certificates xz-utils >/dev/null
@@ -119,10 +119,10 @@ else
         export NIX_CONFIG='extra-experimental-features = nix-command flakes
 sandbox = false
 substituters = https://cache.nixos.org'
-        echo "=== Building Falsum's x86_64 guest kernel and initrd (${CUR_REV:0:12}) ==="
+        echo "=== Building Falsim's x86_64 guest kernel and initrd (${CUR_REV:0:12}) ==="
         mkdir -p "$GUEST_DIR"
         (
-            cd "$FALSUM_REPO"
+            cd "$FALSIM_REPO"
             nix build .#kernel -o "$GUEST_DIR/kernel-out"
             nix build .#initrd -o "$GUEST_DIR/initrd-out"
         )
@@ -136,28 +136,28 @@ substituters = https://cache.nixos.org'
         BUILT_K="$(first_file "$GUEST_DIR/kernel-out" vmlinux bzImage 'vmlinuz*')"
         BUILT_I="$(first_file "$GUEST_DIR/initrd-out" initrd initrd.img 'initrd.*' 'initramfs*')"
         if [ -z "$BUILT_K" ] || [ -z "$BUILT_I" ]; then
-            echo "error: Falsum's nix build gave no kernel or initrd under $GUEST_DIR" >&2
+            echo "error: Falsim's nix build gave no kernel or initrd under $GUEST_DIR" >&2
             ls -la "$GUEST_DIR/kernel-out" "$GUEST_DIR/initrd-out" >&2 || true
             exit 1
         fi
-        cp -fL "$BUILT_K" "$FALSUM_KERNEL"
-        cp -fL "$BUILT_I" "$FALSUM_INITRD"
+        cp -fL "$BUILT_K" "$FALSIM_KERNEL"
+        cp -fL "$BUILT_I" "$FALSIM_INITRD"
         printf '%s\n' "$CUR_REV" > "$GUEST_REV_FILE"
     else
-        echo "=== Reusing Falsum's guest kernel and initrd (${CUR_REV:0:12}) ==="
+        echo "=== Reusing Falsim's guest kernel and initrd (${CUR_REV:0:12}) ==="
     fi
 fi
-for f in "$FALSUM_KERNEL" "$FALSUM_INITRD"; do
+for f in "$FALSIM_KERNEL" "$FALSIM_INITRD"; do
     [ -f "$f" ] || { echo "error: $f does not exist" >&2; exit 1; }
 done
-echo "=== Guest kernel: $FALSUM_KERNEL | initrd: $FALSUM_INITRD ==="
+echo "=== Guest kernel: $FALSIM_KERNEL | initrd: $FALSIM_INITRD ==="
 
-# 3. The Falsum Python SDK's environment: uv's, or python3's when it already has the SDK.
-SDK="$FALSUM_REPO/sdk/python"
+# 3. The Falsim Python SDK's environment: uv's, or python3's when it already has the SDK.
+SDK="$FALSIM_REPO/sdk/python"
 export PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}"
 if command -v uv >/dev/null 2>&1; then
     PYTHON=(uv run --directory "$SDK" python)
-elif python3 -c "from falsum import Cluster, DiskFaults" >/dev/null 2>&1; then
+elif python3 -c "from falsim import Cluster, DiskFaults" >/dev/null 2>&1; then
     PYTHON=(python3)
 else
     echo "=== Installing uv into $HOME/.local/bin ==="
@@ -175,13 +175,13 @@ else
     ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-rewind-x86_64.erofs"
 fi
 if [ "$SKIP_ROOTFS_BUILD" != 1 ] || [ ! -f "$ROOTFS" ]; then
-    SANCOV="$SANCOV" FALSUM_INITRD="$FALSUM_INITRD" OUT_DIR="$ARTIFACTS_DIR" \
+    SANCOV="$SANCOV" FALSIM_INITRD="$FALSIM_INITRD" OUT_DIR="$ARTIFACTS_DIR" \
         "$REPO_ROOT/tools/rewind/build_rootfs.sh"
 else
     echo "=== Reusing $ROOTFS (SKIP_ROOTFS_BUILD=1) ==="
 fi
 
-# 5. Each suite, its report kept. Falsum's explore sometimes never returns (board 17626): a
+# 5. Each suite, its report kept. Falsim's explore sometimes never returns (board 17626): a
 # suite gets its budget, one branch's wall timeout beyond it, and a margin, then its whole process
 # group (the SDK, its server, the workers) is killed and the suite counted HUNG.
 SUITE_LIMIT_S=$(( EXPLORE_BUDGET_S + EXPLORE_WALL_TIMEOUT_S + 180 ))
@@ -234,9 +234,9 @@ for suite in "${SUITES[@]}"; do
     set +e
     bounded "$SUITE_LIMIT_S" "${PYTHON[@]}" -u "$REPO_ROOT/tools/rewind/explore.py" \
         --suite "$suite" \
-        --falsum-bin "$FALSUM_BIN" \
-        --kernel "$FALSUM_KERNEL" \
-        --initrd "$FALSUM_INITRD" \
+        --falsim-bin "$FALSIM_BIN" \
+        --kernel "$FALSIM_KERNEL" \
+        --initrd "$FALSIM_INITRD" \
         --rootfs "$ROOTFS" \
         --time-budget-s "$EXPLORE_BUDGET_S" \
         --branches "$EXPLORE_BRANCHES" \

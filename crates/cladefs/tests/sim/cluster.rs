@@ -682,6 +682,9 @@ async fn boot_cluster_host(
 
     node_local::env::set_vars([("CLADEFS_MASTER_KEY", master_key())]);
     let daemon = Daemon::new();
+    if config.low_recovery_limit {
+        daemon.set_recovery_limit_for_test(super::config::LOW_RECOVERY_LIMIT);
+    }
     state.register(host, daemon.clone());
     daemon.use_bucket(bucket.clone());
 

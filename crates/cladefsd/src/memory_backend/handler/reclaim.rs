@@ -817,6 +817,12 @@ pub(super) fn read_runs_snapshot(
     Ok((slices, buf, read_ns))
 }
 
+/// The bytes from the first of `chosen` nodes, in order, to the end of the last.
+#[cfg(target_os = "linux")]
+fn span_of(chosen: &[(u64, u64, u64, u64)]) -> Range<u64> {
+    chosen.first().map_or(0, |node| node.1)..chosen.last().map_or(0, |node| node.2)
+}
+
 /// Verifies candidate victim nodes for `F_DISK` private-page reclaim on [`DiskReclaimPool`]:
 /// scans private runs via [`GuestMemory::private_pages`], reads live pages via
 /// [`GuestMemory::read`] and committed pages via `BlockDevice::read_no_fill` in coalesced chunks
@@ -1175,7 +1181,7 @@ impl Vm {
         };
         let blocks = disk.blocks.clone();
         let scan_gen = disk.lru_gen;
-        let pending_discards = self.effective_pending_discards(index).to_vec();
+        let pending_discards = self.effective_pending_discards(index, &span_of(&chosen));
         let base = self.regions[index].described.base_host_virt_addr;
         // Freeze candidate victim nodes with UFFD-WP before verifying via
         // `GuestMemory::private_pages` + `GuestMemory::read` (on `DiskReclaimPool`, off the
@@ -2436,7 +2442,7 @@ impl Vm {
             self.clear_vq_reclaim_protected_and_add_lazy(index, &[]);
             return Ok(false);
         };
-        let pending_discards = self.effective_pending_discards(index).to_vec();
+        let pending_discards = self.effective_pending_discards(index, &span_of(&chosen));
         let base = self.regions[index].described.base_host_virt_addr;
         let mut armed = 0usize;
         for r in &protect_ranges {

@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Guest RAM whose host memory its caller fills (board 13994): a memory cell's window, cladefs's
-//! `MemoryCell::window_in_ram`, maps its pages there before a machine is restored onto it
-//! ([`Machine::restore_with`](crate::Machine::restore_with)), and maps them anew as the cell
-//! changes while the machine runs, each change followed by a [`rebind`](GuestRam::rebind):
+//! Guest RAM whose host memory its caller fills (board 13994): a memory backend's client
+//! (`memory_backend`) maps its pages there before a machine is restored onto it
+//! ([`Machine::restore_with`](crate::Machine::restore_with)), and maps them anew as the backend
+//! changes them while the machine runs. [`GuestRam::map`] maps each change into the guest too, as
 //! Hypervisor.framework binds a guest page to the host's page as it maps it, and follows no later
 //! change of the host's mapping (`coherence_tests`). While a range is mapped anew, the guest's
 //! accesses there exit, and wait for it before they are retried ([`GuestRam::wait`]).
@@ -325,7 +325,7 @@ impl GuestRam {
     }
 
     /// Has `taken` take the pages the guest gives back (its balloon's), rather than libmachine
-    /// freeing their memory: a memory cell's window maps the cell's pages there again. Once; a
+    /// freeing their memory: a memory backend's client maps the cell's pages there again. Once; a
     /// later call is ignored. A failure is the guest's memory unlike what it gave: the machine
     /// stops.
     pub fn on_given_back(
@@ -337,9 +337,9 @@ impl GuestRam {
     }
 
     /// Maps `len` bytes at `offset` in the RAM, whole host pages, from `backing`, over whatever
-    /// was there, its pages the guest's private copies too, then maps them into the VM anew
-    /// ([`rebind`](cladefs::GuestRam::rebind)): what cladefsd's memory backend lists the RAM as
-    /// (board 15017). `EINVAL` for a range not whole pages of the RAM.
+    /// was there, its pages the guest's private copies too, then maps them into the VM anew: what
+    /// cladefsd's memory backend lists the RAM as (board 15017). `EINVAL` for a range not whole
+    /// pages of the RAM.
     ///
     /// # Safety
     ///
@@ -760,42 +760,6 @@ impl GuestRam {
     }
 }
 
-impl GuestRam {
-    fn rebind_locked(&self, bound: &mut Bound, offset: u64, len: u64) {
-        let range = offset..offset + len;
-        assert!(offset + len <= self.size as u64, "{len:#x} bytes at {offset:#x} past the RAM");
-        if let Some(start) = bound.guest_addr {
-            if let Err(err) =
-                unmap_stage2_range(&mut bound.stage2_unmapped, start, range.clone(), |addr, n| {
-                    // SAFETY: `addr..addr + n` is currently mapped in HVF stage-2.
-                    check("unmap guest RAM", unsafe { hv_vm_unmap(addr, n) })
-                })
-            {
-                panic!("{len:#x} bytes of RAM at {offset:#x}: {err}");
-            }
-            // SAFETY: Within the RAM's reservation, which the VM maps at `start` while bound: its
-            // pages mapped anew from what is there now, the guest's accesses waiting meanwhile.
-            let ret = unsafe {
-                hv_vm_map(
-                    self.host.as_ptr().add(offset as usize).cast(),
-                    start + offset,
-                    len as usize,
-                    HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
-                )
-            };
-            if let Err(err) = check("map guest RAM anew", ret) {
-                panic!("{len:#x} bytes of RAM at {offset:#x}: {err}");
-            }
-        }
-        let had_holes = !bound.no_access.is_empty();
-        bound.no_access.remove(range.clone());
-        if had_holes {
-            bound.mapped_mem_dirty = true;
-        }
-        bound.stage2_unmapped.remove(range);
-    }
-}
-
 fn mincore_runs(host: NonNull<u8>, mapped: impl Iterator<Item = Range<u64>>) -> Vec<Range<u64>> {
     const MINCORE_INCORE: u8 = 0x1;
     const MINCORE_PAGED_OUT: u8 = 0x20;
@@ -840,31 +804,6 @@ fn mincore_runs(host: NonNull<u8>, mapped: impl Iterator<Item = Range<u64>>) -> 
         }
     }
     runs
-}
-
-impl cladefs::GuestRam for GuestRam {
-    fn host(&self) -> NonNull<u8> {
-        self.host
-    }
-
-    fn size(&self) -> u64 {
-        self.size as u64
-    }
-
-    fn rebind(&self, offset: u64, len: u64) {
-        let mut bound = self.bound.write().unwrap_or_else(|e| e.into_inner());
-        self.rebind_locked(&mut bound, offset, len);
-    }
-
-    fn remap_and_rebind(&self, apply: &mut dyn FnMut() -> Vec<Range<u64>>) {
-        // Hold `bound.write()` across BOTH host mapping replacement (`apply`) and stage-2 rebind
-        // so an in-process window remap cannot race snapshot scanners (review 370 #2195).
-        let mut bound = self.bound.write().unwrap_or_else(|e| e.into_inner());
-        let changed = apply();
-        for range in changed {
-            self.rebind_locked(&mut bound, range.start, range.end - range.start);
-        }
-    }
 }
 
 impl Drop for GuestRam {

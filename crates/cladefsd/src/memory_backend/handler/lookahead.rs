@@ -614,36 +614,11 @@ impl Vm {
         let (generation, worker_id) = disk.lookahead.admit_window(planned_start..planned_end);
         let read = LookaheadRead::new(disk, start..window_end);
         let progress = Arc::clone(&disk.lookahead.progress);
-        let pending_discards: Vec<Range<u64>> =
-            match self.committer.as_ref().and_then(|w| w.pending_discards(disk.id)) {
-                None => disk
-                    .pending_discards
-                    .iter()
-                    .filter(|r| r.end > start && r.start < window_end)
-                    .cloned()
-                    .collect(),
-                Some(queued) => {
-                    let mut all_discards: Vec<Range<u64>> = queued
-                        .iter()
-                        .filter(|r| r.end > start && r.start < window_end)
-                        .cloned()
-                        .collect();
-                    if !disk.pending_discards.is_empty() {
-                        let extra: Vec<Range<u64>> = disk
-                            .pending_discards
-                            .iter()
-                            .filter(|r| r.end > start && r.start < window_end)
-                            .cloned()
-                            .collect();
-                        union_ranges_bulk(&mut all_discards, &extra);
-                    }
-                    all_discards
-                }
-            };
         let blocks = Arc::downgrade(disk.blocks.blocks());
         let cell = Arc::downgrade(live);
         let tracker = Arc::clone(&disk.lookahead_tracker);
         let cancel = Arc::clone(&disk.lookahead_cancel);
+        let pending_discards = self.effective_pending_discards(index, &(start..window_end));
         let runtime = self.runtime.clone();
 
         // `LookaheadTaskGuard` is constructed OUTSIDE `async move` so even a pre-poll abort drops

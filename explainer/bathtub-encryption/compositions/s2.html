@@ -1,0 +1,21 @@
+<template>
+  <style>#root { position: absolute; inset: 0; }</style>
+  <link rel="stylesheet" href="assets/overlay.css" />
+  <div id="root" data-composition-id="s2" data-width="1920" data-height="1080">
+    <div id="s2-title" class="rail-title">Plain in memory. <span class="accent">Encrypted at rest.</span></div>
+    <div id="s2-memory" class="storage-row" style="top:330px"><div class="storage-place">host memory</div><div class="storage-state"><strong>plain</strong></div></div>
+    <div id="s2-disk" class="storage-row" style="top:480px"><div class="storage-place">host disk</div><div class="storage-state"><strong>encrypted</strong></div></div>
+    <div id="s2-peers" class="storage-row" style="top:630px"><div class="storage-place">peer disks</div><div class="storage-state"><strong>encrypted</strong></div></div>
+    <div id="s2-bucket" class="storage-row" style="top:780px"><div class="storage-place">bucket</div><div class="storage-state"><strong>encrypted</strong></div></div>
+    <div id="s2-note" class="rail-note" style="top:940px">Encrypted before it is written.</div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#s2-title", { clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0% 0 0)", duration: 0.45, ease: "power2.out" }, 0.05);
+    const rows = ["#s2-memory", "#s2-disk", "#s2-peers", "#s2-bucket"];
+    const times = [1.8, 4.3, 5.55, 6.6];
+    rows.forEach((row, i) => tl.fromTo(row, { opacity: 0, x: 42 }, { opacity: 1, x: 0, duration: 0.35, ease: "power2.out" }, times[i]));
+    tl.fromTo("#s2-note", { opacity: 0, x: 24 }, { opacity: 1, x: 0, duration: 0.35, ease: "power2.out" }, 7.05);
+    window.__timelines["s2"] = tl;
+  </script>
+</template>

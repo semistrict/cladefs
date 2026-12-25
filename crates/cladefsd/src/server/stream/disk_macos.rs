@@ -414,7 +414,7 @@ impl Connection {
             log::error!("cladefsd: discarding {len} bytes of DAX disk at {at:#x}: {err:#}");
             return Err(Errno::EIO);
         }
-        dax_disk_add_range(&mut disk.pending_discards, at..end);
+        block_device::ranges::add_range(&mut disk.pending_discards, at..end);
         // For already-populated chunk ranges `[chunk_start..mapped_end)`, publish `Zeros`
         // (`Private::End`) into `DaxWindow` so live sibling blocks in the same 16 KiB Apple
         // Silicon host page stay mapped while any `Unit::Private` / `Unit::CleanPrivate` within

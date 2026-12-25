@@ -141,7 +141,7 @@ impl SeedProfile {
     /// Generates a complete deterministic [`Schedule`] from `seed`.
     pub fn generate(self, seed: u64) -> Schedule {
         let mut rng = Rng::new(seed);
-        let config = self.build_config(&mut rng);
+        let mut config = self.build_config(&mut rng);
         let op_count = match self {
             Self::Swarm => rng.range(18, 32),
             Self::PeerWal | Self::InlineCleanup => rng.range(16, 26),
@@ -172,13 +172,10 @@ impl SeedProfile {
                 | Self::Abandoning
         );
 
-        Schedule {
-            madsim_seed: seed,
-            buggify_salt: (rng.next_u64() & 0xffff) as u16,
-            config,
-            ops,
-            verify_gc_quiet,
-        }
+        let buggify_salt = (rng.next_u64() & 0xffff) as u16;
+        // Drawn last, so that the seeds kept draw the rest as they did.
+        config.low_recovery_limit = matches!(self, Self::PeerWal | Self::Swarm) && rng.chance(1, 2);
+        Schedule { madsim_seed: seed, buggify_salt, config, ops, verify_gc_quiet }
     }
 
     /// Whether its runs are about ephemeral cells and their hand-overs.

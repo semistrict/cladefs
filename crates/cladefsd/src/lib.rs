@@ -192,7 +192,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use cladefs_fs::import::{DiskFs, DiskImportOptions};
-pub use client::{CellClient, DaemonConnection, Unmapped, spawn_on_replies};
+pub use client::{CellClient, DaemonConnection, spawn_on_replies};
 #[cfg(not(madsim))]
 pub use control::{ServedMemory, serve_control};
 pub use daemon::Daemon;

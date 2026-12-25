@@ -7,31 +7,6 @@
 
 use super::*;
 
-/// Effective discard overlay returned by [`Vm::effective_pending_discards`], borrowing either
-/// `disk.pending_discards` or `CommitWorker`'s precomputed `Arc<[Range<u64>]>` summary with zero
-/// heap allocation in the common case (review 857 #5009).
-pub(super) enum EffectiveDiscards<'a> {
-    Borrowed(&'a [Range<u64>]),
-    #[cfg(target_os = "linux")]
-    Shared(Arc<[Range<u64>]>),
-    #[cfg(target_os = "linux")]
-    Owned(Vec<Range<u64>>),
-}
-
-impl std::ops::Deref for EffectiveDiscards<'_> {
-    type Target = [Range<u64>];
-
-    fn deref(&self) -> &[Range<u64>] {
-        match self {
-            Self::Borrowed(slice) => slice,
-            #[cfg(target_os = "linux")]
-            Self::Shared(arc) => arc,
-            #[cfg(target_os = "linux")]
-            Self::Owned(vec) => vec,
-        }
-    }
-}
-
 /// A window that is its cell's block device, byte for byte (doc-4's `F_DISK`, board 14870): served
 /// from the cell's image (contiguous unregistered `Entry::Zeros` for all-hole spans with 2 MiB
 /// THP, `Entry::Lazy` for populated nodes mapped on demand). Guest dirty pages are tracked by the
@@ -378,28 +353,27 @@ impl Drop for Disk {
 }
 
 impl Vm {
-    /// Returns sorted, disjoint discard ranges that must be overlaid on reads of `disk.blocks`:
-    /// uncommitted `disk.pending_discards` plus any committed-but-unflushed `Ordered` discards in
-    /// `CommitWorker` (net of subsequent queued writes; board 16673, review 857 #5009). Callers
-    /// must snapshot this BEFORE reading `disk.blocks` so a concurrent async discard flush
-    /// finishing mid-read cannot retire the overlay after stale pre-discard bytes were read
+    /// Returns the sorted, disjoint discard ranges overlapping `span` that must be overlaid on reads
+    /// of `disk.blocks` there: uncommitted `disk.pending_discards` plus any committed-but-unflushed
+    /// `Ordered` discards in `CommitWorker` (net of subsequent queued writes; board 16673, review
+    /// 857 #5009). Of `span` alone, as a trimmed disk has a million and each fault asks (board
+    /// 19760). Callers must snapshot this BEFORE reading `disk.blocks` so a concurrent async discard
+    /// flush finishing mid-read cannot retire the overlay after stale pre-discard bytes were read
     /// (review 857 #5006).
-    pub(super) fn effective_pending_discards(&self, index: usize) -> EffectiveDiscards<'_> {
-        let Some(disk) = self.regions[index].disk() else {
-            return EffectiveDiscards::Borrowed(&[]);
-        };
+    pub(super) fn effective_pending_discards(
+        &self,
+        index: usize,
+        span: &Range<u64>,
+    ) -> Vec<Range<u64>> {
+        let Some(disk) = self.regions[index].disk() else { return Vec::new() };
+        let uncommitted = slice_overlapping(&disk.pending_discards, span);
         #[cfg(target_os = "linux")]
-        if let Some(worker) = self.committer.as_ref()
-            && let Some(queued) = worker.pending_discards(disk.id)
-        {
-            if disk.pending_discards.is_empty() {
-                return EffectiveDiscards::Shared(queued);
-            }
-            let mut merged = queued.to_vec();
-            union_ranges_bulk(&mut merged, &disk.pending_discards);
-            return EffectiveDiscards::Owned(merged);
+        if let Some(queued) = self.committer.as_ref().and_then(|c| c.pending_discards(disk.id)) {
+            let mut discards = slice_overlapping(&queued, span).to_vec();
+            union_ranges_bulk(&mut discards, uncommitted);
+            return discards;
         }
-        EffectiveDiscards::Borrowed(&disk.pending_discards)
+        uncommitted.to_vec()
     }
 
     /// Makes extent device `device`'s window the block device of `cell`, the cell the device serves
@@ -1666,24 +1640,48 @@ impl Vm {
                 _ => entries.push(Entry::Zeros { offset: from, len: to - from }),
             }
         }
+        // Pending before any of its pages goes: a fault served meanwhile, of a page or a node not
+        // held yet, reads zeros then, rather than put back for good what storage still holds.
+        #[cfg(target_os = "linux")]
+        let pending_before: Vec<Range<u64>> = slice_overlapping(&disk.pending_discards, &(at..end))
+            .iter()
+            .map(|range| range.start.max(at)..range.end.min(end))
+            .collect();
+        add_range(&mut disk.pending_discards, at..end);
         let mut collapsed = false;
         if !entries.is_empty() {
             let steps = self.lay_out(index, &entries);
             #[cfg(target_os = "linux")]
             if self.mappings(true) > self.budget.windows {
                 // Splitting materialized `F_DISK` nodes with `Entry::Zeros` would exceed
-                // `budget.windows` (board 15264): undo the split and collapse the affected nodes
-                // back into `Entry::Lazy` (reinstalling any surviving dirty pages via `uffd.copy`)
-                // without flushing `disk.blocks` or adding VMAs.
+                // `budget.windows` (board 15264): undo the split, and zero what is discarded in
+                // place, or collapse the nodes that can't be back into `Entry::Lazy` (reinstalling
+                // any surviving dirty pages via `uffd.copy`), without flushing `disk.blocks` or
+                // adding VMAs.
                 self.regions[index].layout.undo(steps);
-                if let Err(errno) = self.collapse_discarded_nodes(
-                    index,
-                    &affected_nodes,
-                    at..end,
-                    node_bytes,
-                    size,
-                )? {
+                let discard = at..end;
+                let (in_place, to_collapse): (Vec<u64>, Vec<u64>) = (affected_nodes.into_iter())
+                    .partition(|&node| self.discards_in_place(index, node, &discard));
+                // A collapse may refuse, before it serves a fault or changes a mapping: so it comes
+                // first, and the discard then is as if never asked.
+                if !to_collapse.is_empty()
+                    && let Err(errno) = self.collapse_discarded_nodes(
+                        index,
+                        &to_collapse,
+                        discard.clone(),
+                        node_bytes,
+                        size,
+                    )?
+                {
+                    let disk = self.regions[index].disk_mut().expect("disk verified above");
+                    sub_range(&mut disk.pending_discards, at..end);
+                    for range in pending_before {
+                        add_range(&mut disk.pending_discards, range);
+                    }
                     return Ok(Err(errno));
+                }
+                for node in in_place {
+                    self.zero_discarded_in_place(index, node, &discard)?;
                 }
                 collapsed = true;
             } else {
@@ -1692,7 +1690,7 @@ impl Vm {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (&affected_nodes, &mut collapsed);
+                let _ = (affected_nodes, &mut collapsed);
                 drop(steps);
                 self.send_map(index, entries, &[])?;
             }
@@ -1702,10 +1700,76 @@ impl Vm {
             cut(&mut region.pieces, at, end);
         }
         if let Some(disk) = region.disk_mut() {
-            disk.dirty.retain(|&page| !(at..end).contains(&page));
-            add_range(&mut disk.pending_discards, at..end);
+            disk.dirty.extract_if(at..end, |_| true).for_each(drop);
         }
         Ok(Ok(()))
+    }
+
+    /// What `discard` covers of `node`, a node of region `index`'s disk.
+    #[cfg(target_os = "linux")]
+    fn discarded_part(&self, index: usize, node: u64, discard: &Range<u64>) -> Range<u64> {
+        let disk = self.regions[index].disk().expect("disk checked by caller");
+        let bytes = node_bytes(&disk.blocks);
+        (node * bytes).max(discard.start)..((node + 1) * bytes).min(disk.size).min(discard.end)
+    }
+
+    /// Whether [`Self::zero_discarded_in_place`] can discard `discard`'s part of `node`, a
+    /// materialized `F_DISK` node: anonymous memory all of it, no file entry's. Not a node of
+    /// `Entry::Lazy` discarded whole, whose memory a collapse frees for little; one of
+    /// `Entry::Zeros` stays in the mapping it shares with others, all of which a collapse would
+    /// copy (board 19848). Not if its memory can't be written, either.
+    #[cfg(target_os = "linux")]
+    fn discards_in_place(&self, index: usize, node: u64, discard: &Range<u64>) -> bool {
+        let region = &self.regions[index];
+        let part = self.discarded_part(index, node, discard);
+        let mapped_by_file = (region.pieces.range(..part.end).next_back())
+            .is_some_and(|(&at, piece)| at + piece.len() > part.start);
+        let whole = part == self.discarded_part(index, node, &(0..u64::MAX));
+        self.guest.writable()
+            && !mapped_by_file
+            && (!whole || !region.layout.unregistered_zeros_in(part).is_empty())
+    }
+
+    /// Zeroes in place the pages held in `discard`'s part of `node`
+    /// ([`Self::discards_in_place`]). A guest that trims a fragmented disk discards a node page by
+    /// page, and [`Self::collapse_discarded_nodes`] reads and installs all of it each time (board
+    /// 19798). A page not held needs nothing: of `Entry::Zeros` it reads zeros, and of
+    /// `Entry::Lazy` its fault does, as the discard is pending.
+    #[cfg(target_os = "linux")]
+    fn zero_discarded_in_place(
+        &mut self,
+        index: usize,
+        node: u64,
+        discard: &Range<u64>,
+    ) -> Result<(), Error> {
+        /// How often the VM process may drop a page between the look for it and its zeroing.
+        const TRIES: usize = 16;
+        bucket_cell::buggify::probe("fdisk_discard_in_place");
+        let base = self.regions[index].described.base_host_virt_addr;
+        let part = self.discarded_part(index, node, discard);
+        for _ in 0..TRIES {
+            let held = (self.guest.private_pages())
+                .and_then(|pages| pages.runs(base + part.start, base + part.end))
+                .map_err(|err| Error::io("the discarded pages it holds", err))?;
+            let zeroed = (self.guest.zero_held(&held))
+                .map_err(|err| Error::io("zeroing discarded pages", err))?;
+            if zeroed {
+                return Ok(());
+            }
+            // One went since, or is but the mark of a page write-protected as it went, which some
+            // hosts' pagemaps show as held.
+            for run in shift_va_runs(held, base, part.clone()) {
+                if self.regions[index].layout.unregistered_zeros_in(run.clone()).is_empty() {
+                    self.uffd_writeprotect(
+                        base + run.start,
+                        run.end - run.start,
+                        false,
+                        &format!("unprotecting discarded {:#x}", base + run.start),
+                    )?;
+                }
+            }
+        }
+        Err(Error::protocol(format!("node {node}'s discarded pages went as they were zeroed")))
     }
 
     /// Collapses materialized `F_DISK` `nodes` affected by an uncommitted `discard` (`at..end`)
@@ -1817,7 +1881,9 @@ impl Vm {
         let snapshot_result: Result<CollapseSnapshot, Error> = (|| {
             let pagemap =
                 self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
-            let mut effective_discards = self.effective_pending_discards(index).to_vec();
+            let span = collapse_nodes.first().map_or(0, |&node| node * node_bytes)
+                ..collapse_nodes.last().map_or(0, |&node| (node + 1) * node_bytes);
+            let mut effective_discards = self.effective_pending_discards(index, &span);
             add_range(&mut effective_discards, discard.clone());
 
             let mut clean_nodes: Vec<(u64, u64, u64)> = Vec::new();
@@ -2004,7 +2070,6 @@ impl Vm {
             }
         }
 
-        let pending_discards = self.effective_pending_discards(index).to_vec();
         let (dirty_slices, dirty_buf) = match dirty_snapshot {
             Some((slices, buf)) => (slices, Some(buf)),
             None => (Vec::new(), None),
@@ -2013,6 +2078,8 @@ impl Vm {
         let mut src_off = 0usize;
         let mut node_buf: Vec<u8> = Vec::new();
         for dirty in dirty_nodes {
+            let pending_discards =
+                self.effective_pending_discards(index, &(dirty.start..dirty.end));
             let len = (dirty.end - dirty.start) as usize;
             node_buf.resize(len, 0);
             let read = blocks.read(dirty.start, &mut node_buf[..len]).map_err(|err| {

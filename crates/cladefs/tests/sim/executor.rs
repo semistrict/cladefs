@@ -518,7 +518,7 @@ impl ExecCtx {
             .record_step(&op, StepObservation { op_tag: op.tag(), outcome, before, after, faults });
         self.observer().drain_production_guidance();
 
-        // Continuous Antithesis/Falsum numeric guidance watermarks & `sometimes!` goals so the
+        // Continuous Antithesis/Falsim numeric guidance watermarks & `sometimes!` goals so the
         // frontier climbs toward high-risk compound states even from a 1-op cold start.
         if outcome != Outcome::Skipped
             && let Some(idx) = target_cell

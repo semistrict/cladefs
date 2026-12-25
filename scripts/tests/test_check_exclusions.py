@@ -59,7 +59,7 @@ class CheckExclusionsTest(unittest.TestCase):
         # Where the board can't be read (CI), only that each line names a task first.
         self.assertEqual(check.known_list("known", text, None), ["known:7: names no task first: chown/00.t"])
 
-    def test_xfstests_known_failures_say_why(self):
+    def test_xfstests_lists_say_why(self):
         text = """\
     const KNOWN_FAILURES: [&str; 4] = [
         // An extent store reserves nothing.
@@ -74,12 +74,15 @@ class CheckExclusionsTest(unittest.TestCase):
     ];
 """
         self.assertEqual(
-            check.xfstests_known("x.rs", text, STATES),
+            check.xfstests_list("x.rs", "KNOWN_FAILURES", text, STATES),
             [
                 'x.rs:6: "generic/301" is under no comment saying why',
-                "x.rs:9: a known failure's task isn't open (TASK-150.21, completed)",
+                "x.rs:9: KNOWN_FAILURES: a task isn't open (TASK-150.21, completed)",
             ],
         )
+        self.assertEqual(
+            check.xfstests_list("x.rs", "KNOWN_FAILURES", "const KNOWN_FAILURES: [&str; 0] = [];", STATES), [])
+        self.assertEqual(check.xfstests_list("x.rs", "EXCLUDED", text, STATES), ["x.rs: no EXCLUDED"])
 
     def test_skipped_pjdfstests_name_open_tasks(self):
         text = 'const FXFS_SKIPPED: &[(&str, &str)] = &[("chmod/00.t", "TASK-150.21: fixed")];'

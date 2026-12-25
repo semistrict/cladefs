@@ -182,6 +182,9 @@ pub struct Daemon {
     pub(super) peer_wal_store: OnceLock<Arc<local_cell::peer_wal::PeerWalStore>>,
     /// Transport-agnostic Peer WAL client installed when peering is configured.
     pub(super) peer_wal_client: OnceLock<Arc<dyn local_cell::peer_wal::PeerWalClient>>,
+    /// The most bytes of a cell a taker reads off a backup peer, if a test lowered it.
+    #[cfg(any(test, feature = "testing"))]
+    recovery_limit: OnceLock<u64>,
     /// Optional `[peers].zone` failure-domain hint preferred when picking a backup peer.
     pub(super) peer_zone: OnceLock<Option<String>>,
     /// Listening VM socket FDs, and what stops their accepts, stopped on drain.
@@ -326,6 +329,8 @@ const _: () = {
             part_cache,
             peer_wal_store,
             peer_wal_client,
+            #[cfg(any(test, feature = "testing"))]
+            recovery_limit,
             peer_zone,
             accepting,
             connected,
@@ -401,6 +406,8 @@ const _: () = {
         assert_send_sync(part_cache);
         assert_send_sync(peer_wal_store);
         assert_send_sync(peer_wal_client);
+        #[cfg(any(test, feature = "testing"))]
+        assert_send_sync(recovery_limit);
         assert_send_sync(peer_zone);
         assert_send_sync(accepting);
         assert_send_sync(connected);
@@ -488,6 +495,8 @@ impl Daemon {
             part_cache: Mutex::new(None),
             peer_wal_store: OnceLock::new(),
             peer_wal_client: OnceLock::new(),
+            #[cfg(any(test, feature = "testing"))]
+            recovery_limit: OnceLock::new(),
             peer_zone: OnceLock::new(),
             accepting: Mutex::new(Vec::new()),
             connected: Mutex::new(0),
@@ -587,6 +596,22 @@ impl Daemon {
     /// This daemon process's random RFC 9562 UUIDv7 Peer WAL incarnation, if enabled.
     pub fn peer_wal_incarnation(&self) -> Option<[u8; 16]> {
         self.peer_wal_store().map(|s| s.incarnation())
+    }
+
+    /// The most bytes of a cell a taker reads off a backup peer, and so the most a peer holds.
+    pub(super) fn recovery_limit(&self) -> u64 {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(limit) = self.recovery_limit.get() {
+            return *limit;
+        }
+        local_cell::peer_wal::MAX_RECOVERY_BYTES
+    }
+
+    /// Lowers [`Self::recovery_limit`] before the daemon boots, for a test that reaches it with
+    /// little data; every daemon of a cluster has the same.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_recovery_limit_for_test(&self, limit: u64) {
+        self.recovery_limit.set(limit).expect("the recovery limit is set once");
     }
 
     /// The daemon's opened part cache, if it has one (`[disk].part_cache`), for tests.
