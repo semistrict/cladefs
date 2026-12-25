@@ -553,7 +553,7 @@ fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
     forked.restart_with(1, &FAILING);
     let failed = forked.source.hand_over(forked.child).unwrap_err();
     assert_eq!(failed.errno(), Some(cladefs::Errno::EIO), "{failed:#}");
-    assert!(forked.here().exists(), "a hand-over that failed leaves the source its cell");
+    assert_eq!(forked.dirs(0).len(), 1, "a hand-over that failed leaves the source its cell");
 
     // The target failing with an errno that would say, were it an answer, that it refuses the cell
     // or who holds it: the hand-over is neither ended nor taken for done, and can be asked again.
@@ -569,11 +569,11 @@ fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
         forked.restart_with(1, &[("FAILPOINTS", &staging)]);
         let failed = forked.source.hand_over(forked.child).unwrap_err();
         assert_eq!(failed.errno(), Some(said), "{failing:?}: {failed:#}");
-        assert!(forked.here().exists(), "{failing:?}: the source lost its cell");
+        assert_eq!(forked.dirs(0).len(), 1, "{failing:?}: the source lost its cell");
     }
     forked.restart(1);
     forked.source.hand_over(forked.child).unwrap();
-    assert!(!forked.here().exists(), "the source keeps nothing of a cell handed over");
+    assert_eq!((forked.dirs(0).len(), forked.dirs(1).len()), (0, 1));
     let client = CellClient::connect_cell(&forked.target.vms, forked.child).unwrap();
     for sequence in 1..=4 {
         let extent = ExtentId { cell: forked.child.id, sequence };
