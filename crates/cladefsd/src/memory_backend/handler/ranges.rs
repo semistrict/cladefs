@@ -6,43 +6,7 @@
 
 use super::*;
 
-/// Inserts `add` into sorted, disjoint `ranges`, merging overlapping or adjacent ranges.
-pub(super) fn add_range(ranges: &mut Vec<Range<u64>>, add: Range<u64>) {
-    if add.is_empty() {
-        return;
-    }
-    ranges.push(add);
-    ranges.sort_by_key(|r| r.start);
-    let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
-    for r in ranges.drain(..) {
-        match merged.last_mut() {
-            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
-            _ => merged.push(r),
-        }
-    }
-    *ranges = merged;
-}
-
-/// Removes `sub` from sorted, disjoint `ranges`, splitting any range that straddles it.
-pub(super) fn sub_range(ranges: &mut Vec<Range<u64>>, sub: Range<u64>) {
-    if sub.is_empty() || ranges.is_empty() {
-        return;
-    }
-    let mut out = Vec::with_capacity(ranges.len() + 1);
-    for r in ranges.drain(..) {
-        if r.end <= sub.start || r.start >= sub.end {
-            out.push(r);
-        } else {
-            if r.start < sub.start {
-                out.push(r.start..sub.start);
-            }
-            if r.end > sub.end {
-                out.push(sub.end..r.end);
-            }
-        }
-    }
-    *ranges = out;
-}
+pub(super) use block_device::ranges::{add_range, sub_range};
 
 /// Zeroes any subranges of `buf` (representing `[start, start + buf.len())`) covered by sorted,
 /// disjoint uncommitted `discards` (board 15661).
@@ -374,7 +338,6 @@ pub(super) fn blocks_non_hole_runs_in(
 }
 
 /// Returns the subslice of sorted, disjoint ranges overlapping `span` in `O(log N)` time.
-#[cfg(target_os = "linux")]
 pub(super) fn slice_overlapping<'a>(
     sorted: &'a [Range<u64>],
     span: &Range<u64>,
