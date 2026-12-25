@@ -8,7 +8,10 @@ branch can move under it and run with the workflows' caches and artifacts; every
 reads the repository and nothing more unless a job says why; and Rust is the version
 rust-toolchain.toml pins, CI's and the test hosts' alike, with nightly versions pinned by date:
 `dtolnay/rust-toolchain@stable` had new rustc and clippy releases change CI under it (board 2292,
-TASK-274)."""
+TASK-274).
+
+And a job of ci.yml depends on its run's commit or event only where it must, as hotbed reuses a pass
+on the same tree of any job but those."""
 
 import re
 import subprocess
@@ -21,6 +24,16 @@ ROOT = SCRIPTS.parent
 GITHUB = ROOT / ".github"
 # `uses: OWNER/REPO[/PATH]@COMMIT # vX.Y.Z`, or a local action or workflow.
 PINNED = re.compile(r"^[\w.-]+/[\w.-]+(/[\w./-]+)?@[0-9a-f]{40} # v\d+(\.\d+){1,2}$")
+# A name for the run a job is in, its commit or its event, as hotbed's usesRunContext has it.
+RUN_CONTEXT = re.compile(
+    r"\bgithub\s*(\[|\.(?!com\b))|\btoJSON\(\s*github\s*\)|\bHOTBED_CI_(RUN|JOB)_ID\b"
+    r"|\bGITHUB_(SHA|REF|EVENT|ACTOR|HEAD|BASE|PR|RUN|WORKFLOW|REPOSITORY)(_\w+)?\b", re.IGNORECASE)
+
+
+def code(path):
+    """A file's text without its comment lines."""
+    return "".join(line for line in path.read_text().splitlines(keepends=True)
+                   if not line.lstrip().startswith("#"))
 
 
 def uses():
@@ -62,6 +75,28 @@ class Workflows(unittest.TestCase):
                     floating.append((str(path.relative_to(ROOT)), line.strip()))
         self.assertEqual(floating, [])
         self.assertRegex(channel("rust-toolchain.toml"), r"^\d+\.\d+\.\d+$")
+
+    def test_only_jobs_that_need_their_run_depend_on_it(self):
+        top, jobs = code(GITHUB / "workflows" / "ci.yml").split("\njobs:\n")
+        # Of what is over the jobs, `env:` and `defaults:` are part of each.
+        shared = re.findall(r"^(?:env|defaults):\n(?:[ \n].*\n?)*", top, re.MULTILINE)
+        self.assertEqual([block for block in shared if RUN_CONTEXT.search(block)], [])
+        parts = re.split(r"^  ([\w-]+):\n", jobs, flags=re.MULTILINE)
+        self.assertGreater(len(parts), 20)
+        self.assertEqual(
+            {job for job, body in zip(parts[1::2], parts[2::2]) if RUN_CONTEXT.search(body)},
+            # The first two compare a change's commits; the third stamps binaries with theirs.
+            {"changes", "formats", "musl-release"})
+
+    def test_a_job_says_that_it_depends_on_its_run(self):
+        """In ci.yml itself: hotbed can't see a run's commit read by an action or a script."""
+        # The nightly's alone, whose scheduled runs reuse nothing.
+        known = {"scripts/perf_nightly.py", "scripts/run-proptests.py"}
+        files = [*GITHUB.glob("actions/**/*"),
+                 *(path for path in SCRIPTS.rglob("*") if SCRIPTS / "tests" not in path.parents)]
+        reading = {str(path.relative_to(ROOT)) for path in files
+                   if path.suffix in {".yml", ".sh", ".py"} and RUN_CONTEXT.search(code(path))}
+        self.assertEqual(reading - known, set())
 
     def test_the_test_hosts_build_with_it(self):
         hosts = subprocess.run(
