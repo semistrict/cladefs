@@ -54,13 +54,14 @@ class NoNode(Exception):
 
 def hotbed(*args, session=None):
     """What `hotbed ARGS --json` answers, its `data`. Outside the checkout and this thread, whose
-    session it would otherwise answer with in place of a new one."""
+    session it would otherwise answer with in place of a new one. A terminal's Ctrl-C doesn't reach it:
+    it ends at one, whatever it inherits, and an order cut short may still be made."""
     env = {name: value for name, value in os.environ.items()
            if name not in ("T3CODE_THREAD_ID", "HOTBED_SESSION")}
     if session:
         env["HOTBED_SESSION"] = session
     ran = subprocess.run(["hotbed", *args, "--json"], cwd=tempfile.gettempdir(), env=env,
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, start_new_session=True)
     try:
         answer = json.loads(ran.stdout)
     except ValueError:
@@ -80,7 +81,7 @@ def cloud_node(host):
 
 @contextmanager
 def uninterrupted():
-    """Holds an interrupt back until the block ends, from the hotbed it runs too, which inherits it."""
+    """Holds an interrupt back until the block ends."""
     held = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
     try:
         yield
@@ -95,7 +96,10 @@ def rent(args):
                       "--max-lifetime", args.max_lifetime, "--idle-destroy-after", IDLE)
         return made.get("node", made)
     except NoNode as error:
-        raise NoNode(f"{error}\n  See `hotbed cloud ls` before ordering again: AWS may have made it.") from error
+        # Said here: an interrupt held back until now ends this in place of the exception.
+        print(f"intel-checks: {error}\n  See `hotbed cloud ls` before ordering again: AWS may have made it.",
+              file=sys.stderr, flush=True)
+        raise NoNode("no node was had") from error
 
 
 def wait_ready(host):
