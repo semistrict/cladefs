@@ -156,6 +156,14 @@ impl WindowStage {
         }
     }
 
+    #[cfg(all(target_os = "linux", any(test, feature = "testing")))]
+    fn private_memory_held(&self) -> std::io::Result<u64> {
+        match self {
+            Self::Platform(s) => s.private_memory_held(),
+            Self::Custom(_) => Err(std::io::ErrorKind::Unsupported.into()),
+        }
+    }
+
     fn prefault(&self, offset: u64, len: u64) {
         if let Self::Platform(s) = self {
             s.prefault(offset, len);
@@ -313,6 +321,13 @@ impl CellClient {
     /// memory, which it alone knows of (doc-26): a snapshot of its VM is refused while any is.
     pub fn private_pages(&self) -> u64 {
         self.client.stage().map_or(0, |stage| stage.private_pages())
+    }
+
+    /// The bytes of the host's memory its window's private memory holds, which are to be its
+    /// [`private_pages`](Self::private_pages)' alone.
+    #[cfg(all(target_os = "linux", any(test, feature = "testing")))]
+    pub fn private_memory_held(&self) -> std::io::Result<u64> {
+        self.client.stage().ok_or(std::io::ErrorKind::NotFound)?.private_memory_held()
     }
 
     /// cladefs: whether it has a window, which copies on write

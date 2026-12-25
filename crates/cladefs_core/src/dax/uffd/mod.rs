@@ -568,6 +568,17 @@ impl<H: HostMemory> UffdSecondStage<H> {
         self.copies.each_ref().map(|count| count.load(Ordering::Relaxed))
     }
 
+    /// The bytes of the host's memory its private memory holds: its private pages' alone, as one
+    /// that is private no more gives its memory back. An error unless it copies on write.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn private_memory_held(&self) -> std::io::Result<u64> {
+        // A memfd's blocks, for tests: memory of the process's, outside the simulation.
+        use std::os::unix::fs::MetadataExt as _;
+        let private = self.private.get().ok_or(std::io::ErrorKind::NotFound)?;
+        let memory = std::fs::File::from(private.fd.try_clone()?);
+        Ok(memory.metadata()?.blocks() * 512)
+    }
+
     /// cladefs: whether its window copies on write (backlog doc-13).
     pub fn copying(&self) -> bool {
         self.private.get().is_some()
