@@ -280,6 +280,8 @@ impl HostRun {
                 let delta = done + i * unit;
                 // SAFETY: The request fits this slab. The stage lock excludes other writers.
                 let dst = unsafe { self.addr.as_ptr().add(start + delta) };
+                // SAFETY: `unit` bytes at `dst` are within this slab's mapping, as asserted above,
+                // and the stage lock keeps every writer out while they are compared.
                 if unsafe { std::slice::from_raw_parts(dst, unit) } == bytes {
                     continue;
                 }
