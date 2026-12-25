@@ -760,7 +760,7 @@ impl Install {
 
     async fn prepare(
         &self,
-        d: &Daemon,
+        d: &Arc<Daemon>,
         p: &Plan,
         peer: &str,
         expected: &[u8],
