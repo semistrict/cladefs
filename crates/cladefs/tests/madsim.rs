@@ -2036,9 +2036,12 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
                 .unwrap();
         }
 
-        // Wait briefly if `guest.close()` is still releasing the cell handle on the daemon.
+        // Wait briefly if `guest.close()` is still releasing the cell handle on the daemon. One that
+        // fails once all is uploaded (`buggify!`) is asked for again, which uploads nothing more:
+        // then, no answer counts what was.
         let promoted = mgr
             .spawn(async move {
+                let mut failed = false;
                 for _ in 0..20 {
                     match connect(1)
                         .await
@@ -2049,27 +2052,28 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
                         })
                         .await
                     {
-                        Ok(resp) => return resp.into_inner(),
-                        Err(status)
-                            if cladefs::cladefsd::control::errno(&status)
-                                == Some(cladefs::Errno::EBUSY) =>
-                        {
-                            madsim::time::sleep(Duration::from_millis(50)).await;
-                        }
-                        Err(status) => panic!("PromoteEphemeralCell failed: {status}"),
+                        Ok(resp) => return (!failed).then(|| resp.into_inner()),
+                        Err(status) => match cladefs::cladefsd::control::errno(&status) {
+                            Some(cladefs::Errno::EBUSY) => {}
+                            Some(cladefs::Errno::EIO) => failed = true,
+                            _ => panic!("PromoteEphemeralCell failed: {status}"),
+                        },
                     }
+                    madsim::time::sleep(Duration::from_millis(50)).await;
                 }
-                panic!("PromoteEphemeralCell stayed EBUSY");
+                panic!("PromoteEphemeralCell stayed EBUSY or EIO");
             })
             .await
             .unwrap();
 
         let min_segments = if use_precopy { 2 } else { 1 };
-        assert!(
-            promoted.segments_uploaded >= min_segments,
-            "use_precopy={use_precopy}: expected >= {min_segments} uploaded segments, got {}",
-            promoted.segments_uploaded
-        );
+        if let Some(promoted) = promoted {
+            assert!(
+                promoted.segments_uploaded >= min_segments,
+                "use_precopy={use_precopy}: expected >= {min_segments} uploaded segments, got {}",
+                promoted.segments_uploaded
+            );
+        }
 
         let grandchild = mgr
             .spawn(async move {
@@ -2456,15 +2460,11 @@ async fn recover_staged_promotion(restart: bool) {
     assert_eq!(staged.promoting, Some(destination));
     manager
         .spawn(async move {
-            connect(2)
-                .await
-                .promote_ephemeral_cell(PromoteEphemeralCellRequest {
-                    tenant: 0,
-                    cell: child,
-                    token: 2,
-                })
-                .await
-                .unwrap();
+            let promoting = || async move {
+                let request = PromoteEphemeralCellRequest { tenant: 0, cell: child, token: 2 };
+                connect(2).await.promote_ephemeral_cell(request).await
+            };
+            answering(2, promoting).await.unwrap();
         })
         .await
         .unwrap();
