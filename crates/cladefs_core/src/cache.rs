@@ -93,9 +93,9 @@ pub struct ExtentCache {
     /// Where the next [`ExtentCache::evict_kernel_cold`] goes on, of the extents in memory.
     #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
     cold_cursor: AtomicUsize,
-    /// Monotonic counter bumped whenever a part becomes present or a window unmaps an extent, so
-    /// sustained `IdleOnly` governor ticks can skip redundant full-cache scans when nothing
-    /// became idle since the last zero-yield pass.
+    /// Monotonic counter bumped whenever a part becomes present or an extent is mapped by nothing
+    /// any more, so sustained `IdleOnly` governor ticks can skip redundant full-cache scans when
+    /// nothing became idle since the last zero-yield pass.
     idle_change_seq: AtomicU64,
     /// The number of extents past which the cache next lets go of those over its bound: the bound,
     /// or, if its last pass couldn't get below it, as the windows' mappings hold the extents they
@@ -253,8 +253,8 @@ pub const REFAULT_WINDOW_MS: u64 = 30_000;
 /// Which cached extents an eviction pass may reclaim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictScope {
-    /// Only unmapped (`!mapped`) extents: reclaims memory with zero VM TLB shootdowns or DAX fault
-    /// storms on live windows.
+    /// Only extents nothing maps, neither a window nor a list placed for a VM process: reclaims
+    /// memory with zero VM TLB shootdowns or DAX fault storms on live windows.
     IdleOnly,
     /// Unmapped extents first, then mapped extents (LRU) and composed window pages, for relief
     /// or per-tenant limits (does NOT feed host-wide governor thrashing).
@@ -275,13 +275,14 @@ impl ExtentCache {
         self.refaults.load(Ordering::Relaxed)
     }
 
-    /// Monotonic counter bumped whenever a cached part becomes present or a window unmaps an
-    /// extent (used by `IdleOnly` governance to avoid rescanning when no idle extents can exist).
+    /// Monotonic counter bumped whenever a cached part becomes present or an extent is mapped by
+    /// nothing any more (used by `IdleOnly` governance to avoid rescanning when no idle extents can
+    /// exist).
     pub fn idle_change_seq(&self) -> u64 {
         self.idle_change_seq.load(Ordering::Relaxed)
     }
 
-    /// Evicts the pages of the cached extents of `arena`, or of every arena, those no window maps
+    /// Evicts the pages of the cached extents of `arena`, or of every arena, those nothing maps
     /// first, then those used longest ago (`CachedExtent::eviction_order`), until `enough` says, of
     /// the bytes evicted so far, that they are, or none is left to evict: memory an arena past its
     /// cap, or the arenas past the total's, give back (TASK-50.3). Returns the bytes it evicted.
@@ -1141,6 +1142,15 @@ struct Parts {
     homes: Vec<Option<PartSlab>>,
 }
 
+impl Parts {
+    /// Whether guests may be using it, which gives the daemon no sign: a window maps it, or a list
+    /// places parts of it for a VM process, which maps them itself.
+    fn mapped(&mut self) -> bool {
+        self.windows.retain(|_, window| window.strong_count() > 0);
+        !self.windows.is_empty() || self.placements.iter().any(|&lists| lists > 0)
+    }
+}
+
 /// cladefs: where a part of a cached extent is paged in ([`CachedExtent::place`], board 14629):
 /// its pages of the extent, and where the first of them is in its arena's object.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1174,8 +1184,8 @@ pub struct CachedExtent {
     parts: SharedLock<Mutex<Parts>>,
     /// How many of its parts are in memory, which relief asks of every extent cached (TASK-92.33).
     present: AtomicUsize,
-    /// Whether any live window currently maps this extent, updated under `parts` so
-    /// [`EvictionIndex::pop_next`] can verify mapped status without taking `parts` (board 12315).
+    /// [`Parts::mapped`], as what last changed it says ([`CachedExtent::note_mapped`]), so that
+    /// [`EvictionIndex::pop_next`] can verify it without taking `parts` (board 12315).
     mapped: AtomicBool,
     /// When it was last asked for or faulted on, by `ExtentCache::clock`: those longest ago are
     /// evicted first (TASK-50.3, TASK-92.32).
@@ -1408,18 +1418,47 @@ impl CachedExtent {
         }
     }
 
-    /// When relief evicts it, those first that sort first: whether a window maps it, as what
-    /// guests keep mapped they may use without a sign, and an eviction takes from all of them,
-    /// then when it was last used. `None` with nothing in memory to evict.
+    /// When relief evicts it, those first that sort first: whether it is mapped
+    /// ([`Parts::mapped`]), as what guests keep mapped they may use without a sign, and an eviction
+    /// takes from all of them, then when it was last used. `None` with nothing in memory to evict.
     #[cfg(test)]
     pub fn eviction_order(&self) -> Option<(bool, u64)> {
         // Relaxed: tests' view, read when nothing else runs.
         if self.present.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let parts = self.parts.with(Mutex::lock);
-        let mapped = parts.windows.values().any(|window| window.strong_count() > 0);
+        let mapped = self.parts.with(Mutex::lock).mapped();
         Some((mapped, self.used.load(Ordering::Relaxed)))
+    }
+
+    /// Tells the cache's evictions whether it is mapped ([`Parts::mapped`]), as `table`, its own,
+    /// has it now: for whatever changes its windows or its lists' placements to call, its lock
+    /// still held.
+    fn note_mapped(&self, table: &mut Parts) {
+        let mapped = table.mapped();
+        // Relaxed: it changes under the table's lock, held here.
+        if self.mapped.swap(mapped, Ordering::Relaxed) == mapped {
+            return;
+        }
+        let Some(cache) = self.cache.upgrade() else { return };
+        if !mapped {
+            cache.idle_change_seq.fetch_add(1, Ordering::Relaxed);
+        }
+        cache.eviction_set_mapped(self.eviction_id, mapped, self.used.load(Ordering::Relaxed));
+    }
+
+    /// Has the cache's evictions find it, now that `table`, its own, has a part to evict.
+    fn note_evictable(self: &Arc<Self>, table: &mut Parts, cache: &ExtentCache) {
+        let mapped = table.mapped();
+        // Relaxed: it changes under the table's lock, held here.
+        self.mapped.store(mapped, Ordering::Relaxed);
+        cache.eviction_upsert(
+            self.eviction_id,
+            self.arena,
+            mapped,
+            self.used.load(Ordering::Relaxed),
+            Arc::downgrade(self),
+        );
     }
 
     /// Evicts its parts the kernel swapped at least half of out, `most_bytes` of them
@@ -2094,22 +2133,13 @@ impl CachedExtent {
                 }
                 evictions.push(Eviction { part, slab, token });
             }
-            parts.windows.retain(|_, window| window.strong_count() > 0);
-            let mapped = !parts.windows.is_empty();
-            let was_mapped = self.mapped.swap(mapped, Ordering::Relaxed);
-            if !evictions.is_empty() && parts.evictable == 0 {
-                if let Some(cache) = self.cache.upgrade() {
-                    cache.eviction_remove(self.eviction_id);
-                }
-            } else if was_mapped != mapped && parts.evictable > 0 {
-                if let Some(cache) = self.cache.upgrade() {
-                    cache.eviction_set_mapped(
-                        self.eviction_id,
-                        mapped,
-                        self.used.load(Ordering::Relaxed),
-                    );
-                }
+            if !evictions.is_empty()
+                && parts.evictable == 0
+                && let Some(cache) = self.cache.upgrade()
+            {
+                cache.eviction_remove(self.eviction_id);
             }
+            self.note_mapped(&mut parts);
             (evictions, parts.windows.values().filter_map(Weak::upgrade).collect::<Vec<_>>())
         };
         if evictions.is_empty() {
@@ -2323,19 +2353,10 @@ impl CachedExtent {
                     became_resident = self.present.fetch_add(1, Ordering::SeqCst) == 0;
                     if table.pins[part] == 0 {
                         table.evictable += 1;
-                        if table.evictable == 1 {
-                            table.windows.retain(|_, window| window.strong_count() > 0);
-                            let mapped = !table.windows.is_empty();
-                            self.mapped.store(mapped, Ordering::Relaxed);
-                            if let Some(cache) = upgraded {
-                                cache.eviction_upsert(
-                                    self.eviction_id,
-                                    self.arena,
-                                    mapped,
-                                    self.used.load(Ordering::Relaxed),
-                                    Arc::downgrade(&self),
-                                );
-                            }
+                        if table.evictable == 1
+                            && let Some(cache) = &upgraded
+                        {
+                            self.note_evictable(&mut table, cache);
                         }
                     }
                 }
@@ -2577,6 +2598,7 @@ impl CachedExtent {
             {
                 cache.eviction_remove(self.eviction_id);
             }
+            self.note_mapped(&mut table);
         }
         let mut guard = Guard { extent: self, parts: parts.clone(), pin, armed: true };
         let mut placed = Vec::with_capacity(parts.len());
@@ -2669,6 +2691,7 @@ impl CachedExtent {
             };
             placed.push(Placement { pages: self.part_pages(part), at: slab.location() });
         }
+        self.note_mapped(&mut table);
         Ok(Some(placed))
     }
 
@@ -2715,17 +2738,9 @@ impl CachedExtent {
                 && !table.evict_on_unpin
                 && let Some(cache) = self.cache.upgrade()
             {
-                table.windows.retain(|_, window| window.strong_count() > 0);
-                let mapped = !table.windows.is_empty();
-                self.mapped.store(mapped, Ordering::Relaxed);
-                cache.eviction_upsert(
-                    self.eviction_id,
-                    self.arena,
-                    mapped,
-                    self.used.load(Ordering::Relaxed),
-                    Arc::downgrade(self),
-                );
+                self.note_evictable(&mut table, &cache);
             }
+            self.note_mapped(&mut table);
             (freed, evict_retired)
         };
         // Freed past the extent's lock.
@@ -2746,14 +2761,16 @@ impl CachedExtent {
     fn unplace_parts(&self, parts: Range<usize>) {
         let freed: Vec<PartSlab> = {
             let mut table = self.parts.with(Mutex::lock);
-            (parts.filter_map(|part| {
+            let freed = (parts.filter_map(|part| {
                 let placements = &mut table.placements[part];
                 *placements = placements.checked_sub(1).expect("a part unplaced, not placed");
                 (*placements == 0 && table.pins[part] == 0)
                     .then(|| table.homes[part].take())
                     .flatten()
             }))
-            .collect()
+            .collect();
+            self.note_mapped(&mut table);
+            freed
         };
         // Freed past the extent's lock.
         drop(freed);
@@ -2983,32 +3000,13 @@ impl Source for CachedExtent {
     fn mapped(&self, window: &Arc<Window>) {
         let mut table = self.parts.with(Mutex::lock);
         table.windows.insert(window_identity(window), Arc::downgrade(window));
-        // Relaxed: `present` changes under the table's lock, held here.
-        if !self.mapped.swap(true, Ordering::Relaxed)
-            && self.present.load(Ordering::Relaxed) > 0
-            && let Some(cache) = self.cache.upgrade()
-        {
-            cache.eviction_set_mapped(self.eviction_id, true, self.used.load(Ordering::Relaxed));
-        }
+        self.note_mapped(&mut table);
     }
 
     fn unmapped(&self, window: &Window) {
         let mut table = self.parts.with(Mutex::lock);
         table.windows.remove(&window_identity(window));
-        table.windows.retain(|_, window| window.strong_count() > 0);
-        let mapped = !table.windows.is_empty();
-        let flipped = self.mapped.swap(mapped, Ordering::Relaxed) != mapped;
-        if let Some(cache) = self.cache.upgrade() {
-            cache.idle_change_seq.fetch_add(1, Ordering::Relaxed);
-            // Relaxed: `present` changes under the table's lock, held here.
-            if flipped && self.present.load(Ordering::Relaxed) > 0 {
-                cache.eviction_set_mapped(
-                    self.eviction_id,
-                    mapped,
-                    self.used.load(Ordering::Relaxed),
-                );
-            }
-        }
+        self.note_mapped(&mut table);
     }
 
     fn origin(&self) -> Origin {
@@ -3174,6 +3172,10 @@ mod shuttle_tests {
     /// first list placed it, as long as that list places it, its bytes there whenever present.
     /// An eviction's punch made after its home was published, or a home freed by the second
     /// list's end, would move a part or fill its place with another's bytes.
+    ///
+    /// And as long as that list places it, a VM process may be using it, so that an eviction of
+    /// what is idle takes none of it, whatever raced (board 19890): it took all of it, as only
+    /// windows counted. Once neither list does, it takes all of it.
     fn placements_race_evictions_and_page_ins() {
         let part = extent_frame::PART;
         let ps = page_size();
@@ -3205,6 +3207,11 @@ mod shuttle_tests {
             worker.join().unwrap();
         }
         assert_eq!(second.join().unwrap(), first, "placed again elsewhere");
+        let evict_idle = || {
+            let cache = crate::Host::process().cache();
+            cache.evict_with_scope(Some(ArenaId::DEFAULT), EvictScope::IdleOnly, |_| false);
+        };
+        evict_idle();
         for (n, placement) in first.iter().enumerate() {
             let mut at = None;
             cached.each_present(placement.pages.clone(), &mut |present| at = Some(present.at));
@@ -3214,7 +3221,8 @@ mod shuttle_tests {
             assert_eq!(byte, [n as u8 + 1], "part {n}'s bytes");
         }
         cached.unplace(0..pages);
-        cached.evict();
+        evict_idle();
+        assert_eq!(cached.held(), 0, "idle, and kept");
     }
 
     #[test]
