@@ -1,0 +1,147 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-09-workerd-traffic-embedded-before",
+  "recorded_at": "2026-12-09T10:29:14Z",
+  "kind": "benchmark",
+  "title": "workerd evicting traffic with embedded file-backed cells before the eviction fix",
+  "tags": [
+    "workerd",
+    "traffic",
+    "embedded",
+    "opt",
+    "sqlite-cells",
+    "shared-wal"
+  ],
+  "source": {
+    "commit": "1d018622e05f4763f9b04279bd3c75824680a76d",
+    "branch": "t3/workerd-sqlite-cells",
+    "dirty": true,
+    "pr": 26,
+    "board_task": 16889,
+    "baseline_id": "2026-12-09-workerd-traffic-local"
+  },
+  "environment": {
+    "host": "vultr-cdg-c174",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "unrecorded",
+    "cpus": 32,
+    "filesystem": "Hotbed workspace (type unrecorded)",
+    "isolated_bench": false,
+    "build_config": "bazel -c opt"
+  },
+  "command": "mkdir -p \"$PWD/.density\" && bazel run -c opt //tools/workerd:density -- -- --workload=traffic --modes=local,embedded --upload-interval=600 --steps=2000,5000,10000,20000,50000,100000 --dir=\"$PWD/.density\" --out=\"$PWD/.density/traffic.json\"",
+  "cases": [
+    {
+      "suite": "workerd-traffic",
+      "name": "objects-2000",
+      "parameters": {
+        "objects": 2000,
+        "hotbed_command": "traffic-bench-cmbe",
+        "workerd_commit": "992ac81391ab5ddd55eba56fd7dc3f5c6828d54c",
+        "mode": "embedded",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "vm_mem_total_kib": 49340764,
+        "wal_layout": "shared",
+        "cells_memory_gib": 4,
+        "cells_bucket": "file",
+        "upload_interval_s": 600,
+        "hot_objects": 100,
+        "hot_rate_per_s": 300,
+        "warm_fraction": 0.05,
+        "warm_period_s": 5,
+        "cold_period_s": 600,
+        "write_fraction": 0.2,
+        "warmup_seconds": 20,
+        "measure_seconds": 60,
+        "warm_p99_slo_ms": 200,
+        "max_inflight": 4096
+      },
+      "metrics": [
+        {
+          "name": "seed_ops_per_second",
+          "value": 288.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "hot_p50",
+          "value": 1.47,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "hot_p99",
+          "value": 5014.34,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_p50",
+          "value": 2.12,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_p99",
+          "value": 4325.78,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_p50",
+          "value": 2.67,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_p99",
+          "value": 4540.86,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_fds",
+          "value": 6022,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_rss_kib_per_object",
+          "value": 361.571,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "host_kib_per_object",
+          "value": 410.683,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "hot_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Historical single-threaded workerd sweep from PR #26, before per-disk WAL. The timestamp is the Hotbed job start. The checkout included uncommitted changes. The workerd revision was reconstructed from the fork reflog at job start. Only measured steps are included. The 60 s window predates the 160 s sweeps. Zero request failures can still accompany a warm p99 above the SLO."
+}
