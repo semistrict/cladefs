@@ -551,6 +551,8 @@ async fn a_block_images_commit_in_parts_is_made_whole_or_not_at_all() {
             vm.write().await;
             madsim::time::sleep(SETTLED).await;
         } else {
+            // Made with the commit, or not at all either.
+            vm.guest.discard_blocks(4096, 4096).await.unwrap();
             madsim::time::sleep(SETTLED).await;
             assert_eq!(promptly(vm.commit(false)).await, Err(Errno::EIO));
         }

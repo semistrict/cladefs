@@ -59,8 +59,8 @@ const COALESCE_COMMITS: usize = 64;
 /// Queued dirty bytes that trigger an immediate coalesced flush without lingering.
 const COALESCE_BYTES: usize = 8 << 20;
 
-/// How long a batch is tried again that the cell itself may have no room for, with no uploads under
-/// way to make some: nothing else of the image's can, as all of it waits behind the batch, and the
+/// How long a batch is tried again that the cell itself may have no room for, once no uploads are
+/// under way to make some: nothing else of the image's can, as all of it waits behind the batch, and the
 /// cell could never close. A disk that is full is waited for.
 const FULL_CELL_TRIES: Duration = Duration::from_secs(5);
 
@@ -144,34 +144,48 @@ fn disk_headroom_tight(open_cell: &OpenCell, total_bytes: u64) -> bool {
     open_cell.disk_headroom_tight(total_bytes, HEADROOM_MARGIN)
 }
 
-/// The uploads that are to make room, on the disk and in the cell, as a batch waits for it.
-#[derive(Default)]
+/// How far the uploads got that are to make room for a batch, on the disk and in the cell: the last
+/// commit uploaded, and the last whose room was released, which is later.
+type UploadsAt = (u64, u64);
+
+/// How far `open_cell`'s uploads got, if any are left to make room.
+fn uploads_pending(open_cell: &OpenCell) -> Option<UploadsAt> {
+    match (open_cell.committed(), open_cell.upload_status()) {
+        (Ok(last), Ok(Some(status))) if status.pending_bytes > 0 && status.released < last => {
+            Some((status.uploaded, status.released))
+        }
+        _ => None,
+    }
+}
+
+/// The uploads that are to make room for a batch, as it waits for it.
 struct Uploads {
-    /// The last commit uploaded, and since when it is.
-    last: Option<(u64, tokio::time::Instant)>,
+    /// How far they got, if any are pending, and since when that is so.
+    at: Option<UploadsAt>,
+    since: tokio::time::Instant,
 }
 
 impl Uploads {
-    /// Whether any are left to make room.
-    fn are_pending(&mut self, open_cell: &OpenCell) -> bool {
-        let uploaded = match (open_cell.committed(), open_cell.upload_status()) {
-            (Ok(last), Ok(Some(status))) if status.pending_bytes > 0 && status.uploaded < last => {
-                status.uploaded
-            }
-            _ => {
-                self.last = None;
-                return false;
-            }
-        };
-        if self.last.is_none_or(|(last, _)| last != uploaded) {
-            self.last = Some((uploaded, tokio::time::Instant::now()));
+    /// None pending, from now on.
+    fn new() -> Self {
+        Self { at: None, since: tokio::time::Instant::now() }
+    }
+
+    fn are_at(&mut self, at: Option<UploadsAt>) {
+        if self.at != at {
+            *self = Self { at, since: tokio::time::Instant::now() };
         }
-        true
     }
 
     /// Whether those pending got somewhere of late, so that what waits for room may wait for them.
     fn get_on(&self) -> bool {
-        self.last.is_some_and(|(_, since)| since.elapsed() < UPLOADS_STALLED_AFTER)
+        self.at.is_some() && self.since.elapsed() < UPLOADS_STALLED_AFTER
+    }
+
+    /// Whether none are to make room any more, and the batch was tried long enough with what they
+    /// made.
+    fn are_no_help(&self) -> bool {
+        self.at.is_none() && self.since.elapsed() >= FULL_CELL_TRIES
     }
 }
 
@@ -336,20 +350,29 @@ impl QueuedCommit {
     }
 }
 
+/// What the flusher has in hand, taken off the queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InHand {
+    /// Commits their client was answered for: lost, unless the cell gets them.
+    Answered,
+    /// A commit whose client waits to hear of it.
+    Awaited,
+    /// A part of a commit, whose end is yet to come.
+    Part,
+}
+
 struct QueueState {
     queue: VecDeque<QueuedCommit>,
     queued_bytes: usize,
-    in_flight: bool,
-    in_flight_bytes: usize,
-    /// Whether what is in flight is a part of a commit, not its end.
-    part_in_flight: bool,
+    in_hand: Option<InHand>,
+    in_hand_bytes: usize,
     next_seq: u64,
     enqueued_seq: u64,
     flushed_seq: u64,
     urgent: usize,
     closing: bool,
     failed: Option<Errno>,
-    /// Why the disk refuses the batch in flight, past a blip: commits are refused with it.
+    /// Why the disk refuses the batch in hand, past a blip: commits are refused with it.
     stuck: Option<Errno>,
     /// Whether the flusher gave up, and takes nothing more.
     given_up: bool,
@@ -368,9 +391,8 @@ impl Default for QueueState {
         Self {
             queue: VecDeque::new(),
             queued_bytes: 0,
-            in_flight: false,
-            in_flight_bytes: 0,
-            part_in_flight: false,
+            in_hand: None,
+            in_hand_bytes: 0,
             next_seq: 1,
             enqueued_seq: 0,
             flushed_seq: 0,
@@ -430,10 +452,10 @@ impl QueueState {
     }
 
     fn has_room(&self, len: usize) -> bool {
-        (self.queued_bytes.saturating_add(self.in_flight_bytes).saturating_add(len)
+        (self.queued_bytes.saturating_add(self.in_hand_bytes).saturating_add(len)
             <= MAX_QUEUED_BYTES
             && self.queue.len() < MAX_QUEUED_COMMITS)
-            || (self.queue.is_empty() && !self.in_flight)
+            || (self.queue.is_empty() && self.in_hand.is_none())
     }
 
     /// Why a request is refused now, if it is.
@@ -449,8 +471,13 @@ impl QueueState {
         Some(refusal)
     }
 
-    /// Drops the parts taken of a commit whose end is not to come.
+    /// Drops the parts taken of a commit whose end is not to come, and the discards asked for since
+    /// the last of them, which were to be made with it.
     fn drop_open_commit(&mut self) {
+        if !self.has_open_commit() {
+            return;
+        }
+        self.pending_discards.clear();
         while let Some(part) = self.queue.pop_back_if(|last| !last.flush) {
             self.queued_bytes = self.queued_bytes.saturating_sub(part.bytes.buf.len());
         }
@@ -463,15 +490,17 @@ impl QueueState {
         match self.queue.back() {
             Some(last) => !last.flush,
             None if self.drop_parts => false,
-            None if self.in_flight => self.part_in_flight,
-            None => self.has_staged,
+            None => match self.in_hand {
+                Some(in_hand) => in_hand == InHand::Part,
+                None => self.has_staged,
+            },
         }
     }
 
     /// Whether the flusher has nothing in hand: the image is as the commits it took left it, with
     /// no part of one refused.
     fn is_settled(&self) -> bool {
-        !self.in_flight && !self.drop_parts
+        self.in_hand.is_none() && !self.drop_parts
     }
 
     /// The parts the flusher took are out of the image.
@@ -480,10 +509,10 @@ impl QueueState {
         self.drop_parts = false;
     }
 
-    /// Whether the part of a commit in flight has no end to come: one after it was refused, or its
+    /// Whether the part of a commit in hand has no end to come: one after it was refused, or its
     /// client went.
-    fn drops_part_in_flight(&self) -> bool {
-        self.part_in_flight
+    fn drops_part_in_hand(&self) -> bool {
+        self.in_hand == Some(InHand::Part)
             && (self.drop_parts || (self.closing && !self.queue.iter().any(|next| next.flush)))
     }
 
@@ -568,7 +597,7 @@ impl BlockQueue {
         }
     }
 
-    /// The disk refuses the batch in flight, for `errno`, past a blip: tells those that wait. Their
+    /// The disk refuses the batch in hand, for `errno`, past a blip: tells those that wait. Their
     /// commits stay where they are, behind it, made once it is, as a write that failed may be.
     fn say_stuck(&self, errno: Errno) {
         let mut told = Vec::new();
@@ -1429,7 +1458,7 @@ async fn make_batch(
     let is_answered = batch.entries.iter().all(|entry| entry.sync_reply.is_none());
     let bytes: u64 = batch.entries.iter().map(|entry| entry.bytes.buf.len() as u64).sum();
     let mut tries = None;
-    let mut uploads = Uploads::default();
+    let mut uploads = Uploads::new();
     let outcome = loop {
         let (applied, tried) = apply_and_flush_batch(Arc::clone(blocks), batch).await;
         batch = tried;
@@ -1463,7 +1492,7 @@ async fn make_batch(
         });
         let (closing, dropped) = {
             let s = queue.lock();
-            (s.closing, s.drops_part_in_flight())
+            (s.closing, s.drops_part_in_hand())
         };
         if dropped {
             break Outcome::Dropped;
@@ -1471,9 +1500,9 @@ async fn make_batch(
         let mut waits_for_uploads = false;
         if errno == Errno::ENOSPC {
             urge_upload(open_cell);
-            let are_pending = uploads.are_pending(open_cell);
-            waits_for_uploads = are_pending && uploads.get_on();
-            if !are_pending && tries.lasted() >= FULL_CELL_TRIES && may_be_full(open_cell, bytes) {
+            uploads.are_at(uploads_pending(open_cell));
+            waits_for_uploads = uploads.get_on();
+            if uploads.are_no_help() && may_be_full(open_cell, bytes) {
                 log::error!("cladefsd: a block image's cell has no room for it: {err:#}");
                 break Outcome::Failed(errno);
             }
@@ -1489,9 +1518,9 @@ async fn make_batch(
     (outcome, batch.entries)
 }
 
-/// Gives up on what is on the queue, the image failed for `errno`: lost, if someone was answered for
-/// any of it, or for the batch in flight, as `answered` says.
-fn give_up(queue: &BlockQueue, errno: Errno, answered: bool) {
+/// Gives up on what is on the queue and in hand, the image failed for `errno`: lost, if someone was
+/// answered for any of it.
+fn give_up(queue: &BlockQueue, errno: Errno) {
     let mut waiting = Vec::new();
     // Never permanently poison `failed` with `ENOSPC`: clients treat `ENOSPC` as transient and keep
     // retrying, whereas a dead flusher cannot recover without reconnecting, so report `EIO` once
@@ -1499,11 +1528,12 @@ fn give_up(queue: &BlockQueue, errno: Errno, answered: bool) {
     let fatal = if errno == Errno::ENOSPC { Errno::EIO } else { errno };
     {
         let mut s = queue.lock();
-        s.in_flight = false;
-        s.in_flight_bytes = 0;
+        let in_hand = s.in_hand.take();
+        s.in_hand_bytes = 0;
         s.given_up = true;
         s.failed.get_or_insert(fatal);
-        s.lost |= answered || s.queue.iter().any(QueuedCommit::is_answered);
+        s.lost |=
+            in_hand == Some(InHand::Answered) || s.queue.iter().any(QueuedCommit::is_answered);
         waiting.extend(s.queue.drain(..).filter_map(|mut entry| entry.sync_reply.take()));
         s.queued_bytes = 0;
         s.buf_pool.clear();
@@ -1533,9 +1563,8 @@ impl Flushing {
 impl Drop for Flushing {
     fn drop(&mut self) {
         if !self.is_done {
-            // Whether the cell has the batch in flight is not known: said to be lost.
-            let in_flight = self.queue.lock().in_flight;
-            give_up(&self.queue, Errno::EIO, in_flight);
+            // Whether the cell has what is in hand is not known: said to be lost, if answered for.
+            give_up(&self.queue, Errno::EIO);
         }
     }
 }
@@ -1555,7 +1584,7 @@ async fn run_flusher(
         let drop_parts = queue.lock().drop_parts;
         if drop_parts {
             if !abort_staged_blocks(Arc::clone(&blocks)).await {
-                give_up(&queue, Errno::EIO, false);
+                give_up(&queue, Errno::EIO);
                 break;
             }
             queue.lock().parts_dropped();
@@ -1643,9 +1672,12 @@ async fn run_flusher(
                 }
             }
             s.queued_bytes = s.queued_bytes.saturating_sub(batch_bytes);
-            s.in_flight = true;
-            s.in_flight_bytes = batch_bytes;
-            s.part_in_flight = !first_flush;
+            s.in_hand = Some(match (first_flush, first_sync) {
+                (false, _) => InHand::Part,
+                (true, true) => InHand::Awaited,
+                (true, false) => InHand::Answered,
+            });
+            s.in_hand_bytes = batch_bytes;
             (Batch { entries: batch, made: 0, flush: first_flush }, max_seq)
         };
 
@@ -1670,8 +1702,8 @@ async fn run_flusher(
         };
         if undone || matches!(outcome, Outcome::Made(_)) {
             let mut s = queue.lock();
-            s.in_flight = false;
-            s.in_flight_bytes = 0;
+            s.in_hand = None;
+            s.in_hand_bytes = 0;
             s.flushed_seq = max_seq;
             s.stuck = None;
             s.has_staged = is_part && !undone;
@@ -1685,10 +1717,9 @@ async fn run_flusher(
                 s.recycle_buf(entry.bytes);
             }
         } else {
-            let answered = entries.is_empty() || entries.iter().any(QueuedCommit::is_answered);
             // Before its caller is answered, whose charge may cover them.
             drop(entries);
-            give_up(&queue, answer.err().unwrap_or(Errno::EIO), answered && sync_reply.is_none());
+            give_up(&queue, answer.err().unwrap_or(Errno::EIO));
         }
         if let Some(reply) = sync_reply {
             let answer = queue.lock().failed.map_or(answer, Err);
@@ -1728,9 +1759,9 @@ mod tests {
         let queue = a_queue();
         {
             let mut s = queue.lock();
-            (s.in_flight, s.part_in_flight, s.stuck) = (true, true, Some(Errno::EIO));
+            (s.in_hand, s.stuck) = (Some(InHand::Part), Some(Errno::EIO));
             assert_eq!(s.refuse_commit(), Some(Errno::EIO));
-            (s.in_flight, s.has_staged, s.stuck) = (false, true, None);
+            (s.in_hand, s.has_staged, s.stuck) = (None, true, None);
         }
         assert!(queue.is_behind() && !queue.lock().is_settled());
         queue.lock().parts_dropped();
@@ -1753,5 +1784,33 @@ mod tests {
         assert_eq!(answer.await, Ok(Err(Errno::EIO)));
         let s = queue.lock();
         assert_eq!((s.failed, s.lost), (Some(Errno::EIO), true));
+    }
+
+    /// Cut short, a flusher loses what it had in hand if its client was answered for it, and no
+    /// commit with a part of one whose end never came.
+    #[test]
+    fn a_flusher_cut_short_loses_the_commits_answered_for_alone() {
+        for (in_hand, is_lost) in
+            [(InHand::Answered, true), (InHand::Awaited, false), (InHand::Part, false)]
+        {
+            let queue = a_queue();
+            queue.lock().in_hand = Some(in_hand);
+            drop(Flushing::of(&queue));
+            assert_eq!(queue.lock().lost, is_lost);
+        }
+    }
+
+    /// A batch without room is tried as long after the last upload released some as one no upload
+    /// was to help, however long they took.
+    #[tokio::test(start_paused = true)]
+    async fn uploads_that_took_long_leave_a_batch_its_tries() {
+        let mut uploads = Uploads::new();
+        for at in [Some((1, 0)), Some((2, 0)), Some((2, 1)), None] {
+            uploads.are_at(at);
+            assert!(!uploads.are_no_help());
+            tokio::time::advance(FULL_CELL_TRIES).await;
+            assert!(!uploads.get_on());
+        }
+        assert!(uploads.are_no_help());
     }
 }

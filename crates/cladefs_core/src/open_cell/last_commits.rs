@@ -54,14 +54,9 @@ impl Tries {
         Self { began: tokio::time::Instant::now(), wait: FLUSH_RETRY_FIRST }
     }
 
-    /// How long they have been refused.
-    pub fn lasted(&self) -> Duration {
-        self.began.elapsed()
-    }
-
     /// Whether that is past a blip of the disk's, and what waits for them is to be told.
     pub fn are_stuck(&self) -> bool {
-        self.lasted() >= STUCK_AFTER
+        self.began.elapsed() >= STUCK_AFTER
     }
 }
 
