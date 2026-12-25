@@ -255,7 +255,7 @@ impl ExecCtx {
     /// open.
     async fn stranded(&self, idx: usize, why: &str) -> bool {
         let cell = &self.model.cells[idx];
-        let id = CellId { tenant: cell.tenant, id: cell.cell };
+        let id = bucket_cell::layout::CellId { tenant: cell.tenant, id: cell.cell };
         let target_lost = cell.handing.as_ref().is_some_and(|handing| handing.target_lost);
         let head = self.head_healed(id).await;
         let decision = head.and_then(|head| head.transfer?.decision());
