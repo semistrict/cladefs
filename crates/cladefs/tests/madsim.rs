@@ -1522,7 +1522,8 @@ async fn versioned(cluster: &Cluster) -> (u64, u64) {
 }
 
 /// What `call` answers as a crash may cut host 1 of `cluster` short at any of its disk calls, each
-/// section of them with odds of `odds`: none if it did. The host is up again then.
+/// section of them with odds of `odds`: none if it did. The host is up again then. An answer that
+/// says an errno fails the test, as nothing but the crash is in the call's way.
 async fn crashing_at_any_call<T>(
     cluster: &Cluster,
     odds: f64,
@@ -1539,7 +1540,8 @@ async fn crashing_at_any_call<T>(
     host_fs::faults::set_crash_cut(host_fs::faults::CrashCut::NONE);
     drop(connect(1).await);
     // Unanswered, or its connection lost, if its host died.
-    answer.ok()?.ok()
+    let refused = |status: &tonic::Status| cladefs::cladefsd::control::errno(status);
+    answer.ok()?.map_err(|status| assert_eq!(refused(&status), None, "refused: {status}")).ok()
 }
 
 /// Board 19787, board 19828: a fork of a version to an ephemeral cell, cut short by a crash at any
@@ -1589,7 +1591,7 @@ async fn promotions_cut_short_leave_copies_that_drop() {
     const LEFT_MARKED: usize = 3;
     const PROMOTIONS: u64 = 500;
 
-    let cluster = hosts_to_crash().await;
+    let mut cluster = hosts_to_crash().await;
     let manager = cluster.manager_handle();
     let promoting = manager.spawn(async move {
         let (parent, version) = versioned(&cluster).await;
@@ -1636,6 +1638,8 @@ async fn promotions_cut_short_leave_copies_that_drop() {
                 let gone = matches!(dropped, Ok(()) | Err(cladefs::Errno::ENOENT));
                 assert!(gone, "cell {id}'s copy drops not ({dropped:?}): {head:?}");
             }
+            let left = sim::cluster::cells_on(cluster.host_node(1));
+            assert!(!left.contains(&id), "cell {id}'s copy, dropped, is there: {head:?}");
             if !swapped {
                 let head = sim::heal::head_healed(&cluster, id).await;
                 assert!(head.is_none_or(|head| head.deleted()), "cell {id}, dropped, has a head");
@@ -1663,6 +1667,30 @@ async fn promotions_cut_short_leave_copies_that_drop() {
             let block = reading.await.unwrap();
             assert_eq!(block.ok(), Some(block_of(round, 1)), "cell {id}, promoted and taken");
         }
+
+        // By hand, what a crash that kept the last of a removal's calls and not the first leaves,
+        // too rare to draw: the marker alone, in the directory of a cell of the parent's tenant.
+        let id = CellId { tenant: 0, id: parent + 0x1000 };
+        let leaving = move || {
+            let [parent, tenant] = [parent, 0].map(|id| base32_id::Padded(id).to_string());
+            let cells = Path::new("/sim-hosts/host1/cells").join(tenant);
+            assert!(host_fs::metadata(cells.join(parent)).is_ok(), "cells are not in {cells:?}");
+            let left = cells.join(base32_id::Padded(id.id).to_string());
+            host_fs::create_dir_all_durably(&left).unwrap();
+            host_fs::write(left.join("promoting"), b"1").unwrap();
+            host_fs::File::open(left.join("promoting")).unwrap().sync_all().unwrap();
+            host_fs::sync_dir(&left).unwrap();
+        };
+        let node = Cluster::node_handle(cluster.host_node(1));
+        node.spawn(async move { host_fs::may_block(leaving) }).await.unwrap();
+        cluster.crash_host(1, false, true).await;
+        assert!(sim::cluster::cells_on(cluster.host_node(1)).contains(&id));
+        let dropping = || async move {
+            connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell: id.id }).await
+        };
+        let dropped = calling(1, dropping).await.map(drop);
+        assert_eq!(dropped, Ok(()), "a removal cut short is not finished");
+        assert!(!sim::cluster::cells_on(cluster.host_node(1)).contains(&id));
     });
     promoting.await.unwrap();
 }

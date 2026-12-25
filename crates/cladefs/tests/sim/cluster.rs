@@ -278,17 +278,25 @@ impl ClusterState {
     }
 }
 
-/// The cells whose directory on `node`'s disk, at its own path, which names them, has the file
-/// `marker`; and its length.
+/// The cell whose directory at its own path `dir` is, as that names it.
+fn cell_named(dir: &Path) -> Option<CellId> {
+    let tenant = dir.parent()?;
+    let number = |dir: &Path| base32_id::parse_padded(dir.file_name()?.to_str()?);
+    (tenant.parent()?.file_name()? == "cells").then_some(())?;
+    Some(CellId { tenant: number(tenant)?, id: number(dir)? })
+}
+
+/// The cells that have a directory on `node`'s disk at their own path.
+pub fn cells_on(node: madsim::task::NodeId) -> BTreeSet<CellId> {
+    let dirs = host_fs::walk_disk(node).into_iter().filter(|(_, stat)| stat.dir);
+    dirs.filter_map(|(dir, _)| cell_named(&dir)).collect()
+}
+
+/// Those of [`cells_on`] whose directory has the file `marker`; and its length.
 pub fn cells_marked(node: madsim::task::NodeId, marker: &str) -> BTreeMap<CellId, u64> {
-    let named = |(marker, stat): (PathBuf, host_fs::mem::Stat)| {
-        let cell = marker.parent()?;
-        let id = base32_id::parse_padded(cell.file_name()?.to_str()?)?;
-        let tenant = base32_id::parse_padded(cell.parent()?.file_name()?.to_str()?)?;
-        Some((CellId { tenant, id }, stat.len))
-    };
     let files = host_fs::walk_disk(node).into_iter();
-    files.filter(|(path, _)| path.ends_with(marker)).filter_map(named).collect()
+    let marked = files.filter(|(path, _)| path.ends_with(marker));
+    marked.filter_map(|(path, stat)| Some((cell_named(path.parent()?)?, stat.len))).collect()
 }
 
 /// One self-contained simulated cluster of 2..=4 hosts, a manager node, optional GCS & collector
