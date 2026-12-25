@@ -744,6 +744,7 @@ What to do with each outcome:
 
 The source removes its copy of the cell once the head names another host.
 It keeps it for as long as the winner is decommissioned (`DecommissionHost`, below), as its copy may be the last.
+If the source was lost before the cell moved, the target keeps the copy it made until the source is decommissioned.
 
 Peer live migration serves **ephemeral cells only** and refuses bucket-backed cells with `FAILED_PRECONDITION` (`ENOTSUP`).
 

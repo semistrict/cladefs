@@ -127,6 +127,12 @@ impl Guest {
         self.opening(Path::new(&cell.to_string()), Opening::Existing).await
     }
 
+    /// Opens an existing managed cell `cell` of a VM's memory, as [`Self::open_cell`] does a
+    /// disk's.
+    pub async fn open_memory_cell(&self, cell: cladefs_core::CellId) -> Result<u64, Errno> {
+        self.opening(Path::new(&cell.to_string()), Opening::Create(0, Kind::Memory)).await
+    }
+
     /// Open an uploaded version through the VM wire without placing its cell.
     pub async fn open_disk_version(
         &self,

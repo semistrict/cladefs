@@ -881,6 +881,14 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         );
     }
 
+    // An op always refused reaches nothing, whatever its schedules say. A tenant's socket is outside
+    // the simulation, so that TenantControl is refused there (`ExecCtx::op_tenant_control`).
+    let tenant_control = sim::ops::Op::TenantControl { host: 0, tenant: 0, grant: true }.tag();
+    let never_done: Vec<u8> = (0..sim::ops::Op::VARIANT_COUNT as u8)
+        .filter(|tag| *tag != tenant_control && !report.ops_done.contains(tag))
+        .collect();
+    assert!(never_done.is_empty(), "ops the unified corpus never got done, by tag: {never_done:?}");
+
     for milestone in [
         "wal_cell_created",
         "wal_attached_cross_zone",
@@ -905,17 +913,26 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "moved_cell_opened_on_target",
         "move_to_decommissioned_refused",
         "final_ephemeral_cell_verified",
-        "final_public_cell_verified",
+        "final_public_base",
         "ephemeral_promoted",
         "handover_committed",
         "version_made",
         "fork_created",
         "version_reader_pinned",
         "version_reader_verified",
+        "versions_listed",
+        "tenant_cell_committed",
+        "stale_token_fenced",
         "collector_pass",
         "cell_shredded",
+        "collector_cell_pass",
+        "gc_quiet_verified",
+        "disk_call_failed",
+        "disk_crash_cut",
+        "network_lossy",
         "reopen_equivalence_checked",
         "final_cell_verified",
+        "final_version_verified",
     ] {
         assert!(
             report.milestones.contains(milestone),
@@ -1148,13 +1165,28 @@ fn forks_of_deleted_bases_keep_what_they_inherit() {
 }
 
 #[test]
-fn uploaded_commits_survive_peer_changes_and_drains() {
-    run_seed_profile(sim::SeedProfile::PeerWal);
+fn uploaded_commits_survive_memory_and_disk_pressure() {
+    run_seed_profile(sim::SeedProfile::Pressure);
 }
 
 #[test]
-fn uploaded_commits_survive_memory_and_disk_pressure() {
-    run_seed_profile(sim::SeedProfile::Swarm);
+fn a_collector_beside_the_hosts_keeps_what_is_live() {
+    run_seed_profile(sim::SeedProfile::Collected);
+}
+
+#[test]
+fn collections_killed_midway_keep_what_is_live() {
+    run_seed_profile(sim::SeedProfile::CollectorDies);
+}
+
+#[test]
+fn zombie_writers_lose_nothing_told() {
+    run_seed_profile(sim::SeedProfile::Zombies);
+}
+
+#[test]
+fn cells_dropped_and_taken_again_keep_what_was_told() {
+    run_seed_profile(sim::SeedProfile::Recreated);
 }
 
 #[test]
@@ -1290,14 +1322,11 @@ fn search_named_rule() {
         "gcs_grpc_zonal" => sim::SeedProfile::GcsGrpcZonal,
         "zombies" => sim::SeedProfile::Zombies,
         "recreated" => sim::SeedProfile::Recreated,
-        "stale" => sim::SeedProfile::Stale,
-        "late" => sim::SeedProfile::Late,
         "forks" => sim::SeedProfile::Forks,
         "freed" => sim::SeedProfile::Freed,
         "collector_dies" => sim::SeedProfile::CollectorDies,
-        "forked_late" => sim::SeedProfile::ForkedLate,
-        "abandoning" => sim::SeedProfile::Abandoning,
         "cutting" => sim::SeedProfile::Cutting,
+        "pressure" => sim::SeedProfile::Pressure,
         "inline_cleanup" => sim::SeedProfile::InlineCleanup,
         "ephemeral" => sim::SeedProfile::Ephemeral,
         other => panic!("no profile {other}"),
@@ -1396,6 +1425,8 @@ async fn a_booting_daemon_sweeps_what_hand_overs_left() {
 
 /// Board 19197: failed or crash-interrupted storage-v11 ephemeral cell creation must retire its
 /// bucket `<child>head` rather than leaking a live `ephemeral_owner` head until host decommission.
+/// So must one whose description the crash tore, which its directory's path alone names (board
+/// 19787).
 #[madsim::test]
 async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
     use bucket_cell::Bucket as _;
@@ -1407,7 +1438,7 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
     let host1 = handle.get_node(nodes[0].id()).unwrap();
     let root = roots[0].clone();
 
-    let (inc, unmade, path) = host1
+    let (inc, unmade_cells, unmade_paths) = host1
         .spawn({
             let (root, seen) = (root.clone(), bucket.clone());
             async move {
@@ -1447,34 +1478,42 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
                 );
                 host_fs::aio::remove_dir_all(&occupied).await.unwrap();
 
-                // 2. An ephemeral cell whose making a crash cuts short (UNMADE kept on disk), as in an
-                //    interrupted `fork_ephemeral_in`.
-                let cell = cladefs_core::host_cell::new_cell(&*seen, 0).await.unwrap();
-                let path =
-                    cladefs_core::copies::path(&tenant_dir, cell, cladefs_core::copies::draw());
-                let (local, _, _hold) = cladefs_core::host_cell::create_ephemeral_unmade_on(
-                    daemon.host(),
-                    &path,
-                    8 << 20,
-                    cladefs_core::CellOf::Minted(cell),
-                    bucket_cell::cell::Kind::Disk,
-                    &keeping,
-                )
-                .await
-                .unwrap();
-                assert!(local.close().await.is_ok());
-                (inc, cell, path)
+                // 2. Ephemeral cells whose making a crash cuts short (UNMADE kept on disk), as in an
+                //    interrupted `fork_ephemeral_in`; the second's description, the crash tore.
+                let mut unmade = Vec::new();
+                for _ in 0..2 {
+                    let cell = cladefs_core::host_cell::new_cell(&*seen, 0).await.unwrap();
+                    let copy = cladefs_core::copies::draw();
+                    let path = cladefs_core::copies::path(&tenant_dir, cell, copy);
+                    let (local, _, _hold) = cladefs_core::host_cell::create_ephemeral_unmade_on(
+                        daemon.host(),
+                        &path,
+                        8 << 20,
+                        cladefs_core::CellOf::Minted(cell),
+                        bucket_cell::cell::Kind::Disk,
+                        &keeping,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(local.close().await.is_ok());
+                    unmade.push((cell, path));
+                }
+                let store = unmade[1].1.join(local_cell::DESCRIPTION);
+                let torn = host_fs::aio::File::create(store).await.unwrap();
+                torn.sync_all().await.unwrap();
+                let (cells, paths): (Vec<_>, Vec<_>) = unmade.into_iter().unzip();
+                (inc, cells, paths)
             }
         })
         .await
         .unwrap();
 
-    // Every head in the bucket other than the deliberately unmade cell's must already be
+    // Every head in the bucket other than the deliberately unmade cells' must already be
     // deleted (in particular, the rolled-back head from step 1's `create_cell_dir` failure).
     for meta in bucket.list("tenants/").await.unwrap() {
         if let bucket_cell::layout::Kind::Head { cell } = bucket_cell::layout::kind(&meta.key) {
             let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
-            if cell == unmade {
+            if unmade_cells.contains(&cell) {
                 assert_eq!(head.ephemeral_owner, Some(inc));
                 assert!(!head.deleted());
             } else {
@@ -1486,8 +1525,8 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
         }
     }
 
-    // Crash and reboot host 1: boot recovery must retire the unmade ephemeral head under the
-    // host's persisted incarnation and remove its local directory.
+    // Crash and reboot host 1: boot recovery must retire every unmade ephemeral head under the
+    // host's persisted incarnation and remove every unmade local directory.
     kill_down(nodes[0].id()).await;
     node_local::start(nodes[0].id());
     handle
@@ -1500,17 +1539,25 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
                 }
                 madsim::time::sleep(Duration::from_millis(10)).await;
             }
-            assert!(
-                !host_fs::aio::exists(&path).await.unwrap(),
-                "boot recovery must remove an unmade ephemeral cell's directory"
-            );
+            for path in unmade_paths {
+                assert!(
+                    !host_fs::aio::exists(&path).await.unwrap(),
+                    "boot recovery must remove the unmade ephemeral {}",
+                    path.display()
+                );
+            }
         })
         .await
         .unwrap();
 
-    let head = bucket_cell::head::get(&*bucket, unmade).await.unwrap().unwrap();
-    assert!(head.deleted(), "boot recovery must retire the unmade ephemeral head: {head:?}");
-    assert_eq!(head.ephemeral_owner, None);
+    for cell in unmade_cells {
+        let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
+        assert!(
+            head.deleted(),
+            "boot recovery must retire unmade ephemeral head for {cell}: {head:?}"
+        );
+        assert_eq!(head.ephemeral_owner, None);
+    }
 }
 
 #[test]

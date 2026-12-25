@@ -275,6 +275,12 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
 /// Encodes a [`Schedule`] into the canonical fixed-width byte tape format so hand-crafted Rust
 /// seeds and regression scenarios feed directly into `fuzz_engine`.
 pub fn encode_schedule(schedule: &Schedule) -> Vec<u8> {
+    let ops = schedule.ops.len();
+    assert!(
+        ops <= MAX_TAPE_OPS,
+        "schedule {}: {ops} ops, decoded as {MAX_TAPE_OPS}",
+        schedule.madsim_seed
+    );
     let c = &schedule.config;
     let mut out = Vec::with_capacity(HEADER_LEN + schedule.ops.len() * RECORD_LEN);
     out.extend_from_slice(&(schedule.madsim_seed as u32).to_le_bytes());

@@ -74,17 +74,21 @@ pub(crate) async fn make_new<T>(
 
 /// cladefs: cleans up what a making of `cell` at `path` that failed left there, if anything: best
 /// effort, its failure said, the caller failing with its own error. What stays opens as no cell,
-/// and the daemon's next boot cleans it up ([`crate::copies::clean`]).
+/// and is cleaned up by a later sweep (board 19734, [`crate::copies::sweep_all`]).
 pub(crate) async fn clean_failed(daemon: &Arc<Daemon>, cell: CellId, path: &Path) {
-    if let Err(err) = clean_unmade(daemon, cell, path).await {
-        log::warn!(
-            "cladefsd: preserving {} for later bucket retirement of {cell}, unmade: {err}",
-            path.display()
-        );
+    let cleaned = async {
+        let _hold = hold_cell_alone(daemon, path).await?;
+        clean_unmade(daemon, cell, path).await
+    };
+    if let Err(err) = cleaned.await {
+        log::warn!("cladefsd: cleaning up {}, unmade, for later: {err}", path.display());
+        if let Some(pool) = daemon.disk_pool() {
+            pool.leave(cell, path);
+        }
     }
 }
 
-/// cladefs: removes the directory at `path` if a making of `cell` left it unmade, first retiring
+/// cladefs: removes the directory at `path`, held, if a making of `cell` left it unmade, first retiring
 /// the head it made ([`remove_unmade_bucket_cell`]): kept, with its error, if the bucket fails, as
 /// it is the only record of that head (review 444 #2816). A cell that is whole stays.
 pub(crate) async fn clean_unmade(
@@ -92,7 +96,6 @@ pub(crate) async fn clean_unmade(
     cell: CellId,
     path: &Path,
 ) -> Result<(), Errno> {
-    let _hold = hold_cell_alone(daemon, path).await?;
     cladefs_core::caller::finish_to_end(remove_unmade_bucket_cell(daemon, path)).await?;
     if !entry_exists(path).await? {
         remove_upload_interval(daemon, path);
@@ -709,6 +712,23 @@ pub(crate) fn stat_failed(path: &Path, err: std::io::Error) -> Errno {
 /// reading it is `EIO`, neither (board 14795).
 pub(crate) fn unmade_on(host: &cladefs_core::Host, path: &Path) -> Result<bool, Errno> {
     cladefs_core::host_cell::unmade_on(host, path).map_err(|err| stat_failed(path, err))
+}
+
+/// What the description of the cell directory at `path` says, if it is unmade, and not one a
+/// deletion is under way of.
+pub(super) fn unmade_described(
+    host: &cladefs_core::Host,
+    path: &Path,
+) -> Result<Option<local_cell::UnmadeDescription>, Errno> {
+    if !unmade_on(host, path)?
+        || local_cell::deleting_host(path).map_err(|err| stat_failed(path, err))?
+    {
+        return Ok(None);
+    }
+    local_cell::unmade_description_host(path).map(Some).map_err(|err| {
+        log::warn!("cladefsd: reading unmade cell description at {}: {err:#}", path.display());
+        Errno::EIO
+    })
 }
 
 /// Removes `path` on `host` only when it is explicitly marked as an unfinished creation

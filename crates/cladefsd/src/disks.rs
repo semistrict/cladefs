@@ -143,19 +143,11 @@ pub(crate) enum Found {
 #[derive(Default)]
 struct Listed {
     copies: Vec<(CellId, CellCopy)>,
-    /// Directories a cell's making left unmade, among `copies` too.
-    unmade: Vec<PathBuf>,
-    /// Directories with nothing of a cell left in them, or not yet: no making's, nor a cell's.
-    debris: Vec<PathBuf>,
+    /// Those a cell's making left unmade, among `copies` too, and those with nothing of a cell left
+    /// in them, or not yet.
+    leftovers: Vec<(CellId, PathBuf)>,
     /// Names of a build before copies had theirs.
     unnamed: Vec<PathBuf>,
-}
-
-/// Leftovers that [`DiskPool::open`] found, for the daemon's boot to clean up.
-#[derive(Default)]
-pub(crate) struct Leftovers {
-    pub unmade: Vec<PathBuf>,
-    pub debris: Vec<PathBuf>,
 }
 
 /// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` or
@@ -215,6 +207,9 @@ pub(crate) struct DiskPool {
     part_cache_dirs: Vec<PathBuf>,
     /// Every directory of every cell on the listed disks.
     copies: Mutex<BTreeMap<CellId, Vec<CellCopy>>>,
+    /// The directories that makings left, and could not remove yet: a sweep's to clean up
+    /// ([`crate::copies::sweep_all`]).
+    leftovers: Mutex<BTreeMap<PathBuf, CellId>>,
     /// The disks whose cells a fault kept from being listed, by their place in `disks`: a cell not
     /// found may be there. A lookup that misses lists them again.
     unlisted: Mutex<BTreeSet<usize>>,
@@ -230,7 +225,7 @@ impl DiskPool {
         entries: &[DiskEntryConfig],
         defaults: &DiskDefaultsConfig,
         enable_part_cache: bool,
-    ) -> Result<(Self, Leftovers), String> {
+    ) -> Result<Self, String> {
         if entries.is_empty() {
             return Err("DiskPool requires at least one configured disk".to_owned());
         }
@@ -357,14 +352,15 @@ impl DiskPool {
             degraded,
             part_cache_dirs,
             copies: Mutex::default(),
+            leftovers: Mutex::default(),
             unlisted: Mutex::default(),
             inflight: Mutex::new(HashSet::new()),
         };
         for dev in shared_devs {
             pool.sync_shared_host_disk(dev);
         }
-        let leftovers = pool.list_all().await?;
-        Ok((pool, leftovers))
+        pool.list_all().await?;
+        Ok(pool)
     }
 
     /// Creates a [`DiskPool`] from root directories (for tests).
@@ -386,14 +382,12 @@ impl DiskPool {
                 placement: cladefs_core::config::PlacementSpec::ReadWrite,
             })
             .collect();
-        let opened = Self::open(host, &entries, &DiskDefaultsConfig::default(), false).await;
-        opened.map(|(pool, _)| pool)
+        Self::open(host, &entries, &DiskDefaultsConfig::default(), false).await
     }
 
     /// Lists every disk's cells, at boot: refused if a disk has directories of a build before copies
     /// had their names, which no lookup would find.
-    async fn list_all(&self) -> Result<Leftovers, String> {
-        let mut leftovers = Leftovers::default();
+    async fn list_all(&self) -> Result<(), String> {
         for (at, disk) in self.disks.iter().enumerate() {
             match list(disk).await {
                 Ok(listed) if !listed.unnamed.is_empty() => {
@@ -409,29 +403,25 @@ impl DiskPool {
                         if listed.unnamed.len() > names.len() { ", ..." } else { "" },
                     ));
                 }
-                Ok(listed) => {
-                    self.add_listed(listed.copies);
-                    leftovers.unmade.extend(listed.unmade);
-                    leftovers.debris.extend(listed.debris);
-                }
+                Ok(listed) => self.add_listed(listed),
                 Err(err) => {
                     log::warn!("cladefsd: listing the cells of disk {}: {err}", disk.id);
                     self.unlisted.lock().unwrap().insert(at);
                 }
             }
         }
-        Ok(leftovers)
+        Ok(())
     }
 
     /// Lists again the disks a fault kept from being listed, if any: before what a cell's
-    /// directories here are decides anything. What their makings left stays until the next boot.
+    /// directories here are decides anything.
     pub(crate) async fn list_rest(&self) {
         let unlisted: Vec<usize> = self.unlisted.lock().unwrap().iter().copied().collect();
         for at in unlisted {
             let Some(disk) = self.disks.get(at) else { continue };
             match list(disk).await {
                 Ok(listed) if listed.unnamed.is_empty() => {
-                    self.add_listed(listed.copies);
+                    self.add_listed(listed);
                     self.unlisted.lock().unwrap().remove(&at);
                 }
                 Ok(listed) => log::error!(
@@ -445,14 +435,36 @@ impl DiskPool {
     }
 
     /// Adds what a listing found, but for what is known already, by who made it since.
-    fn add_listed(&self, listed: Vec<(CellId, CellCopy)>) {
+    fn add_listed(&self, listed: Listed) {
+        for (cell, path) in listed.leftovers {
+            // One known is being made.
+            if self.state(cell, &path).is_none() {
+                self.leave(cell, &path);
+            }
+        }
         let mut copies = self.copies.lock().unwrap();
-        for (cell, copy) in listed {
+        for (cell, copy) in listed.copies {
             let of = copies.entry(cell).or_default();
             if of.iter().all(|known| known.path != copy.path) {
                 of.push(copy);
             }
         }
+    }
+
+    /// The directory at `path` is one that a making of `cell` left, and could not remove yet.
+    pub(crate) fn leave(&self, cell: CellId, path: &Path) {
+        self.leftovers.lock().unwrap().insert(path.to_owned(), cell);
+    }
+
+    /// Every directory that a making left ([`Self::leave`]) and nobody cleaned up since.
+    pub(crate) fn leftovers(&self) -> Vec<(CellId, PathBuf)> {
+        let leftovers = self.leftovers.lock().unwrap();
+        leftovers.iter().map(|(path, &cell)| (cell, path.clone())).collect()
+    }
+
+    /// Nothing that a making left is at `path` any more.
+    pub(crate) fn cleaned(&self, path: &Path) {
+        self.leftovers.lock().unwrap().remove(path);
     }
 
     /// All healthy managed disks in configuration order.
@@ -886,11 +898,11 @@ async fn list(disk: &ManagedDisk) -> std::io::Result<Listed> {
             match kept_in(&path).await? {
                 Some((state, unmade)) => {
                     if unmade {
-                        listed.unmade.push(path.clone());
+                        listed.leftovers.push((cell, path.clone()));
                     }
                     listed.copies.push((cell, CellCopy { path, state }));
                 }
-                None => listed.debris.push(path),
+                None => listed.leftovers.push((cell, path)),
             }
         }
     }

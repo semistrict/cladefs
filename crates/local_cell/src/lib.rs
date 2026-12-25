@@ -240,9 +240,9 @@ pub use framing::{
 pub use host::create_host_with;
 pub use host::{
     DELETED, DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta,
-    RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeOwnership,
-    UploadHostStats, commit_delete_host, create_cell_dir, create_cell_dir_inode,
-    create_host_at_version_on, create_host_ephemeral_on, create_host_on,
+    RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeCell,
+    UnmadeDescription, UnmadeOwnership, UploadHostStats, commit_delete_host, create_cell_dir,
+    create_cell_dir_inode, create_host_at_version_on, create_host_ephemeral_on, create_host_on,
     create_host_owned_head_with_on, create_host_owned_with_on, create_host_with_on, delete_host_on,
     delete_live_host_on, deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell,
     host_deleted_bucket_cell, host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral,
@@ -253,7 +253,7 @@ pub use host::{
     preserve_created_unmade_with_store_on, promote_host_dir_on, read_promote_prepared_token_on,
     remove_cell_dir_on, remove_dir_all_on, remove_empty_cell_dir_on, remove_local_checkpoint_host,
     remove_unmade_local_only_force_on, remove_unmade_local_only_on, remove_verified_unmade_dir_on,
-    unmade_host_on, unmade_marked_host_on, unmade_ownership_host,
+    unmade_description_host, unmade_host_on, unmade_marked_host_on, unmade_ownership_host,
 };
 pub use layout::{
     DESCRIPTION, DESCRIPTION_HEADER, Description, FORMAT, Format, LOCAL_CHECKPOINT, Place,

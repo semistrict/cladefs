@@ -14,7 +14,7 @@
 
 use crate::Daemon;
 use crate::cells::{self, blocking};
-use crate::disks::{CellCopy, CopyState, DiskPool, Leftovers};
+use crate::disks::{CellCopy, CopyState, DiskPool};
 use crate::storage::daemon_bucket_on;
 use bucket_cell::head::handover::{Offer, Withdrawn, withdraw};
 use bucket_cell::layout::Head;
@@ -327,10 +327,27 @@ fn removed(local: &Arc<local_cell::Host>, path: &Path) -> std::io::Result<()> {
     path.parent().map_or(Ok(()), host_fs::sync_dir)
 }
 
-/// Sweeps every cell that has a directory to look at ([`sweep`]).
+/// Sees to every directory that anything left on this daemon's disks: what makings, this daemon's or
+/// the one's before it, left unmade ([`cells::clean_unmade`]), and what hand-overs did ([`sweep`]).
+/// What fails is left as it is, for the next sweep of them all: unmade, it opens as no cell.
 pub(crate) async fn sweep_all(d: &Arc<Daemon>) {
     let Some(pool) = d.disk_pool() else { return };
     pool.list_rest().await;
+    let mut cleaned = 0usize;
+    for (cell, path) in pool.leftovers() {
+        match clean(d, cell, &path).await {
+            Ok(()) => {
+                pool.cleaned(&path);
+                cleaned += 1;
+            }
+            Err(err) => {
+                log::warn!("cladefsd: cleaning up {}, unmade, for later: {err}", path.display());
+            }
+        }
+    }
+    if cleaned > 0 {
+        log::info!("cladefsd: cleaned up {cleaned} leftover cell directories");
+    }
     let swept = futures::stream::iter(pool.unsettled());
     swept
         .for_each_concurrent(SWEPT_AT_ONCE, |cell| async move {
@@ -341,30 +358,10 @@ pub(crate) async fn sweep_all(d: &Arc<Daemon>) {
         .await;
 }
 
-/// Cleans up what the daemon before this one left on its disks, before anything is served: what
-/// makings left unmade, with the heads they made; what is no cell's; and what hand-overs left. What
-/// fails is left as it is: unmade, it opens as no cell.
-pub(crate) async fn clean(d: &Arc<Daemon>, pool: &DiskPool, leftovers: Leftovers) {
-    let Leftovers { unmade, debris } = leftovers;
-    let mut removed = 0usize;
-    for path in unmade {
-        let Some(cell) = DiskPool::cell_at(&path) else { continue };
-        match cells::clean_unmade(d, cell, &path).await {
-            Ok(()) => removed += 1,
-            Err(err) => {
-                log::warn!("cladefsd: keeping {}, a cell unmade: {err}", path.display());
-            }
-        }
-    }
-    for path in debris {
-        let Some(cell) = DiskPool::cell_at(&path) else { continue };
-        // Said where it failed.
-        removed += usize::from(remove(d, pool, cell, &path).await.is_ok());
-    }
-    if removed > 0 {
-        log::info!("cladefsd: removed {removed} leftover cell directories");
-    }
-    sweep_all(d).await;
+/// Cleans up the directory at `path` if a making of `cell` left it: not if it is whole by now.
+async fn clean(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<(), Errno> {
+    let _hold = cells::hold_cell_alone_within(d, path, Duration::ZERO).await?;
+    cells::clean_unmade(d, cell, path).await
 }
 
 #[cfg(test)]

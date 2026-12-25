@@ -47,7 +47,7 @@ What a simulation can't run is replaced at the protocol the daemon already speak
 |---|---|
 | Control API (tonic over a Unix socket) | tonic over the simulated network's TCP: madsim has no Unix sockets |
 | Peers (tonic over TCP, TLS) | as is, over the simulated network; madsim's tonic ignores TLS and connector settings |
-| VM processes (the VM socket, memfds, userfaultfd, the DAX window) | a guest in process (`cladefsd::guest::Guest`) that sends the wire's requests through the daemon's own decoding and handling; no window, no stage operations |
+| VM processes (the VM socket, memfds, userfaultfd, the DAX window) | a guest in process (`cladefsd::guest::Guest`) that sends the wire's requests through the daemon's own decoding and handling, for the tenant it runs for; no window, no stage operations, no tenants' sockets (`TenantControl` is refused) |
 | The host's disk | `host_fs`: a disk in memory per host, with a crash model |
 | Object storage | a bucket in memory behind a queue that delays and fails its requests, or a simulated Cloud Storage server (regional or zonal) that the production gRPC client talks to |
 | Time and randomness | madsim's, from the seed |
@@ -113,6 +113,7 @@ The same model (`host_fs::crash`) crashes `local_cell`'s disks in memory.
 
 **Faults.**
 Calls that fail at given odds, reads among them; a disk that dies and comes back; an NVMe drive's latency, a slow disk and a stalled one.
+A crash cut: a host's process dies right after one of its own disk calls, in the middle of a protocol of several.
 
 **Not modelled.**
 Bit flips in synced data: a cell with one copy can only refuse them, so they need a profile that expects the refusal.
@@ -121,7 +122,10 @@ A full disk: a simulated disk always reports a terabyte free, so disk pressure c
 ## Faults and BUGGIFY
 
 - **Hosts** are killed with their disk kept or lost, restarted at once or later, paused (a zombie writer), drained, and decommissioned.
-  One host always stays alive.
+  One host always stays alive, but for the moments after a crash cut.
+- **The disks** of every host fail calls, and cut their hosts' processes short (`Op::DiskFault`).
+  `Swarm` and the profiles that draw from its operations draw it now and then, `Cutting` and `EphemeralDisk` in nearly every schedule.
+  A host that died unasked, by a crash cut or as its boot failed, is a crash to the model as any other.
 - **The network** cuts a host off both ways or one way, cuts a pair of hosts, cuts a host off from the bucket but not from its peers, and loses and delays packets.
 - **The bucket** answers out of order, late, or with an error before or after the request landed, and goes out of reach.
   It can enforce Cloud Storage's one write a second to one key.
@@ -141,9 +145,11 @@ A test that gives cladefs's work a time to finish in takes it from `sim::Bound` 
 A profile (`SeedProfile`) draws a schedule from a seed.
 `Swarm` draws every operation and every configuration.
 The others aim at one area, as most seeds of a swarm reach any one race seldom.
+Each has a test, and draws what no other does.
 
 A rule search turns a protocol rule off and runs seeds until one loses what a guest was told.
 It shows that the rule is needed and that the oracle would notice.
+A seed counts only if the same schedule passes with every rule on.
 One rule has a standing search, `wal_follows`, whose profile builds the diverging log by hand.
 For the others there is `search_named_rule`, run by hand with a rule and a profile.
 The reason is measured: over 2,000 seeds a rule, faults that know nothing of the protocol's state never reached most rules' races.
@@ -165,6 +171,8 @@ An operation that turned out impossible gives no state tuple, so the fuzzer isn'
 
 The corpus starts from hand-written schedules, one for each mode that has to be reached.
 `sim_corpus_reaches_all_modes_and_buggify_sites` fails if they stop reaching one.
+It goes by milestones, so a milestone is recorded where something was checked or a fault was met, never where an operation was only asked for.
+A schedule that makes cells and gets none fails too, whatever the others reached.
 
 ## The oracles
 
@@ -173,7 +181,8 @@ A fault lowers what may be expected by exactly what the level promises:
 
 - told `Uploaded`: reads back exactly, whatever was lost;
 - told `Wal`: reads back unless both the writer and its backup are lost.
-  Then the cell must refuse to open until the operator declares the loss;
+  Then the cell refuses every host, its writer's own too, until the operator declares the loss: a crash may have cost the writer's disk what it had not synced.
+  Declared, a writer up since still holds it all in its own log, and must give it back;
 - told `Ordered`: may be lost with its host;
 - a commit whose answer never came: its exact bytes or nothing, and never anything else;
 - freed: must read as absent.
@@ -181,26 +190,40 @@ A fault lowers what may be expected by exactly what the level promises:
 Versions and version readers open at the time keep their contents.
 An error that says data was lost fails the seed, whichever operation it came from.
 
-At the end the faults stop, everything heals, and every cell is taken, on another host if its own crashed, and read whole.
-Some schedules then run the collector twice more.
+At the end the faults stop and everything heals ([heal.rs](../../crates/cladefs/tests/sim/heal.rs)), after which nothing may fail for good.
+Every host serves again.
+Every cell opens where the model has it, or is taken, on another host if its own crashed, and is read whole.
+A Peer WAL whose writer and backup are both lost must refuse the take; only then is the loss declared.
+Every persistent cell then syncs, and leaves no Peer WAL behind.
+Every hand-over settles, its cells where their heads and its caller's answers have them, and an ephemeral cell can still move once more.
+Every host lost with its disk is decommissioned, which ends the heads of the ephemeral cells lost with it and of no other.
+No host keeps the directory of a making or a hand-over that failed.
+A cell the model can't decide (never told durable and its host lost, or a deletion that gave no answer) is counted by a milestone of its own, `final_cell_*`, not passed over.
+
+Some schedules then hold the collector to both its promises.
+Every host drains and stops, and the collector sweeps until it finds nothing more.
+What is left must be needed by a live cell (`bucket_cell::testing::uncollected`), and every cell and version must still read back.
 A `buggify::violated` from anywhere in the run fails it.
 
 ### Reopening anywhere
 
 One class of bug needs an oracle of its own: an error, retry or resume leaves memory differing from what is stored, and nothing heals it (boards 14755, 14767, 14773, 14819).
 The rule is that state is recomputed from storage, never patched in memory on an error path.
-[reopen.rs](../../crates/cladefs/tests/madsim/reopen.rs) checks it.
+[reopen.rs](../../crates/cladefs/tests/madsim/reopen.rs) checks it on one host under a workload of its own, and `Op::CheckReopenEquivalence` on any host of a cluster, with the same comparison ([reopening.rs](../../crates/cladefs/tests/sim/reopening.rs)).
 At one instant, with nothing awaited between, it copies the host's disk as a kill of the process would leave it, the bucket's objects, and what the live daemon holds of them.
 It boots a second daemon on the copies and compares the two.
 The live daemon runs on.
 
 Progress is not compared (uploads still to do, the epoch), nor what a fresh daemon starts empty and fills, nor what the control API's callers set again after a restart.
 The module's documentation has the list.
+In a cluster the second daemon is cut off from every host, as it would fence them.
+So a cell with a Peer WAL attached, one between two hosts, and one another host may have taken are left out, each counted by a milestone.
 
 ## Seeds, corpora and CI
 
 `scripts/madsim-seeds.py` runs each test at each seed in a process of its own: first the kept seeds (`crates/cladefs/tests/madsim-seeds`), each from a bug, then fresh ones.
 It runs each test's first fresh seed twice and compares every random draw.
+With `CLADEFS_SIM_STEPS=1` in its environment a test prints its schedule, each step with its outcome, and the milestones reached.
 A failure fails the run unless `crates/cladefs/tests/madsim-known` lists its test and message with the open bug's task.
 
 | Where | Seeds |
@@ -226,7 +249,7 @@ Against FoundationDB's simulation, and what its history says found its bugs (12,
 - **Limits shrunk under BUGGIFY.**
   Segments close and checkpoints are written at any size, but queues and budgets run at production sizes unless the configuration sets them, so the code at their bounds is seldom reached.
 - **A bounded heal.**
-  Nothing checks that a healed cluster uploads everything in a given time, or that it leaks nothing.
+  A healed cluster has a few simulated minutes to serve, take, open and sync each cell: a bound for hangs, not for how fast it heals.
 - **Every error that wasn't injected failing the seed.**
   Only errors that speak of loss do.
 - **Sanitizers over the simulation's seeds.**

@@ -191,7 +191,7 @@ pub(super) async fn boot_embedded_with_vars(
     let separate_part_cache = !config.disk.part_cache_dirs.is_empty();
     let disk_entries = config.disks.clone();
     let disk_defaults = config.disk.clone();
-    let (pool, leftovers) = crate::disks::DiskPool::open(
+    let pool = crate::disks::DiskPool::open(
         daemon.host.bucket_host(),
         &disk_entries,
         &disk_defaults,
@@ -261,7 +261,7 @@ pub(super) async fn boot_embedded_with_vars(
     }
     // AFTER `ephemeral_host::open_on` loads this host's persisted incarnation, by which it retires the
     // heads of ephemeral cells left unmade (board 19197).
-    crate::copies::clean(daemon, &pool, leftovers).await;
+    crate::copies::sweep_all(daemon).await;
 
     // Initialize process-scoped NVMe Peer WAL scratch storage across all healthy managed disks
     // (`docs/design/peer-wal.md`): wipes `<disk>/peer-wal/` and mints a fresh random UUIDv7
@@ -557,6 +557,19 @@ struct HomeMetadata {
     cluster: Option<(u16, bucket_cell::identity::Registry)>,
 }
 
+/// Formats `home` if it is empty, and refuses another's. One an older build left at a storage
+/// version this one doesn't write stays as it is: raising it, or refusing it, is
+/// [`settle_home_metadata`]'s, by the policy and once its KMS is verified.
+async fn format_if_empty(
+    home: &bucket_cell::object_bucket::ObjectBucket,
+) -> Result<(), bucket_cell::Error> {
+    use formats::GateError::BelowWriteFloor;
+    match bucket_cell::gates::ensure_formatted(home).await {
+        Ok(_) | Err(bucket_cell::Error::Gates(BelowWriteFloor { .. })) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Opens the home bucket and reads and verifies its identity and registry (board 15645), writing
 /// nothing but an empty bucket's metadata until [`settle_home_metadata`] runs, its KMS verified.
 async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeMetadata> {
@@ -598,7 +611,7 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
     // may be formatting it too, its KMS pin landing after the reads above: they are made again
     // before this one is taken to have no pin (review 826 #4879).
     if identity.is_none() && registry.is_none() {
-        settled(bucket_cell::gates::ensure_formatted(&*home_own)).await?;
+        settled(format_if_empty(&home_own)).await?;
         (identity, registry) = read().await?;
     }
     let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);

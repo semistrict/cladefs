@@ -11,21 +11,18 @@
 
 use super::cluster::{Cluster, peer};
 use super::config::BucketFaultLevel;
-use super::coverage_guards::SimFsync;
-use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, verify_extents_on_guest};
-use super::model::{CellModel, Crash, is_loss_error};
+use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, answer, told, verify_extents_on_guest};
+use super::model::{CellModel, Crash};
 use super::observer::Outcome;
 use super::ops::{Beside, During, HandoverAction, NetFaultKind};
-use super::rpc::{ForkSpec, fork_cell_req};
 use bucket_cell::layout::{CellId, Head};
 use cladefs::cladefsd::control::errno;
 use cladefs::cladefsd::control::proto::{
     AbortCellHandoverRequest, AbortEphemeralMigrationRequest, AbortEphemeralPromotionRequest,
     AllowCellPreCopyRequest, CancelCellPreCopyRequest, CellHandover, DecommissionHostRequest,
-    DropCellRequest, HandOverEphemeralCellRequest, HandoverCell, MakeVersionRequest,
-    MigrateEphemeralCellRequest, PreCopyCellHandoverRequest, PromoteEphemeralCellRequest,
-    QuiesceCellHandoverRequest, ReceiveCellHandoverRequest, StartCellHandoverRequest,
-    WaitEphemeralHandOverRequest,
+    DropCellRequest, HandOverEphemeralCellRequest, HandoverCell, MigrateEphemeralCellRequest,
+    PreCopyCellHandoverRequest, PromoteEphemeralCellRequest, QuiesceCellHandoverRequest,
+    ReceiveCellHandoverRequest, StartCellHandoverRequest, WaitEphemeralHandOverRequest,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
@@ -60,8 +57,9 @@ pub(super) struct Move {
     src_incarnation: Option<u64>,
     dst: u8,
     dst_incarnation: Option<u64>,
-    /// Boots of the destination as it was asked.
+    /// Boots of the destination, and losses of its disk, as it was asked.
     dst_boots: u64,
+    dst_losses: u64,
     /// The plan, or `None` of a migration's hand-over (`HandOverEphemeralCell`).
     plan: Option<CellHandover>,
     /// Its answer to come, unless its caller gave up on it.
@@ -167,36 +165,11 @@ impl ExecCtx {
         }
     }
 
-    /// Notes the hosts that rebooted, or are down, without a step having asked for it: a crash cut
-    /// or a boot that a disk fault failed. Each is a power loss, as every kill in the simulation is.
-    pub(super) fn note_reboots(&mut self) {
-        for host in 1..=self.host_count() {
-            let boots = self.cluster.state.boots(host);
-            let expected = &mut self.cluster.expected_boots[usize::from(host - 1)];
-            let node = self.cluster.host_nodes[usize::from(host - 1)];
-            let down = !self.cluster.down_hosts.contains(&host)
-                && boots == *expected
-                && madsim::runtime::Handle::current().is_exit(node);
-            if boots > *expected {
-                *expected = boots;
-            } else if down {
-                *expected = boots + 1;
-            } else {
-                continue;
-            }
-            let boots = *expected;
-            self.model.on_host_crash(host, Crash::PowerLost, 0);
-            self.model.host_down[usize::from(host - 1)] = false;
-            self.forget_guests_before(host, boots);
-            self.observer().milestone("host_rebooted_by_itself");
-        }
-    }
-
     pub(super) fn is_moving(&self, idx: usize) -> bool {
         self.moves.iter().any(|m| m.cells.contains(&idx))
     }
 
-    fn cell_of(&self, idx: usize) -> CellId {
+    pub(super) fn cell_of(&self, idx: usize) -> CellId {
         let c = &self.model.cells[idx];
         CellId { tenant: c.tenant, id: c.cell }
     }
@@ -345,6 +318,7 @@ impl ExecCtx {
             dst,
             dst_incarnation: self.incarnation(dst),
             dst_boots: self.cluster.state.boots(dst),
+            dst_losses: self.disk_losses(dst),
             plan,
             answer: None,
             twice: false,
@@ -426,7 +400,7 @@ impl ExecCtx {
         let owned = match place {
             Some(Place::Here(host) | Place::Lost(host)) => host == src,
             Some(Place::Persistent { token }) => {
-                c.is_ephemeral() || token == c.token || c.takes_unanswered.contains(&token)
+                c.is_ephemeral() || token == c.token || c.takes_asked.contains(&token)
             }
             Some(Place::Gone) => false,
             None => true,
@@ -467,14 +441,13 @@ impl ExecCtx {
 
     /// Opens the cell on `dst`, again and again while the copy comes, for half a second.
     async fn open_as_it_comes(&mut self, idx: usize, dst: u8) -> Result<Guest, Errno> {
-        let (cell, kind) = (self.cell_of(idx), self.model.cells[idx].kind);
-        let mut opened = self.open_guest_on(dst, cell, kind).await;
+        let mut opened = self.open_guest_on(idx, dst).await;
         for wait in 0..11 {
             if opened.is_ok() {
                 break;
             }
             madsim::time::sleep(Duration::from_micros(250 << wait)).await;
-            opened = self.open_guest_on(dst, cell, kind).await;
+            opened = self.open_guest_on(idx, dst).await;
         }
         opened
     }
@@ -515,7 +488,7 @@ impl ExecCtx {
     }
 
     /// Kills `host`'s daemon alone, its kernel and so what it wrote staying, and starts another.
-    async fn stop_process(&mut self, host: u8) -> bool {
+    pub(super) async fn stop_process(&mut self, host: u8) -> bool {
         if self.is_host_down(host) {
             return false;
         }
@@ -526,7 +499,7 @@ impl ExecCtx {
         self.cluster.restart_host(host).await;
         // What the daemon said was ordered was in its memory.
         self.model.on_host_crash(host, Crash::Stopped, 0);
-        self.model.on_host_restart(host, true);
+        self.model.on_host_restart(host);
         self.observer().milestone("daemon_stopped");
         true
     }
@@ -810,7 +783,7 @@ impl ExecCtx {
             Place::Persistent { token } if planned.is_some_and(|p| p.target_token == token) => {
                 At::Target
             }
-            Place::Persistent { token } if c.takes_unanswered.contains(&token) => At::Taken,
+            Place::Persistent { token } if c.takes_asked.contains(&token) => At::Taken,
             _ => panic!(
                 "cell {}, handed over from host {} to {} ({:?}), is {place:?}",
                 c.cell, m.src, m.dst, m.told
@@ -855,7 +828,7 @@ impl ExecCtx {
             }
             Place::Here(host) => self.note_ephemeral_moved(idx, host),
             Place::Lost(_) => {
-                self.model.cells[idx].deleted = true;
+                self.model.cells[idx].lost_with_its_disk();
                 self.observer().milestone("ephemeral_lost_with_its_disk");
             }
             Place::Gone => {
@@ -866,7 +839,12 @@ impl ExecCtx {
                 self.note_promoted(idx, token);
             }
             Place::Persistent { token } => {
-                let rebooted = self.cluster.state.boots(m.dst) != m.dst_boots;
+                let since = if self.disk_losses(m.dst) != m.dst_losses {
+                    Some(Crash::DiskLost)
+                } else {
+                    let rebooted = self.cluster.state.boots(m.dst) != m.dst_boots;
+                    rebooted.then_some(Crash::PowerLost)
+                };
                 let planned = m.plan.iter().flat_map(|plan| &plan.cells);
                 let cell = self.model.cells[idx].cell;
                 let moved =
@@ -878,15 +856,7 @@ impl ExecCtx {
                 // Live handover transfers the local WAL peer-to-peer to `dst`'s local disk without
                 // necessarily uploading to the cold bucket, so keep `ordered_pending` local rather
                 // than falsely promoting it to cold `durable`.
-                let c = &mut self.model.cells[idx];
-                c.stale_tokens.push(c.token);
-                c.taken(m.dst, token);
-                c.crash = None;
-                c.needs_reopen = rebooted;
-                c.moves = c.moves.saturating_add(1);
-                if rebooted {
-                    c.demote_ordered_to_unsure();
-                }
+                self.model.cells[idx].handed_over(m.dst, token, since);
                 self.observer().milestone("handover_committed");
             }
         }
@@ -898,17 +868,7 @@ impl ExecCtx {
     /// An ephemeral cell is `dst`'s from here on: whole, and on its disk.
     fn note_ephemeral_moved(&mut self, idx: usize, dst: u8) {
         let incarnation = self.incarnation(dst).unwrap_or(0);
-        let c = &mut self.model.cells[idx];
-        c.owner = dst;
-        c.closing_refused = false;
-        c.moves = c.moves.saturating_add(1);
-        // What its source lost since, crashing, the copy has.
-        c.crash = None;
-        c.promote_all_to_cold();
-        if let Some(eph) = c.ephemeral.as_mut() {
-            eph.migrating_to = None;
-            eph.owner_incarnation = incarnation;
-        }
+        self.model.cells[idx].ephemeral_handed_over(dst, incarnation);
         // The last check's own apart, which says nothing of what the steps reach.
         let milestone = if self.healed { "healed_cell_moved" } else { "ephemeral_handed_over" };
         self.observer().milestone(milestone);
@@ -917,22 +877,14 @@ impl ExecCtx {
     /// An ephemeral cell is persistent from here on, all it holds in the bucket, as its head says:
     /// its host may have to be asked again to finish.
     pub(super) fn note_promoted(&mut self, idx: usize, token: u64) {
-        let c = &mut self.model.cells[idx];
-        c.ephemeral = None;
-        // Nothing of it is left where its host's disk was lost: it is taken as any other then.
-        let lost = c.crash.take() == Some(Crash::DiskLost);
-        c.promotion_unfinished = !lost;
-        c.needs_reopen |= lost;
-        c.fenced(token);
-        c.promote_all_to_cold();
+        self.model.cells[idx].promoted(token);
         self.observer().milestone("ephemeral_promoted");
     }
 
-    /// Learns what the crashes since took: of the writers' logs, and of the cells whose promotion got
-    /// no answer as their host crashed.
+    /// Learns what the crashes since took of the cells whose promotion got no answer as their host
+    /// crashed.
     pub(super) async fn settle_crashes(&mut self) {
         for idx in 0..self.model.cells.len() {
-            self.settle_log(idx).await;
             let c = &self.model.cells[idx];
             if c.deleted || c.moving || c.crash.is_none() {
                 continue;
@@ -1036,7 +988,10 @@ impl ExecCtx {
                 let goes = |i: &usize| {
                     let c = &self.model.cells[*i];
                     let there = !c.deleted && c.owner == src && c.tenant == tenant;
-                    *i != idx && there && !c.needs_reopen && !c.moving && c.crash.is_none()
+                    *i != idx
+                        && there
+                        && !(c.needs_reopen || c.contested || c.moving)
+                        && c.crash.is_none()
                 };
                 cells.extend((0..self.model.cells.len()).filter(goes).take(3));
             }
@@ -1110,6 +1065,16 @@ impl ExecCtx {
         }
         let mut plan = CellHandover { secret, tenant, cells: planned, source_memory_cell: 0 };
 
+        // A copy `dst` has of a cell, from before it left there, is in the way: nothing if none.
+        for &idx in &cells {
+            let c = &self.model.cells[idx];
+            let dropping = DropCellRequest { tenant, cell: c.cell };
+            if !c.is_ephemeral() && !c.contested && told(dst_cli.drop_cell(dropping)).await.is_ok()
+            {
+                self.observer().milestone("stale_copy_dropped");
+            }
+        }
+
         if matches!(action, HandoverAction::PreCopyAndCommit | HandoverAction::PreCopyAndCancel) {
             let req = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
             let allowed = src_cli.allow_cell_pre_copy(req);
@@ -1122,12 +1087,15 @@ impl ExecCtx {
                 max_rounds: 2,
                 stop_below_bytes: 0,
             };
-            let copied = dst_cli.pre_copy_cell_handover(req);
-            drop(madsim::time::timeout(STEP_RPC_TIMEOUT, copied).await);
+            // Copied ahead or not, the hand-over copies what is left.
+            if answer(dst_cli.pre_copy_cell_handover(req)).await.is_ok() {
+                self.observer().milestone("handover_precopied");
+            }
             if action == HandoverAction::PreCopyAndCancel {
-                let req = CancelCellPreCopyRequest { plan: Some(plan) };
-                let cancelled = src_cli.cancel_cell_pre_copy(req);
-                drop(madsim::time::timeout(STEP_RPC_TIMEOUT, cancelled).await);
+                let cancelling = CancelCellPreCopyRequest { plan: Some(plan) };
+                if let Err(outcome) = answer(src_cli.cancel_cell_pre_copy(cancelling)).await {
+                    return outcome;
+                }
                 self.observer().milestone("handover_precopy_cancelled");
                 return Outcome::Done;
             }
@@ -1219,14 +1187,14 @@ impl ExecCtx {
         let (expected, freed) = (c.must_read_extents(true), c.must_be_freed(true));
         let (cell, unsure) = (c.cell, c.unsure.clone());
         let read = verify_extents_on_guest(&node, guest, cell, expected, freed, unsure, sound);
-        let (guest, _, _) = read.await;
-        if let Some(guest) = guest {
-            drop(node.spawn(async move { guest.close() }).await);
+        if let Some(read) = read.await {
+            // A host that died meanwhile took its guest with it.
+            drop(node.spawn(async move { read.guest.close() }).await);
         }
     }
 
     /// Everything healed: asks again for a promotion that landed unanswered, which must succeed.
-    async fn finish_promotion(&mut self, idx: usize) {
+    pub(super) async fn finish_promotion(&mut self, idx: usize) {
         let CellId { tenant, id: cell } = self.cell_of(idx);
         let (owner, token) = (self.model.cells[idx].owner, self.model.cells[idx].token);
         let mut cli = self.connect_on_manager(owner).await.expect("a healed host answers");
@@ -1241,184 +1209,6 @@ impl ExecCtx {
         self.observer().milestone("landed_promotion_finished");
     }
 
-    /// Whether a taking of the cell that its caller got no answer to, or a refusal, fenced its
-    /// owner all the same, as its head says.
-    async fn taken_unanswered(&mut self, idx: usize) -> bool {
-        let owned = self.model.cells[idx].token;
-        matches!(self.place_of(idx).await, Some(Place::Persistent { token }) if token > owned)
-    }
-
-    /// The incarnation of the backup peer that the head of the cell names, if it is no more.
-    async fn dead_backup(&self, idx: usize) -> Option<[u8; 16]> {
-        let peer = self.head_of(idx).await.flatten()?.wal_peer?.incarnation;
-        let runs = |host| {
-            let daemon = self.cluster.state.daemon(host);
-            daemon.and_then(|d| Some(d.peer_wal_store()?.incarnation())) == Some(peer)
-        };
-        (!(1..=self.host_count()).any(runs)).then_some(peer)
-    }
-
-    /// Of what was told Wal by a writer that lost power since, its disk may have some: more than
-    /// nothing, and no more is promised once the backup is no more either. Which backup that was, the
-    /// head alone knows: the writer may have replaced one that failed. With the writer's disk gone
-    /// too, the log is held, and a taking refused.
-    async fn settle_log(&mut self, idx: usize) {
-        let c = &self.model.cells[idx];
-        let told = !c.wal_durable.is_empty() || !c.wal_freed.is_empty();
-        if c.deleted || !told || !c.wal.log_unsynced || c.wal.wal_held_expected {
-            return;
-        }
-        if self.dead_backup(idx).await.is_some() {
-            self.model.cells[idx].demote_wal_to_unsure();
-            self.observer().milestone("unsynced_log_lost_its_backup");
-        }
-    }
-
-    /// Everything healed: whether the disk of the cell's last writer has the one copy of its log, its
-    /// backup being no more. It is opened there then: taken elsewhere, the log would be given up. What
-    /// neither is sure to have is not expected any more, which a step may have been too blind to say:
-    /// the bucket out of reach, it never learned who the backup was.
-    pub(super) async fn sole_log_is_at_its_writer(&mut self, idx: usize) -> bool {
-        if self.dead_backup(idx).await.is_none() {
-            return false;
-        }
-        let there = !self.dirs_of(self.model.cells[idx].owner, idx).is_empty();
-        let c = &mut self.model.cells[idx];
-        if (!there || c.wal.log_unsynced) && !c.wal.wal_held_expected {
-            c.demote_wal_to_unsure();
-        }
-        there
-    }
-
-    /// Everything healed: if the head of the cell names a backup peer that is no more, declares its
-    /// log lost, as an operator does (`docs/operating.md`): nothing opens the cell before. What the
-    /// model says outlived the backup must be there all the same.
-    async fn declare_dead_backup(&mut self, idx: usize) -> bool {
-        let Some(peer) = self.dead_backup(idx).await else { return false };
-        self.sole_log_is_at_its_writer(idx).await;
-        let bucket = self.cluster.bucket.clone();
-        let declared = self.cluster.manager_handle().spawn(async move {
-            bucket_cell::wal_loss::declare(&*bucket, peer, "its host restarted").await
-        });
-        declared.await.unwrap().expect("a healed bucket takes a declaration");
-        self.observer().milestone("dead_backup_declared");
-        true
-    }
-
-    /// Everything healed: takes a persistent cell on `host`, which must succeed.
-    pub(super) async fn take_healed(&mut self, idx: usize, host: u8) {
-        let token = self.model.alloc_token();
-        let req = self.model.cells[idx].taking(token);
-        let deadline = madsim::time::Instant::now() + HEALED_TIMEOUT;
-        loop {
-            let mut said = "the host can't be reached".to_owned();
-            if let Ok(mut cli) = self.connect_on_manager(host).await {
-                let taken = cli.create_cell(req.clone());
-                match madsim::time::timeout(ANSWER_TIMEOUT, taken).await {
-                    Ok(Ok(_)) => return self.model.cells[idx].taken(host, token),
-                    Ok(Err(st)) => {
-                        assert!(
-                            !is_loss_error(st.message()),
-                            "heal TakeCell cell {} reported data loss: {st}",
-                            req.cell
-                        );
-                        // The host has one of an older token.
-                        if st.code() == tonic::Code::AlreadyExists {
-                            let old = DropCellRequest { tenant: req.tenant, cell: req.cell };
-                            drop(madsim::time::timeout(STEP_RPC_TIMEOUT, cli.drop_cell(old)).await);
-                        }
-                        self.declare_dead_backup(idx).await;
-                        said = st.to_string();
-                    }
-                    Err(_) => said = "no answer".to_owned(),
-                }
-            }
-            let late = madsim::time::Instant::now() >= deadline;
-            assert!(!late, "cell {} can't be taken on host {host}, healed: {said}", req.cell);
-            madsim::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-
-    /// Everything healed: opens the cell where it is, which must succeed, and reads it whole.
-    pub(super) async fn read_healed(&mut self, idx: usize, when: &str) {
-        let deadline = madsim::time::Instant::now() + HEALED_TIMEOUT;
-        loop {
-            match self.open_guest_on_cell(idx).await {
-                Ok(guest) => return self.read_on(idx, guest).await,
-                Err(Errno::ESTALE)
-                    if self.model.cells[idx].log_may_diverge
-                        || self.taken_unanswered(idx).await =>
-                {
-                    if std::mem::take(&mut self.model.cells[idx].log_may_diverge) {
-                        self.observer().milestone("diverged_log_dropped");
-                    }
-                    self.model.cells[idx].demote_ordered_to_unsure();
-                    let host = self.model.cells[idx].owner;
-                    self.take_healed(idx, host).await;
-                }
-                // Its host's copy may be dropped, unanswered: it is in the bucket.
-                Err(Errno::ENOENT) if self.model.cells[idx].drop_tried.take().is_some() => {
-                    self.model.cells[idx].demote_ordered_to_unsure();
-                    let host = self.model.cells[idx].owner;
-                    self.take_healed(idx, host).await;
-                    self.observer().milestone("dropped_unanswered_taken_again");
-                }
-                // Its writer may write it no more, and what forks it reads it.
-                Err(Errno::EPERM) if self.model.cells[idx].public => {
-                    return self.read_public_healed(idx).await;
-                }
-                Err(Errno::EBUSY) if self.declare_dead_backup(idx).await => {}
-                Err(Errno::EBUSY) if self.model.cells[idx].promotion_unfinished => {
-                    self.finish_promotion(idx).await;
-                }
-                Err(err) if madsim::time::Instant::now() >= deadline => {
-                    let c = &self.model.cells[idx];
-                    panic!(
-                        "cell {} ({:?}, ephemeral: {}) can't be opened on host {}, {when}: {err}",
-                        c.cell,
-                        c.kind,
-                        c.is_ephemeral(),
-                        c.owner
-                    );
-                }
-                Err(_) => madsim::time::sleep(Duration::from_millis(200)).await,
-            }
-        }
-    }
-
-    /// Everything healed: reads a public base as its users do, in a cell forked from a version of it.
-    async fn read_public_healed(&mut self, idx: usize) {
-        let CellId { tenant, id: cell } = self.cell_of(idx);
-        let owner = self.model.cells[idx].owner;
-        let mut cli = self.connect_on_manager(owner).await.expect("a healed host answers");
-        let req = MakeVersionRequest { tenant, cell, keep_last: 0 };
-        let made = madsim::time::timeout(ANSWER_TIMEOUT, cli.make_version(req)).await;
-        let version = match made {
-            Ok(Ok(made)) => made.into_inner().version,
-            refused => panic!("no version of public cell {cell} can be made, healed: {refused:?}"),
-        };
-        let req = fork_cell_req(ForkSpec {
-            tenant,
-            cell,
-            version,
-            target_tenant: None,
-            persistent: true,
-            warm: false,
-            token: Some(self.model.alloc_token()),
-            capacity: Some(self.model.cells[idx].capacity),
-            fsync: SimFsync::Ordered,
-        });
-        let id = match madsim::time::timeout(ANSWER_TIMEOUT, cli.fork_cell(req)).await {
-            Ok(Ok(forked)) => forked.into_inner().cell,
-            refused => panic!("public cell {cell} can't be forked, healed: {refused:?}"),
-        };
-        let kind = self.model.cells[idx].kind;
-        let guest = self.open_guest_on(owner, CellId { tenant, id }, kind).await;
-        let guest = guest.unwrap_or_else(|err| panic!("a fork of public cell {cell}: {err}"));
-        self.read_on(idx, guest).await;
-        self.observer().milestone("final_public_cell_verified");
-    }
-
     /// Everything healed: an ephemeral cell is where its head says, whole; it can move once more,
     /// and is whole there; and no other host has a copy of it left.
     pub(super) async fn verify_ephemeral_cell(&mut self, idx: usize) {
@@ -1429,10 +1219,7 @@ impl ExecCtx {
             Place::Here(host) => assert_eq!(host, owner, "cell {cell} is elsewhere"),
             Place::Persistent { token } => return self.note_promoted(idx, token),
             // An answer lost: it was deleted as asked.
-            Place::Gone if self.model.cells[idx].delete_tried => {
-                self.model.cells[idx].deleted = true;
-                return;
-            }
+            Place::Gone if self.model.cells[idx].maybe_deleted => return,
             Place::Lost(_) | Place::Gone => panic!("cell {cell} of host {owner} is {place:?}"),
         }
         self.read_healed(idx, "healed").await;
@@ -1442,6 +1229,16 @@ impl ExecCtx {
         }
         self.no_copy_left(idx).await;
         self.observer().milestone("final_ephemeral_cell_verified");
+    }
+
+    /// Everything healed: opens the ephemeral cell where it is, which must succeed, and reads it
+    /// whole.
+    async fn read_healed(&mut self, idx: usize, when: &str) {
+        let opened = self.open_healed(idx).await;
+        let guest = opened.unwrap_or_else(|errno| {
+            panic!("ephemeral cell opens not, {when} ({errno:?}): {:?}", self.model.cells[idx])
+        });
+        self.verify_healed(idx, guest).await;
     }
 
     /// Ends a promotion that a step prepared, or whose answer it didn't get.

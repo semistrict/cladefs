@@ -262,7 +262,7 @@ fn form(key: &str) -> Form {
     if key == layout::METADATA
         || key == layout::EVENTS
         || bucket::probe(key)
-        || key.starts_with(crate::wal_loss::PREFIX)
+        || key.starts_with(layout::LOST_WAL_VOLUMES)
     {
         return Form::Same;
     }

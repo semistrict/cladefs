@@ -81,7 +81,7 @@ const CONTROL: [&str; 4] = [local_cell::DELETED, local_cell::UNMADE, OFFERED, ST
 const HOLES_MOST: usize = 4096;
 
 /// Default idle timeout for pre-copy scratch and grants.
-pub(super) const IDLE: Duration = Duration::from_secs(300);
+pub const IDLE: Duration = Duration::from_secs(300);
 
 /// Interval between background ephemeral pre-copy rounds while a guest runs.
 const ROUND: Duration = Duration::from_millis(500);
