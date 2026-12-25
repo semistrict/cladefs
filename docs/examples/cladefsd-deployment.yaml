@@ -42,7 +42,8 @@ data:
     cap = "800GiB"
 
     [peers]
-    # The `config` container writes the pod's IP here. No `peers`: SetScopedPeers names them.
+    # The `config` container writes the pod's IP here. No `peers`: SetScopedPeers names them. This
+    # is for IPv4 pods: for IPv6, write "[POD_IP]:9185" here and "[::]:9184" for the metrics.
     address = "POD_IP:9185"
     tls_dir = "/etc/cladefs/peer-tls"
 

@@ -128,24 +128,34 @@ The same goes for a forced deletion, a node that dies, and a pod evicted for goi
 The disk that held the commits is gone with the pod.
 The daemon's log names the cells (`draining: commits of cells ... are on this host's disk alone`): a `WAL` cell's next host reads the tail from its backup peer, and an `ORDERED` cell goes on from its last upload.
 Other failures name no cell: a commit lost earlier (`draining: ...` lines of their own), a replica not released, or a connection left past the bound.
-So ship the logs off the pod, and alert on every ended host whose `cladefsd` log lacks the line `drained in ...: every cell closed`.
+So ship the logs off the pod, those of level `info` too, and alert on every ended host whose last `cladefsd` container never logged `drained in ...: every cell closed`.
 That is the one sign of a clean drain, and its absence also covers a daemon killed before it could say anything.
+Look at the last container alone: one that drained and was started again in the same pod says nothing of the next.
 
 ### A move cut short
 
 A VM's disks change hands at one point, the destination's **acceptance** in `ReceiveCellHandover`, and its RAM only later.
-At the deadline, the control plane finds out which side of that point each unfinished move is on, by calling `AbortCellHandover` on the source with the move's plan.
-The bucket decides, so the call needs no answer from the destination.
+At the deadline, the control plane finds out which side of that point each unfinished move is on.
+Only two answers prove anything: a successful `AbortCellHandover` on the source, and a successful `ReceiveCellHandover`, each for the move's own plan.
+Any other answer, `ESTALE` included, says neither.
 
-- **It succeeds:** the disks are the source's.
-  Stop the VM there, and let the drain upload them.
-- **It fails with `ESTALE`:** the destination has accepted, and the disks are its own.
-  Never start the VM on the source again.
-  If the RAM hasn't all arrived (`WaitMemoryPostCopy` hasn't succeeded) it goes with the source: stop the VM on the destination and start it there from its disks, as after a crash.
-  Retry `ReceiveCellHandover` on the destination first if its answer was lost.
-- **It fails otherwise,** as with the bucket out of reach: nobody knows.
-  Start the VM nowhere until the call has been answered.
-  Once the source is gone, make it on the destination.
+1. **`StartCellHandover` was never called:** the disks are the source's.
+   Cancel the pre-copy, stop the VM, and upload as in step 2.
+2. **Otherwise call `AbortCellHandover` on the source.**
+   If it succeeds, the disks are the source's.
+   Stop the VM there, then call `SyncCell` on the source for each cell of the plan.
+   `QuiesceCellHandover` has the cell close without uploading its last commits, and the drain uploads only cells that are open: without `SyncCell` those commits go with the pod.
+   Leave time for it before `sandbox-host` exits, and treat a cell it fails for as one whose host was lost.
+3. **If the abort does anything else, retry the same `ReceiveCellHandover` on the destination.**
+   If it succeeds, the disks are the destination's, and the VM must never start on the source again.
+   RAM that hasn't all arrived (`WaitMemoryPostCopy` hasn't succeeded) goes with the source: stop the VM on the destination and start it there from its disks, as after a crash.
+4. **If neither succeeds,** as with the bucket out of reach, nobody knows.
+   Start the VM nowhere, keep the plan and its digests, and let the source end.
+
+Once the source is gone, settle what is left on the destination.
+Retry `ReceiveCellHandover` first: it succeeds if the destination had accepted, which needs nothing more of the source.
+If it doesn't, call `AbortCellHandover` on the destination until it succeeds.
+That frees the cells and brings back nothing: any host can then take them as a lost host's, with what the bucket and a `WAL` cell's backup peer have.
 
 `FinishVmMigration` needs the live receiver, so don't wait for it here, nor for `FinishHostMigration`.
 
