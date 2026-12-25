@@ -600,7 +600,7 @@ fn forks_see_commits_under_exclusive_locking_and_synchronous_off() {
 /// End-to-end daemon regression test (board 19195): reopen a populated daemon-backed SQLite
 /// database so its initial pages are demand-faulted as `MAP_PRIVATE` arena mappings
 /// (`SqliteStage::inner.backed`), then drive >64 distinct flushes overwriting those pages so
-/// `cladefsd`'s `reclaim_dying_safely` sends real `STAGE_REMAP(Private::Keep, [Anew::Map])`
+/// `cladefsd`'s `remap_dying` sends real `STAGE_REMAP(Private::Keep, [Anew::Map])`
 /// notifications while back-to-back async `Ordered` commits proceed. Verifies zero silent
 /// corruption both live through `PRAGMA mmap_size` and after reopening.
 #[cfg(all(target_os = "linux", not(madsim)))]
@@ -665,11 +665,11 @@ fn daemon_reclaim_remap_preserves_live_sqlite_writes() {
 
         // 3. Drive >64 distinct flushes (> DYING_KEPT = 64) by pacing commits past
         //    `COALESCE_WINDOW` (5 ms), and on every round fire rapid back-to-back async `Ordered`
-        //    commits overwriting all initial rows while `reclaim_dying_safely` sends real
+        //    commits overwriting all initial rows while `remap_dying` sends real
         //    `STAGE_REMAP(Private::Keep)` notifications for the retired initial extents.
         for round in 1..=90i64 {
             // Burst 4 rapid transactions back-to-back so async commits sit queued in `BlockQueue`
-            // while `run_flusher` flushes earlier batches and triggers `reclaim_dying_safely`.
+            // while `run_flusher` flushes earlier batches and triggers `remap_dying`.
             for step in 0..4i64 {
                 let key = (round * 7 + step * 13) % 64;
                 let v = vec![(round as u8).wrapping_mul(3).wrapping_add(step as u8 + 5); 3500];

@@ -57,7 +57,7 @@ use std::sync::{Arc, PoisonError};
 
 mod forks;
 mod last_commits;
-pub use last_commits::{FLUSH_RETRY_FIRST, FLUSH_RETRY_MOST};
+pub use last_commits::{FLUSH_RETRY_FIRST, FLUSH_RETRY_MOST, Tries};
 mod versions;
 mod window;
 
@@ -572,6 +572,22 @@ impl OpenCell {
     /// its daemon's flusher makes them so behind it, and its close those left.
     pub fn answers_for_commits(&self) {
         self.last_commits.answered();
+    }
+
+    /// cladefs: waits a little, for the daemon to try again commits it answered its VM for that the
+    /// cell doesn't have yet, its disk refusing them for `refused`: as its close does those it has
+    /// ([`last_commits`]), and as long. False if they are to be given up, the cell being deleted.
+    /// With the VM gone, and so the cell `closing`, what waits for the cell is told once it is
+    /// stuck. Given up for whatever reason, they are lost ([`OpenCell::lose_unmade_commits`]).
+    pub async fn tries_again(&self, tries: &mut Tries, refused: Errno, closing: bool) -> bool {
+        self.last_commits.again(tries, refused, closing).await
+    }
+
+    /// cladefs: commits its VM was answered for never reach the cell: its host says so of the
+    /// cell's directory once it is closed ([`local_cell::Host::lost_commits`], board 19753).
+    pub fn lose_unmade_commits(&self) {
+        log::error!("cladefs: cell {} never made commits its VM was answered for", self.cell());
+        self.local.lose_unmade_commits();
     }
 
     /// cladefs: its VM goes on from the state the cell opened with, as after a crash, should the
