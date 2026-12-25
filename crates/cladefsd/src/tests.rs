@@ -1039,6 +1039,10 @@ mod f_disk;
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod surfaces;
 
+/// Board 19613: a backup peer and a writer of its cells, over gRPC itself.
+#[cfg(not(madsim))]
+mod peer_wal;
+
 mod vsock;
 
 /// A VM still holds the shared reader after the writer and mount disappear.

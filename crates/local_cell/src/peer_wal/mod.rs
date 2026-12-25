@@ -55,8 +55,13 @@ pub const MAX_OWN_EXTENTS: usize = 4096;
 /// Maximum total records returned by a single `fence_and_read` recovery RPC (bounds memory on the
 /// recovering host against a faulty or hostile peer; review #1540 #6494).
 pub const MAX_RECOVERY_RECORDS: usize = 65_536;
-/// Maximum total raw bytes read/buffered across a single `fence_and_read` recovery RPC (256 MiB).
+/// The most a taker reads off a backup peer, in bytes of the peer's files, and so the most a peer
+/// holds of a cell (256 MiB): the recovery limit of every daemon, but a test's lower one
+/// ([`PeerWalStore::open`]).
 pub const MAX_RECOVERY_BYTES: u64 = 256 << 20;
+/// A record takes a block at least, so what is within the bytes is within the records: only the
+/// bytes need counting.
+const _: () = assert!(MAX_RECOVERY_BYTES / DIRECT_BLOCK <= MAX_RECOVERY_RECORDS as u64);
 
 /// Fast `bincode`-identical byte-slice serde helper (`serialize_bytes` / `deserialize_byte_buf`)
 /// so `bincode` copies byte buffers in one `memcpy` instead of calling `serialize_u8` + `limit`
@@ -154,6 +159,18 @@ impl ReplicaRecord {
         }
         total
     }
+
+    /// The bytes it takes in a peer's file ([`encode_frame`]): what counts against the recovery
+    /// limit, for its writer as for its peer.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn frame_bytes(&self) -> Result<u64, PeerWalError> {
+        let payload = bincode::serialized_size(self)
+            .map_err(|e| PeerWalError::Invalid(format!("encode: {e}")))?;
+        let payload = usize::try_from(payload)
+            .map_err(|_| PeerWalError::Invalid("payload overflow".into()))?;
+        Ok(frame_len(payload)?.1 as u64)
+    }
+
     /// Validates structural bounds at the untrusted boundary before storing or replaying.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn check_bounds(&self) -> Result<(), PeerWalError> {
@@ -204,12 +221,51 @@ pub enum PeerWalError {
     NotOpen { cell: CellId, writer_epoch: u64 },
     #[error("backup peer out of disk capacity")]
     ResourceExhausted,
+    /// The peer holds as much of the cell as a taker reads, less than `needed` bytes: the record
+    /// has to wait for the bucket to have some of it.
+    #[error(
+        "backup peer holds {held} bytes the bucket lacks: {needed} more pass its limit {limit}"
+    )]
+    BacklogFull { held: u64, needed: u64, limit: u64 },
     #[error("invalid peer WAL input: {0}")]
     Invalid(String),
     #[error("peer WAL unavailable: {0}")]
     Unavailable(String),
     #[error("peer WAL I/O error: {0}")]
     Io(String),
+}
+
+impl PeerWalError {
+    /// Why no host may take `cell`, as this is what `peer`, which its head names, answered to one
+    /// that read it.
+    pub(crate) fn refusing_take(self, cell: CellId, peer: &WalPeer) -> bucket_cell::Error {
+        let wal = peer.incarnation;
+        match self {
+            // The peer isn't there, or isn't the one that has them.
+            Self::Unavailable(_) | Self::WrongIncarnation | Self::Draining => {
+                bucket_cell::Error::WalHeld { cell, wal }
+            }
+            Self::Fenced { .. }
+            | Self::EpochConflict { .. }
+            | Self::NotOpen { .. }
+            | Self::ResourceExhausted
+            | Self::BacklogFull { .. }
+            | Self::Invalid(_)
+            | Self::Io(_) => bucket_cell::Error::WalUnreadable { cell, wal, why: self.to_string() },
+        }
+    }
+}
+
+/// The bytes of a frame of `payload` bytes, without and with the padding to whole blocks.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn frame_len(payload: usize) -> Result<(usize, usize), PeerWalError> {
+    let raw = FRAME_HEADER_LEN
+        .checked_add(payload)
+        .ok_or_else(|| PeerWalError::Invalid("frame length overflow".into()))?;
+    let aligned = raw
+        .checked_next_multiple_of(DIRECT_BLOCK as usize)
+        .ok_or_else(|| PeerWalError::Invalid("aligned length overflow".into()))?;
+    Ok((raw, aligned))
 }
 
 /// Encodes `record` into a 4 KiB-aligned `O_DIRECT` buffer:
@@ -227,13 +283,7 @@ pub fn encode_frame(record: &ReplicaRecord) -> Result<direct::Buffer, PeerWalErr
     }
     let payload_len = u32::try_from(payload.len())
         .map_err(|_| PeerWalError::Invalid("payload overflow".into()))?;
-    let raw_len = FRAME_HEADER_LEN
-        .checked_add(payload.len())
-        .ok_or_else(|| PeerWalError::Invalid("frame length overflow".into()))?;
-    let block = DIRECT_BLOCK as usize;
-    let aligned_len = raw_len
-        .checked_next_multiple_of(block)
-        .ok_or_else(|| PeerWalError::Invalid("aligned length overflow".into()))?;
+    let (raw_len, aligned_len) = frame_len(payload.len())?;
     let crc = extent_frame::crc(&payload);
 
     let mut buf = direct::Buffer::new(aligned_len);
@@ -307,12 +357,7 @@ pub fn decode_frames(bytes: &[u8]) -> Result<Vec<ReplicaRecord>, PeerWalError> {
         let payload_end = payload_start
             .checked_add(payload_len)
             .ok_or_else(|| PeerWalError::Invalid("payload_end overflow".into()))?;
-        let raw_len = FRAME_HEADER_LEN
-            .checked_add(payload_len)
-            .ok_or_else(|| PeerWalError::Invalid("raw_len overflow".into()))?;
-        let aligned_len = raw_len
-            .checked_next_multiple_of(block)
-            .ok_or_else(|| PeerWalError::Invalid("aligned_len overflow".into()))?;
+        let (_, aligned_len) = frame_len(payload_len)?;
         let next_pos = pos
             .checked_add(aligned_len)
             .ok_or_else(|| PeerWalError::Invalid("next_pos overflow".into()))?;
@@ -462,6 +507,7 @@ impl Default for CellBackup {
 /// Process-scoped NVMe backup store owned by a `cladefsd` instance.
 pub struct PeerWalStore {
     incarnation: [u8; 16],
+    recovery_limit: u64,
     disks: Vec<PeerWalDisk>,
     draining: AtomicBool,
     cells: Mutex<BTreeMap<CellId, CellBackup>>,
@@ -482,8 +528,8 @@ impl std::fmt::Debug for PeerWalStore {
 impl PeerWalStore {
     /// Initializes a process-scoped Peer WAL store across `disks`, minting a fresh random UUIDv7
     /// `incarnation` and wiping any stale `<disk>/peer-wal/` scratch directories left by a prior
-    /// process.
-    pub async fn open(disks: Vec<PeerWalDisk>) -> Result<Arc<Self>, Error> {
+    /// process. It gives a taker up to `recovery_limit` bytes of a cell ([`MAX_RECOVERY_BYTES`]).
+    pub async fn open(disks: Vec<PeerWalDisk>, recovery_limit: u64) -> Result<Arc<Self>, Error> {
         ensure!(!disks.is_empty(), "PeerWalStore requires at least one managed disk");
         for disk in &disks {
             let dir = disk.root.join(PEER_WAL_SUBDIR);
@@ -502,6 +548,7 @@ impl PeerWalStore {
         }
         Ok(Arc::new(Self {
             incarnation: new_wal_uuid_v7(),
+            recovery_limit,
             disks,
             draining: AtomicBool::new(false),
             cells: Mutex::new(BTreeMap::new()),
@@ -513,6 +560,11 @@ impl PeerWalStore {
     /// This daemon process's random UUIDv7 incarnation.
     pub fn incarnation(&self) -> [u8; 16] {
         self.incarnation
+    }
+
+    /// The most bytes of a cell it gives a taker.
+    pub fn recovery_limit(&self) -> u64 {
+        self.recovery_limit
     }
 
     /// Whether this backup peer is draining (`SIGTERM`) and rejecting new sessions.
@@ -642,6 +694,15 @@ impl PeerWalStore {
                 entry.active.as_mut().ok_or(PeerWalError::NotOpen { cell, writer_epoch })?;
             if active.writer_epoch != writer_epoch {
                 return Err(PeerWalError::NotOpen { cell, writer_epoch });
+            }
+            // A writer waits for room itself (`PeerWalReplicator`): this holds one that doesn't, of
+            // an older build, to what a taker reads (rule `bounded_backlog`).
+            let held = active.bytes_charged;
+            if held.saturating_add(write_len) > self.recovery_limit {
+                let limit = self.recovery_limit;
+                let refused = PeerWalError::BacklogFull { held, needed: write_len, limit };
+                bucket_cell::buggify::violated(|| format!("a writer of {cell}: {refused}"));
+                return Err(refused);
             }
             let disk = &self.disks[active.disk_idx];
             if !self.admit_bytes(&disk.host_disk, write_len) {
@@ -829,10 +890,14 @@ impl PeerWalStore {
             total_bytes = total_bytes
                 .checked_add(len)
                 .ok_or_else(|| PeerWalError::Invalid("recovery byte count overflow".into()))?;
-            if total_bytes > MAX_RECOVERY_BYTES {
-                return Err(PeerWalError::Invalid(format!(
-                    "recovery payload {total_bytes} bytes exceeds limit {MAX_RECOVERY_BYTES}"
-                )));
+            if total_bytes > self.recovery_limit {
+                let refused = format!(
+                    "recovery payload {total_bytes} bytes exceeds limit {}",
+                    self.recovery_limit
+                );
+                // Every commit in it was answered, and no host can take the cell.
+                bucket_cell::buggify::violated(|| format!("a taker of {cell}: {refused}"));
+                return Err(PeerWalError::Invalid(refused));
             }
             let len_usize =
                 usize::try_from(len).map_err(|_| PeerWalError::Invalid("file too large".into()))?;
@@ -1022,8 +1087,11 @@ pub trait PeerWalStream: Send + Sync {
     /// Sends one [`ReplicaRecord`] and resolves once the backup peer has written it to NVMe and
     /// ACKed.
     fn append(&self, record: Arc<ReplicaRecord>) -> BoxFuture<'static, Result<(), PeerWalError>>;
-    /// Best-effort notification that segments `<= through_segment` are acknowledged in S3.
-    fn trim(&self, through_segment: u64);
+    /// Tells the peer that the bucket has the segments `<= through_segment`, which it then drops:
+    /// before it takes any record appended after this. False if this can't be sent now, and the
+    /// peer keeps them until a later one is.
+    #[must_use]
+    fn trim(&self, through_segment: u64) -> bool;
     /// Resolves `true` once the backup peer signals controlled shutdown (`DrainRequested`), or
     /// `false` if the stream closed without a controlled drain signal (backup crash/disconnect).
     fn drain_requested(&self) -> BoxFuture<'static, bool>;
@@ -1034,6 +1102,8 @@ pub trait PeerWalStream: Send + Sync {
 /// Transport-agnostic client interface used by `local_cell` writers and recovery to talk to
 /// remote backup peers (backed by mTLS gRPC in `cladefsd::peers`, or in-memory mocks in tests).
 pub trait PeerWalClient: Send + Sync {
+    /// The most bytes of a cell that a taker reads off a backup peer ([`MAX_RECOVERY_BYTES`]).
+    fn recovery_limit(&self) -> u64;
     /// Picks a candidate backup peer address from the live peer list, excluding addresses in
     /// `exclude` and preferring a distinct `zone` / failure domain when configured.
     fn pick_peer(&self, exclude: &[String]) -> Option<String>;
@@ -1092,6 +1162,9 @@ struct InProcessStream {
     peer: WalPeer,
     store: Arc<PeerWalStore>,
     drain_rx: DrainReceiver,
+    /// The last segment trimmed, which each append trims through first, as the task that trims may
+    /// not have run yet.
+    trimmed: Arc<Mutex<Option<u64>>>,
 }
 
 impl PeerWalStream for InProcessStream {
@@ -1104,10 +1177,22 @@ impl PeerWalStream for InProcessStream {
         let cell = self.cell;
         let inc = self.peer.incarnation;
         let epoch = self.peer.epoch;
-        Box::pin(async move { store.append(cell, inc, epoch, &record).await })
+        let trimmed = Arc::clone(&self.trimmed);
+        Box::pin(async move {
+            let through = *trimmed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(through) = through {
+                store.trim(cell, inc, epoch, through).await?;
+            }
+            store.append(cell, inc, epoch, &record).await
+        })
     }
 
-    fn trim(&self, through_segment: u64) {
+    fn trim(&self, through_segment: u64) -> bool {
+        {
+            let mut trimmed =
+                self.trimmed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *trimmed = (*trimmed).max(Some(through_segment));
+        }
         let store = Arc::clone(&self.store);
         let cell = self.cell;
         let inc = self.peer.incarnation;
@@ -1116,6 +1201,7 @@ impl PeerWalStream for InProcessStream {
             // Best-effort trim in-process; already dropped/fenced replicas are a no-op.
             let _ = store.trim(cell, inc, epoch, through_segment).await;
         }));
+        true
     }
 
     fn drain_requested(&self) -> BoxFuture<'static, bool> {
@@ -1140,6 +1226,10 @@ impl PeerWalStream for InProcessStream {
 }
 
 impl PeerWalClient for InProcessPeerWalClient {
+    fn recovery_limit(&self) -> u64 {
+        self.store.recovery_limit()
+    }
+
     fn pick_peer(&self, exclude: &[String]) -> Option<String> {
         (!exclude.contains(&self.addr)).then(|| self.addr.clone())
     }
@@ -1176,7 +1266,9 @@ impl PeerWalClient for InProcessPeerWalClient {
         Box::pin(async move {
             let drain_rx = store.open_replica(cell, writer_epoch, base_commit).await?;
             let peer = WalPeer { epoch: writer_epoch, incarnation: store.incarnation(), addr };
-            Ok(Arc::new(InProcessStream { cell, peer, store, drain_rx }) as Arc<dyn PeerWalStream>)
+            let trimmed = Arc::default();
+            Ok(Arc::new(InProcessStream { cell, peer, store, drain_rx, trimmed })
+                as Arc<dyn PeerWalStream>)
         })
     }
 
@@ -1251,7 +1343,7 @@ mod tests {
             let path = tmp.path().to_path_buf();
             let host_disk = host_fs::blocking_async(move || HostDisk::of(&path)).await.unwrap();
             let disk = PeerWalDisk { root: tmp.path().to_path_buf(), host_disk: host_disk.clone() };
-            let store = PeerWalStore::open(vec![disk.clone()]).await.unwrap();
+            let store = PeerWalStore::open(vec![disk.clone()], MAX_RECOVERY_BYTES).await.unwrap();
             let inc1 = store.incarnation();
             let cell = CellId { tenant: 1, id: 42 };
 
@@ -1306,7 +1398,7 @@ mod tests {
 
             // Process restart wipes peer-wal and mints a fresh incarnation.
             drop(store);
-            let store2 = PeerWalStore::open(vec![disk]).await.unwrap();
+            let store2 = PeerWalStore::open(vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
             assert_ne!(store2.incarnation(), inc1);
             assert!(!store2.check_incarnation(inc1));
         });
@@ -1324,7 +1416,7 @@ mod tests {
             let path = tmp.path().to_path_buf();
             let host_disk = host_fs::blocking_async(move || HostDisk::of(&path)).await.unwrap();
             let disk = PeerWalDisk { root: tmp.path().to_path_buf(), host_disk };
-            let store = PeerWalStore::open(vec![disk]).await.unwrap();
+            let store = PeerWalStore::open(vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
             let inc = store.incarnation();
 
             for trial in 0..16u64 {
@@ -1361,7 +1453,7 @@ mod tests {
             let path = tmp.path().to_path_buf();
             let host_disk = host_fs::blocking_async(move || HostDisk::of(&path)).await.unwrap();
             let disk = PeerWalDisk { root: tmp.path().to_path_buf(), host_disk };
-            let store = PeerWalStore::open(vec![disk]).await.unwrap();
+            let store = PeerWalStore::open(vec![disk], MAX_RECOVERY_BYTES).await.unwrap();
             let inc = store.incarnation();
             let cell = CellId { tenant: 3, id: 77 };
 

@@ -59,6 +59,11 @@ impl ReplicaLog {
         if mid { seq >= 1 && (self.held_mask & Self::bit(seq)) != 0 } else { self.end >= seq }
     }
 
+    /// How many commits it holds that a taker would read, in a model whose logs say no more.
+    fn held(&self) -> u8 {
+        self.end - self.base
+    }
+
     /// Walks contiguous commits strictly above `cold`; returns `Err(())` on any gap.
     fn contiguous_from(&self, cold: u8, mid: bool) -> Result<u8, ()> {
         if !mid {
@@ -218,6 +223,7 @@ pub struct Rules {
     pub detach_waits_cold_ack: bool,
     pub refuse_lost_peer_without_declare: bool,
     pub ack_only_joined: bool,
+    pub bounded_backlog: bool,
 }
 
 impl Rules {
@@ -240,6 +246,7 @@ impl Rules {
         detach_waits_cold_ack: true,
         refuse_lost_peer_without_declare: true,
         ack_only_joined: true,
+        bounded_backlog: true,
     };
 }
 
@@ -253,6 +260,9 @@ pub struct PeerWalModel {
     /// Writers lose records of commits before a peer has them (needs `allow_mid_segment`, whose
     /// logs say which commits they hold).
     pub allow_lost_records: bool,
+    /// The most commits a taker reads off a peer, which refuses one that would read more: zero, any
+    /// number. Not with `allow_mid_segment`, whose peers are never told what S3 has.
+    pub recovery_limit: u8,
     pub allow_failover: bool,
     pub allow_orphan_drain: bool,
     pub allow_double_loss: bool,
@@ -268,6 +278,7 @@ impl PeerWalModel {
         allow_handoff: false,
         allow_mid_segment: false,
         allow_lost_records: false,
+        recovery_limit: 0,
         allow_failover: true,
         allow_orphan_drain: true,
         allow_double_loss: true,
@@ -282,6 +293,7 @@ impl PeerWalModel {
         allow_handoff: false,
         allow_mid_segment: false,
         allow_lost_records: false,
+        recovery_limit: 0,
         allow_failover: false,
         allow_orphan_drain: true,
         allow_double_loss: true,
@@ -296,6 +308,7 @@ impl PeerWalModel {
         allow_handoff: true,
         allow_mid_segment: false,
         allow_lost_records: false,
+        recovery_limit: 0,
         allow_failover: false,
         allow_orphan_drain: false,
         allow_double_loss: false,
@@ -310,6 +323,7 @@ impl PeerWalModel {
         allow_handoff: true,
         allow_mid_segment: true,
         allow_lost_records: false,
+        recovery_limit: 0,
         allow_failover: false,
         allow_orphan_drain: false,
         allow_double_loss: false,
@@ -323,6 +337,7 @@ impl PeerWalModel {
         allow_handoff: false,
         allow_mid_segment: true,
         allow_lost_records: true,
+        recovery_limit: 0,
         allow_failover: true,
         allow_orphan_drain: false,
         allow_double_loss: false,
@@ -331,6 +346,14 @@ impl PeerWalModel {
     };
     pub const LOST_RECORDS_IN_HANDOFF: Self =
         Self { max_commits: 2, allow_lost_records: true, ..Self::HANDOFF_MID_SEGMENT };
+    pub const LIMITED: Self =
+        Self { max_commits: 3, max_crashes: 1, recovery_limit: 1, ..Self::CORE };
+    pub const LIMITED_HANDOFF: Self = Self { max_commits: 3, recovery_limit: 1, ..Self::HANDOFF };
+
+    /// Whether the peer whose log is `log` holds all that a taker reads.
+    fn is_full(&self, log: ReplicaLog) -> bool {
+        self.recovery_limit != 0 && log.held() >= self.recovery_limit
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -362,6 +385,8 @@ pub struct State {
     pub double_loss_occurred: bool,
     /// True if recovery ever read a replica log whose `base > cold` (silent gap corruption).
     pub gap_corrupted: bool,
+    /// True if a live peer ever refused a taker, holding more than one reads.
+    pub take_refused: bool,
     /// Crash counter.
     pub crashes: u8,
 
@@ -380,6 +405,8 @@ pub struct State {
     pub w_orphan_self_drained: bool,
     pub w_zombie_fenced: bool,
     pub w_double_loss_declared: bool,
+    pub w_full_peer_waited_for_s3: bool,
+    pub w_append_after_trim: bool,
 }
 
 impl State {
@@ -407,6 +434,7 @@ impl State {
             forced: self.forced,
             double_loss_occurred: self.double_loss_occurred,
             gap_corrupted: self.gap_corrupted,
+            take_refused: self.take_refused,
             crashes: self.crashes,
             w_steady_peer_ack: self.w_steady_peer_ack,
             w_zero_pause_handoff: self.w_zero_pause_handoff,
@@ -421,6 +449,8 @@ impl State {
             w_orphan_self_drained: self.w_orphan_self_drained,
             w_zombie_fenced: self.w_zombie_fenced,
             w_double_loss_declared: self.w_double_loss_declared,
+            w_full_peer_waited_for_s3: self.w_full_peer_waited_for_s3,
+            w_append_after_trim: self.w_append_after_trim,
         }
     }
 }
@@ -471,6 +501,8 @@ pub enum Action {
     LoseRecord { h: u8, seq: u8 },
     /// Serving host `h` appends commit `seq` to backup peer `b` (over TCP stream).
     PeerAppend { h: u8, b: u8, seq: u8 },
+    /// Serving host `h` tells backup peer `b` that S3 has the commits up to `cold`, which `b` drops.
+    TrimPeer { h: u8, b: u8 },
     /// Serving host `h` observes a `new_peer` append failure during `HandoffDual`, extending
     /// `need_cold` (before CAS is sent) and falling back to S3 cold ack for `seq`.
     FailHandoffNewAppend { h: u8, seq: u8 },
@@ -527,6 +559,7 @@ impl State {
             forced: false,
             double_loss_occurred: false,
             gap_corrupted: false,
+            take_refused: false,
             crashes: 0,
             w_steady_peer_ack: false,
             w_zero_pause_handoff: false,
@@ -541,6 +574,8 @@ impl State {
             w_orphan_self_drained: false,
             w_zombie_fenced: false,
             w_double_loss_declared: false,
+            w_full_peer_waited_for_s3: false,
+            w_append_after_trim: false,
         }
     }
 
@@ -571,6 +606,12 @@ impl State {
             || !model.rules.ack_only_joined
             || seq - 1 <= in_s3
             || self.peer_holds(p, seq - 1, true)
+    }
+
+    /// Whether `p` has room for one commit more (rule `bounded_backlog`).
+    fn peer_has_room(&self, p: PeerRef, model: &PeerWalModel) -> bool {
+        !model.rules.bounded_backlog
+            || !self.replica[idx(p.host)].is_some_and(|log| model.is_full(log))
     }
 
     fn peer_is_live(&self, p: PeerRef) -> bool {
@@ -828,6 +869,26 @@ impl Model for PeerWalModel {
                         actions.push(Action::AckViaS3 { h });
                     }
 
+                    // Tell the peers what S3 has. Once is enough, and with a limit alone: nothing
+                    // else depends on it.
+                    if self.recovery_limit != 0 {
+                        let peers = match ctrl {
+                            PeerCtrl::Attached { peer } => [Some(peer), None],
+                            PeerCtrl::Handoff { old, new_peer, .. } => [Some(old), Some(new_peer)],
+                            _ => [None, None],
+                        };
+                        for peer in peers.into_iter().flatten() {
+                            let log = state.replica[idx(peer.host)];
+                            if state.peer_is_live(peer)
+                                && log.is_some_and(|log| {
+                                    log.writer_epoch == epoch && log.base < state.cold
+                                })
+                            {
+                                actions.push(Action::TrimPeer { h, b: peer.host });
+                            }
+                        }
+                    }
+
                     match ctrl {
                         PeerCtrl::Detached => {
                             // Pick a healthy non-draining peer `b != h` to attach.
@@ -850,6 +911,7 @@ impl Model for PeerWalModel {
                                     if !masks.is_s3_only(seq, mid)
                                         && state.peer_can_accept(target, seq, masks.cont, mid)
                                         && state.peer_joined(target, seq, state.cold, self)
+                                        && state.peer_has_room(target, self)
                                         && !state.peer_holds(target, seq, mid)
                                     {
                                         actions.push(Action::PeerAppend { h, b: target.host, seq });
@@ -875,6 +937,7 @@ impl Model for PeerWalModel {
                                     if !masks.is_s3_only(seq, mid)
                                         && state.peer_can_accept(peer, seq, masks.cont, mid)
                                         && state.peer_joined(peer, seq, state.cold, self)
+                                        && state.peer_has_room(peer, self)
                                         && !state.peer_holds(peer, seq, mid)
                                     {
                                         actions.push(Action::PeerAppend { h, b: peer.host, seq });
@@ -918,6 +981,7 @@ impl Model for PeerWalModel {
                                     if !masks.is_s3_only(seq, mid)
                                         && state.peer_can_accept(old, seq, masks.cont, mid)
                                         && state.peer_joined(old, seq, state.cold, self)
+                                        && state.peer_has_room(old, self)
                                         && !state.peer_holds(old, seq, mid)
                                     {
                                         actions.push(Action::PeerAppend { h, b: old.host, seq });
@@ -936,6 +1000,7 @@ impl Model for PeerWalModel {
                                         && !masks.is_old_only(seq, mid)
                                         && state.peer_can_accept(new_peer, seq, masks.cont, mid)
                                         && state.peer_joined(new_peer, seq, by_cas, self)
+                                        && state.peer_has_room(new_peer, self)
                                         && !state.peer_holds(new_peer, seq, mid)
                                     {
                                         actions.push(Action::PeerAppend {
@@ -1075,6 +1140,14 @@ impl Model for PeerWalModel {
                     if last.promised[idx(prev_peer.host)] < epoch {
                         s.promised[idx(prev_peer.host)] = epoch;
                     }
+                }
+                if last.replica[idx(prev_peer.host)].is_some_and(|log| {
+                    log.writer_epoch == prev_peer.epoch
+                        && self.recovery_limit != 0
+                        && log.held() > self.recovery_limit
+                }) {
+                    s.take_refused = true;
+                    return Some(s);
                 }
                 let recovered_end = match last.replica[idx(prev_peer.host)] {
                     Some(log) if log.writer_epoch == prev_peer.epoch => {
@@ -1318,10 +1391,18 @@ impl Model for PeerWalModel {
                             s.replica[idx(b)] = Some(log);
                         }
                     } else if log.writer_epoch == epoch && seq == log.end + 1 {
+                        if self.track_witnesses && self.recovery_limit != 0 && log.base > 0 {
+                            s.w_append_after_trim = true;
+                        }
                         log.end = seq;
                         s.replica[idx(b)] = Some(log);
                     }
                 }
+            }
+            Action::TrimPeer { b, .. } => {
+                let log = s.replica[idx(b)].as_mut()?;
+                log.base = last.cold;
+                log.end = log.end.max(last.cold);
             }
             Action::FailHandoffNewAppend { h, seq } => {
                 let Some(WriterPhase::Serving {
@@ -1375,9 +1456,16 @@ impl Model for PeerWalModel {
                 }
             }
             Action::AckViaS3 { h } => {
-                let Some(WriterPhase::Serving { epoch, .. }) = last.writer[idx(h)] else {
+                let Some(WriterPhase::Serving { epoch, ctrl, .. }) = last.writer[idx(h)] else {
                     return None;
                 };
+                if self.track_witnesses
+                    && let PeerCtrl::Attached { peer } = ctrl
+                    && !last.peer_has_room(peer, self)
+                    && !last.peer_holds(peer, last.cold, false)
+                {
+                    s.w_full_peer_waited_for_s3 = true;
+                }
                 if epoch == last.head_epoch && last.cold > s.acked {
                     s.acked = last.cold;
                 }
@@ -1606,6 +1694,7 @@ impl Model for PeerWalModel {
             Property::always("SingleFaultDurable", |m: &Self, s: &State| s.single_fault_durable(m)),
             Property::always("NoGapCorruption", |_, s: &State| s.no_gap_corruption()),
             Property::always("NoSilentDoubleLoss", |_, s: &State| s.no_silent_double_loss()),
+            Property::always("TakeNeverRefused", |_, s: &State| !s.take_refused),
         ]
     }
 }
@@ -1619,6 +1708,8 @@ pub fn run_all(threads: usize) {
     //      `cas_sent` cutoff, and `FailHandoffNewAppend`.
     //    - LOST_RECORDS, LOST_RECORDS_IN_HANDOFF: writers with commits they can send no peer
     //      (`LoseRecord`), attached, failing over and handing off.
+    //    - LIMITED, LIMITED_HANDOFF: peers that refuse a taker more commits than one reads, and
+    //      writers that go further than that ahead of S3.
     let (core_unique, _) = crate::check::check_intact_sym(PeerWalModel::CORE, threads);
     assert!(core_unique > 1_000, "unexpectedly small Core state space: {core_unique}");
     let (deep_unique, _) = crate::check::check_intact_sym(PeerWalModel::DEEP_TAKEOVER, threads);
@@ -1641,6 +1732,15 @@ pub fn run_all(threads: usize) {
          ({mid_seg_unique}) doesn't"
     );
 
+    let (limited_unique, _) = crate::check::check_intact_sym(PeerWalModel::LIMITED, threads);
+    assert!(limited_unique > 1_000, "unexpectedly small Limited state space: {limited_unique}");
+    let (limited_handoff_unique, _) =
+        crate::check::check_intact_sym(PeerWalModel::LIMITED_HANDOFF, threads);
+    assert!(
+        limited_handoff_unique > 500,
+        "unexpectedly small LimitedHandoff state space: {limited_handoff_unique}"
+    );
+
     let base_mut = PeerWalModel {
         max_commits: 1,
         max_epochs: 2,
@@ -1648,6 +1748,7 @@ pub fn run_all(threads: usize) {
         allow_handoff: false,
         allow_mid_segment: false,
         allow_lost_records: false,
+        recovery_limit: 0,
         allow_failover: false,
         allow_orphan_drain: false,
         allow_double_loss: false,
@@ -1826,6 +1927,15 @@ pub fn run_all(threads: usize) {
             "NoGapCorruption",
             |_, s| s.no_gap_corruption(),
         ),
+        (
+            "NoBoundedBacklog",
+            PeerWalModel {
+                rules: Rules { bounded_backlog: false, ..Rules::ALL },
+                ..PeerWalModel::LIMITED
+            },
+            "TakeNeverRefused",
+            |_, s| !s.take_refused,
+        ),
     ];
 
     for &(label, model, expected_invariant, invariant) in mutations {
@@ -1868,6 +1978,18 @@ pub fn run_all(threads: usize) {
             },
             "PeerAckPastLostRecord",
             |_, s| s.w_peer_ack_past_lost_record,
+        ),
+        (
+            "ReachesFullPeerWaitedForS3",
+            PeerWalModel { track_witnesses: true, max_epochs: 1, ..PeerWalModel::LIMITED },
+            "FullPeerWaitedForS3",
+            |_, s| s.w_full_peer_waited_for_s3,
+        ),
+        (
+            "ReachesAppendAfterTrim",
+            PeerWalModel { track_witnesses: true, max_epochs: 1, ..PeerWalModel::LIMITED },
+            "AppendAfterTrim",
+            |_, s| s.w_append_after_trim,
         ),
         (
             "ReachesWriterCrashRecovery",

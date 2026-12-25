@@ -336,6 +336,9 @@ impl<'a> ProtocolObserver<'a> {
     pub fn drain_production_guidance(&mut self) {
         let (counts, max_values, sometimes) = bucket_cell::buggify::drain_guidance();
         for (name, count) in counts {
+            if name == "peer_wal.waited_for_room" {
+                self.milestone("wal_waited_for_room");
+            }
             self.trace.observe_probe(("prod_probe", name), count);
         }
         for (name, val) in max_values {

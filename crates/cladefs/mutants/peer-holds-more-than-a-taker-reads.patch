@@ -1,0 +1,27 @@
+# A backup peer answers every commit its disk has room for, and its writer sends it every one, as
+# they did: past what a taker reads off a peer, no other host can take the cell, and the commits
+# answered since the bucket's last are lost with the writer's host (board 19613).
+# Kind: durability
+# Killer: bucket::peer_wal::a_taker_finds_every_commit_answered_however_far_behind_the_bucket_is
+--- a/crates/local_cell/src/peer_wal/mod.rs
++++ b/crates/local_cell/src/peer_wal/mod.rs
+@@ -698,7 +698,7 @@
+             // A writer waits for room itself (`PeerWalReplicator`): this holds one that doesn't, of
+             // an older build, to what a taker reads (rule `bounded_backlog`).
+             let held = active.bytes_charged;
+-            if held.saturating_add(write_len) > self.recovery_limit {
++            if held.saturating_add(write_len) > self.recovery_limit.max(u64::MAX) {
+                 let limit = self.recovery_limit;
+                 let refused = PeerWalError::BacklogFull { held, needed: write_len, limit };
+                 bucket_cell::buggify::violated(|| format!("a writer of {cell}: {refused}"));
+--- a/crates/local_cell/src/peer_wal/replicator.rs
++++ b/crates/local_cell/src/peer_wal/replicator.rs
+@@ -159,7 +159,7 @@
+     /// Whether the peer, holding `bytes` more, holds no more than `limit`.
+     fn has_room(&self, bytes: u64, limit: u64) -> bool {
+         self.trim(None);
+-        self.backlog().held().saturating_add(bytes) <= limit
++        self.backlog().held().saturating_add(bytes) <= limit.max(u64::MAX)
+     }
+ 
+     /// Counts `bytes` of `record` as the peer's, about to be sent to it.

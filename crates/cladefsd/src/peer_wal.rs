@@ -17,8 +17,8 @@ use bucket_cell::layout::{CellId, WalPeer, is_valid_wal_uuid};
 use cladefs_core::bucket::peers::{Region, admits_site};
 use futures::future::BoxFuture;
 use local_cell::peer_wal::{
-    DrainReceiver, MAX_RECOVERY_BYTES, MAX_RECOVERY_RECORDS, PeerWalClient, PeerWalError,
-    PeerWalStore, PeerWalStream, ReplicaRecord, drain_channel,
+    DrainReceiver, MAX_RECOVERY_RECORDS, PeerWalClient, PeerWalError, PeerWalStore, PeerWalStream,
+    ReplicaRecord, drain_channel,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
@@ -99,6 +99,7 @@ fn peer_wal_err_to_status(err: PeerWalError) -> Status {
             "peer_wal: not_open cell={cell} epoch={writer_epoch}"
         )),
         PeerWalError::ResourceExhausted => Status::resource_exhausted("peer_wal: disk full"),
+        PeerWalError::BacklogFull { .. } => Status::resource_exhausted(format!("peer_wal: {err}")),
         PeerWalError::Invalid(msg) => Status::invalid_argument(msg),
         PeerWalError::Io(msg) => Status::internal(msg),
         PeerWalError::Unavailable(msg) => Status::unavailable(msg),
@@ -109,7 +110,7 @@ fn status_to_peer_wal_err(status: Status) -> PeerWalError {
     let msg = status.message();
     match status.code() {
         Code::Unavailable if msg.contains("draining") => PeerWalError::Draining,
-        Code::ResourceExhausted => PeerWalError::ResourceExhausted,
+        Code::ResourceExhausted if msg.contains("disk full") => PeerWalError::ResourceExhausted,
         Code::InvalidArgument => PeerWalError::Invalid(msg.to_owned()),
         Code::FailedPrecondition if msg.contains("wrong_incarnation") => {
             PeerWalError::WrongIncarnation
@@ -225,10 +226,15 @@ pub(crate) async fn serve_stream(
     let task = async move {
         let mut dropped_cleanly = false;
         let mut drain_sent = false;
+        // An append failed, which ended what the writer hears. The writer lives on, and goes on
+        // without this peer once the bucket has what is here, however long that takes: until its
+        // end of the stream ends too, it isn't lost, and the orphan drainer may not take its cell.
+        // A later append would leave a gap, so none is taken.
+        let mut refused = false;
         loop {
             tokio::select! {
                 biased;
-                draining = drain_rx.wait_draining(), if !drain_sent => {
+                draining = drain_rx.wait_draining(), if !drain_sent && !refused => {
                     drain_sent = true;
                     if draining {
                         let msg = proto::PeerWalServerMsg {
@@ -254,28 +260,28 @@ pub(crate) async fn serve_stream(
                         }
                     };
                     match msg.body {
+                        Some(proto::peer_wal_client_msg::Body::Append(_)) if refused => {}
                         Some(proto::peer_wal_client_msg::Body::Append(app)) => {
                             let commit_seq = app.commit_seq;
-                            let rec = match proto_to_record(
+                            let rec = proto_to_record(
                                 app.commit_seq,
                                 app.segment,
                                 app.log_header,
                                 app.framed_record,
                                 app.own_extents,
-                            ) {
-                                Ok(rec) => rec,
-                                Err(status) => {
-                                    // Stream is terminating; ignore send error if peer disconnected.
-                                    let _ = tx.send(Err(status)).await;
-                                    break;
-                                }
+                            );
+                            let appended = match rec {
+                                Ok(rec) => store
+                                    .append(cell, incarnation, writer_epoch, &rec)
+                                    .await
+                                    .map_err(peer_wal_err_to_status),
+                                Err(status) => Err(status),
                             };
-                            if let Err(err) =
-                                store.append(cell, incarnation, writer_epoch, &rec).await
-                            {
-                                // Stream is terminating; ignore send error if peer disconnected.
-                                let _ = tx.send(Err(peer_wal_err_to_status(err))).await;
-                                break;
+                            if let Err(status) = appended {
+                                refused = true;
+                                // A writer gone by now shows as its end of the stream ends.
+                                let _ = tx.send(Err(status)).await;
+                                continue;
                             }
                             if bucket_cell::buggify!(0.15) {
                                 bucket_cell::buggify::hold(Duration::from_millis(200)).await;
@@ -414,12 +420,33 @@ pub(crate) async fn serve_drop(
     Ok(Response::new(proto::PeerWalDropResponse {}))
 }
 
+/// The appends sent on a stream and not answered yet, in order, each its commit and who waits.
+#[derive(Default)]
+struct Unanswered {
+    waiting: VecDeque<(u64, oneshot::Sender<Result<(), PeerWalError>>)>,
+    /// Why the peer answers no more of them, once it doesn't.
+    ended: Option<PeerWalError>,
+}
+
+impl Unanswered {
+    /// The peer answers nothing from now on, for `why`: fails each that waits.
+    fn end(&mut self, why: PeerWalError) {
+        for (_, waiter) in self.waiting.drain(..) {
+            // Caller may have cancelled; ignore oneshot send error.
+            let _ = waiter.send(Err(why.clone()));
+        }
+        self.ended.get_or_insert(why);
+    }
+}
+
 /// Live gRPC stream handle implementing [`PeerWalStream`].
 struct GrpcPeerWalStream {
     peer: WalPeer,
     tx: mpsc::Sender<proto::PeerWalClientMsg>,
-    pending_acks: Arc<Mutex<VecDeque<(u64, oneshot::Sender<Result<(), PeerWalError>>)>>>,
+    unanswered: Arc<Mutex<Unanswered>>,
     drain_rx: DrainReceiver,
+    /// Dropped with this: the reader of what the peer says goes with it, not before.
+    _reading: oneshot::Sender<()>,
 }
 
 impl PeerWalStream for GrpcPeerWalStream {
@@ -429,7 +456,7 @@ impl PeerWalStream for GrpcPeerWalStream {
 
     fn append(&self, record: Arc<ReplicaRecord>) -> BoxFuture<'static, Result<(), PeerWalError>> {
         let tx = self.tx.clone();
-        let pending = Arc::clone(&self.pending_acks);
+        let unanswered = Arc::clone(&self.unanswered);
         let commit_seq = record.commit_seq;
         let msg = proto::PeerWalClientMsg {
             body: Some(proto::peer_wal_client_msg::Body::Append(record_to_append(&record))),
@@ -437,17 +464,17 @@ impl PeerWalStream for GrpcPeerWalStream {
         Box::pin(async move {
             let (ack_tx, ack_rx) = oneshot::channel();
             {
-                let mut q = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                q.push_back((commit_seq, ack_tx));
+                let mut q = unanswered.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(why) = &q.ended {
+                    return Err(why.clone());
+                }
+                q.waiting.push_back((commit_seq, ack_tx));
             }
             if tx.send(msg).await.is_err() {
-                let mut q = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                while let Some((_, waiter)) = q.pop_front() {
-                    // Caller may already have dropped its future; ignore oneshot send error.
-                    let _ =
-                        waiter.send(Err(PeerWalError::Unavailable("peer stream closed".into())));
-                }
-                return Err(PeerWalError::Unavailable("peer stream closed".into()));
+                let closed = PeerWalError::Unavailable("peer stream closed".into());
+                let mut q = unanswered.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.end(closed.clone());
+                return Err(closed);
             }
             match tokio::time::timeout(Duration::from_secs(5), ack_rx).await {
                 Ok(Ok(result)) => result,
@@ -458,15 +485,15 @@ impl PeerWalStream for GrpcPeerWalStream {
         })
     }
 
-    fn trim(&self, through_segment: u64) {
+    fn trim(&self, through_segment: u64) -> bool {
         let msg = proto::PeerWalClientMsg {
             body: Some(proto::peer_wal_client_msg::Body::Trim(proto::PeerWalTrim {
                 through_segment,
             })),
         };
-        // Best-effort trim notification: if the outbound queue is full or closed, next trim or
-        // recovery handles it cleanly.
-        let _ = self.tx.try_send(msg);
+        // In order with the appends queued before it and after; the queue full, or the peer gone,
+        // the replicator sends it later.
+        self.tx.try_send(msg).is_ok()
     }
 
     fn drain_requested(&self) -> BoxFuture<'static, bool> {
@@ -495,6 +522,7 @@ pub(crate) struct GrpcPeerWalClient {
     region: Option<Region>,
     site: String,
     zone: Option<String>,
+    recovery_limit: u64,
     pick_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -512,6 +540,7 @@ impl GrpcPeerWalClient {
             region,
             site,
             zone,
+            recovery_limit: daemon.recovery_limit(),
             pick_seq: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -526,6 +555,10 @@ impl GrpcPeerWalClient {
 }
 
 impl PeerWalClient for GrpcPeerWalClient {
+    fn recovery_limit(&self) -> u64 {
+        self.recovery_limit
+    }
+
     fn pick_peer(&self, exclude: &[String]) -> Option<String> {
         let daemon = self.daemon.upgrade()?;
         let seq = self.pick_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -585,6 +618,7 @@ impl PeerWalClient for GrpcPeerWalClient {
         let bucket = self.bucket.clone();
         let site = self.site.clone();
         let (home, root) = self.region_fields();
+        let recovery_limit = self.recovery_limit;
         Box::pin(async move {
             let Some(daemon) = daemon else {
                 return Err(PeerWalError::Unavailable("daemon dropped".into()));
@@ -635,9 +669,9 @@ impl PeerWalClient for GrpcPeerWalClient {
                 total_bytes = total_bytes.checked_add(rec.payload_bytes()).ok_or_else(|| {
                     PeerWalError::Invalid("peer recovery byte count overflow".into())
                 })?;
-                if total_bytes > MAX_RECOVERY_BYTES {
+                if total_bytes > recovery_limit {
                     return Err(PeerWalError::Invalid(format!(
-                        "peer fence_and_read exceeded {MAX_RECOVERY_BYTES} byte limit"
+                        "peer fence_and_read exceeded {recovery_limit} byte limit"
                     )));
                 }
                 records.push(rec);
@@ -706,12 +740,11 @@ impl PeerWalClient for GrpcPeerWalClient {
                 parse_incarnation(&opened.incarnation).map_err(status_to_peer_wal_err)?;
             let wal_peer = WalPeer { epoch: writer_epoch, incarnation, addr };
 
-            let pending_acks: Arc<
-                Mutex<VecDeque<(u64, oneshot::Sender<Result<(), PeerWalError>>)>>,
-            > = Arc::new(Mutex::new(VecDeque::new()));
+            let unanswered = Arc::<Mutex<Unanswered>>::default();
             let (drain_tx, drain_rx) = drain_channel();
+            let (reading, stream_dropped) = oneshot::channel();
 
-            let pending_bg = Arc::clone(&pending_acks);
+            let unanswered_bg = Arc::clone(&unanswered);
             drop(tokio::spawn(async move {
                 let mut err_reason: Option<PeerWalError> = None;
                 while let Some(item) = inbound.next().await {
@@ -722,9 +755,10 @@ impl PeerWalClient for GrpcPeerWalClient {
                                 // one waiter matching `ack.commit_seq` so multi-segment commits
                                 // sharing one `commit_seq` each wait for their own ACK
                                 // (review #1540 #6488).
-                                let mut q = pending_bg
+                                let q = &mut unanswered_bg
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .waiting;
                                 while let Some((seq, _)) = q.front() {
                                     let seq = *seq;
                                     if seq < ack.commit_seq {
@@ -756,15 +790,21 @@ impl PeerWalClient for GrpcPeerWalClient {
                 }
                 let reason = err_reason
                     .unwrap_or_else(|| PeerWalError::Unavailable("peer stream ended".into()));
-                let mut q = pending_bg.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                while let Some((_, waiter)) = q.pop_front() {
-                    // Caller may have cancelled; ignore oneshot send error.
-                    let _ = waiter.send(Err(reason.clone()));
-                }
+                unanswered_bg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).end(reason);
+                // A peer that refused an append serves the stream on, and takes this writer for
+                // lost once it ends: dropping `inbound` would end it, as madsim's tonic does.
+                // Never sent, only dropped.
+                let _ = stream_dropped.await;
+                drop(inbound);
             }));
 
-            Ok(Arc::new(GrpcPeerWalStream { peer: wal_peer, tx, pending_acks, drain_rx })
-                as Arc<dyn PeerWalStream>)
+            Ok(Arc::new(GrpcPeerWalStream {
+                peer: wal_peer,
+                tx,
+                unanswered,
+                drain_rx,
+                _reading: reading,
+            }) as Arc<dyn PeerWalStream>)
         })
     }
 

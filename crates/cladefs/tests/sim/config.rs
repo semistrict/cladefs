@@ -107,7 +107,13 @@ pub struct ClusterConfig {
     pub memory_mib: u16,
     /// Run background `cladefs-gc` collector passes alongside the schedule.
     pub background_collector: bool,
+    /// Backup peers hold, and takers read, [`LOW_RECOVERY_LIMIT`] bytes of a cell at most, which a
+    /// schedule's few commits pass while the bucket is behind.
+    pub low_recovery_limit: bool,
 }
+
+/// Room for one 96 KiB extent, or some ten commits of a block.
+pub const LOW_RECOVERY_LIMIT: u64 = 128 << 10;
 
 impl ClusterConfig {
     /// Canonical production-like 3-host cluster with Peer WAL, alternating AZs, part cache,
@@ -135,6 +141,7 @@ impl ClusterConfig {
             nvme_latency: false,
             memory_mib: 96,
             background_collector: false,
+            low_recovery_limit: false,
         }
     }
 

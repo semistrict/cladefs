@@ -24,7 +24,9 @@ use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::testing::heap::{self, Bounded};
 use extent_device::ExtentId;
 use futures::TryStreamExt as _;
-use local_cell::peer_wal::{InProcessPeerWalClient, PeerWalClient, PeerWalDisk, PeerWalStore};
+use local_cell::peer_wal::{
+    InProcessPeerWalClient, MAX_RECOVERY_BYTES, PeerWalClient, PeerWalDisk, PeerWalStore,
+};
 use local_cell::{Description, HeldParts, HostDir, LocalCell, Options};
 use object_store::ObjectStore as _;
 use object_store::memory::InMemory;
@@ -105,7 +107,9 @@ impl BenchEnv {
         })
         .await
         .unwrap();
-        let store = PeerWalStore::open(vec![PeerWalDisk { root, host_disk }]).await.unwrap();
+        let store = PeerWalStore::open(vec![PeerWalDisk { root, host_disk }], MAX_RECOVERY_BYTES)
+            .await
+            .unwrap();
         let peer_wal: Arc<dyn PeerWalClient> = InProcessPeerWalClient::new("in-process:1", store);
         Self { mem, bucket, upload, peer_wal, _dir: dir }
     }

@@ -2867,10 +2867,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         writer.cell(),
                         peer.addr
                     );
-                    Failure::from(bucket_cell::Error::WalHeld {
-                        cell: writer.cell(),
-                        wal: peer.incarnation,
-                    })
+                    Failure::from(err.refusing_take(writer.cell(), peer))
                 })?;
             let cell_id = writer.cell();
             let keys_clone = keys.clone();
