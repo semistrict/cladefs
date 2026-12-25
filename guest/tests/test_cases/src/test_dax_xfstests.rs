@@ -70,9 +70,10 @@ pub struct TestDaxXfstests {
     pub suite: Suite,
 }
 
-/// Tests of a group picked that no case runs, as this kernel can't run them.
+/// Tests of a group picked that no case runs, as this kernel can't run them, or as a tool they need
+/// fails them at random whatever the kernel does.
 #[cfg_attr(feature = "host", allow(dead_code))]
-const EXCLUDED: [&str; 5] = [
+const EXCLUDED: [&str; 7] = [
     // They inject `MADV_HWPOISON` through `t_mmap_cow_memory_failure`, which `CONFIG_MEMORY_FAILURE`,
     // off in the guest's kernel, makes EINVAL; upstream they lack `_require_madvise_hwpoison`.
     "xfs/550", "xfs/551", "xfs/552",
@@ -82,6 +83,10 @@ const EXCLUDED: [&str; 5] = [
     // It repairs a mounted XFS, which `CONFIG_XFS_ONLINE_SCRUB`, off in the guest's kernel, takes; its
     // check for that doesn't know the error it gets.
     "xfs/681",
+    // They dump with four streams at once, whose records xfsdump's threads write over each other in
+    // its inventory now and then (its `flock` of a descriptor they share keeps none of them out), on
+    // any filesystem: xfsrestore then drops a stream and says SUCCESS (board 19783).
+    "xfs/059", "xfs/060",
 ];
 
 /// Tests that fail for what the guest or its disk doesn't do, or for a bug of upstream's that has no
