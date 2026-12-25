@@ -2,12 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Lightweight, crash-persisted static S3 server for RewindVM exploration (`board 15733`).
+//! Lightweight, crash-persisted static S3 server for Falsum exploration (`board 15733`).
 //!
 //! Replaces the 512 MiB RustFS VM with a compact, single-binary HTTP/1.1 S3 server that:
 //! - Persists every object atomically on `--data-dir` (`.tmp/<seq>.tmp` -> `sync_all()` ->
 //!   `rename()` -> parent-dir `sync_all()`), keeping only object metadata in RAM so bucket VMs
-//!   run in small memory and survive crashes & RewindVM `DiskFaults` cleanly.
+//!   run in small memory and survive crashes & Falsum `DiskFaults` cleanly.
 //! - Reloads persisted buckets and objects from `--data-dir` on startup.
 //! - Implements the exact path-style S3 subset `cladefs` (`object_store`) and
 //!   `cladefs-rewind-driver s3-init` use: `PUT`/`HEAD` bucket, `PUT`/`GET`/`HEAD`/`DELETE`
@@ -15,7 +15,7 @@
 //!   `POST /<bucket>[/<subpath>]?delete` (`DeleteObjects`), and `GET /<bucket>?list-type=2` (with `prefix`,
 //!   `delimiter`, `continuation-token`, `start-after`, `max-keys`, `encoding-type=url`).
 //! - Serves `GET /_health`, `GET /health/ready`, and `GET /_audit/keys?bucket=<name>`.
-//! - Optionally injects RewindVM BUGGIFY S3 protocol faults (`--faults`) via
+//! - Optionally injects Falsum BUGGIFY S3 protocol faults (`--faults`) via
 //!   `bucket_cell::buggify!` and emits `bucket_cell::buggify::probe("s3_fault_...")`.
 
 #![deny(clippy::undocumented_unsafe_blocks)]

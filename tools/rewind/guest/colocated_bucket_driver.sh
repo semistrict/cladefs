@@ -3,12 +3,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Colocated bucket + driver launcher for compact 3-VM RewindVM exploration.
+# Colocated bucket + driver launcher for compact 3-VM Falsum exploration.
 # Runs `/tmp/bucket.sh` in the background on 10.0.0.1:9000, waits until the
 # bucket is formatted and ready, then runs `/tmp/driver_explore.sh`.
 set -eu
 
-export PATH="/bin:/rewind/tools:/rewind/tools/bin:$PATH"
+export PATH="/bin:/falsum/tools:/falsum/tools/bin:$PATH"
 
 /bin/sh /tmp/bucket.sh > /tmp/bucket.log 2>&1 < /dev/null &
 BUCKET_PID=$!

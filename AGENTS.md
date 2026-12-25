@@ -170,7 +170,7 @@ Every tool below runs through Bazel (never raw `cargo`):
 - **Hand mutants (`crates/*/mutants.sh --check`):** Intentional bug patches pinned to specific killer tests so regressions stay caught (`scripts/test.sh` validates patch syntax).
 - **Fault injection & crash testing (`host_fs::Fs`, `fault_injection`, `bucket_cell::fault_proxy`):** Seccomp syscall faults/stalls (`cladefsd`'s `tests::transient`), S3 proxy outages/5xx/resets, and `host_fs::crash` power-loss recovery.
 - **Proptest & hostile bounds:** Edge-heavy (`0`, `1`, `MAX`, `MAX+1`, corrupt) fuzzing of every trust boundary, plus `cladefs_core::heap::Bounded` memory-budget checks.
-- **RewindVM (`--config=rewind-x86_64`, `rewind-sancov-x86_64`):** Full-VM deterministic record/replay exploration; place `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!` at async/branch seams (zero-cost no-ops in normal builds).
+- **Falsum (`--config=rewind-x86_64`, `rewind-sancov-x86_64`):** Full-VM deterministic record/replay exploration; place `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!` at async/branch seams (zero-cost no-ops in normal builds).
   `tools/rewind/run_kvm_explore.sh` runs it on a KVM host (hotbed schedule `rewind-explore-nightly`); its guests run `//:rewind_bins`, so a change that breaks a harness binary breaks CI's build.
 - **Guest / VMM end-to-end:** Firecracker KVM tests on Linux (`test (firecracker)`), HVF/libmachine guest tests on macOS, and extension tests (`//crates/sqlite_cladefs_ext:...`).
 - **CI and nightly hunters (`ci.yml`, `release.yml`, `nightly.yml`, `hunt.yml`):** `ci.yml` and `release.yml` run on GitHub Actions only — do not register them on hotbed or duplicate GitHub CI checks on hotbed.
