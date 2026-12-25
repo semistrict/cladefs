@@ -34,6 +34,7 @@ use crate::format::{
     SPARSE_KEPT, TreeRoot,
 };
 use crate::memory::{DEFAULT_RETAIN_CAP, MemoryTracker, TrackedBuf};
+use crate::ranges::{add_ranges, merged, sub_range};
 use crate::window::{Contents, Extents};
 use anyhow::{Context as _, Error, ensure};
 use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
@@ -234,20 +235,6 @@ impl Region {
 fn holes_contain(holes: &[Range<u64>], index: u64) -> bool {
     let at = holes.partition_point(|range| range.end <= index);
     holes.get(at).is_some_and(|range| range.start <= index)
-}
-
-/// `ranges`, sorted and merged where they meet.
-fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
-    ranges.retain(|range| !range.is_empty());
-    ranges.sort_by_key(|range| range.start);
-    let mut out: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        match out.last_mut() {
-            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => out.push(range),
-        }
-    }
-    out
 }
 
 impl Pages {
@@ -615,13 +602,7 @@ impl Pages {
 
     /// Takes chunk `index` out of what was discarded since, to be written.
     fn undiscard(&mut self, index: u64) {
-        let at = self.holes.partition_point(|range| range.end <= index);
-        let Some(range) = self.holes.get(at).cloned() else { return };
-        if range.start > index {
-            return;
-        }
-        let parts = [range.start..index, index + 1..range.end];
-        self.holes.splice(at..at + 1, parts.into_iter().filter(|part| !part.is_empty()));
+        sub_range(&mut self.holes, index..index + 1);
     }
 
     /// Whether the region maps chunk `index` as before commits that changed it.
@@ -1247,12 +1228,9 @@ impl Pages {
             }
         }
         check_cancel(cancel)?;
-        let mut after = self.dirty.split_off(&chunks.start);
-        let tail = after.split_off(&chunks.end);
-        self.dirty.extend(tail);
-        self.free_dirty_slots(after);
-        discarded.append(&mut self.holes);
-        self.holes = merged(discarded);
+        let written = self.dirty.extract_if(chunks, |_, _| true).collect();
+        self.free_dirty_slots(written);
+        add_ranges(&mut self.holes, discarded);
         Ok(())
     }
 

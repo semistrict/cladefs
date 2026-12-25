@@ -1,0 +1,147 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Sets of numbers as lists of ranges: sorted, none empty, none meeting the next. A change touches
+//! the ranges it meets, found by binary search, and moves those after it, however long the list:
+//! a guest that trims a fragmented disk discards a million ranges one by one (board 19760).
+
+use std::ops::Range;
+
+/// `ranges`, in any order, sorted and joined where they meet.
+pub(crate) fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    ranges.retain(|range| !range.is_empty());
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.dedup_by(|next, last| {
+        let meets = next.start <= last.end;
+        if meets {
+            last.end = last.end.max(next.end);
+        }
+        meets
+    });
+    ranges
+}
+
+/// The positions in `ranges` of those `met` meets, or lies next to.
+fn meeting(ranges: &[Range<u64>], met: &Range<u64>) -> Range<usize> {
+    let from = ranges.partition_point(|range| range.end < met.start);
+    from..from + ranges[from..].partition_point(|range| range.start <= met.end)
+}
+
+/// Adds `added` to `ranges`.
+pub fn add_range(ranges: &mut Vec<Range<u64>>, added: Range<u64>) {
+    if added.is_empty() {
+        return;
+    }
+    let at = meeting(ranges, &added);
+    if at.is_empty() {
+        return ranges.insert(at.start, added);
+    }
+    let joined = ranges[at.start].start.min(added.start)..ranges[at.end - 1].end.max(added.end);
+    ranges[at.start] = joined;
+    ranges.drain(at.start + 1..at.end);
+}
+
+/// Adds all of `added`, in any order, to `ranges`, moving those after them once.
+pub(crate) fn add_ranges(ranges: &mut Vec<Range<u64>>, added: Vec<Range<u64>>) {
+    let mut added = merged(added);
+    let [first, .., last] = &added[..] else {
+        return added.into_iter().for_each(|one| add_range(ranges, one));
+    };
+    let at = meeting(ranges, &(first.start..last.end));
+    added.extend_from_slice(&ranges[at.clone()]);
+    ranges.splice(at, merged(added));
+}
+
+/// Takes `taken` out of `ranges`, splitting those it cuts through.
+pub fn sub_range(ranges: &mut Vec<Range<u64>>, taken: Range<u64>) {
+    if taken.is_empty() {
+        return;
+    }
+    let from = ranges.partition_point(|range| range.end <= taken.start);
+    let to = from + ranges[from..].partition_point(|range| range.start < taken.end);
+    if from == to {
+        return;
+    }
+    let left = [ranges[from].start..taken.start, taken.end..ranges[to - 1].end];
+    ranges.splice(from..to, left.into_iter().filter(|range| !range.is_empty()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The numbers the ranges of a test are drawn from: few, so that they meet, and u64's last.
+    const NUMBERS: u64 = 24;
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        Add(Range<u64>),
+        AddAll(Vec<Range<u64>>),
+        Sub(Range<u64>),
+    }
+
+    fn range() -> impl Strategy<Value = Range<u64>> {
+        // Some of no numbers, their end before their start among them.
+        (0..=NUMBERS, 0..=NUMBERS).prop_map(|(start, end)| start..end)
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            range().prop_map(Op::Add),
+            prop::collection::vec(range(), 0..6).prop_map(Op::AddAll),
+            range().prop_map(Op::Sub),
+        ]
+    }
+
+    /// What trimming a fragmented disk adds: with a copy of the list for each, it takes hours.
+    #[test]
+    fn a_million_ranges_are_added_and_taken_in_no_time() {
+        let mut ranges = Vec::new();
+        for at in 0..1 << 20 {
+            add_range(&mut ranges, 2 * at..2 * at + 1);
+        }
+        assert_eq!(ranges.len(), 1 << 20);
+        for at in (0..1 << 20).rev() {
+            sub_range(&mut ranges, 2 * at..2 * at + 1);
+        }
+        assert!(ranges.is_empty());
+    }
+
+    proptest! {
+        /// After each change the ranges hold what a set of numbers does, sorted and apart, at the
+        /// start of u64 and at its end.
+        #[test]
+        fn ranges_are_the_set_of_their_numbers(
+            ops in prop::collection::vec(op(), 1..40),
+            base in prop_oneof![Just(0), Just(u64::MAX - NUMBERS)],
+        ) {
+            let up = |range: &Range<u64>| range.start + base..range.end + base;
+            let mut ranges = Vec::new();
+            let mut set = [false; NUMBERS as usize];
+            for op in ops {
+                let (changed, held) = match op {
+                    Op::Add(range) => {
+                        add_range(&mut ranges, up(&range));
+                        (vec![range], true)
+                    }
+                    Op::AddAll(all) => {
+                        add_ranges(&mut ranges, all.iter().map(up).collect());
+                        (all, true)
+                    }
+                    Op::Sub(range) => {
+                        sub_range(&mut ranges, up(&range));
+                        (vec![range], false)
+                    }
+                };
+                changed.into_iter().flatten().for_each(|number| set[number as usize] = held);
+                prop_assert!(ranges.iter().all(|range| !range.is_empty()), "{ranges:?}");
+                prop_assert!(ranges.windows(2).all(|two| two[0].end < two[1].start), "{ranges:?}");
+                for (held, number) in set.into_iter().zip(base..) {
+                    prop_assert_eq!(ranges.iter().any(|range| range.contains(&number)), held);
+                }
+            }
+        }
+    }
+}

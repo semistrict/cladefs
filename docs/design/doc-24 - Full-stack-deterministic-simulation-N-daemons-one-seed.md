@@ -137,6 +137,7 @@ So a run has a few sites misbehaving often, not every site a little.
 A site is chosen by a hash of the seed, its file and its line, so that a change elsewhere moves no kept seed.
 It is on in four seeds of five.
 Most sites hold a request, to open a race's window.
+A test that gives cladefs's work a time to finish in takes it from `sim::Bound` (or `sim::within`), whose clock stops while anything is held: a fixed deadline fails on the rare seed that draws every hold on the path.
 `buggify::violated` reports a broken protocol rule from where only the code can see it.
 
 ## Profiles and rule searches

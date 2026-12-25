@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Upstream: not yet sent (board 19703); drop once upstream and in the base kernel.
+xfs: don't read ahead past the end of the target in log recovery
+
+xfs/609 grows a filesystem under fsstress, shuts it down and mounts it
+again.  On some runs the mount warns, once for each buffer:
+
+  XFS (vext1): xfs_buf_map_verify: daddr 0x6d618 out of range, EOFS 0x5e800
+  WARNING: CPU: 1 PID: 17860 at fs/xfs/xfs_buf.c:402 xfs_buf_get_map+0x369/0x380
+   xfs_buf_readahead_map+0x32/0x190
+   xlog_buf_readahead+0x7d/0x90
+   xlog_recover_buf_ra_pass2+0x1f/0x30
+   xlog_recover_commit_trans+0xd3/0x2f0
+
+The second pass of recovery reads ahead the buffers of a transaction's items
+before it replays them.  Those of a growfs may lie in what it added, while
+bt_nr_sectors is still the size before it: replaying the superblock's buffer
+is what updates it.  Nothing is lost, as only the readahead gives up, but it
+looks like a corrupt filesystem, and is fatal with panic_on_warn.
+
+Skip the readahead of a buffer that starts past the end of the target.  Replay
+reads it through the same check, by then against the new size, so that a block
+number that is really out of range is still reported.
+
+Signed-off-by: Ramon Nogueira <ramon@echophase.com>
+
+diff --git a/fs/xfs/xfs_log_recover.c b/fs/xfs/xfs_log_recover.c
+--- a/fs/xfs/xfs_log_recover.c
++++ b/fs/xfs/xfs_log_recover.c
+@@ -1974,8 +1974,20 @@ xlog_buf_readahead(
+ 	uint			len,
+ 	const struct xfs_buf_ops *ops)
+ {
++	struct xfs_buftarg	*btp = log->l_mp->m_ddev_targp;
++
++	/*
++	 * The items of a growfs transaction are read ahead before its
++	 * superblock buffer is replayed, which is what extends the target, so
++	 * the blocks it added still look out of range.  Leave them to replay,
++	 * which reads them once the target covers them, and reports those that
++	 * are out of range even then.
++	 */
++	if (blkno < 0 || blkno >= btp->bt_nr_sectors)
++		return;
++
+ 	if (!xlog_is_buffer_cancelled(log, blkno, len))
+-		xfs_buf_readahead(log->l_mp->m_ddev_targp, blkno, len, ops);
++		xfs_buf_readahead(btp, blkno, len, ops);
+ }
+ 
+ /*

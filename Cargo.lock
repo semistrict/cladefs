@@ -818,6 +818,7 @@ dependencies = [
  "futures",
  "fuzz_engine",
  "log",
+ "proptest",
  "rand 0.10.5",
  "thiserror",
 ]

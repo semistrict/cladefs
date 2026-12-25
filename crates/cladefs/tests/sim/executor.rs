@@ -886,7 +886,7 @@ impl ExecCtx {
                         c.demote_ordered_to_unsure();
                     }
                     if force_drop_wal {
-                        c.wal_dropped();
+                        c.forced_take_timed_out();
                     }
                     Outcome::GaveUp
                 }
@@ -915,7 +915,7 @@ impl ExecCtx {
                 Ok(Ok(_)) => {
                     let old = self.model.cells[idx].token;
                     self.model.cells[idx].stale_tokens.push(old);
-                    self.model.cells[idx].token = new_token;
+                    self.model.cells[idx].fenced(new_token);
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
@@ -1665,7 +1665,10 @@ impl ExecCtx {
                 c.next_seq = c.next_seq.max(extent.sequence + 1);
             }
             for (commit, written) in told {
-                c.told_written(written, commit);
+                for (extent, spec) in written {
+                    c.write_acknowledged(extent, spec, commit);
+                }
+                c.commit_acknowledged(commit);
             }
             // Its commit may have landed all the same.
             c.maybe_written(asked);
@@ -1768,7 +1771,9 @@ impl ExecCtx {
                     } else {
                         let _ = node.spawn(async move { g.close() }).await;
                     }
-                    self.model.cells[idx].told_freed(ext, eff_commit);
+                    let c = &mut self.model.cells[idx];
+                    c.free_acknowledged(ext, eff_commit);
+                    c.commit_acknowledged(eff_commit);
                     Outcome::Committed { uploaded: eff_commit == SimCommit::Uploaded, wal: is_wal }
                 }
                 Ok((g, Err((at_commit, errno)))) => {
@@ -1777,14 +1782,14 @@ impl ExecCtx {
                     } else {
                         let _ = node.spawn(async move { g.close() }).await;
                     }
-                    self.model.cells[idx].maybe_freed(ext);
+                    self.model.cells[idx].free_interrupted(ext);
                     Outcome::Failed { at_commit, errno: errno.raw() }
                 }
                 // Its host died, the free told or not.
                 Err(_) => {
                     let c = &mut self.model.cells[idx];
                     c.guest_open = false;
-                    c.maybe_freed(ext);
+                    c.free_interrupted(ext);
                     Outcome::GaveUp
                 }
             }
@@ -1824,22 +1829,7 @@ impl ExecCtx {
                 return Outcome::GaveUp;
             };
             if fault_free && self.model.cells[idx].head_durable {
-                // Observing an `unsure` extent on the live owner proves it is currently
-                // present/absent on that host, NOT that it has already been uploaded to the
-                // cold bucket. Settle into `ordered_pending`/`ordered_freed` so subsequent
-                // reads on this host still check it, while a disk-losing crash before upload
-                // properly demotes it back to `unsure`.
-                let c = &mut self.model.cells[idx];
-                for (ext, spec) in settled_present {
-                    c.unsure.remove(&ext);
-                    c.ordered_freed.remove(&ext);
-                    c.ordered_pending.insert(ext, spec);
-                }
-                for ext in settled_absent {
-                    c.unsure.remove(&ext);
-                    c.ordered_pending.remove(&ext);
-                    c.ordered_freed.insert(ext);
-                }
+                self.model.cells[idx].settle(settled_present, settled_absent);
             }
             if had_open {
                 self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });

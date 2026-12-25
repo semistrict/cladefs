@@ -521,6 +521,52 @@ fn hand_overs_refused_leave_the_source_serving() {
     forked.assert_served_again(4);
 }
 
+/// Board 19531: a read of the bucket that fails for a moment, on the source as a migration starts
+/// or on the target as it receives the hand-over, is answered with its errno, which tells the
+/// caller to ask again; asked again once the bucket answers, each does what it was asked.
+#[test]
+fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
+    const FAILING: [(&str, &str); 1] = [("FAILPOINTS", "head::record_read=return")];
+    let mut forked = forked(4);
+    let target_at = forked.target_at().to_owned();
+
+    forked.restart_with(0, &FAILING);
+    let failed = forked.source.migrate(forked.child, &target_at).unwrap_err();
+    assert_eq!(failed.errno(), Some(cladefs::Errno::EIO), "{failed:#}");
+    forked.restart(0);
+    forked.source.migrate(forked.child, &target_at).unwrap();
+
+    forked.restart_with(1, &FAILING);
+    let failed = forked.source.hand_over(forked.child).unwrap_err();
+    assert_eq!(failed.errno(), Some(cladefs::Errno::EIO), "{failed:#}");
+    assert!(forked.here().exists(), "a hand-over that failed leaves the source its cell");
+
+    // The target failing with an errno that would say, were it an answer, that it refuses the cell
+    // or who holds it: the hand-over is neither ended nor taken for done, and can be asked again.
+    use cladefs::Errno;
+    for (failing, said) in [
+        (Errno::EROFS, Errno::EROFS),
+        (Errno::ESTALE, Errno::ESTALE),
+        (Errno::EBUSY, Errno::EIO),
+        (Errno::EAGAIN, Errno::EIO),
+        (Errno::EEXIST, Errno::EIO),
+    ] {
+        let staging = format!("cladefsd::staging_handover=return({})", failing.raw());
+        forked.restart_with(1, &[("FAILPOINTS", &staging)]);
+        let failed = forked.source.hand_over(forked.child).unwrap_err();
+        assert_eq!(failed.errno(), Some(said), "{failing:?}: {failed:#}");
+        assert!(forked.here().exists(), "{failing:?}: the source lost its cell");
+    }
+    forked.restart(1);
+    forked.source.hand_over(forked.child).unwrap();
+    assert!(!forked.here().exists(), "the source keeps nothing of a cell handed over");
+    let client = CellClient::connect_cell(&forked.target.vms, forked.child).unwrap();
+    for sequence in 1..=4 {
+        let extent = ExtentId { cell: forked.child.id, sequence };
+        assert!(read(&client, extent) == data(sequence), "extent {sequence} read otherwise");
+    }
+}
+
 /// Board 8521: an operator finds a lost host's incarnation by the cells whose heads name it, and
 /// decommissions that one alone: a mistyped one, which no cell's head names, is refused before its
 /// tombstone, which is for good, is written, unless said to be a host that kept none.

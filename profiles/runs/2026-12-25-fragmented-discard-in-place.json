@@ -1,0 +1,145 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-25-fragmented-discard-in-place",
+  "recorded_at": "2026-12-25T11:33:00Z",
+  "kind": "e2e",
+  "title": "4 KiB discards of a fragmented XFS disk: the list of discards changed in place",
+  "tags": [
+    "discard",
+    "dax",
+    "xfs",
+    "optimized"
+  ],
+  "source": {
+    "commit": "3ef793256",
+    "branch": "t3/discard-cost",
+    "dirty": false,
+    "board_task": 19760,
+    "baseline_id": "2026-12-25-fragmented-discard-baseline"
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+ (hotbed workspace VM); guest 6.18.65 xfs-debug",
+    "cpu_model": "AMD EPYC",
+    "cpus": 48,
+    "filesystem": "guest XFS dax=always on F_DISK",
+    "isolated_bench": false,
+    "build_config": "bazel release musl cladefsd"
+  },
+  "command": "CLADEFS_GUEST_KERNEL_BUILD=xfs-debug CLADEFS_XFSTESTS=generic/447 scripts/test-e2e.sh dax-disk-xfstests-xfs-broad-1",
+  "cases": [
+    {
+      "suite": "xfstests-generic-447",
+      "name": "discards-by-150s",
+      "parameters": {
+        "at_s": 150,
+        "discard_bytes": 4096
+      },
+      "metrics": [
+        {
+          "name": "discards",
+          "value": 20501,
+          "unit": "count",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean_since_last",
+          "value": 1116.0,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "xfstests-generic-447",
+      "name": "discards-by-240s",
+      "parameters": {
+        "at_s": 240,
+        "discard_bytes": 4096
+      },
+      "metrics": [
+        {
+          "name": "discards",
+          "value": 79319,
+          "unit": "count",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean_since_last",
+          "value": 1188.0,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "xfstests-generic-447",
+      "name": "discards-by-330s",
+      "parameters": {
+        "at_s": 330,
+        "discard_bytes": 4096
+      },
+      "metrics": [
+        {
+          "name": "discards",
+          "value": 141823,
+          "unit": "count",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean_since_last",
+          "value": 1130.4,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "xfstests-generic-447",
+      "name": "discards-by-420s",
+      "parameters": {
+        "at_s": 420,
+        "discard_bytes": 4096
+      },
+      "metrics": [
+        {
+          "name": "discards",
+          "value": 208893,
+          "unit": "count",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean_since_last",
+          "value": 1032.9,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "xfstests-generic-447",
+      "name": "discards-by-541s",
+      "parameters": {
+        "at_s": 541,
+        "discard_bytes": 4096
+      },
+      "metrics": [
+        {
+          "name": "discards",
+          "value": 296744,
+          "unit": "count",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean_since_last",
+          "value": 1063.2,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "xfs_scrub's FITRIM of about a million free 4 KiB extents, one discard each; the daemon's unmap count and time, read from its stats. Both sides ran at once, beside four KASAN guests; each was cut at 541 s, before the test ended. What stays, 1.1 ms each, doesn't grow with the list."
+}

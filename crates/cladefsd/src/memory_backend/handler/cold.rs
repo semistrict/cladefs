@@ -594,7 +594,8 @@ impl Vm {
         let began = record_reads.then(Instant::now);
         let start = from + range.start;
         // Capture effective discards BEFORE reading `try_runs_cached_pinned` (review 857 #5006).
-        let pending_discards = self.effective_pending_discards(index);
+        let end = start + (range.end - range.start);
+        let pending_discards = self.effective_pending_discards(index, &(start..end));
         let Some((runs, tree_epoch, lease)) = image
             .blocks()
             .try_runs_cached_pinned(start, range.end - range.start)
@@ -1281,12 +1282,7 @@ impl Vm {
         let disk_id = self.regions[index].disk().map(|d| d.id);
         let allow_ahead = self.regions[index].disk().is_none_or(|d| d.lookahead.window > 0);
         let record_reads = disk_id.is_some() && image.cell().records_reads();
-        let pending_discards: Vec<Range<u64>> = self
-            .effective_pending_discards(index)
-            .iter()
-            .filter(|r| r.end > range.start && r.start < range.end)
-            .cloned()
-            .collect();
+        let pending_discards = self.effective_pending_discards(index, &range);
         let tenant = Arc::clone(&self.tenant);
         let task_range = range.clone();
         let pending_wake = wake.clone();
@@ -1354,12 +1350,7 @@ impl Vm {
         let (image, image_start) = self.image_of(index);
         let disk_id = self.regions[index].disk().map(|d| d.id);
         let read_range = image_start + offset..image_start + offset + ps;
-        let pending_discards: Vec<Range<u64>> = self
-            .effective_pending_discards(index)
-            .iter()
-            .filter(|r| r.end > read_range.start && r.start < read_range.end)
-            .cloned()
-            .collect();
+        let pending_discards = self.effective_pending_discards(index, &read_range);
         self.insert_cold_task(
             index,
             wake,

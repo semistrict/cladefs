@@ -10,6 +10,7 @@
 
 #![allow(dead_code, unused_imports)]
 
+pub mod bound;
 pub mod cluster;
 pub mod config;
 pub mod corpus;
@@ -26,6 +27,7 @@ pub mod rules;
 pub mod seed_gen;
 pub mod tape;
 
+pub use bound::{Bound, within};
 pub use cluster::{
     CONTROL, Cluster, Cut, Cuts, DISK_FAULTS, GCS_ADDRESS, HARNESS_IP, Home, Kept, ODDS, PEERS,
     ROOTS, SCHEDULED_EVERY, STARTED_WITHIN, Seat, boot, boot_at, connect, connect_with, control,
