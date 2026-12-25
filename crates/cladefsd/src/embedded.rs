@@ -482,7 +482,9 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             daemon.disk_pool().ok_or(Errno::EINVAL)?;
             let path = cells::managed_cell_dir(&daemon, cell).await?;
-            embed_adopting(&daemon, &path, cell.tenant, false, true).await
+            let embedded = embed_adopting(&daemon, &path, cell.tenant, false, true).await?;
+            embedded.open_cell().goes_on_without_lost();
+            Ok(embedded)
         })
         .await
     }
@@ -493,6 +495,8 @@ impl Daemon {
     /// cell's writer, so that none slips in between and leaves the image's size behind its cell's.
     /// Read around the extent cache if `around_cache`, a device's this process mounts a filesystem
     /// on, as a FUSE disk file's; through it if not, an in-process DAX guest's (board 16958).
+    /// Commits lost at its last close it still lacks for others until its caller, the image open,
+    /// goes on without them ([`OpenCell::goes_on_without_lost`]).
     pub(crate) async fn open_embedded_image(
         self: &Arc<Self>,
         cell: CellId,
@@ -797,9 +801,8 @@ async fn embed_with_open_cell(
     }
     // cladefs: should a writer wait for it, its uploader stops at once rather than upload what it
     // holds first, as a connection's does (TASK-216).
-    if let Some(hurry) = open_cell.hurry_close() {
-        hold.when_wanted(hurry);
-    }
+    hold.when_wanted(open_cell.hurry_close());
+    open_cell.answers_for_commits();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let task = daemon.spawn(crate::server::flush_behind(
         Arc::clone(daemon),

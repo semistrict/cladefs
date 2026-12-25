@@ -517,7 +517,8 @@ impl Opened {
         // `LocalCell::drop` never blocks an async worker thread.
         local.closing();
         uploader.close().await;
-        if let Err(err) = local.close().await {
+        // Its maker, answered already, isn't told: its host remembers what it lost.
+        if let Err(err) = local.close_without().await {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
         drop((local, bucket));

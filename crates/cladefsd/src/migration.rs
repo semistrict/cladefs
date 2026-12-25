@@ -359,6 +359,18 @@ pub(super) async fn keep(daemon: &Arc<Daemon>, path: &Path) -> Result<Option<Res
     Reserved::new(daemon, path, Underway::Kept).await
 }
 
+/// Whether the migration under way of the cell at `path` refuses a deletion of it ([`keep`]): asked
+/// before the deletion has a closing cell give up its last commits, which it then has no use for.
+pub(super) fn refuses_delete(daemon: &Daemon, path: &Path) -> bool {
+    let Some(cell) = DiskPool::cell_at(path) else { return false };
+    match daemon.migrations.outgoing.lock().unwrap().get(&cell) {
+        None | Some(Underway::Kept) => false,
+        Some(Underway::Preparing) => true,
+        // One of another directory may have ended: `keep` asks the cell's head.
+        Some(Underway::Moving(out)) => out.copy == cladefs_core::copies::at(path),
+    }
+}
+
 fn status(what: impl std::fmt::Display, err: impl std::fmt::Display) -> Status {
     Status::internal(format!("{what}: {err:#}"))
 }

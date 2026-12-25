@@ -783,6 +783,38 @@ fn vm_processes_are_told_enospc_while_the_disk_is_full() {
     assert_eq!(rig.open(), Ok(()), "once the disk has room again; it failed {failed:?}");
 }
 
+/// Board 19668: a VM process goes while the host's disk is full, its last commit answered and not
+/// yet local. Whoever opens its cell meanwhile is told `ENOSPC`, not the older state the disk
+/// holds; and once the disk has room, the commit is there.
+#[test]
+fn a_cells_last_commit_outlives_a_disk_full_as_its_vm_goes() {
+    let rule = Rule::no_space().threads(the_daemons());
+    let rig = Rig::new(&[&rule], fault_injection::seed());
+    let dir = rig.dir.path().join("going");
+    let open = || CellClient::connect(&rig.socket, &dir, 16 << 20);
+    let cell = open().unwrap();
+    let extent = ExtentId { cell: cell.cell(), sequence: 1 };
+    let data = pattern(0x40, BLOCK);
+    write(&cell, extent, 0, &data).unwrap();
+    let window = rig.injector.fault(rule.under(&dir));
+    cell.commit_ordered(None).unwrap();
+    drop(cell);
+    assert_eq!(open().map(drop).map_err(|err| err.errno()), Err(Some(Errno::ENOSPC)));
+    let failed = window.end();
+    // Its close, trying again on its own time, may not have found the room yet.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let cell = loop {
+        match open() {
+            Err(err) if err.errno() == Some(Errno::ENOSPC) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            opened => break opened.unwrap(),
+        }
+    };
+    let back = read(&cell, extent, 0, data.len());
+    assert!(back.as_ref() == Ok(&data), "{:?}; it failed {failed:?}", back.map(|back| back.len()));
+}
+
 /// Board 14983: a VM's guest stream listener backs off and retries when `accept4` fails with
 /// `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, counts the retries in `cladefsd_stream_accept_retries_total`,
 /// serves the guest once the fault window ends, and still stops cleanly when the connection ends.

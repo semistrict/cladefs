@@ -284,7 +284,8 @@ pub(crate) fn inspect<T>(
         let cleanup = daemon.cleanup_work.track();
         drop(daemon.spawn(async move {
             let _cleanup = cleanup;
-            cell.close().await;
+            // Logged by the close itself, its reader answered already.
+            let _ = cell.close().await;
         }));
     }
     result

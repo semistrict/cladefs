@@ -1849,7 +1849,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         );
         let acknowledged = self.head_acknowledged();
         if gone || self.cell().last_commit().is_ok_and(|last| last <= acknowledged) {
-            host.unuploaded.uploaded(dir);
+            host.unuploaded.remove(dir);
         }
     }
 
@@ -1982,7 +1982,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 // cladefs: before its opener has the cell, and commits.
                 if let (Some(_), Some((host, dir))) = (&writer, self.on_host()) {
-                    host.unuploaded.opened(dir, self.cell().description().cell);
+                    host.unuploaded.set(dir, self.cell().description().cell);
                 }
                 // cladefs: its opener gone, as an opening's future dropped, nothing waits for the
                 // cell: it stops, as it would were it dropped (TASK-685.3).

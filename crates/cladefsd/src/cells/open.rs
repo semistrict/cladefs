@@ -360,6 +360,7 @@ pub(super) async fn open_here_detailed(
     daemon: &Arc<Daemon>,
     path: &Path,
 ) -> Result<OpenCell, CellError> {
+    check_whole(daemon, path).await?;
     attached_detailed(daemon, path, async |keeping| {
         let opening = Opening::keeping_on(
             daemon.host.clone(),

@@ -367,20 +367,8 @@ impl ExecCtx {
         }
     }
 
-    /// A cell's last flush as its guest goes loses what it was told ordered, if it fails, and says
-    /// so to no one (board 19668): what a guest closed on a disk in trouble leaves is unsure.
-    fn note_closed(&mut self, idx: usize) {
-        let c = &self.model.cells[idx];
-        if self.disk_in_trouble(c.owner) && !self.open_guests.contains_key(&c.cell) {
-            self.model.cells[idx].demote_ordered_to_unsure();
-        }
-    }
-
     pub(super) async fn close_open_guest_for_cell(&mut self, cell_id: u64) {
         if let Some(og) = self.open_guests.remove(&cell_id) {
-            if let Some(idx) = self.model.cells.iter().position(|c| c.cell == cell_id) {
-                self.note_closed(idx);
-            }
             if !self.is_host_down(og.host) {
                 let node = Cluster::node_handle(self.cluster.host_node(og.host));
                 let _ = node.spawn(async move { og.guest.close() }).await;
@@ -492,9 +480,6 @@ impl ExecCtx {
         let before = target_cell.map(|i| self.model.cells[i].abstract_state());
 
         let outcome = self.exec_op(op, target_cell).await;
-        if let Some(idx) = target_cell {
-            self.note_closed(idx);
-        }
         self.note_reboots();
         self.note_incarnations();
 
@@ -1006,18 +991,28 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 Ok(Err(st)) => self.deletion_refused(idx, tried, &st),
-                Err(_) => Outcome::GaveUp,
+                Err(_) => self.deletion_unanswered(idx),
             }
         })
     }
 
     /// A deletion was refused: one of a cell in use before it did anything, so that only an earlier
-    /// one, if it was `tried`, may have ended the cell.
+    /// one, if it was `tried`, may have ended the cell. Any other had the cell close without the
+    /// last commits that its disk refused.
     fn deletion_refused(&mut self, idx: usize, tried: bool, refused: &tonic::Status) -> Outcome {
-        if errno(refused) == Some(Errno::EBUSY) {
-            self.model.cells[idx].delete_tried = tried;
+        let cell = &mut self.model.cells[idx];
+        match errno(refused) {
+            Some(Errno::EBUSY) => cell.delete_tried = tried,
+            _ => cell.demote_ordered_to_unsure(),
         }
         Outcome::refused(refused)
+    }
+
+    /// A deletion got no answer in time: it may have ended the cell, or do so yet, and had it close
+    /// as one that failed does.
+    fn deletion_unanswered(&mut self, idx: usize) -> Outcome {
+        self.model.cells[idx].demote_ordered_to_unsure();
+        Outcome::GaveUp
     }
 
     fn op_resize_cell(&mut self, target_cell: Option<usize>, grow_steps: u8) -> OpFuture<'_> {
@@ -2420,7 +2415,7 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 Ok(Err(st)) => self.deletion_refused(idx, tried, &st),
-                Err(_) => Outcome::GaveUp,
+                Err(_) => self.deletion_unanswered(idx),
             }
         })
     }

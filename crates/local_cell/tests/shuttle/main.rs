@@ -1485,11 +1485,12 @@ fn needs_writes_to_freed_extents_dropped() {
 }
 
 /// The cell closing while a flush is in flight, as if nothing were left to flush: a crash then
-/// loses commits made before it closed.
+/// loses commits made before it closed; or the close itself finds that it goes without them.
 #[test]
 fn needs_closes_to_wait_for_flushes() {
     let rules = Rules { close_waits_for_flushes: false, ..Rules::ALL };
-    fails_without(rules, &["a crash after the cell closed"], closing_during_a_flush);
+    let expected = ["a crash after the cell closed", "closed without its last commits"];
+    fails_without(rules, &expected, closing_during_a_flush);
 }
 
 /// The cell closing while a closing between commits frames a segment: another opening

@@ -1682,6 +1682,8 @@ impl Vm {
                 vm.tenant.daemon(),
             )?;
         }
+        // Told, it runs, and has the cell from here on, as it opened, whatever its last close lost.
+        vm.cell().goes_on_without_lost();
         vm.handshake_deadline = None;
         Ok(vm)
     }

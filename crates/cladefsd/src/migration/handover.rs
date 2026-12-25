@@ -406,6 +406,9 @@ async fn offer(
     if offer.copy != copy_at(path) || !m.at_source(&head) {
         return Err(stale());
     }
+    // Whichever commit the plan names: what the cell answered for since, or before a cold move,
+    // whose plan names none, only this host knows it lost.
+    cells::check_whole(d, path).await.map_err(|err| Status::data_loss(err.to_string()))?;
     let standing = HandOver::of(path, OFFERED).await.map_err(errno)?;
     if let Some(said) = standing.filter(|said| said.swaps == Some(offer.swaps)) {
         // One offer at a time: which move a head's write was tells no one but its target.

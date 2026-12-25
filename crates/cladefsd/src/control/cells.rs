@@ -1057,3 +1057,120 @@ impl Control {
         Err(status(Errno::ENOTSUP))
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos"), not(madsim)))]
+mod tests {
+    use super::*;
+    use cladefs_core::{ExtentId, VolatileSlice};
+    use std::time::Duration;
+
+    /// A VM process's handshake with the memory served at `socket`, over a connection that takes
+    /// nothing more once its memory is laid out: so not `Ready`.
+    #[cfg(target_os = "linux")]
+    fn hang_up_before_ready(socket: &Path) -> std::os::unix::net::UnixStream {
+        use cladefs_wire::memory_backend::{FromVmm, GuestRegion, ToVmm, recv, send};
+        let page = cladefs_core::pages::page_size() as usize;
+        let region = GuestRegion {
+            // Never touched: no page of it is served.
+            base_host_virt_addr: page as u64,
+            size: page,
+            offset: 0,
+            page_size: page,
+            pmem_id: None,
+            guest_phys_addr: Some(0),
+        };
+        let stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        send(&stream, &FromVmm::Handshake { regions: vec![region] }, &[]).unwrap();
+        let (ToVmm::Map { id, .. }, _) = recv::<ToVmm>(&stream).unwrap() else {
+            panic!("its memory is laid out first")
+        };
+        stream.shutdown(std::net::Shutdown::Read).unwrap();
+        send(&stream, &FromVmm::Mapped { id }, &[]).unwrap();
+        stream
+    }
+
+    /// A VM process's `OPEN` of the cell at `path`, to write, over a connection that takes no reply,
+    /// served until the daemon let it go.
+    #[cfg(target_os = "linux")]
+    fn hang_up_before_opened(path: &Path) {
+        use crate::wire::{Header, OPEN, OpenBody, Sender, VERSION};
+        let (stream, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream.shutdown(std::net::Shutdown::Read).unwrap();
+        let open = Header::new(OPEN, 1)
+            .with_body(&OpenBody { version: VERSION, ..Default::default() })
+            .with_flags(0);
+        let mut payload = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+        payload.push(0);
+        payload.extend_from_slice(cladefs_core::BUILD_COMMIT.as_bytes());
+        Sender::new(stream.try_clone().unwrap()).unwrap().send(open, &payload, &[]).unwrap();
+        crate::server::serve_connection(server, crate::server::default_tenant().unwrap());
+    }
+
+    /// Board 19668: what is left of a memory cell that closed without commits it answered for is the
+    /// cell only once a VM has it. Served to one that never connects, or, on Linux, that hangs up
+    /// before it is told it may run, or that its cell is open, it lacks them still, for a hand-over
+    /// to refuse; and nothing resizes it for another meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_memory_cell_that_lost_commits_waits_for_its_vm_to_go_on() {
+        crate::tests::host();
+        let daemon = Daemon::process();
+        let dir = tempfile::tempdir().unwrap();
+        let root = host_fs::may_block(|| host_fs::canonicalize(dir.path())).unwrap();
+        let path = root.join("memory");
+        let new = cladefs_core::CellId { tenant: 0, id: 0 };
+        let making = (None, Kind::Memory, None, true);
+        let cell = cells::create(daemon, path.clone(), 16 << 20, new, making).await.unwrap();
+
+        // Its last flush panics, and its close finds the commits gone.
+        let arena = crate::server::default_tenant().unwrap().memory_arena().clone();
+        let embedded = crate::embedded::embed_at(daemon, &path, arena).await.unwrap();
+        fail::cfg("cell::flushing", "panic").unwrap();
+        let extent = ExtentId { cell: cell.id, sequence: 1 };
+        let open_cell = embedded.open_cell();
+        open_cell.write(extent, 0, &[VolatileSlice::from(&[7; 4096][..])]).await.unwrap();
+        open_cell.commit_ordered(None).await.unwrap();
+        drop(embedded);
+        let lost = || host_fs::may_block(|| daemon.host.local().lost_commits(&path));
+        let closed = tokio::time::timeout(Duration::from_secs(60), async {
+            while lost().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        closed.await.expect("the close lost no commit");
+        fail::remove("cell::flushing");
+
+        #[cfg(target_os = "linux")]
+        {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || hang_up_before_opened(&path)).await.unwrap();
+            assert!(lost().is_some(), "no VM was told that the cell is open");
+        }
+
+        let served = MemoryServed {
+            socket: root.join("socket"),
+            owner: (None, None),
+            connect_deadline: None,
+            persist_deadline: None,
+            diff_files: Vec::new(),
+            source: None,
+        };
+        let mut serving = serve_memory_handle(daemon, 0, &path, served).await.unwrap();
+        assert_eq!(cells::resize(daemon, path.clone(), 32 << 20).await, Err(Errno::EIO));
+        #[cfg(target_os = "linux")]
+        {
+            let socket = root.join("socket");
+            let ended = tokio::task::spawn_blocking(move || {
+                let _hung_up = hang_up_before_ready(&socket);
+                serving.join_result()
+            });
+            let error = ended.await.unwrap().expect_err("a VM that hung up is told to run");
+            assert!(error.contains("Broken pipe"), "{error}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        tokio::task::spawn_blocking(move || serving.abort_and_join()).await.unwrap();
+        assert!(lost().is_some(), "no VM went on without them");
+        let copied = cells::check_whole(daemon, &path).await;
+        assert_eq!(copied.map_err(|err| err.errno), Err(Errno::EIO));
+    }
+}

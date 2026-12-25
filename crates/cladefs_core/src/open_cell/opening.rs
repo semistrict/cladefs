@@ -252,7 +252,8 @@ impl Opening {
                 granted: open_cell.granted()?.unwrap_or(0),
             })
         })();
-        open_cell.close().await;
+        // Logged by the close itself: what is inspected was read, and nothing committed here.
+        let _ = open_cell.close().await;
         let cell = res?;
         span.set_cell(cell.cell);
         Ok(cell)
@@ -674,6 +675,7 @@ impl OpenCell {
             window_freed: Default::default(),
             halt,
             fetcher,
+            last_commits: Default::default(),
             closed: false,
             incarnation: node_local::Incarnation::now(),
             #[cfg(test)]

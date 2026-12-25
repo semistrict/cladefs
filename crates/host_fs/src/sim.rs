@@ -233,7 +233,7 @@ pub fn clear_thread_state() {
     let thread = std::thread::current().id();
     DISKS.lock().unwrap().retain(|(((_, tid), _), _, _)| *tid != thread);
     LOST.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
-    DEAD.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
+    DEAD.lock().unwrap().retain(|(((_, tid), _), _, _)| *tid != thread);
     ODDS.lock().unwrap().retain(|((_, tid), _)| *tid != thread);
     {
         let mut lat = LATENCY.lock().unwrap();
@@ -381,13 +381,18 @@ pub mod faults {
     /// what keeps a shard on each of several disks meets one going away while the others serve
     /// (board 15001). A file opened under it before fails too.
     pub fn kill_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
+        fail_disk(node, dir, libc::EIO);
+    }
+
+    /// cladefs: [`kill_disk`], each call failing with `errno`: with `ENOSPC`, as a full disk's do
+    /// that add to what is at `dir`.
+    pub fn fail_disk(node: madsim::task::NodeId, dir: &std::path::Path, errno: i32) {
         let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
         let mut dead = super::DEAD.lock().unwrap();
-        dead.retain(|((s, _), _)| super::sim_alive(*s));
-        if !dead.iter().any(|(of, at)| *of == host && *at == dir) {
-            dead.push((host, dir));
-        }
+        dead.retain(|((s, _), _, _)| super::sim_alive(*s));
+        dead.retain(|(of, at, _)| !(*of == host && *at == dir));
+        dead.push((host, dir, errno));
     }
 
     /// cladefs: has the disk at `dir` on `node` that [`kill_disk`] killed serve again, all it
@@ -395,7 +400,7 @@ pub mod faults {
     pub fn revive_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
         let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
-        super::DEAD.lock().unwrap().retain(|(of, at)| !(*of == host && *at == dir));
+        super::DEAD.lock().unwrap().retain(|(of, at, _)| !(*of == host && *at == dir));
     }
 
     /// Has the calls of every host's disk of this simulation fail from now on as `odds` says:
@@ -1039,17 +1044,17 @@ pub(crate) async fn run_blocking_async<T>(work: impl FnOnce() -> T) -> T {
 }
 
 /// cladefs: the disks dead ([`faults::kill_disk`]): by the host whose they are, at the components
-/// of the directories they are mounted at.
-static DEAD: Mutex<Vec<(Host, Vec<OsString>)>> = Mutex::new(Vec::new());
+/// of the directories they are mounted at, with the error their calls fail with.
+static DEAD: Mutex<Vec<(Host, Vec<OsString>, i32)>> = Mutex::new(Vec::new());
 
-/// cladefs: fails a call on what is at the components `at` with `EIO` if a dead disk of the current
+/// cladefs: fails a call on what is at the components `at` if a dead disk of the current
 /// host holds it ([`faults::kill_disk`]).
 fn dead(at: &[OsString]) -> io::Result<()> {
     let Ok(_) = madsim::runtime::Handle::try_current() else { return Ok(()) };
     let host = (current_sim(), Some(madsim::plugin::node()));
     let dead = DEAD.lock().unwrap();
-    match dead.iter().find(|(of, dir)| *of == host && at.starts_with(dir)) {
-        Some(_) => Err(errno(libc::EIO)),
+    match dead.iter().find(|(of, dir, _)| *of == host && at.starts_with(dir)) {
+        Some(&(_, _, code)) => Err(errno(code)),
         None => Ok(()),
     }
 }

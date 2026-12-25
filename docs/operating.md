@@ -743,6 +743,21 @@ The source removes its copy of the cell once the head names another host.
 It keeps it for as long as the winner is decommissioned (`DecommissionHost`, below), as its copy may be the last.
 
 Peer live migration serves **ephemeral cells only** and refuses bucket-backed cells with `FAILED_PRECONDITION` (`ENOTSUP`).
+
+A VM's `Ordered` commits are answered from memory, and made local (on the host's disk) moments later.
+A hand-over takes them all, or fails:
+
+- **While the VM is paused:** `PUT /snapshot/create` with `"for_migration": true` and the release of the VM's cells first make its commits local, and fail if the disk refuses them.
+  The VM's memory is whole then: resume it, or try again once the disk works.
+- **Once the VM is gone:** `cladefsd` keeps trying to make its last commits local for as long as the disk refuses them (`ENOSPC`, `EIO`).
+  Until they are, every call that needs the cell, and every VM that opens it, fails with that errno, about a second after the close began.
+  Free or repair the disk, then ask again.
+  A deletion doesn't wait for them: it has the cell close without them.
+- **If they were lost** (the disk failed for good, or a deletion had the cell close and then failed itself): `HandOverEphemeralCell` and `StartCellHandover` fail with `DATA_LOSS`, naming the last commit answered and the last the disk holds; pre-copy, promotion, and work on the closed cell fail with `EIO`; and a drain exits `1`.
+  Never resume the VM's memory on such a cell.
+  A VM booted on it goes on from what the disk holds, as after a crash of the host, and the cell can be moved again.
+  `cladefsd` remembers this in memory alone: after its restart, what the disk holds is the cell, as after any crash.
+
 If a host holding ephemeral cells is lost permanently, call `DecommissionHost(incarnation)` (discoverable via `ListEphemeralHosts`, which counts the cells each owns) to write its tombstone in the bucket so the collector abandons its ephemeral cells.
 An incarnation no cell names is refused with `ENOENT`, as it is most likely mistyped; `--none-ok` (`none_ok`) tombstones it anyway, for a host that may have made none.
 The daemon's own incarnation is refused with `EINVAL`.
@@ -878,7 +893,7 @@ For **each VM**, use the following sequence.
    Even on cancellation, close and reopen quiesced cells before allowing writes again.
 4. Save the final plan durably, then pass the RAM ticket and plan to `StartCellHandover` on the source.
    It checks that the ticket belongs to the plan's memory cell, then returns a file digest and an **offer** of each cell, in plan order.
-   The closed log must reach at least the quiesced commit.
+   The closed log must reach at least the quiesced commit, and the cell must have closed with every commit it answered (`DATA_LOSS` otherwise).
    A change of writer invalidates the plan even if the placement token stayed the same and all commits uploaded.
    Save the digests and offers with the plan.
    An offer is good for one move: opening the cell on the source, or any other write of its head, ends it.
@@ -1362,7 +1377,7 @@ Host by host if every host has `[bucket] ratchet = "manual"`, the default; under
    - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control and peer calls finish, and promotions stop;
    - every locally open cell's uploader finishes uploading local commits to object storage, checkpoints if due, clears `Record::wal_peer = None`, drops its backup peer replica, and stops;
    - clean completion logs `drained in ...: every cell closed` and exits `0`: every commit is in the bucket.
-     Timeout logs what remained and exits `1`; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since, and an export or FUSE disk file that didn't close.
+     Timeout logs what remained and exits `1`; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since, a cell that closed without its last commits, unless a VM opened it since, and an export or FUSE disk file that didn't close.
      **On exit `1`, keep the host's disk:** it may hold the only copy of those commits, which the next daemon to open their cells there uploads.
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`, `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit using your deployment system.
    Boot new VMs with a matching guest driver.
