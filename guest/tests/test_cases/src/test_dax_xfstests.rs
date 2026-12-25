@@ -104,9 +104,9 @@ const EXCLUDED_WITHOUT_SCRUB: [&str; 1] = [
 #[cfg(feature = "host")]
 const KNOWN_FAILURES: [&str; 0] = [];
 
-/// [`KNOWN_FAILURES`]' of the xfs-debug kernel, whose XFS can be checked while mounted.
+/// [`KNOWN_FAILURES`]' of XFS on the xfs-debug kernel, which can check it mounted.
 #[cfg(feature = "host")]
-const KNOWN_FAILURES_WITH_SCRUB: [&str; 2] = [
+const KNOWN_FAILURES_WITH_XFS_DEBUG: [&str; 2] = [
     // They want no warning of a name with letters of both directions, which xfs_scrub gives until
     // xfsprogs's "xfs_scrub: drop the warning about mixed bidirectional codepoints in names" (May
     // 2026), newer than Fedora 43's. Everything else they check passes.
@@ -118,7 +118,7 @@ const KNOWN_FAILURES_WITH_SCRUB: [&str; 2] = [
 /// name and a colon where they'd say as much of what we care for in another test: a test skipped
 /// for another fails its case, as it may be coverage lost.
 #[cfg(feature = "host")]
-const KNOWN_SKIPS: [&str; 56] = [
+const KNOWN_SKIPS: [&str; 53] = [
     // The guest's kernel has no device-mapper, whose targets these lose, fail or delay writes with
     // (a kernel of the tests' own could: board 19711).
     "Cannot run tests with fsdax on ",
@@ -144,10 +144,8 @@ const KNOWN_SKIPS: [&str; 56] = [
     // A file under DAX can't be swapped to.
     "swapfiles are not supported",
     "generic/711: failed to swapon",
-    // Features mkfs.xfs leaves off, or XFS lacks at all. Online repair of attributes needs the first,
-    // to exchange the file's for those it built.
+    // Features mkfs.xfs leaves off, or XFS lacks at all.
     "xfs_io exchangerange",
-    "online xattr repair not supported",
     "xfs_io parent ",
     "xfs_io startupdate  kernel support is missing",
     "No encryption support for xfs",
@@ -165,14 +163,13 @@ const KNOWN_SKIPS: [&str; 56] = [
     "struct size checks moved to libxfs/xfs_ondisk.h",
     "This test is only valid on 32 bit machines",
     // The guest's kernel is built without fs-verity, scsi_debug and SELinux's policy, and 6.18 has no
-    // health monitor, media verification, delegations by fcntl or this error to inject yet.
+    // health monitor, media verification or delegations by fcntl yet.
     "fsverity utility required",
     "scsi_debug module not found",
     "Require selinux to be enabled",
     "xfs_io healthmon -p support is missing",
     "xfs_io verifymedia  support is missing",
     "Require fcntl setdeleg support",
-    "XFS error injection force_zero_range unknown on this kernel",
     // The disk writes no more than a page at once untorn, nor zeroes without writing.
     "write atomic not supported by this block device",
     "multi-block atomic writes not supported by this filesystem",
@@ -181,8 +178,6 @@ const KNOWN_SKIPS: [&str; 56] = [
     // They want 16 GiB of scratch, or 10 free: disks that large cost every other test their time.
     "scratch device too small",
     "This test requires at least 10GB free",
-    // It corrupts what XFS_DEBUG would stop at; the kernels without it run the test.
-    "Require XFS built without CONFIG_XFS_DEBUG",
     // Of the tests' own surroundings, no file system's: manual pages, the repairer that health
     // monitoring calls, which no xfsprogs package has yet, a shell linter, process accounting,
     // hibernation, the source tree, and options of mkfs.xfs.
@@ -194,6 +189,18 @@ const KNOWN_SKIPS: [&str; 56] = [
     "Can't run find-api-violations.sh without WORKAREA set",
     "mkfs.xfs does not support -p option",
     "Cannot run this test using log MKFS_OPTIONS specified",
+];
+
+/// [`KNOWN_SKIPS`]' of XFS on the xfs-debug kernel: on any other, one of these is coverage lost.
+#[cfg(feature = "host")]
+const KNOWN_SKIPS_WITH_XFS_DEBUG: [&str; 3] = [
+    // It corrupts what XFS_DEBUG would stop at; the kernels without it run the test.
+    "Require XFS built without CONFIG_XFS_DEBUG",
+    // An error to inject that 6.18 doesn't have yet.
+    "XFS error injection force_zero_range unknown on this kernel",
+    // Repairing a file's attributes takes exchanging them for those built, a feature mkfs.xfs leaves
+    // off.
+    "online xattr repair not supported",
 ];
 
 /// [`KNOWN_SKIPS`]' of every kernel but the xfs-debug one, which runs these tests.
@@ -394,8 +401,9 @@ mod host {
             let outcome = Outcome::read(&stdout);
             let mut skips = KNOWN_SKIPS.to_vec();
             let mut failures = KNOWN_FAILURES.to_vec();
-            if xfs_debug_kernel() {
-                failures.extend(KNOWN_FAILURES_WITH_SCRUB);
+            if xfs_debug_kernel() && self.fs == XfstestsFs::Xfs {
+                failures.extend(KNOWN_FAILURES_WITH_XFS_DEBUG);
+                skips.extend(KNOWN_SKIPS_WITH_XFS_DEBUG);
             } else {
                 skips.extend(KNOWN_SKIPS_WITHOUT_XFS_DEBUG);
             }
