@@ -665,9 +665,24 @@ mod guest {
         }
     }
 
+    /// Fails unless the guest's kernel is the xfs-debug one just if the host said so
+    /// ([`XFS_CHECKS`]), which the tests to run and the skips to expect go by: a run on the wrong
+    /// kernel would pass for one that XFS checked.
+    fn assert_kernel_as_said() {
+        // What only XFS_DEBUG makes (fs/xfs/xfs_super.c), and only online scrub (scrub/stats.c).
+        let made = ["/sys/fs/xfs/debug", "/sys/kernel/debug/xfs/scrub"];
+        let is = made.iter().all(|dir| Path::new(dir).exists());
+        let said = std::env::var_os(XFS_CHECKS).is_some();
+        assert_eq!(
+            is, said,
+            "whether the kernel is the xfs-debug one, and whether the host said so"
+        );
+    }
+
     fn run_write(case: &TestDaxXfstests, test_dev: &str, scratch_dev: &str) {
         let fs_kind = case.fs;
         setup_xfstests_guest_env();
+        assert_kernel_as_said();
         let mut oracle = DaxOracleClient::connect(ORACLE_PORT);
         std::thread::spawn(|| {
             loop {
