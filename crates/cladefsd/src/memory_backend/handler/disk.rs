@@ -7,31 +7,6 @@
 
 use super::*;
 
-/// Effective discard overlay returned by [`Vm::effective_pending_discards`], borrowing either
-/// `disk.pending_discards` or `CommitWorker`'s precomputed `Arc<[Range<u64>]>` summary with zero
-/// heap allocation in the common case (review 857 #5009).
-pub(super) enum EffectiveDiscards<'a> {
-    Borrowed(&'a [Range<u64>]),
-    #[cfg(target_os = "linux")]
-    Shared(Arc<[Range<u64>]>),
-    #[cfg(target_os = "linux")]
-    Owned(Vec<Range<u64>>),
-}
-
-impl std::ops::Deref for EffectiveDiscards<'_> {
-    type Target = [Range<u64>];
-
-    fn deref(&self) -> &[Range<u64>] {
-        match self {
-            Self::Borrowed(slice) => slice,
-            #[cfg(target_os = "linux")]
-            Self::Shared(arc) => arc,
-            #[cfg(target_os = "linux")]
-            Self::Owned(vec) => vec,
-        }
-    }
-}
-
 /// A window that is its cell's block device, byte for byte (doc-4's `F_DISK`, board 14870): served
 /// from the cell's image (contiguous unregistered `Entry::Zeros` for all-hole spans with 2 MiB
 /// THP, `Entry::Lazy` for populated nodes mapped on demand). Guest dirty pages are tracked by the
@@ -378,28 +353,27 @@ impl Drop for Disk {
 }
 
 impl Vm {
-    /// Returns sorted, disjoint discard ranges that must be overlaid on reads of `disk.blocks`:
-    /// uncommitted `disk.pending_discards` plus any committed-but-unflushed `Ordered` discards in
-    /// `CommitWorker` (net of subsequent queued writes; board 16673, review 857 #5009). Callers
-    /// must snapshot this BEFORE reading `disk.blocks` so a concurrent async discard flush
-    /// finishing mid-read cannot retire the overlay after stale pre-discard bytes were read
+    /// Returns the sorted, disjoint discard ranges overlapping `span` that must be overlaid on reads
+    /// of `disk.blocks` there: uncommitted `disk.pending_discards` plus any committed-but-unflushed
+    /// `Ordered` discards in `CommitWorker` (net of subsequent queued writes; board 16673, review
+    /// 857 #5009). Of `span` alone, as a trimmed disk has a million and each fault asks (board
+    /// 19760). Callers must snapshot this BEFORE reading `disk.blocks` so a concurrent async discard
+    /// flush finishing mid-read cannot retire the overlay after stale pre-discard bytes were read
     /// (review 857 #5006).
-    pub(super) fn effective_pending_discards(&self, index: usize) -> EffectiveDiscards<'_> {
-        let Some(disk) = self.regions[index].disk() else {
-            return EffectiveDiscards::Borrowed(&[]);
-        };
+    pub(super) fn effective_pending_discards(
+        &self,
+        index: usize,
+        span: &Range<u64>,
+    ) -> Vec<Range<u64>> {
+        let Some(disk) = self.regions[index].disk() else { return Vec::new() };
+        let uncommitted = slice_overlapping(&disk.pending_discards, span);
         #[cfg(target_os = "linux")]
-        if let Some(worker) = self.committer.as_ref()
-            && let Some(queued) = worker.pending_discards(disk.id)
-        {
-            if disk.pending_discards.is_empty() {
-                return EffectiveDiscards::Shared(queued);
-            }
-            let mut merged = queued.to_vec();
-            union_ranges_bulk(&mut merged, &disk.pending_discards);
-            return EffectiveDiscards::Owned(merged);
+        if let Some(queued) = self.committer.as_ref().and_then(|c| c.pending_discards(disk.id)) {
+            let mut discards = slice_overlapping(&queued, span).to_vec();
+            union_ranges_bulk(&mut discards, uncommitted);
+            return discards;
         }
-        EffectiveDiscards::Borrowed(&disk.pending_discards)
+        uncommitted.to_vec()
     }
 
     /// Makes extent device `device`'s window the block device of `cell`, the cell the device serves
@@ -1702,7 +1676,7 @@ impl Vm {
             cut(&mut region.pieces, at, end);
         }
         if let Some(disk) = region.disk_mut() {
-            disk.dirty.retain(|&page| !(at..end).contains(&page));
+            disk.dirty.extract_if(at..end, |_| true).for_each(drop);
             add_range(&mut disk.pending_discards, at..end);
         }
         Ok(Ok(()))
@@ -1817,7 +1791,9 @@ impl Vm {
         let snapshot_result: Result<CollapseSnapshot, Error> = (|| {
             let pagemap =
                 self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
-            let mut effective_discards = self.effective_pending_discards(index).to_vec();
+            let span = collapse_nodes.first().map_or(0, |&node| node * node_bytes)
+                ..collapse_nodes.last().map_or(0, |&node| (node + 1) * node_bytes);
+            let mut effective_discards = self.effective_pending_discards(index, &span);
             add_range(&mut effective_discards, discard.clone());
 
             let mut clean_nodes: Vec<(u64, u64, u64)> = Vec::new();
@@ -2004,7 +1980,6 @@ impl Vm {
             }
         }
 
-        let pending_discards = self.effective_pending_discards(index).to_vec();
         let (dirty_slices, dirty_buf) = match dirty_snapshot {
             Some((slices, buf)) => (slices, Some(buf)),
             None => (Vec::new(), None),
@@ -2013,6 +1988,8 @@ impl Vm {
         let mut src_off = 0usize;
         let mut node_buf: Vec<u8> = Vec::new();
         for dirty in dirty_nodes {
+            let pending_discards =
+                self.effective_pending_discards(index, &(dirty.start..dirty.end));
             let len = (dirty.end - dirty.start) as usize;
             node_buf.resize(len, 0);
             let read = blocks.read(dirty.start, &mut node_buf[..len]).map_err(|err| {

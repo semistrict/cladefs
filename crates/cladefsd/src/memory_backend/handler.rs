@@ -1809,7 +1809,8 @@ impl Vm {
         // Capture uncommitted + unflushed async discards BEFORE reading `runs_pinned` so an async
         // discard finishing mid-read cannot drop the overlay after stale runs were read (review
         // 857 #5006).
-        let pending_discards = self.effective_pending_discards(index);
+        let end = start + (range.end - range.start);
+        let pending_discards = self.effective_pending_discards(index, &(start..end));
         // Pin the snapshot across `list_extent` and caller's `send_map` + `install` so concurrent
         // `Ordered` / VQ compactions cannot free an extent before installation completes (review
         // 395 findings 2399 & 2400).
@@ -2664,7 +2665,7 @@ impl Vm {
         let (blocks, _) = self.image_of(index);
         // Snapshot effective discards BEFORE reading `blocks` so a concurrent async discard flush
         // retiring its overlay mid-read cannot expose pre-discard bytes (review 857 #5006).
-        let pending_discards = self.effective_pending_discards(index);
+        let pending_discards = self.effective_pending_discards(index, &range);
         let len = (range.end - range.start) as usize;
         let mut bytes = vec![0u8; len];
         let read = blocks.read(range.start, &mut bytes).map_err(|err| {
@@ -2679,7 +2680,6 @@ impl Vm {
         if !pending_discards.is_empty() {
             zero_discarded_bytes(range.start, &mut bytes, &pending_discards);
         }
-        drop(pending_discards);
         // Re-check health after the blocking read before copying bytes into guest memory, and
         // again after copying before returning to wake (review 396 findings 2411 & 2412).
         self.check_image_healthy(index, &format!("materializing node {node}"))?;

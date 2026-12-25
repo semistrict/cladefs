@@ -387,7 +387,8 @@ impl Vm {
                     || materialized_nodes.iter().any(|&(idx, n, _)| idx == index && n == node);
             if already_node {
                 if !self.regions[index].layout.is_unregistered_zeros(offset) {
-                    let pending_discards = self.effective_pending_discards(index);
+                    let at = image_start + offset;
+                    let pending_discards = self.effective_pending_discards(index, &(at..at + ps));
                     let mut page = vec![0u8; ps as usize];
                     let read = blocks.read(image_start + offset, &mut page).map_err(|err| {
                         Error::Storage(err.context(format!(
@@ -429,7 +430,7 @@ impl Vm {
                 )));
             };
             let (from, to) = (start - image_start, end - image_start);
-            let pending_discards = self.effective_pending_discards(index);
+            let pending_discards = self.effective_pending_discards(index, &(start..end));
             let len = len_u64 as usize;
             let mut bytes = vec![0u8; len];
             let read = blocks.read(start, &mut bytes).map_err(|err| {
