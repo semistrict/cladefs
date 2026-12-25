@@ -128,8 +128,8 @@ impl Drop for ForceCloseOnDrop {
 }
 
 /// Wraps an accepted control-API `UnixStream` so tonic's per-connection task closes its socket and
-/// drops its cloned `Routes` (`Arc<Daemon>`) as soon as `control_shutdown` stops the control
-/// server, keeping `daemon.control_listener_work` non-zero until the OS descriptor drops
+/// drops its cloned `Routes` (`Arc<Daemon>`) as soon as the drain stops the control
+/// server (`drain::Phase::StoppingControl`), keeping `daemon.control_listener_work` non-zero until the OS descriptor drops
 /// (review 931 #5392).
 #[cfg(not(madsim))]
 struct ShutdownUnixStream {
@@ -337,14 +337,10 @@ async fn serve_control_with(
                 )
             })
         });
-    let shutdown = async {
-        let mut rx = shutdown_daemon.control_shutdown.subscribe();
-        // Closing the channel also ends the wait.
-        let _ = rx.wait_for(|&stop| stop).await;
-    };
+    let shutdown = shutdown_daemon.drain_phase.until(crate::drain::Phase::StoppingControl);
     let server =
         tonic::transport::Server::builder().add_routes(routes).serve_with_incoming(incoming);
-    // Cancel the tonic server once `control_shutdown` fires (which happens only after
+    // Cancel the tonic server once the drain stops the control API (which it does only after
     // `stop_serving()` reported `NOT_SERVING` and `calls_work` reached 0), dropping `incoming`
     // (closing the `UnixListener`) and triggering `force_close` so every already-accepted HTTP/2
     // connection (including open `Health/Watch` streams) closes its socket and drops its cloned

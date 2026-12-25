@@ -1208,10 +1208,9 @@ impl Control {
         let cleanup = self.daemon.cleanup_work.track();
         self.daemon.runtime().spawn(async move {
             let _cleanup = cleanup;
-            let mut draining = daemon.draining.subscribe();
             let extra_msg = tokio::select! {
                 biased;
-                _ = draining.wait_for(|d| *d) => false,
+                () = crate::drain::started(&daemon) => false,
                 msg = inbound.message() => matches!(msg, Ok(Some(_))),
                 _ = tx.closed() => false,
             };

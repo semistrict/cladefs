@@ -761,7 +761,7 @@ impl BucketWarmTask {
 
     /// Detaches the warm-up task so it continues running in the background while `control.sock`
     /// serves immediately (`[bucket] defer_warm = true`). Still tracked by `daemon.cleanup_work`
-    /// and cancelled on `daemon.draining`.
+    /// and cancelled as the daemon drains.
     fn detach(mut self, daemon: &Arc<Daemon>) {
         if let Some(cancel) = self.cancel.take() {
             // The worker may already have stopped.
@@ -806,11 +806,11 @@ fn start_bucket_warm(
     daemon: &Arc<Daemon>,
     bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
 ) -> BucketWarmTask {
-    let mut draining = daemon.draining.subscribe();
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<bool>();
-    if *draining.borrow() {
+    if crate::drain::draining(daemon) {
         return BucketWarmTask { cancel: None, handle: None };
     }
+    let draining = daemon.drain_phase.until(crate::drain::Phase::Draining);
     let work = daemon.cleanup_work.track();
     let daemon_for_del = Arc::clone(daemon);
     let handle = daemon.spawn(async move {
@@ -879,7 +879,7 @@ fn start_bucket_warm(
         };
         tokio::select! {
             biased;
-            _ = draining.wait_for(|&d| d) => Ok(()),
+            () = draining => Ok(()),
             _ = cancelled => Ok(()),
             res = warm => res,
         }
