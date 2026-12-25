@@ -8,6 +8,7 @@ downloads, a slow mirror took 40 minutes of the workspace part's 90, which its t
 (run 42089880804, TASK-172)."""
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -73,7 +74,8 @@ class Ci(unittest.TestCase):
     def test_each_part_installs_its_own_tools_alone(self):
         installed = packages()
         self.assertEqual(sorted(installed), sorted(["workspace", "madsim", "shuttle",
-                                                    "clippy", "fuzz", "scripts", "guest", "go",
+                                                    "clippy", "fuzz", "fuzz-madsim", "scripts",
+                                                    "guest", "go",
                                                     "firecracker", "worker"]))
         for package, users in OWN.items():
             self.assertEqual({part for part, has in installed.items() if package in has}, users,
@@ -117,7 +119,7 @@ class Ci(unittest.TestCase):
             bazel_pr = CI_MATRIX.compute("pull_request", [core_file])
             bazel_names = {e["name"] for e in bazel_pr["linux"]}
             self.assertLessEqual(
-                {"unit", "clippy", "fuzz", "madsim", "shuttle", "guest", "go",
+                {"unit", "clippy", "fuzz", "fuzz-madsim", "madsim", "shuttle", "guest", "go",
                  "firecracker", "worker"},
                 bazel_names,
                 core_file,
@@ -188,14 +190,14 @@ class Ci(unittest.TestCase):
         self.assertEqual(mutant_pr["macos"], [])
 
         # Typical Rust .rs-only PR: unified Bazel unit (FUSE skipped), unified Bazel clippy,
-        # unsharded Bazel madsim (20 fresh seeds, no searches), fuzz, shuttle, and scripts
+        # unsharded Bazel madsim (20 fresh seeds, no searches), both fuzz jobs, shuttle, and scripts
         # with only unkernel, no coccinelle or redundant firecracker-lock; no auxiliary lock/deny/proto/
         # ops-examples/firecracker-series jobs, and no macOS, soak, sim, musl, or object-stores.
         rust_pr = CI_MATRIX.compute("pull_request", ["crates/local_cell/src/lib.rs"])
         linux_by_name = {e["name"]: e for e in rust_pr["linux"]}
         self.assertEqual(
             sorted(linux_by_name),
-            ["RPC latency", "clippy", "fuzz", "madsim", "scripts", "shuttle", "unit"],
+            ["RPC latency", "clippy", "fuzz", "fuzz-madsim", "madsim", "scripts", "shuttle", "unit"],
         )
         self.assertEqual(linux_by_name["unit"]["parts"], "unit")
         self.assertTrue(linux_by_name["unit"]["use_bazel"])
@@ -208,9 +210,10 @@ class Ci(unittest.TestCase):
         self.assertEqual(linux_by_name["clippy"]["parts"], "clippy")
         self.assertTrue(linux_by_name["clippy"]["use_bazel"])
         self.assertEqual(linux_by_name["clippy"]["clippy_part"], "all")
-        self.assertEqual(linux_by_name["fuzz"]["parts"], "fuzz")
-        self.assertEqual(linux_by_name["fuzz"]["fuzz_secs"], "2")
-        self.assertTrue(linux_by_name["fuzz"]["use_bazel"])
+        for fuzz in ("fuzz", "fuzz-madsim"):
+            self.assertEqual(linux_by_name[fuzz]["parts"], fuzz)
+            self.assertEqual(linux_by_name[fuzz]["fuzz_secs"], "2")
+            self.assertTrue(linux_by_name[fuzz]["use_bazel"])
         self.assertEqual(linux_by_name["madsim"]["madsim_seeds"], 20)
         self.assertEqual(linux_by_name["madsim"]["madsim_searches"], 0)
         self.assertEqual(linux_by_name["madsim"]["madsim_shard"], "")
@@ -283,8 +286,10 @@ class Ci(unittest.TestCase):
         self.assertEqual(main_by_name["RPC latency"]["workspace_targets"], latency)
         self.assertIn("clippy", main_by_name)
         self.assertEqual(main_by_name["clippy"]["clippy_part"], "all")
-        self.assertIn("fuzz", main_by_name)
-        self.assertEqual(main_by_name["fuzz"]["fuzz_secs"], "5")
+        for fuzz in ("fuzz", "fuzz-madsim"):
+            self.assertEqual(main_by_name[fuzz]["fuzz_secs"], "5")
+        # A PR's own caches are its alone: `unit` starts from the one main's `workspace` saves.
+        self.assertEqual(linux_by_name["unit"]["cache_key"], main_by_name["workspace"]["cache_key"])
         self.assertEqual(main_by_name["madsim"]["madsim_seeds"], 200)
         self.assertEqual(main_by_name["madsim"]["madsim_searches"], 1)
         self.assertEqual(main_by_name["madsim"]["madsim_shard"], "")
@@ -449,11 +454,59 @@ class Ci(unittest.TestCase):
                 self.assertEqual([cmd[0] for cmd in commands], expected)
                 for cmd in commands:
                     self.assertEqual(cmd[cmd.index("--") + 1:], targets.split())
-                    self.assertIn("--test_tag_filters=-madsim,-shuttle,-loom,-sim,-slow,-hvf,-fuse", cmd)
+                    self.assertIn("--build_tag_filters=-shuttle,-loom", cmd)
+                    self.assertIn("--test_tag_filters=-madsim,-shuttle,-loom,-sim,-hvf,-slow,-fuse", cmd)
                 if hotbed == "true":
                     self.assertIn("--build_tests_only", commands[0])
                     self.assertIn("--config=hotbed-unit", commands[1])
                 self.assertIn("--test_env=CLADEFS_UNIT_PROFILE=1", commands[-1])
+
+    def test_each_fuzz_suite_has_a_job_that_runs_it_alone(self):
+        """The matrix as the workflow gets it, through scripts/test.sh: one job a suite of
+        BUILD.bazel's, with the config it is built under and the seconds its entry says."""
+        suites = re.findall(r'^test_suite\(\n    name = "(\w*fuzz_tests)"',
+                            (ROOT / "BUILD.bazel").read_text(), re.MULTILINE)
+        self.assertEqual(sorted(suites), ["fuzz_tests", "madsim_fuzz_tests"])
+        # The job of the matrix's `linux` entries, not `linux_heavy`'s, hands on the seconds.
+        test_job = workflow_job(CI.read_text(), "test")
+        self.assertIn("fromJson(needs.changes.outputs.linux)", test_job)
+        self.assertIn("CLADEFS_TEST_PARTS: ${{ matrix.parts }}\n", test_job)
+        self.assertIn("CLADEFS_FUZZ_SECS: ${{ matrix.fuzz_secs }}\n", test_job)
+        for event, files, secs in [("push", "", 5),
+                                   ("pull_request", "crates/cladefsd/src/daemon.rs\n", 2)]:
+            with tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                subprocess.run(["python3", str(ROOT / "scripts/ci-matrix.py"), "--event", event,
+                                "--github-output", str(output)], input=files, text=True, check=True)
+                outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                bazel = Path(tmp) / "bazel"
+                bazel.write_text('#!/bin/bash\necho "$@" >> "$CALLS"\n')
+                bazel.chmod(0o755)
+                ran = {}
+                for entry in json.loads(outputs["linux"]):
+                    if "fuzz" not in entry["parts"]:
+                        continue
+                    calls = Path(tmp) / entry["name"]
+                    env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", CALLS=str(calls),
+                               CLADEFS_TEST_PARTS=entry["parts"],
+                               CLADEFS_FUZZ_SECS=entry["fuzz_secs"])
+                    subprocess.run(["bash", str(TEST_SH)], env=env, check=True)
+                    ran[entry["name"]] = calls.read_text().splitlines()
+                fuzz_secs = f"--test_env=CLADEFS_FUZZ_SECS={secs}"
+                self.assertEqual(ran, {
+                    "fuzz": [f"test --keep_going --config=fuzz {fuzz_secs} //:fuzz_tests"],
+                    "fuzz-madsim": [
+                        f"test --keep_going --config=madsim {fuzz_secs} //:madsim_fuzz_tests"],
+                }, event)
+
+    def test_no_job_falls_back_to_another_jobs_disk_cache(self):
+        """The disk cache's last restore key ends in the job's cache key and a dash: a key that is
+        another's and a dash and more is restored by that other, whose builds it hasn't."""
+        for event, files in [("push", []), ("pull_request", ["crates/cladefsd/src/daemon.rs"])]:
+            matrix = CI_MATRIX.compute(event, files)
+            keys = {entry["cache_key"] for entry in matrix["linux"]}
+            for key in keys:
+                self.assertEqual([k for k in keys if k.startswith(f"{key}-")], [], key)
 
     def test_unit_profile_filter_timeout_and_args_check(self):
         """Linux Bazel `unit` applies .config/nextest.toml's [profile.unit] filter and slow-timeout,
@@ -597,7 +650,7 @@ class Ci(unittest.TestCase):
         a job runs only while those before it pass (clippy hid the scripts' tests, board 14999)."""
         script = TEST_SH.read_text()
         for part in parts():
-            self.assertRegex(part, r"^[a-z]+$")
+            self.assertRegex(part, r"^[a-z-]+$")
             self.assertIn(f"if part {part}; then", script, part)
 
     def test_the_worker_part_runs_what_the_worker_runs(self):

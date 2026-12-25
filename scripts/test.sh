@@ -16,6 +16,8 @@
 # workspace part's tests minus the slow ones the unit profile leaves out (.config/nextest.toml). The
 # part worker, in no default, builds the Cloudflare Worker collector (workers/cladefs-gc) for wasm32
 # via Bazel (hermetic wasm-bindgen + Node/pnpm) and runs its checks, tests, and production bundle.
+# The parts fuzz and fuzz-madsim, in no default, run the crates' coverage-guided fuzz tests and the
+# simulator's.
 #
 # The workspace part's ext4 disk imports need e2fsprogs 1.47.1 or later (with libarchive) installed
 # in /usr/local/{sbin,bin} or /usr/sbin (Bazel tests use a hermetic PATH without custom user dirs),
@@ -140,10 +142,12 @@ if part clippy; then
         )
     fi
 fi
-# The simulation of bucket_cell's protocol over local_cell's extent stores (TASK-88): its profiles'
-# soaks, and its rules' seed searches, each until a seed with the rule off finds what the rule
-# prevents, up to 20,000. Its own part, built with --config=sim, optimized with a debug build's
-# checks (TASK-188).
+# The tests the parts workspace and unit leave to other parts, by tag, and of those the ones they
+# don't build either, as the parts shuttle and clippy do. Every other target they build, run or not:
+# for hvf_linux_test, which CI's Macs can't run, theirs is CI's only build, and --build_tests_only
+# would leave out cladefsd and cladefsctl, which no test of theirs depends on.
+run_elsewhere="-madsim,-shuttle,-loom,-sim,-hvf"
+built_elsewhere="-shuttle,-loom"
 if part workspace; then
     source "$root/scripts/lib/bazel-test.sh"
     bazel_check_test_args "scripts/test.sh (workspace)" "$@"
@@ -151,7 +155,9 @@ if part workspace; then
     if [[ -n ${CLADEFS_WORKSPACE_TARGETS:-} ]]; then
         read -ra workspace_targets <<< "$CLADEFS_WORKSPACE_TARGETS"
     fi
-    (cd "$root" && bazel test --keep_going --test_tag_filters=-madsim,-shuttle,-loom,-sim,-hvf -- "${workspace_targets[@]}")
+    (cd "$root" && bazel test --keep_going \
+        --build_tag_filters="$built_elsewhere" --test_tag_filters="$run_elsewhere" \
+        -- "${workspace_targets[@]}")
 fi
 if part unit; then
     source "$root/scripts/lib/bazel-test.sh"
@@ -160,8 +166,8 @@ if part unit; then
     if [[ -n ${CLADEFS_UNIT_TARGETS:-} ]]; then
         read -ra unit_targets <<< "$CLADEFS_UNIT_TARGETS"
     fi
-    tag_filters="-madsim,-shuttle,-loom,-sim,-slow,-hvf"
-    unit_bazel_args=(--test_env=CLADEFS_UNIT_PROFILE=1)
+    tag_filters="$run_elsewhere,-slow"
+    unit_bazel_args=(--build_tag_filters="$built_elsewhere" --test_env=CLADEFS_UNIT_PROFILE=1)
     if [[ ${CLADEFS_SKIP_FUSE:-0} == 1 ]]; then
         tag_filters+=",-fuse"
         unit_bazel_args+=(--test_env=CLADEFS_SKIP_FUSE=1)
@@ -182,11 +188,15 @@ if part sim; then
     echo "scripts/test.sh: 'sim' (legacy local_cell::sim) was retired into the unified MadSim simulator; use CLADEFS_TEST_PARTS=madsim" >&2
     exit 1
 fi
-# Bazel-native coverage-guided fuzzing (LLVM SanCov 8-bit counters + CmpLog on stable rustc).
-if part fuzz; then
+# Bazel-native coverage-guided fuzzing (LLVM SanCov 8-bit counters + CmpLog on stable rustc). The
+# simulator's is a part of its own: the two configs share no build of cladefs's crates, so one job
+# running both compiles them twice, one after the other.
+fuzz() { # part, bazel config, test suite, then scripts/test.sh's own arguments
+    local name=$1 config=$2 suite=$3 var
+    shift 3
     source "$root/scripts/lib/bazel-test.sh"
-    bazel_check_test_args "scripts/test.sh (fuzz)" "$@"
-    fuzz_env_args=()
+    bazel_check_test_args "scripts/test.sh ($name)" "$@"
+    local fuzz_env_args=()
     for var in CLADEFS_FUZZ_SECS CLADEFS_FUZZ_ITERS CLADEFS_FUZZ_SEED CLADEFS_FUZZ_CORPUS_DIR CLADEFS_FUZZ_ARTIFACT_DIR; do
         if [[ -n ${!var:-} ]]; then
             fuzz_env_args+=(--test_env="$var=${!var}")
@@ -194,11 +204,15 @@ if part fuzz; then
     done
     (
         cd "$root"
-        bazel test --keep_going --config=fuzz \
-            ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:fuzz_tests
-        bazel test --keep_going --config=madsim \
-            ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:madsim_fuzz_tests
+        bazel test --keep_going --config="$config" \
+            ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} "$suite"
     )
+}
+if part fuzz; then
+    fuzz fuzz fuzz //:fuzz_tests "$@"
+fi
+if part fuzz-madsim; then
+    fuzz fuzz-madsim madsim //:madsim_fuzz_tests "$@"
 fi
 # The Cloudflare Worker collector (workers/cladefs-gc, board 14524): gc_wasm built for wasm32 via
 # Bazel (hermetic wasm-bindgen at Cargo.lock's version), binding types generated, type-checked,
