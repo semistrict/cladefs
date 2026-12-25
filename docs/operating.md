@@ -780,6 +780,7 @@ A disk cell must be released first (`EBUSY` otherwise):
 - `PrepareEphemeralPromotion(tenant, cell, [token])` — optionally pre-copies sealed live extents into the bucket while the VM continues running.
 - `PromoteEphemeralCell(tenant, cell, [token])` — at a paused/quiesced cutover (a disk's extent device `Released`), uploads the delta, cuts over to the bucket, and converts the local cell directory to bucket-backed.
 - `AbortEphemeralPromotion(tenant, cell)` — cancels a prepared promotion cleanly.
+  `NOT_FOUND` if none is prepared on this host: one prepared before the cell was handed over doesn't move with it, and there is nothing left to cancel.
 
 **The cutover is two writes of the bucket.**
 The first puts the cell's state there with its initial checkpoint, and from then on its data is safe without this host.

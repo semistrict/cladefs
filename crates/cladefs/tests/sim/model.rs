@@ -684,6 +684,9 @@ impl CellModel {
         self.promote_all_to_cold();
         if let Some(ephemeral) = self.ephemeral.as_mut() {
             (ephemeral.migrating, ephemeral.owner_incarnation) = (Migrating::No, incarnation);
+            // What was only prepared stays with the source (board 19656): there is none to abort
+            // here. A promotion that a crash cut short goes with the cell.
+            ephemeral.promotion_prepared = false;
         }
     }
 
