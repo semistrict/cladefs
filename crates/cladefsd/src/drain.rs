@@ -107,6 +107,9 @@ pub struct Left {
     /// cladefs: cells whose bucket may lack commits they answered for: whose uploaders are left, or
     /// stopped without having uploaded them, as one failing does.
     pub unuploaded: usize,
+    /// cladefs: cells that closed without commits they had answered for, which their directories
+    /// here lack, and no VM opened since (board 19668).
+    pub lost: usize,
     /// Un-dropped Peer WAL backup replica sessions still held on this host past the drain bound.
     pub peer_wal_replicas: usize,
 }
@@ -125,6 +128,7 @@ impl std::fmt::Display for Left {
             fuse,
             uploaders,
             unuploaded,
+            lost,
             peer_wal_replicas,
         } = self;
         write!(
@@ -134,6 +138,9 @@ impl std::fmt::Display for Left {
         )?;
         if *unuploaded > 0 {
             write!(f, ", and {unuploaded} cells with commits the bucket may lack")?;
+        }
+        if *lost > 0 {
+            write!(f, ", and {lost} cells closed without their last commits")?;
         }
         if *peer_wal_replicas > 0 {
             write!(f, ", and {peer_wal_replicas} Peer WAL backup replicas")?;
@@ -253,12 +260,17 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
              opened by a daemon here again, they are uploaded"
         );
     }
+    let lost = daemon.host.local().all_lost_commits();
+    for lost in &lost {
+        log::error!("cladefsd: draining: {lost}");
+    }
     match drained {
         Ok(true)
             if !health
                 && exports_left == 0
                 && fuse_failed == 0
                 && unuploaded.is_empty()
+                && lost.is_empty()
                 && peer_wal_replicas == 0 =>
         {
             Ok(())
@@ -281,6 +293,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             fuse: fuse_failed,
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
             unuploaded: unuploaded.len(),
+            lost: lost.len(),
             peer_wal_replicas,
         }),
     }

@@ -17,6 +17,8 @@ static ALLOCATOR: cladefs_core::heap::Bounded = cladefs_core::heap::Bounded;
 mod bench;
 #[path = "common/budgets.rs"]
 mod budgets;
+#[path = "madsim/close_flush.rs"]
+mod close_flush;
 #[path = "madsim/cold_base.rs"]
 mod cold_base;
 #[path = "madsim/device.rs"]

@@ -332,6 +332,9 @@ pub(crate) async fn start(
     for m in &p.cells {
         let path = cells::managed_cell_dir(pool(d)?, m.cell).await.map_err(errno)?;
         holds.push(cells::hold_cell_alone(d, &path).await.map_err(errno)?);
+        // Whichever commit the plan names: what the cell answered for since, or before a cold move,
+        // whose plan names none, only this host knows it lost.
+        cells::check_whole(d, &path).await.map_err(|err| Status::data_loss(err.to_string()))?;
         let source = held(&b, m.cell).await?;
         let digest = match m.mode {
             Mode::Persistent { source_token, target_token } => {
@@ -350,7 +353,7 @@ pub(crate) async fn start(
                 digest
             }
             Mode::Ephemeral { source_inc, target_inc } => {
-                let _local = validate(d, &path, m.cell, None, true).await?;
+                validate(d, &path, m.cell, None, true).await?.check(m)?;
                 if source.head.deleted()
                     || source.head.shredded
                     || source.head.end != 0

@@ -458,6 +458,9 @@ _Avoid_: cookie (Erlang's is a shared secret for authentication), generation
 **Crash bound**: The suffix of changes recovery can lose.
 Ordered alone gives no fixed time guarantee if flushing stalls or fails.
 
+**Lost commits** (`local_cell::LostCommits`): Commits a cell answered for and closed without, its host still up, as its disk refused them for good or a deletion had no use for them.
+The host remembers them by the cell's directory, and takes what is left there for the cell only once a VM goes on from it, as after a crash.
+
 **Drain**: The daemon's bounded shutdown on SIGTERM.
 It stops new work, closes open cells and waits for bucket-backed uploads.
 It reports failure on timeout.

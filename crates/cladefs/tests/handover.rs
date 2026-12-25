@@ -72,7 +72,7 @@ async fn cells_open_whole_in_another_process_once_their_vm_goes() {
         let opened = OpenCell::open(&path).await.unwrap();
         assert_eq!(opened.root().unwrap(), root, "round {round}");
         sequence = opened.info().unwrap().next_sequence.max(sequence);
-        opened.close().await;
+        opened.close().await.unwrap();
         if round + 1 < 50 {
             daemon = Some(self::daemon(dir.path()));
         }
@@ -111,7 +111,7 @@ async fn ordered_commits_are_whole_in_another_process_once_their_vm_goes() {
             assert_eq!(found.map(|()| read), Ok(data.clone()), "round {round}: {extent:?}");
         }
         sequence = opened.info().unwrap().next_sequence.max(sequence);
-        opened.close().await;
+        opened.close().await.unwrap();
         if round + 1 < 50 {
             daemon = Some(self::daemon(dir.path()));
         }

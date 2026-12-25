@@ -344,7 +344,10 @@ pub async fn import_disk_keeping_on(
         } else {
             None
         };
-        cladefs_core::open_cell::release(open_cell).await;
+        if let Err(errno) = cladefs_core::open_cell::release_checked(open_cell).await {
+            unfinished.delete().await;
+            return Err(Error::new(errno));
+        }
         if let Err(err) = host_fs::blocking_async(|| Storage::made_on(host, path)).await {
             unfinished.delete().await;
             return Err(err);

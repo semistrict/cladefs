@@ -94,13 +94,13 @@ pub(crate) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
         if let Some(open_cell) = held.instance() {
             let here = Here::of(&daemon_bg, open_cell, Some(held));
             let synced = uploaded(here.held()).await;
-            let closed = here.close_checked().await;
+            let closed = here.close().await;
             return synced.and(closed);
         }
         held.wait_closed_async(CLOSE_WAIT).await?;
         let here = Here::open(&daemon_bg, &path, held).await?;
         let synced = uploaded(here.held()).await;
-        let closed = here.close_checked().await;
+        let closed = here.close().await;
         synced.and(closed)
     }));
     match cladefs_core::caller::until_gone(syncing).await {
@@ -161,7 +161,7 @@ pub(crate) async fn pre_copy_hold(
         writer.make_local().await?;
         None
     } else {
-        let hold = hold_cell_alone(d, path).await?;
+        let hold = hold_whole_cell(d, path).await?;
         let valid = host_fs::blocking_async(|| {
             Ok::<_, Errno>(
                 local_cell::host_cell(path).map_err(|_| Errno::EIO)? == cell
@@ -202,7 +202,7 @@ pub(crate) async fn pre_copy_ephemeral_hold(
         writer.make_local().await?;
         None
     } else {
-        let hold = hold_cell_alone(d, path).await?;
+        let hold = hold_whole_cell(d, path).await?;
         let valid = host_fs::blocking_async(|| {
             Ok::<_, Errno>(
                 local_cell::host_cell(path).map_err(|_| Errno::EIO)? == cell

@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] wasm: unikernel: MAP_FIXED and MADV_DONTNEED write a program's own memory alone
+
+Both zeroed any range of RAM they were given, the kernel's own included: a unikernel has no page
+tables to say whose it is. The hostile system call fuzzer mapped at 0x10000, CONFIG_KERNEL_START,
+where the kernel's init memory was: given back to the page allocator after boot, it held whatever
+was allocated since. Zeroed there, an RCU callback was called as a null function pointer
+("invalid call_indirect" under rcu_core).
+
+Refuse a range that isn't all of the program's mappings, its arena or its brk (ENOMEM).
+
+---
+ arch/wasm/kernel/unikernel.c | 50 ++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -398,6 +398,48 @@
+ 		return false;
+ 	*out = PAGE_ALIGN(len);
+ 	return true;
++}
++
++/*
++ * Is all of [addr, addr + len) memory @space was given: its mappings', or, of
++ * the tasks linked into the image, the arena's or the brk's? The rest of RAM is
++ * the kernel's, which nothing keeps a system call from writing here.
++ */
++static bool uk_space_owns(struct uk_space *space, unsigned long addr, unsigned long len)
++{
++	unsigned long cur = addr, end = addr + len;
++
++	if (!uk_valid_ram_range(addr, len))
++		return false;
++	mutex_lock(&space->lock);
++	while (cur < end) {
++		unsigned long next = cur;
++		struct uk_alloc *rec;
++
++		if (space == &uk_kernel_space) {
++			unsigned long brk_end = READ_ONCE(uk_brk_end);
++
++			if (uk_priv_owns(cur))
++				next = kw_uk_cow_heap_end;
++			else if (cur < brk_end && cur >= READ_ONCE(uk_brk_base))
++				next = brk_end;
++		}
++		if (next == cur) {
++			list_for_each_entry(rec, &space->allocs, list) {
++				unsigned long rstart = (unsigned long)rec->addr;
++
++				if (rec->owned_pages && cur >= rstart && cur - rstart < rec->size) {
++					next = rstart + rec->size;
++					break;
++				}
++			}
++		}
++		if (next == cur)
++			break;
++		cur = next;
++	}
++	mutex_unlock(&space->lock);
++	return cur >= end;
+ }
+ 
+ static int uk_alloc_init_live(struct uk_alloc *rec)
+@@ -769,7 +811,7 @@
+ 
+ 		if (offset_in_page(addr))
+ 			return -EINVAL;
+-		if (!uk_valid_ram_range(addr, len))
++		if (!uk_space_owns(space, addr, len))
+ 			return -ENOMEM;
+ 		if (!(flags & MAP_ANONYMOUS) && (long)fd >= 0) {
+ 			f = fget(fd);
+@@ -1069,8 +1111,12 @@
+ 		 * - Writable MAP_SHARED file buffers: keep contents (never zero, or writeback
+ 		 *   would wipe the file).
+ 		 * - MAP_PRIVATE / read-only file buffers: reload from the backing file.
++		 * - Memory that isn't the program's, as unmapped memory there: ENOMEM. But
++		 *   the DAX window's, past RAM, is a file's: keep it.
+ 		 */
+-		if (uk_valid_ram_range(addr, alen)) {
++		if (addr < memory_end && !uk_space_owns(space, addr, alen))
++			return -ENOMEM;
++		if (addr < memory_end) {
+ 			unsigned long cur = addr;
+ 			unsigned long aend = addr + alen;
+ 
