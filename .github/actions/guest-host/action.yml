@@ -26,21 +26,22 @@ runs:
         ls -l /dev/kvm /dev/userfaultfd
     # `cladefsd --setup-host` (scripts/test-e2e.sh) then makes the zram, whose module Ubuntu packages
     # apart from the runner's kernel.
-    - name: No swap on a disk, and zram for it
+    - name: No swap on a disk
+      id: swap
       shell: bash
       run: |
         sudo swapoff --all
-        sudo modprobe zram || {
-            sudo apt-get update
-            sudo apt-get install --yes "linux-modules-extra-$(uname -r)"
-            sudo modprobe zram
-        }
+        sudo modprobe zram || echo "zram=linux-modules-extra-$(uname -r)" >> "$GITHUB_OUTPUT"
     - name: Install the build's tools
       uses: ./.github/actions/apt-install
       with:
         packages: >-
           clang libclang-dev llvm pkg-config musl-tools e2fsprogs podman libseccomp-dev
           busybox-static flex bison bc cpio libelf-dev libssl-dev dwarves lld
+          ${{ steps.swap.outputs.zram }}
+    - name: zram, for the only swap
+      shell: bash
+      run: sudo modprobe zram
     # The guests' disk import suites' ext4 imports, which the host's daemon makes with `mke2fs -d -`
     # from a tar: the runner's e2fsprogs is too old for that (board 16112).
     - name: e2fsprogs, new enough for disk imports
