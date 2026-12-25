@@ -439,6 +439,11 @@ impl Charge {
     fn take(&self, other: Self) {
         self.bytes.fetch_add(other.bytes.swap(0, Ordering::Relaxed), Ordering::Relaxed);
     }
+
+    /// Counts its bytes for good: until the daemon's next start, which wipes every replica.
+    fn keep(&self) {
+        self.bytes.store(0, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Charge {
@@ -455,6 +460,47 @@ struct ReplicaFile {
     file: host_fs::File,
     path: PathBuf,
     charge: Charge,
+}
+
+impl ReplicaFile {
+    /// Writes `bytes`, which `charge` counts, from `end` on, its end. Failing, it is as it was.
+    fn append(&self, bytes: &[u8], end: u64, charge: Charge) -> io::Result<()> {
+        let write = || {
+            // As a disk with room for a part of them does.
+            fail::fail_point!("peer_wal::append", |_| {
+                let part = bytes.get(..DIRECT_BLOCK as usize).unwrap_or(bytes);
+                self.file.write_all_at(part, end)?;
+                Err(io::ErrorKind::StorageFull.into())
+            });
+            self.file.write_all_at(bytes, end)
+        };
+        let written = write();
+        // What is there of them, if they aren't all, goes, or counts.
+        let cut = if written.is_ok() { Ok(()) } else { self.file.set_len(end) };
+        if let Err(err) = &cut {
+            log::warn!("cladefs: cutting {} back to {end}: {err}", self.path.display());
+        }
+        if written.is_ok() || cut.is_err() {
+            self.charge.take(charge);
+        }
+        written
+    }
+
+    /// Unlinks it. One that can't be counts on, as its bytes stay.
+    fn remove(&self) {
+        let remove = || {
+            fail::fail_point!("peer_wal::remove", |_| Err(io::Error::other("failpoint")));
+            // sync host_fs: within `host_fs::blocking_async`, as all of it, which ends though who
+            // asked gives up: else what is left would be there and not count.
+            host_fs::remove_file(&self.path)
+        };
+        if let Err(err) = remove()
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!("cladefs: removing {}: {err}", self.path.display());
+            self.charge.keep();
+        }
+    }
 }
 
 struct SegmentFile {
@@ -834,10 +880,9 @@ impl PeerWalStore {
             let path = seg_path.clone();
             // sync host_fs: O_DIRECT open/write inside `host_fs::blocking_async`.
             move || -> io::Result<Arc<ReplicaFile>> {
-                if let Some(written) = file {
-                    written.file.write_all_at(buf.bytes(), offset)?;
-                    written.charge.take(charge);
-                    return Ok(written);
+                if let Some(file) = file {
+                    file.append(buf.bytes(), offset, charge)?;
+                    return Ok(file);
                 }
                 // sync host_fs: `direct::bypass` requires a synchronous `host_fs::File`.
                 let file = host_fs::OpenOptions::new()
@@ -846,9 +891,13 @@ impl PeerWalStore {
                     .create(true)
                     .truncate(true)
                     .open(&path)?;
-                direct::bypass(&file, &path)?;
-                file.write_all_at(buf.bytes(), offset)?;
-                Ok(Arc::new(ReplicaFile { file, path, charge }))
+                let file = ReplicaFile { file, path, charge: Charge::of(&charge.disk, 0) };
+                let written = direct::bypass(&file.file, &file.path)
+                    .and_then(|()| file.append(buf.bytes(), offset, charge));
+                if written.is_err() {
+                    file.remove();
+                }
+                written.map(|()| Arc::new(file))
             }
         })
         .await;
@@ -886,10 +935,7 @@ impl PeerWalStore {
             let removed = keys.iter().filter_map(|seg| active.segments.remove(seg));
             removed.map(|segment| segment.file).collect::<Vec<_>>()
         };
-        for file in to_remove {
-            // Best-effort unlink of trimmed scratch file; missing file is already gone.
-            let _ = host_fs::aio::remove_file(&file.path).await;
-        }
+        host_fs::blocking_async(move || to_remove.iter().for_each(|file| file.remove())).await;
     }
 
     /// Atomically fences `cell` at `new_epoch` (`fence_before_read`), and gives every stored
@@ -962,10 +1008,14 @@ impl PeerWalStore {
             self.notify_if_empty(&cells);
             active
         };
-        // With its files, which count until they are gone.
-        if let Some(active) = removed {
-            // Best-effort recursive removal of dropped scratch dir; wiped again on next boot.
-            let _ = host_fs::aio::remove_dir_all(&active.dir).await;
+        if let Some(ActiveReplica { dir, segments, .. }) = removed {
+            host_fs::blocking_async(move || {
+                segments.values().for_each(|segment| segment.file.remove());
+                // Empty by now, or what is left counts; wiped again on next boot.
+                // sync host_fs: with the removals before it, as `ReplicaFile::remove` says.
+                let _ = host_fs::remove_dir_all(&dir);
+            })
+            .await;
         }
     }
 
@@ -1415,6 +1465,51 @@ mod tests {
             assert_ne!(store2.incarnation(), inc1);
             assert!(!store2.check_incarnation(inc1));
         });
+    }
+
+    /// A disk fails a replica's writes and removals: what is on it counts, and nothing else does.
+    #[tokio::test]
+    async fn a_failing_disk_counts_what_a_replica_leaves_on_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let host_disk = {
+            let root = root.clone();
+            host_fs::blocking_async(move || HostDisk::of(&root)).await.unwrap()
+        };
+        let disks = vec![PeerWalDisk { root: root.clone(), host_disk: host_disk.clone() }];
+        let store = PeerWalStore::open(disks, MAX_RECOVERY_BYTES).await.unwrap();
+        let cell = CellId { tenant: 1, id: 42 };
+        let session = store.open_replica(cell, 2, 0).await.unwrap();
+        let dir = replica_dir(&root, cell, 2);
+        let on_disk = async || {
+            let (mut files, mut bytes) = (host_fs::aio::read_dir(&dir).await.unwrap(), 0);
+            while let Some(file) = files.next_entry().await.unwrap() {
+                bytes += file.metadata().await.unwrap().len();
+            }
+            bytes
+        };
+        let large = |commit, segment| ReplicaRecord {
+            framed_record: vec![0x22; 4 * DIRECT_BLOCK as usize],
+            ..sample_record(commit, segment)
+        };
+        store.append(&session, &large(1, 0)).await.unwrap();
+        let held = host_disk.wal.get();
+
+        fail::cfg("peer_wal::append", "return").unwrap();
+        for segment in [0, 1] {
+            store.append(&session, &large(2, segment)).await.unwrap_err();
+            assert_eq!((host_disk.wal.get(), on_disk().await), (held, held), "segment {segment}");
+        }
+        fail::remove("peer_wal::append");
+        store.append(&session, &large(2, 0)).await.unwrap();
+        store.append(&session, &large(3, 1)).await.unwrap();
+        assert_eq!((host_disk.wal.get(), on_disk().await), (3 * held, 3 * held));
+
+        fail::cfg("peer_wal::remove", "return").unwrap();
+        store.trim(&session, 0).await;
+        assert_eq!((host_disk.wal.get(), on_disk().await), (3 * held, 3 * held));
+        fail::remove("peer_wal::remove");
+        assert_eq!(read(&store, cell, 3).await, [large(3, 1)]);
     }
 
     #[test]
