@@ -371,9 +371,9 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
 }
 
 /// A deletion has a cell whose disk fails close without its last commits, and then fails itself, by
-/// a look at the same disk ([`local_cell::PROMOTING_MARKER`], which nothing before it asks for).
-/// What is left of the cell is not the cell: its host refuses to move it, saying so, and keeps it. A
-/// VM opens it again as after a crash of its host, and then it moves.
+/// the bucket, where it ends the cell's head before it removes anything here. What is left of the
+/// cell is not the cell: its host refuses to move it, saying so, and keeps it. A VM opens it again
+/// as after a crash of its host, and then it moves.
 #[madsim::test]
 async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     let scene = Scene::new().await;
@@ -384,12 +384,12 @@ async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     vm.write().await;
     let memory = vm.goes();
     madsim::time::sleep(SETTLED).await;
-    scene.disk_fails_at(local_cell::PROMOTING_MARKER);
+    scene.bucket.set(Odds { fail_before: 1.0, ..Odds::NONE });
     let request = DeleteCellRequest { tenant: 0, cell: scene.child };
     let deleting = async move { connect(1).await.delete_cell(request).await };
     let deleted = promptly(scene.manager.spawn(deleting)).await.unwrap().unwrap_err();
     assert_eq!(cladefs::cladefsd::control::errno(&deleted), Some(Errno::EIO), "{deleted:?}");
-    scene.disk_recovers_at(local_cell::PROMOTING_MARKER);
+    scene.bucket.set(Odds::NONE);
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
 
