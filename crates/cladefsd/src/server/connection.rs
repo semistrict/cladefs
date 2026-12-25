@@ -637,12 +637,13 @@ impl Connection {
 }
 
 /// Lets the cell of `connection`, whose VM process is gone and whose requests are done, go: once
-/// what it committed is durable, if it writes it.
+/// what it committed is durable, if it writes it. Should its disk refuse that now, the cell's close
+/// tries again (`OpenCell::answers_for_commits`).
 pub(super) async fn finish_connection(connection: Arc<Connection>) {
     if let (Some(_), Some(open_cell)) = (connection.hold(), connection.cell()) {
         // cladefs: its disk work off the runtime's threads (doc-24).
         if let Err(err) = local_cell::upload::blocking(|| open_cell.flush()).await {
-            log::error!("cladefsd: making a cell's last commits durable: {err:?}");
+            log::warn!("cladefsd: making a cell's last commits durable, not yet: {err:?}");
         }
     }
     // cladefs: the trace of its guest's reads, if it keeps one, its requests done (TASK-702.1).
@@ -1070,7 +1071,9 @@ impl Drop for Connection {
         let closing_ro = read_only_cell.and_then(Arc::into_inner);
         drop(self.tenant.daemon.spawn(async move {
             if let Some(cell) = closing {
-                cell.close().await;
+                // Logged by the close itself, its VM process gone, and what it lost kept by its
+                // host, for what takes the cell next (`local_cell::Host::lost_commits`).
+                let _ = cell.close().await;
             }
             if let Some(cell) = closing_ro {
                 cell.close().await;

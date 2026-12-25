@@ -56,6 +56,8 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
 mod forks;
+mod last_commits;
+pub use last_commits::{FLUSH_RETRY_FIRST, FLUSH_RETRY_MOST};
 mod versions;
 mod window;
 
@@ -248,6 +250,8 @@ pub struct OpenCell {
     /// cladefs: what each of its locks is locked through: set by a panic holding one, after which
     /// it serves nothing more (`crate::halt`, TASK-153.16).
     halt: Halt,
+    /// cladefs: how its close goes about its last commits.
+    last_commits: Arc<last_commits::LastCommits>,
     /// cladefs: whether it was closed ([`OpenCell::close`]), which its drop then does again not.
     closed: bool,
     /// cladefs: the incarnation of the host it was opened on: one gone since, killed, closes
@@ -297,6 +301,10 @@ impl Drop for OnClose {
 impl crate::cell_table::SaysClosed for OpenCell {
     fn when_closed(&self, closed: Box<dyn FnOnce() + Send>) {
         self.on_close(closed);
+    }
+
+    fn when_stuck(&self, stuck: Box<dyn Fn(Errno) + Send + Sync>) {
+        self.last_commits.when_stuck(stuck);
     }
 }
 
@@ -382,15 +390,22 @@ fn fetch_errno(error: anyhow::Error) -> Errno {
 /// cladefs: lets `cell` go, and, if this was its last reference, closes it ([`OpenCell::close`]),
 /// holding no thread as it waits: as every holder of the daemon's open cells lets one go (doc-24),
 /// so that whichever holds it last, a connection's teardown, a request or a fork, closes it,
-/// awaited, and none closes it in its drop, which blocks.
+/// awaited, and none closes it in its drop, which blocks. For a holder with nobody to tell that its
+/// close failed ([`release_checked`]), which is logged.
 pub async fn release(cell: Arc<OpenCell>) {
-    if let Some(cell) = Arc::into_inner(cell) {
-        // Mark closing synchronously before awaiting close so a concurrent opener waits for close
-        // instead of observing `claimed[id] == false` and failing with `EBUSY` (board 11340).
-        cell.mark_closing();
-        // Last-owner cleanup must outlive even a disconnected control call.
-        crate::caller::finish_to_end(cell.close()).await;
-    }
+    // Logged by the close itself, and what it lost kept by its host (`Host::lost_commits`).
+    let _ = release_checked(cell).await;
+}
+
+/// cladefs: [`release`], failing as its close does ([`OpenCell::close`]), if this was its last
+/// reference.
+pub async fn release_checked(cell: Arc<OpenCell>) -> Result<()> {
+    let Some(cell) = Arc::into_inner(cell) else { return Ok(()) };
+    // Mark closing synchronously before awaiting close so a concurrent opener waits for close
+    // instead of observing `claimed[id] == false` and failing with `EBUSY` (board 11340).
+    cell.mark_closing();
+    // Last-owner cleanup must outlive even a disconnected control call.
+    crate::caller::finish_to_end(cell.close()).await
 }
 
 /// cladefs: the span of a commit's wait for object storage to hold the commits up to `epoch`, or
@@ -522,7 +537,12 @@ impl OpenCell {
     /// uploads done and stopped (`Uploader::close`), and the open cell closed, which may be opened
     /// again at once (TASK-685.3). Holds no thread while it waits for its uploader, as the daemon
     /// closes its open cells; dropped unclosed, it blocks.
-    pub async fn close(mut self) {
+    ///
+    /// It fails, closed all the same, if what it committed isn't all local, or its directory isn't
+    /// as its next opening would have it. Commits someone was answered for
+    /// ([`OpenCell::answers_for_commits`]) it tries to make local for as long as the host's disk may
+    /// yet take them ([`last_commits`], board 19668).
+    pub async fn close(mut self) -> Result<()> {
         // Mark closing synchronously before any `.await` so concurrent openers wait (board 11340).
         self.local.closing();
         // Release adaptive base-hydration fork membership immediately so background GETs pause.
@@ -535,14 +555,27 @@ impl OpenCell {
         if let Some(uploader) = self.uploader.take() {
             uploader.close().await;
         }
-        if let Err(err) = self.local.close().await {
+        let closed = self.last_commits.close(&self.local).await.map_err(|err| {
             log::error!("cladefs: closing an extent store: {err:#}");
-        }
+            errno(err)
+        });
         if self.is_ephemeral() {
             // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = self.host.cache().evict_owned_cell(self.cell(), Some(&self.local));
         }
         self.closed = true;
+        closed
+    }
+
+    /// cladefs: a VM is answered for its commits from now on, `Ordered` ones before they are local:
+    /// its daemon's flusher makes them so behind it, and its close those left. The VM goes on from
+    /// the state the cell opened with, as after a crash, should the cell have closed without
+    /// commits before ([`local_cell::Host::lost_commits`]).
+    pub fn answers_for_commits(&self) {
+        self.last_commits.answered();
+        if let Some(lost) = self.local.go_on_without_lost() {
+            log::error!("cladefs: opened again to be written, from what is left: {lost}");
+        }
     }
 
     /// Best-effort control hook: pushes this forked cell's or kept version's `Origin` straight to
@@ -687,9 +720,19 @@ impl OpenCell {
         self.uploader.as_ref().and_then(local_cell::upload::Uploader::version_pin_key)
     }
 
-    /// Request a shorter close while preserving the work the next holder needs.
-    pub fn hurry_close(&self) -> Option<crate::cell_table::HurryClose> {
-        Some(Arc::new(self.uploader.as_ref()?.hurry_close()))
+    /// Request a shorter close while preserving the work the next holder needs: a deletion needs
+    /// none of its last commits, should the host's disk refuse them.
+    pub fn hurry_close(&self) -> crate::cell_table::HurryClose {
+        let uploader = self.uploader.as_ref().map(local_cell::upload::Uploader::hurry_close);
+        let last_commits = Arc::clone(&self.last_commits);
+        Arc::new(move |request| {
+            if let Some(hurry) = &uploader {
+                hurry(request);
+            }
+            if request == crate::cell_table::CloseRequest::Delete {
+                last_commits.give_up();
+            }
+        })
     }
 
     /// cladefs: what has its uploader, once it stops, stop at once, uploading nothing more, which

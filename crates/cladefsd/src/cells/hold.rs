@@ -92,6 +92,28 @@ pub(crate) async fn hold_cell_alone_within(
     Ok(hold)
 }
 
+/// cladefs: holds the cell at `path` as [`hold_cell_alone`] does, to take what its directory holds
+/// for the cell: refused (`EIO`) unless that is all of it ([`check_whole`]).
+pub(crate) async fn hold_whole_cell(daemon: &Arc<Daemon>, path: &Path) -> Result<AloneHold, Errno> {
+    let hold = hold_cell_alone(daemon, path).await?;
+    check_whole(daemon, path).await.map_err(|err| {
+        log::error!("cladefsd: {}: {err}", path.display());
+        err.errno
+    })?;
+    Ok(hold)
+}
+
+/// cladefs: fails (`EIO`, saying what is lost) if the cell in the directory at `path` closed without
+/// commits it had answered for ([`local_cell::Host::lost_commits`], board 19668): what the directory
+/// holds is an older state of it, which nothing is to copy, move or work on as if it were the
+/// cell's. Only a VM opening the cell goes on from it, as from a crash of its host.
+pub(crate) async fn check_whole(daemon: &Daemon, path: &Path) -> Result<(), CellError> {
+    match host_fs::blocking_async(|| daemon.host.local().lost_commits(path)).await {
+        None => Ok(()),
+        Some(lost) => Err(CellError { errno: Errno::EIO, reason: Some(lost.to_string()) }),
+    }
+}
+
 /// Holds `path` exclusively for a control operation (`DeleteCell`, `DropCell`, `PlaceCell`,
 /// `MakePublic`), waiting up to `wait` for a going connection's close or another daemon operation
 /// to finish (and for any lingering `Open::Closing` directory claim to release) while still
@@ -226,13 +248,14 @@ impl HeldCell {
         Self { open_cell, _then: hold.map(|_hold| Then::LetGo { _hold }) }
     }
 
-    /// cladefs: lets it go: its cell, closed if this was its last reference ([`release`]), and then
-    /// what it lets go of once that is closed, in the order its drop would (TASK-79.34), holding no
-    /// thread (doc-24).
-    pub(super) async fn close(self) {
+    /// cladefs: lets it go: its cell, closed if this was its last reference ([`release_checked`]),
+    /// failing as its close does, and then what it lets go of once that is closed, in the order its
+    /// drop would (TASK-79.34), holding no thread (doc-24).
+    pub(super) async fn close(self) -> Result<(), Errno> {
         let HeldCell { open_cell, _then } = self;
-        release(open_cell).await;
+        let closed = release_checked(open_cell).await;
         drop(_then);
+        closed
     }
 }
 
@@ -240,7 +263,8 @@ impl HeldCell {
 /// every holder of one lets it go, so that whichever is last closes it, awaited.
 pub(super) async fn release_held(held: Arc<HeldCell>) {
     if let Some(held) = Arc::into_inner(held) {
-        held.close().await;
+        // Logged by the close itself, with nobody here to tell.
+        let _ = held.close().await;
     }
 }
 
@@ -251,19 +275,21 @@ pub(super) async fn release_held(held: Arc<HeldCell>) {
 pub(super) fn release_held_behind(
     daemon: &Daemon,
     held: Arc<HeldCell>,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<Result<(), Errno>> {
     if let Some(HeldCell { open_cell, _then }) = Arc::into_inner(held) {
         let closing = Arc::into_inner(open_cell).inspect(|cell| cell.mark_closing());
         let cleanup = daemon.cleanup_work.track();
         return daemon.spawn(async move {
             let _cleanup = cleanup;
-            if let Some(cell) = closing {
-                cell.close().await;
-            }
+            let closed = match closing {
+                Some(cell) => cell.close().await,
+                None => Ok(()),
+            };
             drop(_then);
+            closed
         });
     }
-    daemon.spawn(async {})
+    daemon.spawn(async { Ok(()) })
 }
 
 impl Drop for Here {
@@ -275,22 +301,17 @@ impl Drop for Here {
 }
 
 impl Here {
-    /// Closes this handle's cell on `daemon`'s runtime and awaits completion, returning `EIO` if
-    /// the close task failed or panicked (board 14867, hotbed review 267 #1468).
-    pub(super) async fn close_checked(mut self) -> Result<(), Errno> {
-        if let Some(open_cell) = self.held.take()
-            && let Err(err) = release_held_behind(&self.daemon, open_cell).await
-        {
-            log::error!("cladefsd: closing a cell: {err}");
-            return Err(Errno::EIO);
+    /// Closes this handle's cell on `daemon`'s runtime and awaits completion, failing as its close
+    /// does, or with `EIO` if the close task panicked (board 14867, hotbed review 267 #1468).
+    pub(super) async fn close(mut self) -> Result<(), Errno> {
+        let Some(open_cell) = self.held.take() else { return Ok(()) };
+        match release_held_behind(&self.daemon, open_cell).await {
+            Ok(closed) => closed,
+            Err(err) => {
+                log::error!("cladefsd: closing a cell: {err}");
+                Err(Errno::EIO)
+            }
         }
-        Ok(())
-    }
-
-    /// Closes this handle's cell on `daemon`'s runtime and awaits completion before returning.
-    pub(super) async fn close(self) {
-        // Callers with a `-> ()` signature (e.g. `CellTable::resize_cell`); failure logged above.
-        let _ = self.close_checked().await;
     }
 }
 
@@ -512,10 +533,10 @@ pub(super) async fn release_or_behind(
     let cleanup = daemon.cleanup_work.track();
     let closing = daemon.spawn(async move {
         let _cleanup = cleanup;
-        cell.close().await;
+        cell.close().await
     });
     match cladefs_core::caller::until_gone(closing).await {
-        Some(Ok(())) => Ok(()),
+        Some(Ok(closed)) => closed,
         Some(Err(err)) => {
             log::error!("cladefsd: closing a cell: {err}");
             Err(Errno::EIO)
@@ -537,7 +558,7 @@ pub(super) async fn finish_here_detailed<T>(
         drop(here);
         return done;
     }
-    match cladefs_core::caller::until_gone(here.close_checked()).await {
+    match cladefs_core::caller::until_gone(here.close()).await {
         Some(Ok(())) => done,
         Some(Err(close_err)) => match done {
             Ok(_) => Err(close_err.into()),

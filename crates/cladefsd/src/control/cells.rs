@@ -274,11 +274,11 @@ async fn stage_for_cell(
 }
 
 /// Moves what `daemon` keeps of `cell` by its directory's path, as the directory at `from` is now at
-/// `to`: its upload interval, the source of its versions, and whether its commits are uploaded.
+/// `to`: its upload interval, the source of its versions, and what its host keeps of its commits.
 fn move_records(daemon: &Daemon, cell: cladefs_core::CellId, from: &Path, to: &Path) {
     cells::move_upload_interval(daemon, from, to);
     cladefs_core::host_cell::move_version_source_on(&daemon.host, cell, from, to);
-    daemon.host.local().moved_unuploaded(from, to);
+    daemon.host.local().moved_dir(from, to);
 }
 
 /// Atomically moves `staging` into `<disk>/cells/<TENANT>/<CELL>`, registering `made` in the

@@ -682,6 +682,7 @@ impl Connection {
                         if !open_cell.is_quiescent()? {
                             return Err(Errno::EBUSY);
                         }
+                        open_cell.make_local().await?;
                     }
                     if self.frozen.load(Ordering::Acquire) {
                         reply.flags |= MAPPINGS_FROZEN;
@@ -702,6 +703,12 @@ impl Connection {
                     }
                     if !open_cell.is_quiescent()? {
                         return Err(Errno::EBUSY);
+                    }
+                    // Its VM, paused, is about to be snapshotted to go elsewhere, or to let its cells
+                    // go to: what it was answered for is local before it does, or it is told now,
+                    // while its memory is whole and it can go on here (board 19668).
+                    if !self.is_read_only() {
+                        open_cell.make_local().await?;
                     }
                 }
                 *payload = codec::mappings_payload(&open_cell.window_mappings()?);

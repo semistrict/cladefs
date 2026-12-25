@@ -790,9 +790,8 @@ async fn embed_with_open_cell(
     }
     // cladefs: should a writer wait for it, its uploader stops at once rather than upload what it
     // holds first, as a connection's does (TASK-216).
-    if let Some(hurry) = open_cell.hurry_close() {
-        hold.when_wanted(hurry);
-    }
+    hold.when_wanted(open_cell.hurry_close());
+    open_cell.answers_for_commits();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let task = daemon.spawn(crate::server::flush_behind(
         Arc::clone(daemon),

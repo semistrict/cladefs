@@ -354,8 +354,8 @@ pub(crate) async fn fork_version_with_fsync(
             0 => Ok(()),
             capacity => ensure_capacity(&opened, capacity, source_capacity).await,
         };
-        release(opened).await;
-        sized.map_err(|errno| {
+        let closed = release_checked(opened).await;
+        sized.and(closed).map_err(|errno| {
             log::warn!(
                 "cladefsd: sizing the fork {child} of version {version:x} of {cell}: {errno}"
             );

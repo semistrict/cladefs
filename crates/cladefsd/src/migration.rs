@@ -278,6 +278,13 @@ impl Drop for Reserved {
 pub(super) type DeleteGuard = crate::cells::PathSlot<Deleting>;
 pub(super) struct Deleting(());
 
+/// Whether a migration of the cell at `path` refuses a deletion of it now ([`guard_delete`]): asked
+/// before the deletion has a closing cell give up its last commits, which it then has no use for.
+pub(super) fn refuses_delete(daemon: &Daemon, path: &Path) -> bool {
+    let outgoing = daemon.migrations.outgoing.lock().unwrap();
+    outgoing.get(path).is_some_and(|underway| !matches!(underway, Underway::Deleting))
+}
+
 pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGuard, Errno> {
     let mut outgoing = daemon.migrations.outgoing.lock().unwrap();
     if outgoing.contains_key(path) {
