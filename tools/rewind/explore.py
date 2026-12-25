@@ -326,17 +326,35 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     return c, warm_ms
 
 
+def only_ran_out_of_virtual_time(outcome: dict) -> bool:
+    """Whether a failed branch failed at nothing but finishing in time. One that also broke an
+    assertion, or lost a node, on the way there has that node's reason beside the timeout's."""
+    return outcome.get("stop") == "max_virtual_time" and not any(
+        reason.startswith("node ") for reason in outcome.get("failure_reasons", [])
+    )
+
+
+# Probes that only cladefsd's own code reaches, one of them in every suite: the driver's, the bucket's
+# and the audit's say nothing of whether the daemons are instrumented.
+DAEMON_PROBES = frozenset({
+    "disk_pool_governance_update",
+    "fdisk_attach",
+    "fdisk_commit",
+    "stream_auth_ok",
+})
+
+
 def why_unexplored(report: dict, buggify: bool) -> list[str]:
     """Why a report says nothing of cladefs, though no branch of it need have failed."""
     reasons = []
     if not report.get("passed"):
         reasons.append("no branch passed: the cluster never came up, or every branch hung")
-    # cladefs's shim (bucket_cell::buggify) does without a coverage device it can't open or whose
+    # cladefs's shim (bucket_cell::buggify) does without a coverage region it can't open or whose
     # layout it doesn't know, so branches pass without either when its names aren't Falsum's.
-    if not report.get("probes"):
-        reasons.append("no probe was reached: cladefs's binaries did not find Falsum's coverage device")
+    if DAEMON_PROBES.isdisjoint(report.get("probes", [])):
+        reasons.append("cladefsd reached none of its probes: it did not find Falsum's coverage region")
     if buggify and not report.get("buggify_sites"):
-        reasons.append("no BUGGIFY site was drawn: cladefs's binaries had no faults to inject")
+        reasons.append("no BUGGIFY site was drawn: there were no faults to inject")
     if report.get("aborted_reason"):
         reasons.append(f"Falsum stopped it early: {report['aborted_reason']}")
     return reasons
@@ -381,6 +399,12 @@ async def run_explore(args: argparse.Namespace) -> int:
             sancov_nodes=sancov_nodes,
         )
 
+    outcomes = report.get("outcomes", [])
+    failures = [o for o in outcomes if not o.get("passed", True)]
+    timeout_failures = [o for o in failures if only_ran_out_of_virtual_time(o)]
+    real_failures = [o for o in failures if not only_ran_out_of_virtual_time(o)]
+    report["real_failures_count"] = len(real_failures)  # For run_kvm_explore.sh's summary.
+
     out_path = (
         Path(args.report_out).expanduser()
         if args.report_out
@@ -390,13 +414,6 @@ async def run_explore(args: argparse.Namespace) -> int:
     out_path.write_text(json.dumps(report, indent=2))
     print(f"\n=== Report saved to {out_path} ===")
 
-    outcomes = report.get("outcomes", [])
-    real_failures = [
-        o for o in outcomes if not o.get("passed", True) and o.get("stop") != "max_virtual_time"
-    ]
-    timeout_failures = [
-        o for o in outcomes if not o.get("passed", True) and o.get("stop") == "max_virtual_time"
-    ]
     corpus = report.get("corpus", [])
     summary = {
         "name": report.get("name"),

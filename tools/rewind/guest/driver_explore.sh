@@ -8,11 +8,12 @@ set -eu
 
 export PATH="/bin:/falsum/tools:/falsum/tools/bin:$PATH"
 
-# A failure is told to Falsum through /dev/falsum, and coverage through /dev/falsum-cov. Writes to a
-# device that isn't there go unnoticed (report_fail, bucket_cell::buggify), so check for both first.
-for DEVICE in /dev/falsum /dev/falsum-cov; do
-    [ -c "$DEVICE" ] || { echo "DRIVER_FATAL: this guest has no $DEVICE" >&2; exit 1; }
-done
+# A failure is told to Falsum through the device /dev/falsum, and coverage through the file its init
+# mounts at /dev/falsum-cov. Writes to either go unnoticed when it isn't there (report_fail,
+# bucket_cell::buggify), so check for both first.
+[ -c /dev/falsum ] || { echo "DRIVER_FATAL: this guest has no /dev/falsum" >&2; exit 1; }
+[ -s /dev/falsum-cov ] || { echo "DRIVER_FATAL: this guest has no /dev/falsum-cov" >&2; exit 1; }
+
 # Keep SanCov edge coverage focused strictly on the SUT (`cladefsd`, `cladefs-gc`) while keeping
 # `/dev/falsum-cov` probes active on driver-side harness tools.
 export CLADEFS_REWIND_NO_SANCOV=1

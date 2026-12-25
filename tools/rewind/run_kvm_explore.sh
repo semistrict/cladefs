@@ -7,8 +7,8 @@
 # schedule `rewind-explore-nightly` runs it, and so can `hotbed run --arch amd64`. Builds (or
 # reuses) Falsum and its guest kernel and initrd, builds the cladefs rootfs
 # (tools/rewind/build_rootfs.sh), runs tools/rewind/explore.py once a suite, prints a summary, and
-# exits non-zero when any suite failed, found a failure, or explored nothing (no branch passed, no
-# probe reached, no BUGGIFY site drawn).
+# exits non-zero when any suite failed, found a failure, or explored nothing (no branch passed, none
+# of cladefsd's probes reached, no BUGGIFY site drawn).
 #
 # Usage:
 #   tools/rewind/run_kvm_explore.sh
@@ -114,8 +114,11 @@ else
         fi
         sudo mkdir -p /nix/var/nix /nix/store
         sudo chown -R "$(id -u):$(id -g)" /nix
-        # No binary cache but Nix's own: the guest kernel is compiled here, from the pinned source.
-        export NIX_CONFIG=$'extra-experimental-features = nix-command flakes\nsandbox = false'
+        # No binary cache but Nix's own, whatever the host's nix.conf names: the guest kernel is
+        # compiled here, from the pinned source.
+        export NIX_CONFIG='extra-experimental-features = nix-command flakes
+sandbox = false
+substituters = https://cache.nixos.org'
         echo "=== Building Falsum's x86_64 guest kernel and initrd (${CUR_REV:0:12}) ==="
         mkdir -p "$GUEST_DIR"
         (
@@ -154,7 +157,7 @@ SDK="$FALSUM_REPO/sdk/python"
 export PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}"
 if command -v uv >/dev/null 2>&1; then
     PYTHON=(uv run --directory "$SDK" python)
-elif python3 -c "import grpclib, google.protobuf, falsum" >/dev/null 2>&1; then
+elif python3 -c "from falsum import Cluster, DiskFaults" >/dev/null 2>&1; then
     PYTHON=(python3)
 else
     echo "=== Installing uv into $HOME/.local/bin ==="
@@ -268,9 +271,7 @@ for item in sys.argv[1:]:
     with open(report_path, encoding="utf-8") as f:
         report = json.load(f)
     outcomes = report.get("outcomes", [])
-    real_failures = sum(
-        1 for o in outcomes if not o.get("passed", True) and o.get("stop") != "max_virtual_time"
-    )
+    real_failures = report["real_failures_count"]
     # explore.py's status covers a suite that explored nothing, whatever its branches reported.
     if real_failures or rc != 0:
         any_failure = True
