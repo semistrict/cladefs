@@ -435,14 +435,14 @@ fn paced(
     if put_off(&mut reclaim.pace.lock().unwrap()).is_on(Instant::now()) {
         return;
     }
-    let done = work(daemon);
-    if let Err(refused) = &done {
-        reclaim.refuse(refused);
-    }
+    let Met(met) = work(daemon).unwrap_or_else(|refused| {
+        reclaim.refuse(&refused);
+        Met(false)
+    });
     let mut pace = reclaim.pace.lock().unwrap();
-    match done {
-        Ok(Met(true)) => put_off(&mut pace).end(),
-        Ok(Met(false)) | Err(_) => put_off(&mut pace).longer(Instant::now()),
+    match met {
+        true => put_off(&mut pace).end(),
+        false => put_off(&mut pace).longer(Instant::now()),
     }
 }
 
@@ -616,7 +616,7 @@ fn ask_vms(daemon: &Daemon, target: u64) -> Result<Met, String> {
         let took = match reclaim.take(&vm.dir, portion.min(vm.share()), target) {
             Ok(Some(took)) => took,
             Ok(None) => continue,
-            // It exited since.
+            // It exited since, its cgroup with it (cgroupfs is outside the simulation).
             Err(_) if !vm.dir.exists() => continue,
             Err(refused) => return Err(refused),
         };

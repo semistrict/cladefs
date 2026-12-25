@@ -191,6 +191,14 @@ shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/export.rs a_waiting
   export.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/drain.rs drain_waits_for_admitted_calls_and_their_cleanup
   drain.rs
+# The whole path, with the kernel's reclaim, is the guest case `shared-reclaim`
+# (guest/tests/test_cases/src/test_shared_reclaim.rs), which is no Bazel test to name here.
+transient //crates/cladefsd:cladefsd_test cladefsd/src/governor/reclaim.rs requests_at_once_share_one_budget
+  governor/reclaim.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/governor/cgroup.rs the_common_cgroup_is_found_by_whole_names
+  governor/cgroup.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/governor/swap.rs only_zram_passes_for_zram
+  governor/swap.rs
 transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_upload_again_once_their_bucket_is_reached_again
   boot.rs control/cells.rs control/disks_stats.rs control/exports.rs control/migration.rs
   control/mod.rs control/status.rs control/tenants_kms.rs control/transport.rs
