@@ -27,8 +27,8 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
 - Rust PRs run a dedicated RPC latency job, one warm Bazel `unit` job (remaining tests, FUSE excluded), one unified Bazel
   `clippy` job (`.rmeta`-only rustfmt + core + shuttle/loom + strict libmachine + madsim), one
   Bazel `madsim` job (all regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`,
-  `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant firecracker-lock,
-  Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
+  `fuzz-madsim`, `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant
+  firecracker-lock, Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
   avoids duplicating 5-7m of workspace compilation and cache churn across tiny shards while
   preserving 100% of test coverage.
 - Top-level auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
@@ -219,7 +219,8 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
                 "unit",
                 "unit",
                 packages=TEST_RUNTIME_PACKAGES,
-                cache_key="unit",
+                # The same tests' builds as main's `workspace`, whose cache a PR can restore.
+                cache_key="workspace",
                 free_disk=True,
                 skip_fuse=True,
                 unit_targets=SUITE_TARGETS,
@@ -239,12 +240,9 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
             cache_key="clippy",
             clippy_part="all",
         ))
-        linux.append(linux_entry(
-            "fuzz",
-            "fuzz",
-            cache_key="fuzz",
-            fuzz_secs="5" if full else "2",
-        ))
+        # A job each: their configs share no build of cladefs's crates.
+        for part in ("fuzz", "fuzz-madsim"):
+            linux.append(linux_entry(part, part, fuzz_secs="5" if full else "2"))
 
     if want("madsim"):
         if full:
