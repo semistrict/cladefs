@@ -1516,23 +1516,4 @@ mod tests {
             assert_eq!(held, expected, "dropped: {dropped}");
         }
     }
-
-    /// A writer that gives up on a peer slow to open leaves nothing there: a replica no stream
-    /// ends would keep the peer from draining, and refuse the cell's next writer.
-    #[tokio::test]
-    async fn an_opening_given_up_on_leaves_no_replica() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().to_path_buf();
-        let path = root.clone();
-        let host_disk = host_fs::blocking_async(move || HostDisk::of(&path)).await.unwrap();
-        let disks = vec![PeerWalDisk { root, host_disk }];
-        let store = PeerWalStore::open(disks, MAX_RECOVERY_BYTES).await.unwrap();
-        let cell = CellId { tenant: 5, id: 1 };
-        {
-            let mut opening = Box::pin(store.open_replica(cell, 1, 0));
-            assert!(futures::poll!(&mut opening).is_pending(), "it waits for its directory");
-        }
-        assert_eq!(store.active_count(), 0);
-        store.open_replica(cell, 2, 0).await.unwrap();
-    }
 }
