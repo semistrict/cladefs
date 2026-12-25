@@ -35,6 +35,11 @@
 //! - **latency:<probe|boot|cell>**: p99 past budget two windows in a row;
 //! - **max**: `CLADEFS_CELLS_MAX` (default 1000) VMs held.
 //!
+//! The room runs out just as the governor would start to reclaim, so that such a ramp says nothing
+//! of reclaim. `CLADEFS_CELLS_FILL=1` goes on past the room, and past latency, which each step
+//! still says, in whole steps, until the daemon refuses every fork for [`REFUSALS`] windows in a
+//! row or `CLADEFS_CELLS_MAX` are held: how many VMs reclaim makes room for, and how they fare.
+//!
 //! A VM exiting unexpectedly, hanging up, going silent for [`SILENT_SECS`], failing to become ready
 //! within `CLADEFS_CELLS_READY_SECS` (default 120), or the daemon letting a VM process go is a bug
 //! (test failure), never a limit.
@@ -70,6 +75,11 @@ const BOOT_BUDGET_MS: u64 = 10_000;
 /// budget held it before, a boot giving it ten seconds (board 16305).
 #[cfg_attr(feature = "guest", allow(dead_code))]
 const CELL_BUDGET_MS: u64 = 100;
+
+/// How many windows in a row may start no VM, each fork refused, before a fill ends: with the
+/// default window, longer than the governor's longest pause between passes of reclaim (32 s).
+#[cfg_attr(feature = "guest", allow(dead_code))]
+const REFUSALS: usize = 4;
 
 /// How long a ready guest may stay silent before the case fails it as hung.
 #[cfg_attr(feature = "guest", allow(dead_code))]
@@ -156,6 +166,8 @@ mod host {
         window_secs: u64,
         /// Per-VM readiness timeout after spawn, in seconds.
         ready_secs: u64,
+        /// Whether the ramp goes on past the governor's room and past latency's budgets.
+        fill: bool,
     }
 
     impl Settings {
@@ -186,6 +198,7 @@ mod host {
                 floor: usize::try_from(count("CLADEFS_CELLS_FLOOR", 1)?)?,
                 window_secs: count("CLADEFS_CELLS_WINDOW_SECS", 10)?,
                 ready_secs: count("CLADEFS_CELLS_READY_SECS", 120)?,
+                fill: count("CLADEFS_CELLS_FILL", 0)? != 0,
             };
             ensure!(settings.vcpus >= 1, "CLADEFS_CELLS_VCPUS is 1 at least");
             ensure!(settings.vm_mib >= 1, "CLADEFS_CELLS_VM_MIB is 1 at least");
@@ -248,11 +261,13 @@ mod host {
         room_before: u64,
         held: usize,
         past: Option<&'static str>,
+        /// The steps in a row that a refused fork left without a VM.
+        refusals: usize,
     }
 
     impl Ramp {
         fn new(settings: Settings, room_before: u64) -> Self {
-            Self { settings, room_before, held: 0, past: None }
+            Self { settings, room_before, held: 0, past: None, refusals: 0 }
         }
 
         fn per_vm(&self, room: u64) -> Option<u64> {
@@ -260,9 +275,12 @@ mod host {
         }
 
         fn next(&self, room: u64) -> Next {
-            let Settings { step, max, .. } = self.settings;
+            let Settings { step, max, fill, .. } = self.settings;
             if self.held >= max {
                 return Next::Stop(Limit::Max);
+            }
+            if fill {
+                return Next::Add(step.min(max - self.held));
             }
             let Some(per_vm) = self.per_vm(room) else { return Next::Add(1) };
             let fits = room / per_vm.max(1);
@@ -273,8 +291,17 @@ mod host {
             Next::Add(half.min(step).min(max - self.held))
         }
 
+        /// Whether a step that started `started` VMs, a fork `refused` if one was, found the host
+        /// full: at once, unless a fill, which leaves reclaim time to make room.
+        fn full(&mut self, started: usize, refused: bool) -> bool {
+            self.refusals = if refused && started == 0 { self.refusals + 1 } else { 0 };
+            refused && (!self.settings.fill || self.refusals == REFUSALS)
+        }
+
         fn judged(&mut self, running: usize, past: Option<&'static str>) -> Verdict {
-            match (past, self.past) {
+            // A VM that says nothing is no latency.
+            let stops = |probe: &&str| !self.settings.fill || *probe == "samples";
+            match (past.filter(stops), self.past) {
                 (None, _) => {
                     (self.held, self.past) = (running, None);
                     Verdict::Held
@@ -1002,6 +1029,7 @@ mod host {
                 let mut began = Vec::new();
                 let mut restore_started = Vec::new();
                 let mut cell_work = Vec::new();
+                let mut refused = false;
                 let spawned = Instant::now();
                 for vm in first..first + added {
                     let started_at = Instant::now();
@@ -1032,12 +1060,13 @@ mod host {
                             cell_work.push(cell_ms);
                         }
                         None => {
-                            full = true;
+                            refused = true;
                             break;
                         }
                     }
                 }
                 let started_count = cells.list.len() - first;
+                full = ramp.full(started_count, refused);
                 // If an ENOMEM refused the very first fork of a batch (including step 1 with zero
                 // running VMs), stop immediately without observing an empty/unchanged step or
                 // dividing by zero (hotbed review 542, finding #3494).
@@ -1251,6 +1280,7 @@ mod host {
                 floor: 1,
                 window_secs: 10,
                 ready_secs: 120,
+                fill: false,
             }
         }
 
@@ -1306,6 +1336,35 @@ mod host {
             assert_eq!(ramp.held, 33);
             assert_eq!(Limit::Latency("echo").to_string(), "latency:echo");
             assert_eq!(Limit::Full.to_string(), "full");
+        }
+
+        #[test]
+        fn a_fill_goes_past_the_room_and_latency_but_not_a_silent_vm() {
+            let mut ramp = Ramp::new(Settings { fill: true, max: 40, ..settings() }, 20 * GIB);
+            assert_eq!(ramp.next(20 * GIB), Next::Add(16));
+            assert_eq!(ramp.judged(16, Some("cell")), Verdict::Held);
+            assert_eq!(ramp.next(0), Next::Add(16));
+            assert_eq!(ramp.judged(32, Some("samples")), Verdict::Again);
+            assert_eq!(ramp.judged(32, Some("samples")), Verdict::Stop(Limit::Latency("samples")));
+            assert_eq!(ramp.judged(32, None), Verdict::Held);
+            assert_eq!(ramp.next(0), Next::Add(8));
+            assert_eq!(ramp.judged(40, None), Verdict::Held);
+            assert_eq!(ramp.next(0), Next::Stop(Limit::Max));
+        }
+
+        #[test]
+        fn a_refused_fork_ends_a_ramp_at_once_and_a_fill_once_none_is_taken_for_long() {
+            assert!(!Ramp::new(settings(), 20 * GIB).full(16, false));
+            assert!(Ramp::new(settings(), 20 * GIB).full(3, true));
+            let mut fill = Ramp::new(Settings { fill: true, ..settings() }, 20 * GIB);
+            for _ in 1..REFUSALS {
+                assert!(!fill.full(0, true));
+            }
+            assert!(!fill.full(1, true));
+            for _ in 1..REFUSALS {
+                assert!(!fill.full(0, true));
+            }
+            assert!(fill.full(0, true));
         }
 
         #[test]
