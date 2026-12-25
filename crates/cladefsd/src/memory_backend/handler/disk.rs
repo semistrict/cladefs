@@ -1646,17 +1646,27 @@ impl Vm {
             #[cfg(target_os = "linux")]
             if self.mappings(true) > self.budget.windows {
                 // Splitting materialized `F_DISK` nodes with `Entry::Zeros` would exceed
-                // `budget.windows` (board 15264): undo the split and collapse the affected nodes
-                // back into `Entry::Lazy` (reinstalling any surviving dirty pages via `uffd.copy`)
-                // without flushing `disk.blocks` or adding VMAs.
+                // `budget.windows` (board 15264): undo the split, zero what is discarded of a node
+                // that is anonymous memory already, and collapse the other nodes back into
+                // `Entry::Lazy` (reinstalling any surviving dirty pages via `uffd.copy`) without
+                // flushing `disk.blocks` or adding VMAs.
                 self.regions[index].layout.undo(steps);
-                if let Err(errno) = self.collapse_discarded_nodes(
-                    index,
-                    &affected_nodes,
-                    at..end,
-                    node_bytes,
-                    size,
-                )? {
+                let mut to_collapse = Vec::new();
+                for node in affected_nodes {
+                    let node_range = node * node_bytes..((node + 1) * node_bytes).min(size);
+                    if !self.zero_discarded_in_place(index, node_range, &(at..end))? {
+                        to_collapse.push(node);
+                    }
+                }
+                if !to_collapse.is_empty()
+                    && let Err(errno) = self.collapse_discarded_nodes(
+                        index,
+                        &to_collapse,
+                        at..end,
+                        node_bytes,
+                        size,
+                    )?
+                {
                     return Ok(Err(errno));
                 }
                 collapsed = true;
@@ -1666,7 +1676,7 @@ impl Vm {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (&affected_nodes, &mut collapsed);
+                let _ = (affected_nodes, &mut collapsed);
                 drop(steps);
                 self.send_map(index, entries, &[])?;
             }
@@ -1680,6 +1690,39 @@ impl Vm {
             add_range(&mut disk.pending_discards, at..end);
         }
         Ok(Ok(()))
+    }
+
+    /// Zeroes in place the pages `node`, a materialized `F_DISK` node, holds in `discard`: false,
+    /// with nothing lost, if it takes a collapse instead. A guest that trims a fragmented disk
+    /// discards a node page by page, and [`Self::collapse_discarded_nodes`] reads and installs all
+    /// of it each time, to leave what this does: one anonymous mapping, zeros in its discarded
+    /// pages (board 19798). Not of a node discarded whole, which a collapse frees; nor of one a
+    /// file entry still maps in part, or `Entry::Zeros`, which its first collapse makes such a
+    /// mapping. A page it doesn't hold needs nothing: its fault reads zeros, as the discard is
+    /// pending by then.
+    #[cfg(target_os = "linux")]
+    fn zero_discarded_in_place(
+        &self,
+        index: usize,
+        node: Range<u64>,
+        discard: &Range<u64>,
+    ) -> Result<bool, Error> {
+        let region = &self.regions[index];
+        let part = node.start.max(discard.start)..node.end.min(discard.end);
+        let mapped_by_file = (region.pieces.range(..part.end).next_back())
+            .is_some_and(|(&at, piece)| at + piece.len() > part.start);
+        if part == node
+            || mapped_by_file
+            || !region.layout.unregistered_zeros_in(part.clone()).is_empty()
+        {
+            return Ok(false);
+        }
+        bucket_cell::buggify::probe("fdisk_discard_in_place");
+        let base = region.described.base_host_virt_addr;
+        let held = (self.guest.private_pages())
+            .and_then(|pages| pages.runs(base + part.start, base + part.end))
+            .map_err(|err| Error::io("the discarded pages it holds", err))?;
+        (self.guest.zero_held(&held)).map_err(|err| Error::io("zeroing discarded pages", err))
     }
 
     /// Collapses materialized `F_DISK` `nodes` affected by an uncommitted `discard` (`at..end`)

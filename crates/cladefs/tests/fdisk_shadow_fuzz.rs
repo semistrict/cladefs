@@ -2129,6 +2129,7 @@ enum FinalCommit {
 fn run_reclaim_budget_and_cold_restore(
     test_name: &str,
     budget: u64,
+    mappings: Budget,
     phase: usize,
     final_commit: FinalCommit,
 ) {
@@ -2177,7 +2178,14 @@ fn run_reclaim_budget_and_cold_restore(
 
     let session_dir = root.path().join(format!("sess-p{phase}"));
     std::fs::create_dir_all(&session_dir).unwrap();
-    let session = AttachedSession::attach(&daemon, disk_cell, budget, &session_dir, None);
+    let session = AttachedSession::attach_with_budget(
+        &daemon,
+        disk_cell,
+        budget,
+        mappings,
+        &session_dir,
+        None,
+    );
     assert_eq!(session.attached_size, INITIAL_DISK_SIZE);
 
     run_concurrent_phase(
@@ -2289,6 +2297,7 @@ fn fdisk_shadow_fuzz_dirty_runs_and_cold_restore() {
     run_reclaim_budget_and_cold_restore(
         "fdisk_shadow_fuzz_dirty_runs_and_cold_restore",
         1 << 20,
+        Budget::host(),
         3,
         FinalCommit::DirtyRuns,
     );
@@ -2299,6 +2308,7 @@ fn fdisk_shadow_fuzz_reclaim_budget_0_and_cold_restore() {
     run_reclaim_budget_and_cold_restore(
         "fdisk_shadow_fuzz_reclaim_budget_0_and_cold_restore",
         0,
+        Budget::host(),
         0,
         FinalCommit::Uploaded,
     );
@@ -2309,6 +2319,7 @@ fn fdisk_shadow_fuzz_reclaim_budget_1mib_and_cold_restore() {
     run_reclaim_budget_and_cold_restore(
         "fdisk_shadow_fuzz_reclaim_budget_1mib_and_cold_restore",
         1 << 20,
+        Budget::host(),
         1,
         FinalCommit::Ordered,
     );
@@ -2319,8 +2330,22 @@ fn fdisk_shadow_fuzz_reclaim_budget_4mib_and_cold_restore() {
     run_reclaim_budget_and_cold_restore(
         "fdisk_shadow_fuzz_reclaim_budget_4mib_and_cold_restore",
         4 << 20,
+        Budget::host(),
         2,
         FinalCommit::Uploaded,
+    );
+}
+
+/// A window past its mapping budget nearly all the time, as a fragmented disk's is: a discard then
+/// zeroes pages in place or collapses their nodes, rather than map zeros over them (board 19798).
+#[test]
+fn fdisk_shadow_fuzz_tight_mappings_and_cold_restore() {
+    run_reclaim_budget_and_cold_restore(
+        "fdisk_shadow_fuzz_tight_mappings_and_cold_restore",
+        4 << 20,
+        Budget { memory: 1024, windows: 4 },
+        4,
+        FinalCommit::Ordered,
     );
 }
 
