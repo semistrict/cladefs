@@ -89,15 +89,7 @@ pub(crate) fn spawn_turns(turn: impl FnMut() -> Turn + Send + 'static) -> bool {
     }
     #[cfg(not(madsim))]
     {
-        let pool = pool();
-        let mut state = pool.state.lock().unwrap();
-        if !pool.place(&mut state, true) {
-            drop(state);
-            log::warn!("extent store: running on the caller's thread, the host refusing one");
-            return false;
-        }
-        state.queue.push_back(Box::new(turn));
-        true
+        pool().spawn_turns(turn)
     }
 }
 
@@ -221,6 +213,18 @@ fn pool() -> &'static Pool {
 
 #[cfg(not(madsim))]
 impl Pool {
+    /// [`spawn_turns`], on this pool.
+    fn spawn_turns(&'static self, turn: impl FnMut() -> Turn + Send + 'static) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !self.place(&mut state, true) {
+            drop(state);
+            log::warn!("extent store: running on the caller's thread, the host refusing one");
+            return false;
+        }
+        state.queue.push_back(Box::new(turn));
+        true
+    }
+
     /// Whether a job queued now, after those queued, is taken at once: by a thread waiting and not
     /// yet woken for one queued before it, woken now; or by one started for it, if there are fewer
     /// than [`threads`] and the host gives one. Or, `waiting`, once a thread busy now is done.
@@ -246,8 +250,10 @@ impl Pool {
     /// A thread of the pool's: takes the jobs queued, one after another, waiting for one while none
     /// is; under Shuttle, ending then. While any is parked, a thread waits for its time, unless as
     /// many as the pool may have run jobs, each of which looks as its job's turn is over.
+    ///
+    /// A job's panic ends the job, not the thread, for which the host may give no other: the jobs of
+    /// other cells, queued and parked, would wait for good. Under Shuttle it fails the test.
     fn take_jobs(&'static self) {
-        let panicking = Panicking(self);
         let mut state = self.state.lock().unwrap();
         loop {
             let next_due = state.unpark();
@@ -257,10 +263,16 @@ impl Pool {
                     self.place(&mut state, false);
                 }
                 drop(state);
-                let again = match job() {
-                    Turn::Again => Some(job),
+                let again = match catch_unwind(AssertUnwindSafe(&mut job)) {
+                    Ok(Turn::Again) => Some(job),
                     // Dropped holding no lock: it may be the last to hold its cell's.
-                    Turn::Done => {
+                    Ok(Turn::Done) => {
+                        drop(job);
+                        None
+                    }
+                    Err(panic) if cfg!(feature = "shuttle") => resume_unwind(panic),
+                    // Said by the panic's hook.
+                    Err(_) => {
                         drop(job);
                         None
                     }
@@ -280,9 +292,6 @@ impl Pool {
             // counts on the others alone.
             if cfg!(feature = "shuttle") {
                 state.threads -= 1;
-                // Counted out: Shuttle's teardown may unwind the thread from the unlock, as it
-                // yields, which `Panicking` would count out again (board 9543).
-                std::mem::forget(panicking);
                 return;
             }
             state.idle += 1;
@@ -291,26 +300,6 @@ impl Pool {
                 None => self.ready.wait(state).unwrap(),
             };
             state.idle -= 1;
-        }
-    }
-}
-
-/// A thread of the pool's ending as a cell's job of its panicked, as a thread of the cell's own
-/// did: one fewer, and another started for the jobs queued, if any, so that they don't wait for
-/// good.
-#[cfg(not(madsim))]
-struct Panicking(&'static Pool);
-
-#[cfg(not(madsim))]
-impl Drop for Panicking {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            return;
-        }
-        let mut state = self.0.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.threads -= 1;
-        if !state.queue.is_empty() || !state.parked.is_empty() {
-            self.0.place(&mut state, false);
         }
     }
 }
@@ -478,6 +467,28 @@ mod tests {
         assert!(state.threads <= threads(), "{} threads", state.threads);
         assert!(state.threads > 0);
     }
+    /// A job's panic leaves its thread to the jobs after it, for which the host may give no other
+    /// (board 19668): the same one, of a pool that may start none.
+    #[test]
+    fn a_jobs_panic_leaves_its_thread() {
+        let pool: &Pool =
+            Box::leak(Box::new(Pool { state: Mutex::new(State::EMPTY), ready: Condvar::new() }));
+        // As if the others were started, and busy for good.
+        pool.state.lock().unwrap().threads = threads() - 1;
+        let (ran, running) = std::sync::mpsc::channel();
+        let run_on = |panics: bool| {
+            let ran = ran.clone();
+            assert!(pool.spawn_turns(move || {
+                ran.send(thread::current().id()).unwrap();
+                assert!(!panics, "a job's");
+                Turn::Done
+            }));
+            running.recv_timeout(std::time::Duration::from_secs(30)).expect("no thread runs it")
+        };
+        let first = run_on(true);
+        assert_eq!(run_on(false), first);
+    }
+
     /// Jobs waiting for one queued behind them hold no thread it needs, however many they are: as
     /// framers wait for their segments to be made durable, and for a disk that fails (board 19668).
     #[test]

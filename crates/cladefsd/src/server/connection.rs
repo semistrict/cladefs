@@ -846,15 +846,15 @@ impl Answer {
     }
 
     /// Replies with `reply`, `payload` and `fds`, if `result` says the request succeeded, or its
-    /// error.
+    /// error: whether the reply is on its way, the connection shut otherwise.
     pub(super) fn send(
         mut self,
         result: Result<(), Errno>,
         reply: Header,
         payload: Vec<u8>,
         fds: Vec<std::os::fd::BorrowedFd<'_>>,
-    ) {
-        self.reply(result, reply, payload, fds);
+    ) -> bool {
+        self.reply(result, reply, payload, fds)
     }
 
     pub(super) fn reply(
@@ -863,7 +863,7 @@ impl Answer {
         mut reply: Header,
         mut payload: Vec<u8>,
         mut fds: Vec<std::os::fd::BorrowedFd<'_>>,
-    ) {
+    ) -> bool {
         self.sent = true;
         let header = self.request;
         if let Err(errno) = result {
@@ -909,12 +909,14 @@ impl Answer {
         drop(std::mem::replace(&mut self.span, trace::Span::none()));
         // cladefs: and its tenant's, which its reply's bytes are counted in as they're queued.
         drop(self.charge.take());
-        if let Err(err) = self.connection.peer.sender.send(reply, payload, &fds) {
+        let sent = self.connection.peer.sender.send(reply, payload, &fds);
+        if let Err(err) = &sent {
             log::warn!("cladefsd: replying to a VM process: {err}");
             // Shut the connection down so a VM process whose reply failed to queue (e.g.
             // `EMFILE` cloning reply fds) observes EOF rather than hanging forever (board 15394).
             self.connection.peer.sender.shutdown();
         }
+        sent.is_ok()
     }
 }
 
@@ -1382,7 +1384,7 @@ impl Connection {
     pub(super) async fn serve_message(self: Arc<Self>, message: Message, answer: Answer) {
         let refuse = |answer: Answer, errno| {
             let reply = answer.reply_header();
-            answer.send(Err(errno), reply, Vec::new(), Vec::new())
+            answer.send(Err(errno), reply, Vec::new(), Vec::new());
         };
         if self.peer_gone.load(Ordering::Acquire) && !Request::header_might_mutate(&message.header)
         {

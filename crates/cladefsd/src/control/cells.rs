@@ -1305,10 +1305,27 @@ mod tests {
         stream
     }
 
+    /// A VM process's `OPEN` of the cell at `path`, to write, over a connection that takes no reply,
+    /// served until the daemon let it go.
+    #[cfg(target_os = "linux")]
+    fn hang_up_before_opened(path: &Path) {
+        use crate::wire::{Header, OPEN, OpenBody, Sender, VERSION};
+        let (stream, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream.shutdown(std::net::Shutdown::Read).unwrap();
+        let open = Header::new(OPEN, 1)
+            .with_body(&OpenBody { version: VERSION, ..Default::default() })
+            .with_flags(0);
+        let mut payload = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+        payload.push(0);
+        payload.extend_from_slice(cladefs_core::BUILD_COMMIT.as_bytes());
+        Sender::new(stream.try_clone().unwrap()).unwrap().send(open, &payload, &[]).unwrap();
+        crate::server::serve_connection(server, crate::server::default_tenant().unwrap());
+    }
+
     /// Board 19668: what is left of a memory cell that closed without commits it answered for is the
     /// cell only once a VM has it. Served to one that never connects, or, on Linux, that hangs up
-    /// before it is told it may run, it lacks them still, for a hand-over to refuse; and nothing
-    /// resizes it for another meanwhile.
+    /// before it is told it may run, or that its cell is open, it lacks them still, for a hand-over
+    /// to refuse; and nothing resizes it for another meanwhile.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_memory_cell_that_lost_commits_waits_for_its_vm_to_go_on() {
         crate::tests::host();
@@ -1337,6 +1354,13 @@ mod tests {
         });
         closed.await.expect("the close lost no commit");
         fail::remove("cell::flushing");
+
+        #[cfg(target_os = "linux")]
+        {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || hang_up_before_opened(&path)).await.unwrap();
+            assert!(lost().is_some(), "no VM was told that the cell is open");
+        }
 
         let served = MemoryServed {
             socket: root.join("socket"),
