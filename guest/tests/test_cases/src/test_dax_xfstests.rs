@@ -193,13 +193,15 @@ const KNOWN_SKIPS: [&str; 53] = [
 
 /// [`KNOWN_SKIPS`]' of XFS on the xfs-debug kernel: on any other, one of these is coverage lost.
 #[cfg(feature = "host")]
-const KNOWN_SKIPS_WITH_XFS_DEBUG: [&str; 5] = [
+const KNOWN_SKIPS_WITH_XFS_DEBUG: [&str; 6] = [
     // They corrupt what XFS_DEBUG would stop at, or would halt the kernel if their bug came back;
     // the kernels without it run them.
     "Require XFS built without CONFIG_XFS_DEBUG",
     "test requires XFS bug_on_assert to be off",
     // An error to inject that 6.18 doesn't have yet.
     "XFS error injection force_zero_range unknown on this kernel",
+    // Another, of xfs/672, whose fix (iomap's resubmitted ioend, 35096f62ca37) came in 6.18.61.
+    "XFS error injection wb_cow_convert_error unknown on this kernel",
     // One that Linux removed, as XFS can't lose a write so.
     "XFS error injection drop_writes unknown on this kernel",
     // Repairing a file's attributes takes exchanging them for those built, a feature mkfs.xfs leaves
