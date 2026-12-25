@@ -261,16 +261,12 @@ pub(super) async fn boot_embedded_with_vars(
             );
         }
     }
-    // Reap leftover `.staging-*` and unmade ephemeral directories AFTER `ephemeral_host::open_on`
-    // loads this host's persisted incarnation so `remove_unmade_bucket_cell` retires crashed v11
-    // ephemeral `<child>head` records under the matching incarnation (board 19197).
-    let (reaped, pending_owned) = pool.reap_staging_with_pending(daemon.host.local()).await;
-    let retired = crate::cells::reap_owned_staging(daemon, pending_owned).await;
-    if reaped + retired > 0 {
-        log::info!(
-            "cladefsd: removed {} leftover staging cell directories ({retired} owned retired)",
-            reaped + retired
-        );
+    // AFTER `ephemeral_host::open_on` loads this host's persisted incarnation, so that
+    // `remove_unmade_bucket_cell` retires crashed v11 ephemeral `<child>head` records under the
+    // matching incarnation (board 19197).
+    let cleared = crate::cells::clear_leftovers(daemon, &pool).await;
+    if cleared > 0 {
+        log::info!("cladefsd: cleared {cleared} cell directories a prior run left unmade");
     }
     crate::migration::handover::recover_all_boot_staging(daemon, &pool)
         .await
@@ -570,6 +566,19 @@ struct HomeMetadata {
     cluster: Option<(u16, bucket_cell::identity::Registry)>,
 }
 
+/// Formats `home` if it is empty, and refuses another's. One an older build left at a storage
+/// version this one doesn't write stays as it is: raising it, or refusing it, is
+/// [`settle_home_metadata`]'s, by the policy and once its KMS is verified.
+async fn format_if_empty(
+    home: &bucket_cell::object_bucket::ObjectBucket,
+) -> Result<(), bucket_cell::Error> {
+    use formats::GateError::BelowWriteFloor;
+    match bucket_cell::gates::ensure_formatted(home).await {
+        Ok(_) | Err(bucket_cell::Error::Gates(BelowWriteFloor { .. })) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Opens the home bucket and reads and verifies its identity and registry (board 15645), writing
 /// nothing but an empty bucket's metadata until [`settle_home_metadata`] runs, its KMS verified.
 async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeMetadata> {
@@ -598,7 +607,7 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
     // may be formatting it too, its KMS pin landing after the reads above: they are made again
     // before this one is taken to have no pin (review 826 #4879).
     if identity.is_none() && registry.is_none() {
-        settled(bucket_cell::gates::ensure_formatted(&*home_own)).await?;
+        settled(format_if_empty(&home_own)).await?;
         (identity, registry) = read().await?;
     }
     let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
