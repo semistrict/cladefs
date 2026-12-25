@@ -145,7 +145,16 @@ impl Connection {
             // Not opened: no memories to send; the failure goes in the answer.
             Err(_) => (Vec::new(), Vec::new()),
         };
-        answer.send(opened.map(drop), reply, payload, fds);
+        let opened = opened.map(drop);
+        // Told that its cell is open to write, it has it from here on, as it opened, whatever its last
+        // close lost.
+        if answer.send(opened, reply, payload, fds)
+            && opened.is_ok()
+            && !self.is_read_only()
+            && let Some(open_cell) = self.cell()
+        {
+            open_cell.goes_on_without_lost();
+        }
     }
 
     /// cladefs: records in its trace of its guest's reads, if it keeps one (TASK-702.1), a read of
@@ -226,7 +235,8 @@ impl Connection {
             let capacity = match ro.info() {
                 Ok(info) => info.capacity,
                 Err(errno) => {
-                    ro.close().await;
+                    // Read alone, it held nothing its close could fail to keep.
+                    let _ = ro.close().await;
                     return Err(errno);
                 }
             };
@@ -451,8 +461,9 @@ impl Connection {
         let ephemeral = open_cell.is_ephemeral();
         // cladefs: should its VM process go, and a writer wait for its cell to close, the cell's
         // uploader stops at once rather than upload what it holds first (TASK-216).
-        if let Some(hurry) = open_cell.hurry_close() {
-            hold.when_wanted(hurry);
+        hold.when_wanted(open_cell.hurry_close());
+        if !read_only {
+            open_cell.answers_for_commits();
         }
         self.read_only.store(read_only, Ordering::Release);
         opening.opened(&resolved, open_cell, hold);

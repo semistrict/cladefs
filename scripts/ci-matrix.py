@@ -32,7 +32,7 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
   avoids duplicating 5-7m of workspace compilation and cache churn across tiny shards while
   preserving 100% of test coverage.
 - Top-level auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
-  `firecracker-series`) are path-filtered via `changes` outputs rather than running on every PR,
+  `firecracker-series`, `unkernel-sanitizers`) are path-filtered via `changes` outputs rather than running on every PR,
   and lightweight git-only checks (`test-weakening`, `format-freeze`, `firecracker-forward`) run
   directly inside `changes`.
 - `guest`, `go`, `firecracker`, `worker`, `shuttle`, `madsim`, `clippy`, and `unit` are
@@ -148,6 +148,14 @@ PATTERNS = {
     ),
     "firecracker_series": re.compile(
         r"^(vendor/firecracker($|\.(base|rewrites)$)|scripts/firecracker-series-check\.sh$)"
+    ),
+    # What goes into a fused guest: gpl/ (its submodules' pointers too), and the rules, toolchain
+    # pins and configs that build it. Each --config=unkernel-* compiles the module and its host
+    # differently, and unkernel-tsan checks what the module calls: a submodule bump tried on
+    # unkernel-fast alone broke it, unseen until Hunt (board 19722).
+    "unkernel_sanitizers": re.compile(
+        r"^(gpl/|\.bazelrc$|tools/bazel/(unkernel|unkernel_kernel)\.bzl$|"
+        r"tools/bazel/(wasm_function_names|unkernel_kit_lds)\.py$|crates/fused_guest/)"
     ),
 }
 
@@ -321,6 +329,10 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
         or firecracker_moved
         or (event == "pull_request" and matches_any(files, "firecracker_series"))
     )
+    run_unkernel_sanitizers = (
+        event in WHOLE_TREE_EVENTS
+        or (event == "pull_request" and matches_any(files, "unkernel_sanitizers"))
+    )
 
     return {
         "linux": linux,
@@ -333,6 +345,7 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
         "run_proto_compat": run_proto_compat,
         "run_ops_examples": want("ops_examples"),
         "run_firecracker_series": run_firecracker_series,
+        "run_unkernel_sanitizers": run_unkernel_sanitizers,
     }
 
 
@@ -380,6 +393,7 @@ def main(argv=None):
         "run_proto_compat": "true" if result["run_proto_compat"] else "false",
         "run_ops_examples": "true" if result["run_ops_examples"] else "false",
         "run_firecracker_series": "true" if result["run_firecracker_series"] else "false",
+        "run_unkernel_sanitizers": "true" if result["run_unkernel_sanitizers"] else "false",
     }
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8") as fh:

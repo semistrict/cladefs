@@ -22,7 +22,7 @@ use crate::disks::{DiskPool, Leftovers};
 use crate::storage::{daemon_bucket_on, part_cache, upload_closed, upload_interval_on};
 use bucket_cell::cell::Kind;
 use cladefs_core::cell_table::{self, CellTable};
-use cladefs_core::open_cell::{Opening, release};
+use cladefs_core::open_cell::{Opening, release_checked};
 use cladefs_core::pages::Arena;
 use cladefs_core::read_only::VersionReader;
 use cladefs_core::{CellId, CellOf, Errno, ExtentInfo, OpenCell};

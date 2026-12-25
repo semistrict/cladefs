@@ -3,12 +3,19 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Autonomous RewindVM driver script for coverage-guided exploration of cladefs.
+# Autonomous Falsum driver script for coverage-guided exploration of cladefs.
 set -eu
 
-export PATH="/bin:/rewind/tools:/rewind/tools/bin:$PATH"
+export PATH="/bin:/falsum/tools:/falsum/tools/bin:$PATH"
+
+# A failure is told to Falsum through the device /dev/falsum, and coverage through the file its init
+# mounts at /dev/falsum-cov. Writes to either go unnoticed when it isn't there (report_fail,
+# bucket_cell::buggify), so check for both first.
+[ -c /dev/falsum ] || { echo "DRIVER_FATAL: this guest has no /dev/falsum" >&2; exit 1; }
+[ -s /dev/falsum-cov ] || { echo "DRIVER_FATAL: this guest has no /dev/falsum-cov" >&2; exit 1; }
+
 # Keep SanCov edge coverage focused strictly on the SUT (`cladefsd`, `cladefs-gc`) while keeping
-# `/dev/rewind-cov` probes active on driver-side harness tools.
+# `/dev/falsum-cov` probes active on driver-side harness tools.
 export CLADEFS_REWIND_NO_SANCOV=1
 CHAOS_OPS="${CHAOS_OPS:-24}"
 CHAOS_SUITE="${CHAOS_SUITE:-mixed}"
@@ -23,7 +30,7 @@ CHAOS_VQ_THREADS="${CHAOS_VQ_THREADS:-4}"
 report_fail() {
     _id="$1"
     _msg="$2"
-    printf 'rewind-sdk 1 always fail %s %s\n' "$_id" "$_msg" > /dev/rewind 2>/dev/null || true
+    printf 'falsum-sdk 1 always fail %s %s\n' "$_id" "$_msg" > /dev/falsum 2>/dev/null || true
     printf 'DRIVER_FAIL id=%s msg=%s\n' "$_id" "$_msg" >&2
 }
 

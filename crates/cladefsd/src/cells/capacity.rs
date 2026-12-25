@@ -283,7 +283,8 @@ pub(crate) async fn resize(
                             Ok(size) if size > 0 => Some(size),
                             Ok(_) => None,
                             Err(errno) => {
-                                here.close().await;
+                                // Logged by the close itself; why it isn't resized is said.
+                                let _ = here.close().await;
                                 return Err(errno);
                             }
                         }

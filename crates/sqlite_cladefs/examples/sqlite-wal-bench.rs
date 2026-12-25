@@ -387,7 +387,7 @@ impl SqliteEnv {
     fn close_cell(&self, cell: Arc<OpenCell>) {
         let rt = local_cell::upload::bucket_runtime_on(self.host.local()).unwrap();
         let owned = Arc::try_unwrap(cell).ok().expect("sole OpenCell owner on close");
-        rt.block_on(owned.close());
+        rt.block_on(owned.close()).unwrap();
     }
 
     /// Returns `(segment_count, total_segment_bytes)` currently stored in the in-memory bucket.

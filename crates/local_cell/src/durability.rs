@@ -192,6 +192,11 @@ impl<T> Durability<T> {
         self.ordered > self.durable
     }
 
+    /// The number of the last commit ordered, local or not.
+    pub fn ordered(&self) -> u64 {
+        self.ordered
+    }
+
     /// The number of the last commit local: synced to the host's disk.
     pub fn local(&self) -> u64 {
         self.durable

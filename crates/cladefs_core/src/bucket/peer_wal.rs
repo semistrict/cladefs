@@ -295,5 +295,6 @@ async fn a_commit_the_peer_has_a_part_of_is_dropped_and_not_waited_for() {
     assert_eq!(taken.root(), Ok(vec![2]));
     cluster.gated.no_segments.store(false, Relaxed);
     // A task of its own, let go of if it hangs: dropped, the close would wait here in its place.
-    timeout(SOON, tokio::spawn(taken.close())).await.expect("the close waits for good").unwrap();
+    let closing = tokio::spawn(taken.close());
+    timeout(SOON, closing).await.expect("the close waits for good").unwrap().unwrap();
 }

@@ -661,7 +661,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
             block_of(1, 1),
             "refreshed reader pin must keep dropped version readable past PIN_STALE"
         );
-        ver.close().await;
+        ver.close().await.unwrap();
         // Signal clean close finished.
         let _ = r1_done_tx.send(());
     });
@@ -750,7 +750,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
         let _ = r2_ready_tx.send(());
         std::future::pending::<()>().await;
         // Unreachable; keeps `ver` alive until node kill.
-        ver.close().await;
+        ver.close().await.unwrap();
     });
     r2_ready_rx.await.unwrap();
     assert_eq!(list_pins(&gc_bucket, cell).await.len(), 1);
@@ -899,7 +899,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
         let _ = r3_checked_tx.send(());
         // Wait for heal check before closing.
         let _ = r3_close_rx.await;
-        ver.close().await;
+        ver.close().await.unwrap();
         // Signal clean close finished.
         let _ = r3_done_tx.send(());
     });
@@ -944,7 +944,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
         let ver = open_standalone(b3b, cell, "/tmp/ver-outage-close", vid3).await.unwrap();
         let _ = r3b_ready_tx.send(());
         let _ = r3b_close_rx.await;
-        ver.close().await;
+        ver.close().await.unwrap();
         let _ = r3b_done_tx.send(());
     });
     r3b_ready_rx.await.unwrap();
@@ -1024,7 +1024,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
                         got, expected,
                         "open that won race against drop must survive reclamation and read exact bytes"
                     );
-                    ver.close().await;
+                    ver.close().await.unwrap();
                     let _ = closed_tx.send(());
                 }
                 Err(err) => {
@@ -1669,7 +1669,7 @@ async fn version_fork_and_open_recover_from_reader_pin_expiry() {
         .expect("at-version OpenCell stalled past PIN_LIVE after pin must retry and succeed");
         let mut buf = vec![0u8; 4096];
         opened.read_uncached(ext1, 0, &mut buf).await.unwrap();
-        opened.close().await;
+        opened.close().await.unwrap();
         buf
     });
     madsim::time::timeout(Duration::from_secs(30), pin_written_rx)

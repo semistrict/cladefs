@@ -1448,7 +1448,7 @@ fn drain_ends_a_forks_wait_for_its_parents_take_mid_way() {
     use crate::control::proto::ForkCellRequest;
     use std::sync::{Mutex, mpsc};
     use std::time::{Duration, Instant};
-    /// What the RewindVM cluster audit gives a daemon to exit on SIGTERM
+    /// What the Falsum cluster audit gives a daemon to exit on SIGTERM
     /// (`cladefs-cluster-audit`'s `--check-drain-ms`, `DEFAULT_CLUSTER_DRAIN_MS`).
     const AUDITED: Duration = Duration::from_secs(3);
     host();

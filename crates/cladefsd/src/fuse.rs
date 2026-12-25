@@ -998,6 +998,8 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
         log::warn!("cladefsd: {cell}'s image of {size} bytes is no whole number of {}", how.unit);
         return Err(Errno::EINVAL);
     }
+    // Its image open, nothing is left to fail: its files go on from what the cell holds.
+    embedded.open_cell().goes_on_without_lost();
     let evidence = embedded.open_cell().open_disk_evidence().map(Arc::new);
     let disk = Arc::new(Disk {
         blocks,

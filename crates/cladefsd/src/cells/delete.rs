@@ -473,12 +473,14 @@ pub(crate) async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, 
     .await
 }
 
+/// Holds the cell at `path` to remove its directory: all there is of the cell, if `whole`, a cell
+/// deleted or one this host alone has, whose last commits a close needn't make local then.
 async fn hold_for_removal(
     daemon: &Arc<Daemon>,
     path: &Path,
-    delete_bucket: bool,
+    whole: bool,
 ) -> Result<AloneHold, Errno> {
-    if !delete_bucket {
+    if !whole {
         return hold_alone_within(daemon, path, CLOSE_WAIT).await;
     }
     let hold = daemon.table.hold_for_delete(&cell_dir_key(path), CLOSE_WAIT).await?;
@@ -500,6 +502,7 @@ pub(super) async fn delete_alone(
         }
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     }
+    let key = cell_dir_key(&path);
     // Acquire `taking(child)` BEFORE `hold_alone(path)` (matching `target::take_over`,
     // `target::give_up`, and `target::reap_idle`) so ephemeral deletion and retirement are
     // serialized by child ID against `target::prepare` without lock-order inversion (review 331
@@ -518,7 +521,13 @@ pub(super) async fn delete_alone(
             },
             None => None,
         };
-        let held = match hold_for_removal(daemon, &path, delete_bucket).await {
+        let whole = delete_bucket || child.is_some();
+        if crate::migration::refuses_delete(daemon, &key)
+            || crate::promote::refuses_delete(daemon, &key)
+        {
+            return DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false };
+        }
+        let held = match hold_for_removal(daemon, &path, whole).await {
             Ok(held) => held,
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         };
@@ -528,7 +537,6 @@ pub(super) async fn delete_alone(
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         }
     };
-    let key = cell_dir_key(&path);
     // Refuse deleting a cell with an active outgoing migration (preparing, moving, or handing
     // over) or active promotion and prevent any new migration/promotion until removal completes
     // (board 5376, board 14975).

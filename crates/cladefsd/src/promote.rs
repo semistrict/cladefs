@@ -117,6 +117,13 @@ pub(super) type DeleteGuard = crate::cells::PathSlot<Deleting>;
 /// Only this module can construct a reservation for this registry.
 pub(super) struct Deleting(());
 
+/// Whether a promotion of the cell at `path` refuses a deletion of it now ([`guard_delete`]), as
+/// `crate::migration::refuses_delete` says of its migrations.
+pub(super) fn refuses_delete(daemon: &Daemon, path: &Path) -> bool {
+    let entries = daemon.promotions.entries.lock().unwrap();
+    entries.get(path).is_some_and(|entry| !matches!(entry, Entry::Deleting))
+}
+
 pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGuard, Errno> {
     let mut entries = daemon.promotions.entries.lock().unwrap();
     if entries.contains_key(path) {
@@ -1388,7 +1395,23 @@ async fn promote_live_memory_inner(
     // interrupted by a late caller disconnect.
     let mut paused = live.pause_for_swap().await.map_err(control_errno)?;
     cladefs_core::caller::finish_to_end(async move {
-        let hold_res = match paused.as_mut().and_then(|p| p.take_embedded()) {
+        // Its last commits local while its VM's memory still is what they hold: refused, the VM
+        // goes on with the cell as it is, never on an older state of it reopened from the disk
+        // (board 19668).
+        let mut embedded = paused.as_mut().and_then(|paused| paused.take_embedded());
+        let local = match &embedded {
+            Some(embedded) => embedded.open_cell().flush_commits().await,
+            None => Ok(()),
+        };
+        if let Err(errno) = local {
+            if let (Some(paused), Some(embedded)) = (paused, embedded.take())
+                && let Err(err) = paused.resume(embedded).await
+            {
+                log::error!("cladefsd: resuming memory cell {} not promoted: {err}", meta.cell);
+            }
+            return Err(saying(errno, format!("making memory cell {}'s commits local", meta.cell)));
+        }
+        let hold_res = match embedded {
             Some(embedded) => embedded.release_for_swap(&path).await,
             None => crate::cells::hold_cell_alone_within(
                 &daemon,
@@ -1398,6 +1421,17 @@ async fn promote_live_memory_inner(
             .await
             .map(crate::cells::AloneHold::into_hold)
             .map_err(|errno| (errno, None)),
+        };
+        // Closed by another holder before, it may have lost some.
+        let hold_res = match hold_res {
+            Ok(hold) => match crate::cells::check_whole(&daemon, &path).await {
+                Ok(()) => Ok(hold),
+                Err(lost) => {
+                    log::error!("cladefsd: not promoting memory cell {}: {lost}", meta.cell);
+                    Err((lost.errno, Some(hold)))
+                }
+            },
+            refused => refused,
         };
         let (cutover, crossed_barrier, hold) = match hold_res {
             Ok(hold) => {
@@ -1567,7 +1601,7 @@ pub(crate) async fn hold_for_promote(
     loop {
         let child = read_cell_id(daemon, path).await?;
         let taking = crate::migration::target::taking(daemon, child).await;
-        let held = crate::cells::hold_cell_alone(daemon, path).await?;
+        let held = crate::cells::hold_whole_cell(daemon, path).await?;
         if read_cell_id(daemon, path).await? == child {
             return Ok((taking, held));
         }

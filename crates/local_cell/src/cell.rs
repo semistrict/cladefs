@@ -19,7 +19,7 @@ use crate::layout::{
     segment_path, spare_path,
 };
 use crate::making::Making;
-use crate::pool::spawn_or_return;
+use crate::pool::{Turn, spawn_turns};
 use crate::raw::{RawEncryption, RawFile};
 use crate::seals;
 use crate::segments::{
@@ -80,6 +80,42 @@ pub struct NoSpace;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("a version of a cell holding changes since its last commit")]
 pub struct NotQuiescent;
+
+/// cladefs: why a cell's last commits aren't local ([`LocalCell::flush_commits`],
+/// [`LocalCell::try_close`]).
+#[derive(Debug, thiserror::Error)]
+pub enum LastFlushError {
+    /// Its disk refuses them as it may for a moment ([`is_transient_io`]): the cell, closing or
+    /// not, holds them and its directory still. Ask again.
+    #[error("the extent store's last commits are not local yet")]
+    NotYet(#[source] Error),
+    /// For good: a cell that was closing is closed, without what the error says.
+    #[error("the extent store's last commits")]
+    Failed(#[source] Error),
+}
+
+impl LastFlushError {
+    /// What went wrong, whether or not for good.
+    pub fn into_cause(self) -> Error {
+        match self {
+            Self::NotYet(cause) | Self::Failed(cause) => cause,
+        }
+    }
+}
+
+/// cladefs: what a cell closing does with last commits that its disk refuses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastFlush {
+    /// Closes without them, telling its caller alone, who answered nobody for them
+    /// ([`LocalCell::close`]).
+    Tell,
+    /// Closes without them, its host remembering that they are lost
+    /// ([`LocalCell::close_without`]).
+    Lose,
+    /// Stays closing, to be closed again, if the disk may take them yet; else loses them
+    /// ([`LocalCell::try_close`]).
+    KeepForRetry,
+}
 
 /// The error of a capacity smaller than what the cell holds: its extents' bytes, and those that
 /// writes in progress may add.
@@ -264,7 +300,7 @@ pub struct LocalCell<D: Dir> {
     committing: AsyncMutex<()>,
     /// When its commits are durable: those ordered that no flush has taken yet, oldest first, for
     /// [`LocalCell::flush`] to make durable, and the last that is.
-    durability: SharedLock<Mutex<Durability<Pending<D::File>>>>,
+    durability: Arc<SharedLock<Mutex<Durability<Pending<D::File>>>>>,
     /// Held by a flush: commits become durable in order. cladefs: and the logs flushes append
     /// records to, of the open segment, and of those closed since whose commits wait (TASK-165.9).
     flushing: AsyncMutex<Logs<D::File>>,
@@ -465,24 +501,11 @@ fn is_eio_io(error: &Error) -> bool {
         .any(|err| err.raw_os_error() == Some(libc::EIO))
 }
 
-/// How long background framing / durable-sync threads back off before retrying a transient OS
-/// error (board 15015).
-#[cfg(not(feature = "shuttle"))]
-const FRAMING_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Backoff before retrying transient framing/sync errors or waiting on pending sync pressure.
-/// Under Shuttle, yields to the deterministic scheduler instead of sleeping real wall-clock time
-/// (board 14753).
-fn framing_retry_backoff() {
-    #[cfg(feature = "shuttle")]
-    crate::sync::thread::yield_now();
-    #[cfg(not(feature = "shuttle"))]
-    std::thread::sleep(FRAMING_RETRY_BACKOFF);
-}
-
-/// Maximum consecutive transient `EIO` retries in background framing / durable-sync loops so
-/// permanent disk failures terminate instead of looping forever (board 15015, review 245).
-const MAX_FRAMING_EIO_RETRIES: u32 = 20;
+/// How often background framing and durable syncing try again what the host refuses before what
+/// waits for it is told; and, refused with `EIO`, before the cell fails, so that a permanent disk
+/// failure ends rather than loops forever (board 15015, review 245), once no commit waits for a flush
+/// (`Framer::again`).
+const MAX_FRAMING_RETRIES: u32 = 20;
 
 /// cladefs: the bytes what a flush took sealed, its footprint's reserve covering what the flush
 /// may hold of them in its log's records until it goes: the flush done, or failed permanently
@@ -1058,7 +1081,10 @@ impl<D: Dir> LocalCell<D> {
             )),
             snapshot,
             committing: AsyncMutex::new("store commit", ()),
-            durability: SharedLock::new("store durability", Mutex::new(Durability::new(epoch))),
+            durability: Arc::new(SharedLock::new(
+                "store durability",
+                Mutex::new(Durability::new(epoch)),
+            )),
             flushing: AsyncMutex::new(
                 "store flush",
                 Logs {
@@ -1478,8 +1504,10 @@ impl<D: Dir> LocalCell<D> {
     /// before it, its uploader's last uploads (TASK-644): an opening of the cell in this process
     /// meanwhile waits for it, rather than fail as at a second opening (TASK-648), as does what
     /// waits for its close ([`crate::closed_on`]).
+    ///
+    /// Its framings try again still: one that failed for good would fail the cell, and with it the
+    /// last flush, which its last commits need. Closing, it stops them once those are local.
     pub fn closing(&self) {
-        self.stop_framing_retries();
         if let Some((claim, _)) = self.opened.with(Mutex::lock).as_ref() {
             claim.0.closing();
         }
@@ -1488,7 +1516,71 @@ impl<D: Dir> LocalCell<D> {
     /// Closes the cell, once the commits only ordered are durable, those a flush in flight is
     /// making durable among them: another opening may follow, and this one reads what it holds, as
     /// caches of its extents may still, and changes nothing.
+    ///
+    /// cladefs: closed whatever happens, without the commits it can't make durable, tried once,
+    /// which its error tells its caller of: for one who answered nobody for them, and says that
+    /// what it did failed. What did answer closes it by [`LocalCell::try_close`].
     pub async fn close(&self) -> Result<(), Error> {
+        self.close_or(LastFlush::Tell).await.map_err(LastFlushError::into_cause)
+    }
+
+    /// cladefs: closes the cell as [`LocalCell::close`] does, its host remembering that the commits
+    /// it closed without are lost ([`crate::Host::lost_commits`], board 19668).
+    pub async fn close_without(&self) -> Result<(), Error> {
+        self.close_or(LastFlush::Lose).await.map_err(LastFlushError::into_cause)
+    }
+
+    /// cladefs: closes the cell as [`LocalCell::close_without`] does, unless its disk refuses its
+    /// last commits as it may for a moment, full or failing: then it stays closing, its commits and
+    /// its directory held, to be closed again ([`LastFlushError::NotYet`]).
+    pub async fn try_close(&self) -> Result<(), LastFlushError> {
+        self.close_or(LastFlush::KeepForRetry).await
+    }
+
+    /// Whether `error`, of the last flush as the cell closes, leaves it closing, to be closed again.
+    fn closes_later(&self, last: LastFlush, error: &Error) -> bool {
+        last == LastFlush::KeepForRetry && is_transient_io(error) && !self.lock().standing.failed()
+    }
+
+    /// cladefs: the commits the cell closes without, if any, its host remembering them unless
+    /// `last` tells its caller alone: as its standing closes, no commit to follow, whatever kept
+    /// them from being made local, a flush that failed or panicked, or a cell that failed before.
+    /// Its host remembers none of a cell whose directory is gone, removed under it, or in memory.
+    async fn lose_commits(&self, last: LastFlush) -> Option<crate::LostCommits> {
+        let (committed, local) = {
+            let durability = self.durability.with(Mutex::lock);
+            (durability.ordered(), durability.local())
+        };
+        if committed == local {
+            return None;
+        }
+        let lost = crate::LostCommits { cell: self.cell, committed, local };
+        let dir = self.dir.footprint().and_then(|footprint| footprint.path());
+        if last != LastFlush::Tell
+            && let (Some(host), Some(dir)) = (self.dir.host(), dir)
+            // A look that fails says it may be there.
+            && !matches!(host_fs::aio::exists(dir).await, Ok(false))
+        {
+            host.lost.set(dir, lost);
+        }
+        log::error!("extent store: {lost}");
+        Some(lost)
+    }
+
+    /// cladefs: what the cell's last opening closed without, which nobody goes on without yet
+    /// ([`LocalCell::go_on_without_lost`]), if anything.
+    pub fn lost_before(&self) -> Option<crate::LostCommits> {
+        self.dir.host()?.lost.get(self.dir.footprint()?.path()?)
+    }
+
+    /// cladefs: its user goes on from the state it opened with, as after a crash of its host: what
+    /// the cell's last opening closed without, which its host remembers no more, if anything.
+    pub fn go_on_without_lost(&self) -> Option<crate::LostCommits> {
+        self.dir.host()?.lost.remove(self.dir.footprint()?.path()?)
+    }
+
+    /// Closes the cell, doing with its last commits as `last` says.
+    async fn close_or(&self, last: LastFlush) -> Result<(), LastFlushError> {
         // Once closed and unclaimed, a repeat close (such as Drop on a reader handle kept alive
         // across reopen) must not replay stale flushes against the directory (review 245).
         if self.lock().standing.is_closed() {
@@ -1511,9 +1603,8 @@ impl<D: Dir> LocalCell<D> {
             }
             state.standing.begin_closing();
         }
-        // Kick any deferred caller-thread framing right away (now that `stop_retries` is set) so
-        // ephemeral close-time checkpoints and `close_waits_for_framings` never stall behind a
-        // deferred job (review 250 #1342).
+        // Kick any deferred caller-thread framing right away, beside the flush. What it defers again
+        // is kicked once more below, retries stopped (review 250 #1342).
         let _ = self.kick_deferred_framing();
         // After a flush in flight: its commits are durable, and the files they made unreferenced
         // gone, before the cell may be opened again.
@@ -1545,6 +1636,18 @@ impl<D: Dir> LocalCell<D> {
             }
             (flushed, Ok(())) => flushed,
         };
+        // cladefs: put back by the flush that failed, its commits are whole, and its directory its
+        // own: closed again, it goes on from there.
+        flushed = match flushed {
+            Err(error) if self.closes_later(last, &error) => {
+                return Err(LastFlushError::NotYet(error));
+            }
+            flushed => flushed,
+        };
+        // Its commits local, or given up: a framing its disk refuses now ends, failing the cell, so
+        // that the close-time checkpoint and `close_waits_for_framings` never wait behind it. The
+        // next opening frames the segment anew.
+        self.stop_framing_retries();
         // If final durability failed, poison this closing opening and discard its requeued batch
         // while STILL holding `flushing`: no concurrent `flush()` can sneak past the closed check
         // to write after ownership transfers, and any caller awaiting durability of an ordered
@@ -1591,11 +1694,21 @@ impl<D: Dir> LocalCell<D> {
                 && self.flush_pending()
                 && let Err(error) = self.flush_locked(flushing, &mut Flush::default()).await
             {
+                if self.closes_later(last, &error) {
+                    return Err(LastFlushError::NotYet(error));
+                }
                 self.lock().fail(&error);
                 if let Some(Due { commits, .. }) = self.durability.with(Mutex::lock).take() {
                     drop(Flushing::of(self.dir.footprint(), &commits));
                 }
                 flushed = Err(error);
+            }
+            // cladefs: before its directory may be opened again.
+            if let Some(lost) = self.lose_commits(last).await
+                && flushed.is_ok()
+            {
+                // A flush that panicked took them, and none is left to fail.
+                flushed = Err(lost.into());
             }
             {
                 let mut state = self.lock();
@@ -1630,7 +1743,7 @@ impl<D: Dir> LocalCell<D> {
             }
             drop(final_flushing);
         }
-        flushed
+        flushed.map_err(LastFlushError::Failed)
     }
 
     /// Where the `len` bytes at `offset` in `extent` are: in files, or zeros, where nothing was

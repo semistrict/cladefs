@@ -934,7 +934,8 @@ async fn drain_one_orphan(
             } else if let Err(err) = open_cell.detach_wal_if_caught_up().await {
                 log::warn!("cladefsd: peer WAL orphan drainer detach failed for {cell}: {err:?}");
             }
-            open_cell.close().await;
+            // Logged by the close itself: what it held is the bucket's, or its peer's still.
+            let _ = open_cell.close().await;
         }
         Err(err) => {
             log::info!("cladefsd: peer WAL orphan drainer skipped {cell}: {err}");

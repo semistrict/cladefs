@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! End-of-branch cluster and host invariant auditor for RewindVM deterministic exploration
+//! End-of-branch cluster and host invariant auditor for Falsum deterministic exploration
 //! (board 15732).
 //!
 //! Two subcommands:
@@ -1198,7 +1198,7 @@ mod imp {
             );
         }
 
-        // 3. Emit RewindVM coverage probe on clean pass.
+        // 3. Emit Falsum coverage probe on clean pass.
         buggify::probe("cluster_audit_passed");
         println!(
             "CLUSTER_AUDIT_PASSED bucket={} bucket_keys={} live_cells_verified={} \

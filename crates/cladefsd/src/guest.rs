@@ -234,6 +234,12 @@ impl Guest {
             .version)
     }
 
+    /// Quiesces its cell, as a VM paused to be migrated, or to release its cells, does before its
+    /// memory goes: everything it was told committed is local once this is answered.
+    pub async fn quiesce(&self) -> Result<(), Errno> {
+        self.call(&Request::Mappings { quiescent: true, release: false }).await.map(drop)
+    }
+
     /// Closes its connection, as a VM process that exits does: the daemon lets its cell go once
     /// what it committed is durable.
     pub fn close(self) {

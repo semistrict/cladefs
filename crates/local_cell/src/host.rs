@@ -261,6 +261,8 @@ pub struct Host {
     pub(crate) takings: crate::takings::Takings,
     /// cladefs: its cells whose bucket may lack commits they answered for.
     pub(crate) unuploaded: crate::unuploaded::Unuploaded,
+    /// cladefs: its cells that closed without commits they answered for.
+    pub(crate) lost: crate::lost::Lost,
     /// Host-wide upload lag-wait, segment framing, and commit-seal copy vs. new metrics (board 17254).
     pub(crate) upload_metrics: UploadHostMetrics,
     /// Host-wide active framing concurrency and zstd packer fan-out budget.
@@ -291,6 +293,7 @@ impl Host {
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
             unuploaded: crate::unuploaded::Unuploaded::default(),
+            lost: crate::lost::Lost::default(),
             upload_metrics: UploadHostMetrics::default(),
             framing: crate::framing::FramingBudget::new(),
         })
@@ -361,12 +364,29 @@ impl Host {
     /// without having uploaded all their cells committed, not opened and uploaded since, their
     /// directories here still. It asks the disk nothing, which may be what failed them.
     pub fn unuploaded(&self) -> Vec<CellId> {
-        self.unuploaded.cells()
+        self.unuploaded.all()
     }
 
-    /// cladefs: the directory of a cell at `from` was renamed to `to`, its cell closed.
-    pub fn moved_unuploaded(&self, from: &Path, to: &Path) {
-        self.unuploaded.moved(from, to);
+    /// cladefs: the commits the cell in the directory at `cell_dir` had answered for and closed
+    /// without, if any: its directory holds an older state than its user was told of, which is not
+    /// to be taken for the cell's, as a hand-over of it to another host would (board 19668). It asks
+    /// the disk where `cell_dir` is.
+    pub fn lost_commits(&self, cell_dir: &Path) -> Option<crate::LostCommits> {
+        self.lost.get(&crate::deferral::key(cell_dir))
+    }
+
+    /// cladefs: what this host's cells closed without, of the commits they had answered for, their
+    /// directories here still, and not gone on from since.
+    pub fn all_lost_commits(&self) -> Vec<crate::LostCommits> {
+        self.lost.all()
+    }
+
+    /// cladefs: the directory of a cell at `from` was renamed to `to`, its cell closed: what this
+    /// host keeps by its path, whether its commits are uploaded, and which were lost, goes along.
+    pub fn moved_dir(&self, from: &Path, to: &Path) {
+        let (from, to) = (crate::deferral::key(from), crate::deferral::key(to));
+        self.unuploaded.moved(&from, &to);
+        self.lost.moved(&from, &to);
     }
 
     /// How long this host's cells' commits waited to be made durable.
@@ -1369,8 +1389,8 @@ async fn delete_host_inner(
 pub(crate) const DELETED: &str = "store.deleted";
 
 /// Forgets what `host` keeps by the path of the cell directory at `cell_dir`, which is gone: what a
-/// failed making left there, and that its cell's commits are not uploaded, which went with it. What
-/// is made there next is what it is.
+/// failed making left there, and that its cell's commits are not uploaded, or were lost as it closed,
+/// which went with it. What is made there next is what it is.
 fn dir_gone(host: &Host, cell_dir: &Path) {
     key_gone(host, &crate::deferral::key(cell_dir));
 }
@@ -1378,7 +1398,8 @@ fn dir_gone(host: &Host, cell_dir: &Path) {
 /// [`dir_gone`], of the directory whose key ([`crate::deferral::key`]) is `key`.
 fn key_gone(host: &Host, key: &Path) {
     host.left_unmade.lock().unwrap().remove(key);
-    host.unuploaded.gone(key);
+    host.unuploaded.remove(key);
+    host.lost.remove(key);
 }
 
 /// Removes the cell directory at `cell_dir` by `removal`, and forgets what `host` keeps of it: that
@@ -3353,7 +3374,7 @@ mod removing_tests {
             let cell_dir = pool.join("cell");
             std::fs::create_dir_all(&cell_dir).unwrap();
             let cell = CellId { tenant: 0, id: 1 };
-            host.unuploaded.opened(&crate::deferral::key(&cell_dir), cell);
+            host.unuploaded.set(&crate::deferral::key(&cell_dir), cell);
             let case = format!("{says:?}");
             let removed = removing_dir_on(&host, &cell_dir, || {
                 if went {
