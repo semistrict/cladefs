@@ -17,8 +17,6 @@ filegroup(
 _LIB_SRCS = glob(["src/**/*.rs"])
 
 _BASE_DEPS = [
-    "//crates/block_device",
-    "//crates/host_fs",
     "//crates/extent_device",
 ]
 

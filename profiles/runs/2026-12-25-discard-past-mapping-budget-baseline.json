@@ -1,0 +1,67 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-25-discard-past-mapping-budget-baseline",
+  "recorded_at": "2026-12-25T16:20:00Z",
+  "kind": "e2e",
+  "title": "4 KiB discards past the mapping budget: each collapses its node",
+  "tags": [
+    "discard",
+    "dax",
+    "xfs",
+    "baseline"
+  ],
+  "source": {
+    "commit": "a171a38f7",
+    "branch": "t3/discard-cost",
+    "dirty": false,
+    "board_task": 19798
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+ (hotbed workspace VM); guest 6.18.65 xfs-debug",
+    "cpu_model": "AMD EPYC",
+    "cpus": 48,
+    "filesystem": "guest XFS dax=always on F_DISK",
+    "isolated_bench": false,
+    "build_config": "bazel release musl cladefsd"
+  },
+  "command": "CLADEFS_GUEST_KERNEL_BUILD=xfs-debug CLADEFS_XFSTESTS=generic/176,generic/180 scripts/test-e2e.sh dax-disk-xfstests-xfs-broad-3",
+  "cases": [
+    {
+      "suite": "xfstests-generic-176",
+      "name": "discards",
+      "parameters": {
+        "discard_bytes": 4096
+      },
+      "metrics": [
+        {
+          "name": "discards_total",
+          "value": 1394.973348226,
+          "unit": "s",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 2700.4,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "xfstests-generic-176",
+      "name": "daemon-memory",
+      "metrics": [
+        {
+          "name": "anon_peak",
+          "value": 10564.6,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "generic/176 on a 10 GiB disk, its xfs_scrub's FITRIM one discard per free extent. Two runs: the 516,571 discards' time is of one beside three others of the suite, where the disk's zero mapping was cut up before; the memory is of one alone, whose 16,231st discard copied all 10,554,978,304 dirty bytes of that mapping into the daemon (board 19848), and which was stopped after."
+}

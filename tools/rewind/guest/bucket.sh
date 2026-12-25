@@ -3,10 +3,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# RewindVM guest script for the S3 bucket node: cladefs-rewind-s3, crash-persisted, with BUGGIFY faults.
+# Falsim guest script for the S3 bucket node: cladefs-rewind-s3, crash-persisted, with BUGGIFY faults.
 set -eu
 
-export PATH="/bin:/rewind/tools/bin:$PATH"
+export PATH="/bin:/falsim/tools/bin:$PATH"
 BUCKET_IP="${BUCKET_IP:-10.0.0.1}"
 BUCKET_PORT="${BUCKET_PORT:-9000}"
 BUCKET_NAME="${BUCKET_NAME:-cladefs}"

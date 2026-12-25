@@ -22,7 +22,6 @@ pub use cladefs_core::{signals, thread};
 pub use cladefs_fs::import;
 #[cfg(unix)]
 pub use cladefs_wire::memory_backend;
-pub use cladefs_wire::memory_cell;
 
 pub use cladefsd;
 
@@ -39,7 +38,7 @@ pub use cladefs_core::dax::Anew;
 /// A DAX window's second stage in a guest's memory that its VMM maps, Hypervisor.framework's
 /// (board 13069).
 #[cfg(target_os = "macos")]
-pub use cladefs_core::dax::hvf::{FaultOutcome, GuestMemory, GuestRam, HvfSecondStage};
+pub use cladefs_core::dax::hvf::{FaultOutcome, GuestMemory, HvfSecondStage};
 pub use cladefs_core::{
     Access, AccessFailures, CellAccess, CellHolding, CellId, CellOf, CellRole, CellSnapshot,
     CellVersion, Commit, DaxWindow, Errno, Error, ExtentId, ExtentInfo, FailingRun, Failure, Host,
@@ -53,5 +52,5 @@ pub use cladefs_core::{
 };
 pub use cladefs_fs::{OpenCellDevice, Storage};
 pub use cladefs_wire::{
-    BlockAttached, BlockRun, CellClient, CustomStage, DaemonConnection, DaemonDevice, Unmapped,
+    BlockAttached, BlockRun, CellClient, CustomStage, DaemonConnection, DaemonDevice,
 };

@@ -279,7 +279,185 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 
+    out.extend(far_behind_bucket_seeds());
+    out.extend(model_bookkeeping_seeds());
+    out.extend(uploaded_extent_freed_seeds());
     out
+}
+
+/// A writer whose bucket takes nothing goes as far ahead of it as its peer has room for, many small
+/// commits or few large ones, then waits; lost there, its cell is another host's with every commit
+/// answered, and, not lost, it goes on once the bucket is back (board 19613).
+fn far_behind_bucket_seeds() -> Vec<Vec<u8>> {
+    let write = |size, burst_len, salt| Op::GuestWriteCommit {
+        cell_idx: 0,
+        commit: SimCommit::Ordered,
+        size,
+        burst_len,
+        salt,
+    };
+    let taken = [
+        Op::CrashHost { host: 1, lose_disk: true, restart_now: false },
+        Op::BucketFault { level: BucketFaultLevel::Healthy },
+        Op::TakeCell { cell_idx: 0, target_host: 3, force_drop_wal: false },
+    ];
+    let goes_on = [
+        Op::BucketFault { level: BucketFaultLevel::Healthy },
+        Op::SyncCell { cell_idx: 0 },
+        write(WriteSize::Block4K, 4, 59),
+    ];
+    let mut out = Vec::new();
+    for (size, bursts) in [(WriteSize::Block4K, 5), (WriteSize::MultiPart96K, 1)] {
+        for ending in [&taken, &goes_on] {
+            let mut cfg = ClusterConfig::standard_3host();
+            cfg.low_recovery_limit = true;
+            let mut ops = vec![
+                Op::CreateCell {
+                    host: 1,
+                    tenant: 0,
+                    kind: SimCellKind::Disk,
+                    fsync: SimFsync::Wal,
+                    ephemeral: false,
+                    large_cap: false,
+                    short_upload_interval: false,
+                },
+                Op::GuestOpen { cell_idx: 0 },
+                Op::GuestWriteCommit {
+                    cell_idx: 0,
+                    commit: SimCommit::Uploaded,
+                    size: WriteSize::Block4K,
+                    burst_len: 1,
+                    salt: 50,
+                },
+                // The first commit its peer answers attaches it, which writes the cell's head.
+                write(WriteSize::Block4K, 1, 49),
+                Op::BucketFault { level: BucketFaultLevel::BlackHole },
+            ];
+            ops.extend((0..bursts).map(|burst| write(size, 4, 51 + burst)));
+            ops.extend_from_slice(ending);
+            ops.push(Op::GuestReadVerify { cell_idx: 0 });
+            out.push(tape::encode_schedule(&base_schedule(120 + out.len() as u64, cfg, ops)));
+        }
+    }
+    out
+}
+
+/// Schedules whose daemons did as asked while the model expected an extent it shouldn't have
+/// (board 19583), as the nightly hunt found them.
+fn model_bookkeeping_seeds() -> Vec<Vec<u8>> {
+    let wal_cell = Op::CreateCell {
+        host: 1,
+        tenant: 0,
+        kind: SimCellKind::Disk,
+        fsync: SimFsync::Wal,
+        ephemeral: false,
+        large_cap: false,
+        short_upload_interval: false,
+    };
+    let write = |size, burst_len, salt| Op::GuestWriteCommit {
+        cell_idx: 0,
+        commit: SimCommit::Ordered,
+        size,
+        burst_len,
+        salt,
+    };
+    let free = Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Ordered };
+    let read = Op::GuestReadVerify { cell_idx: 0 };
+    let blackhole = Op::BucketFault { level: BucketFaultLevel::BlackHole };
+    let healthy = Op::BucketFault { level: BucketFaultLevel::Healthy };
+    let mut quiet = ClusterConfig::standard_3host();
+    quiet.ephemeral = false;
+    quiet.buggify = false;
+
+    // 1. A read settles an extent of a Peer WAL cell, which is then freed: after a forced take.
+    let settled_after_forced_take = vec![
+        wal_cell,
+        write(WriteSize::Block4K, 1, 0),
+        Op::TakeCell { cell_idx: 0, target_host: 3, force_drop_wal: true },
+        read,
+        free,
+    ];
+    // 2. The same after a commit that failed as the backup crashed.
+    let settled_after_backup_crash = vec![
+        wal_cell,
+        Op::GuestOpen { cell_idx: 0 },
+        blackhole,
+        write(WriteSize::Block4K, 1, 0),
+        healthy,
+        Op::CrashHost { host: 2, lose_disk: true, restart_now: false },
+        Op::SyncCell { cell_idx: 0 },
+        read,
+        free,
+    ];
+    // 3. A forced take times out while the bucket is away, the owner goes on acknowledging
+    //    writes, and the take lands, dropping them, once the bucket answers.
+    let mut buggified = ClusterConfig::standard_3host();
+    buggified.compress_segments = false;
+    buggified.defer_warm = true;
+    buggified.inline_cleanup = false;
+    buggified.nvme_latency = true;
+    let forced_take_lands_late = vec![
+        wal_cell,
+        Op::GuestOpen { cell_idx: 0 },
+        write(WriteSize::Block4K, 2, 0x20),
+        blackhole,
+        write(WriteSize::Block4K, 2, 0x20),
+        write(WriteSize::Block4K, 4, 0x21),
+        write(WriteSize::Block4K, 2, 0x20),
+        Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: true },
+        write(WriteSize::Block4K, 2, 0x21),
+        write(WriteSize::Block4K, 4, 0),
+        write(WriteSize::MultiPart96K, 2, 3),
+        write(WriteSize::Block4K, 4, 0x21),
+        write(WriteSize::Block4K, 2, 0x21),
+        write(WriteSize::Block4K, 2, 0x21),
+        write(WriteSize::Block4K, 1, 0xa7),
+        healthy,
+        write(WriteSize::Block4K, 2, 0x21),
+        Op::CrashHost { host: 1, lose_disk: false, restart_now: false },
+    ];
+
+    [
+        base_schedule(0, quiet, settled_after_forced_take),
+        base_schedule(0, quiet, settled_after_backup_crash),
+        base_schedule(0x1900_0065, buggified, forced_take_lands_late),
+    ]
+    .iter()
+    .map(tape::encode_schedule)
+    .collect()
+}
+
+/// An extent the bucket has, freed by a commit the bucket hasn't, is gone for its own host's next
+/// read: from the free's commit on, not from its upload on.
+fn uploaded_extent_freed_seeds() -> Vec<Vec<u8>> {
+    let mut quiet = ClusterConfig::standard_3host();
+    quiet.ephemeral = false;
+    quiet.buggify = false;
+    let schedule = |fsync| {
+        let ops = vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::GuestOpen { cell_idx: 0 },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Uploaded,
+                size: WriteSize::Block4K,
+                burst_len: 1,
+                salt: 0,
+            },
+            Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Ordered },
+            Op::GuestReadVerify { cell_idx: 0 },
+        ];
+        tape::encode_schedule(&base_schedule(0, quiet, ops))
+    };
+    vec![schedule(SimFsync::Ordered), schedule(SimFsync::Wal)]
 }
 
 /// Seeds focused on ephemeral live migration, promotion, aborts, decommission, and persistent cell

@@ -518,14 +518,14 @@ async fn based(
         }
     }
     base.commit(None).await.unwrap();
-    base.close().await;
+    base.close().await.unwrap();
     let base = open(&made.join("base")).await;
     let (version, asked, _) =
         run.asked(async || base.uploaded_version_at(made.join("copy")).await.unwrap()).await;
     let line = asked.line(Duration::ZERO, &run.names);
     println!("SETUP extents={extents} version of the base: {line}");
     let cell = base.cell();
-    base.close().await;
+    base.close().await.unwrap();
     (cell, version)
 }
 
@@ -796,7 +796,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         assert_eq!(snap_asked.down, 0);
         assert!(snap_events.is_empty());
         vm.drop_versions(&[snap_id].into()).await.unwrap();
-        vm.close().await;
+        vm.close().await.unwrap();
 
         let (_, del_asked, del_events) = run
             .asked(async || host_cell::delete(&at("vm"), Some(&bucket), || Ok(1)).await.unwrap())
@@ -819,7 +819,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         // Also check deleting an unwritten closed fork.
         taken.fork(&at("unwritten"), DEFAULT_TENANT).await.unwrap();
         let unwritten = opened_read(&at("unwritten")).await;
-        unwritten.close().await;
+        unwritten.close().await.unwrap();
         let (_, del_unw_asked, del_unw_events) = run
             .asked(async || {
                 host_cell::delete(&at("unwritten"), Some(&bucket), || Ok(1)).await.unwrap()
@@ -977,13 +977,13 @@ async fn restores_connect_to_the_bucket_no_more() {
         if let Some(predicted) = opened.predicted() {
             predicted.await.unwrap();
         }
-        opened.close().await;
+        opened.close().await.unwrap();
         (forked - before, server.connections() - forked)
     };
     let mut connected = Vec::new();
     for name in ["first", "second", "third"] {
         connected.push(restore(name).await);
     }
-    taken.close().await;
+    taken.close().await.unwrap();
     assert_eq!(connected, [(0, 0); 3]);
 }

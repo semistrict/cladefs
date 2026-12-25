@@ -2237,23 +2237,6 @@ pub(super) struct DaxDisk {
 }
 
 #[cfg(target_os = "macos")]
-fn dax_disk_add_range(ranges: &mut Vec<std::ops::Range<u64>>, added: std::ops::Range<u64>) {
-    if added.is_empty() {
-        return;
-    }
-    ranges.push(added);
-    ranges.sort_by_key(|r| r.start);
-    let mut merged: Vec<std::ops::Range<u64>> = Vec::with_capacity(ranges.len());
-    for range in ranges.drain(..) {
-        match merged.last_mut() {
-            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => merged.push(range),
-        }
-    }
-    *ranges = merged;
-}
-
-#[cfg(target_os = "macos")]
 fn dax_disk_overlay_discards(
     run: std::ops::Range<u64>,
     contents: Option<block_device::Contents>,

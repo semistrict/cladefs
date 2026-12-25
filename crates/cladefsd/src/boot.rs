@@ -288,7 +288,7 @@ pub(super) async fn boot_embedded_with_vars(
                 local_cell::peer_wal::PeerWalDisk { root, host_disk: Arc::clone(&disk.host_disk) }
             })
             .collect();
-        let store = local_cell::peer_wal::PeerWalStore::open(disks)
+        let store = local_cell::peer_wal::PeerWalStore::open(disks, daemon.recovery_limit())
             .await
             .context("initializing process-scoped Peer WAL scratch store")?;
         log::info!(

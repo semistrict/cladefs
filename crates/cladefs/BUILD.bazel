@@ -142,7 +142,7 @@ cladefs_rust_binary(
     deps = _PROD_BIN_DEPS,
 )
 
-# RewindVM exploration's harness (tools/rewind, //:rewind_bins): the chaos client and its agent, the
+# Falsim exploration's harness (tools/rewind, //:rewind_bins): the chaos client and its agent, the
 # memory-cell driver, the bucket audit and the fast S3 server the explorer's guests run.
 [
     cladefs_rust_binary(
@@ -264,7 +264,6 @@ _INTEGRATION_TESTS = {
     # exclusive, one test at a time: wall-clock budgets mean nothing beside other tests' load,
     # its own Ordered and Wal cases' included (board 16444).
     "latency_budget": {"linux": True, "common": True, "bins": [], "data": [], "isolated": True, "compile_data": ["tests/budget-known"], "tags": ["exclusive"], "env": {"CLADEFS_ISOLATED_JOBS": "1"}},
-    "memory_cell": {"linux": True, "common": False, "bins": [], "data": [], "isolated": True},
     "fdisk_shadow_fuzz": {"linux": True, "common": False, "bins": [], "data": [], "isolated": True, "tags": ["slow"], "timeout": "long"},
     "migration": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [":peer_tls_testdata"], "tags": ["slow"]},
     "fuse": {"linux": True, "common": True, "bins": [], "data": [], "tags": ["fuse"]},

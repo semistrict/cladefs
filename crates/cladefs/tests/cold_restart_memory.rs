@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 
-/// The daemon's caches' memory, as the RewindVM's hosts give theirs.
+/// The daemon's caches' memory, as Falsim exploration's hosts give theirs.
 const MEMORY: u64 = 64 * MIB;
 
 /// The cells written before the kill, each this much in extents of [`EXTENT`], committed every
@@ -400,7 +400,7 @@ fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
     drop(daemon);
     let mut over = past("writing", &writing, &budget);
 
-    // Started again with the bucket answering, slowly, as the RewindVM's does: the boot scan's
+    // Started again with the bucket answering, slowly, as the exploration's does: the boot scan's
     // cells opened, their logs replayed and their segments uploaded, while their VMs open them
     // again, all at once.
     setup.fault("latency-ms=100");

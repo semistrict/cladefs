@@ -199,8 +199,8 @@ pub(crate) struct Shared {
     /// may make as the machine goes, after its VM: none once it is gone, which mapped nothing
     /// more ([`Shared::map_window`]).
     live: RwLock<bool>,
-    /// Its RAM, if its caller gave it ([`Ram::Given`]): a memory cell's window, which maps its
-    /// pages anew as the machine runs.
+    /// Its RAM, if its caller gave it ([`Ram::Given`]): a memory backend's, whose client maps
+    /// its pages anew as the machine runs.
     ram: Option<Arc<ram::GuestRam>>,
 }
 

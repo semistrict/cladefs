@@ -407,6 +407,9 @@ _Avoid_: packing, sealing
 
 **Part**: A 1 MiB unit of an object, compressed, encrypted and fetched on its own.
 
+**Recovery limit**: The most a taker reads of a cell off its backup peer (`local_cell::peer_wal::MAX_RECOVERY_BYTES`, 256 MiB), and so the most the peer holds of it: past it, an `Fsync::Wal` commit waits for the bucket.
+_Avoid_: lag bound (how far behind its commits a cell's uploads may be, whatever its peer holds)
+
 **Upload**: Putting a write-ahead log's segment into the bucket.
 
 **Acknowledged**: Of a segment: counted by a GET of the taking record, sent after the segment and every one before it returned, finding the writer's taking still, so the bucket has it and it may leave the cell directory.
@@ -462,6 +465,9 @@ _Avoid_: cookie (Erlang's is a shared secret for authentication), generation
 
 **Crash bound**: The suffix of changes recovery can lose.
 Ordered alone gives no fixed time guarantee if flushing stalls or fails.
+
+**Lost commits** (`local_cell::LostCommits`): Commits a cell answered for and closed without, its host still up, as its disk refused them for good or a deletion had no use for them.
+The host remembers them by the cell's directory, and takes what is left there for the cell only once a VM goes on from it, as after a crash.
 
 **Drain**: The daemon's bounded shutdown on SIGTERM.
 It stops new work, closes open cells and waits for bucket-backed uploads.

@@ -2,11 +2,11 @@
 # Copyright 2026 The cladefs Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Coverage-guided RewindVM exploration of unmodified cladefs, one suite a run.
+"""Coverage-guided Falsim exploration of unmodified cladefs, one suite a run.
 
-Boots a RewindVM cluster (a bucket node running cladefs-rewind-s3, two cladefsd hosts, a driver)
+Boots a Falsim cluster (a bucket node running cladefs-rewind-s3, two cladefsd hosts, a driver)
 and explores it with `Cluster.explore(mode="guided")`:
-  - `/dev/rewind-cov` BUGGIFY wired into cladefs's `bucket_cell::buggify!()` sites (`--config=rewind-x86_64`)
+  - `/dev/falsim-cov` BUGGIFY wired into cladefs's `bucket_cell::buggify!()` sites (`--config=rewind-x86_64`)
   - named probes, continuous `probe_max` counters, cross-node pairs and switch features
   - optional LLVM SanCov 8-bit edge counters (`--config=rewind-sancov-x86_64`, `--sancov-nodes`)
   - a nemesis (partitions, heals, pauses, hard crashes and cold restarts)
@@ -14,10 +14,10 @@ and explores it with `Cluster.explore(mode="guided")`:
   - failure recording and lineage minimization
 
 tools/rewind/run_kvm_explore.sh builds everything and runs this once a suite; run by hand, give it
-the RewindVM binary, its guest kernel and initrd, and the rootfs (flags or REWIND_* variables), from
-the RewindVM SDK's environment (--run-once runs one branch and prints its nodes' logs instead):
+the Falsim binary, its guest kernel and initrd, and the rootfs (flags or FALSIM_* variables), from
+the Falsim SDK's environment (--run-once runs one branch and prints its nodes' logs instead):
 
-  uv run --directory "$REWIND_REPO/sdk/python" python -u tools/rewind/explore.py \\
+  uv run --directory "$FALSIM_REPO/sdk/python" python -u tools/rewind/explore.py \\
       --suite full_chaos --time-budget-s 90 --branches 500
 """
 
@@ -31,7 +31,7 @@ import sys
 import time
 from pathlib import Path
 
-from rewind import Cluster, DiskFaults
+from falsim import Cluster, DiskFaults
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GUEST_DIR = REPO_ROOT / "tools" / "rewind" / "guest"
@@ -115,13 +115,13 @@ def guest_script(name: str) -> str:
 
 def rootfs_from_args(args: argparse.Namespace) -> Path:
     """Checks the artifacts and points the SDK's Cluster at the hypervisor and its guest."""
-    rewind_bin = artifact(args.rewind_bin, "REWIND_BIN", "RewindVM binary")
-    kernel = artifact(args.kernel, "REWIND_KERNEL", "guest kernel")
-    initrd = artifact(args.initrd, "REWIND_INITRD", "guest initrd")
-    rootfs = artifact(args.rootfs, "REWIND_ROOTFS", "rootfs image")
-    os.environ["REWIND_BIN"] = str(rewind_bin)
-    os.environ["REWIND_KERNEL"] = str(kernel)
-    os.environ["REWIND_INITRD"] = str(initrd)
+    falsim_bin = artifact(args.falsim_bin, "FALSIM_BIN", "Falsim binary")
+    kernel = artifact(args.kernel, "FALSIM_KERNEL", "guest kernel")
+    initrd = artifact(args.initrd, "FALSIM_INITRD", "guest initrd")
+    rootfs = artifact(args.rootfs, "FALSIM_ROOTFS", "rootfs image")
+    os.environ["FALSIM_BIN"] = str(falsim_bin)
+    os.environ["FALSIM_KERNEL"] = str(kernel)
+    os.environ["FALSIM_INITRD"] = str(initrd)
     return rootfs
 
 
@@ -326,6 +326,42 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
     return c, warm_ms
 
 
+def only_ran_out_of_virtual_time(outcome: dict) -> bool:
+    """Whether a failed branch failed at nothing but finishing in time. One that also broke an
+    assertion, or lost a node, on the way there has that node's reason beside the timeout's."""
+    return outcome.get("stop") == "max_virtual_time" and not any(
+        reason.startswith("node ") for reason in outcome.get("failure_reasons", [])
+    )
+
+
+# Probes that only cladefsd's own code reaches, one of them in every suite: the driver's, the bucket's
+# and the audit's say nothing of whether the daemons are instrumented.
+DAEMON_PROBES = frozenset({
+    "disk_pool_governance_update",
+    "fdisk_attach",
+    "fdisk_commit",
+    "import_ext4_start",
+    "import_xfs_proto",
+    "stream_auth_ok",
+})
+
+
+def why_unexplored(report: dict, buggify: bool) -> list[str]:
+    """Why a report says nothing of cladefs, though no branch of it need have failed."""
+    reasons = []
+    if not report.get("passed"):
+        reasons.append("no branch passed: the cluster never came up, or every branch hung")
+    # cladefs's shim (bucket_cell::buggify) does without a coverage region it can't open or whose
+    # layout it doesn't know, so branches pass without either when its names aren't Falsim's.
+    if DAEMON_PROBES.isdisjoint(report.get("probes", [])):
+        reasons.append("cladefsd reached none of its probes: it did not find Falsim's coverage region")
+    if buggify and not report.get("buggify_sites"):
+        reasons.append("no BUGGIFY site was drawn: there were no faults to inject")
+    if report.get("aborted_reason"):
+        reasons.append(f"Falsim stopped it early: {report['aborted_reason']}")
+    return reasons
+
+
 async def run_explore(args: argparse.Namespace) -> int:
     sancov_filter, sancov_nodes = parse_sancov_selection(args.sancov_nodes)
     c, warm_ms = build_cluster(args, rootfs_from_args(args))
@@ -365,6 +401,12 @@ async def run_explore(args: argparse.Namespace) -> int:
             sancov_nodes=sancov_nodes,
         )
 
+    outcomes = report.get("outcomes", [])
+    failures = [o for o in outcomes if not o.get("passed", True)]
+    timeout_failures = [o for o in failures if only_ran_out_of_virtual_time(o)]
+    real_failures = [o for o in failures if not only_ran_out_of_virtual_time(o)]
+    report["real_failures_count"] = len(real_failures)  # For run_kvm_explore.sh's summary.
+
     out_path = (
         Path(args.report_out).expanduser()
         if args.report_out
@@ -374,13 +416,6 @@ async def run_explore(args: argparse.Namespace) -> int:
     out_path.write_text(json.dumps(report, indent=2))
     print(f"\n=== Report saved to {out_path} ===")
 
-    outcomes = report.get("outcomes", [])
-    real_failures = [
-        o for o in outcomes if not o.get("passed", True) and o.get("stop") != "max_virtual_time"
-    ]
-    timeout_failures = [
-        o for o in outcomes if not o.get("passed", True) and o.get("stop") == "max_virtual_time"
-    ]
     corpus = report.get("corpus", [])
     summary = {
         "name": report.get("name"),
@@ -406,6 +441,8 @@ async def run_explore(args: argparse.Namespace) -> int:
         "cross_node_pairs": report.get("cross_node_pairs"),
         "switch_features": report.get("switch_features"),
         "sancov": report.get("sancov", {}),
+        "buggify_sites": report.get("buggify_sites", 0),
+        "aborted_reason": report.get("aborted_reason"),
         "probes_reached": len(report.get("probes", [])),
         "probes": report.get("probes", []),
         "max_probes": report.get("max_probes", {}),
@@ -414,9 +451,10 @@ async def run_explore(args: argparse.Namespace) -> int:
         "first_failure": report.get("first_failure"),
     }
     print(json.dumps(summary, indent=2))
-    # A suite none of whose branches passed explored nothing: the cluster never came up, or every
-    # branch hung. Either is a failure, though no branch reported one.
-    if real_failures or not report.get("passed") or (args.fail_on_timeout and timeout_failures):
+    unexplored = why_unexplored(report, buggify=not args.no_buggify)
+    for reason in unexplored:
+        print(f"explore.py: {args.suite} did not explore cladefs: {reason}", file=sys.stderr)
+    if real_failures or unexplored or (args.fail_on_timeout and timeout_failures):
         return 1
     return 0
 
@@ -491,10 +529,10 @@ async def run_once(args: argparse.Namespace) -> int:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--suite", choices=sorted(CHAOS_CLIENT_SUITES) + list(ORACLE_SUITES), default="full_chaos")
-    p.add_argument("--rewind-bin", default=None, help="RewindVM binary (default: $REWIND_BIN)")
-    p.add_argument("--kernel", default=None, help="RewindVM guest kernel (default: $REWIND_KERNEL)")
-    p.add_argument("--initrd", default=None, help="RewindVM guest initrd (default: $REWIND_INITRD)")
-    p.add_argument("--rootfs", default=None, help="cladefs EROFS rootfs (default: $REWIND_ROOTFS)")
+    p.add_argument("--falsim-bin", default=None, help="Falsim binary (default: $FALSIM_BIN)")
+    p.add_argument("--kernel", default=None, help="Falsim guest kernel (default: $FALSIM_KERNEL)")
+    p.add_argument("--initrd", default=None, help="Falsim guest initrd (default: $FALSIM_INITRD)")
+    p.add_argument("--rootfs", default=None, help="cladefs EROFS rootfs (default: $FALSIM_ROOTFS)")
     p.add_argument(
         "--report-out",
         default=None,
@@ -588,7 +626,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--minimize",
         action="store_true",
-        help="Minimize a failure's lineage (unbounded: RewindVM's time budget does not cover it)",
+        help="Minimize a failure's lineage (up to 64 more branches, which the time budget does not cover)",
     )
     p.add_argument("--wall-timeout-s", type=int, default=35)
     p.add_argument("--run-all", action="store_true")

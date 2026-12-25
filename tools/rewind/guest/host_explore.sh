@@ -3,14 +3,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# Autonomous RewindVM guest script for coverage-guided exploration of a cladefs host node.
+# Autonomous Falsim guest script for coverage-guided exploration of a cladefs host node.
 # Runs unmodified `cladefsd` (with SanCov + BUGGIFY + probe instrumentation) alongside
 # `cladefs-rewind-driver chaos-agent` on port 9100. Survives nemesis cold-restarts and
 # temporary bucket partitions without false failures, while immediately reporting any
-# cladefsd panic or BUGGIFY VIOLATION straight to `/dev/rewind`.
+# cladefsd panic or BUGGIFY VIOLATION straight to `/dev/falsim`.
 set -eu
 
-export PATH="/bin:/rewind/tools:/rewind/tools/bin:$PATH"
+export PATH="/bin:/falsim/tools:/falsim/tools/bin:$PATH"
 NODE_NAME="${NODE_NAME:-host}"
 DAEMON_MEM_BYTES="${DAEMON_MEM_BYTES:-67108864}"
 
@@ -46,7 +46,7 @@ mkdir -p /run/cladefsd /data/cells /data/ephemeral /tmp/logs
 
 # Start chaos-agent immediately so driver can probe HEALTH and panic watchdog runs from t=0.
 # Keep SanCov edge coverage focused strictly on the SUT (`cladefsd`, `cladefs-gc`) while keeping
-# `/dev/rewind-cov` probes active on harness helpers (`CLADEFS_REWIND_NO_SANCOV=1`).
+# `/dev/falsim-cov` probes active on harness helpers (`CLADEFS_REWIND_NO_SANCOV=1`).
 CLADEFS_REWIND_NO_SANCOV=1 /bin/cladefs-rewind-driver chaos-agent 0.0.0.0:9100 > /tmp/logs/chaos-agent.log 2>&1 < /dev/null &
 AGENT_PID=$!
 
@@ -68,7 +68,7 @@ if [ "${CLADEFS_LIVE_GC:-0}" = "1" ] && [ -x /bin/cladefs-gc ]; then
             /bin/cladefs-gc "$CLADEFSD_BUCKET" --lease 2 >> /tmp/logs/cladefs-gc.log 2>&1 || true
             if grep -qE "panicked at|BUGGIFY VIOLATION|SIGSEGV|SIGABRT|fatal runtime error|assertion failed" /tmp/logs/cladefs-gc.log 2>/dev/null; then
                 LINE=$(grep -m1 -E "panicked at|BUGGIFY VIOLATION|SIGSEGV|SIGABRT|fatal runtime error|assertion failed" /tmp/logs/cladefs-gc.log || true)
-                printf 'rewind-sdk 1 always fail cladefs_gc_panic %s: %s\n' "$NODE_NAME" "$LINE" > /dev/rewind 2>/dev/null || true
+                printf 'falsim-sdk 1 always fail cladefs_gc_panic %s: %s\n' "$NODE_NAME" "$LINE" > /dev/falsim 2>/dev/null || true
                 echo "CLADEFS_GC_PANIC node=${NODE_NAME} line=${LINE}"
                 exit 1
             fi
@@ -163,7 +163,7 @@ TOML
 
     if grep -qE "panicked at|BUGGIFY VIOLATION|SIGSEGV|SIGABRT|fatal runtime error|assertion failed" /tmp/logs/cladefsd.log 2>/dev/null; then
         LINE=$(grep -m1 -E "panicked at|BUGGIFY VIOLATION|SIGSEGV|SIGABRT|fatal runtime error|assertion failed" /tmp/logs/cladefsd.log || true)
-        printf 'rewind-sdk 1 always fail cladefsd_panic %s: %s\n' "$NODE_NAME" "$LINE" > /dev/rewind 2>/dev/null || true
+        printf 'falsim-sdk 1 always fail cladefsd_panic %s: %s\n' "$NODE_NAME" "$LINE" > /dev/falsim 2>/dev/null || true
         echo "CLADEFSD_PANIC node=${NODE_NAME} rc=${RC} line=${LINE}"
         exit 1
     fi
@@ -171,7 +171,7 @@ TOML
     # branch's time limit, where it would pass for a hang.
     if grep -q "^Error: in config" /tmp/logs/cladefsd.log 2>/dev/null; then
         LINE=$(grep -m1 "^Error: in config" /tmp/logs/cladefsd.log)
-        printf 'rewind-sdk 1 always fail cladefsd_config %s: %s\n' "$NODE_NAME" "$LINE" > /dev/rewind 2>/dev/null || true
+        printf 'falsim-sdk 1 always fail cladefsd_config %s: %s\n' "$NODE_NAME" "$LINE" > /dev/falsim 2>/dev/null || true
         echo "CLADEFSD_CONFIG node=${NODE_NAME} line=${LINE}"
         exit 1
     fi
@@ -183,7 +183,7 @@ TOML
     if [ "$RC" -ge 128 ]; then
         # Who sent it: the kernel's own word (an OOM kill names its victim and the memory it held).
         KERN=$(busybox dmesg 2>/dev/null | grep -iE "oom|killed process|out of memory" | tail -n 3 | tr '\n' ' ')
-        printf 'rewind-sdk 1 always fail cladefsd_signal %s exited with signal rc=%s kernel: %s\n' "$NODE_NAME" "$RC" "${KERN:-none}" > /dev/rewind 2>/dev/null || true
+        printf 'falsim-sdk 1 always fail cladefsd_signal %s exited with signal rc=%s kernel: %s\n' "$NODE_NAME" "$RC" "${KERN:-none}" > /dev/falsim 2>/dev/null || true
         echo "CLADEFSD_SIGNAL node=${NODE_NAME} rc=${RC} kernel: ${KERN:-none}"
         busybox dmesg 2>/dev/null | tail -n 40 || true
         exit 1

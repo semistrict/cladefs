@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Guest driver exercising cladefsd's `ServeMemory` backend (`cladefs_wire::memory_backend`)
-//! inside RewindVM deterministic simulation clusters:
+//! inside Falsim deterministic simulation clusters:
 //! - `create-ephemeral-memory GRPC_SOCK SIZE_BYTES [--tenant T]`
 //! - `serve-memory GRPC_SOCK CELL SOCKET_PATH [--persist-deadline-ms N]`
 //! - `vmm-session SOCKET_PATH SIZE_BYTES FIFO_PATH [--eager | --uffd | --auto] [--wp]`

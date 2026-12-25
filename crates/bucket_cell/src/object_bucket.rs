@@ -1130,7 +1130,7 @@ impl ObjectBucket {
 
 /// cladefs: the longest a write is held by [`zombie_hold`]: what a simulation's bound on work
 /// that writes to the bucket counts, a hold per write (board 17463).
-/// Under RewindVM (`--config=rewind-sancov` outside tests), capped at 50 ms so `FlipBuggify`
+/// Under Falsim (`--config=rewind-sancov` outside tests), capped at 50 ms so `FlipBuggify`
 /// still creates write races without triggering 45-second wall-clock timeouts.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub const ZOMBIE_HOLD: std::time::Duration = std::time::Duration::from_millis(50);

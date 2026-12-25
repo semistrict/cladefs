@@ -10,6 +10,7 @@
 //! pipeline for direct SQLite (`sqlite_cladefs`) and unkernel DAX (`cladefs_gofer`) clients.
 
 use super::*;
+use block_device::ranges::{add_range, sub_range};
 use block_device::{BlockDevice, Contents};
 use cladefs_wire::codec::{BlockAttached, BlockRun};
 use std::collections::VecDeque;
@@ -209,28 +210,12 @@ impl Drop for BudgetedBuf {
 /// Inserts `range` into a sorted, coalesced discard list, refusing disjoint growth past
 /// [`MAX_PENDING_DISCARDS`] so a client cannot grow daemon memory without committing.
 fn add_discard_range(ranges: &mut Vec<Range<u64>>, range: Range<u64>) -> Result<(), Errno> {
-    if range.start >= range.end {
-        return Ok(());
-    }
-    let idx = ranges.partition_point(|r| r.end < range.start);
-    let mut merge_start = range.start;
-    let mut merge_end = range.end;
-    let mut end_idx = idx;
-    while end_idx < ranges.len() && ranges[end_idx].start <= merge_end {
-        merge_start = merge_start.min(ranges[end_idx].start);
-        merge_end = merge_end.max(ranges[end_idx].end);
-        end_idx += 1;
-    }
-    if end_idx == idx {
-        if ranges.len() >= MAX_PENDING_DISCARDS {
-            return Err(Errno::EAGAIN);
-        }
-        ranges.insert(idx, merge_start..merge_end);
-    } else {
-        ranges[idx] = merge_start..merge_end;
-        if end_idx > idx + 1 {
-            ranges.drain(idx + 1..end_idx);
-        }
+    add_range(ranges, range.clone());
+    // One more than before, so `range` met none of the others: taking it out leaves them as they
+    // were.
+    if ranges.len() > MAX_PENDING_DISCARDS {
+        sub_range(ranges, range);
+        return Err(Errno::EAGAIN);
     }
     Ok(())
 }

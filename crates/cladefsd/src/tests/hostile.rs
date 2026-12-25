@@ -1057,6 +1057,13 @@ impl Alice {
         self.pages.iter().filter(|page| matches!(page, Page::Private(_))).count()
     }
 
+    /// Checks that her window holds host memory for her private pages alone: a page that is private
+    /// no more has given its memory back (board 8497).
+    fn check_private_memory(&self) -> Result<(), String> {
+        let held = self.client.private_memory_held().unwrap();
+        expect("private memory", held, self.private_pages() as u64 * page_size())
+    }
+
     /// The window's pages `at`, and so many after as `pages` says, within it.
     fn range(at: u8, pages: u8) -> std::ops::Range<usize> {
         let at = at as usize % ALICE_PAGES;
@@ -1240,7 +1247,7 @@ impl Alice {
         let unmapped = self.client.unmap(0, ALICE_PAGES as u64 * ps);
         expect("a case's first unmap", unmapped, Ok(()))?;
         self.pages.fill(Page::Unmapped);
-        Ok(())
+        self.check_private_memory()
     }
 
     /// `error`, at her op `index`, with what her window and model hold.
@@ -1267,7 +1274,8 @@ impl Alice {
     fn case(&mut self, ops: &[AliceOp]) -> Result<(), String> {
         self.begin()?;
         for (index, op) in ops.iter().enumerate() {
-            self.run(*op).map_err(|error| self.explained(index, error))?;
+            (self.run(*op).and_then(|()| self.check_private_memory()))
+                .map_err(|error| self.explained(index, error))?;
         }
         let ps = page_size() as usize;
         for at in 0..ALICE_PAGES {
@@ -1631,6 +1639,10 @@ struct Shared {
     last_stage: AtomicU64,
     /// cladefs: whether it said what may end its connection ([`Seen::may_end`]).
     may_end: std::sync::atomic::AtomicBool,
+    /// Whether it said its [`LastWords`], held as it says them and as its receiving thread
+    /// acknowledges: what came after them would be the payload or the rest of the header they
+    /// leave out, and the daemon would rightly wait on for a next message (board 19580).
+    said_last: Mutex<bool>,
 }
 
 impl Shared {
@@ -1640,6 +1652,19 @@ impl Shared {
         if id > self.last_stage.load(Ordering::Relaxed) {
             self.may_end.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// What it asked that the daemon hasn't answered, for a case that hangs to name: the first of
+    /// them, by their IDs, and how many there are.
+    fn unanswered(&self) -> String {
+        let statuses = self.answers.statuses.lock().unwrap();
+        let (statuses, ended) = &*statuses;
+        let sent = self.sent.lock().unwrap();
+        let mut asked: Vec<&Header> =
+            sent.values().filter(|sent| !statuses.contains_key(&sent.id)).collect();
+        asked.sort_by_key(|sent| sent.id);
+        let first = &asked[..asked.len().min(8)];
+        format!("ended {ended}, {} of {} unanswered: {first:?}", asked.len(), sent.len())
     }
 }
 
@@ -1767,6 +1792,10 @@ fn receive(
         }
         shared.last_stage.fetch_max(header.id, Ordering::Relaxed);
         let ack = |id| {
+            let said_last = shared.said_last.lock().unwrap();
+            if *said_last {
+                return;
+            }
             shared.acknowledging(id);
             let _ = sender.send(Header::new(ACK, id), &[], &[]);
         };
@@ -1797,11 +1826,11 @@ fn run_hostile(
     socket: PathBuf,
     theirs: Arc<Theirs>,
     start: Arc<std::sync::Barrier>,
+    shared: Arc<Shared>,
 ) -> Seen {
     let stream = UnixStream::connect(&socket).unwrap();
     let sender = Arc::new(Sender::new(stream.try_clone().unwrap()).unwrap());
     let receiver = Receiver::new(stream.try_clone().unwrap());
-    let shared = Arc::new(Shared::default());
     let receiving = {
         let (sender, shared) = (sender.clone(), shared.clone());
         std::thread::spawn(move || {
@@ -2034,6 +2063,7 @@ fn run_hostile(
         let_go = hung_up(&stream, Duration::from_secs(30));
     }
     let raw = |bytes: &[u8]| {
+        *shared.said_last.lock().unwrap() = true;
         let _ = std::io::Write::write_all(&mut &stream, bytes);
     };
     let header = |len, fds| Header { kind: WRITE, len, fds, ..Default::default() };
@@ -2089,7 +2119,8 @@ fn answered_as_opened(opens: Opens, opening: &[Option<i32>]) -> bool {
 /// harms no other tenant beside it, nor holds the daemon past the protocol's bounds, nor leaves
 /// anything of its own behind: see the module's docs. Seeded by proptest, which says the case if
 /// one fails: as many as `CLADEFS_HOSTILE_CASES` says, 48 by default, from `PROPTEST_RNG_SEED`'s
-/// seed if set.
+/// seed if set. A case that fails says its number, and `CLADEFS_HOSTILE_FROM` starts from that one,
+/// drawing those before it without running them.
 #[test]
 fn a_compromised_vm_process_harms_no_tenant_beside_it() {
     static PANICS: AtomicU64 = AtomicU64::new(0);
@@ -2201,10 +2232,14 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
 
     let cases: u32 =
         std::env::var("CLADEFS_HOSTILE_CASES").map_or(48, |cases| cases.parse().unwrap());
+    let from: u64 = std::env::var("CLADEFS_HOSTILE_FROM").map_or(0, |from| from.parse().unwrap());
     // A failing case shrinks for two minutes at most.
     let config =
         Config { cases, failure_persistence: None, max_shrink_time: 120_000, ..Config::default() };
     let numbered = AtomicU64::new(0);
+    // How many had panicked once a case failed: what it shrinks to fails of its own panics alone.
+    // None before that, whenever one panicked: between two cases too.
+    let shrinking = AtomicU64::new(0);
     let (served, restored, floods) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let commits = AtomicU64::new(0);
     let page_ins = Mutex::new(BTreeMap::<Option<i32>, u64>::new());
@@ -2215,6 +2250,9 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
     let check_hostile_case =
         |(hostiles, ops): (Vec<Hostile>, Vec<AliceOp>)| -> Result<(), TestCaseError> {
             let case = numbered.fetch_add(1, Ordering::Relaxed);
+            if case < from {
+                return Ok(());
+            }
             let names = Arc::new(Names {
                 case,
                 vms: vms.clone(),
@@ -2249,22 +2287,30 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
             let start = Arc::new(std::sync::Barrier::new(hostiles.len()));
             let running: Vec<_> = (hostiles.iter().cloned().enumerate())
                 .map(|(index, hostile)| {
+                    let shared = Arc::new(Shared::default());
+                    let said = shared.clone();
                     let (names, socket, theirs, start) =
                         (names.clone(), mallory_socket.clone(), theirs.clone(), start.clone());
                     let (done, finished) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
-                        let _ =
-                            done.send(run_hostile(hostile, index, names, socket, theirs, start));
+                        let _ = done
+                            .send(run_hostile(hostile, index, names, socket, theirs, start, said));
                     });
-                    finished
+                    (finished, shared)
                 })
                 .collect();
             asking.send(ops.clone()).unwrap();
             let alice = answered.recv_timeout(WAIT * 4);
-            let seen: Vec<Seen> = (running.into_iter())
-                .map(|finished| finished.recv_timeout(WAIT * 4))
-                .collect::<Result<_, _>>()
-                .expect("a connection of mallory's never ended");
+            let seen: Vec<Seen> = (running.into_iter().enumerate())
+                .map(|(index, (finished, shared))| {
+                    finished.recv_timeout(WAIT * 4).map_err(|error| {
+                        let unanswered = shared.unanswered();
+                        let hung =
+                            format!("connection {index} of mallory's: {error}; {unanswered}");
+                        TestCaseError::fail(hung)
+                    })
+                })
+                .collect::<Result<_, _>>()?;
             LIMIT.store(0, Ordering::Relaxed);
             prop_assert_eq!(alice, Ok(Ok(())));
 
@@ -2402,16 +2448,47 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
             // Freed, so that his cell holds no more than a case's, however many cases run.
             prop_assert_eq!(bob.free(later), Ok(()));
             prop_assert_eq!(bob.commit(None), Ok(()));
-            prop_assert_eq!(PANICS.load(Ordering::Relaxed), 0);
+            prop_assert_eq!(PANICS.load(Ordering::Relaxed), shrinking.load(Ordering::Relaxed));
             Ok(())
         };
+    // The first to fail says so as it does: what it shrinks to, which the runner says, may fail of
+    // what the first left behind.
+    let failed = std::sync::Once::new();
+    let check_hostile_case = |drawn: (Vec<Hostile>, Vec<AliceOp>)| {
+        let case = numbered.load(Ordering::Relaxed);
+        check_hostile_case(drawn).inspect_err(|error| {
+            shrinking.store(PANICS.load(Ordering::Relaxed), Ordering::Relaxed);
+            failed.call_once(|| {
+                let said = CASE.lock().unwrap();
+                eprintln!("FAILED (CLADEFS_HOSTILE_FROM={case} starts from it): {error}\n{said}");
+            });
+        })
+    };
     TestRunner::new(config).run(&strategy, check_hostile_case).unwrap();
 
     // Board 18644: every random writer may hang up or say something that lets the daemon
     // disconnect it before its final commit. Run two more cases through the same checks,
     // after the seeded cases so that their numbering doesn't change.
     // Fill past the disk limit and commit what fit, then restore and page in cold extents.
-    for (opens, acts) in [(Opens::Own, vec![Act::Fill { extents: 8 }]), (Opens::Restores, vec![])] {
+    // Alice meanwhile ends private pages of hers in each way one ends, so that every run checks
+    // that it gives its memory back, whatever the seeded cases drew.
+    let ends_private_pages = vec![
+        AliceOp::Write { blocks: 1 },
+        AliceOp::Commit { durable: false, root: false },
+        // Four pages private, then each but the last ended alone.
+        AliceOp::Zeros { at: 0, pages: 3 },
+        AliceOp::Private { at: 0, pages: 3 },
+        AliceOp::Unmap { at: 0, pages: 0 },
+        AliceOp::Zeros { at: 1, pages: 0 },
+        AliceOp::Map { pick: 0, page: 0, pages: 0, at: 2 },
+        // One her guest's write made so: the first mapped, page 1.
+        AliceOp::GuestWrite { at: 0, byte: 1 },
+        AliceOp::Unmap { at: 1, pages: 0 },
+    ];
+    for (opens, acts, ops) in [
+        (Opens::Own, vec![Act::Fill { extents: 8 }], ends_private_pages),
+        (Opens::Restores, vec![], vec![AliceOp::Write { blocks: 1 }]),
+    ] {
         let writer = Hostile {
             opens,
             window: (WINDOW_BYTES, true),
@@ -2423,7 +2500,7 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
             last_words: LastWords::Nothing,
         };
         let before = commits.load(Ordering::Relaxed);
-        check_hostile_case((vec![writer], vec![AliceOp::Write { blocks: 1 }])).unwrap();
+        check_hostile_case((vec![writer], ops)).unwrap();
         assert_eq!(commits.load(Ordering::Relaxed), before + 1, "{opens:?} did not commit");
     }
     // What it says reaches past the checks, beside the openings each case holds to what they

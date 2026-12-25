@@ -187,9 +187,6 @@ pub struct UffdSecondStage<H: HostMemory = Syscalls> {
     /// cladefs: the runs of private pages it made, each at once, their pages, and the nanoseconds
     /// they took it (TASK-164.10, [`Self::private_costs`]).
     copies: [AtomicU64; 3],
-    /// cladefs: whether every write is the guest's, a VM's memory's window's
-    /// ([`Self::writes_are_guests`]).
-    process_writes: std::sync::atomic::AtomicBool,
     /// cladefs: when it was made, which its pages' last changes are told from
     /// ([`describe_windows`]).
     start: std::time::Instant,
@@ -293,36 +290,6 @@ impl UffdSecondStage {
                 mappings,
             )
         }
-    }
-
-    /// cladefs: the runs of its window's private pages, by their offsets in the window, in order:
-    /// the private memory's pages filled (`SEEK_DATA`, `SEEK_HOLE`), which only private pages are.
-    /// None for a window that copies nothing. A VM's memory's snapshot writes them (TASK-456.3).
-    pub fn private_runs(&self) -> Result<Vec<std::ops::Range<u64>>> {
-        let Some(private) = self.private.get() else { return Ok(Vec::new()) };
-        let fd = private.fd.as_raw_fd();
-        let size = self.size as libc::off_t;
-        let mut runs = Vec::new();
-        let mut at: libc::off_t = 0;
-        while at < size {
-            // SAFETY: Plain system calls on the private memory's descriptor.
-            let data = unsafe { libc::lseek(fd, at, libc::SEEK_DATA) };
-            if data < 0 {
-                match std::io::Error::last_os_error().raw_os_error() {
-                    // No data past `at`.
-                    Some(libc::ENXIO) => break,
-                    _ => return Err(Errno::EIO),
-                }
-            }
-            // SAFETY: As above.
-            let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };
-            if hole < 0 {
-                return Err(Errno::EIO);
-            }
-            runs.push(data as u64..(hole.min(size)) as u64);
-            at = hole;
-        }
-        Ok(runs)
     }
 
     /// Serves the faults on the memory with `window`, on a thread of its own, until the returned
@@ -461,7 +428,6 @@ impl<H: HostMemory> UffdSecondStage<H> {
             runs: BTreeMap::new(),
             restrictions: 0,
             anon_runs: 0,
-            wp_partials: 0,
             restricted_order: VecDeque::new(),
             clock: 0,
             released: false,
@@ -484,7 +450,6 @@ impl<H: HostMemory> UffdSecondStage<H> {
             taken,
             private: OnceLock::new(),
             copies: Default::default(),
-            process_writes: std::sync::atomic::AtomicBool::new(false),
             start: std::time::Instant::now(),
             busy: Busy::default(),
         });
@@ -529,30 +494,13 @@ impl<H: HostMemory> UffdSecondStage<H> {
         self.host.protect(addr, page_size, writable);
     }
 
-    /// Maps `base_memory` (`PrivateMemory`) back at host page `addr`, write-protected when
-    /// `want_wp` is true (so a subsequent guest write on a partially-private `MemoryCell` page
-    /// traps into userfaultfd and promotes `private_mask`), and wakes any waiting fault thread.
-    fn map_private_vma(&self, addr: usize, want_wp: bool) {
+    /// Maps `base_memory` (`PrivateMemory`) back at host page `addr`, and wakes any waiting fault
+    /// thread.
+    fn map_private_vma(&self, addr: usize) {
         let page_size = page_size() as usize;
         let writable = libc::PROT_READ | libc::PROT_WRITE;
-        if want_wp {
-            self.host.map(addr, page_size, libc::PROT_READ, self.base_memory(addr));
-            self.host.register(
-                addr,
-                page_size,
-                UFFDIO_REGISTER_MODE_MISSING | UFFDIO_REGISTER_MODE_WP,
-            );
-            if !rules().write_protect_before_writable {
-                self.host.protect(addr, page_size, writable);
-            }
-            self.host.write_protect(addr, page_size);
-            if rules().write_protect_before_writable {
-                self.host.protect(addr, page_size, writable);
-            }
-        } else {
-            self.host.map(addr, page_size, writable, self.base_memory(addr));
-            self.host.register(addr, page_size, UFFDIO_REGISTER_MODE_MISSING);
-        }
+        self.host.map(addr, page_size, writable, self.base_memory(addr));
+        self.host.register(addr, page_size, UFFDIO_REGISTER_MODE_MISSING);
         self.host.wake(addr, page_size);
     }
 
@@ -620,25 +568,15 @@ impl<H: HostMemory> UffdSecondStage<H> {
         self.copies.each_ref().map(|count| count.load(Ordering::Relaxed))
     }
 
-    /// cladefs: makes every write the guest's, whoever's: a VM's memory's window (TASK-456.3),
-    /// which the VMM's threads write too, restoring devices and emulating them, and whose pages its
-    /// memory cell installs ahead of the guest's touches, a tree node of them as its first page
-    /// faults (`memory_cell`): a load of a page installed takes no fault here, KVM finding it
-    /// present, so a write that faults is the guest's but on that first page, which KVM may hand to
-    /// x86's asynchronous page fault worker, whose fault is a write whatever the vCPU's access, a
-    /// load's too. That page is made
-    /// private, at most one of each node's, rather than restricted for the worker until the vCPU's
-    /// own access says what it was: lifted at any vCPU's failure, restrictions raced the worker's
-    /// retry, which made nearly every page a guest touched private, and left a write refused until
-    /// its VMM gave up (exit 159).
-    pub fn writes_are_guests(&self) {
-        self.process_writes.store(true, Ordering::Relaxed);
-    }
-
-    /// cladefs: whether thread `thread`'s write is the guest's: its own, or any write of a VM's
-    /// memory's window's ([`Self::writes_are_guests`]).
-    fn guest_writes(&self, thread: u32) -> bool {
-        is_guests(thread) || self.process_writes.load(Ordering::Relaxed)
+    /// The bytes of the host's memory its private memory holds: its private pages' alone, as one
+    /// that is private no more gives its memory back. An error unless it copies on write.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn private_memory_held(&self) -> std::io::Result<u64> {
+        // A memfd's blocks, for tests: memory of the process's, outside the simulation.
+        use std::os::unix::fs::MetadataExt as _;
+        let private = self.private.get().ok_or(std::io::ErrorKind::NotFound)?;
+        let memory = std::fs::File::from(private.fd.try_clone()?);
+        Ok(memory.metadata()?.blocks() * 512)
     }
 
     /// cladefs: whether its window copies on write (backlog doc-13).
@@ -821,13 +759,8 @@ impl<H: HostMemory> UffdSecondStage<H> {
         let len = pages.pages.len();
         match WindowPages::new(len) {
             Ok(fresh) => {
-                (
-                    pages.pages,
-                    pages.private,
-                    pages.restrictions,
-                    pages.anon_runs,
-                    pages.wp_partials,
-                ) = (fresh, 0, 0, 0, 0);
+                (pages.pages, pages.private, pages.restrictions, pages.anon_runs) =
+                    (fresh, 0, 0, 0);
                 pages.runs.clear();
                 pages.for_workers.clear();
                 pages.restricted_order.clear();
@@ -843,8 +776,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
                             page.mapped_mask,
                             page.stale,
                             page.anon_vma,
-                            page.wp_partial,
-                        ) = (None, false, 0, 0, false, false, false)
+                        ) = (None, false, 0, 0, false, false)
                     })
                 });
                 pages.private = 0;
@@ -1009,7 +941,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
         // not here, and another fault, a probe or a map installed before the worker ran. That one,
         // taken as the guest's, made a private page the guest never counted, and its frozen VM's
         // snapshot was refused (TASK-191, GCE r685, r686, r688).
-        let for_worker = access == Access::Write && self.copying() && !self.guest_writes(thread);
+        let for_worker = access == Access::Write && self.copying() && !is_guests(thread);
         // cladefs: a write of the guest's own, on a window that copies on write, is copied here,
         // from what the window names at the page, under the lock its changes take (doc-26, spec
         // rule copyUnderLock): the page made private in place of nothing if it isn't here, rather
@@ -1023,9 +955,8 @@ impl<H: HostMemory> UffdSecondStage<H> {
         // If a private host page is stale (non-private sub-pages changed by MAP/UNMAP, or
         // coalesced by trim), refresh its non-private sub-pages from the daemon before mapping
         // PrivateMemory back in.
-        let promote_on_write = access == Access::Write && self.copying() && !for_worker;
         if self.is_stale(addr) {
-            self.refresh_stale(window, addr, promote_on_write).await;
+            self.refresh_stale(window, addr).await;
             if for_worker {
                 self.restrict_for_worker(addr);
             }
@@ -1043,7 +974,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
         let reinstalled = match if guest_write { Reinstalled::Miss } else { self.reinstall(addr) } {
             Reinstalled::Done => true,
             Reinstalled::Stale => {
-                self.refresh_stale(window, addr, promote_on_write).await;
+                self.refresh_stale(window, addr).await;
                 if for_worker {
                     self.restrict_for_worker(addr);
                 }
@@ -1057,7 +988,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
             // cladefs: what the window named for the fault installed now, which the access,
             // retried, finds, rather than faulting again to install it (TASK-276.6).
             if !guest_write && matches!(self.reinstall(addr), Reinstalled::Stale) {
-                self.refresh_stale(window, addr, promote_on_write).await;
+                self.refresh_stale(window, addr).await;
                 if for_worker {
                     self.restrict_for_worker(addr);
                 }
@@ -1188,7 +1119,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
     /// `addr` from what the daemon maps there (bringing it in through `window` if not yet named),
     /// preserving every private sub-page in [`PrivateMemory`], and remaps [`PrivateMemory`] back
     /// into the host VMA.
-    async fn refresh_stale(&self, window: &dyn Faults, addr: usize, promote_on_write: bool) {
+    async fn refresh_stale(&self, window: &dyn Faults, addr: usize) {
         let page_size = page_size() as usize;
         let at = self.page_range(addr, 1).start;
         let offset = (addr - self.base) as u64;
@@ -1203,18 +1134,18 @@ impl<H: HostMemory> UffdSecondStage<H> {
                     // Refreshed in place by `STAGE_MAP` while we waited; if its VMA is still
                     // `Memory::Anonymous`, remap `PrivateMemory` now so the access completes.
                     if pages.pages[at].anon_vma {
-                        self.restore_coalesced_private(&mut pages, at, promote_on_write);
+                        self.restore_coalesced_private(&mut pages, at);
                     }
                     return;
                 }
                 if pages.pages[at].private_mask == all_mask {
-                    self.apply_stale_refresh(&mut pages, at, None, false);
+                    self.apply_stale_refresh(&mut pages, at, None);
                     return;
                 }
                 if let Some(mapped) = pages.pages[at].mapped {
                     let mut bytes = vec![0u8; page_size];
                     self.read_page(mapped.phys, &mut bytes);
-                    self.apply_stale_refresh(&mut pages, at, Some(&bytes), promote_on_write);
+                    self.apply_stale_refresh(&mut pages, at, Some(&bytes));
                     return;
                 }
             }
@@ -1227,12 +1158,12 @@ impl<H: HostMemory> UffdSecondStage<H> {
                     }
                     if !pages.pages[at].stale {
                         if pages.pages[at].anon_vma {
-                            self.restore_coalesced_private(&mut pages, at, promote_on_write);
+                            self.restore_coalesced_private(&mut pages, at);
                         }
                         return;
                     }
                     if pages.pages[at].mapped.is_none() {
-                        self.apply_stale_refresh(&mut pages, at, None, promote_on_write);
+                        self.apply_stale_refresh(&mut pages, at, None);
                         return;
                     }
                 }
@@ -1245,48 +1176,25 @@ impl<H: HostMemory> UffdSecondStage<H> {
     /// `Memory::Anonymous` (either by [`Self::coalesce_anon_vmas`] or after an in-place
     /// `PrivateMemory` refresh): reserves VMA budget first (`trim`), then remaps [`PrivateMemory`]
     /// directly without any daemon round-trip (review 102 findings 349 & 350).
-    fn restore_coalesced_private(&self, pages: &mut Pages, at: usize, promote_on_write: bool) {
+    fn restore_coalesced_private(&self, pages: &mut Pages, at: usize) {
         self.trim(pages, 1, Some(at));
         let page_size = page_size() as usize;
         let addr = self.base + at * page_size;
-        let all_mask = self.all_subpages_mask();
-        let mask = pages.pages[at].private_mask;
-        let process_writes = self.process_writes.load(Ordering::Relaxed);
-        let next_mask = if promote_on_write && process_writes {
-            let mapped = pages.pages[at].mapped_mask;
-            mask | if mapped != 0 { mapped } else { all_mask }
-        } else {
-            mask
-        };
-        let want_wp = process_writes && next_mask != all_mask;
         let now = self.now();
         pages.update(at..at + 1, |page| {
             page[0].anon_vma = false;
-            page[0].private_mask = next_mask;
-            page[0].wp_partial = want_wp;
             page[0].restricted = false;
             page[0].changed = now;
         });
         self.made_locked(pages, addr, page_size, now, || {
-            self.map_private_vma(addr, want_wp);
+            self.map_private_vma(addr);
         });
     }
 
     /// Overwrites only the non-private sub-pages of host page `at` in [`PrivateMemory`] from
     /// `fresh` (or zeros if `None`, when all non-private sub-pages are unmapped), clears `stale`,
     /// and maps [`PrivateMemory`] back in place of the unfilled anonymous VMA.
-    ///
-    /// On a `process_writes` window (`MemoryCell`, which has no `PRIVATE` RPC and relies on
-    /// write faults), a write fault promotes `private_mask` to all mapped sub-pages while a read
-    /// fault maps `PrivateMemory` write-protected (`wp_partial = true`) so any subsequent store
-    /// to a reclaimed sub-page traps and promotes `private_mask`.
-    fn apply_stale_refresh(
-        &self,
-        pages: &mut Pages,
-        at: usize,
-        fresh: Option<&[u8]>,
-        promote_on_write: bool,
-    ) {
+    fn apply_stale_refresh(&self, pages: &mut Pages, at: usize, fresh: Option<&[u8]>) {
         // Reserve VMA budget before splitting any coalesced anonymous span (review 102 finding 350).
         self.trim(pages, 1, Some(at));
         let page_size = page_size() as usize;
@@ -1294,23 +1202,12 @@ impl<H: HostMemory> UffdSecondStage<H> {
         let page_offset = (at * page_size) as u64;
         let private = self.private.get().expect("a stale page of a window that doesn't copy");
         let fd = private.fd.as_raw_fd();
-        let all_mask = self.all_subpages_mask();
         let mask = pages.pages[at].private_mask;
-        let process_writes = self.process_writes.load(Ordering::Relaxed);
-        let next_mask = if promote_on_write && process_writes {
-            let mapped = pages.pages[at].mapped_mask;
-            mask | if mapped != 0 { mapped } else { all_mask }
-        } else {
-            mask
-        };
-        let want_wp = process_writes && next_mask != all_mask;
         let zeros = fresh.is_none().then(|| vec![0u8; self.unit]);
         let now = self.now();
         pages.update(at..at + 1, |page| {
             page[0].stale = false;
             page[0].anon_vma = false;
-            page[0].private_mask = next_mask;
-            page[0].wp_partial = want_wp;
             page[0].mapped = None;
             page[0].restricted = false;
             page[0].changed = now;
@@ -1327,7 +1224,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
                 };
                 self.host.write_subpage(fd, page_offset + within as u64, bytes);
             }
-            self.map_private_vma(addr, want_wp);
+            self.map_private_vma(addr);
         });
     }
 
@@ -1342,7 +1239,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
             match self.copy(addr) {
                 Copied::Private => return,
                 Copied::Stale => {
-                    self.refresh_stale(window, addr, true).await;
+                    self.refresh_stale(window, addr).await;
                     return;
                 }
                 Copied::Past => {
@@ -1376,7 +1273,6 @@ impl<H: HostMemory> UffdSecondStage<H> {
         let page_size = page_size() as usize;
         let at = self.page_range(addr, 1).start;
         let most = self.private.get().expect("a window that copies on write").most;
-        let all_mask = self.all_subpages_mask();
         let mut pages = self.pages.lock().unwrap();
         if pages.released {
             return Copied::Private;
@@ -1386,16 +1282,8 @@ impl<H: HostMemory> UffdSecondStage<H> {
                 return Copied::Stale;
             }
             if pages.pages[at].anon_vma {
-                self.restore_coalesced_private(&mut pages, at, true);
+                self.restore_coalesced_private(&mut pages, at);
                 return Copied::Private;
-            }
-            if pages.pages[at].wp_partial {
-                let mapped = pages.pages[at].mapped_mask;
-                pages.update(at..at + 1, |page| {
-                    page[0].private_mask |= if mapped != 0 { mapped } else { all_mask };
-                    page[0].wp_partial = false;
-                });
-                self.host.write_unprotect(addr, page_size);
             }
             return Copied::Private;
         }
@@ -1417,17 +1305,8 @@ impl<H: HostMemory> UffdSecondStage<H> {
                     return Copied::Stale;
                 }
                 if pages.pages[at].anon_vma {
-                    self.restore_coalesced_private(&mut pages, at, true);
+                    self.restore_coalesced_private(&mut pages, at);
                     return Copied::Private;
-                }
-                if pages.pages[at].wp_partial {
-                    let mapped_mask = pages.pages[at].mapped_mask;
-                    pages.update(at..at + 1, |page| {
-                        page[0].private_mask |=
-                            if mapped_mask != 0 { mapped_mask } else { all_mask };
-                        page[0].wp_partial = false;
-                    });
-                    self.host.write_unprotect(addr, page_size);
                 }
                 return Copied::Private;
             }
@@ -1494,20 +1373,13 @@ impl<H: HostMemory> UffdSecondStage<H> {
             !page.withheld
                 && !page.restricted
                 && !page.anon_vma
-                && !page.wp_partial
                 && !page.mapped.is_some_and(|mapped| mapped.installed())
         });
         pages.update(range.clone(), |pages| {
             for (page, &mask) in pages.iter_mut().zip(masks) {
                 debug_assert_ne!(mask, 0);
-                (
-                    page.mapped,
-                    page.restricted,
-                    page.private_mask,
-                    page.stale,
-                    page.anon_vma,
-                    page.wp_partial,
-                ) = (None, false, mask, false, false, false);
+                (page.mapped, page.restricted, page.private_mask, page.stale, page.anon_vma) =
+                    (None, false, mask, false, false);
             }
         });
         pages.private += range.len() as u64;
@@ -1637,30 +1509,20 @@ impl<H: HostMemory> UffdSecondStage<H> {
                 if page.is_private() {
                     if page.stale {
                         if page.private_mask == all_mask {
-                            self.apply_stale_refresh(&mut pages, at, None, false);
+                            self.apply_stale_refresh(&mut pages, at, None);
                         } else {
                             let mapped =
                                 page.mapped.expect("the stale page is named under the lock");
                             let mut bytes = vec![0u8; page_size as usize];
                             self.read_page(mapped.phys, &mut bytes);
-                            self.apply_stale_refresh(&mut pages, at, Some(&bytes), false);
+                            self.apply_stale_refresh(&mut pages, at, Some(&bytes));
                         }
                         pages.pages[at].private_mask |= mask;
                     } else if page.anon_vma {
                         pages.pages[at].private_mask |= mask;
-                        self.restore_coalesced_private(&mut pages, at, false);
+                        self.restore_coalesced_private(&mut pages, at);
                     } else {
                         pages.pages[at].private_mask |= mask;
-                    }
-                    if pages.pages[at].wp_partial
-                        && (!self.process_writes.load(Ordering::Relaxed)
-                            || pages.pages[at].private_mask == all_mask)
-                    {
-                        pages.update(at..at + 1, |page| page[0].wp_partial = false);
-                        self.host.write_unprotect(
-                            self.base + at * page_size as usize,
-                            page_size as usize,
-                        );
                     }
                     continue;
                 }
@@ -1754,7 +1616,6 @@ impl<H: HostMemory> UffdSecondStage<H> {
                             page.made = page.made.wrapping_add(1);
                             page.changed = now;
                             page.anon_vma = false;
-                            page.wp_partial = false;
                             if let Some(mapped) = &mut page.mapped {
                                 (mapped.installed, mapped.used) = (1, used);
                             }
@@ -1794,18 +1655,14 @@ impl<H: HostMemory> UffdSecondStage<H> {
         (self.base + offset, len)
     }
     /// Overwrites non-private sub-pages of partially-private host pages directly in
-    /// [`PrivateMemory`] from `phys` (when `STAGE_MAP` already has the backing page in hand),
-    /// remapping `PrivateMemory` back in place of any stale anonymous VMA without leaving extra
-    /// VMAs behind.
-    fn apply_in_place_refreshes(
-        &self,
-        refreshes: &[(usize, crate::pages::PhysLocation, u16, bool, bool)],
-    ) {
+    /// [`PrivateMemory`] from `phys` (when `STAGE_MAP` already has the backing page in hand). No
+    /// VMA changes: a page whose VMA is anonymous has `PrivateMemory` mapped back on its next touch.
+    fn apply_in_place_refreshes(&self, refreshes: &[(usize, crate::pages::PhysLocation, u16)]) {
         let Some(private) = self.private.get() else { return };
         let fd = private.fd.as_raw_fd();
         let ps = page_size() as usize;
         let mut buf = vec![0u8; ps];
-        for &(at, phys, mask, remap_vma, want_wp) in refreshes {
+        for &(at, phys, mask) in refreshes {
             self.read_page(phys, &mut buf);
             let page_offset = (at * ps) as u64;
             for slot in 0..self.subpages() {
@@ -1818,9 +1675,6 @@ impl<H: HostMemory> UffdSecondStage<H> {
                     page_offset + within as u64,
                     &buf[within..within + self.unit],
                 );
-            }
-            if remap_vma {
-                self.map_private_vma(self.base + at * ps, want_wp);
             }
         }
     }
@@ -1835,14 +1689,12 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
     /// took an `mmap` there, and a page the guest then stored to without reading it, a write's,
     /// took another over it, its TLB flushed on every CPU of the process's and the guest's.
     /// cladefs: a fully-private page there stays, named nothing (doc-26, spec rule mapsKeepPrivate);
-    /// a partially-private page refreshes its non-private sub-pages in place directly from `phys`,
-    /// collapsing any stale anonymous VMA back into `PrivateMemory`.
+    /// a partially-private page refreshes its non-private sub-pages in place directly from `phys`.
     fn map(&self, offset: u64, phys: crate::pages::PhysLocation, len: u64) {
         let (addr, len) = self.addr(offset, len);
         let range = self.page_range(addr, len);
         let page_size = page_size();
         let all_mask = self.all_subpages_mask();
-        let process_writes = self.process_writes.load(Ordering::Relaxed);
         let keeps = if rules().maps_keep_private { Private::Keep } else { Private::End };
         let name = |pages: &mut Pages| {
             let used = pages.tick();
@@ -1856,7 +1708,6 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
             );
             Self::took(&self.taken.left_out, taking.installed);
             let mut refreshes = Vec::new();
-            let mut wp_added = false;
             pages.update(range.clone(), |pages| {
                 for (idx, page) in pages.iter_mut().enumerate() {
                     if page.private_mask == all_mask && rules().maps_keep_private {
@@ -1866,23 +1717,13 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
                     let offset = phys.offset + idx as u64 * page_size;
                     let phys = crate::pages::PhysLocation { arena: phys.arena, offset };
                     if page.is_partially_private(all_mask) {
-                        let mask = page.private_mask;
+                        // An existing anonymous VMA stays as it is, so `map()` never splits a
+                        // coalesced span past the VMA budget; `PrivateMemory` is updated in place
+                        // below and remapped lazily on the next touch.
                         page.stale = false;
                         page.mapped = None;
                         page.restricted = false;
-                        if page.anon_vma {
-                            // Keep an existing anonymous VMA intact so `map()` never splits a
-                            // coalesced span past the VMA budget; `PrivateMemory` is updated in
-                            // place below and remapped lazily on the next touch.
-                            page.wp_partial = false;
-                            refreshes.push((at, phys, mask, false, false));
-                        } else {
-                            let want_wp = process_writes && mask != all_mask;
-                            let remap_vma = page.wp_partial != want_wp;
-                            wp_added |= want_wp && !page.wp_partial;
-                            page.wp_partial = want_wp;
-                            refreshes.push((at, phys, mask, remap_vma, want_wp));
-                        }
+                        refreshes.push((at, phys, page.private_mask));
                         continue;
                     }
                     // Direct callers (e.g. unit tests) that call `map()` without `window_mapped()`
@@ -1897,13 +1738,6 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
                     page.restricted = false;
                 }
             });
-            if wp_added && self.trim_for_stale(pages) {
-                for refresh in &mut refreshes {
-                    if pages.pages[refresh.0].anon_vma {
-                        refresh.3 = false;
-                    }
-                }
-            }
             (taking, refreshes)
         };
         self.change(addr, len, 1, name, |(taking, refreshes)| {
@@ -1945,7 +1779,6 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
     fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) {
         let ps = page_size();
         let all_mask = self.all_subpages_mask();
-        let process_writes = self.process_writes.load(Ordering::Relaxed);
         // board 11673: handle both host-page-aligned and sub-page (`self.unit`-aligned) remaps
         // atomically under the same `self.pages` lock so concurrent `make_private` never observes
         // cleared `mapped_mask` bits between unmap and `Anew::Mapped`/`Anew::Map`.
@@ -1990,11 +1823,9 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
             }
             // Snapshot prior VMA state before `take_away_bytes` marks partially-private pages
             // stale so `Anew::Map` below preserves already-anonymous VMAs without splitting a
-            // coalesced span and avoids redundant remaps on already-mapped `PrivateMemory` pages.
+            // coalesced span.
             let was_anon: Vec<bool> =
                 pages.pages[range.clone()].iter().map(|p| p.anon_vma).collect();
-            let was_wp: Vec<bool> =
-                pages.pages[range.clone()].iter().map(|p| p.wp_partial).collect();
             // Each run of the rest taken away, and its pages mapping nothing, until named anew.
             let mut taken: Vec<(std::ops::Range<usize>, Taking)> = Vec::new();
             let mut at = range.start;
@@ -2040,7 +1871,6 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
             let mut extra_withheld = Vec::new();
             let mut extra_staled = Vec::new();
             let mut refreshes = Vec::new();
-            let mut wp_added = false;
             for entry in anew {
                 match *entry {
                     Anew::Mapped { offset: m_off, len: m_len } => {
@@ -2067,7 +1897,6 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
                                     }
                                     page.stale = true;
                                     page.anon_vma = true;
-                                    page.wp_partial = false;
                                 }
                             }
                         });
@@ -2097,23 +1926,11 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
                                 let p_phys =
                                     crate::pages::PhysLocation { offset: p_offset, ..phys };
                                 if page.is_partially_private(all_mask) {
-                                    let mask = page.private_mask;
                                     page.stale = false;
                                     page.mapped = None;
                                     page.restricted = false;
-                                    if was_anon[p - range.start] {
-                                        page.anon_vma = true;
-                                        page.wp_partial = false;
-                                        refreshes.push((p, p_phys, mask, false, false));
-                                    } else {
-                                        let want_wp = process_writes && mask != all_mask;
-                                        let prev_wp = was_wp[p - range.start];
-                                        let remap_vma = prev_wp != want_wp;
-                                        wp_added |= want_wp && !prev_wp;
-                                        page.anon_vma = false;
-                                        page.wp_partial = want_wp;
-                                        refreshes.push((p, p_phys, mask, remap_vma, want_wp));
-                                    }
+                                    page.anon_vma = was_anon[p - range.start];
+                                    refreshes.push((p, p_phys, page.private_mask));
                                     continue;
                                 }
                                 if page.mapped_mask == 0 {
@@ -2125,19 +1942,12 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
                     }
                 }
             }
-            if (wp_added
-                || !extra_staled.is_empty()
-                || taken.iter().any(|(_, t)| !t.newly_staled.is_empty()))
+            if (!extra_staled.is_empty() || taken.iter().any(|(_, t)| !t.newly_staled.is_empty()))
                 && self.trim_for_stale(pages)
             {
                 extra_staled.clear();
                 for (_, t) in &mut taken {
                     t.newly_staled.clear();
-                }
-                for refresh in &mut refreshes {
-                    if pages.pages[refresh.0].anon_vma {
-                        refresh.3 = false;
-                    }
                 }
             }
             (taken, extra_withheld, extra_staled, refreshes)
@@ -2199,7 +2009,6 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
                     }
                     page.stale = true;
                     page.anon_vma = true;
-                    page.wp_partial = false;
                 }
             }
         });
@@ -2347,7 +2156,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
     }
 
     /// Trims runs and restrictions, then coalesces stale anonymous VMAs if `held() > share`;
-    /// returns `true` when `anon_vma`/`wp_partial` spans were just coalesced into an anonymous VMA
+    /// returns `true` when `anon_vma` spans were just coalesced into an anonymous VMA
     /// (so callers can skip per-page `mark_stale_vma` calls).
     fn trim_for_stale(&self, pages: &mut Pages) -> bool {
         let share = self.share.load(Ordering::Relaxed);
@@ -2356,14 +2165,14 @@ impl<H: HostMemory> UffdSecondStage<H> {
         }
         // Evict clean runs and restrictions first via `trim`, then check whether coalescing is
         // still needed (or already happened inside `trim`).
-        let before = pages.anon_runs + pages.wp_partials;
+        let before = pages.anon_runs;
         self.trim(pages, 0, None);
-        pages.anon_runs + pages.wp_partials < before
+        pages.anon_runs < before
     }
 
-    /// Coalesces disjoint `anon_vma`/`wp_partial` runs into at most one anonymous VMA per side of
+    /// Coalesces disjoint `anon_vma` runs into at most one anonymous VMA per side of
     /// `keep` when `held() + room > share`, bounding kernel VMAs even under thousands of
-    /// non-adjacent stale or write-protected partial pages (board 8493 / review 100 finding 344 /
+    /// non-adjacent stale pages (board 8493 / review 100 finding 344 /
     /// review 102 findings 349 & 350).
     ///
     /// Crucially, `page.stale` is NOT set on fresh private pages swept into the coalesced span:
@@ -2372,13 +2181,12 @@ impl<H: HostMemory> UffdSecondStage<H> {
     /// [`Self::restore_coalesced_private`] without calling the daemon.
     fn coalesce_anon_vmas(&self, pages: &mut Pages, room: usize, keep: Option<usize>) {
         let share = self.share.load(Ordering::Relaxed);
-        if pages.held().saturating_add(room) <= share || (pages.anon_runs + pages.wp_partials) <= 1
-        {
+        if pages.held().saturating_add(room) <= share || pages.anon_runs <= 1 {
             return;
         }
         let page_size = page_size() as usize;
-        let first_anon = pages.pages.iter().position(|p| p.anon_vma || p.wp_partial);
-        let last_anon = pages.pages.iter().rposition(|p| p.anon_vma || p.wp_partial);
+        let first_anon = pages.pages.iter().position(|p| p.anon_vma);
+        let last_anon = pages.pages.iter().rposition(|p| p.anon_vma);
         let (Some(first), Some(last)) = (first_anon, last_anon) else { return };
         let skip = keep.map(|k| match pages.run_of(k) {
             Some(start) => start..pages.runs[&start].end,
@@ -2403,7 +2211,6 @@ impl<H: HostMemory> UffdSecondStage<H> {
             pages.update(span.clone(), |slice| {
                 for page in slice {
                     page.anon_vma = true;
-                    page.wp_partial = false;
                     page.restricted = false;
                     page.withheld = false;
                     if let Some(mapped) = &mut page.mapped {
@@ -2435,7 +2242,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
                 return Reinstalled::Stale;
             }
             if pages.pages[at].anon_vma {
-                self.restore_coalesced_private(&mut pages, at, false);
+                self.restore_coalesced_private(&mut pages, at);
             }
             return Reinstalled::Done;
         }
@@ -2493,7 +2300,6 @@ impl<H: HostMemory> UffdSecondStage<H> {
                 page.made = page.made.wrapping_add(1);
                 page.changed = now;
                 page.anon_vma = false;
-                page.wp_partial = false;
                 if let Some(mapped) = &mut page.mapped {
                     mapped.installed = 1;
                     mapped.used = used;

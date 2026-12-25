@@ -82,7 +82,7 @@ cladefs_rust_library(
     ] + all_crate_deps(normal = True),
 )
 
-# RewindVM exploration's node agent and driver (tools/rewind, //:rewind_bins).
+# Falsim exploration's node agent and driver (tools/rewind, //:rewind_bins).
 cladefs_rust_binary(
     name = "cladefs-rewind-driver",
     srcs = ["src/bin/cladefs-rewind-driver.rs"],

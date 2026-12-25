@@ -67,7 +67,7 @@ use std::time::{Duration, SystemTime};
 /// happens.
 macro_rules! failing {
     // `upload::bucket_runtime` is unwrapped by `wait_on_host().expect("the bucket runtime")`:
-    // keep it under explicit `fail` control only so RewindVM BUGGIFY never panics daemon startup.
+    // keep it under explicit `fail` control only so Falsim BUGGIFY never panics daemon startup.
     ("upload::bucket_runtime") => {
         fail::fail_point!("upload::bucket_runtime", |_| Err(Failure::msg(
             "failpoint upload::bucket_runtime"
@@ -1845,7 +1845,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         );
         let acknowledged = self.head_acknowledged();
         if gone || self.cell().last_commit().is_ok_and(|last| last <= acknowledged) {
-            host.unuploaded.uploaded(dir);
+            host.unuploaded.remove(dir);
         }
     }
 
@@ -1978,7 +1978,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 // cladefs: before its opener has the cell, and commits.
                 if let (Some(_), Some((host, dir))) = (&writer, self.on_host()) {
-                    host.unuploaded.opened(dir, self.cell().description().cell);
+                    host.unuploaded.set(dir, self.cell().description().cell);
                 }
                 // cladefs: its opener gone, as an opening's future dropped, nothing waits for the
                 // cell: it stops, as it would were it dropped (TASK-685.3).
@@ -2867,10 +2867,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         writer.cell(),
                         peer.addr
                     );
-                    Failure::from(bucket_cell::Error::WalHeld {
-                        cell: writer.cell(),
-                        wal: peer.incarnation,
-                    })
+                    Failure::from(err.refusing_take(writer.cell(), peer))
                 })?;
             let cell_id = writer.cell();
             let keys_clone = keys.clone();

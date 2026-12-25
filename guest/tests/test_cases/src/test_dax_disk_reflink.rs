@@ -62,7 +62,7 @@ mod host {
         ManagedDaemon, cladefs_guest_should_run, control, create_disk_cell, give_to_the_jail,
         guest_kernel_slowness, setup_rootfs, spawn_host_daemon, wait_closed,
     };
-    use crate::dax_oracle::{bind_oracle_listener, wait_vm_with_oracle};
+    use crate::dax_oracle::{BARRIER_TIMEOUT, bind_oracle_listener, wait_vm_with_oracle};
     use crate::vm::Vm;
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
@@ -196,6 +196,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 &[cell],
                 phase,
                 Duration::from_secs(180),
+                BARRIER_TIMEOUT,
                 min_barriers,
             )?;
         } else {

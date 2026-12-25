@@ -1684,16 +1684,19 @@ static void run_hostile_syscalls(uint64_t seed, int ops) {
 
 		switch (kind) {
 		case 0: {
-			/* Hostile mmap: bad lengths, bad fds, unaligned offsets, out-of-RAM MAP_FIXED. */
+			/* Hostile mmap: bad lengths, bad fds, unaligned offsets, MAP_FIXED on memory not ours. */
 			int flags = (int)(a2 & (MAP_PRIVATE | MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED));
 			if (flags & MAP_FIXED) {
-				/* Keep MAP_FIXED addresses outside valid RAM so we never scribble our own stack. */
-				a0 = (a0 & 1u) ? (0x1000ULL + (a0 & 0xf000ULL)) : (0xffffffffffff0000ULL);
+				/* Below the kernel, its first pages (its init memory, given to the page allocator
+				 * after boot), or past all memory: never the guest's, so each is to be refused. */
+				a0 = (a0 & 1u) ? (0x1000ULL + (a0 & 0x1f000ULL)) : (0xffffffffffff0000ULL);
 			}
 			void *p = mmap((void *)(uintptr_t)a0, (size_t)a1, PROT_READ | PROT_WRITE, flags,
 			               (flags & MAP_ANONYMOUS) ? -1 : (int)(a3 & 0x3ffu) + 100,
 			               (off_t)(a3 & 0x1ffffu));
-			if (p != MAP_FAILED && !(flags & MAP_FIXED))
+			if (p != MAP_FAILED && (flags & MAP_FIXED))
+				failf("hostile: MAP_FIXED over memory that isn't the guest's was not refused");
+			if (p != MAP_FAILED)
 				munmap(p, (size_t)a1);
 			break;
 		}
@@ -1716,6 +1719,9 @@ static void run_hostile_syscalls(uint64_t seed, int ops) {
 			(void)madvise((void *)(uintptr_t)0xffffffffffff0000ULL, (size_t)(a1 & 0x10000u),
 			              (int)(a2 % 200u));
 			(void)madvise((void *)(uintptr_t)123ULL, 4096, MADV_DONTNEED);
+			/* The kernel's first pages, which MADV_DONTNEED would zero. */
+			if (madvise((void *)(uintptr_t)(0x10000ULL + (a0 & 0xf000ULL)), 4096, MADV_DONTNEED) == 0)
+				failf("hostile: MADV_DONTNEED of memory that isn't the guest's was not refused");
 			break;
 		case 5: {
 			/* Hostile futex: bad pointers, misaligned, bad commands, invalid timespecs, bitset=0. */

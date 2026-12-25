@@ -283,6 +283,14 @@ pub enum Error {
         layout::format_wal_uuid(*.wal)
     )]
     WalHeld { cell: layout::CellId, wal: [u8; 16] },
+    /// cladefs: as [`Error::WalHeld`], but the backup peer is there, and answered that it can't
+    /// give what it holds, for `why`, which waiting doesn't change.
+    #[error(
+        "cell {cell} has un-uploaded commits on backup peer {}, which can't give them: {why}; \
+         pass force_drop_wal to drop them",
+        layout::format_wal_uuid(*.wal)
+    )]
+    WalUnreadable { cell: layout::CellId, wal: [u8; 16], why: String },
     /// cladefs: the cell's commits are kept by a backup peer (`Fsync::Wal`) but the taking host has
     /// none configured (review 899 #5292). Refused before taking the head, so that such a host never
     /// fences an active writer or clears `Record::wal_peer`.

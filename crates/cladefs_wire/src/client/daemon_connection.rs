@@ -116,13 +116,6 @@ impl DaemonConnection {
         self.opening(Path::new(&target), Opening::Create(capacity, Kind::Disk))
     }
 
-    /// Creates and opens a new managed memory cell for `tenant` with `capacity` bytes on a disk
-    /// chosen automatically by the daemon (hotbed question 547).
-    pub fn create_memory_cell(self, tenant: u64, capacity: u64) -> Result<CellClient, Error> {
-        let target = cladefs_core::CellId { tenant, id: 0 }.to_string();
-        self.opening(Path::new(&target), Opening::Create(capacity, Kind::Memory))
-    }
-
     /// Forks version `from` into a new managed cell for `tenant` on a disk chosen automatically by
     /// the daemon (hotbed question 547).
     pub fn open_forked_cell(
@@ -177,22 +170,6 @@ impl DaemonConnection {
         capacity: u64,
     ) -> Result<CellClient, Error> {
         self.opening(cell_dir.as_ref(), Opening::CreateEphemeral(capacity, Kind::Disk))
-    }
-
-    /// cladefs: reopens an existing host-local ephemeral memory cell at `cell_dir` in place
-    /// (`ENOENT` if missing, `EINVAL` if not an ephemeral memory cell, `EEXIST` if `expected` is
-    /// given and differs from the cell on disk).
-    pub fn open_ephemeral_memory_existing(
-        self,
-        cell_dir: impl AsRef<Path>,
-        expected: Option<CellId>,
-        capacity: u64,
-    ) -> Result<CellClient, Error> {
-        let (tenant, cell) = match expected {
-            Some(CellId { tenant, id }) => (tenant, id),
-            None => (0, 0),
-        };
-        self.opening(cell_dir.as_ref(), Opening::ExistingEphemeralMemory { tenant, cell, capacity })
     }
 
     /// cladefs: reopens an existing host-local ephemeral cell at `cell_dir` in place for a local

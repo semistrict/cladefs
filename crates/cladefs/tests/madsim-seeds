@@ -91,3 +91,6 @@
 20261223001557 board 19671: wal::peer_wal_clean_close_detaches_before_checkpoint timed out waiting 5 s for writer::checkpoint on Nightly 51431011833 (c9e3afc59) when set_wal_peer(Some) hit ZOMBIE_HOLD and a BUGGIFY periodic checkpoint (upload_site 4223) already covered seg/0 before close, so wind_down_clean legitimately skipped checkpoint_unless_cut
 20261223001244 board 19671: the same on Nightly 51431011833 (c9e3afc59) madsim-soak shard 1/2
 20261223001167 board 19671: the same on d453219c9: set_wal_peer(Some) held 7.88 s while periodic writer::checkpoint covered seg/0 at 2.56 s before close, so wind_down_clean skipped close checkpoint
+20261224200578 board 19724: wal::peer_wal_disk_resize_asked_again_survives_losing_its_host gave the cell's close 30 s, which BUGGIFY's holds of its writes and head reads outlasted
+20261224200061 board 19724: the same
+20261224211147 board 19725: wal::peer_wal_orphan_self_drain_on_backup_shutdown gave the backup's drain 30 s, which BUGGIFY's holds of the orphan's take, upload and detach outlasted

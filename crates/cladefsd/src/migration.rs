@@ -278,6 +278,13 @@ impl Drop for Reserved {
 pub(super) type DeleteGuard = crate::cells::PathSlot<Deleting>;
 pub(super) struct Deleting(());
 
+/// Whether a migration of the cell at `path` refuses a deletion of it now ([`guard_delete`]): asked
+/// before the deletion has a closing cell give up its last commits, which it then has no use for.
+pub(super) fn refuses_delete(daemon: &Daemon, path: &Path) -> bool {
+    let outgoing = daemon.migrations.outgoing.lock().unwrap();
+    outgoing.get(path).is_some_and(|underway| !matches!(underway, Underway::Deleting))
+}
+
 pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGuard, Errno> {
     let mut outgoing = daemon.migrations.outgoing.lock().unwrap();
     if outgoing.contains_key(path) {
@@ -296,8 +303,21 @@ impl crate::cells::DeleteReservation for Deleting {
     }
 }
 
-fn status(what: impl std::fmt::Display, err: impl std::fmt::Display) -> Status {
-    Status::internal(format!("{what}: {err:#}"))
+/// The status of a step that failed with `err`, `what` it was doing: with the errno of its cause,
+/// so that the caller can tell a moment's trouble from a refusal (board 19531). Never `EEXIST`,
+/// `EAGAIN` nor `EBUSY`, which are a migration's answers of who holds the cell, given by those that
+/// know ([`control_errno`]): a file found where none was meant to be would say the target took it.
+/// Its code is `Internal`, whatever the errno: by `FailedPrecondition` a target refuses a hand-over,
+/// which its source then ends ([`hand_over_on`]), and a disk read-only for a moment refuses nothing.
+fn status(what: impl std::fmt::Display, err: impl Into<anyhow::Error>) -> Status {
+    let err = cladefs_core::Error::new(err);
+    let reason = format!("{what}: {err:#}");
+    let errno = match crate::cells::errno_of(format_args!("{what}"), err) {
+        Errno::EEXIST | Errno::EAGAIN | Errno::EBUSY => Errno::EIO,
+        errno => errno,
+    };
+    let said = crate::control::saying(errno, reason);
+    Status::with_metadata(tonic::Code::Internal, said.message(), said.metadata().clone())
 }
 
 async fn within<T>(

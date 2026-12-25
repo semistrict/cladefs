@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Gives the sanitizer's 8-bit edge counters, or its bool flags, pages of
- * their own, so RewindVM's coverage shim can map /dev/rewind-cov over exactly
+ * their own, so Falsim's coverage shim can map /dev/falsim-cov over exactly
  * them. Add to the link of a program built with
  * -sanitizer-coverage-inline-8bit-counters (or inline-bool-flag):
  *

@@ -28,7 +28,9 @@ use cladefs_core::host_cell::Opened;
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
 use extent_device::{Device, DeviceHolder, DurableCallback, ExtentId, WriteOptions};
 use futures::TryStreamExt as _;
-use local_cell::peer_wal::{InProcessPeerWalClient, PeerWalClient, PeerWalDisk, PeerWalStore};
+use local_cell::peer_wal::{
+    InProcessPeerWalClient, MAX_RECOVERY_BYTES, PeerWalClient, PeerWalDisk, PeerWalStore,
+};
 use local_cell::{Description, HeldParts, HostDir, LocalCell, Options as LocalOptions};
 use object_store::ObjectStore as _;
 use object_store::memory::InMemory;
@@ -309,7 +311,9 @@ impl SqliteEnv {
         let upload = cladefs_core::bucket::runtime_on(&host).unwrap();
         let root = dir.path().to_path_buf();
         let host_disk = bucket_cell::host_disk::HostDisk::of(&root).unwrap();
-        let store = rt.block_on(PeerWalStore::open(vec![PeerWalDisk { root, host_disk }])).unwrap();
+        let store = rt
+            .block_on(PeerWalStore::open(vec![PeerWalDisk { root, host_disk }], MAX_RECOVERY_BYTES))
+            .unwrap();
         let peer_wal: Arc<dyn PeerWalClient> = InProcessPeerWalClient::new("in-process:1", store);
         Self { host, mem, bucket, upload, peer_wal, dir }
     }
@@ -387,7 +391,7 @@ impl SqliteEnv {
     fn close_cell(&self, cell: Arc<OpenCell>) {
         let rt = local_cell::upload::bucket_runtime_on(self.host.local()).unwrap();
         let owned = Arc::try_unwrap(cell).ok().expect("sole OpenCell owner on close");
-        rt.block_on(owned.close());
+        rt.block_on(owned.close()).unwrap();
     }
 
     /// Returns `(segment_count, total_segment_bytes)` currently stored in the in-memory bucket.

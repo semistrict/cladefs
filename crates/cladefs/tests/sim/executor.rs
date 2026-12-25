@@ -436,7 +436,7 @@ impl ExecCtx {
             .record_step(&op, StepObservation { op_tag: op.tag(), outcome, before, after, faults });
         self.observer().drain_production_guidance();
 
-        // Continuous Antithesis/Falsum numeric guidance watermarks & `sometimes!` goals so the
+        // Continuous Antithesis/Falsim numeric guidance watermarks & `sometimes!` goals so the
         // frontier climbs toward high-risk compound states even from a 1-op cold start.
         if outcome != Outcome::Skipped
             && let Some(idx) = target_cell
@@ -776,9 +776,7 @@ impl ExecCtx {
                     } else if c.is_wal() && c.wal.phase == WalPhase::WriterLostLocal {
                         wal_milestone = Some("wal_remote_recovered");
                     }
-                    c.owner = dst;
-                    c.token = new_token;
-                    c.needs_reopen = false;
+                    c.taken(dst, new_token);
                     c.head_durable = true;
                     if let Some(m) = wal_milestone {
                         self.observer().milestone(m);
@@ -812,9 +810,7 @@ impl ExecCtx {
                         c.demote_ordered_to_unsure();
                     }
                     if force_drop_wal {
-                        c.demote_wal_to_unsure();
-                        c.wal.declared_lost = true;
-                        c.wal.phase = WalPhase::DeclaredLost;
+                        c.forced_take_timed_out();
                     }
                     Outcome::GaveUp
                 }
@@ -843,7 +839,7 @@ impl ExecCtx {
                 Ok(Ok(_)) => {
                     let old = self.model.cells[idx].token;
                     self.model.cells[idx].stale_tokens.push(old);
-                    self.model.cells[idx].token = new_token;
+                    self.model.cells[idx].fenced(new_token);
                     Outcome::Done
                 }
                 Ok(Err(st)) => Outcome::refused(&st),
@@ -1607,26 +1603,7 @@ impl ExecCtx {
                     }
                     let c = &mut self.model.cells[idx];
                     for (ext, spec) in written {
-                        if ext.sequence >= c.next_seq {
-                            c.next_seq = ext.sequence + 1;
-                        }
-                        match (eff_commit, is_wal) {
-                            (SimCommit::Uploaded, _) => {
-                                c.freed.remove(&ext);
-                                c.unsure.remove(&ext);
-                                c.durable.insert(ext, spec);
-                            }
-                            (SimCommit::Ordered, true) => {
-                                c.wal_freed.remove(&ext);
-                                c.unsure.remove(&ext);
-                                c.wal_durable.insert(ext, spec);
-                            }
-                            (SimCommit::Ordered, false) => {
-                                c.ordered_freed.remove(&ext);
-                                c.unsure.remove(&ext);
-                                c.ordered_pending.insert(ext, spec);
-                            }
-                        }
+                        c.write_acknowledged(ext, spec, eff_commit);
                     }
                     if eff_commit == SimCommit::Uploaded {
                         c.promote_all_to_cold();
@@ -1721,23 +1698,9 @@ impl ExecCtx {
                         let _ = node.spawn(async move { g.close() }).await;
                     }
                     let c = &mut self.model.cells[idx];
-                    match (eff_commit, is_wal) {
-                        (SimCommit::Uploaded, _) => {
-                            c.durable.remove(&ext);
-                            c.wal_durable.remove(&ext);
-                            c.ordered_pending.remove(&ext);
-                            c.unsure.remove(&ext);
-                            c.freed.insert(ext);
-                            c.promote_all_to_cold();
-                        }
-                        (SimCommit::Ordered, true) => {
-                            c.wal_durable.remove(&ext);
-                            c.wal_freed.insert(ext);
-                        }
-                        (SimCommit::Ordered, false) => {
-                            c.ordered_pending.remove(&ext);
-                            c.ordered_freed.insert(ext);
-                        }
+                    c.free_acknowledged(ext, eff_commit);
+                    if eff_commit == SimCommit::Uploaded {
+                        c.promote_all_to_cold();
                     }
                     Outcome::Committed { uploaded: eff_commit == SimCommit::Uploaded, wal: is_wal }
                 }
@@ -1747,15 +1710,7 @@ impl ExecCtx {
                     } else {
                         let _ = node.spawn(async move { g.close() }).await;
                     }
-                    let c = &mut self.model.cells[idx];
-                    if let Some(prev) = c
-                        .durable
-                        .remove(&ext)
-                        .or_else(|| c.wal_durable.remove(&ext))
-                        .or_else(|| c.ordered_pending.remove(&ext))
-                    {
-                        c.unsure.insert(ext, prev);
-                    }
+                    self.model.cells[idx].free_interrupted(ext);
                     Outcome::Failed { at_commit, errno: errno.raw() }
                 }
                 Err(_) => Outcome::GaveUp,
@@ -1794,22 +1749,7 @@ impl ExecCtx {
                 verify_extents_on_guest(&node, g, cell_id, expected, freed, unsure, fault_free)
                     .await;
             if fault_free && self.model.cells[idx].head_durable {
-                // Observing an `unsure` extent on the live owner proves it is currently
-                // present/absent on that host, NOT that it has already been uploaded to the
-                // cold bucket. Settle into `ordered_pending`/`ordered_freed` so subsequent
-                // reads on this host still check it, while a disk-losing crash before upload
-                // properly demotes it back to `unsure`.
-                let c = &mut self.model.cells[idx];
-                for (ext, spec) in settled_present {
-                    c.unsure.remove(&ext);
-                    c.ordered_freed.remove(&ext);
-                    c.ordered_pending.insert(ext, spec);
-                }
-                for ext in settled_absent {
-                    c.unsure.remove(&ext);
-                    c.ordered_pending.remove(&ext);
-                    c.ordered_freed.insert(ext);
-                }
+                self.model.cells[idx].settle(settled_present, settled_absent);
             }
             if had_open {
                 self.open_guests.insert(cell_id, OpenGuest { host: owner, guest: g });
@@ -2768,9 +2708,7 @@ impl ExecCtx {
                     let c = &mut self.model.cells[idx];
                     c.stale_tokens.push(old_tok);
                     c.demote_ordered_to_unsure();
-                    c.owner = rival;
-                    c.token = new_tok;
-                    c.needs_reopen = false;
+                    c.taken(rival, new_tok);
                     c.moves = c.moves.saturating_add(1);
                     self.observer().milestone("rival_take_succeeded");
                     Outcome::Done
@@ -3037,9 +2975,7 @@ impl ExecCtx {
                 // than falsely promoting it to cold `durable`.
                 let c = &mut self.model.cells[idx];
                 c.stale_tokens.push(source_token);
-                c.owner = dst;
-                c.token = target_token;
-                c.needs_reopen = false;
+                c.taken(dst, target_token);
                 c.moves = c.moves.saturating_add(1);
                 self.observer().milestone("handover_committed");
                 Outcome::Done
@@ -3242,9 +3178,7 @@ impl ExecCtx {
                         }
                     }
                     if taken {
-                        self.model.cells[idx].owner = verify_host;
-                        self.model.cells[idx].token = new_token;
-                        self.model.cells[idx].needs_reopen = false;
+                        self.model.cells[idx].taken(verify_host, new_token);
                         if verify_host != cell.owner {
                             self.model.cells[idx].demote_ordered_to_unsure();
                         }

@@ -34,7 +34,7 @@ fn malformed_arguments_are_rejected_before_startup() {
     let localize = env!("CARGO_BIN_EXE_fused-guest-localize");
     refuses(localize, &["in.o", "out.o", "ctors.S"], 1, "missing --runner SYMBOL");
     refuses(localize, &["--runner", "r", "in.o"], 1, "usage: fused-guest-localize");
-    // RewindVM exploration's harness (tools/rewind): its guests start these by hand, so a renamed
+    // Falsim exploration's harness (tools/rewind): its guests start these by hand, so a renamed
     // subcommand or flag must fail here, not as a night of branches that never start. Each call
     // tools/rewind/guest/*.sh makes is made here with the flags it passes, then a bad one: the
     // refusal must name the bad one, which it would not if an earlier flag had been renamed.

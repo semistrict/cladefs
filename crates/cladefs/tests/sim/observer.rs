@@ -273,7 +273,7 @@ impl<'a> ProtocolObserver<'a> {
         if step.outcome == Outcome::Skipped {
             self.report.ops_skipped = self.report.ops_skipped.saturating_add(1);
             stat.1 = stat.1.saturating_add(1);
-            // Signal-pure StateTrace (`libvoidstar`/Falsum discipline): never emit state tuples
+            // Signal-pure StateTrace (`libvoidstar`/Falsim discipline): never emit state tuples
             // or transitions for `Outcome::Skipped` no-ops, which otherwise flood `StateMap` with
             // rarity-1 noise and dilute genuinely rare protocol milestones.
             return;
@@ -296,7 +296,7 @@ impl<'a> ProtocolObserver<'a> {
         if let Some(after) = step.after {
             self.report.wal_phases.insert(after.wal_phase);
         }
-        // Compact, high-signal protocol observations (Antithesis/Falsum discipline):
+        // Compact, high-signal protocol observations (Antithesis/Falsim discipline):
         // Avoid Cartesian `(prev_op, curr_op)` pairs across 52 op tags (which explode to millions
         // of trivial tuples and bloat the corpus to >50% admission). Instead observe:
         // 1. `(op_tag, outcome)` — every distinct operation outcome reached;
@@ -336,6 +336,9 @@ impl<'a> ProtocolObserver<'a> {
     pub fn drain_production_guidance(&mut self) {
         let (counts, max_values, sometimes) = bucket_cell::buggify::drain_guidance();
         for (name, count) in counts {
+            if name == "peer_wal.waited_for_room" {
+                self.milestone("wal_waited_for_room");
+            }
             self.trace.observe_probe(("prod_probe", name), count);
         }
         for (name, val) in max_values {

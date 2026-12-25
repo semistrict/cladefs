@@ -530,8 +530,9 @@ impl Vm {
         self.args.push(var.to_owned());
     }
 
-    /// Sets the kernel's module parameter `param`, `module.name=value`, as it boots.
-    pub fn module_param(&mut self, param: &CStr) {
+    /// Sets the kernel's parameter `param`, `name=value` or a module's, `module.name=value`, as it
+    /// boots.
+    pub fn kernel_param(&mut self, param: &CStr) {
         self.args.push(param.to_owned());
     }
 

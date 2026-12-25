@@ -18,9 +18,6 @@ pub(super) enum FlushOutcome {
     Stop,
 }
 
-/// Upper bound on [`flush_behind`] backoff after consecutive transient flush errors (board 15249).
-pub(crate) const FLUSH_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(250);
-
 /// Grace window before periodic `flush_turn` flushes an open raw segment for a WAL-backed cell:
 /// long enough that transient checkpoints or upload-lag waits never trigger redundant open-segment
 /// `fdatasync`s while still catching genuinely un-WAL-synced `Ordered` commits.
@@ -137,7 +134,9 @@ pub(crate) async fn flush_behind_with<W: FlushWait>(
         started = tokio::time::Instant::now();
         match flush_turn(&daemon, &open_cell).await {
             FlushOutcome::Ok => wait = FLUSH_EVERY,
-            FlushOutcome::Transient => wait = (wait * 2).min(FLUSH_BACKOFF_MAX),
+            FlushOutcome::Transient => {
+                wait = (wait * 2).min(cladefs_core::open_cell::FLUSH_RETRY_MOST)
+            }
             FlushOutcome::Stop => break,
         }
     }

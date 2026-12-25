@@ -17,6 +17,8 @@ static ALLOCATOR: cladefs_core::heap::Bounded = cladefs_core::heap::Bounded;
 mod bench;
 #[path = "common/budgets.rs"]
 mod budgets;
+#[path = "madsim/close_flush.rs"]
+mod close_flush;
 #[path = "madsim/cold_base.rs"]
 mod cold_base;
 #[path = "madsim/device.rs"]
@@ -46,6 +48,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sim::cluster::*;
+use sim::{Bound, within};
 
 /// cladefs: what a world of GCS buckets is made of ([`gcs_world`]).
 #[allow(dead_code)]
@@ -840,9 +843,9 @@ fn run_seed_profile_nvme(profile: sim::SeedProfile) {
 /// Proves the unified simulator's programmatic corpus reaches every active durability mode
 /// (`Ordered`, `Wal`), cell kind (`Disk`, `Memory`, `Sqlite`), bucket backend (`InMemory`,
 /// `InMemorySpaced`, `GcsRegional`, `GcsZonal`), Peer WAL lifecycle milestone (cross-AZ attach,
-/// 96 KiB multi-part under bucket BlackHole, backup drain, writer NVMe loss remote recovery,
-/// double-loss `WalHeld` + `declare-wal-lost`), ephemeral migration & promotion, persistent
-/// handover, pinned `VersionReader`, GC, shred, and live SanCov edges.
+/// 96 KiB multi-part under bucket BlackHole, a peer with no room left, backup drain, writer NVMe
+/// loss remote recovery, double-loss `WalHeld` + `declare-wal-lost`), ephemeral migration &
+/// promotion, persistent handover, pinned `VersionReader`, GC, shred, and live SanCov edges.
 #[test]
 fn sim_corpus_reaches_all_modes_and_buggify_sites() {
     let (report, covered_edges) = sim::replay_corpus_and_report();
@@ -880,6 +883,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "wal_cell_created",
         "wal_attached_cross_zone",
         "wal_multipart_commit",
+        "wal_waited_for_room",
         "wal_backup_draining",
         "wal_remote_recovered",
         "wal_held_refused_naming_incarnation",
@@ -1748,19 +1752,9 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
             .unwrap();
 
             // Wait for background pre-copy to upload at least one `Continued` segment for 1..=4.
-            // `ObjectBucket::object_put` can hold a segment `Create` at two independent `BUGGIFY`
-            // `zombie_hold()` sites for up to `ZOMBIE_HOLD` (8 s) each (16 s combined), plus
-            // `PRECOPY_INTERVAL` (500 ms) and RPC/scheduling headroom.
-            let wait_started = madsim::time::Instant::now();
-            let deadline = wait_started
-                + 2 * bucket_cell::object_bucket::ZOMBIE_HOLD
-                + Duration::from_secs(10);
+            let bound = Bound::new(Duration::from_secs(10));
             while host_bucket.stats().uploaded(Upload::Segments) <= segs_before_precopy {
-                assert!(
-                    madsim::time::Instant::now() < deadline,
-                    "pre-copy never uploaded a segment (waited {:?})",
-                    wait_started.elapsed()
-                );
+                assert!(!bound.passed(), "pre-copy never uploaded a segment: {bound}");
                 madsim::time::sleep(Duration::from_millis(50)).await;
             }
 

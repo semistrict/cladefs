@@ -10,7 +10,9 @@
 //!   versions through shared `VersionReader`s (backed by expiring `ReaderPin`s) and survive
 //!   version drops, overwrites, and GC passes until the last reader closes.
 
-use super::{Ended, block_of, connect, guest, hosts, manager, master_key, world, world_of_objects};
+use super::{
+    Bound, Ended, block_of, connect, guest, hosts, manager, master_key, world, world_of_objects,
+};
 use bucket_cell::Bucket as _;
 use bucket_cell::collector::Collector;
 use bucket_cell::faults::Odds;
@@ -396,9 +398,9 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
 
     // Wait for the version reader's host reference to retire after the last reader closes, then
     // verify GC reclaims the dropped version's objects.
-    let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    let bound = Bound::new(Duration::from_secs(10));
     while !bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty() {
-        assert!(madsim::time::Instant::now() < deadline, "host ref did not retire after close");
+        assert!(!bound.passed(), "host ref did not retire after close: {bound}");
         madsim::time::sleep(Duration::from_millis(20)).await;
     }
     let after = gc.collect(&*bucket, 2).await.unwrap();
@@ -661,7 +663,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
             block_of(1, 1),
             "refreshed reader pin must keep dropped version readable past PIN_STALE"
         );
-        ver.close().await;
+        ver.close().await.unwrap();
         // Signal clean close finished.
         let _ = r1_done_tx.send(());
     });
@@ -750,7 +752,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
         let _ = r2_ready_tx.send(());
         std::future::pending::<()>().await;
         // Unreachable; keeps `ver` alive until node kill.
-        ver.close().await;
+        ver.close().await.unwrap();
     });
     r2_ready_rx.await.unwrap();
     assert_eq!(list_pins(&gc_bucket, cell).await.len(), 1);
@@ -899,7 +901,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
         let _ = r3_checked_tx.send(());
         // Wait for heal check before closing.
         let _ = r3_close_rx.await;
-        ver.close().await;
+        ver.close().await.unwrap();
         // Signal clean close finished.
         let _ = r3_done_tx.send(());
     });
@@ -944,7 +946,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
         let ver = open_standalone(b3b, cell, "/tmp/ver-outage-close", vid3).await.unwrap();
         let _ = r3b_ready_tx.send(());
         let _ = r3b_close_rx.await;
-        ver.close().await;
+        ver.close().await.unwrap();
         let _ = r3b_done_tx.send(());
     });
     r3b_ready_rx.await.unwrap();
@@ -1024,7 +1026,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
                         got, expected,
                         "open that won race against drop must survive reclamation and read exact bytes"
                     );
-                    ver.close().await;
+                    ver.close().await.unwrap();
                     let _ = closed_tx.send(());
                 }
                 Err(err) => {
@@ -1669,7 +1671,7 @@ async fn version_fork_and_open_recover_from_reader_pin_expiry() {
         .expect("at-version OpenCell stalled past PIN_LIVE after pin must retry and succeed");
         let mut buf = vec![0u8; 4096];
         opened.read_uncached(ext1, 0, &mut buf).await.unwrap();
-        opened.close().await;
+        opened.close().await.unwrap();
         buf
     });
     madsim::time::timeout(Duration::from_secs(30), pin_written_rx)
@@ -2023,9 +2025,9 @@ async fn wrong_kind_and_expired_pin_retry_leave_no_extra_reader_pins() {
     assert_eq!(list_pins(&own, sql_cell).await.len(), 1);
     let _ = close_tx.send(());
     reader.await.unwrap();
-    let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    let bound = Bound::new(Duration::from_secs(10));
     while !list_pins(&own, sql_cell).await.is_empty() {
-        assert!(madsim::time::Instant::now() < deadline, "reader pin did not delete after close");
+        assert!(!bound.passed(), "reader pin did not delete after close: {bound}");
         madsim::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -2080,11 +2082,11 @@ async fn wrong_kind_and_expired_pin_retry_leave_no_extra_reader_pins() {
         .await
         .unwrap();
     assert_eq!(got_pause, pause_expected);
-    let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    let bound = Bound::new(Duration::from_secs(10));
     while !list_pins(&own, pause_cell).await.is_empty() {
         assert!(
-            madsim::time::Instant::now() < deadline,
-            "expired PinKeeper pin (remaining.is_zero) leaked after mid-open retry: {:?}",
+            !bound.passed(),
+            "expired PinKeeper pin (remaining.is_zero) leaked after mid-open retry, {bound}: {:?}",
             list_pins(&own, pause_cell).await
         );
         madsim::time::sleep(Duration::from_millis(20)).await;
@@ -2140,11 +2142,11 @@ async fn wrong_kind_and_expired_pin_retry_leave_no_extra_reader_pins() {
         .await
         .unwrap();
     assert_eq!(got, exp_expected);
-    let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    let bound = Bound::new(Duration::from_secs(10));
     while !list_pins(&own, exp_cell).await.is_empty() {
         assert!(
-            madsim::time::Instant::now() < deadline,
-            "expired PinKeeper pin leaked after mid-open retry: {:?}",
+            !bound.passed(),
+            "expired PinKeeper pin leaked after mid-open retry, {bound}: {:?}",
             list_pins(&own, exp_cell).await
         );
         madsim::time::sleep(Duration::from_millis(20)).await;

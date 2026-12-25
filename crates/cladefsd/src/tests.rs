@@ -1039,6 +1039,10 @@ mod f_disk;
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod surfaces;
 
+/// Board 19613: a backup peer and a writer of its cells, over gRPC itself.
+#[cfg(not(madsim))]
+mod peer_wal;
+
 mod vsock;
 
 /// A VM still holds the shared reader after the writer and mount disappear.
@@ -1448,7 +1452,7 @@ fn drain_ends_a_forks_wait_for_its_parents_take_mid_way() {
     use crate::control::proto::ForkCellRequest;
     use std::sync::{Mutex, mpsc};
     use std::time::{Duration, Instant};
-    /// What the RewindVM cluster audit gives a daemon to exit on SIGTERM
+    /// What the Falsim cluster audit gives a daemon to exit on SIGTERM
     /// (`cladefs-cluster-audit`'s `--check-drain-ms`, `DEFAULT_CLUSTER_DRAIN_MS`).
     const AUDITED: Duration = Duration::from_secs(3);
     host();

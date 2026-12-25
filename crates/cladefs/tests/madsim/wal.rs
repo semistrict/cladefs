@@ -17,8 +17,8 @@
 
 use super::device::MadsimGuestDevice;
 use super::{
-    Kept, block_of, connect, daemon_on, guest, hosts_keeping, kill_down, manager, peer, world,
-    world_of_objects,
+    Bound, Cuts, Kept, block_of, connect, daemon_on, guest, hosts_keeping, kill_down, manager,
+    peer, within, world, world_of_objects,
 };
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -63,27 +63,33 @@ fn wal_block(tag: u64, seq: u64, len: usize) -> Vec<u8> {
     out
 }
 
-/// Worst-case simulated duration for a Peer WAL writer to attach a backup peer
-/// (`head::swap` `Update` = 1 * `ZOMBIE_HOLD` = 8 s + 500 ms replicator hold + headroom,
-/// board 19671 / board 17594).
-const ATTACH_WITHIN: Duration =
-    Duration::from_secs(bucket_cell::object_bucket::ZOMBIE_HOLD.as_secs() + 5);
+/// The most a Peer WAL writer takes to attach a backup peer ([`Bound`]).
+const ATTACH_WITHIN: Duration = Duration::from_secs(5);
 
-/// Worst-case simulated duration for a closing Peer WAL writer to upload its final segment
-/// (`Upload::Segments` `Create` crosses two independent `ZOMBIE_HOLD` sites = 16 s) and clear
-/// `<C>head.wal_peer` (`head::swap` `Update` = 8 s + 500 ms replicator hold), plus scheduling
-/// and NVMe-latency headroom (board 19609).
-const CLEAN_DETACH_WITHIN: Duration =
-    Duration::from_secs(3 * bucket_cell::object_bucket::ZOMBIE_HOLD.as_secs() + 10);
+/// The most a closing Peer WAL writer takes to upload its last segment and clear
+/// `<C>head.wal_peer` ([`Bound`]).
+const CLEAN_DETACH_WITHIN: Duration = Duration::from_secs(10);
+
+/// Drains the daemon on `node`, which takes `most` at the longest ([`Bound`]): the daemon's own
+/// deadline counts what BUGGIFY holds too, so it is given a long one, and says what is left past it.
+async fn drain_within(node: &madsim::runtime::NodeHandle, most: Duration) {
+    let id = node.id();
+    let bound = Bound::new(most);
+    let drained = node
+        .spawn(async move { daemon_on(id).unwrap().drain(Duration::from_secs(600)).await })
+        .await
+        .unwrap();
+    assert!(drained.is_ok(), "the backup's drain must succeed: {drained:?}, {bound}");
+    assert!(!bound.passed(), "the backup's drain was slow: {bound}");
+}
 
 async fn wait_head_wal_peer_cleared(
     bucket: &Arc<ObjectBucket>,
     cell: u64,
-    within: Duration,
+    most: Duration,
 ) -> Result<(), String> {
     let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
-    let started = madsim::time::Instant::now();
-    let deadline = started + within;
+    let bound = Bound::new(most);
     loop {
         let head = bucket_cell::head::get(&**bucket, cell_id).await;
         if let Ok(Some(ref h)) = head
@@ -91,12 +97,9 @@ async fn wait_head_wal_peer_cleared(
         {
             return Ok(());
         }
-        if madsim::time::Instant::now() >= deadline {
+        if bound.passed() {
             let wal_peer = head.ok().flatten().and_then(|h| h.wal_peer);
-            return Err(format!(
-                "cell {cell} head.wal_peer did not clear within {within:?} (waited {:?}, head.wal_peer={wal_peer:?})",
-                started.elapsed()
-            ));
+            return Err(format!("cell {cell} head.wal_peer did not clear, {bound}: {wal_peer:?}"));
         }
         madsim::time::sleep(Duration::from_millis(50)).await;
     }
@@ -105,20 +108,17 @@ async fn wait_head_wal_peer_cleared(
 async fn wait_for_attached_peer(
     bucket: &Arc<ObjectBucket>,
     cell: u64,
-    within: Duration,
+    most: Duration,
 ) -> bucket_cell::layout::WalPeer {
     let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
-    let deadline = madsim::time::Instant::now() + within;
+    let bound = Bound::new(most);
     loop {
         if let Ok(Some(head)) = bucket_cell::head::get(&**bucket, cell_id).await
             && let Some(peer) = head.wal_peer
         {
             return peer;
         }
-        assert!(
-            madsim::time::Instant::now() < deadline,
-            "cell {cell} never attached a Peer WAL backup within {within:?}"
-        );
+        assert!(!bound.passed(), "cell {cell} never attached a Peer WAL backup: {bound}");
         madsim::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -133,14 +133,8 @@ async fn open_cell_retrying(g: &cladefs::cladefsd::guest::Guest, cell: u64) -> b
     false
 }
 
-async fn take_wal_cell(
-    host: u8,
-    cell: u64,
-    token: u64,
-    force_drop_wal: bool,
-) -> Result<(), tonic::Status> {
-    let mut client = connect(host).await;
-    let req = CreateCellRequest {
+fn take_wal_request(cell: u64, token: u64, force_drop_wal: bool) -> CreateCellRequest {
+    CreateCellRequest {
         tenant: 0,
         cell,
         capacity: 64 << 20,
@@ -149,7 +143,17 @@ async fn take_wal_cell(
         fsync: FsyncLevel::Wal as i32,
         force_drop_wal,
         ..CreateCellRequest::default()
-    };
+    }
+}
+
+async fn take_wal_cell(
+    host: u8,
+    cell: u64,
+    token: u64,
+    force_drop_wal: bool,
+) -> Result<(), tonic::Status> {
+    let mut client = connect(host).await;
+    let req = take_wal_request(cell, token, force_drop_wal);
     let mut last_err = None;
     for _ in 0..80 {
         match client.create_cell(req.clone()).await {
@@ -439,7 +443,7 @@ async fn answered_change_outlives_its_host(change: Change, bucket_writes: Writes
     }
     // One the bucket has, which the take below finds, whatever capacity it asks for; and the peer
     // it was on let go, as the cell closes.
-    let uploaded = madsim::time::timeout(Duration::from_secs(30), resize(UPLOADED)).await;
+    let uploaded = within(Duration::from_secs(30), resize(UPLOADED)).await;
     uploaded.expect("the cell never closed").unwrap().unwrap();
     wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(10)).await.unwrap();
 
@@ -636,18 +640,10 @@ async fn peer_wal_controlled_backup_drain_zero_pause_handoff() {
     let b2 = if b1 == 2 { 3 } else { 2 };
 
     // Controlled shutdown (`drain`) of backup B1 while Host 1 commits continuously.
-    let b1_node = nodes[(b1 - 1) as usize].id();
-    let drained = nodes[(b1 - 1) as usize]
-        .spawn(async move {
-            let d = daemon_on(b1_node).unwrap();
-            d.drain(Duration::from_secs(20)).await
-        })
-        .await
-        .unwrap();
-    assert!(drained.is_ok(), "controlled backup drain must succeed cleanly: {drained:?}");
+    drain_within(&nodes[(b1 - 1) as usize], Duration::from_secs(20)).await;
 
     // Verify Host 1 performed make-before-break handoff to B2 without pausing or failing commits.
-    let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    let bound = Bound::new(Duration::from_secs(10));
     loop {
         let head =
             bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
@@ -658,8 +654,8 @@ async fn peer_wal_controlled_backup_drain_zero_pause_handoff() {
             break;
         }
         assert!(
-            madsim::time::Instant::now() < deadline,
-            "writer did not hand off Peer WAL from {b1} to {b2}; head={:?}",
+            !bound.passed(),
+            "writer did not hand off Peer WAL from {b1} to {b2}, {bound}; head={:?}",
             head.wal_peer
         );
         madsim::time::sleep(Duration::from_millis(50)).await;
@@ -737,17 +733,9 @@ async fn peer_wal_handoff_mid_segment_crash_recovers_from_replacement_peer() {
     assert!(b1 == 2 || b1 == 3);
     let b2 = if b1 == 2 { 3 } else { 2 };
 
-    let b1_node = nodes[(b1 - 1) as usize].id();
-    let drained = nodes[(b1 - 1) as usize]
-        .spawn(async move {
-            let d = daemon_on(b1_node).unwrap();
-            d.drain(Duration::from_secs(20)).await
-        })
-        .await
-        .unwrap();
-    assert!(drained.is_ok(), "controlled backup drain must succeed cleanly: {drained:?}");
+    drain_within(&nodes[(b1 - 1) as usize], Duration::from_secs(20)).await;
 
-    let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    let bound = Bound::new(Duration::from_secs(10));
     loop {
         let head =
             bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
@@ -758,8 +746,8 @@ async fn peer_wal_handoff_mid_segment_crash_recovers_from_replacement_peer() {
             break;
         }
         assert!(
-            madsim::time::Instant::now() < deadline,
-            "writer did not hand off Peer WAL from {b1} to {b2}; head={:?}",
+            !bound.passed(),
+            "writer did not hand off Peer WAL from {b1} to {b2}, {bound}; head={:?}",
             head.wal_peer
         );
         madsim::time::sleep(Duration::from_millis(50)).await;
@@ -908,20 +896,28 @@ async fn peer_wal_backup_crash_falls_back_to_bucket_and_swaps_to_new_peer() {
     let b1 = host_index_for_addr(&first_peer.addr, 3);
     let b2 = if b1 == 2 { 3 } else { 2 };
 
-    // Kill backup peer B1 while Host 1 is still alive.
-    kill_down(nodes[(b1 - 1) as usize].id()).await;
-
-    // A spurious takeover attempt while B1 is unreachable must be refused (FAILED_PRECONDITION)
-    // before fencing the live writer on Host 1.
+    // A spurious takeover by a host that can't reach B1, which holds the cell for its live writer,
+    // must be refused (FAILED_PRECONDITION) before fencing that writer on Host 1. B1 is cut off
+    // from the taker alone: once it is dead, the writer has the bucket take what it held and its
+    // head name another, and nothing refuses a takeover.
+    let cuts = Cuts::default();
+    let cut = cuts.both_ways(nodes[(b1 - 1) as usize].id(), nodes[(b2 - 1) as usize].id());
     let err = mgr
-        .spawn(async move { take_wal_cell(b2, cell, 15, false).await.unwrap_err() })
+        .spawn(async move {
+            let take = take_wal_request(cell, 15, false);
+            connect(b2).await.create_cell(take).await.map(drop).unwrap_err()
+        })
         .await
         .unwrap();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition, "expected WalHeld refusal, got {err}");
+    drop(cut);
+
+    // Kill backup peer B1 while Host 1 is still alive.
+    kill_down(nodes[(b1 - 1) as usize].id()).await;
 
     // Host 1 keeps committing: detects B1 crash, falls back to S3, swaps to B2, and finishes cleanly.
     continue_tx.send(()).unwrap();
-    let expected = madsim::time::timeout(Duration::from_secs(30), writer)
+    let expected = within(Duration::from_secs(30), writer)
         .await
         .expect("writer stalled after backup crash")
         .unwrap();
@@ -987,15 +983,7 @@ async fn peer_wal_orphan_self_drain_on_backup_shutdown() {
 
     // Trigger controlled shutdown on Host 2 (the backup peer): it must orphan-drain the
     // un-uploaded tail to cold storage, clear `<C>head.wal_peer`, and exit cleanly.
-    let b1_node = nodes[1].id();
-    let drained = nodes[1]
-        .spawn(async move {
-            let d = daemon_on(b1_node).unwrap();
-            d.drain(Duration::from_secs(30)).await
-        })
-        .await
-        .unwrap();
-    assert!(drained.is_ok(), "orphan-draining backup shutdown must succeed: {drained:?}");
+    drain_within(&nodes[1], Duration::from_secs(30)).await;
     wait_head_wal_peer_cleared(&bucket, cell, Duration::from_secs(5)).await.unwrap();
 
     // Restart Host 1 with empty NVMe and verify every block was saved to cold storage.
@@ -1232,12 +1220,9 @@ async fn peer_wal_clean_close_detaches_before_checkpoint() {
     .unwrap();
 
     // Restore bucket writes and wait directly for `wind_down_clean`'s close checkpoint to reach
-    // `writer::checkpoint`. Worst case: final segment `Create` (up to `2 * ZOMBIE_HOLD`, in
-    // parallel with any pre-close periodic checkpoint `ckpt` + `state` `Create`s = `2 * ZOMBIE_HOLD`)
-    // plus `detach_and_close`'s `head::swap` `Update` (`1 * ZOMBIE_HOLD` + 500 ms), bounded by
-    // `CLEAN_DETACH_WITHIN`.
+    // `writer::checkpoint`.
     faults.set(Odds::NONE);
-    let wal_cleared_before_cp = madsim::time::timeout(CLEAN_DETACH_WITHIN, cp_rx.recv())
+    let wal_cleared_before_cp = within(CLEAN_DETACH_WITHIN, cp_rx.recv())
         .await
         .expect("close checkpoint never reached writer::checkpoint within CLEAN_DETACH_WITHIN")
         .expect("writer::checkpoint callback sender dropped unexpectedly");
@@ -1333,12 +1318,9 @@ async fn peer_wal_cut_short_interrupts_stalled_detach() {
     close_tx.send(()).unwrap();
     writer.await.unwrap();
 
-    let stall_deadline = madsim::time::Instant::now() + CLEAN_DETACH_WITHIN;
+    let entering = Bound::new(CLEAN_DETACH_WITHIN);
     while !detach_stalled.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(
-            madsim::time::Instant::now() < stall_deadline,
-            "close path never entered writer::set_wal_peer"
-        );
+        assert!(!entering.passed(), "close path never entered writer::set_wal_peer: {entering}");
         madsim::time::sleep(Duration::from_millis(20)).await;
     }
     drop(_clear_fp);
@@ -1382,7 +1364,7 @@ async fn peer_wal_cut_short_interrupts_stalled_detach() {
     // Now restore the bucket: the reopener finishes opening, verifies data, closes, and clears
     // `<C>head.wal_peer`.
     faults.set(Odds::NONE);
-    madsim::time::timeout(CLEAN_DETACH_WITHIN, reopener)
+    within(CLEAN_DETACH_WITHIN, reopener)
         .await
         .expect("reopener did not finish after bucket recovered")
         .unwrap();

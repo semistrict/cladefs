@@ -8,8 +8,6 @@ use super::stage::WindowStage;
 use super::transfer::{Kept, Slot};
 use super::*;
 use crate::codec::{Encoded, Made, PrivateCosts, StageCounts, StageOp, Told, stream_bytes};
-#[cfg(target_os = "macos")]
-use cladefs_core::dax::hvf::HvfRamStage;
 use cladefs_core::hearing::Occurrence;
 use cladefs_core::{VolatileSlice, WriteBarriers};
 use futures::channel::oneshot;
@@ -100,10 +98,6 @@ pub(super) struct Client {
     /// Installed second stage, cleared if `Request::Window` fails so the caller can retry on the
     /// same connection (board 16002, review 556 #3587).
     stage: Mutex<Option<Arc<WindowStage>>>,
-    /// Guest RAM second stage on macOS, published only after `Request::Window` succeeds so
-    /// [`CellClient::guest_ram_stage`] can return `&Arc<HvfRamStage>`.
-    #[cfg(target_os = "macos")]
-    pub(super) ram_stage: OnceLock<Arc<HvfRamStage>>,
     /// Byte length of this connection's pmem window (`F_PMEM_WINDOW`), if any, used to size the
     /// receiver's `MAPPINGS` reply allowance when there is no local `WindowStage` (review 268
     /// finding 1477).
@@ -173,8 +167,6 @@ impl Client {
             waiting: Mutex::new(Some(Waiting::default())),
             room: std::sync::Condvar::new(),
             stage: Mutex::new(None),
-            #[cfg(target_os = "macos")]
-            ram_stage: OnceLock::new(),
             pmem_window_bytes: AtomicU64::new(0),
             stage_counts: StageCosts::default(),
             telling: Mutex::new(()),

@@ -171,7 +171,7 @@ const fn bucket_bit(hits: u8) -> u8 {
     }
 }
 
-/// How SanCov 8-bit edge counters are bucketed into coverage features (from Falsum).
+/// How SanCov 8-bit edge counters are bucketed into coverage features (from Falsim).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EdgeBuckets {
     /// Full 8-bit AFL hit-count buckets (`1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128+`): ideal for
