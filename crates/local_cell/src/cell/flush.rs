@@ -7,6 +7,26 @@
 use super::*;
 use crate::timings::flush;
 
+/// cladefs: a flush making durable the commits it took: should it panic, they are in no queue any
+/// more, and the cell fails, or a later flush, of later commits, would count them durable
+/// (`Durability::finish`).
+struct Midway<'a, D: Dir>(Option<&'a LocalCell<D>>);
+
+impl<D: Dir> Midway<'_, D> {
+    /// It ended, and says how.
+    fn ended(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<D: Dir> Drop for Midway<'_, D> {
+    fn drop(&mut self) {
+        if let Some(cell) = self.0 {
+            cell.lock().fail(&anyhow!("a flush panicked, the commits it took lost"));
+        }
+    }
+}
+
 impl<D: Dir> LocalCell<D> {
     /// cladefs: lets go of the logs `logs` appends to of segments whose logs went (`Segments::raw`,
     /// a spare's or removed): kept until the next flush before, which an idle cell never makes,
@@ -28,27 +48,7 @@ impl<D: Dir> LocalCell<D> {
         let span = trace::Span::start("store.flush");
         span.set_cell(self.cell);
         span.run_async(async {
-            // cladefs: timed, phase by phase (TASK-165.9).
-            let asked = Instant::now();
-            // cladefs: and its waits to run (TASK-336).
-            let waits = Waits::start();
-            let mut logs = self.flushing.lock().await;
-            // Bound concurrent disk syncs across all cells on this host so hundreds of uploaders
-            // or background flushers waking together don't explode runtime blocking threads.
-            let _turn = match self.dir.host() {
-                Some(host) => Some(host.flush_turns.acquire().await.expect("never closed")),
-                None => None,
-            };
-            let mut timed = Flush::default();
-            timed.phases.took(flush::WAIT, asked);
-            // Its syncs on the disk, holding the thread: handed its other tasks meanwhile.
-            let flushed = self.flush_locked(&mut logs, &mut timed).await;
-            drop(_turn);
-            drop(logs);
-            timed.phases.runnable_us = waits.us();
-            timings::flushed(self.cell.id, &timed);
-            span.set_count(trace::COMMITS, timed.commits as u64);
-            flushed?;
+            self.flush_timed(&span).await?;
             // cladefs: an ephemeral cell's closed segments covered as they add up, and what they
             // let go of given back (TASK-698.2).
             if self.ephemeral.is_some() {
@@ -62,6 +62,45 @@ impl<D: Dir> LocalCell<D> {
             Ok(())
         })
         .await
+    }
+
+    /// cladefs: makes the commits ordered so far durable, and does nothing more: what a caller asks
+    /// who needs them local and no other work of the cell's to fail for it, as an ephemeral cell's
+    /// checkpoint may, which [`LocalCell::flush`] makes with them.
+    pub async fn flush_commits(&self) -> Result<(), LastFlushError> {
+        let span = trace::Span::start("store.flush");
+        span.set_cell(self.cell);
+        span.run_async(self.flush_timed(&span)).await.map_err(|error| {
+            match is_transient_io(&error) && !self.lock().standing.failed() {
+                true => LastFlushError::NotYet(error),
+                false => LastFlushError::Failed(error),
+            }
+        })
+    }
+
+    /// Makes the commits ordered so far durable, one flush at a time, timed, in `span`.
+    async fn flush_timed(&self, span: &trace::Span) -> Result<(), Error> {
+        // cladefs: timed, phase by phase (TASK-165.9).
+        let asked = Instant::now();
+        // cladefs: and its waits to run (TASK-336).
+        let waits = Waits::start();
+        let mut logs = self.flushing.lock().await;
+        // Bound concurrent disk syncs across all cells on this host so hundreds of uploaders
+        // or background flushers waking together don't explode runtime blocking threads.
+        let _turn = match self.dir.host() {
+            Some(host) => Some(host.flush_turns.acquire().await.expect("never closed")),
+            None => None,
+        };
+        let mut timed = Flush::default();
+        timed.phases.took(flush::WAIT, asked);
+        // Its syncs on the disk, holding the thread: handed its other tasks meanwhile.
+        let flushed = self.flush_locked(&mut logs, &mut timed).await;
+        drop(_turn);
+        drop(logs);
+        timed.phases.runnable_us = waits.us();
+        timings::flushed(self.cell.id, &timed);
+        span.set_count(trace::COMMITS, timed.commits as u64);
+        flushed
     }
 
     /// [`LocalCell::flush`], holding `flushing`, and so `logs`, those of the open segment and of
@@ -107,7 +146,10 @@ impl<D: Dir> LocalCell<D> {
                 }
                 Some(Due { last, mut commits }) => {
                     let flushing = Flushing::of(self.dir.footprint(), &commits);
-                    let records = match self.make_durable(logs, &mut commits, timed) {
+                    let midway = Midway(Some(self));
+                    let made = self.make_durable(logs, &mut commits, timed);
+                    midway.ended();
+                    let records = match made {
                         Ok(records) => records,
                         Err(error) => {
                             let error = error.context("committing the extent store");
@@ -159,6 +201,13 @@ impl<D: Dir> LocalCell<D> {
             self.remove_raw(raw);
             self.let_logs_go(logs);
             timed.phases.took(flush::RAW, started);
+            // Framings deferred for the commits that weren't durable (`Framer::again`), which no
+            // other flush may follow to start again.
+            let mut state = self.lock();
+            if state.framing.has_retry_backlog() {
+                // An error it defers again is kept, for what waits for the framing.
+                let _ = self.kick_framing(&mut state);
+            }
             Ok(())
         })
         .await
@@ -275,6 +324,8 @@ impl<D: Dir> LocalCell<D> {
         timed: &mut Flush,
     ) -> Result<Vec<(SegmentId, LogRecord)>, Error> {
         let started = Instant::now();
+        // cladefs: a test's flush panicking (board 19668).
+        fail::fail_point!("cell::flushing");
         timed.commits = commits.len();
         let mut syncs = Syncs::default();
         for pending in commits.iter_mut() {

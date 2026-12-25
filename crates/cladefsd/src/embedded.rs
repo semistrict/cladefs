@@ -755,7 +755,9 @@ async fn embed_adopting(
             Errno::EIO
         })?,
     };
-    embed_into(daemon, path, None, arena, embedded, hold, around_cache).await
+    let embedded = embed_into(daemon, path, None, arena, embedded, hold, around_cache).await?;
+    embedded.open_cell().goes_on_without_lost();
+    Ok(embedded)
 }
 
 /// Opens the cell at `path` into `embedded`, read around the extent cache if `around_cache`

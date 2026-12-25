@@ -682,7 +682,7 @@ impl Connection {
                         if !open_cell.is_quiescent()? {
                             return Err(Errno::EBUSY);
                         }
-                        open_cell.make_local().await?;
+                        open_cell.flush_commits().await?;
                     }
                     if self.frozen.load(Ordering::Acquire) {
                         reply.flags |= MAPPINGS_FROZEN;
@@ -708,7 +708,7 @@ impl Connection {
                     // go to: what it was answered for is local before it does, or it is told now,
                     // while its memory is whole and it can go on here (board 19668).
                     if !self.is_read_only() {
-                        open_cell.make_local().await?;
+                        open_cell.flush_commits().await?;
                     }
                 }
                 *payload = codec::mappings_payload(&open_cell.window_mappings()?);

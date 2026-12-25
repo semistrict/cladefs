@@ -13,7 +13,10 @@
 //! as real ones do, by its connection and by the control API.
 
 use super::*;
-use cladefs::cladefsd::control::proto::{DeleteCellRequest, HandOverEphemeralCellRequest};
+use bucket_cell::faults::{Gate, Odds};
+use cladefs::cladefsd::control::proto::{
+    DeleteCellRequest, HandOverEphemeralCellRequest, SyncCellRequest,
+};
 use cladefs::{Commit, Errno, ExtentId};
 use std::collections::BTreeMap;
 
@@ -27,8 +30,9 @@ const SETTLED: Duration = Duration::from_secs(2);
 /// How soon a call is answered that waits for nothing.
 const PROMPT: Duration = Duration::from_secs(5);
 
-/// Two hosts, an ephemeral cell on the first, and its VM manager.
+/// Two hosts, a cell on the first, and its VM manager.
 struct Scene {
+    bucket: Arc<Gate>,
     nodes: Vec<madsim::runtime::NodeHandle>,
     roots: Vec<PathBuf>,
     manager: madsim::runtime::NodeHandle,
@@ -36,9 +40,30 @@ struct Scene {
 }
 
 impl Scene {
+    /// With an ephemeral cell.
     async fn new() -> Self {
+        let mut scene = Self::without_a_cell().await;
+        (_, scene.child) = fork_ephemeral(&scene.nodes[0], &scene.manager).await.unwrap();
+        scene
+    }
+
+    /// With a cell kept in the bucket.
+    async fn kept_in_the_bucket() -> Self {
+        let mut scene = Self::without_a_cell().await;
+        let making = async move {
+            let guest = guest().await;
+            let cell = guest.open_new(0, 64 << 20).await.unwrap();
+            guest.close();
+            cell
+        };
+        scene.child = scene.nodes[0].spawn(making).await.unwrap();
+        scene.sync().await.unwrap();
+        scene
+    }
+
+    async fn without_a_cell() -> Self {
         let (bucket, bucket_faults) = world();
-        bucket_faults.set(bucket_cell::faults::Odds::NONE);
+        bucket_faults.set(Odds::NONE);
         bucket_cell::buggify::disable();
         let (nodes, roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
         for node in &nodes {
@@ -49,8 +74,7 @@ impl Scene {
             }
         }
         let manager = manager();
-        let (_, child) = fork_ephemeral(&nodes[0], &manager).await.unwrap();
-        Self { nodes, roots, manager, child }
+        Self { bucket: bucket_faults, nodes, roots, manager, child: 0 }
     }
 
     fn cell(&self) -> cladefs::CellId {
@@ -132,6 +156,14 @@ impl Scene {
         self.manager.spawn(migrating(1, 2, self.child)).await.unwrap().unwrap();
     }
 
+    /// `SyncCell` on host 1, asked now.
+    fn sync(&self) -> impl std::future::Future<Output = Result<(), tonic::Status>> + use<> {
+        let request = SyncCellRequest { tenant: 0, cell: self.child };
+        let call = async move { connect(1).await.sync_cell(request).await };
+        let answer = self.manager.spawn(call);
+        async move { answer.await.unwrap().map(drop) }
+    }
+
     /// `HandOverEphemeralCell` on host 1, asked once.
     async fn hand_over(&self) -> Result<(), tonic::Status> {
         let request = HandOverEphemeralCellRequest { tenant: 0, cell: self.child };
@@ -173,7 +205,7 @@ impl Vm {
     /// Writes its last blocks, the last two of them answered and not local yet, the disk being
     /// well: an idle cell's next commit is flushed at once, and those after it no sooner than
     /// [`FLUSH_EVERY`] later, within which they are made. Again, if they took longer.
-    async fn write_last(&mut self, open: Arc<cladefs::OpenCell>) {
+    async fn write_last(&mut self, open: &cladefs::OpenCell) {
         loop {
             madsim::time::sleep(SETTLED).await;
             let first = madsim::time::Instant::now();
@@ -219,7 +251,7 @@ async fn promptly<T>(call: impl std::future::Future<Output = T>) -> T {
 async fn a_cold_move_after_a_blip_at_the_close_loses_nothing() {
     let scene = Scene::new().await;
     let mut vm = scene.vm(1).await;
-    vm.write_last(scene.opening().await).await;
+    vm.write_last(&*scene.opening().await).await;
     let memory = scene.goes_in_trouble(vm).await;
     scene.migrate().await;
     scene.arrives_with(&memory).await;
@@ -233,9 +265,61 @@ async fn a_live_migration_through_a_blip_at_the_close_loses_nothing() {
     let mut vm = scene.vm(1).await;
     vm.write().await;
     scene.migrate().await;
-    vm.write_last(scene.opening().await).await;
+    vm.write_last(&*scene.opening().await).await;
     let memory = scene.goes_in_trouble(vm).await;
     scene.arrives_with(&memory).await;
+}
+
+/// The same as the cell's framing of a segment fails too, more often than the disk is given for one:
+/// giving up on it, then or as the cell closes, would fail the cell for good, and its last flush with
+/// it, which the disk takes a moment later.
+#[madsim::test]
+async fn a_framing_that_fails_at_the_close_loses_nothing() {
+    let scene = Scene::new().await;
+    let mut vm = scene.vm(1).await;
+    let open = scene.opening().await;
+    vm.write_last(&open).await;
+    scene.disk_fails();
+    scene.disk_fails_at("segments");
+    let closing = {
+        let open = Arc::clone(&open);
+        scene.nodes[0].spawn(async move { open.local().close_now().await })
+    };
+    let refused = closing.await.unwrap().expect_err("the segment is framed already");
+    assert!(format!("{refused:#}").contains("framing it"), "{refused:#}");
+    assert!(open.flush_pending(), "the last commits are local already");
+    drop(open);
+    let memory = vm.goes();
+    madsim::time::sleep(Duration::from_millis(20)).await;
+    scene.disk_recovers_at("segments");
+    scene.disk_recovers();
+    scene.migrate().await;
+    scene.arrives_with(&memory).await;
+}
+
+/// A call that has the cell as its VM goes, and so lets it go last, is answered though the disk
+/// keeps the cell from closing, which goes on behind it: a `SyncCell` waiting for the bucket here.
+#[madsim::test]
+async fn a_call_left_with_the_cell_does_not_wait_for_its_disk() {
+    let scene = Scene::kept_in_the_bucket().await;
+    let mut vm = scene.vm(1).await;
+    vm.write().await;
+    madsim::time::sleep(SETTLED).await;
+    scene.bucket.set(Odds { fail_before: 1.0, ..Odds::NONE });
+    vm.write().await;
+    madsim::time::sleep(SETTLED).await;
+    let synced = scene.sync();
+    madsim::time::sleep(FLUSH_EVERY).await;
+    scene.disk_fails();
+    vm.write().await;
+    let memory = vm.goes();
+    madsim::time::sleep(SETTLED).await;
+    scene.bucket.set(Odds::NONE);
+    let refused = promptly(synced).await.unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(Errno::EIO), "{refused:?}");
+    scene.disk_recovers();
+    madsim::time::sleep(SETTLED).await;
+    assert_eq!(scene.vm(1).await.missing(&memory).await, [0; 0]);
 }
 
 /// The disk fails from before a VM's last commit until long after it went. Meanwhile nothing has
@@ -278,7 +362,7 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
     // is refused, as one before it isn't local (`LocalCell::acquire_committing`).
     assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
     scene.disk_recovers();
-    vm.write_last(scene.opening().await).await;
+    vm.write_last(&*scene.opening().await).await;
     assert_eq!(vm.guest.quiesce().await, Ok(()));
     assert!(!scene.opening().await.flush_pending(), "quiesced, a commit is not local");
     let memory = scene.goes_in_trouble(vm).await;

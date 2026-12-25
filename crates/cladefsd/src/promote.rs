@@ -1400,7 +1400,7 @@ async fn promote_live_memory_inner(
         // (board 19668).
         let mut embedded = paused.as_mut().and_then(|paused| paused.take_embedded());
         let local = match &embedded {
-            Some(embedded) => embedded.open_cell().make_local().await.map(drop),
+            Some(embedded) => embedded.open_cell().flush_commits().await,
             None => Ok(()),
         };
         if let Err(errno) = local {
@@ -1421,6 +1421,17 @@ async fn promote_live_memory_inner(
             .await
             .map(crate::cells::AloneHold::into_hold)
             .map_err(|errno| (errno, None)),
+        };
+        // Closed by another holder before, it may have lost some.
+        let hold_res = match hold_res {
+            Ok(hold) => match crate::cells::check_whole(&daemon, &path).await {
+                Ok(()) => Ok(hold),
+                Err(lost) => {
+                    log::error!("cladefsd: not promoting memory cell {}: {lost}", meta.cell);
+                    Err((lost.errno, Some(hold)))
+                }
+            },
+            refused => refused,
         };
         let (cutover, crossed_barrier, hold) = match hold_res {
             Ok(hold) => {

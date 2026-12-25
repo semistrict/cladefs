@@ -1249,6 +1249,7 @@ impl<D: Dir> LocalCell<D> {
     /// whose raw file is gone (TASK-92.16). Returns whether it closed.
     pub async fn close_now(&self) -> Result<bool, Error> {
         let Some(number) = self.close_between_commits(false).await? else { return Ok(false) };
+        let mut waited = false;
         loop {
             enum Step<W> {
                 Done(Option<String>),
@@ -1257,7 +1258,7 @@ impl<D: Dir> LocalCell<D> {
             }
             let step = crate::upload::blocking(|| {
                 let mut state = self.lock();
-                let deferred_err = self.kick_framing(&mut state);
+                let deferred_err = self.kick_awaited_framing(&mut state, waited);
                 if !state.segments.is_framing(number) {
                     return Step::Done(state.segments.framing_failure(number).map(str::to_owned));
                 }
@@ -1274,6 +1275,7 @@ impl<D: Dir> LocalCell<D> {
                 Step::Err(err) => return Err(err.context("closing the open segment: framing it")),
                 Step::Wait(ready) => ready.await,
             }
+            waited = true;
         }
     }
 

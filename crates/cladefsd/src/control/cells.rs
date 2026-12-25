@@ -188,6 +188,7 @@ async fn serve_memory_handle_with_limits(
         log::warn!("cladefsd: listening for a VM's memory at {}: {err}", socket.display());
         err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
     })?;
+    embedded.open_cell().goes_on_without_lost();
     // It serves until the VM process goes, and says how that went.
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listening = crate::memory_backend::Listening { listener, socket };

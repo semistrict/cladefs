@@ -503,7 +503,7 @@ impl Drop for OpenCell {
         // cladefs: dropped unclosed, outside the simulation, closed here, waiting on the dropping
         // thread, as its uploader's drop waits (board 2944): what closes an open cell awaits its
         // close ([`release`]).
-        if let Err(err) = local_cell::wait_here(self.local.close()) {
+        if let Err(err) = local_cell::wait_here(self.last_commits.close_once(&self.local)) {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
         if self.is_ephemeral() {
@@ -552,6 +552,7 @@ impl OpenCell {
             evidence.close().await;
         }
         fail::fail_point!("open_cell::closing");
+        self.last_commits.make_local(&self.local).await;
         if let Some(uploader) = self.uploader.take() {
             uploader.close().await;
         }
@@ -568,14 +569,26 @@ impl OpenCell {
     }
 
     /// cladefs: a VM is answered for its commits from now on, `Ordered` ones before they are local:
-    /// its daemon's flusher makes them so behind it, and its close those left. The VM goes on from
-    /// the state the cell opened with, as after a crash, should the cell have closed without
-    /// commits before ([`local_cell::Host::lost_commits`]).
+    /// its daemon's flusher makes them so behind it, and its close those left.
     pub fn answers_for_commits(&self) {
         self.last_commits.answered();
+    }
+
+    /// cladefs: its VM goes on from the state the cell opened with, as after a crash, should the
+    /// cell have closed without commits before ([`local_cell::Host::lost_commits`]), which its host
+    /// remembers no more: once the VM has it, nothing left to fail that would leave it without.
+    pub fn goes_on_without_lost(&self) {
         if let Some(lost) = self.local.go_on_without_lost() {
             log::error!("cladefs: opened again to be written, from what is left: {lost}");
         }
+    }
+
+    /// cladefs: returns why its close, which may outlive the cell's last holder, can't end for now,
+    /// once it can't ([`last_commits`]): for a call that awaits the close and is to be answered
+    /// meanwhile. Never, if it isn't stuck.
+    pub fn close_stuck(&self) -> impl std::future::Future<Output = Errno> + Send + use<> {
+        let last_commits = Arc::clone(&self.last_commits);
+        async move { last_commits.stuck().await }
     }
 
     /// Best-effort control hook: pushes this forked cell's or kept version's `Origin` straight to
@@ -1372,6 +1385,13 @@ impl OpenCell {
     /// Makes the commits ordered so far durable on the host's local disk (`cell_dir`).
     pub async fn flush(&self) -> Result<()> {
         self.local.flush().await.map_err(errno)
+    }
+
+    /// cladefs: makes the commits ordered so far local, and does nothing more
+    /// ([`LocalCell::flush_commits`](local_cell::LocalCell::flush_commits)): failing, it leaves the
+    /// cell as good as it was, unless the disk's error is none that passes.
+    pub async fn flush_commits(&self) -> Result<()> {
+        self.local.flush_commits().await.map_err(|refused| errno(refused.into_cause()))
     }
 
     /// cladefs: `Ok` if the open cell takes a request changing `what` of it: the one gate every

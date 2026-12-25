@@ -215,11 +215,11 @@ pub use cached::{CachedDir, CachedFile};
 #[cfg(any(test, feature = "unkept"))]
 pub use cell::UNKEPT_DEK;
 pub use cell::{
-    BucketData, CapacityGrowth, ClaimedReadOnly, CloseError, DirHold, EphemeralDelta,
-    EphemeralOpening, Info, InspectedMetadata, LastSequence, LocalCell, LocalCheckpoint,
-    LocatedParts, NoSpace, NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER,
-    PROMOTED_MARKER, PROMOTING_MARKER, Parent, PartlyRelocated, Recovering, Relocated, Relocating,
-    SpentExtent, TooLong, TooSmall, Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase,
+    BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralDelta, EphemeralOpening, Info,
+    InspectedMetadata, LastFlushError, LastSequence, LocalCell, LocalCheckpoint, LocatedParts,
+    NoSpace, NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER,
+    PROMOTING_MARKER, Parent, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent,
+    TooLong, TooSmall, Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase,
     WriteCommitResult,
 };
 pub use dir::{

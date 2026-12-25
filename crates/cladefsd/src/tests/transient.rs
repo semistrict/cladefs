@@ -801,7 +801,16 @@ fn a_cells_last_commit_outlives_a_disk_full_as_its_vm_goes() {
     drop(cell);
     assert_eq!(open().map(drop).map_err(|err| err.errno()), Err(Some(Errno::ENOSPC)));
     let failed = window.end();
-    let cell = open().unwrap();
+    // Its close, trying again on its own time, may not have found the room yet.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let cell = loop {
+        match open() {
+            Err(err) if err.errno() == Some(Errno::ENOSPC) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            opened => break opened.unwrap(),
+        }
+    };
     let back = read(&cell, extent, 0, data.len());
     assert!(back.as_ref() == Ok(&data), "{:?}; it failed {failed:?}", back.map(|back| back.len()));
 }

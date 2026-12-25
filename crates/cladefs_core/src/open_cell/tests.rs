@@ -1196,3 +1196,53 @@ async fn fork_freeing_inherited_extent_during_read_ahead_does_not_fail_sibling()
     fork_a.close().await.unwrap();
     fork_b.close().await.unwrap();
 }
+
+/// Board 19668: a flush that panicked has the commits it took in no queue any more. The cell fails,
+/// so that no later flush, of a later commit, says they are local; and closing without them, its
+/// host remembers them lost, if a VM was answered for them, until a VM has the cell again and goes on
+/// without. What only answers its caller, as a resize does, says that it failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_a_panicked_flush_took_are_lost_and_remembered_if_answered_for() {
+    use futures::FutureExt as _;
+
+    struct ClearFailpoint;
+    impl Drop for ClearFailpoint {
+        fn drop(&mut self) {
+            fail::remove("cell::flushing");
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    for answered in [false, true] {
+        let path = dir.path().join(format!("answered-{answered}"));
+        let cell = made(&path, 64 << 20).await;
+        let host = cell.host.clone();
+        cell.flush().await.unwrap();
+        if answered {
+            cell.answers_for_commits();
+        }
+        // Other tests' cells flush meanwhile, on their threads.
+        let here = std::thread::current().id();
+        fail::cfg_callback("cell::flushing", move || {
+            assert_ne!(std::thread::current().id(), here, "a test's flush panics");
+        })
+        .unwrap();
+        let clear = ClearFailpoint;
+        write(&cell, id(&cell, 1), 0, &pattern(1, BLOCK)).await.unwrap();
+        cell.commit_ordered(None).await.unwrap();
+        let flushed = std::panic::AssertUnwindSafe(cell.flush()).catch_unwind().await;
+        assert!(flushed.is_err(), "{flushed:?}");
+        drop(clear);
+        assert!(cell.commit_ordered(None).await.is_err() || cell.flush().await.is_err());
+        assert!(cell.close().await.is_err());
+        assert_eq!(host.local().lost_commits(&path).is_some(), answered);
+
+        let again = Opening::here(crate::ArenaChoice::PublicOnly).unwrap().open(&path).await;
+        let again = again.unwrap();
+        again.answers_for_commits();
+        assert_eq!(host.local().lost_commits(&path).is_some(), answered, "before a VM has it");
+        again.goes_on_without_lost();
+        assert!(host.local().lost_commits(&path).is_none());
+        again.close().await.unwrap();
+    }
+}

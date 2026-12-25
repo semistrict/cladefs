@@ -455,6 +455,7 @@ impl Connection {
         hold.when_wanted(open_cell.hurry_close());
         if !read_only {
             open_cell.answers_for_commits();
+            open_cell.goes_on_without_lost();
         }
         self.read_only.store(read_only, Ordering::Release);
         opening.opened(&resolved, open_cell, hold);

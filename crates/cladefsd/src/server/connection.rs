@@ -642,7 +642,7 @@ impl Connection {
 pub(super) async fn finish_connection(connection: Arc<Connection>) {
     if let (Some(_), Some(open_cell)) = (connection.hold(), connection.cell()) {
         // cladefs: its disk work off the runtime's threads (doc-24).
-        if let Err(err) = local_cell::upload::blocking(|| open_cell.flush()).await {
+        if let Err(err) = local_cell::upload::blocking(|| open_cell.flush_commits()).await {
             log::warn!("cladefsd: making a cell's last commits durable, not yet: {err:?}");
         }
     }
