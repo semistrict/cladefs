@@ -895,3 +895,70 @@ fn crash_cut_kills_node_mid_aio_protocol_deterministically() {
         );
     }
 }
+
+/// Board 19828: a crash cut lands inside a section of many calls ([`host_fs::blocking_async`]), not
+/// after its last alone: what the section made durable before the cut is there, what it did after
+/// is not.
+#[test]
+fn crash_cut_lands_inside_a_blocking_section() {
+    use host_fs::faults::CrashCut;
+    use std::io::Write as _;
+
+    /// How many of the section's files the crash of `seed`'s run left whole.
+    fn left(seed: u64) -> usize {
+        let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
+        let left = runtime.block_on(async move {
+            let found: Arc<Mutex<Option<usize>>> = Arc::default();
+            let booted = Arc::clone(&found);
+            let worker = node_local::build_node(
+                |b| b.name("worker").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+                move || {
+                    let found = Arc::clone(&booted);
+                    async move {
+                        node_local::starting();
+                        let whole = |file: &&str| {
+                            host_fs::read(file).is_ok_and(|bytes| bytes == file.as_bytes())
+                        };
+                        let files = ["/a", "/b", "/c"];
+                        if host_fs::may_block(|| host_fs::exists("/began")).unwrap() {
+                            let left =
+                                host_fs::may_block(|| files.into_iter().filter(whole).count());
+                            *found.lock().unwrap() = Some(left);
+                            return;
+                        }
+                        host_fs::may_block(|| host_fs::File::create("/began")).unwrap();
+                        host_fs::may_block(|| host_fs::sync_dir("/")).unwrap();
+                        host_fs::faults::set_crash_cut(CrashCut {
+                            nodes: vec![madsim::plugin::node()],
+                            yield_odds: 0.0,
+                            crash_odds: 1.0,
+                            max_crashes: 1,
+                            cooldown: Duration::ZERO,
+                        });
+                        host_fs::blocking_async(|| {
+                            for name in files {
+                                let mut file = host_fs::File::create(name).unwrap();
+                                file.write_all(name.as_bytes()).unwrap();
+                                file.sync_all().unwrap();
+                                host_fs::sync_dir("/").unwrap();
+                            }
+                        })
+                        .await;
+                        unreachable!("a section cut short returns nothing");
+                    }
+                },
+            );
+            madsim::time::sleep(Duration::from_secs(30)).await;
+            drop(worker);
+            let left = found.lock().unwrap().take();
+            left.expect("the worker is killed, and starts again")
+        });
+        drop(runtime);
+        host_fs::clear_thread_state();
+        left
+    }
+
+    let left: Vec<usize> = (0..60).map(left).collect();
+    let met = |files| left.iter().any(|&whole| whole == files);
+    assert!((0..=3).all(met), "how many files 60 crashes left whole: {left:?}");
+}
