@@ -79,6 +79,9 @@ const WINDOW_LEN: u64 = 24 << 20;
 /// Initial logical disk size: 12 MiB (non-multiple of `NODE_BYTES`, leaving a partial tail node).
 const INITIAL_DISK_SIZE: u64 = 12 << 20;
 
+/// The seed of a run given none.
+const DEFAULT_SEED: u64 = 0x5eed_f015_1738_6001;
+
 /// `F_COMMIT_VQ` ring size and guest-physical addresses inside Region 0.
 const VQ_SIZE: u16 = doc4::VIRTIO_EXTENT_COMMIT_VQ_SIZE;
 const VQ_DESC_GPA: u64 = 0x0000;
@@ -2055,11 +2058,30 @@ fn run_concurrent_phase(
                         .min(disk_size);
                         let max_pages = (disk_size - len) / ps;
                         let at = rng.range(0, max_pages + 1) * ps;
-                        shadow
-                            .discard(at, len, |a, l| stream.lock().unwrap().discard(a, l))
-                            .unwrap_or_else(|e| {
+                        // The guest touches its pages meanwhile: a fault served halfway must not
+                        // put back what they held, for the read below to find (board 19798).
+                        let done = AtomicBool::new(false);
+                        std::thread::scope(|scope| {
+                            scope.spawn(|| {
+                                while !done.load(Ordering::Acquire) {
+                                    for page in (at..at + len).step_by(ps as usize) {
+                                        // SAFETY: Inside the window, mapped as long as the session;
+                                        // any value will do.
+                                        unsafe {
+                                            std::ptr::read_volatile(
+                                                (pmem_base + page as usize) as *const u8,
+                                            )
+                                        };
+                                    }
+                                }
+                            });
+                            let result =
+                                shadow.discard(at, len, |a, l| stream.lock().unwrap().discard(a, l));
+                            done.store(true, Ordering::Release);
+                            result.unwrap_or_else(|e| {
                                 panic!("ORACLE 2 VIOLATION: DISCARD({at:#x}, {len:#x}) failed: {e:?}")
                             });
+                        });
                         // Immediately verify discarded range reads back as zeros.
                         shadow.read_and_verify_live(pmem_base, at, len, "post-discard-zeros");
                         stats.discards.fetch_add(1, Ordering::Relaxed);
@@ -2133,7 +2155,7 @@ fn run_reclaim_budget_and_cold_restore(
     phase: usize,
     final_commit: FinalCommit,
 ) {
-    let seed = env_u64("CLADEFS_FDISK_FUZZ_SEED", 0x5eed_f015_1738_6001);
+    let seed = env_u64("CLADEFS_FDISK_FUZZ_SEED", DEFAULT_SEED);
     let num_seeds = env_u64("CLADEFS_FDISK_FUZZ_SEEDS", 1);
     assert!(num_seeds > 0, "expected at least one F_DISK seed");
     if num_seeds > 1 {
@@ -2336,14 +2358,16 @@ fn fdisk_shadow_fuzz_reclaim_budget_4mib_and_cold_restore() {
     );
 }
 
-/// A window past its mapping budget nearly all the time, as a fragmented disk's is: a discard then
+/// A window past its mapping budget much of the time, as a fragmented disk's is: a discard then
 /// zeroes pages in place or collapses their nodes, rather than map zeros over them (board 19798).
+/// The seed says how tight: too tight for any node to be mapped by its files, or for some.
 #[test]
 fn fdisk_shadow_fuzz_tight_mappings_and_cold_restore() {
+    let windows = 4 + (env_u64("CLADEFS_FDISK_FUZZ_SEED", DEFAULT_SEED) % 21) as usize;
     run_reclaim_budget_and_cold_restore(
         "fdisk_shadow_fuzz_tight_mappings_and_cold_restore",
         4 << 20,
-        Budget { memory: 1024, windows: 4 },
+        Budget { memory: 1024, windows },
         4,
         FinalCommit::Ordered,
     );
@@ -3482,27 +3506,6 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
         .discard(gone, ps, |at, len| session3.stream.lock().unwrap().discard(at, len))
         .expect("over-budget discard of an unpopulated page failed");
     shadow3.read_and_verify_live(pmem_base3, u_start, NODE_BYTES, "uffd-unpopulated-discarded");
-    // 4. A page discarded while unpopulated, as the guest touches it, in one discard with all of the
-    //    next node, whose collapse serves that fault from storage: it must read zeros after.
-    let (page, len) = (u_end - ps, ps + NODE_BYTES);
-    for round in 0..30 {
-        shadow3.write_live(pmem_base3, page, &vec![0xEEu8; len as usize]);
-        shadow3
-            .commit_full(|| session3.stream.lock().unwrap().commit_full(false))
-            .expect("commit_full before a raced discard failed");
-        let va = pmem_base3 + page as usize;
-        // SAFETY: A page-aligned address inside the window, which no one else uses now.
-        let dropped = unsafe { libc::madvise(va as *mut _, ps_usize, libc::MADV_DONTNEED) };
-        assert_eq!(dropped, 0, "MADV_DONTNEED: {}", io::Error::last_os_error());
-        std::thread::scope(|scope| {
-            // SAFETY: Mapped as long as the session; any value will do.
-            scope.spawn(move || unsafe { std::ptr::read_volatile(va as *const u8) });
-            shadow3
-                .discard(page, len, |at, len| session3.stream.lock().unwrap().discard(at, len))
-                .expect("over-budget discard raced by a fault failed");
-        });
-        shadow3.read_and_verify_live(pmem_base3, page, len, &format!("raced-discard-{round}"));
-    }
     shadow3
         .commit_full(|| session3.stream.lock().unwrap().commit_full(true))
         .expect("Part 4 final commit_full failed");
@@ -3578,4 +3581,74 @@ fn fdisk_over_budget_discard_copies_nothing() {
     shadow.write_live(pmem_base, 0, &vec![0x77u8; 2 * ps_usize]);
     shadow.read_and_verify_live(pmem_base, 0, 2 * ps, "written-after-over-budget-discards");
     session.detach_and_verify(&daemon, disk_cell);
+}
+
+/// A discard past the mapping budget that collapses a node mapped by its files, while the guest
+/// touches the nodes before it, discarded too and not in memory yet: what the first keeps stays, and
+/// the others read zeros, not what storage still holds (board 19798). The collapse serves faults as
+/// it copies what it keeps, a moment that random discards and reads nearly never meet.
+#[test]
+fn fdisk_over_budget_collapse_races_a_fault_in_the_discard() {
+    /// How many nodes a discard reaches: the last of them it leaves all but a page of.
+    const NODES: u64 = 12;
+    cladefs::userfaultfd_accessible().expect("/dev/userfaultfd must be accessible on Linux");
+    let _bucket = BucketEnv::start();
+    let root = tempfile::tempdir().unwrap();
+    let ps = page_size();
+    let daemon = TestDaemon::start_cold(root.path(), "collapse-race");
+    let disk_cell = daemon.create_cell(0, WINDOW_LEN, CellKind::Disk, Some(1));
+    let shadow = ShadowDisk::new(WINDOW_LEN);
+    let attach = |name: String, windows: usize| {
+        let session_dir = root.path().join(name);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        AttachedSession::attach_with_budget(
+            &daemon,
+            disk_cell,
+            16 << 20,
+            Budget { memory: 1024, windows },
+            &session_dir,
+            None,
+        )
+    };
+    let fill = |session: AttachedSession| {
+        shadow.write_live(session.peer.pmem_base(), 0, &vec![0xEEu8; WINDOW_LEN as usize]);
+        shadow
+            .commit_full(|| session.stream.lock().unwrap().commit_full(true))
+            .expect("committing the disk's contents failed");
+        session.detach_and_verify(&daemon, disk_cell);
+    };
+    fill(attach("fill".into(), 64));
+    // How many mappings one node's files take isn't this test's to know: one of these budgets has
+    // room for them, and none for the discard's.
+    for windows in 2..=7 {
+        let session = attach(format!("windows-{windows}"), windows);
+        let base = session.peer.pmem_base();
+        for block in 0..WINDOW_LEN / (NODES * NODE_BYTES) {
+            let at = block * NODES * NODE_BYTES;
+            let kept = at + (NODES - 1) * NODE_BYTES;
+            shadow.write_live(base, kept, &vec![0xA5u8; NODE_BYTES as usize]);
+            let started = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    started.wait();
+                    // One after another, so that some fault comes as the kept node is copied.
+                    for node in (at..kept).step_by(NODE_BYTES as usize) {
+                        // SAFETY: Inside the window, mapped as long as the session; any value will
+                        // do.
+                        unsafe { std::ptr::read_volatile((base + node as usize) as *const u8) };
+                    }
+                });
+                shadow
+                    .discard(at, kept + ps - at, |at, len| {
+                        let mut stream = session.stream.lock().unwrap();
+                        started.wait();
+                        stream.discard(at, len)
+                    })
+                    .expect("over-budget discard raced by faults failed");
+            });
+            let ctx = format!("collapse-race windows={windows} kept={kept:#x}");
+            shadow.read_and_verify_live(base, at, kept + NODE_BYTES - at, &ctx);
+        }
+        fill(session);
+    }
 }
