@@ -1118,7 +1118,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = host_fs::may_block(|| host_fs::canonicalize(dir.path())).unwrap();
         let path = root.join("memory");
-        let new = cladefs_core::CellId { tenant: 0, id: 0 };
+        let new = CellOf::New(0);
         let making = (None, Kind::Memory, None, true);
         let cell = cells::create(daemon, path.clone(), 16 << 20, new, making).await.unwrap();
 
