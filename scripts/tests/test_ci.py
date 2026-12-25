@@ -316,6 +316,14 @@ class Ci(unittest.TestCase):
                      "tools/bazel/unkernel.bzl", "tools/bazel/unkernel_kernel.bzl",
                      "tools/bazel/wasm_function_names.py", ".bazelrc"):
             self.assertTrue(runs("pull_request", path), path)
+        # Every tool of this repository's that the rules take, a new one too.
+        rules = (ROOT / "tools" / "bazel" / "unkernel_kernel.bzl").read_text()
+        tools = {f"{package}/{name}" for package, name in
+                 re.findall(r'default = "//([\w/]+):([^"]+)"', rules)}
+        self.assertLessEqual({"tools/bazel/unkernel_kit_lds.py", "tools/bazel/wasm_function_names.py",
+                              "crates/fused_guest/fused-guest-localize"}, tools)
+        for path in tools:
+            self.assertTrue(runs("pull_request", path), path)
         for path in ("crates/cladefsd/src/daemon.rs", "guest/linux/config", "MODULE.bazel",
                      "docs/operating.md"):
             self.assertFalse(runs("pull_request", path), path)

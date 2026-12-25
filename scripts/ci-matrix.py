@@ -155,7 +155,7 @@ PATTERNS = {
     # unkernel-fast alone broke it, unseen until Hunt (board 19722).
     "unkernel_sanitizers": re.compile(
         r"^(gpl/|\.bazelrc$|tools/bazel/(unkernel|unkernel_kernel)\.bzl$|"
-        r"tools/bazel/wasm_function_names\.py$)"
+        r"tools/bazel/(wasm_function_names|unkernel_kit_lds)\.py$|crates/fused_guest/)"
     ),
 }
 
