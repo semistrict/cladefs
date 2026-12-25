@@ -565,10 +565,18 @@ impl ExecCtx {
             return;
         }
         for version in cell.versions.iter().filter(|v| !v.dropped && !v.maybe_dropped) {
-            let opened = self.open_version_on(cell.owner, idx, version).await;
-            let reader = opened.unwrap_or_else(|errno| {
-                panic!("version {} of cell {} opens not, healed: {errno:?}", version.id, cell.cell)
-            });
+            let healing = madsim::time::Instant::now();
+            let reader = loop {
+                match self.open_version_on(cell.owner, idx, version).await {
+                    Ok(reader) => break reader,
+                    // Its bucket may hold a request for longer than an opening is given.
+                    Err(Errno::ETIMEDOUT) if healing.elapsed() < HEALED_WITHIN => {}
+                    Err(errno) => panic!(
+                        "version {} of cell {} opens not, healed: {errno:?}",
+                        version.id, cell.cell
+                    ),
+                }
+            };
             let served = verify_live_reader(&self.cluster, reader, true).await;
             assert!(served, "a healed host died as a version was read");
             self.observer().milestone("final_version_verified");
