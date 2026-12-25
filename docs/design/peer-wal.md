@@ -4,18 +4,20 @@
 
 ## Requirements and Assumptions
 
-1. **Stateless compute nodes.**
-   Hosts use ordinary local ephemeral NVMe/SSD (`[[disks]]`).
+1. **Hosts are pods of a Deployment** ([operating.md](../operating.md#production-a-host-is-a-pod)).
+   They use ordinary local ephemeral NVMe/SSD (`[[disks]]`), which ends with the pod, and none comes back.
    No StatefulSets, PVCs, or cloud-specific zonal object stores (S3 Express / GCS Rapid) are required.
 2. **Object storage is available, just slow.**
    Committing while object storage is unreachable is not a goal.
    `<C>head` conditional writes (`If-Match` / generation) are the sole authority for ownership, fencing, and backup attachment.
    Uploads drain asynchronously: a segment counts as acknowledged once a `GET <C>head` sent after its PUT finds the writer's taking still there.
 3. **Asymmetry between controlled shutdown and node loss.**
-   - **Controlled shutdown** (rolling deploys, scale-down, node drain): **zero pause and zero slowdown** on the `fsync` hot path.
+   - **Controlled shutdown** (rolling deploys, scale-down, node drain): many times a day, so **zero pause and zero slowdown** on the `fsync` hot path.
+     A rollout can end a writer's host and its backup's at once.
    - **Uncontrolled node loss** (power cut, kernel panic, spot preemption): rare; brief pauses and ~100 ms S3-latency fallbacks are acceptable.
 4. **`f = 1` primary-backup.**
    Each open `Fsync::Wal` cell replicates to **one** remote peer backup (`Writer + 1 Backup` = 2 independent failure domains).
+   Two pods on one node are not independent: the deployment keeps hosts on separate nodes.
 
 ## Process-Scoped NVMe on the Backup Peer
 
@@ -94,7 +96,8 @@ When backup `B1` receives `SIGTERM`:
 
 ### 3. Controlled Writer Shutdown
 
-`W` either live-migrates VMs off the host or closes its open cells, uploads the remaining tail to S3, CASes `<C>head.wal_peer = None` once S3 has every commit (`detach_waits_cold_ack`), sends `Drop` to `B1`, and exits cleanly.
+The host's VMs move to other hosts first, before `W` gets `SIGTERM`.
+For the cells still open then, `W` closes them, uploads the remaining tail to S3, CASes `<C>head.wal_peer = None` once S3 has every commit (`detach_waits_cold_ack`), sends `Drop` to `B1`, and exits cleanly.
 
 ### 4. Uncontrolled Backup Loss (Brief S3 Fallback)
 

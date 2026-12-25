@@ -5,8 +5,9 @@
 """The reference files of docs/operating.md (board 8609) against the daemon they are for:
 each metric the alerting rules name is one cladefsd serves, as a rule on a metric renamed or gone
 never fires and says nothing (promtool, scripts/check-alerts.sh, checks only that the rules load
-and fire on series their tests make up); and the unit's stop waits past the drain it configures,
-as systemd's SIGKILL at TimeoutStopSec would cut a drain short, its cells left unuploaded."""
+and fire on series their tests make up); the unit's stop waits past the drain it configures,
+as systemd's SIGKILL at TimeoutStopSec would cut a drain short, its cells left unuploaded; and the
+Deployment has cladefsd outlive the program whose VMs it serves, for as long as its drain takes."""
 
 import re
 import unittest
@@ -100,6 +101,25 @@ class Examples(unittest.TestCase):
         drain = int(re.search(r"^drain_secs\s*=\s*(\d+)$", example, re.MULTILINE).group(1))
         stop = int(re.search(r"^TimeoutStopSec=(\d+)$", unit, re.MULTILINE).group(1))
         self.assertGreater(stop, drain)
+
+    def test_the_deployments_daemon_drains_once_its_vms_have_moved(self):
+        """cladefsd's drain disconnects every VM still there, and a pod's disk goes with it. As a
+        sidecar it gets SIGTERM only after sandbox-host exits; as a plain container, with it."""
+        manifest = (EXAMPLES / "cladefsd-deployment.yaml").read_text()
+        # The pod's own keys are indented by six spaces.
+        sidecars, containers = re.search(r"^ {6}initContainers:\n(.*?)^ {6}containers:\n(.*?)^ {6}\w",
+                                         manifest, re.MULTILINE | re.DOTALL).groups()
+        named = {re.match(r"\S+", part).group(): part for part in sidecars.split("- name: ")[1:]
+                 if part.startswith(("config\n", "cladefsd\n"))}
+        self.assertRegex(named["cladefsd"], r"(?m)^ {10}restartPolicy: Always$")
+        self.assertNotIn("- name: cladefsd\n", containers)
+        self.assertRegex(manifest, r"(?m)^ {6}shareProcessNamespace: true$")
+        example = (ROOT / "docs" / "cladefs.example.toml").read_text()
+        drain = int(re.search(r"^drain_secs\s*=\s*(\d+)$", example, re.MULTILINE).group(1))
+        grace = int(re.search(r"^ {6}terminationGracePeriodSeconds: (\d+)$", manifest,
+                              re.MULTILINE).group(1))
+        # Moving the VMs takes the most of it: a grace near the drain's bound leaves no time to.
+        self.assertGreater(grace, 5 * drain)
 
 
 if __name__ == "__main__":

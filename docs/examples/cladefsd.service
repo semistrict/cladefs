@@ -2,8 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# A host's extent daemon under systemd: a reference unit (docs/operating.md, "Running under
-# systemd", board 8609). The paths, the memory and the bucket are this example's: adapt them to the
+# A fixed host's extent daemon under systemd: a reference unit (docs/operating.md, "A fixed host,
+# under systemd", board 8609). Production hosts are pods: see cladefsd-deployment.yaml. The paths, the memory and the bucket are this example's: adapt them to the
 # host. Install it as /etc/systemd/system/cladefsd.service; the daemon's user is `cladefsd`, in the
 # group `kvm`, which the udev rule of "Access to /dev/userfaultfd" gives /dev/userfaultfd.
 
@@ -74,7 +74,7 @@ LimitNOFILE=1048576
 
 # SIGTERM drains it: no new VM processes or control calls, every connection closed (its VM exits
 # 158), every cell closed and uploaded, within [daemon].drain_secs seconds, then exit 0, or 1 past
-# them saying what was left (docs/operating.md, "Upgrading and rolling back a host"). systemd's stop
+# them saying what was left (docs/operating.md, "What a drain does"). systemd's stop
 # waits longer than the drain, so that it never SIGKILLs one under way.
 KillSignal=SIGTERM
 TimeoutStopSec=90

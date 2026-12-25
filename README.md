@@ -14,6 +14,8 @@ Here it is a base image and every fork grown from it, at any depth.
 - **In object storage**, buckets on S3, Google Cloud Storage or Azure Blob Storage hold uploaded commits.
   Ephemeral cells keep their changes on the host.
 
+In production a host is a pod of a Kubernetes Deployment, replaced often: its VMs move to other hosts, and its disk goes with it ([how that works](docs/operating.md#production-a-host-is-a-pod)).
+
 ## Why
 
 A host running hundreds of sandboxes from one image needs fast metadata operations, shared file data and cheap forks.
@@ -126,7 +128,7 @@ Storage protocols fail on rare interleavings, crashes and degraded networks, so 
 - **Compatibility:** every build reads every frozen version of each storage format (`oldest..=current`; the oldest are those of 2026-12-22) and refuses any other by name.
   It writes the storage version its bucket is at, which `cladefsctl ratchet` raises, or each boot under `[bucket] ratchet = "latest"`.
   A bucket that may hold objects of a version this build doesn't read opens with a warning (new cells work; old cells fail to read).
-  Upgrade the VM process and daemon together for their exact-version wire protocol ([upgrade guide](docs/operating.md#upgrading-and-rolling-back-a-host)).
+  Upgrade the VM process and daemon together for their exact-version wire protocol ([upgrade guide](docs/operating.md#upgrading-and-rolling-back)).
 - **Development:** the standalone daemon requires a bucket and a nonzero fencing token.
   A local directory (`file:///DIR`) can serve as the bucket.
 

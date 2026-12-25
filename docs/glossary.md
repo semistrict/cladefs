@@ -12,8 +12,19 @@ This is the project's glossary: the words to use, and the ones to avoid.
 **Guest**: The VM's Linux kernel and what runs on it, including its `virtio_extent` driver and XFS/ext4 mounts.
 _Avoid_: VM (when the kernel is meant), client
 
-**Host**: The machine that runs the VMs, their VM processes and one extent daemon.
-_Avoid_: hypervisor; "host" for a test host (say **test host**)
+**Host**: What runs VMs, their VM processes and one extent daemon, and ends as one.
+In production it is a pod of a Kubernetes Deployment, replaced and never repaired: its disk ends with it, and the pod that comes instead is another host ([operating.md](operating.md#production-a-host-is-a-pod)).
+_Avoid_: hypervisor; node (the machine a pod runs on); "host" for a test host (say **test host**)
+
+**Fixed host**: A host that is a machine of its own and keeps its disk from one extent daemon to the next, as a test host, a build worker or a developer's Mac does.
+
+**VM manager**: The program on a host that starts its VM processes and calls its extent daemon's control API: `sandbox-host` in production.
+It ends with its host.
+_Avoid_: control plane, orchestrator
+
+**Control plane**: The service outside the hosts, which outlives them all.
+It sets how many there are, decides which VM runs on which, gives placements their fencing tokens, and keeps the hand-over records.
+_Avoid_: VM manager; control plane for the extent daemon's gRPC API (say **control API**)
 
 **VM process**: A process hosting a VM and its devices.
 Firecracker hosts one VM per process on Linux.
@@ -305,16 +316,17 @@ _Avoid_: take (a bucket cell's, by its head), failover
 
 **Post-copy** (guest memory): Resuming a VM on a peer before all its RAM arrives.
 The receiving memory backend reads faulting pages from the paused source and actively copies the remaining pages, including any that the guest never touches.
-The VM manager waits for completion before retiring the source.
+The control plane waits for completion before letting the source end.
 
-**Host migration**: Moving the running VMs off a source host.
-The manager fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells.
+**Host migration**: Moving the running VMs off a host before it ends, as every host in production does.
+The control plane fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells.
 It limits concurrent moves.
-`FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination so the manager can stop that source VM.
+`FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination so that the source VM can be stopped.
 Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends.
-Decommissioning the host is a separate step.
+The daemon's drain comes after, and decommissioning the host is a separate step.
+_Avoid_: evacuation; drain (the daemon's alone, which moves nothing)
 
-**Decommission** (a host): The VM manager's saying a host is gone for good, which writes its incarnation's tombstone in the bucket so the collector abandons that incarnation's ephemeral cells and refuses new forks from it.
+**Decommission** (a host): The control plane's saying a host is gone for good, which writes its incarnation's tombstone in the bucket so the collector abandons that incarnation's ephemeral cells and refuses new forks from it.
 _Avoid_: forget (a shredded tenant's or cell's keys), evict
 
 **Origin**: The cell, closed segment number and writer epoch of a version's cut.
@@ -446,6 +458,7 @@ Survives any single-node loss; controlled backup shutdown performs zero-pause `B
 _Avoid_: WAL volume (retired)
 
 **Local**: A commit synced to host storage.
+It survives a crash of the daemon, not the end of its host.
 The default FUSE disk file fsync setting.
 _Avoid_: durable, durable locally
 
@@ -460,12 +473,14 @@ _Avoid_: cookie (Erlang's is a shared secret for authentication), generation
 
 **Crash bound**: The suffix of changes recovery can lose.
 Ordered alone gives no fixed time guarantee if flushing stalls or fails.
+Where the host is lost and not just its daemon, it reaches back to the last upload, or for Wal to the last commit its backup peer has.
 
 **Lost commits** (`local_cell::LostCommits`): Commits a cell answered for and closed without, its host still up, as its disk refused them for good or a deletion had no use for them.
 The host remembers them by the cell's directory, and takes what is left there for the cell only once a VM goes on from it, as after a crash.
 
 **Drain**: The daemon's bounded shutdown on SIGTERM.
 It stops new work, closes open cells and waits for bucket-backed uploads.
+It moves no VM and disconnects those left, so host migration comes before it.
 It reports failure on timeout.
 Ephemeral changes stay local.
 
