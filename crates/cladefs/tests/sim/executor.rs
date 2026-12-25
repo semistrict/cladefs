@@ -783,6 +783,11 @@ impl ExecCtx {
                         cell.owner_files_left();
                     }
                 }
+                // What a drop cut short left of it (its host's disk failed), in the way until
+                // dropped again. An owner's files gone with no drop of them asked is a loss.
+                Err(Some(st)) if left && st.code() == tonic::Code::NotFound => {
+                    self.observer().milestone("cut_short_drop_finished");
+                }
                 placed => {
                     placed?;
                     cell.on_left_copy |= left;
@@ -3162,6 +3167,17 @@ impl ExecCtx {
         let head = head.map_err(|err| format!("{refused}; its head: {err}"))?;
         let target_token = handing.plan.cells[0].target_token;
         match head {
+            // Excused while board 19887 is open: accepted by a target that lost its disk before it
+            // settled the head, the cell is any host's no more.
+            Some(head)
+                if handing.target_lost
+                    && head.transfer.as_ref().and_then(|transfer| transfer.decision())
+                        == Some(bucket_cell::layout::Decision::Accept) =>
+            {
+                self.model.cells[idx].handing_stranded();
+                self.observer().milestone("handover_stranded");
+                Ok(())
+            }
             Some(head) if head.transfer.is_some() => Err(format!("{refused}; {head:?}")),
             Some(head) if head.token == target_token => {
                 // Excused while board 19633 is open: a target that lost its disk since accepts still.

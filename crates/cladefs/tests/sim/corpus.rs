@@ -791,8 +791,9 @@ pub fn core_and_config_seeds() -> Vec<Vec<u8>> {
             write(SimCommit::Uploaded, 2, 131),
             Op::DiskFault { io_faults: true, nvme_latency: true, crash_cut: true },
         ];
-        // Enough system calls that some are cut and some fail whatever the draws, which any change of
-        // the daemon's shifts: as many as a tape holds.
+        // Enough system calls that some fail whatever the draws, which any change of the daemon's
+        // shifts: as many as a tape holds. A cut is not as sure: a cell a failure stopped commits
+        // nothing more for one to land in, until taken again (the next schedule's are).
         for salt in 0..9 {
             ops.push(write(SimCommit::Ordered, 6, 140 + salt));
             ops.push(write(SimCommit::Uploaded, 6, 160 + salt));
@@ -814,7 +815,41 @@ pub fn core_and_config_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&sched));
     }
 
-    // 5. A fresh daemon held against one whose memory took what a fresh one reads back: extents
+    // 5. Commits cut mid-syscall with no call failing: each goes on to its end but for a cut, so that
+    //    hundreds of calls run under them, and the few cuts there may be land whatever the draws.
+    {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.host_count = 1;
+        cfg.buggify = false;
+        let write = |commit, burst_len, salt| Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit,
+            size: WriteSize::Block4K,
+            burst_len,
+            salt,
+        };
+        let mut ops = vec![
+            Op::CreateCell {
+                host: 0,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: true,
+            },
+            write(SimCommit::Uploaded, 1, 190),
+            Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: true },
+        ];
+        for salt in 0..12 {
+            ops.push(write(SimCommit::Ordered, 6, 191 + salt));
+            ops.push(write(SimCommit::Uploaded, 6, 191 + salt));
+            ops.push(Op::TakeCell { cell_idx: 0, target_host: 0, force_drop_wal: false });
+        }
+        out.push(tape::encode_schedule(&base_schedule(406, cfg, ops)));
+    }
+
+    // 6. A fresh daemon held against one whose memory took what a fresh one reads back: extents
     //    freed in a cell open all along, and objects evicted from a cache too small for them.
     {
         let mut cfg = ClusterConfig::standard_3host();

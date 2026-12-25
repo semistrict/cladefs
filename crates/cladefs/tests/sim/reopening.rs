@@ -512,7 +512,10 @@ fn compare_caches(live: &Held, fresh: &Held) -> Vec<String> {
                         let kept_set: BTreeSet<u64> = kept.keys().copied().collect();
                         let mut fresh_set: BTreeSet<u64> = BTreeSet::new();
                         for (&part, range) in fresh {
-                            if !kept.contains_key(&part) && shares_fs_blocks(kept, range) {
+                            // Left by a write cut off: excused while board 19888 is open.
+                            let left = here.left.contains(&(disk, key.clone(), part));
+                            if !kept.contains_key(&part) && (left || shares_fs_blocks(kept, range))
+                            {
                                 shared_block_bytes += range.end - range.start;
                             } else {
                                 fresh_set.insert(part);

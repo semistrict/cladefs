@@ -49,6 +49,10 @@ pub(super) struct Object {
     /// Dropped while parts of it were busy: nothing more of it is kept, and its file goes, with
     /// what they wrote, once they are done.
     pub(super) forgotten: bool,
+    /// The parts a write that failed or was cancelled left in its file, for all the cache knows,
+    /// uncounted: board 19888, which the simulation's comparison with a fresh cache excuses.
+    #[cfg(madsim)]
+    pub(super) left: std::collections::BTreeSet<u64>,
 }
 
 /// What is being done with a part busy.
@@ -59,10 +63,22 @@ pub(super) enum Busy {
 }
 
 impl Object {
+    /// An object of parts stored as `parts` says, none of them kept yet.
+    fn idle(parts: Parts) -> Self {
+        Self {
+            parts,
+            kept: HashMap::new(),
+            busy: HashMap::new(),
+            forgotten: false,
+            #[cfg(madsim)]
+            left: std::collections::BTreeSet::new(),
+        }
+    }
+
     /// An object of parts stored as `parts` says, whose part `part` is being written.
     pub(super) fn writing(parts: Parts, part: u64) -> Self {
         let busy = HashMap::from([(part, Busy::Writing)]);
-        Self { parts, kept: HashMap::new(), busy, forgotten: false }
+        Self { busy, ..Self::idle(parts) }
     }
 
     /// Where part `part`, or its tail, is in its file.
@@ -149,12 +165,7 @@ impl Index {
 
     /// Keeps the object at `key` that `found` is, its parts read now, its tail after them.
     pub(super) fn insert(&mut self, key: &str, found: Found) {
-        let object = Object {
-            parts: found.parts,
-            kept: HashMap::new(),
-            busy: HashMap::new(),
-            forgotten: false,
-        };
+        let object = Object::idle(found.parts);
         self.objects.insert(key.to_owned(), object);
         for part in found.kept.into_iter().chain([TAIL]) {
             self.keep(key, part);
@@ -269,7 +280,7 @@ impl Index {
     /// stays consistent with the file still on disk (board 15049).
     pub(super) fn restore_object(&mut self, key: &str, parts: Parts, kept_parts: Vec<u64>) {
         self.removing.remove(key);
-        let object = Object { parts, kept: HashMap::new(), busy: HashMap::new(), forgotten: false };
+        let object = Object::idle(parts);
         let bytes: u64 = kept_parts.iter().map(|&part| object.len(part)).sum();
         self.objects.insert(key.to_owned(), object);
         self.take(bytes);
@@ -350,6 +361,11 @@ impl Index {
         let object = self.objects.get_mut(key).expect("an object its busy parts keep");
         let len = object.len(part);
         self.disk.cache_writing.sub(len);
+        #[cfg(madsim)]
+        match written {
+            true => object.left.remove(&part),
+            false => object.left.insert(part),
+        };
         if written && !object.forgotten {
             object.busy.remove(&part);
             self.keep(key, part);

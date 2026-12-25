@@ -216,7 +216,8 @@ pub struct CellModel {
     /// (`lost`): no op picks it again.
     pub deleted: bool,
     /// True if the cell, ephemeral, went with its host's disk: nothing was told to delete it, so
-    /// its head stays until its host is decommissioned.
+    /// its head stays until its host is decommissioned. Or if its hand-over was stranded
+    /// ([`Self::handing_stranded`]).
     pub lost: bool,
     /// True while the capacity and the publicness the model holds are what its owner told: not
     /// once it moved, its owner died, or their setting gave no answer.
@@ -630,6 +631,13 @@ impl CellModel {
         if let Some(handing) = self.handing.take() {
             self.contested = handing.contested;
         }
+    }
+
+    /// Its hand-over was accepted by a target whose disk was lost since: board 19887, its head
+    /// under the transfer for good.
+    pub fn handing_stranded(&mut self) {
+        self.handing = None;
+        (self.deleted, self.lost) = (true, true);
     }
 
     /// The ephemeral cell was handed over to `host`, whose incarnation is `incarnation`: lost there

@@ -209,7 +209,7 @@ impl ExecCtx {
         let head = self.head_healed(id).await;
         if cell.lost {
             // On its host's disk alone, which was lost: only the decommissioning of its host ends
-            // its head.
+            // its head. Or its hand-over stranded, which its settling told.
             return self.observer().milestone("final_ephemeral_lost");
         }
         let gone = head.as_ref().is_none_or(|head| head.deleted() || head.shredded);
