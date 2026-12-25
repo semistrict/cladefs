@@ -12,7 +12,7 @@
 
 mod common;
 
-use cladefs::{CellClient, CellId, Errno};
+use cladefs::{CellClient, CellId, DaemonConnection, Errno};
 use common::daemon::{CAPACITY, Daemon, failure, write};
 use common::pattern;
 use std::path::Path;
@@ -71,7 +71,6 @@ fn tenants_name_cells_in_their_directory_alone() {
 /// cell, an ephemeral memory cell, a restore's fork) makes one of the granted tenant's.
 #[test]
 fn tenants_name_new_cells_of_their_own_as_0_0() {
-    use cladefs::memory_cell::MemoryCell;
     let dir = tempfile::tempdir().unwrap();
     let mut daemon = Daemon::new(dir.path());
     let ours = daemon.grant(0xa, None).unwrap();
@@ -84,17 +83,17 @@ fn tenants_name_new_cells_of_their_own_as_0_0() {
     let version = disk.make_version().unwrap();
     assert_eq!(daemon.stat(CellId { tenant: 0xa, id: disk.cell() }).unwrap().tenant, 0xa);
 
-    let memory = MemoryCell::open(&ours, new, size).unwrap();
+    let connect = || DaemonConnection::connect(&ours).unwrap();
+    let memory = connect().open_memory(new, size).unwrap();
     assert_eq!((memory.tenant(), memory.is_ephemeral()), (0xa, false));
-    memory.write(0, &[7; 4096]).unwrap();
-    memory.commit().unwrap();
+    write(&memory, &pattern(7), b"memory");
     let memory_cell = CellId { tenant: 0xa, id: memory.cell() };
-    memory.close().unwrap();
+    drop(memory);
     assert_eq!(daemon.stat(memory_cell).unwrap().tenant, 0xa);
 
-    let ephemeral = MemoryCell::open_ephemeral(&ours, new, size).unwrap();
+    let ephemeral = connect().open_memory_ephemeral(new, size).unwrap();
     assert_eq!((ephemeral.tenant(), ephemeral.is_ephemeral()), (0xa, true));
-    ephemeral.close().unwrap();
+    drop(ephemeral);
 
     let restored = CellClient::connect_forked(&ours, new, version, CAPACITY).unwrap();
     assert_eq!(restored.tenant(), 0xa);

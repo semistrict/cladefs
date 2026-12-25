@@ -140,7 +140,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 crate cladefs_wire production
 hostile //crates/cladefs_wire:cladefs_wire_test cladefs_wire/src/codec.rs requests_malformed_otherwise_are_refused
   client.rs client/connection.rs client/daemon_connection.rs client/stage.rs client/transfer.rs
-  codec.rs device.rs lib.rs memory_backend.rs memory_cell.rs scm.rs wire.rs
+  codec.rs device.rs lib.rs memory_backend.rs scm.rs wire.rs
 
 crate cladefsd production
 e2e //crates/cladefs:migration_test cladefs/tests/migration.rs ephemeral_cells_migrate_live_between_hosts

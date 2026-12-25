@@ -27,7 +27,7 @@ pub const CLADEFSD_RPCS: &[(&str, RpcCoverage)] = &[
     (
         "ImportMemory",
         RpcCoverage::OutOfScope {
-            reason: "host snapshot memory file import (covered by tests/memory_cell.rs)",
+            reason: "host snapshot memory file import (run by cladefs-rewind-driver's import_fuzz)",
         },
     ),
     ("ForkCell", RpcCoverage::Simulated { op: "ForkCell" }),
