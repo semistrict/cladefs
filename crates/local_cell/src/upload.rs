@@ -1275,9 +1275,9 @@ struct Slots {
     acknowledged_segments: u64,
     checkpointed: u64,
     /// The commit through which the bucket's acknowledgements go at once, uncoalesced: the latest
-    /// when a waiter last asked, or the window was last half full. A commit, not a flag: its
-    /// segment may still be framing, neither uploading nor acknowledged, as an earlier one's
-    /// acknowledgement ends (board 19944).
+    /// when a waiter last asked, or the window's last when it was last half full. A commit, not a
+    /// flag: its segment may still be framing, neither uploading nor acknowledged, as an earlier
+    /// one's acknowledgement ends (board 19944).
     ack_through: u64,
     /// Whether the bucket is yet to acknowledge `ack_through`, as of the turn's start.
     ack_urgent: bool,
@@ -1330,7 +1330,7 @@ impl Slots {
     ) {
         if in_flight.ready_to_ack() {
             self.ack_wanted = true;
-            if in_flight.half_full() {
+            if in_flight.half_full_through().is_some() {
                 self.ack_wait = None;
             } else if self.ack_wait.is_none()
                 && !coalesce.is_zero()
@@ -1903,13 +1903,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         loop {
             // cladefs: a test's uploader panicking (board 8507).
             fail::fail_point!("upload::turn");
-            if let Err(err) = self.observe() {
-                return self.fail(&writer, err);
-            }
             if let Err(err) = self.retry_pending_acks(&mut state).await {
                 return self.fail(&writer, err);
             }
-            let (stop, cut, failed) = self.poll_control_flags(&mut state);
+            let (stop, cut, failed) = match self.poll_control_flags(&mut state) {
+                Ok(flags) => flags,
+                Err(err) => return self.fail(&writer, err),
+            };
             // cladefs: failed beside it, its keeper having panicked (board 8507): it stops, as cut
             // short, what it has in flight left to the cell's log.
             if failed {
@@ -2023,16 +2023,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         Ok(())
     }
 
-    fn poll_control_flags(&self, state: &mut UploadLoop) -> (bool, bool, bool) {
-        let mut progress = self.progress();
-        let wanted = std::mem::take(&mut progress.wanted);
+    fn poll_control_flags(&self, state: &mut UploadLoop) -> Result<(bool, bool, bool), Failure> {
+        // Taken before the cell's latest commit is observed: what is wanted is a commit made by
+        // then, which not every asker names ([`bucket_cell::host_disk::Urge`], the peer WAL's).
+        let wanted = std::mem::take(&mut self.progress().wanted);
+        self.observe()?;
+        let progress = self.progress();
         state.urgent |= wanted;
-        if wanted || state.in_flight.half_full() {
-            state.slots.ack_through = progress.latest();
-        }
+        let latest = wanted.then(|| progress.latest());
+        let through = latest.max(state.in_flight.half_full_through());
+        state.slots.ack_through = state.slots.ack_through.max(through.unwrap_or(0));
         state.slots.ack_urgent = progress.head_acknowledged < state.slots.ack_through;
         state.close |= state.urgent;
-        (progress.stop, progress.cut, progress.failed.is_some())
+        Ok((progress.stop, progress.cut, progress.failed.is_some()))
     }
 
     async fn gather_step(
@@ -3562,10 +3565,12 @@ impl InFlight {
         acked
     }
 
-    /// Whether half the window's segments are unacknowledged (both active PUTs and completed PUTs
-    /// waiting behind an earlier segment or head acknowledgement): no time to coalesce.
-    fn half_full(&self) -> bool {
-        self.segments.len() >= IN_FLIGHT
+    /// The commit the window's segments end with, if half of it or more is unacknowledged (both
+    /// active PUTs and completed PUTs waiting behind an earlier segment or head acknowledgement):
+    /// no time to coalesce.
+    fn half_full_through(&self) -> Option<u64> {
+        let last = self.segments.back().filter(|_| self.segments.len() >= IN_FLIGHT);
+        last.map(Uploading::epoch)
     }
 
     /// Remaining upload slots respecting both active PUT concurrency ([`IN_FLIGHT`]) and total
