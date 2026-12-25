@@ -388,11 +388,16 @@ pub enum Op {
     },
     /// An operator's `cladefsctl ratchet` to this build's storage version, hosts serving.
     RatchetBucket,
+    /// The disk that has the cell goes out from under its guest, until it is brought back: what the
+    /// guest commits next is answered from memory, and its close can't make it local.
+    TakeDiskOut {
+        cell_idx: u8,
+    },
 }
 
 impl Op {
     /// Total number of distinct `Op` variants (used for opcode decoding & coverage tracking).
-    pub const VARIANT_COUNT: usize = 52;
+    pub const VARIANT_COUNT: usize = 53;
 
     /// Stable discriminant tag (`0..VARIANT_COUNT`) for `StateTrace` and corpus coverage tracking.
     pub const fn tag(&self) -> u8 {
@@ -449,6 +454,7 @@ impl Op {
             Self::DiskFault { .. } => 49,
             Self::AdvanceTime { .. } => 50,
             Self::RatchetBucket => 51,
+            Self::TakeDiskOut { .. } => 52,
         }
     }
 
@@ -507,6 +513,7 @@ impl Op {
             Self::DiskFault { .. } => "DiskFault",
             Self::AdvanceTime { .. } => "AdvanceTime",
             Self::RatchetBucket => "RatchetBucket",
+            Self::TakeDiskOut { .. } => "TakeDiskOut",
         }
     }
 }

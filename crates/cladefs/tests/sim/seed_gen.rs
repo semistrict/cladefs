@@ -56,6 +56,32 @@ fn beside(rng: &mut Rng) -> Beside {
     Beside { after: rng.next_u8().max(1), during: During::from_index(rng.next_u8()) }
 }
 
+/// A guest commits as its cell's disk is out, and goes: at once, as the cell is handed over, or
+/// whenever a later step has it go. Steps drawn one by one hardly ever come to it, as each opens
+/// the cell it is about and closes it again, which a disk that is out refuses at the opening.
+fn push_last_commit_refused(rng: &mut Rng, ops: &mut Vec<Op>) {
+    let cell_idx = rng.next_u8();
+    ops.push(Op::TakeDiskOut { cell_idx });
+    ops.push(Op::GuestWriteCommit {
+        cell_idx,
+        commit: SimCommit::Ordered,
+        size: WriteSize::Block4K,
+        burst_len: 1,
+        salt: rng.next_u8(),
+    });
+    match rng.next_u8() % 3 {
+        0 => ops.push(Op::GuestClose { cell_idx }),
+        1 => ops.push(Op::HandoverCell {
+            cell_idx,
+            target_host: rng.next_u8(),
+            action: HandoverAction::CommitWithoutPreCopy,
+            with_others: rng.chance(1, 2),
+            beside: beside(rng),
+        }),
+        _ => {}
+    }
+}
+
 /// Feature profile controlling what [`generate_schedule`] mixes into a seeded run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeedProfile {
@@ -128,7 +154,11 @@ impl SeedProfile {
         self.push_initial_ops(&mut rng, &mut ops);
 
         for _ in 0..op_count {
-            ops.push(self.next_op(&mut rng, &config));
+            if self.moves_ephemeral_cells() && rng.chance(1, 20) {
+                push_last_commit_refused(&mut rng, &mut ops);
+            } else {
+                ops.push(self.next_op(&mut rng, &config));
+            }
         }
 
         let verify_gc_quiet = matches!(
@@ -149,6 +179,11 @@ impl SeedProfile {
             ops,
             verify_gc_quiet,
         }
+    }
+
+    /// Whether its runs are about ephemeral cells and their hand-overs.
+    fn moves_ephemeral_cells(self) -> bool {
+        matches!(self, Self::Ephemeral | Self::EphemeralDisk | Self::EphemeralAborts)
     }
 
     fn build_config(self, rng: &mut Rng) -> ClusterConfig {

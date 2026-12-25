@@ -13,7 +13,7 @@ use super::cluster::{Cluster, peer};
 use super::config::BucketFaultLevel;
 use super::coverage_guards::SimFsync;
 use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, verify_extents_on_guest};
-use super::model::{Crash, is_loss_error};
+use super::model::{CellModel, Crash, is_loss_error};
 use super::observer::Outcome;
 use super::ops::{Beside, During, HandoverAction, NetFaultKind};
 use super::rpc::{ForkSpec, fork_cell_req};
@@ -184,9 +184,10 @@ impl ExecCtx {
             } else {
                 continue;
             }
+            let boots = *expected;
             self.model.on_host_crash(host, Crash::PowerLost, 0);
             self.model.host_down[usize::from(host - 1)] = false;
-            self.forget_guests_on_host(host);
+            self.forget_guests_before(host, boots);
             self.observer().milestone("host_rebooted_by_itself");
         }
     }
@@ -566,9 +567,36 @@ impl ExecCtx {
             Path::to_path_buf,
         );
         host_fs::faults::kill_disk(self.cluster.host_node(host), &cells);
+        for cell in self.model.cells.iter_mut().filter(|c| c.owner == host && c.moving) {
+            cell.closing_refused = true;
+        }
         self.disks_out.push(DiskOut { host, cells, boots: self.cluster.state.boots(host) });
         self.observer().milestone("disk_taken_out");
         true
+    }
+
+    /// The cell's disk goes out from under its guest, which has it open from before.
+    pub(super) fn op_take_disk_out(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+        Box::pin(async move {
+            let Some(idx) = target_cell else { return Outcome::Skipped };
+            let CellModel { cell, owner, needs_reopen, .. } = self.model.cells[idx];
+            if needs_reopen || self.is_host_down(owner) || self.disk_is_out(owner) {
+                return Outcome::Skipped;
+            }
+            if !self.open_guests.contains_key(&cell) {
+                let opened = self.op_guest_open(target_cell).await;
+                if opened != Outcome::Done {
+                    return opened;
+                }
+            }
+            self.take_disk_out(owner, idx);
+            Outcome::Done
+        })
+    }
+
+    /// Whether a disk of `host`'s is out.
+    pub(super) fn disk_is_out(&self, host: u8) -> bool {
+        self.disks_out.iter().any(|out| out.host == host)
     }
 
     /// Has every disk taken out serve again.
@@ -585,7 +613,7 @@ impl ExecCtx {
 
     /// Whether a flush on `host` may fail.
     pub(super) fn disk_in_trouble(&self, host: u8) -> bool {
-        self.disk_faults_on || self.disks_out.iter().any(|out| out.host == host)
+        self.disk_faults_on || self.disk_is_out(host)
     }
 
     /// Learns where the cell is, if it is being handed over: whether it is known now. `last` once
@@ -872,6 +900,7 @@ impl ExecCtx {
         let incarnation = self.incarnation(dst).unwrap_or(0);
         let c = &mut self.model.cells[idx];
         c.owner = dst;
+        c.closing_refused = false;
         c.moves = c.moves.saturating_add(1);
         // What its source lost since, crashing, the copy has.
         c.crash = None;
@@ -1467,8 +1496,8 @@ impl ExecCtx {
         let deadline = madsim::time::Instant::now() + HEALED_TIMEOUT;
         let mut selector = 0;
         while self.model.cells[idx].owner == src {
-            let dst = self.pick_other_host(src, selector % self.host_count() + 1);
-            selector += 1;
+            let dst = self.pick_other_host(src, selector + 1);
+            selector = (selector + 1) % self.host_count();
             let migrated = self.migrate(idx, dst).await;
             let asked = match migrated {
                 Outcome::Done => self.hand_over(idx, dst).await,

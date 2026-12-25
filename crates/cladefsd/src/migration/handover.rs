@@ -565,7 +565,9 @@ impl Looked {
             return Some(true);
         }
         if self.copies.iter().any(named) {
-            return Some(false);
+            // On this host: its source's, or one it was moved to otherwise, as the plan's target
+            // may be, its host another incarnation than the plan names.
+            return Some(!m.may_be_from(here));
         }
         match (m.at_source(head), copies::owner(head)) {
             (true, _) if !m.may_be_from(here) => Some(false),
@@ -1274,5 +1276,21 @@ mod tests {
                 assert_eq!(seen.left(&m, &head, HERE), Some(false), "spent: {spent}");
             }
         }
+    }
+
+    /// The plan's target was given up, and another hand-over moved the cell to the same machine, by
+    /// then another incarnation's host, which has its directory: an abort of the plan asked there
+    /// says that the cell left its source.
+    #[test]
+    fn an_abort_where_another_move_took_the_cell_says_that_it_left() {
+        const HERE: u64 = 8;
+        let cell = CellId { tenant: 0, id: 9 };
+        let mode = Mode::Ephemeral { source_inc: 5, target_inc: 6 };
+        let m = Placement { cell, committed: 0, writer_epoch: 0, mode };
+        let head = Head { copy: Some(70), ephemeral_owner: Some(HERE), ..Head::default() };
+        let path = cladefs_core::copies::path(Path::new("/cells"), cell, 70);
+        let copies = vec![CellCopy { path, state: CopyState::Cell }];
+        let looked = Looked { copies, whole: true, spent: false };
+        assert_eq!(looked.left(&m, &head, HERE), Some(true));
     }
 }

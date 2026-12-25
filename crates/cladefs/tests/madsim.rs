@@ -899,6 +899,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "group_handover_settled",
         "stray_abort_changed_nothing",
         "disk_taken_out",
+        "closed_with_its_disk_out",
         "daemon_stopped",
         "moved_cell_opened_on_target",
         "move_to_decommissioned_refused",
@@ -1210,6 +1211,7 @@ fn a_random_ephemeral_run_needs_a_hand_over() {
             ("final_ephemeral_cell_verified", SEEDS / 3),
             ("ephemeral_offer_withdrawn", 1),
             ("ephemeral_moved_unanswered", 1),
+            ("closed_with_its_disk_out", SEEDS / 10),
         ] {
             let reached = runs.get(milestone).copied().unwrap_or(0);
             assert!(

@@ -107,6 +107,7 @@ pub struct EphemeralModel {
     /// Target host currently holding a prepared live-migration receiver (`MigrateEphemeral`).
     pub migrating_to: Option<u8>,
     /// True after `PrepareEphemeralPromotion` staged cold data before `PromoteEphemeral`.
+    /// Prepared, or asked to be without an answer.
     pub promotion_prepared: bool,
     /// True after `PromoteEphemeral` got no answer, or a refusal: it may have landed.
     pub promotion_unanswered: bool,
@@ -194,6 +195,13 @@ pub struct CellModel {
     pub needs_reopen: bool,
     /// True while a hand-over of it isn't settled: the source has it, or the destination.
     pub moving: bool,
+    /// True from its closing with its host's disk in trouble, or the disk's going as it may be
+    /// closing, until it is opened again: its close may wait for the disk still, its last commits in
+    /// its daemon's memory alone.
+    pub closing_refused: bool,
+    /// True from a commit of the guest that has it open failing until one succeeds, or another guest
+    /// opens it: that guest reads what it wrote, which its close drops if it was never committed.
+    pub uncommitted: bool,
     /// True once its deletion was asked for, answered or not.
     pub delete_tried: bool,
     /// Its host was asked to drop its copy, and may have, or may yet.
@@ -291,6 +299,8 @@ impl CellModel {
             }),
             needs_reopen: false,
             moving: false,
+            closing_refused: false,
+            uncommitted: false,
             delete_tried: false,
             drop_tried: None,
             crash: None,
@@ -389,6 +399,7 @@ impl CellModel {
     /// `owner` took the cell at `token`.
     pub fn taken(&mut self, owner: u8, token: u64) {
         self.owner = owner;
+        self.closing_refused = false;
         self.needs_reopen = false;
         self.wal.log_unsynced = false;
         self.fenced(token);
@@ -416,6 +427,7 @@ impl CellModel {
     /// The write of `extent` was acknowledged by a commit of `commit`.
     pub fn write_acknowledged(&mut self, extent: ExtentId, spec: BlockSpec, commit: SimCommit) {
         self.next_seq = self.next_seq.max(extent.sequence + 1);
+        self.uncommitted = false;
         if commit == SimCommit::Ordered && self.wal_may_be_dropped() {
             self.unsure.insert(extent, spec);
             return;
@@ -423,7 +435,10 @@ impl CellModel {
         self.unsure.remove(&extent);
         match commit {
             SimCommit::Uploaded => {
+                // Its sequence was another's perhaps, which a crash or a refused commit left unmade.
                 self.freed.remove(&extent);
+                self.ordered_freed.remove(&extent);
+                self.wal_freed.remove(&extent);
                 self.durable.insert(extent, spec);
             }
             SimCommit::Ordered if self.is_wal() => {
@@ -440,6 +455,7 @@ impl CellModel {
     /// The free of `extent` was acknowledged by a commit of `commit`. An `Ordered` one leaves the
     /// extent in `durable`, for losing the free brings the uploaded extent back.
     pub fn free_acknowledged(&mut self, extent: ExtentId, commit: SimCommit) {
+        self.uncommitted = false;
         if commit == SimCommit::Ordered && self.wal_may_be_dropped() {
             self.free_interrupted(extent);
             return;
@@ -476,7 +492,7 @@ impl CellModel {
     /// `ordered_freed`, which later reads on this host check, and which a crash that loses the
     /// disk before the upload demotes back to `unsure`.
     pub fn settle(&mut self, present: Vec<(ExtentId, BlockSpec)>, absent: Vec<ExtentId>) {
-        if self.wal_may_be_dropped() {
+        if self.wal_may_be_dropped() || self.uncommitted {
             return;
         }
         for (extent, spec) in present {
@@ -717,8 +733,9 @@ impl ClusterModel {
                     // Its new host has all of it, or the bucket: known once it is settled.
                     cell.crash = cell.crash.max(Some(crash));
                 }
-                // Closed before it was handed over, it lost nothing if it moved.
-                if !cell.moving {
+                // Closed before it was handed over, it lost nothing if it moved: unless its close
+                // was waiting for the disk, and another hand-over moves what the crash left.
+                if std::mem::take(&mut cell.closing_refused) || !cell.moving {
                     cell.demote_ordered_to_unsure();
                 }
                 if cell.is_ephemeral() {

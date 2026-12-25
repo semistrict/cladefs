@@ -72,6 +72,8 @@ impl Drop for ThreadStateCleanup {
 /// Live open guest handle held across steps on a host (`GuestOpen` / `GuestClose`).
 pub(super) struct OpenGuest {
     host: u8,
+    /// Boots of the host as it was opened.
+    boots: u64,
     guest: Guest,
 }
 
@@ -308,6 +310,8 @@ impl ExecCtx {
         let opened = self.open_guest_on(host, cell_id, kind).await?;
         // It is there: a drop of it that isn't under way still dropped nothing.
         let under_way = DropTried::Unanswered { host, boots: self.cluster.state.boots(host) };
+        self.model.cells[cell_idx].closing_refused = false;
+        self.model.cells[cell_idx].uncommitted = false;
         let tried = &mut self.model.cells[cell_idx].drop_tried;
         *tried = tried.filter(|&tried| tried == under_way);
         Ok(opened)
@@ -360,15 +364,32 @@ impl ExecCtx {
     /// Leaves the cell as a step found it: open in `guest`, or closed.
     async fn leave_open_if(&mut self, was_open: bool, cell: u64, host: u8, guest: Guest) {
         if was_open {
-            self.open_guests.insert(cell, OpenGuest { host, guest });
+            self.keep_open(cell, host, guest);
         } else {
+            self.closing(cell, host);
             let node = Cluster::node_handle(self.cluster.host_node(host));
             let _ = node.spawn(async move { guest.close() }).await;
         }
     }
 
+    fn keep_open(&mut self, cell: u64, host: u8, guest: Guest) {
+        let boots = self.cluster.state.boots(host);
+        self.open_guests.insert(cell, OpenGuest { host, boots, guest });
+    }
+
+    /// The last guest of the cell on `host` closes it.
+    fn closing(&mut self, cell_id: u64, host: u8) {
+        let (in_trouble, is_out) = (self.disk_in_trouble(host), self.disk_is_out(host));
+        let Some(c) = self.model.cells.iter_mut().find(|c| c.cell == cell_id) else { return };
+        c.closing_refused = in_trouble;
+        if is_out && !c.ordered_pending.is_empty() {
+            self.observer().milestone("closed_with_its_disk_out");
+        }
+    }
+
     pub(super) async fn close_open_guest_for_cell(&mut self, cell_id: u64) {
         if let Some(og) = self.open_guests.remove(&cell_id) {
+            self.closing(cell_id, og.host);
             if !self.is_host_down(og.host) {
                 let node = Cluster::node_handle(self.cluster.host_node(og.host));
                 let _ = node.spawn(async move { og.guest.close() }).await;
@@ -380,10 +401,16 @@ impl ExecCtx {
     }
 
     pub(super) fn forget_guests_on_host(&mut self, host: u8) {
+        self.forget_guests_before(host, u64::MAX);
+    }
+
+    /// Forgets the guests of `host` from before its boot `boots`, gone with it: one opened since has
+    /// its cell open still.
+    pub(super) fn forget_guests_before(&mut self, host: u8, boots: u64) {
         let ids: Vec<u64> = self
             .open_guests
             .iter()
-            .filter_map(|(&id, og)| (og.host == host).then_some(id))
+            .filter_map(|(&id, og)| (og.host == host && og.boots < boots).then_some(id))
             .collect();
         for id in ids {
             self.open_guests.remove(&id);
@@ -449,7 +476,8 @@ impl ExecCtx {
             | Op::HandoverCell { cell_idx, .. }
             | Op::ShredCell { cell_idx }
             | Op::StaleManagerAsk { cell_idx, .. }
-            | Op::RivalTake { cell_idx, .. } => self.model.pick_live_cell(cell_idx),
+            | Op::RivalTake { cell_idx, .. }
+            | Op::TakeDiskOut { cell_idx } => self.model.pick_live_cell(cell_idx),
             Op::DeclareWalLost { cell_idx } => self.model.pick_wal_cell(cell_idx),
             Op::MigrateEphemeral { cell_idx, .. }
             | Op::HandOverEphemeral { cell_idx, .. }
@@ -480,6 +508,7 @@ impl ExecCtx {
         let before = target_cell.map(|i| self.model.cells[i].abstract_state());
 
         let outcome = self.exec_op(op, target_cell).await;
+        log::info!("sim: {op:?} of cell {target_cell:?}: {outcome:?}");
         self.note_reboots();
         self.note_incarnations();
 
@@ -634,6 +663,7 @@ impl ExecCtx {
                 self.op_collect_pass(kill_midway)
             }
             Op::RatchetBucket => self.op_ratchet_bucket(),
+            Op::TakeDiskOut { .. } => self.op_take_disk_out(target_cell),
             Op::CheckReopenEquivalence { host } => self.op_check_reopen_equivalence(host),
             Op::CrashHost { host, lose_disk, restart_now } => {
                 self.op_crash_host(host, lose_disk, restart_now)
@@ -1571,7 +1601,7 @@ impl ExecCtx {
         })
     }
 
-    fn op_guest_open(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
+    pub(super) fn op_guest_open(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
             if self.model.cells[idx].needs_reopen {
@@ -1584,7 +1614,7 @@ impl ExecCtx {
             let h = self.model.cells[idx].owner;
             match self.open_guest_on_cell(idx).await {
                 Ok(g) => {
-                    self.open_guests.insert(cell_id, OpenGuest { host: h, guest: g });
+                    self.keep_open(cell_id, h, g);
                     self.model.cells[idx].guest_open = true;
                     Outcome::Done
                 }
@@ -1709,6 +1739,7 @@ impl ExecCtx {
                     self.leave_open_if(had_open, cell_id, owner, g).await;
                     // Any extent whose commit may have landed before the error goes into `unsure`.
                     let c = &mut self.model.cells[idx];
+                    c.uncommitted = true;
                     for (ext, spec) in written {
                         c.unsure.insert(ext, spec);
                     }
@@ -1787,6 +1818,7 @@ impl ExecCtx {
                 Ok((g, Err((at_commit, errno)))) => {
                     self.leave_open_if(had_open, cell_id, owner, g).await;
                     self.model.cells[idx].free_interrupted(ext);
+                    self.model.cells[idx].uncommitted = true;
                     Outcome::Failed { at_commit, errno: errno.raw() }
                 }
                 // Its host rebooted under it: the extent is there or not.
@@ -1871,7 +1903,13 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 Ok(Err(st)) => Outcome::refused(&st),
-                Err(_) => Outcome::GaveUp,
+                // Prepared, or yet to be: to be ended all the same.
+                Err(_) => {
+                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
+                        eph.promotion_prepared = true;
+                    }
+                    Outcome::GaveUp
+                }
             }
         })
     }

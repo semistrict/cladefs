@@ -262,7 +262,8 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
             crash_cut: (c & 1) != 0,
         },
         50 => Op::AdvanceTime { millis: 50 + u16::from(a) * 25 },
-        _ => Op::RatchetBucket,
+        51 => Op::RatchetBucket,
+        _ => Op::TakeDiskOut { cell_idx: a },
     }
 }
 
@@ -528,5 +529,6 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
             [tag, (millis.saturating_sub(50) / 25).min(255) as u8, 0, 0, 0, 0]
         }
         Op::RatchetBucket => [tag, 0, 0, 0, 0, 0],
+        Op::TakeDiskOut { cell_idx } => [tag, cell_idx, 0, 0, 0, 0],
     }
 }

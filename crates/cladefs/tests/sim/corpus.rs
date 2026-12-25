@@ -592,6 +592,48 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(210 + u64::from(seed), cfg, ops)));
     }
 
+    // 2c. A guest's last commit made with its cell's disk out, the cell then closed, or moved.
+    for (seed, moved) in [(240, false), (241, true)] {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.ephemeral = true;
+        let write = |commit| Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit,
+            size: WriteSize::Block4K,
+            burst_len: 1,
+            salt: 110,
+        };
+        let ops = vec![
+            Op::CreateCell {
+                host: 0,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: true,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            write(SimCommit::Uploaded),
+            Op::TakeDiskOut { cell_idx: 0 },
+            write(SimCommit::Ordered),
+            if moved {
+                Op::HandoverCell {
+                    cell_idx: 0,
+                    target_host: 2,
+                    action: HandoverAction::CommitWithoutPreCopy,
+                    with_others: false,
+                    beside: Beside::WAIT,
+                }
+            } else {
+                Op::GuestClose { cell_idx: 0 }
+            },
+            Op::AdvanceTime { millis: 2000 },
+            Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: false },
+            Op::GuestReadVerify { cell_idx: 0 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
+    }
+
     // 3. Persistent cell handover: PreCopyAndCancel, StartAndAbort, PreCopyAndCommit, CommitWithoutPreCopy.
     {
         let cfg = ClusterConfig::standard_3host();
