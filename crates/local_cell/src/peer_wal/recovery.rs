@@ -12,9 +12,9 @@
 //! A record is checked and written as it comes, and let go of: a takeover holds a record or two in
 //! memory, however far behind its bucket the cell's writer was. Its records go where their
 //! segments' logs are, which are no logs yet, as they lack their headers: those are written last,
-//! once everything the peer has is there, checked and durable. A takeover that stops before leaves
-//! files that the cell's next recovery removes, and the peer keeps its own until the bucket has it
-//! all.
+//! once everything the peer has is there and checked, each durable before the next. A takeover that
+//! stops before leaves files that the cell's next recovery removes, and the peer keeps its own
+//! until the bucket has it all.
 
 use super::{MAX_RECOVERY_BYTES, PeerWalClient, PeerWalError, ReplicaRecord};
 use crate::dir::{Dir, File as _};
@@ -288,7 +288,6 @@ impl<'a, D: Dir> Restoring<'a, D> {
         if let Some(mut files) = log.files {
             self.own_extents += files.own_extents.len() as u64;
             files.write_pending()?;
-            files.log.sync()?;
         }
         Ok(())
     }
@@ -318,7 +317,8 @@ impl<'a, D: Dir> Restoring<'a, D> {
         dir.barrier()?;
         // The log goes on from the bucket's last commit.
         StartFile::read(dir)?.0.write(dir, self.in_bucket)?;
-        // In order, each durable before the next: a crash leaves the first commits of the log.
+        // In order, each durable with its records before the next: a crash leaves the first commits
+        // of the log.
         for (number, header) in &self.kept {
             let path = log_path(SegmentId { cell: self.cell.id, number: *number });
             let log = dir.open(&path, false).with_context(|| format!("opening {path}"))?;
@@ -641,7 +641,7 @@ mod tests {
             ("an extent of another number", |held| held[4].own_extents[0].0 += 1),
             ("an extent no commit names", |held| held[5].own_extents = held[4].own_extents.clone()),
             ("a corrupt extent", |held| *held[4].own_extents[0].1.last_mut().unwrap() ^= 1),
-            ("a corrupt extent's data", |held| held[4].own_extents[0].1[100] ^= 1),
+            ("a corrupt extent's data", |held| held[4].own_extents[0].1[0] ^= 1),
             ("another's extent", |held| {
                 held[4].own_extents[0].1 = held[2].own_extents[0].1.clone();
             }),

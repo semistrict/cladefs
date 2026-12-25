@@ -114,7 +114,7 @@ When backup `B1` receives `SIGTERM`:
 4. `B1` checks `self.incarnation == I1`, sets `promised_epoch[cell] = max(..., E+1)` **before** reading (`fence_before_read`), and streams back all records it holds, reading each as `T` takes it.
 5. `T` validates every record's MAC under the cell's keys as it comes, and that each extent stored on its own is the one the record names, whole; skips the segments S3 has; refuses a gap, between S3's log and `B1`'s or within `B1`'s; and writes the rest to its cell directory.
    Neither host holds more than a few records in memory, however far S3 is behind.
-   - The records go where their segments' logs are, without the logs' headers, which are written last, in order, once `T` has every record and all of it is durable.
+   - The records go where their segments' logs are, without the logs' headers, which are written last, once `T` has every record and the extents they name are durable: in order, each made durable, its records with it, before the next.
      A log without its header is none, so a takeover that a crash or `B1`'s loss cuts short leaves nothing that `T`'s next opening of the cell takes for the cell's.
    - A log of the cell that `T` has already stays until `T` knows that `B1` has more: `T` reads all of `B1`'s once first, only checking it, and then refuses a `B1` that gives less when read again.
    - Whatever ends a takeover, `T` removes what it wrote; what a crash leaves goes before the next reads `B1`.
