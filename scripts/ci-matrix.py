@@ -240,9 +240,15 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
             cache_key="clippy",
             clippy_part="all",
         ))
-        # A job each: their configs share no build of cladefs's crates.
-        for part in ("fuzz", "fuzz-madsim"):
-            linux.append(linux_entry(part, part, fuzz_secs="5" if full else "2"))
+        # A job each: their configs share no build of cladefs's crates. Nor a cache: a key that
+        # began "fuzz-" would be one the fuzz job falls back to.
+        for part, cache_key in (("fuzz", "fuzz"), ("fuzz-madsim", "madsim_fuzz")):
+            linux.append(linux_entry(
+                part,
+                part,
+                cache_key=cache_key,
+                fuzz_secs="5" if full else "2",
+            ))
 
     if want("madsim"):
         if full:

@@ -8,6 +8,7 @@ downloads, a slow mirror took 40 minutes of the workspace part's 90, which its t
 (run 42089880804, TASK-172)."""
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -211,7 +212,6 @@ class Ci(unittest.TestCase):
         self.assertEqual(linux_by_name["clippy"]["clippy_part"], "all")
         for fuzz in ("fuzz", "fuzz-madsim"):
             self.assertEqual(linux_by_name[fuzz]["parts"], fuzz)
-            self.assertEqual(linux_by_name[fuzz]["cache_key"], fuzz)
             self.assertEqual(linux_by_name[fuzz]["fuzz_secs"], "2")
             self.assertTrue(linux_by_name[fuzz]["use_bazel"])
         self.assertEqual(linux_by_name["madsim"]["madsim_seeds"], 20)
@@ -454,37 +454,59 @@ class Ci(unittest.TestCase):
                 self.assertEqual([cmd[0] for cmd in commands], expected)
                 for cmd in commands:
                     self.assertEqual(cmd[cmd.index("--") + 1:], targets.split())
-                    self.assertIn("--build_tag_filters=-madsim,-shuttle,-loom,-sim,-hvf", cmd)
+                    self.assertIn("--build_tag_filters=-shuttle,-loom", cmd)
                     self.assertIn("--test_tag_filters=-madsim,-shuttle,-loom,-sim,-hvf,-slow,-fuse", cmd)
                 if hotbed == "true":
                     self.assertIn("--build_tests_only", commands[0])
                     self.assertIn("--config=hotbed-unit", commands[1])
                 self.assertIn("--test_env=CLADEFS_UNIT_PROFILE=1", commands[-1])
 
-    def test_the_fuzz_jobs_run_every_fuzz_suite_between_them(self):
-        """Each of BUILD.bazel's fuzz suites is run by one of the matrix's parts, once."""
+    def test_each_fuzz_suite_has_a_job_that_runs_it_alone(self):
+        """The matrix as the workflow gets it, through scripts/test.sh: one job a suite of
+        BUILD.bazel's, with the config it is built under and the seconds its entry says."""
         suites = re.findall(r'^test_suite\(\n    name = "(\w*fuzz_tests)"',
                             (ROOT / "BUILD.bazel").read_text(), re.MULTILINE)
-        self.assertGreaterEqual(len(suites), 2)
-        with tempfile.TemporaryDirectory() as tmp:
-            bazel = Path(tmp) / "bazel"
-            bazel.write_text('#!/bin/bash\necho "$@" >> "$CALLS"\n')
-            bazel.chmod(0o755)
-            for event, files in [("push", []), ("pull_request", ["crates/cladefsd/src/daemon.rs"])]:
-                calls = Path(tmp) / event
-                for entry in CI_MATRIX.compute(event, files)["linux"]:
-                    if entry["fuzz_secs"]:
-                        env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", CALLS=str(calls),
-                                   CLADEFS_TEST_PARTS=entry["parts"],
-                                   CLADEFS_FUZZ_SECS=entry["fuzz_secs"])
-                        subprocess.run(["bash", str(TEST_SH)], env=env, check=True)
-                commands = [line.split() for line in calls.read_text().splitlines()]
-                self.assertEqual(sorted(cmd[-1] for cmd in commands),
-                                 sorted(f"//:{suite}" for suite in suites), event)
-                for cmd in commands:
-                    config = "madsim" if "madsim" in cmd[-1] else "fuzz"
-                    self.assertIn(f"--config={config}", cmd)
-                    self.assertTrue(any(arg.startswith("--test_env=CLADEFS_FUZZ_SECS=") for arg in cmd))
+        self.assertEqual(sorted(suites), ["fuzz_tests", "madsim_fuzz_tests"])
+        # The job of the matrix's `linux` entries, not `linux_heavy`'s, hands on the seconds.
+        test_job = workflow_job(CI.read_text(), "test")
+        self.assertIn("fromJson(needs.changes.outputs.linux)", test_job)
+        self.assertIn("CLADEFS_TEST_PARTS: ${{ matrix.parts }}\n", test_job)
+        self.assertIn("CLADEFS_FUZZ_SECS: ${{ matrix.fuzz_secs }}\n", test_job)
+        for event, files, secs in [("push", "", 5),
+                                   ("pull_request", "crates/cladefsd/src/daemon.rs\n", 2)]:
+            with tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                subprocess.run(["python3", str(ROOT / "scripts/ci-matrix.py"), "--event", event,
+                                "--github-output", str(output)], input=files, text=True, check=True)
+                outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                bazel = Path(tmp) / "bazel"
+                bazel.write_text('#!/bin/bash\necho "$@" >> "$CALLS"\n')
+                bazel.chmod(0o755)
+                ran = {}
+                for entry in json.loads(outputs["linux"]):
+                    if "fuzz" not in entry["parts"]:
+                        continue
+                    calls = Path(tmp) / entry["name"]
+                    env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", CALLS=str(calls),
+                               CLADEFS_TEST_PARTS=entry["parts"],
+                               CLADEFS_FUZZ_SECS=entry["fuzz_secs"])
+                    subprocess.run(["bash", str(TEST_SH)], env=env, check=True)
+                    ran[entry["name"]] = calls.read_text().splitlines()
+                fuzz_secs = f"--test_env=CLADEFS_FUZZ_SECS={secs}"
+                self.assertEqual(ran, {
+                    "fuzz": [f"test --keep_going --config=fuzz {fuzz_secs} //:fuzz_tests"],
+                    "fuzz-madsim": [
+                        f"test --keep_going --config=madsim {fuzz_secs} //:madsim_fuzz_tests"],
+                }, event)
+
+    def test_no_job_falls_back_to_another_jobs_disk_cache(self):
+        """The disk cache's last restore key ends in the job's cache key and a dash: a key that is
+        another's and a dash and more is restored by that other, whose builds it hasn't."""
+        for event, files in [("push", []), ("pull_request", ["crates/cladefsd/src/daemon.rs"])]:
+            matrix = CI_MATRIX.compute(event, files)
+            keys = {entry["cache_key"] for entry in matrix["linux"]}
+            for key in keys:
+                self.assertEqual([k for k in keys if k.startswith(f"{key}-")], [], key)
 
     def test_unit_profile_filter_timeout_and_args_check(self):
         """Linux Bazel `unit` applies .config/nextest.toml's [profile.unit] filter and slow-timeout,

@@ -142,10 +142,12 @@ if part clippy; then
         )
     fi
 fi
-# The tests other parts run, by tag: the parts workspace and unit neither run nor build them. Every
-# other target they still build, tested or not (--build_tests_only would leave out cladefsd and
-# cladefsctl, which no test of theirs depends on).
-elsewhere="-madsim,-shuttle,-loom,-sim,-hvf"
+# The tests the parts workspace and unit leave to other parts, by tag, and of those the ones they
+# don't build either, as the parts shuttle and clippy do. Every other target they build, run or not:
+# for hvf_linux_test, which CI's Macs can't run, theirs is CI's only build, and --build_tests_only
+# would leave out cladefsd and cladefsctl, which no test of theirs depends on.
+run_elsewhere="-madsim,-shuttle,-loom,-sim,-hvf"
+built_elsewhere="-shuttle,-loom"
 if part workspace; then
     source "$root/scripts/lib/bazel-test.sh"
     bazel_check_test_args "scripts/test.sh (workspace)" "$@"
@@ -154,7 +156,8 @@ if part workspace; then
         read -ra workspace_targets <<< "$CLADEFS_WORKSPACE_TARGETS"
     fi
     (cd "$root" && bazel test --keep_going \
-        --build_tag_filters="$elsewhere" --test_tag_filters="$elsewhere" -- "${workspace_targets[@]}")
+        --build_tag_filters="$built_elsewhere" --test_tag_filters="$run_elsewhere" \
+        -- "${workspace_targets[@]}")
 fi
 if part unit; then
     source "$root/scripts/lib/bazel-test.sh"
@@ -163,8 +166,8 @@ if part unit; then
     if [[ -n ${CLADEFS_UNIT_TARGETS:-} ]]; then
         read -ra unit_targets <<< "$CLADEFS_UNIT_TARGETS"
     fi
-    tag_filters="$elsewhere,-slow"
-    unit_bazel_args=(--build_tag_filters="$elsewhere" --test_env=CLADEFS_UNIT_PROFILE=1)
+    tag_filters="$run_elsewhere,-slow"
+    unit_bazel_args=(--build_tag_filters="$built_elsewhere" --test_env=CLADEFS_UNIT_PROFILE=1)
     if [[ ${CLADEFS_SKIP_FUSE:-0} == 1 ]]; then
         tag_filters+=",-fuse"
         unit_bazel_args+=(--test_env=CLADEFS_SKIP_FUSE=1)
