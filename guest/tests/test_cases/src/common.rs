@@ -489,6 +489,19 @@ pub fn spawn_host_daemon(
     spawn(test_setup, socket, name, env, Memory::Host(host_memory))
 }
 
+/// cladefs: as [`spawn_daemon`], governed whatever the run's others are, in the cgroup `cgroup`: for
+/// a case about the governor.
+#[cfg(target_os = "linux")]
+pub fn spawn_governed_daemon(
+    test_setup: &TestSetup,
+    socket: &Path,
+    name: &str,
+    env: &[(&str, &std::ffi::OsStr)],
+    cgroup: crate::cgroups::Cgroup,
+) -> anyhow::Result<std::process::Child> {
+    spawn(test_setup, socket, name, env, Memory::Governed(cgroup))
+}
+
 /// cladefs: a daemon a case spawned ([`spawn_daemon`]), which the case stops: killed, reaped and
 /// unregistered from the runner's cleanup ([`TestSetup::unregister_cleanup_pid`]) when stopped or
 /// dropped, so that a PID reused later is never signalled.
@@ -539,6 +552,9 @@ impl Drop for ManagedDaemon<'_> {
 
 /// What a test's daemon's memory is ([`spawn_daemon`]).
 enum Memory {
+    /// Governed, in this cgroup, whatever CLADEFSD_MEMORY says.
+    #[cfg(target_os = "linux")]
+    Governed(crate::cgroups::Cgroup),
     /// As production's: governed, unless CLADEFSD_MEMORY fixes it.
     Production,
     /// Fixed, at so many bytes, whatever CLADEFSD_MEMORY says.
@@ -736,6 +752,8 @@ fn spawn(
     let mut command = std::process::Command::new(bin);
     let fixed_by_run = || lookup_nonempty("CLADEFSD_MEMORY");
     match (memory, fixed_by_run()) {
+        #[cfg(target_os = "linux")]
+        (Memory::Governed(cgroup), _) => cgroup.enter_on_exec(&mut command),
         (Memory::Fixed(bytes), _) => {
             cfg.memory.bytes = Some(cladefs::config::ByteSize(bytes));
         }

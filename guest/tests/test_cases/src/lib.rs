@@ -83,6 +83,8 @@ use test_ext4_loop_persists::TestExt4LoopPersists;
 // cladefs: free page reporting paused until the host lets it report (board 18689).
 mod test_free_page_reporting;
 use test_free_page_reporting::TestFreePageReporting;
+mod test_shared_reclaim;
+use test_shared_reclaim::TestSharedReclaim;
 
 pub enum TestOutcome {
     Pass,
@@ -441,6 +443,7 @@ pub fn test_cases() -> Vec<TestCase> {
             &[Tag::E2e, Tag::Nightly],
             Box::new(TestFreePageReporting),
         ),
+        TestCase::new("shared-reclaim", &[Tag::E2e, Tag::Nightly], Box::new(TestSharedReclaim)),
     ]
 }
 
@@ -733,6 +736,7 @@ mod tests {
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),
                 ("ext4-loop-persists", looped),
                 ("free-page-reporting-paused", "Firecracker's balloon metrics"),
+                ("shared-reclaim", "cgroups, whose memory the governor reclaims"),
             ]
         );
     }

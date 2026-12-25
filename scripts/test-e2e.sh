@@ -596,9 +596,9 @@ cladefsd_stop() {
 # from before --setup-host (an A/B's base, a pin's prebuilt) needs none of it.
 # And the run's cgroup's parent is given to the run's user, as systemd delegates one: the cases
 # put each VM process in a cgroup of its own beside the run's, as a production host does, and each
-# of several hosts' daemons in one of its host's memory (guest/tests' cgroups.rs). Its VMs'
-# cgroups so delegated to the daemon (CLADEFSD_VM_CGROUP_DELEGATED), it reclaims their memory
-# without CAP_DAC_OVERRIDE; exported, for the cases' own daemons too.
+# of several hosts' daemons in one of its host's memory (guest/tests' cgroups.rs). That parent is
+# the lowest cgroup over the daemon and its VMs, whose memory.reclaim the daemon writes, delegated
+# (CLADEFSD_VM_CGROUP_DELEGATED), without CAP_DAC_OVERRIDE; exported, for the cases' own daemons too.
 export CLADEFSD_VM_CGROUP_DELEGATED="${CLADEFSD_VM_CGROUP_DELEGATED:-1}"
 cladefsd_memory=${CLADEFSD_MEMORY:-}
 if [[ $os == Linux ]]; then
@@ -614,7 +614,7 @@ if [[ $os == Linux ]]; then
             exit 1
         }
         as_root chown "$(id -u):$(id -g)" "$run_parent" "$run_parent/cgroup.procs" \
-            "$run_parent/cgroup.subtree_control"
+            "$run_parent/cgroup.subtree_control" "$run_parent/memory.reclaim"
     fi
 fi
 # The run's bucket, which the daemon keeps its cells in, named to the cases too: a case whose

@@ -728,7 +728,7 @@ pub(crate) fn connected_vm_cgroups(daemon: &Daemon) -> Vec<String> {
         if process.pid() != Some(pid_before) {
             continue;
         }
-        if let Some(rel) = crate::governor::cgroup_v2_path_of(&raw) {
+        if let Some(rel) = crate::governor::cgroup::path_of(&raw) {
             paths.push(rel.to_owned());
         }
     }

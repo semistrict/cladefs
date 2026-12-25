@@ -87,10 +87,10 @@ pub struct ExtentCache {
     /// within [`REFAULT_WINDOW_MS`] as refaults.
     clock_ms: AtomicU64,
     /// Governor-evicted parts that faulted back into memory within [`REFAULT_WINDOW_MS`]
-    /// (thrashing signal for the memory governor; excludes tenant-cap relief and harvest evictions
-    /// so a single tenant cannot poison host-wide thrashing).
+    /// (thrashing signal for the memory governor; excludes tenant-cap relief so a single tenant
+    /// cannot poison host-wide thrashing).
     refaults: AtomicU64,
-    /// Round-robin cursor for budgeted background `cachestat(2)` cold-part scans.
+    /// Where the next [`ExtentCache::evict_kernel_cold`] goes on, of the extents in memory.
     #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
     cold_cursor: AtomicUsize,
     /// Monotonic counter bumped whenever a part becomes present or a window unmaps an extent, so
@@ -376,15 +376,14 @@ impl ExtentCache {
         (evicted, extents)
     }
 
-    /// Budgeted round-robin background scan that harvests individual cached parts Linux MGLRU has
-    /// completely paged out to swap and marked cold (`cached == 0 && evicted > 0 &&
-    /// recently_evicted == 0`) on two consecutive scans. Calls `cachestat(2)` outside any extent
-    /// lock so DAX faults are never blocked, inspects at most `scan_budget` extents per call, and
-    /// does not count harvested parts toward governor refault thrashing.
-    pub fn evict_kernel_cold(&self, scan_budget: usize, max_bytes: u64) -> u64 {
-        if scan_budget == 0 || max_bytes == 0 {
-            return 0;
-        }
+    /// The memory governor's harvest: evicts the parts the kernel swapped at least half of out as
+    /// the host's coldest memory, which it alone can tell, seeing every process's accesses to the
+    /// arenas. Half, not all: a few pages of a part still in use would keep the rest of it in swap
+    /// for good, while its bytes are kept elsewhere, to be read in again. Looks at `most_parts`
+    /// parts, some more to finish an extent, going on where the last call left off, and evicts
+    /// `most_bytes`. Its evictions are the governor's: a part read in again soon after counts as a
+    /// refault, whose thrashing stops the harvest.
+    pub fn evict_kernel_cold(&self, most_parts: usize, most_bytes: u64) -> u64 {
         let all: Vec<Arc<CachedExtent>> = {
             let extents = self.extents.with(Mutex::lock);
             extents
@@ -397,18 +396,20 @@ impl ExtentCache {
         if all.is_empty() {
             return 0;
         }
-        let n = all.len();
-        let take = scan_budget.min(n);
-        let start = self.cold_cursor.fetch_add(take, Ordering::Relaxed) % n;
-        let mut harvested = 0u64;
-        for i in 0..take {
-            if harvested >= max_bytes {
+        // Relaxed: one harvest runs at a time, and where it starts is a hint.
+        let start = self.cold_cursor.load(Ordering::Relaxed) % all.len();
+        let (mut looked_at, mut parts, mut evicted) = (0, 0, 0);
+        for extent in all[start..].iter().chain(&all[..start]) {
+            if parts >= most_parts || evicted >= most_bytes {
                 break;
             }
-            let extent = &all[(start + i) % n];
-            harvested += extent.evict_kernel_cold(max_bytes.saturating_sub(harvested));
+            looked_at += 1;
+            // Relaxed: how many `cachestat(2)` calls it is, about.
+            parts += extent.present.load(Ordering::Relaxed);
+            evicted += extent.evict_kernel_cold(most_bytes - evicted);
         }
-        harvested
+        self.cold_cursor.store(start + looked_at, Ordering::Relaxed);
+        evicted
     }
 
     /// Gives, once, the relief of arenas under pressure (TASK-50.3) its evictor, which frees parts
@@ -1109,8 +1110,6 @@ impl Evicted {
 /// A cached extent's parts, and the windows that map them, under its lock.
 struct Parts {
     slots: Vec<PartSlot>,
-    /// Consecutive cold `cachestat(2)` observations per part; reset on install/eviction/activity.
-    cold_strikes: Vec<u8>,
     /// The windows that map it, each once, by its identity ([`window_identity`]).
     windows: HashMap<usize, Weak<Window>>,
     /// The part after the last a page-in asked for: where a reader reading on asks next. Starts
@@ -1273,7 +1272,6 @@ impl CachedExtent {
         // Require sequential continuation before intra-extent `PARTS_AHEAD` fires (board 15703).
         let parts = Parts {
             slots,
-            cold_strikes: vec![0u8; count],
             windows: HashMap::new(),
             next: None,
             revoked: false,
@@ -1424,16 +1422,10 @@ impl CachedExtent {
         Some((mapped, self.used.load(Ordering::Relaxed)))
     }
 
-    /// Evicts individual present parts whose backing slabs Linux MGLRU has completely paged out to
-    /// swap and marked cold (`cached_pages == 0 && evicted_pages > 0 && recently_evicted_pages ==
-    /// 0`) on two consecutive scans. All `cachestat(2)` syscalls execute outside `self.parts` so
-    /// DAX faults are never blocked.
-    #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
-    fn evict_kernel_cold(&self, max_bytes: u64) -> u64 {
-        // Relaxed: a hint; a stale zero skips one scan, the next sees it.
-        if self.present.load(Ordering::Relaxed) == 0 || max_bytes == 0 {
-            return 0;
-        }
+    /// Evicts its parts the kernel swapped at least half of out, `most_bytes` of them
+    /// ([`ExtentCache::evict_kernel_cold`]). Asks the kernel outside its lock, so that no fault
+    /// waits for the answers.
+    fn evict_kernel_cold(&self, most_bytes: u64) -> u64 {
         let handles: Vec<(usize, std::sync::Arc<std::os::fd::OwnedFd>, u64, u64)> = {
             let parts = self.parts.with(Mutex::lock);
             parts
@@ -1450,49 +1442,25 @@ impl CachedExtent {
                 })
                 .collect()
         };
-        if handles.is_empty() {
-            return 0;
-        }
-        let mut results = Vec::with_capacity(handles.len());
+        let mut evicted = 0;
         for (part, fd, off, len) in handles {
-            let Some(res) = crate::slabs::cachestat_range(&fd, off, len) else {
-                return 0;
-            };
-            let is_cold =
-                res.cached_pages == 0 && res.evicted_pages > 0 && res.recently_evicted_pages == 0;
-            results.push((part, off, len, is_cold));
-        }
-        let cold_parts: Vec<usize> = {
-            let mut parts = self.parts.with(Mutex::lock);
-            let mut ready = Vec::new();
-            for (part, off, len, is_cold) in results {
-                let Some(PartSlot::Present(slab)) = parts.slots.get(part) else {
-                    continue;
-                };
-                // Ignore stale samples if this slot was evicted and refilled while unlocked.
-                if !slab.same_range(off, len) {
-                    continue;
-                }
-                if is_cold {
-                    parts.cold_strikes[part] = parts.cold_strikes[part].saturating_add(1);
-                    if parts.cold_strikes[part] >= 2 {
-                        parts.cold_strikes[part] = 0;
-                        ready.push(part);
-                    }
-                } else {
-                    parts.cold_strikes[part] = 0;
-                }
-            }
-            ready
-        };
-        let mut harvested = 0u64;
-        for part in cold_parts {
-            if harvested >= max_bytes {
+            if evicted >= most_bytes {
                 break;
             }
-            harvested += self.evict_pages_with_cause(self.part_pages(part), false);
+            let residency = crate::slabs::cachestat_range(&fd, off, len);
+            if !residency.is_some_and(|slab| slab.half_swapped_out()) {
+                continue;
+            }
+            // Evicted and read in anew since, it is another slab's answer.
+            let same = matches!(
+                &self.parts.with(Mutex::lock).slots[part],
+                PartSlot::Present(slab) if slab.same_range(off, len)
+            );
+            if same {
+                evicted += self.evict_pages_with_cause(self.part_pages(part), true);
+            }
         }
-        harvested
+        evicted
     }
 
     /// How many pages it is.
@@ -2113,7 +2081,6 @@ impl CachedExtent {
                 else {
                     unreachable!("a part present")
                 };
-                parts.cold_strikes[part] = 0;
                 self.present.fetch_sub(1, Ordering::SeqCst);
                 if parts.pins[part] == 0 {
                     parts.evictable -= 1;

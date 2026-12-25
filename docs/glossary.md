@@ -149,6 +149,11 @@ _Avoid_: chunk, frame
 
 **Relief**: Eviction of cached pages for an arena starved at its cap.
 
+**Shared reclaim**: The kernel swapping the coldest memory out to zram at the governor's request, the daemon's and its VMs' weighed together, in the lowest cgroup over them all (`governor::reclaim`).
+_Avoid_: TMO, VM reclaim (it takes the cache's pages too)
+
+**Harvest**: The governor's eviction for good of the extent cache's parts the kernel swapped at least half of out as cold.
+
 **Quarantine**: Where a freed slab waits until no VM process may still map it: until each VM process it was staged to acknowledged what took it away, or died.
 
 **Wedged** (a VM process): One the daemon killed that has not exited `KILLED_EXITING` after, as in uninterruptible sleep or a frozen cgroup (board 8535): what the quarantine holds for it comes back only once it exits, if ever, so shrinks and relief count it held, not on its way.

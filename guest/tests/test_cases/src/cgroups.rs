@@ -8,12 +8,16 @@
 //! as systemd delegates one. A process goes into one as it starts, before it execs
 //! ([`Cgroup::enter_on_exec`]), so that it is never counted in the run's.
 //!
-//! - Each VM process (`crate::vm`): its memory a cgroup's alone, which the extent daemon's governor
-//!   reclaims as a production host's (`governor::reclaim_connected_vms`); in the daemon's own cgroup,
-//!   as every VM process of a run was before, the governor reclaims none (board 14533).
+//! - Each VM process (`crate::vm`): its memory and memory pressure a cgroup's alone, by which the
+//!   extent daemon's governor reclaims cold memory as on a production host (`governor::reclaim`); in
+//!   the daemon's own cgroup, as every VM process of a run was before, the governor asks for none on
+//!   its account (board 14533).
 //! - Each host's daemon of a case that stands several hosts on one machine ([`crate::common`]'s
 //!   `spawn_host_daemon`): governed, as production's, within its host's memory, the cgroup's
 //!   `memory.max`, rather than each taking the machine's free memory as its own.
+//! - Under one more of its own ([`Cgroup::within`]), the daemon and the VMs of a case about what is
+//!   reclaimed of them together, which is asked of the lowest cgroup over them: the run's others
+//!   are none of its.
 //!
 //! A cgroup is left as the case ends, empty, its processes gone: in a run's machine, which goes
 //! with the run (a hotbed command's VM, a CI runner).
@@ -30,11 +34,17 @@ pub struct Cgroup {
 impl Cgroup {
     /// A new cgroup, `name`, beside this process's, of `memory_max` bytes of memory if given.
     pub fn new(name: &str, memory_max: Option<u64>) -> anyhow::Result<Self> {
+        Self::within(&run_parent()?, name, memory_max)
+    }
+
+    /// A new cgroup, `name`, under the one at `parent`, which holds no process of its own, of
+    /// `memory_max` bytes of memory if given.
+    pub fn within(parent: &Path, name: &str, memory_max: Option<u64>) -> anyhow::Result<Self> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // Cgroups made by this process, for names its others' don't take.
         static MADE: AtomicUsize = AtomicUsize::new(0);
 
-        let parent = run_parent()?;
+        enable_memory(parent)?;
         let made = MADE.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!("cladefs-{}-{made}-{name}", std::process::id()));
         std::fs::create_dir(&path).with_context(|| {
@@ -105,7 +115,7 @@ impl Cgroup {
 }
 
 /// The parent of this process's cgroup (cgroup v2's, `0::PATH` of /proc/self/cgroup), under which
-/// a case's cgroups go, its memory controller enabled for them.
+/// a case's cgroups go.
 fn run_parent() -> anyhow::Result<PathBuf> {
     let own = std::fs::read_to_string("/proc/self/cgroup").context("reading /proc/self/cgroup")?;
     let own = (own.lines().find_map(|line| line.strip_prefix("0::")))
@@ -113,7 +123,11 @@ fn run_parent() -> anyhow::Result<PathBuf> {
     let own = own.trim_start_matches('/');
     anyhow::ensure!(!own.is_empty(), "this process's cgroup is the root, which has no parent");
     let own = Path::new("/sys/fs/cgroup").join(own);
-    let parent = own.parent().context("this process's cgroup has no parent")?.to_owned();
+    Ok(own.parent().context("this process's cgroup has no parent")?.to_owned())
+}
+
+/// Has the memory controller count each cgroup under the one at `parent`.
+fn enable_memory(parent: &Path) -> anyhow::Result<()> {
     let control = parent.join("cgroup.subtree_control");
     let enabled = std::fs::read_to_string(&control)
         .with_context(|| format!("reading {}", control.display()))?;
@@ -121,5 +135,5 @@ fn run_parent() -> anyhow::Result<PathBuf> {
         std::fs::write(&control, "+memory")
             .with_context(|| format!("enabling memory in {}", control.display()))?;
     }
-    Ok(parent)
+    Ok(())
 }

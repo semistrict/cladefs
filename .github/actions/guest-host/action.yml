@@ -4,7 +4,8 @@
 
 # A GitHub runner made a host of cladefs's guests, as the workflows that boot them use it
 # (sandboxes.yml, nightly.yml's guest suites, TASK-284): GitHub's runners have KVM, nested, which
-# their user is given here, with /dev/userfaultfd; what builds the guest kernel, Firecracker and
+# their user is given here, with /dev/userfaultfd; swap on zram alone, as a governed daemon takes no
+# other, where theirs is a file on a disk; what builds the guest kernel, Firecracker and
 # its seccomp filters, and makes the guests' root images (scripts/lib/linux-host-setup.sh's, as a
 # host's); and Rust, with musl's target, which Firecracker is built for under its filter.
 name: Guest host
@@ -23,6 +24,17 @@ runs:
         sudo udevadm trigger --name-match=kvm
         sudo udevadm trigger --name-match=userfaultfd
         ls -l /dev/kvm /dev/userfaultfd
+    # `cladefsd --setup-host` (scripts/test-e2e.sh) then makes the zram, whose module Ubuntu packages
+    # apart from the runner's kernel.
+    - name: No swap on a disk, and zram for it
+      shell: bash
+      run: |
+        sudo swapoff --all
+        sudo modprobe zram || {
+            sudo apt-get update
+            sudo apt-get install --yes "linux-modules-extra-$(uname -r)"
+            sudo modprobe zram
+        }
     - name: Install the build's tools
       uses: ./.github/actions/apt-install
       with:

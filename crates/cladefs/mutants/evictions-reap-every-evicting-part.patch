@@ -17,7 +17,7 @@
      /// Its read in failed, as the next waiting for it are told; asked for again, it is read in
      /// anew.
      Failed(Errno),
-@@ -2072,17 +2072,18 @@
+@@ -2072,16 +2072,17 @@
                  if !matches!(slot, PartSlot::Present(_)) {
                      continue;
                  }
@@ -30,7 +30,6 @@
 +                let at = slab.location().offset;
 +                evictions.push((part, at, at + slab.len()));
 +                parts.slots[part] = PartSlot::Evicting(Some(slab));
-                 parts.cold_strikes[part] = 0;
                  self.present.fetch_sub(1, Ordering::SeqCst);
                  if parts.pins[part] == 0 {
                      parts.evictable -= 1;

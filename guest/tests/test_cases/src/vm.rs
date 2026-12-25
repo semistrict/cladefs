@@ -44,9 +44,11 @@ impl DiskCache {
     }
 }
 
-/// Optional cgroup v2 memory limits applied to a spawned Firecracker process on Linux.
-#[derive(Clone, Copy, Debug, Default)]
+/// The cgroup v2 cgroup of a spawned Firecracker process on Linux: its memory limits, if any, and
+/// the one it is made under, the run's if none.
+#[derive(Clone, Debug, Default)]
 struct CgroupMemory {
+    within: Option<PathBuf>,
     high: Option<u64>,
     max: Option<u64>,
     disable_swap: bool,
@@ -181,7 +183,14 @@ impl Vm {
 
     /// Caps this VM's Firecracker cgroup to `bytes` of RAM (with swap disabled) on Linux.
     pub fn cgroup_memory_max(&mut self, bytes: u64) -> &mut Self {
-        self.cgroup_memory = CgroupMemory { high: None, max: Some(bytes), disable_swap: true };
+        self.cgroup_memory.max = Some(bytes);
+        self.cgroup_memory.disable_swap = true;
+        self
+    }
+
+    /// Makes this VM's Firecracker cgroup under the one at `parent` on Linux, a case's own.
+    pub fn cgroup_within(&mut self, parent: &Path) -> &mut Self {
+        self.cgroup_memory.within = Some(parent.to_owned());
         self
     }
 
@@ -189,8 +198,8 @@ impl Vm {
     /// this VM's Firecracker cgroup on Linux without disabling host swap, driving both kernel
     /// direct reclaim and `cladefsd`'s `pid_cgroup_pressured` background `F_DISK` reclaim.
     pub fn cgroup_memory_pressure(&mut self, high: u64, max: u64) -> &mut Self {
-        self.cgroup_memory =
-            CgroupMemory { high: Some(high), max: Some(max), disable_swap: false };
+        self.cgroup_memory.high = Some(high);
+        self.cgroup_memory.max = Some(max);
         self
     }
 
@@ -531,7 +540,7 @@ impl Vm {
     pub fn enter(mut self, root: &Path, test_case: &str) -> anyhow::Result<()> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
-        let cgroup_memory = self.cgroup_memory;
+        let cgroup_memory = self.cgroup_memory.clone();
         let (kill_on, kill_instead) = (self.kill_on.clone(), self.kill_instead);
         let stops_with = self.stops_with;
         let loops = std::mem::take(&mut self.loops);
@@ -591,7 +600,7 @@ impl Vm {
     ) -> anyhow::Result<Firecracker> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
-        let cgroup_memory = self.cgroup_memory;
+        let cgroup_memory = self.cgroup_memory.clone();
         let loops = std::mem::take(&mut self.loops);
         let memory = self.serve_memory(name)?;
         let config = self.prepare(root, test_case)?;
@@ -950,7 +959,11 @@ impl Firecracker {
             api,
             config,
             cpus,
-            CgroupMemory { high: None, max: memory_max, disable_swap: memory_max.is_some() },
+            CgroupMemory {
+                max: memory_max,
+                disable_swap: memory_max.is_some(),
+                ..Default::default()
+            },
         )
     }
 
@@ -1508,7 +1521,10 @@ fn spawn(
     // extent daemon's governor reclaims; never the daemon's (board 14529, board 14533).
     #[cfg(target_os = "linux")]
     {
-        let cg = crate::cgroups::Cgroup::new("vm", cgroup_memory.max)?;
+        let cg = match &cgroup_memory.within {
+            Some(parent) => crate::cgroups::Cgroup::within(parent, "vm", cgroup_memory.max)?,
+            None => crate::cgroups::Cgroup::new("vm", cgroup_memory.max)?,
+        };
         if let Some(high) = cgroup_memory.high {
             cg.set_memory_high(high)?;
         }

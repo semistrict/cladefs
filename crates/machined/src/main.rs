@@ -64,8 +64,8 @@ mod run {
         #[cfg(target_os = "linux")]
         #[arg(long)]
         cgroup_base: Option<PathBuf>,
-        /// Allow starting Linux VMs without per-VM cgroup v2 placement (disables TMO+zram
-        /// proactive reclaim; intended only for unprivileged dev/test environments).
+        /// Allow starting Linux VMs without per-VM cgroup v2 placement: their cold memory may then
+        /// not be moved to zram (intended only for unprivileged dev/test environments).
         #[cfg(target_os = "linux")]
         #[arg(long)]
         allow_ungoverned_cgroup: bool,

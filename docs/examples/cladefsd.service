@@ -20,8 +20,9 @@ SupplementaryGroups=kvm
 # Jails run as other users than the daemon's (docs/operating.md): a grant gives a tenant's
 # socket to its jails' user, then its mode, then links it in place (cladefsd::bind_given: CAP_CHOWN,
 # and CAP_FOWNER for a file no longer its own); a VM process is served only if the daemon may kill
-# it (Peer::connected's signal 0: CAP_KILL for another user's); and unified memory governance writes
-# proactive memory.reclaim to connected VMs' cgroups (CAP_DAC_OVERRIDE). Those four, no others.
+# it (Peer::connected's signal 0: CAP_KILL for another user's); and the memory governor writes the
+# memory.reclaim of the lowest cgroup over the daemon and its VMs, which root owns
+# (CAP_DAC_OVERRIDE). Those four, no others.
 AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE
 
@@ -44,24 +45,22 @@ LoadCredential=master-key:/etc/cladefs/master-key
 Environment=CLADEFS_MASTER_KEY_FILE=%d/master-key
 
 # Governed memory (recommended on VM hosts): omit `[memory].bytes` in cladefs.toml so the governor
-# sizes the shared DAX cache dynamically against host MemAvailable and protects at least its floor
-# (1/8 of host RAM or MemoryMax by default, or `[memory].floor`). Set MemoryLow= to at least that
-# floor so the kernel protects cladefsd's shared DAX cache working set from global reclaim when
-# sibling VM cgroups grow anonymous RAM. Note: Linux cgroup v2 caps effective memory.low by every
-# ancestor cgroup's memory.low, so MemoryLow= only takes effect if system.slice (or a dedicated
-# top-level Slice=cladefs.slice) also sets MemoryLow= at least as high. The cgroup is charged for
-# every VM's cached file pages (docs/operating.md, "The daemon's memory").
+# sizes the shared DAX cache dynamically against host MemAvailable and keeps at least its floor
+# (1/8 of host RAM by default, or `[memory].floor`). Set none of MemoryMin=, MemoryLow=, MemoryHigh=
+# and MemoryMax= here or on a slice of the daemon's own: this cgroup is charged for every VM's cached
+# file pages, which VMs use from their own cgroups, so protected here the kernel keeps cold cache and
+# takes VMs' hot memory, and limited here it takes the hottest cache, seeing no use of it
+# (docs/operating.md, "The daemon's memory").
 # Provision host prerequisites (MGLRU, min_ttl_ms, and zram swap if below floor) as root (`+`)
 # before dropping to User=cladefsd; governed cladefsd fails hard at startup if any prerequisite is
-# missing. Hosts that delegate VM cgroups to User=cladefsd may drop CAP_DAC_OVERRIDE and set
-# `vm_cgroup_delegated = true` under `[memory]` in cladefs.toml instead. To run with a fixed cache
-# size instead of the memory governor, set `[memory].bytes = "64GiB"` in cladefs.toml (with
-# `MemoryMax=72G` for the daemon's heap `cladefsd_process_anon_budget_bytes`) and drop
-# ExecStartPre/CAP_DAC_OVERRIDE.
+# missing, or if the host swaps to a disk, which --setup-host leaves for you to turn off. Hosts that
+# give User=cladefsd the memory.reclaim of the lowest cgroup over the daemon and its VMs may drop
+# CAP_DAC_OVERRIDE and set `vm_cgroup_delegated = true` under `[memory]` in cladefs.toml instead. To
+# run with a fixed cache size instead of the memory governor, set `[memory].bytes = "64GiB"` in
+# cladefs.toml, add `MemoryMax=72G` here (the cache, and the daemon's heap,
+# `cladefsd_process_anon_budget_bytes`) and drop ExecStartPre/CAP_DAC_OVERRIDE.
 ExecStartPre=+/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml --setup-host
 ExecStart=/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml
-MemoryLow=8G
-MemoryMax=72G
 # The kernel's OOM killer takes VMs before it: the daemon's death takes every VM on the host.
 OOMScoreAdjust=-900
 

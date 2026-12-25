@@ -1634,11 +1634,6 @@ impl PartSlab {
         self.pages() * page_size()
     }
 
-    /// Kernel page-cache residency of this slab's range via Linux `cachestat(2)`, if supported.
-    pub fn residency(&self) -> Option<SlabResidency> {
-        self.held().arena.object.cachestat(self.location().offset, self.len())
-    }
-
     /// Cloned handle to `(arena_fd, offset, len)` so callers can invoke [`cachestat_range`]
     /// without holding any extent lock across the syscall.
     pub fn residency_handle(&self) -> (Arc<OwnedFd>, u64, u64) {

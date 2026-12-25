@@ -46,6 +46,7 @@ The runner, agent and harness originated in libkrun ([license](../guest/tests/LI
 | `dax-disk-lmdb-crash`, `dax-disk-rocksdb-crash` | Nightly real-world `MAP_SHARED` (LMDB) and `mmap`/`O_DIRECT`/compaction/unlink (RocksDB) multi-`SIGKILL` + cold-restore suites on XFS `dax=always`. |
 | `extent-guest-other-version` and the `extent-guest-bad-*` cases | Driver refusal of incompatible versions and malformed configuration. |
 | `pgbench-xfs-dax-disk` | PostgreSQL on XFS with DAX. |
+| [shared-reclaim](../guest/tests/test_cases/src/test_shared_reclaim.rs) | A governed daemon short of memory takes the cold side, the cache's or the VM's own RAM, whichever that is. |
 | `live-migration-ephemeral-multi-hop`, `live-migration-oversized-ram` | Additional migration cases in `nightly`. |
 | `ext4-loop-persists` | Nightly virtio-blk baseline on a loop device, checking readback after a guest reset. |
 

@@ -1,0 +1,372 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! cladefs: shared reclaim (board 14532): as the host runs short, the governor has the kernel move
+//! the coldest memory of the daemon and its VMs, taken together, to zram, before the shortage
+//! stalls anyone or fills the host.
+//!
+//! The daemon's cache and its VMs' own RAM compete for one memory, and only the kernel sees both
+//! used: VM processes map the cache's arenas, so that the daemon sees no access to them, and a
+//! VM's RAM is the VM's. So what to take is the kernel's choice, by one measure of age over all of
+//! it, and the request goes to the lowest cgroup over the daemon and every VM connected
+//! ([`cgroup::common`]). Never to one of them alone: reclaim asked of a cgroup takes from that one
+//! whatever lies colder elsewhere, and doesn't count accesses made by processes outside it. Asked
+//! of each VM, as it was until 2026-12-24, it took VMs' hot RAM beside a cold cache; asked of the
+//! daemon, it would take the cache's hottest pages, which only VMs use.
+//!
+//! How much to ask for ([`amount`]) goes by each VM's own pressure: a VM stalling on memory adds
+//! nothing. Its stalls count the cache's pages too, as its own threads fault them back in.
+//!
+//! Parts of the cache swapped out so are cold by the kernel's measure, and are evicted for good by
+//! the governor's harvest (`ExtentCache::evict_kernel_cold`), their bytes in the part cache or the
+//! bucket already.
+
+use super::MemoryPressure;
+#[cfg(all(target_os = "linux", not(madsim)))]
+use super::cgroup;
+#[cfg(all(target_os = "linux", not(madsim)))]
+use crate::Daemon;
+use cladefs_core::slabs::SLAB;
+use std::sync::atomic::AtomicU64;
+#[cfg(all(target_os = "linux", not(madsim)))]
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+/// The memory pressure (PSI `some avg10`, 1.00%) from which a VM's working set is in use: it adds
+/// nothing to what is asked for.
+pub const PSI_LIMIT_BPS: u32 = 100;
+
+/// The least of the host's swap left free, for the kernel's own reclaim (256 MiB).
+pub const MIN_SWAP_FREE: u64 = 256 << 20;
+
+/// The most asked for in one pass (512 MiB, a pass a second), so that a burst of VMs starting
+/// compresses cold memory before `allowance()` finds the host full; the shortage bounds it further
+/// ([`pass_budget`]).
+pub const PASS_MAX: u64 = 512 << 20;
+
+/// The most a VM adds to a pass, and the most one request to the kernel asks for (64 MiB): the
+/// next is made only if this one was met.
+pub const STEP_MAX: u64 = 64 << 20;
+
+/// The least worth asking for (4 MiB).
+pub const STEP_MIN: u64 = 4 << 20;
+
+/// A VM's resident memory under which it adds nothing (32 MiB): its kernel's and agent's working
+/// set, which would come back at once.
+pub const MIN_RESIDENT: u64 = 32 << 20;
+
+/// The least time between two passes.
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(super) const INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long no pass is made after one the kernel didn't meet, twice as long each time.
+#[cfg(all(target_os = "linux", not(madsim)))]
+const BACKOFF_MIN: Duration = Duration::from_secs(2);
+#[cfg(all(target_os = "linux", not(madsim)))]
+const BACKOFF_MAX: Duration = Duration::from_secs(32);
+
+/// How long the daemon's cache doesn't grow after a pass took something, so as not to fill what
+/// was just freed.
+#[cfg(all(target_os = "linux", not(madsim)))]
+const HOLD: Duration = Duration::from_secs(5);
+
+/// The host's swap, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostSwap {
+    /// What of it is free (`SwapFree`).
+    pub free: u64,
+    /// All of it (`SwapTotal`).
+    pub total: u64,
+}
+
+impl HostSwap {
+    /// What of it stays free for the kernel's own reclaim: an eighth, [`MIN_SWAP_FREE`] at least.
+    pub fn reserve(self) -> u64 {
+        (self.total / 8).max(MIN_SWAP_FREE)
+    }
+
+    /// What of it a pass may fill.
+    pub fn room(self) -> u64 {
+        self.free.saturating_sub(self.reserve())
+    }
+}
+
+/// A VM's cgroup, as [`vm_share`] goes by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmCgroup {
+    /// Its resident memory (`memory.current`).
+    pub current_bytes: u64,
+    /// What it may still swap out (`memory.swap.max`, its own and its ancestors'), if limited.
+    pub swap_room: Option<u64>,
+    /// Its memory pressure (`memory.pressure`), if the kernel says.
+    pub psi: Option<MemoryPressure>,
+}
+
+/// The host's `MemAvailable` under which passes are made: `headroom`, and more by what the daemon
+/// holds, `held`, lacks of its floor and a quarter: on a host of many VMs over one image, whose
+/// cache is small, cold memory is to be compressed before `allowance()` finds the host full.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn watermark(headroom: u64, floor: u64, held: u64) -> u64 {
+    let floor_exit_band = floor.saturating_add(floor / 4);
+    headroom.saturating_add(floor_exit_band.saturating_sub(held))
+}
+
+/// The most a pass may ask for: what the host's available memory lacks of `watermark`, within
+/// [`PASS_MAX`].
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn pass_budget(watermark: u64, host_available: u64) -> u64 {
+    worth_asking(watermark.saturating_sub(host_available).min(PASS_MAX))
+}
+
+/// What one VM adds to a pass: an eighth of its resident memory, unless it is under pressure, or
+/// can't be told to be free of it.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn vm_share(vm: VmCgroup, swap: HostSwap) -> u64 {
+    let Some(psi) = vm.psi else { return 0 };
+    if psi.some_avg10_bps >= PSI_LIMIT_BPS || psi.full_avg10_bps > 0 {
+        return 0;
+    }
+    let above_floor = vm.current_bytes.saturating_sub(MIN_RESIDENT);
+    let share = (vm.current_bytes / 8).min(above_floor).min(STEP_MAX);
+    worth_asking(share.min(vm.swap_room.unwrap_or(u64::MAX)).min(swap.room()))
+}
+
+/// What a pass asks for, of the daemon and its VMs together: what each of `vms` adds
+/// ([`vm_share`]), within `pass_budget` and the swap there is for it.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn amount(vms: impl IntoIterator<Item = VmCgroup>, swap: HostSwap, pass_budget: u64) -> u64 {
+    let added = vms.into_iter().fold(0u64, |sum, vm| sum.saturating_add(vm_share(vm, swap)));
+    worth_asking(added.min(pass_budget).min(swap.room()))
+}
+
+/// `bytes` in whole slabs, or none if under [`STEP_MIN`].
+fn worth_asking(bytes: u64) -> u64 {
+    let whole = bytes / SLAB * SLAB;
+    if whole < STEP_MIN { 0 } else { whole }
+}
+
+/// Shared reclaim's state, in the governor's.
+#[derive(Default)]
+pub(super) struct SharedReclaim {
+    /// What the kernel took, as asked.
+    pub bytes: AtomicU64,
+    /// The requests made of the kernel.
+    pub attempts: AtomicU64,
+    /// Those it refused, rather than didn't meet.
+    pub errors: AtomicU64,
+    /// Whether a pass runs.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    busy: AtomicBool,
+    /// Whether the last request was refused, which is logged once, not a pass.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    refused: AtomicBool,
+    /// Which of [`FORMS`] the kernel takes, the first until it refuses it.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    form: AtomicUsize,
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    pace: Mutex<Pace>,
+}
+
+/// When passes may be made, and the daemon's cache may grow.
+#[cfg(all(target_os = "linux", not(madsim)))]
+#[derive(Default)]
+struct Pace {
+    /// How long the last pass not met put off the next; none if the last was met.
+    backoff: Duration,
+    next_pass: Option<Instant>,
+    hold_until: Option<Instant>,
+}
+
+/// How the kernel is asked for memory it swaps out alone, or, on one that doesn't know how, for
+/// that before files' pages, or for any: files' pages count as available to the host already, so
+/// taking them gains it nothing.
+#[cfg(all(target_os = "linux", not(madsim)))]
+const FORMS: [&str; 3] = [" swappiness=max", " swappiness=200", ""];
+
+/// Whether `daemon`'s cache is not to grow now, as a pass runs, or took something just before.
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(super) fn holds_growth(daemon: &Daemon, now: Instant) -> bool {
+    let reclaim = &daemon.governor.reclaim;
+    reclaim.busy.load(Ordering::Acquire)
+        || reclaim.pace.lock().unwrap().hold_until.is_some_and(|until| now < until)
+}
+
+/// Makes a pass of at most `pass_budget` bytes on a blocking worker, as the kernel reclaims in the
+/// call: the thread that evicts never waits for it. None while another runs.
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(super) fn spawn(daemon: &Arc<Daemon>, swap: HostSwap, pass_budget: u64) {
+    super::spawn_non_overlapping(
+        daemon,
+        |daemon| &daemon.governor.reclaim.busy,
+        move |daemon| pass(daemon, swap, pass_budget),
+    );
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn pass(daemon: &Daemon, swap: HostSwap, pass_budget: u64) {
+    let reclaim = &daemon.governor.reclaim;
+    let started = Instant::now();
+    if reclaim.pace.lock().unwrap().next_pass.is_some_and(|at| started < at) {
+        return;
+    }
+    let own = match cgroup::of_process(None) {
+        Ok(own) => own,
+        Err(err) => return reclaim.fell_short(Some(&err)),
+    };
+    let vms = crate::server::connected_vm_cgroups(daemon);
+    let shares = vms
+        .iter()
+        // One in the daemon's own cgroup has no pressure of its own to go by.
+        .filter(|vm| !own.as_deref().is_some_and(|own| cgroup::holds(vm, own)))
+        .filter_map(|vm| {
+            let dir = cgroup::dir(vm);
+            Some(VmCgroup {
+                // Gone since, as its VM exited: it adds nothing.
+                current_bytes: cgroup::read_u64(&dir.join("memory.current"))?,
+                swap_room: cgroup::swap_room(&dir),
+                psi: super::read_psi(&dir.join("memory.pressure")),
+            })
+        });
+    let mut left = amount(shares, swap, pass_budget);
+    let file = cgroup::dir(&cgroup::common(own.as_deref(), &vms)).join("memory.reclaim");
+    while left > 0 && started.elapsed() < INTERVAL {
+        let step = left.min(STEP_MAX);
+        let free_before = swap_free();
+        let asked = reclaim.ask(&file, step);
+        reclaim.attempts.fetch_add(1, Ordering::Relaxed);
+        match asked {
+            // The kernel says so only once it took `step` at least.
+            Ok(()) => reclaim.took(step),
+            // It took less, or was interrupted: what it took shows only in the swap filled since.
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) => {
+                let filled = free_before.zip(swap_free()).map(|(b, a)| b.saturating_sub(a));
+                if let Some(filled @ 1..) = filled {
+                    reclaim.took(filled.min(step));
+                }
+                return reclaim.fell_short(None);
+            }
+            Err(err) => {
+                return reclaim.fell_short(Some(&format!("{}: {err}", file.display())));
+            }
+        }
+        left = worth_asking(left.saturating_sub(step));
+    }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl SharedReclaim {
+    /// Asks the kernel to reclaim `bytes` from the cgroup whose `memory.reclaim` is `file`.
+    fn ask(&self, file: &Path, bytes: u64) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        loop {
+            let form = self.form.load(Ordering::Relaxed);
+            let request = format!("{bytes}{}\n", FORMS[form]);
+            // Never created, a cgroup gone since an error: cgroupfs, outside the simulation.
+            let opened = std::fs::OpenOptions::new().write(true).open(file)?;
+            // One write(2), not `std::io::Write`'s, which makes it again when interrupted: the
+            // kernel stops short on a signal, and would start over.
+            // SAFETY: an open file, and `request.len()` readable bytes at `request`.
+            let wrote =
+                unsafe { libc::write(opened.as_raw_fd(), request.as_ptr().cast(), request.len()) };
+            if wrote >= 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINVAL) || form + 1 == FORMS.len() {
+                return Err(err);
+            }
+            self.form.store(form + 1, Ordering::Relaxed);
+        }
+    }
+
+    /// Notes that the kernel took `bytes`.
+    fn took(&self, bytes: u64) {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.refused.store(false, Ordering::Relaxed);
+        let mut pace = self.pace.lock().unwrap();
+        pace.hold_until = Some(Instant::now() + HOLD);
+        pace.backoff = Duration::ZERO;
+        pace.next_pass = None;
+    }
+
+    /// Puts the next pass off, as the kernel took less than asked, or, `refused`, nothing: an
+    /// error, counted, and logged as the first of its kind.
+    fn fell_short(&self, refused: Option<&str>) {
+        if let Some(refused) = refused {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+            if !self.refused.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "cladefsd: can't ask the kernel for the cold memory of the daemon and its \
+                     VMs: {refused} (grant CAP_DAC_OVERRIDE and a writable {}, or give cladefsd's \
+                     user the memory.reclaim of the cgroup over the daemon and its VMs)",
+                    cgroup::ROOT
+                );
+            }
+        }
+        let mut pace = self.pace.lock().unwrap();
+        pace.backoff = (pace.backoff * 2).clamp(BACKOFF_MIN, BACKOFF_MAX);
+        pace.next_pass = Some(Instant::now() + pace.backoff);
+    }
+}
+
+/// The host's free swap now.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn swap_free() -> Option<u64> {
+    // Unread, what a request not met took goes uncounted: procfs, outside the simulation.
+    std::fs::read_to_string("/proc/meminfo").ok().map(|meminfo| super::swap_free_of(&meminfo))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+    const SWAP: HostSwap = HostSwap { free: 64 << 30, total: 64 << 30 };
+
+    fn calm(current_bytes: u64) -> VmCgroup {
+        VmCgroup { current_bytes, swap_room: None, psi: Some(MemoryPressure::default()) }
+    }
+
+    fn pressed(some_avg10_bps: u32, full_avg10_bps: u32) -> VmCgroup {
+        let psi = MemoryPressure { some_avg10_bps, full_avg10_bps, ..Default::default() };
+        VmCgroup { psi: Some(psi), ..calm(1 << 30) }
+    }
+
+    /// The brake: only VMs known not to stall on memory add to what is asked for.
+    #[test]
+    fn a_vm_under_pressure_adds_nothing() {
+        assert_eq!(amount([calm(512 * MIB)], SWAP, PASS_MAX), 64 * MIB);
+        assert_eq!(amount([calm(512 * MIB), pressed(100, 0)], SWAP, PASS_MAX), 64 * MIB);
+        assert_eq!(amount([pressed(99, 0)], SWAP, PASS_MAX), 64 * MIB);
+        for busy in [pressed(100, 0), pressed(0, 1), VmCgroup { psi: None, ..calm(1 << 30) }] {
+            assert_eq!(amount([busy, busy], SWAP, PASS_MAX), 0, "{busy:?}");
+        }
+    }
+
+    #[test]
+    fn a_pass_stays_within_its_bounds() {
+        // Of the VM: its working set, and what it may swap.
+        assert_eq!(amount([calm(MIN_RESIDENT + STEP_MIN - 1)], SWAP, PASS_MAX), 0);
+        assert_eq!(amount([calm(MIN_RESIDENT + STEP_MIN)], SWAP, PASS_MAX), STEP_MIN);
+        let limited = |room| VmCgroup { swap_room: Some(room), ..calm(1 << 30) };
+        assert_eq!(amount([limited(0)], SWAP, PASS_MAX), 0);
+        assert_eq!(amount([limited(9 * MIB + 1)], SWAP, PASS_MAX), 9 * MIB);
+        // Of the pass, however many VMs or large.
+        let many = std::iter::repeat_n(calm(u64::MAX), 1000);
+        assert_eq!(amount(many.clone(), SWAP, PASS_MAX), PASS_MAX);
+        assert_eq!(amount(many.clone(), SWAP, 100 * MIB), 100 * MIB);
+        // Of the host's swap, its reserve left.
+        let reserve = SWAP.reserve();
+        assert_eq!(amount(many.clone(), HostSwap { free: reserve, ..SWAP }, PASS_MAX), 0);
+        let nearly = HostSwap { free: reserve + 10 * MIB, ..SWAP };
+        assert_eq!(amount(many, nearly, PASS_MAX), 10 * MIB);
+        assert_eq!(pass_budget(u64::MAX, 0), PASS_MAX);
+        assert_eq!(pass_budget(10 * MIB, 10 * MIB - STEP_MIN), STEP_MIN);
+        assert_eq!(pass_budget(10 * MIB, 11 * MIB), 0);
+    }
+}
