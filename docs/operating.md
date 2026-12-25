@@ -246,7 +246,7 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
   - **When what was taken is used again:** if more than half of what a VM gave is back in memory by the next time, a second or more later, it was in use, and the VM isn't asked for 2 s, twice as long each time in a row, up to 32 s.
     So too one that gave less than it was asked for, and the daemon.
     Nobody is asked for more in its place.
-    A full host with nothing cold left still moves some memory out to zram and back, mostly the samples: 15 MiB/s on a host of 12 GiB with 123 VMs (`cladefsd_vm_reclaim_bytes_total`).
+    A full host with nothing cold left still moves some memory out to zram and back, mostly the samples: some 10 MiB/s on a host of 12 GiB (`cladefsd_vm_reclaim_bytes_total`).
   - The cache doesn't grow for 5 s after a reclaim.
 - **Cold cache is evicted for good:** while the host is under memory pressure or has less than twice `headroom` available, the governor evicts every 5 s the cache's parts (1 MiB each) at least half swapped out, 512 MiB at most a time, never while the cache thrashes.
   Their data is in the part cache or the bucket, so keeping them in zram would only cost memory.

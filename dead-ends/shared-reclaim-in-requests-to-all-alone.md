@@ -22,4 +22,6 @@ A host that fills is refused VMs while the kernel still looks for cold memory it
 Nor may anything wait for such a request: a small one first and the VMs asked after it held 148 VMs beside `main`'s 138 on a quiet host, but 97 beside 134 once other work took 40 to 50% of the host's CPU, as a request for 16 MiB then took up to 28 s.
 **What is done instead:** a small request to all says where the coldest memory is, and meanwhile each VM is asked for its portion of the rest by what the last one said (`governor::reclaim`).
 With the work held to 12 of 48 CPUs, that held 123 VMs, the small request first 112, and `main` 111.
+In six pairs of fills, each two begun at the same moment in two equal VMs of one host, it held 149, 147, 144, 90, 105 and 146 VMs beside `main`'s 141, 155, 119, 89, 138 and 144: as many, within the noise (`profiles/runs/2026-12-25-vms-per-host-shared-reclaim.json`).
+Once the host was full it moved some 10 MiB/s to zram and back, `main` some 1.
 **Reopen if:** The kernel serves `memory.reclaim` of a cgroup with a hundred children as fast as that of one, such as by keeping the generations of all in one order.
