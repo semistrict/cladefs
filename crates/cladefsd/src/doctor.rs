@@ -84,6 +84,7 @@ pub fn examine(needs: Needs) -> Report {
         check("memory pressure (PSI)", Severity::Warning, psi());
         check("swap sizing", Severity::Warning, swap_sizing());
         check("daemon's own memory limits", Severity::Warning, own_memory_limits(needs.daemon));
+        check("daemon's cold memory", Severity::Warning, own_swap(needs.daemon));
     }
     #[cfg(not(all(target_os = "linux", not(madsim), not(feature = "tests-kms"))))]
     let _ = needs;
@@ -92,9 +93,9 @@ pub fn examine(needs: Needs) -> Report {
 
 /// Checks whether a live VM process (`<pid>`) or cgroup v2 path (`<path>` or
 /// `/sys/fs/cgroup/<path>`) is placed as shared reclaim (`governor::reclaim`) needs it: in a cgroup
-/// of its own, whose pressure the kernel says, and which may swap; and whether the `memory.reclaim`
-/// of the cgroup over it and `daemon`, this process if none is given, may be written (`cladefsd
-/// --doctor --vm <PID|CGROUP> --daemon <PID>`).
+/// of its own, whose pressure the kernel says, and which may swap; and whether its `memory.reclaim`
+/// and that of the cgroup over it and `daemon`, this process if none is given, may be written
+/// (`cladefsd --doctor --vm <PID|CGROUP> --daemon <PID>`).
 pub fn examine_vm(target: &str, daemon: Option<libc::pid_t>) -> Report {
     #[cfg(all(target_os = "linux", not(madsim)))]
     {
@@ -242,18 +243,24 @@ fn examine_vm_linux(target: &str, daemon: Option<libc::pid_t>) -> Report {
     };
     check("VM swap headroom", Severity::Required, swap_check);
 
-    let reclaim = cgroup::dir(&cgroup::common(&own, &[&path])).join("memory.reclaim");
-    // cladefs: outside the simulation: cgroupfs, and none of this is built under madsim.
-    let reclaim_access = match std::fs::OpenOptions::new().write(true).open(&reclaim) {
-        Ok(_) => Ok(format!("{} writable by the current user", reclaim.display())),
-        Err(err) => Err(format!(
-            "cannot open {} for write, of the lowest cgroup over the daemon and this VM: {err} \
-             (Linux 6.1 or later; run cladefsd with CAP_DAC_OVERRIDE, or give its user that file \
-             and set [memory].vm_cgroup_delegated)",
-            reclaim.display()
-        )),
+    let reclaim_access = |dir: &std::path::Path, whose: &str| {
+        let reclaim = dir.join("memory.reclaim");
+        // cladefs: outside the simulation: cgroupfs, and none of this is built under madsim.
+        match std::fs::OpenOptions::new().write(true).open(&reclaim) {
+            Ok(_) => Ok(format!("{} writable by the current user", reclaim.display())),
+            Err(err) => Err(format!(
+                "cannot open {} for write, {whose}: {err} (Linux 6.1 or later; run cladefsd with \
+                 CAP_DAC_OVERRIDE, or give its user that file and set \
+                 [memory].vm_cgroup_delegated)",
+                reclaim.display()
+            )),
+        }
     };
-    check("shared memory.reclaim access", Severity::Required, reclaim_access);
+    let over = cgroup::dir(&cgroup::common(&own, &[&path]));
+    let shared = reclaim_access(&over, "of the lowest cgroup over the daemon and this VM");
+    check("shared memory.reclaim access", Severity::Required, shared);
+    let vms_own = reclaim_access(&dir, "of this VM's cgroup");
+    check("VM's memory.reclaim access", Severity::Required, vms_own);
 
     // cladefs: outside the simulation: procfs, and none of this is built under madsim.
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
@@ -456,6 +463,28 @@ fn swap_sizing() -> Result<String, String> {
             swap_total >> 20,
             total >> 20
         ))
+    }
+}
+
+/// Whether shared reclaim can take the daemon's cold memory, its cache's, and tell it from its
+/// VMs' RAM: by what of it is in swap, which the root cgroup doesn't count.
+#[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
+fn own_swap(daemon: Option<libc::pid_t>) -> Result<String, String> {
+    use crate::governor::cgroup;
+    let own = cgroup::of_process(daemon)?;
+    let swapped = cgroup::dir(&own).join("memory.swap.current");
+    match (cgroup::read_u64(&swapped), cgroup::swap_room(&own)) {
+        (None, _) => Err(format!(
+            "no {}: run the daemon in a cgroup of its own, not the root's, or its cold cache stays \
+             in memory at its VMs' expense",
+            swapped.display()
+        )),
+        (_, Some(0)) => Err(format!(
+            "memory.swap.max leaves {} nothing to swap: remove it (MemorySwapMax= of its unit), or \
+             its cold cache stays in memory at its VMs' expense",
+            cgroup::dir(&own).display()
+        )),
+        (Some(bytes), _) => Ok(format!("may be swapped, {} MiB of it is", bytes >> 20)),
     }
 }
 

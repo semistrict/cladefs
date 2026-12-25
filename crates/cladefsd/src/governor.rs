@@ -27,9 +27,10 @@
 //! page-in finding no page waits for one rather than fails (`crate::cache`, `slabs::room_may_come`).
 //!
 //! cladefs: which memory is cold, of the cache and of the VMs' own RAM, the kernel says, the only
-//! one to see both used: as the host runs short, the governor asks it for the coldest of them all
-//! together ([`reclaim`]), which goes to swap, in zram alone ([`swap`]); and a part of the cache
-//! half swapped out it evicts for good, as its bytes are kept elsewhere (`spawn_cold_harvest`).
+//! one to see both used: as the host runs short, the governor asks it for the coldest, of them all
+//! together and of each VM ([`reclaim`]), which goes to swap, in zram alone ([`swap`]); and a part
+//! of the cache half swapped out it evicts for good, as its bytes are kept elsewhere
+//! (`spawn_cold_harvest`).
 //!
 //! A daemon given its memory's size (`[memory].bytes`) looks at no host's memory: its memory is
 //! that, all it holds, as a test's daemon's may be, and the governor holds it to it as to an
@@ -71,8 +72,8 @@ pub struct MemoryGovernorConfig {
     pub headroom: Option<u64>,
     /// Minimum working-set floor kept before declaring the host full (`None` = `limit / 8`).
     pub floor: Option<u64>,
-    /// Whether the cgroup over the daemon and its VMs is delegated to `cladefsd`'s user, who may
-    /// then write its `memory.reclaim` without `CAP_DAC_OVERRIDE` ([`reclaim`]).
+    /// Whether the cgroup over the daemon and its VMs, and each VM's, is delegated to `cladefsd`'s
+    /// user, who may then write their `memory.reclaim` without `CAP_DAC_OVERRIDE` ([`reclaim`]).
     pub vm_cgroup_delegated: bool,
 }
 
@@ -321,7 +322,7 @@ pub struct Governed {
     /// Total bytes of the cache's parts evicted once the kernel had swapped half of them out as
     /// cold.
     pub kernel_cold_harvested_bytes: u64,
-    /// Total bytes of cold memory, the daemon's and its VMs' together, the kernel took as asked
+    /// Total bytes of cold memory, the daemon's and its VMs', the kernel took as asked
     /// ([`reclaim`]).
     pub vm_reclaim_bytes: u64,
     /// Total requests for it (`memory.reclaim` writes).
@@ -643,14 +644,20 @@ pub struct Allowance {
     pub full: bool,
 }
 
+/// The room for the daemon under which a host found full, its room under `floor`, is so still: a
+/// quarter more, so that one at its edge doesn't refuse and take cells by turns (board 5662).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn full_until(floor: u64) -> u64 {
+    floor.saturating_add(floor / 4)
+}
+
 /// What the daemon may hold, holding `held`, of `host`, leaving `headroom`, and `floor` at least
 /// ([`floor`]): whole slabs, one at least. cladefs: and whether the host is full, the room under
-/// the floor, `was` it as the last look found it: entered under the floor, left only past it and a
-/// quarter more, so that a host at its edge doesn't refuse and take cells by turns (board 5662).
+/// the floor, `was` it as the last look found it ([`full_until`]).
 pub fn allowance(held: u64, host: HostMemory, headroom: u64, floor: u64, was: bool) -> Allowance {
     let room = (held + host.available).saturating_sub(headroom);
     let full = match was {
-        true => room < floor + floor / 4,
+        true => room < full_until(floor),
         false => room < floor,
     };
     Allowance { bytes: (room.max(floor) / SLAB * SLAB).max(SLAB), full }
@@ -756,9 +763,9 @@ pub fn governed_checks(
             .and_then(|status| match has_cap_dac_override(&status) {
                 true => Ok("CAP_DAC_OVERRIDE held".to_owned()),
                 false => Err("missing CAP_DAC_OVERRIDE to write the memory.reclaim of the cgroup \
-                     over the daemon and its VMs (set AmbientCapabilities=CAP_CHOWN CAP_FOWNER \
-                     CAP_KILL CAP_DAC_OVERRIDE, or give the daemon's user that file and set \
-                     [memory].vm_cgroup_delegated = true)"
+                     over the daemon and its VMs, and of each VM's (set \
+                     AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE, or give \
+                     the daemon's user those files and set [memory].vm_cgroup_delegated = true)"
                     .to_owned()),
             }),
     };
@@ -1209,7 +1216,7 @@ pub fn decide(
     // hysteresis band independent of `cladefsd`'s cgroup fullness (board 16619, review 842 #4941).
     let host_room = held.saturating_add(sample.host_available).saturating_sub(headroom);
     let host_full = match state.host_full {
-        true => host_room < floor.saturating_add(floor / 4),
+        true => host_room < full_until(floor),
         false => host_room < floor,
     };
     let disk_reclaim_pressured = match state.disk_reclaim_pressured {
@@ -1344,8 +1351,11 @@ impl GovernorLoop {
                 // By the host's own `MemAvailable`, never the room in the daemon's cgroup, if
                 // limited: what is swapped out elsewhere makes none there.
                 let watermark = reclaim::watermark(self.headroom, self.floor, held);
-                if reclaim::pass_budget(watermark, sample.host_available, sample.swap) > 0 {
-                    reclaim::spawn(daemon, watermark);
+                let target = reclaim::target(watermark);
+                if sample.host_available < watermark
+                    && reclaim::pass_budget(target, sample.host_available, sample.swap) > 0
+                {
+                    reclaim::spawn(daemon, target);
                 }
             }
         }

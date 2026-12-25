@@ -597,8 +597,9 @@ cladefsd_stop() {
 # And the run's cgroup's parent is given to the run's user, as systemd delegates one: the cases
 # put each VM process in a cgroup of its own beside the run's, as a production host does, and each
 # of several hosts' daemons in one of its host's memory (guest/tests' cgroups.rs). That parent is
-# the lowest cgroup over the daemon and its VMs, whose memory.reclaim the daemon writes, delegated
-# (CLADEFSD_VM_CGROUP_DELEGATED), without CAP_DAC_OVERRIDE; exported, for the cases' own daemons too.
+# the lowest cgroup over the daemon and its VMs, whose memory.reclaim the daemon writes, as it does
+# each VM's, which the run's user makes: delegated (CLADEFSD_VM_CGROUP_DELEGATED), without
+# CAP_DAC_OVERRIDE; exported, for the cases' own daemons too.
 export CLADEFSD_VM_CGROUP_DELEGATED="${CLADEFSD_VM_CGROUP_DELEGATED:-1}"
 cladefsd_memory=${CLADEFSD_MEMORY:-}
 if [[ $os == Linux ]]; then

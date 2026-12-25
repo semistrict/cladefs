@@ -149,7 +149,7 @@ _Avoid_: chunk, frame
 
 **Relief**: Eviction of cached pages for an arena starved at its cap.
 
-**Shared reclaim**: The kernel swapping the coldest memory out to zram at the governor's request, the daemon's and its VMs' weighed together, in the lowest cgroup over them all (`governor::reclaim`).
+**Shared reclaim**: The kernel swapping cold memory out to zram at the governor's request, the daemon's or its VMs', whichever is the coldest (`governor::reclaim`).
 _Avoid_: TMO, VM reclaim (it takes the cache's pages too)
 
 **Harvest**: The governor's eviction for good of the extent cache's parts the kernel swapped at least half of out as cold.

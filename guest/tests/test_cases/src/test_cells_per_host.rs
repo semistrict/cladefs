@@ -39,6 +39,8 @@
 //! of reclaim. `CLADEFS_CELLS_FILL=1` goes on past the room, and past latency, which each step
 //! still says, in whole steps, until the daemon refuses every fork for [`REFUSALS`] windows in a
 //! row or `CLADEFS_CELLS_MAX` are held: how many VMs reclaim makes room for, and how they fare.
+//! With nothing cold left and no VM started, the governor is to leave the VMs' memory alone, mostly:
+//! a fill fails if it reclaims more than [`CHURN`] bytes a second then.
 //!
 //! A VM exiting unexpectedly, hanging up, going silent for [`SILENT_SECS`], failing to become ready
 //! within `CLADEFS_CELLS_READY_SECS` (default 120), or the daemon letting a VM process go is a bug
@@ -80,6 +82,11 @@ const CELL_BUDGET_MS: u64 = 100;
 /// default window, longer than the governor's longest pause between passes of reclaim (32 s).
 #[cfg_attr(feature = "guest", allow(dead_code))]
 const REFUSALS: usize = 4;
+
+/// The most a second that the governor may reclaim once a fill's host is full and its last VMs have
+/// settled (32 MiB): it took twice that, all of it in use, before it went by what comes back.
+#[cfg_attr(feature = "guest", allow(dead_code))]
+const CHURN: u64 = 32 << 20;
 
 /// How long a ready guest may stay silent before the case fails it as hung.
 #[cfg_attr(feature = "guest", allow(dead_code))]
@@ -678,6 +685,13 @@ mod host {
             Ok(room(host.available, cached, headroom, kept))
         }
 
+        /// What the governor had the kernel reclaim so far, in bytes.
+        fn reclaimed(&self) -> anyhow::Result<u64> {
+            let gauges = self.memory.gauges()?;
+            let bytes = gauges.get("cladefsd_vm_reclaim_bytes_total");
+            bytes.copied().context("no cladefsd_vm_reclaim_bytes_total")
+        }
+
         fn vm_dir(&self) -> anyhow::Result<&Path> {
             self.root.parent().context("the root has no parent")
         }
@@ -1021,6 +1035,9 @@ mod host {
             let kvm_before = kvm_tables()?;
             let mut ramp = Ramp::new(settings, host.room()?);
             let (mut step, mut last, mut full) = (0, None, false);
+            // When the first window without a VM started ended, and what was reclaimed by then: in
+            // that one, cold memory of the last ones started may still go.
+            let mut settled: Option<(Instant, u64)> = None;
             let mut pending_boots: Vec<u64> = Vec::new();
             let mut pending_cell_work: Vec<u64> = Vec::new();
             let limit = loop {
@@ -1179,6 +1196,18 @@ mod host {
                     Verdict::Again => {}
                     Verdict::Stop(limit) => break limit,
                 }
+                if ramp.refusals == 0 {
+                    settled = None;
+                } else if settled.is_none() {
+                    settled = Some((Instant::now(), host.reclaimed()?));
+                }
+            };
+            let churn = match settled {
+                Some((since, before)) => {
+                    let bytes = host.reclaimed()?.saturating_sub(before);
+                    (bytes as f64 / since.elapsed().as_secs_f64()) as u64
+                }
+                None => 0,
             };
             // Verify clean guest shutdown before emitting the completion line consumed by
             // `scripts/cells-per-host.py` so a failed shutdown can never be certified as passing
@@ -1194,6 +1223,13 @@ mod host {
                     measured.lower(format!("cells.{name}_p99"), "ms", p99 as f64);
                 }
             }
+            eprintln!("cells-per-host: churn_mib_s={:.1}", churn as f64 / MIB as f64);
+            ensure!(
+                churn <= CHURN,
+                "the governor reclaims {} MiB a second of a full host with no VM started: memory in \
+                 use, over and over",
+                churn / MIB
+            );
             ensure!(
                 ramp.held >= settings.floor,
                 "held {} VMs, fewer than CLADEFS_CELLS_FLOOR's {}",

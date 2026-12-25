@@ -13,11 +13,13 @@
 //! daemon's heap keeps of the file's writing. The daemon and the VM are under a cgroup of the case's
 //! own, so that nothing of others' is taken in their place.
 //!
-//! 1. The file in use, the RAM left alone: the RAM is swapped out, and none of the cache evicted.
-//!    Asked of the daemon's cgroup alone, the kernel would take the cache.
+//! 1. The file in use, the RAM left alone: the RAM is swapped out, and none of the file evicted, or
+//!    it would be read in again at once. Other parts of the cache may go: nothing uses the file
+//!    system's log, 64 MiB that mkfs.xfs wrote. Asked of the daemon's cgroup alone, the kernel would
+//!    take the file.
 //! 2. The RAM in use, which comes back and makes the shortage anew, the file left alone: the cache
-//!    is swapped out and evicted, and the RAM stays. Asked of each VM's cgroup, as until 2026-12-24,
-//!    the kernel took the RAM, over and over, and never the cache.
+//!    is swapped out and evicted, and the RAM stays. Asked of each VM's cgroup alone, as until
+//!    2026-12-24, the kernel took the RAM, over and over, and never the cache.
 //!
 //! The guest checks each page's bytes as it uses it, those swapped and evicted since among them.
 
@@ -177,7 +179,7 @@ mod host {
                 }
             }
 
-            /// Its bytes brought back from swap so far.
+            /// Its bytes brought back from swap so far: a VM's own RAM, and the cache's it uses.
             fn brought_back(&self) -> anyhow::Result<u64> {
                 let stat = std::fs::read_to_string(self.0.join("memory.stat"))?;
                 let faults = stat.lines().find_map(|line| line.strip_prefix("pgmajfault "));
@@ -193,6 +195,13 @@ mod host {
         /// The daemon's cache's bytes evicted so far as the kernel had swapped them out.
         fn harvested(daemon: &HostMemory) -> anyhow::Result<u64> {
             metric(daemon, "cladefsd_memory_kernel_cold_harvested_bytes_total")
+        }
+
+        /// The bytes read into the daemon's cache so far: once it holds all the guest uses, what
+        /// was evicted while in use, whatever evicted it (board 19890).
+        fn read_in(daemon: &HostMemory) -> anyhow::Result<u64> {
+            Ok(metric(daemon, "cladefsd_page_in_bytes_total")?
+                + metric(daemon, "cladefsd_fetched_bytes_total")?)
         }
 
         /// Keeps `shortage` until `taken` says at least [`TAKEN`]. Says what else gave: `others`'
@@ -316,12 +325,21 @@ mod host {
 
             guest.use_only("file")?;
             let mut shortage = Shortage::new(headroom - SHORT)?;
+            let (used, had) = (ram.brought_back()?, read_in(&cache)?);
             until_taken("the VM's RAM", &mut shortage, &others, || ram.swapped())?;
+            let used = ram.brought_back()? - used;
+            eprintln!("shared-reclaim: {} MiB of the file swapped out, in use", used / MIB);
             std::thread::sleep(HARVESTS);
             let asked = metric(&cache, "cladefsd_vm_reclaim_bytes_total")?;
             ensure!(asked >= TAKEN, "the daemon says it reclaimed {} MiB", asked / MIB);
             let evicted = harvested(&cache)?;
-            ensure!(evicted <= SPARED, "{} MiB of the cache evicted, in use", evicted / MIB);
+            let in_use = read_in(&cache)? - had;
+            eprintln!(
+                "shared-reclaim: {} MiB of the cache evicted as cold, {} MiB evicted in use",
+                evicted / MIB,
+                in_use / MIB
+            );
+            ensure!(in_use <= SPARED, "{} MiB of the cache evicted, in use", in_use / MIB);
 
             guest.use_only("ram")?;
             ram.until_calm()?;

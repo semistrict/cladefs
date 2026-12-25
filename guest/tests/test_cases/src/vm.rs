@@ -570,11 +570,16 @@ impl Vm {
         }
     }
 
-    /// A unique path for the API socket of the VM `name` of this process: in the temporary
-    /// directory, as a socket's path is short (SUN_LEN), and qualified by PID, per-process run
-    /// token, and monotonic call sequence so PID reuse across runs or repeated spawns in one test
-    /// never collide with a stale socket (board 14649).
+    /// A unique path for the API socket of the VM `name` of this process ([`Self::own_socket`]).
     pub fn api_socket(name: &str) -> PathBuf {
+        Self::own_socket(&format!("{name}.api"))
+    }
+
+    /// A unique path for a socket of this process, `name` its end: in the temporary directory, as a
+    /// socket's path is short (SUN_LEN), and qualified by PID, per-process run token, and monotonic
+    /// call sequence so PID reuse across runs or repeated spawns in one test never collide with a
+    /// stale socket (board 14649).
+    fn own_socket(name: &str) -> PathBuf {
         use std::sync::OnceLock;
         use std::sync::atomic::{AtomicU32, Ordering};
         static RUN: OnceLock<u32> = OnceLock::new();
@@ -585,8 +590,7 @@ impl Vm {
             (nanos as u32) ^ ((nanos >> 32) as u32) ^ std::process::id().rotate_left(13)
         });
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir()
-            .join(format!("cladefs-{}-{run:08x}-{seq}-{name}.api", std::process::id()))
+        std::env::temp_dir().join(format!("cladefs-{}-{run:08x}-{seq}-{name}", std::process::id()))
     }
 
     /// Boots the guest as [`Vm::enter`] does, but in a Firecracker the test drives through its
@@ -708,13 +712,8 @@ impl Vm {
     /// vsock device, given one if it has none, connects them to `<uds_path>_<port>`, where the
     /// device binds the listener the extent daemon accepts them on.
     fn stream_extents(&mut self) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static STREAMED: AtomicUsize = AtomicUsize::new(0);
         if !self.config["vsock"].is_object() {
-            let n = STREAMED.fetch_add(1, Ordering::Relaxed);
-            let uds =
-                std::env::temp_dir().join(format!("cladefs-{}-{n}.vsock", std::process::id()));
-            self.vsock(&uds);
+            self.vsock(&Self::own_socket("streams.vsock"));
         }
         let uds = self.config["vsock"]["uds_path"].as_str().expect("a path").to_owned();
         let devices = self.config["cladefs"].as_array_mut().expect("an array");

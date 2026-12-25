@@ -81,7 +81,7 @@ url = "aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}"
 # Minimum shared DAX working-set floor kept before declaring the host full (default: limit/8).
 # floor = "4GiB"
 # Set true when cladefsd's user is given the memory.reclaim of the lowest cgroup over the daemon and
-# its VMs, instead of CAP_DAC_OVERRIDE.
+# its VMs, and of each VM's, instead of CAP_DAC_OVERRIDE.
 # vm_cgroup_delegated = false
 # Clean private DAX pages each VM keeps when the daemon reclaims under memory pressure (0 reclaims
 # after every commit).

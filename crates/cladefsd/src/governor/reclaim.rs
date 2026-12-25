@@ -3,17 +3,35 @@
 // found in the LICENSE file.
 
 //! cladefs: shared reclaim (board 14532): as the host runs short, the governor has the kernel move
-//! the coldest memory of the daemon and its VMs, taken together, to zram, before the shortage
-//! stalls anyone or fills the host.
+//! cold memory of the daemon and its VMs to zram, before the shortage stalls anyone or fills the
+//! host.
 //!
 //! The daemon's cache and its VMs' own RAM compete for one memory, and only the kernel sees both
 //! used: VM processes map the cache's arenas, so that the daemon sees no access to them, and a
-//! VM's RAM is the VM's. So what to take is the kernel's choice, by one measure of age over all of
-//! it, and the request goes to the lowest cgroup over the daemon and every VM connected
-//! ([`cgroup::common`]). Never to one of them alone: reclaim asked of a cgroup takes from that one
-//! whatever lies colder elsewhere, and doesn't count accesses made by processes outside it. Asked
-//! of each VM, as it was until 2026-12-24, it took VMs' hot RAM beside a cold cache; asked of the
-//! daemon, it would take the cache's hottest pages, which only VMs use.
+//! VM's RAM is the VM's. The kernel compares ages within what one request covers, which is a
+//! cgroup, and there are two to ask, as neither does alone:
+//!
+//! - **The lowest cgroup over the daemon and every VM connected** ([`cgroup::common`]) gives the
+//!   coldest of it all, whichever side has it. But the kernel is slow to find it among the many VMs
+//!   of a full host (395 MiB took it 10 s, of 80 VMs): asked nothing else, a host held a quarter
+//!   fewer VMs.
+//! - **Each VM's cgroup** gives that VM's coldest, sooner. But it gives memory in use where the VM
+//!   has no other, however cold the cache, or the next VM.
+//!
+//! So the first is asked for a sample ([`SAMPLE`]), which says where the coldest memory is
+//! ([`sample`]), and each VM for the rest, in proportion to what it gave of that ([`ask_vms`],
+//! [`portion`]). The daemon's portion is asked of the first again, in larger samples while it is
+//! most of them: never of the daemon's cgroup alone, as accesses made by processes outside a cgroup
+//! don't count in what is asked of it, so that it would give the cache's hottest pages, which only
+//! VMs use.
+//!
+//! The two are asked at once, the VMs by what the last sample said, never one after the other: with
+//! its CPUs busy, a host's kernel took up to 28 s over a sample, and a host that asked its VMs for
+//! nothing meanwhile was full at 97 VMs, of the 134 it had room for (2026-12-25).
+//!
+//! The kernel gives what it is asked for, memory in use once none is colder, which is back from
+//! zram within microseconds and shows in no VM's memory pressure. So whoever has most of what it
+//! gave back a pass later isn't asked for a while ([`Given`]), nor is anyone in its place.
 //!
 //! How much to ask for ([`amount`]) goes by each VM's own pressure: a VM stalling on memory adds
 //! nothing. Its stalls count the cache's pages too, as its own threads fault them back in.
@@ -32,7 +50,8 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 #[cfg(all(target_os = "linux", not(madsim)))]
 use std::{
-    path::Path,
+    collections::HashMap,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::{Arc, Mutex},
 };
@@ -49,8 +68,12 @@ pub const MIN_SWAP_FREE: u64 = 256 << 20;
 /// ([`pass_budget`]).
 pub const PASS_MAX: u64 = 512 << 20;
 
-/// The most a VM adds to a pass, and the most one request to the kernel asks for (64 MiB): the
-/// next is made only if this one was met.
+/// How far past the watermark passes bring the host ([`target`]): 128 MiB, about what a VM just
+/// started takes. No more, however large the host: past what is cold, the kernel takes memory in
+/// use (an eighth of a headroom of 8 GiB had it evict cache that a VM was reading).
+pub const PAST: u64 = 128 << 20;
+
+/// The most a VM adds to a pass, and the most one request to the kernel asks for (64 MiB).
 pub const STEP_MAX: u64 = 64 << 20;
 
 /// The least worth asking for (4 MiB).
@@ -61,12 +84,22 @@ pub const STEP_MIN: u64 = 4 << 20;
 pub const MIN_RESIDENT: u64 = 32 << 20;
 
 /// The least time between two passes.
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
 pub(super) const INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long no pass is made after one the kernel didn't meet, twice as long each time.
-const BACKOFF_MIN: Duration = Duration::from_secs(2);
-const BACKOFF_MAX: Duration = Duration::from_secs(32);
+/// What a pass first asks of the daemon and its VMs together (16 MiB), to see where the coldest
+/// memory is. A quarter of it told cold VMs from busy ones less well (62 to 92% of what was then
+/// taken was cold, for 84 to 97%), as little of it is of each.
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+const SAMPLE: u64 = 16 << 20;
+
+/// How long what gave no cold memory isn't asked again, twice as long each time in a row.
+const PUT_OFF_MIN: Duration = Duration::from_secs(2);
+const PUT_OFF_MAX: Duration = Duration::from_secs(32);
+
+/// How long after memory was given what of it is back tells whether it was cold: later, other
+/// memory may be used than was.
+const TELLS: Duration = Duration::from_secs(5);
 
 /// How long the daemon's cache doesn't grow after a pass took something, so as not to fill what
 /// was just freed.
@@ -114,15 +147,22 @@ pub struct VmCgroup {
 /// cache is small, cold memory is to be compressed before `allowance()` finds the host full.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn watermark(headroom: u64, floor: u64, held: u64) -> u64 {
-    let floor_exit_band = floor.saturating_add(floor / 4);
-    headroom.saturating_add(floor_exit_band.saturating_sub(held))
+    headroom.saturating_add(super::full_until(floor).saturating_sub(held))
 }
 
-/// The most a pass may ask for: what the host's available memory lacks of `watermark`, within
+/// What passes bring the host's `MemAvailable` to, once it is under `watermark`: [`PAST`] it. A
+/// host found full is so until it has `watermark` again; passes that ended there left it a few MiB
+/// short, each second anew, with VMs refused all the while (2026-12-25).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn target(watermark: u64) -> u64 {
+    watermark.saturating_add(PAST)
+}
+
+/// The most a pass may ask for: what the host's available memory lacks of `target`, within
 /// [`PASS_MAX`] and what of `swap` may be filled.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn pass_budget(watermark: u64, host_available: u64, swap: HostSwap) -> u64 {
-    worth_asking(watermark.saturating_sub(host_available).min(PASS_MAX).min(swap.room()))
+pub fn pass_budget(target: u64, host_available: u64, swap: HostSwap) -> u64 {
+    worth_asking(target.saturating_sub(host_available).min(PASS_MAX).min(swap.room()))
 }
 
 /// Whether a VM of the memory pressure `psi` stalls on memory, and so adds nothing to a pass.
@@ -142,19 +182,26 @@ pub fn vm_share(vm: VmCgroup) -> u64 {
     worth_asking(share.min(vm.swap_room.unwrap_or(u64::MAX)))
 }
 
-/// What a pass asks for, of the daemon and its VMs together: what each of `vms` adds
-/// ([`vm_share`]), within `pass_budget`. Takes no more of `vms`, each read from the kernel, once
-/// they add up to that.
+/// What a pass asks for in all: what each VM adds, `shares` ([`vm_share`]), within `pass_budget`.
+/// Takes no more of `shares`, each read from the kernel, once they add up to that.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn amount(vms: impl IntoIterator<Item = VmCgroup>, pass_budget: u64) -> u64 {
-    let mut vms = vms.into_iter();
+pub fn amount(shares: impl IntoIterator<Item = u64>, pass_budget: u64) -> u64 {
+    let mut shares = shares.into_iter();
     let mut added = 0u64;
     while added < pass_budget
-        && let Some(vm) = vms.next()
+        && let Some(share) = shares.next()
     {
-        added = added.saturating_add(vm_share(vm));
+        added = added.saturating_add(share);
     }
     worth_asking(added.min(pass_budget))
+}
+
+/// The portion of `rest` to ask of one that gave `gave` of the `all` bytes that were given.
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+fn portion(rest: u64, gave: u64, all: u64) -> u64 {
+    let portion = u128::from(rest) * u128::from(gave.min(all)) / u128::from(all.max(1));
+    // No more than `rest`.
+    portion as u64
 }
 
 /// `bytes` in whole slabs, or none if under [`STEP_MIN`].
@@ -172,9 +219,11 @@ pub(super) struct SharedReclaim {
     pub attempts: AtomicU64,
     /// Those it refused, rather than didn't meet.
     pub errors: AtomicU64,
-    /// Whether a pass runs.
+    /// Whether a sample is taken, and whether VMs are asked.
     #[cfg(all(target_os = "linux", not(madsim)))]
-    busy: AtomicBool,
+    sampling: AtomicBool,
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    asking: AtomicBool,
     /// Whether the last request was refused, which is logged once, not a pass.
     #[cfg(all(target_os = "linux", not(madsim)))]
     refused: AtomicBool,
@@ -185,41 +234,117 @@ pub(super) struct SharedReclaim {
     pace: Mutex<Pace>,
 }
 
-/// When passes may be made, and the daemon's cache may grow.
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+/// Who may be asked now, and for how much of it, and when the daemon's cache may grow.
+#[cfg(all(target_os = "linux", not(madsim)))]
 #[derive(Default)]
 struct Pace {
-    /// How long the last pass not met put off the next; none if the last was met.
-    backoff: Duration,
-    next_pass: Option<Instant>,
+    /// The daemon and its VMs together, as the kernel refused the last sample, or found too little.
+    samples: PutOff,
+    /// The VMs, as it refused what was asked of one.
+    asks: PutOff,
+    daemon: Given,
+    /// Each VM connected, by its cgroup.
+    vms: HashMap<String, VmPace>,
+    /// What the last sample gave, of the daemon and of every VM, in this shortage: none was taken
+    /// if none.
+    sampled: u64,
+    /// When the host was last short.
+    short_at: Option<Instant>,
     hold_until: Option<Instant>,
 }
 
-#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[cfg(all(target_os = "linux", not(madsim)))]
 impl Pace {
-    fn puts_off(&self, now: Instant) -> bool {
-        self.next_pass.is_some_and(|at| now < at)
+    /// Notes that the host is short `now`. Where the coldest memory was in a shortage that ended
+    /// says nothing of where it is in this one.
+    fn short(&mut self, now: Instant) {
+        if self.short_at.is_none_or(|at| now.saturating_duration_since(at) > TELLS) {
+            self.sampled = 0;
+        }
+        self.short_at = Some(now);
+    }
+}
+
+/// A VM's part in shared reclaim.
+#[cfg(all(target_os = "linux", not(madsim)))]
+#[derive(Default)]
+struct VmPace {
+    /// What it was asked for alone, and gave.
+    given: Given,
+    /// All it ever gave so, which is no part of what it gave of a sample taken meanwhile.
+    took: u64,
+    /// What it gave of the last sample.
+    sampled: u64,
+}
+
+/// How long something isn't asked again: longer each time in a row that it gave no cold memory.
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[derive(Default)]
+struct PutOff {
+    /// For how long it last was: nothing if it gave cold memory since.
+    last: Duration,
+    until: Option<Instant>,
+}
+
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+impl PutOff {
+    fn is_on(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
     }
 
-    fn holds_growth(&self, now: Instant) -> bool {
-        self.hold_until.is_some_and(|until| now < until)
+    fn longer(&mut self, now: Instant) {
+        self.last = (self.last * 2).clamp(PUT_OFF_MIN, PUT_OFF_MAX);
+        self.until = Some(now + self.last);
     }
 
-    /// Notes that a request took something.
-    fn took(&mut self, now: Instant) {
-        self.hold_until = Some(now + HOLD);
+    fn end(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// What the daemon, or a VM, last gave, and whether to ask it again.
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[derive(Default)]
+struct Given {
+    /// When it did, how much, and what it had out of memory then, until the next pass has told
+    /// whether it was cold.
+    last: Option<(Instant, u64, i64)>,
+    put_off: PutOff,
+}
+
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+impl Given {
+    /// Whether it may be asked `now`, with `out` bytes out of memory, by a count whose changes alone
+    /// say something: in swap, which they leave as they are used again (zram's do at once). If most
+    /// of what it last gave has, that was in use, and it is put off.
+    fn may_give(&mut self, now: Instant, out: i64) -> bool {
+        if let Some((at, bytes, out_then)) = self.last.take()
+            && now.saturating_duration_since(at) < TELLS
+        {
+            match out_then.saturating_sub(out) > (bytes / 2) as i64 {
+                true => self.put_off.longer(now),
+                false => self.put_off.end(),
+            }
+        }
+        !self.put_off.is_on(now)
     }
 
-    /// Notes that a pass made requests, and whether the kernel met every one. One not met puts the
-    /// next off, whatever it took: there was little cold memory left to take.
-    fn passed(&mut self, now: Instant, met: bool) {
-        if met {
-            (self.backoff, self.next_pass) = (Duration::ZERO, None);
-        } else {
-            self.backoff = (self.backoff * 2).clamp(BACKOFF_MIN, BACKOFF_MAX);
-            self.next_pass = Some(now + self.backoff);
+    /// Notes that it gave `took`, with `out` bytes out of memory since. If that was less than it was
+    /// asked for, it has little more, cold or not.
+    fn gave(&mut self, now: Instant, took: Took, out: i64) {
+        match took.met {
+            true => self.last = Some((now, took.bytes, out)),
+            false => self.put_off.longer(now),
         }
     }
+}
+
+/// What a request gave, and whether that is all it was for.
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct Took {
+    bytes: u64,
+    met: bool,
 }
 
 /// How the kernel is asked for memory it swaps out alone, or, on one that doesn't know how, for
@@ -228,96 +353,269 @@ impl Pace {
 #[cfg(all(target_os = "linux", not(madsim)))]
 const FORMS: [&str; 3] = [" swappiness=max", " swappiness=200", ""];
 
-/// Whether `daemon`'s cache is not to grow now, as a pass runs, or took something just before.
+/// Whether `daemon`'s cache is not to grow now, as memory is reclaimed, or was just before.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub(super) fn holds_growth(daemon: &Daemon, now: Instant) -> bool {
     let reclaim = &daemon.governor.reclaim;
-    reclaim.busy.load(Ordering::Acquire) || reclaim.pace.lock().unwrap().holds_growth(now)
+    reclaim.sampling.load(Ordering::Acquire)
+        || reclaim.asking.load(Ordering::Acquire)
+        || reclaim.pace.lock().unwrap().hold_until.is_some_and(|until| now < until)
 }
 
-/// Makes a pass on a blocking worker, as the kernel reclaims in the call: the thread that evicts
-/// never waits for it. None while another runs. `watermark` is what the host's available memory is
-/// to be brought to.
+/// Makes a pass, as the host is short of memory: takes a sample, and asks the VMs, each on a
+/// blocking worker, as the kernel reclaims in the call: neither the thread that evicts nor the other
+/// waits for it. Neither while the last pass's still runs. `target` is what the host's available
+/// memory is to be brought to ([`target`]).
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub(super) fn spawn(daemon: &Arc<Daemon>, watermark: u64) {
+pub(super) fn spawn(daemon: &Arc<Daemon>, target: u64) {
+    daemon.governor.reclaim.pace.lock().unwrap().short(Instant::now());
     super::spawn_non_overlapping(
         daemon,
-        |daemon| &daemon.governor.reclaim.busy,
-        move |daemon| {
-            let reclaim = &daemon.governor.reclaim;
-            if reclaim.pace.lock().unwrap().puts_off(Instant::now()) {
-                return;
-            }
-            let met = match pass(daemon, watermark) {
-                // Nothing to ask for, which says nothing of what the kernel would have taken.
-                Ok(None) => return,
-                Ok(Some(met)) => met,
-                Err(refused) => {
-                    reclaim.refuse(&refused);
-                    false
-                }
-            };
-            reclaim.pace.lock().unwrap().passed(Instant::now(), met);
-        },
+        |daemon| &daemon.governor.reclaim.sampling,
+        move |daemon| paced(daemon, |pace| &mut pace.samples, |daemon| sample(daemon, target)),
+    );
+    super::spawn_non_overlapping(
+        daemon,
+        |daemon| &daemon.governor.reclaim.asking,
+        move |daemon| paced(daemon, |pace| &mut pace.asks, |daemon| ask_vms(daemon, target)),
     );
 }
 
-/// Asks the kernel for what this pass is to take: whether it met every request, or none if there
-/// was nothing to ask for. An error if it refused one, or how much and of which cgroup can't be
-/// told.
+/// Does `work`, unless it is put off, which it is for longer each time in a row that it says so, or
+/// that the kernel refuses a request.
 #[cfg(all(target_os = "linux", not(madsim)))]
-fn pass(daemon: &Daemon, watermark: u64) -> Result<Option<bool>, String> {
+fn paced(
+    daemon: &Daemon,
+    put_off: fn(&mut Pace) -> &mut PutOff,
+    work: impl FnOnce(&Daemon) -> Result<Met, String>,
+) {
     let reclaim = &daemon.governor.reclaim;
-    let own = cgroup::of_process(None)?;
-    let vms = crate::server::connected_vm_cgroups(daemon)?;
-    let shares = vms
-        .iter()
-        // One in the daemon's own cgroup, or over it, has no pressure of its own to go by.
-        .filter(|vm| !cgroup::holds(vm, &own))
-        .filter_map(|vm| {
-            let dir = cgroup::dir(vm);
-            Some(VmCgroup {
-                // Gone since, as its VM exited: it adds nothing.
-                current_bytes: cgroup::read_u64(&dir.join("memory.current"))?,
-                swap_room: cgroup::swap_room(vm),
-                psi: super::read_psi(&dir.join("memory.pressure")),
-            })
-        });
-    let (available, swap) = host_memory()?;
-    let mut left = amount(shares, pass_budget(watermark, available, swap));
-    let file = cgroup::dir(&cgroup::common(&own, &vms)).join("memory.reclaim");
-    let mut met = None;
-    // From here, however long the VMs took to look at.
-    let started = Instant::now();
-    while started.elapsed() < INTERVAL {
-        // What the host lacks now, and has of swap: a process that exits ends the shortage, and VMs
-        // and the kernel's own reclaim fill the swap.
+    if put_off(&mut reclaim.pace.lock().unwrap()).is_on(Instant::now()) {
+        return;
+    }
+    let done = work(daemon);
+    if let Err(refused) = &done {
+        reclaim.refuse(refused);
+    }
+    let mut pace = reclaim.pace.lock().unwrap();
+    match done {
+        Ok(Met(true)) => put_off(&mut pace).end(),
+        Ok(Met(false)) | Err(_) => put_off(&mut pace).longer(Instant::now()),
+    }
+}
+
+/// Whether the kernel found as much as it was asked for: if not, there is little left to take.
+#[cfg(all(target_os = "linux", not(madsim)))]
+struct Met(bool);
+
+/// The cgroups of the daemon and its VMs, as a pass finds them.
+#[cfg(all(target_os = "linux", not(madsim)))]
+struct Cgroups {
+    /// The daemon's.
+    own: PathBuf,
+    /// The lowest over it and every VM's.
+    over: PathBuf,
+    /// Each VM's of its own: one in the daemon's, or over it, has no pressure of its own to go by.
+    vms: Vec<Vm>,
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+struct Vm {
+    path: String,
+    dir: PathBuf,
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl Cgroups {
+    fn of(daemon: &Daemon) -> Result<Self, String> {
+        let own = cgroup::of_process(None)?;
+        let connected = crate::server::connected_vm_cgroups(daemon)?;
+        let over = cgroup::dir(&cgroup::common(&own, &connected));
+        let vms = (connected.into_iter().filter(|vm| !cgroup::holds(vm, &own)))
+            .map(|path| Vm { dir: cgroup::dir(&path), path })
+            .collect();
+        Ok(Self { own: cgroup::dir(&own), over, vms })
+    }
+
+    /// What a pass asks for now, with the host short of `target`.
+    fn amount(&self, target: u64) -> Result<u64, String> {
         let (available, swap) = host_memory()?;
-        let step = left.min(STEP_MAX).min(pass_budget(watermark, available, swap));
-        if step == 0 {
+        Ok(amount(self.vms.iter().map(Vm::share), pass_budget(target, available, swap)))
+    }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl Vm {
+    /// What it would add to a pass now: nothing if it is gone, as its VM exited.
+    fn share(&self) -> u64 {
+        let Some(current_bytes) = cgroup::read_u64(&self.dir.join("memory.current")) else {
+            return 0;
+        };
+        vm_share(VmCgroup {
+            current_bytes,
+            swap_room: cgroup::swap_room(&self.path),
+            psi: super::read_psi(&self.dir.join("memory.pressure")),
+        })
+    }
+}
+
+/// The bytes in swap of the cgroup at `dir`: none if it is gone, or the root, which doesn't say.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn swapped(dir: &Path) -> u64 {
+    cgroup::read_u64(&dir.join("memory.swap.current")).unwrap_or(0)
+}
+
+/// What the daemon has out of memory: its bytes in swap, `swapped`, and what the harvest evicted,
+/// which has left the swap too, but for the parts read in again, which were in use.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn daemon_out(daemon: &Daemon, swapped: u64) -> i64 {
+    let harvested = daemon.governor.kernel_cold_harvested_bytes.load(Ordering::Relaxed);
+    let read_again = daemon.host.cache().refaults().saturating_mul(SLAB);
+    swapped.saturating_add(harvested) as i64 - read_again as i64
+}
+
+/// Asks the daemon and its VMs together for a sample, and notes who gave what of it, then for the
+/// daemon's portion of the rest that the host lacks of `target`, in more samples, each noted too. An
+/// error if the kernel refused one, or how much to ask for and of whom can't be told.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn sample(daemon: &Daemon, target: u64) -> Result<Met, String> {
+    let reclaim = &daemon.governor.reclaim;
+    let cgroups = Cgroups::of(daemon)?;
+    // In the root cgroup the daemon's own can't be told from the rest: the doctor warns of it.
+    let mut own_swapped = swapped(&cgroups.own);
+    let daemon_gives = {
+        let now = Instant::now();
+        let mut pace = reclaim.pace.lock().unwrap();
+        let daemon_gives = pace.daemon.may_give(now, daemon_out(daemon, own_swapped));
+        let put_off =
+            |vm: &Vm| pace.vms.get(&vm.path).is_some_and(|vm| vm.given.put_off.is_on(now));
+        if !daemon_gives && cgroups.vms.iter().all(put_off) {
+            return Ok(Met(true));
+        }
+        daemon_gives
+    };
+    let out_of = |vms: &[Vm], pace: &Pace| -> Vec<i64> {
+        // But for what it gave alone meanwhile.
+        let took = |vm: &Vm| pace.vms.get(&vm.path).map_or(0, |vm| vm.took);
+        vms.iter().map(|vm| swapped(&vm.dir) as i64 - took(vm) as i64).collect()
+    };
+    let mut vms_out = out_of(&cgroups.vms, &reclaim.pace.lock().unwrap());
+    let (mut left, mut size, mut of_daemon) = (cgroups.amount(target)?, SAMPLE, 0u64);
+    while let Some(took) = reclaim.take(&cgroups.over, left.min(size), target)? {
+        let own_now = swapped(&cgroups.own);
+        let daemon_gave = own_now.saturating_sub(std::mem::replace(&mut own_swapped, own_now));
+        of_daemon = of_daemon.saturating_add(daemon_gave);
+        let gave = {
+            let mut pace = reclaim.pace.lock().unwrap();
+            let now = out_of(&cgroups.vms, &pace);
+            let mut gave = daemon_gave;
+            for ((vm, now), before) in cgroups.vms.iter().zip(&now).zip(&vms_out) {
+                let vm = pace.vms.entry(vm.path.clone()).or_default();
+                vm.sampled = now.saturating_sub(*before).max(0) as u64;
+                gave = gave.saturating_add(vm.sampled);
+            }
+            pace.sampled = gave;
+            vms_out = now;
+            gave
+        };
+        if !took.met {
+            return Ok(Met(false));
+        }
+        // A smaller portion waits for the next pass: samples are slow, and mostly the VMs'.
+        if !daemon_gives || daemon_gave < gave / 2 {
             break;
         }
-        let asked = reclaim.ask(&file, step);
-        reclaim.attempts.fetch_add(1, Ordering::Relaxed);
-        match asked {
-            // The kernel says so only once it took `step` at least.
-            Ok(()) => reclaim.took(step),
-            // It took less, or was interrupted: what it took shows only in the swap filled since.
-            Err(err) if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) => {
-                let (_, after) = host_memory()?;
-                reclaim.took(swap.free.saturating_sub(after.free).min(step));
-                return Ok(Some(false));
-            }
-            Err(err) => return Err(format!("{}: {err}", file.display())),
-        }
-        met = Some(true);
-        left = worth_asking(left.saturating_sub(step));
+        left = portion(left.saturating_sub(took.bytes), daemon_gave, gave);
+        size = (size * 2).min(STEP_MAX);
     }
-    Ok(met)
+    if of_daemon >= STEP_MIN {
+        let took = Took { bytes: of_daemon, met: true };
+        let out = daemon_out(daemon, own_swapped);
+        reclaim.pace.lock().unwrap().daemon.gave(Instant::now(), took, out);
+    }
+    Ok(Met(true))
+}
+
+/// Asks each VM for its portion of what the host lacks of `target`, by what it gave of the last
+/// sample: none before the first of this shortage. An error if the kernel refused a request, or how
+/// much to ask for and of whom can't be told.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn ask_vms(daemon: &Daemon, target: u64) -> Result<Met, String> {
+    let reclaim = &daemon.governor.reclaim;
+    let mut cgroups = Cgroups::of(daemon)?;
+    let rest = cgroups.amount(target)?;
+    let (sampled, mut gave) = {
+        let now = Instant::now();
+        let mut pace = reclaim.pace.lock().unwrap();
+        pace.vms.retain(|path, _| cgroups.vms.iter().any(|vm| vm.path == *path));
+        let mut gave = Vec::with_capacity(cgroups.vms.len());
+        for vm in cgroups.vms.drain(..) {
+            let of = pace.vms.entry(vm.path.clone()).or_default();
+            let gives = of.given.may_give(now, swapped(&vm.dir) as i64);
+            gave.push((vm, of.sampled, gives));
+        }
+        (pace.sampled, gave)
+    };
+    let mut left = portion(rest, gave.iter().map(|(_, gave, _)| gave).sum(), sampled);
+    // Those with the most of the coldest first: portions too small to ask for are rounded up, which
+    // leaves none for the last.
+    gave.sort_unstable_by_key(|(_, gave, _)| std::cmp::Reverse(*gave));
+    for (vm, gave, gives) in gave.iter().filter(|(_, gave, _)| *gave > 0) {
+        let portion = portion(rest, *gave, sampled).max(STEP_MIN).min(left);
+        // Whether it gives it or not: nobody is asked for more in the place of one that doesn't.
+        left -= portion;
+        if !gives {
+            continue;
+        }
+        let took = match reclaim.take(&vm.dir, portion.min(vm.share()), target) {
+            Ok(Some(took)) => took,
+            Ok(None) => continue,
+            // It exited since.
+            Err(_) if !vm.dir.exists() => continue,
+            Err(refused) => return Err(refused),
+        };
+        let out = swapped(&vm.dir) as i64;
+        let mut pace = reclaim.pace.lock().unwrap();
+        let of = pace.vms.entry(vm.path.clone()).or_default();
+        of.took = of.took.saturating_add(took.bytes);
+        of.given.gave(Instant::now(), took, out);
+    }
+    Ok(Met(true))
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 impl SharedReclaim {
+    /// Takes `most` bytes at most of the cgroup at `dir`: none if the host lacks no more of
+    /// `target`, or that is too little to ask for.
+    fn take(&self, dir: &Path, most: u64, target: u64) -> Result<Option<Took>, String> {
+        // What the host lacks now, and has of swap: a process that exits ends the shortage, and VMs
+        // and the kernel's own reclaim fill the swap.
+        let (available, swap) = host_memory()?;
+        let bytes = worth_asking(most.min(pass_budget(target, available, swap)));
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let file = dir.join("memory.reclaim");
+        let asked = self.ask(&file, bytes);
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        let took = match asked {
+            // The kernel says so only once it took `bytes` at least.
+            Ok(()) => Took { bytes, met: true },
+            // It took less, or was interrupted: what it took shows only in the swap filled since.
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) => {
+                let (_, after) = host_memory()?;
+                Took { bytes: swap.free.saturating_sub(after.free).min(bytes), met: false }
+            }
+            Err(err) => return Err(format!("{}: {err}", file.display())),
+        };
+        self.refused.store(false, Ordering::Relaxed);
+        if took.bytes > 0 {
+            self.bytes.fetch_add(took.bytes, Ordering::Relaxed);
+            self.pace.lock().unwrap().hold_until = Some(Instant::now() + HOLD);
+        }
+        Ok(Some(took))
+    }
+
     /// Asks the kernel to reclaim `bytes` from the cgroup whose `memory.reclaim` is `file`.
     fn ask(&self, file: &Path, bytes: u64) -> std::io::Result<()> {
         use std::os::fd::AsRawFd as _;
@@ -342,15 +640,6 @@ impl SharedReclaim {
         }
     }
 
-    /// Notes that the kernel took a request, and `bytes` for it.
-    fn took(&self, bytes: u64) {
-        self.refused.store(false, Ordering::Relaxed);
-        if bytes > 0 {
-            self.bytes.fetch_add(bytes, Ordering::Relaxed);
-            self.pace.lock().unwrap().took(Instant::now());
-        }
-    }
-
     /// Counts an error, and logs it as the first of its kind.
     fn refuse(&self, refused: &str) {
         self.errors.fetch_add(1, Ordering::Relaxed);
@@ -358,7 +647,7 @@ impl SharedReclaim {
             log::warn!(
                 "cladefsd: can't ask the kernel for the cold memory of the daemon and its VMs: \
                  {refused} (grant CAP_DAC_OVERRIDE and a writable {}, or give cladefsd's user the \
-                 memory.reclaim of the cgroup over the daemon and its VMs)",
+                 memory.reclaim of the cgroup over the daemon and its VMs, and of each VM's)",
                 cgroup::ROOT
             );
         }
@@ -391,29 +680,34 @@ mod tests {
         VmCgroup { psi: Some(psi), ..calm(1 << 30) }
     }
 
+    /// What a pass of `budget` asks for of `vms`.
+    fn of(vms: impl IntoIterator<Item = VmCgroup>, budget: u64) -> u64 {
+        amount(vms.into_iter().map(vm_share), budget)
+    }
+
     /// The brake: only VMs known not to stall on memory add to what is asked for.
     #[test]
     fn a_vm_under_pressure_adds_nothing() {
-        assert_eq!(amount([calm(512 * MIB)], PASS_MAX), 64 * MIB);
-        assert_eq!(amount([calm(512 * MIB), pressed(100, 0)], PASS_MAX), 64 * MIB);
-        assert_eq!(amount([pressed(99, 0)], PASS_MAX), 64 * MIB);
+        assert_eq!(of([calm(512 * MIB)], PASS_MAX), 64 * MIB);
+        assert_eq!(of([calm(512 * MIB), pressed(100, 0)], PASS_MAX), 64 * MIB);
+        assert_eq!(of([pressed(99, 0)], PASS_MAX), 64 * MIB);
         for busy in [pressed(100, 0), pressed(0, 1), VmCgroup { psi: None, ..calm(1 << 30) }] {
-            assert_eq!(amount([busy, busy], PASS_MAX), 0, "{busy:?}");
+            assert_eq!(of([busy, busy], PASS_MAX), 0, "{busy:?}");
         }
     }
 
     #[test]
     fn a_pass_stays_within_its_bounds() {
         // Of the VM: its working set, and what it may swap.
-        assert_eq!(amount([calm(MIN_RESIDENT + STEP_MIN - 1)], PASS_MAX), 0);
-        assert_eq!(amount([calm(MIN_RESIDENT + STEP_MIN)], PASS_MAX), STEP_MIN);
+        assert_eq!(of([calm(MIN_RESIDENT + STEP_MIN - 1)], PASS_MAX), 0);
+        assert_eq!(of([calm(MIN_RESIDENT + STEP_MIN)], PASS_MAX), STEP_MIN);
         let limited = |room| VmCgroup { swap_room: Some(room), ..calm(1 << 30) };
-        assert_eq!(amount([limited(0)], PASS_MAX), 0);
-        assert_eq!(amount([limited(9 * MIB + 1)], PASS_MAX), 9 * MIB);
+        assert_eq!(of([limited(0)], PASS_MAX), 0);
+        assert_eq!(of([limited(9 * MIB + 1)], PASS_MAX), 9 * MIB);
         // Of the pass, however many VMs or large: these never end.
         let endless = std::iter::repeat(calm(u64::MAX));
-        assert_eq!(amount(endless.clone(), PASS_MAX), PASS_MAX);
-        assert_eq!(amount(endless, 100 * MIB), 100 * MIB);
+        assert_eq!(of(endless.clone(), PASS_MAX), PASS_MAX);
+        assert_eq!(of(endless, 100 * MIB), 100 * MIB);
         // Of the host's shortage.
         assert_eq!(pass_budget(u64::MAX, 0, SWAP), PASS_MAX);
         assert_eq!(pass_budget(10 * MIB, 10 * MIB - STEP_MIN, SWAP), STEP_MIN);
@@ -425,21 +719,87 @@ mod tests {
         assert_eq!(pass_budget(u64::MAX, 0, nearly), 10 * MIB);
     }
 
-    /// A pass the kernel doesn't meet puts the next off for twice as long, though it took
-    /// something, as such a pass mostly does.
+    /// Reclaim ends past where the host stops being full, not at it: whatever the daemon holds, a
+    /// host brought to the target takes VMs again, and does so still with a little less.
     #[test]
-    fn passes_not_met_are_put_off_longer_each_time() {
-        let (mut pace, mut now) = (Pace::default(), Instant::now());
-        for seconds in [2, 4, 8, 16, 32, 32] {
-            assert!(!pace.puts_off(now), "before {seconds} s");
-            pace.took(now);
-            pace.passed(now, false);
-            now += Duration::from_secs(seconds);
-            assert!(pace.puts_off(now - Duration::from_millis(1)), "within {seconds} s");
+    fn a_host_brought_to_the_target_is_not_full() {
+        let full = |headroom: u64, floor, held, host_available| {
+            let host = crate::governor::HostMemory { total: u64::MAX, available: host_available };
+            crate::governor::allowance(held, host, headroom, floor, true).full
+        };
+        for headroom in [0, 1, 64 * MIB, 1 << 30, 16 << 30] {
+            for floor in [SLAB, 1531 * MIB + 5, 8 << 30] {
+                for held in [0, floor / 2, floor, floor + floor / 4, floor * 3] {
+                    let watermark = watermark(headroom, floor, held);
+                    let target = target(watermark);
+                    assert!(target - STEP_MIN > watermark, "a pass ends within {STEP_MIN} of it");
+                    assert!(!full(headroom, floor, held, watermark), "{headroom} {floor} {held}");
+                    if held < floor {
+                        assert!(full(headroom, floor, held, watermark - 1));
+                    }
+                }
+            }
         }
-        pace.passed(now, true);
-        assert!(!pace.puts_off(now));
-        pace.passed(now, false);
-        assert!(!pace.puts_off(now + BACKOFF_MIN));
+    }
+
+    /// Of what counters read one after another say, whatever they do meanwhile.
+    #[test]
+    fn portions_are_of_the_rest_and_no_more() {
+        assert_eq!(portion(496 * MIB, 4 * MIB, 16 * MIB), 124 * MIB);
+        assert_eq!(portion(496 * MIB, 0, 16 * MIB), 0);
+        assert_eq!(portion(496 * MIB, 0, 0), 0);
+        assert_eq!(portion(496 * MIB, 17, 16), 496 * MIB);
+        assert_eq!(portion(u64::MAX, u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn what_gives_no_cold_memory_is_put_off_longer_each_time() {
+        let (mut put_off, mut now) = (PutOff::default(), Instant::now());
+        for seconds in [2, 4, 8, 16, 32, 32] {
+            assert!(!put_off.is_on(now), "before {seconds} s");
+            put_off.longer(now);
+            now += Duration::from_secs(seconds);
+            assert!(put_off.is_on(now - Duration::from_millis(1)), "within {seconds} s");
+        }
+        put_off.end();
+        put_off.longer(now);
+        assert!(!put_off.is_on(now + PUT_OFF_MIN));
+    }
+
+    /// The kernel meets a request with memory in use too, which is back by the next pass: on a host
+    /// of 98 VMs with nothing cold left it did, each second for as long as it was asked
+    /// (2026-12-25).
+    #[test]
+    fn a_vm_that_takes_back_what_it_gave_is_left_alone() {
+        const MIB: i64 = self::MIB as i64;
+        let (mut given, mut now, mut out) = (Given::default(), Instant::now(), -100 * MIB);
+        let gives = |mib: u64, met: bool| Took { bytes: mib * self::MIB, met };
+        // Asks it for 8 MiB each second for `seconds`, of which it has `back` MiB back by the next:
+        // how many times it was asked.
+        let mut asked = |given: &mut Given, seconds: u64, back: i64| {
+            let mut asked = 0;
+            for _ in 0..seconds {
+                if given.may_give(now, out) {
+                    given.gave(now, gives(8, true), out + 8 * MIB);
+                    out += (8 - back) * MIB;
+                    asked += 1;
+                }
+                now += INTERVAL;
+            }
+            asked
+        };
+        // Half of it back is worth it, more is not: asked at 0 s, and seen to have been in use a
+        // second after, again 2, 4, 8, 16 and 32 s after that.
+        assert_eq!(asked(&mut given, 10, 0), 10);
+        assert_eq!(asked(&mut given, 10, 4), 10);
+        assert_eq!(asked(&mut given, 68, 5), 6);
+        // Cold again, it gives each second once that wait is over.
+        assert_eq!(asked(&mut given, 40, 0), 8);
+        // What it uses again long after says nothing: it was cold for as long.
+        given.gave(now, gives(8, true), 8 * MIB);
+        assert!(given.may_give(now + TELLS, 0));
+        // Nor is one asked again at once that gave less than it was asked for.
+        given.gave(now, gives(4, false), 8 * MIB);
+        assert!(!given.may_give(now + INTERVAL, 8 * MIB));
     }
 }

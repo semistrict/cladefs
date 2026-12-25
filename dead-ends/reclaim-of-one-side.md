@@ -23,4 +23,5 @@ On a hotbed host, 62% of the pages by-VM reclaim had swapped out had come back, 
 **Why it's dead:** Only the kernel sees both used, and it compares ages only within what one request covers.
 Asked of one cgroup, it takes that one's youngest page before another's oldest, and it doesn't count uses by processes outside the cgroup: VMs use the cache's pages, which are charged to the daemon.
 A limit or a protection on the daemon's cgroup is the same split, made by the operator.
+Asked of the VMs alone it is still of use, and is done, once a request to the cgroup over both has said which of them have the coldest memory: that request alone is too slow on a full host (`shared-reclaim-in-requests-to-all-alone.md`).
 **Reopen if:** The cache's pages are charged to the VMs that use them, or the daemon can tell itself which of its pages VMs use, at less cost than the kernel does.

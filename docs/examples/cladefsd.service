@@ -21,7 +21,7 @@ SupplementaryGroups=kvm
 # socket to its jails' user, then its mode, then links it in place (cladefsd::bind_given: CAP_CHOWN,
 # and CAP_FOWNER for a file no longer its own); a VM process is served only if the daemon may kill
 # it (Peer::connected's signal 0: CAP_KILL for another user's); and the memory governor writes the
-# memory.reclaim of the lowest cgroup over the daemon and its VMs, which root owns
+# memory.reclaim of the lowest cgroup over the daemon and its VMs, and of each VM's, which root owns
 # (CAP_DAC_OVERRIDE). Those four, no others.
 AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE
@@ -54,11 +54,11 @@ Environment=CLADEFS_MASTER_KEY_FILE=%d/master-key
 # Provision host prerequisites (MGLRU, min_ttl_ms, and zram swap if below floor) as root (`+`)
 # before dropping to User=cladefsd; governed cladefsd fails hard at startup if any prerequisite is
 # missing, or if the host swaps to a disk, which --setup-host leaves for you to turn off. Hosts that
-# give User=cladefsd the memory.reclaim of the lowest cgroup over the daemon and its VMs may drop
-# CAP_DAC_OVERRIDE and set `vm_cgroup_delegated = true` under `[memory]` in cladefs.toml instead. To
-# run with a fixed cache size instead of the memory governor, set `[memory].bytes = "64GiB"` in
-# cladefs.toml, add `MemoryMax=72G` here (the cache, and the daemon's heap,
-# `cladefsd_process_anon_budget_bytes`) and drop ExecStartPre/CAP_DAC_OVERRIDE.
+# give User=cladefsd the memory.reclaim of the lowest cgroup over the daemon and its VMs, and of each
+# VM's, may drop CAP_DAC_OVERRIDE and set `vm_cgroup_delegated = true` under `[memory]` in
+# cladefs.toml instead. To run with a fixed cache size instead of the memory governor, set
+# `[memory].bytes = "64GiB"` in cladefs.toml, add `MemoryMax=72G` here (the cache, and the daemon's
+# heap, `cladefsd_process_anon_budget_bytes`) and drop ExecStartPre/CAP_DAC_OVERRIDE.
 ExecStartPre=+/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml --setup-host
 ExecStart=/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml
 # The kernel's OOM killer takes VMs before it: the daemon's death takes every VM on the host.
