@@ -1646,28 +1646,40 @@ impl Vm {
             #[cfg(target_os = "linux")]
             if self.mappings(true) > self.budget.windows {
                 // Splitting materialized `F_DISK` nodes with `Entry::Zeros` would exceed
-                // `budget.windows` (board 15264): undo the split, zero what is discarded of a node
-                // that is anonymous memory already, and collapse the other nodes back into
-                // `Entry::Lazy` (reinstalling any surviving dirty pages via `uffd.copy`) without
-                // flushing `disk.blocks` or adding VMAs.
+                // `budget.windows` (board 15264): undo the split, and zero what is discarded in
+                // place, or collapse the nodes that can't be back into `Entry::Lazy` (reinstalling
+                // any surviving dirty pages via `uffd.copy`), without flushing `disk.blocks` or
+                // adding VMAs.
                 self.regions[index].layout.undo(steps);
-                let mut to_collapse = Vec::new();
-                for node in affected_nodes {
-                    let node_range = node * node_bytes..((node + 1) * node_bytes).min(size);
-                    if !self.zero_discarded_in_place(index, node_range, &(at..end))? {
-                        to_collapse.push(node);
+                let discard = at..end;
+                let (mut in_place, mut to_collapse): (Vec<u64>, Vec<u64>) = affected_nodes
+                    .into_iter()
+                    .partition(|&node| self.discards_in_place(index, node, &discard));
+                // The collapses first, which may refuse, and zeroing anew after each, which serves
+                // faults: one on a page discarded installs its old bytes, as the discard isn't
+                // pending yet.
+                loop {
+                    if !to_collapse.is_empty()
+                        && let Err(errno) = self.collapse_discarded_nodes(
+                            index,
+                            &to_collapse,
+                            discard.clone(),
+                            node_bytes,
+                            size,
+                        )?
+                    {
+                        return Ok(Err(errno));
                     }
-                }
-                if !to_collapse.is_empty()
-                    && let Err(errno) = self.collapse_discarded_nodes(
-                        index,
-                        &to_collapse,
-                        at..end,
-                        node_bytes,
-                        size,
-                    )?
-                {
-                    return Ok(Err(errno));
+                    let (mut zeroed, mut refused) = (Vec::new(), Vec::new());
+                    for node in in_place {
+                        let zeroed_now = self.zero_discarded_in_place(index, node, &discard)?;
+                        let nodes = if zeroed_now { &mut zeroed } else { &mut refused };
+                        nodes.push(node);
+                    }
+                    if refused.is_empty() {
+                        break;
+                    }
+                    (in_place, to_collapse) = (zeroed, refused);
                 }
                 collapsed = true;
             } else {
@@ -1692,33 +1704,45 @@ impl Vm {
         Ok(Ok(()))
     }
 
-    /// Zeroes in place the pages `node`, a materialized `F_DISK` node, holds in `discard`: false,
-    /// with nothing lost, if it takes a collapse instead. A guest that trims a fragmented disk
-    /// discards a node page by page, and [`Self::collapse_discarded_nodes`] reads and installs all
-    /// of it each time, to leave what this does: one anonymous mapping, zeros in its discarded
-    /// pages (board 19798). Not of a node discarded whole, which a collapse frees; nor of one a
-    /// file entry still maps in part, or `Entry::Zeros`, which its first collapse makes such a
-    /// mapping. A page it doesn't hold needs nothing: its fault reads zeros, as the discard is
+    /// What `discard` covers of `node`, a node of region `index`'s disk.
+    #[cfg(target_os = "linux")]
+    fn discarded_part(&self, index: usize, node: u64, discard: &Range<u64>) -> Range<u64> {
+        let disk = self.regions[index].disk().expect("disk checked by caller");
+        let bytes = node_bytes(&disk.blocks);
+        (node * bytes).max(discard.start)..((node + 1) * bytes).min(disk.size).min(discard.end)
+    }
+
+    /// Whether [`Self::zero_discarded_in_place`] can discard `discard`'s part of `node`, a
+    /// materialized `F_DISK` node: anonymous memory all of it, no file entry's. Not a node of
+    /// `Entry::Lazy` discarded whole, whose memory a collapse frees for little; one of
+    /// `Entry::Zeros` stays in the mapping it shares with others, all of which a collapse would
+    /// copy (board 19848).
+    #[cfg(target_os = "linux")]
+    fn discards_in_place(&self, index: usize, node: u64, discard: &Range<u64>) -> bool {
+        let region = &self.regions[index];
+        let part = self.discarded_part(index, node, discard);
+        let mapped_by_file = (region.pieces.range(..part.end).next_back())
+            .is_some_and(|(&at, piece)| at + piece.len() > part.start);
+        let whole = part == self.discarded_part(index, node, &(0..u64::MAX));
+        !mapped_by_file && (!whole || !region.layout.unregistered_zeros_in(part).is_empty())
+    }
+
+    /// Zeroes in place the pages held in `discard`'s part of `node`
+    /// ([`Self::discards_in_place`]): false if it takes a collapse after all. A guest that trims a
+    /// fragmented disk discards a node page by page, and [`Self::collapse_discarded_nodes`] reads
+    /// and installs all of it each time (board 19798). A page not held needs nothing: of
+    /// `Entry::Zeros` it reads zeros, and of `Entry::Lazy` its fault does, as the discard is
     /// pending by then.
     #[cfg(target_os = "linux")]
     fn zero_discarded_in_place(
         &self,
         index: usize,
-        node: Range<u64>,
+        node: u64,
         discard: &Range<u64>,
     ) -> Result<bool, Error> {
-        let region = &self.regions[index];
-        let part = node.start.max(discard.start)..node.end.min(discard.end);
-        let mapped_by_file = (region.pieces.range(..part.end).next_back())
-            .is_some_and(|(&at, piece)| at + piece.len() > part.start);
-        if part == node
-            || mapped_by_file
-            || !region.layout.unregistered_zeros_in(part.clone()).is_empty()
-        {
-            return Ok(false);
-        }
         bucket_cell::buggify::probe("fdisk_discard_in_place");
-        let base = region.described.base_host_virt_addr;
+        let base = self.regions[index].described.base_host_virt_addr;
+        let part = self.discarded_part(index, node, discard);
         let held = (self.guest.private_pages())
             .and_then(|pages| pages.runs(base + part.start, base + part.end))
             .map_err(|err| Error::io("the discarded pages it holds", err))?;
