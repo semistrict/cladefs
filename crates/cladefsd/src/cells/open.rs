@@ -831,15 +831,13 @@ async fn leftover_cells_cleared(
 /// one whose description doesn't name its cell (board 19787), which holds nothing. Any other is its
 /// caller's, whose next opening makes it anew.
 fn made_for_nobody(host: &cladefs_core::Host, path: &Path) -> Result<bool, Errno> {
-    use local_cell::UnmadeDescription;
-    Ok(match unmade_described(host, path)? {
-        None => false,
-        Some(UnmadeDescription::Whole(described)) => {
-            let marked =
-                local_cell::unmade_ownership_host(path).map_err(|err| stat_failed(path, err))?;
-            described.ephemeral && marked.is_owned()
-        }
-        Some(UnmadeDescription::Absent | UnmadeDescription::Torn(_)) => true,
+    use local_cell::{UnmadeDescription, UnmadeOwnership};
+    let Some(described) = unmade_described(host, path)? else { return Ok(false) };
+    let marked = local_cell::unmade_ownership_host(path).map_err(|err| stat_failed(path, err))?;
+    Ok(match described {
+        UnmadeDescription::Whole(described) => described.ephemeral && marked.is_owned(),
+        // One of no marker either is not known to be a making's.
+        UnmadeDescription::Absent | UnmadeDescription::Torn(_) => marked != UnmadeOwnership::Absent,
     })
 }
 
