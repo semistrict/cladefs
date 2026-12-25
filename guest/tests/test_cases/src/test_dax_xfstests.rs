@@ -73,20 +73,25 @@ pub struct TestDaxXfstests {
 /// Tests of a group picked that no case runs, as this kernel can't run them, or as a tool they need
 /// fails them at random whatever the kernel does.
 #[cfg_attr(feature = "host", allow(dead_code))]
-const EXCLUDED: [&str; 7] = [
+const EXCLUDED: [&str; 6] = [
     // They inject `MADV_HWPOISON` through `t_mmap_cow_memory_failure`, which `CONFIG_MEMORY_FAILURE`,
     // off in the guest's kernel, makes EINVAL; upstream they lack `_require_madvise_hwpoison`.
     "xfs/550", "xfs/551", "xfs/552",
     // It makes a huge disk of device-mapper's, which the guest's kernel lacks, and doesn't ask for it
     // as others do (`_require_dm_target`).
     "xfs/310",
-    // It repairs a mounted XFS, which `CONFIG_XFS_ONLINE_SCRUB`, off in the guest's kernel, takes; its
-    // check for that doesn't know the error it gets.
-    "xfs/681",
     // They dump with four streams at once, whose records xfsdump's threads write over each other in
     // its inventory now and then (its `flock` of a descriptor they share keeps none of them out), on
     // any filesystem: xfsrestore then drops a stream and says SUCCESS (board 19783).
     "xfs/059", "xfs/060",
+];
+
+/// [`EXCLUDED`]'s, of the kernels that can't check a mounted XFS.
+#[cfg_attr(feature = "host", allow(dead_code))]
+const EXCLUDED_WITHOUT_SCRUB: [&str; 1] = [
+    // It repairs a mounted XFS, which `CONFIG_XFS_ONLINE_SCRUB`, on in the xfs-debug kernel alone,
+    // takes; its check for that doesn't know the error it gets.
+    "xfs/681",
 ];
 
 /// Tests that fail for what the guest or its disk doesn't do, or for a bug of upstream's that has no
@@ -99,20 +104,26 @@ const EXCLUDED: [&str; 7] = [
 #[cfg(feature = "host")]
 const KNOWN_FAILURES: [&str; 0] = [];
 
+/// [`KNOWN_FAILURES`]' of XFS on the xfs-debug kernel, which can check it mounted.
+#[cfg(feature = "host")]
+const KNOWN_FAILURES_WITH_XFS_DEBUG: [&str; 2] = [
+    // They want no warning of a name with letters of both directions, which xfs_scrub gives until
+    // xfsprogs's "xfs_scrub: drop the warning about mixed bidirectional codepoints in names" (May
+    // 2026), newer than Fedora 43's. Everything else they check passes.
+    "generic/453",
+    "generic/454",
+];
+
 /// Of the reasons tests give as they skip themselves, how those looked at begin, after the test's
 /// name and a colon where they'd say as much of what we care for in another test: a test skipped
 /// for another fails its case, as it may be coverage lost.
 #[cfg(feature = "host")]
-const KNOWN_SKIPS: [&str; 55] = [
+const KNOWN_SKIPS: [&str; 53] = [
     // The guest's kernel has no device-mapper, whose targets these lose, fail or delay writes with
     // (a kernel of the tests' own could: board 19711).
     "Cannot run tests with fsdax on ",
     "This test requires dm linear support",
     "This test requires a valid $LOGWRITES_DEV",
-    // They run on XFS_DEBUG, which the release kernel is built without.
-    "Require XFS built with CONFIG_XFS_DEBUG",
-    "XFS error injection requires CONFIG_XFS_DEBUG",
-    "sysfs attribute 'debug/larp' is not supported",
     // XFS on a log or realtime device of its own, or a zoned one, which no guest of ours has.
     "External volumes not in use",
     "This test requires a valid $SCRATCH_LOGDEV",
@@ -124,6 +135,7 @@ const KNOWN_SKIPS: [&str; 55] = [
     "xfs/642: mount option not supported",
     // What a write does through the page cache, which files under dax=always bypass.
     "test requires delayed allocation",
+    "test requires pagecache access",
     // They mount without DAX, or with it by file, and the disks are mounted with dax=always.
     "mount option \"dax\" not allowed in this test",
     // ext4 mounts no filesystem that may hold inline data under dax=always, which the test takes for
@@ -134,6 +146,7 @@ const KNOWN_SKIPS: [&str; 55] = [
     "generic/711: failed to swapon",
     // Features mkfs.xfs leaves off, or XFS lacks at all.
     "xfs_io exchangerange",
+    "xfs_io parent ",
     "xfs_io startupdate  kernel support is missing",
     "No encryption support for xfs",
     "xfs does not support casefold feature",
@@ -149,10 +162,8 @@ const KNOWN_SKIPS: [&str; 55] = [
     "xfs_io allocsp ",
     "struct size checks moved to libxfs/xfs_ondisk.h",
     "This test is only valid on 32 bit machines",
-    // The guest's kernel is built without online scrub, fs-verity, scsi_debug and SELinux's policy,
-    // and 6.18 has no health monitor, media verification or delegations by fcntl yet.
-    "xfs_scrub not found",
-    "xfs_io scrub support is missing",
+    // The guest's kernel is built without fs-verity, scsi_debug and SELinux's policy, and 6.18 has no
+    // health monitor, media verification or delegations by fcntl yet.
     "fsverity utility required",
     "scsi_debug module not found",
     "Require selinux to be enabled",
@@ -167,9 +178,11 @@ const KNOWN_SKIPS: [&str; 55] = [
     // They want 16 GiB of scratch, or 10 free: disks that large cost every other test their time.
     "scratch device too small",
     "This test requires at least 10GB free",
-    // Of the tests' own surroundings, no file system's: manual pages, a shell linter, process
-    // accounting, hibernation, the source tree, and options of mkfs.xfs.
+    // Of the tests' own surroundings, no file system's: manual pages, the repairer that health
+    // monitoring calls, which no xfsprogs package has yet, a shell linter, process accounting,
+    // hibernation, the source tree, and options of mkfs.xfs.
     "man utility required",
+    "xfs_healer utility required",
     "checkbashisms utility required",
     "accton utility required",
     "userspace hibernation to swap is enabled",
@@ -178,6 +191,38 @@ const KNOWN_SKIPS: [&str; 55] = [
     "Cannot run this test using log MKFS_OPTIONS specified",
 ];
 
+/// [`KNOWN_SKIPS`]' of XFS on the xfs-debug kernel: on any other, one of these is coverage lost.
+#[cfg(feature = "host")]
+const KNOWN_SKIPS_WITH_XFS_DEBUG: [&str; 6] = [
+    // They corrupt what XFS_DEBUG would stop at, or would halt the kernel if their bug came back;
+    // the kernels without it run them.
+    "Require XFS built without CONFIG_XFS_DEBUG",
+    "test requires XFS bug_on_assert to be off",
+    // An error to inject that 6.18 doesn't have yet.
+    "XFS error injection force_zero_range unknown on this kernel",
+    // Another, of xfs/672, whose fix (iomap's resubmitted ioend, 35096f62ca37) came in 6.18.61.
+    "XFS error injection wb_cow_convert_error unknown on this kernel",
+    // One that Linux removed, as XFS can't lose a write so.
+    "XFS error injection drop_writes unknown on this kernel",
+    // Repairing a file's attributes takes exchanging them for those built, a feature mkfs.xfs leaves
+    // off.
+    "online xattr repair not supported",
+];
+
+/// [`KNOWN_SKIPS`]' of every kernel but the xfs-debug one, which runs these tests.
+#[cfg(feature = "host")]
+const KNOWN_SKIPS_WITHOUT_XFS_DEBUG: [&str; 5] = [
+    // They run on XFS_DEBUG, which the release kernel is built without.
+    "Require XFS built with CONFIG_XFS_DEBUG",
+    "XFS error injection requires CONFIG_XFS_DEBUG",
+    "sysfs attribute 'debug/larp' is not supported",
+    // They check or repair a mounted XFS, which takes CONFIG_XFS_ONLINE_SCRUB.
+    "Scrub not supported",
+    "xfs_io scrub support is missing",
+];
+
+/// Set in the guest if its kernel is the xfs-debug one.
+const XFS_CHECKS: &str = "CLADEFS_XFS_CHECKS";
 const ROLE: &str = "CLADEFS_DAX_XFSTESTS_ROLE";
 const ORACLE_PORT: u32 = 5083;
 /// What fsx leaves on the scratch disk for the reader.
@@ -213,7 +258,7 @@ mod host {
         "fio gawk gcc git gzip hostname indent kmod libacl-devel libaio-devel libattr-devel ",
         "libtool iproute libuuid-devel liburing-devel make openssl-devel perl procps-ng psmisc ",
         "python3 sed shadow-utils tar util-linux which xfsdump xfsprogs xfsprogs-devel quota ",
-        "fio-engine-libaio && dnf clean all\n",
+        "xfsprogs-xfs_scrub fio-engine-libaio && dnf clean all\n",
         "RUN git init /xfstests \\\n",
         " && git -C /xfstests fetch --depth 1 ",
         "https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git refs/tags/v2026.10.15 \\\n",
@@ -260,6 +305,12 @@ mod host {
         }
     }
 
+    /// Whether the guests boot the kernel whose XFS checks itself, all the time and when asked
+    /// (scripts/build-guest-kernel.sh's CLADEFS_GUEST_KERNEL_XFS_DEBUG).
+    fn xfs_debug_kernel() -> bool {
+        std::env::var("CLADEFS_GUEST_KERNEL_BUILD").as_deref() == Ok("xfs-debug")
+    }
+
     impl TestDaxXfstests {
         /// `limit`, a release kernel's, as this one's.
         fn scaled(limit: Duration) -> Duration {
@@ -287,6 +338,9 @@ mod host {
             vm.cell_id_served("scratch", scratch_cell, capacity, 0, cladefsd);
             vm.disk_window(size);
             vm.env(&CString::new(format!("{ROLE}={role}"))?);
+            if xfs_debug_kernel() {
+                vm.env(&CString::new(format!("{XFS_CHECKS}=1"))?);
+            }
             // The guest's kernel refuses to open a mounted disk for writing, and xfs_db opens one so,
             // even to convert a number (xfs/176).
             vm.kernel_param(c"bdev_allow_write_mounted=1");
@@ -351,7 +405,15 @@ mod host {
             // the guest's watcher asks for went into the list of a batch's tests.
             let stdout = without_kernel_lines(&String::from_utf8_lossy(&stdout));
             let outcome = Outcome::read(&stdout);
-            let tests = outcome.verdict(&KNOWN_FAILURES, &KNOWN_SKIPS);
+            let mut skips = KNOWN_SKIPS.to_vec();
+            let mut failures = KNOWN_FAILURES.to_vec();
+            if xfs_debug_kernel() && self.fs == XfstestsFs::Xfs {
+                failures.extend(KNOWN_FAILURES_WITH_XFS_DEBUG);
+                skips.extend(KNOWN_SKIPS_WITH_XFS_DEBUG);
+            } else {
+                skips.extend(KNOWN_SKIPS_WITHOUT_XFS_DEBUG);
+            }
+            let tests = outcome.verdict(&failures, &skips);
             let read_back = verify_read_back(&stdout, self.fs.tag(), self.suite);
             let why: Vec<String> = [tests, read_back].into_iter().filter_map(Result::err).collect();
             eprintln!(
@@ -523,7 +585,11 @@ mod guest {
             let path = format!("{XFSTESTS}/tests/{dir}/group.list");
             (dir, fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}")))
         });
-        let select = |picks: &[&str]| selection::select(&lists, picks, &EXCLUDED).unwrap();
+        let mut excluded = EXCLUDED.to_vec();
+        if std::env::var_os(XFS_CHECKS).is_none() {
+            excluded.extend(EXCLUDED_WITHOUT_SCRUB);
+        }
+        let select = |picks: &[&str]| selection::select(&lists, picks, &excluded).unwrap();
         match (std::env::var("XFSTESTS"), suite) {
             (Ok(picks), _) => select(&picks.split(',').collect::<Vec<_>>()),
             (Err(_), Suite::Dax) => select(&["dax"]),
@@ -635,9 +701,24 @@ mod guest {
         }
     }
 
+    /// Fails unless the guest's kernel is the xfs-debug one just if the host said so
+    /// ([`XFS_CHECKS`]), which the tests to run and the skips to expect go by: a run on the wrong
+    /// kernel would pass for one that XFS checked.
+    fn assert_kernel_as_said() {
+        // What only XFS_DEBUG makes (fs/xfs/xfs_super.c), and only online scrub (scrub/stats.c).
+        let made = ["/sys/fs/xfs/debug", "/sys/kernel/debug/xfs/scrub"];
+        let is = made.iter().all(|dir| Path::new(dir).exists());
+        let said = std::env::var_os(XFS_CHECKS).is_some();
+        assert_eq!(
+            is, said,
+            "whether the kernel is the xfs-debug one, and whether the host said so"
+        );
+    }
+
     fn run_write(case: &TestDaxXfstests, test_dev: &str, scratch_dev: &str) {
         let fs_kind = case.fs;
         setup_xfstests_guest_env();
+        assert_kernel_as_said();
         let mut oracle = DaxOracleClient::connect(ORACLE_PORT);
         std::thread::spawn(|| {
             loop {
