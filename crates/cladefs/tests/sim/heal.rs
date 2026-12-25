@@ -267,13 +267,16 @@ impl ExecCtx {
             Err(_) if cell.maybe_deleted => self.observer().milestone("final_cell_maybe_deleted"),
             Err(errno) => {
                 // Handed over for all its source knows, to a host whose disk was lost since: moved,
-                // by its head, which is its source's no more.
+                // by its head, which is its source's no more, nor left to it by a promotion.
                 let lost =
                     cell.ephemeral.as_ref().filter(|e| e.maybe_on.is_some() && e.target_lost);
                 let source = lost.map(|ephemeral| ephemeral.owner_incarnation);
                 let id = bucket_cell::layout::CellId { tenant: cell.tenant, id: cell.cell };
                 let head = self.head_healed(id).await;
-                let owner = head.as_ref().filter(|head| !head.deleted()).map(|h| h.ephemeral_owner);
+                let owner = head
+                    .as_ref()
+                    .filter(|head| !head.deleted())
+                    .map(|head| head.ephemeral_owner.or(head.promoting));
                 assert!(
                     source.is_some_and(|source| owner != Some(Some(source))),
                     "ephemeral cell opens not, healed ({errno:?}): {cell:?}, its head {head:?}"
