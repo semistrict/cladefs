@@ -18,6 +18,7 @@
 //! opens a cell others have open (`EBUSY`).
 
 use crate::Daemon;
+use crate::disks::{DiskPool, Leftovers};
 use crate::storage::{daemon_bucket_on, part_cache, upload_closed, upload_interval_on};
 use bucket_cell::cell::Kind;
 use cladefs_core::cell_table::{self, CellTable};

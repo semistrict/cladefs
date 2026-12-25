@@ -712,62 +712,126 @@ pub(crate) async fn import_memory(
     .map_err(|err| error_of(format_args!("importing memory {}", file.display()), err))
 }
 
-/// Removes `staged`, what a failed making or fork staged, if anything is there: best effort, its
-/// failure said, the caller failing with its own error. A `stat` of it that fails leaves it, for
-/// the disk pool's reaping of stagings at the daemon's start.
-/// Cleans up a failed managed `.staging-*` directory while preserving any pending bucket
-/// retirement if the bucket is transiently unreachable (review 444 #2816): attempts
-/// [`remove_unmade_bucket_cell`] first; if that fails while an owned `unmade` marker + `store`
-/// still exist, leaves `.staging-*` intact so daemon startup (`reap_owned_staging`) retries
-/// retirement instead of erasing the sole local record.
+/// Clears `staged`, the staging directory of a making that failed, with the bucket's record of its
+/// cell if it has one of its own (review 444 #2816). Its caller fails with its own error; what
+/// can't be cleared now, the disk or the bucket failing, is tried again while the daemon runs
+/// (board 19734), and by its next start.
 pub(crate) async fn cleanup_staged_cell(daemon: &Arc<Daemon>, staged: &Path) {
-    if let Err(err) =
-        cladefs_core::caller::finish_to_end(remove_unmade_bucket_cell(daemon, staged)).await
-    {
-        log::warn!(
-            "cladefsd: preserving staged cell {} for later bucket retirement after {err}",
-            staged.display()
-        );
-        return;
+    let path = staged.to_owned();
+    let clearing = move |daemon: Arc<Daemon>| {
+        let path = path.clone();
+        async move { staged_cell_cleared(&daemon, &path).await }
+    };
+    let cleared = cladefs_core::caller::finish_to_end(clearing(Arc::clone(daemon))).await;
+    if let Err(err) = cleared {
+        clear_later(daemon, staged.display().to_string(), err, clearing);
     }
-    discard_staged(daemon.host.local(), staged).await;
 }
 
-/// Retires and removes any owned `.staging-*` directories left behind by a prior failed create or
-/// crash at daemon startup (review 444 #2816), keeping any whose bucket is still transiently
-/// unreachable for the next restart.
-pub(crate) async fn reap_owned_staging(daemon: &Arc<Daemon>, pending: Vec<PathBuf>) -> usize {
-    let mut retired = 0;
-    for staged in pending {
-        match remove_unmade_bucket_cell(daemon, &staged).await {
-            Ok(()) => retired += 1,
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: keeping leftover owned staging {} for retry after startup \
-                     retirement failure: {err}",
-                    staged.display()
-                );
-            }
-        }
+/// Clears `staged`, as [`cleanup_staged_cell`] says, once.
+async fn staged_cell_cleared(daemon: &Arc<Daemon>, staged: &Path) -> Result<(), String> {
+    remove_unmade_bucket_cell(daemon, staged).await.map_err(|err| err.to_string())?;
+    if !exists(staged).await.map_err(|err| err.to_string())? {
+        return Ok(());
     }
-    retired
+    let local = daemon.host.local();
+    let removing = || local_cell::remove_unmade_local_only_on(local, staged);
+    host_fs::blocking_async(removing).await.map_err(|err| format!("{err:#}"))
 }
 
-/// Removes a non-owned failed staging directory without erasing pending owned bucket retirement
-/// records (`store` + owned `UNMADE`; review 444 #2816).
-pub(crate) async fn discard_staged(local: &Arc<local_cell::Host>, staged: &Path) {
-    match host_fs::aio::exists(staged).await {
-        Ok(false) => {}
-        Ok(true) => {
-            if let Err(err) =
-                host_fs::blocking_async(|| local_cell::remove_unmade_local_only_on(local, staged))
-                    .await
-            {
-                log::warn!("cladefsd: removing {}, staged: {err:#}", staged.display());
+/// Goes on trying to clear `what`, which failed with `err`, until `clear` does: a daemon let go of
+/// is not kept for its leftovers, which its next start clears.
+pub(crate) fn clear_later<F>(
+    daemon: &Arc<Daemon>,
+    what: String,
+    err: String,
+    clear: impl Fn(Arc<Daemon>) -> F + Send + Sync + 'static,
+) where
+    F: Future<Output = Result<(), String>> + Send,
+{
+    log::warn!("cladefsd: clearing {what}, tried again later: {err}");
+    let weak = Arc::downgrade(daemon);
+    drop(daemon.spawn(async move {
+        let mut wait = CLEARED_AGAIN_AFTER;
+        loop {
+            tokio::time::sleep(wait).await;
+            let Some(daemon) = weak.upgrade() else { return };
+            match clear(daemon).await {
+                Ok(()) => return log::info!("cladefsd: cleared {what}"),
+                Err(err) => log::debug!("cladefsd: clearing {what}: {err}"),
             }
+            wait = (wait * 2).min(CLEARED_AGAIN_AT_MOST);
         }
-        Err(err) => log::warn!("cladefsd: a stat of {}, staged: {err}", staged.display()),
+    }));
+}
+
+/// How long after a staging directory's failed clearing it is tried again, doubling to the most.
+const CLEARED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+const CLEARED_AGAIN_AT_MOST: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Clears what a prior run left on `pool`'s disks as `daemon` starts, and returns how many: its
+/// staging directories, and the ephemeral cells a crash cut the making of short, each with the
+/// bucket's record of its cell if it has one of its own (review 444 #2816, board 19197). A staging
+/// directory that can't be cleared now, or that a directory unread may hold, is tried again while
+/// the daemon runs (board 19734); such a cell, by its next start.
+pub(crate) async fn clear_leftovers(daemon: &Arc<Daemon>, pool: &DiskPool) -> usize {
+    let left = pool.leftovers().await;
+    let mut cleared = 0;
+    for path in &left.cells {
+        let unmade = host_fs::blocking_async(|| {
+            use local_cell::UnmadeOwnership::OwnedUntaken;
+            matches!(local_cell::unmade_ownership_host(path), Ok(OwnedUntaken))
+                && matches!(local_cell::host_ephemeral(path), Ok(true))
+        });
+        if !unmade.await {
+            continue;
+        }
+        match remove_unmade_bucket_cell(daemon, path).await {
+            Ok(()) => cleared += 1,
+            Err(err) => log::warn!(
+                "cladefsd: keeping {}, unmade, until the next start: {err}",
+                path.display()
+            ),
+        }
     }
+    let (staging, failed) = leftover_staging_cleared(daemon, left).await;
+    if let Some(err) = failed {
+        clear_later(daemon, "a prior run's leftovers".to_owned(), err, |daemon| async move {
+            let Some(pool) = daemon.disk_pool() else { return Ok(()) };
+            let (_, failed) = leftover_staging_cleared(&daemon, pool.leftovers().await).await;
+            failed.map_or(Ok(()), Err)
+        });
+    }
+    cleared + staging
+}
+
+/// Clears the staging directories `left`: how many it did, and the last failure, one to read a
+/// directory that may hold more among them.
+async fn leftover_staging_cleared(
+    daemon: &Arc<Daemon>,
+    left: Leftovers,
+) -> (usize, Option<String>) {
+    let (mut cleared, mut failed) = (0, left.unread);
+    for path in &left.staging {
+        // One that may own its cell's record in the bucket retires it first: any with a `store`,
+        // but where its marker says otherwise.
+        let owned = !matches!(exists(&path.join(local_cell::DESCRIPTION)).await, Ok(false))
+            && !matches!(
+                host_fs::blocking_async(|| local_cell::unmade_ownership_host(path)).await,
+                Ok(local_cell::UnmadeOwnership::Absent | local_cell::UnmadeOwnership::Unmarked)
+            );
+        let removed = if owned {
+            staged_cell_cleared(daemon, path).await
+        } else {
+            let removing = || local_cell::remove_dir_all_on(daemon.host.local(), path);
+            host_fs::blocking_async(removing).await.map_err(|err| err.to_string())
+        };
+        match removed {
+            Ok(()) => cleared += 1,
+            Err(err) => failed = Some(format!("{}: {err}", path.display())),
+        }
+    }
+    (cleared, failed)
 }
 
 /// Whether something is at `path` on the host's disk: a `stat` that fails, said, is `EIO`, never

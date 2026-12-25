@@ -326,8 +326,7 @@ impl Connection {
                         (final_path, how, Some(cell), Some(cell), false)
                     }
                     codec::Opening::CreateEphemeral(capacity, kind) => {
-                        let staging =
-                            crate::disks::DiskPool::staging_path(&disk, req_cell.tenant).await?;
+                        let staging = crate::disks::DiskPool::staging_path(&disk, req_cell.tenant).await?;
                         let made = cells::create(
                             daemon,
                             staging.clone(),
@@ -339,7 +338,7 @@ impl Connection {
                         let made = match made {
                             Ok(made) => made,
                             Err(err) => {
-                                cells::discard_staged(daemon.host.local(), &staging).await;
+                                cells::cleanup_staged_cell(daemon, &staging).await;
                                 return Err(err.errno);
                             }
                         };
@@ -350,7 +349,7 @@ impl Connection {
                         {
                             Ok(final_path) => final_path,
                             Err(err) => {
-                                cells::discard_staged(daemon.host.local(), &staging).await;
+                                cells::cleanup_staged_cell(daemon, &staging).await;
                                 return Err(err);
                             }
                         };

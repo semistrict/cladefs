@@ -786,19 +786,22 @@ impl Install {
                     tmp
                 }
             };
-            let result = tokio::time::timeout(LIMIT, self.pull(d, p, peer, Some(expected), &tmp))
+            let pulled = tokio::time::timeout(LIMIT, self.pull(d, p, peer, Some(expected), &tmp))
                 .await
                 .map_err(|_| Status::deadline_exceeded("staging cell tail"))
                 .and_then(std::convert::identity);
+            let result = match pulled {
+                Ok(counts) => aio::rename(&tmp, &self.stage).await.map(|()| counts).map_err(failed),
+                Err(err) => Err(err),
+            };
             if result.is_err() {
                 if pre_copy::scratch(d, m.cell, p.live).is_some() {
                     pre_copy::forget(d, m.cell, p.live).await?;
-                } else {
-                    pre_copy::discard(d, &tmp).await?;
+                } else if let Err(err) = pre_copy::discard(d, &tmp).await {
+                    pre_copy::discard_later(d, &tmp, &err);
                 }
             }
             counts = result?;
-            aio::rename(&tmp, &self.stage).await.map_err(failed)?;
             pre_copy::forget(d, m.cell, p.live).await?;
         }
         aio::sync_dir(self.stage.parent().ok_or_else(invalid)?).await.map_err(failed)?;
