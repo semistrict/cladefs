@@ -3198,10 +3198,10 @@ pub enum UnmadeDescription {
     /// There is none: the making stopped before it.
     Absent,
     /// It is no whole description, for the reason said: a crash tore it before the making synced
-    /// it (board 19787). It names no cell for certain, nor will it later: the directory is of no
-    /// use but to be removed. A making publishes its cell once its description is durable, but
-    /// where its durability is deferred ([`crate::defer_durability_on`]): what the bucket holds of
-    /// such a one's cell nothing here can name.
+    /// it (board 19787). It names no cell for certain, nor will it later. The bucket may hold one
+    /// all the same, if it was a fork's, published before its directory was made, or one whose
+    /// durability was deferred ([`crate::defer_durability_on`]): only the directory's path may
+    /// tell which.
     Torn(String),
     /// It is whole.
     Whole(UnmadeCell),

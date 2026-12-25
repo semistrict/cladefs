@@ -768,31 +768,29 @@ const CLEARED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(
 const CLEARED_AGAIN_AT_MOST: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Clears what a prior run left on `pool`'s disks as `daemon` starts, and returns how many: its
-/// staging directories, and the ephemeral cells a crash cut the making of short, each with the
-/// bucket's record of its cell if it has one of its own (review 444 #2816, board 19197). A staging
-/// directory that can't be cleared now, or that a directory unread may hold, is tried again while
-/// the daemon runs (board 19734); such a cell, by its next start.
+/// staging directories, and the cells a crash cut the making of short that no caller will ask for
+/// ([`made_for_nobody`]), each with the bucket's record of its cell if it has one of its own (review
+/// 444 #2816, board 19197). One that can't be cleared now is tried again while the daemon runs
+/// (boards 19734, 19750), as are the staging directories a directory unread may hold; the cells such
+/// a one may, by the next start.
 pub(crate) async fn clear_leftovers(daemon: &Arc<Daemon>, pool: &DiskPool) -> usize {
-    let left = pool.leftovers().await;
-    let mut cleared = 0;
-    for path in &left.cells {
-        let unmade = host_fs::blocking_async(|| {
-            use local_cell::UnmadeOwnership::OwnedUntaken;
-            matches!(local_cell::unmade_ownership_host(path), Ok(OwnedUntaken))
-                && matches!(local_cell::host_ephemeral(path), Ok(true))
+    let mut left = pool.leftovers().await;
+    let cells = std::mem::take(&mut left.cells);
+    let (mut cleared, uncleared) = leftover_cells_cleared(daemon, &cells).await;
+    // Those found now alone: a cell directory unmade later is one being made.
+    if let Some((_, err)) = uncleared.last() {
+        let err = err.clone();
+        let paths: Arc<[PathBuf]> = uncleared.into_iter().map(|(path, _)| path).collect();
+        clear_later(daemon, "a prior run's unmade cells".to_owned(), err, move |daemon| {
+            let paths = paths.clone();
+            async move {
+                let (_, uncleared) = leftover_cells_cleared(&daemon, &paths).await;
+                uncleared.into_iter().next_back().map_or(Ok(()), |(_, err)| Err(err))
+            }
         });
-        if !unmade.await {
-            continue;
-        }
-        match remove_unmade_bucket_cell(daemon, path).await {
-            Ok(()) => cleared += 1,
-            Err(err) => log::warn!(
-                "cladefsd: keeping {}, unmade, until the next start: {err}",
-                path.display()
-            ),
-        }
     }
     let (staging, failed) = leftover_staging_cleared(daemon, left).await;
+    cleared += staging;
     if let Some(err) = failed {
         clear_later(daemon, "a prior run's leftovers".to_owned(), err, |daemon| async move {
             let Some(pool) = daemon.disk_pool() else { return Ok(()) };
@@ -800,7 +798,54 @@ pub(crate) async fn clear_leftovers(daemon: &Arc<Daemon>, pool: &DiskPool) -> us
             failed.map_or(Ok(()), Err)
         });
     }
-    cleared + staging
+    cleared
+}
+
+/// Clears those of the cell directories `cells` that are [`made_for_nobody`]: how many it did, and
+/// those it could not, each with why.
+async fn leftover_cells_cleared(
+    daemon: &Arc<Daemon>,
+    cells: &[PathBuf],
+) -> (usize, Vec<(PathBuf, String)>) {
+    let (mut cleared, mut uncleared) = (0, Vec::new());
+    for path in cells {
+        let removing = async {
+            if !host_fs::blocking_async(|| made_for_nobody(&daemon.host, path)).await? {
+                return Ok::<_, Errno>(false);
+            }
+            // Alone: a caller that asks for the cell meanwhile makes it anew itself.
+            let _alone = hold_cell_alone(daemon, path).await?;
+            remove_unmade_bucket_cell(daemon, path).await?;
+            Ok(true)
+        };
+        match removing.await {
+            Ok(removed) => cleared += usize::from(removed),
+            Err(err) => uncleared.push((path.clone(), format!("{}: {err}", path.display()))),
+        }
+    }
+    (cleared, uncleared)
+}
+
+/// Whether the cell directory at `path` is one whose making a crash cut short, and whose caller
+/// won't ask for its cell again: an ephemeral one, whose call minted its ID and never answered, or
+/// one whose description doesn't name its cell (board 19787), which holds nothing. Any other is its
+/// caller's, whose next opening makes it anew.
+fn made_for_nobody(host: &cladefs_core::Host, path: &Path) -> Result<bool, Errno> {
+    use local_cell::UnmadeDescription;
+    let failed = |err: &dyn std::fmt::Display| {
+        log::warn!("cladefsd: reading {}, unmade: {err}", path.display());
+        Errno::EIO
+    };
+    if !unmade_on(host, path)? || local_cell::deleting_host(path).map_err(|err| failed(&err))? {
+        return Ok(false);
+    }
+    Ok(match local_cell::unmade_description_host(path).map_err(|err| failed(&err))? {
+        UnmadeDescription::Whole(described) => {
+            let marked = local_cell::unmade_ownership_host(path).map_err(|err| failed(&err))?;
+            described.ephemeral && marked.is_owned()
+        }
+        UnmadeDescription::Absent | UnmadeDescription::Torn(_) => true,
+    })
 }
 
 /// Clears the staging directories `left`: how many it did, and the last failure, one to read a

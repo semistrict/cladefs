@@ -496,6 +496,15 @@ impl DiskPool {
             .join(base32_id::Padded(cell.id).to_string())
     }
 
+    /// The cell whose own path ([`Self::cell_path`]) on one of the pool's disks `path` is: none of a
+    /// staging directory's, or of one elsewhere.
+    pub(crate) fn cell_at(&self, path: &Path) -> Option<CellId> {
+        let parsed = |name: Option<&std::ffi::OsStr>| base32_id::parse_padded(name?.to_str()?);
+        let id = parsed(path.file_name())?;
+        let cell = CellId { tenant: parsed(path.parent()?.file_name())?, id };
+        self.disks.iter().any(|disk| Self::cell_path(disk, cell) == path).then_some(cell)
+    }
+
     /// Ensures `<disk.cells_dir>/<TENANT_PADDED>` exists durably on `disk` and returns it.
     pub(crate) async fn ensure_tenant_dir(
         disk: &ManagedDisk,

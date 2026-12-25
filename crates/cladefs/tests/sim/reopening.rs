@@ -185,8 +185,47 @@ impl Shadow {
         found.extend(compare_caches(held, &reopened));
         found.extend(compare_keks(shadow, daemon, held).await);
         found.extend(thrown_away(held, &reopened, before, &after_boot, &after, disks));
+        found.extend(kept_for_nobody(shadow, disks).await?);
         drop(opened);
         Ok(found)
+    }
+}
+
+/// The cell directories at their own paths on `shadow`'s disk that a crash cut the making of short
+/// and no caller will ask for, and that its boot doesn't clear in good time (board 19787): those
+/// whose description doesn't name their cell, and the ephemeral, whose IDs their calls minted.
+async fn kept_for_nobody(
+    shadow: &madsim::runtime::NodeHandle,
+    disks: &Disks,
+) -> Result<Vec<String>, String> {
+    // The disk's paths are relative to its root, `/`.
+    let relative = |root: &PathBuf| root.strip_prefix("/").unwrap_or(root).join("cells");
+    let within: Vec<PathBuf> = disks.roots.iter().map(relative).collect();
+    let looking = madsim::time::Instant::now();
+    loop {
+        let unmade: Vec<PathBuf> = (host_fs::walk_disk(shadow.id()).into_keys())
+            .filter(|path| path.file_name().is_some_and(|name| name == "unmade"))
+            .filter_map(|marker| Some(marker.parent()?.to_owned()))
+            .filter(|dir| !is_staging(dir) && within.iter().any(|cells| dir.starts_with(cells)))
+            .collect();
+        let reading = shadow.spawn(host_fs::blocking_async(move || {
+            unmade
+                .into_iter()
+                .filter_map(|dir| {
+                    let described = local_cell::unmade_description_host(&Path::new("/").join(&dir));
+                    match described {
+                        Ok(local_cell::UnmadeDescription::Whole(cell)) if !cell.ephemeral => None,
+                        described => Some(format!("/{}, {described:?}", dir.display())),
+                    }
+                })
+                .collect::<Vec<_>>()
+        }));
+        let kept = reading.await.map_err(|err| format!("the shadow's unmade cells: {err}"))?;
+        if kept.is_empty() || looking.elapsed() > SHADOW_WITHIN {
+            let said = |dir| format!("{dir}: unmade, for nobody, and kept by a fresh daemon");
+            return Ok(kept.into_iter().map(said).collect());
+        }
+        madsim::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
