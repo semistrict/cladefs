@@ -258,7 +258,55 @@ pub async fn hold(most: std::time::Duration) {
     #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
     let most = most.min(REWIND_MAX_HOLD);
     let millis = u64::try_from(most.as_millis()).unwrap_or(u64::MAX);
+    #[cfg(any(test, feature = "testing"))]
+    let _holding = Holding::start();
     tokio::time::sleep(std::time::Duration::from_millis(below(millis))).await;
+}
+
+/// cladefs: how long this thread's run has had something held ([`hold`]): two holds at once count
+/// once, one still held as far as it got. A simulation's bound on how long work may take leaves it
+/// out (board 19724), as no count of the holds a path may cross stays true: which it crosses, and
+/// how often, changes with the code.
+#[cfg(any(test, feature = "testing"))]
+pub fn held() -> std::time::Duration {
+    RUN.with(|run| {
+        run.borrow().as_ref().map_or(std::time::Duration::ZERO, |run| {
+            run.held + run.held_since.map_or(std::time::Duration::ZERO, |since| since.elapsed())
+        })
+    })
+}
+
+/// A [`hold`] in progress, over once dropped: its caller given up on with it too.
+#[cfg(any(test, feature = "testing"))]
+struct Holding;
+
+#[cfg(any(test, feature = "testing"))]
+impl Holding {
+    fn start() -> Self {
+        RUN.with(|run| {
+            if let Some(run) = run.borrow_mut().as_mut() {
+                run.holding += 1;
+                run.held_since.get_or_insert_with(tokio::time::Instant::now);
+            }
+        });
+        Self
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Drop for Holding {
+    fn drop(&mut self) {
+        RUN.with(|run| {
+            if let Some(run) = run.borrow_mut().as_mut() {
+                run.holding = run.holding.saturating_sub(1);
+                if run.holding == 0
+                    && let Some(since) = run.held_since.take()
+                {
+                    run.held += since.elapsed();
+                }
+            }
+        });
+    }
 }
 
 /// cladefs: notes that the code did what none may, `what`, as FoundationDB's simulation fails a run
@@ -331,6 +379,10 @@ struct Run {
     /// The sites asked about: `(enabled_for_run, asked_count, fired_count)`.
     sites: std::collections::BTreeMap<(&'static str, u32), (bool, u64, u64)>,
     state: u64,
+    /// The [`hold`]s in progress, since when there has been one, and how long there was before.
+    holding: usize,
+    held_since: Option<tokio::time::Instant>,
+    held: std::time::Duration,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -355,7 +407,14 @@ pub fn enable(seed: u64) -> bool {
     let on = !mix(seed ^ 0xb066_1f1e).is_multiple_of(5);
     RUN.with(|run| {
         let state = mix(seed ^ 0x5eed);
-        *run.borrow_mut() = on.then(|| Run { seed, sites: Default::default(), state });
+        *run.borrow_mut() = on.then(|| Run {
+            seed,
+            sites: Default::default(),
+            state,
+            holding: 0,
+            held_since: None,
+            held: std::time::Duration::ZERO,
+        });
     });
     on
 }

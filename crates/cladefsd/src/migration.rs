@@ -296,8 +296,18 @@ impl crate::cells::DeleteReservation for Deleting {
     }
 }
 
-fn status(what: impl std::fmt::Display, err: impl std::fmt::Display) -> Status {
-    Status::internal(format!("{what}: {err:#}"))
+/// The status of a step that failed with `err`, `what` it was doing: with the errno of its cause,
+/// so that the caller can tell a moment's trouble from a refusal (board 19531). Never `EEXIST` nor
+/// `EAGAIN`, which are a migration's answers of who holds the cell, given by those that know
+/// ([`control_errno`]): a file found where none was meant to be would say the target took it.
+fn status(what: impl std::fmt::Display, err: impl Into<anyhow::Error>) -> Status {
+    let err = cladefs_core::Error::new(err);
+    let reason = format!("{what}: {err:#}");
+    let errno = match crate::cells::errno_of(format_args!("{what}"), err) {
+        Errno::EEXIST | Errno::EAGAIN => Errno::EIO,
+        errno => errno,
+    };
+    crate::control::saying(errno, reason)
 }
 
 async fn within<T>(
