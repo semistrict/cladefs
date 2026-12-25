@@ -645,6 +645,12 @@ mod host {
         }
     }
 
+    /// Whether `err` is the daemon's, that the host's memory is full: a limit, not a failure.
+    fn refused(err: &anyhow::Error) -> bool {
+        err.downcast_ref::<cladefs::Error>().and_then(cladefs::Error::errno)
+            == Some(cladefs::Errno::ENOMEM)
+    }
+
     struct Host<'a> {
         test_setup: &'a TestSetup,
         root: PathBuf,
@@ -714,9 +720,16 @@ mod host {
             machine.disk_window(self.settings.window);
             machine.xfs_dax_root();
             machine.vsock(&listening.uds);
-            let firecracker = machine
-                .spawn_api(&self.root, &self.test_setup.test_case, &name, &Vm::api_socket(&name))
-                .with_context(|| format!("booting {name}"))?;
+            let api = Vm::api_socket(&name);
+            let firecracker =
+                match machine.spawn_api(&self.root, &self.test_setup.test_case, &name, &api) {
+                    // The host filled up since the fork, by the VMs started just before.
+                    Err(err) if refused(&err) => {
+                        eprintln!("cells-per-host: {name}'s boot refused: {err:#}");
+                        return Ok(None);
+                    }
+                    booted => booted.with_context(|| format!("booting {name}"))?,
+                };
             Ok(Some(Started { name, firecracker, listening, restore_started: None, cell_ms }))
         }
 
@@ -731,10 +744,7 @@ mod host {
                 &mem_socket,
             ) {
                 Ok(cell) => cell,
-                Err(err)
-                    if err.downcast_ref::<cladefs::Error>().and_then(cladefs::Error::errno)
-                        == Some(cladefs::Errno::ENOMEM) =>
-                {
+                Err(err) if refused(&err) => {
                     eprintln!("cells-per-host: {name}'s memory fork refused: {err:#}");
                     return Ok(None);
                 }
