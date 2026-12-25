@@ -771,6 +771,11 @@ impl Install {
         peer: &str,
         expected: &[u8],
     ) -> Result<Counts, Status> {
+        // A step of the target's failing with the errno given, as its disk's would.
+        fail::fail_point!("cladefsd::staging_handover", |errno| {
+            let errno = errno.and_then(|errno| errno.parse().ok());
+            Err(failed(Errno::from_raw(errno.expect("staging_handover=return(ERRNO)"))))
+        });
         let mut counts = Counts::default();
         let m = self.placement;
         if aio::exists(&self.path).await.map_err(failed)? {

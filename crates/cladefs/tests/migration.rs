@@ -540,6 +540,23 @@ fn a_bucket_failing_for_a_moment_says_its_errno_and_the_hand_over_goes_on() {
     let failed = forked.source.hand_over(forked.child).unwrap_err();
     assert_eq!(failed.errno(), Some(cladefs::Errno::EIO), "{failed:#}");
     assert!(forked.here().exists(), "a hand-over that failed leaves the source its cell");
+
+    // The target failing with an errno that would say, were it an answer, that it refuses the cell
+    // or who holds it: the hand-over is neither ended nor taken for done, and can be asked again.
+    use cladefs::Errno;
+    for (failing, said) in [
+        (Errno::EROFS, Errno::EROFS),
+        (Errno::ESTALE, Errno::ESTALE),
+        (Errno::EBUSY, Errno::EIO),
+        (Errno::EAGAIN, Errno::EIO),
+        (Errno::EEXIST, Errno::EIO),
+    ] {
+        let staging = format!("cladefsd::staging_handover=return({})", failing.raw());
+        forked.restart_with(1, &[("FAILPOINTS", &staging)]);
+        let failed = forked.source.hand_over(forked.child).unwrap_err();
+        assert_eq!(failed.errno(), Some(said), "{failing:?}: {failed:#}");
+        assert!(forked.here().exists(), "{failing:?}: the source lost its cell");
+    }
     forked.restart(1);
     forked.source.hand_over(forked.child).unwrap();
     assert!(!forked.here().exists(), "the source keeps nothing of a cell handed over");
