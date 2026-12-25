@@ -2060,28 +2060,16 @@ fn run_concurrent_phase(
                         let at = rng.range(0, max_pages + 1) * ps;
                         // The guest touches its pages meanwhile: a fault served halfway must not
                         // put back what they held, for the read below to find (board 19798).
-                        let done = AtomicBool::new(false);
-                        std::thread::scope(|scope| {
-                            scope.spawn(|| {
-                                while !done.load(Ordering::Acquire) {
-                                    for page in (at..at + len).step_by(ps as usize) {
-                                        // SAFETY: Inside the window, mapped as long as the session;
-                                        // any value will do.
-                                        unsafe {
-                                            std::ptr::read_volatile(
-                                                (pmem_base + page as usize) as *const u8,
-                                            )
-                                        };
-                                    }
-                                }
-                            });
-                            let result =
-                                shadow.discard(at, len, |a, l| stream.lock().unwrap().discard(a, l));
-                            done.store(true, Ordering::Release);
-                            result.unwrap_or_else(|e| {
+                        shadow
+                            .discard(at, len, |at, len| {
+                                let pages = (at..at + len).step_by(ps as usize);
+                                raced_by_reads(pmem_base, pages, || {
+                                    stream.lock().unwrap().discard(at, len)
+                                })
+                            })
+                            .unwrap_or_else(|e| {
                                 panic!("ORACLE 2 VIOLATION: DISCARD({at:#x}, {len:#x}) failed: {e:?}")
                             });
-                        });
                         // Immediately verify discarded range reads back as zeros.
                         shadow.read_and_verify_live(pmem_base, at, len, "post-discard-zeros");
                         stats.discards.fetch_add(1, Ordering::Relaxed);
@@ -2383,6 +2371,33 @@ impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
+}
+
+/// Does `work` while the guest touches the bytes at `offsets` of its window over and over, so that
+/// their faults come at any moment of it. Call it with their pages locked: these are plain reads.
+fn raced_by_reads<T>(
+    pmem_base: usize,
+    offsets: impl Iterator<Item = u64> + Clone + Send,
+    work: impl FnOnce() -> T,
+) -> T {
+    let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
+    let started = &std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let stopped = stop.0.clone();
+        scope.spawn(move || {
+            started.wait();
+            while !stopped.load(Ordering::Acquire) {
+                for offset in offsets.clone() {
+                    // SAFETY: Inside the window, mapped as long as the session; any value will do.
+                    unsafe { std::ptr::read_volatile((pmem_base + offset as usize) as *const u8) };
+                }
+            }
+        });
+        // Dropped as `work` ends, by a panic too: the scope waits for the reader.
+        let _stop = stop;
+        started.wait();
+        work()
+    })
 }
 
 #[test]
@@ -3627,25 +3642,13 @@ fn fdisk_over_budget_collapse_races_a_fault_in_the_discard() {
             let at = block * NODES * NODE_BYTES;
             let kept = at + (NODES - 1) * NODE_BYTES;
             shadow.write_live(base, kept, &vec![0xA5u8; NODE_BYTES as usize]);
-            let started = std::sync::Barrier::new(2);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    started.wait();
-                    // One after another, so that some fault comes as the kept node is copied.
-                    for node in (at..kept).step_by(NODE_BYTES as usize) {
-                        // SAFETY: Inside the window, mapped as long as the session; any value will
-                        // do.
-                        unsafe { std::ptr::read_volatile((base + node as usize) as *const u8) };
-                    }
-                });
-                shadow
-                    .discard(at, kept + ps - at, |at, len| {
-                        let mut stream = session.stream.lock().unwrap();
-                        started.wait();
-                        stream.discard(at, len)
-                    })
-                    .expect("over-budget discard raced by faults failed");
-            });
+            shadow
+                .discard(at, kept + ps - at, |at, len| {
+                    // One node after another, so that some fault comes as the kept one is copied.
+                    let nodes = (at..kept).step_by(NODE_BYTES as usize);
+                    raced_by_reads(base, nodes, || session.stream.lock().unwrap().discard(at, len))
+                })
+                .expect("over-budget discard raced by faults failed");
             let ctx = format!("collapse-race windows={windows} kept={kept:#x}");
             shadow.read_and_verify_live(base, at, kept + NODE_BYTES - at, &ctx);
         }
