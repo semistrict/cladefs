@@ -240,7 +240,8 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
     }
 
     // 5. A bucket an older build left, under each `[bucket] ratchet`: raised by the hosts' boot, or
-    //    by an operator while they refuse to; then written, by them and after a crash.
+    //    by an operator while they refuse to; then written, by them and after a crash. A cell is
+    //    made before the operator's raise, where the hosts serve by then, and after it.
     for (seed, (&policy, storage)) in (105..).zip(
         (RATCHET_POLICIES.iter())
             .flat_map(|policy| INITIAL_STORAGE_VERSIONS.map(|storage| (policy, storage))),
@@ -248,16 +249,17 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
         let mut cfg = ClusterConfig::standard_3host();
         cfg.initial_storage = Some(storage);
         cfg.ratchet_policy = policy;
+        let create = Op::CreateCell {
+            host: 1,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Wal,
+            ephemeral: false,
+            large_cap: false,
+            short_upload_interval: false,
+        };
         let ops = vec![
-            Op::CreateCell {
-                host: 1,
-                tenant: 0,
-                kind: SimCellKind::Disk,
-                fsync: SimFsync::Wal,
-                ephemeral: false,
-                large_cap: false,
-                short_upload_interval: false,
-            },
+            create,
             Op::GuestWriteCommit {
                 cell_idx: 0,
                 commit: SimCommit::Uploaded,
@@ -266,6 +268,7 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
                 salt: 41,
             },
             Op::RatchetBucket,
+            create,
             Op::GuestWriteCommit {
                 cell_idx: 0,
                 commit: SimCommit::Uploaded,
@@ -553,11 +556,13 @@ pub fn core_and_config_seeds() -> Vec<Vec<u8>> {
             Op::NetworkFault { kind: NetFaultKind::Heal },
             Op::CheckReopenEquivalence { host: 0 },
             Op::GuestReadVerify { cell_idx: 0 },
+            // Left to the end, where the final check reads it.
+            Op::MakeVersion { cell_idx: 0, keep_last: 2 },
         ];
         out.push(tape::encode_schedule(&base_schedule(401, cfg, ops)));
     }
 
-    // 2. GCS Zonal + PauseHost (zombie) + RivalTake + StaleManagerAsk + DropCell + DeleteCell + DiskFault.
+    // 2. GCS Zonal + PauseHost (zombie) + RivalTake + StaleManagerAsk + DropCell + DeleteCell.
     {
         let mut cfg = ClusterConfig::standard_3host();
         cfg.host_count = 3;
@@ -596,8 +601,6 @@ pub fn core_and_config_seeds() -> Vec<Vec<u8>> {
                 ask: StaleAsk::TakeBackOldToken,
                 pause: false,
             },
-            Op::DiskFault { io_faults: true, nvme_latency: true, crash_cut: true },
-            Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: false },
             Op::DropCell { cell_idx: 0 },
             Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: false },
             Op::DeleteCell { cell_idx: 1 },
@@ -633,6 +636,92 @@ pub fn core_and_config_seeds() -> Vec<Vec<u8>> {
             Op::TenantControl { host: 0, tenant: 1, grant: false },
         ];
         out.push(tape::encode_schedule(&base_schedule(403, cfg, ops)));
+    }
+
+    // 4. A host's disk failing calls and cut mid-syscall under commits at both levels, the bucket
+    //    whole; then a fresh daemon held against the live one, a lossy network, and a one-cell pass.
+    {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.host_count = 2;
+        cfg.nvme_latency = true;
+        // Its holds alone can take the first create past its deadline, and every op after with it.
+        cfg.buggify = false;
+        let write = |commit, burst_len, salt| Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit,
+            size: WriteSize::Block4K,
+            burst_len,
+            salt,
+        };
+        let mut ops = vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: true,
+            },
+            write(SimCommit::Uploaded, 2, 131),
+            Op::DiskFault { io_faults: true, nvme_latency: true, crash_cut: true },
+        ];
+        for salt in 0..6 {
+            ops.push(write(SimCommit::Ordered, 3, 140 + salt));
+            ops.push(write(SimCommit::Uploaded, 3, 150 + salt));
+            ops.push(Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false });
+        }
+        ops.extend([
+            Op::DiskFault { io_faults: false, nvme_latency: true, crash_cut: false },
+            Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false },
+            Op::GuestOpen { cell_idx: 0 },
+            write(SimCommit::Uploaded, 2, 160),
+            Op::CheckReopenEquivalence { host: 1 },
+            Op::NetworkFault { kind: NetFaultKind::Lossy { rate_pct: 5, latency_ms: 10 } },
+            Op::GuestReadVerify { cell_idx: 0 },
+            Op::NetworkFault { kind: NetFaultKind::Heal },
+            Op::CollectPass { cell_idx: 0, one_cell: true, kill_midway: false },
+        ]);
+        let mut sched = base_schedule(404, cfg, ops);
+        sched.verify_gc_quiet = true;
+        out.push(tape::encode_schedule(&sched));
+    }
+
+    // 5. A fresh daemon held against one whose memory took what a fresh one reads back: extents
+    //    freed in a cell open all along, and objects evicted from a cache too small for them.
+    {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.host_count = 1;
+        cfg.tight_part_cache = true;
+        cfg.buggify = false;
+        let write = |size, salt| Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Uploaded,
+            size,
+            burst_len: 2,
+            salt,
+        };
+        let mut ops = vec![
+            Op::CreateCell {
+                host: 0,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::GuestOpen { cell_idx: 0 },
+        ];
+        ops.extend((0..4).map(|salt| write(WriteSize::MultiPart96K, 170 + salt)));
+        ops.extend([
+            write(WriteSize::Block4K, 180),
+            Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Uploaded },
+            Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Uploaded },
+            Op::CheckReopenEquivalence { host: 0 },
+            Op::GuestReadVerify { cell_idx: 0 },
+        ]);
+        out.push(tape::encode_schedule(&base_schedule(405, cfg, ops)));
     }
 
     out
@@ -743,13 +832,21 @@ pub fn op_dictionary() -> Vec<Vec<u8>> {
             warm: false,
         },
         Op::CollectPass { cell_idx: 0, one_cell: false, kill_midway: false },
+        Op::CollectPass { cell_idx: 0, one_cell: true, kill_midway: false },
+        Op::CheckReopenEquivalence { host: 1 },
+        Op::CheckReopenEquivalence { host: 2 },
         Op::MigrateEphemeral { cell_idx: 0, target_host: 2 },
         Op::HandOverEphemeral { cell_idx: 0 },
         Op::PrepareEphemeralPromotion { cell_idx: 0 },
         Op::PromoteEphemeral { cell_idx: 0 },
         Op::HandoverCell { cell_idx: 0, target_host: 2, action: HandoverAction::PreCopyAndCommit },
         Op::NetworkFault { kind: NetFaultKind::CutHost { host: 1 } },
+        Op::NetworkFault { kind: NetFaultKind::Lossy { rate_pct: 5, latency_ms: 10 } },
         Op::NetworkFault { kind: NetFaultKind::Heal },
+        // Disks
+        Op::DiskFault { io_faults: true, nvme_latency: false, crash_cut: false },
+        Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: true },
+        Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: false },
     ];
     ops.into_iter().map(|op| tape::encode_op(op).to_vec()).collect()
 }

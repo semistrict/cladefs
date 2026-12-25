@@ -15,9 +15,11 @@ pub mod config;
 pub mod corpus;
 pub mod coverage_guards;
 pub mod executor;
+pub mod heal;
 pub mod model;
 pub mod observer;
 pub mod ops;
+pub mod reopening;
 pub mod rpc;
 pub mod rpc_inventory;
 pub mod rules;
@@ -68,6 +70,15 @@ pub fn replay_corpus_and_report() -> (CoverageReport, usize) {
         let mut trace = StateTrace::default();
         let report = run_tape(&seed, &mut trace);
         let _ = cov.harvest();
+        // The ops of a schedule whose cell was never made are skipped, one and all, and another
+        // schedule's may hide that in what they reach together.
+        let schedule = tape::decode_schedule(&seed);
+        let creating = schedule.ops.iter().find(|op| matches!(op, ops::Op::CreateCell { .. }));
+        assert!(
+            creating.is_none_or(|op| report.ops_done.contains(&op.tag())),
+            "the corpus's schedule of seed {} made no cell",
+            schedule.madsim_seed
+        );
         merged.merge(&report);
     }
     (merged, cov.covered_edges())

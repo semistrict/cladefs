@@ -364,6 +364,10 @@ impl SeedProfile {
         let r = rng.next_u8();
         let a = rng.next_u8();
         let b = rng.next_u8();
+        // The profiles named for them meet disk faults in every schedule, not one in a few.
+        if matches!(self, Self::Cutting | Self::EphemeralDisk) && rng.chance(1, 6) {
+            return disk_fault(b);
+        }
         match self {
             Self::PeerWal | Self::WalFollows => match r % 16 {
                 0 => Op::GuestOpen { cell_idx: a },
@@ -514,7 +518,7 @@ impl SeedProfile {
                 _ => Op::SyncCell { cell_idx: a },
             },
             // Comprehensive Swarm & all other profiles draw across the full Op surface!
-            _ => match r % 33 {
+            _ => match r % 34 {
                 0 => Op::CreateCell {
                     host: a,
                     tenant: b % 3,
@@ -610,8 +614,14 @@ impl SeedProfile {
                 29 => Op::RivalTake { cell_idx: a, rival_host: b },
                 30 => Op::CheckReopenEquivalence { host: a },
                 31 => Op::RatchetBucket,
+                32 => disk_fault(b),
                 _ => Op::InspectHost { host: a },
             },
         }
     }
+}
+
+/// The disks' faults `b` picks: failing calls, crash cuts amid them, both, or neither any more.
+fn disk_fault(b: u8) -> Op {
+    Op::DiskFault { io_faults: b & 1 != 0, nvme_latency: b & 4 != 0, crash_cut: b & 2 != 0 }
 }

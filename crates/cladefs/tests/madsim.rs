@@ -876,6 +876,14 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         );
     }
 
+    // An op always refused reaches nothing, whatever its schedules say. A tenant's socket is outside
+    // the simulation, so that TenantControl is refused there (`ExecCtx::op_tenant_control`).
+    let tenant_control = sim::ops::Op::TenantControl { host: 0, tenant: 0, grant: true }.tag();
+    let never_done: Vec<u8> = (0..sim::ops::Op::VARIANT_COUNT as u8)
+        .filter(|tag| *tag != tenant_control && !report.ops_done.contains(tag))
+        .collect();
+    assert!(never_done.is_empty(), "ops the unified corpus never got done, by tag: {never_done:?}");
+
     for milestone in [
         "wal_cell_created",
         "wal_attached_cross_zone",
@@ -894,10 +902,19 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "fork_created",
         "version_reader_pinned",
         "version_reader_verified",
+        "versions_listed",
+        "tenant_cell_committed",
+        "stale_token_fenced",
         "collector_pass",
         "cell_shredded",
+        "collector_cell_pass",
+        "gc_quiet_verified",
+        "disk_call_failed",
+        "disk_crash_cut",
+        "network_lossy",
         "reopen_equivalence_checked",
         "final_cell_verified",
+        "final_version_verified",
     ] {
         assert!(
             report.milestones.contains(milestone),

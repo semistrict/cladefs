@@ -235,6 +235,7 @@ pub fn clear_thread_state() {
     LOST.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
     DEAD.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
     ODDS.lock().unwrap().retain(|((_, tid), _)| *tid != thread);
+    FAILED.lock().unwrap().retain(|((_, tid), _)| *tid != thread);
     {
         let mut lat = LATENCY.lock().unwrap();
         lat.retain(|((_, tid), _)| *tid != thread);
@@ -407,6 +408,14 @@ pub mod faults {
         if odds != Odds::NONE {
             all.push((simulation, odds));
         }
+    }
+
+    /// How many calls of the hosts' disks failed as the odds ([`set`]) said, since the simulation
+    /// began: a test that turned them on sees by it that they failed anything.
+    pub fn failed_calls() -> usize {
+        let simulation = super::current_sim();
+        let failed = super::FAILED.lock().unwrap();
+        failed.iter().find(|(of, _)| *of == simulation).map_or(0, |(_, calls)| *calls)
     }
 
     /// Simulated per-operation disk latency bounds (in microseconds) for async disk scopes
@@ -1062,6 +1071,22 @@ fn dead_at(path: &Path) -> io::Result<()> {
 /// The odds the disks' calls fail at ([`faults::set`]), of each simulation: by its runtime and
 /// thread, so simulations sharing a process or thread don't share them.
 static ODDS: Mutex<Vec<(SimKey, faults::Odds)>> = Mutex::new(Vec::new());
+/// How many calls the odds failed ([`faults::failed_calls`]), of each simulation.
+static FAILED: Mutex<Vec<(SimKey, usize)>> = Mutex::new(Vec::new());
+
+/// The failure `code` of `what`, which the odds drew: logged, and counted.
+fn injected(what: std::fmt::Arguments<'_>, code: i32) -> io::Error {
+    let simulation = current_sim();
+    let mut failed = FAILED.lock().unwrap();
+    failed.retain(|(of, _)| sim_alive(*of));
+    match failed.iter_mut().find(|(of, _)| *of == simulation) {
+        Some((_, calls)) => *calls += 1,
+        None => failed.push((simulation, 1)),
+    }
+    let error = errno(code);
+    log::warn!("host_fs: {what}, failed as the seed says: {error}");
+    error
+}
 
 /// Fails `what`, a call changing a simulated host's disk, adding data if `adds`, as the odds say:
 /// drawn only while they are above none, so that a seed's run with none draws as before; and
@@ -1077,9 +1102,7 @@ fn faulted(what: std::fmt::Arguments<'_>, adds: bool) -> io::Result<()> {
         true => libc::ENOSPC,
         false => libc::EIO,
     };
-    let error = errno(code);
-    log::warn!("host_fs: {what}, failed as the seed says: {error}");
-    Err(error)
+    Err(injected(what, code))
 }
 
 /// cladefs: fails `what`, a read of a file's data on a simulated host's disk, as the odds of reads
@@ -1090,9 +1113,7 @@ fn read_faulted(what: std::fmt::Arguments<'_>) -> io::Result<()> {
     if !madsim::rand::thread_rng().gen_bool(reads.min(1.0)) {
         return Ok(());
     }
-    let error = errno(libc::EIO);
-    log::warn!("host_fs: {what}, failed as the seed says: {error}");
-    Err(error)
+    Err(injected(what, libc::EIO))
 }
 
 /// The odds `of` the simulation's faults say, if above none and on a host's node: the
