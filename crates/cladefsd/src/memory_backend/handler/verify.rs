@@ -421,6 +421,7 @@ impl Vm {
                     let abort_scan =
                         |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                             abort.store(true, Ordering::Release);
+                            let peer_disconnected = self.gone.load(Ordering::Acquire);
                             let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
                             if let Err(err) = writer.shutdown(Shutdown::Both)
                                 && err.kind() != std::io::ErrorKind::NotConnected
@@ -432,7 +433,11 @@ impl Vm {
                             }
                             drop(writer);
                             if let Some(active) = uffd.take() {
-                                self.teardown_uffd(active, fault_addr.map(|addr| (addr, ps)));
+                                self.teardown_uffd(
+                                    active,
+                                    fault_addr.map(|addr| (addr, ps)),
+                                    peer_disconnected,
+                                );
                             }
                         };
                     while !verifying.is_finished() {

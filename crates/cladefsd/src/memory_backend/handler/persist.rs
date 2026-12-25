@@ -493,6 +493,7 @@ impl Vm {
             let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
             let abort_scan = |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                 abort.store(true, Ordering::Release);
+                let peer_disconnected = self.gone.load(Ordering::Acquire);
                 // Shut down the backend socket first so the peer observes backend loss immediately,
                 // then fence any live external peer before unregistering and waking UFFD (or defer
                 // UFFD release until exit if SIGKILL fails on a still-live peer; board #19695).
@@ -506,7 +507,11 @@ impl Vm {
                 }
                 drop(writer);
                 if let Some(active) = uffd.take() {
-                    self.teardown_uffd(active, fault_addr.map(|addr| (addr, ps)));
+                    self.teardown_uffd(
+                        active,
+                        fault_addr.map(|addr| (addr, ps)),
+                        peer_disconnected,
+                    );
                 }
             };
             // No return while it runs: the scope would wait for it.

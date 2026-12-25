@@ -3028,6 +3028,12 @@ impl Drop for Vm {
     /// `kqueue` `NOTE_EXIT` on macOS) so a disconnected VM retaining `MAP_PRIVATE` arena VMAs can
     /// never fault in newly allocated plaintext from a reused slab offset (board 15421).
     fn drop(&mut self) {
+        // Snapshot whether the peer already disconnected before shutting down our end of the
+        // socket: a peer that closed its own backend socket (clean VM poweroff) must be allowed to
+        // exit cleanly without `SIGKILL`, whereas a still-connected peer torn down by the daemon
+        // (drain, handler error) must be fenced with `SIGKILL` before UFFD unregister.
+        #[cfg(target_os = "linux")]
+        let peer_disconnected = self.gone.load(Ordering::Acquire);
         // Shut down the backend socket first so the peer observes backend loss immediately,
         // before tearing down queues, windows, or UFFD mappings.
         let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3060,11 +3066,12 @@ impl Drop for Vm {
             }
             self.abort_remaining_cold_faults();
             while self.cold.done_rx.try_recv().is_ok() {}
-            // Fence any live external lazy peer before unregistering and waking its UFFD ranges so
-            // no vCPU can resume on unregistered anonymous pages as zeros or lose write protection,
-            // while still waking any KVM `async_pf_execute` kworker or daemon worker blocked in
+            // Fence any still-connected external lazy peer before unregistering and waking its UFFD
+            // ranges so no vCPU can resume on unregistered anonymous pages as zeros or lose write
+            // protection, while still letting a cleanly-disconnected peer exit without `SIGKILL`
+            // and waking any KVM `async_pf_execute` kworker or daemon worker blocked in
             // `handle_userfault` even while Firecracker holds its dup fd open (board #19695).
-            self.close_uffd_on_dead_peer();
+            self.close_uffd_for_teardown(peer_disconnected);
         }
         // Unregister windows and drain any queued window requests early, releasing every borrowed
         // `Arc<OpenCell>` asynchronously on `self.runtime` if its `GUEST_STREAM` caller already

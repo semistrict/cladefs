@@ -2240,12 +2240,13 @@ mod uffd_eagain_tests {
             ]
         );
 
-        // Case 3: failed `SIGKILL` (`EPERM`) against a still-live external peer MUST retain the
-        // UFFD descriptor untouched (zero `unregister` or `wake` calls) so live vCPUs never
-        // resolve unregistered pages as zeros or lose write protection.
+        // Case 3: failed `SIGKILL` (`EPERM`) against a still-connected live external peer MUST
+        // retain the UFFD descriptor untouched (zero `unregister` or `wake` calls) so live vCPUs
+        // never resolve unregistered pages as zeros or lose write protection.
         let eperm_events = Arc::new(Mutex::new(Vec::new()));
         let mut kill_calls = 0usize;
         let retained = faults::teardown_uffd_with_fence(
+            false,
             false,
             || false,
             || {
@@ -2267,11 +2268,13 @@ mod uffd_eagain_tests {
             "failed SIGKILL must not unregister or wake a live peer's UFFD"
         );
 
-        // Case 4: transient `EINTR` followed by `Ok(())` on `SIGKILL` against a still-live peer
-        // retries and proceeds straight to `unregister` -> `wake` without waiting for exit.
+        // Case 4: transient `EINTR` followed by `Ok(())` on `SIGKILL` against a still-connected
+        // live peer retries and proceeds straight to `unregister` -> `wake` without waiting for
+        // exit.
         let retry_events = Arc::new(Mutex::new(Vec::new()));
         let mut retry_calls = 0usize;
         let dropped = faults::teardown_uffd_with_fence(
+            false,
             false,
             || false,
             || {
@@ -2302,6 +2305,7 @@ mod uffd_eagain_tests {
         let esrch_events = Arc::new(Mutex::new(Vec::new()));
         let dropped = faults::teardown_uffd_with_fence(
             false,
+            false,
             || false,
             || Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
             Box::new(RecordingUffd {
@@ -2315,6 +2319,34 @@ mod uffd_eagain_tests {
         assert!(dropped.is_none());
         assert_eq!(
             *esrch_events.lock().unwrap(),
+            vec![("unregister", base, total as u64), ("wake", base, total as u64)]
+        );
+
+        // Case 6: a cleanly-disconnected external peer (`peer_disconnected = true`) that has not
+        // yet finished exiting (`has_exited = false`) must NOT receive `SIGKILL`, while still
+        // unregistering and waking UFFD immediately so no kworker can wedge.
+        let clean_events = Arc::new(Mutex::new(Vec::new()));
+        let mut clean_kill_calls = 0usize;
+        let dropped = faults::teardown_uffd_with_fence(
+            false,
+            true,
+            || false,
+            || {
+                clean_kill_calls += 1;
+                Ok(())
+            },
+            Box::new(RecordingUffd {
+                events: Arc::clone(&clean_events),
+                fail_region_range: None,
+                peer_stream: None,
+            }),
+            &spans,
+            None,
+        );
+        assert!(dropped.is_none());
+        assert_eq!(clean_kill_calls, 0, "cleanly disconnected peer must not be SIGKILLed");
+        assert_eq!(
+            *clean_events.lock().unwrap(),
             vec![("unregister", base, total as u64), ("wake", base, total as u64)]
         );
     }
