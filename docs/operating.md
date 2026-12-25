@@ -230,6 +230,7 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
     With the daemon in `system.slice` and the VMs elsewhere that is the root cgroup, so the cold memory of the host's other services is swapped out too.
     To keep them out of it, put the daemon's slice and the VMs' in one parent slice of their own; to keep one service's memory in place, set `MemorySwapMax=0` on it.
   - **How much:** at most the shortage, 512 MiB a second, and an eighth of each VM's resident memory (64 MiB at most), counting only VMs in a cgroup of their own that don't stall on memory (PSI `some avg10 < 1%`, `full avg10 == 0`).
+    Put nothing but the VM in its cgroup: whatever else stalls there counts as the VM stalling.
     If every VM stalls, nothing is reclaimed so.
     If the kernel finds less than asked, the governor waits before it asks again, 2 s at first and up to 32 s; the cache doesn't grow for 5 s after a reclaim.
 - **Cold cache is evicted for good:** while the host is under memory pressure or has less than twice `headroom` available, the governor evicts every 5 s the cache's parts (1 MiB each) at least half swapped out, 512 MiB at most a time, never while the cache thrashes.
