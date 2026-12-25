@@ -295,8 +295,8 @@ pub struct Taking {
     pub keys: Option<Given>,
     /// cladefs: true only when taking an unpromoted ephemeral-promotion head
     /// (`head.promoting.is_some()`, board 14975 / review 231 finding 1171). Normal placements leave
-    /// this `false` and are refused with [`Error::Stale`] until cutover atomically clears
-    /// `promoting` and sets the real placement token.
+    /// this `false` and are refused with [`Error::Stale`] until the last write of the cut-over, which
+    /// clears `promoting` and sets the real placement token.
     pub for_promotion: bool,
     /// cladefs (board 16717): operator disaster-recovery override allowing takeover of a cell
     /// whose WAL's backup peer is unavailable, clearing [`layout::Record::wal_peer`] and

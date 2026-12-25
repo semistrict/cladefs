@@ -8,19 +8,29 @@
 //! 1. **Quiesced promotion** ([`promote_on`]): when the cell is closed (or its VM is paused via
 //!    `Device::release_cell`), re-packs live own extents from its sector-encrypted, hole-punched
 //!    local segments into framed bucket segments under a single multi-segment commit, writes the
-//!    initial bucket checkpoint (preserving `Spent`), swaps `Head` atomically, flips the local cell
-//!    directory to bucket-backed, and retires the ephemeral reference.
+//!    initial bucket checkpoint (preserving `Spent`), cuts over, and flips the local cell directory
+//!    to bucket-backed.
 //! 2. **Background pre-copy + fast cutover** ([`prepare_on`] / [`promote_on`] / [`abort_on`]):
 //!    while the VM continues running, pre-copy rounds periodically read live sealed own extents and
 //!    upload them as `Contents::continued` segments under an un-swapped `Head` (`end == 0`). At
 //!    cutover, `promote_on` stops the rounds, uploads only the delta written since the last round
-//!    (freeing any pre-copied extents the guest freed in the meantime), swaps `Head` atomically,
-//!    and flips the local directory so `Device::reopen_cell` resumes as a bucket-backed cell.
+//!    (freeing any pre-copied extents the guest freed in the meantime), cuts over, and flips the
+//!    local directory so `Device::reopen_cell` resumes as a bucket-backed cell.
 //! 3. **Live memory-cell promotion** ([`promote_on`] on a `Kind::Memory` cell served by
 //!    `ServeMemory`): validates and pre-copies live own extents while Firecracker stays live, then
-//!    briefly pauses the `ServeMemory` handler across the final delta upload, atomic head swap,
-//!    and local directory flip, reopens the promoted bucket-backed cell in the same tenant arena,
+//!    briefly pauses the `ServeMemory` handler across the final delta upload, the cut-over, and the
+//!    local directory flip, reopens the promoted bucket-backed cell in the same tenant arena,
 //!    rebinds placed cached extents, and resumes the handler without killing Firecracker.
+//!
+//! **The cut-over is two writes of the bucket** ([`Writer::acknowledge_with_checkpoint`]): the cell's
+//! state, naming its data, then its record, naming no promotion. The directory is frozen before the
+//! first (`PROMOTING_MARKER`), for good, so the data named is all there is, whichever host finishes:
+//! this one, asked to promote again, or the collector, once this one was decommissioned (board
+//! 19664).
+//!
+//! A cell offered to another host is not promoted, nor one being promoted offered: each call here
+//! takes the cell's entry of the registry ([`State`]), then asks whether it is offered, and an offer
+//! holds that entry until it stands (`migration::handover`; boards 19656, 19663).
 
 use crate::Daemon;
 use crate::control::saying;
@@ -696,7 +706,7 @@ async fn upload_continued_batch(
 /// 14975). For disk cells, refuses with `EBUSY` while a VM has the cell open or a peer live
 /// migration is active. For `Kind::Memory` cells currently served by `ServeMemory`, validates and
 /// pre-copies live own extents while Firecracker stays live, then briefly pauses the `ServeMemory`
-/// handler across the final delta upload, atomic head swap, and local directory flip before
+/// handler across the final delta upload, the cut-over, and the local directory flip before
 /// reopening the promoted bucket-backed cell in place. Runs to completion in a detached daemon task
 /// so canceling the gRPC caller never releases `_mig_guard`, `_slot`, or `_hold` while the
 /// blocking directory flip is still running (review 231 finding 1173).
@@ -917,9 +927,9 @@ async fn precopy_live_pass(
     Ok(())
 }
 
-/// Runs the quiesced cutover (delta upload -> `PROMOTING_MARKER` -> atomic bucket head swap ->
-/// local `store` flip) while the caller holds exclusive access to `path`. Returns `(result,
-/// crossed_barrier)` where `crossed_barrier` is `true` iff `PROMOTING_MARKER` was written and the
+/// Runs the quiesced cutover (delta upload -> `PROMOTING_MARKER` -> the cell's state, then its
+/// record, in the bucket -> local `store` flip) while the caller holds exclusive access to `path`.
+/// Returns `(result, crossed_barrier)` where `crossed_barrier` is `true` iff `PROMOTING_MARKER` was written and the
 /// directory did not complete flipping to bucket-backed.
 #[allow(clippy::too_many_arguments)]
 async fn finish_cutover(
@@ -950,7 +960,11 @@ async fn finish_cutover(
                     ));
                 }
                 crossed_barrier = true;
-                recover_already_uploaded(daemon, bucket, runtime, meta, head).await?
+                // Another host may have taken the cell since, at a token of its own, which this one
+                // must not get: it could take the cell back by it. The directory then becomes one
+                // that was the cell's, as if it had been flipped before that take.
+                let token = if is_at(&head, path) { head.token } else { token };
+                recover_already_uploaded(daemon, bucket, runtime, meta, head, token).await?
             }
             Promoted::Ready(_) => {
                 let StagedWriter {
@@ -1180,8 +1194,8 @@ async fn finish_cutover(
                     ));
                 }
 
-                // Atomically write the initial bucket checkpoint (preserving `spent`) and swap
-                // `Head`, clearing `Head::promoting = None` and publishing `token`.
+                // Write the initial bucket checkpoint (preserving `spent`), the state that names it,
+                // then the record, clearing `Head::promoting` and publishing `token`.
                 match writer.acknowledge_with_checkpoint(&spent, token).await {
                     Ok(Some(_)) => (Some(commit_tag), Some(capacity), token, stats),
                     Ok(None) => {
@@ -1194,13 +1208,16 @@ async fn finish_cutover(
                         ));
                     }
                     Err(ack_err) => {
-                        // If the head swap actually landed in object storage despite the returned
-                        // error (e.g. lost HTTP reply), recover and finish the local flip cleanly.
+                        // If the write of the record landed despite the returned error (e.g. lost
+                        // HTTP reply), recover and finish the local flip cleanly.
                         if let Ok(Some(head)) = bucket_cell::head::get(&**bucket, meta.cell).await
                             && head.end > 0
                             && head.promoting.is_none()
+                            && is_at(&head, path)
                         {
-                            recover_already_uploaded(daemon, bucket, runtime, meta, head).await?
+                            let token = head.token;
+                            recover_already_uploaded(daemon, bucket, runtime, meta, head, token)
+                                .await?
                         } else {
                             return Err(bucket_err_status(
                                 &format!("acknowledging promotion of {}", meta.cell),
@@ -1260,19 +1277,25 @@ async fn finish_cutover(
     (res, crossed_barrier)
 }
 
+/// Whether the cell of `head` is in the directory at `path`, no one having taken it elsewhere.
+fn is_at(head: &bucket_cell::layout::Head, path: &Path) -> bool {
+    head.copy == Some(cladefs_core::copies::at(path))
+}
+
+/// What the local flip needs of a cell promoted before, as its `head` says, its directory here to be
+/// placed at `token`.
 async fn recover_already_uploaded(
     daemon: &Daemon,
     bucket: &Arc<ObjectBucket>,
     runtime: &upload::Runtime,
     meta: &EphemeralMeta,
     head: bucket_cell::layout::Head,
+    token: u64,
 ) -> Result<(Option<u64>, Option<u64>, u64, Progress), Status> {
     bucket_cell::buggify::probe("promote_recover_already_uploaded");
     // Durable bucket ownership is confirmed for this committed head; clear stale ephemeral
     // provenance before fallible key-unwrap / recovery steps (review 293 finding 1710).
     cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
-    // Authoritative token already committed in the bucket head (board 15048, review 241 #1250).
-    let committed_token = head.token;
     let ring =
         upload::open_ephemeral_ring(bucket, runtime, meta.cell, meta.origin, &meta.promote_keys)
             .await
@@ -1282,7 +1305,7 @@ async fn recover_already_uploaded(
             .await
             .map_err(|err| bucket_err_status("recovering already-uploaded promoted cell", err))?;
     let capacity = recovered.state.capacity;
-    Ok((recovered.state.last_commit, capacity, committed_token, Progress::default()))
+    Ok((recovered.state.last_commit, capacity, token, Progress::default()))
 }
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
@@ -1633,6 +1656,7 @@ async fn promote_inner(
         // #1710).
         cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
         if meta.promoting {
+            crate::copies::refuse_offered(&daemon, &path).map_err(control_errno)?;
             let flip_path = path.clone();
             let local = Arc::clone(daemon.host.local());
             crate::cells::blocking(move || {
@@ -1808,6 +1832,10 @@ pub async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status>
             }
         }
     };
+    // Its slot taken first, as every promotion call does: a hand-over that offers the cell holds
+    // this registry's entry as it does (`migration::handover`), so one of the two sees the other
+    // (board 19663).
+    crate::copies::refuse_offered(daemon, &path).map_err(control_errno)?;
     let had_active = active.is_some();
     if let Some(promo) = active {
         stop_active(&promo).await;
@@ -1851,25 +1879,17 @@ pub async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status>
         // After daemon restart (no in-memory `Active` entry), still allow aborting a persisted
         // prepare token so the next default-token promotion uses the host default (board 15048,
         // review 241 finding 1249).
-        let persisted =
-            local_cell::read_promote_prepared_token_on(&local, &reset_path).map_err(|err| {
-                log::warn!(
-                    "cladefsd: reading prepared token on {} during abort: {err:#}",
-                    reset_path.display()
-                );
-                Errno::EIO
-            })?;
-        if persisted.is_some() {
-            local_cell::mark_promote_prepared_on(&local, &reset_path, None).map_err(|err| {
-                log::warn!(
-                    "cladefsd: clearing persisted prepared token on {}: {err:#}",
-                    reset_path.display()
-                );
-                Errno::EIO
-            })?;
-            return Ok(());
+        let forgot = local_cell::forget_promote_prepared_token_on(&local, &reset_path);
+        match forgot.map_err(|err| {
+            log::warn!(
+                "cladefsd: clearing persisted prepared token on {}: {err:#}",
+                reset_path.display()
+            );
+            Errno::EIO
+        })? {
+            true => Ok(()),
+            false => Err(Errno::ENOENT),
         }
-        Err(Errno::ENOENT)
     })
     .await
     .map_err(control_errno)?;

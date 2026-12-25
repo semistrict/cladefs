@@ -49,7 +49,7 @@ fn regions(base: u64) -> Vec<GuestRegion> {
     ]
 }
 
-async fn serving() -> Arc<Daemon> {
+pub(super) async fn serving() -> Arc<Daemon> {
     for _ in 0..6000 {
         if let Some(d) = current_daemon().filter(|d| d.serving()) {
             return d;
@@ -609,7 +609,7 @@ use cladefs::cladefsd::control::proto::{
 };
 
 /// Host 1 closes the cells of `plan` and offers them: what host 2 is asked for, to move them.
-async fn start(plan: CellHandover, transfer: Vec<u8>) -> ReceiveCellHandoverRequest {
+pub(super) async fn start(plan: CellHandover, transfer: Vec<u8>) -> ReceiveCellHandoverRequest {
     start_at(1, plan, transfer).await
 }
 
@@ -1984,7 +1984,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     assert_eq!(final_b.wal_peer, None);
 }
 
-async fn write_ephemeral_cell(
+pub(super) async fn write_ephemeral_cell(
     host: &madsim::runtime::NodeHandle,
     mgr: &madsim::runtime::NodeHandle,
     tag: u64,
@@ -2005,7 +2005,7 @@ async fn write_ephemeral_cell(
     (parent, child)
 }
 
-async fn verify_ephemeral_cell(
+pub(super) async fn verify_ephemeral_cell(
     host: &madsim::runtime::NodeHandle,
     parent: u64,
     child: u64,
@@ -2026,7 +2026,7 @@ async fn verify_ephemeral_cell(
     .unwrap();
 }
 
-async fn host_incarnation(node: &madsim::runtime::NodeHandle) -> u64 {
+pub(super) async fn host_incarnation(node: &madsim::runtime::NodeHandle) -> u64 {
     node.spawn(async {
         let d = serving().await;
         cladefs::ephemeral_host::host_on(d.host()).unwrap().incarnation()

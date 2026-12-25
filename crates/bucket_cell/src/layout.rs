@@ -293,9 +293,10 @@ pub struct Head {
     pub versions: Vec<Version>,
     /// cladefs: host incarnation currently preparing an ephemeral-to-bucket promotion (board 14975,
     /// board 15005): `Some(incarnation)` while the cell's head is staged before cutover (fencing
-    /// non-promotion takes without overloading `token == u64::MAX`, and letting the collector reap
-    /// the stranded head + segments if `incarnation` is decommissioned), cleared atomically to
-    /// `None` on cutover (`Writer::acknowledge_with_checkpoint`).
+    /// non-promotion takes without overloading `token == u64::MAX`), and `None` from the last write
+    /// of its cut-over on (`Writer::acknowledge_with_checkpoint`), which its state, naming the
+    /// cell's data (`end > 0`), landed before. If `incarnation` is decommissioned, the collector
+    /// makes that write, or ends the cell if its state never landed (board 19664).
     pub promoting: Option<u64>,
     /// cladefs: the epoch the cell's first claim opened, as its record says; none for a cell never
     /// opened by a claim ([`Head::opened_epoch`]).

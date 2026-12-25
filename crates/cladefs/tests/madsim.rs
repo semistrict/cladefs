@@ -27,6 +27,8 @@ mod device;
 mod gates;
 #[path = "madsim/post_copy.rs"]
 mod post_copy;
+#[path = "madsim/promotion.rs"]
+mod promotion;
 #[path = "madsim/read_only.rs"]
 mod read_only;
 #[path = "madsim/reopen.rs"]

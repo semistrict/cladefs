@@ -141,7 +141,7 @@ An ephemeral cell keeps its changes on one host.
 It can inherit a bucket version, held by its `<child>head` record (`ephemeral_owner`) and one permanent `<parent>refs/<at>/<child>` reference, or start without a parent.
 Its closed segments stay local and it has no uploader or versions of its own.
 The daemon records its incarnation in `[disk].ephemeral_journal`.
-`DecommissionHost` writes a tombstone for a lost host's incarnation so the collector can abandon its cells.
+`DecommissionHost` writes a tombstone for a lost host's incarnation so the collector can abandon its cells, or finish the promotion of one whose data is already in the bucket.
 
 For a live hand-over, the target copies segments while the guest runs.
 Then the source closes the cell and offers it, the target stages a whole copy of it, synced, and moves the cell with one conditional write of its record, which names the host and the one local directory (`<CELL>.<COPY>`) that is the cell.

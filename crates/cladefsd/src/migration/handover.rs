@@ -1123,7 +1123,7 @@ async fn discard(d: &Daemon, cell: CellId, path: &Path) {
 }
 
 /// Makes the files at `path`, just as the source's of the cell of `m`, this host's cell's: checked,
-/// placed at its token, and all of them durable.
+/// placed at its token, or for an ephemeral cell, at none, and all of them durable.
 async fn settle_in(d: &Daemon, m: &Placement, path: &Path) -> Result<(), Status> {
     match m.mode {
         Mode::Persistent { source_token, target_token } => {
@@ -1135,7 +1135,14 @@ async fn settle_in(d: &Daemon, m: &Placement, path: &Path) -> Result<(), Status>
             .map_err(failed)?;
             validate(d, path, m.cell, Some(target_token), false).await?;
         }
-        Mode::Ephemeral { .. } => validate(d, path, m.cell, None, true).await?.check(m)?,
+        Mode::Ephemeral { .. } => {
+            validate(d, path, m.cell, None, true).await?.check(m)?;
+            host_fs::blocking_async(|| {
+                local_cell::forget_promote_prepared_token_on(d.host.local(), path)
+            })
+            .await
+            .map_err(failed)?;
+        }
     }
     target::sync_tree(path).await.map_err(failed)
 }

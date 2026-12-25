@@ -62,6 +62,12 @@ const OWN_AT_ONCE: usize = 32;
 /// stays short.
 const STATE_EVERY: u64 = 256;
 
+/// The longest BUGGIFY holds a promotion between the two writes of its cut-over
+/// ([`Writer::acknowledge_with_checkpoint`]): long enough for its host to be lost, decommissioned
+/// and collected.
+#[cfg(feature = "full")]
+const BETWEEN_CUT_OVER_WRITES: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// cladefs: a state of a writer's, as [`Writer::write_state`] builds it: the head it names and
 /// the versions it names that its writer cut; numbered once it is to be written
 /// ([`Writer::numbered`]).
@@ -1601,12 +1607,20 @@ impl<B: Bucket> Writer<B> {
         Ok(())
     }
 
-    /// cladefs: acknowledges all uploaded pending segments up to the last completed commit,
-    /// writes a checkpoint at that segment with `extra_spent` merged into `state.spent` *before*
-    /// swapping the head, and names the segments, checkpoint, and final placement `final_token` in
-    /// a single atomic [`head::swap`] (board 14975, review 231 finding 1171). Used when promoting
-    /// an ephemeral cell so its `Spent` set, full state, and hand-off from the `u64::MAX`
-    /// pre-cutover sentinel token to `final_token` land atomically in one head swap.
+    /// cladefs: the cut-over of an ephemeral cell's promotion (board 14975, review 231 finding
+    /// 1171): acknowledges all uploaded pending segments up to the last completed commit, by a
+    /// checkpoint there with `extra_spent` merged into its `Spent` set, then two writes of the
+    /// bucket, which no single one replaces:
+    ///
+    /// 1. the epoch's state, which names the segments and the checkpoint. The bucket has all of the
+    ///    cell from here on, and no one but its host's promotion may take it;
+    /// 2. the record, which publishes `final_token`, and says that it is promoted no more
+    ///    ([`Head::promoting`](layout::Head::promoting)). The cell is any host's to take from here
+    ///    on.
+    ///
+    /// A host that stops between them promotes the cell again, and the cut-over with it. One lost
+    /// there is decommissioned, and the collector makes the second write for it
+    /// ([`crate::lifecycle::decommission`], board 19664).
     pub async fn acknowledge_with_checkpoint(
         &self,
         extra_spent: &extent_frame::spent::Spent,
@@ -1682,7 +1696,7 @@ impl<B: Bucket> Writer<B> {
         self.cut_over(through, key, state, final_token).await
     }
 
-    /// cladefs: [`Writer::acknowledge_with_checkpoint`]'s cutover (doc-33, Promotion): the
+    /// cladefs: [`Writer::acknowledge_with_checkpoint`]'s two writes (doc-33, Promotion): the
     /// segments to `through` and the checkpoint there, landed, counted by a GET, named by a state,
     /// then the record's cutover, a CAS of it publishing `final_token` and clearing `promoting`.
     /// `state`, the cell's as of `through`, with what the promotion spent.
@@ -1711,6 +1725,11 @@ impl<B: Bucket> Writer<B> {
             inner.track_data(checkpoint_key);
         }
         self.write_state(true, |head| head).await?;
+        #[cfg(feature = "full")]
+        if crate::buggify!() {
+            crate::buggify::hold(BETWEEN_CUT_OVER_WRITES).await;
+        }
+        failpoint!("writer::cut_over_landed");
         let mut held = self.held.lock().await;
         self.reconcile_wal_if_uncertain(&mut held).await?;
         let next = layout::Head { token: final_token, promoting: None, ..held.head.clone() };

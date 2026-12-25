@@ -657,7 +657,7 @@ pub async fn open_ephemeral_ring(
 
 /// cladefs: takes a freshly-prepared promoted cell's `Head` in `bucket` at `token` (creating a
 /// [`Writer`] bounded by `runtime.uploads` and holding its ring in `runtime.keys.ring`) so live
-/// extents can be uploaded and acknowledged atomically (board 14975).
+/// extents can be uploaded and acknowledged (board 14975).
 pub async fn promote_take_writer(
     bucket: Arc<ObjectBucket>,
     runtime: &Runtime,
@@ -668,7 +668,7 @@ pub async fn promote_take_writer(
     let read = head::read(&*bucket, cell).await?;
     // cladefs: pre-cutover heads are fenced by `Head::promoting: Some(incarnation)` (board 15005,
     // review 236 finding 1220) rather than overloading `token == u64::MAX`, so promotion
-    // writers take at `token: 0` until `acknowledge_with_checkpoint` atomically clears `promoting`
+    // writers take at `token: 0` until `acknowledge_with_checkpoint`'s last write clears `promoting`
     // and publishes the caller's final placement token.
     let taking = head::Taking {
         holder,

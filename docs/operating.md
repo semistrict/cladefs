@@ -767,6 +767,7 @@ A hand-over takes them all, or fails:
   `cladefsd` remembers this in memory alone: after its restart, what the disk holds is the cell, as after any crash.
 
 If a host holding ephemeral cells is lost permanently, call `DecommissionHost(incarnation)` (discoverable via `ListEphemeralHosts`, which counts the cells each owns) to write its tombstone in the bucket so the collector abandons its ephemeral cells.
+A cell whose promotion had already put its data in the bucket is kept: the collector finishes that promotion, and any host can open the cell then.
 An incarnation no cell names is refused with `ENOENT`, as it is most likely mistyped; `--none-ok` (`none_ok`) tombstones it anyway, for a host that may have made none.
 The daemon's own incarnation is refused with `EINVAL`.
 
@@ -777,8 +778,18 @@ A memory cell that `ServeMemory` serves is promoted in place, its VM running on.
 A disk cell must be released first (`EBUSY` otherwise):
 
 - `PrepareEphemeralPromotion(tenant, cell, [token])` — optionally pre-copies sealed live extents into the bucket while the VM continues running.
-- `PromoteEphemeralCell(tenant, cell, [token])` — at a paused/quiesced cutover (a disk's extent device `Released`), uploads the delta, atomically swaps the bucket head and initial checkpoint, converts the local cell directory to bucket-backed, and clears `promoting`.
+- `PromoteEphemeralCell(tenant, cell, [token])` — at a paused/quiesced cutover (a disk's extent device `Released`), uploads the delta, cuts over to the bucket, and converts the local cell directory to bucket-backed.
 - `AbortEphemeralPromotion(tenant, cell)` — cancels a prepared promotion cleanly.
+
+**The cutover is two writes of the bucket.**
+The first puts the cell's state there with its initial checkpoint, and from then on its data is safe without this host.
+The second writes the head, clearing `promoting`, and from then on other hosts can open the cell.
+If the daemon stops between them, or the call fails, call `PromoteEphemeralCell` again: it finishes what is left.
+If the host is lost between them, `ListEphemeralHosts` still counts the cell as that host's, and `DecommissionHost` lets the collector finish the promotion.
+
+**A cell is promoted or handed over, one at a time.**
+Each of these three calls fails with `EBUSY` while the cell is offered to another host, and a hand-over fails with `EBUSY` while a promotion of the cell is active.
+Finish or abort the first, then start the other.
 
 ## Live migration of bucket-backed cells
 
@@ -906,6 +917,7 @@ For **each VM**, use the following sequence.
    Save the digests and offers with the plan.
    An offer is good for one move: opening the cell on the source, or any other write of its head, ends it.
    A cell has one offer at a time; another plan's is refused with `EBUSY` until the first is aborted.
+   A cell with an active promotion is refused with `EBUSY` too, until that is finished or aborted.
    Keep the source paused and its memory export live.
 5. Send that plan, the digests, the offers and the source peer address to `ReceiveCellHandover` on the destination.
    The receiver asks for chunks it lacks or whose contents changed, including writes captured at the pause.
