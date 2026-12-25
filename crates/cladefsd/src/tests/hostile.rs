@@ -60,6 +60,7 @@ use proptest::test_runner::{Config, TestRunner};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -84,7 +85,6 @@ const GIVEN_EXTENTS: u64 = 12;
 /// TASK-343: the bytes of the filesystem's blocks each file under `dir` takes, by path, as
 /// `disk::count` counts them.
 fn files_taking(dir: &Path) -> BTreeMap<PathBuf, u64> {
-    use std::os::unix::fs::MetadataExt as _;
     let mut files = BTreeMap::new();
     let mut dirs = vec![dir.to_owned()];
     while let Some(dir) = dirs.pop() {
@@ -964,6 +964,8 @@ enum Page {
 struct Alice {
     client: CellClient,
     window: NonNull<u8>,
+    /// Her window's private memory, whose blocks are the host memory her private pages hold.
+    private_memory: std::fs::File,
     cell: u64,
     /// The sequence of her next extent.
     next: u64,
@@ -994,6 +996,24 @@ fn summary(bytes: &Result<Vec<u8>, impl std::fmt::Debug>) -> String {
     }
 }
 
+/// The private memory of this process's one window of `size` bytes (`cladefs-private-pages`).
+fn private_memory(size: u64) -> std::fs::File {
+    let mut found: Vec<std::fs::File> = (std::fs::read_dir("/proc/self/fd").unwrap())
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            // A descriptor closed since it was listed: not the private memory's.
+            let link = std::fs::read_link(&path).ok()?;
+            if !link.to_string_lossy().starts_with("/memfd:cladefs-private-pages") {
+                return None;
+            }
+            let memory = std::fs::File::open(&path).unwrap();
+            (memory.metadata().unwrap().len() == size).then_some(memory)
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "windows of {size:#x} bytes: {found:?}");
+    found.pop().unwrap()
+}
+
 impl Alice {
     /// Alice's cell at `path`, through the daemon at `socket`, her window made, and her root
     /// committed.
@@ -1016,9 +1036,11 @@ impl Alice {
         client.commit(Some(&root)).unwrap();
         let cell = client.cell();
         let pages = vec![Page::Unmapped; ALICE_PAGES];
+        let private_memory = private_memory((ALICE_PAGES * ps) as u64);
         Self {
             client,
             window,
+            private_memory,
             cell,
             next: 1,
             extents: BTreeMap::new(),
@@ -1055,6 +1077,13 @@ impl Alice {
 
     fn private_pages(&self) -> usize {
         self.pages.iter().filter(|page| matches!(page, Page::Private(_))).count()
+    }
+
+    /// Checks that her window holds host memory for her private pages alone: a page that is private
+    /// no more has given its memory back (board 8497).
+    fn check_private_memory(&self) -> Result<(), String> {
+        let held = self.private_memory.metadata().unwrap().blocks() * 512;
+        expect("private memory", held, self.private_pages() as u64 * page_size())
     }
 
     /// The window's pages `at`, and so many after as `pages` says, within it.
@@ -1240,7 +1269,7 @@ impl Alice {
         let unmapped = self.client.unmap(0, ALICE_PAGES as u64 * ps);
         expect("a case's first unmap", unmapped, Ok(()))?;
         self.pages.fill(Page::Unmapped);
-        Ok(())
+        self.check_private_memory()
     }
 
     /// `error`, at her op `index`, with what her window and model hold.
@@ -1267,7 +1296,8 @@ impl Alice {
     fn case(&mut self, ops: &[AliceOp]) -> Result<(), String> {
         self.begin()?;
         for (index, op) in ops.iter().enumerate() {
-            self.run(*op).map_err(|error| self.explained(index, error))?;
+            (self.run(*op).and_then(|()| self.check_private_memory()))
+                .map_err(|error| self.explained(index, error))?;
         }
         let ps = page_size() as usize;
         for at in 0..ALICE_PAGES {
