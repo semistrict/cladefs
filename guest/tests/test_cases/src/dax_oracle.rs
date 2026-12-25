@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MAX_ORACLE_LINE_BYTES: usize = 4096;
-const ORACLE_BARRIER_READ_TIMEOUT: Duration = Duration::from_secs(600);
+/// The longest a guest goes from one barrier to the next, unless its case says otherwise.
+pub const BARRIER_TIMEOUT: Duration = Duration::from_secs(600);
 const ORACLE_BARRIER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default AF_VSOCK port used for host-guest DAX oracle barriers.
@@ -156,15 +157,19 @@ pub fn cleanup_oracle_listener(uds: &Path, port: u32) {
 ///   self-test: pause VM, assert the oracle detects the exact byte mismatch on `cells[0]`,
 ///   resume VM, reply `ok`.
 /// - `done` — reply `ok` and wait for the VM to exit cleanly.
+///
+/// The guest sends its first within `barrier_timeout` of connecting, and each other within that of
+/// the one before.
 pub fn drive_vm_with_oracle(
     firecracker: &mut Firecracker,
     listener: &UnixListener,
     cladefsd: &Path,
     cells: &[cladefs::CellId],
     accept_timeout: Duration,
+    barrier_timeout: Duration,
 ) -> anyhow::Result<usize> {
     let mut stream = firecracker.accept_within(listener, Some(accept_timeout))?;
-    stream.set_read_timeout(Some(ORACLE_BARRIER_READ_TIMEOUT))?;
+    stream.set_read_timeout(Some(barrier_timeout))?;
     stream.set_write_timeout(Some(ORACLE_BARRIER_WRITE_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut verified_barriers = 0usize;
@@ -288,10 +293,17 @@ pub fn wait_vm_with_oracle(
     cells: &[cladefs::CellId],
     role: &str,
     accept_timeout: Duration,
+    barrier_timeout: Duration,
     min_barriers: usize,
 ) -> anyhow::Result<usize> {
-    let oracle_res =
-        drive_vm_with_oracle(&mut firecracker, listener, cladefsd, cells, accept_timeout);
+    let oracle_res = drive_vm_with_oracle(
+        &mut firecracker,
+        listener,
+        cladefsd,
+        cells,
+        accept_timeout,
+        barrier_timeout,
+    );
     cleanup_oracle_listener(uds, port);
     match oracle_res {
         Ok(verified) => {

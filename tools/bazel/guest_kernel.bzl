@@ -59,7 +59,8 @@ for patch in \\
     0022-dax-wait-for-folio-idle-before-disassociating.patch \\
     0023-xfs-dax-keep-page-faults-out-of-a-cow-write.patch \\
     0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch \\
-    0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch; do
+    0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch \\
+    0026-xfs-dont-read-ahead-past-the-end-of-the-target-in-log-recovery.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 

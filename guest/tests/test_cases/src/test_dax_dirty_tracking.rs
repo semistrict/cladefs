@@ -56,7 +56,7 @@ const ORACLE_PORT: u32 = 5082;
 mod host {
     use super::*;
     use crate::common::{cladefs_guest_should_run, create_disk_cell, setup_rootfs};
-    use crate::dax_oracle::{bind_oracle_listener, wait_vm_with_oracle};
+    use crate::dax_oracle::{BARRIER_TIMEOUT, bind_oracle_listener, wait_vm_with_oracle};
     use crate::vm::Vm;
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::Context;
@@ -99,6 +99,7 @@ RUN apk add --no-cache e2fsprogs xfsprogs xfsprogs-extra util-linux
                 &[cell],
                 role,
                 Duration::from_secs(120),
+                BARRIER_TIMEOUT,
                 min_barriers,
             )?;
             Ok(())

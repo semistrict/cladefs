@@ -99,6 +99,7 @@ commit 0022-dax-wait-for-folio-idle-before-disassociating.patch
 commit 0023-xfs-dax-keep-page-faults-out-of-a-cow-write.patch
 commit 0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch
 commit 0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch
+commit 0026-xfs-dont-read-ahead-past-the-end-of-the-target-in-log-recovery.patch
 rm -f "$index"
 kgit reset -q --hard "$series"
 rm -f "$out"/patches/*.patch
