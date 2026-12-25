@@ -6,7 +6,7 @@
 //! hand-over of the cell.
 
 use super::post_copy::{
-    host_incarnation, serving, start, verify_ephemeral_cell, write_ephemeral_cell,
+    host_incarnation, receive_cells, serving, start, verify_ephemeral_cell, write_ephemeral_cell,
 };
 use super::*;
 use bucket_cell::faults::Odds;
@@ -329,7 +329,7 @@ async fn no_hand_over_takes_a_cell_being_promoted() {
         assert_eq!(errno(&refused), Some(Errno::EBUSY), "{refused}");
         abort(1, cell).await.unwrap();
         let offered = start(plan, Vec::new()).await;
-        connect(2).await.receive_cell_handover(offered).await.unwrap();
+        receive_cells(offered).await.unwrap();
     })
     .await
     .unwrap();
@@ -361,8 +361,7 @@ async fn an_offered_cell_is_not_promoted() {
         .await
         .unwrap();
     }
-    let received = mgr.spawn(async { connect(2).await.receive_cell_handover(offered).await });
-    received.await.unwrap().unwrap();
+    mgr.spawn(receive_cells(offered)).await.unwrap().unwrap();
     verify_ephemeral_cell(&nodes[1], parent, cell, 7).await;
 }
 
@@ -375,7 +374,7 @@ async fn a_moved_cell_is_promoted_at_its_new_hosts_token() {
     restart_source(&mut nodes).await;
     mgr.spawn(async move {
         let offered = start(plan, Vec::new()).await;
-        connect(2).await.receive_cell_handover(offered).await.unwrap();
+        receive_cells(offered).await.unwrap();
         promote(2, cell, 0).await.unwrap();
         let request = DeleteCellRequest { tenant: 0, cell: other };
         connect(2).await.delete_cell(request).await.unwrap();
@@ -438,7 +437,7 @@ async fn offers_and_promotion_calls_exclude_each_other() {
                 digests: started.digests,
                 offers: started.offers,
             };
-            let received = connect(2).await.receive_cell_handover(request).await;
+            let received = receive_cells(request).await;
             received.expect("a promotion call spoiled the offer");
         });
         moving.await.unwrap();

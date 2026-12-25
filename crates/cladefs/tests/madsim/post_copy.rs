@@ -627,7 +627,7 @@ async fn start_at(host: u8, plan: CellHandover, transfer: Vec<u8>) -> ReceiveCel
 
 /// What a host answered of the cells it received.
 #[derive(Debug)]
-struct Received {
+pub(super) struct Received {
     answer: ReceiveCellHandoverResponse,
     /// It was asked once: of more, the last found the cells staged, and counts none of their bytes.
     at_once: bool,
@@ -635,7 +635,9 @@ struct Received {
 
 /// Has host 2 receive the cells of `offered`, asked again, as a manager does, while it fails by a
 /// moment's trouble with nothing moved.
-async fn receive_cells(offered: ReceiveCellHandoverRequest) -> Result<Received, tonic::Status> {
+pub(super) async fn receive_cells(
+    offered: ReceiveCellHandoverRequest,
+) -> Result<Received, tonic::Status> {
     receive_cells_at(2, offered).await
 }
 
