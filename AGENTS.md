@@ -314,6 +314,8 @@ An emulator costs every operation a tenant makes an Arm interpreter's work, and 
 - **No tool binaries in a guest.**
   Guests serve XFS alone (the Mac FSKit's ext4, exFAT and NTFS went, board 18850).
   An XFS is made by stamping a template on the host and growing it in the guest (`XFS_IOC_FSGROWFSDATA`), as rekernel does, never by `mkfs.xfs`.
+- **A bump is checked under the sanitizers.**
+  Each `--config=unkernel-*` compiles the fused module differently, so a change to `gpl/`, its submodules or their toolchain runs `//gpl:fused_diff_test` and `//gpl:fused_xfs_fuzz_test` under `unkernel-tsan` and `unkernel-asan` (CI's `unkernel-sanitizers`), never `unkernel-fast` alone.
 - **A guest's threads run on every CPU.**
   unkernel's unikernel pins a program's threads to their creator's CPU only when `__uk_cow_start` is defined (for rekernel's process-per-CPU COW fork); cladefs's host runs a thread per CPU over shared memory and leaves `__uk_cow_start` undefined, so `gpl/unkernel` spreads new threads over all online CPUs with a per-CPU `kw_uk_tls` global.
 

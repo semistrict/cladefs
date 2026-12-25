@@ -1134,7 +1134,14 @@ if [[ "{tsan_check}" == "1" ]]; then
         }}
     done
     if grep -qE "[[:space:]]U[[:space:]](memcpy|memmove|memset|bzero)$" <<< "$syms"; then
-        echo "unkernel-tsan: uk*.c.o unexpectedly references TSan-intercepted memcpy/memmove/memset/bzero" >&2
+        echo "unkernel-tsan: uk*.c.o unexpectedly references TSan-intercepted memcpy/memmove/memset/bzero:" >&2
+        # Which function of which object calls which of them.
+        for obj in uk*.c.o; do
+            "$tc/bin/llvm-objdump" -dr --no-show-raw-insn "$obj" | awk -v obj="$obj" '
+                /^[0-9a-f]+ <.*>:$/ {{ fn = $2 }}
+                /R_[A-Z0-9_]+[[:space:]]+(memcpy|memmove|memset|bzero)([-+]|$)/ {{ print "  " obj ": " fn " " $NF }}
+            ' | sort | uniq -c >&2
+        done
         exit 1
     fi
 fi
