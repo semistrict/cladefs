@@ -960,10 +960,14 @@ async fn finish_cutover(
                     ));
                 }
                 crossed_barrier = true;
-                // Another host may have taken the cell since, at a token of its own, which this one
-                // must not get: it could take the cell back by it. The directory then becomes one
-                // that was the cell's, as if it had been flipped before that take.
-                let token = if is_at(&head, path) { head.token } else { token };
+                // Another host may have taken the cell since. The directory then becomes one that
+                // was the cell's, as if it had been flipped before that take: at an earlier token
+                // than the take's, whatever this call asks for, as one no earlier would take the
+                // cell back.
+                let token = match is_at(&head, path) {
+                    true => head.token,
+                    false => token.min(head.token.saturating_sub(1)),
+                };
                 recover_already_uploaded(daemon, bucket, runtime, meta, head, token).await?
             }
             Promoted::Ready(_) => {

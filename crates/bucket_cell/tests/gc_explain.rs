@@ -485,23 +485,39 @@ mod handoff {
     use bucket_cell::bucket::{
         ByteRange, Error, Listing, Meta, Object, Page, PutMode, Refusal, Version,
     };
+    use futures::future::BoxFuture;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
     /// A bucket where something befalls `cell` beside its caller's requests.
     struct Beside {
         inner: Arc<Direct>,
         cell: CellId,
-        /// Handed over to incarnation 42 right before its host, [`HOST`], is looked for among those
-        /// decommissioned, the first time.
-        hands_over: AtomicBool,
+        /// What happens right before its host, [`HOST`], is looked for among those decommissioned,
+        /// the first time.
+        meanwhile: Mutex<Option<BoxFuture<'static, ()>>>,
         /// Its record's writes refused, for as long as it is set.
         frozen: AtomicBool,
     }
 
     impl Beside {
+        fn new(inner: &Arc<Direct>, cell: CellId) -> Self {
+            let (meanwhile, frozen) = (Mutex::new(None), AtomicBool::new(false));
+            Self { inner: Arc::clone(inner), cell, meanwhile, frozen }
+        }
+
+        fn meanwhile(
+            inner: &Arc<Direct>,
+            cell: CellId,
+            happens: impl Future<Output = ()> + Send + 'static,
+        ) -> Self {
+            Self { meanwhile: Mutex::new(Some(Box::pin(happens))), ..Self::new(inner, cell) }
+        }
+
+        /// Handed over to incarnation 42 meanwhile.
         fn handing_over(inner: &Arc<Direct>, cell: CellId) -> Self {
-            let (hands_over, frozen) = (AtomicBool::new(true), AtomicBool::new(false));
-            Self { inner: Arc::clone(inner), cell, hands_over, frozen }
+            let bucket = Arc::clone(inner);
+            Self::meanwhile(inner, cell, async move { hand_over(&*bucket, cell).await })
         }
     }
 
@@ -523,10 +539,11 @@ mod handoff {
             self.inner.get(key).await
         }
         async fn head(&self, key: &str) -> Result<Meta, Error> {
-            if key == layout::decommissioned(0, HOST.incarnation)
-                && self.hands_over.swap(false, SeqCst)
-            {
-                hand_over(&*self.inner, self.cell).await;
+            if key == layout::decommissioned(0, HOST.incarnation) {
+                let meanwhile = self.meanwhile.lock().unwrap().take();
+                if let Some(meanwhile) = meanwhile {
+                    meanwhile.await;
+                }
             }
             self.inner.head(key).await
         }
@@ -563,6 +580,21 @@ mod handoff {
     /// `cell`, ephemeral on [`HOST`], its promotion's cut-over cut short between its two writes: its
     /// state landed, and its record not. As the host that was lost there last had its record.
     async fn landed(inner: &Arc<Direct>, cell: CellId) -> bucket_cell::head::Held {
+        land(uploaded(inner, cell).await).await;
+        let held = bucket_cell::head::read(&**inner, cell).await.unwrap();
+        let head = bucket_cell::head::get(&**inner, cell).await.unwrap().unwrap();
+        assert!(head.end > 0 && head.promoting == Some(HOST.incarnation), "{head:?}");
+        held.into_held().unwrap().unwrap()
+    }
+
+    /// Makes the first of the two writes of the cut-over of `uploaded`'s cell, and no second.
+    async fn land((bucket, writer): (Arc<Beside>, Writer<Beside>)) {
+        bucket.frozen.store(true, SeqCst);
+        writer.acknowledge_with_checkpoint(&Default::default(), 5).await.unwrap_err();
+    }
+
+    /// `cell`, ephemeral on [`HOST`], its data uploaded by its promotion, which is yet to cut over.
+    async fn uploaded(inner: &Arc<Direct>, cell: CellId) -> (Arc<Beside>, Writer<Beside>) {
         use bucket_cell::{cell::Kind, head, keys};
         lifecycle::create_ephemeral(&**inner, cell, 99, Kind::Disk, HOST, None).await.unwrap();
         let none = lifecycle::PromoteKeys {
@@ -572,10 +604,7 @@ mod handoff {
             inherited: Vec::new(),
         };
         lifecycle::promote_ephemeral(&**inner, cell, Kind::Disk, None, HOST, &none).await.unwrap();
-        let bucket = Arc::new(Beside {
-            hands_over: AtomicBool::new(false),
-            ..Beside::handing_over(inner, cell)
-        });
+        let bucket = Arc::new(Beside::new(inner, cell));
         let taking = head::Taking {
             holder: 7,
             kind: Some(Kind::Disk),
@@ -596,12 +625,7 @@ mod handoff {
         let closed = SegmentBuilder::from(commit).close(&mut writer.chain());
         let segment = writer.add_segment(closed.frame(writer.keys().encrypting())).unwrap();
         writer.upload(segment).await.unwrap();
-        bucket.frozen.store(true, SeqCst);
-        writer.acknowledge_with_checkpoint(&Default::default(), 5).await.unwrap_err();
-        let held = head::read(&**inner, cell).await.unwrap().into_held().unwrap().unwrap();
-        let head = head::get(&**inner, cell).await.unwrap().unwrap();
-        assert!(head.end > 0 && head.promoting == Some(HOST.incarnation), "{head:?}");
-        held
+        (bucket, writer)
     }
 
     // Board 19664: a promotion's cut-over is two writes, the cell's state and its record. A host
@@ -651,6 +675,37 @@ mod handoff {
             drop(writer);
             lifecycle::delete(&*inner, cell, 79, 1).await.unwrap();
             assert!(read().await.deleted());
+        });
+    }
+
+    // The same, its state landing between the collector's read of the cell and its look whether the
+    // host is dead: no write of the record, so the collector's own, conditional on that alone, would
+    // end the cell.
+    #[test]
+    fn a_promotion_landing_beside_the_collector_is_not_ended() {
+        block_on(async {
+            for dry in [false, true] {
+                let inner = Arc::new(Direct(SimBucket::new()));
+                let cell = test_cell(4);
+                let uploaded = uploaded(&inner, cell).await;
+                let host = BTreeSet::from([0]);
+                lifecycle::decommission(&*inner, &host, HOST.incarnation).await.unwrap();
+                let bucket = Beside::meanwhile(&inner, cell, land(uploaded));
+                let read =
+                    || async { bucket_cell::head::get(&*inner, cell).await.unwrap().unwrap() };
+                match dry {
+                    true => {
+                        let dry = Collector::new().dry_run_cell(&bucket, cell).await.unwrap();
+                        assert!(dry.doomed.is_empty(), "{:?}", dry.doomed);
+                    }
+                    false => drop(Collector::new().collect_cell(&bucket, cell, 81).await),
+                }
+                let head = read().await;
+                assert!(head.end > 0 && !head.deleted(), "{head:?}");
+                Collector::new().collect_cell(&*inner, cell, 82).await.unwrap();
+                let writer = Writer::open(Arc::clone(&inner), cell, 78, 1).await.unwrap();
+                assert!(writer.state().extents.contains_key(&landed_extent(cell)));
+            }
         });
     }
 

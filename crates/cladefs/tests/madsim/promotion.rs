@@ -227,8 +227,8 @@ async fn a_cell_outlives_its_host_lost_mid_cut_over() {
 }
 
 /// A host whose disk failed after its cell's cut-over, and before its directory was flipped, flips
-/// it once it is asked again, when another host may have taken the cell: at its own token, not at
-/// the one it finds the cell placed at, by which it would take the cell back.
+/// it once it is asked again, when another host may have taken the cell: at an earlier token than
+/// that host's, whatever it is asked for, as by any other it would take the cell back.
 #[madsim::test]
 async fn a_promotion_finished_late_takes_no_cell_back() {
     let objects = Arc::new(MidCutOver::default());
@@ -236,37 +236,40 @@ async fn a_promotion_finished_late_takes_no_cell_back() {
     gate.set(Odds::NONE);
     let (nodes, roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
     let mgr = manager();
-    let (parent, cell) = write_ephemeral_cell(&nodes[0], &mgr, 7).await;
     let cells = roots[0].join("cells").join(base32_id::Padded(0).to_string());
+    // As it was asked first, and as a manager that knows of the other host's placement may ask.
+    for (tag, again_at) in (1..).zip([5, 9, 20]) {
+        let (parent, cell) = write_ephemeral_cell(&nodes[0], &mgr, tag).await;
+        objects.stop(cell);
+        let promoting = mgr.spawn(promote(1, cell, 5));
+        objects.held.notified().await;
+        host_fs::faults::kill_disk(nodes[0].id(), &cells);
+        objects.released.notify_one();
+        promoting.await.unwrap().unwrap_err();
+        assert_eq!(objects.head(cell).await.promoting, None, "its record never landed");
+        mgr.spawn(take(2, cell, 9)).await.unwrap().unwrap();
+        verify_ephemeral_cell(&nodes[1], parent, cell, tag).await;
+        let placed = objects.head(cell).await;
+        assert_eq!(placed.token, 9);
 
-    objects.stop(cell);
-    let promoting = mgr.spawn(promote(1, cell, 5));
-    objects.held.notified().await;
-    host_fs::faults::kill_disk(nodes[0].id(), &cells);
-    objects.released.notify_one();
-    promoting.await.unwrap().unwrap_err();
-    assert_eq!(objects.head(cell).await.promoting, None, "its record never landed");
-    mgr.spawn(take(2, cell, 9)).await.unwrap().unwrap();
-    verify_ephemeral_cell(&nodes[1], parent, cell, 7).await;
-    let placed = objects.head(cell).await;
-    assert_eq!(placed.token, 9);
-
-    host_fs::faults::revive_disk(nodes[0].id(), &cells);
-    mgr.spawn(calling(1, move || promote(1, cell, 5))).await.unwrap().unwrap();
-    let opened = nodes[0].spawn(async move {
-        let guest = guest().await;
-        let opened = guest.open_cell(id(cell)).await;
-        guest.close();
-        opened
-    });
-    opened.await.unwrap().expect_err("the earlier placement took the cell back");
-    let after = objects.head(cell).await;
-    assert_eq!((after.token, after.copy), (9, placed.copy), "{after:?}");
-    verify_ephemeral_cell(&nodes[1], parent, cell, 7).await;
-    let dropping = mgr.spawn(calling(1, move || async move {
-        connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell }).await
-    }));
-    dropping.await.unwrap().unwrap();
+        host_fs::faults::revive_disk(nodes[0].id(), &cells);
+        mgr.spawn(calling(1, move || promote(1, cell, again_at))).await.unwrap().unwrap();
+        let opened = nodes[0].spawn(async move {
+            let guest = guest().await;
+            let opened = guest.open_cell(id(cell)).await;
+            guest.close();
+            opened
+        });
+        let opened = opened.await.unwrap();
+        opened.expect_err("the earlier placement took the cell back");
+        let after = objects.head(cell).await;
+        assert_eq!((after.token, after.copy), (9, placed.copy), "asked at {again_at}: {after:?}");
+        verify_ephemeral_cell(&nodes[1], parent, cell, tag).await;
+        let dropping = mgr.spawn(calling(1, move || async move {
+            connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell }).await
+        }));
+        dropping.await.unwrap().unwrap();
+    }
 }
 
 /// A plan that moves the ephemeral `cells` from host 1 to host 2.
@@ -385,65 +388,60 @@ async fn a_moved_cell_is_promoted_at_its_new_hosts_token() {
     verify_ephemeral_cell(&nodes[1], parent, cell, 7).await;
 }
 
-/// Boards 19656 and 19663, their calls beside one another: whichever comes first, an offer made is
-/// of the files as they stay, and what ends it is a write of the cell's head, never what a promotion
-/// call wrote into the closed directory.
+/// Boards 19656 and 19663, their calls beside one another: a promotion call may have a hand-over
+/// refused while it is under way, and never once it ended. An offer once made is good for its move,
+/// whatever promotion calls come between the two.
 #[madsim::test]
 async fn offers_and_promotion_calls_exclude_each_other() {
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
     let mgr = manager();
+    let pause = async |most_us| {
+        let pause = madsim::rand::thread_rng().gen_range(0..most_us);
+        madsim::time::sleep(Duration::from_micros(pause)).await;
+    };
     for tag in 1..=6 {
         let (parent, cell) = write_ephemeral_cell(&nodes[0], &mgr, tag).await;
         let plan = plan(&nodes, &[cell]).await;
-        let moved = Arc::new(AtomicBool::new(false));
-        let still = moved.clone();
+        let promoted_no_more = Arc::new(AtomicBool::new(false));
+        let ended = promoted_no_more.clone();
         let promoting = mgr.spawn(async move {
-            while !still.load(Ordering::Relaxed) {
-                let pause = madsim::rand::thread_rng().gen_range(0..3000);
-                madsim::time::sleep(Duration::from_micros(pause)).await;
-                // Its answers are judged by what becomes of the hand-over.
+            let rounds = madsim::rand::thread_rng().gen_range(1..=20);
+            for _ in 0..rounds {
+                pause(3000).await;
+                // Their answers are judged by what becomes of the hand-over.
                 let _ = prepare(1, cell, PREPARED_AT).await;
-                let pause = madsim::rand::thread_rng().gen_range(0..3000);
-                madsim::time::sleep(Duration::from_micros(pause)).await;
+                pause(3000).await;
                 let _ = abort(1, cell).await;
             }
+            ended.store(true, Ordering::Relaxed);
         });
         let moving = mgr.spawn(async move {
-            let since = madsim::time::Instant::now();
-            loop {
-                assert!(since.elapsed() < Duration::from_secs(60), "never moved");
-                let pause = madsim::rand::thread_rng().gen_range(0..5000);
-                madsim::time::sleep(Duration::from_micros(pause)).await;
-                let plan = Some(plan.clone());
-                let request = StartCellHandoverRequest { plan: plan.clone(), transfer: Vec::new() };
-                let started = match connect(1).await.start_cell_handover(request).await {
-                    Ok(started) => started.into_inner(),
+            let started = loop {
+                pause(5000).await;
+                let request =
+                    StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
+                let alone = promoted_no_more.load(Ordering::Relaxed);
+                match connect(1).await.start_cell_handover(request).await {
+                    Ok(started) => break started.into_inner(),
                     Err(refused) => {
-                        assert_eq!(errno(&refused), Some(Errno::EBUSY), "{refused}");
-                        continue;
+                        let busy = errno(&refused) == Some(Errno::EBUSY);
+                        assert!(busy && !alone, "refused, no promotion under way: {refused}");
                     }
-                };
-                let request = ReceiveCellHandoverRequest {
-                    plan,
-                    peer: peer(1).to_string(),
-                    digests: started.digests,
-                    offers: started.offers,
-                };
-                let pause = madsim::rand::thread_rng().gen_range(0..5000);
-                madsim::time::sleep(Duration::from_micros(pause)).await;
-                match connect(2).await.receive_cell_handover(request).await {
-                    Ok(_) => break,
-                    Err(refused) => assert!(
-                        refused.message().contains("ended before its move"),
-                        "a promotion call spoiled the offer: {refused}"
-                    ),
                 }
-            }
+            };
+            pause(5000).await;
+            let request = ReceiveCellHandoverRequest {
+                plan: Some(plan),
+                peer: peer(1).to_string(),
+                digests: started.digests,
+                offers: started.offers,
+            };
+            let received = connect(2).await.receive_cell_handover(request).await;
+            received.expect("a promotion call spoiled the offer");
         });
         moving.await.unwrap();
-        moved.store(true, Ordering::Relaxed);
         promoting.await.unwrap();
         verify_ephemeral_cell(&nodes[1], parent, cell, tag).await;
     }

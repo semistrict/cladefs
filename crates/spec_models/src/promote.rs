@@ -21,14 +21,17 @@
 //! a marked directory is marked where it moves to (`Rules::marker_moves`), which may finish the
 //! promotion.
 //!
-//! Once the host that the record names is decommissioned, the collector settles the
-//! cell (`lifecycle::without_its_host`), by a CAS of the record too: it makes the cut-over's second
-//! write if the first landed ([`Action::CollectorFinish`]), and ends the cell otherwise
-//! ([`Action::CollectorEnd`]).
+//! Once the host that the record names is decommissioned, the collector settles the cell
+//! (`lifecycle::without_its_host`). It looks at the record and for the state
+//! ([`Action::CollectorLook`]), and then writes the record by a CAS: it makes the cut-over's second
+//! write if it saw the first ([`Action::CollectorFinish`]), and ends the cell otherwise
+//! ([`Action::CollectorEnd`]). A state that lands between the two doesn't fail the CAS, so the look
+//! at a cell being promoted follows the tombstone of its host (`Rules::look_after_tombstone`), after
+//! which that host lands none.
 //!
-//! The collector's look for the state and its CAS are one step here, and two in the bucket. A state
-//! that lands between them ends with its cell. No one was told that the cell was promoted, and it is
-//! given up on with its host, as one that was never promoted is.
+//! A decommissioned host is gone, here. In the bucket, a write that it had sent may still arrive
+//! after the look: that state ends with its cell. No one was told that the cell was promoted, and it
+//! is given up on with its host, as one that was never promoted is.
 
 use crate::liveness::{Fairness, StateGraph};
 use stateright::{Model, Property};
@@ -44,8 +47,10 @@ pub struct Rules {
     pub offer_excludes_promotion: bool,
     /// `PROMOTING_MARKER` goes with the directory to the host that the cell moves to.
     pub marker_moves: bool,
-    /// The collector ends no cell whose promotion's state landed.
+    /// The collector ends no cell whose promotion's state it saw.
     pub end_checks_state: bool,
+    /// The collector looks for the state of a cell being promoted once its host is decommissioned.
+    pub look_after_tombstone: bool,
     /// The collector makes the second write of a cut-over whose host is gone.
     pub collector_finishes: bool,
 }
@@ -60,6 +65,7 @@ impl Rules {
         offer_excludes_promotion: true,
         marker_moves: true,
         end_checks_state: true,
+        look_after_tombstone: true,
         collector_finishes: true,
     };
 }
@@ -132,6 +138,9 @@ pub struct State {
     /// Whether the promotion's state landed, and the log it names.
     pub landed: bool,
     pub hlog: u8,
+    /// Whether the collector saw the state when it looked at the cell, if it did since the record's
+    /// last write: its CAS fails after any.
+    pub look: Option<bool>,
     pub gphase: GPhase,
     pub gnamed: bool,
     pub grefs: bool,
@@ -161,6 +170,7 @@ pub enum Action {
     MigrateAccept,
     MigrateAbort,
     DecommissionWriteTombstone(u8),
+    CollectorLook,
     CollectorEnd,
     CollectorFinish,
 }
@@ -234,6 +244,7 @@ impl Model for PromoteModel {
             offer_marked: false,
             landed: false,
             hlog: 0,
+            look: None,
             gphase: GPhase::Idle,
             gnamed: true,
             grefs: false,
@@ -344,14 +355,25 @@ impl Model for PromoteModel {
                 actions.push(Action::DecommissionWriteTombstone(k));
             }
         }
-        if matches!(s.head, HeadState::Ephemeral | HeadState::Promoting)
-            && if self.rules.incarnation_match { s.is_decomm(s.head_inc) } else { s.decomm != 0 }
-        {
-            if !s.landed || !self.rules.end_checks_state {
-                actions.push(Action::CollectorEnd);
-            }
-            if s.landed && self.rules.collector_finishes {
-                actions.push(Action::CollectorFinish);
+        if matches!(s.head, HeadState::Ephemeral | HeadState::Promoting) {
+            let host_gone =
+                if self.rules.incarnation_match { s.is_decomm(s.head_inc) } else { s.decomm != 0 };
+            match s.look {
+                None => {
+                    let early = s.head == HeadState::Ephemeral || !self.rules.look_after_tombstone;
+                    if host_gone || early {
+                        actions.push(Action::CollectorLook);
+                    }
+                }
+                Some(landed) if host_gone => {
+                    if !landed || !self.rules.end_checks_state {
+                        actions.push(Action::CollectorEnd);
+                    }
+                    if landed && self.rules.collector_finishes {
+                        actions.push(Action::CollectorFinish);
+                    }
+                }
+                Some(_) => {}
             }
         }
     }
@@ -377,7 +399,10 @@ impl Model for PromoteModel {
                 s.llog += 1;
                 s.told += 1;
             }
-            Action::PromoteStage => s.head = HeadState::Promoting,
+            Action::PromoteStage => {
+                s.head = HeadState::Promoting;
+                s.look = None;
+            }
             Action::PromoteMark => s.lst = LocalState::Committing,
             Action::PromoteLand => {
                 s.landed = true;
@@ -386,6 +411,7 @@ impl Model for PromoteModel {
             Action::PromoteClear => {
                 s.head = HeadState::Uploaded;
                 s.head_inc = 0;
+                s.look = None;
                 s.lst = LocalState::Uploaded;
             }
             Action::PromoteFlip => s.lst = LocalState::Bucket,
@@ -428,18 +454,22 @@ impl Model for PromoteModel {
                     false => LocalState::Ephemeral,
                 };
                 s.end_offer();
+                s.look = None;
                 s.transferred = last.transferred
                     || (last.head == HeadState::Promoting && s.head_inc == last.offer_inc);
             }
             Action::DecommissionWriteTombstone(k) => s.decomm |= 1u8 << k,
+            Action::CollectorLook => s.look = Some(last.landed),
             Action::CollectorEnd => {
                 s.head = HeadState::Deleted;
                 s.head_inc = 0;
+                s.look = None;
                 s.cref = false;
             }
             Action::CollectorFinish => {
                 s.head = HeadState::Uploaded;
                 s.head_inc = 0;
+                s.look = None;
             }
         }
         Some(s)
@@ -512,6 +542,12 @@ pub fn run_all(threads: usize) {
             "LandedNotEnded",
             |_, s| s.landed_not_ended(),
         ),
+        (
+            "promote/NoLookAfterTombstone",
+            Rules { look_after_tombstone: false, ..Rules::ALL },
+            "LandedNotEnded",
+            |_, s| s.landed_not_ended(),
+        ),
     ];
     for &(label, rules, prop, pred) in mutations {
         check_mutation(label, PromoteModel { rules, ..PromoteModel::DEFAULT }, prop, pred, threads);
@@ -559,6 +595,13 @@ pub fn run_all(threads: usize) {
         threads,
     );
     check_reaches(
+        "promote/ReachesLookedAfterTombstone",
+        PromoteModel::DEFAULT,
+        "LookedAfterTombstone",
+        |_, s| s.stranded() && s.told > 0 && s.look == Some(true),
+        threads,
+    );
+    check_reaches(
         "promote/ReachesFinishedForItsHost",
         PromoteModel::DEFAULT,
         "FinishedForItsHost",
@@ -576,7 +619,7 @@ pub fn run_all(threads: usize) {
     // other. Leaving alone those whose state landed, it stranded them for good.
     let settles = |model: &PromoteModel| {
         let fairness = Fairness::new().wf(|_: &State, action: &Action| {
-            matches!(action, Action::CollectorEnd | Action::CollectorFinish)
+            matches!(action, Action::CollectorLook | Action::CollectorEnd | Action::CollectorFinish)
         });
         StateGraph::build(model, &fairness).check_leads_to(State::stranded, |s| !s.stranded())
     };

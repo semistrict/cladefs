@@ -1295,7 +1295,9 @@ async fn fenced(bucket: &impl Bucket, cell: CellId, epoch: u64) -> Result<bool, 
 /// - one kept on a host (`ephemeral_owner`, or `promoting`) that was decommissioned: ended, or its
 ///   promotion finished, if its data is in the bucket ([`lifecycle::without_its_host`], board
 ///   19664). By a write conditional on the version of the head that was read, so that a hand-over
-///   or a promotion beside it is never clobbered; or
+///   or a promotion beside it is never clobbered. A promotion's state lands without a write of the
+///   record, so whether it did is read again once the host is known to be gone, from when on it
+///   lands none: the pass gives up on the cell if it had ([`Left::Reread`]); or
 /// - a fork being made of a version that is gone, which it says is deleted then, or made, if that
 ///   came first ([`lifecycle::abandon`]; TASK-476).
 ///
@@ -1311,6 +1313,12 @@ async fn abandon(
     if let Some(host) = head.ephemeral_owner.or(head.promoting)
         && lifecycle::incarnation_decommissioned(bucket, host, cell, head.origin()).await?
     {
+        if head.promoting.is_some() {
+            let now = read_pass_record(bucket, cell, None).await?;
+            if now.is_none_or(|(now, _)| now != *head) {
+                return Err(Error::Left(Left::Reread));
+            }
+        }
         let settled = lifecycle::without_its_host(head);
         let settled = match writes {
             Writes::Some => {
