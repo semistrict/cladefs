@@ -15,7 +15,7 @@
 use super::*;
 use bucket_cell::faults::{Gate, Odds};
 use cladefs::cladefsd::control::proto::{
-    DeleteCellRequest, HandOverEphemeralCellRequest, SyncCellRequest,
+    DropCellRequest, HandOverEphemeralCellRequest, SyncCellRequest,
 };
 use cladefs::{Commit, Errno, ExtentId};
 use std::collections::BTreeMap;
@@ -29,6 +29,9 @@ const SETTLED: Duration = Duration::from_secs(2);
 
 /// How soon a call is answered that waits for nothing.
 const PROMPT: Duration = Duration::from_secs(5);
+
+/// What the description of a cell being removed is renamed to in its directory.
+const TOMBSTONE: &str = "store.deleted";
 
 /// Two hosts, a cell on the first, and its VM manager.
 struct Scene {
@@ -370,8 +373,8 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
     scene.arrives_with(&memory).await;
 }
 
-/// A deletion has a cell whose disk fails close without its last commits, and then fails itself, by
-/// the bucket, where it ends the cell's head before it removes anything here. What is left of the
+/// A drop has a cell whose disk fails close without its last commits, and then fails itself, by a
+/// look at the same disk ([`TOMBSTONE`], which nothing before it asks for). What is left of the
 /// cell is not the cell: its host refuses to move it, saying so, and keeps it. A VM opens it again
 /// as after a crash of its host, and then it moves.
 #[madsim::test]
@@ -384,12 +387,12 @@ async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     vm.write().await;
     let memory = vm.goes();
     madsim::time::sleep(SETTLED).await;
-    scene.bucket.set(Odds { fail_before: 1.0, ..Odds::NONE });
-    let request = DeleteCellRequest { tenant: 0, cell: scene.child };
-    let deleting = async move { connect(1).await.delete_cell(request).await };
-    let deleted = promptly(scene.manager.spawn(deleting)).await.unwrap().unwrap_err();
-    assert_eq!(cladefs::cladefsd::control::errno(&deleted), Some(Errno::EIO), "{deleted:?}");
-    scene.bucket.set(Odds::NONE);
+    scene.disk_fails_at(TOMBSTONE);
+    let request = DropCellRequest { tenant: 0, cell: scene.child };
+    let dropping = async move { connect(1).await.drop_cell(request).await };
+    let dropped = promptly(scene.manager.spawn(dropping)).await.unwrap().unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&dropped), Some(Errno::EIO), "{dropped:?}");
+    scene.disk_recovers_at(TOMBSTONE);
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
 
