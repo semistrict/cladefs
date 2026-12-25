@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
 # Upstream: e942498385bf ("xfs: only assert new size for datafork during truncate extents"), in
 # 6.18 stable after 6.18.65 as d4e0f75acf26 (board 19761); drop once the base kernel has it.
 xfs: only assert new size for datafork during truncate extents
