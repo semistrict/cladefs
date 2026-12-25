@@ -1,0 +1,18 @@
+# Explainer videos (HyperFrames projects): keep the source, never the media.
+# Finished renders live in gs://echophase-cladefs-explainers.
+node_modules/
+renders/
+.hyperframes/
+.thumbnails/
+.transcode-cache/
+.waveform-cache/
+.media/audio/
+*.mp4
+*.mov
+*.webm
+*.mp3
+*.wav
+*.m4a
+*.png
+*.jpg
+*.jpeg
