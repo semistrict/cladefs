@@ -48,6 +48,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sim::cluster::*;
+use sim::{Bound, within};
 
 /// cladefs: what a world of GCS buckets is made of ([`gcs_world`]).
 #[allow(dead_code)]
@@ -1750,19 +1751,9 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
             .unwrap();
 
             // Wait for background pre-copy to upload at least one `Continued` segment for 1..=4.
-            // `ObjectBucket::object_put` can hold a segment `Create` at two independent `BUGGIFY`
-            // `zombie_hold()` sites for up to `ZOMBIE_HOLD` (8 s) each (16 s combined), plus
-            // `PRECOPY_INTERVAL` (500 ms) and RPC/scheduling headroom.
-            let wait_started = madsim::time::Instant::now();
-            let deadline = wait_started
-                + 2 * bucket_cell::object_bucket::ZOMBIE_HOLD
-                + Duration::from_secs(10);
+            let bound = Bound::new(Duration::from_secs(10));
             while host_bucket.stats().uploaded(Upload::Segments) <= segs_before_precopy {
-                assert!(
-                    madsim::time::Instant::now() < deadline,
-                    "pre-copy never uploaded a segment (waited {:?})",
-                    wait_started.elapsed()
-                );
+                assert!(!bound.passed(), "pre-copy never uploaded a segment: {bound}");
                 madsim::time::sleep(Duration::from_millis(50)).await;
             }
 

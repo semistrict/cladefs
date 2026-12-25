@@ -131,7 +131,7 @@ fn stale() -> Status {
 fn invalid() -> Status {
     errno(Errno::EINVAL)
 }
-fn failed(e: impl std::fmt::Display) -> Status {
+fn failed(e: impl Into<anyhow::Error>) -> Status {
     status("persistent hand-over", e)
 }
 
@@ -225,7 +225,9 @@ fn pool(d: &Daemon) -> Result<&Arc<DiskPool>, Status> {
     d.disk_pool().ok_or_else(|| errno(Errno::ENOTSUP))
 }
 async fn held(b: &ObjectBucket, c: CellId) -> Result<head::Held, Status> {
-    head::read(b, c).await.map_err(failed)?.into_held().map_err(failed)?.ok_or_else(stale)
+    let read =
+        head::read(b, c).await.map_err(|refused| failed(bucket_cell::Error::from(refused)))?;
+    read.into_held().map_err(failed)?.ok_or_else(stale)
 }
 fn bound(h: &head::Held, id: Group) -> Result<&bucket_cell::layout::Transfer, Status> {
     h.head.transfer.as_ref().filter(|t| t.group() == id).ok_or_else(stale)
@@ -263,7 +265,8 @@ async fn validate(
     host_fs::blocking_async(move || {
         let dir = local_cell::HostDir::new_on(host.local(), &path).map_err(failed)?;
         let r = local_cell::LocalCell::recover(dir).map_err(failed)?;
-        let configured = cladefs_core::bucket::Host::from_host(&host).map_err(failed)?;
+        let configured = cladefs_core::bucket::Host::from_host(&host)
+            .map_err(|refused| failed(anyhow::Error::msg(refused)))?;
         let is_eph = local_cell::host_ephemeral(&path).map_err(failed)?;
         let kind_ok = if ephemeral {
             matches!(
@@ -768,6 +771,11 @@ impl Install {
         peer: &str,
         expected: &[u8],
     ) -> Result<Counts, Status> {
+        // A step of the target's failing with the errno given, as its disk's would.
+        fail::fail_point!("cladefsd::staging_handover", |errno| {
+            let errno = errno.expect("cladefsd::staging_handover=return(ERRNO)");
+            Err(failed(Errno::from_raw(errno.parse().expect("an errno's number"))))
+        });
         let mut counts = Counts::default();
         let m = self.placement;
         if aio::exists(&self.path).await.map_err(failed)? {
