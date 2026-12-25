@@ -24,13 +24,15 @@ pub struct Outcome<'a> {
 /// One run of `check`.
 #[derive(Default, PartialEq)]
 struct Run<'a> {
+    /// Which of the guest's runs it is, and of how many: `2/5`.
+    place: &'a str,
     asked: BTreeSet<&'a str>,
     reached: BTreeSet<&'a str>,
     skipped: BTreeMap<&'a str, &'a str>,
     /// Those its summary says skipped themselves.
     not_run: BTreeSet<&'a str>,
     failed: BTreeSet<&'a str>,
-    /// Its exit status: two, if the next run's [`super::ASKED`] line was lost.
+    /// Its exit status: one, unless lines were lost.
     exits: Vec<&'a str>,
 }
 
@@ -39,8 +41,12 @@ impl<'a> Run<'a> {
     fn read(lines: &[&'a str]) -> Self {
         let mut run = Self::default();
         for line in lines {
+            if let Some(asked) = line.strip_prefix(super::ASKED) {
+                let mut words = asked.split_whitespace();
+                run.place = words.next().unwrap_or_default();
+                run.asked.extend(words);
+            }
             for (prefix, tests) in [
-                (super::ASKED, &mut run.asked),
                 ("Ran: ", &mut run.reached),
                 ("Not run: ", &mut run.not_run),
                 ("Failures: ", &mut run.failed),
@@ -61,13 +67,15 @@ impl<'a> Run<'a> {
         run
     }
 
-    /// What of it doesn't add up. `check` says what ran, what skipped itself and what failed one
+    /// What of it doesn't add up, `place` being where it stands among the runs read: a run whose
+    /// lines are lost, all of them or enough for it to read as a part of the last, leaves the others
+    /// at a place not theirs, or of more than there are. `check` says what ran, what skipped itself and what failed one
     /// after the other as it ends: dying in between, it leaves a list out, and its exit status
     /// alone tells. A skip's reason stands on the test's own line, which its summary knows of.
-    fn unsound(&self) -> Vec<String> {
+    fn unsound(&self, place: &str) -> Vec<String> {
         let mut wrong = Vec::new();
-        if self.asked.is_empty() {
-            wrong.push(format!("check ran {:?}, asked for by no line", self.reached));
+        if self.place != place {
+            wrong.push(format!("run {place} of check, by those read, says it is {:?}", self.place));
         }
         let status = if self.failed.is_empty() { "exit status: 0" } else { "exit status: 1" };
         if self.exits != [status] {
@@ -90,14 +98,14 @@ impl<'a> Run<'a> {
 impl<'a> Outcome<'a> {
     pub fn read(stdout: &'a str) -> Self {
         let lines: Vec<&str> = stdout.lines().collect();
+        let mut runs: Vec<_> =
+            lines.chunk_by(|_, next| !next.starts_with(super::ASKED)).map(Run::read).collect();
+        // What came before the first is the guest's own.
+        runs.retain(|run| *run != Run::default());
         let mut outcome = Self::default();
-        for said in lines.chunk_by(|_, next| !next.starts_with(super::ASKED)) {
-            let run = Run::read(said);
-            // What came before the first, the guest's own.
-            if run == Run::default() {
-                continue;
-            }
-            outcome.unsound.extend(run.unsound());
+        let of = runs.len();
+        for (at, run) in runs.into_iter().enumerate() {
+            outcome.unsound.extend(run.unsound(&format!("{}/{of}", at + 1)));
             outcome.asked.extend(run.asked);
             outcome.reached.extend(run.reached);
             outcome.skipped.extend(run.skipped);
@@ -161,14 +169,14 @@ mod tests {
 
     /// Two batches, as `check` prints them.
     const SAID: &str = "\
-XFSTESTS_ASKED generic/001 generic/470
+XFSTESTS_ASKED 1/2 generic/001 generic/470
 generic/001         3s
 generic/470        [not run] This test requires a valid $LOGWRITES_DEV
 Ran: generic/001 generic/470
 Not run: generic/470
 Passed all 2 tests
 XFSTESTS_EXIT exit status: 0
-XFSTESTS_ASKED xfs/004 xfs/005
+XFSTESTS_ASKED 2/2 xfs/004 xfs/005
 xfs/004        - output mismatch (see /xfstests/results//xfs/004.out.bad)
 xfs/005         1s
 Ran: xfs/004 xfs/005
@@ -226,14 +234,36 @@ XFSTESTS_EXIT exit status: 1
         }
     }
 
-    /// A run whose list of tests is lost is neither passed over nor taken for a part of the last.
+    /// Whatever stretch of lines is lost, a whole run's or the end of one and the start of the next
+    /// among them, the case fails, unless they say nothing of how a test ended.
     #[test]
-    fn a_run_whose_list_is_lost_fails() {
-        for asked in ["XFSTESTS_ASKED generic/001 generic/470\n", "XFSTESTS_ASKED xfs/004 xfs/005\n"] {
-            let lost = SAID.replace(asked, "");
-            assert_ne!(lost, SAID);
-            assert!(verdict(&lost, &KNOWN, &SKIPS).is_err(), "without {asked}");
+    fn a_stretch_of_lines_lost_fails() {
+        let lines: Vec<&str> = SAID.lines().collect();
+        let says_nothing = |line: &&str| {
+            ["generic/001 ", "xfs/00", "Passed ", "Failed "].iter().any(|it| line.starts_with(it))
+        };
+        for from in 0..lines.len() {
+            for to in from + 1..=lines.len() {
+                if lines[from..to].iter().all(says_nothing) {
+                    continue;
+                }
+                let said = [&lines[..from], &lines[to..]].concat().join("\n");
+                assert!(verdict(&said, &KNOWN, &SKIPS).is_err(), "lost {from}..{to}: {said}");
+            }
         }
+    }
+
+    /// Two runs that read as one, with one exit status and more tests reached than asked for.
+    #[test]
+    fn runs_merged_by_lost_lines_fail() {
+        let merged = "\
+XFSTESTS_ASKED 1/2 generic/001
+Ran: generic/001
+Ran: generic/002
+XFSTESTS_EXIT exit status: 0
+";
+        let why = verdict(merged, &[], &[]).unwrap_err();
+        assert!(why.contains("run 1/1 of check, by those read, says it is \"1/2\""), "{why}");
     }
 
     #[test]

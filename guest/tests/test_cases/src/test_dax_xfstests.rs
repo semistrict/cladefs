@@ -177,7 +177,8 @@ const ROLE: &str = "CLADEFS_DAX_XFSTESTS_ROLE";
 const ORACLE_PORT: u32 = 5083;
 /// What fsx leaves on the scratch disk for the reader.
 const FSX_FILES: [&str; 2] = ["fsx-pmd", "fsx-unaligned"];
-/// Before a batch's tests, on a line of the guest's.
+/// Before a batch's tests, on a line of the guest's: which batch, of how many (`2/5`), then the
+/// tests.
 const ASKED: &str = "XFSTESTS_ASKED ";
 /// After them, `check`'s exit status, on another.
 const EXITED: &str = "XFSTESTS_EXIT ";
@@ -525,15 +526,21 @@ mod guest {
         }
     }
 
-    /// Runs `tests` through xfstests' `check`, and prints the logs of those that failed. What it
-    /// says goes to the console as it says it: a test's name before the test, which is all a guest
-    /// that hangs there leaves.
-    fn check(fs_kind: XfstestsFs, tests: &[String], test_dev: &str, scratch_dev: &str) {
+    /// Runs `tests`, the batch at `place`, through xfstests' `check`, and prints the logs of those
+    /// that failed. What it says goes to the console as it says it: a test's name before the test,
+    /// which is all a guest that hangs there leaves.
+    fn check(
+        fs_kind: XfstestsFs,
+        place: &str,
+        tests: &[String],
+        test_dev: &str,
+        scratch_dev: &str,
+    ) {
         let (mount_opts, mkfs_opts) = match fs_kind {
             XfstestsFs::Xfs => ("-o dax=always", "-K -b size=4096"),
             XfstestsFs::Ext4 => ("-o dax", "-b 4096"),
         };
-        println!("{ASKED}{}", tests.join(" "));
+        println!("{ASKED}{place} {}", tests.join(" "));
         let mut check = Command::new("./check")
             .args(tests)
             .current_dir(XFSTESTS)
@@ -637,8 +644,11 @@ mod guest {
         mkfs(fs_kind, test_dev);
         mkfs(fs_kind, scratch_dev);
         let tag = fs_kind.tag();
-        for (at, batch) in selected(fs_kind, case.suite).chunks(BATCH).enumerate() {
-            check(fs_kind, batch, test_dev, scratch_dev);
+        let tests = selected(fs_kind, case.suite);
+        let batches = tests.chunks(BATCH);
+        let of = batches.len();
+        for (at, batch) in batches.enumerate() {
+            check(fs_kind, &format!("{}/{of}", at + 1), batch, test_dev, scratch_dev);
             let label = format!("{tag}-xfstests-{at}");
             settle(&mut oracle, &label, case, test_dev, scratch_dev);
         }
