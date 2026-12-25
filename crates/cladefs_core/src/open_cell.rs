@@ -583,6 +583,17 @@ impl OpenCell {
         self.last_commits.again(tries, refused, closing).await
     }
 
+    /// cladefs: [`OpenCell::tries_again`], for a caller that can't wait here: how long it is to, and
+    /// None if they are to be given up.
+    pub fn tries_again_after(
+        &self,
+        tries: &mut Tries,
+        refused: Errno,
+        closing: bool,
+    ) -> Option<std::time::Duration> {
+        self.last_commits.again_after(tries, refused, closing)
+    }
+
     /// cladefs: commits its VM was answered for never reach the cell: its host says so of the
     /// cell's directory once it is closed ([`local_cell::Host::lost_commits`], board 19753).
     pub fn lose_unmade_commits(&self) {

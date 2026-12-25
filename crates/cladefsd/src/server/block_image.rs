@@ -18,6 +18,7 @@
 //! says of it ([`BlockImage::lost_commits`]).
 
 use super::*;
+use crate::refused::{Refusals, commit_errno};
 use block_device::ranges::{add_range, sub_range};
 use block_device::{BlockDevice, Contents};
 use cladefs_wire::codec::{BlockAttached, BlockRun};
@@ -59,15 +60,6 @@ const COALESCE_COMMITS: usize = 64;
 /// Queued dirty bytes that trigger an immediate coalesced flush without lingering.
 const COALESCE_BYTES: usize = 8 << 20;
 
-/// How long a batch is tried again that the cell itself may have no room for, once no uploads are
-/// under way to make some: nothing else of the image's can, as all of it waits behind the batch, and the
-/// cell could never close. A disk that is full is waited for.
-const FULL_CELL_TRIES: Duration = Duration::from_secs(5);
-
-/// How long no upload ends before those that are to make room for a batch are taken to be stalled, as
-/// the bucket is out of reach, and what waits behind the batch is told that there is no room.
-const UPLOADS_STALLED_AFTER: Duration = Duration::from_secs(5);
-
 /// Maximum coalesced disjoint discard ranges queued between `BLOCK_DISCARD` and `BLOCK_COMMIT`.
 const MAX_PENDING_DISCARDS: usize = 4096;
 
@@ -82,117 +74,8 @@ const MAX_POOLED_BUF_TOTAL: usize = 16 << 20;
 const MAX_POOLED_BUFS: usize = 64;
 const IDLE_SHRINK_DELAY: Duration = Duration::from_secs(2);
 
-/// Extracts the most specific POSIX errno from a `BlockDevice` error chain so `ENOSPC` stays
-/// `ENOSPC` rather than collapsing to `EIO`.
-fn block_commit_errno(err: &anyhow::Error) -> Errno {
-    cell_errno(err).unwrap_or(Errno::EIO)
-}
-
-/// The errno the cell failed the `BlockDevice` with, if it is the cell's that `err` says, not the
-/// block device's own, as of an image it can't make out.
-fn cell_errno(err: &anyhow::Error) -> Option<Errno> {
-    for cause in err.chain() {
-        if let Some(&errno) = cause.downcast_ref::<Errno>() {
-            return Some(errno);
-        }
-        if cause.downcast_ref::<local_cell::footprint::DiskFull>().is_some() {
-            return Some(Errno::ENOSPC);
-        }
-        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
-            && let Some(raw) = io_err.raw_os_error()
-        {
-            if raw == libc::ENOSPC {
-                return Some(Errno::ENOSPC);
-            }
-            if raw == libc::EIO {
-                return Some(Errno::EIO);
-            }
-        }
-    }
-    None
-}
-
-/// Why `open_cell` refused `blocks` a batch, `err`, if it may take it yet: neither failed, nor
-/// halted, nor its uploader stopped for good, its errno one a disk or a bucket in trouble gives,
-/// which passes.
-fn refused_for_now(
-    err: &anyhow::Error,
-    blocks: &BlockDevice,
-    open_cell: &OpenCell,
-) -> Option<Errno> {
-    if blocks.is_failed()
-        || open_cell.halted().is_some()
-        || open_cell.committed().is_err()
-        || open_cell.uploading().is_err()
-    {
-        return None;
-    }
-    cell_errno(err).filter(|&errno| {
-        [Errno::EIO, Errno::ENOSPC, Errno::ENOMEM, Errno::EAGAIN, Errno::ETIMEDOUT].contains(&errno)
-    })
-}
-
-/// Whether `open_cell`, and not its host's disk, may be what has no room for a batch of `bytes`: if
-/// it has less left than the batch takes at most, a node of the tree for each block of it, and the
-/// nodes above.
-fn may_be_full(open_cell: &OpenCell, bytes: u64) -> bool {
-    let most = bytes.saturating_mul(4).saturating_add(1 << 20);
-    open_cell.info().is_ok_and(|info| info.available < most)
-}
-
 fn disk_headroom_tight(open_cell: &OpenCell, total_bytes: u64) -> bool {
     open_cell.disk_headroom_tight(total_bytes, HEADROOM_MARGIN)
-}
-
-/// How far the uploads got that are to make room for a batch, on the disk and in the cell: the last
-/// commit uploaded, and the last whose room was released, which is later.
-type UploadsAt = (u64, u64);
-
-/// How far `open_cell`'s uploads got, if any are left to make room.
-fn uploads_pending(open_cell: &OpenCell) -> Option<UploadsAt> {
-    match (open_cell.committed(), open_cell.upload_status()) {
-        (Ok(last), Ok(Some(status))) if status.pending_bytes > 0 && status.released < last => {
-            Some((status.uploaded, status.released))
-        }
-        _ => None,
-    }
-}
-
-/// The uploads that are to make room for a batch, as it waits for it.
-struct Uploads {
-    /// How far they got, if any are pending, and since when that is so.
-    at: Option<UploadsAt>,
-    since: tokio::time::Instant,
-}
-
-impl Uploads {
-    /// None pending, from now on.
-    fn new() -> Self {
-        Self { at: None, since: tokio::time::Instant::now() }
-    }
-
-    fn are_at(&mut self, at: Option<UploadsAt>) {
-        if self.at != at {
-            *self = Self { at, since: tokio::time::Instant::now() };
-        }
-    }
-
-    /// Whether those pending got somewhere of late, so that what waits for room may wait for them.
-    fn get_on(&self) -> bool {
-        self.at.is_some() && self.since.elapsed() < UPLOADS_STALLED_AFTER
-    }
-
-    /// Whether none are to make room any more, and the batch was tried long enough with what they
-    /// made.
-    fn are_no_help(&self) -> bool {
-        self.at.is_none() && self.since.elapsed() >= FULL_CELL_TRIES
-    }
-}
-
-fn urge_upload(open_cell: &OpenCell) {
-    if let Some(disk) = open_cell.disk_footprint().upgrade().and_then(|fp| fp.disk().cloned()) {
-        disk.urge();
-    }
 }
 
 /// A `Vec<u8>` whose allocated capacity is charged against the tenant's governed
@@ -1063,7 +946,7 @@ impl BlockImage {
                 let (runs, epoch, pin) =
                     self.blocks.runs_async_pinned(offset, len).await.map_err(|err| {
                         log::error!("cladefsd: BLOCK_FAULT runs({offset:#x}, {len}): {err:#}");
-                        block_commit_errno(&err)
+                        commit_errno(&err)
                     })?;
                 let mut ext_mappings = Vec::new();
                 for (range, contents) in runs {
@@ -1197,7 +1080,7 @@ async fn open_rw_block_device(
         .map_err(|_| Errno::EIO)?
         .map_err(|err| {
             log::error!("cladefsd: BlockDevice::open on BLOCK_ATTACH: {err:#}");
-            block_commit_errno(&err)
+            commit_errno(&err)
         })
 }
 
@@ -1208,7 +1091,7 @@ async fn open_rw_block_device(
 ) -> Result<Arc<BlockDevice>, Errno> {
     BlockDevice::open_async(device, opts).await.map_err(|err| {
         log::error!("cladefsd: BlockDevice::open_async on BLOCK_ATTACH: {err:#}");
-        block_commit_errno(&err)
+        commit_errno(&err)
     })
 }
 
@@ -1223,7 +1106,7 @@ async fn open_ro_block_device(
         .map_err(|_| Errno::EIO)?
         .map_err(|err| {
             log::error!("cladefsd: BlockDevice::open_read_only on BLOCK_ATTACH: {err:#}");
-            block_commit_errno(&err)
+            commit_errno(&err)
         })
 }
 
@@ -1234,7 +1117,7 @@ async fn open_ro_block_device(
 ) -> Result<Arc<BlockDevice>, Errno> {
     BlockDevice::open_read_only_async(device, opts).await.map_err(|err| {
         log::error!("cladefsd: BlockDevice::open_read_only_async on BLOCK_ATTACH: {err:#}");
-        block_commit_errno(&err)
+        commit_errno(&err)
     })
 }
 
@@ -1255,7 +1138,7 @@ async fn read_block_device(
     .map_err(|_| Errno::EIO)?
     .map_err(|err| {
         log::error!("cladefsd: BLOCK_FAULT read({offset:#x}, {len}): {err:#}");
-        block_commit_errno(&err)
+        commit_errno(&err)
     })
 }
 
@@ -1268,7 +1151,7 @@ async fn read_block_device(
     let mut buf = vec![0u8; len];
     let n = blocks.read_async(offset, &mut buf).await.map_err(|err| {
         log::error!("cladefsd: BLOCK_FAULT read_async({offset:#x}, {len}): {err:#}");
-        block_commit_errno(&err)
+        commit_errno(&err)
     })?;
     buf.truncate(n);
     Ok(buf)
@@ -1457,8 +1340,7 @@ async fn make_batch(
 ) -> (Outcome, Vec<QueuedCommit>) {
     let is_answered = batch.entries.iter().all(|entry| entry.sync_reply.is_none());
     let bytes: u64 = batch.entries.iter().map(|entry| entry.bytes.buf.len() as u64).sum();
-    let mut tries = None;
-    let mut uploads = Uploads::new();
+    let mut refusals = None;
     let outcome = loop {
         let (applied, tried) = apply_and_flush_batch(Arc::clone(blocks), batch).await;
         batch = tried;
@@ -1481,15 +1363,21 @@ async fn make_batch(
             },
             Err(err) => err,
         };
-        let refused = refused_for_now(&err, blocks, open_cell).filter(|_| is_answered);
-        let Some(errno) = refused else {
+        if !is_answered {
             log::error!("cladefsd: block image flush failed: {err:#}");
-            break Outcome::Failed(block_commit_errno(&err));
-        };
-        let tries = tries.get_or_insert_with(|| {
-            log::warn!("cladefsd: block image flush refused, to be tried again: {err:#}");
-            cladefs_core::open_cell::Tries::new()
+            break Outcome::Failed(commit_errno(&err));
+        }
+        let refusals = refusals.get_or_insert_with(|| {
+            log::warn!("cladefsd: block image flush refused: {err:#}");
+            Refusals::new()
         });
+        let refused = match refusals.refused(&err, blocks, open_cell, bytes) {
+            Ok(refused) => refused,
+            Err(errno) => {
+                log::error!("cladefsd: block image flush failed: {err:#}");
+                break Outcome::Failed(errno);
+            }
+        };
         let (closing, dropped) = {
             let s = queue.lock();
             (s.closing, s.drops_part_in_hand())
@@ -1497,22 +1385,12 @@ async fn make_batch(
         if dropped {
             break Outcome::Dropped;
         }
-        let mut waits_for_uploads = false;
-        if errno == Errno::ENOSPC {
-            urge_upload(open_cell);
-            uploads.are_at(uploads_pending(open_cell));
-            waits_for_uploads = uploads.get_on();
-            if uploads.are_no_help() && may_be_full(open_cell, bytes) {
-                log::error!("cladefsd: a block image's cell has no room for it: {err:#}");
-                break Outcome::Failed(errno);
-            }
+        if refused.is_stuck {
+            queue.say_stuck(refused.errno);
         }
-        if tries.are_stuck() && !waits_for_uploads {
-            queue.say_stuck(errno);
-        }
-        if !open_cell.tries_again(tries, errno, closing).await {
+        if !open_cell.tries_again(refusals.tries(), refused.errno, closing).await {
             log::error!("cladefsd: block image flush given up, its cell deleted: {err:#}");
-            break Outcome::Failed(errno);
+            break Outcome::Failed(refused.errno);
         }
     };
     (outcome, batch.entries)
@@ -1798,19 +1676,5 @@ mod tests {
             drop(Flushing::of(&queue));
             assert_eq!(queue.lock().lost, is_lost);
         }
-    }
-
-    /// A batch without room is tried as long after the last upload released some as one no upload
-    /// was to help, however long they took.
-    #[tokio::test(start_paused = true)]
-    async fn uploads_that_took_long_leave_a_batch_its_tries() {
-        let mut uploads = Uploads::new();
-        for at in [Some((1, 0)), Some((2, 0)), Some((2, 1)), None] {
-            uploads.are_at(at);
-            assert!(!uploads.are_no_help());
-            tokio::time::advance(FULL_CELL_TRIES).await;
-            assert!(!uploads.get_on());
-        }
-        assert!(uploads.are_no_help());
     }
 }

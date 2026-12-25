@@ -176,6 +176,7 @@ pub mod process;
 pub mod promote;
 mod quota;
 mod reads;
+mod refused;
 pub mod rewind_faults;
 mod run;
 mod stats;

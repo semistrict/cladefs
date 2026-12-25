@@ -146,20 +146,34 @@ impl LastCommits {
         }
     }
 
-    /// Waits to try again what the disk refused, for `refused`, saying that the close is stuck once
-    /// it is, if the cell is `closing`. False once it is to be given up.
-    pub(super) async fn again(&self, tries: &mut Tries, refused: Errno, closing: bool) -> bool {
-        // Listened for before the look, so that giving up is never missed.
-        let woken = self.woken.listen();
+    /// How long to wait before trying again what the disk refused, for `refused`, saying that the
+    /// close is stuck once it is, if the cell is `closing`. None once it is to be given up.
+    pub(super) fn again_after(
+        &self,
+        tries: &mut Tries,
+        refused: Errno,
+        closing: bool,
+    ) -> Option<Duration> {
         if self.given_up.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         if closing && tries.are_stuck() {
             self.say_stuck(refused);
         }
+        let wait = tries.wait;
+        tries.wait = (wait * 2).min(FLUSH_RETRY_MOST);
+        Some(wait)
+    }
+
+    /// [`LastCommits::again_after`], waited for, or until it is to be given up: false then.
+    pub(super) async fn again(&self, tries: &mut Tries, refused: Errno, closing: bool) -> bool {
+        // Listened for before the look, so that giving up is never missed.
+        let woken = self.woken.listen();
+        let Some(wait) = self.again_after(tries, refused, closing) else {
+            return false;
+        };
         // Woken or not, it looks again.
-        let _ = tokio::time::timeout(tries.wait, woken).await;
-        tries.wait = (tries.wait * 2).min(FLUSH_RETRY_MOST);
+        let _ = tokio::time::timeout(wait, woken).await;
         !self.given_up.load(Ordering::Acquire)
     }
 
