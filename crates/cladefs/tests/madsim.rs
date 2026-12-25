@@ -1576,7 +1576,7 @@ async fn forks_cut_short_leave_nothing() {
 }
 
 /// Board 19835: a promotion cut short by a crash at any of its disk calls leaves a cell that its
-/// host drops: once its head is swapped, the copy alone, and another host reads all that was
+/// host drops, that cut short or not: once its head is swapped, the copy alone, and another host reads all that was
 /// committed from the bucket; before, the ephemeral cell, its head ended.
 #[madsim::test]
 async fn promotions_cut_short_leave_copies_that_drop() {
@@ -1624,12 +1624,18 @@ async fn promotions_cut_short_leave_copies_that_drop() {
             assert!(swapped || !promoted, "cell {id}, promoted, is ephemeral: {head:?}");
 
             let copy = sim::cluster::cells_marked(cluster.host_node(1), "promoting");
-            left_marked += usize::from(swapped && copy.contains(&id));
-            let dropping = || async move {
-                connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell }).await
-            };
-            let dropped = calling(1, dropping).await;
-            assert!(dropped.is_ok(), "cell {id}'s copy drops not ({dropped:?}): {head:?}");
+            left_marked += usize::from(swapped && copy.contains_key(&id));
+            // Itself cut short, a drop is asked for again, and finds nothing if it was done.
+            let request = DropCellRequest { tenant: 0, cell };
+            let mut control = connect(1).await;
+            let dropping = control.drop_cell(request.clone());
+            if crashing_at_any_call(&cluster, 0.3, dropping).await.is_none() {
+                let request = &request;
+                let dropping = || async move { connect(1).await.drop_cell(request.clone()).await };
+                let dropped = calling(1, dropping).await.map(drop);
+                let gone = matches!(dropped, Ok(()) | Err(cladefs::Errno::ENOENT));
+                assert!(gone, "cell {id}'s copy drops not ({dropped:?}): {head:?}");
+            }
             if !swapped {
                 let head = sim::heal::head_healed(&cluster, id).await;
                 assert!(head.is_none_or(|head| head.deleted()), "cell {id}, dropped, has a head");

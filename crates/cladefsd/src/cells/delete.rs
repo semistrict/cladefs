@@ -555,19 +555,13 @@ pub(super) async fn delete_alone(
     // cut short is not, whatever its marker says (board 19835): before its head is swapped,
     // `OpenCell::delete_on` ends the head; from then on the bucket holds every commit of the cell,
     // and a drop removes the copy alone ([`promoted_beside`]); once `store` says so too, it is any
-    // persistent cell's. But a deletion between the two is, until its promotion is asked for again.
+    // persistent cell's; and with no `store`, it is what a removal cut short left. But a deletion
+    // between the swap and `store` is, until its promotion is asked for again.
     let ephemeral_on_disk = match is_ephemeral_dir(&path).await {
         Ok(ephemeral) => ephemeral,
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
     let is_ephemeral = ephemeral_on_disk || taking.is_some();
-    match promoting_undescribed(&path).await {
-        Ok(false) => {}
-        Ok(true) => {
-            return DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false };
-        }
-        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
-    }
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
     let _guards = (taking, held, deleting, deleting_promote);
     // Ephemeral cells have no durable copy outside this host, so `DropCell` destroys them and must
@@ -578,7 +572,7 @@ pub(super) async fn delete_alone(
         }
         let bucket = bucket_of(daemon, &path).await?;
         let left = match child {
-            Some(cell) if !delete_bucket => promoted_beside(&path, &bucket, cell).await?,
+            Some(cell) if !delete_bucket => promoted_beside(daemon, &path, &bucket, cell).await?,
             _ => false,
         };
         Ok((!left).then_some(bucket))
@@ -608,38 +602,41 @@ pub(super) async fn delete_alone(
     DeleteResult { outcome, local_removed }
 }
 
-/// Whether the cell directory at `path` is marked as one being promoted and holds no description,
-/// with no deletion of it under way (review 337 #2009): what it is can't be told.
-async fn promoting_undescribed(path: &Path) -> Result<bool, Errno> {
-    if !exists(&path.join(local_cell::PROMOTING_MARKER)).await?
-        || exists(&path.join(local_cell::DESCRIPTION)).await?
-    {
-        return Ok(false);
-    }
-    let path = path.to_owned();
-    blocking(move || Ok(!local_cell::deleting_host(&path).map_err(|err| stat_failed(&path, err))?))
-        .await
-}
-
 /// Whether the ephemeral cell `cell`, whose directory at `path` still says it is ephemeral, was
 /// promoted: a promotion, which marks the directory once all of it is uploaded and nothing may
-/// commit to it any more, was cut short after it swapped the cell's head in `bucket`. The directory
-/// is a left copy then, wherever the cell went on to; as is one whose drop, having found that, was
-/// itself cut short.
+/// commit to it any more, was cut short after it swapped the cell's head in its bucket, `bucket`.
+/// The directory is a left copy then, wherever the cell went on to; as is one whose drop, having
+/// found that, was itself cut short, whose bucket its tombstone names.
 async fn promoted_beside(
+    daemon: &Daemon,
     path: &Path,
     bucket: &bucket_cell::object_bucket::ObjectBucket,
     cell: CellId,
 ) -> Result<bool, Errno> {
     let deleting = path.to_owned();
-    if !exists(&path.join(local_cell::PROMOTING_MARKER)).await?
-        && !blocking(move || {
-            local_cell::deleting_host(&deleting).map_err(|err| stat_failed(&deleting, err))
+    let deleted = blocking(move || {
+        local_cell::host_deleted_ephemeral_cell(&deleting).map_err(|err| {
+            log::warn!("cladefsd: reading {}'s tombstone: {err:#}", deleting.display());
+            Errno::EIO
         })
-        .await?
-    {
-        return Ok(false);
-    }
+    })
+    .await?;
+    let named = match deleted {
+        Some((_, Some(url))) => {
+            let loading = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &url);
+            Some(loading.await.map_err(|err| {
+                log::warn!(
+                    "cladefsd: opening bucket {url}, of the cell at {}: {err:#}",
+                    path.display()
+                );
+                Errno::EIO
+            })?)
+        }
+        Some((_, None)) => None,
+        None if exists(&path.join(local_cell::PROMOTING_MARKER)).await? => None,
+        None => return Ok(false),
+    };
+    let bucket = named.as_deref().unwrap_or(bucket);
     let head = bucket_cell::head::get(bucket, cell).await.map_err(|err| {
         log::warn!("cladefsd: the head of {cell}, whose copy is dropped: {err:#}");
         cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)

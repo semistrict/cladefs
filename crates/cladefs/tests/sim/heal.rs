@@ -9,7 +9,7 @@
 //! not open, a take, a sync or a sweep that fails is a finding, and each cell the model can't
 //! decide ends in a milestone (`final_cell_*`) that says why.
 
-use super::cluster::{Cluster, STARTED_WITHIN, unmade_cells};
+use super::cluster::{Cluster, STARTED_WITHIN, cells_marked};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
 use super::model::{Publicness, is_loss_error};
@@ -70,23 +70,29 @@ pub struct CutShort {
 
 /// Waits for `cluster`, healed, to settle each making that a crash cut short, but of the cells
 /// `told` to a caller: it leaves no head once its directory is gone, which alone said that the head
-/// is nobody's (board 19787).
+/// is nobody's (board 19787). But for a persistent cell's whose marker the crash emptied, as that is
+/// all an attach's says of its cell too (board 19834).
 pub async fn cut_short_settled(cluster: &Cluster, told: &BTreeSet<CellId>) -> CutShort {
     let mut settled = CutShort { kept: 0, retired: 0 };
     let healing = madsim::time::Instant::now();
-    for (h, cell) in cluster.state.cut_short() {
+    for ((h, cell), emptied) in cluster.state.cut_short() {
         if told.contains(&cell) {
             continue;
         }
         loop {
             // Its directory first: it goes only after its head.
-            if unmade_cells(cluster.host_node(h)).contains(&cell) {
+            if cells_marked(cluster.host_node(h), "unmade").contains_key(&cell) {
                 settled.kept += 1;
                 break;
             }
             let head = head_healed(cluster, cell).await;
             if head.as_ref().is_none_or(|head| head.deleted()) {
                 settled.retired += 1;
+                break;
+            }
+            // Board 19834: a marker emptied says not whether a persistent cell was made here.
+            let persistent = |head: &Head| head.ephemeral_owner.or(head.promoting).is_none();
+            if emptied && head.as_ref().is_some_and(persistent) {
                 break;
             }
             assert!(
