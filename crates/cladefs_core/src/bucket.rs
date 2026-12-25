@@ -2187,7 +2187,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn wal_cell_ignores_upload_lag_bounds_during_outage() {
         use futures::future::BoxFuture;
-        use local_cell::peer_wal::{PeerWalClient, PeerWalError, PeerWalStream, ReplicaRecord};
+        use local_cell::peer_wal::{
+            PeerWalClient, PeerWalError, PeerWalStream, ReplicaRecord, ReplicaRecords,
+        };
         use std::sync::atomic::Ordering::Relaxed;
 
         struct StubStream(bucket_cell::layout::WalPeer);
@@ -2247,8 +2249,8 @@ mod tests {
                 _cell: bucket_cell::layout::CellId,
                 _new_epoch: u64,
                 _peer: &bucket_cell::layout::WalPeer,
-            ) -> BoxFuture<'static, Result<Vec<ReplicaRecord>, PeerWalError>> {
-                Box::pin(async { Ok(Vec::new()) })
+            ) -> BoxFuture<'static, Result<ReplicaRecords, PeerWalError>> {
+                Box::pin(async { Ok(futures::StreamExt::boxed(futures::stream::empty())) })
             }
             fn drop_replica(
                 &self,

@@ -182,7 +182,7 @@ pub struct Daemon {
     pub(super) peer_wal_store: OnceLock<Arc<local_cell::peer_wal::PeerWalStore>>,
     /// Transport-agnostic Peer WAL client installed when peering is configured.
     pub(super) peer_wal_client: OnceLock<Arc<dyn local_cell::peer_wal::PeerWalClient>>,
-    /// The most bytes of a cell a taker reads off a backup peer, if a test lowered it.
+    /// The most bytes of a cell a backup peer holds, if a test set another.
     #[cfg(any(test, feature = "testing"))]
     recovery_limit: OnceLock<u64>,
     /// Optional `[peers].zone` failure-domain hint preferred when picking a backup peer.
@@ -598,7 +598,7 @@ impl Daemon {
         self.peer_wal_store().map(|s| s.incarnation())
     }
 
-    /// The most bytes of a cell a taker reads off a backup peer, and so the most a peer holds.
+    /// The most bytes of a cell a backup peer holds.
     pub(super) fn recovery_limit(&self) -> u64 {
         #[cfg(any(test, feature = "testing"))]
         if let Some(limit) = self.recovery_limit.get() {
@@ -607,7 +607,7 @@ impl Daemon {
         local_cell::peer_wal::MAX_RECOVERY_BYTES
     }
 
-    /// Lowers [`Self::recovery_limit`] before the daemon boots, for a test that reaches it with
+    /// Sets [`Self::recovery_limit`] before the daemon boots, for a test that reaches it with
     /// little data; every daemon of a cluster has the same.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_recovery_limit_for_test(&self, limit: u64) {

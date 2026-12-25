@@ -2851,56 +2851,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let cold_acked = state.last_commit.map_or(0, epoch_of);
 
         // Rule `fence_before_read` (`spec_models::peer_wal`): if `<C>head.wal_peer` names a
-        // predecessor backup peer preserved across `head::take`, fence it at `writer.epoch()`,
-        // authenticate every segment log + own extent under `keys`, and stage them into
-        // `recovering`'s directory so `recovering.open` replays and uploads them to S3 before
-        // clearing `<C>head.wal_peer` (`upload_before_clear`).
+        // predecessor backup peer preserved across `head::take`, fence it at `writer.epoch()` and
+        // make the cell's log of what it holds, so that `recovering.open` replays it and it is
+        // uploaded before `<C>head.wal_peer` is cleared (`upload_before_clear`).
         let mut recovered_peer_commit: u64 = 0;
         if let Some(peer) = &head_wal_peer {
             let client = self.options.peer_wal.as_ref().ok_or(Failure::WalUnavailable)?;
-            let records = client
-                .fence_and_read(writer.cell(), writer.epoch(), peer)
-                .await
-                .map_err(|err| {
-                    log::warn!(
-                        "cladefs: peer WAL fence_and_read for cell {} on {} failed: {err}",
-                        writer.cell(),
-                        peer.addr
-                    );
-                    Failure::from(err.refusing_take(writer.cell(), peer))
-                })?;
-            let cell_id = writer.cell();
-            let keys_clone = keys.clone();
-            let cold_last = state.last_commit;
-            let (reloaded, max_rec) =
-                host_fs::blocking_async(move || -> Result<_, anyhow::Error> {
-                    let max_peer = records.iter().map(|r| r.commit_seq).max().unwrap_or(0);
-                    let local_last = recovering.last_commit_held().map_or(0, epoch_of);
-                    // If `recovering` already holds a verified handed-over local WAL covering every
-                    // commit replicated on `peer` (e.g. a live-migration target with trailing
-                    // `Ordered` commits after the last `Wal` commit), preserve it while still keeping
-                    // `<C>head.wal_peer` until S3 uploads it (review #1540 #6492). Otherwise drop any
-                    // stale local files and stage from the fenced backup peer.
-                    if recovering.has_wal() && local_last >= max_peer && local_last > cold_acked {
-                        Ok((recovering, max_peer))
-                    } else {
-                        if recovering.has_wal() {
-                            recovering.drop_wal()?;
-                        }
-                        let max_rec = crate::peer_wal::stage_recovered_records(
-                            cell_id,
-                            &records,
-                            recovering.dir(),
-                            &keys_clone,
-                            cold_last,
-                        )?;
-                        recovering.reload_wal()?;
-                        Ok((recovering, max_rec))
-                    }
-                })
-                .await?;
-            recovering = reloaded;
-            recovered_peer_commit = max_rec;
+            let takeover = crate::peer_wal::Takeover {
+                client: &**client,
+                cell: writer.cell(),
+                epoch: writer.epoch(),
+                peer,
+                keys: &keys,
+                in_bucket: state.last_commit,
+            };
+            (recovering, recovered_peer_commit) = takeover.recover(recovering).await?;
         } else if self.options.force_drop_wal {
             // Explicit force-drop: discard any stale local WAL files so force-dropped commits
             // never resurrect on reopen.

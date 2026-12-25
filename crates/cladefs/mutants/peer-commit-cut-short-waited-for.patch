@@ -4,13 +4,12 @@
 # Killer: bucket::peer_wal::a_commit_the_peer_has_a_part_of_is_dropped_and_not_waited_for
 --- a/crates/local_cell/src/peer_wal/recovery.rs
 +++ b/crates/local_cell/src/peer_wal/recovery.rs
-@@ -156,6 +156,9 @@
-             if let Some(&last) = rec.contents.commits.last() {
-                 max_recovered = max_recovered.max(epoch_of(last));
-             }
-+            if let Some(part) = &rec.contents.continued {
-+                max_recovered = max_recovered.max(epoch_of(part.commit));
-+            }
+@@ -346,7 +346,7 @@ impl<F: crate::File> Log<F> {
+             let part = contents.continued.as_ref().map(|part| &part.commit);
+             let commits = || contents.commits.iter().chain(part).copied().map(epoch_of);
+             self.first = self.first.or(commits().next());
+-            self.last = contents.commits.last().copied().map(epoch_of).or(self.last);
++            self.last = commits().last().or(self.last);
+             through = commits().last().unwrap_or(0).max(through);
          }
-         for (seq, bytes) in group.own_extents {
-             own_extents.insert(seq, bytes);
+         let named = records.iter().flat_map(|record| &record.contents.own);

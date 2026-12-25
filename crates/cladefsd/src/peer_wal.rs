@@ -16,22 +16,22 @@ use crate::peers::{self, proto};
 use bucket_cell::layout::{CellId, WalPeer, is_valid_wal_uuid};
 use cladefs_core::bucket::peers::{Region, admits_site};
 use futures::future::BoxFuture;
+use futures::stream::{self, BoxStream, StreamExt as _};
 use local_cell::peer_wal::{
-    DrainReceiver, MAX_RECOVERY_RECORDS, PeerWalClient, PeerWalError, PeerWalStore, PeerWalStream,
-    ReplicaRecord, ReplicaSession, drain_channel,
+    DrainReceiver, PeerWalClient, PeerWalError, PeerWalStore, PeerWalStream, ReplicaRecord,
+    ReplicaRecords, ReplicaSession, drain_channel,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status, Streaming};
 
 /// Server-to-client stream type for `PeerWalStream`.
 pub(crate) type PeerWalServerStream = ReceiverStream<Result<proto::PeerWalServerMsg, Status>>;
-/// Server-to-client stream type for `PeerWalFenceAndRead`.
-pub(crate) type PeerWalChunkStream = ReceiverStream<Result<proto::PeerWalRecordChunk, Status>>;
+/// Server-to-client stream type for `PeerWalFenceAndRead`: what is read as the taker takes it.
+pub(crate) type PeerWalChunkStream = BoxStream<'static, Result<proto::PeerWalRecordChunk, Status>>;
 
 /// How long an abruptly disconnected replica waits before orphan self-drain checks `<C>head`
 /// during normal operation: long enough that transient network blips or failover uploads never
@@ -49,7 +49,8 @@ const UNARY_DEADLINE: Duration = Duration::from_secs(5);
 /// Handshake deadline for `PeerWalStream` open + `Opened` response so a stalled backup disk
 /// cannot hang a writer's `fsync` or daemon drain (review #1540 #6491).
 const OPEN_DEADLINE: Duration = Duration::from_secs(5);
-/// Recovery `FenceAndRead` deadline (streaming up to several MiB of un-uploaded tail).
+/// How long a taker waits for its peer to fence the cell, and then for each record: not for them
+/// all, of which there may be any number.
 const RECOVERY_DEADLINE: Duration = Duration::from_secs(30);
 
 fn check_admission(
@@ -384,15 +385,11 @@ pub(crate) async fn serve_fence_and_read(
         .fence_and_read(cell, req.new_epoch, expected)
         .await
         .map_err(peer_wal_err_to_status)?;
-    let (tx, rx) = mpsc::channel::<Result<proto::PeerWalRecordChunk, Status>>(STREAM_CHANNEL_CAP);
-    drop(tokio::spawn(async move {
-        for rec in records {
-            if tx.send(Ok(record_to_chunk(rec))).await.is_err() {
-                break;
-            }
-        }
-    }));
-    Ok(Response::new(ReceiverStream::new(rx)))
+    let chunks = records.map(|record| match record {
+        Ok(record) => Ok(record_to_chunk(record)),
+        Err(err) => Err(peer_wal_err_to_status(err)),
+    });
+    Ok(Response::new(chunks.boxed()))
 }
 
 /// Serves `PeerWalDrop` (explicit post-CAS cleanup).
@@ -612,13 +609,12 @@ impl PeerWalClient for GrpcPeerWalClient {
         cell: CellId,
         new_epoch: u64,
         peer: &WalPeer,
-    ) -> BoxFuture<'static, Result<Vec<ReplicaRecord>, PeerWalError>> {
+    ) -> BoxFuture<'static, Result<ReplicaRecords, PeerWalError>> {
         let daemon = self.daemon.upgrade();
         let peer = peer.clone();
         let bucket = self.bucket.clone();
         let site = self.site.clone();
         let (home, root) = self.region_fields();
-        let recovery_limit = self.recovery_limit;
         Box::pin(async move {
             let Some(daemon) = daemon else {
                 return Err(PeerWalError::Unavailable("daemon dropped".into()));
@@ -629,7 +625,7 @@ impl PeerWalClient for GrpcPeerWalClient {
                     .ok_or_else(|| PeerWalError::Unavailable("no local peer WAL store".into()))?;
                 return store.fence_and_read(cell, new_epoch, peer.incarnation).await;
             }
-            let (mut client, _channel) =
+            let (mut client, channel) =
                 peers::client_on(&daemon, &peer.addr).map_err(PeerWalError::Unavailable)?;
             let mut req = Request::new(proto::PeerWalFenceAndReadRequest {
                 site,
@@ -642,41 +638,29 @@ impl PeerWalClient for GrpcPeerWalClient {
                 expected_incarnation: peer.incarnation.to_vec(),
             });
             req.set_timeout(RECOVERY_DEADLINE);
-            let mut stream = client
+            let chunks = client
                 .peer_wal_fence_and_read(req)
                 .await
                 .map_err(status_to_peer_wal_err)?
                 .into_inner();
-            let mut records = Vec::new();
-            let mut total_bytes: u64 = 0;
-            while let Some(chunk) = stream.next().await {
+            // With the channel, which stays the daemon's for as long as it is read.
+            let records = stream::try_unfold((chunks, channel), |(mut chunks, channel)| async {
+                let next = tokio::time::timeout(RECOVERY_DEADLINE, chunks.next()).await;
+                let chunk = next.map_err(|_| {
+                    PeerWalError::Unavailable(format!("no record came for {RECOVERY_DEADLINE:?}"))
+                })?;
+                let Some(chunk) = chunk else { return Ok(None) };
                 let chunk = chunk.map_err(status_to_peer_wal_err)?;
-                let rec = proto_to_record(
+                let record = proto_to_record(
                     chunk.commit_seq,
                     chunk.segment,
                     chunk.log_header,
                     chunk.framed_record,
                     chunk.own_extents,
-                )
-                .map_err(status_to_peer_wal_err)?;
-                // Bound total recovered records and bytes against a faulty/hostile peer
-                // (review #1540 #6494).
-                if records.len() >= MAX_RECOVERY_RECORDS {
-                    return Err(PeerWalError::Invalid(format!(
-                        "peer fence_and_read exceeded {MAX_RECOVERY_RECORDS} record limit"
-                    )));
-                }
-                total_bytes = total_bytes.checked_add(rec.payload_bytes()).ok_or_else(|| {
-                    PeerWalError::Invalid("peer recovery byte count overflow".into())
-                })?;
-                if total_bytes > recovery_limit {
-                    return Err(PeerWalError::Invalid(format!(
-                        "peer fence_and_read exceeded {recovery_limit} byte limit"
-                    )));
-                }
-                records.push(rec);
-            }
-            Ok(records)
+                );
+                Ok(Some((record.map_err(status_to_peer_wal_err)?, (chunks, channel))))
+            });
+            Ok(records.boxed())
         })
     }
 

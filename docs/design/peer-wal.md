@@ -64,7 +64,9 @@ See [operating.md](../operating.md#permanent-double-node-loss-declare-wal-lost).
    A taker reads on from where S3's log ends, and refuses a gap.
    So `W` sends a record to a peer only if it follows the last record that peer has, or starts a segment once S3 has the log before it (`ack_only_joined`; during a handoff, S3 will have `need_cold` by the CAS that names `B2`).
    Any other record waits for S3, whose upload `W` urges, and the next segment goes to the peer again.
-7. `B1` holds no more of a cell than a taker reads off it, the **recovery limit** (256 MiB of `B1`'s files, `MAX_RECOVERY_BYTES`), or no host could take the cell and what `B1` acknowledged would be lost with `W` (`bounded_backlog`).
+7. `B1` holds no more of a cell than any taker reads off it, the **recovery limit** (256 MiB of `B1`'s files, `MAX_RECOVERY_BYTES`), or a host might not be able to take the cell, and what `B1` acknowledged would be lost with `W` (`bounded_backlog`).
+   Only takers of a build before 2026-12-25 have such a limit, as they held all they read in memory; later ones read any amount (section 5).
+   So the limit can be raised once no host of those builds may take a cell, to what `B1`'s disk and the time a takeover may take allow.
    `W` counts each record against it from before it is sent until the `Trim` of its segment is on the stream, after which `B1` drops the segment before it reads anything sent later.
    A record past the limit waits, its upload and that of all before it urged, until a `Trim` makes room for it or S3 has it.
    So a cell committing faster than its bucket takes segments slows to the bucket's speed once 256 MiB ahead of it, and a commit larger than the limit is S3's alone.
@@ -109,9 +111,15 @@ When backup `B1` receives `SIGTERM`:
    If `B1` is unreachable or has a different incarnation (and is not declared lost), `T` refuses the take without touching `<C>head`—preventing a spurious takeover from fencing a live writer `W` that still holds the only surviving copy of commits after a backup crash.
 2. `T` executes `Take` on `<C>head`: `epoch: E -> E+1`, **preserving** `wal_peer = Some((E, B1, I1))` (`preserve_peer_on_take`).
 3. `T` calls `PeerWalFenceAndRead(cell, new_epoch = E+1, expected_incarnation = I1)` on `B1`.
-4. `B1` checks `self.incarnation == I1`, sets `promised_epoch[cell] = max(..., E+1)` **before** reading (`fence_before_read`), and streams back all records it holds.
-5. `T` validates every record's MAC under the cell's keys, skips the segments S3 has, refuses a gap between S3's log and `B1`'s, and **uploads the recovered tail to S3** in epoch `E+1` (`upload_before_clear`).
-6. Only after S3 acknowledges the recovered tail does `T` CAS `<C>head.wal_peer` to `None` and send `Drop` to `B1`.
+4. `B1` checks `self.incarnation == I1`, sets `promised_epoch[cell] = max(..., E+1)` **before** reading (`fence_before_read`), and streams back all records it holds, reading each as `T` takes it.
+5. `T` validates every record's MAC under the cell's keys as it comes, skips the segments S3 has, refuses a gap between S3's log and `B1`'s, and writes the rest to its cell directory.
+   Neither host holds more than a few records in memory, however far S3 is behind.
+   - The records go where their segments' logs are, without the logs' headers, which are written last, in order, once `T` has every record and all of it is durable.
+     A log without its header is none, so a takeover that a crash or `B1`'s loss cuts short leaves nothing that `T`'s next opening of the cell takes for the cell's.
+   - A log of the cell that `T` has already stays until `T` knows that `B1` has more: `T` reads all of `B1`'s once first, only checking it.
+   - A record that doesn't come for 30 s ends the takeover, which is refused as for a `B1` that is away; the takeover as a whole has no deadline.
+6. `T` **uploads the recovered tail to S3** in epoch `E+1` (`upload_before_clear`).
+7. Only after S3 acknowledges the recovered tail does `T` CAS `<C>head.wal_peer` to `None` and send `Drop` to `B1`.
    Until then its own commits wait for S3; after, the next one attaches a fresh backup.
 
 A take whose `B1` is there but can't give what it holds is refused with what `B1` answered (`WalUnreadable`), as waiting for `B1` to come back changes nothing.

@@ -498,11 +498,29 @@ impl LogRecord {
         let Ok(log_records_usize) = usize::try_from(LOG_RECORDS) else {
             return Ok((Vec::new(), 0));
         };
-        let bytes = bytes.get(log_records_usize..).unwrap_or_default();
+        let records = bytes.get(log_records_usize..).unwrap_or_default();
+        let (records, end) =
+            Self::decode_from(records, LOG_RECORDS, header.salt, segment, encryption)?;
+        let total = log_records_usize
+            .checked_add(end)
+            .ok_or_else(|| anyhow::anyhow!("{segment:?}'s log: length overflows usize"))?;
+        Ok((records, total))
+    }
+
+    /// The records of `bytes`, which are at `start` in `segment`'s log, salted with `salt`, as
+    /// [`LogRecord::decode`] reads them, and how many of the bytes are whole records.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub(crate) fn decode_from(
+        bytes: &[u8],
+        start: u64,
+        salt: u64,
+        segment: SegmentId,
+        encryption: Option<&RawEncryption>,
+    ) -> Result<(Vec<Self>, usize), Error> {
         let refused = std::cell::RefCell::new(None);
-        let (records, end) = decode_with(bytes, header.salt, |at, payload| {
+        let (records, end) = decode_with(bytes, salt, |at, payload| {
             let (payload, mac) = payload.split_at_checked(payload.len().checked_sub(MAC_LEN)?)?;
-            let at = LOG_RECORDS.checked_add(at as u64)?;
+            let at = start.checked_add(at as u64)?;
             let mac = mac.try_into().expect("a MAC's bytes");
             if encryption.is_some_and(|encryption| !encryption.verify(at, payload, mac)) {
                 refused.replace(Some((at, "is not authentic".to_owned())));
@@ -527,12 +545,7 @@ impl LogRecord {
         });
         match refused.into_inner() {
             Some((at, why)) => Err(anyhow::anyhow!("{segment:?}'s log: its record at {at} {why}")),
-            None => {
-                let total = log_records_usize
-                    .checked_add(end)
-                    .ok_or_else(|| anyhow::anyhow!("{segment:?}'s log: length overflows usize"))?;
-                Ok((records, total))
-            }
+            None => Ok((records, end)),
         }
     }
 }
