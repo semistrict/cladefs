@@ -1022,14 +1022,7 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
             true
         });
 
-        let flush = Arc::new(FlushShared {
-            state: Mutex::new(FlushState::default()),
-            condvar: Condvar::new(),
-            bell: flush_bell,
-            wake_pool: OnceLock::new(),
-            vq_bells: Mutex::new(Vec::new()),
-            memory: Arc::clone(&memory),
-        });
+        let flush = Arc::new(FlushShared::new(Arc::clone(&memory), flush_bell));
         let queue_ref: Arc<dyn DiskCommitQueue> = flush.clone();
         memory.register_queue(&queue_ref);
         let driver = Arc::new(FlushDriverImpl {

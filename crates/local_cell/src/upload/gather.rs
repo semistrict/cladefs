@@ -383,7 +383,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let waited = {
                 let progress = self.progress();
                 // A clock gone back: nothing waited yet.
-                let oldest = progress.seen.front().and_then(|(_, seen)| seen.elapsed().ok());
+                let oldest = progress.ages.oldest().and_then(|seen| seen.elapsed().ok());
                 oldest.is_some_and(|waited| waited >= self.options.filling_wait)
             };
             // cladefs: kick closing the open segment without blocking on its background framer

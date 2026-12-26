@@ -1253,6 +1253,9 @@ pub(crate) struct Uncommitted<F> {
     /// Number of `Change::Free(_)` entries staged in `changes`, tracked incrementally so updating
     /// the ephemeral checkpoint reserve on batched frees is O(1) (board 14993, review 483 #3046).
     freed_count: usize,
+    /// Whether a commit without a root sealed extents that the root may not name, and none set one
+    /// since ([`crate::LocalCell::take_back_waste`]).
+    has_unnamed: bool,
 }
 
 /// An extent open: where its data goes, and its opening's number, which the writes to it carry;
@@ -1301,6 +1304,7 @@ impl<F> Default for Uncommitted<F> {
             capacity,
             open_bytes,
             freed_count: 0,
+            has_unnamed: false,
         }
     }
 }
@@ -1362,11 +1366,21 @@ impl<F> Uncommitted<F> {
         !self.open.is_empty()
     }
 
+    /// The next commit seals extents that its root, the last one's, may not name.
+    pub fn leave_unnamed(&mut self) {
+        self.has_unnamed = true;
+    }
+
+    /// A commit's root says which extents count.
+    pub fn are_named(&mut self) {
+        self.has_unnamed = false;
+    }
+
     /// cladefs: whether the guest changed nothing since its last commit: no extent open, nor a
-    /// free: what a version at rest asks (`LocalCell::at_rest`, board 14745). A capacity set since
+    /// free, nor left what the last committed without a root to name it: what a version at rest asks (`LocalCell::at_rest`, board 14745). A capacity set since
     /// is the cell's, not the guest's, and a version's commit records it.
     pub fn is_quiet(&self) -> bool {
-        self.open.is_empty() && self.changes.is_empty()
+        self.open.is_empty() && self.changes.is_empty() && !self.has_unnamed
     }
 
     /// How many frees are staged in `changes` waiting for the next commit (board 14993).

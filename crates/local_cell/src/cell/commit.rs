@@ -46,17 +46,23 @@ impl<D: Dir> LocalCell<D> {
     /// since then wasted much of the cell's room ([`WASTE_TAKEN_BACK`], or half its capacity):
     /// a commit alone takes that back. For who writes again and again what the cell's disk refuses,
     /// before a commit it never gets to, and whose root is what says which extents count: without,
-    /// the tries' waste took the room of the write they were for (board 19855).
-    pub async fn take_back_waste(&self) -> Result<(), Error> {
+    /// the tries' waste took the room of the write they were for (board 19855). Whether it took any
+    /// back.
+    ///
+    /// The cell isn't at rest after it, until a commit sets a root: a version would hold the extents
+    /// the root doesn't name, which its forks couldn't tell from their own.
+    pub async fn take_back_waste(&self) -> Result<bool, Error> {
         let wastes_much = {
             let state = self.state()?;
             let much = WASTE_TAKEN_BACK.min(state.space.capacity() / 2);
             state.uncommitted.wasted() >= much
         };
-        match wastes_much {
-            true => self.commit_ordered(None).await,
-            false => Ok(()),
+        if wastes_much {
+            let committing = self.acquire_committing().await?;
+            self.state()?.uncommitted.leave_unnamed();
+            self.commit_locked(&committing, None, None).await?;
         }
+        Ok(wastes_much)
     }
 
     /// Writes `slices` at offset 0 of `extent` and immediately orders a commit setting `root`
@@ -556,6 +562,7 @@ impl<D: Dir> LocalCell<D> {
             state.segments.record(epoch, &changes, changed, &state.extents, state.next_sequence)?;
         if let Some(root) = root {
             state.root = root.to_vec();
+            state.uncommitted.are_named();
         }
         if let Some(target) = explicit_capacity {
             state.space.set_capacity(target);

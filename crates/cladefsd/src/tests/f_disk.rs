@@ -23,25 +23,30 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use zerocopy::IntoBytes;
 
-const DEVICE: &str = "disk";
+/// The VM's disks, each with a window of its own: [`Disk`]'s, and the one [`Disk::beside`] attaches.
+const DEVICES: [&str; 2] = ["disk", "beside"];
+const DISK: usize = 0;
+const BESIDE: usize = 1;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(65);
 /// Two copy chunks per commit, the first eligible for BlockDevice::stage.
 pub(super) const SLOT: usize = 8 << 20;
 pub(super) const SLOTS: usize = 8;
 const SIZE: usize = SLOTS * SLOT;
 
+/// The windows of a VM's disks, one after the other.
 struct Window {
     base: usize,
+    /// Of [`Disk`]'s, how many bytes the daemon has served lazily.
     lazy: AtomicUsize,
-    /// How many times the daemon let go of the whole window (`Entry::None` over all of it), as
-    /// a detach ends: the sign one has.
+    /// How many times the daemon let go of the whole of [`Disk`]'s window (`Entry::None` over all of
+    /// it), as a detach ends: the sign one has.
     released: AtomicUsize,
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
         // SAFETY: Last owner of the entire reservation, including all replacement VMAs.
-        assert_eq!(unsafe { libc::munmap(self.base as *mut _, SIZE) }, 0);
+        assert_eq!(unsafe { libc::munmap(self.base as *mut _, DEVICES.len() * SIZE) }, 0);
     }
 }
 
@@ -64,7 +69,38 @@ fn userfaultfd() -> File {
 }
 
 impl Window {
-    fn apply(&self, uffd: &File, entry: Entry, files: &[File]) {
+    fn base_of(&self, disk: usize) -> usize {
+        self.base + disk * SIZE
+    }
+
+    fn address(&self, disk: usize, slot: usize) -> *mut u8 {
+        assert!(slot < SLOTS);
+        (self.base_of(disk) + slot * SLOT) as *mut u8
+    }
+
+    fn write(&self, disk: usize, slot: usize, seed: u64) {
+        let data = noise(seed, SLOT);
+        // SAFETY: One guest writer, a whole slot within the attached window. No
+        // references into it survive a remap. The backend synchronizes reclaim via WP.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.address(disk, slot), SLOT) };
+    }
+
+    fn check(&self, disk: usize, slot: usize, seed: u64) {
+        let mut data = vec![0; SLOT];
+        // SAFETY: The guest owns this slot until detach and only reads it during this call.
+        unsafe { std::ptr::copy_nonoverlapping(self.address(disk, slot), data.as_mut_ptr(), SLOT) };
+        let expected = noise(seed, SLOT);
+        if data != expected {
+            let at = data.iter().zip(&expected).position(|(a, b)| a != b).unwrap();
+            let device = DEVICES[disk];
+            panic!(
+                "F_DISK {device} slot {slot} seed {seed}, byte {at}: {} != {}",
+                data[at], expected[at]
+            );
+        }
+    }
+
+    fn apply(&self, uffd: &File, disk: usize, entry: Entry, files: &[File]) {
         // UFFDIO_REGISTER_MODE_MISSING | WP, with MINOR for shmem.
         let (offset, len, mode) = match entry {
             Entry::None { offset, len } | Entry::Zeros { offset, len } => (offset, len, 0),
@@ -79,7 +115,7 @@ impl Window {
         let ps = super::page_size() as usize;
         assert!(offset.is_multiple_of(ps) && len.is_multiple_of(ps) && len > 0);
         assert!(offset.checked_add(len).unwrap() <= SIZE);
-        let dst = (self.base + offset) as *mut libc::c_void;
+        let dst = (self.base_of(disk) + offset) as *mut libc::c_void;
         let prot = if matches!(entry, Entry::None { .. }) {
             libc::PROT_NONE
         } else {
@@ -110,30 +146,34 @@ impl Window {
                 libc::mremap(mapped, len, len, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, dst)
             };
             assert_eq!(moved, dst, "{}", std::io::Error::last_os_error());
-            if matches!(entry, Entry::Lazy { .. }) {
+            if disk == DISK && matches!(entry, Entry::Lazy { .. }) {
                 self.lazy.fetch_add(len, Ordering::Relaxed);
             }
-        } else if matches!(entry, Entry::None { .. }) && offset == 0 && len == SIZE {
+        } else if disk == DISK && matches!(entry, Entry::None { .. }) && offset == 0 && len == SIZE
+        {
             self.released.fetch_add(1, Ordering::Release);
         }
     }
 
     fn maps(&self, socket: UnixStream, ready: std::sync::mpsc::Sender<()>) {
         let uffd = userfaultfd();
-        let region = GuestRegion {
-            base_host_virt_addr: self.base as u64,
-            size: SIZE,
-            offset: 0,
-            page_size: super::page_size() as usize,
-            pmem_id: Some(DEVICE.into()),
-            guest_phys_addr: None,
-        };
-        send(&socket, &FromVmm::Handshake { regions: vec![region] }, &[uffd.as_raw_fd()]).unwrap();
+        let regions = (DEVICES.iter().enumerate())
+            .map(|(disk, device)| GuestRegion {
+                base_host_virt_addr: self.base_of(disk) as u64,
+                size: SIZE,
+                offset: (disk * SIZE) as u64,
+                page_size: super::page_size() as usize,
+                pmem_id: Some((*device).into()),
+                guest_phys_addr: None,
+            })
+            .collect();
+        send(&socket, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
         loop {
             match recv::<ToVmm>(&socket) {
-                Ok((ToVmm::Map { id, region: 0, entries }, files)) => {
+                Ok((ToVmm::Map { id, region: disk, entries }, files)) => {
+                    assert!(disk < DEVICES.len(), "a map of region {disk}");
                     for entry in entries {
-                        self.apply(&uffd, entry, &files);
+                        self.apply(&uffd, disk, entry, &files);
                     }
                     send(&socket, &FromVmm::Mapped { id }, &[]).unwrap();
                 }
@@ -152,17 +192,17 @@ struct Attachment {
 }
 
 impl Attachment {
-    fn open(path: &Path) -> Self {
+    fn open(path: &Path, disk: usize) -> Self {
         let (client, served) = super::connect(path, SIZE as u64);
-        Self::stream(path, client, served).unwrap()
+        Self::stream(path, disk, client, served).unwrap()
     }
 
     /// Of a cell that may be closing still, its last commits refused by its disk with `trouble` until
     /// now: an opening is told so until it closed, and tried again, as a VM manager does.
-    fn open_after(path: &Path, trouble: Errno) -> Self {
+    fn open_after(path: &Path, disk: usize, trouble: Errno) -> Self {
         loop {
             match super::try_connect(path, SIZE as u64) {
-                Ok((client, served)) => return Self::stream(path, client, served).unwrap(),
+                Ok((client, served)) => return Self::stream(path, disk, client, served).unwrap(),
                 Err(err) => assert_eq!(err.errno(), Some(trouble), "{err:#}"),
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -171,13 +211,15 @@ impl Attachment {
 
     fn stream(
         path: &Path,
+        disk: usize,
         client: CellClient,
         served: JoinHandle<()>,
     ) -> Result<Self, cladefs_core::Error> {
         let port = path.with_extension("vsock");
         let listener = UnixListener::bind(&port).unwrap();
+        let device = Some(DEVICES[disk]);
         if let Err(err) =
-            client.guest_stream(false, false, TOKEN, Some(DEVICE), true, false, listener.as_fd())
+            client.guest_stream(false, false, TOKEN, device, true, false, listener.as_fd())
         {
             std::fs::remove_file(port).unwrap();
             drop(client);
@@ -187,6 +229,21 @@ impl Attachment {
         let guest = guest_at_within(&port, REPLY_TIMEOUT).unwrap();
         std::fs::remove_file(port).unwrap();
         Ok(Self { guest, client, served })
+    }
+
+    fn ordered_slots(&mut self, slots: std::ops::Range<usize>) -> Result<(), Failure> {
+        assert!(!slots.is_empty() && slots.end <= SLOTS);
+        let run = doc4::DirtyRun {
+            offset: ((slots.start * SLOT) as u64).to_le(),
+            len: ((slots.len() * SLOT) as u64).to_le(),
+        };
+        self.commit(doc4::VIRTIO_EXTENT_COMMIT_DIRTY, run.as_bytes())
+    }
+
+    fn commit(&mut self, flags: u32, data: &[u8]) -> Result<(), Failure> {
+        let request =
+            bytes(doc4::VIRTIO_EXTENT_T_COMMIT, flags, Some(doc4::CommitArgs::default()), data);
+        ask(&mut self.guest, &request, RESPONSE).map(drop)
     }
 
     fn close(self) {
@@ -213,12 +270,12 @@ pub(super) fn opening_fails(path: &Path) -> Option<Errno> {
 impl HungUp {
     /// Opens the cell again, the window's pages faulted back in from its committed image.
     pub fn attach(self) -> Disk {
-        self.attach_as(Attachment::open)
+        self.attach_as(|path| Attachment::open(path, DISK))
     }
 
     /// [`Self::attach`], the disk that refused the cell's last commits with `trouble` working again.
     pub fn attach_after(self, trouble: Errno) -> Disk {
-        self.attach_as(|path| Attachment::open_after(path, trouble))
+        self.attach_as(|path| Attachment::open_after(path, DISK, trouble))
     }
 
     fn attach_as(self, open: impl FnOnce(&Path) -> Attachment) -> Disk {
@@ -242,13 +299,15 @@ pub(super) struct Disk {
 
 impl Disk {
     pub fn new(dir: &Path, private_bytes: u64) -> Self {
-        Self::attaching(dir, dir.join("image"), private_bytes, Attachment::open)
+        Self::attaching(dir, dir.join("image"), private_bytes, |path| Attachment::open(path, DISK))
     }
 
     /// A VM of its own in `dir`, its disk the one at `path`, another's until its VM was killed as
     /// what it is on refused its last commits with `trouble`, and working again.
     pub fn of_a_killed_vm(dir: &Path, path: PathBuf, private_bytes: u64, trouble: Errno) -> Self {
-        Self::attaching(dir, path, private_bytes, |path| Attachment::open_after(path, trouble))
+        Self::attaching(dir, path, private_bytes, |path| {
+            Attachment::open_after(path, DISK, trouble)
+        })
     }
 
     fn attaching(
@@ -287,7 +346,8 @@ impl Disk {
         );
         let socket = UnixStream::connect(backend_socket).unwrap();
         let window = Arc::new(Window {
-            base: super::memory(SIZE / super::page_size() as usize).as_ptr() as usize,
+            base: super::memory(DEVICES.len() * SIZE / super::page_size() as usize).as_ptr()
+                as usize,
             lazy: AtomicUsize::new(0),
             released: AtomicUsize::new(0),
         });
@@ -314,27 +374,18 @@ impl Disk {
         self.window.lazy.load(Ordering::Relaxed)
     }
 
-    fn address(&self, slot: usize) -> *mut u8 {
-        assert!(slot < SIZE / SLOT);
-        (self.window.base + slot * SLOT) as *mut u8
+    /// Attaches the VM's other disk, the cell at `path`.
+    pub fn beside(&self, path: PathBuf) -> Beside {
+        let attached = Attachment::open(&path, BESIDE);
+        Beside { path, window: Arc::clone(&self.window), attached }
     }
 
     pub fn write(&mut self, slot: usize, seed: u64) {
-        let data = noise(seed, SLOT);
-        // SAFETY: One guest writer, a whole slot within the attached window. No
-        // references into it survive a remap. The backend synchronizes reclaim via WP.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.address(slot), SLOT) };
+        self.window.write(DISK, slot, seed);
     }
 
     pub fn check(&self, slot: usize, seed: u64) {
-        let mut data = vec![0; SLOT];
-        // SAFETY: The guest owns this slot until detach and only reads it during this call.
-        unsafe { std::ptr::copy_nonoverlapping(self.address(slot), data.as_mut_ptr(), SLOT) };
-        let expected = noise(seed, SLOT);
-        if data != expected {
-            let at = data.iter().zip(&expected).position(|(a, b)| a != b).unwrap();
-            panic!("F_DISK slot {slot} seed {seed}, byte {at}: {} != {}", data[at], expected[at]);
-        }
+        self.window.check(DISK, slot, seed);
     }
 
     pub fn ordered(&mut self, slot: usize) -> Result<(), Failure> {
@@ -342,22 +393,11 @@ impl Disk {
     }
 
     pub fn ordered_slots(&mut self, slots: std::ops::Range<usize>) -> Result<(), Failure> {
-        assert!(!slots.is_empty() && slots.end <= SLOTS);
-        let run = doc4::DirtyRun {
-            offset: ((slots.start * SLOT) as u64).to_le(),
-            len: ((slots.len() * SLOT) as u64).to_le(),
-        };
-        self.commit(doc4::VIRTIO_EXTENT_COMMIT_DIRTY, run.as_bytes())
+        self.attached.ordered_slots(slots)
     }
 
     pub fn uploaded(&mut self) -> Result<(), Failure> {
-        self.commit(doc4::VIRTIO_EXTENT_COMMIT_UPLOADED, &[])
-    }
-
-    fn commit(&mut self, flags: u32, data: &[u8]) -> Result<(), Failure> {
-        let request =
-            bytes(doc4::VIRTIO_EXTENT_T_COMMIT, flags, Some(doc4::CommitArgs::default()), data);
-        ask(&mut self.attached.guest, &request, RESPONSE).map(drop)
+        self.attached.commit(doc4::VIRTIO_EXTENT_COMMIT_UPLOADED, &[])
     }
 
     /// Detach drains queued snapshots without a full scan that could rewrite lost data.
@@ -395,7 +435,7 @@ impl Disk {
                 crate::client::Opening::DiskVersion(version),
             );
             match opened {
-                Ok(client) => Attachment::stream(&self.path, client, served),
+                Ok(client) => Attachment::stream(&self.path, DISK, client, served),
                 Err(err) => {
                     served.join().unwrap();
                     Err(err)
@@ -425,6 +465,32 @@ impl Disk {
         self.socket.shutdown(std::net::Shutdown::Both).unwrap();
         self.maps.join().unwrap();
         self.backend.join().unwrap().unwrap();
+    }
+}
+
+/// The other disk of a [`Disk`]'s VM.
+pub(super) struct Beside {
+    pub path: PathBuf,
+    window: Arc<Window>,
+    attached: Attachment,
+}
+
+impl Beside {
+    pub fn write(&mut self, slot: usize, seed: u64) {
+        self.window.write(BESIDE, slot, seed);
+    }
+
+    pub fn ordered(&mut self, slot: usize) -> Result<(), Failure> {
+        self.attached.ordered_slots(slot..slot + 1)
+    }
+
+    pub fn check(&self, slot: usize, seed: u64) {
+        self.window.check(BESIDE, slot, seed);
+    }
+
+    /// Hangs up its cell, as [`Disk::hang_up`].
+    pub fn hang_up(self) {
+        self.attached.close();
     }
 }
 

@@ -196,6 +196,26 @@ fn a_wait_for_framed_segments_never_made_durable_says_so() {
     });
 }
 
+/// What tries of a client's wasted, the disk refusing them, is taken back by a commit without a root:
+/// the cell is not at rest then, no version to be made of it, whose forks would hold for good extents
+/// that no root names, until its client's next commit sets one.
+#[test]
+fn a_cell_is_not_at_rest_until_a_root_names_what_it_holds() {
+    on_a_host(async |node| {
+        let cell = Cell::new(node).cell;
+        cell.commit(Some(b"before")).await.unwrap();
+        while !cell.take_back_waste().await.unwrap() {
+            cell.write(ExtentId { cell: CELL.id, sequence: 0 }, 0, &[1; FILLING]).await.unwrap();
+        }
+        assert_eq!((cell.root().unwrap(), cell.at_rest().unwrap()), (b"before".to_vec(), false));
+        cell.commit_ordered(None).await.unwrap();
+        assert!(!cell.at_rest().unwrap());
+        cell.commit(Some(b"after")).await.unwrap();
+        assert!(cell.at_rest().unwrap());
+        cell.close().await.unwrap();
+    });
+}
+
 /// The bucket runtime's `block_on`, which the daemon's paths are rid of step by step (doc-24).
 #[test]
 #[should_panic(expected = "would block the simulation's one thread: upload::block_on")]

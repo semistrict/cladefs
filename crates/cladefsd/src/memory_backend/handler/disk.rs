@@ -1305,8 +1305,33 @@ impl Vm {
         wait_for_flush_with(&shared, pred, |bell| self.poll_uffd_or_bell(bell))
     }
 
+    /// Tells the commit queue of the disks its VM asked to hang up since, as this thread waits for
+    /// another's commits, which may be until a disk in trouble works again: what waits for their
+    /// cells is told meanwhile. The requests are served in their order, after.
+    #[cfg(target_os = "linux")]
+    fn note_hang_ups(&mut self) {
+        if let Some(windows) = &self.window_dispatch.windows {
+            self.window_dispatch.pending_windows.extend(windows.try_iter());
+        }
+        let parked = self.reclaim.deferred_ops.iter().filter_map(|op| match op {
+            DeferredReclaimOp::Window(request) => Some(request),
+            DeferredReclaimOp::VqSlow(_) => None,
+        });
+        for request in parked.chain(&self.window_dispatch.pending_windows) {
+            if matches!(request.change, window::Change::DetachDisk)
+                && let Some(index) = self.window_of(&request.device)
+                && let Some(disk) = self.regions[index].disk()
+                && disk.blocks.cell().same(&request.cell)
+                && let Some(worker) = &self.committer
+            {
+                worker.flush.is_to_hang_up(disk.id);
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn poll_uffd_or_bell(&mut self, bell: &Bell) -> Result<(), Error> {
+        self.note_hang_ups();
         if self.gone.load(Ordering::Acquire) {
             self.close_uffd_on_dead_peer();
             if let Some(worker) = &self.committer {

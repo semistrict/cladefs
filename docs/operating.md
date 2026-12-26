@@ -280,6 +280,7 @@ A host's disk that refuses writes, full (`ENOSPC`) or failing (`EIO`), ends noth
   A guest's next commits wait meanwhile.
   Another VM's, on a disk that works, don't, though they may go one at a time if what waits takes up the memory for commits.
 - **Opening a cell** that is closing on such a disk fails with the disk's error (`ENOSPC`, `EIO`) until its last commits are made.
+- **Making a version** of a cell with a commit half made on such a disk fails with `EBUSY` until that commit is made.
 - **Uploads** go on once the disk does.
   A disk failing with `EIO` for more than about a second has what waits for an upload (`SyncCell`, a drain, a commit past its lag) fail with `EIO`; ask again once it works.
   On a full disk they wait, as uploads are what makes room.

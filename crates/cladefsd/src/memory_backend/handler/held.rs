@@ -176,8 +176,7 @@ impl<B> FlushState<B> {
             || self.is_idle()
     }
 
-    /// Whether nothing is queued, nor in flight: what else the VM holds is a buffer at most of each
-    /// of its threads that commit, on its way to the queue.
+    /// Whether nothing is queued, nor in flight.
     pub(super) fn is_idle(&self) -> bool {
         self.queue.is_empty() && self.in_flight.is_none()
     }
@@ -449,17 +448,23 @@ mod tests {
         let memory = DiskCommitMemory::new(Arc::new(block_device::MemoryTracker::new()));
         memory.govern(LEN as u64, LEN as u64, 0);
         let vm = |memory: &Arc<DiskCommitMemory>| {
-            FlushShared::<()>::with_memory_for_test(memory.clone(), Arc::new(Bell::new().unwrap()))
+            FlushShared::<()>::new(memory.clone(), Arc::new(Bell::new().unwrap()))
         };
         let (in_trouble, other) = (vm(&memory), vm(&memory));
         let held = in_trouble.try_take_buf(LEN).unwrap();
         assert!(other.try_take_buf(LEN).is_none(), "past the budget, and no disk in trouble");
         in_trouble.state.lock().unwrap().stuck = Some(StuckQueue::on(&memory));
-        let its = other.try_take_buf(LEN).expect("another VM's disk holds it up");
-        other.state.lock().unwrap().in_flight = Some(1);
-        assert!(other.try_take_buf(LEN).is_none(), "one at a time");
-        drop(its);
-        other.state.lock().unwrap().in_flight = None;
+        // Of its threads', copying at the same time, one.
+        for recycled in [true, false] {
+            let its = other.try_take_buf(LEN).expect("another VM's disk holds it up");
+            assert!(other.try_take_buf(LEN).is_none(), "one at a time");
+            assert!(other.try_reserve(LEN).is_none(), "one at a time");
+            match recycled {
+                true => other.recycle_buf(its),
+                false => drop(its),
+            }
+        }
+        drop(other.try_reserve(LEN).expect("let go of"));
         in_trouble.state.lock().unwrap().clear_in_flight();
         assert!(other.try_take_buf(LEN).is_none(), "no disk in trouble any more");
         drop(held);

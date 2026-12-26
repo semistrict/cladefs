@@ -655,21 +655,37 @@ async fn a_block_image_says_its_disk_is_full_though_uploads_are_to_make_room() {
 /// take the room of the next, so that the cell has the batch once the disk works again.
 #[madsim::test]
 async fn a_block_images_batch_keeps_its_room_however_often_it_is_tried() {
+    a_batch_keeps_its_room(&Scene::kept_in_the_bucket().await, 0).await;
+}
+
+/// The same with little room left in the cell, which no uploads are to make any of: the batch, which
+/// fits, isn't given up once the disk works for the room its tries had taken until then.
+#[madsim::test]
+async fn a_block_images_batch_keeps_its_room_in_a_cell_almost_full() {
+    a_batch_keeps_its_room(&Scene::new().await, 28).await;
+}
+
+/// The image has `full` more blocks of 2 MiB, of the 32 the cell has room for.
+async fn a_batch_keeps_its_room(scene: &Scene, full: usize) {
     const LEN: usize = 2 << 20;
-    let scene = Scene::kept_in_the_bucket().await;
-    let vm = BlockVm::on(&scene, 1).await;
-    let write = async |block: u8, len: usize| {
+    let vm = BlockVm::on(scene, 1).await;
+    let write = async |block: u8, at: usize, len: usize| {
         let blocks: Vec<u8> = (0..len).map(|at| block ^ (at / 4096) as u8 ^ at as u8).collect();
-        vm.guest.commit_blocks(0, &blocks, LEN as u64, false).await.unwrap();
+        let size = ((1 + full) * LEN) as u64;
+        vm.guest.commit_blocks(at as u64, &blocks, size, false).await.unwrap();
         blocks
     };
-    write(1, 4096).await;
+    write(1, 0, 4096).await;
+    for at in 1..=full {
+        write(4, at * LEN, LEN).await;
+        madsim::time::sleep(FLUSH_EVERY).await;
+    }
     madsim::time::sleep(SETTLED).await;
     scene.disk_fails();
     // The cell takes the first, whose flush the disk refuses, and none after it.
-    write(2, 4096).await;
+    write(2, 0, 4096).await;
     madsim::time::sleep(FLUSH_EVERY * 2).await;
-    let last = write(3, LEN).await;
+    let last = write(3, 0, LEN).await;
     madsim::time::sleep(Duration::from_secs(60)).await;
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
@@ -677,7 +693,7 @@ async fn a_block_images_batch_keeps_its_room_however_often_it_is_tried() {
         let read = promptly(vm.guest.read_blocks(at as u64, 1 << 20)).await.unwrap();
         assert!(read == last[at..at + (1 << 20)], "not the last commit at {at}");
     }
-    promptly(scene.sync()).await.unwrap();
+    promptly(vm.guest.commit_blocks(0, &last, ((1 + full) * LEN) as u64, true)).await.unwrap();
 }
 
 /// The disk refuses a cell's uploader for longer than what waits for an upload is patient, the

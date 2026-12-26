@@ -330,12 +330,14 @@ pub(super) struct FlushShared<B = CellBlocks> {
     /// Daemon-scoped memory tracker and relief handle governing this queue's snapshot and pooled
     /// buffers alongside all other VMs on the same daemon.
     pub(super) memory: Arc<DiskCommitMemory>,
+    /// Whether the VM has a reservation past that memory's budget ([`PastBudget`]).
+    pub(super) is_past_budget: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
 impl<B> FlushShared<B> {
-    #[cfg(test)]
-    pub(super) fn with_memory_for_test(memory: Arc<DiskCommitMemory>, bell: Arc<Bell>) -> Self {
+    /// A queue of nothing, whose buffers count against `memory`, its waiters rung by `bell`.
+    pub(super) fn new(memory: Arc<DiskCommitMemory>, bell: Arc<Bell>) -> Self {
         Self {
             state: Mutex::new(FlushState::default()),
             condvar: Condvar::new(),
@@ -343,6 +345,7 @@ impl<B> FlushShared<B> {
             wake_pool: OnceLock::new(),
             vq_bells: Mutex::new(Vec::new()),
             memory,
+            is_past_budget: Arc::default(),
         }
     }
 }
@@ -442,20 +445,26 @@ impl<B> FlushShared<B> {
 
     /// The VM hangs up `disk`, until what this returns is dropped, the disk detached or gone on with.
     pub(super) fn hangs_up(self: Arc<Self>, disk: u64) -> HangingUp<B> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).hung_up.insert(disk);
+        self.is_to_hang_up(disk);
         HangingUp { queue: self, disk }
     }
 
+    /// The VM asked to hang up `disk`, which it is to do ([`FlushShared::hangs_up`]) once the thread
+    /// that does gets to it.
+    pub(super) fn is_to_hang_up(&self, disk: u64) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).hung_up.insert(disk);
+    }
+
     /// Reserves `bytes` for a commit, if the daemon's budget of them has room, or if other VMs' disks
-    /// in trouble may be what takes it up, for as long as the trouble lasts, and this VM has nothing
-    /// queued: a commit at a time goes past the budget then, so that no VM's disk keeps another's
-    /// commits waiting. What a VM takes past it is so what it has on its way to its queue as it
-    /// has nothing there, at most, whether its own disk is in trouble or not.
+    /// in trouble may be what takes it up, for as long as the trouble lasts: one buffer at a time of
+    /// each VM's goes past the budget then ([`PastBudget`]), however many threads of its commit, so
+    /// that no VM's disk keeps another's commits waiting.
     pub(super) fn try_reserve(&self, bytes: usize) -> Option<CommitReservation> {
         self.memory.try_reserve_active(bytes).or_else(|| {
-            let past_budget = self.memory.has_stuck_queues()
-                && self.state.lock().unwrap_or_else(PoisonError::into_inner).is_idle();
-            past_budget.then(|| self.memory.reserve_past_limit(bytes))
+            let past = (self.memory.has_stuck_queues())
+                .then(|| PastBudget::take(&self.is_past_budget))
+                .flatten()?;
+            Some(self.memory.reserve_past_limit(bytes, past))
         })
     }
 
@@ -1118,6 +1127,7 @@ pub(super) fn recycle_buf_locked(
         && pool_cap.saturating_add(cap) <= MAX_POOLED_DISK_BUF_TOTAL_BYTES
         && memory.try_admit_pooled(cap)
     {
+        drop(commit_buf.past.take());
         let charged = std::mem::take(&mut commit_buf.charged);
         if charged > 0
             && let Some(mem) = commit_buf.memory.take()

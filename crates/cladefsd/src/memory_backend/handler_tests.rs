@@ -242,14 +242,10 @@ fn listing_coalesces_adjacent_entries_and_remaps_arena_fds() {
 
 #[cfg(target_os = "linux")]
 fn make_test_flush_shared() -> Arc<FlushShared<()>> {
-    Arc::new(FlushShared {
-        state: Mutex::new(FlushState::default()),
-        condvar: Condvar::new(),
-        bell: Arc::new(Bell::new().unwrap()),
-        wake_pool: OnceLock::new(),
-        vq_bells: Mutex::new(Vec::new()),
-        memory: DiskCommitMemory::new(Arc::new(block_device::MemoryTracker::new())),
-    })
+    Arc::new(FlushShared::new(
+        DiskCommitMemory::new(Arc::new(block_device::MemoryTracker::new())),
+        Arc::new(Bell::new().unwrap()),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -1039,7 +1035,7 @@ fn disk_commit_memory_governs_active_pooled_and_wakes_waiters_on_release() {
 
     // Pooled idle buffers are counted and trimmed immediately by `govern()`.
     mem.govern(8 << 20, 16 << 20, 8 << 20);
-    let flush = Arc::new(FlushShared::<()>::with_memory_for_test(Arc::clone(&mem), bell));
+    let flush = Arc::new(FlushShared::<()>::new(Arc::clone(&mem), bell));
     let queue_ref: Arc<dyn commit_memory::DiskCommitQueue> = flush.clone();
     mem.register_queue(&queue_ref);
     let buf = flush.try_take_buf(1 << 20).expect("take 1 MiB buf");

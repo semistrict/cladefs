@@ -172,15 +172,16 @@ impl Refusals {
         let Some(errno) = refused_for_now(err, blocks, open_cell) else {
             return Err(commit_errno(err));
         };
+        // Taken back just now, the waste may be what left the batch no room, and the next try tells.
         // Refused too, the disk is still in trouble, and how full the cell is can't be told: failed
         // for good, it says so by the next try.
-        let is_rid_of_waste = open_cell.take_back_waste().await.is_ok();
+        let wasted_none = open_cell.take_back_waste().await == Ok(false);
         let mut waits_for_uploads = false;
         if errno == Errno::ENOSPC {
             urge_upload(open_cell);
             self.uploads.are_at(uploads_pending(open_cell));
             waits_for_uploads = self.uploads.get_on();
-            if is_rid_of_waste && self.uploads.are_no_help() && may_be_full(open_cell, bytes) {
+            if wasted_none && self.uploads.are_no_help() && may_be_full(open_cell, bytes) {
                 return Err(errno);
             }
         }

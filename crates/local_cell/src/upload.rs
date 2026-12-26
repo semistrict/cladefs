@@ -83,6 +83,7 @@ macro_rules! failing {
     }};
 }
 
+mod ages;
 #[cfg(test)]
 mod encrypted;
 mod open;
@@ -92,6 +93,7 @@ mod shuttle_tests;
 mod version;
 mod wal_attach;
 
+use ages::Ages;
 use open::{Cancel, EphemeralKeys};
 #[cfg(test)]
 pub(crate) use open::{golden_keys, keys_fingerprint, keys_said};
@@ -717,9 +719,8 @@ struct Progress {
     taking: Option<Taking>,
     /// The epoch of the cell's last commit the bucket held as its writer took it.
     in_bucket: u64,
-    /// The cell's latest commits not uploaded, as the uploader saw them, and when it did: the
-    /// first is when the oldest commit waiting was seen first (TASK-50.5).
-    seen: VecDeque<(u64, SystemTime)>,
+    /// Since when the cell's commits not uploaded wait, as the uploader saw them.
+    ages: Ages,
 }
 
 /// cladefs: a cell's versions ([`Remote::versions`], TASK-476), by their commits' levels.
@@ -789,9 +790,7 @@ impl Progress {
     /// acknowledged in the bucket (board 16616, board 16774).
     fn head_acknowledged_through(&mut self, epoch: u64) {
         self.head_acknowledged = self.head_acknowledged.max(epoch);
-        while self.seen.front().is_some_and(|(seen, _)| *seen <= self.head_acknowledged) {
-            self.seen.pop_front();
-        }
+        self.ages.uploaded_through(self.head_acknowledged);
     }
 
     /// Notes the cell's commits through `epoch` acknowledged, and the acknowledgement recorded.
@@ -894,7 +893,7 @@ impl<D: Dir> Uploader<D> {
             uploaded: progress.head_acknowledged,
             released: progress.recorded,
             pending_bytes,
-            oldest_pending: progress.seen.front().map(|(_, seen)| *seen),
+            oldest_pending: progress.ages.oldest(),
             stalls: progress.stalls,
             fsync: if self.waits_for_wal() {
                 bucket_cell::layout::Fsync::Wal
@@ -1667,10 +1666,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     fn observe(&self) -> Result<(), Failure> {
         let epoch = self.cell().last_commit()?;
         let mut progress = self.progress();
-        let newer = progress.seen.back().is_none_or(|(seen, _)| *seen < epoch);
-        if epoch > progress.head_acknowledged && newer {
+        if epoch > progress.head_acknowledged {
             // madsim supplies the virtual clock through clock_gettime and gettimeofday.
-            progress.seen.push_back((epoch, SystemTime::now()));
+            progress.ages.see(epoch, SystemTime::now());
         }
         Ok(())
     }
@@ -1694,7 +1692,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let pending = self.cell().wal_bytes()?;
             let commits = epoch.saturating_sub(progress.head_acknowledged);
             // A clock gone back: no age to say.
-            let oldest = progress.seen.front().and_then(|(_, seen)| seen.elapsed().ok());
+            let oldest = progress.ages.oldest().and_then(|seen| seen.elapsed().ok());
             let max = self.options.max_lag_bytes;
             log::warn!("{}", stalled(pending, max, self.pressed(), commits, oldest));
         }
