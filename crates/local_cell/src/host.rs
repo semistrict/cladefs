@@ -1529,10 +1529,7 @@ fn remove_verified_unmade_dir_unix(
     let mut local_removed = false;
     let removed: Result<(), Error> = (|| {
         unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
-        // SAFETY: `dir_fd` is a valid open directory descriptor.
-        if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        sync_dir_fd(dir_fd.as_raw_fd())?;
         remove_dir_entries_at(dir_fd.as_raw_fd(), &[c"unmade"], &|| Ok(()))?;
         unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
         let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
@@ -1669,10 +1666,7 @@ fn discard_created_unmade_dir_unix(
     let mut local_removed = false;
     let removed: Result<(), Error> = (|| {
         unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
-        // SAFETY: `dir_fd` is a valid open directory descriptor.
-        if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        sync_dir_fd(dir_fd.as_raw_fd())?;
         remove_dir_entries_at(dir_fd.as_raw_fd(), &[c"unmade"], &|| Ok(()))?;
         unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
         let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
@@ -1922,18 +1916,6 @@ pub fn commit_delete_host(cell_dir: &Path) -> std::io::Result<()> {
             }
             Ok(())
         }
-        Err(err) => Err(err),
-    }
-}
-
-/// cladefs: removes `local-checkpoint` from `cell_dir` (ignoring `NotFound`) and syncs `cell_dir`
-/// once an ephemeral fork's parent bucket reference has been retired, before unlinking the journal
-/// entry so subsequent retries can distinguish completed retirement from pending retirement even
-/// without the original journal (review 339 #2021).
-pub fn remove_local_checkpoint_host(cell_dir: &Path) -> std::io::Result<()> {
-    match host_fs::remove_file(cell_dir.join(crate::layout::LOCAL_CHECKPOINT)) {
-        Ok(()) => host_fs::sync_dir(cell_dir),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
 }
@@ -2335,6 +2317,9 @@ impl TombstonedDir {
             crate::deferral::forget_on(host, &self.path);
             let mut local_removed = false;
             let removed = crate::footprint::removing_on(host, &self.path, || {
+                // The description went before this, by a removal that may have been killed before
+                // its sync or met its failure, as [`remove_description`] says.
+                sync_dir_fd(fd)?;
                 // Re-verify path identity before every batch and preserve `store.deleted` while
                 // wiping sibling entries, unlinking `store.deleted` right before `rmdir` (hotbed
                 // review 407 #2490).
@@ -2797,6 +2782,16 @@ fn read_bounded_description_at(
     .and_then(|bytes| Ok(Some(String::from_utf8(bytes).context("decoding a description")?)))
 }
 
+/// Makes the entries of the open directory `fd` durable, as they are now.
+#[cfg(all(unix, not(madsim)))]
+fn sync_dir_fd(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fsync` takes a descriptor by value, and refuses one that is not open.
+    if unsafe { libc::fsync(fd) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(all(unix, not(madsim)))]
 fn unlinkat_ignore_enoent(
     dir_fd: std::os::fd::RawFd,
@@ -3078,11 +3073,7 @@ fn write_unmade_marker_at(
             return Err(std::io::Error::last_os_error());
         }
     }
-    // SAFETY: `dir_fd` is a valid open directory fd.
-    if unsafe { libc::fsync(dir_fd) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    sync_dir_fd(dir_fd)
 }
 
 /// Removes a local-only unmade directory without creating `store.deleted`, unlinking `store`

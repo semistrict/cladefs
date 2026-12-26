@@ -25,9 +25,7 @@ use kept::{
     stale_acknowledged_framed_segment_does_not_shadow_newer_log,
 };
 use local_cell::MemDir;
-use rounds::{
-    FAILING, FULL_EVERY, First, Kept, ROUNDS, recovering, recovering_after, same, twice, versioning,
-};
+use rounds::{FAILING, First, Kept, ROUNDS, recovering, recovering_after, same, twice, versioning};
 
 /// cladefs: each round runs twice, at once, and its two runs' crashes leave the same directories,
 /// and they end with the same: a round is a function of its seed alone, so that a round that failed
@@ -71,8 +69,9 @@ async fn an_ephemeral_cell_recovers_a_prefix_of_its_commits() {
     // Killed between putting a checkpoint in place and its sync, it recovers from one that a power
     // loss could undo.
     assert!(unsynced > 2, "{unsynced} rounds recovered from a checkpoint not synced");
-    for round in (0..FAILING).step_by(FULL_EVERY as usize) {
-        for first in [First::PowerLoss, First::TornPowerLoss] {
+    // And random workloads, failing anywhere.
+    for round in FAILING..FAILING + ROUNDS / 8 {
+        for first in [First::Kill, First::PowerLoss, First::TornPowerLoss] {
             recovering_after(round, MemDir::serial(), first, Kept::Ephemeral).await;
         }
     }

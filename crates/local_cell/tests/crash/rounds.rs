@@ -24,8 +24,6 @@ pub const ROUNDS: u64 = 300;
 const STEPS: usize = 200;
 /// The operations of a workload that its round's file system may fail from.
 pub const FAILING: u64 = 600;
-/// Of an ephemeral cell's rounds, one in this many recovers whatever its crash left.
-pub const FULL_EVERY: u64 = 16;
 
 /// Small segments, large extents and index files, so that workloads make many of each. cladefs:
 /// and extents small enough that a segment fills between commits, holding a segment and an extent
@@ -414,29 +412,30 @@ fn contents(cell: &LocalCell<MemDir>) -> Model {
 /// leaves. Returns that, what each commit began with, the last made durable, and the round's RNG,
 /// to carry on.
 ///
-/// cladefs: an ephemeral cell's fails from each operation of one workload in turn, by the round:
-/// those just after a checkpoint is put in place among them, which a random one all but never is.
+/// cladefs: an ephemeral cell's first [`FAILING`] rounds fail from each operation of one workload in
+/// turn, those just after a checkpoint is put in place among them, which a random one all but never
+/// is.
 async fn crashed_round(
     round: u64,
     dir: MemDir,
     first: First,
     kept: Kept,
 ) -> (MemDir, Vec<Model>, usize, StdRng) {
-    let mut rng = StdRng::seed_from_u64(match kept {
-        Kept::Persistent => round,
-        Kept::Ephemeral => round / FAILING,
-    });
+    let mut rng = StdRng::seed_from_u64(if swept(round, kept) { 0 } else { round });
     let cell = kept.made(dir.clone());
     let mut epochs = vec![Model::default()];
     let failing = rng.random_range(0..FAILING);
-    dir.fail_after(Some(match kept {
-        Kept::Persistent => failing,
-        Kept::Ephemeral => round % FAILING,
-    }));
+    dir.fail_after(Some(if swept(round, kept) { round } else { failing }));
     let (durable, _) = workload(&mut rng, &cell, &mut epochs, Model::default(), 0).await;
     drop(cell);
     let crashed = stopped(&dir, first, round);
     (crashed, epochs, durable, rng)
+}
+
+/// cladefs: whether round `round` is one of those that fail at each operation in turn
+/// ([`crashed_round`]).
+fn swept(round: u64, kept: Kept) -> bool {
+    kept == Kept::Ephemeral && round < FAILING
 }
 
 /// cladefs: how a round's cell first stops (board 5744).
@@ -576,9 +575,8 @@ pub async fn recovering_after(round: u64, dir: MemDir, first: First, kept: Kept)
     let mid_commit = durable + 1 < epochs.len();
 
     let unsynced_checkpoint = kept == Kept::Ephemeral && has_unsynced_checkpoint(&crashed);
-    // An ephemeral cell has a round for each operation, to find the few that leave such a
-    // checkpoint: of the others, some go on.
-    if kept == Kept::Ephemeral && !unsynced_checkpoint && !round.is_multiple_of(FULL_EVERY) {
+    // Those that fail at each operation in turn look for the few that leave such a checkpoint.
+    if swept(round, kept) && !unsynced_checkpoint {
         return Recovered { left, mid_commit, unsynced_checkpoint };
     }
     let recovered = |dir: MemDir, after: &str| {
