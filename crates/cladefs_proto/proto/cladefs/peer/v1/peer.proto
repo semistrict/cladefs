@@ -47,13 +47,6 @@ service Peer {
   // The object may be of any bucket of the system: the host fetches it from its cell's bucket.
   rpc GetPart(GetPartRequest) returns (GetPartResponse);
 
-  // Unified ephemeral handover peer RPCs (backing the MigrateEphemeralCell /
-  // HandOverEphemeralCell / AbortEphemeralMigration facade over the hand-over of cells).
-  rpc PeerIncarnation(PeerIncarnationRequest) returns (PeerIncarnationResponse);
-  rpc PreCopyEphemeralHandover(PreCopyEphemeralHandoverRequest) returns (PreCopyEphemeralHandoverResponse);
-  rpc CancelEphemeralPreCopy(CancelEphemeralPreCopyRequest) returns (CancelEphemeralPreCopyResponse);
-  rpc ReceiveEphemeralHandover(ReceiveEphemeralHandoverRequest) returns (ReceiveEphemeralHandoverResponse);
-
   // Process-scoped NVMe Peer WAL RPCs (`f = 1`, `docs/design/peer-wal.md`).
   // Bidirectional replication stream for one `(cell, writer_epoch)` session: Open -> Opened,
   // Append -> Ack, Trim, Drop, and server-pushed DrainRequested for zero-pause controlled
@@ -180,49 +173,6 @@ message CheckCellHandoverRequest {
   bytes receiver = 5;
 }
 message CheckCellHandoverResponse {}
-
-message PeerIncarnationRequest {
-  string site = 1;
-}
-message PeerIncarnationResponse {
-  uint64 incarnation = 1;
-  string site = 2;
-}
-message PreCopyEphemeralHandoverRequest {
-  string site = 1;
-  bytes plan = 2;
-  string peer = 3;
-  uint32 max_rounds = 4;
-  uint64 stop_below_bytes = 5;
-}
-message PreCopyEphemeralHandoverResponse {
-  uint32 rounds = 1;
-  uint64 transferred_bytes = 2;
-  uint64 last_round_bytes = 3;
-  uint64 reused_bytes = 4;
-}
-message CancelEphemeralPreCopyRequest {
-  string site = 1;
-  bytes plan = 2;
-}
-message CancelEphemeralPreCopyResponse {}
-// As cladefsd.v1.CellOffer.
-message CellOffer {
-  uint64 copy = 1;
-  uint64 swaps = 2;
-}
-message ReceiveEphemeralHandoverRequest {
-  string site = 1;
-  bytes plan = 2;
-  string peer = 3;
-  repeated bytes digests = 4;
-  repeated CellOffer offers = 5; // one for each cell of the plan
-}
-message ReceiveEphemeralHandoverResponse {
-  bytes receipt = 1;
-  uint64 transferred_bytes = 2;
-  uint64 reused_bytes = 3;
-}
 
 // One own-extent `(sequence, framed_bytes)` carried alongside a Peer WAL commit record.
 message PeerWalOwnExtent {

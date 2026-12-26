@@ -2,12 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Ephemeral migration, promotion, host decommissioning, memory post-copy, and live cell handover
-//! RPCs for the control API.
+//! Host decommissioning, memory post-copy, and cell hand-over RPCs for the control API.
 
 use super::Control;
 use super::proto::*;
-use super::status::{bounded, bucket_status, cell_id, saying, status};
+use super::status::{bounded, bucket_status, saying, status};
 use crate::cells;
 use crate::storage;
 use bucket_cell::head::handover::Offer;
@@ -16,89 +15,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use tonic::{Request, Response, Status};
 
 impl Control {
-    pub(super) async fn migrate_ephemeral_cell_rpc(
-        &self,
-        request: Request<MigrateEphemeralCellRequest>,
-    ) -> Result<Response<MigrateEphemeralCellResponse>, Status> {
-        bucket_cell::buggify::maybe_yield("control::migrate").await;
-        let MigrateEphemeralCellRequest { peer, tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let migration = crate::migration::migrate_on(&self.daemon, cell_dir, peer).await?;
-        Ok(Response::new(MigrateEphemeralCellResponse { migration }))
-    }
-
-    pub(super) async fn hand_over_ephemeral_cell_rpc(
-        &self,
-        request: Request<HandOverEphemeralCellRequest>,
-    ) -> Result<Response<HandOverEphemeralCellResponse>, Status> {
-        let HandOverEphemeralCellRequest { tenant, cell } = request.into_inner();
-        crate::migration::hand_over_on(&self.daemon, cell_id(tenant, cell)?).await?;
-        Ok(Response::new(HandOverEphemeralCellResponse {}))
-    }
-
-    pub(super) async fn abort_ephemeral_migration_rpc(
-        &self,
-        request: Request<AbortEphemeralMigrationRequest>,
-    ) -> Result<Response<AbortEphemeralMigrationResponse>, Status> {
-        let AbortEphemeralMigrationRequest { tenant, cell } = request.into_inner();
-        crate::migration::abort_on(&self.daemon, cell_id(tenant, cell)?).await?;
-        Ok(Response::new(AbortEphemeralMigrationResponse {}))
-    }
-
-    pub(super) async fn wait_ephemeral_hand_over_rpc(
-        &self,
-        request: Request<WaitEphemeralHandOverRequest>,
-    ) -> Result<Response<WaitEphemeralHandOverResponse>, Status> {
-        let WaitEphemeralHandOverRequest { tenant, cell, migration } = request.into_inner();
-        let id = cell_id(tenant, cell)?;
-        let waited = crate::migration::wait_hand_over_on(&self.daemon, id, migration).await?;
-        Ok(Response::new(WaitEphemeralHandOverResponse {
-            migration: waited.migration,
-            tenant: waited.cell.tenant,
-            cell: waited.cell.id,
-        }))
-    }
-
-    pub(super) async fn prepare_ephemeral_promotion_rpc(
-        &self,
-        request: Request<PrepareEphemeralPromotionRequest>,
-    ) -> Result<Response<PrepareEphemeralPromotionResponse>, Status> {
-        let PrepareEphemeralPromotionRequest { tenant, cell, token } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let promoted = crate::promote::prepare_on(&self.daemon, cell_dir, token).await?;
-        Ok(Response::new(PrepareEphemeralPromotionResponse {
-            tenant: promoted.tenant,
-            cell: promoted.id,
-        }))
-    }
-
-    pub(super) async fn promote_ephemeral_cell_rpc(
-        &self,
-        request: Request<PromoteEphemeralCellRequest>,
-    ) -> Result<Response<PromoteEphemeralCellResponse>, Status> {
-        bucket_cell::buggify::maybe_yield("control::promote").await;
-        let PromoteEphemeralCellRequest { tenant, cell, token } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let promoted = crate::promote::promote_on(&self.daemon, cell_dir, token).await?;
-        Ok(Response::new(PromoteEphemeralCellResponse {
-            tenant: promoted.cell.tenant,
-            cell: promoted.cell.id,
-            segments_uploaded: promoted.segments_uploaded,
-            extents_uploaded: promoted.extents_uploaded,
-            bytes_uploaded: promoted.bytes_uploaded,
-        }))
-    }
-
-    pub(super) async fn abort_ephemeral_promotion_rpc(
-        &self,
-        request: Request<AbortEphemeralPromotionRequest>,
-    ) -> Result<Response<AbortEphemeralPromotionResponse>, Status> {
-        let AbortEphemeralPromotionRequest { tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        crate::promote::abort_on(&self.daemon, cell_dir).await?;
-        Ok(Response::new(AbortEphemeralPromotionResponse {}))
-    }
-
     pub(super) async fn decommission_host_rpc(
         &self,
         request: Request<DecommissionHostRequest>,
@@ -255,7 +171,7 @@ impl Control {
     ) -> Result<Response<StartCellHandoverResponse>, Status> {
         let req = request.into_inner();
         let offered =
-            crate::migration::handover::start(&self.daemon, req.plan, req.transfer, None).await?;
+            crate::migration::handover::start(&self.daemon, req.plan, req.transfer).await?;
         let (digests, offers) = offered
             .into_iter()
             .map(|(digest, Offer { copy, swaps })| (digest.to_vec(), CellOffer { copy, swaps }))

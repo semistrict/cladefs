@@ -120,11 +120,11 @@ pub enum SeedProfile {
     CollectorDies,
     /// Writer inline cleanup + pinned `VersionReader` + `KeepLast` version drops.
     InlineCleanup,
-    /// Ephemeral cells + live migration + promotion + host decommission.
+    /// Ephemeral cells + live handover + host decommission.
     Ephemeral,
     /// Ephemeral cells + disk pressure + multi-disk JBOD governance.
     EphemeralDisk,
-    /// Ephemeral live migration + promotion abort/cancel churn.
+    /// Ephemeral live handover + abort/cancel churn.
     EphemeralAborts,
     /// Negative-rule focus for `wal_follows` (ported from `local_cell::sim`): `Ordered` + `Wal`
     /// commits interleaved with host restarts, disk loss, and cross-host takes.
@@ -477,30 +477,31 @@ impl SeedProfile {
                     salt: r,
                 },
                 5 => Op::GuestFreeCommit { cell_idx: a, commit: SimCommit::from_index(b) },
-                6 => Op::MigrateEphemeral { cell_idx: a, target_host: b },
-                7..=9 => Op::HandOverEphemeral { cell_idx: a, target_host: b, beside: beside(rng) },
-                10 => Op::HandoverCell {
+                6 => Op::HandoverCell {
                     cell_idx: a,
                     target_host: b,
-                    action: match b % 8 {
+                    action: HandoverAction::PreCopyAndLeave,
+                    with_others: false,
+                    beside: Beside::WAIT,
+                },
+                7..=10 | 12 => Op::HandoverCell {
+                    cell_idx: a,
+                    target_host: b,
+                    action: match b / 4 % 8 {
                         0 => HandoverAction::StartAndAbort,
                         1 => HandoverAction::PreCopyAndCancel,
                         2 | 3 => HandoverAction::PreCopyAndCommit,
                         _ => HandoverAction::CommitWithoutPreCopy,
                     },
-                    with_others: b % 4 != 0,
+                    with_others: r % 20 == 10,
                     beside: beside(rng),
                 },
-                11 if self == Self::EphemeralAborts || b % 4 == 0 => Op::AbortEphemeralMigration {
+                11 if self == Self::EphemeralAborts || b % 4 == 0 => Op::HandoverCell {
                     cell_idx: a,
-                    on_host: b,
-                    try_handover_first: b % 8 < 4,
-                },
-                // A cell promoted is ephemeral no more: seldom, for the others to be moved.
-                12 => match b % 6 {
-                    0 | 1 => Op::PrepareEphemeralPromotion { cell_idx: a },
-                    2 | 3 => Op::AbortEphemeralPromotion { cell_idx: a },
-                    _ => Op::PromoteEphemeral { cell_idx: a },
+                    target_host: b,
+                    action: HandoverAction::CommitWithoutPreCopy,
+                    with_others: b % 8 < 4,
+                    beside: Beside { after: rng.next_u8(), during: During::Abort },
                 },
                 13 => Op::CrashHost { host: a, lose_disk: b % 4 == 0, restart_now: b % 3 != 0 },
                 14 => match b % 3 {
@@ -646,9 +647,20 @@ impl SeedProfile {
                     with_others: b & 4 != 0,
                     beside: beside(rng),
                 },
-                19 => Op::MigrateEphemeral { cell_idx: a, target_host: b },
-                20 => Op::HandOverEphemeral { cell_idx: a, target_host: b, beside: beside(rng) },
-                21 => Op::PromoteEphemeral { cell_idx: a },
+                19 => Op::HandoverCell {
+                    cell_idx: a,
+                    target_host: b,
+                    action: HandoverAction::PreCopyAndLeave,
+                    with_others: b & 4 != 0,
+                    beside: Beside::WAIT,
+                },
+                20 | 21 => Op::HandoverCell {
+                    cell_idx: a,
+                    target_host: b,
+                    action: HandoverAction::CommitWithoutPreCopy,
+                    with_others: false,
+                    beside: beside(rng),
+                },
                 22 => Op::CollectPass {
                     cell_idx: a,
                     one_cell: (b & 1) == 0,
@@ -677,16 +689,16 @@ impl SeedProfile {
                 30 => Op::CheckReopenEquivalence { host: a },
                 31 => Op::RatchetBucket,
                 32 => disk_fault(b),
-                33 => match b % 4 {
-                    0 => Op::PrepareEphemeralPromotion { cell_idx: a },
-                    1 => Op::AbortEphemeralPromotion { cell_idx: a },
-                    2 => Op::DecommissionHost { inc_idx: a },
+                33 => match b % 2 {
+                    0 => Op::DecommissionHost { inc_idx: a },
                     _ => Op::PauseHost { host: a, millis: 150 },
                 },
-                34 => Op::AbortEphemeralMigration {
+                34 => Op::HandoverCell {
                     cell_idx: a,
-                    on_host: b,
-                    try_handover_first: b % 2 == 0,
+                    target_host: b,
+                    action: HandoverAction::CommitWithoutPreCopy,
+                    with_others: b & 4 != 0,
+                    beside: Beside { after: r, during: During::Abort },
                 },
                 _ => Op::InspectHost { host: a },
             },

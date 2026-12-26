@@ -141,8 +141,7 @@ service Cladefsd {
   rpc QuiesceCellHandover(QuiesceCellHandoverRequest) returns (QuiesceCellHandoverResponse);
   // Offer the closed cells from the source. No SyncCell is required, and the bucket isn't
   // written: an offer is good for one move, until the cell is next opened here or anything else
-  // writes its head. One offer of a cell at a time, and none of an ephemeral cell that migrates
-  // (MigrateEphemeralCell) or is being promoted, until that ends (EBUSY).
+  // writes its head. One offer of a cell at a time, and none of a cell that is open (EBUSY).
   rpc StartCellHandover(StartCellHandoverRequest) returns (StartCellHandoverResponse);
   // On the destination, pull every cell whole and sync it, then move each with one write of its
   // head. The cells of a plan do not move together: after an error, some may be here and the rest
@@ -321,8 +320,8 @@ service Cladefsd {
   rpc ReloadKms(ReloadKmsRequest) returns (ReloadKmsResponse);
   // Decommissions a host gone for good, of the incarnation given (backlog doc-25): its tombstone
   // is written in every bucket the registry records, so that no host of it makes an ephemeral cell
-  // from then on and the collector ends the heads of its ephemeral cells and unfinished
-  // promotions. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
+  // from then on and the collector ends the heads of its ephemeral
+  // cells. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
   // is refused (INVALID_ARGUMENT, EINVAL), as is, before anything is written, one that no cell's
   // head names (NOT_FOUND, ENOENT), as a mistyped one's, unless `none_ok`: a head's read a cell. A
   // bucket out of reach fails it (INTERNAL, EIO).
@@ -332,66 +331,12 @@ service Cladefsd {
   // decommissioned, in the buckets the registry records (board 8521): for an operator to find a
   // lost host's incarnation without its disk or its log. A head's read a cell.
   rpc ListEphemeralHosts(ListEphemeralHostsRequest) returns (ListEphemeralHostsResponse);
-  // Begins the live migration of an ephemeral cell to the daemon whose peer address is `peer`
-  // (backlog doc-25, TASK-698.4): that daemon refers to the cell's origin first, then takes its
-  // kept segments as they come while its guest runs. Returns the migration's ID.
-  // HandOverEphemeralCell ends it, or AbortEphemeralMigration. EBUSY while another migration of
-  // the cell is under way. Serves ephemeral cells only; bucket-backed cells are refused
-  // (FAILED_PRECONDITION, ENOTSUP) and move through the bucket instead (SyncCell on source,
-  // CreateCell + PlaceCell on target, PUT /snapshot/load, then DropCell on source).
-  rpc MigrateEphemeralCell(MigrateEphemeralCellRequest) returns (MigrateEphemeralCellResponse);
-  // Hands an ephemeral cell over to the daemon its migration names, once nothing has it open
-  // (EBUSY otherwise, its migration going on: its guest paused, its VM process gone or cell
-  // released). The cell moves
-  // with one write of its head, by the other daemon. Refused, the cell is served here again
-  // (EAGAIN). Without an answer from the other daemon, the cell is where its head says: ask
-  // AbortEphemeralMigration, which takes it back unless it moved.
-  // Serves ephemeral cells only; bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP) and
-  // move through the bucket instead.
-  rpc HandOverEphemeralCell(HandOverEphemeralCellRequest) returns (HandOverEphemeralCellResponse);
-  // Ends the live migration of an ephemeral cell (board 8577), taking back a hand-over that has
-  // no answer, a daemon's before its restart among them. OK if the cell was not handed over yet;
-  // EAGAIN if it was and is taken back, to be opened here again; ALREADY_EXISTS (EEXIST) if it
-  // moved, and is the other daemon's; NOT_FOUND (ENOENT) if nothing of it is under way; INTERNAL
-  // (EIO) while a disk that may have the cell offered can't be read: it may move yet, ask again.
-  // Serves ephemeral cells only; bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP).
-  rpc AbortEphemeralMigration(AbortEphemeralMigrationRequest) returns (AbortEphemeralMigrationResponse);
   // Lists all managed host disks and their live per-disk governance state (caps, headroom,
   // allowance, usage, spare, pressure, health, placement; hotbed question 547).
   rpc ListDisks(ListDisksRequest) returns (ListDisksResponse);
   // Updates per-disk governance (hard cap, part-cache cap, headroom, dirty budget, placement mode)
   // live at runtime for one managed disk identified by its configured `id` (hotbed question 547).
   rpc SetDiskGovernance(SetDiskGovernanceRequest) returns (SetDiskGovernanceResponse);
-  // Waits on the target daemon until an incoming ephemeral live migration hand-over for
-  // `(tenant, cell)` is accepted and ready to open, or fails (refused, aborted, idle-reaped, or
-  // superseded). Returns at once if `(tenant, cell)` is already present locally as an ephemeral
-  // cell with no migration for it under way, or if the named migration has already reached a
-  // terminal outcome. Respects caller cancellation and deadlines, and returns UNAVAILABLE if the
-  // daemon begins draining. Serves ephemeral cells only; bucket-backed cells are refused
-  // (FAILED_PRECONDITION, ENOTSUP).
-  rpc WaitEphemeralHandOver(WaitEphemeralHandOverRequest) returns (WaitEphemeralHandOverResponse);
-  // Begins background pre-copy promotion of an ephemeral cell (disk or memory) into its home
-  // bucket while the guest may still be running (board 14975): creates the cell's bucket head and
-  // clone reference (if forked), then periodically packs and uploads live sealed extents as an
-  // unfinished multi-segment commit so the final PromoteEphemeralCell cutover only uploads the
-  // delta since the last round. Serves ephemeral cells only (already bucket-backed cells are
-  // refused with FAILED_PRECONDITION / ENOTSUP). EBUSY while a peer live migration or another
-  // promotion is under way.
-  rpc PrepareEphemeralPromotion(PrepareEphemeralPromotionRequest)
-      returns (PrepareEphemeralPromotionResponse);
-  // Promotes an ephemeral cell (disk or memory) into its home bucket (board 14975), preserving its
-  // cell ID and encryption keys. For disk cells, refuses while a VM has the cell open (EBUSY:
-  // pause the VM and release_cell, or stop the VM first). For Kind::Memory cells currently open in
-  // ServeMemory, pre-copies live own extents while the VM runs, then briefly pauses the
-  // ServeMemory handler across the final delta upload, atomic head swap, and local directory flip
-  // before reopening the promoted bucket-backed cell in place so subsequent /snapshot/create calls
-  // produce bucket versions without killing the VM. Refuses while a peer live migration is under
-  // way (EBUSY) or on already bucket-backed cells (FAILED_PRECONDITION / ENOTSUP).
-  rpc PromoteEphemeralCell(PromoteEphemeralCellRequest) returns (PromoteEphemeralCellResponse);
-  // Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
-  // ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
-  rpc AbortEphemeralPromotion(AbortEphemeralPromotionRequest)
-      returns (AbortEphemeralPromotionResponse);
   // Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
   // version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing
   // this daemon's DAX page cache (board 16073). Returns the bound TCP address (plain TCP by
@@ -586,45 +531,6 @@ message ExportNfs {
   uint64 errors = 10;
 }
 
-// A live migration of an ephemeral cell to begin. The target daemon chooses its own managed JBOD
-// disk.
-message MigrateEphemeralCellRequest {
-  // The peer address of the daemon it goes to.
-  string peer = 2;
-  // The cell's tenant.
-  uint64 tenant = 4;
-  // The cell's ID.
-  uint64 cell = 5;
-}
-
-// An ephemeral migration begun.
-message MigrateEphemeralCellResponse {
-  // Its ID.
-  uint64 migration = 1;
-}
-
-// An ephemeral migration's hand-over.
-message HandOverEphemeralCellRequest {
-  // The cell's tenant.
-  uint64 tenant = 3;
-  // The cell's ID.
-  uint64 cell = 4;
-}
-
-// An ephemeral migration handed over.
-message HandOverEphemeralCellResponse {}
-
-// An ephemeral migration to end.
-message AbortEphemeralMigrationRequest {
-  // The cell's tenant.
-  uint64 tenant = 2;
-  // The cell's ID.
-  uint64 cell = 3;
-}
-
-// An ephemeral migration ended.
-message AbortEphemeralMigrationResponse {}
-
 // Administrative placement/write policy for a managed disk.
 enum DiskPlacementMode {
   // Normal operation: accepts new cells, writes, and part-cache fills.
@@ -728,29 +634,7 @@ message SetDiskGovernanceRequest {
 // Per-disk governance updated.
 message SetDiskGovernanceResponse {}
 
-// Waits for an incoming ephemeral migration hand-over of `(tenant, cell)` on this target daemon.
-message WaitEphemeralHandOverRequest {
-  // The migrating cell's tenant ID.
-  uint64 tenant = 1;
-  // The migrating cell's ID.
-  uint64 cell = 2;
-  // Optional migration ID (from MigrateEphemeralCellResponse.migration). When 0, waits for any
-  // incoming migration of `(tenant, cell)` (or returns immediately if the cell is already present
-  // locally with no active migration). When non-zero, waits specifically for that migration of the
-  // cell.
-  uint64 migration = 3;
-}
 
-// An incoming ephemeral migration hand-over accepted on this target daemon.
-message WaitEphemeralHandOverResponse {
-  // The migration ID that completed, or 0 if the cell was already present before this daemon
-  // observed a migration for it.
-  uint64 migration = 1;
-  // The cell's tenant ID.
-  uint64 tenant = 2;
-  // The cell's ID.
-  uint64 cell = 3;
-}
 // A host's incarnation to decommission.
 message DecommissionHostRequest {
   // The incarnation of the host's ephemeral cells' directory ([disk].ephemeral_journal).
@@ -775,8 +659,8 @@ message ListEphemeralHostsResponse {
 message EphemeralHost {
   // Its incarnation (DecommissionHostRequest's).
   uint64 incarnation = 1;
-  // How many cells' heads name it: the ephemeral cells it holds, those it promotes, and those
-  // being handed over to it.
+  // How many cells' heads name it: the ephemeral cells it holds, and those being
+  // handed over to it.
   uint64 cells = 2;
   // Whether it was decommissioned (DecommissionHost).
   bool decommissioned = 3;
@@ -1646,59 +1530,6 @@ message Forgotten {
   uint64 bytes = 5;
 }
 
-// Begins background pre-copy promotion of an ephemeral disk cell into its home bucket.
-message PrepareEphemeralPromotionRequest {
-  // The cell's tenant.
-  uint64 tenant = 1;
-  // The cell's ID.
-  uint64 cell = 2;
-  // Optional fencing token for the promoted cell's placement (0 uses this host's token).
-  uint64 token = 3;
-}
-
-// Background pre-copy promotion started.
-message PrepareEphemeralPromotionResponse {
-  // The cell's tenant.
-  uint64 tenant = 1;
-  // The cell's ID.
-  uint64 cell = 2;
-}
-
-// Promotes a quiesced ephemeral disk cell into its home bucket.
-message PromoteEphemeralCellRequest {
-  // The cell's tenant.
-  uint64 tenant = 1;
-  // The cell's ID.
-  uint64 cell = 2;
-  // Optional fencing token for the promoted cell's placement (0 uses this host's token).
-  uint64 token = 3;
-}
-
-// The ephemeral disk cell is now bucket-backed.
-message PromoteEphemeralCellResponse {
-  // The cell's tenant.
-  uint64 tenant = 1;
-  // The cell's ID.
-  uint64 cell = 2;
-  // Number of bucket segments uploaded during this promotion (including any pre-copied segments).
-  uint64 segments_uploaded = 3;
-  // Number of live own extents uploaded during this promotion.
-  uint64 extents_uploaded = 4;
-  // Total logical bytes of live own extents uploaded during this promotion.
-  uint64 bytes_uploaded = 5;
-}
-
-// Cancels an in-progress PrepareEphemeralPromotion.
-message AbortEphemeralPromotionRequest {
-  // The cell's tenant.
-  uint64 tenant = 1;
-  // The cell's ID.
-  uint64 cell = 2;
-}
-
-// The pre-copy promotion is aborted.
-message AbortEphemeralPromotionResponse {}
-
 // One managed cell authorized on a per-VM cell-scoped Unix socket (ServeVmCells).
 message VmCellGrant {
   // The cell's tenant (0 for the default tenant).
@@ -1833,6 +1664,8 @@ message CellHandover {
   uint64 source_memory_cell = 4;
 }
 
+// A persistent cell moves from one placement's token to a later one's, an ephemeral one from one
+// host's incarnation to another's.
 message HandoverCell {
   uint64 cell = 1;
   uint64 source_token = 2;
@@ -1841,10 +1674,11 @@ message HandoverCell {
   uint64 committed = 5;
   // The live writer's taking. Forward it even for a writer with zero commits.
   uint64 writer_epoch = 6;
-  // Source host incarnation for an ephemeral or promoting cell hand-over.
+  // Source host incarnation (GetStats) for an ephemeral cell hand-over, which needs no
+  // QuiesceCellHandover.
   // Non-zero selects ephemeral mode (source_token == 0, target_token == 0).
   uint64 source_incarnation = 7;
-  // Destination host incarnation for an ephemeral or promoting cell hand-over.
+  // Destination host incarnation (GetStats) for an ephemeral cell hand-over.
   uint64 target_incarnation = 8;
 }
 
@@ -1910,7 +1744,7 @@ message AbortCellHandoverResponse {}
 
 // One VM in a host drain. The manager inventories its writable disk and
 // SQLite cells in plan, under the same tenant as the source memory cell.
-// Fence scheduling and finish any separate ephemeral hand-overs first.
+// Fence scheduling and finish any separate hand-overs of ephemeral cells first.
 message FinishVmMigrationRequest {
   bytes transfer = 1;
   bytes receiver = 2;

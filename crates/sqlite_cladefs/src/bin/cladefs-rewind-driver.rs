@@ -2976,8 +2976,8 @@ mod linux_main {
         owner: usize,
         min_commits: u64,
         max_commits: u64,
-        migrating_to: Option<usize>,
-        prepare_token: Option<u64>,
+        /// The move under way, or left so by a host that didn't answer, and where to.
+        moving: Option<(usize, String)>,
     }
 
     #[derive(Clone, Debug)]
@@ -3015,7 +3015,6 @@ mod linux_main {
         mem_base: Option<(String, String)>,
         takeovers: u64,
         migrations: u64,
-        promotions: u64,
         gc_runs: u64,
         total_commits: u64,
         op_seq: u64,
@@ -3059,7 +3058,6 @@ mod linux_main {
             bucket_cell::buggify::probe_max("total_commits", self.total_commits);
             bucket_cell::buggify::probe_max("takeovers", self.takeovers);
             bucket_cell::buggify::probe_max("migrations", self.migrations);
-            bucket_cell::buggify::probe_max("promotions", self.promotions);
             bucket_cell::buggify::probe_max("gc_runs", self.gc_runs);
         }
 
@@ -3439,8 +3437,7 @@ mod linux_main {
                             owner: host,
                             min_commits: ver_id.1,
                             max_commits: st.disk_cells[idx].max_acked,
-                            migrating_to: None,
-                            prepare_token: None,
+                            moving: None,
                         });
                     }
                 }
@@ -3469,6 +3466,70 @@ mod linux_main {
         }
     }
 
+    /// The two hosts of an ephemeral cell's move, which its manager asks for each of its steps in
+    /// turn (`cladefs-memory-driver move`).
+    #[derive(Clone)]
+    struct Mover {
+        src: String,
+        src_peer: &'static str,
+        dst: String,
+    }
+
+    impl Mover {
+        fn between(st: &OracleState, src: usize, dst: usize) -> Self {
+            let (src_peer, dst) = (st.peer_addrs[src], st.hosts[dst].clone());
+            Self { src: st.hosts[src].clone(), src_peer, dst }
+        }
+
+        /// What `host` printed last of `step`, or `None` if it refused it or didn't answer.
+        fn ask(host: &str, step: &str, args: &str) -> Option<String> {
+            let cmd = format!("/bin/cladefs-memory-driver move {step} {GRPC_SOCK_PATH} {args}");
+            match agent_exec(host, 1500, &cmd) {
+                AgentReply::Ok(0, out) => {
+                    Some(out.trim().lines().last().unwrap_or_default().to_owned())
+                }
+                _ => None,
+            }
+        }
+
+        /// Copies `cell`, open or not, to the target ahead of its move, which this returns.
+        fn begin(&self, cell: &str) -> Option<String> {
+            let target = Self::ask(&self.dst, "incarnation", "")?;
+            let peer = self.src_peer;
+            let moving = Self::ask(&self.src, "plan", &format!("{cell} {target} {peer}"))?;
+            Self::ask(&self.dst, "pre-copy", &moving)?;
+            Some(moving)
+        }
+
+        /// Hands the cell over: whether it moved, or `None` if neither host said, and `moving` is to
+        /// be settled later ([`Mover::settle`]).
+        fn hand_over(&self, moving: &str) -> Option<bool> {
+            let received = Self::ask(&self.src, "start", moving)
+                .and_then(|offered| Self::ask(&self.dst, "receive", &offered));
+            // Told either way: it takes the cell back, or drops what is left of it.
+            let settled = self.settle(moving);
+            if received.is_some() {
+                if settled == Some(false) {
+                    chaos_fail(
+                        "ephemeral_moved_and_kept",
+                        &format!("{moving}: both hosts have it"),
+                    );
+                }
+                return Some(true);
+            }
+            settled
+        }
+
+        /// Ends the move: whether the cell had moved, if its source says.
+        fn settle(&self, moving: &str) -> Option<bool> {
+            match Self::ask(&self.src, "abort", moving)?.as_str() {
+                "KEPT" => Some(false),
+                "MOVED" => Some(true),
+                _ => None,
+            }
+        }
+    }
+
     fn op_ephemeral_step(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
         if st.eph_cells.is_empty() {
             return;
@@ -3480,14 +3541,14 @@ mod linux_main {
         }
         let eid = st.eph_cells[idx].id.clone();
 
-        // If migration is already open, either hand-over or abort!
-        if let Some(dst) = st.eph_cells[idx].migrating_to {
+        // If a move is already open, either hand over or abort!
+        if let Some((dst, moving)) = st.eph_cells[idx].moving.clone() {
+            let mover = Mover::between(st, host, dst);
             if rng.chance(65) {
-                let cmd = format!("/bin/cladefsctl --timeout 2 hand-over-ephemeral {eid}");
-                match agent_exec(&st.hosts[host], 1500, &cmd) {
-                    AgentReply::Ok(0, _) => {
+                match mover.hand_over(&moving) {
+                    Some(true) => {
                         st.eph_cells[idx].owner = dst;
-                        st.eph_cells[idx].migrating_to = None;
+                        st.eph_cells[idx].moving = None;
                         st.migrations += 1;
                         bucket_cell::buggify::probe("op_eph_handover_ok");
                         st.note(format!("handover {eid} h{host}->h{dst}"));
@@ -3506,66 +3567,32 @@ mod linux_main {
                             );
                         }
                     }
-                    _ => bucket_cell::buggify::probe("op_eph_handover_err"),
+                    Some(false) => {
+                        st.eph_cells[idx].moving = None;
+                        bucket_cell::buggify::probe("op_eph_handover_taken_back");
+                    }
+                    None => bucket_cell::buggify::probe("op_eph_handover_err"),
                 }
             } else {
-                let cmd = format!("/bin/cladefsctl --timeout 2 abort-ephemeral-migration {eid}");
-                match agent_exec(&st.hosts[host], 1500, &cmd) {
-                    AgentReply::Ok(0, _) => {
-                        st.eph_cells[idx].migrating_to = None;
-                        bucket_cell::buggify::probe("op_eph_abort_mig_ok");
-                        st.note(format!("abort_mig h{host} {eid}"));
-                    }
-                    _ => bucket_cell::buggify::probe("op_eph_abort_mig_err"),
-                }
-            }
-            return;
-        }
-
-        // If promote was prepared, either finish promote or abort-promote!
-        if let Some(ptok) = st.eph_cells[idx].prepare_token {
-            if rng.chance(70) {
-                let cmd = format!("/bin/cladefsctl --timeout 2 promote-ephemeral {eid}");
-                match agent_exec(&st.hosts[host], 1800, &cmd) {
-                    AgentReply::Ok(0, _) => {
-                        let eph = st.eph_cells.remove(idx);
-                        st.promotions += 1;
-                        bucket_cell::buggify::probe("op_eph_promote_ok");
-                        st.note(format!("promote h{host} {eid} tok={ptok}"));
-                        st.disk_cells.push(DiskCellModel {
-                            id: eph.id,
-                            owner: host,
-                            token: ptok,
-                            min_uploaded: eph.min_commits,
-                            max_acked: eph.max_commits,
-                            versions: Vec::new(),
-                            stale_hosts: Vec::new(),
-                        });
-                    }
-                    AgentReply::Ok(_, out) => {
-                        if is_hard_corruption(&out) {
-                            chaos_fail("promote_corrupt", &format!("h{host} {eid}: {out}"));
+                match mover.settle(&moving) {
+                    Some(moved) => {
+                        // By a hand-over neither host had answered for.
+                        if moved {
+                            st.eph_cells[idx].owner = dst;
+                            st.migrations += 1;
                         }
-                        bucket_cell::buggify::probe("op_eph_promote_err");
+                        st.eph_cells[idx].moving = None;
+                        bucket_cell::buggify::probe("op_eph_abort_mig_ok");
+                        st.note(format!("abort_mig h{host} {eid} moved={moved}"));
                     }
-                    _ => bucket_cell::buggify::probe("op_eph_promote_net"),
-                }
-            } else {
-                let cmd = format!("/bin/cladefsctl --timeout 2 abort-promote-ephemeral {eid}");
-                match agent_exec(&st.hosts[host], 1500, &cmd) {
-                    AgentReply::Ok(0, _) => {
-                        st.eph_cells[idx].prepare_token = None;
-                        bucket_cell::buggify::probe("op_eph_abort_promote_ok");
-                        st.note(format!("abort_promote h{host} {eid}"));
-                    }
-                    _ => bucket_cell::buggify::probe("op_eph_abort_promote_err"),
+                    None => bucket_cell::buggify::probe("op_eph_abort_mig_err"),
                 }
             }
             return;
         }
 
-        // Otherwise: write, start migration, or prepare/direct promote!
-        match rng.range(4) {
+        // Otherwise: write, or start a migration!
+        match rng.range(2) {
             0 => {
                 // Write ordered commits to ephemeral cell
                 let seed = 2000 + st.op_seq;
@@ -3593,63 +3620,19 @@ mod linux_main {
                     _ => st.eph_cells[idx].max_commits += 1,
                 }
             }
-            1 => {
-                // Start migrate-ephemeral to peer
+            _ => {
+                // Copy it ahead to the peer
                 let dst = 1 - host;
                 if !up[dst] {
                     return;
                 }
-                let peer = st.peer_addrs[dst];
-                let cmd = format!("/bin/cladefsctl --timeout 2 migrate-ephemeral {eid} {peer}");
-                match agent_exec(&st.hosts[host], 1500, &cmd) {
-                    AgentReply::Ok(0, _) => {
-                        st.eph_cells[idx].migrating_to = Some(dst);
+                match Mover::between(st, host, dst).begin(&eid) {
+                    Some(moving) => {
+                        st.eph_cells[idx].moving = Some((dst, moving));
                         bucket_cell::buggify::probe("op_eph_migrate_ok");
-                        st.note(format!("migrate {eid} h{host}->{peer}"));
+                        st.note(format!("migrate {eid} h{host}->h{dst}"));
                     }
-                    _ => bucket_cell::buggify::probe("op_eph_migrate_err"),
-                }
-            }
-            2 => {
-                // Prepare promote
-                let ptok = 2 + (st.promotions % 10);
-                let cmd = format!(
-                    "/bin/cladefsctl --timeout 2 prepare-promote-ephemeral --token {ptok} {eid}"
-                );
-                match agent_exec(&st.hosts[host], 1500, &cmd) {
-                    AgentReply::Ok(0, _) => {
-                        st.eph_cells[idx].prepare_token = Some(ptok);
-                        bucket_cell::buggify::probe("op_eph_prepare_promote_ok");
-                    }
-                    _ => bucket_cell::buggify::probe("op_eph_prepare_promote_err"),
-                }
-            }
-            _ => {
-                // Direct promote-ephemeral
-                let cmd = format!("/bin/cladefsctl --timeout 2 promote-ephemeral {eid}");
-                match agent_exec(&st.hosts[host], 1800, &cmd) {
-                    AgentReply::Ok(0, _) => {
-                        let eph = st.eph_cells.remove(idx);
-                        st.promotions += 1;
-                        bucket_cell::buggify::probe("op_eph_direct_promote_ok");
-                        st.note(format!("direct_promote h{host} {eid}"));
-                        st.disk_cells.push(DiskCellModel {
-                            id: eph.id,
-                            owner: host,
-                            token: 1,
-                            min_uploaded: eph.min_commits,
-                            max_acked: eph.max_commits,
-                            versions: Vec::new(),
-                            stale_hosts: Vec::new(),
-                        });
-                    }
-                    AgentReply::Ok(_, out) => {
-                        if is_hard_corruption(&out) {
-                            chaos_fail("direct_promote_corrupt", &format!("h{host} {eid}: {out}"));
-                        }
-                        bucket_cell::buggify::probe("op_eph_direct_promote_err");
-                    }
-                    _ => {}
+                    None => bucket_cell::buggify::probe("op_eph_migrate_err"),
                 }
             }
         }
@@ -3685,8 +3668,9 @@ mod linux_main {
                 return;
             };
             let (base_c, base_v) = st.mem_base.clone().unwrap();
-            let cmd =
-                format!("/bin/cladefsctl --timeout 2 fork-version --ephemeral {base_c} {base_v}");
+            let ephemeral = rng.chance(50);
+            let flag = if ephemeral { "--ephemeral " } else { "" };
+            let cmd = format!("/bin/cladefsctl --timeout 2 fork-version {flag}{base_c} {base_v}");
             if let AgentReply::Ok(0, out) = agent_exec(&st.hosts[host], 1500, &cmd)
                 && let Some(mid) = extract_cell_id(&out)
             {
@@ -3695,7 +3679,7 @@ mod linux_main {
                     id: mid,
                     owner: host,
                     token: 1,
-                    ephemeral: true,
+                    ephemeral,
                     base_byte_hex: "11".to_owned(),
                     diff_page_start: 4,
                     diff_byte_hex: "22".to_owned(),
@@ -3744,41 +3728,49 @@ mod linux_main {
                 }
                 _ => {}
             }
-        } else if st.mem_cells[idx].ephemeral {
-            // Shrink memory cache + promote ephemeral memory cell!
-            let _ =
-                agent_exec(&st.hosts[host], 1200, "/bin/cladefsctl --timeout 1 shrink-memory 0");
-            let cmd = format!("/bin/cladefsctl --timeout 2 promote-ephemeral {mid}");
-            match agent_exec(&st.hosts[host], 1800, &cmd) {
-                AgentReply::Ok(0, _) => {
-                    st.mem_cells[idx].ephemeral = false;
-                    st.promotions += 1;
-                    bucket_cell::buggify::probe("op_mem_promote_ok");
-                    st.note(format!("mem_promote h{host} {mid}"));
-                }
-                AgentReply::Ok(_, out) => {
-                    if is_hard_corruption(&out) {
-                        chaos_fail("mem_promote_corrupt", &format!("h{host} {mid}: {out}"));
-                    }
-                    bucket_cell::buggify::probe("op_mem_promote_err");
-                }
-                _ => {}
-            }
         } else {
-            // Promoted memory cell: take onto peer with --kind memory and verify persisted pages!
+            // Move the cell to the peer, an ephemeral one by its hand-over and a persistent one,
+            // once synced, by take --kind memory, and verify its persisted pages there!
             let dst = 1 - host;
             if !up[dst] {
                 return;
             }
-            let new_tok = st.mem_cells[idx].token + 1;
-            let take_cmd = format!(
-                "/bin/cladefsctl --timeout 2 take --kind memory {MEM_BYTES} {mid} {new_tok}"
-            );
-            if let AgentReply::Ok(0, _) = agent_exec(&st.hosts[dst], 1500, &take_cmd) {
+            // Chaos: evicted or not, the cell moves the same.
+            let _ =
+                agent_exec(&st.hosts[host], 1200, "/bin/cladefsctl --timeout 1 shrink-memory 0");
+            let ephemeral = st.mem_cells[idx].ephemeral;
+            let moved = if ephemeral {
+                let mover = Mover::between(st, host, dst);
+                let handed = mover.begin(&mid).map(|moving| mover.hand_over(&moving));
+                if handed == Some(None) {
+                    // On either host, and neither says: no more is asked of it.
+                    st.mem_cells.remove(idx);
+                    bucket_cell::buggify::probe("op_mem_handover_unknown");
+                    return;
+                }
+                handed == Some(Some(true))
+            } else {
+                let new_tok = st.mem_cells[idx].token + 1;
+                let sync = format!("/bin/cladefsctl --timeout 2 sync {mid}");
+                let take = format!(
+                    "/bin/cladefsctl --timeout 2 take --kind memory {MEM_BYTES} {mid} {new_tok}"
+                );
+                let took = matches!(agent_exec(&st.hosts[host], 1800, &sync), AgentReply::Ok(0, _))
+                    && matches!(agent_exec(&st.hosts[dst], 1500, &take), AgentReply::Ok(0, _));
+                if took {
+                    st.mem_cells[idx].token = new_tok;
+                }
+                took
+            };
+            if moved {
                 st.mem_cells[idx].owner = dst;
-                st.mem_cells[idx].token = new_tok;
-                st.takeovers += 1;
-                bucket_cell::buggify::probe("op_mem_take_ok");
+                if ephemeral {
+                    st.migrations += 1;
+                    bucket_cell::buggify::probe("op_mem_handover_ok");
+                } else {
+                    st.takeovers += 1;
+                    bucket_cell::buggify::probe("op_mem_take_ok");
+                }
                 let seed = st.mem_cells[idx].dirty_seed.unwrap();
                 let dp = st.mem_cells[idx].diff_page_start;
                 let base_h = st.mem_cells[idx].base_byte_hex.clone();
@@ -3794,16 +3786,16 @@ mod linux_main {
                 );
                 match agent_exec(&st.hosts[dst], 1800, &vcmd) {
                     AgentReply::Ok(0, _) => {
-                        bucket_cell::buggify::probe("op_mem_verify_after_take_ok");
+                        bucket_cell::buggify::probe("op_mem_verify_after_move_ok");
                     }
                     AgentReply::Ok(_, out) => {
                         if is_hard_corruption(&out) {
                             chaos_fail(
-                                "mem_take_data_corrupt",
-                                &format!("h{dst} {mid} after take --kind memory: {out}"),
+                                "mem_move_data_corrupt",
+                                &format!("h{dst} {mid} after its move: {out}"),
                             );
                         }
-                        bucket_cell::buggify::probe("op_mem_verify_after_take_err");
+                        bucket_cell::buggify::probe("op_mem_verify_after_move_err");
                     }
                     _ => {}
                 }
@@ -4123,6 +4115,21 @@ mod linux_main {
         }
     }
 
+    /// What the VMM of a memory cell on `host` races: a move of the cell begun and given up, or its
+    /// pages evicted. Refused or not, it is the race's.
+    fn beside_a_vmm(host: &str, moved: Option<(&Mover, &String)>) {
+        if let Some((mover, cell)) = moved {
+            if let Some(moving) = mover.begin(cell)
+                && mover.settle(&moving) == Some(true)
+            {
+                chaos_fail("moved_unasked", &format!("{cell} was only copied ahead"));
+            }
+            return;
+        }
+        // The race's, refused or not.
+        let _ = agent_exec(host, 1800, "/bin/cladefsctl --timeout 1 shrink-memory 0");
+    }
+
     fn op_memory_concurrent_race(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
         const MEM_BYTES: usize = 1024 * 1024;
         if st.mem_cells.is_empty() {
@@ -4139,7 +4146,7 @@ mod linux_main {
         let fifo = format!("/tmp/cmrace-{}.fifo", st.op_seq);
         let seed = 6000 + st.op_seq;
         let host_addr = st.hosts[host].clone();
-        let peer_addr = st.peer_addrs[1 - host];
+        let mover = Mover::between(st, host, 1 - host);
         let is_eph = st.mem_cells[idx].ephemeral;
 
         let vmm_cmd = format!(
@@ -4151,34 +4158,19 @@ mod linux_main {
                wait $VPID ); \
              RC=$?; rm -f {sock} {fifo}; exit $RC"
         );
-        let side_cmd = if is_eph && rng.chance(50) {
-            format!("/bin/cladefsctl --timeout 2 promote-ephemeral {mid}")
-        } else if is_eph && up[1 - host] {
-            format!(
-                "/bin/cladefsctl --timeout 2 migrate-ephemeral {mid} {peer_addr} && \
-                 /bin/cladefsctl --timeout 2 abort-ephemeral-migration {mid}"
-            )
-        } else {
-            "/bin/cladefsctl --timeout 1 shrink-memory 0".to_owned()
-        };
-        let is_promote = side_cmd.contains("promote-ephemeral");
+        let moves = is_eph && up[1 - host] && rng.chance(75);
         let a2 = host_addr.clone();
         let t1 = std::thread::spawn(move || agent_exec(&host_addr, 1800, &vmm_cmd));
-        let t2 = std::thread::spawn(move || agent_exec(&a2, 1800, &side_cmd));
+        let moving = mid.clone();
+        let t2 = std::thread::spawn(move || beside_a_vmm(&a2, moves.then_some((&mover, &moving))));
         let r_vmm = t1.join().unwrap_or(AgentReply::Unreachable);
-        let r_side = t2.join().unwrap_or(AgentReply::Unreachable);
+        // A side command refused is the race's.
+        let _ = t2.join();
         bucket_cell::buggify::probe("op_mem_concurrent_race");
         if let AgentReply::Ok(_, out) = r_vmm
             && is_hard_corruption(&out)
         {
             chaos_fail("mem_concurrent_race_corrupt", &format!("h{host} {mid}: {out}"));
-        }
-        if let AgentReply::Ok(0, _) = r_side
-            && is_promote
-        {
-            st.mem_cells[idx].ephemeral = false;
-            st.promotions += 1;
-            bucket_cell::buggify::probe("op_mem_live_promote_ok");
         }
     }
 
@@ -4229,28 +4221,43 @@ mod linux_main {
         }
     }
 
+    /// Moves the ephemeral cell from the host `src` to `dst`: whether it did.
+    fn hop(st: &mut OracleState, idx: usize, (src, dst): (usize, usize)) -> bool {
+        let mover = Mover::between(st, src, dst);
+        let Some(moving) = mover.begin(&st.eph_cells[idx].id) else { return false };
+        match mover.hand_over(&moving) {
+            Some(true) => {
+                st.eph_cells[idx].owner = dst;
+                st.migrations += 1;
+                true
+            }
+            Some(false) => false,
+            None => {
+                st.eph_cells[idx].moving = Some((dst, moving));
+                false
+            }
+        }
+    }
+
     fn op_ephemeral_multihop(st: &mut OracleState, rng: &mut ChaosRng, up: [bool; 2]) {
-        // Multi-hop ephemeral migration: write -> migrate hA->hB -> handover -> write on hB ->
-        // either migrate BACK hB->hA or promote on hB -> verify!
+        // Multi-hop ephemeral migration: write -> migrate hA->hB -> handover -> verify and write on
+        // hB -> migrate BACK hB->hA!
         if st.eph_cells.is_empty() || !up[0] || !up[1] {
             return;
         }
         let idx = rng.range(st.eph_cells.len());
-        if st.eph_cells[idx].migrating_to.is_some() || st.eph_cells[idx].prepare_token.is_some() {
+        if st.eph_cells[idx].moving.is_some() {
             op_ephemeral_step(st, rng, up);
             return;
         }
         let src = st.eph_cells[idx].owner;
         let dst = 1 - src;
         let eid = st.eph_cells[idx].id.clone();
-        let peer_dst = st.peer_addrs[dst];
         let seed1 = 9100 + st.op_seq;
-        // Write + migrate + handover in tight sequence (nemesis can crash/partition mid-handover!)
+        // Write + copy + handover in tight sequence (nemesis can crash/partition mid-handover!)
         let cmd1 = format!(
             "/bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} {eid} \
-             --count 1 --blocks 2 --mode ordered --seed {seed1} --tag mh1 && \
-             /bin/cladefsctl --timeout 2 migrate-ephemeral {eid} {peer_dst} && \
-             /bin/cladefsctl --timeout 2 hand-over-ephemeral {eid}"
+             --count 1 --blocks 2 --mode ordered --seed {seed1} --tag mh1"
         );
         match agent_exec(&st.hosts[src], 1800, &cmd1) {
             AgentReply::Ok(0, out) => {
@@ -4259,18 +4266,17 @@ mod linux_main {
                     st.eph_cells[idx].max_commits = st.eph_cells[idx].max_commits.max(c);
                     st.eph_cells[idx].min_commits = st.eph_cells[idx].min_commits.max(c);
                 }
-                st.eph_cells[idx].owner = dst;
-                st.migrations += 1;
+                if !hop(st, idx, (src, dst)) {
+                    bucket_cell::buggify::probe("op_eph_multihop_1_err");
+                    return;
+                }
                 bucket_cell::buggify::probe("op_eph_multihop_1_ok");
                 // Hop 2: write on dst, verify, then migrate BACK to src!
                 let seed2 = 9500 + st.op_seq;
-                let peer_src = st.peer_addrs[src];
                 let cmd2 = format!(
                     "/bin/cladefs-rewind-driver extent-verify {VMS_SOCK_PATH} {eid} --min-commits {} && \
                      /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} {eid} \
-                     --count 1 --blocks 2 --mode ordered --seed {seed2} --tag mh2 && \
-                     /bin/cladefsctl --timeout 2 migrate-ephemeral {eid} {peer_src} && \
-                     /bin/cladefsctl --timeout 2 hand-over-ephemeral {eid}",
+                     --count 1 --blocks 2 --mode ordered --seed {seed2} --tag mh2",
                     st.eph_cells[idx].min_commits
                 );
                 match agent_exec(&st.hosts[dst], 1800, &cmd2) {
@@ -4280,8 +4286,10 @@ mod linux_main {
                             st.eph_cells[idx].max_commits = st.eph_cells[idx].max_commits.max(c2);
                             st.eph_cells[idx].min_commits = st.eph_cells[idx].min_commits.max(c2);
                         }
-                        st.eph_cells[idx].owner = src;
-                        st.migrations += 1;
+                        if !hop(st, idx, (dst, src)) {
+                            bucket_cell::buggify::probe("op_eph_multihop_2_err");
+                            return;
+                        }
                         bucket_cell::buggify::probe("op_eph_multihop_2_ok");
                         st.note(format!("multihop {eid} h{src}->h{dst}->h{src}"));
                     }
@@ -5103,7 +5111,7 @@ mod linux_main {
                 }
             }
         } else if roll < 82 {
-            // Live ServeMemory + promote / migrate / shrink-memory race
+            // Live ServeMemory + migrate / shrink-memory race
             op_memory_concurrent_race(st, rng, up);
         } else {
             op_gc_and_housekeeping(st, rng, up);
@@ -5130,7 +5138,7 @@ mod linux_main {
         let fifo = format!("/tmp/uffd-{}.fifo", st.op_seq);
         let seed = 70_000 + st.op_seq;
         let host_addr = st.hosts[host].clone();
-        let peer_addr = st.peer_addrs[1 - host];
+        let mover = Mover::between(st, host, 1 - host);
         let is_eph = st.mem_cells[idx].ephemeral;
 
         // Uses `--uffd --wp` automatically when `/dev/userfaultfd` exists, else falls back to
@@ -5147,21 +5155,14 @@ mod linux_main {
              RC=$?; rm -f {sock} {fifo}; exit $RC",
             seed + 2
         );
-        let side_cmd = match rng.range(3) {
-            0 => "/bin/cladefsctl --timeout 1 shrink-memory 0".to_owned(),
-            1 if is_eph => format!("/bin/cladefsctl --timeout 2 promote-ephemeral {mid}"),
-            _ if is_eph && up[1 - host] => format!(
-                "/bin/cladefsctl --timeout 2 migrate-ephemeral {mid} {peer_addr} && \
-                 /bin/cladefsctl --timeout 2 abort-ephemeral-migration {mid}"
-            ),
-            _ => "/bin/cladefsctl --timeout 1 shrink-memory 0".to_owned(),
-        };
-        let is_promote = side_cmd.contains("promote-ephemeral");
+        let moves = rng.range(3) != 0 && is_eph && up[1 - host];
         let a2 = host_addr.clone();
         let t1 = std::thread::spawn(move || agent_exec(&host_addr, 2000, &vmm_cmd));
-        let t2 = std::thread::spawn(move || agent_exec(&a2, 2000, &side_cmd));
+        let moving = mid.clone();
+        let t2 = std::thread::spawn(move || beside_a_vmm(&a2, moves.then_some((&mover, &moving))));
         let r_vmm = t1.join().unwrap_or(AgentReply::Unreachable);
-        let r_side = t2.join().unwrap_or(AgentReply::Unreachable);
+        // A side command refused is the race's.
+        let _ = t2.join();
         match r_vmm {
             AgentReply::Ok(0, out) => {
                 if out.contains("UFFD_DEVICE_ACTIVE") {
@@ -5177,13 +5178,6 @@ mod linux_main {
                 bucket_cell::buggify::probe("op_uffd_memory_err");
             }
             _ => {}
-        }
-        if let AgentReply::Ok(0, _) = r_side
-            && is_promote
-        {
-            st.mem_cells[idx].ephemeral = false;
-            st.promotions += 1;
-            bucket_cell::buggify::probe("op_uffd_live_promote_ok");
         }
     }
 
@@ -5384,7 +5378,7 @@ mod linux_main {
         };
         let seq = st.op_seq;
         let seed = 110_000 + seq;
-        match rng.range(3) {
+        match rng.range(2) {
             0 => {
                 // Same-host live CellClient held open across synchronous shred-cell!
                 let cmd = format!(
@@ -5404,7 +5398,7 @@ mod linux_main {
                     _ => {}
                 }
             }
-            1 => {
+            _ => {
                 // Dedicated throwaway tenant: live CellClient held across shred-tenant + peer forget!
                 let tenant = 500 + (seq % 128);
                 let cmd = format!(
@@ -5434,32 +5428,6 @@ mod linux_main {
                             chaos_fail("shred_tenant_leak", &format!("h{host} t={tenant}: {out}"));
                         }
                         bucket_cell::buggify::probe("op_shred_tenant_oracle_err");
-                    }
-                    _ => {}
-                }
-            }
-            _ => {
-                // Promoted ephemeral cell: create --ephemeral -> write -> promote -> live shred-oracle!
-                let cmd = format!(
-                    "C=$(/bin/cladefsctl --timeout 1 create --ephemeral 8388608 2>/dev/null | awk '{{print $1}}'); \
-                     if [ -z \"$C\" ]; then exit 2; fi; \
-                     /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 1 --blocks 2 --mode ordered --seed {seed} --tag eph >/dev/null 2>&1 || exit 2; \
-                     /bin/cladefsctl --timeout 2 promote \"$C\" >/dev/null 2>&1 || exit 2; \
-                     /bin/cladefs-rewind-driver shred-oracle {VMS_SOCK_PATH} \"$C\" {}",
-                    seed + 50
-                );
-                match agent_exec(&st.hosts[host], 2600, &cmd) {
-                    AgentReply::Ok(0, _) => {
-                        bucket_cell::buggify::probe("op_shred_promoted_oracle_ok")
-                    }
-                    AgentReply::Ok(2, _) => {
-                        bucket_cell::buggify::probe("op_shred_promoted_oracle_err")
-                    }
-                    AgentReply::Ok(_, out) => {
-                        if is_hard_corruption(&out) {
-                            chaos_fail("shred_promoted_leak", &format!("h{host}: {out}"));
-                        }
-                        bucket_cell::buggify::probe("op_shred_promoted_oracle_err");
                     }
                     _ => {}
                 }
@@ -5607,15 +5575,14 @@ mod linux_main {
                 }
             }
             1 => {
-                // PromoteEphemeralCell -> mid-op SIGKILL -> restart -> DeleteCell must succeed (catches 15064, 15065).
+                // Ephemeral cell written -> SIGKILL -> restart -> DeleteCell must succeed.
                 let cmd = format!(
                     "C=$(/bin/cladefsctl --timeout 1 create --ephemeral 8388608 2>/dev/null | awk '{{print $1}}'); \
                      if [ -z \"$C\" ]; then exit 2; fi; \
-                     /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 2 --mode ordered --seed {seed} --tag prm >/dev/null 2>&1 || exit 2; \
+                     /bin/cladefs-rewind-driver extent-write {VMS_SOCK_PATH} \"$C\" --count 2 --blocks 2 --mode ordered --seed {seed} --tag ecd >/dev/null 2>&1 || exit 2; \
                      DPID=$(cat /run/cladefsd/cladefsd.pid 2>/dev/null || true); \
                      if [ -z \"$DPID\" ]; then exit 2; fi; \
-                     /bin/cladefsctl --timeout 2 promote \"$C\" >/dev/null 2>&1 & \
-                     sleep 0.005; touch /tmp/intentional-kill; kill -9 \"$DPID\" 2>/dev/null || true; \
+                     touch /tmp/intentional-kill; kill -9 \"$DPID\" 2>/dev/null || true; \
                      for i in $(seq 1 60); do \
                        if [ -S {GRPC_SOCK_PATH} ] && /bin/cladefsctl --timeout 1 cells >/dev/null 2>&1; then break; fi; \
                        sleep 0.05; \
@@ -5626,17 +5593,17 @@ mod linux_main {
                        fi; \
                        exit 2; \
                      fi; \
-                     echo PROMOTE_CRASH_DELETE_OK"
+                     echo EPHEMERAL_CRASH_DELETE_OK"
                 );
                 match agent_exec(&st.hosts[host], 5000, &cmd) {
                     AgentReply::Ok(0, _) => {
-                        bucket_cell::buggify::probe("op_crash_promote_delete_ok")
+                        bucket_cell::buggify::probe("op_crash_ephemeral_delete_ok")
                     }
                     AgentReply::Ok(_, out) => {
                         if is_hard_corruption(&out) {
-                            chaos_fail("crash_promote_corrupt", &format!("h{host}: {out}"));
+                            chaos_fail("crash_ephemeral_corrupt", &format!("h{host}: {out}"));
                         }
-                        bucket_cell::buggify::probe("op_crash_promote_delete_err");
+                        bucket_cell::buggify::probe("op_crash_ephemeral_delete_err");
                     }
                     _ => {}
                 }
@@ -6535,7 +6502,6 @@ mod linux_main {
             mem_base: None,
             takeovers: 0,
             migrations: 0,
-            promotions: 0,
             gc_runs: 0,
             total_commits: 0,
             op_seq: 0,
@@ -6901,7 +6867,7 @@ mod linux_main {
         bucket_cell::buggify::probe("chaos_oracle_done");
         println!(
             "CHAOS_ORACLE_OK suite={suite} ops={ops} disk={} sqlite={} eph={} mem={} \
-             commits={} takeovers={} migrations={} promotions={} gc={}",
+             commits={} takeovers={} migrations={} gc={}",
             st.disk_cells.len(),
             st.sqlite_cells.len(),
             st.eph_cells.len(),
@@ -6909,7 +6875,6 @@ mod linux_main {
             st.total_commits,
             st.takeovers,
             st.migrations,
-            st.promotions,
             st.gc_runs,
         );
         Ok(())

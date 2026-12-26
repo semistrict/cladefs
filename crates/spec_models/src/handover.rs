@@ -110,7 +110,6 @@ pub struct Budget {
     pub aborts: u8,
     pub waits: u8,
     pub bumps: u8,
-    pub promotions: u8,
     pub takes: u8,
     pub deletes: u8,
     pub crashes: u8,
@@ -136,6 +135,8 @@ fn spend(left: &mut u8) {
 pub struct HandoverModel {
     pub hosts: usize,
     pub disks: u8,
+    /// Whether the cell may be a persistent one, not only an ephemeral one.
+    pub persistent: bool,
     pub budget: Budget,
     pub rules: Rules,
 }
@@ -150,7 +151,6 @@ const NO_BUDGET: Budget = Budget {
     aborts: 0,
     waits: 0,
     bumps: 0,
-    promotions: 0,
     takes: 0,
     deletes: 0,
     crashes: 0,
@@ -168,6 +168,7 @@ impl HandoverModel {
     pub const ONCE: Self = Self {
         hosts: 2,
         disks: 1,
+        persistent: false,
         budget: Budget {
             opens: 2,
             commits: 2,
@@ -188,6 +189,7 @@ impl HandoverModel {
     pub const RETURN: Self = Self {
         hosts: 2,
         disks: 1,
+        persistent: false,
         budget: Budget {
             opens: 2,
             commits: 1,
@@ -206,6 +208,7 @@ impl HandoverModel {
     pub const DISKS: Self = Self {
         hosts: 2,
         disks: 2,
+        persistent: false,
         budget: Budget {
             opens: 2,
             commits: 1,
@@ -224,6 +227,7 @@ impl HandoverModel {
     pub const THIRD: Self = Self {
         hosts: 3,
         disks: 1,
+        persistent: false,
         budget: Budget {
             opens: 1,
             commits: 1,
@@ -242,6 +246,7 @@ impl HandoverModel {
     pub const LOST: Self = Self {
         hosts: 2,
         disks: 1,
+        persistent: false,
         budget: Budget {
             opens: 1,
             commits: 1,
@@ -258,10 +263,11 @@ impl HandoverModel {
         rules: Rules::ALL,
     };
 
-    /// Promotion, takings, key rotation and deletion beside a hand-over.
+    /// Takings, key rotation and deletion beside a hand-over, of a persistent cell too.
     pub const LIFECYCLE: Self = Self {
         hosts: 2,
         disks: 1,
+        persistent: true,
         budget: Budget {
             opens: 1,
             commits: 1,
@@ -271,7 +277,6 @@ impl HandoverModel {
             aborts: 1,
             lates: 1,
             bumps: 1,
-            promotions: 1,
             takes: 1,
             deletes: 1,
             ..NO_BUDGET
@@ -283,6 +288,7 @@ impl HandoverModel {
     pub const RETRIED: Self = Self {
         hosts: 2,
         disks: 1,
+        persistent: false,
         budget: Budget {
             opens: 1,
             commits: 1,
@@ -758,7 +764,6 @@ pub enum Action {
     WaitReturns(u8),
     /// Any other write of the head, such as a key rotation's.
     Bump,
-    Promote(u8),
     Take(u8),
     Delete(u8),
     Abandon,
@@ -827,8 +832,8 @@ impl Model for HandoverModel {
         };
         let mut dirs = [Dir::FREE; COPIES];
         dirs[0] = Dir { host: 0, complete: true, present: true, durable: true, ..Dir::FREE };
-        vec![State {
-            head: Head { life: Life::Ephemeral, own: Inc { host: 0, num: 0 }, copy: 0, swaps: 1 },
+        let state = |life| State {
+            head: Head { life, own: Inc { host: 0, num: 0 }, copy: 0, swaps: 1 },
             dirs,
             plans: [Plan::FREE; PLANS],
             hosts: [host; HOSTS],
@@ -840,7 +845,12 @@ impl Model for HandoverModel {
             moves: 0,
             resumed: false,
             left: self.budget,
-        }]
+        };
+        let mut states = vec![state(Life::Ephemeral)];
+        if self.persistent {
+            states.push(state(Life::Persistent));
+        }
+        states
     }
 
     fn actions(&self, s: &State, actions: &mut Vec<Action>) {
@@ -890,9 +900,6 @@ impl Model for HandoverModel {
                         && (offer.swaps < head.swaps || !rules.offer_outlives_bump)
                     {
                         actions.push(Action::ClearOffer(n));
-                    }
-                    if head.life == Life::Ephemeral && s.left.promotions > 0 {
-                        actions.push(Action::Promote(n));
                     }
                     if s.left.deletes > 0 {
                         actions.push(Action::Delete(n));
@@ -1238,11 +1245,6 @@ impl Model for HandoverModel {
             }
             Action::Bump => {
                 spend(&mut s.left.bumps);
-                s.head.swaps += 1;
-            }
-            Action::Promote(_) => {
-                spend(&mut s.left.promotions);
-                s.head.life = Life::Persistent;
                 s.head.swaps += 1;
             }
             Action::Take(h) => {

@@ -283,6 +283,7 @@ pub(crate) async fn pre_copy(
                     }
                 }
             }
+            super::count(&super::COUNTS.rounds, 1);
             result.rounds = round;
             result.transferred_bytes += counts.sent;
             result.last_round_bytes = counts.sent;

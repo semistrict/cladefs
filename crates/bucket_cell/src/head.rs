@@ -4,7 +4,7 @@
 
 //! cladefs: a cell's head (doc-33): its taking record ([`layout::Record`]), written conditionally
 //! (S3 If-Match, GCS generation, Azure ETag) only on a take's claim ([`take`]), deletion, shred,
-//! key rotation, promotion cutover, or a change of its WAL's backup peer. Every segment and per-epoch state
+//! key rotation, or a change of its WAL's backup peer. Every segment and per-epoch state
 //! ([`layout::EpochState`]) is written once under `<C>e/<epoch>/`; a writer's writes count only
 //! once a GET of the taking record after them still finds that writer's taking ([`crate::states`]).
 //!
@@ -37,8 +37,7 @@ pub struct Held {
     pub head: Head,
     version: Version,
     /// cladefs: whether this claim has yet to be opened by its writer (doc-33, Take): false once
-    /// open, for a first claim (which opens at once), and for a promotion's claim (whose first
-    /// state is its cutover's). The writer's alone ([`crate::Writer::holding`], of `full`,
+    /// open, and for a first claim (which opens at once). The writer's alone ([`crate::Writer::holding`], of `full`,
     /// board 16378).
     #[cfg(feature = "full")]
     pub(crate) opens_later: bool,
@@ -208,7 +207,10 @@ async fn of_object(
     refused: impl Fn(&Head) -> Result<(), Error>,
 ) -> Result<Joined, Error> {
     let record = Record::decode(cell, &object.bytes)?;
-    if let Joined::Head(taking) = Head::joined(cell, record.clone(), None)? {
+    // A record alone doesn't say what a cell left half promoted is ([`Record::promoting`]).
+    if record.promoting.is_none()
+        && let Joined::Head(taking) = Head::joined(cell, record.clone(), None)?
+    {
         refused(&taking)?;
     }
     failpoint!("head::record_read");
@@ -247,12 +249,18 @@ pub async fn live_record(bucket: &impl Bucket, cell: CellId) -> Result<Option<He
 
 /// cladefs: `cell`'s head as its taking record alone says it, one GET, joined with no state, its
 /// progress none (doc-33). What a change the record alone decides and writes reads
-/// ([`Start::ReadRecord`]), and a look at a cell's taking ([`live_record`]).
+/// ([`Start::ReadRecord`]), and a look at a cell's taking ([`live_record`]). Of a cell left half
+/// promoted, whose record alone doesn't say what it is ([`Record::promoting`]), as [`read`] reads
+/// it.
 pub(crate) async fn read_record(bucket: &impl Bucket, cell: CellId) -> Result<Read, Error> {
     let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else {
         return Ok(Read::none());
     };
-    let head = Record::decode(cell, &object.bytes).and_then(|record| {
+    let record = Record::decode(cell, &object.bytes);
+    if record.as_ref().is_ok_and(|record| record.promoting.is_some()) {
+        return Ok(read(bucket, cell).await?);
+    }
+    let head = record.and_then(|record| {
         match Head::joined(cell, record, None)? {
             Joined::Head(head) => Ok(head),
             // No state read: none past the record.
@@ -284,8 +292,7 @@ pub struct Taking {
     /// The fencing token of the taker's placement.
     pub token: u64,
     /// The local directory it writes the cell in, which the record names from then on
-    /// ([`layout::Record::copy`]); none of a taker with none. A promotion's goes on in the one named
-    /// ([`Taking::for_promotion`]).
+    /// ([`layout::Record::copy`]); none of a taker with none.
     pub copy: Option<u64>,
     /// The kind the cell is of, given it if it has none: refused if it has another
     /// ([`Error::OtherKind`]), as a cell has one (doc-20).
@@ -293,11 +300,6 @@ pub struct Taking {
     /// cladefs: the keys given a head with none, as found when they were made
     /// ([`crate::keys::taking`]).
     pub keys: Option<Given>,
-    /// cladefs: true only when taking an unpromoted ephemeral-promotion head
-    /// (`head.promoting.is_some()`, board 14975 / review 231 finding 1171). Normal placements leave
-    /// this `false` and are refused with [`Error::Stale`] until cutover atomically clears
-    /// `promoting` and sets the real placement token.
-    pub for_promotion: bool,
     /// cladefs (board 16717): operator disaster-recovery override allowing takeover of a cell
     /// whose WAL's backup peer is unavailable, clearing [`layout::Record::wal_peer`] and
     /// discarding any un-uploaded commits that only lived there.
@@ -322,7 +324,6 @@ impl std::fmt::Debug for Taking {
             .field("copy", &self.copy)
             .field("kind", &self.kind)
             .field("keys", &self.keys)
-            .field("for_promotion", &self.for_promotion)
             .field("force_drop_wal", &self.force_drop_wal)
             .field("level", &self.level)
             .field("peer_wal_enabled", &self.peer_wal_enabled)
@@ -348,17 +349,16 @@ impl Given {
     }
 }
 
-/// Checks whether `head` of `cell` may be taken by a placement with fencing `token` and `kind`
-/// (`for_promotion` for ephemeral-to-bucket cutover) and returns the cell's resolved kind, without
+/// Checks whether `head` of `cell` may be taken by a placement with fencing `token` and `kind` and
+/// returns the cell's resolved kind, without
 /// writing to the bucket (board 14867): callers run this before creating local disk state or
-/// recovering checkpoints and segments from object storage so stale, deleted, shredded, promoting,
+/// recovering checkpoints and segments from object storage so stale, deleted, shredded, ephemeral,
 /// or wrong-kind cells fail immediately after the single head read.
 pub fn check_takeable(
     cell: CellId,
     head: &Head,
     token: u64,
     kind: Option<Kind>,
-    for_promotion: bool,
 ) -> Result<Option<Kind>, Error> {
     head.writable()?;
     if head.deleted() {
@@ -368,15 +368,6 @@ pub fn check_takeable(
         return Err(crate::keys::shredded(cell));
     }
     if head.ephemeral_owner.is_some() {
-        return Err(Error::Stale);
-    }
-    // cladefs: an unpromoted ephemeral-promotion record carries `promoting: Some(incarnation)`
-    // (board 15005) so no remote placement can take or write to it before cutover,
-    // without overloading `token == u64::MAX` (review 236 finding 1220).
-    if head.promoting.is_some() && !for_promotion {
-        return Err(Error::Stale);
-    }
-    if for_promotion && head.promoting.is_none() {
         return Err(Error::Stale);
     }
     if rules().tokens && head.token > token {
@@ -455,7 +446,7 @@ pub(crate) async fn take_cancellable(
         } else {
             false
         };
-        let kind = check_takeable(cell, &head, token, taking.kind, taking.for_promotion)?;
+        let kind = check_takeable(cell, &head, token, taking.kind)?;
         // Recovery-only Peer WAL orphan drainer takeovers must verify on EVERY CAS attempt that
         // `<C>head` still belongs to the exact crashed writer epoch (`head.epoch == peer.epoch`),
         // so an orphan drainer can never fence a replacement writer or handover receiver that took
@@ -494,13 +485,11 @@ pub(crate) async fn take_cancellable(
         if level == Some(layout::Fsync::Wal) && !taking.peer_wal_enabled {
             return Err(Error::WalUnavailable { cell });
         }
-        // A promotion goes on in the directory the head names; any other taker says its own.
-        let copy = if taking.for_promotion { head.copy } else { taking.copy };
         let mut next = Head {
             epoch,
             holder,
             token,
-            copy,
+            copy: taking.copy,
             kind,
             wal_peer: next_wal_peer,
             level,
@@ -509,7 +498,7 @@ pub(crate) async fn take_cancellable(
         // Whether its writer opens the taking lazily after the claim.
         #[cfg(feature = "full")]
         let mut opens_later = false;
-        let first = head.opened_epoch().is_none() && !taking.for_promotion;
+        let first = head.opened_epoch().is_none();
         // A record taken before names the epoch it opened, or a state: neither of
         // them, its states are gone, never a cell to open at its first segment (review 721).
         if first && head.epoch > 0 {
@@ -524,7 +513,7 @@ pub(crate) async fn take_cancellable(
         } else {
             #[cfg(feature = "full")]
             {
-                opens_later = !taking.for_promotion;
+                opens_later = true;
             }
         }
         // cladefs: naming what it named, its versions among them (rule `versions_carried`,

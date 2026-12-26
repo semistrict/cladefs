@@ -28,15 +28,14 @@ use super::tape;
 use cladefs::cladefsd::Daemon;
 use cladefs::cladefsd::control::errno;
 use cladefs::cladefsd::control::proto::{
-    AbortEphemeralPromotionRequest, CreateCellRequest, DecommissionHostRequest, DeleteCellRequest,
-    DiskPlacementMode, DropCellRequest, DropVersionsRequest, ForgetTenantKeysRequest,
-    GetCellDiskUsageRequest, GetCountersRequest, GetStatsRequest, GetTenantDiskRequest,
-    GrantRequest, ListCellsRequest, ListDisksRequest, ListEphemeralHostsRequest,
-    ListVersionsRequest, MakePublicRequest, MakeVersionRequest, PlaceCellRequest,
-    PrepareEphemeralPromotionRequest, PromoteEphemeralCellRequest, ResizeCellRequest,
-    RevokeRequest, SetDiskLimitRequest, SetDiskWeightRequest, SetMemoryLimitRequest,
-    SetMemoryWeightRequest, SetTenantInFlightRequest, ShareVersionRequest, ShredCellRequest,
-    ShrinkMemoryRequest, StatCellRequest, SyncCellRequest, WarmVersionRequest,
+    CreateCellRequest, DecommissionHostRequest, DeleteCellRequest, DiskPlacementMode,
+    DropCellRequest, DropVersionsRequest, ForgetTenantKeysRequest, GetCellDiskUsageRequest,
+    GetCountersRequest, GetStatsRequest, GetTenantDiskRequest, GrantRequest, ListCellsRequest,
+    ListDisksRequest, ListEphemeralHostsRequest, ListVersionsRequest, MakePublicRequest,
+    MakeVersionRequest, PlaceCellRequest, ResizeCellRequest, RevokeRequest, SetDiskLimitRequest,
+    SetDiskWeightRequest, SetMemoryLimitRequest, SetMemoryWeightRequest, SetTenantInFlightRequest,
+    ShareVersionRequest, ShredCellRequest, ShrinkMemoryRequest, StatCellRequest, SyncCellRequest,
+    WarmVersionRequest,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::{CellId, Errno, ExtentId};
@@ -503,30 +502,16 @@ impl ExecCtx {
             | Op::RivalTake { cell_idx, .. }
             | Op::TakeDiskOut { cell_idx } => self.model.pick_live_cell(cell_idx),
             Op::DeclareWalLost { cell_idx } => self.model.pick_wal_cell(cell_idx),
-            Op::MigrateEphemeral { cell_idx, .. }
-            | Op::HandOverEphemeral { cell_idx, .. }
-            | Op::AbortEphemeralMigration { cell_idx, .. }
-            | Op::PrepareEphemeralPromotion { cell_idx }
-            | Op::PromoteEphemeral { cell_idx }
-            | Op::AbortEphemeralPromotion { cell_idx } => self.model.pick_ephemeral_cell(cell_idx),
             _ => None,
         };
         self.note_unasked_crashes().await;
         self.note_incarnations();
-        self.settle_crashes().await;
         self.abort_late().await;
-        // A cell being handed over is settled before its next use, but for what goes on beside it.
-        let beside =
-            matches!(op, Op::HandOverEphemeral { .. } | Op::AbortEphemeralMigration { .. });
-        if let Some(idx) = target_cell.filter(|_| !beside)
+        // A cell being handed over is settled before its next use.
+        if let Some(idx) = target_cell
             && self.is_moving(idx)
             && !(self.settle(idx, false).await && !self.model.cells[idx].deleted)
         {
-            return;
-        }
-        // One that the bucket can't tell yet whether its lost host had promoted.
-        let unsettled = |c: &CellModel| !c.is_moving() && c.crash.is_some();
-        if target_cell.is_some_and(|i| unsettled(&self.model.cells[i])) {
             return;
         }
         let before = target_cell.map(|i| self.model.cells[i].abstract_state());
@@ -665,20 +650,6 @@ impl ExecCtx {
             }
             Op::GuestFreeCommit { commit, .. } => self.op_guest_free_commit(target_cell, commit),
             Op::GuestReadVerify { .. } => self.op_guest_read_verify(target_cell),
-            Op::MigrateEphemeral { target_host, .. } => {
-                self.op_migrate_ephemeral(target_cell, target_host)
-            }
-            Op::HandOverEphemeral { target_host, beside, .. } => {
-                self.op_hand_over_ephemeral(target_cell, target_host, beside)
-            }
-            Op::AbortEphemeralMigration { on_host, try_handover_first, .. } => {
-                self.op_abort_ephemeral_migration(target_cell, on_host, try_handover_first)
-            }
-            Op::PrepareEphemeralPromotion { .. } => {
-                self.op_prepare_ephemeral_promotion(target_cell)
-            }
-            Op::PromoteEphemeral { .. } => self.op_promote_ephemeral(target_cell),
-            Op::AbortEphemeralPromotion { .. } => self.op_abort_ephemeral_promotion(target_cell),
             Op::DecommissionHost { inc_idx } => self.op_decommission_host(inc_idx),
             Op::HandoverCell { target_host, action, with_others, beside, .. } => {
                 self.op_handover_cell(target_cell, target_host, action, with_others, beside)
@@ -1613,7 +1584,7 @@ impl ExecCtx {
         })
     }
 
-    fn op_guest_write_commit(
+    pub(super) fn op_guest_write_commit(
         &mut self,
         target_cell: Option<usize>,
         commit: SimCommit,
@@ -1859,112 +1830,6 @@ impl ExecCtx {
             }
             self.leave_open_if(had_open, cell_id, owner, g).await;
             Outcome::Done
-        })
-    }
-
-    fn op_prepare_ephemeral_promotion(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
-        Box::pin(async move {
-            let Some(idx) = target_cell else { return Outcome::Skipped };
-            if !self.model.cells[idx].is_ephemeral() {
-                return Outcome::Skipped;
-            }
-            let h = self.model.cells[idx].owner;
-            let Ok(mut cli) = self.connect_on_manager(h).await else {
-                return Outcome::GaveUp;
-            };
-            let token = self.model.alloc_token();
-            let req = PrepareEphemeralPromotionRequest {
-                tenant: self.model.cells[idx].tenant,
-                cell: self.model.cells[idx].cell,
-                token,
-            };
-            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.prepare_ephemeral_promotion(req))
-                .await
-            {
-                Ok(Ok(_)) => {
-                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                        eph.promotion_prepared = true;
-                    }
-                    self.model.cells[idx].token = token;
-                    self.observer().milestone("ephemeral_promotion_prepared");
-                    Outcome::Done
-                }
-                Ok(Err(st)) => Outcome::refused(&st),
-                // Prepared, or yet to be: to be ended all the same.
-                Err(_) => {
-                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                        eph.promotion_prepared = true;
-                    }
-                    Outcome::GaveUp
-                }
-            }
-        })
-    }
-
-    fn op_promote_ephemeral(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
-        Box::pin(async move {
-            let Some(idx) = target_cell else { return Outcome::Skipped };
-            if !self.model.cells[idx].is_ephemeral() {
-                return Outcome::Skipped;
-            }
-            let h = self.model.cells[idx].owner;
-            let cell_id = self.model.cells[idx].cell;
-            let tenant = self.model.cells[idx].tenant;
-            self.close_open_guest_for_cell(cell_id).await;
-            let Ok(mut cli) = self.connect_on_manager(h).await else {
-                return Outcome::GaveUp;
-            };
-            let token = self.model.alloc_token();
-            let req = PromoteEphemeralCellRequest { tenant, cell: cell_id, token };
-            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.promote_ephemeral_cell(req)).await {
-                Ok(Ok(_)) => {
-                    self.note_promoted(idx, token);
-                    self.model.cells[idx].promotion_unfinished = false;
-                    Outcome::Done
-                }
-                Ok(Err(st)) => self.promotion_unanswered(idx, Outcome::refused(&st)).await,
-                Err(_) => self.promotion_unanswered(idx, Outcome::GaveUp).await,
-            }
-        })
-    }
-
-    /// A promotion failed, or got no answer: it may have landed, or land yet.
-    async fn promotion_unanswered(&mut self, idx: usize, outcome: Outcome) -> Outcome {
-        if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-            eph.promotion_unanswered = true;
-        }
-        if let Some(super::moves::Place::Persistent { token }) = self.place_of(idx).await {
-            self.note_promoted(idx, token);
-        }
-        outcome
-    }
-
-    fn op_abort_ephemeral_promotion(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
-        Box::pin(async move {
-            let Some(idx) = target_cell else { return Outcome::Skipped };
-            if !self.model.cells[idx].ephemeral.as_ref().is_some_and(|e| e.promotion_prepared) {
-                return Outcome::Skipped;
-            }
-            let h = self.model.cells[idx].owner;
-            let Ok(mut cli) = self.connect_on_manager(h).await else {
-                return Outcome::GaveUp;
-            };
-            let req = AbortEphemeralPromotionRequest {
-                tenant: self.model.cells[idx].tenant,
-                cell: self.model.cells[idx].cell,
-            };
-            match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.abort_ephemeral_promotion(req)).await
-            {
-                Ok(Ok(_)) => {
-                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                        eph.promotion_prepared = false;
-                    }
-                    self.observer().milestone("ephemeral_promotion_aborted");
-                    Outcome::Done
-                }
-                Ok(Err(st)) => Outcome::refused(&st),
-                Err(_) => Outcome::GaveUp,
-            }
         })
     }
 

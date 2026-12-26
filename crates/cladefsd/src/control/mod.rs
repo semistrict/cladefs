@@ -10,6 +10,7 @@
 //! the runtime's blocking threads, so that many calls waiting, syncs while object storage is slow,
 //! keep no other call waiting.
 
+pub mod cell_move;
 mod cells;
 mod disks_stats;
 mod exports;
@@ -144,55 +145,6 @@ impl Cladefsd for Control {
         request: Request<WarmVersionRequest>,
     ) -> Result<Response<WarmVersionResponse>, Status> {
         self.warm_version_rpc(request).await
-    }
-
-    async fn migrate_ephemeral_cell(
-        &self,
-        request: Request<MigrateEphemeralCellRequest>,
-    ) -> Result<Response<MigrateEphemeralCellResponse>, Status> {
-        self.migrate_ephemeral_cell_rpc(request).await
-    }
-
-    async fn hand_over_ephemeral_cell(
-        &self,
-        request: Request<HandOverEphemeralCellRequest>,
-    ) -> Result<Response<HandOverEphemeralCellResponse>, Status> {
-        self.hand_over_ephemeral_cell_rpc(request).await
-    }
-
-    async fn abort_ephemeral_migration(
-        &self,
-        request: Request<AbortEphemeralMigrationRequest>,
-    ) -> Result<Response<AbortEphemeralMigrationResponse>, Status> {
-        self.abort_ephemeral_migration_rpc(request).await
-    }
-
-    async fn wait_ephemeral_hand_over(
-        &self,
-        request: Request<WaitEphemeralHandOverRequest>,
-    ) -> Result<Response<WaitEphemeralHandOverResponse>, Status> {
-        self.wait_ephemeral_hand_over_rpc(request).await
-    }
-
-    async fn prepare_ephemeral_promotion(
-        &self,
-        request: Request<PrepareEphemeralPromotionRequest>,
-    ) -> Result<Response<PrepareEphemeralPromotionResponse>, Status> {
-        self.prepare_ephemeral_promotion_rpc(request).await
-    }
-
-    async fn promote_ephemeral_cell(
-        &self,
-        request: Request<PromoteEphemeralCellRequest>,
-    ) -> Result<Response<PromoteEphemeralCellResponse>, Status> {
-        self.promote_ephemeral_cell_rpc(request).await
-    }
-
-    async fn abort_ephemeral_promotion(
-        &self,
-        request: Request<AbortEphemeralPromotionRequest>,
-    ) -> Result<Response<AbortEphemeralPromotionResponse>, Status> {
-        self.abort_ephemeral_promotion_rpc(request).await
     }
 
     async fn serve9p(
