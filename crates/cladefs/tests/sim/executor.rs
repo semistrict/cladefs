@@ -1288,7 +1288,7 @@ impl ExecCtx {
                     Outcome::refused(&st)
                 }
                 Err(None) => {
-                    self.model.cells[idx].version_maybe_made(keep_last % 4);
+                    self.model.cells[idx].version_unanswered(keep_last % 4);
                     Outcome::GaveUp
                 }
             }

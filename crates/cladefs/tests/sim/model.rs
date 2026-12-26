@@ -328,6 +328,9 @@ pub struct CellModel {
     pub versions: Vec<VersionSnapshot>,
     /// How many versions its head may name besides: makings that ended without a sure outcome.
     pub unseen_versions: usize,
+    /// By host, the fewest versions that a making asked of it which gave no answer keeps, if any
+    /// drops the rest: it may be made yet, after others told made since, until its daemon ends.
+    pub late_keeps: BTreeMap<u8, usize>,
     /// True if forked from another cell's version.
     pub forked: bool,
     /// Number of host moves (`TakeCell` / `HandOverEphemeral` / `HandoverCell`).
@@ -336,6 +339,11 @@ pub struct CellModel {
     pub stale_tokens: Vec<u64>,
     /// The hand-over it is under, if any.
     pub handing: Option<Box<Handing>>,
+}
+
+/// How many versions a making told `keep_last` keeps, if it drops the rest.
+fn window(keep_last: u8) -> Option<usize> {
+    (keep_last > 0).then_some(usize::from(keep_last))
 }
 
 impl CellModel {
@@ -400,6 +408,7 @@ impl CellModel {
             wal,
             versions: Vec::new(),
             unseen_versions: 0,
+            late_keeps: BTreeMap::new(),
             forked: false,
             moves: 0,
             stale_tokens: Vec::new(),
@@ -907,29 +916,39 @@ impl CellModel {
         self.changed_by_owner = true;
         let sealed = self.promote_all_to_cold();
         self.versions.push(self.snapshot_version(id));
-        self.kept_last(keep, true);
+        self.kept_last(window(keep), None);
         sealed
     }
 
-    /// A version's making that keeps the last `keep`, if not 0, ended without a sure outcome.
+    /// A version's making that keeps the last `keep`, if not 0, was refused: it may be made all the
+    /// same, but no later than now.
     pub fn version_maybe_made(&mut self, keep: u8) {
         self.unseen_versions += 1;
-        self.kept_last(keep, false);
+        self.kept_last(None, window(keep));
     }
 
-    /// A version was made keeping the last `keep`, `surely` or perhaps: one with as many newer ones
-    /// in the head, as it was before, went. An unseen one may be newer than any.
-    fn kept_last(&mut self, keep: u8, surely: bool) {
-        if keep == 0 {
-            return;
+    /// A version's making that keeps the last `keep`, if not 0, gave no answer: it may be made at
+    /// any time from now on, and drop versions told made after it was asked for (board 20058).
+    pub fn version_unanswered(&mut self, keep: u8) {
+        if let Some(keep) = window(keep) {
+            let late = self.late_keeps.entry(self.owner).or_insert(keep);
+            *late = keep.min(*late);
         }
-        let keep = usize::from(keep);
+        self.version_maybe_made(keep);
+    }
+
+    /// A version was made, keeping the last `surely` if given, or perhaps, keeping the last
+    /// `perhaps`: one with as many newer ones in the head, as it was before, went. An unseen one may
+    /// be newer than any, and drop as many as it was told to.
+    fn kept_last(&mut self, surely: Option<usize>, perhaps: Option<usize>) {
+        let late = self.late_keeps.get(&self.owner).copied();
+        let perhaps = surely.into_iter().chain(perhaps).chain(late).min();
         let (mut sure_newer, mut maybe_newer) = (0, self.unseen_versions);
         for version in self.versions.iter_mut().rev().filter(|v| !v.dropped) {
             let sure = !version.maybe_dropped;
-            if surely && sure_newer >= keep {
+            if surely.is_some_and(|keep| sure_newer >= keep) {
                 (version.dropped, version.maybe_dropped) = (true, false);
-            } else if maybe_newer >= keep {
+            } else if perhaps.is_some_and(|keep| maybe_newer >= keep) {
                 version.maybe_dropped = true;
             }
             sure_newer += usize::from(sure);
@@ -1127,6 +1146,8 @@ impl ClusterModel {
             if cell.deleted {
                 continue;
             }
+            // What its daemon was asked ended with it.
+            cell.late_keeps.remove(&host);
             if lose_disk {
                 cell.copy_gone(host);
                 if let Some(handing) = cell.handing.as_mut().filter(|h| h.target == host) {

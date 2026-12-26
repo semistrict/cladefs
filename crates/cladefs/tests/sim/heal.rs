@@ -984,6 +984,13 @@ impl ExecCtx {
         if cell.deleted || cell.maybe_deleted || cell.kind == super::SimCellKind::Memory {
             return;
         }
+        if cell.late_keeps.contains_key(&cell.owner) {
+            let head = self.head_healed(CellId { tenant: cell.tenant, id: cell.cell }).await;
+            let named = |id| head.as_ref().is_some_and(|head| head.version(id).is_some());
+            if cell.versions.iter().any(|v| v.maybe_dropped && !named(v.id)) {
+                self.observer().milestone("told_version_dropped_late");
+            }
+        }
         for version in cell.versions.iter().filter(|v| !v.dropped && !v.maybe_dropped) {
             let healing = madsim::time::Instant::now();
             let reader = loop {
@@ -991,10 +998,15 @@ impl ExecCtx {
                     Ok(reader) => break reader,
                     // Its bucket may hold a request for longer than an opening is given.
                     Err(Errno::ETIMEDOUT) if healing.elapsed() < HEALED_WITHIN => {}
-                    Err(errno) => panic!(
-                        "version {} of cell {} opens not, healed: {errno:?}",
-                        version.id, cell.cell
-                    ),
+                    Err(errno) => {
+                        let head = self.head_healed(CellId { tenant: cell.tenant, id: cell.cell });
+                        let named = head.await.map(|head| head.versions);
+                        panic!(
+                            "version {} of cell {} opens not, healed: {errno:?}; its head names \
+                             {named:?}",
+                            version.id, cell.cell
+                        )
+                    }
                 }
             };
             let served = verify_live_reader(&self.cluster, reader, true).await;

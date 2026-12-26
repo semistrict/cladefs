@@ -560,7 +560,49 @@ pub fn aimed_seeds() -> Vec<Aimed> {
     out.extend(peer_wal_gone_seeds());
     out.extend(hand_over_received_again_seeds());
     out.extend(rebooted_daemon_seeds());
+    out.extend(late_version_seeds());
     out
+}
+
+/// A version told made, dropped by a making asked for before it, which gave no answer and landed
+/// after it (board 20058): the bucket is out while that one is asked for, and it keeps one alone.
+fn late_version_seeds() -> Vec<Aimed> {
+    use BucketBackend::{GcsZonal, InMemory};
+    // Each has the first making wait long enough, once the bucket is back, for the other to land.
+    [(InMemory, 0), (InMemory, 3), (GcsZonal, 0)]
+        .map(|(bucket, seed)| Aimed {
+            tape: late_version(bucket, seed),
+            reaches: &["told_version_dropped_late"],
+        })
+        .into()
+}
+
+fn late_version(bucket: BucketBackend, seed: u64) -> Vec<u8> {
+    let mut cfg = ClusterConfig::standard_3host();
+    (cfg.ephemeral, cfg.buggify, cfg.bucket) = (false, false, bucket);
+    let ops = vec![
+        Op::CreateCell {
+            host: 1,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: false,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Uploaded,
+            size: WriteSize::Block4K,
+            burst_len: 1,
+            salt: 0x58,
+        },
+        Op::BucketFault { level: BucketFaultLevel::BlackHole },
+        Op::MakeVersion { cell_idx: 0, keep_last: 1 },
+        Op::BucketFault { level: BucketFaultLevel::Healthy },
+        Op::MakeVersion { cell_idx: 0, keep_last: 0 },
+    ];
+    tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
 /// What a host tells of a cell that another host has a log of (board 20040). Host 1 commits what the
