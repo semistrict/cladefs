@@ -1060,6 +1060,11 @@ async fn stage<'a>(
         counts.add(pulled.map_err(|_| Status::deadline_exceeded("staging cell tail"))??);
         settle_in(d, m, &path).await?;
         mark(d, &path, STAGED, said).await?;
+        #[cfg(madsim)]
+        if d.migrations.fault.armed() == Some(super::TargetFault::MarkedStaged) {
+            d.migrations.fault.hold_while(super::TargetFault::MarkedStaged).await;
+            return Err(Status::unavailable("interrupted as it marked the copy staged"));
+        }
         // Its marker there, and its directory's sync failed.
         if bucket_cell::buggify!(0.2) {
             return Err(Status::unavailable("buggify: failed as it marked the copy staged"));

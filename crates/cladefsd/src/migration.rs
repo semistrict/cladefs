@@ -114,6 +114,9 @@ pub enum TargetFault {
     AfterAccept,
     /// Holds the target's moves, every cell of its plan staged, for as long as it is armed.
     BeforeMoves,
+    /// Holds a target that has just marked a copy staged, for as long as it is armed: it fails then,
+    /// as one whose disk failed the marker's sync.
+    MarkedStaged,
     FileUnanswered,
     /// Has the target refuse the cells it is asked to move.
     Refuses(Errno),

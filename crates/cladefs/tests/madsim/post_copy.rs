@@ -2125,6 +2125,99 @@ async fn staged_cells_wait_for_their_offer_and_no_longer() {
     }
 }
 
+/// A target whose disk fails as it gives up a copy it had marked staged may keep all of it but its
+/// description, the marker too (board 19979). Asked again for the same offer once the disk is back,
+/// it moves the cell to a whole copy: that one, if it could not even take the description away.
+#[madsim::test]
+async fn a_staged_copy_removed_in_part_becomes_no_cell() {
+    use cladefs::cladefsd::migration::TargetFault;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    for ephemeral in [true, false, true, false] {
+        let (plan, written) = written_plan(&nodes, &mgr, &[ephemeral], FsyncLevel::Ordered).await;
+        let offered = mgr.spawn(start(plan, vec![])).await.unwrap();
+        loop {
+            arm(&nodes[1], Some(TargetFault::MarkedStaged)).await;
+            let asked = offered.clone();
+            let mut receiving =
+                mgr.spawn(async move { connect(2).await.receive_cell_handover(asked).await });
+            // It is held once it staged a copy, or moves the cell to one staged before.
+            tokio::select! {
+                biased;
+                () = held(&nodes[1], 1) => {}
+                moved = &mut receiving => match moved.unwrap() {
+                    Ok(_) => break,
+                    Err(failed) => {
+                        assert!(failed.message().contains("buggify: failed"), "{failed}");
+                        continue;
+                    }
+                },
+            }
+            host_fs::faults::set(host_fs::faults::Odds { fail: 0.5, reads: 0.0 });
+            arm(&nodes[1], None).await;
+            let failed = receiving.await.unwrap().unwrap_err();
+            host_fs::faults::set(host_fs::faults::Odds::NONE);
+            assert!(failed.message().contains("interrupted as it marked"), "{failed}");
+        }
+        arm(&nodes[1], None).await;
+        written[0].check(&nodes[1]).await;
+    }
+}
+
+/// A host that made a version of a cell still opens it once the cell was handed over and what it
+/// left there was dropped: it looks for nothing in the directory that is gone (board 19968).
+#[madsim::test]
+async fn a_version_opens_where_its_cell_was_dropped() {
+    use cladefs::cladefsd::control::proto::{DropCellRequest, SyncCellRequest};
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let id = CellId { tenant: 0, id: cell };
+    let making = nodes[0].spawn(async move {
+        let g = guest().await;
+        g.open_cell(id).await.unwrap();
+        g.write(cladefs::ExtentId { cell, sequence: 1 }, 0, &block_of(99, 1)).await.unwrap();
+        g.commit(cladefs::Commit::Uploaded).await.unwrap();
+        let version = g.make_version().await.unwrap();
+        g.close();
+        version
+    });
+    let version = making.await.unwrap();
+    let request = SyncCellRequest { tenant: 0, cell };
+    let syncing = mgr.spawn(async move { connect(1).await.sync_cell(request).await });
+    syncing.await.unwrap().unwrap();
+    let (sequence, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
+    let moving = HandoverCell {
+        cell,
+        source_token: 10,
+        committed: barrier.committed,
+        writer_epoch: barrier.writer_epoch,
+        target_token: 12,
+        ..Default::default()
+    };
+    let secret = vec![0x61; 32];
+    let plan = CellHandover { source_memory_cell: 0, tenant: 0, secret, cells: vec![moving] };
+    mgr.spawn(async move {
+        receive_cells(start(plan, vec![]).await).await.unwrap();
+        connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell }).await.unwrap();
+    })
+    .await
+    .unwrap();
+    // Until the cell is opened where it is now, no host reads a version of it (board 20000).
+    Written::Persistent { cell, sequence }.check(&nodes[1]).await;
+    for node in &nodes {
+        node.spawn(
+            async move { drop(serving().await.open_version_reader(id, version).await.unwrap()) },
+        )
+        .await
+        .unwrap();
+    }
+}
+
 /// A source whose disk can't be read as its daemon starts knows of no offer it made: an abort says
 /// so, rather than that the cells are its own, which a late move may take yet. Once the disk is
 /// back, with no restart, the abort ends the offers, and the late move lands no more.
