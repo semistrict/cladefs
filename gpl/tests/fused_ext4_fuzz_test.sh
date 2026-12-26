@@ -112,25 +112,42 @@ for seed in $fuzz_seeds; do
     fi
 done
 
-# ---- Part 3: Random SIGKILL crash-point fuzzing on clean ext4 ----
+# ---- Part 3: SIGKILL crash-point fuzzing on clean ext4 ----
+# The first round is killed as the guest makes its first files, before any commit perhaps. Each
+# later one is killed after so many of its threads' commits, spread over the run and short of the
+# last, so that the verifier must find some.
+crash_ops=300
+crash_commits=$((4 * crash_ops / 25))
 for r in $(seq 1 "$crash_rounds"); do
     img="$work/crash-$r.img"
     make_ext4 "$img"
-    fuzz=(/dev/wda --seed "$((1000 + r))" --ops 300 --threads 4)
+    fuzz=(/dev/wda --seed "$((1000 + r))" --ops "$crash_ops" --threads 4)
+    : >"$out"
     "$fused_bin" --mem 256 --cpus 4 --watchdog 60 "${sandbox_flag[@]}" \
         --disk "$img" -- --ext4-fuzz "${fuzz[@]}" >"$out" 2>"$err" &
     pid=$!
-    # Stagger kill delays (120ms, 220ms, 350ms, ...) to hit different points of a commit.
-    delay_ms=$((120 + (r - 1) * 110))
-    python3 -c "import time; time.sleep($delay_ms / 1000.0)"
+    after=$(((r - 1) * (crash_commits - 8) / crash_rounds))
+    if [[ "$after" -eq 0 ]]; then
+        sleep 0.12
+    fi
+    while [[ "$(grep -c "^EXT4-FUZZ-COMMITTED " "$out")" -lt "$after" ]]; do
+        kill -0 "$pid" 2>/dev/null || fail "ext4-fuzz ended before commit $after, round=$r"
+        sleep 0.01
+    done
     kill -9 "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
+    rc=0
+    wait "$pid" 2>/dev/null || rc=$?
+    [[ "$rc" -eq 137 ]] || fail "ext4-fuzz ended by itself (rc=$rc), round=$r"
 
     # Replay the journal via RW mount + clean unmount.
     expect "ext4-replay after SIGKILL round=$r" "EXT4-REPLAY-OK" 45 2 --disk "$img" -- --ext4-replay /dev/wda
     check_ext4 "$img" "after SIGKILL replay round=$r"
     expect "ext4-fuzz-verify after SIGKILL round=$r" "EXT4-FUZZ-VERIFY-OK " 45 4 \
         --disk "$img:ro" -- --ext4-fuzz-verify "${fuzz[@]}"
+    if [[ "$after" -gt 0 ]]; then
+        grep -q "^EXT4-FUZZ-VERIFY-OK .* committed_threads=[1-9]" "$out" ||
+            fail "no commit found after $after, round=$r"
+    fi
     rm -f "$img"
 done
 

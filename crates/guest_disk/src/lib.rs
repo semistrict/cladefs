@@ -39,9 +39,9 @@ impl Options {
         }
         if self.read_only {
             data.push_str(",norecovery");
-        } else if self.discard {
-            data.push_str(",discard");
         }
+        // Said either way, as an image may ask for it.
+        data.push_str(if self.discard { ",discard" } else { ",nodiscard" });
         data
     }
 

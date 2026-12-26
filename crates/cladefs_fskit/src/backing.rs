@@ -23,7 +23,7 @@ use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use unkernel_host::DAX_PAGE_SIZE;
-use unkernel_host::block::write_zeros_with;
+use unkernel_host::block::{range_within, write_zeros_with};
 
 /// Maximum blocks per `BlockDevice` extent (512 * 4 KiB = 2 MiB).
 const MAX_EXTENT_BLOCKS: u32 = 512;
@@ -290,9 +290,12 @@ pub trait BlockBacking: Send + Sync + 'static {
     /// Flushes durable writes to the backing store.
     fn flush(&self) -> io::Result<()>;
 
-    /// Makes the `len` bytes at `offset` zeros, all of them.
+    /// Makes the `len` bytes at `offset` zeros, all of them, or none if they aren't all the
+    /// image's.
     fn write_zeroes(&self, offset: u64, len: u64) -> io::Result<()> {
-        write_zeros_with(offset, len, |at, zeros| self.write_at(at, zeros))
+        write_zeros_with(range_within(self.disk_size(), offset, len)?, |at, zeros| {
+            self.write_at(at, zeros)
+        })
     }
 
     /// Optional discard/TRIM notification.
@@ -1492,21 +1495,18 @@ impl BlockBacking for CladefsCellBacking {
     }
 
     fn write_zeroes(&self, offset: u64, len: u64) -> io::Result<()> {
-        let store = |range: Range<u64>| {
-            write_zeros_with(range.start, range.end - range.start, |at, z| self.write_at(at, z))
-        };
-        let end =
-            offset.checked_add(len).ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let store = |range| write_zeros_with(range, |at, zeros| self.write_at(at, zeros));
+        let Range { start, end } = range_within(self.size, offset, len)?;
         let block_size = match &self.backend {
             CellBackend::Local(blocks) => blocks.block_size(),
             CellBackend::Daemon(daemon) => daemon.block_size,
         };
-        let whole = offset.next_multiple_of(block_size)..end / block_size * block_size;
+        let whole = start.next_multiple_of(block_size)..end / block_size * block_size;
         if self.read_only || whole.end < whole.start || whole.end - whole.start < DISCARD_ZEROES_MIN
         {
-            return store(offset..end);
+            return store(start..end);
         }
-        store(offset..whole.start)?;
+        store(start..whole.start)?;
         store(whole.end..end)?;
         self.discard(whole.start, whole.end - whole.start)
     }

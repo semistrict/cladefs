@@ -1872,8 +1872,17 @@ static void verify_exact_file(const char *path, const uint8_t *expected, size_t 
 	free(actual);
 }
 
+/* Copies a file that must be len bytes long into an empty one. */
 static void copy_whole_file(int src, int dst, size_t len) {
 	int64_t si = 0, di = 0;
+	struct stat st;
+	if (fstat(src, &st) != 0)
+		failf("copy_whole_file fstat");
+	if ((uint64_t)st.st_size != len) {
+		fprintf(stderr, "copy_whole_file: a file of %lld bytes, expected %zu\n",
+		        (long long)st.st_size, len);
+		exit(1);
+	}
 	while (len > 0) {
 		long n = sys_copy_file_range(src, &si, dst, &di, len, 0);
 		if (n <= 0)
@@ -2029,6 +2038,9 @@ static void *ext4_fuzz_worker(void *p) {
 				if (rename(tmp_m, dst_m) != 0)
 					failf("ext4_fuzz rename commit");
 				fsync_dir_path(a->dir);
+				/* The crash test kills the guest after so many of these. */
+				printf("EXT4-FUZZ-COMMITTED t%d %d\n", a->tid, step);
+				fflush(stdout);
 			}
 		}
 	}

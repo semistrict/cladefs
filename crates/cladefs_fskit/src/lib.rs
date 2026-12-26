@@ -188,7 +188,41 @@ mod tests {
         );
         let stored = blocks.committed_non_hole_runs_in(&[0..LEN as u64]).unwrap();
         assert!(stored.iter().all(|range| range.end <= 4 * MIB as u64), "{stored:?}");
-        assert!(cell.write_zeroes(u64::MAX, 2).is_err());
+        assert_refuses_zeroes_outside(&cell);
+        cell.read_at(0, &mut read).unwrap();
+        assert!(read == model, "a refused range changed the cell");
+    }
+
+    /// An image's file zeroes a range to the byte, and nothing of one it doesn't hold whole.
+    #[test]
+    fn a_file_zeroes_a_range_exactly_or_not_at_all() {
+        const LEN: usize = 200 << 10;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut model = vec![7; LEN];
+        std::fs::write(file.path(), &model).unwrap();
+        let image = FileBacking::open(file.path(), false).unwrap();
+        for (at, len) in [(0, 0), (3584, 1024), (8192, 100 << 10), (LEN - 512, 512), (LEN, 0)] {
+            image.write_zeroes(at as u64, len as u64).unwrap();
+            model[at..at + len].fill(0);
+        }
+        assert_refuses_zeroes_outside(&image);
+        assert!(std::fs::read(file.path()).unwrap() == model);
+    }
+
+    fn assert_refuses_zeroes_outside(backing: &dyn BlockBacking) {
+        let size = backing.disk_size();
+        for (at, len) in [
+            (size - 512, 1024),
+            (size, 1),
+            (size + 1, 0),
+            (0, size + 1),
+            (0, u64::MAX),
+            (u64::MAX - 1, 1),
+            (u64::MAX, 2),
+        ] {
+            let refused = backing.write_zeroes(at, len).unwrap_err();
+            assert_eq!(refused.raw_os_error(), Some(libc::EINVAL), "{len} at {at}");
+        }
     }
 
     #[test]
