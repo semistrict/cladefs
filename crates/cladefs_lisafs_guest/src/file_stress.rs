@@ -84,6 +84,10 @@ pub struct StressConfig {
     /// Size of the directed multi-MiB PMD-crossing files (must be >= 2 MiB + 12 KiB).
     pub directed_large_len: usize,
     pub enable_mmap: bool,
+    /// Require that a mapping shows what is written to its file after it was made: Firecracker's
+    /// guests, not `unkernel`'s. Its programs have no page tables, so a mapping of anything but one
+    /// written extent is a copy, stored back by `msync` and `munmap` (board 64405).
+    pub maps_follow_writes: bool,
     pub enable_threads: bool,
     pub require_dax: bool,
     /// Require that the file of 2 MiB is mapped by a single PMD (case 2): Firecracker's guests, not
@@ -104,6 +108,7 @@ impl StressConfig {
             max_file_len: 8 * MIB,
             directed_large_len: PMD + 12 * KIB,
             enable_mmap: true,
+            maps_follow_writes: true,
             enable_threads: true,
             require_dax: true,
             require_pmd: true,
@@ -122,6 +127,7 @@ impl StressConfig {
             max_file_len: 3 * MIB,
             directed_large_len: PMD + 12 * KIB,
             enable_mmap: true,
+            maps_follow_writes: false,
             enable_threads: true,
             require_dax: true,
             require_pmd: false,
@@ -958,7 +964,7 @@ pub fn run_directed(
         assert_dax_if_required(&path, cfg.require_dax)?;
 
         // A mapping made before the writes sees them all.
-        let seen = if cfg.enable_mmap {
+        let seen = if cfg.maps_follow_writes {
             let map = MmapSlice::new(&file, 0, large_len, false)?;
             let mut before = vec![0u8; large_len];
             map.read_into(&mut before);
