@@ -288,67 +288,47 @@ fn move_records(daemon: &Daemon, cell: cladefs_core::CellId, from: &Path, to: &P
 /// finalization, and metadata relocation in `finish_to_end` so cancellation cannot release the
 /// hold mid-publication (board 15967, review 515 #3300, review 524 #3371-#3373, review 528 #3400).
 ///
-/// What can't be published goes: `staging`, and all of `made` if it is `minted`, a cell whose ID no
-/// caller was told, wherever its directory is by then ([`cells::clear_untold`]). One a caller named
-/// stays where it was published, for the caller to ask for again.
+/// What can't be published goes, `staging`. One published, its directory not known durable, or marked
+/// unmade still, stays there, `made`'s: a cell its caller named, for the caller to ask for again, or
+/// a new one, which its maker clears ([`cells::making_managed_cell`]).
 async fn commit_staged(
     daemon: &Arc<Daemon>,
     disk: Arc<crate::disks::ManagedDisk>,
-    (made, minted): (cladefs_core::CellId, bool),
+    made: cladefs_core::CellId,
     staging: PathBuf,
-) -> Result<PathBuf, Status> {
+) -> Result<(), cells::CellError> {
     let daemon_owned = Arc::clone(daemon);
     let work = async move {
-        let pool = match disk_pool_of(&daemon_owned) {
-            Ok(pool) => Arc::clone(pool),
-            Err(err) => return given_up(&daemon_owned, staging, err).await,
+        let published = match daemon_owned.disk_pool() {
+            Some(pool) => publish_staged(&daemon_owned, pool, &disk, made, &staging).await,
+            None => Err((staging.clone(), Errno::ENOTSUP)),
         };
-        let untold = minted.then(|| cells::Untold::new(&pool, made, staging.clone(), None));
-        let untold = match untold.transpose() {
-            Ok(untold) => untold,
-            Err(errno) => return given_up(&daemon_owned, staging, status(errno)).await,
-        };
-        let published = publish_staged(&daemon_owned, &pool, &disk, made, &staging).await;
-        let (at, errno) = match published {
-            Ok(final_path) => return Ok(final_path),
-            Err(failed) => failed,
-        };
-        match untold {
-            Some(untold) => {
-                cells::remove_upload_interval(&daemon_owned, &at);
-                cells::clear_untold(&daemon_owned, untold.moved(at), &errno).await;
-            }
-            None if at == staging => return given_up(&daemon_owned, staging, status(errno)).await,
-            None => {}
+        let Err((at, errno)) = published else { return Ok(()) };
+        if at == staging {
+            let clearing = cleanup_staging(&daemon_owned, staging);
+            cladefs_core::caller::finish_to_end(clearing).await;
         }
-        Err(status(errno))
+        Err(cells::CellError::from(errno))
     };
     #[cfg(not(madsim))]
     let detached = cladefs_core::caller::detached_on(daemon.runtime().handle(), work);
     #[cfg(madsim)]
     let detached = cladefs_core::caller::detached(work);
-    detached.await.unwrap_or_else(|unfinished| Err(Status::unavailable(unfinished.to_string())))
+    detached.await.map_err(|unfinished| {
+        let reason = Some(format!("publishing cell {made}: {unfinished}"));
+        cells::CellError { errno: Errno::ECONNABORTED, reason }
+    })?
 }
 
-/// Clears `staging`, which [`commit_staged`] doesn't publish for `err`.
-async fn given_up(
-    daemon: &Arc<Daemon>,
-    staging: PathBuf,
-    err: Status,
-) -> Result<PathBuf, Status> {
-    cladefs_core::caller::finish_to_end(cleanup_staging(daemon, staging)).await;
-    Err(err)
-}
-
-/// [`commit_staged`]'s publishing, to its end once the cell's own path is held: `made`'s directory's
-/// path, or, failing, where the directory is and why.
+/// [`commit_staged`]'s publishing, to its end once the cell's own path is held: failing, where the
+/// directory is, and why.
 async fn publish_staged(
     daemon: &Arc<Daemon>,
     pool: &Arc<crate::disks::DiskPool>,
     disk: &crate::disks::ManagedDisk,
     made: cladefs_core::CellId,
     staging: &Path,
-) -> Result<PathBuf, (PathBuf, Errno)> {
+) -> Result<(), (PathBuf, Errno)> {
     let not_published = |errno| (staging.to_owned(), errno);
     let held = cells::hold(daemon, &crate::disks::DiskPool::cell_path(disk, made)).await;
     let held = held.map_err(not_published)?;
@@ -388,7 +368,7 @@ async fn publish_staged(
         // 15967, review 524 #3372).
         move_records(daemon, made, staging, &final_path);
         match finalized {
-            Ok(()) => Ok(final_path),
+            Ok(()) => Ok(()),
             Err(errno) => Err((final_path, errno)),
         }
     })
@@ -408,27 +388,39 @@ async fn import_disk(
     if options.ephemeral && options.make_version {
         return Err(status(Errno::EINVAL));
     }
+    importing_managed_cell(daemon, tenant, async |staging, of| {
+        cells::import_disk(daemon, staging, capacity, image, reference, of, options).await
+    })
+    .await
+}
+
+/// A new managed cell of `tenant`'s, as `importing` imports it into the staging directory it is
+/// given, published once whole: its ID, minted before anything is imported, so that whatever fails,
+/// what was made of it is cleared ([`cells::making_managed_cell`]), and its version, if one was made.
+async fn importing_managed_cell(
+    daemon: &Arc<Daemon>,
+    tenant: u64,
+    importing: impl AsyncFnOnce(
+        PathBuf,
+        cladefs_core::CellOf,
+    ) -> Result<(cladefs_core::CellId, Option<u64>), cells::CellError>,
+) -> Result<(cladefs_core::CellId, Option<u64>), Status> {
     room_for_a_cell(daemon)?;
     let (disk, staging) = stage_for(daemon, tenant).await?;
-    let (made, version) = match cells::import_disk(
-        daemon,
-        staging.clone(),
-        capacity,
-        image,
-        reference,
-        tenant,
-        options,
-    )
-    .await
-    {
-        Ok(imported) => imported,
-        Err(err) => {
-            cleanup_staging(daemon, staging).await;
-            return Err(cell_status(err));
+    let making = async |_: PathBuf, minted: cladefs_core::CellId| {
+        let importing = importing(staging.clone(), cladefs_core::CellOf::Minted(minted));
+        match importing.await {
+            Ok(imported) => {
+                commit_staged(daemon, Arc::clone(&disk), minted, staging).await?;
+                Ok(imported)
+            }
+            Err(err) => {
+                cleanup_staging(daemon, staging).await;
+                Err(err)
+            }
         }
     };
-    let _final_path = commit_staged(daemon, disk, (made, true), staging).await?;
-    Ok((made, version))
+    cells::making_managed_cell(daemon, &disk, (tenant, None), making).await.map_err(cell_status)
 }
 
 impl Daemon {
@@ -755,7 +747,7 @@ impl Control {
                     return Err(cell_status(err));
                 }
             };
-            commit_staged(&self.daemon, disk, (made, false), staging).await?;
+            commit_staged(&self.daemon, disk, made, staging).await.map_err(cell_status)?;
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
         if !ephemeral {
@@ -823,25 +815,11 @@ impl Control {
         if ephemeral && make_version {
             return Err(status(Errno::EINVAL));
         }
-        room_for_a_cell(&self.daemon)?;
-        let (disk, staging) = stage_for(&self.daemon, tenant).await?;
-        let (made, version) = match cells::import_memory(
-            &self.daemon,
-            staging.clone(),
-            file,
-            tenant,
-            make_version,
-            ephemeral,
-        )
-        .await
-        {
-            Ok(imported) => imported,
-            Err(err) => {
-                cleanup_staging(&self.daemon, staging).await;
-                return Err(cell_status(err));
-            }
+        let daemon = &self.daemon;
+        let importing = async |staging, of| {
+            cells::import_memory(daemon, staging, file, of, make_version, ephemeral).await
         };
-        let _final_path = commit_staged(&self.daemon, disk, (made, true), staging).await?;
+        let (made, version) = importing_managed_cell(daemon, tenant, importing).await?;
         Ok(Response::new(ImportMemoryResponse {
             tenant: made.tenant,
             cell: made.id,

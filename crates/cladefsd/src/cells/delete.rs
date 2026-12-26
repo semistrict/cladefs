@@ -490,7 +490,7 @@ pub(crate) async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, 
 
 /// Holds the cell at `path` to remove its directory: all there is of the cell, if `whole`, a cell
 /// deleted or one this host alone has, whose last commits a close needn't make local then.
-async fn hold_for_removal(
+pub(super) async fn hold_for_removal(
     daemon: &Arc<Daemon>,
     path: &Path,
     whole: bool,

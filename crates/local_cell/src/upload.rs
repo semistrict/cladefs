@@ -1913,6 +1913,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.holders.lock().unwrap().0 = holder;
         // Set once: the first start's holder is the initial one; a later start's is not.
         let _ = self.initial_holder.set(holder);
+        if let Some(host) = &self.host {
+            host.makings.taking(recovering.cell(), holder);
+        }
         let start = self.start(recovering, options, bucket, holder, first, cancel, probe);
         match Box::pin(start).await {
             Ok(writer) => {

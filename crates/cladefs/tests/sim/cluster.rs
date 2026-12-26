@@ -299,12 +299,12 @@ pub fn cells_marked(node: madsim::task::NodeId, marker: &str) -> BTreeMap<CellId
     marked.filter_map(|(path, stat)| Some((cell_named(path.parent()?)?, stat.len))).collect()
 }
 
-/// Those of [`cells_on`] whose removal began, and is past its point of no return: described by a
-/// tombstone, or holding nothing at all.
+/// Those of [`cells_on`] whose removal began, and is past its point of no return, or whose making
+/// has just begun: described by a tombstone, or holding no file.
 pub fn cells_half_removed(node: madsim::task::NodeId) -> BTreeSet<CellId> {
-    let holding: BTreeSet<CellId> = (host_fs::walk_disk(node).into_keys())
-        .filter_map(|path| cell_named(path.parent()?))
-        .collect();
+    let files = host_fs::walk_disk(node).into_iter().filter(|(_, stat)| !stat.dir);
+    let holding: BTreeSet<CellId> =
+        files.filter_map(|(path, _)| path.ancestors().find_map(cell_named)).collect();
     let mut removed = &cells_on(node) - &holding;
     removed.extend(cells_marked(node, "store.deleted").into_keys());
     removed

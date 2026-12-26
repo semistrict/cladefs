@@ -31,33 +31,16 @@ async fn staged_cell_cleared(daemon: &Arc<Daemon>, staged: &Path) -> Result<(), 
     host_fs::blocking_async(removing).await.map_err(|err| format!("{err:#}"))
 }
 
-/// A cell just minted, whose ID nobody knows but the call making it. Reserved as long as this is
-/// kept, so that no other call makes or takes a cell of the ID on this host meanwhile.
-pub(crate) struct Untold {
+/// A cell just minted, whose ID nobody was told. As long as this is kept, no other call makes, takes
+/// or finds a cell of the ID on this host, though somebody listed it in the bucket.
+struct Untold {
     cell: CellId,
     path: PathBuf,
     /// The placement its making was asked for, if one.
     token: Option<u64>,
+    /// What this host took it as, which another host's taking of it is told from.
+    taken: local_cell::MakingNew,
     _reserved: crate::disks::CellReservation,
-}
-
-impl Untold {
-    /// `cell`, whose directory is, or is to be, at `path`, placed at `token` if given: `EBUSY` if
-    /// another call has its ID.
-    pub(crate) fn new(
-        pool: &Arc<DiskPool>,
-        cell: CellId,
-        path: PathBuf,
-        token: Option<u64>,
-    ) -> Result<Self, Errno> {
-        let _reserved = pool.reserve_cell(cell)?;
-        Ok(Self { cell, path, token, _reserved })
-    }
-
-    /// The same, its directory at `path`, where a rename put it.
-    pub(crate) fn moved(self, path: PathBuf) -> Self {
-        Self { path, ..self }
-    }
 }
 
 /// A new cell of `tenant`'s on `disk` ([`new_managed_cell`]), placed at `token` if given, as
@@ -73,7 +56,13 @@ pub(crate) async fn making_managed_cell<T, E: From<Errno> + std::fmt::Display>(
 ) -> Result<T, E> {
     let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?;
     let (path, cell) = new_managed_cell(daemon, disk, tenant).await?;
-    let untold = Untold::new(pool, cell, path.clone(), token)?;
+    let untold = Untold {
+        cell,
+        path: path.clone(),
+        token,
+        taken: daemon.host.local().making_new(cell),
+        _reserved: pool.reserve_untold(cell)?,
+    };
     // What is there already is not this call's to clear.
     let fresh = !exists(&path).await?;
     let made = making(path, cell).await;
@@ -86,15 +75,11 @@ pub(crate) async fn making_managed_cell<T, E: From<Errno> + std::fmt::Display>(
 }
 
 /// Clears `untold`, whose making failed, `failed`, before anyone was told its ID (board 16305): its
-/// directory here and its head in the bucket, as DeleteCell would, so that no cell is left behind
-/// that nobody can name, holding disk and pinning the version it forked. What can't be cleared now,
-/// the disk or the bucket failing, is tried again while the daemon runs (board 19989); its next
-/// start clears what it can tell is nobody's ([`leftover`]). Its caller holds the path no more.
-pub(crate) async fn clear_untold(
-    daemon: &Arc<Daemon>,
-    untold: Untold,
-    failed: &impl std::fmt::Display,
-) {
+/// directory here and its head in the bucket, so that no cell is left behind that nobody can name,
+/// holding disk and pinning the version it forked. What can't be cleared now, the disk or the bucket
+/// failing, is tried again while the daemon runs (board 19989); its next start clears what it can
+/// tell is nobody's ([`leftover`]). Its caller holds the path no more.
+async fn clear_untold(daemon: &Arc<Daemon>, untold: Untold, failed: &impl std::fmt::Display) {
     fail::fail_point!("cladefsd::clearing_untold");
     let Untold { cell, path, .. } = &untold;
     let what = format!("cell {cell} at {}, whose making failed ({failed})", path.display());
@@ -115,52 +100,53 @@ async fn untold_cleared(daemon: &Arc<Daemon>, untold: &Untold) -> Result<(), Str
     Ok(())
 }
 
-/// Removes the directory of `untold` and ends its head.
+/// Marks the directory of `untold` unmade, whole or not, ends its head and removes the directory: in
+/// that order, as the directory is all that would say after a crash that there is a head, and the
+/// daemon may die while the bucket is out, which ending it waits for.
 async fn untold_removed(daemon: &Arc<Daemon>, untold: &Untold) -> Result<(), String> {
     let path = untold.path.as_path();
     let said = |errno: Errno| errno.to_string();
-    if described(daemon, path).await.map_err(said)? {
-        let DeleteResult { outcome, local_removed } = delete_result(daemon, path.to_owned()).await;
-        match outcome {
-            // Its directory's removal alone not known durable: back after a crash, it is the next
-            // start's to clear.
-            Err(_) if local_removed => return Ok(()),
-            Ok(_) => return Ok(()),
-            // Its head was taken at a placement its directory doesn't say, the making having failed
-            // before it did; or, its ID found in the bucket, by another host since.
-            Err(err) if err.errno == Errno::ESTALE => {}
-            Err(err) => return Err(err.to_string()),
-        }
-    }
-    // By its ID, known here: its head first, as the directory is all that would say after a crash
-    // that there is one.
     {
-        let _alone = hold_cell_alone(daemon, path).await.map_err(said)?;
+        let _alone = hold_for_removal(daemon, path, true).await.map_err(said)?;
+        unclaimed(daemon, path).await.map_err(said)?;
+        host_fs::blocking_async(|| untold_marked(&daemon.host, untold)).await.map_err(said)?;
         end_untold_head(daemon, untold).await?;
-        if !described(daemon, path).await.map_err(said)? {
+        if !exists(path).await.map_err(said)? {
+            return Ok(());
+        }
+        let unmade = host_fs::blocking_async(|| unmade_described(&daemon.host, path)).await;
+        if unmade.map_err(said)?.is_some() {
             return remove_unmade_bucket_cell(daemon, path).await.map_err(said);
         }
     }
     let DeleteResult { outcome, local_removed } = drop_here_result(daemon, path.to_owned()).await;
     match outcome {
         Err(err) if !local_removed => Err(err.to_string()),
+        // Its directory's removal alone not known durable: back after a crash, it is the next
+        // start's to clear.
         _ => Ok(()),
     }
 }
 
-/// Whether a cell directory is at `path` whose description, or the tombstone of one, a deletion can
-/// go by.
-async fn described(daemon: &Arc<Daemon>, path: &Path) -> Result<bool, Errno> {
-    use local_cell::UnmadeDescription::{Absent, Torn};
-    if !exists(path).await? {
-        return Ok(false);
+/// Marks the directory of `untold` unmade, for `host`'s next start to clear should that come first,
+/// unless there is none, or its making began to delete it itself, which its tombstone says.
+fn untold_marked(host: &cladefs_core::Host, untold: &Untold) -> Result<(), Errno> {
+    use bucket_cell::lifecycle::UnmadeHead;
+    let path = untold.path.as_path();
+    let failed = |err| stat_failed(path, err);
+    // sync host_fs: run off the async workers, with the marking (`untold_removed`).
+    if !host_fs::exists(path).map_err(failed)? || local_cell::deleting_host(path).map_err(failed)? {
+        return Ok(());
     }
-    let unmade = host_fs::blocking_async(|| unmade_described(&daemon.host, path)).await?;
-    Ok(!matches!(unmade, Some(Absent | Torn(_))))
+    let taken = untold.taken.holders().last().copied();
+    let head = taken.map_or(UnmadeHead::Untaken, |holder| UnmadeHead::OwnedBy { holder });
+    local_cell::left_unmade_with_ownership_on(host.local(), path, Some(head));
+    Ok(())
 }
 
 /// Ends the head of `untold`, if its making got as far, whichever kind it is of
-/// (`bucket_cell::lifecycle::delete_untold`).
+/// (`bucket_cell::lifecycle::delete_untold`). One another host found in the bucket and took since is
+/// that host's: only the copy here goes.
 async fn end_untold_head(daemon: &Arc<Daemon>, untold: &Untold) -> Result<(), String> {
     use bucket_cell::{Bucket as _, lifecycle};
     let cell = untold.cell;
@@ -171,12 +157,15 @@ async fn end_untold_head(daemon: &Arc<Daemon>, untold: &Untold) -> Result<(), St
     };
     let host_token = cladefs_core::bucket::host_token_on(&daemon.host)
         .map_err(|err| format!("the host's token: {err:#}"))?;
-    let placed = (bucket.random_u64(), untold.token.unwrap_or(0).max(host_token));
-    let incarnation = cladefs_core::ephemeral_host::incarnation_on(&daemon.host);
-    match lifecycle::delete_untold(&*bucket, cell, incarnation, placed).await {
+    let maker = lifecycle::Maker {
+        incarnation: cladefs_core::ephemeral_host::incarnation_on(&daemon.host),
+        token: untold.token.unwrap_or(0).max(host_token),
+        holders: &untold.taken.holders(),
+    };
+    match lifecycle::delete_untold(&*bucket, cell, bucket.random_u64(), maker).await {
         Ok(true) => Ok(()),
         Ok(false) => {
-            log::error!("cladefsd: cell {cell}, told to nobody, was taken: its head is left");
+            log::warn!("cladefsd: cell {cell}, told to nobody, was taken: its head is left");
             Ok(())
         }
         Err(err) => Err(format!("ending the head of {cell}: {err:#}")),
@@ -308,7 +297,7 @@ enum Leftover {
     /// renamed to its tombstone. Whoever asked for it may never ask again, or, a call having failed
     /// that told nobody the ID, can't (board 19989).
     Removal,
-    /// Its directory alone, nothing in it: a removal's last state, or a making's first.
+    /// Its directory, and no file in it at any depth: a removal's last state, or a making's first.
     Empty,
 }
 
@@ -325,15 +314,24 @@ fn leftover(host: &cladefs_core::Host, path: &Path) -> Result<Option<Leftover>, 
     let for_nobody = match described {
         UnmadeDescription::Whole(described) => described.ephemeral && marked.is_owned(),
         UnmadeDescription::Absent if marked == UnmadeOwnership::Absent => {
-            // Nothing says what it is of, unless it is empty.
-            // sync host_fs: run off the async workers, with the looks above (`leftover_cells_cleared`).
-            let mut entries = host_fs::read_dir(path).map_err(failed)?;
-            let empty = entries.next().transpose().map_err(failed)?.is_none();
-            return Ok(empty.then_some(Leftover::Empty));
+            // Nothing says what it is of, unless it holds nothing.
+            return Ok(holds_no_file(path).map_err(failed)?.then_some(Leftover::Empty));
         }
         UnmadeDescription::Absent | UnmadeDescription::Torn(_) => marked != UnmadeOwnership::Absent,
     };
     Ok(for_nobody.then_some(Leftover::Making))
+}
+
+/// Whether `dir` has no file in it, at any depth: directories alone, or nothing.
+fn holds_no_file(dir: &Path) -> std::io::Result<bool> {
+    // sync host_fs: run off the async workers, with `leftover`'s other looks (`leftover_cells_cleared`).
+    for entry in host_fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || !holds_no_file(&entry.path())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Finishes the removal cut short of the cell directory at `path`, here alone: what a deletion does
@@ -348,9 +346,10 @@ fn removal_finished(daemon: &Daemon, path: &Path) -> Result<(), Errno> {
     not_removed(path, removed)
 }
 
-/// Removes the cell directory at `path`, here alone, if it is still empty.
+/// Removes the cell directory at `path`, here alone, which holds no file.
 fn emptied_removed(daemon: &Daemon, path: &Path) -> Result<(), Errno> {
-    not_removed(path, local_cell::remove_empty_cell_dir_on(daemon.host.local(), path).map(drop))
+    let removed = local_cell::remove_dir_all_on(daemon.host.local(), path);
+    not_removed(path, removed.map_err(anyhow::Error::new))
 }
 
 /// The errno of `removed`, what removing the leftover at `path` came to, logged.

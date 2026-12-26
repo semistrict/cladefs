@@ -80,8 +80,8 @@ pub async fn import_memory(
 ) -> Result<(cladefs_core::CellId, Option<u64>), Error> {
     let host = cladefs_core::Host::process();
     let keeping = cladefs_core::host_cell::keeping_on(host).map_err(Error::new)?;
-    let tenant = cladefs_core::host_cell::DEFAULT_TENANT;
-    import_memory_keeping_on(host, path.as_ref(), file, tenant, make_version, false, keeping).await
+    let of = cladefs_core::CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT);
+    import_memory_keeping_on(host, path.as_ref(), file, of, make_version, false, keeping).await
 }
 
 /// Opens `path` as a regular file without blocking on FIFOs (boards 15614, 15621): passes
@@ -141,14 +141,14 @@ pub(crate) fn open_regular_file(
     Ok((opened, metadata))
 }
 
-/// cladefs: makes a memory cell at `path` on `host` as [`import_memory`] does, of `tenant`'s, kept
-/// as `keeping` says (board 11222); when `ephemeral` is true, creates a standalone host-local
+/// cladefs: makes a memory cell at `path` on `host` as [`import_memory`] does, the new cell `of`
+/// says, kept as `keeping` says (board 11222); when `ephemeral` is true, creates a standalone host-local
 /// ephemeral memory cell with zero bucket uploads (`make_version` must be false).
 pub async fn import_memory_keeping_on(
     host: &std::sync::Arc<cladefs_core::Host>,
     path: &Path,
     file: &Path,
-    tenant: u64,
+    of: cladefs_core::CellOf,
     make_version: bool,
     ephemeral: bool,
     keeping: local_cell::upload::Options,
@@ -180,7 +180,7 @@ pub async fn import_memory_keeping_on(
         Storage::create_unmade_ephemeral_kind_keeping_on(
             host,
             path,
-            (capacity, tenant),
+            (capacity, of),
             bucket_cell::cell::Kind::Memory,
             keeping,
         )
@@ -189,7 +189,7 @@ pub async fn import_memory_keeping_on(
         Storage::create_unmade_kind_keeping_on(
             host,
             path,
-            (capacity, tenant),
+            (capacity, of),
             bucket_cell::cell::Kind::Memory,
             keeping,
         )

@@ -9,7 +9,7 @@
 use bucket_cell::head;
 use bucket_cell::layout::CellId;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A taking an opening's writer left its host's next opening or `PlaceCell` to go on from
 /// ([`Takings::keep`]).
@@ -97,5 +97,53 @@ impl Takings {
         let key = key(cell, bucket);
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         left.remove(&key).map(|(_, kept)| (kept.held, kept.reopenable))
+    }
+}
+
+/// What a host took each new cell being made on it as: the holders of its takings' heads
+/// ([`crate::Host::making_new`]).
+#[derive(Default)]
+pub(crate) struct Makings(Mutex<BTreeMap<CellId, Vec<u64>>>);
+
+impl Makings {
+    /// Notes that `cell` is about to be taken as `holder`, if it is a new one being made.
+    pub(crate) fn taking(&self, cell: CellId, holder: u64) {
+        if let Some(holders) = self.lock().get_mut(&cell) {
+            holders.push(holder);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<CellId, Vec<u64>>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A new cell being made on a host, from before its making takes it until this is dropped: so that,
+/// its making failing, its head is told from one another host has taken since
+/// (`bucket_cell::lifecycle::Maker`).
+pub struct MakingNew {
+    host: Arc<crate::Host>,
+    cell: CellId,
+}
+
+impl MakingNew {
+    /// The holders its host took the cell as, or was about to.
+    pub fn holders(&self) -> Vec<u64> {
+        self.host.makings.lock().get(&self.cell).cloned().unwrap_or_default()
+    }
+}
+
+impl Drop for MakingNew {
+    fn drop(&mut self) {
+        self.host.makings.lock().remove(&self.cell);
+    }
+}
+
+impl crate::Host {
+    /// cladefs: notes what it takes `cell`, a new one being made on it, as from now on, for as long
+    /// as what this returns is kept.
+    pub fn making_new(self: &Arc<Self>, cell: CellId) -> MakingNew {
+        self.makings.lock().insert(cell, Vec::new());
+        MakingNew { host: Arc::clone(self), cell }
     }
 }

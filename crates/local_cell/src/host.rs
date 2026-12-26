@@ -259,6 +259,8 @@ pub struct Host {
     /// cladefs: what its cells' closed openings left, their takings, which their next openings
     /// here go on from.
     pub(crate) takings: crate::takings::Takings,
+    /// cladefs: what it took the new cells being made on it as.
+    pub(crate) makings: crate::takings::Makings,
     /// cladefs: its cells whose bucket may lack commits they answered for.
     pub(crate) unuploaded: crate::unuploaded::Unuploaded,
     /// cladefs: its cells that closed without commits they answered for.
@@ -292,6 +294,7 @@ impl Host {
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
+            makings: crate::takings::Makings::default(),
             unuploaded: crate::unuploaded::Unuploaded::default(),
             lost: crate::lost::Lost::default(),
             upload_metrics: UploadHostMetrics::default(),

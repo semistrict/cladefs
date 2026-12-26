@@ -643,7 +643,7 @@ pub(crate) async fn import_disk(
     capacity: u64,
     image: PathBuf,
     reference: Option<String>,
-    tenant: u64,
+    of: CellOf,
     options: cladefs_fs::import::DiskImportOptions,
 ) -> Result<(CellId, Option<u64>), CellError> {
     if options.ephemeral && options.make_version {
@@ -663,7 +663,7 @@ pub(crate) async fn import_disk(
     cladefs_core::caller::finish_to_end(cladefs_fs::import::import_disk_keeping_on(
         &daemon.host,
         &path,
-        (capacity, tenant),
+        (capacity, of),
         (image.as_path(), reference.as_deref()),
         options,
         keeping,
@@ -678,7 +678,7 @@ pub(crate) async fn import_memory(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     file: PathBuf,
-    tenant: u64,
+    of: CellOf,
     make_version: bool,
     ephemeral: bool,
 ) -> Result<(CellId, Option<u64>), CellError> {
@@ -695,7 +695,7 @@ pub(crate) async fn import_memory(
         &daemon.host,
         &path,
         &file,
-        tenant,
+        of,
         make_version,
         ephemeral,
         keeping,
