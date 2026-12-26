@@ -19,6 +19,12 @@ const GROUP: u64 = 8 * BLOCK * BLOCK;
 /// The inodes of a whole group with one for each 16 KiB.
 const GROUP_INODES: u64 = GROUP / (16 << 10);
 
+/// The least last group that mke2fs may keep: it leaves one out of the filesystem, and its inodes to
+/// the others, that hasn't blocks for two bitmaps, its inode table and 50 more. Its table is half
+/// that of [`GROUP_INODES`], of 256 bytes each, where one group's inodes are shared by two. Up to
+/// twice as large a group may yet be left out, which has the others' inodes too many, not too few.
+const LEAST_GROUP: u64 = (2 + GROUP_INODES / 2 * 256 / BLOCK + 50) * BLOCK;
+
 /// The inodes ext4 keeps for itself: ten reserved ones, `lost+found`'s and the orphan file's.
 const OWN_INODES: u64 = 12;
 
@@ -64,7 +70,8 @@ pub fn mke2fs_args(disk_size: u64, files: u64) -> Vec<String> {
     let room = files.saturating_mul(2).saturating_add(OWN_INODES);
     // mke2fs gives a disk of many TiB an inode for each 64 KiB at the least.
     if disk_size < SPARSE_INODES || room > disk_size / (64 << 10) {
-        let groups = disk_size.div_ceil(GROUP);
+        let last = u64::from(disk_size % GROUP >= LEAST_GROUP);
+        let groups = (disk_size / GROUP + last).max(1);
         let inodes = room.max(groups.saturating_mul(GROUP_INODES)).min(disk_size / BLOCK);
         args.extend(["-N".to_owned(), inodes.min(u64::from(u32::MAX)).to_string()]);
     }

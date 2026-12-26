@@ -343,10 +343,11 @@ fn an_ext4_import_has_an_inode_for_every_file() {
 }
 
 /// Every group a growth adds has as many inodes as the first ones, whose number the first size
-/// decides: a disk smaller than a group has those of a whole one, an inode for each 16 KiB.
+/// decides: a disk smaller than a group has those of a whole one, an inode for each 16 KiB, and one
+/// of a group and too little for another no more than those.
 #[test]
 fn a_small_ext4_import_grows_with_enough_inodes() {
-    for size in [48 << 20, 320 << 20] {
+    for size in [48 << 20, 129 << 20, 132 << 20, 320 << 20] {
         let said = dumped_ext4_import(size, 1);
         assert_eq!(dumped_field(&said, "Inodes per group"), "8192", "{size}: {said}");
     }
