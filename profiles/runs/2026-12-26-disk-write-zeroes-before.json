@@ -1,0 +1,1059 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-26-disk-write-zeroes-before",
+  "recorded_at": "2026-12-26T17:30:00Z",
+  "kind": "microbench",
+  "title": "Zeroing ranges of a DAX disk: a driver that stores every zero",
+  "tags": [
+    "dax",
+    "ext4",
+    "f-disk",
+    "write-zeroes"
+  ],
+  "source": {
+    "commit": "fe65beb0a",
+    "branch": "t3/assess-ext4-xfs-patches",
+    "dirty": true,
+    "board_task": 20025,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "guest 6.18.65",
+    "cpu_model": "AMD EPYC 7443P",
+    "cpus": 48,
+    "filesystem": "ext4 with DAX on F_DISK",
+    "isolated_bench": false,
+    "build_config": "bazel --config=release, musl guest"
+  },
+  "command": "scripts/test-e2e.sh dax-disk-zeroes-profile",
+  "cases": [
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "ext4-write-1024k",
+      "metrics": [
+        {
+          "name": "write",
+          "value": 347.9,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            314.7,
+            347.9,
+            304.3,
+            579.7,
+            1099.4
+          ]
+        },
+        {
+          "name": "written_and_synced",
+          "value": 1363333,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            968367,
+            1363333,
+            1019581,
+            2014093,
+            2311563
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "ext4-write-4k",
+      "metrics": [
+        {
+          "name": "write",
+          "value": 16.9,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            13.7,
+            16.2,
+            16.9,
+            24.1,
+            42.8
+          ]
+        },
+        {
+          "name": "written_and_synced",
+          "value": 124586,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            70353,
+            130222,
+            95943,
+            124586,
+            226348
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "ext4-write-64k",
+      "metrics": [
+        {
+          "name": "write",
+          "value": 39.1,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            27.0,
+            40.7,
+            38.3,
+            42.0,
+            39.1
+          ]
+        },
+        {
+          "name": "written_and_synced",
+          "value": 2045996,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            2243095,
+            1324558,
+            1961847,
+            2286638,
+            2045996
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "ext4-write-8192k",
+      "metrics": [
+        {
+          "name": "write",
+          "value": 2638.2,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            2638.2,
+            2559.0,
+            2659.5,
+            2615.5,
+            4242.8
+          ]
+        },
+        {
+          "name": "written_and_synced",
+          "value": 2219934,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            2029331,
+            1481858,
+            2327097,
+            2219934,
+            2561214
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-1024k-fresh-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 7954,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            3648,
+            7954,
+            7554,
+            9079,
+            18511
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 617,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            642,
+            617,
+            711,
+            591,
+            524
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-1024k-fresh-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 629,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            353,
+            494,
+            629,
+            1728,
+            719
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 129,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            124,
+            543,
+            129,
+            201,
+            124
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-1024k-resident-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 10893,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            9194,
+            9111,
+            10893,
+            11220,
+            12625
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 20739,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            15754,
+            20739,
+            17369,
+            31817,
+            31712
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-1024k-resident-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 131,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            120,
+            121,
+            131,
+            305,
+            181
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 423,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            129,
+            853,
+            201,
+            629,
+            423
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-2048k-fresh-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 4814,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            4814,
+            4296,
+            3347,
+            14114,
+            9296
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 906,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            747,
+            724,
+            953,
+            906,
+            999
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-2048k-fresh-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 799,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            799,
+            469,
+            709,
+            2750,
+            1335
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 367,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            254,
+            310,
+            367,
+            2158,
+            829
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-2048k-resident-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 7998,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            8183,
+            5147,
+            5382,
+            7998,
+            9498
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 746,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            746,
+            734,
+            845,
+            686,
+            843
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-2048k-resident-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 281,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            505,
+            646,
+            281,
+            236,
+            239
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 373,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            373,
+            337,
+            477,
+            312,
+            521
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-256k-fresh-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 5821,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            2716,
+            7276,
+            3791,
+            5821,
+            6434
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 3162,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            2221,
+            4093,
+            2343,
+            4925,
+            3162
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-256k-fresh-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 122,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            100,
+            435,
+            110,
+            381,
+            122
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 36,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            37,
+            30,
+            31,
+            36,
+            41
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-256k-resident-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 9479,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            3184,
+            9479,
+            4856,
+            11947,
+            9944
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 4866,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            2546,
+            4866,
+            2487,
+            5361,
+            7178
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-256k-resident-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 54,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            56,
+            33,
+            54,
+            31,
+            202
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 34,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            36,
+            34,
+            33,
+            34,
+            35
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-32768k-fresh-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 8391,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            13134,
+            7963,
+            8799,
+            8391,
+            7927
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 19684,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            18943,
+            28547,
+            19684,
+            27203,
+            19163
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-32768k-fresh-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 8061,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            7808,
+            10614,
+            8152,
+            7915,
+            8061
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 5878,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            5648,
+            10242,
+            6499,
+            5661,
+            5878
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-32768k-resident-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 11976,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            11976,
+            11214,
+            17275,
+            14277,
+            11696
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 21964,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            12585,
+            16046,
+            39139,
+            24740,
+            21964
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-32768k-resident-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 4258,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            4258,
+            4857,
+            4836,
+            4068,
+            3808
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 5995,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            5968,
+            7018,
+            7916,
+            5447,
+            5995
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-4k-fresh-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 3252,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            4716,
+            2982,
+            3252,
+            4461,
+            3053
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 101,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            101,
+            87,
+            114,
+            110,
+            73
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-4k-fresh-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 24,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            34,
+            21,
+            21,
+            24,
+            28
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 2,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-4k-resident-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 3885,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            3885,
+            3157,
+            3264,
+            5456,
+            4730
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 71,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            80,
+            71,
+            71,
+            71,
+            70
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-4k-resident-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 3,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            14,
+            3,
+            2,
+            3,
+            2
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 2,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            6,
+            2,
+            2,
+            5,
+            2
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-64k-fresh-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 4095,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            4095,
+            3992,
+            3541,
+            4544,
+            4686
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 710,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1040,
+            931,
+            710,
+            707,
+            553
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-64k-fresh-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 32,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            36,
+            32,
+            32,
+            37,
+            31
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 10,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            10,
+            10,
+            10,
+            10,
+            9
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-64k-resident-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 4673,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1924,
+            5351,
+            4673,
+            5980,
+            3716
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 760,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            495,
+            929,
+            760,
+            1398,
+            561
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-64k-resident-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 8,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            10,
+            8,
+            7,
+            9,
+            8
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 9,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            37,
+            9,
+            9,
+            8,
+            8
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-8192k-fresh-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 6971,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            9994,
+            4236,
+            5748,
+            9692,
+            6971
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 3217,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            3191,
+            3168,
+            3217,
+            4363,
+            7514
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-8192k-fresh-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 2142,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1777,
+            2226,
+            2142,
+            3978,
+            1862
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 1914,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1451,
+            1914,
+            1937,
+            2391,
+            1198
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-8192k-resident-discarded",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 13210,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            16097,
+            11137,
+            27313,
+            7033,
+            13210
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 5153,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            3914,
+            5153,
+            6667,
+            4117,
+            5435
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-zeroes-profile",
+      "name": "range-8192k-resident-stored",
+      "metrics": [
+        {
+          "name": "zeroing",
+          "value": 1160,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1164,
+            1573,
+            929,
+            1022,
+            1160
+          ]
+        },
+        {
+          "name": "write_after",
+          "value": 1849,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            2252,
+            1992,
+            1824,
+            1849,
+            1704
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "Five rounds of the two guest drivers, each first in turn, all else the same, on a shared node: not a --bench run, as ubu1 had no memory for one. A range case zeroes one way whatever the driver: 'discarded' by BLKDISCARD, 'stored' by BLKZEROOUT of 1 MiB at a time, 16 ranges, then writes over them; 'resident' ranges were written and synced before. It is the ext4 cases, whose zeroing the driver decides, that compare the drivers."
+}
