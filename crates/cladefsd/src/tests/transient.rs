@@ -26,7 +26,7 @@ use fault_injection::syscalls::{Failed, Injector, Rule, Threads};
 use std::collections::BTreeMap;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -484,6 +484,81 @@ impl Rig {
         })
         .unwrap();
     }
+}
+
+/// Board 19855: `Ordered` commits a guest was answered for as its disk was in trouble outlive the
+/// VM that goes meanwhile, however it `goes`: nothing lets the cell go before it has them, and who
+/// opens it next, once the disk works, reads them.
+fn f_disk_in_trouble_as_its_vm_goes(rule: Rule, trouble: Errno, goes: fn(Disk) -> OpensNext) {
+    let rig = Rig::new(&[&rule], fault_injection::seed());
+    // A write failing at some odds fails a batch in the middle, to go on from there.
+    for odds in [1.0, 0.5] {
+        let (_dir, mut disk) = rig.disk();
+        let next = super::isolated_test_dir();
+        disk.write(1, 2);
+        disk.write(2, 3);
+        let rule = rule.clone().threads(the_daemons()).under(&disk.path).odds(odds);
+        let window = rig.injector.fault(rule);
+        // Both answered within the blip, one of them queued behind the batch refused.
+        disk.ordered(1).unwrap();
+        disk.ordered(2).unwrap();
+        until("F_DISK write", &window, &rig.injector, || window.failed().total() > 0);
+        let injector = rig.injector.clone();
+        let going = std::thread::spawn(move || {
+            injector.exempt();
+            goes(disk)
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        let gone = going.is_finished();
+        let failed = window.end();
+        eprintln!("odds {odds}: {failed:?}, gone meanwhile: {gone}");
+        assert!(!gone || odds < 1.0, "a cell let go without commits answered for");
+        let opens_next = super::within(ANSWERED_WITHIN, move || going.join().unwrap())
+            .expect("the VM's disk never let go");
+        exempt_within(&rig.injector, HEALED_WITHIN, move || {
+            let disk = opens_next(next.path(), trouble);
+            for slot in 0..3 {
+                disk.check(slot, slot as u64 + 1);
+            }
+            disk.finish();
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+/// Opens the disk of a VM that went in the trouble given, by one in the directory given if need be.
+type OpensNext = Box<dyn FnOnce(&Path, Errno) -> Disk + Send>;
+
+fn its_cell_is_hung_up(disk: Disk) -> OpensNext {
+    let hung_up = disk.hang_up();
+    Box::new(|_, trouble| hung_up.attach_after(trouble))
+}
+
+fn the_vm_is_killed(disk: Disk) -> OpensNext {
+    let path = disk.path.clone();
+    disk.vanish();
+    Box::new(|next, trouble| Disk::of_a_killed_vm(next, path, 64 << 20, trouble))
+}
+
+#[test]
+fn f_disk_hung_up_as_its_disk_fails_keeps_its_commits() {
+    f_disk_in_trouble_as_its_vm_goes(Rule::failing_disk(), Errno::EIO, its_cell_is_hung_up);
+}
+
+#[test]
+fn f_disk_hung_up_as_its_disk_is_full_keeps_its_commits() {
+    f_disk_in_trouble_as_its_vm_goes(Rule::no_space(), Errno::ENOSPC, its_cell_is_hung_up);
+}
+
+#[test]
+fn f_disk_of_a_vm_killed_as_its_disk_fails_keeps_its_commits() {
+    f_disk_in_trouble_as_its_vm_goes(Rule::failing_disk(), Errno::EIO, the_vm_is_killed);
+}
+
+#[test]
+fn f_disk_of_a_vm_killed_as_its_disk_is_full_keeps_its_commits() {
+    f_disk_in_trouble_as_its_vm_goes(Rule::no_space(), Errno::ENOSPC, the_vm_is_killed);
 }
 
 #[test]

@@ -272,6 +272,16 @@ The disk governor samples each filesystem every 100 ms (`fstatvfs`) and immediat
   Size tenant disk limits for the backlog a slow or unreachable bucket may build up, plus each active cell's open segment and reserve.
   Do **not** use filesystem directory quotas: they refuse background framing/flush writes rather than admitting guest writes up front.
 
+### A disk that fails for a while
+
+A host's disk that refuses writes, full (`ENOSPC`) or failing (`EIO`), ends nothing that works again once it does: no cell needs opening again, nor `cladefsd` a restart.
+
+- **Commits already answered** are tried again until the disk takes them, the VM running or gone.
+  A guest's next commits wait meanwhile.
+- **Uploads** go on once the disk does.
+  A disk failing with `EIO` for more than about a second has what waits for an upload (`SyncCell`, a drain, a commit past its lag) fail with `EIO`; ask again once it works.
+  On a full disk they wait, as uploads are what makes room.
+
 ## Multi-node buckets, placements, and fencing tokens
 
 A bucket-backed cell keeps its uploaded state in an object-storage bucket (`[bucket].url`).

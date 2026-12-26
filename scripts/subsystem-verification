@@ -158,7 +158,7 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
   memory_backend/handler/commit_memory.rs memory_backend/handler/commit_queue.rs
   memory_backend/handler/commit_worker.rs
   memory_backend/handler/diff.rs memory_backend/handler/disk.rs memory_backend/handler/faults.rs
-  memory_backend/handler/flush.rs memory_backend/handler/live.rs
+  memory_backend/handler/flush.rs memory_backend/handler/held.rs memory_backend/handler/live.rs
   memory_backend/handler/lookahead.rs memory_backend/handler/persist.rs
   memory_backend/handler/ranges.rs memory_backend/handler/reclaim.rs
   memory_backend/handler/verify.rs memory_backend/handler/vq_decode.rs

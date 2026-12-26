@@ -942,10 +942,7 @@ impl Vm {
             }
             if runs.is_empty() {
                 self.commit_runs_buf = runs;
-                self.wait_for_flush_condition(|s| {
-                    s.queue.len() < MAX_QUEUED_DISK_COMMITS
-                        || (s.queue.is_empty() && s.in_flight.is_none())
-                })?;
+                self.wait_for_flush_condition(|s| s.has_room(0))?;
                 self.harvest_disk_outcomes(index)?;
                 let Some(disk) = self.regions[index].disk_mut() else {
                     return Err(Error::internal("a disk gone as it committed"));
@@ -1157,7 +1154,7 @@ impl Vm {
                 disk.private_budget_pages == 0 && !self.gone.load(Ordering::Acquire)
             }
             Err(CommitRunsError { error: err, rollback_ok }) => {
-                let errno = disk_commit_errno(&err);
+                let errno = crate::refused::commit_errno(&err);
                 let cancelled = err.chain().any(|cause| cause.is::<block_device::Cancelled>());
                 let recoverable =
                     rollback_ok && !blocks.is_failed() && blocks.cell().halted().is_none();
@@ -1312,6 +1309,9 @@ impl Vm {
     fn poll_uffd_or_bell(&mut self, bell: &Bell) -> Result<(), Error> {
         if self.gone.load(Ordering::Acquire) {
             self.close_uffd_on_dead_peer();
+            if let Some(worker) = &self.committer {
+                worker.flush.vm_is_gone();
+            }
             bell.wait(100).map_err(|err| Error::io("waiting for disk drain", err))?;
             return Ok(());
         }
@@ -1343,10 +1343,7 @@ impl Vm {
                 if s.panicked {
                     return Err(Error::internal("disk commit worker panicked"));
                 }
-                (s.queued_bytes.saturating_add(s.in_flight_bytes).saturating_add(chunk_len)
-                    <= MAX_QUEUED_DISK_COMMIT_BYTES
-                    && s.queue.len() < MAX_QUEUED_DISK_COMMITS)
-                    || (s.queue.is_empty() && s.in_flight.is_none())
+                s.has_room(chunk_len)
             };
             if per_vm_ok {
                 if let Some(reservation) = memory.try_reserve_active(chunk_len) {
@@ -1505,6 +1502,7 @@ impl Vm {
             return Ok(());
         };
         let shared = worker.flush.clone();
+        shared.vm_is_gone();
         wait_for_flush_with(
             &shared,
             |s| {
@@ -1542,6 +1540,7 @@ impl Vm {
         let Some(worker) = self.committer.as_ref() else {
             return Ok(());
         };
+        worker.flush.vm_is_gone();
         worker.drain_blocking();
         for index in 0..self.regions.len() {
             self.harvest_disk_outcomes(index)?;

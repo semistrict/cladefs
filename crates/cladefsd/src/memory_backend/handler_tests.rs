@@ -719,7 +719,7 @@ fn commit_scrape_separates_stalled_disks_and_keeps_failures_after_detach() {
     let (release, gate) = mpsc::channel();
     let worker = CommitWorker::<(), (), ()>::spawn_with_handlers_window(
         |_, ()| ((), vec![]),
-        move |_, items| {
+        move |_, items, _| {
             if items[0].disk_id == 3 {
                 Ok(DiskStats::default())
             } else if items[0].disk_id == 1 {

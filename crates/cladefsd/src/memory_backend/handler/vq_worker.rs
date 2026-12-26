@@ -1003,6 +1003,31 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                         res.map_err(|()| Errno::EIO),
                                                     );
                                                 }
+                                                Ok(TryInlineFlush::Held(target_seq)) => {
+                                                    if let Some(err) = early_err {
+                                                        return VqStep::Broken(err);
+                                                    }
+                                                    if replied_early {
+                                                        return VqStep::AlreadyCompleted;
+                                                    }
+                                                    if let Some(gen_counter) =
+                                                        &vq_fast_commit_gen_counter
+                                                    {
+                                                        gen_counter.fetch_add(1, Ordering::AcqRel);
+                                                    }
+                                                    crate::metrics::record_disk_commit(
+                                                        total_bytes,
+                                                        0,
+                                                        read_ns,
+                                                        0,
+                                                        0,
+                                                    );
+                                                    return VqStep::Defer {
+                                                        disk_id,
+                                                        target_seq,
+                                                        flush,
+                                                    };
+                                                }
                                                 Ok(TryInlineFlush::DiskFailed) => {
                                                     return VqStep::Immediate(Err(Errno::EIO));
                                                 }

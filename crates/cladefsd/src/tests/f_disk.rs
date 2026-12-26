@@ -9,6 +9,7 @@
 use super::stream::{Failure, RESPONSE, TOKEN, ask, bytes, guest_at_within};
 use crate::client::CellClient;
 use crate::memory_backend::{self, Limits, Listening};
+use cladefs_core::Errno;
 use cladefs_core::extent_requests::protocol as doc4;
 use cladefs_core::test_data::noise;
 use cladefs_wire::memory_backend::{Entry, FrameError, FromVmm, GuestRegion, ToVmm, recv, send};
@@ -156,6 +157,18 @@ impl Attachment {
         Self::stream(path, client, served).unwrap()
     }
 
+    /// Of a cell that may be closing still, its last commits refused by its disk with `trouble` until
+    /// now: an opening is told so until it closed, and tried again, as a VM manager does.
+    fn open_after(path: &Path, trouble: Errno) -> Self {
+        loop {
+            match super::try_connect(path, SIZE as u64) {
+                Ok((client, served)) => return Self::stream(path, client, served).unwrap(),
+                Err(err) => assert_eq!(err.errno(), Some(trouble), "{err:#}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn stream(
         path: &Path,
         client: CellClient,
@@ -183,6 +196,36 @@ impl Attachment {
     }
 }
 
+/// A VM that hung up its disk's cell, its memory still served.
+pub(super) struct HungUp {
+    path: PathBuf,
+    window: Arc<Window>,
+    socket: UnixStream,
+    maps: JoinHandle<()>,
+    backend: JoinHandle<Result<(), memory_backend::Error>>,
+}
+
+impl HungUp {
+    /// Opens the cell again, the window's pages faulted back in from its committed image.
+    pub fn attach(self) -> Disk {
+        self.attach_as(Attachment::open)
+    }
+
+    /// [`Self::attach`], the disk that refused the cell's last commits with `trouble` working again.
+    pub fn attach_after(self, trouble: Errno) -> Disk {
+        self.attach_as(|path| Attachment::open_after(path, trouble))
+    }
+
+    fn attach_as(self, open: impl FnOnce(&Path) -> Attachment) -> Disk {
+        let Self { path, window, socket, maps, backend } = self;
+        let before = window.lazy.load(Ordering::Relaxed);
+        let attached = open(&path);
+        let disk = Disk { path, window, socket, maps, backend, attached };
+        assert!(disk.reclaimed() > before, "no populated image to fault back in");
+        disk
+    }
+}
+
 pub(super) struct Disk {
     pub path: PathBuf,
     window: Arc<Window>,
@@ -194,6 +237,21 @@ pub(super) struct Disk {
 
 impl Disk {
     pub fn new(dir: &Path, private_bytes: u64) -> Self {
+        Self::attaching(dir, dir.join("image"), private_bytes, Attachment::open)
+    }
+
+    /// A VM of its own in `dir`, its disk the one at `path`, another's until its VM was killed as
+    /// what it is on refused its last commits with `trouble`, and working again.
+    pub fn of_a_killed_vm(dir: &Path, path: PathBuf, private_bytes: u64, trouble: Errno) -> Self {
+        Self::attaching(dir, path, private_bytes, |path| Attachment::open_after(path, trouble))
+    }
+
+    fn attaching(
+        dir: &Path,
+        path: PathBuf,
+        private_bytes: u64,
+        open: impl FnOnce(&Path) -> Attachment,
+    ) -> Self {
         let daemon = crate::Daemon::process();
         let tenant = super::default_tenant().unwrap();
         let memory = dir.join("memory");
@@ -209,20 +267,20 @@ impl Disk {
             .unwrap();
             crate::embedded::embed_at(daemon, &memory, tenant.memory_arena().clone()).await.unwrap()
         });
-        let path = dir.join("memory.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let backend_socket = dir.join("memory.sock");
+        let listener = UnixListener::bind(&backend_socket).unwrap();
         let limits = Limits {
             disk_private_bytes: private_bytes,
             disk_private_reclaim_on_pressure: false,
             ..Limits::default()
         };
         let backend = memory_backend::serve(
-            Listening { listener, socket: path.clone() },
+            Listening { listener, socket: backend_socket.clone() },
             tenant,
             cell,
             limits,
         );
-        let socket = UnixStream::connect(path).unwrap();
+        let socket = UnixStream::connect(backend_socket).unwrap();
         let window = Arc::new(Window {
             base: super::memory(SIZE / super::page_size() as usize).as_ptr() as usize,
             lazy: AtomicUsize::new(0),
@@ -233,8 +291,7 @@ impl Disk {
         let (ready, wait) = std::sync::mpsc::channel();
         let maps = std::thread::spawn(move || mapper.maps(stream, ready));
         wait.recv_timeout(Duration::from_secs(10)).expect("ServeMemory handshake");
-        let path = dir.join("image");
-        let attached = Attachment::open(&path);
+        let attached = open(&path);
         Self { path, window, socket, maps, backend, attached }
     }
 
@@ -299,12 +356,15 @@ impl Disk {
     }
 
     /// Detach drains queued snapshots without a full scan that could rewrite lost data.
-    pub fn cold(mut self) -> Self {
-        self.attached.close();
-        let before = self.window.lazy.load(Ordering::Relaxed);
-        self.attached = Attachment::open(&self.path);
-        assert!(self.reclaimed() > before, "no populated image to fault back in");
-        self
+    pub fn cold(self) -> Self {
+        self.hang_up().attach()
+    }
+
+    /// Hangs up its cell, and returns once the daemon let go of it.
+    pub fn hang_up(self) -> HungUp {
+        let Self { path, window, socket, maps, backend, attached } = self;
+        attached.close();
+        HungUp { path, window, socket, maps, backend }
     }
 
     /// Reuse the same VM memory backend across a cold version open. The caller
@@ -345,6 +405,14 @@ impl Disk {
             attempt().unwrap()
         });
         self
+    }
+
+    /// The whole VM goes at once, as if killed: its memory backend first, nothing detached.
+    pub fn vanish(self) {
+        self.socket.shutdown(std::net::Shutdown::Both).unwrap();
+        self.maps.join().unwrap();
+        self.attached.close();
+        self.backend.join().unwrap().unwrap();
     }
 
     pub fn finish(self) {
