@@ -12,10 +12,10 @@
 use super::cluster::{Cluster, STARTED_WITHIN, cells_marked};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
-use super::model::{Migrating, Publicness, is_loss_error};
+use super::model::{Migrating, Publicness, is_loss_error, says_wal_held};
 use super::observer::{CoverageReport, Outcome};
 use super::reopening::is_staging;
-use bucket_cell::layout::{CellId, Head};
+use bucket_cell::layout::{CellId, Head, WalPeer};
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
     AbortEphemeralMigrationRequest, DropCellRequest, HandOverEphemeralCellRequest,
@@ -491,7 +491,7 @@ impl ExecCtx {
                 }
                 // Up since it told what its log holds, the owner is refused all the same: board 19745.
                 // Declared, it must have it all.
-                Err(Errno::EBUSY) if self.held_by_dead_peer(idx).await => {
+                Err(Errno::EBUSY) if self.dead_peer(idx).await.is_some() => {
                     self.observer().milestone("final_wal_held_from_live_owner");
                     return self.reopen_declared_lost(idx, cell.owner).await;
                 }
@@ -536,14 +536,8 @@ impl ExecCtx {
     /// then, and takes the cell on `host`.
     async fn reopen_declared_lost(&mut self, idx: usize, host: u8) -> Guest {
         let cell = self.model.cells[idx].clone();
-        let id = CellId { tenant: cell.tenant, id: cell.cell };
-        let head = self.head_healed(id).await;
-        let peer = head.and_then(|head| head.wal_peer).expect("a cell held names its Peer WAL");
-        let keeping = (1..=self.host_count()).find(|&h| {
-            let daemon = self.cluster.state.daemon(h);
-            daemon.and_then(|d| d.peer_wal_incarnation()) == Some(peer.incarnation)
-        });
-        assert_eq!(keeping, None, "refused as WAL-held, its backup serving: {peer:?}, {cell:?}");
+        let peer = self.dead_peer(idx).await;
+        let peer = peer.unwrap_or_else(|| panic!("WAL-held by no backup that is dead: {cell:?}"));
         let declared = self.do_declare_wal_lost(idx, peer.incarnation).await;
         assert_eq!(declared, Outcome::Done, "declaring a dead backup lost, healed: {cell:?}");
         self.observer().milestone("final_wal_declared_lost");
@@ -551,7 +545,10 @@ impl ExecCtx {
         taken.unwrap_or_else(|WalHeld| panic!("WAL-held after its loss was declared: {cell:?}"))
     }
 
-    /// Takes cell `idx` on `host` and opens it there, trying a while.
+    /// Takes cell `idx` on `host` and opens it there, trying a while: what else has the cell for now
+    /// (a take that its caller gave up on, a connection closing) lets go of it. [`WalHeld`] as soon
+    /// as a take says so, naming the Peer WAL. An opening's refusal is an errno alone, `EBUSY` for
+    /// both, so that one is taken for a hold only once it has outlasted all that passes.
     async fn take_healed(&mut self, idx: usize, host: u8) -> Result<Guest, WalHeld> {
         let healing = madsim::time::Instant::now();
         loop {
@@ -561,8 +558,10 @@ impl ExecCtx {
                     self.model.cells[idx].taken(host, token);
                     match self.open_guest_on_cell(idx).await {
                         Ok(guest) => return Ok(guest),
-                        // What a head whose Peer WAL is out of reach opens with.
-                        Err(Errno::EBUSY) if self.held_by_dead_peer(idx).await => {
+                        Err(Errno::EBUSY)
+                            if healing.elapsed() >= HEALED_WITHIN
+                                && self.dead_peer(idx).await.is_some() =>
+                        {
                             return Err(WalHeld);
                         }
                         Err(errno) => format!("opening: {errno:?}"),
@@ -572,9 +571,12 @@ impl ExecCtx {
                     let said = status.message();
                     assert!(!is_loss_error(said), "taking a cell, healed: {status}");
                     if status.code() == tonic::Code::FailedPrecondition
-                        && self.held_by_dead_peer(idx).await
+                        && let Some(peer) = self.dead_peer(idx).await
                     {
-                        return Err(WalHeld);
+                        if says_wal_held(&status, peer.incarnation) {
+                            return Err(WalHeld);
+                        }
+                        self.observer().milestone("final_take_refused_beside_dead_backup");
                     }
                     format!("taking: {status}")
                 }
@@ -589,17 +591,17 @@ impl ExecCtx {
         }
     }
 
-    /// Whether cell `idx`'s head names a Peer WAL no running host keeps.
-    async fn held_by_dead_peer(&self, idx: usize) -> bool {
+    /// The Peer WAL that cell `idx`'s head names, if no running host keeps it. That it names one
+    /// makes no refusal of the cell the hold's: only the refusal says so ([`says_wal_held`]).
+    async fn dead_peer(&self, idx: usize) -> Option<WalPeer> {
         let cell = &self.model.cells[idx];
         let id = CellId { tenant: cell.tenant, id: cell.cell };
-        let Some(peer) = self.head_healed(id).await.and_then(|head| head.wal_peer) else {
-            return false;
-        };
-        (1..=self.host_count()).all(|h| {
+        let peer = self.head_healed(id).await?.wal_peer?;
+        let kept = (1..=self.host_count()).any(|h| {
             let daemon = self.cluster.state.daemon(h);
-            daemon.and_then(|d| d.peer_wal_incarnation()) != Some(peer.incarnation)
-        })
+            daemon.and_then(|d| d.peer_wal_incarnation()) == Some(peer.incarnation)
+        });
+        (!kept).then_some(peer)
     }
 
     /// Syncs cell `idx`, closed: all it holds is in the bucket, and nothing of it in a Peer WAL.
