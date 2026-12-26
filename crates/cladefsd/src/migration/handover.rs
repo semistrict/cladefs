@@ -29,6 +29,7 @@ use crate::{
         self,
         proto::{CellTailChunk, CheckCellHandoverRequest, MigrateFileRequest, ReadCellTailRequest},
     },
+    promote,
     storage::daemon_bucket_on,
 };
 use base32_id::Short;
@@ -365,9 +366,10 @@ pub(crate) async fn start(
         if migration.is_some_and(|out| out.copy != copy_at(&path)) {
             return Err(stale());
         }
-        // Until it is marked as offered, which keeps it from both.
+        // Until it is marked as offered, which keeps it from migrating. A migration left behind would
+        // go on once the cell is back.
         let _kept = match migration.is_none() && m.is_ephemeral() {
-            true => Some(kept_from_others(d, m.cell, &path).await?),
+            true => super::keep(d, &path).await.map_err(|err| not_yet(err, m.cell, "migrates"))?,
             false => None,
         };
         offered.push(offer(d, &b, &p, m, &path).await?);
@@ -380,22 +382,19 @@ pub(crate) async fn start(
     Ok(offered)
 }
 
-/// Keeps `cell`, at `path`, from migrating and from being promoted: `EBUSY` if it does either, which
-/// ends first. A migration left behind would go on once the cell is back.
-async fn kept_from_others(
-    d: &Arc<Daemon>,
-    cell: CellId,
-    path: &Path,
-) -> Result<impl Sized + use<>, Status> {
-    let busy = |doing| move |err| saying(err, format!("cell {cell} {doing}, not aborted yet"));
-    let migration = super::keep(d, path).await.map_err(busy("migrates"))?;
-    let key = cells::cell_dir_key(path);
-    let promotion = crate::promote::guard_delete(d, &key).map_err(busy("is being promoted"))?;
-    Ok((migration, promotion))
+/// The refusal `err` of a cell that does what must end first.
+fn not_yet(err: Errno, cell: CellId, doing: &str) -> Status {
+    saying(err, format!("cell {cell} {doing}, not aborted yet"))
 }
 
 /// Offers the cell of `m`, closed, its directory at `path`: it stays closed until its offer ends
 /// ([`copies::reclaim`]).
+///
+/// `EBUSY` while a promotion of it is under way, prepared alone or not (board 19656). The offer
+/// keeps the promotion's registry entry until the cell is known as offered, from when on every
+/// promotion call is refused ([`copies::refuse_offered`]), before it writes anything: its markers
+/// are among the files that the offer's digest is of (board 19663). So does a migration's own:
+/// `AbortEphemeralPromotion` asks nothing of the migrations.
 async fn offer(
     d: &Arc<Daemon>,
     b: &ObjectBucket,
@@ -404,6 +403,15 @@ async fn offer(
     path: &Path,
 ) -> Result<(Digest32, Offer), Status> {
     let _hold = cells::hold_cell_alone(d, path).await.map_err(errno)?;
+    // Before the head is read, which a promotion writes: an offer of it as it was is good for no
+    // move. One offered already is promoted by no call.
+    let _not_promoted = match copies::is_offered(d, path) {
+        true => None,
+        false => {
+            let promotion = promote::guard_delete(d, &cells::cell_dir_key(path));
+            Some(promotion.map_err(|err| not_yet(err, m.cell, "is being promoted"))?)
+        }
+    };
     let head = held(b, m.cell).await?.head;
     let offer = Offer::of(&head).map_err(|_| stale())?;
     if offer.copy != copy_at(path) || !m.at_source(&head) {
@@ -1123,7 +1131,7 @@ async fn discard(d: &Daemon, cell: CellId, path: &Path) {
 }
 
 /// Makes the files at `path`, just as the source's of the cell of `m`, this host's cell's: checked,
-/// placed at its token, and all of them durable.
+/// placed at its token, or for an ephemeral cell, at none, and all of them durable.
 async fn settle_in(d: &Daemon, m: &Placement, path: &Path) -> Result<(), Status> {
     match m.mode {
         Mode::Persistent { source_token, target_token } => {
@@ -1135,7 +1143,14 @@ async fn settle_in(d: &Daemon, m: &Placement, path: &Path) -> Result<(), Status>
             .map_err(failed)?;
             validate(d, path, m.cell, Some(target_token), false).await?;
         }
-        Mode::Ephemeral { .. } => validate(d, path, m.cell, None, true).await?.check(m)?,
+        Mode::Ephemeral { .. } => {
+            validate(d, path, m.cell, None, true).await?.check(m)?;
+            host_fs::blocking_async(|| {
+                local_cell::forget_promote_prepared_token_on(d.host.local(), path)
+            })
+            .await
+            .map_err(failed)?;
+        }
     }
     target::sync_tree(path).await.map_err(failed)
 }

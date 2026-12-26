@@ -408,7 +408,7 @@ type CladefsdClient interface {
 	// Decommissions a host gone for good, of the incarnation given (backlog doc-25): its tombstone
 	// is written in every bucket the registry records, so that no host of it makes an ephemeral cell
 	// from then on and the collector ends the heads of its ephemeral cells and unfinished
-	// promotions. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
+	// promotions, and finishes a promotion whose data is all in the bucket. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
 	// is refused (INVALID_ARGUMENT, EINVAL), as is, before anything is written, one that no cell's
 	// head names (NOT_FOUND, ENOENT), as a mistyped one's, unless `none_ok`: a head's read a cell. A
 	// bucket out of reach fails it (INTERNAL, EIO).
@@ -462,19 +462,23 @@ type CladefsdClient interface {
 	// unfinished multi-segment commit so the final PromoteEphemeralCell cutover only uploads the
 	// delta since the last round. Serves ephemeral cells only (already bucket-backed cells are
 	// refused with FAILED_PRECONDITION / ENOTSUP). EBUSY while a peer live migration or another
-	// promotion is under way.
+	// promotion is under way, or the cell is offered to another host (StartCellHandover).
 	PrepareEphemeralPromotion(ctx context.Context, in *PrepareEphemeralPromotionRequest, opts ...grpc.CallOption) (*PrepareEphemeralPromotionResponse, error)
 	// Promotes an ephemeral cell (disk or memory) into its home bucket (board 14975), preserving its
 	// cell ID and encryption keys. For disk cells, refuses while a VM has the cell open (EBUSY:
 	// pause the VM and release_cell, or stop the VM first). For Kind::Memory cells currently open in
 	// ServeMemory, pre-copies live own extents while the VM runs, then briefly pauses the
-	// ServeMemory handler across the final delta upload, atomic head swap, and local directory flip
+	// ServeMemory handler across the final delta upload, the head swap, and the local directory flip
 	// before reopening the promoted bucket-backed cell in place so subsequent /snapshot/create calls
 	// produce bucket versions without killing the VM. Refuses while a peer live migration is under
-	// way (EBUSY) or on already bucket-backed cells (FAILED_PRECONDITION / ENOTSUP).
+	// way or the cell is offered to another host (EBUSY), or on already bucket-backed cells
+	// (FAILED_PRECONDITION / ENOTSUP). The cutover is two writes of the bucket, the cell's state and
+	// then its head: after an error or a restart between them, ask again, which finishes it. If this
+	// host is lost between them, DecommissionHost has the collector finish it.
 	PromoteEphemeralCell(ctx context.Context, in *PromoteEphemeralCellRequest, opts ...grpc.CallOption) (*PromoteEphemeralCellResponse, error)
 	// Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
-	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
+	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over,
+	// and with EBUSY while the cell is offered to another host.
 	AbortEphemeralPromotion(ctx context.Context, in *AbortEphemeralPromotionRequest, opts ...grpc.CallOption) (*AbortEphemeralPromotionResponse, error)
 	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
 	// version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing
@@ -1453,7 +1457,7 @@ type CladefsdServer interface {
 	// Decommissions a host gone for good, of the incarnation given (backlog doc-25): its tombstone
 	// is written in every bucket the registry records, so that no host of it makes an ephemeral cell
 	// from then on and the collector ends the heads of its ephemeral cells and unfinished
-	// promotions. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
+	// promotions, and finishes a promotion whose data is all in the bucket. The daemon's own incarnation, or one no host makes (an even number, 0 among them),
 	// is refused (INVALID_ARGUMENT, EINVAL), as is, before anything is written, one that no cell's
 	// head names (NOT_FOUND, ENOENT), as a mistyped one's, unless `none_ok`: a head's read a cell. A
 	// bucket out of reach fails it (INTERNAL, EIO).
@@ -1507,19 +1511,23 @@ type CladefsdServer interface {
 	// unfinished multi-segment commit so the final PromoteEphemeralCell cutover only uploads the
 	// delta since the last round. Serves ephemeral cells only (already bucket-backed cells are
 	// refused with FAILED_PRECONDITION / ENOTSUP). EBUSY while a peer live migration or another
-	// promotion is under way.
+	// promotion is under way, or the cell is offered to another host (StartCellHandover).
 	PrepareEphemeralPromotion(context.Context, *PrepareEphemeralPromotionRequest) (*PrepareEphemeralPromotionResponse, error)
 	// Promotes an ephemeral cell (disk or memory) into its home bucket (board 14975), preserving its
 	// cell ID and encryption keys. For disk cells, refuses while a VM has the cell open (EBUSY:
 	// pause the VM and release_cell, or stop the VM first). For Kind::Memory cells currently open in
 	// ServeMemory, pre-copies live own extents while the VM runs, then briefly pauses the
-	// ServeMemory handler across the final delta upload, atomic head swap, and local directory flip
+	// ServeMemory handler across the final delta upload, the head swap, and the local directory flip
 	// before reopening the promoted bucket-backed cell in place so subsequent /snapshot/create calls
 	// produce bucket versions without killing the VM. Refuses while a peer live migration is under
-	// way (EBUSY) or on already bucket-backed cells (FAILED_PRECONDITION / ENOTSUP).
+	// way or the cell is offered to another host (EBUSY), or on already bucket-backed cells
+	// (FAILED_PRECONDITION / ENOTSUP). The cutover is two writes of the bucket, the cell's state and
+	// then its head: after an error or a restart between them, ask again, which finishes it. If this
+	// host is lost between them, DecommissionHost has the collector finish it.
 	PromoteEphemeralCell(context.Context, *PromoteEphemeralCellRequest) (*PromoteEphemeralCellResponse, error)
 	// Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
-	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
+	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over,
+	// and with EBUSY while the cell is offered to another host.
 	AbortEphemeralPromotion(context.Context, *AbortEphemeralPromotionRequest) (*AbortEphemeralPromotionResponse, error)
 	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
 	// version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing

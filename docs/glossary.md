@@ -295,7 +295,8 @@ Dropping a version that has children keeps its data until they go.
 It survives what keeps the host's disk, supports host-local in-place suspend/resume, moves to another host (when forked) by hand-over, and may be **promoted** into its home bucket (`PromoteEphemeralCell`).
 _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), scratch, overlay, upper
 
-**Promote** (an ephemeral cell): Migrating an ephemeral disk or memory cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and clearing `promoting`.
+**Promote** (an ephemeral cell): Migrating an ephemeral disk or memory cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, writing the cell's state and initial checkpoint to the bucket, then its record without `promoting`, and flipping its cell directory to bucket-backed.
+A host lost between the two writes leaves a cell whose data is safe and that nobody can open, until its host is decommissioned and the collector makes the second write.
 
 **Hand over**: Moving a cell between hosts during live migration by one conditional write of its record, for ephemeral and bucket-backed cells alike.
 The source closes the cell and makes an **offer** of it; the target **stages** a copy, whole and synced; the target's **move** writes the record, naming its own copy.
@@ -327,7 +328,7 @@ It limits concurrent moves.
 Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends.
 Decommissioning the host is a separate step.
 
-**Decommission** (a host): The VM manager's saying a host is gone for good, which writes its incarnation's tombstone in the bucket so the collector abandons that incarnation's ephemeral cells and refuses new forks from it.
+**Decommission** (a host): The VM manager's saying a host is gone for good, which writes its incarnation's tombstone in the bucket so the collector abandons that incarnation's ephemeral cells, finishes its promotions whose data is in the bucket, and refuses new forks from it.
 _Avoid_: forget (a shredded tenant's or cell's keys), evict
 
 **Origin**: The cell, closed segment number and writer epoch of a version's cut.

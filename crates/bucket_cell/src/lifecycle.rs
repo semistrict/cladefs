@@ -18,9 +18,7 @@ use crate::bucket::{self, Bucket, Created, Object, Updated};
 use crate::head::{self, Read};
 #[cfg(feature = "full")]
 use crate::keys::Parents;
-#[cfg(feature = "full")]
-use crate::layout::Origin;
-use crate::layout::{self, CellId, Head};
+use crate::layout::{self, CellId, Head, Origin};
 #[cfg(feature = "full")]
 use crate::record::Made;
 #[cfg(feature = "full")]
@@ -237,6 +235,26 @@ pub async fn decommissioned(
     Ok(bucket::head(bucket, &tombstone).await?.is_some())
 }
 
+/// Whether the host of `incarnation` was decommissioned, as the bucket of `child`, or that of
+/// the cell `child` was forked from, says.
+pub async fn incarnation_decommissioned(
+    bucket: &impl Bucket,
+    incarnation: u64,
+    child: CellId,
+    origin: Option<Origin>,
+) -> Result<bool, Error> {
+    if decommissioned(bucket, incarnation, child).await? {
+        return Ok(true);
+    }
+    if let Some(origin) = origin
+        && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(child)
+        && decommissioned(bucket, incarnation, origin.parent).await?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[cfg(feature = "full")]
 mod full_ops {
     use super::*;
@@ -270,26 +288,6 @@ mod full_ops {
         /// live at `(origin.at, origin.epoch)`, the collector retains that checkpoint, so no extra
         /// checkpoint probe is needed.
         Confirmed,
-    }
-
-    /// Whether the host of `incarnation` was decommissioned, as the bucket of `child`, or that of
-    /// the cell `child` was forked from, says.
-    pub async fn incarnation_decommissioned(
-        bucket: &impl Bucket,
-        incarnation: u64,
-        child: CellId,
-        origin: Option<Origin>,
-    ) -> Result<bool, Error> {
-        if decommissioned(bucket, incarnation, child).await? {
-            return Ok(true);
-        }
-        if let Some(origin) = origin
-            && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(child)
-            && decommissioned(bucket, incarnation, origin.parent).await?
-        {
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     /// Where an ephemeral cell is: on the host of `incarnation`, in its directory `copy`
@@ -559,11 +557,13 @@ mod full_ops {
     /// ([`promote_ephemeral`]).
     #[derive(Clone, Debug)]
     pub enum Promoted {
-        /// The cell's taking record carries `promoting: Some(incarnation)` at `end == 0`; a
-        /// [`crate::Writer`] may now upload the cell's live extents and complete cutover.
+        /// The cell's taking record carries `promoting: Some(incarnation)`; a [`crate::Writer`]
+        /// may now upload the cell's live extents and complete the cut-over: from its start too if
+        /// one before wrote its state, and not its record (`end > 0`).
         Ready(Head),
-        /// A prior promotion attempt already completed cutover past `end == 0`; the caller only
-        /// needs to finish flipping the local cell directory.
+        /// The cell was promoted before, both writes of its cut-over landed. The caller has its
+        /// local cell directory left to flip; another host may have taken the cell since
+        /// ([`Head::copy`]).
         AlreadyUploaded(Head),
     }
 
@@ -733,7 +733,8 @@ mod full_ops {
     /// (doc-25, TASK-698.3; spec_models::ephemeral), in `buckets` ([`ephemeral_buckets`], board
     /// 8517): its tombstone written in each ([`layout::decommissioned`], board 8519), so that no
     /// host of it makes a cell there from then on, and the collector ends the heads of its
-    /// ephemeral cells and unfinished promotions (board 15005).
+    /// ephemeral cells, and of its promotions whose data never landed, and finishes the promotions
+    /// whose data did ([`without_its_host`], boards 15005, 19664).
     pub async fn decommission(
         bucket: &impl Bucket,
         buckets: &BTreeSet<u16>,
@@ -1133,8 +1134,8 @@ mod full_ops {
 pub use full_ops::{
     CheckpointHint, OnHost, PromoteKeys, Promoted, create_ephemeral, decommission,
     decommissioned_hosts, delete_ephemeral, ephemeral_buckets, ephemeral_hosts, fork_ephemeral,
-    fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
-    incarnation_decommissioned, place_token, promote_ephemeral,
+    fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with, place_token,
+    promote_ephemeral,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -1154,28 +1155,38 @@ pub(crate) async fn abandon(bucket: &impl Bucket, child: CellId) -> Result<Head,
     .await
 }
 
-/// Ends `cell`'s ephemeral or unpromoted-promotion head conditional on the exact pre-check
-/// `version` observed before consulting `decommissioned`.
-/// Returns `Ok(None)` if `<cell>head` changed concurrently (caller must re-read).
-pub(crate) async fn abandon_ephemeral_at(
+/// What becomes of `head`, live, whose cell is kept on a host that was decommissioned: an ephemeral
+/// cell, or one whose promotion there never landed, is ended, its data lost with the host. One whose
+/// promotion wrote its state (`end > 0`), the first of a cut-over's two writes
+/// ([`crate::Writer::acknowledge_with_checkpoint`]), has all of it in the bucket, as nothing wrote
+/// the directory from before that write on: its promotion is finished for the host, and any host
+/// may take it from then on.
+///
+/// The token stays the one its promotion took it at, 0: no placement of it was ever published for a
+/// later one to be fenced from. What keeps the lost host from it is this write itself, which its own
+/// second one, late, is conditional on not finding ([`head::swap`]).
+pub(crate) fn without_its_host(head: &Head) -> Head {
+    match head.promoting.is_some() && head.end > 0 {
+        true => Head { promoting: None, copy: None, ..head.clone() },
+        false => ended(head.clone(), head.holder),
+    }
+}
+
+/// Writes `next` over `cell`'s head `observed`, if it is of `version` still: none if it changed
+/// since, for its caller to read again.
+pub(crate) async fn replace_at(
     bucket: &impl Bucket,
     cell: CellId,
-    observed: &Head,
-    version: &bucket::Version,
+    (observed, version): (&Head, &bucket::Version),
+    next: Head,
 ) -> Result<Option<Head>, Error> {
     let found = head::Read::from_observed(version.clone(), observed.clone());
-    let abandoned = ended(observed.clone(), observed.holder);
-    match head::write(bucket, cell, &found, abandoned).await {
+    match head::write(bucket, cell, &found, next).await {
         Ok(held) => Ok(Some(held.head)),
         Err(head::Unwritten::Changed) => Ok(None),
         Err(head::Unwritten::Refused(refused)) => Err(refused.into()),
         Err(head::Unwritten::Invalid(err)) => Err(err),
     }
-}
-
-/// Preview of `ended(head)` for dry-run collector surveys (`Writes::None`).
-pub(crate) fn ended_ephemeral_preview(head: &Head) -> Head {
-    ended(head.clone(), head.holder)
 }
 
 /// `head`, ended: its final epoch, which no writer takes, as `holder` ended it. What it names, it

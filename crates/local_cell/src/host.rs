@@ -1066,6 +1066,18 @@ pub fn read_promote_prepared_token_on(host: &Arc<Host>, path: &Path) -> Result<O
     Ok(Some(token))
 }
 
+/// cladefs: takes the placement token out of `PROMOTE_PREPARED_MARKER` on `path`, if it has one: it
+/// was asked for as the promotion was prepared, and is not of one prepared again, nor of the host
+/// that the cell was handed over to since (board 19656). The marker itself stays, which tells a
+/// deletion of the head that the promotion staged.
+pub fn forget_promote_prepared_token_on(host: &Arc<Host>, path: &Path) -> Result<bool, Error> {
+    let had = read_promote_prepared_token_on(host, path)?.is_some();
+    if had {
+        mark_promote_prepared_on(host, path, None)?;
+    }
+    Ok(had)
+}
+
 /// cladefs: writes `PROMOTING_MARKER` durably in `path` on `host` before swapping the bucket
 /// `Head` so no VM can reopen and write new local commits to the ephemeral cell across the commit
 /// point if the daemon crashes before `promote_host_dir_on` flips `store` (board 14975).

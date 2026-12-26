@@ -846,7 +846,7 @@ pub async fn boot_cluster_host(
 /// Creates a seeded bucket whose request gate dispatches waiting requests deterministically and
 /// returns `(bucket, gate, scheduler_abort_handle)`.
 pub fn seeded_bucket_with_scheduler(
-    objects: Arc<object_store::memory::InMemory>,
+    objects: Arc<dyn object_store::ObjectStore>,
     odds: bucket_cell::faults::Odds,
     every: Duration,
 ) -> (Arc<ObjectBucket>, Arc<bucket_cell::faults::Gate>, madsim::task::AbortHandle) {
@@ -885,7 +885,7 @@ pub fn seeded_bucket_with_scheduler(
 }
 
 pub fn seeded_bucket(
-    objects: Arc<object_store::memory::InMemory>,
+    objects: Arc<dyn object_store::ObjectStore>,
     odds: bucket_cell::faults::Odds,
     every: Duration,
 ) -> (Arc<ObjectBucket>, Arc<bucket_cell::faults::Gate>) {
@@ -1256,10 +1256,18 @@ pub fn world_of_objects()
 pub fn world_spaced(
     every: Duration,
 ) -> (Arc<ObjectBucket>, Arc<bucket_cell::faults::Gate>, Arc<object_store::memory::InMemory>) {
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let (bucket, seeded) = world_over(objects.clone(), every);
+    (bucket, seeded, objects)
+}
+
+/// A world whose bucket keeps its objects in `objects`.
+pub fn world_over(
+    objects: Arc<dyn object_store::ObjectStore>,
+    every: Duration,
+) -> (Arc<ObjectBucket>, Arc<bucket_cell::faults::Gate>) {
     let _ = cladefs::cladefsd::logging::to_stderr();
     bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
     drop(bucket_cell::buggify::violations());
-    let objects = Arc::new(object_store::memory::InMemory::new());
-    let (bucket, seeded) = seeded_bucket(objects.clone(), ODDS, every);
-    (bucket, seeded, objects)
+    seeded_bucket(objects, ODDS, every)
 }
