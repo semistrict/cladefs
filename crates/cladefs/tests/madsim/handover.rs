@@ -94,8 +94,9 @@ async fn a_move_of_a_cell_another_host_took_meanwhile_leaves_it_to_its_taker() {
             let grant = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
             let granted = connect(1).await.allow_cell_pre_copy(grant).await;
             // A grant is by placement alone, and gives a copy that nothing installs.
-            if token != 10 {
-                refused("a grant", granted.unwrap_err());
+            match token {
+                10 => drop(granted.unwrap()),
+                _ => refused("a grant", granted.unwrap_err()),
             }
             for host in [1, 2] {
                 let abort = AbortCellHandoverRequest { plan: Some(plan.clone()) };

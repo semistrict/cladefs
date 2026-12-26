@@ -157,7 +157,7 @@ fn broken(mut plan: CellHandover, broken: Broken, at: usize) -> Option<CellHando
             plan.cells = vec![again, again];
         }
         Broken::Unsorted => {
-            plan.cells = vec![persistent, HandoverCell { cell: id - 1, ..persistent }];
+            plan.cells = [3, 2].map(|cell| HandoverCell { cell, ..persistent }).to_vec();
         }
         // First, so that the order holds.
         Broken::ZeroCell => plan.cells[0].cell = 0,
@@ -206,7 +206,9 @@ proptest! {
         let decoded = Plan::decode(Some(&plan));
         prop_assert!(decoded.is_ok(), "refused {plan:?}");
         let decoded = decoded.unwrap();
-        prop_assert_eq!(decoded.memory.map_or(0, |cell| cell.id), plan.source_memory_cell);
+        let memory = (plan.source_memory_cell != 0)
+            .then_some(CellId { tenant: plan.tenant, id: plan.source_memory_cell });
+        prop_assert_eq!(decoded.memory, memory);
         prop_assert_eq!(decoded.cells.len(), plan.cells.len());
         for (said, got) in plan.cells.iter().zip(&decoded.cells) {
             prop_assert_eq!(got.cell, CellId { tenant: plan.tenant, id: said.cell });
@@ -225,6 +227,6 @@ proptest! {
         let plan = broken(plan, breaking, at);
         let refused = Plan::decode(plan.as_ref()).err();
         prop_assert!(refused.is_some(), "accepted {breaking:?}: {plan:?}");
-        prop_assert_eq!(refused.unwrap().code(), invalid().code());
+        prop_assert_eq!(crate::control::errno(&refused.unwrap()), Some(Errno::EINVAL));
     }
 }
