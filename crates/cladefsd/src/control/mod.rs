@@ -10,6 +10,7 @@
 //! the runtime's blocking threads, so that many calls waiting, syncs while object storage is slow,
 //! keep no other call waiting.
 
+pub mod cell_move;
 mod cells;
 mod disks_stats;
 mod exports;
@@ -105,19 +106,6 @@ impl Control {
         let path = daemon_cells::managed_cell_dir(self.disk_pool()?, id).await.map_err(status)?;
         Ok((id, path))
     }
-
-    /// Resolves `(tenant, cell)` for migration hand-over / abort.
-    pub(super) async fn resolve_migrating_cell(
-        &self,
-        tenant: u64,
-        cell: u64,
-    ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
-        let id = status::cell_id(tenant, cell)?;
-        if let Some(path) = crate::migration::outgoing_path(&self.daemon, id) {
-            return Ok((id, path));
-        }
-        self.resolve_cell(tenant, cell).await
-    }
 }
 
 /// Server-side response stream for `Cladefsd.ServeVmCells`.
@@ -133,20 +121,6 @@ boxed_service! {
         rpc import_memory(ImportMemoryRequest) -> ImportMemoryResponse = import_memory_rpc;
         rpc fork_cell(ForkCellRequest) -> ForkCellResponse = fork_cell_rpc;
         rpc warm_version(WarmVersionRequest) -> WarmVersionResponse = warm_version_rpc;
-        rpc migrate_ephemeral_cell(MigrateEphemeralCellRequest)
-            -> MigrateEphemeralCellResponse = migrate_ephemeral_cell_rpc;
-        rpc hand_over_ephemeral_cell(HandOverEphemeralCellRequest)
-            -> HandOverEphemeralCellResponse = hand_over_ephemeral_cell_rpc;
-        rpc abort_ephemeral_migration(AbortEphemeralMigrationRequest)
-            -> AbortEphemeralMigrationResponse = abort_ephemeral_migration_rpc;
-        rpc wait_ephemeral_hand_over(WaitEphemeralHandOverRequest)
-            -> WaitEphemeralHandOverResponse = wait_ephemeral_hand_over_rpc;
-        rpc prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest)
-            -> PrepareEphemeralPromotionResponse = prepare_ephemeral_promotion_rpc;
-        rpc promote_ephemeral_cell(PromoteEphemeralCellRequest)
-            -> PromoteEphemeralCellResponse = promote_ephemeral_cell_rpc;
-        rpc abort_ephemeral_promotion(AbortEphemeralPromotionRequest)
-            -> AbortEphemeralPromotionResponse = abort_ephemeral_promotion_rpc;
         rpc serve9p(Serve9pRequest) -> Serve9pResponse = serve9p_rpc;
         rpc stop9p(Stop9pRequest) -> Stop9pResponse = stop9p_rpc;
         rpc list9p_exports(List9pExportsRequest) -> List9pExportsResponse = list9p_exports_rpc;
