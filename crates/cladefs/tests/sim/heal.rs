@@ -299,7 +299,7 @@ impl ExecCtx {
                 return self.observer().milestone("final_cell_maybe_deleted");
             }
             assert!(!cell.told_durable(), "LOST CELL {id}: told durable, its head is {head:?}");
-            if cell.needs_reopen || cell.contested {
+            if cell.needs_reopen || !cell.surely_its_owners() {
                 // Its host lost, or its taking unsure, before anything told it durable.
                 return self.observer().milestone("final_cell_never_durable");
             }
@@ -442,7 +442,7 @@ impl ExecCtx {
     /// not from the owner's files.
     async fn reopen_healed(&mut self, idx: usize) -> Guest {
         let mut cell = self.model.cells[idx].clone();
-        let its_owners = !cell.needs_reopen && !cell.contested;
+        let its_owners = !cell.needs_reopen && cell.surely_its_owners();
         if its_owners && cell.public != Publicness::Yes {
             match self.open_healed(idx).await {
                 Ok(guest) => return guest,

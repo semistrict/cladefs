@@ -138,8 +138,6 @@ pub struct Handing {
     pub digests: Option<Vec<Vec<u8>>>,
     /// True once its target lost its disk (board 19633, as [`EphemeralModel::target_lost`]).
     pub target_lost: bool,
-    /// Whether the cell was its owner's for sure before.
-    pub contested: bool,
 }
 
 /// Peer WAL lifecycle state tracked for `SimFsync::Wal` cells.
@@ -204,8 +202,9 @@ pub struct CellModel {
     /// True while its owner was placed on a copy the cell may have moved on from, and no guest
     /// opened it since: the opening may be refused as stale, which its placing did not say.
     pub on_left_copy: bool,
-    /// True once a take, a hand-over or a promotion ended without a sure outcome: another host, or
-    /// another token, may hold the cell now. Cleared as a take succeeds.
+    /// True once a take, a drop or a promotion ended without a sure outcome: another host, or
+    /// another token, may hold the cell now, or its files be gone. Cleared as a take or a hand-over
+    /// succeeds. A hand-over under way says so by itself ([`Self::surely_its_owners`]).
     pub contested: bool,
     /// True once a deletion or a shredding ended without a sure outcome.
     pub maybe_deleted: bool,
@@ -626,11 +625,24 @@ impl CellModel {
         }
     }
 
-    /// Its hand-over ended with nothing moved: its owner's as it was before.
-    pub fn handing_aborted(&mut self) {
-        if let Some(handing) = self.handing.take() {
-            self.contested = handing.contested;
+    /// Its hand-over began on its source, which held it then, by the token the model has.
+    pub fn handing_started(&mut self, digests: Vec<Vec<u8>>) {
+        if let Some(handing) = self.handing.as_mut() {
+            handing.digests = Some(digests);
+            self.contested = false;
         }
+    }
+
+    /// Its hand-over ended with nothing moved: its owner's, but for what was asked of it since that
+    /// ended without a sure outcome (board 19981).
+    pub fn handing_aborted(&mut self) {
+        self.handing = None;
+    }
+
+    /// Whether its owner has it for sure, by the token the model has: no other host may, nor may
+    /// its files be gone.
+    pub fn surely_its_owners(&self) -> bool {
+        !self.contested && self.handing.is_none()
     }
 
     /// Its hand-over was accepted by a target whose disk was lost since: board 19887, its head

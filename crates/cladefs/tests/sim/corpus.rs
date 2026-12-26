@@ -587,6 +587,44 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(203, cfg, ops)));
     }
 
+    // 3b. Hand-overs that began and can't be received, their target cut off from their source, and
+    //     whose cells are dropped from the source meanwhile, its disk failing some of the drops
+    //     partway: aborted in the end, they leave those cells in doubt (board 19981). About a drop in
+    //     ten fails so: enough of them that no change of timing leaves none.
+    for seed in 209..=218 {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.buggify = false;
+        let cells = 0..6;
+        let mut ops = Vec::new();
+        for cell_idx in cells.clone() {
+            ops.push(Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            });
+            ops.push(Op::GuestWriteCommit {
+                cell_idx,
+                commit: SimCommit::Uploaded,
+                size: WriteSize::Block4K,
+                burst_len: 2,
+                salt: 73 + cell_idx,
+            });
+        }
+        ops.push(Op::NetworkFault { kind: NetFaultKind::Shifting { host_a: 1, host_b: 2 } });
+        ops.extend(cells.clone().map(|cell_idx| Op::HandoverCell {
+            cell_idx,
+            target_host: 2,
+            action: HandoverAction::CommitWithoutPreCopy,
+        }));
+        ops.push(Op::DiskFault { io_faults: true, nvme_latency: false, crash_cut: false });
+        ops.extend(cells.map(|cell_idx| Op::DropCell { cell_idx }));
+        out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
+    }
+
     out
 }
 
