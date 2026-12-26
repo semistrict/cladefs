@@ -667,8 +667,12 @@ mod guest {
             XfstestsFs::Ext4 => ("-o dax", ext4_layout::mke2fs_args(0, 0).join(" ")),
         };
         println!("{ASKED}{place} {}", tests.join(" "));
-        let mut check = Command::new("./check")
+        // With a session keyring, which a login gives: without one each `keyctl` gets one of its own,
+        // and the keys a test adds die with it. No test may wait on the console for input.
+        let mut check = Command::new("keyctl")
+            .args(["session", "-", "./check"])
             .args(tests)
+            .stdin(Stdio::null())
             .current_dir(XFSTESTS)
             .envs([
                 ("FSTYP", fs_kind.tag()),
