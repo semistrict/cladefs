@@ -25,7 +25,9 @@ use kept::{
     stale_acknowledged_framed_segment_does_not_shadow_newer_log,
 };
 use local_cell::MemDir;
-use rounds::{First, Kept, ROUNDS, recovering, recovering_after, same, twice, versioning};
+use rounds::{
+    FAILING, FULL_EVERY, First, Kept, ROUNDS, recovering, recovering_after, same, twice, versioning,
+};
 
 /// cladefs: each round runs twice, at once, and its two runs' crashes leave the same directories,
 /// and they end with the same: a round is a function of its seed alone, so that a round that failed
@@ -61,8 +63,16 @@ async fn keeps_what_it_recovered_after_a_kill_through_a_power_loss() {
 /// checkpoint and what it removes, or between its being put in place and synced, among them.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ephemeral_cell_recovers_a_prefix_of_its_commits() {
-    for round in 0..ROUNDS {
-        for first in [First::Kill, First::PowerLoss, First::TornPowerLoss] {
+    let mut unsynced = 0;
+    for round in 0..FAILING {
+        let killed = recovering_after(round, MemDir::serial(), First::Kill, Kept::Ephemeral).await;
+        unsynced += killed.unsynced_checkpoint as u64;
+    }
+    // Killed between putting a checkpoint in place and its sync, it recovers from one that a power
+    // loss could undo.
+    assert!(unsynced > 2, "{unsynced} rounds recovered from a checkpoint not synced");
+    for round in (0..FAILING).step_by(FULL_EVERY as usize) {
+        for first in [First::PowerLoss, First::TornPowerLoss] {
             recovering_after(round, MemDir::serial(), first, Kept::Ephemeral).await;
         }
     }

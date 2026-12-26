@@ -22,6 +22,10 @@ pub const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(3);
 /// How many recovering rounds the tests run.
 pub const ROUNDS: u64 = 300;
 const STEPS: usize = 200;
+/// The operations of a workload that its round's file system may fail from.
+pub const FAILING: u64 = 600;
+/// Of an ephemeral cell's rounds, one in this many recovers whatever its crash left.
+pub const FULL_EVERY: u64 = 16;
 
 /// Small segments, large extents and index files, so that workloads make many of each. cladefs:
 /// and extents small enough that a segment fills between commits, holding a segment and an extent
@@ -409,16 +413,26 @@ fn contents(cell: &LocalCell<MemDir>) -> Model {
 /// system fails, from a random version on, as the host crashes, and the directory that crash
 /// leaves. Returns that, what each commit began with, the last made durable, and the round's RNG,
 /// to carry on.
+///
+/// cladefs: an ephemeral cell's fails from each operation of one workload in turn, by the round:
+/// those just after a checkpoint is put in place among them, which a random one all but never is.
 async fn crashed_round(
     round: u64,
     dir: MemDir,
     first: First,
     kept: Kept,
 ) -> (MemDir, Vec<Model>, usize, StdRng) {
-    let mut rng = StdRng::seed_from_u64(round);
+    let mut rng = StdRng::seed_from_u64(match kept {
+        Kept::Persistent => round,
+        Kept::Ephemeral => round / FAILING,
+    });
     let cell = kept.made(dir.clone());
     let mut epochs = vec![Model::default()];
-    dir.fail_after(Some(rng.random_range(0..600)));
+    let failing = rng.random_range(0..FAILING);
+    dir.fail_after(Some(match kept {
+        Kept::Persistent => failing,
+        Kept::Ephemeral => round % FAILING,
+    }));
     let (durable, _) = workload(&mut rng, &cell, &mut epochs, Model::default(), 0).await;
     drop(cell);
     let crashed = stopped(&dir, first, round);
@@ -527,7 +541,28 @@ pub fn same(round: u64, first: &Left, second: &Left) {
 /// recovers a prefix of its commits, carries on, and crashes again after a flush, keeping what it
 /// committed. Returns the directories it left, and whether its first crash was in a commit.
 pub async fn recovering(round: u64, dir: MemDir) -> (Left, bool) {
-    recovering_after(round, dir, First::PowerLoss, Kept::Persistent).await
+    let Recovered { left, mid_commit, .. } =
+        recovering_after(round, dir, First::PowerLoss, Kept::Persistent).await;
+    (left, mid_commit)
+}
+
+/// What a recovering round saw.
+pub struct Recovered {
+    /// The directories it left.
+    pub left: Left,
+    /// Whether its first crash was in a commit.
+    pub mid_commit: bool,
+    /// cladefs: whether its cell recovered from a local checkpoint that a power loss could still
+    /// have undone, bringing back the one before it.
+    #[allow(dead_code, reason = "the crash test's ephemeral rounds count it; Shuttle has none")]
+    pub unsynced_checkpoint: bool,
+}
+
+/// cladefs: whether a power loss could bring back another local checkpoint than `dir` holds.
+fn has_unsynced_checkpoint(dir: &MemDir) -> bool {
+    let held = |dir: &MemDir| dir.files().into_iter().find(|(path, _)| path == "local-checkpoint");
+    let now = held(dir);
+    (0..8).any(|seed| held(&dir.crash(seed)) != now)
 }
 
 /// Round `round` of the recovering rounds, its cell first stopping as `first` says, then as
@@ -535,11 +570,17 @@ pub async fn recovering(round: u64, dir: MemDir) -> (Left, bool) {
 /// to what its unsynced writes hold: a power loss after it carried on and flushed keeps what it
 /// committed since (board 5744). And one as soon as it recovered leaves what opens as a prefix too:
 /// recovering removed nothing that only what it read, durable or not, says is not needed.
-pub async fn recovering_after(round: u64, dir: MemDir, first: First, kept: Kept) -> (Left, bool) {
+pub async fn recovering_after(round: u64, dir: MemDir, first: First, kept: Kept) -> Recovered {
     let (crashed, epochs, durable, mut rng) = crashed_round(round, dir, first, kept).await;
     let mut left = vec![("its first crash", digest(&crashed))];
     let mid_commit = durable + 1 < epochs.len();
 
+    let unsynced_checkpoint = kept == Kept::Ephemeral && has_unsynced_checkpoint(&crashed);
+    // An ephemeral cell has a round for each operation, to find the few that leave such a
+    // checkpoint: of the others, some go on.
+    if kept == Kept::Ephemeral && !unsynced_checkpoint && !round.is_multiple_of(FULL_EVERY) {
+        return Recovered { left, mid_commit, unsynced_checkpoint };
+    }
     let recovered = |dir: MemDir, after: &str| {
         let cell = (kept.opened(dir))
             .unwrap_or_else(|e| panic!("round {round}, {after}: the cell doesn't open: {e:?}"));
@@ -553,7 +594,12 @@ pub async fn recovering_after(round: u64, dir: MemDir, first: First, kept: Kept)
         (cell, epoch)
     };
     let (cell, epoch) = recovered(crashed.clone(), "crashed");
-    drop(recovered(crashed_again(&crashed, first, round + 2 * ROUNDS), "crashed as it recovered"));
+    // Of what recovering from a checkpoint not synced left, a power loss keeps what it will: the
+    // checkpoint before it, say, and the removal of a segment that one alone names.
+    for seed in 0..if unsynced_checkpoint { 64 } else { 1 } {
+        let lost = crashed_again(&crashed, first, round + (2 + seed) * ROUNDS);
+        drop(recovered(lost, "crashed as it recovered"));
+    }
     // What it recovered is sealed, and minting resumes past it.
     let info = cell.info().unwrap();
     for (extent, _) in cell.extents().unwrap() {
@@ -582,7 +628,7 @@ pub async fn recovering_after(round: u64, dir: MemDir, first: First, kept: Kept)
     rebuilds(round, &cell).await;
     drop(cell);
     left.push(("its last directory", digest(&crashed)));
-    (left, mid_commit)
+    Recovered { left, mid_commit, unsynced_checkpoint }
 }
 
 /// Checks that `cell`'s footers, its open segment closed by a commit, say what it holds as of that
