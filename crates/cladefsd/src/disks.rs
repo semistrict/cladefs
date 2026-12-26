@@ -657,6 +657,9 @@ impl DiskPool {
         let cached = self.index.lock().unwrap().get(&cell).cloned();
         if let Some(cached) = cached {
             if entry_exists(&cached).await? {
+                // Its making may have begun since: it is reserved from before it has a directory, or
+                // is in the index.
+                self.told(cell)?;
                 return Ok(Some(cached));
             }
             bucket_cell::buggify::maybe_yield_sync("disks::find_cell_evict");
@@ -665,7 +668,6 @@ impl DiskPool {
         for disk in &self.disks {
             let candidate = Self::cell_path(disk, cell);
             if entry_exists(&candidate).await? {
-                // Its making may have begun since: it is reserved from before its directory is.
                 self.told(cell)?;
                 self.index.lock().unwrap().insert(cell, candidate.clone());
                 return Ok(Some(candidate));
@@ -917,14 +919,20 @@ mod tests {
         let pool = DiskPool::from_roots(&host, &[root.path().join("disk")]).await.unwrap();
         let pool = Arc::new(pool);
         let cell = CellId { tenant: 0, id: 1 };
-        let mut making = None;
-        let found = pool.find_cell_with(cell, async |_: &Path| {
-            making = Some(pool.reserve_untold(cell)?);
-            Ok(true)
-        });
-        assert_eq!(found.await, Err(Errno::EBUSY));
-        drop(making);
-        let found = pool.find_cell_with(cell, async |_: &Path| Ok(false)).await;
-        assert_eq!(found, Ok(None));
+        // Its making got as far as its directory, or as far as the index too.
+        for indexed in [false, true] {
+            if indexed {
+                pool.register_cell(cell, DiskPool::cell_path(&pool.disks[0], cell));
+            }
+            let mut making = None;
+            let found = pool.find_cell_with(cell, async |_: &Path| {
+                making = Some(pool.reserve_untold(cell)?);
+                Ok(true)
+            });
+            assert_eq!(found.await, Err(Errno::EBUSY), "indexed: {indexed}");
+            drop(making);
+            let found = pool.find_cell_with(cell, async |_: &Path| Ok(false)).await;
+            assert_eq!(found, Ok(None));
+        }
     }
 }

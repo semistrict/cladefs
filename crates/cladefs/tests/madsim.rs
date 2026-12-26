@@ -1609,6 +1609,8 @@ enum Asking {
     ForkSized,
     ForkEphemeral,
     Import,
+    /// With a version of its own.
+    ImportVersioned,
     ImportEphemeral,
     GuestNew,
     GuestNewEphemeral,
@@ -1635,7 +1637,7 @@ impl Drop for Imported {
 }
 
 impl Asking {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Create,
         Self::CreatePlaced,
         Self::CreateEphemeral,
@@ -1644,6 +1646,7 @@ impl Asking {
         Self::ForkSized,
         Self::ForkEphemeral,
         Self::Import,
+        Self::ImportVersioned,
         Self::ImportEphemeral,
         Self::GuestNew,
         Self::GuestNewEphemeral,
@@ -1677,6 +1680,7 @@ impl Asking {
             let importing = ImportMemoryRequest {
                 file: file.0.to_str().unwrap().into(),
                 ephemeral: self == Self::ImportEphemeral,
+                make_version: self == Self::ImportVersioned,
                 ..Default::default()
             };
             let imported = control.import_memory(importing).await;
@@ -1726,7 +1730,7 @@ impl Asking {
 
     /// Whether the cell is a memory file's import.
     fn imports(self) -> bool {
-        matches!(self, Self::Import | Self::ImportEphemeral)
+        matches!(self, Self::Import | Self::ImportVersioned | Self::ImportEphemeral)
     }
 
     /// Whether the cell is a fork, which holds what its parent's version does.
@@ -1794,20 +1798,28 @@ async fn used_on<T: Send + 'static, F: std::future::Future<Output = T> + Send>(
 
 /// As long as this is kept, a cluster's bucket goes out as a daemon begins to clear a cell whose
 /// making failed, its disk working again, until the cluster's faults are healed: the clearing waits
-/// for the bucket, and with it the call that asked for the cell.
+/// for the bucket, and with it the call that asked for the cell. And its disk calls often fail as a
+/// daemon begins to publish an import, whole by then, which seldom fails so late by itself.
 struct ClearedWithoutBucket {
-    /// The process has one such failpoint, and may run several of its tests at once.
+    /// The process has one of each failpoint, and may run several of its tests at once.
     _alone: std::sync::MutexGuard<'static, ()>,
 }
 
 impl ClearedWithoutBucket {
-    const POINT: &str = "cladefsd::clearing_untold";
+    const CLEARING: &str = "cladefsd::clearing_untold";
+    const PUBLISHING: &str = "cladefsd::publishing_import";
 
     fn of(cluster: &Cluster) -> Self {
         static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (faults, simulation) = (Arc::clone(&cluster.faults), std::thread::current().id());
-        fail::cfg_callback(Self::POINT, move || {
+        fail::cfg_callback(Self::PUBLISHING, move || {
+            if std::thread::current().id() == simulation {
+                host_fs::faults::set(host_fs::faults::Odds { fail: 0.3, reads: 0.0 });
+            }
+        })
+        .unwrap();
+        fail::cfg_callback(Self::CLEARING, move || {
             if std::thread::current().id() == simulation {
                 host_fs::faults::set(host_fs::faults::Odds::NONE);
                 let out = bucket_cell::faults::Odds::NONE;
@@ -1829,7 +1841,8 @@ async fn made_or_uncleared(
 
 impl Drop for ClearedWithoutBucket {
     fn drop(&mut self) {
-        fail::remove(Self::POINT);
+        fail::remove(Self::CLEARING);
+        fail::remove(Self::PUBLISHING);
     }
 }
 
@@ -1858,10 +1871,10 @@ async fn a_cell_taken_before_its_making_is_cleared_stays() {
         while taken.len() < TAKEN || !some(&taken, Asking::forks) || !some(&taken, Asking::imports)
         {
             let round = rounds.next().expect("too few cells were left to take");
-            // An import every other time: it fails late, its cell made, the least often.
+            // An import every other time.
             let asking = [Asking::ForkPlaced, Asking::ForkSized, Asking::CreatePlaced];
             let asking = match round % 2 {
-                0 => Asking::Import,
+                0 => [Asking::Import, Asking::ImportVersioned][round as usize / 2 % 2],
                 _ => asking[round as usize / 2 % asking.len()],
             };
             let failing =
@@ -1912,11 +1925,12 @@ async fn a_cell_taken_before_its_making_is_cleared_stays() {
     asking.await.unwrap();
 }
 
-/// Board 19989: a new ephemeral cell whose making failed, however far it got, and whose maker's
-/// daemon died before it could clear it, the bucket being out, goes at the daemon's next start:
-/// nobody was told its ID, and nobody will ask for it again.
+/// Board 19989: a new ephemeral cell, or an import still staged, whose making failed, however far it
+/// got, and whose maker's daemon died before it could clear it, the bucket being out, goes at the
+/// daemon's next start, with its versions: nobody was told its ID, and nobody will ask for it again.
+/// (A persistent cell at its own path is kept then, for a caller that may have named it.)
 #[madsim::test]
-async fn ephemeral_makings_refused_go_at_the_next_start() {
+async fn makings_refused_go_at_the_next_start() {
     use bucket_cell::layout::CellId;
     const LEFT: usize = 6;
     const ROUNDS: usize = 600;
@@ -1926,22 +1940,35 @@ async fn ephemeral_makings_refused_go_at_the_next_start() {
     let asking = manager.spawn(async move {
         let of = versioned(&cluster).await;
         let mut told = std::collections::BTreeSet::from([CellId { tenant: 0, id: of.0 }]);
-        let mut left = 0;
+        // How many were left, by how each was asked for.
+        let mut left = std::collections::BTreeMap::new();
         let mut rounds = 0..ROUNDS;
-        while left < LEFT {
+        while left.values().sum::<usize>() < LEFT || !left.contains_key(&Asking::ImportVersioned) {
             let round = rounds.next().expect("too few cells were left to clear");
-            let asking = [Asking::CreateEphemeral, Asking::ForkEphemeral, Asking::ImportEphemeral];
+            let asking = [
+                Asking::CreateEphemeral,
+                Asking::ForkEphemeral,
+                Asking::ImportEphemeral,
+                Asking::ImportVersioned,
+            ];
             let asking = asking[round % asking.len()];
-            let failing =
-                || host_fs::faults::set(host_fs::faults::Odds { fail: 0.05, reads: 0.02 });
+            // The versioned one's only once it is whole, its version uploaded.
+            let failing = || {
+                if asking != Asking::ImportVersioned {
+                    host_fs::faults::set(host_fs::faults::Odds { fail: 0.05, reads: 0.02 });
+                }
+            };
             let made = made_or_uncleared(asking.ask(&cluster, of, failing)).await;
             if let Some(id) = made {
                 cluster.heal_faults();
                 told.insert(CellId { tenant: 0, id });
                 continue;
             }
-            if !sim::cluster::cells_on(cluster.host_node(1)).is_subset(&told) {
-                left += 1;
+            let host = cluster.host_node(1);
+            let staged = !sim::heal::staged_on(host).is_empty();
+            let unmade = !sim::cluster::cells_on(host).is_subset(&told);
+            if staged || unmade && asking != Asking::ImportVersioned {
+                *left.entry(asking).or_insert(0) += 1;
                 cluster.crash_host(1, false, true).await;
             }
             cluster.heal_faults();
@@ -2011,7 +2038,7 @@ async fn makings_refused_leave_nothing() {
             }
         }
         assert_eq!(refused.len(), Asking::ALL.len(), "each fails at times: {refused:?}");
-        assert!(reserved > 0, "no clearing failed");
+        assert!(reserved > 0, "no cell still to be cleared was refused as busy");
         assert!(made.values().any(|asking| asking.forks()), "no fork was made: {made:?}");
         sim::heal::untold_cleared(&cluster, 1, &told).await;
         for (cell, asking) in made.into_iter().filter(|(_, asking)| !asking.imports()) {

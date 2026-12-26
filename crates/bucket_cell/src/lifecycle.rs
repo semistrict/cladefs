@@ -1231,8 +1231,9 @@ pub enum UnmadeHead {
     Untaken,
     /// Newly created head (root or fork) that is either still untaken (`epoch == 0, end == 0`) or
     /// taken solely by this creator's pre-persisted `holder` (`epoch == 1, head.holder == holder`),
-    /// refusing any head taken by another writer even under the same host fencing token (review
-    /// 439 #2793, review 444 #2812/#2813).
+    /// whatever it wrote since, its versions among it (review 1886 #7469): refuses any head taken by
+    /// another writer even under the same host fencing token (review 439 #2793, review 444
+    /// #2812/#2813).
     OwnedBy { holder: u64 },
 }
 
@@ -1245,11 +1246,7 @@ fn unmade_head_matches(found: &Head, expected: UnmadeHead) -> bool {
     match expected {
         UnmadeHead::Untaken => untaken,
         UnmadeHead::OwnedBy { holder } => {
-            untaken
-                || (holder != 0
-                    && found.epoch == 1
-                    && found.holder == holder
-                    && found.versions.is_empty())
+            untaken || (holder != 0 && found.epoch == 1 && found.holder == holder)
         }
     }
 }

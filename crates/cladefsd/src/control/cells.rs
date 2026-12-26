@@ -402,6 +402,7 @@ async fn importing_managed_cell(
     let disk = pool.pick_disk().map_err(status)?;
     let making = async |staging: PathBuf, minted: cladefs_core::CellId| {
         let imported = importing(staging.clone(), cladefs_core::CellOf::Minted(minted)).await?;
+        fail::fail_point!("cladefsd::publishing_import");
         let published = publish_staged(daemon, pool, &disk, minted, &staging).await;
         published.map_err(|(_, errno)| cells::CellError::from(errno))?;
         Ok(imported)
