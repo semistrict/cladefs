@@ -13,8 +13,8 @@ use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, cells_marked, control, 
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::model::{
-    BlockSpec, CellModel, ClusterModel, Handing, PinnedReader, Publicness, VersionSnapshot,
-    is_loss_error,
+    BlockSpec, CellModel, ClusterModel, Handing, Migrating, PinnedReader, Publicness,
+    VersionSnapshot, is_loss_error,
 };
 use super::observer::{
     ActiveFaults, CoverageReport, Outcome, ProtocolObserver, StepObservation, WalPhase, steps_told,
@@ -1877,14 +1877,19 @@ impl ExecCtx {
             };
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.migrate_ephemeral_cell(req)).await {
                 Ok(Ok(_)) => {
-                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                        (eph.migrating_to, eph.target_lost) = (Some(dst), false);
-                    }
+                    self.model.cells[idx].ephemeral_migrating(dst);
                     self.observer().milestone("ephemeral_migration_started");
                     Outcome::Done
                 }
                 Ok(Err(st)) => Outcome::refused(&st),
-                Err(_) => Outcome::GaveUp,
+                // Its source goes on with it, whether or not anyone waits (board 19956).
+                Err(_) => {
+                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
+                        eph.migrating = Migrating::Maybe;
+                    }
+                    self.observer().milestone("ephemeral_migration_unsure");
+                    Outcome::GaveUp
+                }
             }
         })
     }
@@ -1892,8 +1897,7 @@ impl ExecCtx {
     fn op_hand_over_ephemeral(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
-            let Some(dst) = self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to)
-            else {
+            let Migrating::To(dst) = self.model.cells[idx].migrating() else {
                 return Outcome::Skipped;
             };
             let src = self.model.cells[idx].owner;
@@ -1946,17 +1950,17 @@ impl ExecCtx {
     ) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
-            let Some(dst) = self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to)
-            else {
+            let migrating = self.model.cells[idx].migrating();
+            if migrating == Migrating::No {
                 return Outcome::Skipped;
-            };
+            }
             let src = self.model.cells[idx].owner;
             let cell_id = self.model.cells[idx].cell;
             let tenant = self.model.cells[idx].tenant;
             let Ok(mut cli) = self.connect_on_manager(src).await else {
                 return Outcome::GaveUp;
             };
-            if try_handover_first {
+            if try_handover_first && let Migrating::To(dst) = migrating {
                 // Whatever it answers, the abort tells: done, the cell stayed.
                 self.model.cells[idx].maybe_handed_over(dst);
                 let _ = madsim::time::timeout(
@@ -1973,10 +1977,24 @@ impl ExecCtx {
             {
                 Ok(Ok(_)) => {
                     self.model.cells[idx].ephemeral_stayed();
-                    self.observer().milestone("ephemeral_migration_aborted");
+                    self.observer().milestone(match migrating {
+                        Migrating::Maybe => "ephemeral_migration_unsure_aborted",
+                        Migrating::No | Migrating::To(_) => "ephemeral_migration_aborted",
+                    });
                     Outcome::Done
                 }
-                Ok(Err(st)) => Outcome::refused(&st),
+                Ok(Err(st)) => {
+                    // Its source knows of none, or the cell was promoted since, as none is while
+                    // one is under way: the start that gave no answer came to nothing.
+                    let errno = cladefs::cladefsd::control::errno(&st);
+                    if matches!(errno, Some(Errno::ENOENT | Errno::ENOTSUP))
+                        && migrating == Migrating::Maybe
+                        && let Some(eph) = self.model.cells[idx].ephemeral.as_mut()
+                    {
+                        eph.migrating = Migrating::No;
+                    }
+                    Outcome::refused(&st)
+                }
                 Err(_) => Outcome::GaveUp,
             }
         })
