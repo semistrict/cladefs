@@ -737,6 +737,11 @@ pub struct UploadStatus {
 }
 
 impl Progress {
+    /// The cell's latest commit, as last observed ([`Shared::observe`]).
+    fn latest(&self) -> u64 {
+        self.seen.back().map_or(self.head_acknowledged, |(epoch, _)| *epoch)
+    }
+
     /// Notes the cell's commits through `epoch` acknowledged in the bucket head, clearing their
     /// unuploaded age entries so `upload_oldest_pending_seconds` reflects only commits not yet
     /// acknowledged in the bucket (board 16616, board 16774).
@@ -1273,6 +1278,12 @@ fn upload_site(original_line: u32, probability: f64) -> bool {
 struct Slots {
     acknowledged_segments: u64,
     checkpointed: u64,
+    /// The commit through which the bucket's acknowledgements go at once, uncoalesced: the latest
+    /// when a waiter last asked, or the window's last when it was last half full. A commit, not a
+    /// flag: its segment may still be framing, neither uploading nor acknowledged, as an earlier
+    /// one's acknowledgement ends (board 19944).
+    ack_through: u64,
+    /// Whether the bucket is yet to acknowledge `ack_through`, as of the turn's start.
     ack_urgent: bool,
     ack_wait: Option<BoxFuture<'static, ()>>,
     ack_wanted: bool,
@@ -1323,8 +1334,7 @@ impl Slots {
     ) {
         if in_flight.ready_to_ack() {
             self.ack_wanted = true;
-            if in_flight.unacknowledged_len() >= IN_FLIGHT {
-                self.ack_urgent = true;
+            if in_flight.half_full_through().is_some() {
                 self.ack_wait = None;
             } else if self.ack_wait.is_none()
                 && !coalesce.is_zero()
@@ -1897,13 +1907,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         loop {
             // cladefs: a test's uploader panicking (board 8507).
             fail::fail_point!("upload::turn");
-            if let Err(err) = self.observe() {
-                return self.fail(&writer, err);
-            }
             if let Err(err) = self.retry_pending_acks(&mut state).await {
                 return self.fail(&writer, err);
             }
-            let (stop, cut, failed) = self.poll_control_flags(&mut state);
+            let (stop, cut, failed) = match self.poll_control_flags(&mut state) {
+                Ok(flags) => flags,
+                Err(err) => return self.fail(&writer, err),
+            };
             // cladefs: failed beside it, its keeper having panicked (board 8507): it stops, as cut
             // short, what it has in flight left to the cell's log.
             if failed {
@@ -2017,13 +2027,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         Ok(())
     }
 
-    fn poll_control_flags(&self, state: &mut UploadLoop) -> (bool, bool, bool) {
-        let mut progress = self.progress();
-        let wanted = std::mem::take(&mut progress.wanted);
+    fn poll_control_flags(&self, state: &mut UploadLoop) -> Result<(bool, bool, bool), Failure> {
+        // Taken before the cell's latest commit is observed: what is wanted is a commit made by
+        // then, which not every asker names ([`bucket_cell::host_disk::Urge`], the peer WAL's).
+        let wanted = std::mem::take(&mut self.progress().wanted);
+        self.observe()?;
+        let progress = self.progress();
         state.urgent |= wanted;
-        state.slots.ack_urgent |= wanted;
+        let latest = wanted.then(|| progress.latest());
+        let through = latest.max(state.in_flight.half_full_through());
+        state.slots.ack_through = state.slots.ack_through.max(through.unwrap_or(0));
+        state.slots.ack_urgent = progress.head_acknowledged < state.slots.ack_through;
         state.close |= state.urgent;
-        (progress.stop, progress.cut, progress.failed.is_some())
+        Ok((progress.stop, progress.cut, progress.failed.is_some()))
     }
 
     async fn gather_step(
@@ -2124,9 +2140,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if state.slots.ack_wanted && state.slots.ack_work.is_none() && ack_due {
             state.slots.ack_wanted = false;
             state.slots.ack_wait = None;
-            if state.in_flight.is_empty() {
-                state.slots.ack_urgent = false;
-            }
             let writer = writer.clone();
             state.slots.ack_work = Some(async move { writer.acknowledge().await }.boxed());
         }
@@ -3559,10 +3572,12 @@ impl InFlight {
         acked
     }
 
-    /// How many segments are still unacknowledged (both active PUTs and completed PUTs waiting
-    /// behind an earlier segment or head acknowledgement).
-    fn unacknowledged_len(&self) -> usize {
-        self.segments.len()
+    /// The commit the window's segments end with, if half of it or more is unacknowledged (both
+    /// active PUTs and completed PUTs waiting behind an earlier segment or head acknowledgement):
+    /// no time to coalesce.
+    fn half_full_through(&self) -> Option<u64> {
+        let last = self.segments.back().filter(|_| self.segments.len() >= IN_FLIGHT);
+        last.map(Uploading::epoch)
     }
 
     /// Remaining upload slots respecting both active PUT concurrency ([`IN_FLIGHT`]) and total
