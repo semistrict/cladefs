@@ -76,10 +76,11 @@ class GuestResults(unittest.TestCase):
 
     def test_a_summary_of_each_case_as_its_repeats_end(self):
         cases = ["fxfs-guest-dax", "fxfs-guest-checks-dax", "fxfs-guest-crash-dax", "extent-guest"]
-        guest_results.start(self.results, 3, cases)
+        with mock.patch.object(guest_results.host_cpu, "model", return_value="Intel(R) Xeon(R) 6975P-C"):
+            guest_results.start(self.results, 3, cases)
         self.assertEqual(json.loads((self.results / "run.json").read_text()),
                          {"commit": "abc123", "knobs": {**KNOBS, "CLADEFS_BUILD_COMMIT": "abc123"},
-                          "repeats": 3, "cases": cases})
+                          "repeats": 3, "cases": cases, "cpu": "Intel(R) Xeon(R) 6975P-C"})
         self.assertEqual([each["outcome"] for each in guest_results.load(self.results)["cases"]],
                          ["unrun"] * 4)
         self.ended("fxfs-guest-dax", *(outcome("fxfs-guest-dax", k, "pass") for k in [1, 2, 3]))

@@ -1121,6 +1121,9 @@ pub(crate) fn promote_dir<D: Dir>(
         dir.sync_dir("").context("syncing promoted cell description")?;
     }
 
+    // What a disk that fails here leaves: a persistent cell's directory, still marked as one being
+    // promoted (board 19835).
+    ensure!(!bucket_cell::buggify!(0.10), "buggify: failed after converting the description");
     dir.replace(PROMOTED_MARKER, b"1").context("writing promoted marker")?;
     for marker in [LOCAL_CHECKPOINT, PROMOTE_PREPARED_MARKER, PROMOTING_MARKER] {
         match dir.remove(marker) {

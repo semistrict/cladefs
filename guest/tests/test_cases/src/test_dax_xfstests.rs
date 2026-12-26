@@ -82,7 +82,7 @@ const EXCLUDED: [&str; 6] = [
     "xfs/310",
     // They dump with four streams at once, whose records xfsdump's threads write over each other in
     // its inventory now and then (its `flock` of a descriptor they share keeps none of them out), on
-    // any filesystem: xfsrestore then drops a stream and says SUCCESS (board 19783).
+    // any filesystem: xfsrestore then drops a stream and says SUCCESS (board 19957).
     "xfs/059", "xfs/060",
 ];
 
@@ -119,8 +119,8 @@ const KNOWN_FAILURES_WITH_XFS_DEBUG: [&str; 2] = [
 /// for another fails its case, as it may be coverage lost.
 #[cfg(feature = "host")]
 const KNOWN_SKIPS: [&str; 53] = [
-    // The guest's kernel has no device-mapper, whose targets these lose, fail or delay writes with
-    // (a kernel of the tests' own could: board 19711).
+    // The guest's kernel has no device-mapper, whose targets these lose, fail or delay writes with.
+    // The xfs-debug kernel has none either, as those targets fail with DAX.
     "Cannot run tests with fsdax on ",
     "This test requires dm linear support",
     "This test requires a valid $LOGWRITES_DEV",
@@ -211,7 +211,7 @@ const KNOWN_SKIPS_WITH_XFS_DEBUG: [&str; 6] = [
 
 /// [`KNOWN_SKIPS`]' of every kernel but the xfs-debug one, which runs these tests.
 #[cfg(feature = "host")]
-const KNOWN_SKIPS_WITHOUT_XFS_DEBUG: [&str; 5] = [
+const KNOWN_SKIPS_WITHOUT_XFS_DEBUG: [&str; 6] = [
     // They run on XFS_DEBUG, which the release kernel is built without.
     "Require XFS built with CONFIG_XFS_DEBUG",
     "XFS error injection requires CONFIG_XFS_DEBUG",
@@ -219,6 +219,7 @@ const KNOWN_SKIPS_WITHOUT_XFS_DEBUG: [&str; 5] = [
     // They check or repair a mounted XFS, which takes CONFIG_XFS_ONLINE_SCRUB.
     "Scrub not supported",
     "xfs_io scrub support is missing",
+    "xfs_io repair support is missing",
 ];
 
 /// Set in the guest if its kernel is the xfs-debug one.

@@ -86,15 +86,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
         }
         if fallback_to_cold {
-            if !self.ask(through, Awaited::Uploaded)? {
-                self.wait(&Waiting::For(Awaited::Uploaded, through)).await?;
+            if !self.ask(Awaited::Uploaded(through))? {
+                self.wait(Awaited::Uploaded(through)).await?;
             }
             return Ok(());
         }
         if self.progress().head_acknowledged < through && replicator.durable_through() < through {
             // Commits were already drained by a concurrent flush/upload; wait until durable.
-            if !self.ask(through, Awaited::Uploaded)? {
-                self.wait(&Waiting::For(Awaited::Uploaded, through)).await?;
+            if !self.ask(Awaited::Uploaded(through))? {
+                self.wait(Awaited::Uploaded(through)).await?;
             }
         }
         // Wake the uploader loop without setting `wanted = true` so commits coalesce inside the

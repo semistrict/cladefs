@@ -6,8 +6,8 @@
 # calls directly to the kernel's exact-arity kw_sys_<name> entrypoints instead of going
 # through variadic libc::syscall() -> kw_uk_syscall -> sys_call_table. This accelerates
 # futex/gettid/getrandom/statx/etc. and keeps wasm-ld from pulling libuk_dynsys.a (linked
-# lazily after program_local.o). Wasm64Arg is kept separate from SyscallArg so patch 0003
-# remains a verbatim backport of rust-lang/rust#167880.
+# lazily after program_local.o). Wasm64Arg is kept separate from SyscallArg so patch 0001
+# remains rust-lang/rust#167880 verbatim.
 
 diff --git a/std/src/sys/pal/unix/syscall.rs b/std/src/sys/pal/unix/syscall.rs
 --- a/std/src/sys/pal/unix/syscall.rs
