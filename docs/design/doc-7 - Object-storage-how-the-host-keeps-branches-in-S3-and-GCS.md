@@ -316,6 +316,7 @@ Compaction is a writer's, never the collector's.
 At a checkpoint the writer picks its own segments that are less than half live, and its small ones once it has many, but none that a version or a fork reads.
 It asks the block device over the cell to empty their extents: only that knows which of an extent's blocks are live.
 The block device writes those blocks again in a flush of its own, which takes no more of them than are live by then, and frees the extents.
+That flush reads nothing, as the guest's own wait for it: it says what it lacks, which is read with nothing locked, and is tried again.
 The segments they were in are dead once that is acknowledged, as any whose extents are freed.
 So bytes are copied in one place, once, and an extent never moves: it is freed, or stays where it was written.
 A round writes no more than the cell uploaded of its own since the last, and nothing while the disk is under pressure: it doubles a cell's uploads at worst.

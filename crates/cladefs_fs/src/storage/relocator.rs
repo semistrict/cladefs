@@ -5,8 +5,8 @@
 //! What relocates for a cell (doc-27): the cell's writer asks the block device over it to empty the
 //! extents of its sparse segments (`local_cell::Relocation`), as only the block device knows which
 //! of their blocks are live, and a [`Relocator`] of whoever opened the block device has it do so
-//! ([`BlockDevice`]'s module docs, Relocating): it reads what is live in them beside whatever its
-//! user does with the block device, and writes that again between its flushes.
+//! ([`BlockDevice`]'s module docs, Relocating): it reads what that takes beside whatever its user
+//! does with the block device, and has what is live written again between its flushes.
 //!
 //! A block device whose extents a guest's window maps may not free them until the window maps what
 //! replaced them. Its user does that ([`Relocator::start_with`], [`relocate`], [`free_dying`]):
@@ -54,15 +54,15 @@ impl Relocator {
         blocks: &Arc<BlockDevice>,
         unflushed: Unflushed,
     ) -> Result<Self, Error> {
-        Self::start_with(cell, blocks, move |blocks, read, _| async move {
+        Self::start_with(cell, blocks, move |blocks, relocating, _| async move {
             let free = free_dying(&blocks);
-            relocate(&blocks, read, unflushed, free).await.map(Some)
+            relocate(&blocks, relocating, unflushed, free).await.map(Some)
         })
     }
 
-    /// As [`Relocator::start`], but that `empty` has the block device relocate what was read, if
-    /// anything is live, and free what is dying ([`relocate`]); or answers none, which leaves it for
-    /// the cell's next round. The relocator stops only once it returns, soon after it is told to.
+    /// As [`Relocator::start`], but that `empty` has the block device relocate what it is given, and
+    /// free what is dying ([`relocate`]); or answers none, which leaves it for the cell's next
+    /// round. The relocator stops only once it returns, soon after it is told to.
     ///
     /// No commit but the block device's own falls in with what `empty` does
     /// ([`OpenCell::hold_relocations`]).
@@ -72,7 +72,7 @@ impl Relocator {
         empty: F,
     ) -> Result<Self, Error>
     where
-        F: Fn(Arc<BlockDevice>, Option<Relocating>, Stopping) -> E + Send + Sync + 'static,
+        F: Fn(Arc<BlockDevice>, Relocating, Stopping) -> E + Send + Sync + 'static,
         E: Future<Output = Result<Option<Relocated>, Error>> + Send,
     {
         let runtime = cladefs_core::bucket::bucket_runtime_on(&cell.host)
@@ -133,7 +133,7 @@ struct Run<F> {
 
 impl<F, E> Run<F>
 where
-    F: Fn(Arc<BlockDevice>, Option<Relocating>, Stopping) -> E,
+    F: Fn(Arc<BlockDevice>, Relocating, Stopping) -> E,
     E: Future<Output = Result<Option<Relocated>, Error>>,
 {
     async fn serve(mut self, mut requests: Relocations, blocks: &Weak<BlockDevice>) {
@@ -143,18 +143,9 @@ where
                 () = self.stopping.stopped() => return,
                 request = requests.next() => request,
             };
-            let (Some(mut request), Some(blocks)) = (request, blocks.upgrade()) else { return };
-            let read = tokio::select! {
-                biased;
-                () = self.stopping.stopped() => return,
-                read = blocks.read_relocating(&request.extents) => read,
-            };
-            // Before anything waits for a flush, which may wait for uploads that need the room.
-            request.let_go_of_room();
-            let emptied = match read {
-                Ok(read) => self.relocate(&blocks, read).await,
-                Err(error) => Err(error.context("reading what is live")),
-            };
+            let (Some(request), Some(blocks)) = (request, blocks.upgrade()) else { return };
+            let relocating = blocks.relocating(request.extents.clone());
+            let emptied = self.relocate(&blocks, relocating).await;
             match emptied {
                 Ok(Some(written)) => request.done(Ok(written)),
                 // Not done, and the request dropped: its round asks for no more.
@@ -167,53 +158,65 @@ where
         }
     }
 
-    /// Relocates what was `read`, waiting for the block device's user to flush its changes if it is
-    /// to: the bytes written, or none if it did not in time, or takes no more.
+    /// Has `blocks` empty what is `relocating`, reading what that takes as it says, and waiting for
+    /// its user to flush its changes if it is to: the bytes written, or none if it did not in time,
+    /// or takes no more.
     async fn relocate(
         &mut self,
         blocks: &Arc<BlockDevice>,
-        mut read: Option<Relocating>,
+        mut relocating: Relocating,
     ) -> Result<Option<u64>, Error> {
         let (wait, most) = BUSY;
-        for _ in 0..=most {
-            {
+        let mut waited = 0;
+        loop {
+            let tried = {
                 let _turn = tokio::select! {
                     biased;
                     () = self.stopping.stopped() => return Ok(None),
                     turn = self.turn.lock() => turn,
                 };
-                match (self.empty)(Arc::clone(blocks), read, self.stopping.clone()).await? {
-                    Some(Relocated::Emptied(written)) => return Ok(Some(written)),
-                    Some(Relocated::Busy(again)) => read = Some(again),
-                    None => return Ok(None),
+                (self.empty)(Arc::clone(blocks), relocating, self.stopping.clone()).await?
+            };
+            // Its turn over, for others meanwhile.
+            relocating = match tried {
+                Some(Relocated::Emptied(written)) => return Ok(Some(written)),
+                Some(Relocated::Unread(mut lacking)) => tokio::select! {
+                    biased;
+                    () = self.stopping.stopped() => return Ok(None),
+                    read = blocks.read_relocating(&mut lacking) => {
+                        read.context("reading what is live")?;
+                        lacking
+                    }
+                },
+                Some(Relocated::Busy(again)) if waited < most => {
+                    bucket_cell::buggify::probe("relocation_waits_for_a_flush");
+                    waited += 1;
+                    tokio::select! {
+                        biased;
+                        () = self.stopping.stopped() => return Ok(None),
+                        () = tokio::time::sleep(wait) => again,
+                    }
                 }
-            }
-            bucket_cell::buggify::probe("relocation_waits_for_a_flush");
-            tokio::select! {
-                biased;
-                () = self.stopping.stopped() => return Ok(None),
-                () = tokio::time::sleep(wait) => {}
-            }
+                Some(Relocated::Busy(_)) | None => return Ok(None),
+            };
         }
-        Ok(None)
     }
 }
 
-/// Has `blocks` write what was `read` again, if anything was ([`BlockDevice::relocate`]), and
-/// unless it is busy, runs `free`, which frees what is dying then ([`free_dying`]). That failing is
+/// Has `blocks` empty what is `relocating` ([`BlockDevice::relocate`]), and, unless it is to be
+/// tried again, runs `free`, which frees what is dying then ([`free_dying`]), and commits that: if it
+/// failed too, unless the block device did, as it freed what it wrote before. `free` failing is
 /// logged alone: what was written is, and the extents stay dying, named by the image's root, for a
 /// later flush or relocation to free.
 pub async fn relocate(
     blocks: &Arc<BlockDevice>,
-    read: Option<Relocating>,
+    relocating: Relocating,
     unflushed: Unflushed,
     free: impl Future<Output = Result<(), Error>>,
 ) -> Result<Relocated, Error> {
-    let relocated = match read {
-        Some(read) => write_again(blocks, read, unflushed).await?,
-        None => Relocated::Emptied(0),
-    };
-    if let Relocated::Emptied(_) = relocated {
+    let relocated = write_again(blocks, relocating, unflushed).await;
+    let again = matches!(relocated, Ok(Relocated::Busy(_) | Relocated::Unread(_)));
+    if !again && !blocks.is_failed() {
         if bucket_cell::buggify!() {
             // A crash finds them dying, named by the root alone.
             bucket_cell::buggify::probe("relocated_not_freed_yet");
@@ -223,7 +226,7 @@ pub async fn relocate(
             log::warn!("cladefs: freeing what was relocated, left for later: {error:#}");
         }
     }
-    Ok(relocated)
+    relocated
 }
 
 /// [`BlockDevice::relocate`], from a task.

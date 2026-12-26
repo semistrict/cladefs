@@ -2344,8 +2344,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         .boxed()
     }
 
-    /// cladefs: a relocation round over its cell, `writer`'s ([`relocations::round`]), within the
-    /// host's uploads' budget: how it ended. A task of its own, as its spawn runs its keeper, not
+    /// cladefs: a relocation round over its cell, `writer`'s ([`relocations::round`]): how it
+    /// ended. A task of its own, as its spawn runs its keeper, not
     /// polled by the run: it waits for the block device's commits, which may wait for what the run
     /// does meanwhile, a commit's upload for its gather (Codex's review of d33a6c360). A failure
     /// fails nothing but the round.
@@ -2355,16 +2355,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         (bucket, pins): (Arc<B>, Arc<relocations::Pins>),
         mode: relocations::RoundMode,
     ) -> Round {
-        let (cell, uploads) = (self.cell().clone(), self.uploads.clone());
-        let host = self.host.clone();
+        let (cell, host) = (self.cell().clone(), self.host.clone());
         let (ended, round) = futures::channel::oneshot::channel();
         let (abort, registration) = futures::future::AbortHandle::new_pair();
         let (done, gone) = futures::channel::oneshot::channel::<()>();
         *self.relocation.lock().unwrap() = Some((abort, gone));
         let ending = async move {
             fail::fail_point!("upload::relocating", |_| Err(anyhow::anyhow!("failpoint")));
-            let of = (&bucket, &uploads);
-            relocations::round(&cell, &writer, of, &pins, host.as_ref(), mode).await
+            relocations::round(&cell, &writer, &bucket, &pins, host.as_ref(), mode).await
         };
         let ending = futures::future::Abortable::new(ending, registration);
         let child_token = self.stop_token.get().and_then(std::sync::Weak::upgrade);

@@ -25,6 +25,9 @@
 //! only once every extent in one is freed. So it asks for some to be emptied
 //! ([`BlockDevice::relocate`]), however much of them is live: their live blocks are written again,
 //! in a flush of their own, and their dead ones are not, which only the block device tells apart.
+//! That flush reads nothing of the extent device, which may take its bucket, while the block
+//! device's user waits for it: it says what it lacks, which is read with nothing locked
+//! ([`BlockDevice::read_relocating`]), and is tried again.
 //!
 //! **The window.** A block device opened with a window ([`BlockDevice::open_mapped`]) maps its
 //! contents into it from offset 0, as far as the window goes: what reads and fetches reach, as
@@ -45,7 +48,7 @@
 
 use crate::format::{self, DYING_KEPT, JournalEntry, MAX_LISTED, MAX_ROOT_BYTES, Root, TreeRoot};
 pub use crate::pages::Relocating;
-use crate::pages::{Failure, MAX_CACHED_NODES, Pages, Plan, REMAP_BATCH};
+use crate::pages::{Failure, MAX_CACHED_NODES, Pages, Plan, REMAP_BATCH, Unread};
 use crate::window::{Extents, Run, Window};
 use anyhow::{Context as _, Error, bail, ensure};
 use extent_device::{Device, DeviceHolder, ExtentId, MAX_ROOT};
@@ -94,6 +97,9 @@ pub enum Relocated {
     /// Nothing: there are changes not flushed, which it would commit too ([`Unflushed::Wait`]), or
     /// a flush is staged. What it was given, to try again once they are flushed.
     Busy(Relocating),
+    /// Nothing, but flush what was not: it takes more than was read. What it was given, to try again
+    /// once the rest is ([`BlockDevice::read_relocating`]).
+    Unread(Relocating),
 }
 
 /// What [`BlockDevice::relocate`] does if there are changes not flushed.
@@ -201,6 +207,8 @@ struct Inner {
     memory: Option<Arc<crate::MemoryTracker>>,
     /// Last `CommittedTree::merge_gen()` pulled into `self.pages.tree`.
     synced_merge_gen: u64,
+    /// How often `pages` went back to what the last commit left ([`BlockDevice::abort_staged`]).
+    rollbacks: u64,
 }
 
 /// Never-held-across-I/O committed view of the radix tree and delta journal so `runs*`,
@@ -236,6 +244,8 @@ impl Drop for ClosingGuard<'_> {
 /// publish the new `CommittedView` and bump `tree_epoch` BEFORE exposing retired extents to
 /// concurrent reclamation.
 struct PendingDying {
+    /// The bytes of the extents the commit wrote.
+    written: u64,
     list: Option<ExtentId>,
     dying_lists: Vec<ExtentId>,
     dying: Vec<ExtentId>,
@@ -459,6 +469,9 @@ pub struct BlockDevice {
     committed: Mutex<CommittedView>,
     /// Never-held-across-I/O lock guarding `active_runs`, `dying`, and `freeing_batches`.
     reclaim: Mutex<ReclaimState>,
+    /// Held while frees deferred are made without `inner` locked, before which it is taken: by one
+    /// at a time, so that who commits them knows them made.
+    reclaiming: HybridMutex<()>,
     /// Never-reused monotonic epoch incremented on every tree apply, stage, rollback, or terminal
     /// root-commit failure, readable lock-free so callers can validate snapshot freshness
     /// (review 387 #2327, review 389 #2355, review 393 #2382).
@@ -561,7 +574,7 @@ struct Flush<'a> {
     /// Stops it, until it commits.
     cancel: Option<&'a AtomicBool>,
     /// Extents it empties.
-    relocating: Option<Relocating>,
+    relocating: Option<&'a mut Relocating>,
 }
 
 /// Payload written alongside a `Root` commit in [`BlockDevice::commit_root_inner`].
@@ -640,6 +653,7 @@ impl BlockDevice {
             inner,
             committed,
             reclaim,
+            reclaiming: HybridMutex::new(()),
             tree_epoch,
             failed,
             window,
@@ -733,6 +747,7 @@ impl BlockDevice {
             max_cached_nodes: MAX_CACHED_NODES,
             memory: None,
             synced_merge_gen: 0,
+            rollbacks: 0,
         })
     }
 
@@ -761,6 +776,7 @@ impl BlockDevice {
             max_cached_nodes: MAX_CACHED_NODES,
             memory: None,
             synced_merge_gen: 0,
+            rollbacks: 0,
         };
         let mut reclaim = ReclaimState::default();
         let Some(root) = decoded else {
@@ -1571,7 +1587,9 @@ impl BlockDevice {
 
     /// Async variant of [`Self::free_dying`].
     pub async fn free_dying_async(&self, cancel: &AtomicBool) -> Result<(), Error> {
-        self.reclaim_deferred_dying_async(cancel).await;
+        // Another's frees under way done, and none begun until these are committed.
+        let turn = self.reclaiming.lock_async().await;
+        self.reclaim_in_turn(&turn, cancel).await;
         // Locked, so that no flush is writing extents, which the commit would seal.
         let inner = self.lock_async().await?;
         if inner.staged.is_some() {
@@ -1587,6 +1605,12 @@ impl BlockDevice {
 
     /// Async variant of [`Self::reclaim_deferred_dying`].
     async fn reclaim_deferred_dying_async(&self, cancel: &AtomicBool) {
+        let turn = self.reclaiming.lock_async().await;
+        self.reclaim_in_turn(&turn, cancel).await;
+    }
+
+    /// [`Self::reclaim_deferred_dying`], `_turn` being the one of `self.reclaiming`.
+    async fn reclaim_in_turn(&self, _turn: &HybridGuard<'_, ()>, cancel: &AtomicBool) {
         const CHUNK: usize = 256;
         if self.window.is_some() {
             return;
@@ -2269,6 +2293,7 @@ impl BlockDevice {
             }
             self.tree_epoch.fetch_add(1, Ordering::Release);
         }
+        inner.rollbacks += 1;
         Ok(())
     }
 
@@ -2353,47 +2378,30 @@ impl BlockDevice {
         Ok(())
     }
 
-    /// Reads what emptying `extents`, extents of the device's cell and their bytes, takes: what is
-    /// live in them, as of the last flush, and where it is named; or none, if nothing is, all of
-    /// them freed or dying already.
-    ///
-    /// Nothing is locked meanwhile, as it may take the bucket, and it may be dropped; and it holds
-    /// in memory at most the bytes of `extents`. [`BlockDevice::close`] refuses while it runs, as
-    /// it does with extents pinned.
-    pub async fn read_relocating(
-        &self,
-        extents: &[(ExtentId, u64)],
-    ) -> Result<Option<Relocating>, Error> {
-        ensure!(!self.read_only, "block device is read-only");
-        let (asked, journal, memory, (snapshot, _pin)) = {
-            let inner = self.lock_async().await?;
-            // Dying already, a list of them among them: freed soon, nothing live in them.
-            let mut dying: BTreeSet<ExtentId> =
-                inner.dying_lists.iter().copied().chain(inner.list).collect();
-            {
-                let reclaim = self.reclaim();
-                dying
-                    .extend(reclaim.dying.iter().chain(reclaim.freeing_batches.values().flatten()));
-            }
-            let asked: Vec<_> =
-                extents.iter().filter(|(extent, _)| !dying.contains(extent)).copied().collect();
-            let journal = inner.pages.journal_extents();
-            (asked, journal, inner.memory.clone(), self.pinned_root()?)
-        };
-        let (relocating, loaded) =
-            snapshot.read_relocating(&**self.device, &asked, &journal, memory).await?;
-        self.try_merge_loaded(loaded);
-        Ok(relocating)
+    /// `extents`, extents of the device's cell and their bytes, to be emptied
+    /// ([`BlockDevice::relocate`]): nothing of them read yet.
+    pub fn relocating(&self, extents: Vec<(ExtentId, u64)>) -> Relocating {
+        Relocating::new(extents, self.block_size() as usize)
     }
 
-    /// Empties the extents `relocating` was read of ([`BlockDevice::read_relocating`]), whatever
-    /// was flushed since: writes their live blocks again in a flush of its own, which leaves them
-    /// dying, whatever share of them is live; but of one the delta journal named then and the tree
-    /// does now, which stays until asked for again. Then [`BlockDevice::free_dying`] frees them;
-    /// but of a block device with a window, whose flushes free them, a batch at a time.
+    /// Reads what [`BlockDevice::relocate`] found `relocating` to lack ([`Relocated::Unread`]).
+    ///
+    /// Nothing is locked meanwhile, as it may take the bucket, and it may be dropped.
+    /// [`BlockDevice::close`] refuses while it runs, as it does with extents pinned.
+    pub async fn read_relocating(&self, relocating: &mut Relocating) -> Result<(), Error> {
+        let (tree, _pin) = self.pinned_root()?;
+        relocating.read(&**self.device, tree).await
+    }
+
+    /// Empties what is `relocating`: writes the live blocks again in a flush of its own, which
+    /// leaves the extents dying, whatever share of them is live. Then [`BlockDevice::free_dying`]
+    /// frees them; but of a block device with a window, whose flushes free them, a batch at a time.
+    ///
+    /// It reads nothing of the extent device for that, but says that something is unread; unless it
+    /// was tried many times over, with flushes between that each took something more.
     pub fn relocate(
         &self,
-        relocating: Relocating,
+        mut relocating: Relocating,
         unflushed: Unflushed,
     ) -> Result<Relocated, Error> {
         let mut inner = self.lock()?;
@@ -2401,16 +2409,17 @@ impl BlockDevice {
             return Ok(Relocated::Busy(relocating));
         }
         self.flush_locked_sync(&mut inner, Flush::default())?;
-        let flush = Flush { relocating: Some(relocating), ..Flush::default() };
-        let written = self.flush_locked_sync(&mut inner, flush)?;
-        Ok(Relocated::Emptied(written.unwrap_or(0)))
+        self.plan_relocating(&inner, &mut relocating);
+        let flush = Flush { relocating: Some(&mut relocating), ..Flush::default() };
+        let flushed = self.flush_locked_sync(&mut inner, flush);
+        Self::relocated(&mut inner, relocating, flushed)
     }
 
     /// Async variant of [`BlockDevice::relocate`]. Not to be dropped before it is done: a flush
     /// dropped fails the block device.
     pub async fn relocate_async(
         &self,
-        relocating: Relocating,
+        mut relocating: Relocating,
         unflushed: Unflushed,
     ) -> Result<Relocated, Error> {
         ensure!(
@@ -2422,9 +2431,39 @@ impl BlockDevice {
             return Ok(Relocated::Busy(relocating));
         }
         self.flush_commit_async(&mut inner, Flush::default()).await?;
-        let flush = Flush { relocating: Some(relocating), ..Flush::default() };
-        let written = self.flush_commit_async(&mut inner, flush).await?;
-        Ok(Relocated::Emptied(written.unwrap_or(0)))
+        self.plan_relocating(&inner, &mut relocating);
+        let flush = Flush { relocating: Some(&mut relocating), ..Flush::default() };
+        let flushed = self.flush_commit_async(&mut inner, flush).await;
+        Self::relocated(&mut inner, relocating, flushed)
+    }
+
+    /// Gets what is `relocating` ready for a flush of the contents as they are.
+    fn plan_relocating(&self, inner: &Inner, relocating: &mut Relocating) {
+        // Dying already, a list of them among them: freed soon, nothing live in them.
+        let mut dying: BTreeSet<ExtentId> =
+            inner.dying_lists.iter().copied().chain(inner.list).collect();
+        {
+            let reclaim = self.reclaim();
+            dying.extend(reclaim.dying.iter().chain(reclaim.freeing_batches.values().flatten()));
+        }
+        relocating.plan_from(&dying, inner.rollbacks, inner.memory.as_ref());
+    }
+
+    /// What came of the flush that was to empty what is `relocating`.
+    fn relocated(
+        inner: &mut Inner,
+        relocating: Relocating,
+        flushed: Result<Option<u64>, Error>,
+    ) -> Result<Relocated, Error> {
+        match flushed {
+            Ok(written) => Ok(Relocated::Emptied(written.unwrap_or(0))),
+            Err(error) if error.is::<Unread>() => {
+                // It may be tried no more: the nodes its plan read are no more to it than others.
+                inner.pages.trim_nodes();
+                Ok(Relocated::Unread(relocating))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether a flush now would commit what `unflushed` says it is not to.
@@ -2453,7 +2492,7 @@ impl BlockDevice {
         inner: &mut Inner,
         flush: Flush<'_>,
     ) -> Result<Option<u64>, Error> {
-        let Flush { capacity, mut on_durable, cancel, mut relocating } = flush;
+        let Flush { capacity, mut on_durable, cancel, relocating } = flush;
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(Cancelled.into());
         }
@@ -2468,10 +2507,21 @@ impl BlockDevice {
             return Ok(None);
         }
         let device = &**self.device;
+        let emptying = match relocating {
+            Some(relocating) => {
+                self.sync_warm_nodes(inner);
+                let emptying = inner.pages.emptying(device, relocating).await?;
+                if emptying.is_none() {
+                    return Ok(None);
+                }
+                emptying
+            }
+            None => None,
+        };
         let t_plan = crate::Timer::start();
         let mut applied_journal = false;
         let mut written = 0;
-        if !changed && inner.staged.is_none() && relocating.is_none() {
+        if !changed && inner.staged.is_none() && emptying.is_none() {
             // Capacity-only commit on an otherwise clean device: preserve both the committed
             // radix tree and any committed delta journal without writing new extents (review 452
             // #2892).
@@ -2491,7 +2541,7 @@ impl BlockDevice {
                 cb();
             }
             applied_journal = true;
-        } else if changed && inner.staged.is_none() && capacity.is_none() && relocating.is_none() {
+        } else if changed && inner.staged.is_none() && capacity.is_none() && emptying.is_none() {
             let (cell, mut next) = (device.cell(), inner.mint);
             let mint = || mint_extent(cell, &mut next);
             let jplan = inner.pages.plan_journal(mint, self.options.max_extent_blocks);
@@ -2505,7 +2555,7 @@ impl BlockDevice {
                     .commit_journal_root_async(inner, &jplan, on_durable.take())
                     .await
                     .context("flushing the block device")?;
-                written = jplan.bytes();
+                written = pending.written;
                 let t_apply = crate::Timer::start();
                 inner.pages.apply_journal(jplan);
                 let clear_pages = self.window.is_none();
@@ -2531,17 +2581,17 @@ impl BlockDevice {
         if !applied_journal {
             self.sync_warm_nodes(inner);
             let planned =
-                changed || relocating.is_some() || !inner.pages.journal_entries().is_empty();
+                changed || emptying.is_some() || !inner.pages.journal_entries().is_empty();
             let mut plan = if planned {
                 let (cell, mut next) = (device.cell(), inner.mint);
                 let mint = || mint_extent(cell, &mut next);
                 let plan = inner
                     .pages
                     .plan_cancellable(
-                        device,
+                        emptying.as_ref().map_or(device.into(), |emptying| emptying.source),
                         mint,
                         self.options.max_extent_blocks,
-                        relocating.as_mut(),
+                        emptying.as_ref(),
                         cancel,
                     )
                     .await;
@@ -2574,7 +2624,7 @@ impl BlockDevice {
                     return Err(err);
                 }
             };
-            written = plan.bytes(device.block_size() as usize);
+            written = pending.written;
             let clear_pages = self.window.is_none();
             if planned {
                 let t_apply = crate::Timer::start();
@@ -2870,7 +2920,8 @@ impl BlockDevice {
                     CommitPayload::Journal { plan } => wrote.push(plan.extent),
                 }
                 let failed = free(device, &wrote).await;
-                self.reclaim().frees_uncommitted |= frees_committed;
+                // What it freed too, not only what the commit would have taken.
+                self.reclaim().frees_uncommitted |= frees_committed || failed.len() < wrote.len();
                 carried.restore(self, inner, failed);
                 return Err(error);
             }
@@ -2892,15 +2943,20 @@ impl BlockDevice {
         // updates `self.committed` and bumps `tree_epoch` synchronously (zero `.await` points),
         // then calls `install_pending_dying` so no concurrent `reclaim_deferred_dying` can free an
         // extent that a `runs*` snapshot could still observe.
+        let written = match payload {
+            CommitPayload::Tree { plan, .. } => plan.bytes(device.block_size() as usize),
+            CommitPayload::Journal { plan } => plan.bytes(),
+        };
+        let written = written + list.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64);
         let list = list.map(|(extent, _)| extent);
         if self.window.is_none() {
-            Ok(PendingDying { list, dying_lists: Vec::new(), dying: next_dying })
+            Ok(PendingDying { written, list, dying_lists: Vec::new(), dying: next_dying })
         } else {
             let mut dying_lists = carried.lists;
             dying_lists.extend(carried.named);
             let mut dying = carried.dying;
             dying.extend(plan_dead.iter().copied());
-            Ok(PendingDying { list, dying_lists, dying })
+            Ok(PendingDying { written, list, dying_lists, dying })
         }
     }
 
@@ -3069,6 +3125,57 @@ mod tests {
             flush_reads <= 98,
             "trim_keeping thrashed surviving leaf cache during scan_liveness: {flush_reads} reads"
         );
+    }
+
+    /// A commit its device refuses before it begins, of a root with what it names or alone, changes
+    /// nothing, and is made again; one that fails later may have been made, and fails the block
+    /// device.
+    #[test]
+    fn a_commit_refused_before_it_begins_is_made_again() {
+        const BS: usize = 4096;
+        type Change = fn(&BlockDevice) -> Result<(), Error>;
+        let changes: [Change; 2] =
+            [|blocks| blocks.write(0, &[7; BS]), |blocks| blocks.resize(8 * BS as u64)];
+        for (change, begun) in
+            changes.into_iter().flat_map(|change| [(change, false), (change, true)])
+        {
+            let refusing = Arc::new(AtomicBool::new(false));
+            let mut fake = FakeDevice::new(1 << 12, BS as u32);
+            let refuse = refusing.clone();
+            fake.set_op_callback(move |op| {
+                let refused = matches!(op, Op::PostBarrier | Op::Flush)
+                    && refuse.swap(false, Ordering::AcqRel);
+                let error = || anyhow::anyhow!("a commit made to fail");
+                match (refused, begun) {
+                    (false, _) => Ok(()),
+                    (true, false) => Err(error().context(extent_device::BeforeCommit)),
+                    (true, true) => Err(error()),
+                }
+            });
+            let blocks = BlockDevice::open(DeviceHolder::new(fake), Options::default()).unwrap();
+            blocks.write(BS as u64, &[9; BS]).unwrap();
+            blocks.flush().unwrap();
+            change(&blocks).unwrap();
+            refusing.store(true, Ordering::Release);
+            let error = blocks.flush().unwrap_err();
+            assert!(!refusing.load(Ordering::Acquire), "no commit: {error:#}");
+            assert_eq!(blocks.is_failed(), begun, "{error:#}");
+            if begun {
+                continue;
+            }
+            let was = (blocks.size().unwrap(), read_whole(&blocks));
+            blocks.flush().unwrap();
+            let device = blocks.device().snapshot().unwrap();
+            let again = BlockDevice::open(device, Options::default()).unwrap();
+            assert_eq!((again.size().unwrap(), read_whole(&again)), was);
+            again.check().unwrap();
+        }
+    }
+
+    fn read_whole(blocks: &BlockDevice) -> Vec<u8> {
+        let mut read = vec![0; blocks.size().unwrap() as usize];
+        blocks.read(0, &mut read).unwrap();
+        read
     }
 
     #[test]

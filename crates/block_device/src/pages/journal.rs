@@ -487,13 +487,13 @@ impl Pages {
 
     pub(super) async fn fold_journal(
         &self,
-        device: &dyn Device,
-        mut relocating: Option<&mut Relocating>,
+        source: Source<'_>,
+        emptying: Option<&Emptying<'_>>,
         cancel: Option<&AtomicBool>,
     ) -> Result<JournalFold, Error> {
         let block_size = self.block_size();
         // Promote self-owned delta-journal extents (`journal_owned`, carrying valid owners
-        // trailers and still >= 1/sparse_denom live, and not relocating) directly into the radix
+        // trailers and still >= 1/sparse_denom live, and not emptied) directly into the radix
         // tree without rewriting their data blocks; fold any remaining (older unowned or sparse) journal chunks
         // into `rewritten` before sparse compaction so newer journal bytes take precedence over
         // stale blocks in sparse radix-tree extents.
@@ -506,7 +506,7 @@ impl Pages {
                 let mut promote = |entry: &JournalEntry, live: u32| {
                     if self.journal_owned.contains(&entry.extent)
                         && !self.unverified_journal.contains(&entry.extent)
-                        && !(relocating.as_deref()).is_some_and(|asked| asked.empties(entry.extent))
+                        && !emptying.is_some_and(|asked| asked.journaled.contains(&entry.extent))
                     {
                         if live > 0
                             && (live as u64) * self.sparse_denom
@@ -571,11 +571,6 @@ impl Pages {
                     rewritten.insert(index, RewrittenEntry::JournalCache);
                 } else if self.recent.contains_key(&index) {
                     rewritten.insert(index, RewrittenEntry::Recent);
-                } else if let Some(chunk) = relocating
-                    .as_deref_mut()
-                    .and_then(|relocating| relocating.take_block(at.extent, at.block))
-                {
-                    rewritten.insert(index, RewrittenEntry::Owned(chunk));
                 } else if let Some(mapped) =
                     self.mapped(index * block_size as u64, block_size as u64)
                 {
@@ -591,7 +586,7 @@ impl Pages {
             }
             if !journal_reads.is_empty() {
                 journal_reads.sort_unstable_by_key(|&(extent, block, _)| (extent, block));
-                read_rewrites(device, block_size, journal_reads, &mut rewritten, cancel).await?;
+                read_rewrites(source, block_size, journal_reads, &mut rewritten, cancel).await?;
             }
         }
         Ok(JournalFold { promoted_extents, promoted_owners, promoted_chunks, rewritten })
@@ -661,7 +656,7 @@ impl JournalPlan {
             };
             return written
                 .with_context(|| format!("writing delta-journal extent {:?}", self.extent))
-                .map_err(Failure::from_fused_commit);
+                .map_err(Failure::from_commit);
         }
         let len = self.data.len();
         if len <= TRANSFER_PIECE {
@@ -681,7 +676,7 @@ impl JournalPlan {
                 .await;
             return written
                 .with_context(|| format!("writing delta-journal extent {:?}", self.extent))
-                .map_err(Failure::from_fused_commit);
+                .map_err(Failure::from_commit);
         }
         let pieces: Vec<Range<usize>> = (0..len)
             .step_by(TRANSFER_PIECE)
@@ -704,14 +699,14 @@ impl JournalPlan {
                 )
                 .await;
             written.map_err(|error| match commits {
-                Some(_) => Failure::from_fused_commit(error),
+                Some(_) => Failure::from_commit(error),
                 None => Failure::Writing(
                     error.context(format!("writing {:?} at {}", self.extent, piece.start)),
                 ),
             })?;
         }
         if last.is_none() {
-            device.commit_root(root).await.map_err(Failure::Committing)?;
+            device.commit_root(root).await.map_err(Failure::from_commit)?;
         }
         if let Some(cb) = on_durable {
             cb();

@@ -138,16 +138,16 @@ impl NodeLevel {
 
     pub(super) async fn read(
         self,
-        device: &dyn Device,
+        source: impl Into<Source<'_>>,
         index: u64,
         at: Ref,
         no_fill: bool,
     ) -> Result<Node, Error> {
         let mut block = vec![0; self.block_size].into_boxed_slice();
         if no_fill {
-            read_block_no_fill(device, at.extent, at.block, &mut block).await?;
+            read_block_no_fill(source, at.extent, at.block, &mut block).await?;
         } else {
-            read_block(device, at.extent, at.block, &mut block).await?;
+            read_block(source, at.extent, at.block, &mut block).await?;
         }
         self.decode(index, block)
     }
@@ -436,23 +436,23 @@ impl Tree {
     /// top down, reads in flight at once. Places outside the tree are left out.
     pub(super) async fn load(
         &mut self,
-        device: &dyn Device,
+        source: impl Into<Source<'_>>,
         places: impl IntoIterator<Item = Place>,
     ) -> Result<(), Error> {
-        self.load_cancellable(device, places, None).await
+        self.load_cancellable(source, places, None).await
     }
 
     /// Cancellable variant of [`Tree::load`] that stops between levels/batches when `cancel` is
     /// set (board 18707).
     pub(super) async fn load_cancellable(
         &mut self,
-        device: &dyn Device,
+        source: impl Into<Source<'_>>,
         places: impl IntoIterator<Item = Place>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), Error> {
         check_cancel(cancel)?;
         let done = self
-            .load_checked_with(device, places, false, || {
+            .load_checked_with(source, places, false, || {
                 !cancel.is_some_and(|c| c.load(Ordering::Acquire))
             })
             .await?;
@@ -467,20 +467,21 @@ impl Tree {
     /// (board 15816, review 461 #2936).
     pub(super) async fn load_no_fill(
         &mut self,
-        device: &dyn Device,
+        source: impl Into<Source<'_>>,
         places: impl IntoIterator<Item = Place>,
     ) -> Result<(), Error> {
-        self.load_checked_with(device, places, true, || true).await?;
+        self.load_checked_with(source, places, true, || true).await?;
         Ok(())
     }
 
     pub(super) async fn load_checked_with(
         &mut self,
-        device: &dyn Device,
+        source: impl Into<Source<'_>>,
         places: impl IntoIterator<Item = Place>,
         no_fill: bool,
         mut should_continue: impl FnMut() -> bool,
     ) -> Result<Option<usize>, Error> {
+        let source = source.into();
         let now = self.next_tick();
         let Some(wanted) = self.wanted(places, now) else {
             return Ok(Some(0));
@@ -500,12 +501,12 @@ impl Tree {
             let mut read = futures::stream::iter(reads)
                 .map(|(index, at)| async move {
                     let node = match at {
-                        Some(at) => geometry.read(device, index, at, no_fill).await?,
+                        Some(at) => geometry.read(source, index, at, no_fill).await?,
                         None => geometry.empty(index),
                     };
                     Ok::<_, Error>((index, node))
                 })
-                .buffered(READS_IN_FLIGHT);
+                .buffered(source.in_flight());
             while let Some(read) = read.next().await {
                 let (index, node) = read?;
                 if let Some((_, old)) = self.nodes.insert((level, index), (now, Arc::new(node))) {
@@ -577,11 +578,12 @@ impl Tree {
 
     pub(super) async fn visit_cancellable(
         &mut self,
-        device: &dyn Device,
+        source: impl Into<Source<'_>>,
         chunks: Range<u64>,
         cancel: Option<&AtomicBool>,
         mut visit: impl FnMut(Place, Ref),
     ) -> Result<(), Error> {
+        let source = source.into();
         let Some(top) = self.top else { return Ok(()) };
         let chunks = chunks.start..chunks.end.min(self.counts[0]);
         if chunks.is_empty() {
@@ -600,7 +602,7 @@ impl Tree {
             let mut below = Vec::new();
             for batch in nodes.chunks(chunk_len) {
                 check_cancel(cancel)?;
-                self.load_cancellable(device, batch.iter().map(|&index| (level, index)), cancel)
+                self.load_cancellable(source, batch.iter().map(|&index| (level, index)), cancel)
                     .await?;
                 for &index in batch {
                     let node = &self.nodes[&(level, index)].1;
@@ -628,13 +630,13 @@ impl Tree {
     /// The refs at `places`, read as needed, keeping `keep` pinned during eviction.
     pub(super) async fn lookup_keeping(
         &mut self,
-        device: &dyn Device,
+        source: Source<'_>,
         places: &[Place],
         keep: &BTreeSet<Place>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Option<Ref>>, Error> {
         let parents: Vec<Place> = places.iter().map(|place| self.parent(*place)).collect();
-        self.load_cancellable(device, parents, cancel).await?;
+        self.load_cancellable(source, parents, cancel).await?;
         let found = places.iter().map(|place| self.at(*place)).collect();
         self.trim_keeping(keep);
         Ok(found)

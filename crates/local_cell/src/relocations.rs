@@ -23,7 +23,7 @@
 
 use crate::{Dir, Host, LocalCell};
 use bucket_cell::cleanup::{self, OriginKeep};
-use bucket_cell::fetch::{Budget, Priority, Slot};
+use bucket_cell::fetch::{Budget, Limits, Priority, Slot};
 use bucket_cell::layout::{CellId, Head};
 use bucket_cell::{Bucket, Writer, recovery};
 use extent_device::ExtentId;
@@ -33,26 +33,30 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
 /// About how many bytes of extents one [`Relocation`] asks for: what the block device holds in
-/// memory meanwhile, at most, and writes in one flush, which the guest's own wait for.
+/// memory meanwhile, but for the nodes above them, and writes in one flush, which the guest's own
+/// wait for.
 const REQUEST: u64 = 8 << 20;
+
+/// The most requests of a host's cells under way at once.
+const AT_ONCE: usize = 8;
+
+/// The budget of a host's relocations: of their own, not of its uploads, as one waits for its cell's
+/// commits, which may wait for uploads.
+pub(crate) fn budget() -> Arc<Budget> {
+    Budget::new(Limits { requests: AT_ONCE, bytes: AT_ONCE as u64 * REQUEST })
+}
 
 /// A request of a cell's to the block device over it: that it empty `extents`, writing what is live
 /// in them again, and free them.
 pub struct Relocation {
     /// The extents, each with its bytes.
     pub extents: Vec<(ExtentId, u64)>,
-    /// Room for them in the budget of the host's uploads.
-    room: Option<Slot>,
+    /// Room for them in the host's [`budget`], until they are relocated.
+    _room: Slot,
     done: oneshot::Sender<anyhow::Result<u64>>,
 }
 
 impl Relocation {
-    /// What was live in them is read, and the block device counts it itself (its `MemoryTracker`).
-    /// Before it waits for a flush: one may wait for uploads, which wait for this room.
-    pub fn let_go_of_room(&mut self) {
-        self.room = None;
-    }
-
     /// The block device emptied and freed them, writing as many bytes to, or failed at it, which
     /// says nothing of the round's others. Dropped unanswered, it takes no more now, and the round
     /// asks for no more.
@@ -113,7 +117,7 @@ impl Relocator {
     ) -> Option<anyhow::Result<u64>> {
         let (done, answered) = oneshot::channel();
         // Its taker gone, the block device is: nothing is relocated, as with none.
-        self.taker()?.send(Relocation { extents, room: Some(room), done }).await.ok()?;
+        self.taker()?.send(Relocation { extents, _room: room, done }).await.ok()?;
         // As above, or it takes no more for now ([`Relocation::done`]).
         answered.await.ok()
     }
@@ -259,12 +263,15 @@ fn origin_keep_from_recovered(cell: CellId, read: &bucket_cell::Recovered) -> Or
 pub(crate) async fn round<D: Dir, B: Bucket>(
     cell: &LocalCell<D>,
     writer: &Writer<B>,
-    (bucket, uploads): (&Arc<B>, &Arc<Budget>),
+    bucket: &Arc<B>,
     pins: &Pins,
     host: Option<&Arc<Host>>,
     mode: RoundMode,
 ) -> anyhow::Result<u64> {
-    let relocating = mode.allowance > 0 && cell.relocator().taker().is_some() && !pressed(cell);
+    let may = mode.allowance > 0 && cell.relocator().taker().is_some() && !pressed(cell);
+    // Every cell has a host but some of the simulation's own, of which nothing is relocated.
+    let within = host.map(|host| &host.relocations).filter(|_| may);
+    let relocating = within.is_some();
 
     // Rule `writer_lists_after`: snapshot the counted state BEFORE listing `<C>refs/`.
     // Only when the rule is explicitly turned off in simulation does listing precede the snapshot.
@@ -342,16 +349,14 @@ pub(crate) async fn round<D: Dir, B: Bucket>(
         }
     }
 
-    if !relocating {
-        return Ok(0);
-    }
+    let Some(within) = within else { return Ok(0) };
     let pinned: HashSet<&str> = loaded
         .keeps
         .values()
         .flat_map(|keep| keep.named.iter().chain(&keep.touched))
         .map(String::as_str)
         .collect();
-    relocate(cell, uploads, |key| pinned.contains(key), mode.allowance).await
+    relocate(cell, within, |key| pinned.contains(key), mode.allowance).await
 }
 
 /// What inline cleanup goes by, if `mode` has it and anything may be dead in it.
@@ -380,7 +385,7 @@ fn pressed<D: Dir>(cell: &LocalCell<D>) -> bool {
 /// the block device takes no more. Returns the bytes written.
 async fn relocate<D: Dir>(
     cell: &LocalCell<D>,
-    uploads: &Arc<Budget>,
+    within: &Arc<Budget>,
     pinned: impl Fn(&str) -> bool,
     allowance: u64,
 ) -> anyhow::Result<u64> {
@@ -398,7 +403,7 @@ async fn relocate<D: Dir>(
 
     let mut spent = Spent { allowance, written: 0 };
     let sparse: Vec<_> = sparse.iter().flat_map(|segment| extents_of(&segment.key)).collect();
-    if !ask(cell, uploads, &sparse, &mut spent).await {
+    if !ask(cell, within, &sparse, &mut spent).await {
         return Ok(spent.written);
     }
     // Whole segments, smallest first, and two at least: one alone would become another as small.
@@ -413,7 +418,7 @@ async fn relocate<D: Dir>(
         together.extend(extents);
     }
     if segments >= 2 {
-        ask(cell, uploads, &together, &mut spent).await;
+        ask(cell, within, &together, &mut spent).await;
     }
     Ok(spent.written)
 }
@@ -434,7 +439,7 @@ impl Spent {
 /// that wrote: whether to go on, all of them asked for.
 async fn ask<D: Dir>(
     cell: &LocalCell<D>,
-    uploads: &Arc<Budget>,
+    within: &Arc<Budget>,
     mut extents: &[(ExtentId, u64)],
     spent: &mut Spent,
 ) -> bool {
@@ -450,8 +455,8 @@ async fn ask<D: Dir>(
         if bytes > spent.left() || pressed(cell) {
             return false;
         }
-        // What the block device reads of them: in the budget of the host's uploads, behind them.
-        let room = uploads.hold(Priority::Ahead, bytes).await;
+        // For what the block device reads of them.
+        let room = within.hold(Priority::Demand, bytes).await;
         match cell.relocator().relocate(request.to_vec(), room).await {
             Some(Ok(written)) => {
                 crate::written::relocated(written);
@@ -477,7 +482,6 @@ mod tests {
         self, Bucket, ByteRange, Error as BucketError, Listing, Meta, Object, Page, PutMode,
         Version,
     };
-    use bucket_cell::fetch::Limits;
     use bucket_cell::layout::{self, CellId};
     use bucket_cell::testing::{Direct, SimBucket};
     use std::future::Future;
@@ -624,11 +628,10 @@ mod tests {
             .open(crate::Options::default(), crate::Opening::new(cell_id))
             .unwrap();
         cell.made().unwrap();
-        let uploads = Budget::new(Limits::UNBOUNDED);
         let pins = Pins::default();
         let mode = RoundMode { allowance: 0, inline_cleanup: true, take_leftovers: false };
 
-        let _ = round(&cell, &writer, (&bucket, &uploads), &pins, None, mode).await.unwrap();
+        let _ = round(&cell, &writer, &bucket, &pins, None, mode).await.unwrap();
 
         assert!(
             bucket.head(&s0_key).await.is_ok(),
@@ -673,11 +676,10 @@ mod tests {
             .open(crate::Options::default(), crate::Opening::new(cell_id))
             .unwrap();
         cell.made().unwrap();
-        let uploads = Budget::new(Limits::UNBOUNDED);
         let pins = Pins::default();
         let mode = RoundMode { allowance: 0, inline_cleanup: true, take_leftovers: false };
 
-        let _ = round(&cell, &writer, (&bucket, &uploads), &pins, None, mode).await.unwrap();
+        let _ = round(&cell, &writer, &bucket, &pins, None, mode).await.unwrap();
 
         // Writer now checkpoints B (fork opens via exact checkpoint B), then frees e1/e2, writes
         // C > B, and checkpoints C.
@@ -689,7 +691,7 @@ mod tests {
         writer.checkpoint().await.unwrap();
 
         // Run cleanup after C reusing the SAME persistent `Pins` instance: checkpoint B MUST stay!
-        let _ = round(&cell, &writer, (&bucket, &uploads), &pins, None, mode).await.unwrap();
+        let _ = round(&cell, &writer, &bucket, &pins, None, mode).await.unwrap();
 
         assert!(
             bucket.head(&ckpt_b).await.is_ok(),

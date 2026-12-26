@@ -27,7 +27,7 @@
 //! of, and looks each up in the tree: an extent none of whose blocks the tree names any more is
 //! freed; one less than half live is sparse, and the next commit writes its live blocks again,
 //! with its own changes, so that it dies. A commit writes again the live blocks of any other
-//! extents it is asked to empty the same way ([`Relocating`]).
+//! extents it is asked to empty the same way ([`Emptying`]).
 
 use crate::format::{
     self, JournalEntry, JournalRun, MAX_JOURNAL_BLOCKS_PER_ENTRY, MAX_JOURNAL_BYTES,
@@ -59,6 +59,7 @@ use tree::*;
 pub(crate) use journal::JournalPlan;
 pub(crate) use plan::{Failure, Plan};
 pub use relocate::Relocating;
+pub(crate) use relocate::{Emptying, Source, Unread};
 pub(crate) use tree::{
     CommittedTree, ExtentPiece, LoadedNodes, MAX_CACHED_NODES, RetiredNodes, TreeDelta,
     TreeSnapshot, UnlockedReadPlan, UnresolvedChunk, build_extent_pieces_from_runs,
@@ -86,27 +87,22 @@ pub(crate) const REMAP_BATCH: u64 = 1024;
 
 /// Reads `len` bytes of `extent` at `offset`.
 async fn read_bytes(
-    device: &dyn Device,
+    source: impl Into<Source<'_>>,
     extent: ExtentId,
     offset: u64,
     len: usize,
 ) -> Result<Vec<u8>, Error> {
-    let mut buffer = device.allocate_buffer(len).await;
-    device
-        .read(extent, offset, buffer.as_mut())
-        .await
-        .with_context(|| format!("reading {len} bytes of {extent:?} at {offset}"))?;
-    Ok(buffer.as_ref().to_vec())
+    source.into().read(extent, offset, len, true).await
 }
 
 /// Reads block `block` of `extent` into `out`, a block long.
 async fn read_block(
-    device: &dyn Device,
+    source: impl Into<Source<'_>>,
     extent: ExtentId,
     block: u32,
     out: &mut [u8],
 ) -> Result<(), Error> {
-    let read = read_bytes(device, extent, block as u64 * out.len() as u64, out.len()).await?;
+    let read = read_bytes(source, extent, block as u64 * out.len() as u64, out.len()).await?;
     out.copy_from_slice(&read);
     Ok(())
 }
@@ -114,28 +110,23 @@ async fn read_block(
 /// Like [`read_bytes`], calling [`Device::read_no_fill`], so that what is read once, to verify it
 /// or to write it elsewhere, doesn't populate the extent cache on a miss (board 15816).
 async fn read_bytes_no_fill(
-    device: &dyn Device,
+    source: impl Into<Source<'_>>,
     extent: ExtentId,
     offset: u64,
     len: usize,
 ) -> Result<Vec<u8>, Error> {
-    let mut buffer = device.allocate_buffer(len).await;
-    device
-        .read_no_fill(extent, offset, buffer.as_mut())
-        .await
-        .with_context(|| format!("reading {len} bytes of {extent:?} at {offset}"))?;
-    Ok(buffer.as_ref().to_vec())
+    source.into().read(extent, offset, len, false).await
 }
 
 /// Like [`read_block`], as [`read_bytes_no_fill`] reads.
 async fn read_block_no_fill(
-    device: &dyn Device,
+    source: impl Into<Source<'_>>,
     extent: ExtentId,
     block: u32,
     out: &mut [u8],
 ) -> Result<(), Error> {
     let offset = u64::from(block) * out.len() as u64;
-    out.copy_from_slice(&read_bytes_no_fill(device, extent, offset, out.len()).await?);
+    out.copy_from_slice(&read_bytes_no_fill(source, extent, offset, out.len()).await?);
     Ok(())
 }
 
@@ -633,13 +624,6 @@ impl Pages {
         self.journal.entries.clone()
     }
 
-    /// The extents of the delta journal, each with whether a commit folding it may promote it: one
-    /// of those written since the block device was opened, whose owners are known to be its.
-    pub(crate) fn journal_extents(&self) -> BTreeMap<ExtentId, bool> {
-        let promoted = |extent| (extent, self.journal_owned.contains(&extent));
-        self.journal.entries.iter().map(|entry| promoted(entry.extent)).collect()
-    }
-
     pub(crate) fn journal_entries(&self) -> &[JournalEntry] {
         &self.journal.entries
     }
@@ -671,6 +655,11 @@ impl Pages {
         self.tree.node_pool.shrink_to(pool_cap);
         self.tree.trim();
         self.tree.nodes.shrink_to(max_nodes);
+    }
+
+    /// Evicts the cached nodes past the cap ([`Pages::set_max_nodes`]).
+    pub(crate) fn trim_nodes(&mut self) {
+        self.tree.trim();
     }
 
     /// Where chunk `index` is as of the last commit, as the contents read now, its node read: a

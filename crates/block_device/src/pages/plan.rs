@@ -145,18 +145,18 @@ impl Pages {
         mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
     ) -> Result<Plan, Error> {
-        self.plan_cancellable(device, mint, max_blocks, None, None).await
+        self.plan_cancellable(device.into(), mint, max_blocks, None, None).await
     }
 
     /// Cancellable variant of [`Pages::plan`] that stops before committing if `cancel` is set
-    /// during cold metadata/owner reads (board 18707). The live blocks of what is `relocating` it
-    /// writes again too, as it does a sparse extent's ([`Relocating`]).
+    /// during cold metadata/owner reads (board 18707). Of `emptying`, if given, it writes the live
+    /// blocks again, and not of the extents the last commit left sparse, which the next compacts.
     pub async fn plan_cancellable(
         &mut self,
-        device: &dyn Device,
+        source: Source<'_>,
         mut mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
-        mut relocating: Option<&mut Relocating>,
+        emptying: Option<&Emptying<'_>>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Plan, Error> {
         check_cancel(cancel)?;
@@ -169,12 +169,12 @@ impl Pages {
         assert!(self.cut <= old_n.min(n), "cut at {} of {old_n} and {n}", self.cut);
         let shape = PlanShape { counts, old_counts, height, old_height };
         let JournalFold { promoted_extents, promoted_owners, promoted_chunks, mut rewritten } =
-            self.fold_journal(device, relocating.as_deref_mut(), cancel).await?;
+            self.fold_journal(source, emptying, cancel).await?;
         check_cancel(cancel)?;
         let journal_rewritten_chunks = rewritten.len() as u64;
         let sparse_t0 = crate::Timer::start();
         let forced = self
-            .compact_sparse(device, &shape, &promoted_chunks, &mut rewritten, relocating, cancel)
+            .compact_sparse(source, &shape, &promoted_chunks, &mut rewritten, emptying, cancel)
             .await?;
         check_cancel(cancel)?;
         let sparse_chunks = (rewritten.len() as u64).saturating_sub(journal_rewritten_chunks);
@@ -183,11 +183,11 @@ impl Pages {
 
         let rewritten_chunks = self.written_chunks(&mut scratch, rewritten);
         let res = async {
-            self.collect_changes(device, &shape, &mut scratch, &promoted_chunks, forced, cancel)
+            self.collect_changes(source, &shape, &mut scratch, &promoted_chunks, forced, cancel)
                 .await?;
-            self.scan_liveness(device, &shape, &mut scratch, cancel).await?;
+            self.scan_liveness(source, &shape, &mut scratch, cancel).await?;
             let Classified { dead, sparse, live_updates } =
-                self.classify(&scratch, &promoted_extents)?;
+                self.classify(&scratch, &promoted_extents, emptying.is_some())?;
             let mut layout = self.layout(
                 &mut scratch,
                 &mut mint,
@@ -254,7 +254,7 @@ impl Pages {
 
     pub(super) async fn collect_changes(
         &mut self,
-        device: &dyn Device,
+        source: Source<'_>,
         shape: &PlanShape,
         scratch: &mut PlanScratch,
         promoted_chunks: &[(u64, Ref)],
@@ -294,7 +294,7 @@ impl Pages {
         if self.cut < old_n {
             self.tree
                 .visit_cancellable(
-                    device,
+                    source,
                     self.cut..u64::MAX,
                     cancel,
                     |place @ (level, index), _| {
@@ -345,7 +345,7 @@ impl Pages {
             scratch.parents.push(self.tree.parent(place));
         }
         scratch.parents.extend(scratch.rebuilt.iter().copied());
-        self.tree.load_cancellable(device, scratch.parents.iter().copied(), cancel).await?;
+        self.tree.load_cancellable(source, scratch.parents.iter().copied(), cancel).await?;
         Ok(())
     }
 
@@ -353,6 +353,7 @@ impl Pages {
         &self,
         scratch: &PlanScratch,
         promoted_extents: &HashMap<ExtentId, u32>,
+        leaves_sparse: bool,
     ) -> Result<Classified, Error> {
         let mut dead = Vec::new();
         let mut sparse = Vec::new();
@@ -368,6 +369,14 @@ impl Pages {
                 }
                 _ => {}
             }
+        }
+        if leaves_sparse {
+            // Those it didn't compact, nor took a block of.
+            let touched = &scratch.touched;
+            let untouched = |(extent, _): &&(ExtentId, u32)| {
+                touched.binary_search_by_key(extent, |&(extent, _, _)| extent).is_err()
+            };
+            sparse.extend(self.sparse.iter().filter(untouched));
         }
         // Verify decoded journal extents are disjoint from `scratch.touched`, `tree.top`,
         // `sparse`, and resident radix-tree nodes before retiring them. Same-cell tree aliasing is
@@ -1072,19 +1081,17 @@ impl Plan {
                 device.write_slices_with_opts(extent, offset, &slices[..n], options).await
             };
             written.map_err(|error| match commits {
-                Some(_) => Failure::from_fused_commit(error),
+                Some(_) => Failure::from_commit(error),
                 None => Failure::Writing(error.context(format!("writing {extent:?} at {offset}"))),
             })?;
         }
         match (root, last) {
             (Some(root), None) => {
-                match capacity {
-                    Some(cap) => device
-                        .commit_root_with_capacity(root, cap)
-                        .await
-                        .map_err(Failure::Committing)?,
-                    None => device.commit_root(root).await.map_err(Failure::Committing)?,
-                }
+                let committed = match capacity {
+                    Some(cap) => device.commit_root_with_capacity(root, cap).await,
+                    None => device.commit_root(root).await,
+                };
+                committed.map_err(Failure::from_commit)?;
                 if let Some(cb) = on_durable.take() {
                     cb();
                 }
@@ -1111,7 +1118,9 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
-    pub(super) fn from_fused_commit(error: Error) -> Self {
+    /// That of a commit of the root, alone or with the last write: writing, if it was refused before
+    /// it began.
+    pub(super) fn from_commit(error: Error) -> Self {
         if error.is::<extent_device::BeforeCommit>() {
             Self::Writing(error)
         } else {

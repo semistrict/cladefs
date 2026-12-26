@@ -7,7 +7,8 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
-use block_device::{BlockDevice, Contents, Options, Relocated, Unflushed};
+use block_device::testing::relocate;
+use block_device::{BlockDevice, Contents, Options, Unflushed};
 use extent_device::DeviceHolder;
 use extent_device::fake_device::{Crashes, FakeDevice};
 use futures::executor::block_on;
@@ -114,10 +115,8 @@ fn a_crash_leaves_the_memory_as_a_commit_made_it() {
                 .filter(|_| rng.random_bool(0.3))
                 .map(|extent| (extent, blocks.device().extent_len(extent).unwrap()))
                 .collect();
-            if let Some(relocating) = block_on(blocks.read_relocating(&asked)).unwrap() {
-                let relocated = blocks.relocate(relocating, Unflushed::Wait).unwrap();
-                assert!(matches!(relocated, Relocated::Emptied(1..)), "{relocated:?}");
-            }
+            let written = relocate(&blocks, &asked, Unflushed::Wait, || {}).unwrap();
+            assert!(written.is_some(), "busy, with nothing to flush");
             let live = blocks.live_extents().unwrap();
             assert!(asked.iter().all(|(extent, _)| !live.contains(extent)));
             blocks.free_dying(&AtomicBool::new(false)).unwrap();

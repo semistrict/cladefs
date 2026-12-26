@@ -2,17 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! For tests, here and in sqlite_cladefs': a window of memory of its own.
+//! For tests, here and in sqlite_cladefs': a window of memory of its own, and relocating.
 
 use std::alloc::Layout;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use extent_device::Device;
+use extent_device::{Device, ExtentId};
 use futures::executor::block_on;
 
-use crate::{Contents, Run, Window};
+use crate::{BlockDevice, Contents, Relocated, Run, Unflushed, Window};
 
 /// What a [`CopyingWindow`] holds where nothing is mapped: no page a test writes holds it whole.
 pub const UNMAPPED: u8 = 0xab;
@@ -95,5 +95,27 @@ impl Window for CopyingWindow {
     fn unmap(&self, at: u64, len: u64) -> anyhow::Result<()> {
         self.bytes(at, len).fill(UNMAPPED);
         Ok(())
+    }
+}
+
+/// Has `blocks` empty `extents`, each with its bytes, reading what that takes as it finds it unread,
+/// as its users do, and calling `meanwhile` before each time it reads and after: the bytes written, or
+/// none if it was busy.
+pub fn relocate(
+    blocks: &BlockDevice,
+    extents: &[(ExtentId, u64)],
+    unflushed: Unflushed,
+    mut meanwhile: impl FnMut(),
+) -> anyhow::Result<Option<u64>> {
+    let mut relocating = blocks.relocating(extents.to_vec());
+    loop {
+        match blocks.relocate(relocating, unflushed)? {
+            Relocated::Emptied(written) => return Ok(Some(written)),
+            Relocated::Busy(_) => return Ok(None),
+            Relocated::Unread(lacking) => relocating = lacking,
+        }
+        meanwhile();
+        block_on(blocks.read_relocating(&mut relocating))?;
+        meanwhile();
     }
 }

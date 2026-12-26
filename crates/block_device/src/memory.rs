@@ -168,6 +168,7 @@ impl MemoryTracker {
 
 /// Bytes held beside the [`TrackedBuf`]s, counted against a [`MemoryTracker`], if there is one,
 /// until dropped.
+#[derive(Default)]
 pub(crate) struct Charge {
     bytes: usize,
     tracker: Option<Arc<MemoryTracker>>,
@@ -175,10 +176,27 @@ pub(crate) struct Charge {
 
 impl Charge {
     pub(crate) fn new(tracker: Option<Arc<MemoryTracker>>, bytes: usize) -> Self {
-        if let Some(tracker) = &tracker {
+        let mut charge = Self { bytes: 0, tracker };
+        charge.add(bytes);
+        charge
+    }
+
+    pub(crate) fn add(&mut self, bytes: usize) {
+        if let Some(tracker) = &self.tracker {
             tracker.add(bytes);
         }
-        Self { bytes, tracker }
+        self.bytes += bytes;
+    }
+
+    /// Counts it with `tracker` from now on.
+    pub(crate) fn count_with(&mut self, tracker: Option<&Arc<MemoryTracker>>) {
+        if self.tracker.as_ref().map(Arc::as_ptr) != tracker.map(Arc::as_ptr) {
+            *self = Self::new(tracker.cloned(), self.bytes);
+        }
+    }
+
+    pub(crate) fn tracker(&self) -> Option<Arc<MemoryTracker>> {
+        self.tracker.clone()
     }
 }
 

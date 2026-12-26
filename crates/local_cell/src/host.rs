@@ -267,6 +267,8 @@ pub struct Host {
     pub(crate) upload_metrics: UploadHostMetrics,
     /// Host-wide active framing concurrency and zstd packer fan-out budget.
     pub(crate) framing: crate::framing::FramingBudget,
+    /// What its cells' relocations hold in memory at once.
+    pub(crate) relocations: Arc<bucket_cell::fetch::Budget>,
 }
 
 impl Host {
@@ -296,6 +298,7 @@ impl Host {
             lost: crate::lost::Lost::default(),
             upload_metrics: UploadHostMetrics::default(),
             framing: crate::framing::FramingBudget::new(),
+            relocations: crate::relocations::budget(),
         })
     }
 

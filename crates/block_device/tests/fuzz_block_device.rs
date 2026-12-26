@@ -14,8 +14,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use block_device::testing::CopyingWindow;
-use block_device::{BlockDevice, Options, Relocated, Unflushed};
+use block_device::testing::{CopyingWindow, relocate};
+use block_device::{BlockDevice, Options, Unflushed};
 use extent_device::fake_device::FakeDevice;
 use extent_device::{DeviceHolder, ExtentId};
 use fuzz_engine::mutator::Rng;
@@ -448,31 +448,39 @@ fn fuzz_block_device_stateful_reference_model() {
                         .map(|(_, extent)| (extent, blocks.device().extent_len(extent).unwrap()))
                         .collect();
                     let unflushed = if cur.bool() { Unflushed::Flush } else { Unflushed::Wait };
-                    let flushes = dirty_since_flush && unflushed == Unflushed::Flush;
-                    let relocate = || {
-                        let read = futures::executor::block_on(blocks.read_relocating(&asked));
-                        read.expect("read_relocating").map(|relocating| {
-                            blocks.relocate(relocating, unflushed).expect("relocate")
-                        })
+                    // A user that flushes a block between its reads, for some of them.
+                    let mut writes = 0;
+                    let mut meanwhile = || {
+                        if dirty_since_flush || writes == 3 || !cur.bool() {
+                            return;
+                        }
+                        let whole = live_model.len() / block_usize;
+                        if whole == 0 {
+                            return;
+                        }
+                        writes += 1;
+                        let at = cur.usize_below(whole) * block_usize;
+                        let data = fill_pattern(&mut cur, block_usize);
+                        blocks.write(at as u64, &data).expect("write meanwhile");
+                        blocks.flush().expect("flush meanwhile");
+                        live_model[at..at + block_usize].copy_from_slice(&data);
+                        committed_model = live_model.clone();
                     };
-                    let mut relocated = relocate();
-                    if flushes && matches!(relocated, Some(Relocated::Emptied(_))) {
+                    let relocated =
+                        relocate(&blocks, &asked, unflushed, &mut meanwhile).expect("relocate");
+                    if relocated.is_some() && dirty_since_flush {
+                        assert_eq!(unflushed, Unflushed::Flush, "step {step}: not flushed");
                         committed_model = live_model.clone();
                         dirty_since_flush = false;
-                        // What it flushed first may have had the journal's extents the tree's.
-                        relocated = relocate();
                     }
-                    match relocated {
-                        Some(Relocated::Busy(_)) => {
-                            assert!(dirty_since_flush, "step {step}: busy, clean")
+                    if relocated.is_none() {
+                        assert!(dirty_since_flush, "step {step}: busy, clean");
+                    } else {
+                        let live = blocks.live_extents().expect("extents after relocating");
+                        for (extent, _) in &asked {
+                            assert!(!live.contains(extent), "step {step}: {extent:?} live");
                         }
-                        Some(Relocated::Emptied(_)) | None => {
-                            let live = blocks.live_extents().expect("extents after relocating");
-                            for (extent, _) in &asked {
-                                assert!(!live.contains(extent), "step {step}: {extent:?} live");
-                            }
-                            blocks.free_dying(&AtomicBool::new(false)).expect("free_dying");
-                        }
+                        blocks.free_dying(&AtomicBool::new(false)).expect("free_dying");
                     }
                     assert_full_image_eq(&blocks, &live_model, "after relocating");
                 }
