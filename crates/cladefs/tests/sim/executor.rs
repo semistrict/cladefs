@@ -2986,10 +2986,11 @@ impl ExecCtx {
         let outlived = ephemeral && cell.disk_lost;
         let plan = cell.handing.as_ref().map(|handing| handing.plan.clone());
         cell.handed_over(true);
+        let lost = cell.lost;
         if !ephemeral {
             return;
         }
-        self.observer().milestone(match (self.model.cells[idx].lost, outlived) {
+        self.observer().milestone(match (lost, outlived) {
             // Board 19633.
             (true, _) => "ephemeral_handed_over_to_lost_host",
             (false, true) => "ephemeral_outlived_its_source",
