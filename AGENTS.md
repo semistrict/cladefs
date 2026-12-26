@@ -179,7 +179,7 @@ cladefsd's `tests::transient` is the oracle; a new path of the daemon's (a liste
 
 Every tool below runs through Bazel (never raw `cargo`):
 
-- **Unified Coverage-Guided MadSim + BUGGIFY (`bazel test --config=madsim //crates/cladefs:madsim_test //crates/cladefs:madsim_fuzz_test`):** Single deterministic multi-host simulator (`crates/cladefs/tests/sim/`) running real `cladefsd` daemons, collectors, Peer WAL, ephemeral migrations/promotions, persistent handovers, GCS regional/zonal servers, and bucket/disk/network faults under one seed with always-on LLVM SanCov 8-bit edge counters + CmpLog + protocol `StateTrace` (`//crates/fuzz_engine:sancov_rt`).
+- **Unified Coverage-Guided MadSim + BUGGIFY (`bazel test --config=madsim //crates/cladefs:madsim_test //crates/cladefs:madsim_fuzz_test`):** Single deterministic multi-host simulator (`crates/cladefs/tests/sim/`) running real `cladefsd` daemons, collectors, Peer WAL, ephemeral migrations, persistent handovers, GCS regional/zonal servers, and bucket/disk/network faults under one seed with always-on LLVM SanCov 8-bit edge counters + CmpLog + protocol `StateTrace` (`//crates/fuzz_engine:sancov_rt`).
   Inject rare interleavings in production code with `bucket_cell::buggify!` / `buggify::hold(...)` (enabled via `buggify::enable(seed)`), and record protocol violations with `buggify::violated(...)`.
 - **Stateright (`bazel test //crates/spec_models:all_specs` or `//crates/spec_models:<name>_spec_test`):** Model-checked protocol specs in `crates/spec_models/` (with `SYMMETRY`/`VIEW` reduction via `Representative` and exact `WF`/`SF` liveness checking in `liveness.rs`).
   Every rule/guard must ship with a failing mutation (`check_mutation`) and reachability witness (`check_reaches`).
@@ -190,6 +190,7 @@ Every tool below runs through Bazel (never raw `cargo`):
 - **Proptest & hostile bounds:** Edge-heavy (`0`, `1`, `MAX`, `MAX+1`, corrupt) fuzzing of every trust boundary, plus `cladefs_core::heap::Bounded` memory-budget checks.
 - **Falsim (`--config=rewind-x86_64`, `rewind-sancov-x86_64`):** Full-VM deterministic record/replay exploration; place `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!` at async/branch seams (zero-cost no-ops in normal builds).
   `tools/rewind/run_kvm_explore.sh` runs it on a KVM host (hotbed schedule `rewind-explore-nightly`); its guests run `//:rewind_bins`, so a change that breaks a harness binary breaks CI's build.
+  Its suite `vm_crash` runs the guest side too: our Firecracker and guest kernel on nested KVM, killed in the midst of XFS writes on a disk cell; one vCPU a VM, as an inner guest that spins stops Falsim's clock.
 - **Guest / VMM end-to-end:** Firecracker KVM tests on Linux (`test (firecracker)`), HVF/libmachine guest tests on macOS, and extension tests (`//crates/sqlite_cladefs_ext:...`).
 - **CI and nightly hunters (`ci.yml`, `release.yml`, `nightly.yml`, `hunt.yml`):** `ci.yml` and `release.yml` run on GitHub Actions only — do not register them on hotbed or duplicate GitHub CI checks on hotbed.
   Hotbed runs only the Hotbed-scaled nightly hunters with disjoint seeds (`hunt.yml`, plus `nightly.yml`'s `plan`/`madsim-build`/`madsim-soak` with the 9 non-scaled GitHub-run jobs excluded), sized by `scripts/hunt-scale.py` (madsim seeds, fuzz seconds and corpus, soak, hostile cases, F_DISK seeds, proptests).

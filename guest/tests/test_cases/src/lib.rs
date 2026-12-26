@@ -46,6 +46,8 @@ mod test_dax_disk_rocksdb_crash;
 use test_dax_disk_rocksdb_crash::TestDaxDiskRocksdbCrash;
 mod test_dax_disk_snapshot;
 use test_dax_disk_snapshot::{TestDaxDiskLiveMigration, TestDaxDiskSnapshot, TestDaxDiskVersion};
+mod test_dax_disk_zeroes;
+use test_dax_disk_zeroes::TestDaxDiskZeroes;
 mod test_fio_powerloss;
 use test_fio_powerloss::TestFioPowerloss;
 mod test_live_migration_full;
@@ -251,6 +253,7 @@ pub fn test_cases() -> Vec<TestCase> {
         broad_xfstests("dax-disk-xfstests-xfs-broad-3", 3),
         broad_xfstests("dax-disk-xfstests-xfs-broad-4", 4),
         TestCase::new("dax-disk-sparse", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Sparse)),
+        TestCase::new("dax-disk-discards", &[Tag::Nightly], Box::new(TestDaxDisk::Discards)),
         // How many VMs on XFS-DAX forks of one base a host holds (board 5581), each boot's cell work
         // within its budget: scripts/gcs-budgets.sh runs the first against real GCS (board 16307).
         TestCase::new(
@@ -297,6 +300,16 @@ pub fn test_cases() -> Vec<TestCase> {
             "dax-disk-import-ext4",
             &[Tag::E2e, Tag::Nightly],
             Box::new(TestDaxDiskImport { fs: DiskFsKind::Ext4 }),
+        ),
+        TestCase::new(
+            "dax-disk-zeroes",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskZeroes::Correct),
+        ),
+        TestCase::new(
+            "dax-disk-zeroes-profile",
+            &[Tag::Manual],
+            Box::new(TestDaxDiskZeroes::Profile),
         ),
         TestCase::new("dax-disk-resize", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskResize)),
         TestCase::new("dax-disk-version", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskVersion)),

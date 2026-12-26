@@ -345,11 +345,7 @@ impl ExecCtx {
         for &cell in held.cells.keys().chain(held.failed.keys()) {
             let known = self.model.cells.iter().find(|known| known.cell == cell.id);
             let elsewhere = known.is_none_or(|known| {
-                let moving = known.ephemeral.as_ref();
-                known.owner != h
-                    || known.contested
-                    || known.maybe_deleted
-                    || moving.is_some_and(|e| e.migrating_to.is_some() || e.maybe_on.is_some())
+                known.owner != h || !known.surely_its_owners() || known.maybe_deleted
             });
             let id = bucket_cell::layout::CellId { tenant: cell.tenant, id: cell.id };
             let head = bucket_cell::head::get(bucket, id).await.expect("a copied bucket reads");
@@ -385,7 +381,7 @@ pub(super) struct ObjectsCopy {
 
 impl Cluster {
     /// The bucket's objects as they landed, now, behind its faults.
-    fn copy_objects(&self) -> ObjectsCopy {
+    pub(super) fn copy_objects(&self) -> ObjectsCopy {
         use futures::FutureExt as _;
         use object_store::ObjectStoreExt as _;
         let (objects, writing) = match (&self.objects, &self.gcs_server) {

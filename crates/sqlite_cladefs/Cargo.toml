@@ -20,7 +20,6 @@ thiserror.workspace = true
 workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 block_device = { workspace = true, features = ["testing"] }
 cladefs_core = { path = "../cladefs_core" }
 extent_keys.workspace = true

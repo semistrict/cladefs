@@ -62,10 +62,7 @@ mod opening;
 mod punch;
 mod write;
 
-pub use ephemeral::{
-    EphemeralDelta, EphemeralOpening, LocalCheckpoint, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER,
-    PROMOTING_MARKER, Parent,
-};
+pub use ephemeral::{EphemeralOpening, LocalCheckpoint, PROMOTING_MARKER, Parent};
 pub use punch::PunchPins;
 use punch::{LocalPunchState, ReadPins};
 
@@ -2251,7 +2248,7 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// cladefs: the bytes of its write-ahead log not yet acknowledged in the bucket, those the open
-    /// segment's commits sealed included: what the uploader's lag bounds (TASK-165.9). Reads the
+    /// segment's commits sealed included: what its uploads lag by (TASK-165.9). Reads the
     /// lock-free snapshot updated on every state lock release so `/metrics` scrapes and lag checks
     /// never block behind commits holding `LocalCell::state` (board 7416).
     pub fn wal_bytes(&self) -> Result<u64, Error> {

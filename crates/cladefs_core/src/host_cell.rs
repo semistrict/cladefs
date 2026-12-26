@@ -758,7 +758,7 @@ pub async fn create_unmade_with_kind_staged_on(
                 match learn_taken(&bucket, cell, (keeping.token, Some(kind))).await? {
                     Some(read) => {
                         // Head preconditions validated by the read before creating any directory on
-                        // disk (board 14867) so stale, deleted, shredded, promoting, or wrong-kind
+                        // disk (board 14867) so stale, deleted, shredded, ephemeral, or wrong-kind
                         // cells fail immediately with zero local disk I/O or R2 recovery.
                         read.head()?;
                         created_dir_inode = create_dir().await?;
@@ -926,9 +926,9 @@ async fn learn_taken(
     (token, kind): (u64, Option<cell::Kind>),
 ) -> Result<Option<bucket_cell::head::Read>, Failure> {
     // Refused by what its record says before any state of it is read: a stale, deleted, shredded,
-    // promoting, or wrong-kind cell's take one GET (board 14867, doc-33, board 16717).
+    // ephemeral, or wrong-kind cell's take one GET (board 14867, doc-33, board 16717).
     let takeable = |head: &bucket_cell::layout::Head| -> Result<(), bucket_cell::Error> {
-        bucket_cell::head::check_takeable(cell, head, token, kind, false).map(drop)
+        bucket_cell::head::check_takeable(cell, head, token, kind).map(drop)
     };
     let read = bucket_cell::head::read_unless(bucket, cell, takeable);
     let read = crate::caller::until_gone(read).await.ok_or(Failure::Cancelled)??;
@@ -1204,7 +1204,7 @@ pub async fn retire_and_discard_created_on(
         {
             Ok(_) => {}
             Err(bucket_cell::Error::Stale) => {
-                // Another writer already took or promoted this cell in the bucket: leave the live
+                // Another writer already took this cell in the bucket: leave the live
                 // bucket head untouched and proceed to descriptor-bound local-only cleanup (never
                 // writing `store.deleted`; review 444 #2812/#2815).
                 log::warn!(
@@ -1690,8 +1690,8 @@ pub async fn open_ephemeral_on(
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
     let bucket =
         bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
-    // Verify `<cell>head` ownership in the bucket: refuse opening cells owned by
-    // another host incarnation, mid-transfer, deleted/abandoned, or already promoted.
+    // Verify `<cell>head` ownership in the bucket: refuse opening cells owned by another host
+    // incarnation, being handed over, deleted/abandoned, or persistent.
     let my_inc = crate::ephemeral_host::incarnation_on(host);
     let head = bucket_cell::head::get(&*bucket, cell).await?;
     match head {
@@ -1701,10 +1701,7 @@ pub async fn open_ephemeral_on(
         Some(head) if head.deleted() => {
             return Err(Failure::from(anyhow::Error::new(Errno::ESTALE)));
         }
-        Some(head)
-            if head.transfer.is_some()
-                || (head.ephemeral_owner != Some(my_inc) && head.promoting != Some(my_inc)) =>
-        {
+        Some(head) if head.transfer.is_some() || head.ephemeral_owner != Some(my_inc) => {
             return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
         }
         Some(_) => {}
@@ -1853,8 +1850,8 @@ pub async fn delete_on_target(
         DeleteTarget::Bucket(bucket) => bucket,
     };
     // An ephemeral cell's ownership lives solely in `<cell>head`. CAS `<cell>head`
-    // to `Head::FINAL` (refusing if owned by another host, mid-transfer, or already promoted past
-    // `end == 0`), then remove the local directory.
+    // to `Head::FINAL` (refusing if owned by another host, being handed over, or persistent), then
+    // remove the local directory.
     if host_fs::blocking_async(|| is_ephemeral(path)).await? {
         // A hand-over's persistent copy is none of these: never end the head of one.
         if matches!(target, DeleteTarget::Left { .. }) {
@@ -1884,7 +1881,7 @@ pub async fn delete_on_target(
                 Ok(_) => Ok(()),
                 Err(bucket_cell::Error::Stale) => Err(Failure::Local(Arc::new(
                     anyhow::Error::new(Errno::EBUSY).context(format!(
-                        "ephemeral cell {cell} at {} is migrating, owned elsewhere, or promoted",
+                        "ephemeral cell {cell} at {} is migrating, owned elsewhere, or persistent",
                         dir.display()
                     )),
                 ))),
@@ -1923,7 +1920,7 @@ pub async fn delete_on_target(
                     Ok(_) => {}
                     Err(bucket_cell::Error::Stale) => {
                         return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(format!(
-                            "ephemeral cell {cell} at {} is migrating, owned elsewhere, or promoted",
+                            "ephemeral cell {cell} at {} is migrating, owned elsewhere, or persistent",
                             path.display()
                         ))));
                     }
@@ -2085,7 +2082,7 @@ async fn delete_tombstoned_on(
 
 fn map_delete_host_err(err: anyhow::Error) -> Error {
     // Its errno, if deleting the cell elsewhere failed with one: `ESTALE` for a cell a later
-    // placement holds, or `EBUSY` for a cell whose bucket head is already promoted (board 15065),
+    // placement holds, or `EBUSY` for a cell whose bucket head is persistent (board 15065),
     // or `TombstonedDir` contention (`WouldBlock` / `EBUSY`).
     let failure = err.chain().find_map(|cause| cause.downcast_ref::<Failure>());
     let errno = failure.and_then(|failure| {

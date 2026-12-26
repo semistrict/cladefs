@@ -647,34 +647,6 @@ impl OpenCell {
         &self.path
     }
 
-    /// cladefs: holds this open cell's identity as an active cache holder on `placed` across a
-    /// brief live-promotion swap so an unrelated cell's `forget()` cannot revoke a still-mapped
-    /// extent while this `OpenCell` is closed, while shredding this cell still revokes it
-    /// (review 300 finding 1751).
-    pub fn hold_for_swap(
-        &self,
-        placed: &[Arc<crate::cache::CachedExtent>],
-    ) -> crate::cache::SwapHold {
-        self.host.cache().hold_for_swap(self.cell(), placed)
-    }
-
-    /// cladefs: registers this open cell (`local` and `fetcher`) as an active holder of `extent`
-    /// in the host's extent cache if `extent` is held sealed here, returning the live cache entry
-    /// so callers can verify identity against already-placed `CachedExtent` handles (review 300
-    /// finding 1751). Used after a live `ServeMemory` handler swaps an ephemeral memory cell for
-    /// its promoted bucket-backed cell so already-placed `CachedExtent`s continue paging in after
-    /// eviction.
-    pub async fn rebind_cached(&self, extent: ExtentId) -> Result<Arc<crate::cache::CachedExtent>> {
-        self.check_live()?;
-        let cached = match self.local.extent(extent).map_err(errno)? {
-            Some((len, false)) => self.cached(extent, len).await?,
-            Some((_, true)) => return Err(Errno::EPERM),
-            None => return Err(Errno::ENOENT),
-        };
-        self.check_live()?;
-        Ok(cached)
-    }
-
     /// cladefs: runs `callback` once the open cell finishes dropping, after `local` and `uploader`
     /// have closed: notifies the daemon's cell table that a departing writer's cell is closed
     /// (`crate::cell_table::CellTable::closed`, board 8237, board 11701).
@@ -1445,8 +1417,7 @@ impl OpenCell {
 
     /// Makes the commits ordered so far durable on the Peer WAL and guarantees
     /// `<C>head.wal == Some(wal_id)` via CAS before returning (board 16717, board 17272), then
-    /// respects local cell-disk pressure via [`Self::within_lag`] (ignoring upload lag bounds
-    /// while the local disk has room).
+    /// respects local cell-disk pressure via [`Self::within_lag`].
     async fn make_wal_durable(&self) -> Result<()> {
         self.sync_ordered_wal().await?;
         self.within_lag().await
@@ -1773,14 +1744,15 @@ impl OpenCell {
         waited
     }
 
-    /// Non-blocking check for whether this cell currently satisfies its upload lag bound and
-    /// local-disk-pressure backpressure (board 17452). Returns `Ok(true)` immediately when no
+    /// Non-blocking check for whether this cell is currently within its lag bound, its share of a
+    /// disk under pressure (board 17452). Returns `Ok(true)` immediately when no
     /// uploader is attached or no backpressure wait is needed, `Ok(false)` when a caller should
     /// await [`Self::within_lag`], and `Err` on a terminal uploader or local-cell failure.
     pub fn is_within_lag(&self) -> Result<bool> {
         let Some(uploader) = self.uploader.as_ref() else { return Ok(true) };
-        let epoch = self.local.last_commit().map_err(errno)?;
-        uploader.is_within_lag(epoch).map_err(upload_errno)
+        // Its cell's failure first, whatever its uploader says, as [`Self::within_lag`] does.
+        self.local.last_commit().map_err(errno)?;
+        uploader.is_within_lag().map_err(upload_errno)
     }
 
     /// Whether local disk headroom for an incoming write of `incoming_bytes` plus `margin` is
@@ -1789,43 +1761,20 @@ impl OpenCell {
         self.disk_footprint().upgrade().is_some_and(|fp| fp.headroom_tight(incoming_bytes, margin))
     }
 
-    /// cladefs: returns once the open cell's commits are within the lag its uploader allows
-    /// (doc-12) for non-WAL cells: a lost host costs what is past the bucket, no more, and the
-    /// host's disk holds no more (doc-14). For `Fsync::Wal` cells backed by the Peer WAL
-    /// (board 17272), `Uploader::lag` bypasses `max_lag` / `max_lag_bytes` while still enforcing
-    /// cell-disk pressure and immediately surfacing any terminal uploader failure (TASK-550,
-    /// TASK-582).
+    /// cladefs: returns once the open cell is within its lag bound: at once, unless it is past its
+    /// share of a disk under pressure with segments not uploaded, whatever its `Fsync` (doc-7, The
+    /// lag bound), so that the host's disk holds no more. Fails at once if its uploader did for
+    /// good (TASK-550, TASK-582).
     pub async fn within_lag(&self) -> Result<()> {
         let Some(uploader) = self.uploader.as_ref() else { return Ok(()) };
         let epoch = self.local.last_commit().map_err(errno)?;
-        upload_wait(epoch).run_async(uploader.lag(epoch)).await.map_err(upload_errno)
+        upload_wait(epoch).run_async(uploader.lag()).await.map_err(upload_errno)
     }
 
     /// The root as of the last commit, empty if none set one (`ROOT`).
     pub fn root(&self) -> Result<Vec<u8>> {
         self.check_live()?;
         self.local.root().map_err(errno)
-    }
-
-    /// cladefs: returns all live sealed own extents `(ExtentId, len)` of an open ephemeral cell,
-    /// for background pre-copy promotion into the bucket (board 14975).
-    pub fn ephemeral_live_own(&self) -> Result<Vec<(ExtentId, u64)>, Error> {
-        self.check_live()?;
-        self.local.ephemeral_live_own().map_err(Error::new)
-    }
-
-    /// cladefs: reads a live sealed own extent from an open ephemeral cell into `buf` for
-    /// background pre-copy promotion (board 14975). Returns `ENOENT` if the extent was freed
-    /// concurrently.
-    pub fn read_ephemeral_own(&self, extent: ExtentId, buf: &mut [u8]) -> Result<(), Error> {
-        self.check_live()?;
-        self.local.read(extent, 0, buf).map_err(|err| {
-            if err.is::<NoExtent>() {
-                Error::new(err.context(Errno::ENOENT))
-            } else {
-                Error::new(err)
-            }
-        })
     }
 
     /// cladefs: runs `then` once nothing is open, and none comes between: `EBUSY` with an extent

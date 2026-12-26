@@ -85,8 +85,8 @@ pub(super) struct Disk {
     pub(super) reclaim_state: Option<ReclaimState>,
     /// Sorted, disjoint byte ranges discarded via `discard_disk` since the last commit so lazy
     /// faults on unmaterialized nodes see zeros without flushing `blocks` (review 265 finding
-    /// 1462).
-    pub(super) pending_discards: Vec<Range<u64>>,
+    /// 1462). At most [`Limits::disk_pending_discards`]: the guest needn't ever commit.
+    pub(super) pending_discards: BoundedRanges,
     /// Whether a commit failed: each later commit is refused (`EIO`) rather than lose writes
     /// unsaid.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
@@ -555,7 +555,7 @@ impl Vm {
             vq_fast_bytes_since_rss_scan: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "linux")]
             reclaim_state: None,
-            pending_discards: Vec::new(),
+            pending_discards: BoundedRanges::new(self.disk_pending_discards),
             failed: false,
             lookahead: DiskLookahead::default(),
             #[cfg(target_os = "linux")]
@@ -809,7 +809,7 @@ impl Vm {
                 disk.size,
                 nb,
                 std::mem::take(&mut disk.dirty),
-                disk.pending_discards.clone(),
+                disk.pending_discards.to_vec(),
                 disk.private_budget_pages,
                 disk.blocks.cell().waits_for_wal(),
             )
@@ -1552,7 +1552,9 @@ impl Vm {
     /// Discards `len` bytes at `at` of extent device `device`'s disk (board 14870), whole pages:
     /// its image's, which reads zeros there from then on, and the window's, zeros too where the
     /// guest touched it; where it hasn't, its nodes, listed lazy still, map the image's zeros as
-    /// it does. Not committed: the next commit is.
+    /// it does. Not committed: the next commit is. `EAGAIN`, and nothing changed, if the disk holds as
+    /// many separate discards as it may ([`Limits::disk_pending_discards`]) and this one meets none
+    /// of them: the guest commits, and asks again.
     pub(super) fn discard_disk(
         &mut self,
         device: &str,
@@ -1579,6 +1581,10 @@ impl Vm {
                 return Ok(Err(Errno::EIO));
             }
             self.drain_disk(index)?;
+            // So the disk's queue never holds more discards than one commit took, however a guest
+            // alternates the two, but for those that writes committed since split, a page of the
+            // queue's bytes each.
+            debug_assert!(!self.has_pending_disk_commits(index));
             debug_assert!(self.cold.inflight.is_empty() && self.cold.deferred.is_empty());
             if let Some(disk) = self.regions[index].disk_mut() {
                 disk.cancel_and_reset_lookahead();
@@ -1610,6 +1616,21 @@ impl Vm {
         else {
             return Ok(Err(Errno::EINVAL));
         };
+        // Pending before any of its pages goes: a fault served meanwhile, of a page or a node not
+        // held yet, reads zeros then, rather than put back for good what storage still holds.
+        //
+        // Keep uncommitted discards out of `disk.blocks` until `commit_disk` (recording them in
+        // `disk.pending_discards` and overlaying them on reads) so an online `resize_disk` can
+        // durably flush `new_size` without committing uncommitted discards ahead of uncommitted
+        // guest writes (board 15269, board 15661). For the same reason a full list is the guest's
+        // to commit, with its writes, not the daemon's.
+        let added = match disk.pending_discards.add(at..end) {
+            Ok(added) => added,
+            Err(Full) => {
+                bucket_cell::buggify::probe("fdisk_discard_full");
+                return Ok(Err(Errno::EAGAIN));
+            }
+        };
         let node_bytes = node_bytes(&disk.blocks);
         // Prune only candidates overlapping `at..end` from any in-progress reclaim scan/pass so
         // repeated disjoint trims never reset scan or drain progress (review 849 #4975).
@@ -1623,10 +1644,6 @@ impl Vm {
         }
         bucket_cell::buggify::maybe_yield_sync("mem::discard_disk");
         bucket_cell::buggify::probe("fdisk_discard");
-        // Keep uncommitted discards out of `disk.blocks` until `commit_disk` (recording them in
-        // `disk.pending_discards` and overlaying them on reads) so an online `resize_disk` can
-        // durably flush `new_size` without committing uncommitted discards ahead of uncommitted
-        // guest writes (board 15269, board 15661).
         let mut entries: Vec<Entry> = Vec::new();
         let mut affected_nodes: Vec<u64> = Vec::new();
         for node in at / node_bytes..end.div_ceil(node_bytes) {
@@ -1640,14 +1657,6 @@ impl Vm {
                 _ => entries.push(Entry::Zeros { offset: from, len: to - from }),
             }
         }
-        // Pending before any of its pages goes: a fault served meanwhile, of a page or a node not
-        // held yet, reads zeros then, rather than put back for good what storage still holds.
-        #[cfg(target_os = "linux")]
-        let pending_before: Vec<Range<u64>> = slice_overlapping(&disk.pending_discards, &(at..end))
-            .iter()
-            .map(|range| range.start.max(at)..range.end.min(end))
-            .collect();
-        add_range(&mut disk.pending_discards, at..end);
         let mut collapsed = false;
         if !entries.is_empty() {
             let steps = self.lay_out(index, &entries);
@@ -1674,10 +1683,7 @@ impl Vm {
                     )?
                 {
                     let disk = self.regions[index].disk_mut().expect("disk verified above");
-                    sub_range(&mut disk.pending_discards, at..end);
-                    for range in pending_before {
-                        add_range(&mut disk.pending_discards, range);
-                    }
+                    disk.pending_discards.undo(added);
                     return Ok(Err(errno));
                 }
                 for node in in_place {
@@ -1690,7 +1696,7 @@ impl Vm {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (affected_nodes, &mut collapsed);
+                let _ = (added, affected_nodes, &mut collapsed);
                 drop(steps);
                 self.send_map(index, entries, &[])?;
             }

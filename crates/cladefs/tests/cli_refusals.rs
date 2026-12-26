@@ -62,10 +62,11 @@ fn malformed_arguments_are_rejected_before_startup() {
         "--invalid"];
     refuses(chaos, &orchestrate, 1, "unknown orchestrate flag \"--invalid\"");
     refuses(memory, &["create-ephemeral-memory"], 1, "usage: create-ephemeral-memory");
+    refuses(memory, &["move", "start"], 1, "usage: move incarnation GRPC_SOCK");
     #[rustfmt::skip]
     let stress = ["commit-vq-stress", "--vms", "/run/cladefsd/vms.sock", "--control",
         "/run/cladefsd/control.sock", "--rounds", "10", "--threads", "4", "--seed", "99",
-        "--promote-live", "--reclaim-nodes", "4", "--invalid"];
+        "--reclaim-nodes", "4", "--invalid"];
     refuses(memory, &stress, 1, "unknown flag \"--invalid\"; usage: commit-vq-stress");
     // --cell takes a cell's ID, which a test can't make up: its own error is a missing value.
     refuses(memory, &["commit-vq-stress", "--cell"], 1, "missing value for --cell");
@@ -78,6 +79,13 @@ fn malformed_arguments_are_rejected_before_startup() {
     let bucket = ["--listen", "0.0.0.0:9000", "--data-dir", "/data/s3", "--bucket", "cladefs",
         "--faults", "--invalid"];
     refuses(s3, &bucket, 1, "unknown argument \"--invalid\"");
+    let vm_crash = env!("CARGO_BIN_EXE_cladefs-vm-crash");
+    refuses(vm_crash, &["--invalid"], 1, "its role is host");
+    refuses(vm_crash, &["host", "control.sock"], 1, "usage: cladefs-vm-crash host");
+    #[rustfmt::skip]
+    let host = ["host", "/run/cladefsd/control.sock", "/run/cladefsd/vms.sock", "/vm", "/run/vm",
+        "--rounds", "3", "--steps", "24", "--invalid"];
+    refuses(vm_crash, &host, 1, "unexpected [\"--invalid\"]");
 }
 
 #[test]

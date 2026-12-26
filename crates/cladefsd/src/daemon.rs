@@ -19,9 +19,7 @@
 
 #[cfg(not(madsim))]
 use crate::control;
-use crate::{
-    cells, disk, drain, governor, memory, migration, peers, pool, process, promote, server, stats,
-};
+use crate::{cells, disk, drain, governor, memory, migration, peers, pool, process, server, stats};
 use bucket_cell::cache::Cache;
 use bucket_cell::object_bucket::ObjectBucket;
 use std::future::Future;
@@ -171,9 +169,6 @@ pub struct Daemon {
     /// Whether writers delete their own cell's dead data inline (`[bucket].inline_cleanup`,
     /// board 18874). Default off in production config, on in tests and `madsim`.
     pub(super) inline_cleanup: OnceLock<bool>,
-    /// Explicit uploader backpressure for the degraded-bucket soak (board 17411).
-    #[cfg(test)]
-    pub(super) max_lag_bytes: OnceLock<u64>,
     /// The daemon's bucket handle, initialized on first use or injected in tests.
     pub(super) bucket: OnceLock<Arc<ObjectBucket>>,
     /// The daemon's part cache, opened once, unless `[disk].part_cache` is off.
@@ -182,7 +177,7 @@ pub struct Daemon {
     pub(super) peer_wal_store: OnceLock<Arc<local_cell::peer_wal::PeerWalStore>>,
     /// Transport-agnostic Peer WAL client installed when peering is configured.
     pub(super) peer_wal_client: OnceLock<Arc<dyn local_cell::peer_wal::PeerWalClient>>,
-    /// The most bytes of a cell a taker reads off a backup peer, if a test lowered it.
+    /// The most bytes of a cell a backup peer holds, if a test set another.
     #[cfg(any(test, feature = "testing"))]
     recovery_limit: OnceLock<u64>,
     /// Optional `[peers].zone` failure-domain hint preferred when picking a backup peer.
@@ -255,16 +250,12 @@ pub struct Daemon {
     pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
     pub(super) migrations: migration::State,
-    /// Active ephemeral-to-bucket promotion state (board 14975).
-    pub(super) promotions: promote::State,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) served through `unkernel`.
     pub(super) exports: crate::export::State,
     /// cladefs: its FUSE mount of disk cells, if `[fuse]` names one (board 16153).
     #[cfg(not(madsim))]
     pub(super) fuse: crate::fuse::State,
-    /// Live `ServeMemory` backends keyed by canonical cell directory path, allowing
-    /// `PromoteEphemeralCell` to swap an open ephemeral `Kind::Memory` cell to bucket-backed
-    /// without killing its VM process.
+    /// Live `ServeMemory` backends keyed by canonical cell directory path.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub(super) memory_backends: crate::memory_backend::LiveBackends,
     /// Simulated VMMs use the same exports without a userfaultfd listener.
@@ -323,8 +314,6 @@ const _: () = {
             upload_intervals,
             default_upload_interval,
             inline_cleanup,
-            #[cfg(test)]
-            max_lag_bytes,
             bucket,
             part_cache,
             peer_wal_store,
@@ -361,7 +350,6 @@ const _: () = {
             peer_address,
             migration_idle,
             migrations,
-            promotions,
             exports,
             #[cfg(not(madsim))]
             fuse,
@@ -400,8 +388,6 @@ const _: () = {
         assert_send_sync(upload_intervals);
         assert_send_sync(default_upload_interval);
         assert_send_sync(inline_cleanup);
-        #[cfg(test)]
-        assert_send_sync(max_lag_bytes);
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
         assert_send_sync(peer_wal_store);
@@ -438,7 +424,6 @@ const _: () = {
         assert_send_sync(peer_address);
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
-        assert_send_sync(promotions);
         assert_send_sync(exports);
         #[cfg(not(madsim))]
         assert_send_sync(fuse);
@@ -489,8 +474,6 @@ impl Daemon {
             upload_intervals: Mutex::new(std::collections::HashMap::new()),
             default_upload_interval: OnceLock::new(),
             inline_cleanup: OnceLock::new(),
-            #[cfg(test)]
-            max_lag_bytes: OnceLock::new(),
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
             peer_wal_store: OnceLock::new(),
@@ -527,7 +510,6 @@ impl Daemon {
             peer_address: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
-            promotions: promote::State::new(),
             exports: crate::export::State::default(),
             #[cfg(not(madsim))]
             fuse: crate::fuse::State::default(),
@@ -598,7 +580,7 @@ impl Daemon {
         self.peer_wal_store().map(|s| s.incarnation())
     }
 
-    /// The most bytes of a cell a taker reads off a backup peer, and so the most a peer holds.
+    /// The most bytes of a cell a backup peer holds.
     pub(super) fn recovery_limit(&self) -> u64 {
         #[cfg(any(test, feature = "testing"))]
         if let Some(limit) = self.recovery_limit.get() {
@@ -607,7 +589,7 @@ impl Daemon {
         local_cell::peer_wal::MAX_RECOVERY_BYTES
     }
 
-    /// Lowers [`Self::recovery_limit`] before the daemon boots, for a test that reaches it with
+    /// Sets [`Self::recovery_limit`] before the daemon boots, for a test that reaches it with
     /// little data; every daemon of a cluster has the same.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_recovery_limit_for_test(&self, limit: u64) {

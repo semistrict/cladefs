@@ -786,8 +786,8 @@ async fn load_for_writer(own: &impl Bucket) -> Result<(), String> {
 }
 
 async fn delete_cell(bucket: &impl Bucket, cell: layout::CellId) -> Result<(), String> {
-    // Explicit operator deletion overrides fencing tokens and stranded `Head::promoting`
-    // reservations (board 15127, review 243 finding 1273).
+    // Explicit operator deletion overrides fencing tokens and stranded ephemeral
+    // cells (board 15127, review 243 finding 1273).
     let deleted = lifecycle::force_delete(bucket, cell, rand::random());
     deleted.await.map_err(|err| format!("deleting cell {cell}: {err}"))
 }

@@ -963,7 +963,6 @@ name = "cladefs_fs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "base32_id",
  "bitflags 2.13.2",
  "block_device",
@@ -1004,7 +1003,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-task",
- "async-trait",
  "bucket_cell",
  "cladefs_core",
  "event-listener",
@@ -1412,7 +1410,6 @@ name = "extent_device"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "bitflags 2.13.2",
  "event-listener",
  "formats",
