@@ -28,6 +28,7 @@ use cladefs::cladefsd::control::proto::{
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
 use madsim::rand::Rng as _;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -73,6 +74,9 @@ pub(super) struct Move {
     told: Vec<Said>,
     /// Whether one of them ended it.
     over: bool,
+    /// The cells, and the tokens they move with, whose destination drained cleanly since, with their
+    /// heads out of reach: it answered for those that turn out to have moved.
+    drained: BTreeSet<(usize, u64)>,
 }
 
 impl Move {
@@ -360,6 +364,7 @@ impl ExecCtx {
             src_losses: self.disk_losses(src),
             told: Vec::new(),
             over: false,
+            drained: BTreeSet::new(),
         }
     }
 
@@ -640,9 +645,18 @@ impl ExecCtx {
             }
         }
         for (idx, token) in its {
-            if token > 0 && self.place_of(idx).await == Some(Place::Persistent { token }) {
-                self.model.cells[idx].drained();
-                self.observer().milestone("moving_cells_host_drained");
+            match self.place_of(idx).await {
+                Some(place) if token > 0 && place == (Place::Persistent { token }) => {
+                    self.model.cells[idx].drained();
+                    self.observer().milestone("moving_cells_host_drained");
+                }
+                Some(_) => {}
+                None => {
+                    let to = |m: &&mut Move| m.dst == host && m.cells.contains(&idx);
+                    if let Some(m) = self.moves.iter_mut().find(to) {
+                        m.drained.insert((idx, token));
+                    }
+                }
             }
         }
     }
@@ -922,6 +936,11 @@ impl ExecCtx {
                 if !moved {
                     self.model.cells[idx].settle_crash();
                     return;
+                }
+                // It landed before the drain ended, as none lands once a host is gone.
+                if m.drained.contains(&(idx, token)) {
+                    self.model.cells[idx].drained();
+                    self.observer().milestone("moving_cells_host_drained_unread");
                 }
                 // Live handover transfers the local WAL peer-to-peer to `dst`'s local disk without
                 // necessarily uploading to the cold bucket, so keep `ordered_pending` local rather

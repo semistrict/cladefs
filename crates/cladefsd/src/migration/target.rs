@@ -224,11 +224,21 @@ fn made_dirs(staging: &local_cell::HostDir, dir: &str) -> std::io::Result<()> {
 
 /// Periodically reaps expired handover pre-copy grants and scratch directories, and sweeps the
 /// others that hand-overs left ([`crate::copies::sweep_all`]).
-pub(crate) async fn reap(daemon: Arc<Daemon>, idle: Duration) {
-    loop {
-        tokio::time::sleep((idle / 4).max(Duration::from_millis(250))).await;
-        super::handover::reap(&daemon, idle).await;
-    }
+///
+/// With no peers to serve too: a disk that could not be listed as the daemon booted is listed so,
+/// and what it has of cells whose commits the bucket lacks uploaded. Its panic aborts the daemon,
+/// which would keep what a migration's source abandoned for ever (board 9414).
+pub(crate) fn start_reaping(daemon: &Arc<Daemon>) -> std::io::Result<()> {
+    let idle = super::idle_on(daemon);
+    let reaped = Arc::downgrade(daemon);
+    crate::run::service(daemon, "cladefsd reap", move || async move {
+        loop {
+            tokio::time::sleep((idle / 4).max(Duration::from_millis(250))).await;
+            // Weak, as the daemon's end is this task's.
+            let Some(daemon) = reaped.upgrade() else { return };
+            super::handover::reap(&daemon, idle).await;
+        }
+    })
 }
 
 /// Checks that `path` stays strictly inside `staged` (no empty, `.`, or `..` components).

@@ -1106,6 +1106,11 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
         let mut inner = self.table.inner.lock().unwrap();
         if let Some(Entry::Writer { wanted: slot, .. }) = inner.entries.get_mut(&self.key) {
             *slot = Some(wanted);
+            // Those who wait already found nothing to call, or what this takes the place of: they
+            // look again, and call this.
+            if let Some(waiting) = inner.waiting.remove(&self.key) {
+                waiting.notify(usize::MAX);
+            }
         }
     }
 
@@ -2470,6 +2475,29 @@ mod tests {
             table.closed(key);
             drop(alone.await.unwrap());
             assert!(table.is_empty());
+        });
+    }
+
+    /// Whoever waits for a cell before its holder says what to call has it called all the same.
+    #[test]
+    fn a_waiter_calls_what_its_holder_says_later() {
+        let table = Table::new();
+        let key = Path::new("cell");
+        let writer = connection(true);
+        let (held, _) = write(&table, key, &writer).unwrap();
+        let mut waiting = Box::pin(table.hold_async(key, Duration::MAX));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            assert!(futures::poll!(&mut waiting).is_pending());
+            for _ in 0..2 {
+                let asked = Arc::new(Mutex::new(Vec::new()));
+                let asks = asked.clone();
+                held.when_wanted(Arc::new(move |request| asks.lock().unwrap().push(request)));
+                assert!(futures::poll!(&mut waiting).is_pending());
+                assert_eq!(*asked.lock().unwrap(), [CloseRequest::StepAside]);
+            }
+            drop(held);
+            drop(waiting.await.unwrap());
         });
     }
 

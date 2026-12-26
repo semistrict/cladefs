@@ -63,6 +63,9 @@ const RETRY_MOST: Duration = Duration::from_secs(30);
 /// [`RETRY_MOST`] while the daemon drains, which has not long.
 const RETRY_DRAINING: Duration = Duration::from_secs(5);
 
+/// How long a simulated upload may be held up before it claims its cell.
+const CLAIM_HOLD: Duration = Duration::from_secs(3);
+
 /// How long after a look at what hand-overs left unsettled a drain looks again.
 const SETTLED_AGAIN: Duration = Duration::from_secs(1);
 
@@ -243,6 +246,10 @@ impl Turns {
     fn ended(&mut self, path: PathBuf, left: Option<Unattended>) {
         let Some(turn) = self.of.remove(&path) else { return };
         let Some(left) = left else { return };
+        if left.handing_over && left != turn.left {
+            // Opened and closed for a hand-over meanwhile, which it is left to anew.
+            return self.hear(path, Some(left));
+        }
         let retry = turn.retry.min(if self.draining { RETRY_DRAINING } else { RETRY_MOST });
         let at = Some(Instant::now() + retry);
         self.set(path, Turn { left, at, retry: retry * 2 });
@@ -282,7 +289,7 @@ async fn run(d: Weak<Daemon>, mut told: Told) {
                 // A task each: its opening's deep stack is its own.
                 let task = d.spawn({
                     let (d, path) = (Arc::clone(&d), path.clone());
-                    async move { upload(&d, left.cell, &path).await }
+                    async move { upload(&d, left, &path).await }
                 });
                 under_way.push(async move { (left.cell, path, task.await) });
             }
@@ -338,10 +345,14 @@ async fn run(d: Weak<Daemon>, mut told: Told) {
     }
 }
 
-/// Has the bucket get what the directory at `path` has of `cell` that it lacks, if anything, or
-/// strikes it off the host's record. `Ok` too if somebody else has the cell by now, or wants it: it
-/// is theirs to upload, and if they leave it undone, on the record still.
-async fn upload(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<(), CellError> {
+/// Has the bucket get what the directory at `path` has of the cell `left` there that it lacks, if
+/// anything, or strikes it off the host's record. `Ok` too if somebody else has the cell by now, or
+/// wants it: it is theirs to upload, and if they leave it undone, on the record still.
+async fn upload(d: &Arc<Daemon>, left: Unattended, path: &Path) -> Result<(), CellError> {
+    if bucket_cell::buggify!() {
+        bucket_cell::buggify::hold(CLAIM_HOLD).await;
+    }
+    let cell = left.cell;
     // As a connection whose VM process is gone, which lets the cell go to whoever asks.
     let gone: Weak<dyn CellWriter> = Weak::<crate::server::Connection>::new();
     let held = cells::hold_to_write_taking_kept(d, &cells::cell_dir_key(path), gone).await;
@@ -353,8 +364,8 @@ async fn upload(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<(), CellEr
     hold.when_wanted(wanted);
     cells::close_kept(d, kept).await;
     let opening = async {
-        let state = d.disk_pool().and_then(|pool| pool.state(cell, path));
-        if state != Some(CopyState::Cell) {
+        // It may have had a guest since its turn was decided, which left it to a hand-over.
+        if left_at(d, path) != Some(left) {
             return Ok(None);
         }
         let to_upload = !cells::never_uploads(path).await?

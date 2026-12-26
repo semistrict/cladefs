@@ -684,10 +684,19 @@ pub(super) async fn made_cell(
     .unwrap()
 }
 
-pub(super) async fn quiesce(cell: u64) -> QuiesceCellHandoverResponse {
-    let barrier = connect(1)
+async fn quiesce(cell: u64) -> QuiesceCellHandoverResponse {
+    quiesce_at(1, 10, cell).await
+}
+
+/// Has `host` close `cell`, which has `source_token` there, for a hand-over.
+pub(super) async fn quiesce_at(
+    host: u8,
+    source_token: u64,
+    cell: u64,
+) -> QuiesceCellHandoverResponse {
+    let barrier = connect(host)
         .await
-        .quiesce_cell_handover(QuiesceCellHandoverRequest { tenant: 0, cell, source_token: 10 })
+        .quiesce_cell_handover(QuiesceCellHandoverRequest { tenant: 0, cell, source_token })
         .await
         .unwrap()
         .into_inner();

@@ -12,7 +12,7 @@
 //! before the move or the crash.
 
 use super::cold_base::wan_world;
-use super::post_copy::{arm, made_cell, quiesce, receive_cells_at, serving, start_at};
+use super::post_copy::{arm, made_cell, quiesce_at, receive_cells_at, serving, start_at};
 use super::*;
 use bucket_cell::faults::{Gate, Odds};
 use bucket_cell::head;
@@ -98,6 +98,23 @@ async fn write(guest: &Guest, cell: &mut Written, count: u64) {
     }
 }
 
+/// Commits blocks of `cell`, open, until the bucket has one, and a Wal cell a backup peer of this
+/// opening's, not of the host it moved from, with which it goes on with the bucket out of reach.
+async fn write_with_a_peer(guest: &Guest, cell: &mut Written, bucket: &ObjectBucket) {
+    write(guest, cell, 1).await;
+    guest.commit(Commit::Uploaded).await.unwrap();
+    let bound = Bound::new(UPLOADED_WITHIN);
+    while cell.level == FsyncLevel::Wal {
+        let head = head::get(bucket, cell.id()).await.unwrap().unwrap();
+        if head.wal_peer.is_some_and(|peer| peer.epoch == head.epoch) {
+            break;
+        }
+        assert!(!bound.passed(), "no backup peer: {bound}");
+        write(guest, cell, 1).await;
+        madsim::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 impl Scene {
     async fn new(count: u8) -> Self {
         Self::of(count, Kept::peer_wal(count), world()).await
@@ -139,16 +156,7 @@ impl Scene {
             let first = async move {
                 let guest = guest().await;
                 guest.open_cell(written.id()).await.unwrap();
-                write(&guest, &mut written, 1).await;
-                guest.commit(Commit::Uploaded).await.unwrap();
-                let bound = Bound::new(UPLOADED_WITHIN);
-                while level == FsyncLevel::Wal
-                    && head::get(&*bucket, written.id()).await.unwrap().unwrap().wal_peer.is_none()
-                {
-                    assert!(!bound.passed(), "no backup peer: {bound}");
-                    write(&guest, &mut written, 1).await;
-                    madsim::time::sleep(Duration::from_millis(50)).await;
-                }
+                write_with_a_peer(&guest, &mut written, &bucket).await;
                 (written, guest)
             };
             writing.push(self.node(SOURCE).spawn(first).await.unwrap());
@@ -177,14 +185,25 @@ impl Scene {
     /// Closes `cell`, which `guest` has open at the source, for a move, as its VM manager does: the
     /// move's plan.
     async fn quiesced(&self, cell: &Written, guest: Guest) -> CellHandover {
+        self.quiesced_at(SOURCE, MADE, cell, guest).await
+    }
+
+    /// [`Self::quiesced`] at `host`, where `cell` has `token`.
+    async fn quiesced_at(
+        &self,
+        host: u8,
+        token: u64,
+        cell: &Written,
+        guest: Guest,
+    ) -> CellHandover {
         let id = cell.cell;
         let quiesced = async move {
-            let barrier = quiesce(id).await;
+            let barrier = quiesce_at(host, token, id).await;
             guest.close();
             barrier
         };
-        let barrier = self.node(SOURCE).spawn(quiesced).await.unwrap();
-        plan(cell, MADE, barrier.committed, barrier.writer_epoch)
+        let barrier = self.node(host).spawn(quiesced).await.unwrap();
+        plan(cell, token, barrier.committed, barrier.writer_epoch)
     }
 
     /// Has the source end the hand-over of `plan`.
@@ -651,6 +670,100 @@ async fn a_cell_moved_as_it_was_made_holds_up_no_drain(level: FsyncLevel) {
     }
 }
 of_each_level!(a_cell_moved_as_it_was_made_holds_up_no_drain);
+
+/// A guest opens a cell just moved as its upload is due, and closes it for a move on, its last
+/// commits not uploaded: the upload leaves it to the hand-over, whose plan goes by the epoch that
+/// guest wrote in.
+async fn a_guest_closes_a_moved_cell_as_its_upload_is_due(level: FsyncLevel) {
+    let scene = Scene::new(3).await;
+    let (mut cell, first) = scene.closed(level).await;
+    scene.moves(first, SOURCE, 2).await;
+    // About when the upload begins, which BUGGIFY holds up for longer than all that follows.
+    madsim::time::sleep(Duration::from_millis(900)).await;
+    a_while(Duration::from_millis(400)).await;
+    let (gate, bucket) = (scene.gate.clone(), scene.bucket.clone());
+    let writing = async move {
+        let guest = opened(&cell).await;
+        write_with_a_peer(&guest, &mut cell, &bucket).await;
+        gate.set(OUT);
+        within(UPLOADED_WITHIN, write(&guest, &mut cell, 2)).await.unwrap();
+        (cell, guest)
+    };
+    let (cell, guest) = scene.node(2).spawn(writing).await.unwrap();
+    let second = scene.quiesced_at(2, MADE + 2, &cell, guest).await;
+    scene.gate.set(Odds::NONE);
+    madsim::time::sleep(Duration::from_secs(20)).await;
+    scene.moves(second, 2, 3).await;
+    scene.has(3, &cell).await;
+}
+of_each_level!(a_guest_closes_a_moved_cell_as_its_upload_is_due);
+
+/// The disks under many cells found at boot are full, more of them than are uploaded at once: none
+/// opens for its upload, and they keep no other cell from being uploaded.
+#[madsim::test]
+async fn full_disks_hold_up_no_other_cell() {
+    let scene = Scene::new(2).await;
+    let (cells, guests): (Vec<_>, Vec<_>) =
+        scene.writing(FsyncLevel::Ordered, 40).await.into_iter().unzip();
+    let ids: Vec<_> = cells.iter().map(Written::id).collect();
+    let at = async move {
+        let daemon = serving().await;
+        ids.into_iter().map(|id| host_fs::may_block(|| daemon.cell_path(id)).unwrap()).collect()
+    };
+    let mut full: Vec<PathBuf> = scene.node(SOURCE).spawn(at).await.unwrap();
+    // Past the flush of the last commits, which a loss of power takes else.
+    madsim::time::sleep(Duration::from_secs(2)).await;
+    let node = scene.node(SOURCE).id();
+    kill_down(node).await;
+    drop(guests);
+    scene.gate.set(Odds::NONE);
+    let spared = madsim::rand::random::<usize>() % cells.len();
+    full.swap_remove(spared);
+    for path in &full {
+        host_fs::faults::fill_disk(node, path);
+    }
+    node_local::start(node);
+    scene.serves(SOURCE).await;
+    madsim::time::sleep(UPLOADED_WITHIN).await;
+    scene.gone(SOURCE).await;
+    scene.found_by(2, &cells[spared]).await;
+}
+
+/// A disk that could not be listed as the daemon booted, with no peers to serve, nor anybody to ask
+/// for its cells: listed once it can be, its cells are uploaded, by themselves or by a drain.
+#[madsim::test]
+async fn a_disk_listed_late_is_uploaded() {
+    let scene = Scene::of(2, Kept::NONE, world()).await;
+    let (cell, guest) = scene.writing(FsyncLevel::Ordered, 1).await.remove(0);
+    let id = cell.id();
+    let at = async move {
+        let daemon = serving().await;
+        host_fs::may_block(|| daemon.cell_path(id)).unwrap()
+    };
+    let path = scene.node(SOURCE).spawn(at).await.unwrap();
+    // Past the flush of the last commits, which a loss of power takes else.
+    madsim::time::sleep(Duration::from_secs(2)).await;
+    let node = scene.node(SOURCE).id();
+    kill_down(node).await;
+    drop(guest);
+    scene.gate.set(Odds::NONE);
+    let tenant = path.parent().unwrap();
+    host_fs::faults::kill_disk(node, tenant);
+    node_local::start(node);
+    scene.serves(SOURCE).await;
+    host_fs::faults::revive_disk(node, tenant);
+    if madsim::rand::random() {
+        // Longer than a quarter of the time a migration may idle, which is how often it is tried.
+        madsim::time::sleep(Duration::from_secs(120)).await;
+        scene.gone(SOURCE).await;
+    } else {
+        // About as the daemon lists it itself.
+        madsim::time::sleep(Duration::from_secs(74)).await;
+        a_while(Duration::from_secs(2)).await;
+        scene.retired(SOURCE).await;
+    }
+    scene.found_by(2, &cell).await;
+}
 
 /// Who may want a cell while what a move brought of it is uploaded.
 #[derive(Clone, Copy, PartialEq)]

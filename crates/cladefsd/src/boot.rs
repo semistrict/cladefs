@@ -421,6 +421,7 @@ pub(super) async fn boot_embedded_with_vars(
             crate::peer_wal::spawn_orphan_drainer(Arc::clone(daemon), store);
         }
         crate::unattended::start(daemon)?;
+        crate::migration::target::start_reaping(daemon)?;
 
         #[cfg(not(madsim))]
         if let Some((bound_control, tenants)) = bound_control {

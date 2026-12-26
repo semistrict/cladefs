@@ -449,16 +449,20 @@ impl DiskPool {
             }
         }
         for (cell, copy) in listed.copies {
-            {
-                let mut copies = self.copies.lock().unwrap();
-                let of = copies.entry(cell).or_default();
-                if of.iter().any(|known| known.path == copy.path) {
-                    continue;
-                }
-                of.push(copy.clone());
+            if self.state(cell, &copy.path).is_some() {
+                continue;
             }
             // Counted if its description can't be read: what looks at it then finds out.
-            if crate::cells::never_uploads(&copy.path).await.unwrap_or(false) {
+            let uploads = !crate::cells::never_uploads(&copy.path).await.unwrap_or(false);
+            // Known and counted at once: whoever lists the disk beside this one takes what is known
+            // for counted, and the disk for listed.
+            let mut copies = self.copies.lock().unwrap();
+            let of = copies.entry(cell).or_default();
+            if of.iter().any(|known| known.path == copy.path) {
+                continue;
+            }
+            of.push(copy.clone());
+            if !uploads {
                 continue;
             }
             match copy.state {
