@@ -69,10 +69,15 @@ const VMS: usize = EXTENT_VMS + cfg!(all(target_os = "linux", not(madsim))) as u
 /// (four cells' framings, its fetches and its own).
 const UPLOAD_MEMORY: u64 = 1536 << 20;
 
-/// What the cells may take of their disk before it is under pressure, their lag bound: a GiB for
-/// each writer. The soak's own, as a host's disk with plenty free would have no commit wait (board
-/// 17466).
-const UNPRESSED: u64 = (VMS as u64) << 30;
+/// What the cells may take of their disk before it is under pressure, their lag bound: half of what
+/// the extent writers write while the bucket fails. Not nearer to all of it, as what waits for the bucket takes
+/// less of the disk than its bytes: the daemon punches what the writers free out of segments not
+/// uploaded yet (`local_cell`'s `punch_dead_local_segments`), and of 7.8 GiB waiting as a soak of
+/// 1,800 s had its outage end, the disk held 4.5. And twice [`UPLOAD_MEMORY`], so that what waits
+/// fills that as the bucket answers again. The soak's own, as a host's disk with plenty free would
+/// have no commit wait (board 17466).
+const UNPRESSED: u64 = WRITTEN_WHILE_FAILING / 2;
+const _: () = assert!(UNPRESSED >= 2 * UPLOAD_MEMORY);
 
 /// What the disk governor leaves free past that: room for what each writer writes before its next
 /// commit, some MiB, and for what the cells' own work adds, so that no write is refused.
@@ -468,16 +473,18 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
         let sample = process::last();
         eprintln!(
             "soak: {name}: {} MiB pending upload, anonymous memory {} MiB at most of a budget of \
-             {} MiB, {:?}",
+             {} MiB, {:?}; {}",
             pending >> 20,
             sample.max_anon >> 20,
             sample.anon_budget >> 20,
             cladefs_core::bucket::upload_memory(),
+            crate::disk::line()
         );
         if name == "out of service" {
             // Every writer's commit (extent and F_DISK alike) waits at the lag bound, and has since
-            // its guest had written a lag's worth while the bucket failed, some two thirds of the
-            // failure. Looked at now, so that no wait of before the failure or after it counts.
+            // its guests had written a lag's worth while the bucket failed, two thirds of the
+            // failure at most. Looked at now, so that no wait of before the failure or after it
+            // counts.
             let at_least = run.mul_f64(0.05);
             for (vm, wrote) in wrote.iter().enumerate() {
                 let cell = *wrote.cell.get().unwrap();
