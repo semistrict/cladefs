@@ -478,19 +478,18 @@ impl ExecCtx {
     }
 
     /// The host, but its source, that `head` has ephemeral cell `idx` on, its incarnation there, and
-    /// whether that is one of before the host lost its disk (board 19633). None if it is nowhere the
-    /// model says it may have gone: to its hand-over's target, and to one lost only if that lost its
-    /// disk since the migration began; or, a later start unanswered, to a host nobody was told.
+    /// whether that is one of before the host lost its disk (board 19633). None if no migration of it
+    /// that may have moved it was offered to that incarnation.
     fn handed_to(&self, idx: usize, head: Option<&Head>) -> Option<(u8, u64, bool)> {
         let owner = head.and_then(|head| head.ephemeral_owner.or(head.promoting))?;
         let cell = &self.model.cells[idx];
         let ephemeral = cell.ephemeral.as_ref()?;
-        let anywhere = ephemeral.migrating == Migrating::Maybe;
-        let lost = self.model.lost_incarnations.iter().map(|&(host, was)| (host, was, true));
-        let live = (1..=self.host_count()).map(|h| (h, self.ephemeral_incarnation(h), false));
-        lost.chain(live).find(|&(host, incarnation, lost)| {
-            let told = ephemeral.maybe_on == Some(host) && (!lost || ephemeral.target_lost);
-            incarnation == owner && host != cell.owner && (anywhere || told)
+        ephemeral.offers.iter().find_map(|offer| {
+            let lost_since = &self.model.lost_incarnations[offer.lost_before..];
+            let lost = lost_since.contains(&(offer.host, owner));
+            let had = lost || self.ephemeral_incarnation(offer.host) == owner;
+            let offered = offer.incarnation.is_none_or(|incarnation| incarnation == owner);
+            (had && offered).then_some((offer.host, owner, lost))
         })
     }
 
