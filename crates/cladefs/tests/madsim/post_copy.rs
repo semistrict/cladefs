@@ -791,6 +791,81 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().swaps, after.head.swaps);
 }
 
+/// Whether the object at `key` holds a cell's data.
+fn holds_data(key: &str) -> bool {
+    use bucket_cell::layout::Kind;
+    let kind = bucket_cell::layout::kind(key);
+    matches!(kind, Kind::Segment { .. } | Kind::Extent { .. } | Kind::Checkpoint { .. })
+}
+
+/// A move waits for no upload: the bucket takes no commit of the VM's disks from before the guest
+/// writes them until it has read them on the other host, whose copy is the only one by then, its
+/// source gone with its disk. All a move may wait for in the bucket is the cells' records.
+#[madsim::test]
+async fn a_move_waits_for_no_upload() {
+    use cladefs::cladefsd::control::proto::ReceiveCellHandoverRequest;
+    /// Far more than any of a move's steps takes, and any backoff of its bucket's requests.
+    const STEP: Duration = Duration::from_secs(60);
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let mut plan = CellHandover { tenant: 0, secret: vec![91; 32], ..Default::default() };
+    let mut disks = Vec::new();
+    for level in [FsyncLevel::Ordered, FsyncLevel::Wal] {
+        disks.push((made_cell(&mgr, CellKind::Disk, level).await, 0));
+    }
+    gate.hold_writes(Some(holds_data));
+    for (cell, sequence) in &mut disks {
+        let writing = paused_writer(&nodes[0], *cell, cladefs::Commit::Ordered);
+        let written = madsim::time::timeout(STEP, writing).await;
+        let (at, barrier) = written.expect("pausing the guest waited for an upload");
+        *sequence = at;
+        plan.cells.push(HandoverCell {
+            cell: *cell,
+            source_token: 10,
+            target_token: 12,
+            committed: barrier.committed,
+            writer_epoch: barrier.writer_epoch,
+            ..Default::default()
+        });
+    }
+    plan.cells.sort_by_key(|cell| cell.cell);
+    let moving = mgr.spawn(async move {
+        let start = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: vec![] };
+        let digests = connect(1).await.start_cell_handover(start).await.unwrap().into_inner();
+        let receive = ReceiveCellHandoverRequest {
+            plan: Some(plan),
+            peer: peer(1).to_string(),
+            digests: digests.digests,
+        };
+        connect(2).await.receive_cell_handover(receive).await.unwrap();
+    });
+    madsim::time::timeout(STEP, moving).await.expect("the move waited for an upload").unwrap();
+    fence_host(nodes[0].id()).await;
+    let written = disks.clone();
+    let reading = nodes[1].spawn(async move {
+        for (cell, sequence) in written {
+            let g = guest().await;
+            g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+            let read = g.read(cladefs::ExtentId { cell, sequence }, 0, 4096).await.unwrap();
+            assert!(read == block_of(77, sequence), "{cell}/{sequence} differs");
+            g.close();
+        }
+    });
+    madsim::time::timeout(STEP, reading).await.expect("opening waited for an upload").unwrap();
+    assert_ne!(gate.writes_held(), 0, "no upload was ever tried, so none was held");
+    // Once the bucket takes them, the commits go there from the new host.
+    gate.hold_writes(None);
+    mgr.spawn(async move {
+        for (cell, _) in disks {
+            connect(2).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
 // The manager owns the inventory. Three VMs share two migration slots.
 // The first two completions reuse one slot while the other VM is stalled.
 #[madsim::test]

@@ -669,6 +669,17 @@ pub struct Gate {
     waiting: Mutex<Vec<futures::channel::oneshot::Sender<()>>>,
     /// cladefs: told as a request comes to wait, which wakes a scheduler asleep for want of one.
     arrived: tokio::sync::Notify,
+    /// The writes it holds ([`Gate::hold_writes`]).
+    held: tokio::sync::watch::Sender<Held>,
+}
+
+/// The writes a [`Gate`] holds, by their keys.
+#[derive(Clone, Copy, Debug, Default)]
+struct Held {
+    /// Whether it holds a write of this key. None holds none.
+    holds: Option<fn(&str) -> bool>,
+    /// How many writes have come to be held.
+    came: u64,
 }
 
 /// What a [`Gate`] does to a request it lets through.
@@ -745,7 +756,31 @@ impl Gate {
         use rand::SeedableRng as _;
         let rng = Mutex::new(rand::rngs::StdRng::seed_from_u64(seed));
         let (waiting, arrived) = (Mutex::new(Vec::new()), tokio::sync::Notify::new());
-        Self { odds: Mutex::new(odds), rng, out_until: Mutex::new(None), waiting, arrived }
+        let held = tokio::sync::watch::Sender::new(Held::default());
+        Self { odds: Mutex::new(odds), rng, out_until: Mutex::new(None), waiting, arrived, held }
+    }
+
+    /// Holds every write from now on of a key that `holds` says, unanswered, until told otherwise:
+    /// a bucket whose uploads of some objects get nowhere, while its other requests are answered.
+    /// None lets go of those it held.
+    pub fn hold_writes(&self, holds: Option<fn(&str) -> bool>) {
+        self.held.send_modify(|held| held.holds = holds);
+    }
+
+    /// How many writes have come to be held ([`Gate::hold_writes`]) since it was made.
+    pub fn writes_held(&self) -> u64 {
+        self.held.borrow().came
+    }
+
+    /// Waits until a write of `key` is not held.
+    async fn write(&self, key: &Path) {
+        let holds = |held: &Held| held.holds.is_some_and(|holds| holds(key.as_ref()));
+        if !holds(&self.held.borrow()) {
+            return;
+        }
+        self.held.send_modify(|held| held.came += 1);
+        // The gate has the sender, so it isn't dropped while this waits.
+        let _ = self.held.subscribe().wait_for(|held| !holds(held)).await;
     }
 
     /// cladefs: lets one request go each `every`, the one the seed picks of those waiting, for as
@@ -888,6 +923,7 @@ impl ObjectStore for SeededBackend {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        self.0.gate.write(location).await;
         let fate = self.0.request().await?;
         Seeded::fated(fate, self.0.objects.put_opts(location, payload, opts).await)
     }
@@ -897,6 +933,7 @@ impl ObjectStore for SeededBackend {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.0.gate.write(location).await;
         let fate = self.0.request().await?;
         Seeded::fated(fate, self.0.objects.put_multipart_opts(location, opts).await)
     }
@@ -992,6 +1029,7 @@ impl ObjectStore for SeededBackend {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
+        self.0.gate.write(to).await;
         let fate = self.0.request().await?;
         Seeded::fated(fate, self.0.objects.copy_opts(from, to, options).await)
     }
