@@ -636,14 +636,14 @@ impl PeerWalClient for GrpcPeerWalClient {
             let Some(daemon) = daemon else {
                 return Err(PeerWalError::Unavailable("daemon dropped".into()));
             };
-            if bucket_cell::buggify!(0.1, FENCE_LOST) {
-                return Err(PeerWalError::Unavailable("its fence lost, simulated".into()));
-            }
             if Self::is_self_addr(&daemon, &peer.addr) {
                 let store = daemon
                     .peer_wal_store()
                     .ok_or_else(|| PeerWalError::Unavailable("no local peer WAL store".into()))?;
                 return store.fence_and_read(cell, new_epoch, peer.incarnation).await;
+            }
+            if bucket_cell::buggify!(0.1, FENCE_LOST) {
+                return Err(PeerWalError::Unavailable("its fence lost, simulated".into()));
             }
             let (mut client, _channel) =
                 peers::client_on(&daemon, &peer.addr).map_err(PeerWalError::Unavailable)?;

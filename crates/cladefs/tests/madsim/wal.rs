@@ -1068,6 +1068,7 @@ async fn a_replica_that_stays_leaves_the_hosts_own_cells_their_drain() {
     loop {
         let head = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
         if head.epoch > attached.epoch {
+            assert_eq!(head.token, 20, "another than the taker took the cell");
             assert_eq!(head.wal_peer.as_ref(), Some(&attached), "the taker was done too soon");
             break;
         }
