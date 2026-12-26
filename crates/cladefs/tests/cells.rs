@@ -50,14 +50,10 @@ impl Daemon {
         cfg.disks.push(common::process::disk0(disk));
         let config_path = dir.path().join("cladefs.toml");
         std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-            .args(["--config", config_path.to_str().unwrap()])
-            .spawn()
-            .unwrap();
-        common::process::wait_for_sockets(&[&control], |socket| {
-            format!("cladefsd never served {}", socket.display())
-        });
-        Self { vms, control, _child: SpawnedDaemon::new(child), _dir: dir }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
+        command.args(["--config", config_path.to_str().unwrap()]);
+        let child = SpawnedDaemon::serving(&mut command, &[&control]);
+        Self { vms, control, _child: child, _dir: dir }
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
