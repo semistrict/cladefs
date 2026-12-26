@@ -57,10 +57,29 @@ impl crate::Daemon {
         return &self.memory_backends.exports;
     }
 
+    /// Confirms that the VM and its cells are on the target, revokes its RAM's export, then drops
+    /// the persistent cells' copies left here. A retry of what failed part way drops what is left.
     pub(crate) async fn finish_vm_migration(
         self: &Arc<Self>,
         vm: FinishVmMigrationRequest,
     ) -> Result<(), Status> {
+        if self.confirm_vm_migration(&vm).await? {
+            return Ok(());
+        }
+        let plan = vm.plan.as_ref().ok_or_else(|| status(Errno::EINVAL))?;
+        crate::migration::handover::drop_left(self, plan).await?;
+        let mut state = self.ram_exports().transfers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(confirmed) = state.done.get_mut(vm.transfer.as_slice()) {
+            confirmed.dropped = true;
+        }
+        Ok(())
+    }
+
+    /// Confirms `vm` on its target, and says whether its cells' copies here are gone already.
+    async fn confirm_vm_migration(
+        self: &Arc<Self>,
+        vm: &FinishVmMigrationRequest,
+    ) -> Result<bool, Status> {
         let exports = self.ram_exports();
         let key: Ticket = vm.transfer.as_slice().try_into().map_err(|_| status(Errno::EINVAL))?;
         let plan = vm.plan.as_ref().ok_or_else(|| status(Errno::EINVAL))?;
@@ -68,8 +87,8 @@ impl crate::Daemon {
         let memory = CellId { tenant: plan.tenant, id: plan.source_memory_cell };
         let source = {
             let state = exports.transfers.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.completed(&key, &digest).map_err(status)? {
-                return Ok(());
+            if let Some(confirmed) = state.confirmed(&key, &digest).map_err(status)? {
+                return Ok(confirmed.dropped);
             }
             let source = state.active.get(&key).ok_or_else(|| status(Errno::ESTALE))?;
             let expected: Ticket = Sha256::digest(plan.encode_to_vec()).into();
@@ -87,8 +106,8 @@ impl crate::Daemon {
         // after the network calls, under the lock that admits RAM reads.
         crate::migration::handover::confirmed(self, plan, &vm.peer, &vm.receiver).await?;
         let mut state = exports.transfers.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.completed(&key, &digest).map_err(status)? {
-            return Ok(());
+        if let Some(confirmed) = state.confirmed(&key, &digest).map_err(status)? {
+            return Ok(confirmed.dropped);
         }
         if !state.active.get(&key).is_some_and(|s| Arc::ptr_eq(s, &source)) {
             return Err(status(Errno::ESTALE));
@@ -104,9 +123,9 @@ impl crate::Daemon {
         }
         state.cells.insert(memory);
         state.cells.extend(cells);
-        state.done.insert(key, digest);
+        state.done.insert(key, Confirmed { digest, dropped: false });
         state.active.remove(&key);
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn finish_host_migration(
@@ -126,16 +145,25 @@ impl crate::Daemon {
 #[derive(Default)]
 struct Transfers {
     active: HashMap<Ticket, Arc<Source>>,
-    done: HashMap<Ticket, Ticket>,
+    done: HashMap<Ticket, Confirmed>,
     cells: HashSet<CellId>,
     retired: bool,
 }
 
+/// A VM confirmed on its target.
+struct Confirmed {
+    /// Its request's, which a retry repeats.
+    digest: Ticket,
+    /// Whether the copies of its cells that it left here are gone. The host isn't done until then:
+    /// one would fail its drain.
+    dropped: bool,
+}
+
 impl Transfers {
-    fn completed(&self, key: &Ticket, digest: &Ticket) -> Result<bool, Errno> {
+    fn confirmed(&self, key: &Ticket, digest: &Ticket) -> Result<Option<&Confirmed>, Errno> {
         match self.done.get(key) {
-            Some(previous) if previous != digest => Err(Errno::ESTALE),
-            previous => Ok(previous.is_some()),
+            Some(previous) if previous.digest != *digest => Err(Errno::ESTALE),
+            previous => Ok(previous),
         }
     }
 }
@@ -177,6 +205,7 @@ impl Exports {
         if !state.active.is_empty()
             || req.transfers.is_empty()
             || req.transfers.len() != state.done.len()
+            || state.done.values().any(|vm| !vm.dropped)
         {
             return Err(Errno::EBUSY);
         }

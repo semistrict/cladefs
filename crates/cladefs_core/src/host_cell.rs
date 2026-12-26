@@ -1798,6 +1798,13 @@ pub enum DeleteTarget<'a> {
     /// Local-only drop (`DropCell`): removes the local directory without deleting the bucket
     /// branch.
     LocalOnly,
+    /// The copy that a finished hand-over left at its source: like [`Self::LocalOnly`], but only
+    /// while the directory is still a persistent cell's that placement `token` gave up. `ESTALE`
+    /// otherwise, the directory untouched: the cell came back here since, under a later token.
+    Left {
+        /// The source's token in the hand-over's plan.
+        token: u64,
+    },
     /// Full deletion (`DeleteCell`, `Storage::delete_on`): deletes the bucket branch (preferring
     /// any bucket URL recorded in `store`/`store.deleted`, else this fallback bucket) and never
     /// reports `Ok(DeleteOutcome::Deleted)` on an unmarked directory lacking metadata.
@@ -1842,13 +1849,17 @@ pub async fn delete_on_target(
     token: impl Fn() -> Result<u64, Failure>,
 ) -> Result<DeleteOutcome, Error> {
     let bucket = match target {
-        DeleteTarget::LocalOnly => None,
+        DeleteTarget::LocalOnly | DeleteTarget::Left { .. } => None,
         DeleteTarget::Bucket(bucket) => bucket,
     };
     // An ephemeral cell's ownership lives solely in `<cell>head`. CAS `<cell>head`
     // to `Head::FINAL` (refusing if owned by another host, mid-transfer, or already promoted past
     // `end == 0`), then remove the local directory.
     if host_fs::blocking_async(|| is_ephemeral(path)).await? {
+        // A hand-over's persistent copy is none of these: never end the head of one.
+        if matches!(target, DeleteTarget::Left { .. }) {
+            return Err(Errno::ESTALE.into());
+        }
         delete_with_on(host_ctx, path, async |dir, cell| {
             if matches!(target, DeleteTarget::LocalOnly) {
                 return Ok(());
@@ -1940,6 +1951,14 @@ pub async fn delete_on_target(
     // skipping bucket deletion on a tombstoned directory.
     let deleted_live = delete_live_with_on(host_ctx, path, async |dir, meta| match target {
         DeleteTarget::LocalOnly => Ok(()),
+        DeleteTarget::Left { token: left } => {
+            if meta.token.map_or_else(&token, Ok)? != left {
+                return Err(Failure::Local(Arc::new(anyhow::Error::new(Errno::ESTALE).context(
+                    format!("cell {} at {} is a later placement's", meta.cell, dir.display()),
+                ))));
+            }
+            Ok(())
+        }
         DeleteTarget::Bucket(fallback_bucket) => {
             if meta.version.is_some() {
                 return Ok(());
@@ -1994,6 +2013,11 @@ async fn delete_tombstoned_on(
             Err(Errno::EBUSY.into())
         }
         local_cell::DeletedKind::Bucket { cell, token: placed, version, bucket: bucket_url } => {
+            if let DeleteTarget::Left { token: left } = target
+                && placed.map_or_else(token, Ok).map_err(Error::from)? != left
+            {
+                return Err(Errno::ESTALE.into());
+            }
             if let DeleteTarget::Bucket(fallback_bucket) = target
                 && version.is_none()
             {
@@ -2050,7 +2074,7 @@ async fn delete_tombstoned_on(
                 host_ctx.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
             }
             removed.map_err(map_tombstone_err)?;
-            Ok(if matches!(target, DeleteTarget::LocalOnly) || unmade {
+            Ok(if !matches!(target, DeleteTarget::Bucket(_)) || unmade {
                 DeleteOutcome::Deleted
             } else {
                 DeleteOutcome::LocalRemovedMissingMetadata

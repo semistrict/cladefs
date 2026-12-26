@@ -31,6 +31,8 @@ mod post_copy;
 mod read_only;
 #[path = "madsim/reopen.rs"]
 mod reopen;
+#[path = "madsim/rolling.rs"]
+mod rolling;
 #[path = "sim/mod.rs"]
 pub mod sim;
 #[path = "madsim/sqlite.rs"]

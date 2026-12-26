@@ -978,12 +978,8 @@ impl OpenCell {
     pub async fn delete_on_outcome(
         host: &crate::Host,
         path: impl AsRef<Path>,
-        bucket: Option<&bucket_cell::object_bucket::ObjectBucket>,
+        target: host_cell::DeleteTarget<'_>,
     ) -> Result<host_cell::DeleteOutcome, Error> {
-        let target = match bucket {
-            Some(bucket) => host_cell::DeleteTarget::Bucket(Some(bucket)),
-            None => host_cell::DeleteTarget::LocalOnly,
-        };
         host_cell::delete_on_target(host, path.as_ref(), target, || {
             crate::bucket::host_token_on(host)
         })

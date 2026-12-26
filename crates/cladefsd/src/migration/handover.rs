@@ -1612,6 +1612,21 @@ pub(crate) async fn confirmed(
     Ok(())
 }
 
+/// Drops the persistent cells' copies that the finished move `req` left here, its source: only
+/// once [`confirmed`]. An ephemeral cell's is not to be dropped so: that ends the cell.
+pub(crate) async fn drop_left(d: &Arc<Daemon>, req: &CellHandover) -> Result<(), Status> {
+    for m in Plan::decode(Some(req))?.cells {
+        if let Mode::Persistent { source_token, .. } = m.mode {
+            // Its disk fails, or its reply is lost, part way: the manager asks again.
+            if bucket_cell::buggify!(0.25) {
+                return Err(errno(Errno::EIO));
+            }
+            d.drop_left(m.cell, source_token).await.map_err(errno)?;
+        }
+    }
+    Ok(())
+}
+
 /// Keep a real peer stream open without consuming its first message.
 /// The one-slot channel must unblock on revocation even if no one reads.
 #[cfg(madsim)]

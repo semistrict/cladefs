@@ -232,11 +232,14 @@ type CladefsdClient interface {
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
 	// Resume the source only on success. Acceptance is irreversible.
 	AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error)
-	// Confirm one VM's RAM and persistent cells and revoke just its export.
-	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	// Confirm one VM's RAM and persistent cells, revoke just its export, and
+	// remove this host's directories of those cells.
+	// Once this succeeds, stop this source VM. Retry the same request on reply
+	// loss or EIO.
 	FinishVmMigration(ctx context.Context, in *FinishVmMigrationRequest, opts ...grpc.CallOption) (*FinishVmMigrationResponse, error)
 	// After all source VMs exit, check the completed tickets and permanently
-	// close admission. No destination contact or cell data is needed here.
+	// close admission. No destination contact or cell data is needed here. EBUSY
+	// while a FinishVmMigration that failed has directories left to remove.
 	FinishHostMigration(ctx context.Context, in *FinishHostMigrationRequest, opts ...grpc.CallOption) (*FinishHostMigrationResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.
@@ -1261,11 +1264,14 @@ type CladefsdServer interface {
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
 	// Resume the source only on success. Acceptance is irreversible.
 	AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error)
-	// Confirm one VM's RAM and persistent cells and revoke just its export.
-	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	// Confirm one VM's RAM and persistent cells, revoke just its export, and
+	// remove this host's directories of those cells.
+	// Once this succeeds, stop this source VM. Retry the same request on reply
+	// loss or EIO.
 	FinishVmMigration(context.Context, *FinishVmMigrationRequest) (*FinishVmMigrationResponse, error)
 	// After all source VMs exit, check the completed tickets and permanently
-	// close admission. No destination contact or cell data is needed here.
+	// close admission. No destination contact or cell data is needed here. EBUSY
+	// while a FinishVmMigration that failed has directories left to remove.
 	FinishHostMigration(context.Context, *FinishHostMigrationRequest) (*FinishHostMigrationResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.
