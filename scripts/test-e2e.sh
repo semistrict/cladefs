@@ -746,6 +746,43 @@ for (comm, call), count in sorted(seen.items()):
 ' > "$results/seccomp-log.txt"
     echo "seccomp: $(wc -l < "$results/seccomp-log.txt") thread and call pairs refused" >&2
 fi
+# cladefs: the daemon's memory in huge pages is its page cache's slabs, which ask for them, and may have
+# them; none of it is its allocator's, which gives back only what is free of a whole one: an update of
+# mimalloc that asked for them doubled the memory of a daemon of 16 VMs (board 20299).
+#
+# What the page cache's slabs hold, in KiB, as the daemon last said; nothing of one that doesn't say it.
+page_cache_slabs() {
+    awk '/^memory: / {
+        for (i = 2; i <= NF; i++) { split($i, field, "="); bytes[field[1]] = field[2] }
+        if ("pages-spare" in bytes) print int((bytes["pages"] + bytes["pages-spare"]) / 1024)
+    }' "$results/$daemon_file-stats.txt" 2> /dev/null || true
+}
+if [[ $os != Linux || -n ${CLADEFSD_WRAP:-} || -z $(page_cache_slabs) ]]; then
+    # A wrapper's process may be another than its daemon's.
+    echo "the extent daemon's huge pages: not checked" >&2
+elif kill -0 "$daemon" 2> /dev/null; then
+    host_huge=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2> /dev/null || echo "[never]")
+    # Tried again as the daemon says anew what it holds, which it does five times a second: its page
+    # cache may have grown since it last did.
+    for _ in 1 2 3 4 5; do
+        slabs=$(page_cache_slabs)
+        huge=$(as_root awk '$1 == "AnonHugePages:" { print $2 }' "/proc/$daemon/smaps_rollup")
+        (( huge > slabs )) || break
+        sleep 0.5
+    done
+    echo "the extent daemon: $huge KiB in huge pages, $slabs KiB in its page cache's slabs" >&2
+    # Before Linux 6.18 a host that gives them to all gives them to the allocator, asked or not.
+    if (( huge > slabs )) && { [[ $host_huge != *"[always]"* ]] ||
+        printf '6.18\n%s\n' "$(uname -r)" | sort -VC; }; then
+        echo "the extent daemon's allocator holds memory in huge pages" >&2
+        status=1
+    fi
+    if [[ $host_huge != *"[never]"* ]] &&
+        ! grep -q '^THP_enabled:[[:space:]]*1$' "/proc/$daemon/status"; then
+        echo "the extent daemon's page cache can't have huge pages: they are off for its process" >&2
+        status=1
+    fi
+fi
 # cladefs: stop the extent daemon before scanning its log so its buffered stderr lines are flushed
 # before the post-run log checks run.
 cladefsd_peak

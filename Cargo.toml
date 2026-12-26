@@ -22,7 +22,11 @@ anyhow = "1.0.105"
 # High-performance allocator for static musl binaries: musl's default mallocng contends heavily
 # under multi-threaded allocation, and mimalloc detects the OS page size at runtime so one arm64
 # binary runs across both 4 KiB (Ubuntu/Debian) and 16 KiB (Fedora Asahi) kernels (MIT).
-mimalloc = { version = "3.7.3", default-features = false }
+# `no_thp`: by default it asks for huge pages for all it holds, and then gives back only what is free
+# of a whole 2 MiB: a daemon of 16 VMs held 921 MiB for the 511 it holds without (board 20299). It
+# also turns them off for the process, which `cladefsd::memory::return_large_allocations` undoes for
+# what asks for them itself, the page cache's slabs.
+mimalloc = { version = "3.7.3", default-features = false, features = ["no_thp"] }
 libmimalloc-sys = { version = "3.7.3", default-features = false }
 libc = { version = "0.2.192", features = ["extra_traits"] }
 aes = "0.9.4"
