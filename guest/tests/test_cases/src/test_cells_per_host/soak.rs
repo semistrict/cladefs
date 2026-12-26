@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 /// How long a window of the hold is, about: the hold is a whole number of them, one at least.
 const WINDOW: Duration = Duration::from_secs(60);
 /// How long a VM may go without ending a turn: its longest sleep, and the turn.
-const TURN_WITHIN: Duration = Duration::from_secs(LONGEST_SLEEP + TURN_SECS);
+pub(super) const TURN_WITHIN: Duration = Duration::from_secs(LONGEST_SLEEP + TURN_SECS);
 /// What the last quarter's median may be of the first's, and how much more than that in
 /// milliseconds: a host's other work moves both.
 const DRIFT: f64 = 1.5;

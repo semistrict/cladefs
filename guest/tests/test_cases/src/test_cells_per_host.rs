@@ -1362,14 +1362,19 @@ mod host {
                         console.display()
                     ));
                 }
-                // All that its guest said, a probe that began before the last check among it. Since
-                // its last word it is to say nothing, however long its last turn took.
+                // All that its guest said, a probe or a turn that began before the last check among
+                // it. Since its last word it is to say nothing, however long its last turn took.
                 if cell.hearing.join().is_err() {
                     failed.push(format!("vm: what heard {}'s guest panicked", cell.name));
                 }
                 let heard = heard.lock().unwrap();
-                let longest = heard.vms.get(&vm).map(|guest| guest.said.longest);
-                failed.extend(silent(&cell.name, longest.unwrap_or_default()));
+                if let Some(guest) = heard.vms.get(&vm) {
+                    failed.extend(silent(&cell.name, guest.said.longest));
+                    if guest.turns.longest > soak::TURN_WITHIN {
+                        let longest = guest.turns.longest;
+                        failed.push(format!("vm: {} took no turn in {longest:?}", cell.name));
+                    }
+                }
                 let api = Vm::api_socket(&cell.name);
                 match std::fs::remove_file(&api) {
                     Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
