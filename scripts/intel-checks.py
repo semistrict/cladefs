@@ -41,8 +41,9 @@ PARTS = ("unit", "firecracker", "guest:1/4", "guest:2/4", "guest:3/4", "guest:4/
 # The memory each run reserves of its node: its peak, and some room. It doesn't set how many jobs Bazel
 # gets: .hotbed/build-resources.sh goes by the VM's memory, which hotbed makes 32 GiB for any
 # reservation up to that, on a node with as much. The build peaks at 12 GiB, from nothing or from a
-# base, and its 13 jobs take no longer than the 16 a reservation of 40G gave it, as some 4 CPUs are busy
-# on average (profiles/runs/2026-12-26-cpu-checks-build-*.json).
+# base. From nothing, side by side, its 13 jobs took 3859 s and the 16 a reservation of 40G gave it
+# 4097 s, one run each; from a base the times were too noisy to tell apart
+# (profiles/runs/2026-12-26-cpu-checks-build-*.json).
 BUILD_MEM = "16G"
 # Of the parts, a share of the guest suite reaches 13 GiB with its VMs; the others stay under 4.
 MEM = {"unit": "8G", "firecracker": "8G"}

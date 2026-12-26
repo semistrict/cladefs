@@ -27,7 +27,7 @@
     "isolated_bench": false,
     "build_config": "scripts/test-cpu.sh build, --jobs=13, in a VM of 32 GiB"
   },
-  "command": "hotbed run --fork --mem 16G --vm-mem 32G -- bash -c '[ cold = 1 ] && rm -rf target/guest-kernels && export XDG_CACHE_HOME=/work/cold; scripts/test-cpu.sh build unit firecracker guest', a sampler reading MemTotal - MemAvailable each second beside it",
+  "command": "hotbed run --env COLD=1 --fork --mem 16G --vm-mem 32G -- bash -c 'if [ \"$COLD\" = 1 ]; then rm -rf target/guest-kernels; mkdir -p /work/cold; export XDG_CACHE_HOME=/work/cold; fi; scripts/test-cpu.sh build unit firecracker guest', a sampler reading MemTotal - MemAvailable each second beside it; COLD=1 for the cold case, COLD=0 for the usual one",
   "cases": [
     {
       "suite": "cpu-checks-build",
