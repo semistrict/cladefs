@@ -15,7 +15,7 @@
 #   fused_diff_test.sh NATIVE_BIN FUSED_BIN [--no-sandbox]
 set -euo pipefail
 # shellcheck source=gpl/tests/ext4_image.sh
-source "$(dirname "$0")/ext4_image.sh"
+source gpl/tests/ext4_image.sh
 
 native_bin="$1"
 fused_bin="$2"

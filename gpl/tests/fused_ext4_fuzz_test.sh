@@ -15,7 +15,7 @@
 #
 #   fused_ext4_fuzz_test.sh FUSED_BIN [--no-sandbox]
 set -euo pipefail
-tests="$(dirname "$0")"
+tests=gpl/tests
 # shellcheck source=gpl/tests/ext4_image.sh
 source "$tests/ext4_image.sh"
 
