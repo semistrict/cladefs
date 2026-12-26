@@ -9,7 +9,7 @@
 //! not open, a take, a sync or a sweep that fails is a finding, and each cell the model can't
 //! decide ends in a milestone (`final_cell_*`) that says why.
 
-use super::cluster::{Cluster, STARTED_WITHIN, cells_marked};
+use super::cluster::{Cluster, STARTED_WITHIN, cells_marked, cells_on};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
 use super::model::{Migrating, Publicness, is_loss_error};
@@ -103,6 +103,38 @@ pub async fn cut_short_settled(cluster: &Cluster, told: &BTreeSet<CellId>) -> Cu
         }
     }
     settled
+}
+
+/// Waits for `host` of `cluster`, healed, to clear every new cell whose making failed: it keeps the
+/// directory of no cell but those `told` to a caller, and the bucket no live head of any other
+/// (board 19989).
+pub async fn untold_cleared(cluster: &Cluster, host: u8, told: &BTreeSet<CellId>) {
+    use bucket_cell::Bucket as _;
+    let healing = madsim::time::Instant::now();
+    loop {
+        let kept = &cells_on(cluster.host_node(host)) - told;
+        let mut headed = BTreeSet::new();
+        for listed in cluster.bucket.list("tenants/").await.unwrap() {
+            let bucket_cell::layout::Kind::Head { cell } = bucket_cell::layout::kind(&listed.key)
+            else {
+                continue;
+            };
+            if !told.contains(&cell)
+                && head_healed(cluster, cell).await.is_some_and(|head| !head.deleted())
+            {
+                headed.insert(cell);
+            }
+        }
+        if kept.is_empty() && headed.is_empty() {
+            return;
+        }
+        assert!(
+            healing.elapsed() < STAGED_WITHIN,
+            "host {host}, healed, told nobody of the cells it keeps ({kept:?}), nor of those the \
+             bucket has a live head of ({headed:?})"
+        );
+        madsim::time::sleep(AGAIN_AFTER).await;
+    }
 }
 
 impl ExecCtx {

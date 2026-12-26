@@ -1581,6 +1581,177 @@ async fn forks_cut_short_leave_nothing() {
     forking.await.unwrap();
 }
 
+/// How a new cell is asked for whose ID the daemon mints, which a caller hears by the answer alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Asking {
+    Create,
+    Fork,
+    ForkSized,
+    ForkEphemeral,
+    GuestNew,
+    GuestFork,
+}
+
+impl Asking {
+    const ALL: [Self; 6] = [
+        Self::Create,
+        Self::Fork,
+        Self::ForkSized,
+        Self::ForkEphemeral,
+        Self::GuestNew,
+        Self::GuestFork,
+    ];
+
+    /// Asks host 1 of `cluster` so for a new cell, a fork's of `version` of `cell`, while `failing`
+    /// has its calls fail: its ID, or why there is none.
+    async fn ask(
+        self,
+        cluster: &Cluster,
+        (cell, version): (u64, u64),
+        failing: impl FnOnce(),
+    ) -> Result<u64, cladefs::Errno> {
+        const CAPACITY: u64 = 64 << 20;
+        let mut control = connect(1).await;
+        let guest = cluster.connect_guest(1).await.unwrap();
+        let opening = async |forked: bool| {
+            let opening = Cluster::node_handle(cluster.host_node(1)).spawn(async move {
+                let opened = match forked {
+                    true => {
+                        let from = bucket_cell::layout::CellId { tenant: 0, id: cell };
+                        guest.open_forked(0, from, version, 0).await
+                    }
+                    false => guest.open_new(0, CAPACITY).await,
+                };
+                guest.close();
+                opened
+            });
+            opening.await.unwrap()
+        };
+        let fork = |persistent, capacity| ForkCellRequest {
+            version,
+            cell,
+            persistent: Some(persistent),
+            capacity,
+            ..ForkCellRequest::default()
+        };
+        failing();
+        let forking = match self {
+            Self::Create => {
+                let kind = cladefs::cladefsd::control::proto::CellKind::Disk.into();
+                let request = CreateCellRequest { capacity: CAPACITY, kind, ..Default::default() };
+                let made = control.create_cell(request).await;
+                return made.map(|made| made.into_inner().cell).map_err(refusal);
+            }
+            Self::GuestNew => return opening(false).await,
+            Self::GuestFork => return opening(true).await,
+            Self::Fork => fork(true, None),
+            Self::ForkSized => fork(true, Some(2 * CAPACITY)),
+            Self::ForkEphemeral => fork(false, None),
+        };
+        let forked = control.fork_cell(forking).await;
+        forked.map(|forked| forked.into_inner().cell).map_err(refusal)
+    }
+}
+
+/// The errno `status` says: the host answered.
+fn refusal(status: tonic::Status) -> cladefs::Errno {
+    cladefs::cladefsd::control::errno(&status).unwrap_or_else(|| panic!("no answer: {status}"))
+}
+
+/// Board 19989: a call for a new cell that fails, however it asks, and whichever of its host's disk
+/// calls and the bucket's fail, those that clear up after it among them, leaves nothing once they
+/// work again, with no restart and nobody asking: no caller was told the cell's ID.
+#[madsim::test]
+async fn makings_refused_leave_nothing() {
+    use bucket_cell::layout::CellId;
+    const ROUNDS: usize = 20;
+    let disk = host_fs::faults::Odds { fail: 0.1, reads: 0.05 };
+    let requests = bucket_cell::faults::Odds {
+        fail_before: 0.1,
+        fail_after: 0.1,
+        ..bucket_cell::faults::Odds::NONE
+    };
+
+    let cluster = hosts_to_crash().await;
+    let manager = cluster.manager_handle();
+    let asking = manager.spawn(async move {
+        let of = versioned(&cluster).await;
+        let mut told = std::collections::BTreeSet::from([CellId { tenant: 0, id: of.0 }]);
+        let mut refused = std::collections::BTreeMap::new();
+        for round in 0..ROUNDS {
+            for asking in Asking::ALL {
+                let failing = || {
+                    host_fs::faults::set(disk);
+                    if round % 2 == 1 {
+                        cluster.faults.set(requests);
+                    }
+                };
+                let made = asking.ask(&cluster, of, failing).await;
+                cluster.heal_faults();
+                match made {
+                    Ok(cell) => drop(told.insert(CellId { tenant: 0, id: cell })),
+                    Err(errno) => {
+                        log::info!("round {round}: {asking:?} refused: {errno:?}");
+                        *refused.entry(asking).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(refused.len(), Asking::ALL.len(), "each fails at times: {refused:?}");
+        sim::heal::untold_cleared(&cluster, 1, &told).await;
+    });
+    asking.await.unwrap();
+}
+
+/// Board 19989: a cell's removal cut short by a crash at any of its disk calls is finished by its
+/// host's next start, or was never begun: nobody has to ask for it again.
+#[madsim::test]
+async fn removals_cut_short_are_finished() {
+    use cladefs::cladefsd::control::proto::{DeleteCellRequest, DropCellRequest};
+    const REMOVALS: usize = 60;
+
+    let cluster = hosts_to_crash().await;
+    let manager = cluster.manager_handle();
+    let removing = manager.spawn(async move {
+        let (parent, version) = versioned(&cluster).await;
+        let mut cut_short = 0;
+        for round in 0..REMOVALS {
+            let forking = || async move {
+                let persistent = Some(round % 2 == 0);
+                let request =
+                    ForkCellRequest { version, cell: parent, persistent, ..Default::default() };
+                connect(1).await.fork_cell(request).await
+            };
+            let cell = calling(1, forking).await.unwrap().into_inner().cell;
+            let mut control = connect(1).await;
+            let removing = async {
+                match round % 4 < 2 {
+                    true => control.drop_cell(DropCellRequest { tenant: 0, cell }).await.map(drop),
+                    false => {
+                        let request = DeleteCellRequest { tenant: 0, cell };
+                        control.delete_cell(request).await.map(drop)
+                    }
+                }
+            };
+            if crashing_at_any_call(&cluster, 0.2, removing).await.is_none() {
+                cut_short += 1;
+            }
+            let started = madsim::time::Instant::now();
+            loop {
+                let left = sim::cluster::cells_half_removed(cluster.host_node(1));
+                if left.is_empty() {
+                    break;
+                }
+                let waited = started.elapsed();
+                assert!(waited < STARTED_WITHIN, "host 1, started again, keeps {left:?}");
+                madsim::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        assert!(cut_short > 0, "no crash cut a removal short");
+    });
+    removing.await.unwrap();
+}
+
 /// Board 19835: a promotion cut short by a crash at any of its disk calls leaves a cell that its
 /// host drops, that cut short or not: once its head is swapped, the copy alone, and another host reads all that was
 /// committed from the bucket; before, the ephemeral cell, its head ended.

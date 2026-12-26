@@ -30,8 +30,8 @@ pub(crate) async fn new_cell(daemon: &Arc<Daemon>, tenant: u64) -> Result<CellId
 /// cladefs: a new cell of `tenant`'s, its ID given by `daemon`'s bucket up front, and its canonical
 /// directory on `disk`, `<disk>/cells/<TENANT>/<CELL>`, its tenant's directory made (hotbed
 /// question 547): so that its opening creates and takes it there in a single taking (epoch 1),
-/// with no staging rename.
-pub(crate) async fn new_managed_cell(
+/// with no staging rename. [`making_managed_cell`]'s alone, which clears it if its making fails.
+pub(super) async fn new_managed_cell(
     daemon: &Arc<Daemon>,
     disk: &Arc<crate::disks::ManagedDisk>,
     tenant: u64,

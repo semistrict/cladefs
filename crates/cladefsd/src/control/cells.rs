@@ -742,19 +742,21 @@ impl Control {
             // directory on the host, its head created behind (board 16305, doc-33 "Cells made off
             // the bucket path"): the call waits for no bucket at the Ordered level.
             let disk = pick_for_fsync(&self.daemon, fsync)?;
-            let (path, minted) =
-                cells::new_managed_cell(&self.daemon, &disk, tenant).await.map_err(status)?;
             let asked = (token, kind, upload_interval);
-            let made = cells::create_minted_with_fsync(
-                &self.daemon,
-                path.clone(),
-                capacity,
-                minted,
-                asked,
-                fsync,
-            )
-            .await;
-            let made = made.map_err(cell_status)?;
+            let making = async |path: PathBuf, minted| {
+                let to = path.clone();
+                let made = cells::create_minted_with_fsync(
+                    &self.daemon,
+                    to,
+                    capacity,
+                    minted,
+                    asked,
+                    fsync,
+                );
+                Ok::<_, cells::CellError>((made.await?, path))
+            };
+            let made = cells::making_managed_cell(&self.daemon, &disk, tenant, making).await;
+            let (made, path) = made.map_err(cell_status)?;
             pool.register_cell(made, path);
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
@@ -892,18 +894,14 @@ impl Control {
         let pool = Arc::clone(self.disk_pool()?);
         if is_ephemeral {
             let disk = pick_for_fsync(&self.daemon, fsync)?;
-            let tenant_dir = crate::disks::DiskPool::ensure_tenant_dir(&disk, dest_tenant)
-                .await
-                .map_err(status)?;
-            let (forked, final_path) = match cells::fork_ephemeral_of_version_in(
+            let of_version = (of, version);
+            let forking = cells::fork_ephemeral_of_version_on(
                 &self.daemon,
-                of,
-                version,
-                tenant_dir,
+                of_version,
+                &disk,
                 explicit_tenant,
-            )
-            .await
-            {
+            );
+            let (forked, final_path) = match forking.await {
                 Ok(forked) => forked,
                 Err(err) => return Err(self.status_for_cell(of, err).await),
             };

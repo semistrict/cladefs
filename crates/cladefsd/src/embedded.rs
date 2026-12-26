@@ -462,12 +462,14 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let disk = pool.pick_disk()?;
-            let (path, id) = cells::new_managed_cell(&daemon, &disk, tenant).await?;
-            let new = cells::New { capacity, kind, tenant, cell: Some(id), ephemeral: false };
-            let embedded =
-                embed(&daemon, &path, Some(new), arena_of(&daemon, tenant)?, false).await?;
-            pool.register_cell(id, path);
-            Ok(embedded)
+            cells::making_managed_cell(&daemon, &disk, tenant, async |path, id| {
+                let new = cells::New { capacity, kind, tenant, cell: Some(id), ephemeral: false };
+                let arena = arena_of(&daemon, tenant)?;
+                let embedded = embed(&daemon, &path, Some(new), arena, false).await?;
+                pool.register_cell(id, path);
+                Ok(embedded)
+            })
+            .await
         })
         .await
     }
@@ -526,12 +528,16 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let disk = pool.pick_disk()?;
-            let (path, id) = cells::new_managed_cell(&daemon, &disk, tenant).await?;
             let forked = (CellId { tenant: from.tenant, id: from.cell }, from.version);
-            cells::fork_version(&daemon, forked, capacity, (&path, Some(tenant), Some(id))).await?;
-            let embedded = embed(&daemon, &path, None, arena_of(&daemon, tenant)?, false).await?;
-            pool.register_cell(id, path);
-            Ok(embedded)
+            cells::making_managed_cell(&daemon, &disk, tenant, async |path, id| {
+                let to = (path.as_path(), Some(tenant), Some(id));
+                cells::fork_version(&daemon, forked, capacity, to).await?;
+                let arena = arena_of(&daemon, tenant)?;
+                let embedded = embed(&daemon, &path, None, arena, false).await?;
+                pool.register_cell(id, path);
+                Ok(embedded)
+            })
+            .await
         })
         .await
     }

@@ -343,30 +343,13 @@ impl VersionReader {
         }
     }
 
-    pub async fn fork_ephemeral_in(
-        &self,
-        dir: &std::path::Path,
-        tenant: u64,
-    ) -> Result<(CellId, std::path::PathBuf), Error> {
-        self.check_live()?;
-        let cell = crate::host_cell::new_cell(self.source.bucket(), tenant).await?;
-        let path = dir.join(base32_id::Padded(cell.id).to_string());
-        self.ephemeral_to(&path, cell).await?;
-        Ok((cell, path))
-    }
-
-    pub async fn fork_ephemeral(
+    /// Forks the version to `cell`, a new ID, an ephemeral cell at `path`.
+    pub async fn fork_ephemeral_into(
         &self,
         path: &std::path::Path,
-        tenant: u64,
-    ) -> Result<CellId, Error> {
+        cell: CellId,
+    ) -> Result<(), Error> {
         self.check_live()?;
-        let cell = crate::host_cell::new_cell(self.source.bucket(), tenant).await?;
-        self.ephemeral_to(path, cell).await?;
-        Ok(cell)
-    }
-
-    async fn ephemeral_to(&self, path: &std::path::Path, cell: CellId) -> Result<(), Error> {
         crate::host_cell::fork_ephemeral_from(
             &self.host,
             self.base(path)?,

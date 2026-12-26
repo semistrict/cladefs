@@ -291,7 +291,7 @@ fn disconnected_failed_local_fork_retires_child() {
     let version = control(crate::cells::make_version(daemon, base.clone(), None)).unwrap();
     control(crate::cells::sync(daemon, base)).unwrap();
     let (retiring, started) = std::sync::mpsc::channel();
-    fail::cfg_callback("cladefsd::retiring_fork", move || {
+    fail::cfg_callback("cladefsd::clearing_untold", move || {
         retiring.send(()).unwrap();
         futures::executor::block_on(cladefs_core::caller::gone());
     })
@@ -328,7 +328,7 @@ fn disconnected_failed_local_fork_retires_child() {
     );
     drop(other_request);
     assert_eq!(finished.recv_timeout(wait).unwrap(), Err(Errno::ENOSPC));
-    fail::remove("cladefsd::retiring_fork");
+    fail::remove("cladefsd::clearing_untold");
     fail::remove("cladefsd::sizing_fork_err");
     let cleaned = runtime
         .block_on(async { tokio::time::timeout(wait, daemon.cleanup_work.done()).await.is_ok() });
