@@ -152,12 +152,13 @@ fi
 # cladefs: with CLADEFS_GUEST_KERNEL_EXT4_DEBUG=1, a kernel for xfstests whose ext4 checks itself: its
 # extent trees and what is dirty (EXT4_DEBUG), its journal's lists (JBD2_DEBUG), and, by what its
 # sources leave to a define, its free space's bitmaps against its buddies at each allocation and
-# each free (AGGRESSIVE_CHECK, DOUBLE_CHECK), each search of an extent block (CHECK_BINSEARCH), and
-# its cache of extents against the disk's at each lookup (ES_AGGRESSIVE_TEST).
+# each free (AGGRESSIVE_CHECK, DOUBLE_CHECK), and each search of an extent block (CHECK_BINSEARCH).
+# Not ES_AGGRESSIVE_TEST: for a file mapped by indirect blocks, caching a hole looks the block up,
+# which caches the hole, till the stack ends (Linux 6.18.65, and mainline); and it only prints.
 if [[ ${CLADEFS_GUEST_KERNEL_EXT4_DEBUG:-} == 1 ]]; then
     "$src/scripts/config" --file "$src/.config" --enable EXT4_DEBUG --enable JBD2_DEBUG \
         --enable DEBUG_LIST
-    make_args+=("KCPPFLAGS=-DAGGRESSIVE_CHECK -DDOUBLE_CHECK -DCHECK_BINSEARCH -DES_AGGRESSIVE_TEST")
+    make_args+=("KCPPFLAGS=-DAGGRESSIVE_CHECK -DDOUBLE_CHECK -DCHECK_BINSEARCH")
 fi
 # cladefs: with CLADEFS_GUEST_KERNEL_LOCK_STAT=1, a kernel that counts each lock's contention in
 # /proc/lock_stat.

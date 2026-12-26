@@ -118,7 +118,7 @@ if [[ "{guestarch}" != "$(uname -m)" ]]; then
     make_args+=(CROSS_COMPILE="{guestarch}-linux-gnu-")
 fi
 if [[ "{ext4_debug}" == "1" ]]; then
-    make_args+=("KCPPFLAGS=-DAGGRESSIVE_CHECK -DDOUBLE_CHECK -DCHECK_BINSEARCH -DES_AGGRESSIVE_TEST")
+    make_args+=("KCPPFLAGS=-DAGGRESSIVE_CHECK -DDOUBLE_CHECK -DCHECK_BINSEARCH")
 fi
 make -C "$src" "${{make_args[@]}}" olddefconfig
 bash "$configs/check-podman.sh" "$src/.config"
