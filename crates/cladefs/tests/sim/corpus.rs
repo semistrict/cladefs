@@ -675,6 +675,39 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(219, cfg, ops)));
     }
 
+    // 2e. A promotion that lands beside a hand-over of unknown outcome: its target down, the
+    //     migration was given up all the same, and the promotion, asked for as the bucket is out of
+    //     reach, goes on once it answers again, its caller gone.
+    {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.ephemeral = true;
+        cfg.buggify = false;
+        let ops = vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: true,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 2,
+                salt: 82,
+            },
+            Op::MigrateEphemeral { cell_idx: 0, target_host: 2 },
+            Op::CrashHost { host: 2, lose_disk: false, restart_now: false },
+            Op::AbortEphemeralMigration { cell_idx: 0, try_handover_first: true },
+            Op::BucketFault { level: BucketFaultLevel::BlackHole },
+            Op::PromoteEphemeral { cell_idx: 0 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(220, cfg, ops)));
+    }
+
     // 3. Persistent cell handover: PreCopyAndCancel, StartAndAbort, PreCopyAndCommit, CommitWithoutPreCopy.
     {
         let cfg = ClusterConfig::standard_3host();

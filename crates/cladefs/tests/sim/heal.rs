@@ -353,15 +353,15 @@ impl ExecCtx {
         if cell.lost {
             return self.observer().milestone("final_ephemeral_lost");
         }
-        if !cell.is_ephemeral() {
-            return self.verify_persistent(idx).await;
-        }
         let id = CellId { tenant: cell.tenant, id: cell.cell };
         let healing = madsim::time::Instant::now();
         let guest = loop {
             // Asked for, and cut short past the point where it can be given up: no host opens the
-            // cell until its manager has the promotion finished.
-            if cells_marked(self.cluster.host_node(cell.owner), "promoting").contains_key(&id) {
+            // cell until its manager has the promotion finished. Or done just now, its caller gone:
+            // asked for again it answers so. It has all that the cell was told, as nothing wrote
+            // to it since.
+            let marked = cells_marked(self.cluster.host_node(cell.owner), "promoting");
+            if marked.contains_key(&id) || self.promoted(idx).await {
                 assert!(cell.contested, "nobody asked to promote cell {id}: {cell:?}");
                 if self.finish_promotion(idx).await {
                     // Its owner's files first, which finishing it left; then, another host taking
@@ -447,7 +447,7 @@ impl ExecCtx {
 
     /// Asks a hand-over of ephemeral cell `idx` that gave no sure answer again, as its caller
     /// must: it answers as it did. Or the cell was promoted since, its source having forgotten the
-    /// hand-over: it is a persistent one then.
+    /// hand-over: it stayed, and its promotion is to be finished.
     async fn settle_hand_over(&mut self, idx: usize) {
         let cell = &self.model.cells[idx];
         let (tenant, id, source) = (cell.tenant, cell.cell, cell.owner);
@@ -466,7 +466,7 @@ impl ExecCtx {
                     return self.give_hand_over_up(idx).await;
                 }
                 Err(_) if self.promoted(idx).await => {
-                    self.model.cells[idx].ephemeral = None;
+                    self.model.cells[idx].ephemeral_stayed();
                     return self.observer().milestone("final_hand_over_ended_by_promotion");
                 }
                 // Its target took it, and lost it with its disk: it can answer nothing else.
@@ -579,7 +579,7 @@ impl ExecCtx {
             }
             Some(None) => {
                 assert!(known.contested, "nobody asked to promote {known:?}");
-                known.ephemeral = None;
+                known.ephemeral_stayed();
                 self.observer().milestone("final_hand_over_ended_by_promotion");
             }
             None => {}
