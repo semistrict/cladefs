@@ -1,7 +1,7 @@
 # Mutant (board 18894): flat-list `<parent>/refs/<at>/` in collector::needing when an origin's
-# state is lost, allowing a migrating or promoting keeper across pages to return empty so needing
+# state is lost, allowing a migrating keeper across pages to return empty so needing
 # returns Ok(None) and lets the pass delete remaining data under a live keeper.
-# Killer: handoff::needing_preserves_migrating_and_promoting_keeper_on_lost_origin
+# Killer: handoff::needing_preserves_a_handed_off_keeper_of_a_lost_origin
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
 @@ -2492,15 +2492,11 @@

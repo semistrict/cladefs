@@ -177,27 +177,22 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
         },
         21 => Op::GuestFreeCommit { cell_idx: a, commit: SimCommit::from_index(b & 1) },
         22 => Op::GuestReadVerify { cell_idx: a },
-        23 => Op::MigrateEphemeral { cell_idx: a, target_host: host_of(b) },
-        24 => Op::HandOverEphemeral { cell_idx: a },
-        25 => Op::AbortEphemeralMigration { cell_idx: a, try_handover_first: (b & 1) != 0 },
-        26 => Op::PrepareEphemeralPromotion { cell_idx: a },
-        27 => Op::PromoteEphemeral { cell_idx: a },
-        28 => Op::AbortEphemeralPromotion { cell_idx: a },
-        29 => Op::DecommissionHost { inc_idx: a },
-        30 => Op::HandoverCell {
+        23 => Op::DecommissionHost { inc_idx: a },
+        24 => Op::HandoverCell {
             cell_idx: a,
             target_host: host_of(b),
-            action: match c % 4 {
+            action: match c % 5 {
                 0 => HandoverAction::PreCopyAndCommit,
                 1 => HandoverAction::PreCopyAndCancel,
                 2 => HandoverAction::CommitWithoutPreCopy,
-                _ => HandoverAction::StartAndAbort,
+                3 => HandoverAction::StartAndAbort,
+                _ => HandoverAction::PreCopyAndLeave,
             },
         },
-        31 => Op::DrainHost { host: host_of(a), restart_after: (b & 1) != 0 },
-        32 => Op::DeclareWalLost { cell_idx: a },
-        33 => Op::SetPeers { host: host_of(a), peer_mask: b.max(1) },
-        34 => Op::DiskGovernance {
+        25 => Op::DrainHost { host: host_of(a), restart_after: (b & 1) != 0 },
+        26 => Op::DeclareWalLost { cell_idx: a },
+        27 => Op::SetPeers { host: host_of(a), peer_mask: b.max(1) },
+        28 => Op::DiskGovernance {
             host: host_of(a),
             action: match b % 4 {
                 0 => DiskGovAction::ListOnly,
@@ -206,7 +201,7 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
                 _ => DiskGovAction::CapAndClear,
             },
         },
-        35 => Op::GovernorPressure {
+        29 => Op::GovernorPressure {
             host: host_of(a),
             action: match b % 5 {
                 0 => PressureAction::TightMemory { mib: 4 + (c % 28) },
@@ -216,18 +211,18 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
                 _ => PressureAction::LiftAll,
             },
         },
-        36 => Op::TenantControl { host: host_of(a), tenant: (b % 2) + 1, grant: (c & 1) == 0 },
-        37 => Op::InspectHost { host: host_of(a) },
-        38 => Op::ShredCell { cell_idx: a },
-        39 => Op::ForgetTenantKeys { host: host_of(a), tenant: (b % 2) + 1 },
-        40 => Op::CollectPass { cell_idx: a, one_cell: (b & 1) != 0, kill_midway: (c & 1) != 0 },
-        41 => Op::CheckReopenEquivalence { host: host_of(a) },
-        42 => {
+        30 => Op::TenantControl { host: host_of(a), tenant: (b % 2) + 1, grant: (c & 1) == 0 },
+        31 => Op::InspectHost { host: host_of(a) },
+        32 => Op::ShredCell { cell_idx: a },
+        33 => Op::ForgetTenantKeys { host: host_of(a), tenant: (b % 2) + 1 },
+        34 => Op::CollectPass { cell_idx: a, one_cell: (b & 1) != 0, kill_midway: (c & 1) != 0 },
+        35 => Op::CheckReopenEquivalence { host: host_of(a) },
+        36 => {
             Op::CrashHost { host: host_of(a), lose_disk: (b & 1) != 0, restart_now: (c & 1) != 0 }
         }
-        43 => Op::RestartHost { host: host_of(a) },
-        44 => Op::PauseHost { host: host_of(a), millis: 50 + u16::from(b) * 10 },
-        45 => Op::StaleManagerAsk {
+        37 => Op::RestartHost { host: host_of(a) },
+        38 => Op::PauseHost { host: host_of(a), millis: 50 + u16::from(b) * 10 },
+        39 => Op::StaleManagerAsk {
             cell_idx: a,
             host: host_of(b),
             ask: match c % 3 {
@@ -237,8 +232,8 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
             },
             pause: (d & 1) != 0,
         },
-        46 => Op::RivalTake { cell_idx: a, rival_host: host_of(b) },
-        47 => Op::NetworkFault {
+        40 => Op::RivalTake { cell_idx: a, rival_host: host_of(b) },
+        41 => Op::NetworkFault {
             kind: match a % 7 {
                 0 => NetFaultKind::Heal,
                 1 => NetFaultKind::CutHost { host: host_of(b) },
@@ -249,13 +244,13 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
                 _ => NetFaultKind::CutFromGcs { host: host_of(b) },
             },
         },
-        48 => Op::BucketFault { level: BucketFaultLevel::from_index(a) },
-        49 => Op::DiskFault {
+        42 => Op::BucketFault { level: BucketFaultLevel::from_index(a) },
+        43 => Op::DiskFault {
             io_faults: (a & 1) != 0,
             nvme_latency: (b & 1) != 0,
             crash_cut: (c & 1) != 0,
         },
-        50 => Op::AdvanceTime { millis: 50 + u16::from(a) * 25 },
+        44 => Op::AdvanceTime { millis: 50 + u16::from(a) * 25 },
         _ => Op::RatchetBucket,
     }
 }
@@ -408,10 +403,6 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
         | Op::GuestOpen { cell_idx }
         | Op::GuestClose { cell_idx }
         | Op::GuestReadVerify { cell_idx }
-        | Op::HandOverEphemeral { cell_idx }
-        | Op::PrepareEphemeralPromotion { cell_idx }
-        | Op::PromoteEphemeral { cell_idx }
-        | Op::AbortEphemeralPromotion { cell_idx }
         | Op::DeclareWalLost { cell_idx }
         | Op::ShredCell { cell_idx } => [tag, cell_idx, 0, 0, 0, 0],
         Op::ResizeCell { cell_idx, grow_steps } => {
@@ -441,10 +432,6 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
             [tag, cell_idx, commit_idx(commit), size_idx(size), burst_len.saturating_sub(1), salt]
         }
         Op::GuestFreeCommit { cell_idx, commit } => [tag, cell_idx, commit_idx(commit), 0, 0, 0],
-        Op::MigrateEphemeral { cell_idx, target_host } => [tag, cell_idx, h(target_host), 0, 0, 0],
-        Op::AbortEphemeralMigration { cell_idx, try_handover_first } => {
-            [tag, cell_idx, u8::from(try_handover_first), 0, 0, 0]
-        }
         Op::DecommissionHost { inc_idx } => [tag, inc_idx, 0, 0, 0, 0],
         Op::HandoverCell { cell_idx, target_host, action } => {
             let a = match action {
@@ -452,6 +439,7 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
                 HandoverAction::PreCopyAndCancel => 1,
                 HandoverAction::CommitWithoutPreCopy => 2,
                 HandoverAction::StartAndAbort => 3,
+                HandoverAction::PreCopyAndLeave => 4,
             };
             [tag, cell_idx, h(target_host), a, 0, 0]
         }

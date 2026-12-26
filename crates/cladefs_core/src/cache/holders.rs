@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Cells that can supply an extent and holds across a swap.
+//! Cells that can supply an extent.
 
 use super::*;
 
@@ -99,7 +99,6 @@ impl ExtentHolder {
 
 #[derive(Clone)]
 pub(super) enum WeakHolder {
-    None,
     Local(Weak<LocalCell<HostDir>>),
     Snapshot(Weak<crate::read_only::BucketSnapshot>),
 }
@@ -107,7 +106,6 @@ pub(super) enum WeakHolder {
 impl WeakHolder {
     pub(super) fn strong_count(&self) -> usize {
         match self {
-            Self::None => 0,
             Self::Local(w) => w.strong_count(),
             Self::Snapshot(w) => w.strong_count(),
         }
@@ -115,7 +113,6 @@ impl WeakHolder {
 
     pub(super) fn upgrade(&self) -> Option<ExtentHolder> {
         match self {
-            Self::None => None,
             Self::Local(w) => w.upgrade().map(ExtentHolder::Local),
             Self::Snapshot(w) => w.upgrade().map(ExtentHolder::Snapshot),
         }
@@ -123,7 +120,6 @@ impl WeakHolder {
 
     pub(super) fn ptr_key(&self) -> (u8, usize) {
         match self {
-            Self::None => (0, 0),
             Self::Local(w) => (1, w.as_ptr() as usize),
             Self::Snapshot(w) => (2, w.as_ptr() as usize),
         }
@@ -141,35 +137,11 @@ pub(super) struct Holder {
     pub(super) cell: crate::CellId,
     pub(super) local: WeakHolder,
     pub(super) fetcher: Option<Weak<crate::bucket::HostFetcher>>,
-    /// Live hold registered while a handler temporarily closes its `LocalCell` during a live
-    /// promotion swap so an unrelated cell's `forget` cannot revoke an extent still placed by this
-    /// cell, while a `forget` matching `cell` still removes and revokes it (review 300 #1751).
-    pub(super) swap_hold: Option<Weak<()>>,
 }
 
 impl Holder {
     pub(super) fn is_open(&self) -> bool {
         self.local.strong_count() > 0
-            || self.swap_hold.as_ref().is_some_and(|hold| hold.strong_count() > 0)
-    }
-}
-
-/// Active hold keeping a paused handler's cell registered as an open holder on its placed
-/// [`CachedExtent`]s across a live promotion swap ([`ExtentCache::hold_for_swap`], review 300
-/// finding 1751).
-pub struct SwapHold {
-    pub(super) token: Option<Arc<()>>,
-    pub(super) holders: Vec<Weak<Holders>>,
-}
-
-impl Drop for SwapHold {
-    fn drop(&mut self) {
-        drop(self.token.take());
-        for holders in &self.holders {
-            if let Some(holders) = holders.upgrade() {
-                holders.drop_dead_swap_holds();
-            }
-        }
     }
 }
 
@@ -189,16 +161,7 @@ impl Holders {
         let cell = source.cell_id();
         let source_key = source.ptr_key();
         let mut state = self.0.with(Mutex::lock);
-        state.list.retain(|holder| {
-            if holder.swap_hold.is_some() {
-                // Keep all live swap holds (including for `cell` itself: `handle_swap` acquires a
-                // `SwapHold` before closing its `LocalCell`, so a concurrent `add` must not wipe
-                // the live token before `LocalCell` drops; hotbed review 409 #2502).
-                holder.is_open()
-            } else {
-                holder.is_open() || holder.cell != cell
-            }
-        });
+        state.list.retain(|holder| holder.is_open() || holder.cell != cell);
         let closed = state.list.iter().filter(|h| !h.is_open()).count();
         if closed > MAX_CLOSED_HOLDERS {
             let mut to_drop = closed - MAX_CLOSED_HOLDERS;
@@ -213,31 +176,14 @@ impl Holders {
         }
         if !state.list.iter().any(|holder| holder.local.ptr_key() == source_key) {
             let (local, fetcher) = (source.downgrade(), fetcher.map(Arc::downgrade));
-            state.list.push(Holder { cell, local, fetcher, swap_hold: None });
+            state.list.push(Holder { cell, local, fetcher });
             self.1.fetch_add(1, Ordering::Release);
         }
     }
 
-    pub(super) fn add_swap_hold(&self, cell: crate::CellId, token: &Arc<()>) {
-        let mut state = self.0.with(Mutex::lock);
-        state.list.retain(|holder| holder.swap_hold.is_none() || holder.is_open());
-        state.list.push(Holder {
-            cell,
-            local: WeakHolder::None,
-            fetcher: None,
-            swap_hold: Some(Arc::downgrade(token)),
-        });
-    }
-
-    pub(super) fn drop_dead_swap_holds(&self) {
-        let mut state = self.0.with(Mutex::lock);
-        state.list.retain(|holder| holder.swap_hold.is_none() || holder.is_open());
-    }
-
-    /// Adopts all open holders, active swap holds, closed-holder history, and `closed_overflow`
-    /// from `others` in O(|self| + sum(|other|)) time using hash indexes while preserving read
-    /// order, distinct live swap tokens (even alongside a live `LocalCell` for the same cell), and
-    /// bounded closed-holder history (hotbed review 408 #2497, review 409 #2502, review 410 #2518).
+    /// Adopts all open holders, closed-holder history, and `closed_overflow` from `others` in
+    /// O(|self| + sum(|other|)) time using hash indexes while preserving read order and bounded
+    /// closed-holder history (hotbed review 408 #2497, review 409 #2502, review 410 #2518).
     pub(super) fn adopt_all(&self, others: &[&Holders]) {
         let mut incoming_lists = Vec::with_capacity(others.len());
         let mut incoming_overflow = false;
@@ -255,7 +201,6 @@ impl Holders {
         // cannot be skipped from both `merged` and `closed_buf` (hotbed review 414 #2553).
         let mut retained_live_local_cells: HashSet<crate::CellId> = HashSet::new();
         let mut seen_locals: HashSet<(u8, usize)> = HashSet::new();
-        let mut seen_swaps: HashSet<(crate::CellId, usize)> = HashSet::new();
         let mut seen_closed_cells: HashSet<crate::CellId> = HashSet::new();
         let mut merged: Vec<Holder> = Vec::with_capacity(total);
         let mut closed_buf: Vec<Holder> = Vec::new();
@@ -265,14 +210,7 @@ impl Holders {
         for (idx, holder) in
             existing.into_iter().chain(incoming_lists.into_iter().flatten()).enumerate()
         {
-            if let Some(swap) = &holder.swap_hold {
-                if swap.strong_count() == 0 {
-                    continue;
-                }
-                if seen_swaps.insert((holder.cell, swap.as_ptr() as usize)) {
-                    merged.push(holder);
-                }
-            } else if holder.local.strong_count() > 0 {
+            if holder.local.strong_count() > 0 {
                 retained_live_local_cells.insert(holder.cell);
                 if seen_locals.insert(holder.local.ptr_key()) {
                     if idx >= existing_len {
@@ -324,11 +262,6 @@ impl Holders {
         let mut forgot = false;
         let mut state = self.0.with(Mutex::lock);
         state.list.retain(|holder| {
-            // Drop dead swap holds before matching `scope` so an expired adopted swap hold never
-            // acts as a closed holder (hotbed review 408 #2497).
-            if holder.swap_hold.is_some() && !holder.is_open() {
-                return false;
-            }
             if scope(holder.cell) {
                 forgot = true;
                 return false;
@@ -353,10 +286,9 @@ impl Holders {
         false
     }
 
-    /// Whether `cell` is the sole holder of this extent (no other cell open or closed, no live
-    /// promotion `SwapHold`, and no live `LocalCell` other than `closing_local`), so evicting the
-    /// extent on ephemeral close or cell deletion cannot affect any other cell or active promotion
-    /// swap (board 15816).
+    /// Whether `cell` is the sole holder of this extent (no other cell open or closed, and no
+    /// live `LocalCell` other than `closing_local`), so evicting the extent on ephemeral close or
+    /// cell deletion cannot affect any other cell (board 15816).
     pub(super) fn sole_closing_or_closed_holder(
         &self,
         cell: crate::CellId,
@@ -368,12 +300,6 @@ impl Holders {
         }
         let mut matched = false;
         for holder in &state.list {
-            if let Some(swap) = &holder.swap_hold {
-                if swap.strong_count() > 0 {
-                    return false;
-                }
-                continue;
-            }
             if holder.cell != cell {
                 return false;
             }
@@ -394,18 +320,11 @@ impl Holders {
         self.0.with(Mutex::lock).list.iter().any(Holder::is_open)
     }
 
-    /// Whether one open still, but `local`, holds `extent` (including another cell paused under a
-    /// live promotion [`SwapHold`], review 303 finding 1774).
+    /// Whether one open still, but `local`, holds `extent`.
     pub(super) fn another_holds(&self, local: &Arc<LocalCell<HostDir>>, extent: ExtentId) -> bool {
-        let cell = local.description().cell;
         let local_key = (1u8, Arc::as_ptr(local) as usize);
-        let has_other_swap_hold = self.0.with(Mutex::lock).list.iter().any(|holder| {
-            holder.cell != cell
-                && holder.swap_hold.as_ref().is_some_and(|hold| hold.strong_count() > 0)
-        });
-        has_other_swap_hold
-            || (self.open().into_iter())
-                .filter(|(holder, _)| holder.ptr_key() != local_key)
-                .any(|(holder, _)| holder.has_extent(extent))
+        (self.open().into_iter())
+            .filter(|(holder, _)| holder.ptr_key() != local_key)
+            .any(|(holder, _)| holder.has_extent(extent))
     }
 }

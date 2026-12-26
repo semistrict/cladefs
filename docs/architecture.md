@@ -144,8 +144,7 @@ Its closed segments stay local and it has no uploader or versions of its own.
 The daemon records its incarnation in `[disk].ephemeral_journal`.
 `DecommissionHost` writes a tombstone for a lost host's incarnation so the collector can abandon its cells.
 
-For a live hand-over of a fork, the target copies segments while the guest runs.
+For a live hand-over, the target copies segments while the guest runs.
 The source releases the cell before the target takes it.
 The [ephemeral model](../crates/spec_models/src/ephemeral.rs) checks this ordering.
-A disk cell can also be promoted into its home bucket.
-See [ephemeral migration and promotion](operating.md#ephemeral-cells-suspendresume-peer-migration-and-promotion) and [bucket-backed migration](operating.md#live-migration-of-bucket-backed-cells).
+See [ephemeral migration](operating.md#ephemeral-cells-suspendresume-and-peer-migration) and [bucket-backed migration](operating.md#live-migration-of-bucket-backed-cells).

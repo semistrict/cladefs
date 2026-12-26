@@ -96,13 +96,10 @@ use open::{Cancel, EphemeralKeys};
 pub(crate) use open::{golden_keys, keys_fingerprint, keys_said};
 use version::AtVersion;
 
-#[cfg(any(test, feature = "testing"))]
-pub use open::encode_ephemeral_keys_for_test;
 pub use open::{
-    First, Forked, InspectedDurability, create_standalone_ephemeral, ephemeral_promote_keys,
-    inspect_cancellable, inspect_cancellable_on, inspect_for_read_on, open,
-    open_ephemeral_cancellable, open_ephemeral_ring, open_first_cancellable, open_with_head,
-    open_with_head_cancellable, promote_take_writer,
+    First, Forked, InspectedDurability, create_standalone_ephemeral, inspect_cancellable,
+    inspect_cancellable_on, inspect_for_read_on, open, open_ephemeral_cancellable,
+    open_first_cancellable, open_with_head, open_with_head_cancellable,
 };
 pub(crate) use runtime::BucketRuntime;
 pub use runtime::{
@@ -2540,12 +2537,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let Some(found) = read.head()? else {
                 return Err(Failure::from(bucket_cell::Error::NoCell));
             };
-            // cladefs: refuse deleted, forking, shredded, promoting, stale (`head.token > placement`),
+            // cladefs: refuse deleted, forking, shredded, ephemeral, stale (`head.token > placement`),
             // or wrong-kind cells immediately after the head read, before unwrapping keys or
             // downloading checkpoints/segments from object storage (board 14867).
             let wal_lost =
                 self.options.force_drop_wal || head::peer_lost(&**bucket, &found).await?;
-            head::check_takeable(cell, &found, placement, recovering.kind(), false)?;
+            head::check_takeable(cell, &found, placement, recovering.kind())?;
             if let Some(required_peer) = &self.options.require_wal_peer
                 && (found.wal_peer.as_ref() != Some(required_peer)
                     || found.epoch != required_peer.epoch
@@ -2711,7 +2708,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             token,
             kind,
             keys: None,
-            for_promotion: false,
             force_drop_wal: self.options.force_drop_wal,
             peer_wal_enabled: self.options.peer_wal.is_some(),
             require_wal_peer: self.options.require_wal_peer.clone(),

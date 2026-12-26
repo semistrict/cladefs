@@ -18,6 +18,29 @@ use local_cell::{HostDir, LocalCell};
 use std::path::Path;
 use std::sync::Arc;
 
+/// The markers of a cell directory that nothing opens: given up to a live migration, or left half
+/// promoted, both by a build before (boards 11369, 14722, 14975).
+const GIVEN_UP: [&str; 2] = ["migrating", local_cell::PROMOTING_MARKER];
+
+/// Whether the cell directory at `path` has one of [`GIVEN_UP`]: a `stat` that fails is its error, as
+/// a cell given up opened again here, beside its target's, is two owners (board 14722).
+async fn given_up(path: &Path) -> Result<bool, Error> {
+    for marker in GIVEN_UP {
+        if host_fs::aio::exists(path.join(marker)).await.map_err(Error::new)? {
+            if marker == local_cell::PROMOTING_MARKER {
+                log::warn!(
+                    "cladefs: not opening {}: a build before left it half promoted; its cell is in \
+                     the bucket once its head says it is persistent, and this copy is to be \
+                     dropped; else only deleting the cell is left",
+                    path.display()
+                );
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Where an opening may place data. Only default-tenant and published
 /// cells may use the default arena for their own pages.
 #[derive(Clone)]
@@ -151,11 +174,7 @@ impl Opening {
         span.set_with(trace::STORE, || path.display().to_string());
         let inspected = async {
             let ephemeral = host_fs::blocking_async(|| host_cell::is_ephemeral(path)).await?;
-            let busy = host_fs::aio::exists(path.join("migrating")).await.map_err(Error::new)?
-                || host_fs::aio::exists(path.join(local_cell::PROMOTING_MARKER))
-                    .await
-                    .map_err(Error::new)?;
-            if busy {
+            if given_up(path).await? {
                 return Err(Errno::EBUSY.into());
             }
             if ephemeral {
@@ -257,16 +276,9 @@ impl Opening {
         let span = trace::Span::start("store.open");
         span.set_with(trace::STORE, || path.display().to_string());
         let opened = async {
-            // cladefs: an ephemeral cell's, with no uploader (doc-25, TASK-698.3); and any cell
-            // given up to a live migration or mid-promotion opens here no more (TASK-698.4, board
-            // 11369, board 14975). A `stat` of its marker that fails refuses the opening: a cell
-            // given up opened again here, beside its target's, is two owners (board 14722).
+            // cladefs: an ephemeral cell's, with no uploader (doc-25, TASK-698.3).
             let ephemeral = host_fs::blocking_async(|| host_cell::is_ephemeral(path)).await?;
-            let busy = host_fs::aio::exists(path.join("migrating")).await.map_err(Error::new)?
-                || host_fs::aio::exists(path.join(local_cell::PROMOTING_MARKER))
-                    .await
-                    .map_err(Error::new)?;
-            if busy {
+            if given_up(path).await? {
                 return Err(Errno::EBUSY.into());
             }
             let cell = match ephemeral {
@@ -382,13 +394,8 @@ impl Opening {
         // again (TASK-449).
         let existing = if !host_fs::aio::exists(path).await.map_err(Error::new)? {
             None
-        } else if host_fs::aio::exists(path.join("migrating")).await.map_err(Error::new)?
-            || host_fs::aio::exists(path.join(local_cell::PROMOTING_MARKER))
-                .await
-                .map_err(Error::new)?
-        {
-            // cladefs: given up to a live migration or mid-promotion, it opens or takes here no
-            // more (board 11530, board 14975).
+        } else if given_up(path).await? {
+            // cladefs: it opens or takes here no more (board 11530, board 14975).
             return Err(Errno::EBUSY.into());
         } else {
             Some(
