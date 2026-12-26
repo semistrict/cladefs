@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Real-world `MAP_SHARED` database crash-consistency suite (LMDB) on `F_DISK` XFS `dax=always`.
+//! Real-world `MAP_SHARED` database crash-consistency suite (LMDB) on `F_DISK` ext4 with DAX.
 //!
 //! Exercises LMDB in `MDB_WRITEMAP` (`writemap=True`, `sync=True`, `metasync=True`,
 //! `map_async=False`) mode — pure `mmap(MAP_SHARED)` writes + `ftruncate` / `posix_fallocate`
@@ -13,7 +13,7 @@
 //!
 //! Every committed transaction is acknowledged to the host over `AF_VSOCK` only after
 //! `mdb_txn_commit` returns. After each `SIGKILL` + cold restore, a fresh Firecracker VM replays
-//! the XFS journal, runs `xfs_repair -n /dev/vext0`, remounts `-o dax=always`, verifies
+//! the ext4 journal, runs `e2fsck -f -n /dev/vext0`, remounts `-o dax`, verifies
 //! `STATX_ATTR_DAX` on `data.mdb`, scans every key/value in the B+tree, and asserts exact
 //! deterministic consistency for every committed transaction up to `recovered_tx >= acked_tx` with
 //! zero lost acknowledged transactions and zero torn transactions.
@@ -45,7 +45,7 @@ mod host {
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache python3 py3-lmdb xfsprogs util-linux
+RUN apk add --no-cache python3 py3-lmdb e2fsprogs util-linux
 COPY lmdb_crash_workload.py /usr/local/bin/lmdb_crash_workload.py
 RUN chmod +x /usr/local/bin/lmdb_crash_workload.py
 ";
@@ -441,8 +441,8 @@ mod guest {
             let acked_tx = std::env::var(ACKED_TX_ENV).expect("CLADEFS_LMDB_ACKED_TX");
 
             if round == "verify" {
-                replay_and_fsck(FsKind::Xfs);
-                mount_dax(FsKind::Xfs);
+                replay_and_fsck(FsKind::Ext4);
+                mount_dax(FsKind::Ext4);
                 assert!(is_dax(&format!("{DB_DIR}/data.mdb")), "data.mdb is not DAX after restore");
                 let status = Command::new("python3")
                     .args([
@@ -464,11 +464,11 @@ mod guest {
 
             let round_num: usize = round.parse().expect("parse round");
             if round_num == 0 {
-                mkfs(FsKind::Xfs);
-                mount_dax(FsKind::Xfs);
+                mkfs(FsKind::Ext4);
+                mount_dax(FsKind::Ext4);
             } else {
-                replay_and_fsck(FsKind::Xfs);
-                mount_dax(FsKind::Xfs);
+                replay_and_fsck(FsKind::Ext4);
+                mount_dax(FsKind::Ext4);
                 assert!(
                     is_dax(&format!("{DB_DIR}/data.mdb")),
                     "data.mdb is not DAX on round {round_num}"

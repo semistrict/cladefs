@@ -98,9 +98,8 @@ const STREAM_CHUNK: usize = 4 << 20;
 /// Target filesystem formatted inside an `F_DISK` `block_device::BlockDevice` cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskFs {
-    /// Stock ext4 (`-b 4096`, `-O ^inline_data`, `-E lazy_itable_init=0,lazy_journal_init=0`),
-    /// mountable with `-o dax=always` / `-o dax` and resizable online via `resize2fs`. Preserves
-    /// full POSIX and OCI metadata without host root: regular files (sparse), directories,
+    /// ext4, laid out as `ext4_layout` says, mountable with `-o dax=always` and resizable online.
+    /// Preserves full POSIX and OCI metadata without host root: regular files (sparse), directories,
     /// permissions (`0o7777`), arbitrary uid/gid, mtime/atime, symlinks, hard links, device nodes,
     /// FIFOs, and all xattr namespaces (`security.capability`, `user.*`, `trusted.*`, `system.*`).
     Ext4,
@@ -1476,7 +1475,7 @@ impl DiskImporter {
         let mut spawn = Spawn::new(&mke2fs);
         spawn
             .command()
-            .args(mke2fs::ARGS)
+            .args(mke2fs::args(self.disk_size))
             .arg(image_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

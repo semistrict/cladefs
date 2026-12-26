@@ -19,7 +19,8 @@
 # configuration. CLADEFS_GUEST_KERNEL_PROFILE (below) builds one for profiling,
 # CLADEFS_GUEST_KERNEL_LOCK_STAT one counting locks' contention, CLADEFS_GUEST_KERNEL_DEBUG one
 # checking its locking and races, CLADEFS_GUEST_KERNEL_KASAN one checking its memory accesses and
-# undefined behaviour, CLADEFS_GUEST_KERNEL_XFS_DEBUG one whose XFS checks itself.
+# undefined behaviour, CLADEFS_GUEST_KERNEL_XFS_DEBUG one whose XFS checks itself,
+# CLADEFS_GUEST_KERNEL_EXT4_DEBUG one whose ext4 does.
 # CLADEFS_GUEST_KERNEL_JOBS is make's jobs (default: the CPUs), fewer on a host others share.
 set -euo pipefail
 
@@ -101,6 +102,7 @@ commit 0024-fs-dax-recheck-a-pinned-folio-that-was-mapped-again.patch
 commit 0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch
 commit 0026-xfs-dont-read-ahead-past-the-end-of-the-target-in-log-recovery.patch
 commit 0027-xfs-assert-a-new-size-of-the-data-fork-alone.patch
+commit 0028-ext4-zero-the-block-past-the-old-end-before-an-appending-dax-write.patch
 rm -f "$index"
 kgit reset -q --hard "$series"
 rm -f "$out"/patches/*.patch
@@ -146,6 +148,16 @@ if [[ ${CLADEFS_GUEST_KERNEL_XFS_DEBUG:-} == 1 ]]; then
     "$src/scripts/config" --file "$src/.config" --enable XFS_DEBUG --enable XFS_ASSERT_FATAL \
         --enable XFS_ONLINE_SCRUB --enable XFS_ONLINE_REPAIR
 fi
+# cladefs: with CLADEFS_GUEST_KERNEL_EXT4_DEBUG=1, a kernel for xfstests whose ext4 checks itself: its
+# extent trees and what is dirty (EXT4_DEBUG), its journal's lists (JBD2_DEBUG), and, by what its
+# sources leave to a define, its free space's bitmaps against its buddies at each allocation and
+# each free (AGGRESSIVE_CHECK, DOUBLE_CHECK), each search of an extent block (CHECK_BINSEARCH), and
+# its cache of extents against the disk's at each lookup (ES_AGGRESSIVE_TEST).
+if [[ ${CLADEFS_GUEST_KERNEL_EXT4_DEBUG:-} == 1 ]]; then
+    "$src/scripts/config" --file "$src/.config" --enable EXT4_DEBUG --enable JBD2_DEBUG \
+        --enable DEBUG_LIST
+    make_args+=("KCPPFLAGS=-DAGGRESSIVE_CHECK -DDOUBLE_CHECK -DCHECK_BINSEARCH -DES_AGGRESSIVE_TEST")
+fi
 # cladefs: with CLADEFS_GUEST_KERNEL_LOCK_STAT=1, a kernel that counts each lock's contention in
 # /proc/lock_stat.
 if [[ ${CLADEFS_GUEST_KERNEL_LOCK_STAT:-} == 1 ]]; then
@@ -179,12 +191,21 @@ if [[ ${CLADEFS_GUEST_KERNEL_XFS_DEBUG:-} == 1 ]]; then
             { echo "the xfs-debug kernel has no CONFIG_$option" >&2; exit 1; }
     done
 fi
+if [[ ${CLADEFS_GUEST_KERNEL_EXT4_DEBUG:-} == 1 ]]; then
+    for option in EXT4_DEBUG JBD2_DEBUG DEBUG_LIST; do
+        grep -q "^CONFIG_$option=y" "$src/.config" ||
+            { echo "the ext4-debug kernel has no CONFIG_$option" >&2; exit 1; }
+    done
+fi
 if [[ ${CLADEFS_GUEST_KERNEL_COVERAGE:-} == 1 ]]; then
     grep -q '^CONFIG_GCOV_KERNEL=y' "$src/.config" ||
         { echo "the coverage kernel has no CONFIG_GCOV_KERNEL" >&2; exit 1; }
 fi
 grep -q '^CONFIG_VIRTIO_EXTENT=y' "$src/.config"
 grep -q '^CONFIG_VIRTIO_PMEM=y' "$src/.config"
+grep -q '^CONFIG_EXT4_FS=y' "$src/.config"
+grep -q '^CONFIG_QFMT_V2=y' "$src/.config"
+grep -q '^CONFIG_BLK_DEV_WRITE_MOUNTED=y' "$src/.config"
 grep -q '^CONFIG_XFS_FS=y' "$src/.config"
 grep -q '^CONFIG_SERIAL_8250_CONSOLE=y' "$src/.config"
 grep -q '^CONFIG_FTRACE=y' "$src/.config"

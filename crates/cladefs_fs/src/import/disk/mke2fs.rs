@@ -26,22 +26,11 @@ use std::path::{Path, PathBuf};
 /// can now support an input tar file if the libarchive library is available").
 const MIN_E2FSPROGS: Version = Version(1, 47, 1);
 
-/// What an ext4 import runs `mke2fs` with, its image's path after them: a tar on standard input
-/// (`-d -`) populates it. [`checked`] runs it so too, on an empty tar.
-pub(super) const ARGS: &[&str] = &[
-    "-q",
-    "-F",
-    "-t",
-    "ext4",
-    "-b",
-    "4096",
-    "-O",
-    "^inline_data",
-    "-E",
-    "lazy_itable_init=0,lazy_journal_init=0,nodiscard",
-    "-d",
-    "-",
-];
+/// What an ext4 import runs `mke2fs` with for a disk of `disk_size` bytes, its image's path after
+/// them: a tar on standard input (`-d -`) populates it. [`checked`] runs it so too, on an empty tar.
+pub(super) fn args(disk_size: u64) -> Vec<&'static str> {
+    [&["-q", "-F"][..], &ext4_layout::mke2fs_args(disk_size), &["-d", "-"]].concat()
+}
 
 /// An e2fsprogs release's number: major, minor, patch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,7 +52,7 @@ pub(super) fn checked(scratch_parent: Option<&Path>) -> anyhow::Result<PathBuf> 
 }
 
 /// Whether `mke2fs` is e2fsprogs [`MIN_E2FSPROGS`] or later and builds an image from an empty tar
-/// on its standard input, as [`ARGS`] has it.
+/// on its standard input, as [`args`] has it.
 fn check(mke2fs: &Path, scratch_parent: Option<&Path>) -> anyhow::Result<()> {
     let mut version = Spawn::new(mke2fs);
     version.command().arg("-V");
@@ -94,7 +83,7 @@ fn check(mke2fs: &Path, scratch_parent: Option<&Path>) -> anyhow::Result<()> {
         .with_context(|| format!("creating {}", image.display()))?;
     // An empty standard input is an empty archive to libarchive.
     let mut probe = Spawn::new(mke2fs);
-    probe.command().args(ARGS).arg(&image);
+    probe.command().args(args(MIN_EXT4_BYTES)).arg(&image);
     let out = probe.output().with_context(|| format!("running {}", mke2fs.display()))?;
     if out.status.success() {
         return Ok(());

@@ -283,6 +283,43 @@ fn cladefsctl_and_daemon_import_disk_cells() {
     assert_eq!(wrong_kind.errno(), Some(Errno::EINVAL), "{wrong_kind}");
 }
 
+/// An imported ext4 keeps its metadata together at its start (`ext4_layout`), and has a journal no
+/// larger than it needs: a change of a small file then dirties few of the disk's extents.
+#[test]
+fn an_ext4_import_packs_its_metadata() {
+    use cladefs::import::{DiskFs, DiskImporter};
+    use std::process::Command;
+
+    const DISK: u64 = 32 << 30;
+    let dir = tempfile::tempdir().unwrap();
+    let host_root = dir.path().join("root");
+    std::fs::create_dir_all(&host_root).unwrap();
+    std::fs::write(host_root.join("hello"), b"world\n").unwrap();
+    let mut importer = DiskImporter::new(DISK, DiskFs::Ext4).unwrap();
+    importer.apply_host_dir(&host_root).unwrap();
+    let img = dir.path().join("out.ext4");
+    importer.write_to_image_file(&img).unwrap();
+
+    let out = Command::new(common::host_tool("dumpe2fs")).arg(&img).output().unwrap();
+    assert!(out.status.success(), "dumpe2fs: {}", String::from_utf8_lossy(&out.stderr));
+    let said = String::from_utf8_lossy(&out.stdout);
+    // `  Block bitmap at 1033 (+1033)`, `  Inode table at 1545-2056 (bg #0 + 1545)`.
+    let ends: Vec<u64> = ["Block bitmap at ", "Inode bitmap at ", "Inode table at "]
+        .iter()
+        .flat_map(|what| said.lines().filter_map(move |line| line.split_once(what)))
+        .map(|(_, at)| {
+            let blocks = at.split([' ', ',']).next().unwrap();
+            blocks.rsplit('-').next().unwrap().parse().unwrap()
+        })
+        .collect();
+    // Of each of its groups, 128 MiB, two bitmaps and a table.
+    assert_eq!(ends.len() as u64, 3 * (DISK >> 27), "{said}");
+    let end = ends.iter().max().unwrap() * 4096;
+    assert!(end < DISK / 32, "the metadata's end is at {end} of {DISK}");
+    let journal = said.lines().find_map(|line| line.strip_prefix("Total journal size:")).unwrap();
+    assert_eq!(journal.trim(), "64M");
+}
+
 /// `DiskFs::Xfs` formats with XFS's modern `reflink=1` default (`XFS_SB_FEAT_RO_COMPAT_REFLINK`)
 /// while keeping `metadir=0` (`XFS_SB_FEAT_INCOMPAT_METADIR` unset) for Linux < 6.13 host/guest
 /// compatibility.

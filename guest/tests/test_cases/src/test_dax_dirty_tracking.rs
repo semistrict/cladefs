@@ -148,7 +148,7 @@ RUN apk add --no-cache e2fsprogs xfsprogs xfsprogs-extra util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::{DaxOracleClient, SharedMapping, is_dax, trim};
+    use crate::guest_dax::{DaxOracleClient, SharedMapping, is_dax, run, trim};
     use nix::libc;
     use std::ffi::CString;
     use std::fs::{self, File, OpenOptions};
@@ -207,15 +207,6 @@ mod guest {
 
     fn pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
         (0..len).map(|i| pattern_byte(i, seed)).collect()
-    }
-
-    fn run(program: &str, args: &[&str]) {
-        let status = std::process::Command::new(program)
-            .args(args)
-            .stdout(std::process::Stdio::from(std::io::stderr()))
-            .status()
-            .unwrap();
-        assert!(status.success(), "{program} {args:?}: {status}");
     }
 
     fn mount_dax(fs_kind: DirtyTrackFs) {
@@ -433,7 +424,7 @@ mod guest {
                 run("mkfs.xfs", &["-K", "-f", "-b", "size=4096", DEVICE]);
             }
             DirtyTrackFs::Ext4 => {
-                run("mkfs.ext4", &["-q", "-F", "-b", "4096", DEVICE]);
+                crate::guest_dax::make_ext4(DEVICE, None);
             }
         }
         mount_dax(fs_kind);
@@ -634,12 +625,7 @@ mod guest {
             file.write_all_at(&[0x5cu8; 83], 0xf5c).unwrap();
             file.sync_all().unwrap();
             drop(file);
-            settle_verify(
-                fs_kind,
-                &mut oracle,
-                "go-linker-repro",
-                fs_kind == DirtyTrackFs::Xfs,
-            );
+            settle_verify(fs_kind, &mut oracle, "go-linker-repro", fs_kind == DirtyTrackFs::Xfs);
         }
 
         // 11. XFS reflink (FICLONE) + MAP_SHARED CoW + punch-hole.
