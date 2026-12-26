@@ -402,7 +402,8 @@ _Avoid_: packing, sealing
 
 **Part**: A 1 MiB unit of an object, compressed, encrypted and fetched on its own.
 
-**Recovery limit**: The most a taker reads of a cell off its backup peer (`local_cell::peer_wal::MAX_RECOVERY_BYTES`, 256 MiB), and so the most the peer holds of it: past it, an `Fsync::Wal` commit waits for the bucket.
+**Recovery limit**: The most a backup peer holds of a cell (`local_cell::peer_wal::MAX_RECOVERY_BYTES`, 256 MiB): past it, an `Fsync::Wal` commit waits for the bucket.
+It is what a taker of a build before 2026-12-25 reads at most; later ones read any amount.
 _Avoid_: lag bound (how far behind its commits a cell's uploads may be, whatever its peer holds)
 
 **Upload**: Putting a write-ahead log's segment into the bucket.
@@ -410,8 +411,8 @@ _Avoid_: lag bound (how far behind its commits a cell's uploads may be, whatever
 **Acknowledged**: Of a segment: counted by a GET of the taking record, sent after the segment and every one before it returned, finding the writer's taking still, so the bucket has it and it may leave the cell directory.
 _Avoid_: acknowledged for a VM process's taking in window changes (say **confirmed**)
 
-**Lag bound**: How far a cell's uploads may fall behind its commits before commits wait (`local_cell::upload::Options::max_lag`).
-There is none by default: commits wait for uploads only while the disk is under pressure and the tenant past its share of it.
+**Lag bound**: How far a cell's uploads may fall behind its commits before commits wait: until its disk is under pressure and its tenant past its share of it.
+No count of commits or bytes bounds it.
 
 **Checkpoint**: A cell's state as of a segment, so recovery reads from it rather than from the beginning.
 An ephemeral cell's is a **local checkpoint**, in its directory.

@@ -158,6 +158,7 @@ cladefs_rust_binary(
         "cladefs-cluster-audit",
         "cladefs-memory-driver",
         "cladefs-rewind-s3",
+        "cladefs-vm-crash",
     ]
 ]
 
@@ -308,6 +309,7 @@ _CLI_PROGRAMS = [
     ":cladefs-gets",
     ":cladefs-memory-driver",
     ":cladefs-rewind-s3",
+    ":cladefs-vm-crash",
     "//crates/bucket_cell:cladefs-gc-fill",
     "//crates/cladefs_fskit:cladefs-setup",
     "//crates/cladefs_gofer:cladefs-gofer",

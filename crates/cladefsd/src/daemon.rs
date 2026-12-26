@@ -171,9 +171,6 @@ pub struct Daemon {
     /// Whether writers delete their own cell's dead data inline (`[bucket].inline_cleanup`,
     /// board 18874). Default off in production config, on in tests and `madsim`.
     pub(super) inline_cleanup: OnceLock<bool>,
-    /// Explicit uploader backpressure for the degraded-bucket soak (board 17411).
-    #[cfg(test)]
-    pub(super) max_lag_bytes: OnceLock<u64>,
     /// The daemon's bucket handle, initialized on first use or injected in tests.
     pub(super) bucket: OnceLock<Arc<ObjectBucket>>,
     /// The daemon's part cache, opened once, unless `[disk].part_cache` is off.
@@ -182,7 +179,7 @@ pub struct Daemon {
     pub(super) peer_wal_store: OnceLock<Arc<local_cell::peer_wal::PeerWalStore>>,
     /// Transport-agnostic Peer WAL client installed when peering is configured.
     pub(super) peer_wal_client: OnceLock<Arc<dyn local_cell::peer_wal::PeerWalClient>>,
-    /// The most bytes of a cell a taker reads off a backup peer, if a test lowered it.
+    /// The most bytes of a cell a backup peer holds, if a test set another.
     #[cfg(any(test, feature = "testing"))]
     recovery_limit: OnceLock<u64>,
     /// Optional `[peers].zone` failure-domain hint preferred when picking a backup peer.
@@ -323,8 +320,6 @@ const _: () = {
             upload_intervals,
             default_upload_interval,
             inline_cleanup,
-            #[cfg(test)]
-            max_lag_bytes,
             bucket,
             part_cache,
             peer_wal_store,
@@ -400,8 +395,6 @@ const _: () = {
         assert_send_sync(upload_intervals);
         assert_send_sync(default_upload_interval);
         assert_send_sync(inline_cleanup);
-        #[cfg(test)]
-        assert_send_sync(max_lag_bytes);
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
         assert_send_sync(peer_wal_store);
@@ -489,8 +482,6 @@ impl Daemon {
             upload_intervals: Mutex::new(std::collections::HashMap::new()),
             default_upload_interval: OnceLock::new(),
             inline_cleanup: OnceLock::new(),
-            #[cfg(test)]
-            max_lag_bytes: OnceLock::new(),
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
             peer_wal_store: OnceLock::new(),
@@ -598,7 +589,7 @@ impl Daemon {
         self.peer_wal_store().map(|s| s.incarnation())
     }
 
-    /// The most bytes of a cell a taker reads off a backup peer, and so the most a peer holds.
+    /// The most bytes of a cell a backup peer holds.
     pub(super) fn recovery_limit(&self) -> u64 {
         #[cfg(any(test, feature = "testing"))]
         if let Some(limit) = self.recovery_limit.get() {
@@ -607,7 +598,7 @@ impl Daemon {
         local_cell::peer_wal::MAX_RECOVERY_BYTES
     }
 
-    /// Lowers [`Self::recovery_limit`] before the daemon boots, for a test that reaches it with
+    /// Sets [`Self::recovery_limit`] before the daemon boots, for a test that reaches it with
     /// little data; every daemon of a cluster has the same.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_recovery_limit_for_test(&self, limit: u64) {

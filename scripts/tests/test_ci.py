@@ -151,9 +151,11 @@ class Ci(unittest.TestCase):
             "crates/local_cell/src/upload/encrypted.rs",
             "crates/local_cell/src/uploads.rs",
             "crates/local_cell/src/pages.rs",
+            "crates/local_cell/src/footprint.rs",
             "crates/bucket_cell/src/faults.rs",
             "crates/bucket_cell/src/host_disk.rs",
             "crates/cladefsd/src/cells.rs",
+            "crates/cladefsd/src/disk.rs",
             "crates/cladefsd/src/tests.rs",
             "crates/cladefsd/src/tests/soak.rs",
         ):

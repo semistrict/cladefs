@@ -303,6 +303,13 @@ static int vext_disk_drain_locked(struct vext_disk *vd, unsigned int *n_runs, bo
 	return 0;
 }
 
+/* Counts a flush that began at `start`, a ktime_get_ns(). */
+static void vext_disk_count_flush(struct vext_disk *vd, u64 start)
+{
+	atomic64_inc(&vd->flushes);
+	atomic64_add(ktime_get_ns() - start, &vd->flush_ns);
+}
+
 /* Drains dirty bitmap and commits all dirty runs. Caller holds `vd->copying` for writing. */
 static int vext_disk_flush_locked(struct vext_disk *vd)
 {
@@ -398,8 +405,7 @@ static int vext_disk_flush(struct vext_disk *vd)
 	err = vext_disk_flush_locked(vd);
 	up_write(&vd->copying);
 
-	atomic64_inc(&vd->flushes);
-	atomic64_add(ktime_get_ns() - start, &vd->flush_ns);
+	vext_disk_count_flush(vd, start);
 
 	vext_disk_complete_waiters(&batch, err);
 	vext_disk_flush_handoff(vd);
@@ -412,6 +418,11 @@ static int vext_disk_flush(struct vext_disk *vd)
  * Do not clear dirty bitmap bits here: a concurrent DAX writer could write to the replacement zero
  * mapping before UNMAP returns, and letting the next commit read zeros turns unchanged pages into
  * cheap holes without risking a lost DAX write.
+ *
+ * The host holds only so many separate discards between two commits, and refuses one more with
+ * EAGAIN: commit them, and what was written before them, and ask again. `copying`, held throughout,
+ * keeps every other discard out meanwhile. A filesystem would take the refusal for a block left
+ * untrimmed: XFS says nothing of it, and ext4 skips the rest of the block group.
  */
 static int vext_disk_discard(struct vext_disk *vd, u64 offset, u64 len)
 {
@@ -423,6 +434,14 @@ static int vext_disk_discard(struct vext_disk *vd, u64 offset, u64 len)
 		return 0;
 	down_write(&vd->copying);
 	err = vext_disk_call(vd, VIRTIO_EXTENT_T_UNMAP, start, end - start);
+	if (err == -EAGAIN) {
+		u64 began = ktime_get_ns();
+
+		err = vext_disk_flush_locked(vd);
+		vext_disk_count_flush(vd, began);
+		if (!err)
+			err = vext_disk_call(vd, VIRTIO_EXTENT_T_UNMAP, start, end - start);
+	}
 	up_write(&vd->copying);
 	return err;
 }
@@ -560,8 +579,7 @@ static void vext_disk_submit_bio(struct bio *bio)
 				vext_disk_requeue_runs(vd, n_runs);
 		}
 		up_write(&vd->copying);
-		atomic64_inc(&vd->flushes);
-		atomic64_add(ktime_get_ns() - start, &vd->flush_ns);
+		vext_disk_count_flush(vd, start);
 		vext_disk_complete_waiters(&batch, err);
 		goto out;
 	}

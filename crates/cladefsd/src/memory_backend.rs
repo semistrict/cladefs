@@ -42,6 +42,8 @@ mod uffd;
 mod window;
 
 pub use error::Error;
+#[cfg(target_os = "macos")]
+pub(crate) use handler::MAX_DISK_PENDING_DISCARDS;
 pub use handler::{
     Budget, DiffOverlay, Limits, Listening, open_diff_files, serve, serve_with_diffs,
     serve_with_diffs_cancellable,
@@ -55,6 +57,15 @@ pub mod fuzz_hooks {
     use cladefs_core::Errno;
     use std::collections::BTreeSet;
     use std::ops::Range;
+
+    /// The runs of this process's addresses from `start` to `end` that map the kernel's zero page,
+    /// 4 KiB or huge: what the backend's scan of a VM process's pagemap finds.
+    #[cfg(target_os = "linux")]
+    pub fn zero_page_runs(start: u64, end: u64) -> std::io::Result<Vec<Range<u64>>> {
+        // This process's pagemap, outside the simulation.
+        let pagemap = std::fs::File::open("/proc/self/pagemap")?;
+        Ok(super::pagemap::scan_non_file_runs(&pagemap, start, end)?.zero)
+    }
 
     pub fn parse_fdinfo_pid(fdinfo: &str) -> std::io::Result<libc::pid_t> {
         window::parse_fdinfo_pid(fdinfo)

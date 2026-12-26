@@ -13,8 +13,8 @@ use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, cells_marked, control, 
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::model::{
-    BlockSpec, CellModel, ClusterModel, Handing, PinnedReader, Publicness, VersionSnapshot,
-    is_loss_error,
+    BlockSpec, CellModel, ClusterModel, Ending, Handing, Migrating, PinnedReader, Publicness,
+    VersionSnapshot, is_loss_error, says_wal_held,
 };
 use super::observer::{
     ActiveFaults, CoverageReport, Outcome, ProtocolObserver, StepObservation, WalPhase, steps_told,
@@ -196,7 +196,7 @@ impl ExecCtx {
     fn pick_live_host(&self, selector: u8) -> Option<u8> {
         let n = self.host_count();
         for offset in 0..n {
-            let h = ((selector + offset) % n) + 1;
+            let h = (selector % n + offset) % n + 1;
             if !self.cluster.down_hosts.contains(&h) {
                 return Some(h);
             }
@@ -358,14 +358,16 @@ impl ExecCtx {
         if opened.is_ok() {
             (cell.opened_by_owner, cell.on_left_copy) = (true, false);
         }
-        if cell.settings_told {
-            let refused = matches!(opened, Err(Errno::EPERM));
-            assert!(
-                if cell.public == Publicness::Yes { opened.is_err() } else { !refused },
-                "opened to write: {:?}; public as told: {cell:?}",
-                opened.as_ref().map(|_| ())
-            );
-        }
+        let refused = matches!(opened, Err(Errno::EPERM));
+        assert!(
+            match cell.public() {
+                Publicness::Yes => opened.is_err(),
+                Publicness::Maybe => true,
+                Publicness::No => !refused,
+            },
+            "opened to write: {:?}; public as told: {cell:?}",
+            opened.as_ref().map(|_| ())
+        );
         opened
     }
 
@@ -767,6 +769,7 @@ impl ExecCtx {
             }
             taken => {
                 taken?;
+                cell.copy_gone(host);
                 cell.on_left_copy = false;
                 return Ok(());
             }
@@ -799,7 +802,7 @@ impl ExecCtx {
     }
 
     /// Drops the copy of cell `idx` that it left on `host`, and has the cell made there again.
-    async fn make_again(
+    pub(super) async fn make_again(
         &mut self,
         idx: usize,
         host: u8,
@@ -808,7 +811,9 @@ impl ExecCtx {
     ) -> Result<(), Option<tonic::Status>> {
         let mut cli = self.connect_on_manager(host).await.map_err(|_| None)?;
         let cell = &mut self.model.cells[idx];
+        cell.copy_in_doubt(host);
         told(cli.drop_cell(DropCellRequest { tenant: cell.tenant, cell: cell.cell })).await?;
+        cell.copy_gone(host);
         told(cli.create_cell(taking(cell, token, force_drop_wal))).await?;
         cell.on_left_copy = false;
         self.observer().milestone("stale_copy_dropped");
@@ -872,17 +877,12 @@ impl ExecCtx {
                         !is_loss_error(st.message()),
                         "TakeCell reported data loss/corruption: {st}"
                     );
-                    if st.code() == tonic::Code::FailedPrecondition
-                        && self.model.cells[idx].is_wal()
+                    if self.model.cells[idx].is_wal()
                         && !force_drop_wal
+                        && expected_inc.is_some_and(|inc| says_wal_held(&st, inc))
                     {
-                        if let Some(inc) = expected_inc {
-                            let inc_str = bucket_cell::layout::format_wal_uuid(inc);
-                            if st.message().contains(&inc_str) {
-                                self.observer().milestone("wal_held_refused_naming_incarnation");
-                                return Outcome::WalHeldRefused;
-                            }
-                        }
+                        self.observer().milestone("wal_held_refused_naming_incarnation");
+                        return Outcome::WalHeldRefused;
                     }
                     Outcome::refused(&st)
                 }
@@ -1005,7 +1005,7 @@ impl ExecCtx {
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].maybe_deleted = true;
+                    self.model.cells[idx].ending_unanswered(Ending::Delete);
                     Outcome::GaveUp
                 }
             }
@@ -1034,11 +1034,11 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
-                    self.model.cells[idx].settings_told = false;
+                    self.model.cells[idx].capacity_told = false;
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].settings_told = false;
+                    self.model.cells[idx].capacity_told = false;
                     Outcome::GaveUp
                 }
             }
@@ -1061,10 +1061,12 @@ impl ExecCtx {
                     let stat = resp.into_inner();
                     let c = &self.model.cells[idx];
                     assert_eq!((stat.tenant, stat.cell), (c.tenant, c.cell));
-                    if c.settings_told {
-                        let public = c.public == Publicness::Yes;
-                        let (told, says) = ((c.capacity, public), (stat.capacity, stat.public));
-                        assert_eq!(says, told, "StatCell of cell {:x}: {stat:?}", c.cell);
+                    if c.capacity_told {
+                        assert_eq!(stat.capacity, c.capacity, "StatCell of {:x}: {stat:?}", c.cell);
+                    }
+                    if c.public() != Publicness::Maybe {
+                        let public = c.public() == Publicness::Yes;
+                        assert_eq!(stat.public, public, "StatCell of {:x}: {stat:?}", c.cell);
                     }
                     Outcome::Done
                 }
@@ -1121,7 +1123,7 @@ impl ExecCtx {
             };
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.make_public(req)).await {
                 Ok(Ok(_)) => {
-                    self.model.cells[idx].public = Publicness::Yes;
+                    self.model.cells[idx].made_public();
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
@@ -1877,14 +1879,19 @@ impl ExecCtx {
             };
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.migrate_ephemeral_cell(req)).await {
                 Ok(Ok(_)) => {
-                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                        (eph.migrating_to, eph.target_lost) = (Some(dst), false);
-                    }
+                    self.model.cells[idx].ephemeral_migrating(dst);
                     self.observer().milestone("ephemeral_migration_started");
                     Outcome::Done
                 }
                 Ok(Err(st)) => Outcome::refused(&st),
-                Err(_) => Outcome::GaveUp,
+                // Its source goes on with it, whether or not anyone waits (board 19956).
+                Err(_) => {
+                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
+                        eph.migrating = Migrating::Maybe;
+                    }
+                    self.observer().milestone("ephemeral_migration_unsure");
+                    Outcome::GaveUp
+                }
             }
         })
     }
@@ -1892,8 +1899,7 @@ impl ExecCtx {
     fn op_hand_over_ephemeral(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
-            let Some(dst) = self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to)
-            else {
+            let Migrating::To(dst) = self.model.cells[idx].migrating() else {
                 return Outcome::Skipped;
             };
             let src = self.model.cells[idx].owner;
@@ -1946,17 +1952,17 @@ impl ExecCtx {
     ) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
-            let Some(dst) = self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to)
-            else {
+            let migrating = self.model.cells[idx].migrating();
+            if migrating == Migrating::No {
                 return Outcome::Skipped;
-            };
+            }
             let src = self.model.cells[idx].owner;
             let cell_id = self.model.cells[idx].cell;
             let tenant = self.model.cells[idx].tenant;
             let Ok(mut cli) = self.connect_on_manager(src).await else {
                 return Outcome::GaveUp;
             };
-            if try_handover_first {
+            if try_handover_first && let Migrating::To(dst) = migrating {
                 // Whatever it answers, the abort tells: done, the cell stayed.
                 self.model.cells[idx].maybe_handed_over(dst);
                 let _ = madsim::time::timeout(
@@ -1973,10 +1979,24 @@ impl ExecCtx {
             {
                 Ok(Ok(_)) => {
                     self.model.cells[idx].ephemeral_stayed();
-                    self.observer().milestone("ephemeral_migration_aborted");
+                    self.observer().milestone(match migrating {
+                        Migrating::Maybe => "ephemeral_migration_unsure_aborted",
+                        Migrating::No | Migrating::To(_) => "ephemeral_migration_aborted",
+                    });
                     Outcome::Done
                 }
-                Ok(Err(st)) => Outcome::refused(&st),
+                Ok(Err(st)) => {
+                    // Its source knows of none, or the cell was promoted since, as none is while
+                    // one is under way: the start that gave no answer came to nothing.
+                    let errno = cladefs::cladefsd::control::errno(&st);
+                    if matches!(errno, Some(Errno::ENOENT | Errno::ENOTSUP))
+                        && migrating == Migrating::Maybe
+                        && let Some(eph) = self.model.cells[idx].ephemeral.as_mut()
+                    {
+                        eph.migrating = Migrating::No;
+                    }
+                    Outcome::refused(&st)
+                }
                 Err(_) => Outcome::GaveUp,
             }
         })
@@ -2463,7 +2483,7 @@ impl ExecCtx {
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].maybe_deleted = true;
+                    self.model.cells[idx].ending_unanswered(Ending::Shred);
                     self.forget_shredded(cell_id).await;
                     Outcome::GaveUp
                 }
@@ -2472,7 +2492,7 @@ impl ExecCtx {
     }
 
     /// Takes from the model what `cell_id`'s shredding, told or maybe done, makes unreadable.
-    async fn forget_shredded(&mut self, cell_id: u64) {
+    pub(super) async fn forget_shredded(&mut self, cell_id: u64) {
         // Cryptographic erasure destroys `cell_id`'s KEK, halting any pinned
         // version readers of `cell_id` (and rendering extents with `ext.cell ==
         // cell_id` unreadable with `EACCES` in forks too).
@@ -2645,7 +2665,7 @@ impl ExecCtx {
                 cell.owner == h
                     && cell.at_rest
                     && !(cell.deleted || cell.maybe_deleted || cell.needs_reopen)
-                    && cell.public == Publicness::No
+                    && cell.public() == Publicness::No
                     && !self.open_guests.contains_key(&cell.cell)
             });
             let settled: Vec<usize> = settled.map(|(idx, _)| idx).collect();
@@ -3031,10 +3051,13 @@ impl ExecCtx {
         };
 
         // A copy `dst` has of the cell, from before it left there, is in the way: nothing if none.
-        if !self.model.cells[idx].contested
-            && told(dst_cli.drop_cell(DropCellRequest { tenant, cell: cell_id })).await.is_ok()
-        {
-            self.observer().milestone("stale_copy_dropped");
+        if !self.model.cells[idx].contested {
+            self.model.cells[idx].copy_in_doubt(dst);
+            let dropping = DropCellRequest { tenant, cell: cell_id };
+            if told(dst_cli.drop_cell(dropping)).await.is_ok() {
+                self.model.cells[idx].copy_gone(dst);
+                self.observer().milestone("stale_copy_dropped");
+            }
         }
 
         if matches!(action, HandoverAction::PreCopyAndCommit | HandoverAction::PreCopyAndCancel) {
@@ -3098,6 +3121,7 @@ impl ExecCtx {
             target: dst,
             digests: None,
             target_lost: false,
+            public: self.model.cells[idx].public(),
         }));
         let starting = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
         let digests = match answer(src_cli.start_cell_handover(starting)).await {

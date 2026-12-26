@@ -10,20 +10,24 @@
 //! An open cell of these tests is never closed, as one of a host that dies isn't.
 
 use super::tests::{Gated, idle, kept_in, pattern, reopened, write};
+use crate::heap::Snapshot;
 use crate::{CellId, Errno, Error, ExtentId, OpenCell, VolatileSliceMut};
+use bucket_cell::host_disk::HostDisk;
 use bucket_cell::layout::{Fsync, WalPeer};
 use bucket_cell::object_bucket::ObjectBucket;
 use futures::future::BoxFuture;
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use host_fs::aio;
 use local_cell::peer_wal::{
     InProcessPeerWalClient, MAX_RECOVERY_BYTES, PeerWalClient, PeerWalDisk, PeerWalError,
-    PeerWalStore, PeerWalStream, ReplicaRecord,
+    PeerWalStore, PeerWalStream, ReplicaRecords,
 };
 use object_store::memory::InMemory;
+use std::ffi::OsString;
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -48,6 +52,12 @@ struct Peer {
     cut_short: AtomicU64,
     /// It answers whoever reads the cell off it that it can't.
     garbled: AtomicBool,
+    /// How many records it gives whoever reads the cell off it before its host is lost; zero, all.
+    lost_after: AtomicUsize,
+    /// Which of the next to read the cell off it finds it holding nothing; zero, none.
+    empty_for: AtomicUsize,
+    /// The most memory it and whoever read the cell off it last took meanwhile.
+    peak: Arc<AtomicU64>,
 }
 
 const GARBLED: &str = "what it holds is garbled";
@@ -84,20 +94,36 @@ impl PeerWalClient for Peer {
         cell: CellId,
         new_epoch: u64,
         peer: &WalPeer,
-    ) -> BoxFuture<'static, Result<Vec<ReplicaRecord>, PeerWalError>> {
+    ) -> BoxFuture<'static, Result<ReplicaRecords, PeerWalError>> {
         if self.garbled.load(Relaxed) {
             return Box::pin(async { Err(PeerWalError::Invalid(GARBLED.into())) });
         }
         let reading = self.client.fence_and_read(cell, new_epoch, peer);
         let cut_short = self.cut_short.load(Relaxed);
+        let lost_after = self.lost_after.load(Relaxed);
+        let empty_for = self.empty_for.load(Relaxed);
+        self.empty_for.store(empty_for.saturating_sub(1), Relaxed);
+        let peak = self.peak.clone();
         Box::pin(async move {
-            let mut records = reading.await?;
+            let heap = Snapshot::start();
+            let records = reading.await?;
+            if empty_for == 1 {
+                return Ok(stream::empty().boxed());
+            }
             if cut_short != 0 {
+                let mut records: Vec<_> = records.try_collect().await?;
                 records.retain(|record| record.commit_seq != cut_short || !record.completes_commit);
                 let part = records.iter().any(|record| record.commit_seq == cut_short);
                 assert!(part, "commit {cut_short} was sent in one record");
+                return Ok(stream::iter(records.into_iter().map(Ok)).boxed());
             }
-            Ok(records)
+            if lost_after != 0 {
+                let lost =
+                    stream::iter([Err(PeerWalError::Unavailable("its host is lost".into()))]);
+                return Ok(records.take(lost_after).chain(lost).boxed());
+            }
+            let ended = stream::once(async move { peak.store(heap.elapsed().peak_delta, Relaxed) });
+            Ok(records.chain(ended.filter_map(async |()| None)).boxed())
         })
     }
 
@@ -117,6 +143,8 @@ struct Cluster {
     gated: Arc<Gated>,
     bucket: Arc<ObjectBucket>,
     peer: Arc<Peer>,
+    /// The peer's.
+    disk: Arc<HostDisk>,
     cell: CellId,
 }
 
@@ -125,18 +153,16 @@ impl Cluster {
         Self::recovering(MAX_RECOVERY_BYTES).await
     }
 
-    /// One whose takers read at most `limit` bytes of a cell off its peer.
+    /// One whose peer holds at most `limit` bytes of a cell.
     async fn recovering(limit: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let gated = Arc::new(Gated::over(Arc::new(InMemory::new())));
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "peer-wal"));
         let root = dir.path().join("peer");
         aio::create_dir(&root).await.unwrap();
-        let disk = root.clone();
-        let host_disk =
-            host_fs::blocking_async(move || bucket_cell::host_disk::HostDisk::of(&disk)).await;
-        let host_disk = host_disk.unwrap();
-        let disks = vec![PeerWalDisk { root, host_disk }];
+        let of = root.clone();
+        let disk = host_fs::blocking_async(move || HostDisk::of(&of)).await.unwrap();
+        let disks = vec![PeerWalDisk { root, host_disk: disk.clone() }];
         let store = PeerWalStore::open(disks, limit).await.unwrap();
         let client = InProcessPeerWalClient::new("peer:1", store);
         let peer = Arc::new(Peer {
@@ -144,8 +170,11 @@ impl Cluster {
             away: false.into(),
             cut_short: 0.into(),
             garbled: false.into(),
+            lost_after: 0.into(),
+            empty_for: 0.into(),
+            peak: Arc::default(),
         });
-        Self { dir, gated, bucket, peer, cell: crate::host_cell::new_alone() }
+        Self { dir, gated, bucket, peer, disk, cell: crate::host_cell::new_alone() }
     }
 
     fn keeping(&self) -> local_cell::upload::Options {
@@ -348,7 +377,8 @@ async fn a_commit_the_peer_has_a_part_of_is_dropped_and_not_waited_for() {
     timeout(SOON, closing).await.expect("the close waits for good").unwrap().unwrap();
 }
 
-/// Board 19613: a writer goes no further ahead of its bucket than a taker can read off its peer.
+/// Board 19613: a writer goes no further ahead of its bucket than every taker can read off its
+/// peer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_taker_finds_every_commit_answered_however_far_behind_the_bucket_is() {
     let cluster = Cluster::recovering(LOW).await;
@@ -362,7 +392,7 @@ async fn a_taker_finds_every_commit_answered_however_far_behind_the_bucket_is() 
 async fn a_commit_waiting_for_room_goes_on_once_the_bucket_takes_segments() {
     let cluster = Cluster::recovering(LOW).await;
     let (open, last) = cluster.ahead_of_its_bucket().await;
-    assert!(last < ENOUGH, "the peer answered {last} commits, past what a taker reads");
+    assert!(last < ENOUGH, "the peer answered {last} commits, past what it may hold");
     // Commit `last + 1` waits still, though its `fsync` gave up; another waits behind it.
     let mut waiting = std::pin::pin!(commit(&open, last + 2));
     let answer = timeout(A_WHILE, &mut waiting).await;
@@ -388,7 +418,7 @@ async fn a_commit_larger_than_a_taker_reads_goes_to_the_bucket() {
     assert_eq!(taken.root(), Ok(vec![2]));
 }
 
-/// A host refused the cell, as its peer holds more than a taker reads, is told that, and not to
+/// A host refused the cell, as its peer can't read what it holds, is told that, and not to
 /// wait for a peer that is there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_taker_is_told_what_the_peer_answered() {
@@ -403,4 +433,120 @@ async fn a_refused_taker_is_told_what_the_peer_answered() {
     assert_eq!(refused.errno(), Some(Errno::EBUSY));
     let said = format!("{refused:?}");
     assert!(said.contains(GARBLED) && !said.contains("come back"), "{said}");
+}
+
+/// `len` bytes that no compression makes fewer, those of `seed`.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15 ^ (seed << 32);
+    let words = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    });
+    words.take(len.div_ceil(8)).flatten().take(len).collect()
+}
+
+/// A host takes a cell whose peer has more of it than the host may hold in memory, and more than
+/// it could once read off a peer at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_takes_no_more_memory_the_more_its_peer_has() {
+    const COMMIT: usize = 4 << 20;
+    const COMMITS: u64 = MAX_RECOVERY_BYTES / COMMIT as u64 + 8;
+    let cluster = Cluster::recovering(u64::MAX).await;
+    let open = cluster.opened_by("first").await.unwrap();
+    write(&open, 1, &pattern(1, BLOCK)).await;
+    open.commit(Some(&[1])).await.unwrap();
+    cluster.gated.no_segments.store(true, Relaxed);
+    for n in 2..2 + COMMITS {
+        write(&open, n, &noise(n, COMMIT)).await;
+        timeout(SOON, open.commit_ordered(Some(&[n as u8]))).await.unwrap().unwrap();
+    }
+    let held = cluster.disk.wal.get();
+    assert!(held > MAX_RECOVERY_BYTES, "the peer has but {} MiB", held >> 20);
+    let taken = cluster.opened_by("taker").await.unwrap();
+    assert_eq!(taken.root(), Ok(vec![1 + COMMITS as u8]));
+    let mut data = vec![0; COMMIT];
+    for n in 2..2 + COMMITS {
+        let extent = ExtentId { cell: cluster.cell.id, sequence: n };
+        taken.read(extent, 0, &mut [VolatileSliceMut::from(&mut data[..])]).await.unwrap();
+        assert!(data == noise(n, COMMIT), "commit {n} is not what was written");
+    }
+    // A few copies of a record, on their way from the peer's disk to the taker's.
+    let peak = cluster.peer.peak.load(Relaxed);
+    assert!(0 < peak && peak < 12 * COMMIT as u64, "{} MiB", peak >> 20);
+}
+
+/// The peer's host is lost to the taker as it reads: the taker has none of the cell, and finds it
+/// whole once the peer is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_taker_whose_peer_goes_away_midway_finds_all_of_the_cell_later() {
+    let cluster = Cluster::new().await;
+    let (_open, last) = cluster.ahead_of_its_bucket().await;
+    for records in [1, 7, usize::from(last) - 2] {
+        cluster.peer.lost_after.store(records, Relaxed);
+        let refused = cluster.opened_by("taker").await.map(|_| ()).unwrap_err();
+        assert_eq!(refused.errno(), Some(Errno::EBUSY), "after {records} records: {refused:?}");
+    }
+    cluster.peer.lost_after.store(0, Relaxed);
+    cluster.a_taker_finds(last).await;
+}
+
+/// The names in the directory of `cell`'s files of `kind` in `dir`, a host's of the cell, but the
+/// spare logs it keeps, which hold nothing.
+async fn listed(dir: &Path, kind: &str, cell: CellId) -> Vec<OsString> {
+    let of = dir.join(kind).join(base32_id::Padded(cell.id).to_string());
+    let (mut entries, mut names) = (aio::read_dir(of).await.unwrap(), Vec::new());
+    while let Some(entry) = entries.next_entry().await.unwrap() {
+        names.push(entry.file_name());
+    }
+    names.retain(|name| !name.as_encoded_bytes().starts_with(b"spare-"));
+    names
+}
+
+/// A host whose own log of the cell ends before its peer's, as one it lost and got back would,
+/// goes by its peer's; and keeps its own until it has read all of that. The peer must give it all
+/// again then, and a takeover that ends before leaves nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_whose_log_is_behind_its_peers_reads_its_peers() {
+    let cluster = Cluster::new().await;
+    let open = cluster.opened_by("first").await.unwrap();
+    write(&open, 1, &pattern(1, BLOCK)).await;
+    open.commit(Some(&[1])).await.unwrap();
+    cluster.gated.no_segments.store(true, Relaxed);
+    for n in 2..=4 {
+        commit(&open, n).await.unwrap();
+    }
+    let behind = cluster.dir.path().join("behind");
+    host_fs::blocking_async(|| local_cell::pages::shared().write_back_all()).await.unwrap();
+    copy_dir(open.path().to_owned(), behind.clone()).await;
+    // Large enough for a file of its own.
+    write(&open, 5, &pattern(5, 4 << 20)).await;
+    open.commit_ordered(Some(&[5])).await.unwrap();
+    assert_ne!(listed(open.path(), "extents", cluster.cell).await, [""; 0]);
+    for n in 6..=9 {
+        commit(&open, n).await.unwrap();
+    }
+    cluster.peer.lost_after.store(3, Relaxed);
+    let refused = reopened(behind.clone(), cluster.keeping()).await.map(|_| ()).unwrap_err();
+    assert_eq!(refused.errno(), Some(Errno::EBUSY), "{refused:?}");
+    assert_ne!(listed(&behind, "logs", cluster.cell).await, [""; 0], "its own log is gone");
+
+    cluster.peer.lost_after.store(0, Relaxed);
+    cluster.peer.empty_for.store(2, Relaxed);
+    let taken = reopened(behind.clone(), cluster.keeping()).await.map(|open| open.root());
+    assert!(taken.is_err(), "taken at {taken:?}, commit 9 seen on its peer");
+
+    // As a crash left it of a takeover before.
+    let extents = behind.join("extents").join(base32_id::Padded(cluster.cell.id).to_string());
+    aio::write(extents.join(base32_id::Padded(900).to_string()), b"stopped").await.unwrap();
+    cluster.peer.lost_after.store(7, Relaxed);
+    reopened(behind.clone(), cluster.keeping()).await.map(|_| ()).unwrap_err();
+    for kind in ["logs", "open-segments", "extents"] {
+        assert_eq!(listed(&behind, kind, cluster.cell).await, [""; 0], "{kind}");
+    }
+
+    cluster.peer.lost_after.store(0, Relaxed);
+    let found = ManuallyDrop::new(reopened(behind, cluster.keeping()).await.unwrap());
+    assert_eq!(found.root(), Ok(vec![9]));
 }
