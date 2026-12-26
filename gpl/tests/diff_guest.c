@@ -34,6 +34,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/klog.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -2245,7 +2246,15 @@ static void walk_corrupt_dir(const char *path, int depth, int *budget, int *refu
 	closedir(d);
 }
 
+/* Puts the kernel's warnings on the console, whose level the host leaves them out by: some of ext4's
+ * checks only warn. */
+static void show_warnings(void) {
+	if (klogctl(8 /* SYSLOG_ACTION_CONSOLE_LEVEL */, NULL, 5) != 0)
+		failf("klogctl");
+}
+
 static void run_ext4_corrupt(const char *dev) {
+	show_warnings();
 	int mounted = 0;
 	if (mount(dev, "/mnt", "ext4", MS_RDONLY, "errors=remount-ro") == 0)
 		mounted = 1;
@@ -2274,6 +2283,7 @@ static void record_rw_err(int err, int *rw_err, int *refused) {
 }
 
 static void run_ext4_corrupt_rw(const char *dev) {
+	show_warnings();
 	if (mount(dev, "/mnt", "ext4", 0, "errors=remount-ro") != 0) {
 		printf("EXT4-CORRUPT-REJECTED errno=%d\n", errno);
 		fflush(stdout);
