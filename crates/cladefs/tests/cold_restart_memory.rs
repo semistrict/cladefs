@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! board 17698: a daemon given its memory (`[memory].bytes`) holds its caches within it, and its
-//! work within the bounds its budget scales to it (`cladefsd::governor::FixedBudget`), while its
+//! board 17698: a daemon given its memory (`[memory].bytes`, its governor's ceiling) holds its
+//! caches within it, and its work within the bounds scaled to it ([`dirty`], [`uploads`]), while its
 //! cells write with the bucket refusing their uploads, and as it starts again after a kill: its boot
 //! scan finds the cells, opens them, replays their logs and uploads what they hold while their VMs
 //! open them again. The RewindVM's full_chaos suite saw a guest's kernel kill such a daemon at 183
@@ -17,7 +17,6 @@
 
 #![cfg(target_os = "linux")]
 
-use cladefs::cladefsd::governor::FixedBudget;
 use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,6 +29,16 @@ const MIB: u64 = 1 << 20;
 
 /// The daemon's caches' memory, as Falsim exploration's hosts give theirs.
 const MEMORY: u64 = 64 * MIB;
+
+/// The dirty pages its cells' writers may hold past its caches' memory.
+fn dirty() -> u64 {
+    local_cell::pages::Options::within(MEMORY).hard
+}
+
+/// The upload memory it has by default.
+fn uploads() -> u64 {
+    local_cell::upload::default_upload_memory_for(MEMORY)
+}
 
 /// The cells written before the kill, each this much in extents of [`EXTENT`], committed every
 /// [`COMMIT`]: more than the daemon's caches and uploads may hold together.
@@ -210,7 +219,6 @@ fn holders(line: &str) -> HashMap<&str, u64> {
 
 #[test]
 fn rereading_one_spike_does_not_make_it_sustained() {
-    let budget = FixedBudget::of(MEMORY, None);
     let mut peaks = Peaks::default();
     let spike = "slabs=58720256 pages=0 pages-dirty=0 held-parts=0 framing-in-use=0 \
                  framing-kept=0 recent=22106112 tails=0 decoded-kept=0 versions=0 \
@@ -220,14 +228,14 @@ fn rereading_one_spike_does_not_make_it_sustained() {
     for _ in 0..6 {
         peaks.observe(&lines);
     }
-    assert!(past("writing", &peaks, &budget).is_empty());
+    assert!(past("writing", &peaks).is_empty());
     // At shutdown a poll already underway can still publish a safe reading.
     let pending = format!("{lines}\nuploads: max-held=1");
     let last = format!("memory: {trimmed}\nsustained: {spike}");
     let mut reads = [&lines, &lines, &pending, &pending, &last].into_iter();
     peaks.finish(|| reads.next().unwrap().clone());
     assert_eq!(peaks.caches_line, spike);
-    assert_eq!(past("writing", &peaks, &budget).len(), 1);
+    assert_eq!(past("writing", &peaks).len(), 1);
 }
 
 /// Watches `pid` until stopped: what the kernel says it holds, every few milliseconds, and its
@@ -303,39 +311,39 @@ fn kib(status: &str, field: &str) -> u64 {
 /// coalesced upload's two parts beyond its data, and its footer and tail (`bucket_cell::writer`).
 const UPLOAD_OVERHEAD: u64 = 3 * MIB;
 
-/// What of `peaks`, of `phase`, is past `budget`: the caches past their memory, but for the pages
+/// What of `peaks`, of `phase`, is past its bounds: the caches past their memory, but for the pages
 /// dirty past it, which write-back alone lets go of; and the uploads past theirs. Said, each
 /// phase's, before the test fails on any.
-fn past(phase: &str, peaks: &Peaks, budget: &FixedBudget) -> Vec<String> {
+fn past(phase: &str, peaks: &Peaks) -> Vec<String> {
     let mib = |bytes: u64| bytes >> 20;
     eprintln!(
         "{phase}: resident {} MiB; caches {} MiB of {} + {} dirty; uploads {} MiB of {}; {:?}",
         mib(peaks.resident),
         mib(peaks.caches),
-        mib(budget.caches),
-        mib(budget.dirty),
+        mib(MEMORY),
+        mib(dirty()),
         mib(peaks.uploads),
-        mib(budget.uploads),
+        mib(uploads()),
         peaks.holders,
     );
     let mut past = Vec::new();
     if peaks.caches_line.is_empty() {
         past.push(format!("{phase}: missing sustained cache stats"));
     }
-    if peaks.caches > budget.caches + budget.dirty {
+    if peaks.caches > MEMORY + dirty() {
         past.push(format!(
             "{phase}: the caches held {} MiB, past their {} MiB and {} MiB dirty: {}",
             mib(peaks.caches),
-            mib(budget.caches),
-            mib(budget.dirty),
+            mib(MEMORY),
+            mib(dirty()),
             peaks.caches_line,
         ));
     }
-    if peaks.uploads > budget.uploads + UPLOAD_OVERHEAD {
+    if peaks.uploads > uploads() + UPLOAD_OVERHEAD {
         past.push(format!(
             "{phase}: the uploads held {} MiB, past their {} MiB",
             mib(peaks.uploads),
-            mib(budget.uploads),
+            mib(uploads()),
         ));
     }
     past
@@ -343,7 +351,6 @@ fn past(phase: &str, peaks: &Peaks, budget: &FixedBudget) -> Vec<String> {
 
 #[test]
 fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
-    let budget = FixedBudget::of(MEMORY, None);
     let setup = Setup::new();
 
     // Cells made while the bucket answers, then written while it refuses every write: their
@@ -398,7 +405,7 @@ fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
     drop(clients);
     let writing = watch.stop();
     drop(daemon);
-    let mut over = past("writing", &writing, &budget);
+    let mut over = past("writing", &writing);
 
     // Started again with the bucket answering, slowly, as the exploration's does: the boot scan's
     // cells opened, their logs replayed and their segments uploaded, while their VMs open them
@@ -424,6 +431,6 @@ fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
     drop(reopened);
     let restarting = watch.stop();
     drop(daemon);
-    over.extend(past("starting again", &restarting, &budget));
+    over.extend(past("starting again", &restarting));
     assert!(over.is_empty(), "past the daemon's budget:\n{}", over.join("\n"));
 }

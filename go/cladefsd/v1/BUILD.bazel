@@ -62,9 +62,9 @@ go_test(
 go_test(
     name = "daemon_test",
     srcs = ["daemon_test.go"],
-    data = ["//crates/cladefs:cladefsd"],
+    data = ["//crates/cladefs:cladefsd_for_test"],
     env = {
-        "CLADEFSD": "../../../$(rootpath //crates/cladefs:cladefsd)",
+        "CLADEFSD": "../../../$(rootpath //crates/cladefs:cladefsd_for_test)",
         "CLADEFSD_HEADROOM": "0",
     },
     gotags = ["cladefsd"],

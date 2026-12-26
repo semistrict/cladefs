@@ -1906,16 +1906,8 @@ pub(super) fn gauges_on(daemon: &Daemon) -> Vec<(&'static str, &'static str, u64
              faulting back in rapidly).",
             u64::from(governed.thrashing),
         ),
-        (
-            "memory_floor_bytes",
-            "The least memory the governor leaves the daemon, 0 for a daemon not governed.",
-            governed.floor,
-        ),
-        (
-            "memory_target_bytes",
-            "The governor's headroom-adjusted memory target, 0 for a daemon not governed.",
-            governed.target,
-        ),
+        ("memory_floor_bytes", "The least memory the governor leaves the daemon.", governed.floor),
+        ("memory_target_bytes", "The governor's headroom-adjusted memory target.", governed.target),
         (
             "memory_refaults_per_second",
             "Extent cache part refaults over the last second.",

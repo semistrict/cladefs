@@ -259,8 +259,6 @@ pub(crate) struct Machines {
     #[cfg(target_os = "linux")]
     cgroup_base: Option<PathBuf>,
     #[cfg(target_os = "linux")]
-    allow_ungoverned_cgroup: bool,
-    #[cfg(target_os = "linux")]
     uid_pool: Arc<crate::vmm::jail::UidPool>,
     entries: Mutex<Entries>,
     /// Each Linux start and its deferred memory cleanup owns a receiver.
@@ -289,7 +287,6 @@ impl Machines {
         state: &Path,
         cladefs: CladefsBackend,
         #[cfg(target_os = "linux")] cgroup_base: Option<PathBuf>,
-        #[cfg(target_os = "linux")] allow_ungoverned_cgroup: bool,
         #[cfg(target_os = "linux")] vm_uid_base: Option<u32>,
     ) -> io::Result<Self> {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
@@ -357,8 +354,6 @@ impl Machines {
             #[cfg(target_os = "linux")]
             cgroup_base,
             #[cfg(target_os = "linux")]
-            allow_ungoverned_cgroup,
-            #[cfg(target_os = "linux")]
             uid_pool,
             entries: Mutex::default(),
             #[cfg(target_os = "linux")]
@@ -391,8 +386,6 @@ impl Machines {
             cladefs: self.cladefs.clone(),
             #[cfg(target_os = "linux")]
             cgroup_base: self.cgroup_base.clone(),
-            #[cfg(target_os = "linux")]
-            allow_ungoverned_cgroup: self.allow_ungoverned_cgroup,
             #[cfg(target_os = "linux")]
             uid_pool: Arc::clone(&self.uid_pool),
             #[cfg(target_os = "linux")]
@@ -811,7 +804,6 @@ mod tests {
                 &dir.path().join("state"),
                 CladefsBackend::Embedded(libcladefs::Daemon::new().unwrap()),
                 None,
-                true,
                 None,
             )
             .unwrap(),
@@ -860,8 +852,6 @@ mod tests {
             CladefsBackend::Embedded(daemon),
             #[cfg(target_os = "linux")]
             None,
-            #[cfg(target_os = "linux")]
-            true,
             #[cfg(target_os = "linux")]
             None,
         )

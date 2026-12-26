@@ -13,6 +13,9 @@ set -eu
 export PATH="/bin:/falsim/tools:/falsim/tools/bin:$PATH"
 NODE_NAME="${NODE_NAME:-host}"
 DAEMON_MEM_BYTES="${DAEMON_MEM_BYTES:-67108864}"
+# What the daemon's memory governor leaves free of the guest's 256 MiB: by default half, which would
+# leave the daemon's caches next to nothing, and the host full.
+DAEMON_HEADROOM_BYTES="${DAEMON_HEADROOM_BYTES:-16777216}"
 
 export CLADEFSD_BUCKET="${CLADEFSD_BUCKET:-s3://cladefs}"
 export CLADEFSD_TOKEN="${CLADEFSD_TOKEN:-1}"
@@ -113,6 +116,7 @@ TOML
 
 [memory]
 bytes = "${DAEMON_MEM_BYTES}"
+headroom = "${DAEMON_HEADROOM_BYTES}"
 
 [disk]
 cache_cap = "${CLADEFSD_PART_CACHE_BYTES}"

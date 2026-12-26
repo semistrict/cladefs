@@ -84,7 +84,7 @@ cladefs_rust_test(
     target_compatible_with = _COMPAT,
     deps = [
         "//crates/confine",
-        "//crates/libcladefs",
+        "//crates/libcladefs:libcladefs_for_test",
     ] + all_crate_deps(normal_dev = True),
 )
 
@@ -132,6 +132,6 @@ cladefs_rust_test(
     target_compatible_with = _COMPAT,
     deps = [
         "//crates/confine",
-        "//crates/libcladefs",
+        "//crates/libcladefs:libcladefs_for_test",
     ] + all_crate_deps(normal_dev = True),
 )

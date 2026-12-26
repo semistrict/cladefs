@@ -8,8 +8,7 @@
 //!
 //! Each VM is placed in a leaf directory outside `machined`'s own cgroup (a VM in the daemon's
 //! cgroup has no pressure of its own, and adds nothing) with `+memory` enabled and
-//! `memory.swap.max` left unrestricted. Placement fails hard by default unless the operator
-//! explicitly opted into `allow_ungoverned_cgroup` (`--allow-ungoverned-cgroup`). On VM teardown
+//! `memory.swap.max` left unrestricted. A VM that can't be placed so doesn't start. On VM teardown
 //! the empty leaf directory is removed, and stale empty leaves from a previous crash are swept on
 //! `machined` startup.
 
@@ -78,36 +77,19 @@ impl VmCgroup {
     /// Places `pid` into its own cgroup v2 leaf under `base_override` (or
     /// `/sys/fs/cgroup/machined-vms` by default).
     ///
-    /// Fails hard whenever placement or `+memory` / PSI verification fails, unless
-    /// `allow_ungoverned` is explicitly `true` (and no explicit `base_override` was requested), in
-    /// which case it logs a warning and returns `Ok(None)`.
+    /// Fails whenever placement or `+memory` / PSI verification does.
     pub(crate) fn attach(
         base_override: Option<&Path>,
-        allow_ungoverned: bool,
         machine_name: &str,
         pid: u32,
-    ) -> Result<Option<Self>, String> {
-        let explicit = base_override.is_some();
+    ) -> Result<Self, String> {
         let base = match base_override {
             Some(p) => p.to_path_buf(),
             None => Path::new(CGROUP_ROOT).join(DEFAULT_BASE_NAME),
         };
-        match attach_inner(&base, machine_name, pid) {
-            Ok(cg) => Ok(Some(cg)),
-            Err(err) if allow_ungoverned && !explicit => {
-                log::warn!(
-                    "machined: could not place VM {machine_name:?} (pid {pid}) into per-VM cgroup \
-                     v2 leaf under {} (running ungoverned per --allow-ungoverned-cgroup): {err}",
-                    base.display()
-                );
-                Ok(None)
-            }
-            Err(err) => Err(format!(
-                "placing VM {machine_name:?} (pid {pid}) into cgroup {}: {err} \
-                 (pass --allow-ungoverned-cgroup to run without its cold memory moved to zram)",
-                base.display()
-            )),
-        }
+        attach_inner(&base, machine_name, pid).map_err(|err| {
+            format!("placing VM {machine_name:?} (pid {pid}) into cgroup {}: {err}", base.display())
+        })
     }
 
     /// Removes the leaf cgroup directory (best effort; retries briefly while the kernel reaps the

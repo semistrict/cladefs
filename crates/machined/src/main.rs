@@ -64,11 +64,6 @@ mod run {
         #[cfg(target_os = "linux")]
         #[arg(long)]
         cgroup_base: Option<PathBuf>,
-        /// Allow starting Linux VMs without per-VM cgroup v2 placement: their cold memory may then
-        /// not be moved to zram (intended only for unprivileged dev/test environments).
-        #[cfg(target_os = "linux")]
-        #[arg(long)]
-        allow_ungoverned_cgroup: bool,
         /// Base UID/GID for per-VM isolated Firecracker processes on Linux (default: 100000).
         #[cfg(target_os = "linux")]
         #[arg(long)]
@@ -130,8 +125,6 @@ mod run {
             state: flags.state,
             #[cfg(target_os = "linux")]
             cgroup_base: flags.cgroup_base,
-            #[cfg(target_os = "linux")]
-            allow_ungoverned_cgroup: flags.allow_ungoverned_cgroup,
             #[cfg(target_os = "linux")]
             vm_uid_base: flags.vm_uid_base,
         };

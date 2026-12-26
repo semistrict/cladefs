@@ -54,7 +54,7 @@ machined --images /var/lib/machined/images --state /var/lib/machined/state \
   What an earlier machined left there goes as it starts.
 - `--helper PATH` (alias `--firecracker`): the VMM binary (`firecracker` on Linux, defaulting to beside `machined`, `PATH`, or `/usr/local/bin/firecracker`; `machined-vm` beside `machined` on macOS).
 - `--cgroup-base PATH` (Linux only): base directory under `/sys/fs/cgroup` for per-VM cgroup v2 leaves (defaults to `/sys/fs/cgroup/machined-vms`).
-  Placement fails hard by default so that no VM silently runs where `cladefsd`'s memory governor can't tell its memory pressure; pass `--allow-ungoverned-cgroup` to opt out in unprivileged dev/test environments.
+  A VM that can't be placed in one doesn't start: `cladefsd`'s memory governor couldn't tell its memory pressure.
 - `--vm-uid-base UID` (Linux only): base unprivileged UID/GID for per-VM isolated Firecracker processes (defaults to `100000`, allocating a unique `(uid, gid)` per live VM).
 - `--cladefs-config FILE`: the daemon's configuration, cladefsd's TOML (`cladefsd --config`): its disks, bucket, KMS and memory budget.
   Unless given (or `--cladefs-socket` is given), one local disk in `<state>/cladefs` with a bucket of files there and a master key of its own (`<state>/cladefs/master.key`, made once): a developer's machine's.

@@ -2,11 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Memory governor policy tests: shared DAX cache floor sizing, Linux PSI parsing, sliding refault
-//! window, soft-dip idle-only protection, rate-limited cold mapped shrink, refault thrash backoff,
-//! and own-cgroup OOM guard.
+//! Memory governor policy tests: the bounds `[memory]` gives and what it refuses, the ceiling on
+//! the governor's allowance, shared DAX cache floor sizing, Linux PSI parsing.
 
-use cladefs::cladefsd::governor::{MemoryPressure, floor_of, psi_of};
+use cladefs::cladefsd::governor::{
+    Decision, HostMemory, INTERVAL, MemoryBounds, MemoryGovernorConfig, MemoryPressure,
+    MemorySample, PolicyState, REFAULT_THRASH_ENTER, ReclaimMode, allowance, decide, floor_of,
+    psi_of, reclaim::HostSwap,
+};
 use cladefs::slabs::SLAB;
 
 const GIB: u64 = 1 << 30;
@@ -35,6 +38,84 @@ fn default_floor_scales_as_one_eighth_of_limit_and_honors_override() {
     assert_eq!(floor_of(ubu1, Some(&(512 * MIB).to_string())), Ok(512 * MIB));
     assert_eq!(floor_of(ubu1, Some("1")), Ok(SLAB));
     assert!(floor_of(ubu1, Some("4G")).is_err());
+}
+
+fn bounds(ceiling: Option<u64>, floor: Option<u64>, total: u64) -> Result<MemoryBounds, String> {
+    let cfg = MemoryGovernorConfig { ceiling, floor, ..Default::default() };
+    MemoryBounds::of(cfg, total, total)
+}
+
+/// What the governor decides of a daemon holding `held` of a host of 64 GiB, `available` of it.
+fn decision(bounds: &MemoryBounds, held: u64, available: u64, refaults: u64) -> Decision {
+    let sample = MemorySample {
+        host: HostMemory { total: 64 * GIB, available },
+        host_available: available,
+        cgroup_available: None,
+        host_psi: Some(MemoryPressure::default()),
+        cgroup_psi: None,
+        swap: HostSwap::default(),
+    };
+    decide(held, sample, bounds, refaults, INTERVAL, &mut PolicyState::default())
+}
+
+#[test]
+fn a_ceiling_only_caps_what_the_host_leaves() {
+    // The floor given, as by default it goes by the ceiling: so that the ceiling alone differs.
+    let open = bounds(None, Some(SLAB), 64 * GIB).unwrap();
+    assert_eq!(open.ceiling, 64 * GIB);
+    let edges = |at: u64| [at.saturating_sub(1), at, at + 1];
+    for ceiling in [SLAB, 64 * MIB, 8 * GIB, 64 * GIB] {
+        let capped = bounds(Some(ceiling), Some(SLAB), 64 * GIB).unwrap();
+        assert_eq!(capped, MemoryBounds { ceiling, memory: ceiling, ..open });
+        for held in [0, SLAB, ceiling / 2, ceiling] {
+            for room in [0, SLAB, ceiling, 48 * GIB].into_iter().flat_map(edges) {
+                let available = (room + open.headroom).saturating_sub(held);
+                let host = HostMemory { total: 64 * GIB, available };
+                for was in [false, true] {
+                    let free = allowance(held, host, &open, was);
+                    let given = allowance(held, host, &capped, was);
+                    let case = format!("{ceiling} {held} {room} {was}");
+                    assert_eq!(given.bytes, free.bytes.min(ceiling), "{case}");
+                    assert_eq!(given.full, free.full, "a ceiling hides no full host: {case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_daemon_past_its_ceiling_shrinks_at_once_whatever_the_host_has() {
+    let capped = bounds(Some(64 * MIB), None, 64 * GIB).unwrap();
+    assert_eq!(capped.floor, 8 * MIB, "the floor goes by the ceiling");
+    let free = 60 * GIB;
+    let past = decision(&capped, 64 * MIB + 1, free, REFAULT_THRASH_ENTER);
+    assert_eq!(past.allowance, 64 * MIB);
+    assert_eq!(past.mode, ReclaimMode::Mapped { max_shrink_bytes: u64::MAX });
+    assert!(!past.full && !past.disk_reclaim_pressured, "the host is short of nothing: {past:?}");
+    assert_eq!(decision(&capped, 64 * MIB, free, 0).mode, ReclaimMode::None);
+    // The host short: under its ceiling, as any daemon.
+    let short = decision(&capped, 48 * MIB, capped.headroom - 16 * MIB, 0);
+    assert_eq!((short.allowance, short.mode), (32 * MIB, ReclaimMode::IdleOnly));
+}
+
+#[test]
+fn bounds_that_contradict_are_refused() {
+    for ceiling in [0, 1, SLAB - 1, SLAB + 1, u64::MAX] {
+        assert!(bounds(Some(ceiling), None, 64 * GIB).is_err(), "a ceiling of {ceiling} bytes");
+    }
+    assert!(bounds(Some(64 * MIB), Some(65 * MIB), 64 * GIB).is_err(), "a floor over the ceiling");
+    assert!(bounds(Some(64 * MIB), Some(64 * MIB), 64 * GIB).is_ok());
+    // The daemon's cgroups let it have less than its ceiling: the floor is within that.
+    let limited = |floor, limit| {
+        let cfg = MemoryGovernorConfig { ceiling: Some(4 * GIB), floor, ..Default::default() };
+        MemoryBounds::of(cfg, 64 * GIB, limit)
+    };
+    assert!(limited(Some(GIB + SLAB), GIB).is_err(), "a floor over the cgroup's limit");
+    assert_eq!(limited(Some(GIB), GIB + SLAB - 1).unwrap().memory, GIB, "whole slabs");
+    assert_eq!(limited(None, GIB).unwrap().floor, GIB / 8);
+    assert!(limited(None, SLAB - 1).is_err(), "not a slab for the floor");
+    // A ceiling past the host's memory is the host's.
+    assert_eq!(bounds(Some(64 * GIB), None, 16 * GIB), bounds(None, None, 16 * GIB));
 }
 
 #[test]

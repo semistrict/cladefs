@@ -35,14 +35,10 @@ pub struct Config {
     pub cladefs: CladefsMode,
     /// Optional base directory under `/sys/fs/cgroup` where each Linux Firecracker VM gets its own
     /// leaf cgroup v2 for `cladefsd`'s memory governor (defaults to
-    /// `/sys/fs/cgroup/machined-vms`). Ignored on macOS.
+    /// `/sys/fs/cgroup/machined-vms`). A VM that can't be placed in one doesn't start. Ignored on
+    /// macOS.
     #[cfg(target_os = "linux")]
     pub cgroup_base: Option<PathBuf>,
-    /// Explicitly allow starting Linux Firecracker VMs without per-VM cgroup v2 placement (e.g.
-    /// unprivileged dev/test runs). Default `false`: cgroup placement fails hard so VMs never
-    /// silently run where `cladefsd`'s memory governor can't tell their memory pressure.
-    #[cfg(target_os = "linux")]
-    pub allow_ungoverned_cgroup: bool,
     /// Optional base UID/GID for per-VM isolated Firecracker processes on Linux (allocates a
     /// distinct unprivileged `(uid, gid)` pair per live VM starting at `vm_uid_base`, defaulting
     /// to `100_000`). Ignored on macOS.

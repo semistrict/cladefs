@@ -110,11 +110,6 @@ pub struct ExtentCache {
     /// else holds (no window maps them) go, down to seven eighths of it; one asked for again is
     /// read anew from its cell. Tests lower it.
     most_cached: AtomicUsize,
-    /// cladefs: whether the cap on every arena's memory together is the memory governor's, the
-    /// host's memory, not a limit the control API set: what a page-in finding no page waits out
-    /// rather than fails (board 5662). Set as the cap is (`cladefsd::memory`); a daemon not
-    /// governed has none.
-    total_is_the_hosts: std::sync::atomic::AtomicBool,
     /// Ensures arena relief is registered at most once per host.
     relief_started: std::sync::Once,
     /// Shared zero page in this host's default arena for DAX windows to map.
@@ -142,7 +137,6 @@ impl ExtentCache {
             idle_change_seq: AtomicU64::new(0),
             trim_at: AtomicUsize::new(0),
             most_cached: AtomicUsize::new(1 << 16),
-            total_is_the_hosts: std::sync::atomic::AtomicBool::new(false),
             relief_started: std::sync::Once::new(),
             zeros: OnceLock::new(),
             windows: SharedLock::new("extent cache windows", Mutex::default()),
@@ -160,9 +154,7 @@ impl ExtentCache {
     /// the host's total cap is governed and memory may still return (board 5662, board 11703)
     /// rather than failing a DAX fault with `ENOMEM` and aborting the VM process.
     pub async fn alloc_composed(&self, arena: ArenaId) -> crate::Result<PartSlab> {
-        alloc_with_retry(&self.slabs, || self.total_is_the_hosts.load(Ordering::Relaxed), arena, 1)
-            .await
-            .map_err(|_| crate::Errno::ENOMEM)
+        alloc_with_retry(&self.slabs, arena, 1).await.map_err(|_| crate::Errno::ENOMEM)
     }
 
     /// cladefs: returns the [`crate::CellId`]s of all extents currently cached (including recently
@@ -863,12 +855,6 @@ impl ExtentCache {
         let extents = self.extents.with(Mutex::lock);
         let idle = extents.values().filter(|cached| cached.extent.is_trim_idle()).count();
         Entries { pinned: (extents.len() - idle) as u64, idle: idle as u64 }
-    }
-
-    /// cladefs: says whether the cap on every arena's memory together is the host's
-    /// (`ExtentCache::total_is_the_hosts`).
-    pub fn set_total_is_the_hosts(&self, is: bool) {
-        self.total_is_the_hosts.store(is, Ordering::Relaxed);
     }
 
     /// Zeros, for windows on this host to map ([`Zeros`]): made once per host.
@@ -2418,11 +2404,6 @@ impl CachedExtent {
         local_only: bool,
     ) -> std::result::Result<Option<PartSlab>, anyhow::Error> {
         let pages = self.part_pages(part);
-        let total_is_the_hosts = || {
-            self.cache
-                .upgrade()
-                .is_some_and(|cache| cache.total_is_the_hosts.load(Ordering::Relaxed))
-        };
         // cladefs: a part placed is paged in at its home, populated (board 14629). Never take a
         // home once revoked so a deferred scrub on a revoked pinned home cannot race with refill
         // (review 291 finding 1677).
@@ -2436,26 +2417,20 @@ impl CachedExtent {
         // cladefs: with no memory for it, relief having found none to free, the host's memory
         // full, it waits for some rather than fail the guest's fault, which killed its VM (board
         // 5662), the governor telling the VM manager by refusing cells
-        // (`cladefsd::governor::full`). At its arena's own cap, or past a limit the control API
-        // set, it fails, as before.
+        // (`cladefsd::governor::full`). At its arena's own cap, at the governor's ceiling, or past
+        // a limit the control API set, it fails, as before.
         let slab = match home {
             Some(home) => {
-                let (populated, home) =
-                    populate_with_retry(&self.slabs, total_is_the_hosts, self.arena, home).await;
+                let (populated, home) = populate_with_retry(&self.slabs, self.arena, home).await;
                 if populated.is_err() {
                     self.home_again(part, home, false);
                     return Err(anyhow::Error::new(NoPages));
                 }
                 home
             }
-            None => alloc_with_retry(
-                &self.slabs,
-                total_is_the_hosts,
-                self.arena,
-                pages.end - pages.start,
-            )
-            .await
-            .map_err(|_| anyhow::Error::new(NoPages))?,
+            None => alloc_with_retry(&self.slabs, self.arena, pages.end - pages.start)
+                .await
+                .map_err(|_| anyhow::Error::new(NoPages))?,
         };
         let offset = pages.start * page_size();
         // What of it the extent holds; past it, zeros.

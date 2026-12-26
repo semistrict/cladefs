@@ -115,11 +115,10 @@ The daemon checks host limits and kernel features in one place at every boot (`c
 Run it standalone without starting the daemon:
 
 ```sh
-cladefsd --doctor [--config PATH | MEMORY_BYTES]
+cladefsd --doctor [--config PATH]
 cladefsd --doctor --daemon <cladefsd-pid> --vm <firecracker-pid|cgroup-path>
 ```
 
-Passing `MEMORY_BYTES` (or a config with `[memory].bytes` set) skips the memory governor's prerequisites.
 Example output:
 
 ```text
@@ -136,18 +135,18 @@ ok       cachestat: cachestat(2) works
 - **Open files (`RLIMIT_NOFILE`)** under its own 1,024 plus room for 256 cells' files at their most (212 each, 55,296 total): the daemon serves fewer connections at once.
   Raise via systemd's `LimitNOFILE=` (or `ulimit -Hn`).
 - **`vm.max_map_count`** under 262,144: VM processes' windows map fewer runs of pages at once (recommended: `sysctl vm.max_map_count=1048576`).
-- **Memory pressure stall information (PSI)** missing (`/proc/pressure/memory`) in governed mode: the governor falls back to watermarks alone and reclaims no cold memory.
-- **Swap sizing** in governed mode: warns if `SwapTotal` is under 50% of `MemTotal` (each idle VM leaves ~30–40 MiB in zram; `cladefsd --setup-host` sizes zstd zram to `MemTotal`).
-- **The daemon's own memory limits** in governed mode: warns if the daemon's cgroup sets `memory.min`, `memory.low`, `memory.high` or `memory.max` (`MemoryMin=`, `MemoryLow=`, `MemoryHigh=`, `MemoryMax=` of its unit).
-  Set none of them there: [why](#governed-mode-recommended-on-vm-hosts).
+- **Memory pressure stall information (PSI)** missing (`/proc/pressure/memory`): the governor falls back to watermarks alone and reclaims no cold memory.
+- **Swap sizing:** warns if `SwapTotal` is under 50% of `MemTotal` (each idle VM leaves ~30–40 MiB in zram; `cladefsd --setup-host` sizes zstd zram to `MemTotal`).
+- **The daemon's own memory limits:** warns if the daemon's cgroup sets `memory.min`, `memory.low`, `memory.high` or `memory.max` (`MemoryMin=`, `MemoryLow=`, `MemoryHigh=`, `MemoryMax=` of its unit).
+  Set none of them there: [why](#the-memory-governor).
 
 **Linux host requirements** (the daemon refuses to start if any fails):
 
 - **Linux 6.5 or later (`SO_PEERPIDFD`):** the daemon identifies the process at the far end of a VM socket by its pidfd so it can kill a stalled VM process without PID-reuse races.
 - **Page size from 4 KiB to 1 MiB:** required for 1 MiB part slabs.
-- **In governed mode (`[memory].bytes` unset):** Linux 6.5+ `cachestat(2)`, MGLRU enabled (`/sys/kernel/mm/lru_gen/enabled != 0`), `SwapTotal >= floor`, swap on zram alone, writable `/sys/fs/cgroup` (cgroup v2), and `CAP_DAC_OVERRIDE` (or `[memory].vm_cgroup_delegated = true` when the cgroup over the daemon and its VMs, and each VM's, is delegated to `cladefsd`'s user).
+- **What the memory governor needs:** Linux 6.5+ `cachestat(2)`, MGLRU enabled (`/sys/kernel/mm/lru_gen/enabled != 0`), `SwapTotal >= floor`, swap on zram alone, writable `/sys/fs/cgroup` (cgroup v2), and `CAP_DAC_OVERRIDE` (or `[memory].vm_cgroup_delegated = true` when the cgroup over the daemon and its VMs, and each VM's, is delegated to `cladefsd`'s user).
   Run `cladefsd --config /etc/cladefs/cladefs.toml --setup-host` as root (`ExecStartPre=+`) to enable MGLRU, set `lru_gen/min_ttl_ms=1000`, and provision zstd zram swap automatically.
-- **No swap on a disk, in governed mode:** the daemon and `--setup-host` refuse a host with any swap device or file that isn't zram, an encrypted one too, or with a zram that writes back to a disk (`backing_dev`).
+- **No swap on a disk:** the daemon and `--setup-host` refuse a host with any swap device or file that isn't zram, an encrypted one too, or with a zram that writes back to a disk (`backing_dev`).
   What is swapped out is tenants' data decrypted, the daemon's cache and VMs' RAM: on a disk it would outlive them, and [shredding](#encryption-kms-backends-and-shredding) a tenant's keys would leave it readable.
   Turn it off yourself, as `--setup-host` turns no swap off: `swapoff DEVICE`, then remove its line in `/etc/fstab` or its systemd `.swap` unit, so that it stays off after a reboot.
 - **Configuration checks at boot:**
@@ -162,7 +161,7 @@ ok       cachestat: cachestat(2) works
 - **Guest kernel and KVM async PF:** pair that with guest kernel `6.18.65+` (carrying `81d99abe2bd8`, preventing NMI `#PF` from consuming async-PF flags) and keep KVM PV async PF enabled in guests.
   Do **not** pass `no-kvmapf`: host KVM still dispatches `async_pf_execute` kworkers via `KVM_REQ_APF_HALT`, while disabling guest PV async PF degrades 1–2 vCPU p99 interactive latency by 9–18× at 20 ms bucket-fetch latency (4–6× at 50 µs zram/cache latency) and slows 8-thread cold page-in by 12–69% across 50 µs, 1 ms, and 20 ms fault tiers on 1–4 vCPUs (20–47% at 20 ms, up to 59% at 1 ms, up to 69% at 50 µs).
 
-Run `cladefsd --doctor --daemon <cladefsd-pid> --vm <firecracker-pid|cgroup-path>` as `cladefsd`'s service user, with its capabilities (or as root), to verify that a live VM is placed as [shared reclaim](#governed-mode-recommended-on-vm-hosts) needs it: in its own cgroup v2 leaf (not `/`, `cladefsd`'s cgroup or one over it) with `+memory`, observable `memory.pressure` (PSI) and non-zero effective `memory.swap.max`.
+Run `cladefsd --doctor --daemon <cladefsd-pid> --vm <firecracker-pid|cgroup-path>` as `cladefsd`'s service user, with its capabilities (or as root), to verify that a live VM is placed as [shared reclaim](#the-memory-governor) needs it: in its own cgroup v2 leaf (not `/`, `cladefsd`'s cgroup or one over it) with `+memory`, observable `memory.pressure` (PSI) and non-zero effective `memory.swap.max`.
 It also checks that the `memory.reclaim` of the VM's cgroup and of the lowest one over the daemon and the VM are writable, and names both.
 Without `--daemon` it takes the doctor's own cgroup, your shell's, for the daemon's.
 
@@ -200,9 +199,9 @@ The [reference unit](examples/cladefsd.service) configures the following setting
 - **`RuntimeDirectory=cladefsd`:** holds the VM, control, and tenant sockets, removed automatically when the daemon stops so a restarted daemon never collides with stale sockets.
 - **`LimitNOFILE=1048576`:** `cladefsd` raises its soft limit to this hard limit and serves at most three-quarters of it divided by a cell's worst-case open files (212 by default: its segments, sealed and open extents, open/full segments, flushes, sockets, and VM pidfd) — 3,709 connections at 1,048,576, 195 at the floor; under 55,296 `--doctor` warns.
 - **`KillSignal=SIGTERM`, `TimeoutStopSec=90`:** kept above `[daemon].drain_secs = 60` so systemd never sends `SIGKILL` before a clean drain finishes uploading cells.
-- **No `MemoryLow` or `MemoryMax` (nor `MemoryMin`, `MemoryHigh`) in governed mode**, on the service or on a slice of its own: they set the daemon's memory apart from its VMs', and the kernel then takes hot memory from one side while the other's lies cold ([why](#governed-mode-recommended-on-vm-hosts)).
+- **No `MemoryLow` or `MemoryMax` (nor `MemoryMin`, `MemoryHigh`)**, on the service or on a slice of its own: they set the daemon's memory apart from its VMs', and the kernel then takes hot memory from one side while the other's lies cold ([why](#the-memory-governor)).
   The governor bounds the daemon's memory itself, and keeps `[memory].floor`; `--doctor` warns of any of the four.
-  Only in fixed mode (`[memory].bytes` set), set `MemoryMax` above `[memory].bytes` by the daemon's own heap (`cladefsd_process_anon_budget_bytes`).
+  To cap the daemon's caches, set `[memory].bytes`.
 - **`OOMScoreAdjust=-900`:** instructs the kernel OOM killer to take individual VMs before the daemon.
 - **Capabilities (`CAP_CHOWN`, `CAP_FOWNER`, `CAP_KILL`, `CAP_DAC_OVERRIDE` — and no others):** `CAP_CHOWN` + `CAP_FOWNER` let `Grant` give a tenant's socket to its jails' uid/gid; `CAP_KILL` lets the daemon verify it can signal jailed VM processes (`Peer::connected`); `CAP_DAC_OVERRIDE` lets the memory governor write the `memory.reclaim` of the lowest cgroup over the daemon and its VMs, and of each VM's, which root owns.
   To drop `CAP_DAC_OVERRIDE`, give `User=cladefsd` those files (`chown cladefsd <cgroup>/memory.reclaim`: the one over them at each boot, before the daemon starts, and each VM's as its cgroup is made) and set `[memory].vm_cgroup_delegated = true`.
@@ -221,13 +220,18 @@ The [reference unit](examples/cladefsd.service) configures the following setting
 
 DAX moves guests' file pages out of guest RAM into `cladefsd`'s shared physical memory arenas (1 MiB part slabs, one shared memory arena per tenant plus the default arena for public bases).
 
-### Governed mode (recommended on VM hosts)
+### The memory governor
 
-Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
+One governor sizes every cache of the daemon's, on every host; nothing turns it off:
 
-- **Headroom and floor:** the governor uses available host/cgroup memory minus `[memory].headroom` (default `max(limit / 16, 1 GiB)`, capped at `limit / 2`), and never shrinks below the shared working-set floor `[memory].floor` (default `limit / 8`, e.g. 8 GiB on a 64 GiB host).
+- **Headroom and floor:** the governor uses available host/cgroup memory minus `[memory].headroom` (default `max(limit / 16, 1 GiB)`, capped at `limit / 2`), and never shrinks below the shared working-set floor `[memory].floor`, by default an eighth of the memory the daemon may have (8 GiB on a 64 GiB host).
+  `limit` is the host's memory, or the least `memory.max` over the daemon if less; the memory the daemon may have is that, or its ceiling if less.
+  A floor over it is refused.
+- **Ceiling:** `[memory].bytes`, in whole MiB, is the most the caches may hold, however much memory is free (default: all of the host's); under it the governor works as without it.
+  At the ceiling, a page-in that can evict nothing fails (`ENOMEM`), as past a control API limit, since no memory would come to wait for; under it, a page-in waits for the host's.
+- **The daemon's work is scaled to the memory it may have** : uploads to `[bucket].upload_memory`, by default a 32nd of it (512 MiB to 4 GiB, but no more than all of it, and 64 MiB at least), its cells' dirty pages to a fifth (8 MiB at least), and its tenants' bytes in flight to a quarter of what the governor allows (a 64 MiB payload at least).
 - **Pressure response:** on a soft `MemAvailable` dip without kernel PSI pressure, the governor sheds derived caches, spare slabs, and idle (unmapped) extents and stops growing without evicting actively mapped DAX extents.
-  It shrinks mapped extents gradually only under own-cgroup limits, real Linux PSI pressure, or emergency shortage (`< headroom / 4`), backing off above emergency if refault thrashing is detected.
+  It shrinks mapped extents at once past the ceiling, and otherwise gradually, only under own-cgroup limits, real Linux PSI pressure, or emergency shortage (`< headroom / 4`), backing off above emergency if refault thrashing is detected.
 - **Shared reclaim:** as the host runs short, the governor has the kernel swap cold memory out to zram, the daemon's cache or its VMs' own RAM, whichever is the coldest.
   Only the kernel sees both used: VMs use the cache's pages directly, without the daemon.
   - **When:** the host's own `MemAvailable` is under `headroom` (plus what the daemon lacks while it holds less than 1.25 × its floor), and swap has room above its reserve (`max(SwapTotal / 8, 256 MiB)`).
@@ -257,12 +261,7 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
 - **Linux private DAX reclaim target:** `[memory].disk_private_bytes` (default `2 GiB`; `0` reclaims eagerly after every commit) sets a target for clean private pages under host or VM-cgroup memory pressure.
   Private memory can exceed it.
 
-### Fixed mode and runtime tenant controls
-
-Setting `[memory].bytes` fixes the daemon's caches' memory (useful for tests or dedicated sizing): the governor holds the extent cache, the cells' page cache and every other cache it trims within it, as within an allowance that never changes, and its tenants' bytes in flight within a quarter of it (a 64 MiB payload at least).
-Past it, a page-in fails (`ENOMEM`) once nothing can be evicted, as past a control API limit: a fixed budget never grows, so nothing would come to wait for.
-The bounds of its work that a governed daemon takes from the host's memory are scaled to it (`cladefsd::governor::FixedBudget`): its uploads to `[bucket].upload_memory`, by default `[memory].bytes` itself (64 MiB at least, 512 MiB at most), and its cells' dirty pages to a fifth of it (8 MiB at least).
-In either mode:
+### Runtime tenant controls
 
 - `SetMemoryLimit` / `SetMemoryWeight` bound and weight each tenant's arena and the total cache at runtime.
   Past a tenant's limit, the daemon evicts that tenant's least-recently-used clean pages; past the total limit, any tenant's.
@@ -270,7 +269,7 @@ In either mode:
 - `ShrinkMemory` evicts pages down to a target immediately.
 - Under cgroup v2, arena `memfd`s are shmem charged to the cgroup of the process that first faults each page — `cladefsd`.
   Give `cladefsd` its own cgroup, and limit individual tenants through the control API rather than cgroups.
-  In fixed mode its `memory.max`, if set, must accommodate the extent cache plus the daemon's heap (`cladefsd_process_anon_budget_bytes`: its uploads' memory, framings, fetches, open-cell metadata and connection buffers); in governed mode set none.
+  Set no `memory.max` there ([why](#the-memory-governor)); beside its caches, the daemon holds its heap (`cladefsd_process_anon_budget_bytes`: its uploads' memory, framings, fetches, open-cell metadata and connection buffers).
 
 ## The host's disk and JBOD pool
 
@@ -1030,7 +1029,7 @@ Any host program can load it into SQLite (Linux, SQLite >= 3.21; requires `/dev/
 
 - **Linux VM memory and cgroups.**
   The VM process's cgroup accounts for private DAX pages until reclaimed, including clean private pages retained across flushes.
-  Size each VM's cgroup for guest RAM + private pages together, leave `memory.swap.max` non-zero (e.g. `max`) so that [shared reclaim](#governed-mode-recommended-on-vm-hosts) can move its cold RAM to zram as the host runs short.
+  Size each VM's cgroup for guest RAM + private pages together, leave `memory.swap.max` non-zero (e.g. `max`) so that [shared reclaim](#the-memory-governor) can move its cold RAM to zram as the host runs short.
   Give each VM a cgroup of its own, with no other service in it: the governor goes by that cgroup's size and memory pressure as the VM's.
   A VM in the daemon's cgroup has none of its own, and adds nothing to what is reclaimed.
 - **Free page reporting: not always on.**
@@ -1317,7 +1316,7 @@ Host by host if every host has `[bucket] ratchet = "manual"`, the default; under
    - clean completion logs `drained in ...: every cell closed` and exits `0`: every commit is in the bucket.
      Timeout logs what remained and exits `1`; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since, a cell that closed without its last commits, unless a VM opened it since, and an export or FUSE disk file that didn't close.
      **On exit `1`, keep the host's disk:** it may hold the only copy of those commits, which the next daemon to open their cells there uploads.
-4. **Bring a governed host to what the new build requires** (once, coming from a build without shared reclaim, whose `--doctor` takes no `--daemon`):
+4. **Bring the host to what the new build requires** (once, coming from a build without shared reclaim, whose `--doctor` takes no `--daemon`, or on a host whose config sets `[memory].bytes`, which older builds took for a reason to check none of it):
    - Turn every swap off but zram's ([how](#host-prerequisites-and-cladefsd---doctor)): the new daemon refuses to start beside one on a disk.
    - Remove `MemoryLow=`, `MemoryMin=`, `MemoryHigh=` and `MemoryMax=` from the daemon's unit, its drop-ins and its slice, then `systemctl daemon-reload`.
    - If `[memory].vm_cgroup_delegated = true`, give the daemon's user the `memory.reclaim` of the lowest cgroup over the daemon and its VMs too, beside each VM's own, which was enough before.

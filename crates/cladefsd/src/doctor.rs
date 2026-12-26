@@ -10,27 +10,23 @@
 //! too few open files cap the cells it serves; too few mappings cap the windows it gives VMs; no
 //! memory pressure stall information leaves its governor guessing. A requirement is something
 //! running without would be wrong: a kernel that can't say which process a VM process's socket
-//! is would have the daemon kill another (board 8533); pages it makes no slabs of; in governed
-//! mode, the memory governor's prerequisites (`governor::governed_checks`). Every check runs and
-//! says what it found, passing or not, before any refusal, so that one start says all a host
-//! lacks, not the first thing.
+//! is would have the daemon kill another (board 8533); pages it makes no slabs of; the memory
+//! governor's prerequisites (`governor::governed_checks`). Every check runs and says what it
+//! found, passing or not, before any refusal, so that one start says all a host lacks, not the
+//! first thing.
 //!
-//! What a check needs of the daemon's configuration, whether its memory is governed, the boot
-//! says ([`Needs`]). What only one cell's opening finds (a cell directory's filesystem, its part
+//! What a check needs of the daemon's configuration, its governor's settings, the boot says
+//! ([`Needs`]). What only one cell's opening finds (a cell directory's filesystem, its part
 //! cache's) stays with that opening.
 
+use crate::governor::MemoryGovernorConfig;
 use std::fmt;
 
 /// What the boot needs of the host, beside what every daemon does.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Needs {
-    /// Whether its memory is governed, no size given: the governor's prerequisites required.
-    pub governed: bool,
-    /// Optional explicit `[memory].floor` in bytes (default: `limit / 8`).
-    pub floor: Option<u64>,
-    /// Whether the cgroup over the daemon and its VMs is delegated to `cladefsd`'s user
-    /// (`[memory].vm_cgroup_delegated`).
-    pub vm_cgroup_delegated: bool,
+    /// Its memory governor's settings.
+    pub memory: MemoryGovernorConfig,
     /// The daemon whose cgroup is looked at, this process if none is given, as it boots.
     pub daemon: Option<libc::pid_t>,
 }
@@ -58,6 +54,13 @@ pub struct Report {
     pub findings: Vec<Finding>,
 }
 
+/// Whether the host is to have what the memory governor needs of it: always, but for a daemon built
+/// for tests, which run unprivileged, on hosts with no swap (`tests-kms`, refused in a release build
+/// by `cladefs`'s `lib.rs`), or as a Falsim guest (`rewind_cov`), whose kernel has no zram or MGLRU.
+/// Its governor runs all the same, going by the host's memory alone.
+#[cfg(all(target_os = "linux", not(madsim)))]
+const HOST_GOVERNS: bool = cfg!(not(any(feature = "tests-kms", rewind_cov)));
+
 /// Checks the host for a daemon that needs `needs`.
 pub fn examine(needs: Needs) -> Report {
     let mut findings = Vec::new();
@@ -66,27 +69,23 @@ pub fn examine(needs: Needs) -> Report {
     check("open files", Severity::Warning, open_files());
     check("SO_PEERPIDFD", Severity::Required, peer_pidfds());
     check("vm.max_map_count", Severity::Warning, max_map_count());
-    // Test binaries built with `tests-kms` (forbidden in release builds by `lib.rs`) run
-    // unprivileged integration tests without host swap or CAP_DAC_OVERRIDE; production binaries
-    // always require them.
-    #[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
-    if needs.governed {
-        match governed_floor(needs.floor) {
-            Ok(floor) => {
-                for (name, found) in
-                    crate::governor::governed_checks(floor, needs.vm_cgroup_delegated)
-                {
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    if HOST_GOVERNS {
+        match crate::governor::MemoryBounds::on_this_host(needs.memory) {
+            Ok(bounds) => {
+                let delegated = needs.memory.vm_cgroup_delegated;
+                for (name, found) in crate::governor::governed_checks(bounds.floor, delegated) {
                     check(name, Severity::Required, found);
                 }
             }
-            Err(err) => check("memory governor's floor", Severity::Required, Err(err)),
+            Err(err) => check("memory governor's bounds", Severity::Required, Err(err)),
         }
         check("memory pressure (PSI)", Severity::Warning, psi());
         check("swap sizing", Severity::Warning, swap_sizing());
         check("daemon's own memory limits", Severity::Warning, own_memory_limits(needs.daemon));
         check("daemon's cold memory", Severity::Warning, own_swap(needs.daemon));
     }
-    #[cfg(not(all(target_os = "linux", not(madsim), not(feature = "tests-kms"))))]
+    #[cfg(not(all(target_os = "linux", not(madsim))))]
     let _ = needs;
     Report { findings }
 }
@@ -414,17 +413,9 @@ fn max_map_count() -> Result<String, String> {
     }
 }
 
-/// The memory governor's floor on this host (`governor::floor_for`).
-#[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
-fn governed_floor(configured: Option<u64>) -> Result<u64, String> {
-    let host =
-        crate::governor::host_memory().map_err(|err| format!("reading /proc/meminfo: {err}"))?;
-    Ok(crate::governor::floor_for(crate::governor::limit(host.total), configured))
-}
-
 /// Whether the kernel says how long memory pressure stalled tasks (PSI, `CONFIG_PSI`), which the
 /// governor goes by, or guesses from watermarks without, as shared reclaim asks for nothing.
-#[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
+#[cfg(all(target_os = "linux", not(madsim)))]
 fn psi() -> Result<String, String> {
     // The real kernel's /proc, outside the simulation, as the cfg above says.
     match std::fs::read_to_string("/proc/pressure/memory") {
@@ -438,7 +429,7 @@ fn psi() -> Result<String, String> {
 
 /// Advisory check that host logical swap is sized for many idle VMs' memory, compressed in zram (at
 /// least half of `MemTotal`, with `MemTotal` recommended by `cladefsd --setup-host`).
-#[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
+#[cfg(all(target_os = "linux", not(madsim)))]
 fn swap_sizing() -> Result<String, String> {
     // cladefs: outside the simulation: procfs, and not built under madsim.
     let meminfo = std::fs::read_to_string("/proc/meminfo")
@@ -468,7 +459,7 @@ fn swap_sizing() -> Result<String, String> {
 
 /// Whether shared reclaim can take the daemon's cold memory, its cache's, and tell it from its
 /// VMs' RAM: by what of it is in swap, which the root cgroup doesn't count.
-#[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
+#[cfg(all(target_os = "linux", not(madsim)))]
 fn own_swap(daemon: Option<libc::pid_t>) -> Result<String, String> {
     use crate::governor::cgroup;
     let own = cgroup::of_process(daemon)?;
@@ -493,7 +484,7 @@ fn own_swap(daemon: Option<libc::pid_t>) -> Result<String, String> {
 /// `memory.low`), the kernel keeps cold cache and takes the VMs' memory for it; limited there
 /// (`memory.high`, `memory.max`), it takes the daemon's at the limit, however hot, seeing no VM use
 /// it (measured: board 14532).
-#[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
+#[cfg(all(target_os = "linux", not(madsim)))]
 fn own_memory_limits(daemon: Option<libc::pid_t>) -> Result<String, String> {
     use crate::governor::cgroup;
     let dir = cgroup::dir(&cgroup::of_process(daemon)?);
@@ -523,7 +514,7 @@ fn own_memory_limits(daemon: Option<libc::pid_t>) -> Result<String, String> {
         true => Ok(format!("none set on {}", dir.display())),
         false => Err(format!(
             "{} on {}: remove them (MemoryMin=, MemoryLow=, MemoryHigh=, MemoryMax= of its unit), \
-             as the governor bounds a governed daemon's memory",
+             as the governor bounds the daemon's memory",
             wrong.join("; "),
             dir.display()
         )),
