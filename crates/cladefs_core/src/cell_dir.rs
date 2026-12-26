@@ -189,21 +189,30 @@ pub fn public_cells(dir: &Path) -> Result<BTreeSet<u64>> {
 
 /// Async counterpart to [`public_cells`] using `host_fs::aio`.
 pub async fn public_cells_async(dir: &Path) -> Result<BTreeSet<u64>> {
-    let listed = async {
-        fail::fail_point!("extents::public_cells", |_| {
-            Err(io::Error::from_raw_os_error(libc::EMFILE))
-        });
-        let mut public = BTreeSet::new();
-        let mut entries = host_fs::aio::read_dir(dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            if let Some(cell) = parse_public_cell_name(&entry.file_name()) {
-                public.insert(cell);
-            }
-        }
-        Ok(public)
+    list_public(dir).await.map_err(|err| failed(dir, "listing the public cells", err))
+}
+
+/// Those of a cell whose directory may go meanwhile, as one that a hand-over left does: none once it
+/// is gone, as on a host that never had it.
+pub async fn public_cells_if_there(dir: &Path) -> Result<BTreeSet<u64>> {
+    match list_public(dir).await {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        listed => listed.map_err(|err| failed(dir, "listing the public cells", err)),
     }
-    .await;
-    listed.map_err(|err| failed(dir, "listing the public cells", err))
+}
+
+async fn list_public(dir: &Path) -> io::Result<BTreeSet<u64>> {
+    fail::fail_point!("extents::public_cells", |_| {
+        Err(io::Error::from_raw_os_error(libc::EMFILE))
+    });
+    let mut public = BTreeSet::new();
+    let mut entries = host_fs::aio::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if let Some(cell) = parse_public_cell_name(&entry.file_name()) {
+            public.insert(cell);
+        }
+    }
+    Ok(public)
 }
 
 /// Marks `cells` public in the cell in `dir` on `local`, durably.

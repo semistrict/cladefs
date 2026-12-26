@@ -301,6 +301,7 @@ pub(crate) async fn remove(
     path: &Path,
 ) -> Result<(), Errno> {
     cells::remove_upload_interval(d, path);
+    cladefs_core::host_cell::forget_directory_on(&d.host, path);
     let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
     blocking(move || {
         removed(&local, &dir).map_err(|err| {

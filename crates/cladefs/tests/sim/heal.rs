@@ -617,22 +617,25 @@ impl ExecCtx {
         }
     }
 
-    /// Reads every version of cell `idx` the model knows is there.
+    /// Reads every version of cell `idx` the model knows is there, on every host: the bucket has it,
+    /// and those the cell was on once must not look for it in a directory gone since (board 19968).
     async fn verify_versions(&mut self, idx: usize) {
         let cell = self.model.cells[idx].clone();
         // A Memory cell's versions are opened by forking them, not by a reader.
         if cell.deleted || cell.maybe_deleted || cell.kind == super::SimCellKind::Memory {
             return;
         }
-        for version in cell.versions.iter().filter(|v| !v.dropped && !v.maybe_dropped) {
+        let hosts = 1..=self.host_count();
+        let there = cell.versions.iter().filter(|v| !v.dropped && !v.maybe_dropped);
+        for (version, host) in there.flat_map(|v| hosts.clone().map(move |h| (v, h))) {
             let healing = madsim::time::Instant::now();
             let reader = loop {
-                match self.open_version_on(cell.owner, idx, version).await {
+                match self.open_version_on(host, idx, version).await {
                     Ok(reader) => break reader,
                     // Its bucket may hold a request for longer than an opening is given.
                     Err(Errno::ETIMEDOUT) if healing.elapsed() < HEALED_WITHIN => {}
                     Err(errno) => panic!(
-                        "version {} of cell {} opens not, healed: {errno:?}",
+                        "version {} of cell {} opens not on host {host}, healed: {errno:?}",
                         version.id, cell.cell
                     ),
                 }

@@ -1381,6 +1381,12 @@ pub fn dropped_versions_on(host: &crate::Host, cell: CellId, ids: &BTreeSet<u64>
         .retain(|&(of, id), _| of != cell || !ids.contains(&id));
 }
 
+/// cladefs: the cell directory at `path` on `host` goes: its versions are read from the bucket alone.
+/// Whatever removes one calls this, or the host looks for it at each opening of those versions.
+pub fn forget_directory_on(host: &crate::Host, path: &Path) {
+    host.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+}
+
 /// cladefs: how many versions it says this process made, which the tests bound.
 #[cfg(test)]
 pub fn versions_made() -> usize {
@@ -1985,7 +1991,7 @@ async fn delete_tombstoned_on(
             {
                 // cladefs: clear version bookkeeping even when parent sync fails after `rmdir`
                 // (hotbed review 405 #2473, review 406 #2483).
-                host_ctx.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+                forget_directory_on(host_ctx, path);
                 // Reclaim what is free now. No caller needs the reclaimed count.
                 let _ = host_ctx.cache().evict_owned_cell(cell, None);
             }
@@ -2003,7 +2009,7 @@ async fn delete_tombstoned_on(
             if removed.is_ok()
                 || removed.as_ref().is_err_and(local_cell::local_removed_despite_error)
             {
-                host_ctx.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+                forget_directory_on(host_ctx, path);
             }
             removed.map_err(map_tombstone_err)?;
             Ok(if matches!(target, DeleteTarget::LocalOnly) || unmade {
@@ -2052,7 +2058,7 @@ async fn delete_live_with_on(
     if matches!(deleted, Ok(true))
         || deleted.as_ref().is_err_and(local_cell::local_removed_despite_error)
     {
-        host.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+        forget_directory_on(host, path);
         if let Some(cell) = *cell_id.lock().unwrap() {
             // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = host.cache().evict_owned_cell(cell, None);
@@ -2103,7 +2109,7 @@ async fn delete_with_known_on(
     if deleted.is_ok() || deleted.as_ref().is_err_and(local_cell::local_removed_despite_error) {
         // cladefs: what it made versions of is gone (TASK-610), even if syncing the parent
         // directory failed after `rmdir` (hotbed review 406 #2483).
-        host.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+        forget_directory_on(host, path);
         if let Some(cell) = (*cell_id.lock().unwrap()).or(known_cell) {
             // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = host.cache().evict_owned_cell(cell, None);
