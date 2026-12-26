@@ -268,9 +268,9 @@ pub(super) struct FlushState<B = CellBlocks> {
     pub(super) held: Option<Held<B>>,
     /// Its cell refused the batch in flight past a blip: nothing is queued behind it.
     pub(super) stuck: Option<StuckQueue>,
-    /// The disks the VM is hanging up, whose cells are to close once their commits are made.
+    /// The disks the VM is hanging up, whose cells are to close.
     pub(super) hung_up: BTreeSet<u64>,
-    /// The VM process is gone, and its cells are to close once their commits are made.
+    /// The VM process is gone, and its cells are to close.
     pub(super) gone: bool,
     pub(super) closed: bool,
     pub(super) panicked: bool,
@@ -438,12 +438,13 @@ impl<B> FlushShared<B> {
         format!("{error:#}")
     }
 
-    /// The VM process is gone: its cells close once their commits are made.
+    /// The VM process is gone: its cells close, without the commits they refuse.
     pub(super) fn vm_is_gone(&self) {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).gone = true;
     }
 
-    /// The VM hangs up `disk`, until what this returns is dropped, the disk detached or gone on with.
+    /// The VM hangs up `disk`, until what this returns is dropped, the disk detached or gone on with:
+    /// its cell closes, without the commits it refuses.
     pub(super) fn hangs_up(self: Arc<Self>, disk: u64) -> HangingUp<B> {
         self.is_to_hang_up(disk);
         HangingUp { queue: self, disk }
@@ -756,7 +757,7 @@ impl FlushShared<CellBlocks> {
                 let mut refusals = Refusals::new();
                 let closing =
                     self.state.lock().unwrap_or_else(PoisonError::into_inner).closes(disk_id);
-                if let Ok(again) = commit.blocks.refused(&mut refusals, &err, closing) {
+                if !closing && let Ok(again) = commit.blocks.refused(&mut refusals, &err) {
                     log::warn!(
                         "cladefsd: disk {disk_id} refused a commit, to be tried again: {err:#}"
                     );
@@ -767,7 +768,7 @@ impl FlushShared<CellBlocks> {
                             meta: vec![(s.in_flight_since, seq, true)],
                             made,
                             refusals,
-                            again_at: Instant::now() + again.after,
+                            again_at: Instant::now() + again.again_after,
                         };
                         s.hold(&self.memory, held, again.is_stuck);
                     }
@@ -778,7 +779,7 @@ impl FlushShared<CellBlocks> {
                 let need_pool = {
                     let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                     s.worker_active = false;
-                    s.fail_disk(&self.memory, disk_id, [(commit, true)], err);
+                    s.fail_disk(&self.memory, disk_id, [commit], err);
                     self.condvar.notify_all();
                     !s.queue.is_empty() || (s.closed && !s.unflushed_group.is_empty())
                 };
@@ -792,7 +793,8 @@ impl FlushShared<CellBlocks> {
             Err(_) => {
                 {
                     let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    s.panicked([(commit, true)]);
+                    s.panicked();
+                    drop(commit);
                     s.clear_buf_pool(&self.memory);
                     self.condvar.notify_all();
                 }

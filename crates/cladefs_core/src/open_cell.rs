@@ -57,7 +57,7 @@ use std::sync::{Arc, PoisonError};
 
 mod forks;
 mod last_commits;
-pub use last_commits::{FLUSH_RETRY_FIRST, FLUSH_RETRY_MOST, Tries};
+pub use last_commits::{FLUSH_RETRY_FIRST, FLUSH_RETRY_MOST};
 mod versions;
 mod window;
 
@@ -589,45 +589,12 @@ impl OpenCell {
         self.last_commits.answered();
     }
 
-    /// cladefs: waits a little, for the daemon to try again commits it answered its VM for that the
-    /// cell doesn't have yet, its disk refusing them for `refused`: as its close does those it has
-    /// ([`last_commits`]), and as long. False if they are to be given up, the cell being deleted.
-    /// With the VM gone, and so the cell `closing`, what waits for the cell is told once it is
-    /// stuck. Given up for whatever reason, they are lost ([`OpenCell::lose_unmade_commits`]).
-    pub async fn tries_again(&self, tries: &mut Tries, refused: Errno, closing: bool) -> bool {
-        self.last_commits.again(tries, refused, closing).await
-    }
-
-    /// cladefs: [`OpenCell::tries_again`], for a caller that can't wait here: how long it is to, and
-    /// None if they are to be given up.
-    pub fn tries_again_after(
-        &self,
-        tries: &mut Tries,
-        refused: Errno,
-        closing: bool,
-    ) -> Option<std::time::Duration> {
-        self.last_commits.again_after(tries, refused, closing)
-    }
-
     /// cladefs: has the cell take back what a client's tries wasted of its room, writing again and
     /// again what the disk refuses, if that is much ([`local_cell::LocalCell::take_back_waste`]).
     /// For a client whose root says which of the cell's extents count, as a block device's does:
     /// those it wrote since its last root are committed with no root naming them.
     pub async fn take_back_waste(&self) -> Result<()> {
         self.admit(Changing::Contents)?.local().take_back_waste().await.map_err(errno)
-    }
-
-    /// cladefs: the close waits for commits of another cell's, which that one refuses for now, for
-    /// `refused`: what waits for it is told, as of its own ([`OpenCell::tries_again`]).
-    pub fn close_waits_for(&self, refused: Errno) {
-        self.last_commits.say_stuck(refused);
-    }
-
-    /// cladefs: commits its VM was answered for never reach the cell: its host says so of the
-    /// cell's directory once it is closed ([`local_cell::Host::lost_commits`], board 19753).
-    pub fn lose_unmade_commits(&self) {
-        log::error!("cladefs: cell {} never made commits its VM was answered for", self.cell());
-        self.local.lose_unmade_commits();
     }
 
     /// cladefs: its VM goes on from the state the cell opened with, as after a crash, should the

@@ -7,13 +7,15 @@
 //!
 //! A block image's queue ([`crate::wire::server`]) and a VM's `F_DISK`s' (`memory_backend`) answer an
 //! `Ordered` commit before the cell has it. Refused by a disk in trouble, full or failing for a
-//! moment, it is tried again until the disk takes it, whether its client is there or gone. They
-//! ask here whether and why ([`Refusals`]), so that both hold on to a commit as long, and as the
-//! cell itself does those it has ([`cladefs_core::open_cell::OpenCell::tries_again`]).
+//! moment, it is tried again for as long as its client is there, whose disk would be of no use to it
+//! without. They ask here whether and why ([`Refusals`]), so that both hold on to a commit as long.
+//!
+//! Its client gone, a commit refused is dropped, as a crash would have it: `Ordered` promises that a
+//! commit survives what leaves the daemon alive and its disk working, no more.
 
 use block_device::BlockDevice;
 use cladefs_core::Errno;
-use cladefs_core::open_cell::{OpenCell, Tries, is_cell_full};
+use cladefs_core::open_cell::{FLUSH_RETRY_FIRST, FLUSH_RETRY_MOST, OpenCell, is_cell_full};
 use std::time::Duration;
 
 /// How long a batch is tried again that the cell itself has no room for, once no uploads are under
@@ -24,6 +26,10 @@ const FULL_CELL_TRIES: Duration = Duration::from_secs(5);
 /// How long no upload ends before those that are to make room for a batch are taken to be stalled, as
 /// the bucket is out of reach, and what waits behind the batch is told that there is no room.
 const UPLOADS_STALLED_AFTER: Duration = Duration::from_secs(5);
+
+/// How long a disk refuses a batch before that is no blip, and what waits behind it is told: as long
+/// as a cell's close is patient with its last commits.
+const STUCK_AFTER: Duration = Duration::from_secs(1);
 
 /// Extracts the most specific POSIX errno from a `BlockDevice` error chain so `ENOSPC` stays
 /// `ENOSPC` rather than collapsing to `EIO` (board 17396).
@@ -77,6 +83,31 @@ fn refused_for_now(
     cell_errno(err).filter(|&errno| {
         [Errno::EIO, Errno::ENOSPC, Errno::ENOMEM, Errno::EAGAIN, Errno::ETIMEDOUT].contains(&errno)
     })
+}
+
+/// The tries of a batch its cell refuses, from the first refused.
+struct Tries {
+    began: tokio::time::Instant,
+    wait: Duration,
+}
+
+impl Tries {
+    /// Refused just now, once.
+    fn new() -> Self {
+        Self { began: tokio::time::Instant::now(), wait: FLUSH_RETRY_FIRST }
+    }
+
+    /// Whether that is past a blip of the disk's, and what waits for the batch is to be told.
+    fn are_stuck(&self) -> bool {
+        self.began.elapsed() >= STUCK_AFTER
+    }
+
+    /// How long to wait before the next.
+    fn wait(&mut self) -> Duration {
+        let wait = self.wait;
+        self.wait = (wait * 2).min(FLUSH_RETRY_MOST);
+        wait
+    }
 }
 
 /// How far the uploads got that are to make room for a batch, on the disk and in the cell: the last
@@ -134,9 +165,12 @@ fn urge_upload(open_cell: &OpenCell) {
 pub(crate) struct Refused {
     /// Why.
     pub(crate) errno: Errno,
-    /// Whether that is so past a blip, with no uploads on their way to make room: what waits
-    /// behind the batch is to be told.
+    /// Whether that is so past a blip.
     pub(crate) is_stuck: bool,
+    /// Whether uploads are on their way to make room.
+    pub(crate) waits_for_uploads: bool,
+    /// How long to wait before the next try.
+    pub(crate) again_after: Duration,
 }
 
 /// One batch's refusals, from the first.
@@ -186,12 +220,12 @@ impl Refusals {
                 return Err(errno);
             }
         }
-        Ok(Refused { errno, is_stuck: self.tries.are_stuck() && !waits_for_uploads })
-    }
-
-    /// The tries, for the cell to say how long to wait before the next.
-    pub(crate) fn tries(&mut self) -> &mut Tries {
-        &mut self.tries
+        Ok(Refused {
+            errno,
+            is_stuck: self.tries.are_stuck(),
+            waits_for_uploads,
+            again_after: self.tries.wait(),
+        })
     }
 }
 

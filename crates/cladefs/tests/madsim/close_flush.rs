@@ -115,17 +115,6 @@ impl Scene {
         host_fs::faults::revive_disk(self.nodes[0].id(), &self.directory(1).join(name));
     }
 
-    /// Has the first host drop the cell, which closes it without the commits its disk refuses, and
-    /// then fail to, by a look at the same disk ([`TOMBSTONE`], which nothing before it asks for).
-    async fn fails_to_drop(&self) {
-        self.disk_fails_at(TOMBSTONE);
-        let request = DropCellRequest { tenant: 0, cell: self.child };
-        let dropping = async move { connect(1).await.drop_cell(request).await };
-        let dropped = promptly(self.manager.spawn(dropping)).await.unwrap().unwrap_err();
-        assert_eq!(cladefs::cladefsd::control::errno(&dropped), Some(Errno::EIO), "{dropped:?}");
-        self.disk_recovers_at(TOMBSTONE);
-    }
-
     /// The first host's disk fails every call on the logs of the cell, which its flushes write,
     /// until [`Self::disk_recovers`]: what else it holds reads.
     fn disk_fails(&self) {
@@ -401,9 +390,10 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
     scene.arrives_with(&memory).await;
 }
 
-/// A drop has a cell whose disk fails close without its last commits, and then fails itself
-/// ([`Scene::fails_to_drop`]). What is left of the cell is not the cell: its host refuses to move
-/// it, saying so, and keeps it. A VM opens it again as after a crash of its host, and then it moves.
+/// A drop has a cell whose disk fails close without its last commits, and then fails itself, by a
+/// look at the same disk ([`TOMBSTONE`], which nothing before it asks for). What is left of the
+/// cell is not the cell: its host refuses to move it, saying so, and keeps it. A VM opens it again
+/// as after a crash of its host, and then it moves.
 #[madsim::test]
 async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     let scene = Scene::new().await;
@@ -414,7 +404,12 @@ async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     vm.write().await;
     let memory = vm.goes();
     madsim::time::sleep(SETTLED).await;
-    scene.fails_to_drop().await;
+    scene.disk_fails_at(TOMBSTONE);
+    let request = DropCellRequest { tenant: 0, cell: scene.child };
+    let dropping = async move { connect(1).await.drop_cell(request).await };
+    let dropped = promptly(scene.manager.spawn(dropping)).await.unwrap().unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&dropped), Some(Errno::EIO), "{dropped:?}");
+    scene.disk_recovers_at(TOMBSTONE);
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
 
@@ -495,27 +490,29 @@ impl Scene {
     }
 }
 
-/// The disk fails from before a VM's last commits to its block image until after it went: those on
-/// the daemon's queue, answered, are in the cell that is handed over, and it says so meanwhile.
+/// A VM goes while the disk refuses its block image's commits: the cell lets go of those on the
+/// daemon's queue, answered, without waiting for the disk, as a crash of its host would. It has all
+/// before them, and moves with that.
 #[madsim::test]
-async fn a_block_image_waits_for_its_disk_and_says_so_meanwhile() {
+async fn a_block_image_drops_what_its_disk_refuses_as_its_vm_goes() {
     let scene = Scene::new().await;
     let mut vm = BlockVm::on(&scene, 1).await;
     vm.write().await;
-    scene.migrate().await;
     madsim::time::sleep(SETTLED).await;
     scene.disk_fails();
     // The cell takes the first, whose flush the disk refuses, and none after it.
     vm.write().await;
     madsim::time::sleep(FLUSH_EVERY * 2).await;
     vm.write().await;
-    let memory = vm.goes();
+    vm.write().await;
+    let mut memory = vm.goes();
     madsim::time::sleep(SETTLED).await;
-    let refused = promptly(scene.hand_over()).await.unwrap_err();
-    assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(Errno::EIO), "{refused:?}");
-    assert_eq!(promptly(scene.try_vm(1)).await.err(), Some(Errno::EIO));
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
+    assert_eq!(BlockVm::on(&scene, 1).await.missing(&memory).await, [3, 4]);
+    madsim::time::sleep(SETTLED).await;
+    memory.0.retain(|&sequence, _| sequence < 3);
+    scene.migrate().await;
     scene.image_arrives_with(&memory).await;
 }
 
@@ -594,35 +591,6 @@ async fn a_block_images_commit_in_parts_is_made_whole_or_not_at_all() {
     scene.image_arrives_with(&memory).await;
 }
 
-/// A drop has a block image give up the commits its disk refuses, and then fails itself, as in
-/// [`a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it`]: what the cell never had is
-/// lost as what it had and no flush made local is.
-#[madsim::test]
-async fn a_block_image_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
-    let scene = Scene::new().await;
-    let mut vm = BlockVm::on(&scene, 1).await;
-    vm.write().await;
-    madsim::time::sleep(SETTLED).await;
-    scene.disk_fails();
-    // The cell takes the first, whose flush the disk refuses, and none after it.
-    vm.write().await;
-    madsim::time::sleep(FLUSH_EVERY * 2).await;
-    vm.write().await;
-    let memory = vm.goes();
-    madsim::time::sleep(SETTLED).await;
-    scene.fails_to_drop().await;
-    scene.disk_recovers();
-    madsim::time::sleep(SETTLED).await;
-
-    scene.migrate().await;
-    let refused = scene.hand_over().await.unwrap_err();
-    assert_eq!(refused.code(), tonic::Code::DataLoss, "{refused:?}");
-    assert!(refused.message().contains("was to make more"), "{refused:?}");
-
-    let vm = BlockVm::on(&scene, 1).await;
-    assert_eq!(vm.missing(&memory).await, [2, 3]);
-}
-
 /// A discard, and a read that waits for it, between the parts of a commit don't end it: gone
 /// without having sent its end, a VM committed none of it.
 #[madsim::test]
@@ -697,8 +665,11 @@ async fn a_block_images_batch_without_room_is_given_up_however_much_its_tries_wa
         vm.guest.commit_blocks(0, &vec![block; len], 8 << 20, false).await.unwrap();
         madsim::time::sleep(SETTLED).await;
     }
-    vm.goes();
     madsim::time::sleep(SETTLED * 10).await;
+    // Given up, not said to be stuck (`ENOSPC`).
+    assert_eq!(promptly(vm.guest.read_blocks(0, 4096)).await, Err(Errno::EIO));
+    vm.goes();
+    madsim::time::sleep(SETTLED).await;
     let vm = BlockVm::on(&scene, 1).await;
     assert!(vm.guest.read_blocks(0, 1 << 20).await.unwrap() == [1; 1 << 20], "half a commit");
 }

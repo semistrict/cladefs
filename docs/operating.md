@@ -276,8 +276,9 @@ The disk governor samples each filesystem every 100 ms (`fstatvfs`) and immediat
 
 A host's disk that refuses writes, full (`ENOSPC`) or failing (`EIO`), ends nothing that works again once it does: no cell needs opening again, nor `cladefsd` a restart.
 
-- **Commits already answered** are tried again until the disk takes them, the VM running or gone.
+- **Commits already answered** are tried again until the disk takes them, for as long as the VM has the disk.
   A guest's next commits wait meanwhile.
+  Once it is gone, or hung up the disk, those the cell has yet to take are dropped if refused, as in a crash of the host.
   Another VM's, on a disk that works, don't, though they may go one at a time if what waits takes up the memory for commits.
 - **Opening a cell** that is closing on such a disk fails with the disk's error (`ENOSPC`, `EIO`) until its last commits are made.
 - **Making a version** of a cell with a commit half made on such a disk fails with `EBUSY` until that commit is made.
@@ -742,6 +743,7 @@ A hand-over takes them all, or fails:
   Until they are, every call that needs the cell, and every VM that opens it, fails with that errno, about a second after the close began.
   Free or repair the disk, then ask again.
   A deletion doesn't wait for them: it has the cell close without them.
+  Commits of a VM's disk that the cell has yet to take aren't among them: refused as the VM goes, they are dropped, as in a crash of the host, and the cell moves without them.
 - **If they were lost** (the disk failed for good, or a deletion had the cell close and then failed itself): `HandOverEphemeralCell` and `StartCellHandover` fail with `DATA_LOSS`, naming the last commit answered and the last the disk holds; pre-copy, promotion, and work on the closed cell fail with `EIO`; and a drain exits `1`.
   Never resume the VM's memory on such a cell.
   A VM booted on it goes on from what the disk holds, as after a crash of the host, and the cell can be moved again.

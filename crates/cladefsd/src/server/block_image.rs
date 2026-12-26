@@ -10,12 +10,11 @@
 //! pipeline for direct SQLite (`sqlite_cladefs`) and unkernel DAX (`cladefs_gofer`) clients.
 //!
 //! An `Ordered` commit is answered once it is on the queue ([`BlockQueue`]), before the cell has it.
-//! The queue keeps it from then on, as the cell keeps those it has until they are local (board
-//! 19753): refused by the host's disk, it is tried again until the disk takes it, its client there
-//! or gone, whose connection lets the cell go only then. Meanwhile, past a blip, other commits are
-//! refused with the disk's error, none queued behind it. The queue gives up as the cell is deleted,
-//! or on an error that doesn't pass, and the commits it had are lost then, which the cell's host
-//! says of it ([`BlockImage::lost_commits`]).
+//! Refused by the host's disk, it is tried again for as long as its client is there, whose image
+//! would be of no use to it without (board 19753). Meanwhile, past a blip, other commits are refused
+//! with the disk's error, none queued behind it. Its client gone, a batch refused is dropped, with
+//! what is behind it, as a crash would have it: `Ordered` promises no more. So it is on an error that
+//! doesn't pass, and the image fails for its client.
 
 use super::*;
 use crate::refused::{Refusals, commit_errno};
@@ -213,21 +212,13 @@ impl QueuedCommit {
         });
         self.discards.iter().map(Change::Discard).chain(writes).chain(self.size.map(Change::Resize))
     }
-
-    /// Whether it is a commit someone was answered for, or refused, and not a part of one: what is
-    /// lost with it.
-    fn is_answered(&self) -> bool {
-        self.flush && self.sync_reply.is_none()
-    }
 }
 
 /// What the flusher has in hand, taken off the queue.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InHand {
-    /// Commits their client was answered for: lost, unless the cell gets them.
-    Answered,
-    /// A commit whose client waits to hear of it.
-    Awaited,
+    /// Whole commits.
+    Commits,
     /// A part of a commit, whose end is yet to come.
     Part,
 }
@@ -247,8 +238,6 @@ struct QueueState {
     stuck: Option<Errno>,
     /// Whether the flusher gave up, and takes nothing more.
     given_up: bool,
-    /// Whether commits someone was answered for were given up.
-    lost: bool,
     has_staged: bool,
     /// Whether the parts of a commit the flusher took are to go, as one after them was refused.
     drop_parts: bool,
@@ -272,7 +261,6 @@ impl Default for QueueState {
             failed: None,
             stuck: None,
             given_up: false,
-            lost: false,
             has_staged: false,
             drop_parts: false,
             pending_discards: BoundedRanges::new(MAX_PENDING_DISCARDS),
@@ -867,13 +855,8 @@ impl BlockImage {
         self.queue.as_ref()?.state.lock().unwrap_or_else(|e| e.into_inner()).failed
     }
 
-    /// Whether commits someone was answered for were given up, never made.
-    pub(super) fn lost_commits(&self) -> bool {
-        self.queue.as_ref().is_some_and(|queue| queue.lock().lost)
-    }
-
-    /// Stops the background flusher after draining all acknowledged commits (and aborting any
-    /// incomplete `BLOCK_COMMIT_MORE` staged batch) so no `OpenCell` reference lingers on teardown.
+    /// Stops the background flusher after draining all acknowledged commits, but those the cell
+    /// refuses (and aborting any incomplete `BLOCK_COMMIT_MORE` staged batch) so no `OpenCell` reference lingers on teardown.
     pub(super) async fn close(&self) {
         if let Some(queue) = &self.queue {
             {
@@ -1319,8 +1302,8 @@ enum Outcome {
     Failed(Errno),
 }
 
-/// Makes `batch` in the image, and the cell, as often as it takes, if someone was answered for it:
-/// until its cell has it, or is to do without (see the module's docs).
+/// Makes `batch` in the image, and the cell: if someone was answered for it, trying again until its
+/// cell has it, its client goes, or the cell won't ever take it (see the module's docs).
 async fn make_batch(
     queue: &BlockQueue,
     blocks: &Arc<BlockDevice>,
@@ -1357,6 +1340,17 @@ async fn make_batch(
             log::error!("cladefsd: block image flush failed: {err:#}");
             break Outcome::Failed(commit_errno(&err));
         }
+        let (closing, dropped) = {
+            let s = queue.lock();
+            (s.closing, s.drops_part_in_hand())
+        };
+        if dropped {
+            break Outcome::Dropped;
+        }
+        if closing {
+            log::error!("cladefsd: block image flush dropped, its client gone: {err:#}");
+            break Outcome::Failed(commit_errno(&err));
+        }
         let refusals = refusals.get_or_insert_with(|| {
             log::warn!("cladefsd: block image flush refused: {err:#}");
             Refusals::new()
@@ -1368,26 +1362,15 @@ async fn make_batch(
                 break Outcome::Failed(errno);
             }
         };
-        let (closing, dropped) = {
-            let s = queue.lock();
-            (s.closing, s.drops_part_in_hand())
-        };
-        if dropped {
-            break Outcome::Dropped;
-        }
-        if refused.is_stuck {
+        if refused.is_stuck && !refused.waits_for_uploads {
             queue.say_stuck(refused.errno);
         }
-        if !open_cell.tries_again(refusals.tries(), refused.errno, closing).await {
-            log::error!("cladefsd: block image flush given up, its cell deleted: {err:#}");
-            break Outcome::Failed(refused.errno);
-        }
+        tokio::time::sleep(refused.again_after).await;
     };
     (outcome, batch.entries)
 }
 
-/// Gives up on what is on the queue and in hand, the image failed for `errno`: lost, if someone was
-/// answered for any of it.
+/// Gives up on what is on the queue and in hand, the image failed for `errno`.
 fn give_up(queue: &BlockQueue, errno: Errno) {
     let mut waiting = Vec::new();
     // Never permanently poison `failed` with `ENOSPC`: clients treat `ENOSPC` as transient and keep
@@ -1396,12 +1379,10 @@ fn give_up(queue: &BlockQueue, errno: Errno) {
     let fatal = if errno == Errno::ENOSPC { Errno::EIO } else { errno };
     {
         let mut s = queue.lock();
-        let in_hand = s.in_hand.take();
+        s.in_hand = None;
         s.in_hand_bytes = 0;
         s.given_up = true;
         s.failed.get_or_insert(fatal);
-        s.lost |=
-            in_hand == Some(InHand::Answered) || s.queue.iter().any(QueuedCommit::is_answered);
         waiting.extend(s.queue.drain(..).filter_map(|mut entry| entry.sync_reply.take()));
         s.queued_bytes = 0;
         s.buf_pool.clear();
@@ -1416,7 +1397,7 @@ fn give_up(queue: &BlockQueue, errno: Errno) {
 
 /// The flusher's hold of its queue. Dropped before the flusher is done, which panicked or was cut
 /// short, it gives up what is on the queue: nothing else would answer who waits for it, before whom
-/// the connection doesn't close its image, nor say what is lost.
+/// the connection doesn't close its image.
 struct Flushing {
     queue: Arc<BlockQueue>,
     is_done: bool,
@@ -1431,7 +1412,6 @@ impl Flushing {
 impl Drop for Flushing {
     fn drop(&mut self) {
         if !self.is_done {
-            // Whether the cell has what is in hand is not known: said to be lost, if answered for.
             give_up(&self.queue, Errno::EIO);
         }
     }
@@ -1540,11 +1520,7 @@ async fn run_flusher(
                 }
             }
             s.queued_bytes = s.queued_bytes.saturating_sub(batch_bytes);
-            s.in_hand = Some(match (first_flush, first_sync) {
-                (false, _) => InHand::Part,
-                (true, true) => InHand::Awaited,
-                (true, false) => InHand::Answered,
-            });
+            s.in_hand = Some(if first_flush { InHand::Commits } else { InHand::Part });
             s.in_hand_bytes = batch_bytes;
             (Batch { entries: batch, made: 0, flush: first_flush }, max_seq)
         };
@@ -1636,8 +1612,8 @@ mod tests {
         assert!(!queue.is_behind() && queue.lock().is_settled());
     }
 
-    /// A flusher that panics, or whose task is cut short, answers who waits behind it, and the
-    /// commits it was to make are lost, which nothing else would say.
+    /// A flusher that panics, or whose task is cut short, answers who waits behind it, which nothing
+    /// else would.
     #[tokio::test]
     async fn a_flusher_cut_short_gives_up_its_queue() {
         let queue = a_queue();
@@ -1650,21 +1626,6 @@ mod tests {
         // Never polled, which is cut short sooner than any other.
         drop(async move { drop(flushing) });
         assert_eq!(answer.await, Ok(Err(Errno::EIO)));
-        let s = queue.lock();
-        assert_eq!((s.failed, s.lost), (Some(Errno::EIO), true));
-    }
-
-    /// Cut short, a flusher loses what it had in hand if its client was answered for it, and no
-    /// commit with a part of one whose end never came.
-    #[test]
-    fn a_flusher_cut_short_loses_the_commits_answered_for_alone() {
-        for (in_hand, is_lost) in
-            [(InHand::Answered, true), (InHand::Awaited, false), (InHand::Part, false)]
-        {
-            let queue = a_queue();
-            queue.lock().in_hand = Some(in_hand);
-            drop(Flushing::of(&queue));
-            assert_eq!(queue.lock().lost, is_lost);
-        }
+        assert_eq!(queue.lock().failed, Some(Errno::EIO));
     }
 }

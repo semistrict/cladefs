@@ -666,10 +666,10 @@ where
                             s.closes(disk_id)
                         };
                         let blocks = &batch[0].blocks;
-                        let again = match batch_aborts {
+                        let again = match batch_aborts || closing {
                             true => None,
                             // Given up, the disk fails for `err`, which says more than the errno.
-                            false => blocks.refused(&mut refusals, &err, closing).ok(),
+                            false => blocks.refused(&mut refusals, &err).ok(),
                         };
                         if let Some(again) = again {
                             if is_first {
@@ -678,8 +678,7 @@ where
                                      tried again: {err:#}"
                                 );
                             }
-                            let again_at = Instant::now() + again.after;
-                            let mut behind = Vec::new();
+                            let again_at = Instant::now() + again.again_after;
                             let mut s =
                                 self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                             let held = Held {
@@ -690,16 +689,10 @@ where
                                 again_at,
                             };
                             s.hold(&self.shared.memory, held, again.is_stuck);
-                            if again.is_stuck {
-                                behind = s.closing_behind(disk_id);
-                            }
                             s.delayed_deadline = Some(again_at);
                             next_delay = Some(again_at);
                             self.shared.condvar.notify_all();
                             drop(s);
-                            for blocks in behind {
-                                blocks.waits_behind(again.errno);
-                            }
                             break;
                         }
                         let err = match batch_aborts {
@@ -709,10 +702,8 @@ where
                         let recorded = self.shared.record_failure(disk_id, err);
                         let mut s =
                             self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        let waits = batch_meta.drain(..).map(|(.., urgent)| urgent);
-                        let waits = waits.chain(std::iter::repeat(false));
-                        let dropped = batch.drain(..).zip(waits);
-                        s.fail_disk(&self.shared.memory, disk_id, dropped, recorded);
+                        batch_meta.clear();
+                        s.fail_disk(&self.shared.memory, disk_id, batch.drain(..), recorded);
                         if s.buf_pool_cap > 0 {
                             s.idle_shrink_at = Some(Instant::now() + self.idle_shrink_delay);
                         }
@@ -804,9 +795,8 @@ where
                 // Record worker failure and wake pending requests below.
                 Err(_) => {
                     let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    let waits = batch_meta.drain(..).map(|(.., urgent)| urgent);
-                    let waits = waits.chain(std::iter::repeat(false));
-                    s.panicked(batch.drain(..).zip(waits));
+                    s.panicked();
+                    batch.clear();
                     self.shared.condvar.notify_all();
                     drop(s);
                     self.shared.ring_all();

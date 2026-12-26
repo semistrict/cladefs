@@ -1306,8 +1306,8 @@ impl Vm {
     }
 
     /// Tells the commit queue of the disks its VM asked to hang up since, as this thread waits for
-    /// another's commits, which may be until a disk in trouble works again: what waits for their
-    /// cells is told meanwhile. The requests are served in their order, after.
+    /// commits, which may be until a disk in trouble works again: that disk hung up, the queue gives
+    /// them up. The requests are served in their order, after.
     #[cfg(target_os = "linux")]
     fn note_hang_ups(&mut self) {
         if let Some(windows) = &self.window_dispatch.windows {
@@ -2199,7 +2199,7 @@ impl Vm {
         if !disk.blocks.cell().same(cell) {
             return Ok(Err(Errno::EBUSY));
         }
-        // Its cell is to close: should it refuse the last commits, what waits for the cell is told.
+        // Its cell is to close: should it refuse the last commits, they are dropped.
         #[cfg(target_os = "linux")]
         let _hanging_up =
             self.committer.as_ref().map(|worker| worker.flush_shared().hangs_up(disk.id));

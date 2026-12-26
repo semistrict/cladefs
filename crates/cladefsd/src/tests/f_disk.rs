@@ -85,10 +85,15 @@ impl Window {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.address(disk, slot), SLOT) };
     }
 
-    fn check(&self, disk: usize, slot: usize, seed: u64) {
+    fn read(&self, disk: usize, slot: usize) -> Vec<u8> {
         let mut data = vec![0; SLOT];
         // SAFETY: The guest owns this slot until detach and only reads it during this call.
         unsafe { std::ptr::copy_nonoverlapping(self.address(disk, slot), data.as_mut_ptr(), SLOT) };
+        data
+    }
+
+    fn check(&self, disk: usize, slot: usize, seed: u64) {
+        let data = self.read(disk, slot);
         let expected = noise(seed, SLOT);
         if data != expected {
             let at = data.iter().zip(&expected).position(|(a, b)| a != b).unwrap();
@@ -262,11 +267,6 @@ pub(super) struct HungUp {
     backend: JoinHandle<Result<(), memory_backend::Error>>,
 }
 
-/// Why the cell at `path` can't be opened, which is closing on a disk in trouble.
-pub(super) fn opening_fails(path: &Path) -> Option<Errno> {
-    super::try_connect(path, SIZE as u64).err().and_then(|err| err.errno())
-}
-
 impl HungUp {
     /// Opens the cell again, the window's pages faulted back in from its committed image.
     pub fn attach(self) -> Disk {
@@ -386,6 +386,11 @@ impl Disk {
 
     pub fn check(&self, slot: usize, seed: u64) {
         self.window.check(DISK, slot, seed);
+    }
+
+    /// Whether `slot` has what [`Self::write`] wrote there of `seed`.
+    pub fn holds(&self, slot: usize, seed: u64) -> bool {
+        self.window.read(DISK, slot) == noise(seed, SLOT)
     }
 
     pub fn ordered(&mut self, slot: usize) -> Result<(), Failure> {
