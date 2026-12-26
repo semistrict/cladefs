@@ -62,10 +62,7 @@ mod opening;
 mod punch;
 mod write;
 
-pub use ephemeral::{
-    EphemeralDelta, EphemeralOpening, LocalCheckpoint, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER,
-    PROMOTING_MARKER, Parent,
-};
+pub use ephemeral::{EphemeralOpening, LocalCheckpoint, PROMOTING_MARKER, Parent};
 pub use punch::PunchPins;
 use punch::{LocalPunchState, ReadPins};
 

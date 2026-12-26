@@ -14,9 +14,7 @@
 
 use super::*;
 use bucket_cell::faults::{Gate, Odds};
-use cladefs::cladefsd::control::proto::{
-    DropCellRequest, HandOverEphemeralCellRequest, SyncCellRequest,
-};
+use cladefs::cladefsd::control::proto::{DropCellRequest, SyncCellRequest};
 use cladefs::{Commit, Errno, ExtentId};
 use std::collections::BTreeMap;
 
@@ -171,9 +169,9 @@ impl Scene {
             .unwrap()
     }
 
-    /// `MigrateEphemeralCell` from host 1 to host 2: the rounds of a live migration, its VM running.
-    async fn migrate(&self) {
-        self.manager.spawn(migrating(1, 2, self.child)).await.unwrap().unwrap();
+    /// Begins a migration from host 1 to host 2: its rounds of live copies, its VM running.
+    async fn migrate(&self) -> CellMove {
+        self.manager.spawn(migrating(1, 2, self.child)).await.unwrap().unwrap()
     }
 
     /// `SyncCell` on host 1, asked now.
@@ -184,17 +182,17 @@ impl Scene {
         async move { answer.await.unwrap().map(drop) }
     }
 
-    /// `HandOverEphemeralCell` on host 1, asked once.
-    async fn hand_over(&self) -> Result<(), tonic::Status> {
-        let request = HandOverEphemeralCellRequest { tenant: 0, cell: self.child };
-        let call = async move { connect(1).await.hand_over_ephemeral_cell(request).await };
-        self.manager.spawn(call).await.unwrap().map(drop)
+    /// Has host 1 offer the cell of `moving`, asked once.
+    async fn offer(&self, moving: &CellMove) -> Result<(), tonic::Status> {
+        let mut moving = moving.clone();
+        let call = async move { moving.start(&mut connect(1).await).await.map(drop) };
+        self.manager.spawn(call).await.unwrap()
     }
 
-    /// Hands the cell over, and checks that host 2 has it, with all that `memory` has, and host 1
-    /// nothing of it.
-    async fn arrives_with(&self, memory: &Memory) {
-        self.hand_over().await.unwrap();
+    /// Hands the cell over by `moving`, and checks that host 2 has it, with all that `memory` has,
+    /// and host 1 nothing of it.
+    async fn arrives_with(&self, moving: CellMove, memory: &Memory) {
+        self.manager.spawn(handed_over((1, 2), moving)).await.unwrap().unwrap();
         assert_eq!((self.has_directory(1).await, self.has_directory(2).await), (false, true));
         assert_eq!(self.vm(2).await.missing(memory).await, [0; 0]);
     }
@@ -273,8 +271,8 @@ async fn a_cold_move_after_a_blip_at_the_close_loses_nothing() {
     let mut vm = scene.vm(1).await;
     vm.write_last(&*scene.opening().await).await;
     let memory = scene.goes_in_trouble(vm).await;
-    scene.migrate().await;
-    scene.arrives_with(&memory).await;
+    let moving = scene.migrate().await;
+    scene.arrives_with(moving, &memory).await;
 }
 
 /// The same in a live migration, its rounds run before its VM pauses: handed over at once, the
@@ -284,10 +282,10 @@ async fn a_live_migration_through_a_blip_at_the_close_loses_nothing() {
     let scene = Scene::new().await;
     let mut vm = scene.vm(1).await;
     vm.write().await;
-    scene.migrate().await;
+    let moving = scene.migrate().await;
     vm.write_last(&*scene.opening().await).await;
     let memory = scene.goes_in_trouble(vm).await;
-    scene.arrives_with(&memory).await;
+    scene.arrives_with(moving, &memory).await;
 }
 
 /// The same as the cell's framing of a segment fails too, more often than the disk is given for one:
@@ -314,8 +312,8 @@ async fn a_framing_that_fails_at_the_close_loses_nothing() {
     madsim::time::sleep(Duration::from_millis(100)).await;
     scene.disk_recovers_at("segments");
     scene.disk_recovers();
-    scene.migrate().await;
-    scene.arrives_with(&memory).await;
+    let moving = scene.migrate().await;
+    scene.arrives_with(moving, &memory).await;
 }
 
 /// A call that has the cell as its VM goes, and so lets it go last, is answered though the disk
@@ -351,20 +349,20 @@ async fn a_cell_waits_for_its_disk_and_says_so_meanwhile() {
     let scene = Scene::new().await;
     let mut vm = scene.vm(1).await;
     vm.write().await;
-    scene.migrate().await;
+    let moving = scene.migrate().await;
     madsim::time::sleep(SETTLED).await;
     scene.disk_fails();
     vm.write().await;
     madsim::time::sleep(SETTLED).await;
     let memory = vm.goes();
     madsim::time::sleep(SETTLED).await;
-    let refused = promptly(scene.hand_over()).await.unwrap_err();
+    let refused = promptly(scene.offer(&moving)).await.unwrap_err();
     assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(Errno::EIO), "{refused:?}");
     assert_eq!(promptly(scene.try_vm(1)).await.err(), Some(Errno::EIO));
     assert!(scene.has_directory(1).await && !scene.has_directory(2).await);
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
-    scene.arrives_with(&memory).await;
+    scene.arrives_with(moving, &memory).await;
 }
 
 /// A VM paused to be migrated is told that its last commits can't be made local, while it is there,
@@ -374,7 +372,7 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
     let scene = Scene::new().await;
     let mut vm = scene.vm(1).await;
     vm.write().await;
-    scene.migrate().await;
+    let moving = scene.migrate().await;
     madsim::time::sleep(SETTLED).await;
     scene.disk_fails();
     vm.write().await;
@@ -387,7 +385,7 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
     assert_eq!(vm.guest.quiesce().await, Ok(()));
     assert!(!scene.opening().await.flush_pending(), "quiesced, a commit is not local");
     let memory = scene.goes_in_trouble(vm).await;
-    scene.arrives_with(&memory).await;
+    scene.arrives_with(moving, &memory).await;
 }
 
 /// A drop has a cell whose disk fails close without its last commits, and then fails itself, by a
@@ -413,8 +411,13 @@ async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
 
-    scene.migrate().await;
-    let refused = scene.hand_over().await.unwrap_err();
+    // Neither its live copy nor the cell itself.
+    let moving = scene.manager.spawn(allowed_to_move(1, 2, scene.child)).await.unwrap().unwrap();
+    let copying = moving.clone();
+    let copied = async move { copying.pre_copy(&mut connect(2).await, 4).await };
+    let copied = scene.manager.spawn(copied).await.unwrap().unwrap_err();
+    assert_eq!(cladefs::cladefsd::control::errno(&copied), Some(Errno::EIO), "{copied:?}");
+    let refused = scene.offer(&moving).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::DataLoss, "{refused:?}");
     assert!(scene.has_directory(1).await && !scene.has_directory(2).await);
 
@@ -422,7 +425,7 @@ async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     assert_eq!(vm.missing(&memory).await, [2]);
     let mut left = vm.goes();
     left.0.extend(memory.0.into_iter().filter(|&(sequence, _)| sequence == 1));
-    scene.arrives_with(&left).await;
+    scene.arrives_with(moving, &left).await;
 }
 
 /// A VM process with the cell's block image attached, whose commits the daemon answers from a queue
@@ -481,8 +484,8 @@ impl BlockVm {
 
 impl Scene {
     /// [`Self::arrives_with`], of a cell with a block image: its VM on host 2.
-    async fn image_arrives_with(&self, memory: &Memory) -> BlockVm {
-        self.hand_over().await.unwrap();
+    async fn image_arrives_with(&self, moving: CellMove, memory: &Memory) -> BlockVm {
+        self.manager.spawn(handed_over((1, 2), moving)).await.unwrap().unwrap();
         assert_eq!((self.has_directory(1).await, self.has_directory(2).await), (false, true));
         let vm = BlockVm::on(self, 2).await;
         assert_eq!(vm.missing(memory).await, [0; 0]);
@@ -514,8 +517,8 @@ async fn a_block_image_drops_what_its_disk_refuses_as_its_vm_goes() {
     vm.goes();
     madsim::time::sleep(SETTLED).await;
     memory.0.retain(|&sequence, _| sequence < 3);
-    scene.migrate().await;
-    scene.image_arrives_with(&memory).await;
+    let moving = scene.migrate().await;
+    scene.image_arrives_with(moving, &memory).await;
 }
 
 /// The disk fails for a while as a VM runs, its block image's commits on the daemon's queue: they
@@ -542,8 +545,8 @@ async fn a_block_image_goes_on_once_its_disk_does() {
     vm.commit(true).await.unwrap();
     vm.write().await;
     let memory = vm.goes();
-    scene.migrate().await;
-    scene.image_arrives_with(&memory).await;
+    let moving = scene.migrate().await;
+    scene.image_arrives_with(moving, &memory).await;
 }
 
 /// A commit in two parts, whose end was answered, is kept whole while the disk is in trouble. One
@@ -589,8 +592,8 @@ async fn a_block_images_commit_in_parts_is_made_whole_or_not_at_all() {
         assert_eq!(vm.guest.read_blocks(PART, 4096).await, Ok(kept), "{end_is_answered}");
     }
     let memory = vm.goes();
-    scene.migrate().await;
-    scene.image_arrives_with(&memory).await;
+    let moving = scene.migrate().await;
+    scene.image_arrives_with(moving, &memory).await;
 }
 
 /// A discard, and a read that waits for it, between the parts of a commit don't end it: gone
@@ -606,8 +609,8 @@ async fn a_block_images_discard_does_not_end_a_commit_in_parts() {
     vm.guest.discard_blocks(4096, 4096).await.unwrap();
     assert!(vm.lacks(4096, &block_of(1, 1)).await, "discarded");
     let memory = vm.goes();
-    scene.migrate().await;
-    let vm = scene.image_arrives_with(&memory).await;
+    let moving = scene.migrate().await;
+    let vm = scene.image_arrives_with(moving, &memory).await;
     assert!(vm.lacks(PART, &block_of(2, 1)).await, "a commit without its end was made");
 }
 
