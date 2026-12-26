@@ -46,6 +46,8 @@ mod test_dax_disk_rocksdb_crash;
 use test_dax_disk_rocksdb_crash::TestDaxDiskRocksdbCrash;
 mod test_dax_disk_snapshot;
 use test_dax_disk_snapshot::{TestDaxDiskLiveMigration, TestDaxDiskSnapshot, TestDaxDiskVersion};
+mod test_dax_disk_zeroes;
+use test_dax_disk_zeroes::TestDaxDiskZeroes;
 mod test_fio_powerloss;
 use test_fio_powerloss::TestFioPowerloss;
 mod test_live_migration_full;
@@ -297,6 +299,16 @@ pub fn test_cases() -> Vec<TestCase> {
             "dax-disk-import-ext4",
             &[Tag::E2e, Tag::Nightly],
             Box::new(TestDaxDiskImport { fs: DiskFsKind::Ext4 }),
+        ),
+        TestCase::new(
+            "dax-disk-zeroes",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskZeroes::Correct),
+        ),
+        TestCase::new(
+            "dax-disk-zeroes-profile",
+            &[Tag::Manual],
+            Box::new(TestDaxDiskZeroes::Profile),
         ),
         TestCase::new("dax-disk-resize", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskResize)),
         TestCase::new("dax-disk-version", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskVersion)),
