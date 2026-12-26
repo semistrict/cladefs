@@ -187,6 +187,20 @@ A fault lowers what may be expected by exactly what the level promises:
 - a commit whose answer never came: its exact bytes or nothing, and never anything else;
 - freed: must read as absent.
 
+Three things look like more than they tell (board 20040):
+
+- What a host reads of an extent whose fate is unsure holds on that host.
+  A host the cell left goes on from its own log if it gets the cell back, as long as no later owner's commit is in the bucket (rule `wal_follows`), and brings back what that log holds.
+  So a sync with nothing to upload seals no read of an extent while another host's log may hold a commit of it.
+  A commit of the owner's own in the bucket ends every other log, and a version is one, whether the guest changed anything or not.
+- An answer comes from the daemon that is up as it is given.
+  If the host died of a crash cut after the step before, that daemon has what the crash left, and the model hears of the crash before the answer.
+- A call whose daemon dies has no answer, as one that times out: all of it may be done, or nothing.
+  A take told to drop the Peer WAL that is refused leaves it as it was only if the cell's head did not move, which the simulator reads from the bucket's objects.
+
+A model that excuses too much finds nothing, and no test goes red of it.
+So a schedule written for one of these says which milestones it must reach (`corpus::Aimed`), those of what the model held to be certain after it among them.
+
 Versions and version readers open at the time keep their contents.
 An error that says data was lost fails the seed, whichever operation it came from.
 

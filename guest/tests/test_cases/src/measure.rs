@@ -249,9 +249,19 @@ mod host {
         Ok(meminfo(&text))
     }
 
-    /// The daemon's metrics at `address` that are [`REPORTED`], or are of private pages, each as
-    /// `cladefsd_NAME`: its unlabelled ones.
+    /// The daemon's metrics at `address` that are [`REPORTED`], or are of private pages.
     fn gauges(address: SocketAddr) -> anyhow::Result<Vec<(String, u64)>> {
+        let mut metrics: Vec<(String, u64)> = counters(address)?.into_iter().collect();
+        metrics.retain(|(name, _)| {
+            let name = &name["cladefsd_".len()..];
+            REPORTED.contains(&name) || name.contains("private")
+        });
+        Ok(metrics)
+    }
+
+    /// The daemon's metrics at `address`, its unlabelled whole-numbered ones, each by its name,
+    /// `cladefsd_NAME`.
+    pub fn counters(address: SocketAddr) -> anyhow::Result<BTreeMap<String, u64>> {
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
             .with_context(|| format!("connecting to the daemon's metrics at {address}"))?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -266,14 +276,17 @@ mod host {
         Ok((body.lines())
             .filter_map(|line| {
                 let (name, value) = line.split_once(' ')?;
-                let name = name.strip_prefix("cladefsd_")?;
-                let reported = REPORTED.contains(&name) || name.contains("private");
-                if name.contains('{') || !reported {
+                if !name.starts_with("cladefsd_") || name.contains('{') {
                     return None;
                 }
-                Some((format!("cladefsd_{name}"), value.trim().parse().ok()?))
+                Some((name.to_owned(), value.trim().parse().ok()?))
             })
             .collect())
+    }
+
+    /// Of [`counters`], the one named `name`, which the daemon must have.
+    pub fn counter(address: SocketAddr, name: &str) -> anyhow::Result<u64> {
+        counters(address)?.get(name).copied().with_context(|| format!("no metric {name}"))
     }
 
     /// The vsock of a VM, to give it ([`crate::vm::Vm::vsock`]), on which its guest asks to be

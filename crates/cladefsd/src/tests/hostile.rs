@@ -3179,6 +3179,80 @@ fn mappings_pipelined_behind_window_is_charged_for_its_window() {
     assert_eq!(map_reply.header.status, 0);
 }
 
+/// Board 20198: a guest's pipelined requests hold nothing of the size they declare for their replies
+/// before they hold their room in its tenant's bytes in flight: neither those the daemon serves nor
+/// those it refuses, of a type no stream knows. Before, each waiting for room held its whole reply's
+/// bytes, 64 MiB a stream, which no budget counted: a few streams filled a small host.
+#[test]
+fn requests_waiting_for_room_hold_none_of_their_replies() {
+    use super::stream::{RESPONSE, TOKEN, bytes, guest_at_within};
+    use cladefs_core::extent_requests::protocol as doc4;
+    use std::io::{Read as _, Write as _};
+    use zerocopy::FromBytes as _;
+
+    /// Each request's reply, as it declares it, and how many, within one stream's credit.
+    const REPLY: usize = 512 << 10;
+    const REQUESTS: u64 = 120;
+    /// What the requests may hold beside their replies, waiting: a task each, and their few bytes.
+    const WAITING: usize = 8 << 20;
+    /// A type no guest's kernel sends.
+    const UNKNOWN: u32 = u32::MAX;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (cells, socket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let cell = CellClient::connect(&socket, cells.join("data"), CELL_BYTES).unwrap();
+    let port = cells.join("port");
+    let bound = UnixListener::bind(&port).unwrap();
+    cell.guest_stream(false, false, TOKEN, None, false, false, bound.as_fd()).unwrap();
+    drop(bound);
+    let mut guest = guest_at_within(&port, WAIT).unwrap();
+
+    let room = 1 << 20;
+    mallory.in_flight().set_budget(Some(room));
+    for (type_, answer) in [(doc4::VIRTIO_EXTENT_T_INFO, 0), (UNKNOWN, Errno::EINVAL.raw())] {
+        // The tenant's room full, so that every request waits for some.
+        mallory.in_flight().add(room);
+        let before = held();
+        for tag in 0..REQUESTS {
+            let request = bytes::<()>(type_, 0, None, &[]);
+            let head = doc4::StreamRequest {
+                tag: tag.to_le(),
+                readable: (request.len() as u32).to_le(),
+                writable: (REPLY as u32).to_le(),
+            };
+            guest.write_all(head.as_bytes()).unwrap();
+            guest.write_all(&request).unwrap();
+        }
+        let waiting = || mallory.in_flight().waiting();
+        assert!(
+            eventually(WAIT, Poll::Park(10), || waiting() == REQUESTS),
+            "{} of {REQUESTS} requests of type {type_} wait for room",
+            waiting()
+        );
+        let grew = held().saturating_sub(before);
+        assert!(grew <= WAITING, "{} MiB held by requests waiting for room", grew >> 20);
+
+        // Room again: each is answered, once.
+        mallory.in_flight().sub(room);
+        let mut answered = BTreeSet::new();
+        for _ in 0..REQUESTS {
+            let mut reply = doc4::StreamReply::default();
+            guest.read_exact(reply.as_mut_bytes()).unwrap();
+            let mut written = vec![0u8; u32::from_le(reply.written) as usize];
+            guest.read_exact(&mut written).unwrap();
+            let tag = u64::from_le(reply.tag);
+            let response = &written[written.len() - RESPONSE..];
+            let status = u32::from_le(doc4::Response::read_from_bytes(response).unwrap().status);
+            assert_eq!(status, answer as u32, "request {tag} of type {type_}");
+            assert!(answered.insert(tag), "request {tag} answered twice");
+        }
+        assert!(answered.into_iter().eq(0..REQUESTS));
+        assert!(eventually(WAIT, Poll::Park(10), || mallory.in_flight().held() == 0));
+    }
+    assert!(mallory.in_flight().peak() <= 2 * room, "past its room");
+}
+
 /// Board 17753: a window's range of no bytes, or past the most a window has, means nothing, and is
 /// refused as its request is decoded (`EINVAL`), whole, before any window sees it: a `MAP`, of one
 /// mapping or several, of zeros or of an extent, and an `UNMAP`, of a writer's window and of a
