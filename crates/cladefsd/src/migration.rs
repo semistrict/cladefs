@@ -590,7 +590,10 @@ pub(super) async fn hand_over_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<
         peer: own_address,
         digests,
     };
-    let reply = within(PIECE_BOUND, peer_client.receive_ephemeral_handover(receive_req)).await;
+    let mut reply = within(PIECE_BOUND, peer_client.receive_ephemeral_handover(receive_req)).await;
+    if reply.is_ok() && bucket_cell::buggify!(0.20) {
+        reply = Err(Status::unavailable("buggify: the target took the cell, its answer lost"));
+    }
     match reply {
         Ok(resp) => {
             count(&COUNTS.sent_bytes, resp.transferred_bytes);

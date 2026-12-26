@@ -122,10 +122,25 @@ pub enum Migrating {
     To(u8),
 }
 
+/// What a start of an ephemeral cell's migration offered the cell to: the one incarnation of a host
+/// that its source asked as it started, by whose name alone the cell's head may say that it moved.
+#[derive(Clone, Copy, Debug)]
+pub struct Offer {
+    pub host: u8,
+    /// None if the start gave no answer: its source goes on with it, and may ask any that the host
+    /// has had since.
+    pub incarnation: Option<u64>,
+    /// How many of [`ClusterModel::lost_incarnations`] were lost before the start, to which it
+    /// can't have offered the cell.
+    pub lost_before: usize,
+}
+
 /// Ephemeral-cell lifecycle state tracked alongside [`CellModel`].
 #[derive(Clone, Debug)]
 pub struct EphemeralModel {
     pub migrating: Migrating,
+    /// Each start that may have moved it, or may yet.
+    pub offers: Vec<Offer>,
     /// True after `PrepareEphemeralPromotion` staged cold data before `PromoteEphemeral`.
     pub promotion_prepared: bool,
     /// The host it may be on instead of its owner: one a hand-over whose outcome is unknown went to.
@@ -297,6 +312,7 @@ impl CellModel {
             head_durable: false,
             ephemeral: ephemeral_incarnation.map(|owner_incarnation| EphemeralModel {
                 migrating: Migrating::No,
+                offers: Vec::new(),
                 promotion_prepared: false,
                 maybe_on: None,
                 target_lost: false,
@@ -673,6 +689,7 @@ impl CellModel {
         self.moves = self.moves.saturating_add(1);
         if let Some(ephemeral) = self.ephemeral.as_mut() {
             (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::No, None);
+            ephemeral.offers.clear();
             ephemeral.owner_incarnation = incarnation;
             // Excused while board 19633 is open.
             if std::mem::take(&mut ephemeral.target_lost) {
@@ -681,12 +698,31 @@ impl CellModel {
         }
     }
 
-    /// The ephemeral cell's migration to `host` began, as only one still its owner's does: any
+    /// The ephemeral cell's migration by `offer` began, as only one still its owner's does: any
     /// hand-over before it moved nothing.
-    pub fn ephemeral_migrating(&mut self, host: u8) {
+    pub fn ephemeral_migrating(&mut self, offer: Offer) {
         if let Some(ephemeral) = self.ephemeral.as_mut() {
-            (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::To(host), None);
+            (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::To(offer.host), None);
+            ephemeral.offers = vec![offer];
             ephemeral.target_lost = false;
+        }
+    }
+
+    /// The start of the ephemeral cell's migration by `offer` gave no answer.
+    pub fn ephemeral_maybe_migrating(&mut self, offer: Offer) {
+        if let Some(ephemeral) = self.ephemeral.as_mut() {
+            ephemeral.migrating = Migrating::Maybe;
+            ephemeral.offers.push(offer);
+        }
+    }
+
+    /// No migration of the ephemeral cell is under way: a start that gave no answer came to
+    /// nothing. A hand-over asked for before it may have moved the cell.
+    pub fn ephemeral_migrating_none(&mut self) {
+        if let Some(ephemeral) = self.ephemeral.as_mut() {
+            ephemeral.migrating = Migrating::No;
+            let handed_to = ephemeral.maybe_on;
+            ephemeral.offers.retain(|o| o.incarnation.is_some() && handed_to == Some(o.host));
         }
     }
 
@@ -694,6 +730,7 @@ impl CellModel {
     pub fn ephemeral_stayed(&mut self) {
         if let Some(ephemeral) = self.ephemeral.as_mut() {
             (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::No, None);
+            ephemeral.offers.clear();
             ephemeral.target_lost = false;
         }
     }
