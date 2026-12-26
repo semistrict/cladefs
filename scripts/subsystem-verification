@@ -185,7 +185,7 @@ shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/memory_backend/shut
   memory_backend/shuttle_tests.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/cells.rs exclusive_operations_and_fork_openers_cannot_overlap
   cells.rs
-  cells/capacity.rs cells/delete.rs cells/fork.rs cells/hold.rs cells/open.rs cells/stat.rs
+  cells/capacity.rs cells/delete.rs cells/fork.rs cells/hold.rs cells/leftovers.rs cells/open.rs cells/stat.rs
   cells/wal.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/export.rs a_waiting_export_cannot_reuse_a_slot_removed_during_stop
   export.rs
