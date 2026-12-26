@@ -1067,7 +1067,7 @@ impl Drop for Connection {
                 if let Some(open_cell) = &open_cell {
                     open_cell.mark_closing();
                 }
-                Some((Arc::clone(&self.dax_disk), open_cell))
+                Some((Arc::clone(&self.peer), Arc::clone(&self.dax_disk), open_cell))
             }
         };
         let open_cell = self.open_cell.take();
@@ -1088,7 +1088,12 @@ impl Drop for Connection {
         let closing_ro = read_only_cell.and_then(Arc::into_inner);
         drop(self.tenant.daemon.spawn(async move {
             #[cfg(all(target_os = "macos", not(madsim)))]
-            if let Some((disk, open_cell)) = relocating {
+            if let Some((peer, disk, open_cell)) = relocating {
+                // As the teardown does: the relocation may wait for the VM process's
+                // acknowledgement, which none waits for once it is gone, reaching pages until then
+                // for all that is known here.
+                peer.gone(true).await;
+                peer.acks.close();
                 super::stream::detach_dax_disk(&disk).await;
                 if let Some(open_cell) = open_cell {
                     cladefs_core::open_cell::release(open_cell).await;
