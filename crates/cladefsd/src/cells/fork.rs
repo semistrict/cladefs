@@ -412,7 +412,7 @@ pub(crate) async fn fork_ephemeral_of_version_on(
     let forking = |reader: Arc<VersionReader>| {
         making_managed_cell(daemon, disk, child_tenant, async move |path, child| {
             fork_ephemeral_to(daemon, &reader, (cell, child), &path).await?;
-            Ok((child, path))
+            Ok::<_, CellError>((child, path))
         })
     };
     daemon.versions.with_live(daemon, (cell, version), tenant, forking).await
@@ -446,7 +446,7 @@ pub(crate) async fn fork_ephemeral_of_version(
     let forking = |reader: Arc<VersionReader>| async move {
         let child = new_cell(daemon, tenant.unwrap_or(cell.tenant)).await?;
         fork_ephemeral_to(daemon, &reader, (cell, child), to).await?;
-        Ok(child)
+        Ok::<_, CellError>(child)
     };
     let forked = daemon.versions.with_live(daemon, (cell, version), tenant, forking).await;
     forked.map_err(|err| err.errno)
