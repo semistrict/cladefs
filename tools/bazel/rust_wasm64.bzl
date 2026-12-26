@@ -10,7 +10,8 @@ A fused guest is a program linked into the unikernel kernel and compiled with it
 
 - `rust_wasm64_std`: Rust's std for the target `wasm64-unknown-linux-musl`
   (//tools/rust_wasm64), built from the pinned toolchain's own rust-src (`@rust_src`), with
-  cladefs's patches (wasm64 takes aarch64's musl ABI, as unkernel's musl does). Rust has no such
+  rekernel's patches for the target (`@rekernel_rust_patches`: wasm64 takes aarch64's musl ABI, as
+  unkernel's musl does) and cladefs's own for fused guests' system calls. Rust has no such
   target of its own, so std is built from source; the one tool that knows std's crate graph,
   features and build scripts is cargo's `-Zbuild-std`, which this rule runs on Rust's library
   alone, offline, on its vendored crates. cladefs's own crates never build with cargo.
@@ -80,11 +81,14 @@ root="$PWD"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# Rust's library, with cladefs's patches.
+# Rust's library, patched.
 cp -RL "$root/{lib_root}" "$work/library"
 chmod -R u+w "$work/library"
 for p in {patches}; do
     patch -d "$work/library" -p1 --fuzz=0 -s < "$root/$p"
+done
+for p in {libc_patches}; do
+    patch -d "$work/library/vendor/libc-{libc_version}" -p1 --fuzz=0 -s < "$root/$p"
 done
 # Vendored crates carry checksums of their files: a patched one's no longer match.
 python3 - "$work/library/vendor" <<'PY'
@@ -147,8 +151,8 @@ exec "$rustc_abs" --sysroot "$host_sysroot" "\\$@"
 EOF
 chmod +x "$work/rustc-wrapper.sh"
 
-# libc_unstable_musl_v1_2_3: unkernel's musl is 1.2.5.
-export RUSTFLAGS="--cfg libc_unstable_musl_v1_2_3"
+# libc_unstable_musl_v1_2: unkernel's musl is 1.2.5.
+export RUSTFLAGS="--cfg libc_unstable_musl_v1_2"
 export RUSTC_BOOTSTRAP=1
 # std keeps its bitcode, for the program's link (rust_wasm64_program, -Clto=fat) to optimize with
 # its own.
@@ -185,6 +189,7 @@ cp -R "$work/library/vendor/libc-{libc_version}/." "$root/{libc_out}/"
 """.format(
         lib_root = lib_root,
         patches = " ".join(["'{}'".format(p.path) for p in ctx.files.patches]),
+        libc_patches = " ".join(["'{}'".format(p.path) for p in ctx.files.libc_patches]),
         rustc = rustc.path,
         host_std_rlib = host_std_rlib.path,
         cargo = cargo.path,
@@ -196,7 +201,7 @@ cp -R "$work/library/vendor/libc-{libc_version}/." "$root/{libc_out}/"
     )
     ctx.actions.run_shell(
         inputs = depset(
-            ctx.files.library + ctx.files.patches + ctx.files._rustc + ctx.files._cargo +
+            ctx.files.library + ctx.files.patches + ctx.files.libc_patches + ctx.files._rustc + ctx.files._cargo +
             ctx.files._host_std + [ctx.file._target_json],
         ),
         outputs = [out, libc_out],
@@ -221,10 +226,15 @@ rust_wasm64_std = rule(
         "patches": attr.label_list(
             default = [],
             allow_files = [".patch"],
-            doc = "cladefs's patches to library/, -p1 from it, each applying exactly.",
+            doc = "Patches to library/, -p1 from it, in this order, each applying exactly.",
+        ),
+        "libc_patches": attr.label_list(
+            default = [],
+            allow_files = [".patch"],
+            doc = "Patches to the vendored libc, -p1 from its root, in this order, each applying exactly.",
         ),
         "libc_version": attr.string(
-            default = "0.2.189",
+            default = "0.2.191",
             doc = "The libc library/vendor holds (library/std/Cargo.toml's).",
         ),
         "_cargo": attr.label(
@@ -244,8 +254,6 @@ _COMMON_RUSTC_FLAGS = [
     "-Ccodegen-units=1",
     "-Cdebuginfo=0",
     "--cap-lints=warn",
-    # libc's view of unkernel's musl (1.2.5).
-    "--cfg=libc_unstable_musl_v1_2_3",
 ]
 
 def _rustc_args(ctx, args, std, crate_name, crate_type, crate_root, deps, out):

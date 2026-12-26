@@ -242,10 +242,6 @@ pub(super) async fn attached_detailed<T>(
     // The daemon's own first, which the cells naming it share (`host_cell::bucket`).
     daemon_bucket_on(daemon)?;
     let mut keeping = keeping_for(daemon, path)?;
-    #[cfg(test)]
-    if let Some(&limit) = daemon.max_lag_bytes.get() {
-        keeping.max_lag_bytes = limit;
-    }
     if let Some(interval) = daemon
         .upload_intervals
         .lock()

@@ -14,8 +14,9 @@
 //!   is tried (TASK-317);
 //! - **the failures show** in the stats line (`failed-NAME`) and the metrics
 //!   (`cladefsd_object_storage_failures_total`), by kind (TASK-314);
-//! - **commits wait at the lag bound and never fail** (doc-7, decision 3; doc-12): each cell's
-//!   commits stall, none returning an error, for as long as the bucket fails;
+//! - **commits wait at the lag bound and never fail** (doc-7, decision 3; doc-12): the disk
+//!   governor finds the cells' disk under pressure, its allowance capped ([`DISK_CAP`]), and each
+//!   cell's commits stall, none returning an error, for as long as the bucket fails;
 //! - **everything uploads once the bucket answers, within doc-12's bound**: every commit made
 //!   before it answered uploaded within its next retry, 5 s at most, the upload interval's second,
 //!   and the time the guests took to write what waited, which the bucket takes back at least as
@@ -38,7 +39,9 @@
 //! `BlockDevice::stage` takes in part, while the daemon reclaims the disk's private pages: it reads
 //! each slot back before writing it again, and the whole disk cold from its committed image at the
 //! end. It writes at the same rate as an extent writer so it crosses the lag bound while the bucket
-//! fails, and every rate, lag, and stall oracle holds all five writers (board 17452).
+//! fails, and every lag and stall oracle holds all five writers (board 17452). The rate's holds it
+//! but while the bucket is slow: the soak's daemon has no part cache, so that a slot uploaded reads
+//! back from the bucket, a MiB each of its latencies. It catches up once the bucket is slow no more.
 //! `crates/cladefs/mutants.sh` puts back TASK-314's dropped failures and TASK-317's copy of each
 //! upload's bytes for each try, and sees this fail.
 
@@ -50,7 +53,7 @@ use bucket_cell::object_bucket::Request;
 use cladefs_core::test_data::noise;
 use cladefs_core::{ExtentId, VolatileSlice};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The VM processes writing extents, each its cell's.
@@ -66,14 +69,21 @@ const VMS: usize = EXTENT_VMS + cfg!(all(target_os = "linux", not(madsim))) as u
 /// (four cells' framings, its fetches and its own).
 const UPLOAD_MEMORY: u64 = 1536 << 20;
 
-/// Each cell's lag bound, the bytes of its write-ahead log not uploaded past which its commits
-/// wait (`local_cell::upload::Options::max_lag_bytes`): the soak's own, as board 17329 left the
-/// daemon's default unbounded, and the soak, passing nothing, then saw no commit wait (board 17466).
-const MAX_LAG_BYTES: u64 = 1 << 30;
+/// What the cells may take of their disk before it is under pressure, their lag bound: a GiB for
+/// each writer. The soak's own, as a host's disk with plenty free would have no commit wait (board
+/// 17466).
+const UNPRESSED: u64 = (VMS as u64) << 30;
 
-/// What the four extent writers write while the bucket fails: past every cell's lag bound
-/// ([`MAX_LAG_BYTES`]), so that their commits stall there, and past the host's upload memory, so
-/// that its uploads hold all of it.
+/// What the disk governor leaves free past that: room for what each writer writes before its next
+/// commit, some MiB, and for what the cells' own work adds, so that no write is refused.
+const DISK_HEADROOM: u64 = 1 << 30;
+
+/// What the disk governor allows the daemon on the disk (`[disk].cap`).
+const DISK_CAP: u64 = UNPRESSED + DISK_HEADROOM;
+
+/// What the four extent writers write while the bucket fails: past the cells' lag bound
+/// ([`UNPRESSED`]), so that their commits stall there, and past the host's upload memory, so that
+/// its uploads hold all of it.
 const WRITTEN_WHILE_FAILING: u64 = 6 << 30;
 
 /// Each extent a VM process writes: a MiB, which doesn't compress, as Fxfs's of a large file.
@@ -160,15 +170,27 @@ struct Wrote {
     commits: AtomicU64,
     /// The longest a commit of its waited, in milliseconds.
     longest_commit_ms: AtomicU64,
+    /// When the commit it waits for began, if it waits for one.
+    committing: Mutex<Option<Instant>>,
     /// The writer's cell, once it opened it.
     cell: OnceLock<u64>,
 }
 
 impl Wrote {
-    fn committed(&self, committing: Instant) {
-        let ms = committing.elapsed().as_millis() as u64;
+    /// Commits by `commit`, which returns once the commit does.
+    fn commit(&self, commit: impl FnOnce()) {
+        let began = Instant::now();
+        *self.committing.lock().unwrap() = Some(began);
+        commit();
+        *self.committing.lock().unwrap() = None;
+        let ms = began.elapsed().as_millis() as u64;
         self.longest_commit_ms.fetch_max(ms, Ordering::Relaxed);
         self.commits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How long the commit it waits for has waited: nothing if it waits for none.
+    fn waiting(&self) -> Duration {
+        self.committing.lock().unwrap().map_or(Duration::ZERO, |began| began.elapsed())
     }
 
     /// Catch up at once after a commit had to wait.
@@ -207,9 +229,7 @@ fn disk_process(
             sequence += 1;
             let seed = sequence as u64;
             disk.write(slot, seed);
-            let committing = Instant::now();
-            disk.ordered(slot).unwrap();
-            wrote.committed(committing);
+            wrote.commit(|| disk.ordered(slot).unwrap());
             saved[slot] = Some(seed);
             wrote.bytes.fetch_add(SLOT as u64, Ordering::Relaxed);
             wrote.pace(started, rate);
@@ -254,9 +274,7 @@ fn vm_process(
             }
             wrote.bytes.fetch_add(EXTENT as u64, Ordering::Relaxed);
             if sequence % COMMIT_EVERY == 0 {
-                let committing = Instant::now();
-                client.commit_ordered(None).unwrap();
-                wrote.committed(committing);
+                wrote.commit(|| client.commit_ordered(None).unwrap());
             }
             wrote.pace(started, rate);
         }
@@ -324,10 +342,14 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
         std::env::set_var("CLADEFSD_TOKEN", "1");
         std::env::set_var("CLADEFS_BUCKET_FAULTS", &faults);
     }
-    // Board 17329 removed the default cap. Exercise a finite lag limit even on a
-    // host with plenty of free disk so every writer must encounter backpressure.
-    crate::Daemon::process().max_lag_bytes.set(MAX_LAG_BYTES).unwrap();
     crate::Daemon::process().set_stats_file(stats.clone());
+    // As the daemon starts it, but its cap: pressure even on a host with plenty of free disk, so
+    // that every writer must encounter backpressure.
+    crate::disk::start(crate::disk::DiskConfig {
+        headroom: Some(crate::governor::DiskHeadroom::Bytes(DISK_HEADROOM)),
+        fixed: Some(DISK_CAP),
+    })
+    .unwrap();
     cladefs_core::bucket::set_upload_memory(UPLOAD_MEMORY).unwrap();
 
     // Each VM process at the rate that writes WRITTEN_WHILE_FAILING while the bucket fails.
@@ -377,7 +399,8 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
         });
         let ends = Instant::now() + run.mul_f64(fraction);
         eprintln!("soak: at {:?}, the bucket {name}: {}", began.elapsed(), fault.words());
-        if fault == PHASES[4].2 {
+        // By its name: its fault is the slow phase's too, before the bucket failed.
+        if name == "answering again" {
             answered_again = Some((Instant::now(), SystemTime::now()));
         }
         while Instant::now() < ends {
@@ -424,10 +447,12 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
         // Before the bucket fails, every writer kept to its rate, at which they write past
         // the lag bound while it fails: a host too slow to write that fast commits nothing waiting
         // at the bound, which says nothing of the daemon (board 7056, a debug build on CI's
-        // runners).
+        // runners). But the F_DISK writer while the bucket is slow, whose reads of what it wrote
+        // wait for the bucket, whatever the host: that it stalls at the bound is checked below.
         if fault.failing == Failing::Not && answered_again.is_none() {
+            let held = if fault.latency.is_zero() { VMS } else { EXTENT_VMS };
             let due = (rate as f64 * began.elapsed().as_secs_f64() * 0.9) as u64;
-            for (vm, wrote) in wrote.iter().enumerate() {
+            for (vm, wrote) in wrote[..held].iter().enumerate() {
                 let bytes = wrote.bytes.load(Ordering::Relaxed);
                 assert!(
                     bytes >= due,
@@ -450,20 +475,24 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
             cladefs_core::bucket::upload_memory(),
         );
         if name == "out of service" {
-            // Its commits waited at the lag bound, every writer's (extent and F_DISK alike).
-            for wrote in &wrote {
+            // Every writer's commit (extent and F_DISK alike) waits at the lag bound, and has since
+            // its guest had written a lag's worth while the bucket failed, some two thirds of the
+            // failure. Looked at now, so that no wait of before the failure or after it counts.
+            let at_least = run.mul_f64(0.05);
+            for (vm, wrote) in wrote.iter().enumerate() {
                 let cell = *wrote.cell.get().unwrap();
-                let status = (statuses.iter().find(|(id, _)| id.id == cell))
+                let (_, status) = (statuses.iter().find(|(id, _)| id.id == cell))
                     .unwrap_or_else(|| panic!("cell {cell}: no uploader: {statuses:?}"));
-                // Its pending bytes said beside the bound: past it, the bound wasn't in force
-                // (board 17466); within it, the writer fell behind its rate.
+                // The disk said beside the bound: past it, the bound wasn't in force (board 17466);
+                // within it, the writers fell behind their rate.
+                let waiting = wrote.waiting();
                 assert!(
-                    status.1.stalls > 0,
-                    "cell {cell}: no commit waited at the lag bound of {} MiB, {} MiB pending \
-                     upload: {:?}",
-                    MAX_LAG_BYTES >> 20,
-                    status.1.pending_bytes >> 20,
-                    status.1
+                    status.stalls > 0 && waiting >= at_least,
+                    "VM process {vm}'s commit has waited {waiting:?}, not {at_least:?}, at the lag \
+                     bound, the disk's cells taking {} MiB; {} MiB pending upload: {status:?}; {}",
+                    UNPRESSED >> 20,
+                    status.pending_bytes >> 20,
+                    crate::disk::line()
                 );
             }
         }
@@ -501,12 +530,6 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
             wrote.commits.load(Ordering::Relaxed),
             wrote.longest_commit_ms.load(Ordering::Relaxed)
         );
-        // Every writer's commits (extent and F_DISK alike) waited at the bound, until the bucket
-        // answered: once its guest had written a lag's worth while the bucket failed, some two
-        // thirds of the failure, they waited out the rest of it.
-        let waited = Duration::from_millis(wrote.longest_commit_ms.load(Ordering::Relaxed));
-        let at_least = run.mul_f64(0.05);
-        assert!(waited >= at_least, "VM process {vm}'s commits waited {waited:?} at most");
     }
     flusher_lives();
     let sample = process::sample();
