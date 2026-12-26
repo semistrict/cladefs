@@ -11,7 +11,6 @@
 //! deterministic scheduling perturbation seams under `rewind cluster explore --config=rewind-sancov`.
 //!
 //! Excluded intentionally:
-//! - `crashpoint!` sites (`migration::let_go`, `migration::renamed`)
 //! - custom-argument / dynamic-name failpoints (`wal::start`, `cladefsd::most_answer`,
 //!   `peers::formats`, `cladefsd::service::*`, server version errno hooks)
 //! - startup / diagnostic / panic-only failpoints (`cladefsd::bound`, `cladefsd::http::route`,

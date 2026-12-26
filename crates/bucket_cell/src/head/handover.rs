@@ -128,7 +128,7 @@ pub async fn recover(
 }
 
 /// Atomically decides and settles a single-member handover in one `<C>head` CAS:
-/// - On `Decision::Accept`, moves `ephemeral_owner` or `promoting` to `target_incarnation` (or
+/// - On `Decision::Accept`, moves `ephemeral_owner` to `target_incarnation` (or
 ///   advances persistent `(epoch, holder, token)`) and clears `transfer = None`.
 /// - On `Decision::Abort`, clears `transfer = None` while leaving ownership unchanged.
 ///
@@ -145,14 +145,10 @@ pub async fn resolve_single(
 ) -> Result<Decision, Error> {
     let old = held(bucket, cell).await?;
     let Some(transfer) = old.head.transfer.as_ref() else {
-        if old.head.ephemeral_owner == Some(expected_target_inc)
-            || old.head.promoting == Some(expected_target_inc)
-        {
+        if old.head.ephemeral_owner == Some(expected_target_inc) {
             return Ok(Decision::Accept);
         }
-        if old.head.ephemeral_owner == Some(expected_source_inc)
-            || old.head.promoting == Some(expected_source_inc)
-        {
+        if old.head.ephemeral_owner == Some(expected_source_inc) {
             return Ok(Decision::Abort);
         }
         return Err(Error::Stale);
@@ -177,14 +173,10 @@ pub async fn resolve_single(
                 return Ok(decided);
             }
             if now.transfer.is_none() {
-                if now.ephemeral_owner == Some(expected_target_inc)
-                    || now.promoting == Some(expected_target_inc)
-                {
+                if now.ephemeral_owner == Some(expected_target_inc) {
                     return Ok(Decision::Accept);
                 }
-                if now.ephemeral_owner == Some(expected_source_inc)
-                    || now.promoting == Some(expected_source_inc)
-                {
+                if now.ephemeral_owner == Some(expected_source_inc) {
                     return Ok(Decision::Abort);
                 }
             }
@@ -205,8 +197,6 @@ async fn settle(
     if decision == Decision::Accept {
         if next.ephemeral_owner.is_some() {
             next.ephemeral_owner = Some(transfer.target_incarnation());
-        } else if next.promoting.is_some() {
-            next.promoting = Some(transfer.target_incarnation());
             next.token = 0;
         } else {
             let (holder, token) = transfer.target();
@@ -331,7 +321,7 @@ mod tests {
                     assert_eq!(now.wal_peer, old.wal_peer);
                     if decision == Decision::Accept {
                         assert!(matches!(
-                            check_takeable(member.cell, &now, old.token, None, false),
+                            check_takeable(member.cell, &now, old.token, None),
                             Err(Error::Stale)
                         ));
                     }
@@ -341,39 +331,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ephemeral_and_promoting_handover_moves_incarnation_or_aborts() {
+    async fn an_ephemeral_cells_handover_moves_incarnation_or_aborts() {
         for decision in [Decision::Abort, Decision::Accept] {
-            for promoting in [false, true] {
+            for half_promoted in [false, true] {
                 let store = Arc::new(object_store::memory::InMemory::new());
                 let bucket = ObjectBucket::new(store, "");
                 let cell = layout::test_cell(9);
                 crate::lifecycle::create_ephemeral(&bucket, cell, 7, Kind::Disk, 101, None)
                     .await
                     .unwrap();
-                if promoting {
-                    let keys = crate::lifecycle::PromoteKeys {
-                        owner: 7,
-                        kek: None,
-                        deks: Vec::new(),
-                        inherited: Vec::new(),
-                    };
-                    crate::lifecycle::promote_ephemeral(
-                        &bucket,
-                        cell,
-                        Kind::Disk,
-                        None,
-                        101,
-                        &keys,
-                    )
-                    .await
-                    .unwrap();
+                if half_promoted {
+                    crate::testing::leave_half_promoted(&bucket, cell).await;
                 }
                 let source = held(&bucket, cell).await.unwrap();
                 let group = [0xab; 16];
                 prepare(&bucket, group, &[Member { cell, source, holder: 202, token: 0 }])
                     .await
                     .unwrap();
-                // Cannot promote or delete while handover is pending.
+                // Not deleted while handover is pending.
                 assert!(matches!(
                     crate::lifecycle::delete_ephemeral(&bucket, cell, 101, 7).await,
                     Err(Error::Stale)
@@ -387,13 +362,7 @@ mod tests {
                     Decision::Accept => 202,
                     Decision::Abort => 101,
                 };
-                if promoting {
-                    assert_eq!(now.promoting, Some(expected));
-                    assert_eq!(now.ephemeral_owner, None);
-                } else {
-                    assert_eq!(now.ephemeral_owner, Some(expected));
-                    assert_eq!(now.promoting, None);
-                }
+                assert_eq!(now.ephemeral_owner, Some(expected));
             }
         }
     }

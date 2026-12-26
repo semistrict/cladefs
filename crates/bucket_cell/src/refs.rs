@@ -6,8 +6,7 @@
 //!
 //! Every keeper kind ([`layout::Keeper`]: fork reference, ephemeral reference, reader pin, mirror
 //! hold, mirror pin) and any future unknown keeper under `<C>refs/<at>/` collapses into a single
-//! `<C>refs/<at>/` common-prefix entry. Because handoffs (ephemeral migration, ephemeral promotion,
-//! and mirror pin to fork reference transfer) write the new key under `<C>refs/<at>/` before
+//! `<C>refs/<at>/` common-prefix entry. Because handoffs (ephemeral migration, and mirror pin to fork reference transfer) write the new key under `<C>refs/<at>/` before
 //! retiring the old key, `<C>refs/<at>/` stays non-empty throughout the handoff and never vanishes
 //! across listing pages (`writerPrefixes` / `passPrefixes`), unlike a flat key-by-key listing of
 //! `<C>refs/` or `<C>refs/<at>/`.
