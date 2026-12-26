@@ -2278,8 +2278,8 @@ impl ExecCtx {
                 Err(outcome) => return outcome,
             };
             for (cell, _) in self.open_guests.iter().filter(|(_, open)| open.host == h) {
-                let sure = |c: &CellModel| c.cell == *cell && !c.contested && !c.moving;
-                let known = self.model.cells.iter().any(sure);
+                let known =
+                    self.model.cells.iter().any(|c| c.cell == *cell && c.surely_its_owners());
                 assert!(
                     !known || listed.iter().any(|listed| listed.cell == *cell),
                     "cell {cell:x}, a guest's on host {h}, isn't among those it serves: {listed:?}"

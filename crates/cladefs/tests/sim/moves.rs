@@ -991,7 +991,8 @@ impl ExecCtx {
                     let there = !c.deleted && c.owner == src && c.tenant == tenant;
                     *i != idx
                         && there
-                        && !(c.needs_reopen || c.contested || c.moving)
+                        && !c.needs_reopen
+                        && c.surely_its_owners()
                         && c.crash.is_none()
                 };
                 cells.extend((0..self.model.cells.len()).filter(goes).take(3));

@@ -197,8 +197,10 @@ pub struct CellModel {
     /// True while its owner was placed on a copy the cell may have moved on from, and no guest
     /// opened it since: the opening may be refused as stale, which its placing did not say.
     pub on_left_copy: bool,
-    /// True once a take ended without a sure outcome: another host, or another token, may hold the
-    /// cell now. Cleared as a take succeeds.
+    /// True once a take or a drop ended without a sure outcome: another host, or another token, may
+    /// hold the cell now, or its files be gone. Cleared as a take or a hand-over succeeds. A
+    /// hand-over under way says so by itself ([`Self::moving`]), so that ending it in the source's
+    /// favour leaves this doubt as it is (board 19981).
     pub contested: bool,
     /// The tokens it was asked to be taken at, or placed: any that got no answer, or a refusal, may
     /// have landed, or land yet.
@@ -571,6 +573,12 @@ impl CellModel {
         self.contested = false;
         self.disk_lost = false;
         self.closing_refused = false;
+    }
+
+    /// Whether its owner has it for sure, by the token the model has: no other host may, nor may
+    /// its files be gone.
+    pub fn surely_its_owners(&self) -> bool {
+        !self.contested && !self.moving
     }
 
     /// The cell's drop from its host ended without a sure outcome: its local files may be gone.
