@@ -128,7 +128,7 @@ pub fn objects() -> Vec<Sample> {
     vec![
         head("head-root", root()),
         head("head-forking", Head { made: forking, ..Head::default() }),
-        head("head-promoting", Head { promoting: Some(0xfeed_face_0001), ..clone() }),
+        sample("head-promoting", Object::Record, promoting().encode().unwrap()),
         head("head-shredded", shredded),
         head("head-peered", peered()),
         head("head-transfer", handed_over()),
@@ -218,6 +218,12 @@ fn ephemeral() -> Head {
 fn ephemeral_handed_over() -> Head {
     let transfer = Some(Transfer::new([9; 16], vec![(CELL.id, 1)], 0xfeed_face_0002, 0));
     Head { swaps: 2, transfer, ..ephemeral() }
+}
+
+/// The record of an ephemeral cell whose promotion a build before began ([`Record::promoting`]).
+fn promoting() -> Record {
+    let ephemeral = Record::of(&ephemeral());
+    Record { promoting: ephemeral.ephemeral_owner, ephemeral_owner: None, ..ephemeral }
 }
 
 fn collector_lease() -> CollectorLease {
@@ -474,5 +480,33 @@ mod tests {
         most.push((id, 1));
         let most = with([1; 16], most, 0x22, token);
         assert_eq!(Record::decode(CELL, &most.encode().unwrap()).unwrap(), most);
+    }
+
+    /// A cell whose promotion a build before never finished reads as what it is, and is written so
+    /// that it reads as that again: on its host, with whatever epoch and keys the promotion's take
+    /// gave it, until a state holds its segments; persistent from then on, of no host's.
+    #[test]
+    fn a_cell_left_half_promoted_is_ephemeral_until_a_state_holds_it() {
+        let joined = |record: &Record, state| match Head::joined(CELL, record.clone(), state) {
+            Ok(crate::layout::Joined::Head(head)) => head,
+            other => panic!("{record:?}: {other:?}"),
+        };
+        let untaken = promoting();
+        let taken = Record { epoch: 2, holder: 9, swaps: 3, ..promoting() };
+        for record in [&untaken, &taken] {
+            let empty = EpochState { epoch: record.epoch, ..EpochState::default() };
+            for state in [None, Some(empty)] {
+                let head = joined(record, state);
+                assert_eq!(head.ephemeral_owner, record.promoting);
+                let again = Record::decode(CELL, &Record::of(&head).encode().unwrap()).unwrap();
+                assert_eq!(joined(&again, None).ephemeral_owner, record.promoting);
+                assert_eq!((again.epoch, again.holder), (record.epoch, record.holder));
+            }
+        }
+        let state = EpochState { epoch: 2, end: 1, closed_end: 0, ..EpochState::default() };
+        let head = joined(&taken, Some(state));
+        assert_eq!((head.ephemeral_owner, head.end), (None, 1));
+        let again = Record::decode(CELL, &Record::of(&head).encode().unwrap()).unwrap();
+        assert_eq!((again.promoting, again.ephemeral_owner), (None, None));
     }
 }

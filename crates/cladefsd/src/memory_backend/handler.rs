@@ -112,7 +112,7 @@ use vq_worker::*;
 
 // What `memory_backend` names through `handler`.
 pub use diff::{DiffOverlay, open_diff_files};
-pub(crate) use live::{LiveBackendHandle, LiveBackends};
+pub(crate) use live::LiveBackends;
 pub(super) use vq_decode::{
     RamSpan, normalize_guest_dirty_runs, parse_vq_commit_chain, parse_vq_commit_req,
     translate_ram_gpa,
@@ -1262,19 +1262,15 @@ struct WindowDispatch {
 /// One VM's memory, served.
 ///
 /// Field declaration order is load-bearing across teardown (reviews 281, 380, 387, 842, 849, 857,
-/// 858): `_live_guard` -> `incoming`/`swaps`/`writer`/`filling` (closes `uffd`) -> `commit_vq`
+/// 858): `_live_guard` -> `incoming`/`writer`/`filling` (closes `uffd`) -> `commit_vq`
 /// (`slow_*` before `queues`) -> `committer` -> `reclaim` -> `cold` -> `regions`/`memory` ->
 /// `window_dispatch` -> scalars -> `runtime` -> `tenant` (last).
 struct Vm {
-    /// Unregisters this handler from `daemon.memory_backends` before `swaps` and `memory` drop.
-    /// Registered only after handshake completes (`ToVmm::Ready` sent) right before `Vm::run()`
-    /// starts polling `swaps`, so a concurrent `PromoteEphemeralCell` during handshake fails fast
-    /// with `EBUSY` instead of stalling behind an unstarted event loop (board 15775).
+    /// Unregisters this handler from `daemon.memory_backends` before `memory` drops.
+    /// Registered only once the handshake's `Map`/`Mapped` exchanges are done (board 15775).
     _live_guard: Option<LiveGuard>,
     #[cfg(target_os = "linux")]
     incoming: Option<post_copy::Incoming>,
-    /// Incoming live promotion swap requests from `PromoteEphemeralCell`.
-    swaps: Receiver<SwapRequest>,
     /// Frames to the VM process, from this thread and the reader.
     writer: Arc<Mutex<UnixStream>>,
     filling: Filling,
@@ -1293,7 +1289,7 @@ struct Vm {
     #[cfg(target_os = "linux")]
     cold: ColdFaultPool,
     regions: Vec<Region>,
-    /// Open memory cell handles; `None` only while parked inside [`Vm::handle_swap`].
+    /// Open memory cell handles; `None` only once the VM is gone.
     memory: Option<MemoryHandle>,
     /// VMM event, window request, and pending fault dispatch queues.
     window_dispatch: WindowDispatch,
@@ -1511,7 +1507,6 @@ impl Vm {
             stream.try_clone().map_err(|err| Error::io("cloning VM socket", err))?,
         ));
         let (requests, windows) = mpsc::channel();
-        let (swaps_tx, swaps) = mpsc::channel();
         #[cfg(target_os = "linux")]
         let (cold_done_tx, cold_done_rx) = mpsc::channel();
         #[cfg(target_os = "linux")]
@@ -1522,7 +1517,6 @@ impl Vm {
             _live_guard: None,
             #[cfg(target_os = "linux")]
             incoming: None,
-            swaps,
             writer: writer.clone(),
             filling,
             commit_vq: CommitVqState {
@@ -1686,17 +1680,12 @@ impl Vm {
             vm.list_resolved()?;
         }
         // Register in `daemon.memory_backends` after every handshake `Map`/`Mapped` exchange has
-        // completed (so a stalled handshake still fails fast with `EBUSY`; board 15775) and BEFORE
-        // sending `ToVmm::Ready` so any caller observing `ToVmm::Ready` is guaranteed to see the
-        // live backend registered instead of racing into the quiesced `hold_for_promote` `EBUSY`
-        // path (board 16182, comment 16211). If `send_within` fails, `vm` drops immediately and
-        // unregisters `_live_guard` and `swaps`.
+        // completed (board 15775) and BEFORE sending `ToVmm::Ready`, so that any caller observing
+        // `ToVmm::Ready` is guaranteed to see the live backend registered (board 16182, comment
+        // 16211). If `send_within` fails, `vm` drops immediately and unregisters `_live_guard`.
         vm._live_guard = Some(vm.tenant.daemon().memory_backends.register(
             vm.tenant.daemon(),
             cell_key,
-            swaps_tx,
-            vm.window_dispatch.bell.clone(),
-            vm.tenant.memory_arena().clone(),
             #[cfg(target_os = "linux")]
             post_copy::Endpoint::for_vm(&vm),
         )?);
@@ -1769,7 +1758,7 @@ impl Vm {
     }
 
     fn memory(&self) -> &MemoryHandle {
-        self.memory.as_ref().expect("memory cell is attached outside handle_swap")
+        self.memory.as_ref().expect("memory cell is attached while the VM is served")
     }
 
     fn cell(&self) -> &Arc<OpenCell> {
@@ -1926,7 +1915,7 @@ impl Vm {
     }
 
     /// Maximum host pages installed by one low-priority prefault turn so a large prefault hint
-    /// yields promptly to `Persist`, swaps, vCPU faults, and synchronous window requests
+    /// yields promptly to `Persist`, vCPU faults, and synchronous window requests
     /// (review 318 #1843).
     const PREFAULT_CHUNK_PAGES: u64 = 16;
 
@@ -2039,10 +2028,6 @@ impl Vm {
                 }
                 continue;
             }
-            if let Ok(req) = self.swaps.try_recv() {
-                self.handle_swap(req)?;
-                continue;
-            }
             let mut did_work = copied;
             let mut persisted = false;
             if let Some(ctrl) = self.commit_vq.due.take() {
@@ -2088,7 +2073,7 @@ impl Vm {
             }
             // Serve at most one pending or newly arrived vCPU fault per turn so sustained
             // synchronous window traffic cannot starve vCPU faults (review 318 #1842), then
-            // re-check swaps/`Persist` (at most once per turn) and serve at most one synchronous
+            // re-check `Persist` (at most once per turn) and serve at most one synchronous
             // window request before looping so heavy faulting or `Persist` bursts cannot starve
             // control or window work either.
             #[cfg(target_os = "linux")]
@@ -2107,10 +2092,6 @@ impl Vm {
             if did_fault {
                 if self.gone.load(Ordering::Acquire) || crate::drain::draining(self.tenant.daemon())
                 {
-                    continue;
-                }
-                if let Ok(req) = self.swaps.try_recv() {
-                    self.handle_swap(req)?;
                     continue;
                 }
                 if !persisted {
@@ -2158,7 +2139,7 @@ impl Vm {
                 did_work = true;
             }
             // Serve one synchronous window request (coalescing consecutive `Commit`s for the same
-            // `(device, cell)` into one barrier), then loop back so swaps, faults, and `Persist`
+            // `(device, cell)` into one barrier), then loop back so faults and `Persist`
             // events are never starved by bursts of window requests (board 15132). Conflicting
             // requests on the disk with an active reclaim verification are parked in FIFO order
             // until verification completes (review 857 #5008).
@@ -2184,7 +2165,7 @@ impl Vm {
             // No higher-priority work pending (and no cold UFFD faults waiting to wake): run at
             // most one bounded chunk of one prefault hint and requeue any remaining tail within
             // the bounded queue so even a large prefault range yields promptly to `Persist`,
-            // swaps, faults, and sync window requests (review 318 #1843, board 15558).
+            // faults and sync window requests (review 318 #1843, board 15558).
             #[cfg(target_os = "linux")]
             let has_cold_faults = !self.cold.inflight.is_empty() || !self.cold.deferred.is_empty();
             #[cfg(not(target_os = "linux"))]
@@ -2226,7 +2207,7 @@ impl Vm {
             }
             // Incremental background `F_DISK` private-page reclaim (board 15816, board 16619,
             // board 16661): runs at most one bounded scan slice or launches one async UFFD-WP
-            // verification batch per turn and yields back to faults, swaps, commits, and `Persist`.
+            // verification batch per turn and yields back to faults, commits, and `Persist`.
             // Disk eligibility is checked BEFORE sampling host/cgroup pressure so healthy VMs with
             // nothing due do zero procfs I/O (review 461 #2935).
             #[cfg(target_os = "linux")]
@@ -2343,185 +2324,6 @@ impl Vm {
         } else {
             self.window(request)
         }
-    }
-
-    /// Temporarily releases this handler's memory cell handles so `PromoteEphemeralCell` can cut
-    /// over the closed cell directory (ephemeral -> bucket-backed), then reattaches the reopened
-    /// `EmbeddedCell` and rebinds every placed memory extent in the host's extent cache.
-    fn handle_swap(&mut self, req: SwapRequest) -> Result<(), Error> {
-        bucket_cell::buggify::probe("mem_handle_swap");
-        if matches!(
-            *req.slot.lock().unwrap_or_else(PoisonError::into_inner),
-            SwapSlotState::Cancelled
-        ) {
-            // Caller timed out or cancelled before we started draining; skip swap cleanly
-            // (review 541 #3503, review 550 #3556).
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        self.settle_active_reclaim()?;
-        #[cfg(target_os = "linux")]
-        if !self.drain_inflight_faults()? {
-            // VM disconnected during drain: drop `req` so `pause_for_swap` sees backend exit
-            // without releasing `self.memory` while workers could still be unwinding (review 387
-            // finding 2330).
-            return Ok(());
-        }
-        if matches!(
-            *req.slot.lock().unwrap_or_else(PoisonError::into_inner),
-            SwapSlotState::Cancelled
-        ) {
-            return Ok(());
-        }
-        // Hold placement-aware cache identity for this cell BEFORE closing `self.memory` so an
-        // unrelated closed cell's `forget()` cannot revoke our still-mapped `CachedExtent`s during
-        // the pause, while a shred of this cell still revokes them and is caught on resume
-        // (review 300 finding 1751).
-        let placed = self.placed_memory_extents();
-        let swap_hold = self.cell().hold_for_swap(&placed);
-        // Drop `blocks` and `cell` first while keeping `embedded` alive so we hand its `CellTable`
-        // `Hold` directly to `PromoteEphemeralCell` with zero ownership gap (review 541 #3502).
-        let MemoryHandle { relocator, blocks, cell, embedded, .. } =
-            self.memory.take().expect("memory cell attached");
-        drop(relocator);
-        drop(blocks);
-        drop(cell);
-        let handed = {
-            let mut state = req.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            match &mut *state {
-                SwapSlotState::Pending(tx) => match tx.take() {
-                    Some(tx) => match tx.send(embedded) {
-                        Ok(()) => {
-                            *state = SwapSlotState::HandedOver;
-                            Ok(())
-                        }
-                        Err(embedded) => Err(embedded),
-                    },
-                    None => Err(embedded),
-                },
-                SwapSlotState::Cancelled | SwapSlotState::HandedOver => Err(embedded),
-            }
-        };
-        if let Err(embedded) = handed {
-            // Caller timed out/cancelled before we committed to parking: restore our live handle
-            // and keep the VM running without parking (review 541 #3503, review 550 #3556).
-            let memory = Arc::clone(&self.tenant.daemon().memory.block_buffers);
-            self.memory = Some(MemoryHandle::reopened(embedded, memory, &self.peer)?);
-            drop(swap_hold);
-            return Ok(());
-        }
-        let ReopenCell { embedded, ack } = req
-            .reopen
-            .blocking_recv()
-            .map_err(|_| Error::internal("memory cell promotion ended before reopening cell"))?;
-        let embedded = match embedded {
-            Ok(embedded) => embedded,
-            Err(err) => {
-                // A closed channel means the receiver has gone.
-                let _ = ack.send(Err(err.clone_diagnostic()));
-                return Err(err);
-            }
-        };
-        let memory = Arc::clone(&self.tenant.daemon().memory.block_buffers);
-        self.memory = match MemoryHandle::reopened(embedded, memory, &self.peer) {
-            Ok(memory) => Some(memory),
-            Err(err) => {
-                // A closed channel means the receiver has gone.
-                let _ = ack.send(Err(err.clone_diagnostic()));
-                return Err(err);
-            }
-        };
-        let rebound = self.rebind_memory_extents(&placed);
-        drop(swap_hold);
-        // A closed channel means the receiver has gone.
-        let _ = ack.send(rebound.as_ref().map(|()| ()).map_err(Error::clone_diagnostic));
-        rebound
-    }
-
-    /// Collects every distinct [`CachedExtent`] currently referenced by guest RAM or restored
-    /// `Mapped::Image` window pieces, deduplicated by `Arc` identity.
-    fn placed_memory_extents(&self) -> Vec<Arc<CachedExtent>> {
-        let mut seen: BTreeSet<usize> = BTreeSet::new();
-        let mut placed: Vec<Arc<CachedExtent>> = Vec::new();
-        let mut push = |cached: &Arc<CachedExtent>| {
-            if seen.insert(Arc::as_ptr(cached) as usize) {
-                placed.push(Arc::clone(cached));
-            }
-        };
-        for region in &self.regions {
-            match &region.kind {
-                RegionKind::GuestRam { nodes } => {
-                    for piece in region.pieces.values() {
-                        push(&piece.cached);
-                    }
-                    for node in nodes.values() {
-                        let items = node.0.lock().unwrap_or_else(PoisonError::into_inner);
-                        for (cached, _, _) in items.iter() {
-                            push(cached);
-                        }
-                    }
-                }
-                RegionKind::Disk(_) | RegionKind::Unattached => {}
-            }
-        }
-        placed
-    }
-
-    /// Re-registers `self.cell()` on every `CachedExtent` still referenced by guest RAM or
-    /// restored `Mapped::Image` window pieces so parts evicted after a live promotion swap page
-    /// back in through the new bucket-backed `OpenCell` rather than the dropped ephemeral one,
-    /// verifies that none of those placed entries was revoked or replaced during the pause
-    /// (review 300 finding 1751), and updates any promoted tenant `piece.cached` handles to their
-    /// live default-arena `CachedExtent` so future refills use the reopened cell while `Placed`
-    /// retains the original handle for balanced `unplace`/`unplace_pinned` (hotbed review 409
-    /// #2504).
-    fn rebind_memory_extents(&mut self, placed: &[Arc<CachedExtent>]) -> Result<(), Error> {
-        let cell = self.cell().clone();
-        let mut promoted_rebinds: HashMap<usize, Arc<CachedExtent>> = HashMap::new();
-        for cached in placed {
-            let extent = cached.extent();
-            // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
-            let current = self.runtime.block_on(cell.rebind_cached(extent)).map_err(|errno| {
-                Error::cell(format!("rebinding cached memory extent {extent:?}"), errno)
-            })?;
-            let live = if Arc::ptr_eq(&current, cached) {
-                // `rebind_cached` matched `cached` directly; follow `current()` once in case a
-                // public promotion occurred after `rebind_cached` released the cache lock (hotbed
-                // review 410 #2516). Promotion already adopted `cell` from `cached`'s holders.
-                current.current()
-            } else {
-                // Otherwise `current` must be the default-arena entry `cached` was promoted into.
-                let expected = cached.current();
-                if !Arc::ptr_eq(&current, &expected) {
-                    return Err(Error::internal(format!(
-                        "cached memory extent {extent:?} was revoked or replaced during live promotion"
-                    )));
-                }
-                current
-            };
-            if cached.is_revoked() || live.is_revoked() {
-                return Err(Error::internal(format!(
-                    "cached memory extent {extent:?} was revoked or replaced during live promotion"
-                )));
-            }
-            if !Arc::ptr_eq(cached, &live) {
-                promoted_rebinds.insert(Arc::as_ptr(cached) as usize, live);
-            }
-        }
-        if !promoted_rebinds.is_empty() {
-            for region in &mut self.regions {
-                if matches!(region.kind, RegionKind::GuestRam { .. }) {
-                    for piece in region.pieces.values_mut() {
-                        if let Some(promoted) =
-                            promoted_rebinds.get(&(Arc::as_ptr(&piece.cached) as usize))
-                        {
-                            piece.cached = Arc::clone(promoted);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     /// The image's node holding region `index`'s byte `offset`.
