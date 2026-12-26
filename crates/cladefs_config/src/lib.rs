@@ -226,7 +226,7 @@ pub struct BucketConfig {
     #[serde(default)]
     pub url: Option<String>,
     /// Maximum bytes of in-flight upload buffers across all open cells (by default a 32nd of the
-    /// host's memory, 512 MiB to 4 GiB).
+    /// memory the daemon may have, 512 MiB to 4 GiB, but no more than that memory).
     #[serde(default)]
     pub upload_memory: Option<ByteSize>,
     /// Optional default upload interval in seconds for durable commits.
@@ -323,14 +323,15 @@ pub struct KmsConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryConfig {
-    /// Fixed memory limit in bytes; when omitted, the memory governor sizes dynamically.
+    /// The most the daemon's caches may hold, whatever memory the host has free, in whole MiB: the
+    /// memory governor gives them less as the host runs short (default: all of the host's memory).
     #[serde(default)]
     pub bytes: Option<ByteSize>,
     /// Free memory headroom left for VMs and host (`default: max(host/16, 1GiB)`).
     #[serde(default)]
     pub headroom: Option<ByteSize>,
     /// Minimum memory floor kept by the governor before declaring the host full (default:
-    /// `limit / 8`).
+    /// an eighth of the memory the daemon may have).
     #[serde(default)]
     pub floor: Option<ByteSize>,
     /// Whether the lowest cgroup over the daemon and its VMs, and each VM's, is delegated to

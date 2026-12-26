@@ -228,19 +228,13 @@ impl VmCleanup {
         };
         let pid = child.as_ref().id();
         // Place Firecracker into its own per-VM cgroup v2 leaf BEFORE booting guest memory.
-        let cgroup = match VmCgroup::attach(
-            ctx.cgroup_base.as_deref(),
-            ctx.allow_ungoverned_cgroup,
-            &ctx.name,
-            pid,
-        ) {
-            Ok(cg) => cg,
+        match VmCgroup::attach(ctx.cgroup_base.as_deref(), &ctx.name, pid) {
+            Ok(cgroup) => self.cgroup = Some(cgroup),
             Err(msg) => {
                 child.kill_and_wait().await;
                 return self.fail(Status::failed_precondition(msg)).await;
             }
-        };
-        self.cgroup = cgroup;
+        }
 
         // Wire stdout/stderr into the console ring buffer immediately so early boot errors appear.
         let stdout = child.as_mut().stdout.take().map(OwnedFd::from);

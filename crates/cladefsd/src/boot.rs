@@ -109,50 +109,31 @@ pub(super) async fn boot_embedded_with_vars(
         // Once initialized, keep the first registration.
         let _ = daemon.disk_private_bytes.set(disk_private.bytes());
     }
-    // cladefs: a daemon given its memory governed within it as within a constant allowance, its
-    // work's bounds scaled to it ([`crate::governor::FixedBudget`], board 17698).
-    let fixed = config.memory.bytes.map(|memory| {
-        crate::governor::FixedBudget::of(
-            memory.bytes(),
-            config.bucket.upload_memory.map(cladefs_config::ByteSize::bytes),
-        )
-    });
-    let (memory, governed) = if let Some(budget) = fixed {
-        cladefs_core::pages::configure_on(
+    // cladefs: what its governor holds its memory to, and its work's bounds scaled to it (board
+    // 17698): of what its cgroups let it have, so that non-evictable upload buffers stay
+    // proportional to the container/slice limit (board 17253).
+    let governor = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
+    let bounds =
+        crate::governor::MemoryBounds::on_this_host(governor).map_err(anyhow::Error::msg)?;
+    cladefs_core::pages::configure_on(
+        &daemon.host,
+        cladefs_core::pages::Config::with_memory(bounds.ceiling),
+    )?;
+    daemon.host.local().configure_pages(local_cell::pages::Options::within(bounds.memory));
+    match config.bucket.upload_memory {
+        Some(bytes) => cladefs_core::bucket::set_upload_memory_on(&daemon.host, bytes.bytes())
+            .map_err(anyhow::Error::msg)?,
+        None => cladefs_core::bucket::set_default_upload_memory_on(
             &daemon.host,
-            cladefs_core::pages::Config::with_memory(budget.caches),
-        )?;
-        daemon.host.local().configure_pages(budget.pages());
-        log::info!(
-            "cladefsd: memory fixed: {} MiB of caches, uploads within {} MiB, {} MiB dirty",
-            budget.caches >> 20,
-            budget.uploads >> 20,
-            budget.dirty >> 20,
-        );
-        (budget.caches, false)
-    } else {
-        anyhow::ensure!(!cfg!(madsim), "a simulated host is given its memory");
-        let memory = crate::governor::memory_bytes().map_err(anyhow::Error::msg)?;
-        cladefs_core::pages::configure_on(
-            &daemon.host,
-            cladefs_core::pages::Config::with_memory(memory),
-        )?;
-        (memory, true)
-    };
-    if let Some(upload_mem) = config.bucket.upload_memory {
-        cladefs_core::bucket::set_upload_memory_on(&daemon.host, upload_mem.bytes())
-            .map_err(anyhow::Error::msg)?;
-    } else if let Some(budget) = fixed {
-        cladefs_core::bucket::set_default_upload_memory_on(&daemon.host, budget.uploads);
-    } else {
-        // Clamp physical host RAM to cgroup v2 `memory.max` when governed so non-evictable upload
-        // buffers stay proportional to the container/slice limit (board 17253).
-        let effective_memory = if governed { crate::governor::limit(memory) } else { memory };
-        cladefs_core::bucket::set_default_upload_memory_on(
-            &daemon.host,
-            local_cell::upload::default_upload_memory_for(effective_memory),
-        );
+            local_cell::upload::default_upload_memory_for(bounds.memory),
+        ),
     }
+    log::info!(
+        "cladefsd: memory: {} MiB of caches at most and {} MiB at least, {} MiB left free",
+        bounds.ceiling >> 20,
+        bounds.floor >> 20,
+        bounds.headroom >> 20,
+    );
 
     // cladefs: load and verify the home bucket's identity and registry KMS pin (board 15645), then
     // settle the storage version it is written at (doc-28) before opening disks,
@@ -181,12 +162,7 @@ pub(super) async fn boot_embedded_with_vars(
     // what running without would make wrong (board 14217), outside the simulation, whose hosts
     // share its process's.
     #[cfg(not(madsim))]
-    crate::doctor::at_boot(crate::doctor::Needs {
-        governed: config.memory.bytes.is_none(),
-        floor: config.memory.floor.map(cladefs_config::ByteSize::bytes),
-        vm_cgroup_delegated: config.memory.vm_cgroup_delegated.unwrap_or(false),
-        daemon: None,
-    })?;
+    crate::doctor::at_boot(crate::doctor::Needs { memory: governor, daemon: None })?;
 
     let enable_part_cache = config.disk.part_cache;
     let separate_part_cache = !config.disk.part_cache_dirs.is_empty();
@@ -297,15 +273,7 @@ pub(super) async fn boot_embedded_with_vars(
         None
     };
 
-    match fixed {
-        Some(budget) => {
-            crate::governor::start_fixed_on(daemon, budget).map_err(anyhow::Error::msg)?;
-        }
-        None => {
-            let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
-            crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
-        }
-    }
+    crate::governor::start_on(daemon, bounds).map_err(anyhow::Error::msg)?;
 
     // Record this host's peer site and optional failure-domain zone before preparing peers or
     // events (even on standalone hosts with no `[peers].address` listener).

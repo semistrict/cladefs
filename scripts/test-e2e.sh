@@ -38,8 +38,8 @@
 # The guests' extent stores are served by cladefs's extent daemon, which this
 # starts, as CLADEFSD tells the tests; its control API is beside it, at
 # cladefsd.control, in a directory of their own under /tmp. Its memory is governed, as
-# production's; CLADEFSD_MEMORY fixes it, in bytes, its and the cases' daemons'. cladefs: every
-# cell of the run is encrypted, under a local KMS of the run's (CLADEFS_KMS), and checked so,
+# production's; CLADEFSD_MEMORY is the most it holds, in bytes, its and the cases' daemons'.
+# cladefs: every cell of the run is encrypted, under a local KMS of the run's (CLADEFS_KMS), and checked so,
 # holding no key, case by case and at the end (TASK-411.15, below). LIBCLANG_PATH names libclang's
 # directory where llvm-config cannot, and DAX needs access to /dev/userfaultfd
 # (docs/operating.md).
@@ -587,12 +587,12 @@ cladefsd_stop() {
     [[ -n $cladefsd_scope ]] || return 0
     systemctl stop "$cladefsd_scope" 2> /dev/null || true
 }
-# cladefs: its memory governed, as production's daemon's (no MEMORY_BYTES), unless
-# CLADEFSD_MEMORY fixes it (an A/B's fixed side): the run tests the mode that ships (board 14529).
+# cladefs: its memory governed, as production's daemon's, and at most CLADEFSD_MEMORY, if set: the
+# run tests the daemon as it ships (board 14529).
 # On Linux the host is first set up as a production host's start sets it up, `cladefsd
 # --setup-host` as root (MGLRU, zram swap): settings of the running kernel, which a hotbed
-# command's VM boots without. On a host that still can't run governed, the daemon refuses to
-# start, its doctor saying why, and so does the run, never quietly testing another mode. A daemon
+# command's VM boots without. On a host that still can't run its governor, the daemon refuses
+# to start, its doctor saying why, and so does the run. A daemon
 # from before --setup-host (an A/B's base, a pin's prebuilt) needs none of it.
 # And the run's cgroup's parent is given to the run's user, as systemd delegates one: the cases
 # put each VM process in a cgroup of its own beside the run's, as a production host does, and each

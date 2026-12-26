@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Density test for `F_DISK` async commit queues and `BlockDevice` dirty/planning buffers under a
-//! tight fixed `[memory].bytes` budget.
+//! tight `[memory].bytes` ceiling.
 //!
 //! Spawns a real `cladefsd` process with a 128 MiB memory cap and 24 concurrent simulated `F_DISK`
 //! VM processes (each with its own PID, `ServeMemory` backend, `CommitWorker`, and `BlockDevice`),
@@ -11,14 +11,13 @@
 //! aggregate across all VMs, 3× the daemon's memory budget). Asserts that:
 //! - every VM's commits succeed and survive a cold reopen byte-for-byte,
 //! - the governor accounts for `disk-commits` and `block-buffers` and holds sustained caches within
-//!   `FixedBudget`, and
+//!   the ceiling and the cells' dirty bound past it, and
 //! - the daemon's actual kernel RSS (`RssAnon` + `RssShmem` from `/proc/<pid>/status`) stays within
 //!   its budget rather than scaling linearly with the number of concurrent `F_DISK` VMs.
 
 #![cfg(target_os = "linux")]
 
 use cladefs::cladefsd::control::{self, proto};
-use cladefs::cladefsd::governor::FixedBudget;
 use cladefs::{CellClient, CellId};
 use cladefs_core::extent_requests::protocol as doc4;
 use cladefs_wire::memory_backend::{Entry, FrameError, FromVmm, GuestRegion, ToVmm, recv, send};
@@ -37,8 +36,8 @@ use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 
-/// Tight fixed daemon memory budget (sized so 24 concurrent cells' pre-write page-cache dirty
-/// bursts and pinned framed upload segments fit within `FixedBudget`, while remaining far below
+/// Tight daemon memory ceiling (sized so 24 concurrent cells' pre-write page-cache dirty
+/// bursts and pinned framed upload segments fit within its work's bounds, while remaining far below
 /// uncapped 24-VM `F_DISK` + `BlockDevice` memory).
 const MEMORY: u64 = 128 * MIB;
 
@@ -56,7 +55,7 @@ const WINDOW_SIZE: usize = SLOTS * SLOT;
 const DEVICE: &str = "disk0";
 const UPLOAD_OVERHEAD: u64 = 3 * MIB;
 
-/// Fixed overhead beyond `FixedBudget`'s governed caches + dirty + uploads for the `cladefsd`
+/// Fixed overhead beyond the governed caches + dirty + uploads for the `cladefsd`
 /// process itself (`process::OWN` 64 MiB + concurrent `framing-in-use` + allocator/runtime arenas
 /// across 24 active VM sessions). Kept far below the uncapped `VMS * (16..48 MiB)` blowup so any
 /// regression in `F_DISK` or `BlockDevice` governing trips this check.
@@ -666,7 +665,10 @@ impl Watch {
 
 #[test]
 fn many_fdisk_vms_fsyncing_stay_within_tight_memory_budget() {
-    let budget = FixedBudget::of(MEMORY, None);
+    // The bounds of the daemon's work, scaled to its memory: its cells' dirty pages past its caches,
+    // and its uploads.
+    let dirty = local_cell::pages::Options::within(MEMORY).hard;
+    let uploads = local_cell::upload::default_upload_memory_for(MEMORY);
     let setup = Setup::new();
     let (daemon, watch) = setup.start();
 
@@ -762,10 +764,10 @@ fn many_fdisk_vms_fsyncing_stay_within_tight_memory_budget() {
         "fdisk-density ({VMS} VMs): resident {} MiB; caches {} MiB of {} + {} dirty; uploads {} MiB of {}; holders={:?}",
         mib(peaks.resident),
         mib(peaks.caches),
-        mib(budget.caches),
-        mib(budget.dirty),
+        mib(MEMORY),
+        mib(dirty),
         mib(peaks.uploads),
-        mib(budget.uploads),
+        mib(uploads),
         peaks.holders,
     );
 
@@ -781,7 +783,7 @@ fn many_fdisk_vms_fsyncing_stay_within_tight_memory_budget() {
     // Uncapped, 24 VMs writing 16 MiB each can hold hundreds of MiB across F_DISK commit queues,
     // retained BlockDevice buffers, and concurrent segment framings; under a 128 MiB budget all
     // three must remain tightly bounded.
-    let holder_cap = (budget.caches / 3).max(24 * MIB);
+    let holder_cap = (MEMORY / 3).max(24 * MIB);
     assert!(
         observed_disk_commit <= holder_cap,
         "disk-commits peak {} MiB exceeded {} MiB cap; holders={:?}",
@@ -796,7 +798,7 @@ fn many_fdisk_vms_fsyncing_stay_within_tight_memory_budget() {
         mib(holder_cap),
         peaks.holders,
     );
-    let framing_cap = budget.caches / 2;
+    let framing_cap = MEMORY / 2;
     assert!(
         observed_framing_in_use <= framing_cap,
         "framing-in-use peak {} MiB exceeded {} MiB cap; holders={:?}",
@@ -805,20 +807,20 @@ fn many_fdisk_vms_fsyncing_stay_within_tight_memory_budget() {
         peaks.holders,
     );
     assert!(
-        peaks.caches <= budget.caches + budget.dirty,
+        peaks.caches <= MEMORY + dirty,
         "sustained caches {} MiB exceeded {} + {} MiB dirty: {}",
         mib(peaks.caches),
-        mib(budget.caches),
-        mib(budget.dirty),
+        mib(MEMORY),
+        mib(dirty),
         peaks.caches_line,
     );
     assert!(
-        peaks.uploads <= budget.uploads + UPLOAD_OVERHEAD,
+        peaks.uploads <= uploads + UPLOAD_OVERHEAD,
         "uploads {} MiB exceeded {} MiB + overhead",
         mib(peaks.uploads),
-        mib(budget.uploads),
+        mib(uploads),
     );
-    let rss_limit = budget.caches + budget.dirty + budget.uploads + PROCESS_RSS_HEADROOM;
+    let rss_limit = MEMORY + dirty + uploads + PROCESS_RSS_HEADROOM;
     assert!(
         peaks.resident <= rss_limit,
         "daemon RSS {} MiB exceeded tight-budget limit {} MiB ({VMS} concurrent F_DISK VMs); holders={:?}",

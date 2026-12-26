@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: the swap a governed host may have: zram, which is memory, and no other (board 19697).
+//! cladefs: the swap a host may have: zram, which is memory, and no other (board 19697).
 //! What the governor has the kernel swap out, the daemon's cache and VMs' RAM, is tenants' data
 //! decrypted: on a disk it would outlive them, the host's boot, and their keys, whose destruction is
 //! to leave their data unreadable wherever it is (doc-16).

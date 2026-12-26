@@ -129,8 +129,6 @@ pub(crate) struct StartContext {
     #[cfg(target_os = "linux")]
     pub(crate) cgroup_base: Option<PathBuf>,
     #[cfg(target_os = "linux")]
-    pub(crate) allow_ungoverned_cgroup: bool,
-    #[cfg(target_os = "linux")]
     pub(crate) uid_pool: std::sync::Arc<jail::UidPool>,
     /// Keeps shutdown waiting for deferred allocation and deletion work.
     #[cfg(target_os = "linux")]

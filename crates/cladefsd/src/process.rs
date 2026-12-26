@@ -6,7 +6,7 @@
 //! its design bounds it by (TASK-330.2): its anonymous memory, what a host's OOM killer weighs it
 //! by (TASK-317: 5-6 GB under an upload backlog, past any budget, until the killer took it, and
 //! every VM it served), sampled as its stats are, every [`super::cells`]' poll, and its most; its
-//! shared memory, the extent cache's pages, which `MEMORY_BYTES` bounds; and its CPU time. The
+//! shared memory, the extent cache's pages, which the memory governor bounds; and its CPU time. The
 //! stats line's `process:` says them ([`line`]), and the metrics.
 //!
 //! Its anonymous memory's budget ([`AnonBudget`]) is the sum of what the daemon holds by design,
@@ -44,7 +44,7 @@ pub struct Sample {
 
 /// The parts of the daemon's anonymous memory, each bounded where it is held: what its design
 /// says the daemon holds (doc-7, Memory). Not its extent cache's, which is shared memory
-/// (arenas' memfds, `crate::slabs`), bounded by `MEMORY_BYTES`.
+/// (arenas' memfds, `crate::slabs`), bounded by the memory governor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AnonBudget {
     /// Its uploads': its upload memory, `[bucket].upload_memory` (`crate::bucket::UPLOADS`),

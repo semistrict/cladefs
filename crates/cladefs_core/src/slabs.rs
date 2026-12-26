@@ -22,11 +22,11 @@
 //! and the host's limit on its mappings (`vm.max_map_count`) bounds nothing here.
 //!
 //! The memory is bounded: in all, by its size ([`configure`], or [`DEFAULT_MEMORY_BYTES`]), and by
-//! the total cap ([`set_total_cap`]); each arena by its own ([`set_arena_cap`]), in pages. What an
-//! arena holds is the pages of its object that hold memory, exactly: its whole slabs', its
-//! spares', its small slabs' runs ([`arena_bytes`]), what the governor counts. An allocation that
-//! finds its arena starved, past a cap, asks for relief ([`relieve_with`]), which evicts parts, and
-//! may wait for it (`relief`).
+//! the total cap ([`HostSlabs::set_total_cap`]); each arena by its own ([`set_arena_cap`]), in
+//! pages. What an arena holds is the pages of its object that hold memory, exactly: its whole
+//! slabs', its spares', its small slabs' runs ([`arena_bytes`]), what the governor counts. An
+//! allocation that finds its arena starved, past a cap, asks for relief ([`relieve_with`]), which
+//! evicts parts, and may wait for it (`relief`).
 
 mod arena;
 mod object;
@@ -285,6 +285,11 @@ pub(super) struct Node {
     capacity: u64,
     /// The most the total cap lets them, or `u64::MAX`.
     total_cap: AtomicU64,
+    /// cladefs: whether the total cap may yet be raised, as the host's memory comes back
+    /// ([`HostSlabs::set_total_cap`]).
+    total_cap_grows: AtomicBool,
+    /// cladefs: how many times the total cap was raised ([`HostSlabs::total_cap_raises`]).
+    total_cap_raises: AtomicU64,
     /// The pages they populate together, every arena's, those removed and not yet empty too.
     populated: AtomicU64,
     /// Of those, the pages being punched.
@@ -492,6 +497,8 @@ impl Node {
             relieving: std::sync::Mutex::new(None),
             capacity,
             total_cap: AtomicU64::new(u64::MAX),
+            total_cap_grows: AtomicBool::new(false),
+            total_cap_raises: AtomicU64::new(0),
             populated: AtomicU64::new(0),
             punching: AtomicU64::new(0),
             spares: AtomicU64::new(0),
@@ -761,7 +768,7 @@ impl Node {
 
     /// The most pages the arenas may populate together, as the caps stand.
     fn limit(&self) -> u64 {
-        self.capacity.min(self.total_cap.load(Ordering::Relaxed))
+        self.capacity.min(self.total_cap.load(Ordering::Acquire))
     }
 
     /// Reserves `pages` more for an arena to populate, if they keep the arenas within
@@ -1849,15 +1856,35 @@ impl HostSlabs {
         caps_changed(node);
     }
 
-    pub fn set_total_cap(&self, bytes: Option<u64>) {
+    /// Caps the memory the arenas may hold together, in bytes, rounded down to pages, or lifts the
+    /// cap. cladefs: `grows` says whether more may come by itself: the cap is the host's memory,
+    /// which the governor raises as VMs give theirs back (board 5662), not the governor's ceiling
+    /// nor a limit the control API set. For one caller at a time.
+    pub fn set_total_cap(&self, bytes: Option<u64>, grows: bool) {
         let node = self.node();
-        node.total_cap
-            .store(bytes.map_or(u64::MAX, |bytes| bytes / page_size()), Ordering::Relaxed);
+        let cap = bytes.map_or(u64::MAX, |bytes| bytes / page_size());
+        // An allocation failing at a cap finds that it grows, or that it was raised since: so a
+        // cap that grows is said to before it is set, and one that doesn't only after, its raise
+        // counted between ([`Self::room_may_come`]).
+        if grows {
+            node.total_cap_grows.store(true, Ordering::Release);
+        }
+        if node.total_cap.swap(cap, Ordering::AcqRel) < cap {
+            node.total_cap_raises.fetch_add(1, Ordering::Release);
+        }
+        if !grows {
+            node.total_cap_grows.store(false, Ordering::Release);
+        }
         caps_changed(node);
     }
 
+    /// cladefs: how many times the total cap was raised, for [`Self::room_may_come`].
+    pub fn total_cap_raises(&self) -> u64 {
+        self.node().total_cap_raises.load(Ordering::Acquire)
+    }
+
     pub fn total_cap(&self) -> Option<u64> {
-        let cap = self.node().total_cap.load(Ordering::Relaxed);
+        let cap = self.node().total_cap.load(Ordering::Acquire);
         (cap != u64::MAX).then(|| cap * page_size())
     }
 
@@ -1929,11 +1956,20 @@ impl HostSlabs {
         all.iter().filter(|arena| arena.state.lock().unwrap().relief.exhausted).count() as u64
     }
 
-    pub fn room_may_come(&self, arena: ArenaId) -> bool {
-        self.node().arena(arena).is_some_and(|arena| {
+    /// cladefs: whether room may come for `arena`, an allocation of which found none, begun after
+    /// the total cap's `raises` ([`Self::total_cap_raises`]): the arena is below its own cap, so
+    /// that what starved it is the arenas' total, and that grows, as the host's memory comes back
+    /// (board 5662), or was raised since, so that there may be room already. An arena at its own
+    /// cap, a tenant at its limit, gets none but by evicting its own; one removed, never.
+    pub fn room_may_come(&self, arena: ArenaId, raises: u64) -> bool {
+        let node = self.node();
+        let starved_by_total = node.arena(arena).is_some_and(|arena| {
             let state = arena.state.lock().unwrap();
             !state.retired && state.within_cap(1)
-        })
+        });
+        // In this order, as `set_total_cap` counts a raise before it says the cap grows no more.
+        starved_by_total
+            && (node.total_cap_grows.load(Ordering::Acquire) || self.total_cap_raises() != raises)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2053,13 +2089,6 @@ pub fn set_arena_cap(arena: ArenaId, bytes: Option<u64>) {
     crate::Host::process().slabs().set_arena_cap(arena, bytes)
 }
 
-/// Caps the memory the arenas may hold together, in bytes, rounded down to pages, or lifts the
-/// cap.
-#[cfg(not(madsim))]
-pub fn set_total_cap(bytes: Option<u64>) {
-    crate::Host::process().slabs().set_total_cap(bytes)
-}
-
 /// The cap of the memory the arenas may hold together, in bytes, if any.
 #[cfg(not(madsim))]
 pub fn total_cap() -> Option<u64> {
@@ -2144,15 +2173,6 @@ pub fn wedged_bytes() -> u64 {
 #[cfg(not(madsim))]
 pub fn exhausted_arenas() -> u64 {
     crate::Host::process().slabs().exhausted_arenas()
-}
-
-/// cladefs: whether room may come for `arena`, an allocation of which found none: it is below its
-/// own cap, so that what starved it is the arenas' total, the host's memory, which the governor
-/// raises as VMs give theirs back (board 5662). An arena at its own cap, a tenant at its limit,
-/// gets none but by evicting its own; one removed, never.
-#[cfg(not(madsim))]
-pub fn room_may_come(arena: ArenaId) -> bool {
-    crate::Host::process().slabs().room_may_come(arena)
 }
 
 /// Whether an allocation has failed as memory is out: past the arenas' total, or memory's.

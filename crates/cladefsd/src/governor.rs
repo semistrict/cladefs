@@ -24,7 +24,8 @@
 //! and says the host is full while the room for the daemon is under it ([`full`]): the daemon then
 //! refuses to make cells (`CreateCell`, `ForkCell`), so that the VM manager places no VM more here,
 //! and what more the guests already running take comes out of the host's own headroom. And a
-//! page-in finding no page waits for one rather than fails (`crate::cache`, `slabs::room_may_come`).
+//! page-in finding no page waits for one rather than fails (`crate::cache`,
+//! `HostSlabs::room_may_come`).
 //!
 //! cladefs: which memory is cold, of the cache and of the VMs' own RAM, the kernel says, the only
 //! one to see both used: as the host runs short, the governor asks it for the coldest, of them all
@@ -32,10 +33,11 @@
 //! of the cache half swapped out it evicts for good, as its bytes are kept elsewhere
 //! (`spawn_cold_harvest`).
 //!
-//! A daemon given its memory's size (`[memory].bytes`) looks at no host's memory: its memory is
-//! that, all it holds, as a test's daemon's may be, and the governor holds it to it as to an
-//! allowance that never changes, its caches to what its work leaves them ([`FixedBudget`],
-//! board 17698).
+//! cladefs: `[memory].bytes` is a ceiling, never a way around the governor (hotbed board 20029): the
+//! daemon may hold that much at most, and less as the host runs short, as without it. Only what a
+//! page-in finding no page does differs: at the ceiling it fails, as nothing it could wait for
+//! comes; below it, it waits for the host's memory ([`memory`]). The bounds of the daemon's work
+//! are scaled to what it may have, whatever set that ([`MemoryBounds::memory`], board 17698).
 //!
 //! cladefs: the host's disk, governed alike (backlog doc-22, TASK-539.9): each filesystem the
 //! daemon keeps cells or its part cache on, a disk (`bucket_cell::host_disk`), is the daemon's but
@@ -61,16 +63,17 @@ use std::time::Duration;
 /// How often the governor looks at the host's memory.
 pub const INTERVAL: Duration = Duration::from_millis(100);
 
-/// What the governor leaves free of the memory available to the daemon:
-/// `[memory].headroom` bytes, or a sixteenth of the memory the daemon may have, `limit`
-/// ([`limit`]), 1 GiB at least and half of `limit` at most: room for VMs' memory to grow into
-/// between looks, and for the host's own (board 8357).
-/// Typed memory governor configuration from TOML `[memory]` (board 15645).
+/// The memory governor's settings, TOML's `[memory]` (board 15645).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryGovernorConfig {
-    /// Free memory headroom left for VMs and host (`None` = `max(limit / 16, 1 GiB)`, capped at `limit / 2`).
+    /// The most the daemon's caches may hold, whatever the host has free, in whole slabs (`None` =
+    /// all of the host's memory).
+    pub ceiling: Option<u64>,
+    /// Free memory headroom left for VMs and host (`None` = `max(limit / 16, 1 GiB)`, capped at
+    /// `limit / 2`).
     pub headroom: Option<u64>,
-    /// Minimum working-set floor kept before declaring the host full (`None` = `limit / 8`).
+    /// Minimum working-set floor kept before declaring the host full (`None` = an eighth of the
+    /// memory the daemon may have).
     pub floor: Option<u64>,
     /// Whether the cgroup over the daemon and its VMs, and each VM's, is delegated to `cladefsd`'s
     /// user, who may then write their `memory.reclaim` without `CAP_DAC_OVERRIDE` ([`reclaim`]).
@@ -81,6 +84,7 @@ impl MemoryGovernorConfig {
     /// Builds a [`MemoryGovernorConfig`] from the TOML `[memory]` section.
     pub fn from_toml(cfg: &cladefs_config::MemoryConfig) -> Self {
         Self {
+            ceiling: cfg.bytes.map(cladefs_config::ByteSize::bytes),
             headroom: cfg.headroom.map(cladefs_config::ByteSize::bytes),
             floor: cfg.floor.map(cladefs_config::ByteSize::bytes),
             vm_cgroup_delegated: cfg.vm_cgroup_delegated.unwrap_or(false),
@@ -88,7 +92,71 @@ impl MemoryGovernorConfig {
     }
 }
 
-/// Computes the headroom left free of the memory available to the daemon for `limit`.
+/// What the governor holds a daemon to on its host, for the daemon's life: worked out once, from
+/// [`MemoryGovernorConfig`] and the host's memory, for the boot, the doctor and `--setup-host`
+/// alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryBounds {
+    /// The most the daemon's caches may hold, whatever the host has free: `[memory].bytes`, or all
+    /// of the host's memory, if less or if that is unset; in whole slabs.
+    pub ceiling: u64,
+    /// The memory the daemon may have: the least of the ceiling, the host's memory and the
+    /// daemon's cgroups' limits ([`limit`]), in whole slabs. The bounds of its work beside its caches, its uploads'
+    /// memory and its cells' dirty pages, are scaled to it as it boots
+    /// (`local_cell::upload::default_upload_memory_for`, `local_cell::pages::Options::within`,
+    /// board 17698); the rest of its work keeps its own, as the headroom takes them
+    /// (`crate::process::AnonBudget`).
+    pub memory: u64,
+    /// What it leaves free of the memory available to it, for VMs' memory to grow into between
+    /// looks and for the host's own ([`headroom_for`], board 8357): of the host's memory, whatever
+    /// the ceiling, as it is the host's.
+    pub headroom: u64,
+    /// The least it leaves the daemon ([`floor_for`]), of [`Self::memory`].
+    pub floor: u64,
+}
+
+impl MemoryBounds {
+    /// The bounds `cfg` gives on this host.
+    #[cfg(not(madsim))]
+    pub fn on_this_host(cfg: MemoryGovernorConfig) -> Result<Self, String> {
+        let host = host_memory().map_err(|err| format!("reading the host's memory: {err}"))?;
+        Self::of(cfg, host.total, limit(host.total))
+    }
+
+    /// The bounds `cfg` gives on a simulated host, whose memory goes by the ceiling ([`simulated`]).
+    #[cfg(madsim)]
+    pub fn on_this_host(cfg: MemoryGovernorConfig) -> Result<Self, String> {
+        let ceiling = cfg.ceiling.ok_or("a simulated host is given its memory ([memory].bytes)")?;
+        let total = simulated::total(ceiling);
+        Self::of(cfg, total, total)
+    }
+
+    /// The bounds `cfg` gives on a host of `total` bytes of memory, of which the daemon's cgroups
+    /// let it have `limit`; refused if they contradict each other.
+    pub fn of(cfg: MemoryGovernorConfig, total: u64, limit: u64) -> Result<Self, String> {
+        let whole = total / SLAB * SLAB;
+        let ceiling = match cfg.ceiling {
+            Some(bytes) if bytes < SLAB || !bytes.is_multiple_of(SLAB) => {
+                return Err(format!("[memory].bytes is whole slabs of {SLAB} bytes, not {bytes}"));
+            }
+            Some(bytes) => bytes.min(whole),
+            None => whole,
+        };
+        let memory = ceiling.min(limit) / SLAB * SLAB;
+        let floor = floor_for(memory, cfg.floor);
+        if floor > memory {
+            return Err(format!(
+                "[memory].floor, {floor} bytes, is over the memory the daemon may have, {memory} \
+                 bytes (the least of [memory].bytes, the host's memory and its cgroups' memory.max)"
+            ));
+        }
+        Ok(Self { ceiling, memory, headroom: headroom_for(limit, cfg.headroom), floor })
+    }
+}
+
+/// What the governor leaves free of the memory available to the daemon: `[memory].headroom` bytes,
+/// `set`, or a sixteenth of the memory its host and cgroups let it have, `limit` ([`limit`]), 1 GiB
+/// at least and half of `limit` at most.
 pub fn headroom_for(limit: u64, set: Option<u64>) -> u64 {
     set.unwrap_or_else(|| (limit / 16).max(1 << 30).min(limit / 2))
 }
@@ -123,8 +191,8 @@ pub fn floor_of(limit: u64, set: Option<&str>) -> Result<u64, String> {
     Ok(floor_for(limit, bytes))
 }
 
-/// cladefs: the memory the daemon may have: the host's, `total`, or, if less, the least limit of
-/// its cgroups (memory.max, its own and each ancestor's).
+/// The memory the host and the daemon's cgroups let it have: the host's, `total`, or, if less, the
+/// least limit of its cgroups (memory.max, its own and each ancestor's).
 #[cfg(target_os = "linux")]
 pub fn limit(total: u64) -> u64 {
     // Reading Linux procfs/cgroup memory limits runs outside the simulation.
@@ -147,7 +215,7 @@ pub fn limit(total: u64) -> u64 {
     }
 }
 
-/// cladefs: the memory the daemon may have: the host's (macOS has no cgroups).
+/// The memory the host lets the daemon have: all of it (macOS has no cgroups).
 #[cfg(target_os = "macos")]
 pub fn limit(total: u64) -> u64 {
     total
@@ -156,17 +224,14 @@ pub fn limit(total: u64) -> u64 {
 /// cladefs: the memory governor's state, owned by [`Daemon`].
 #[derive(Default)]
 pub(super) struct State {
-    /// cladefs: the budget of a daemon given its memory, which governs it ([`start_fixed_on`]).
-    fixed: std::sync::OnceLock<FixedBudget>,
+    /// What the governor holds the daemon to, once it started ([`start_on`]).
+    bounds: std::sync::OnceLock<MemoryBounds>,
     sustained: std::sync::Mutex<Sustained>,
     full: AtomicBool,
     pressured: AtomicBool,
     thrashing: AtomicBool,
     disk_reclaim_pressured: AtomicBool,
-    #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
-    host_pressure_cache: std::sync::Mutex<Option<(std::time::Instant, bool)>>,
     fulls: AtomicU64,
-    floor: AtomicU64,
     target: AtomicU64,
     refaults_per_sec: AtomicU64,
     psi_some_avg10_bps: AtomicU64,
@@ -183,9 +248,10 @@ pub(super) fn full_on(daemon: &Daemon) -> bool {
     daemon.governor.full.load(Ordering::Relaxed)
 }
 
-/// cladefs: the budget of `daemon`, given its memory, if it was ([`FixedBudget`]).
-pub(super) fn fixed_on(daemon: &Daemon) -> Option<FixedBudget> {
-    daemon.governor.fixed.get().copied()
+/// The most `daemon`'s governor ever allows it ([`MemoryBounds::ceiling`]): no bound before it
+/// starts.
+pub(super) fn ceiling_on(daemon: &Daemon) -> u64 {
+    daemon.governor.bounds.get().map_or(u64::MAX, |bounds| bounds.ceiling)
 }
 
 /// Whether speculative `ExtentCache` lookahead (e.g. `BlockDevice` sequential node lookahead,
@@ -208,53 +274,13 @@ pub(crate) fn disk_reclaim_watermark(limit: u64) -> u64 {
     (limit / 8).max(256 << 20).min(limit / 2)
 }
 
-/// Whether the host or daemon governor is currently under memory pressure warranting `F_DISK`
-/// private-page reclaim (board 15816, board 16619).
-///
-/// - When governed (`floor > 0`), reads `governor.disk_reclaim_pressured` updated every 100 ms
-///   by [`decide`] from raw host `MemAvailable` against [`governed_disk_reclaim_watermarks`] and
-///   host-wide fullness (ignoring soft `ReclaimMode::IdleOnly` cache dips and `cladefsd`'s own
-///   cgroup cap on a spacious host).
-/// - When ungoverned (fixed `[memory].bytes` cap), honors `disk_reclaim_pressured` (e.g. tests)
-///   and otherwise caches a lightweight `/proc/meminfo` check for 250 ms, triggering when raw host
-///   `MemAvailable` falls below [`disk_reclaim_watermark`].
+/// Whether the governor last found the host short enough of memory to reclaim `F_DISK` private pages
+/// (board 15816, board 16619): by the host's raw `MemAvailable` against
+/// [`governed_disk_reclaim_watermarks`] and host-wide fullness, ignoring soft
+/// `ReclaimMode::IdleOnly` cache dips and `cladefsd`'s own cgroup cap on a spacious host.
 #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
 pub(crate) fn disk_reclaim_pressured_on(daemon: &Daemon) -> bool {
-    let g = &daemon.governor;
-    if g.disk_reclaim_pressured.load(Ordering::Relaxed) {
-        return true;
-    }
-    if g.floor.load(Ordering::Relaxed) > 0 {
-        return false;
-    }
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    {
-        const CACHE_TTL: Duration = Duration::from_millis(250);
-        let now = std::time::Instant::now();
-        {
-            let guard =
-                g.host_pressure_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((at, pressured)) = *guard
-                && now.saturating_duration_since(at) < CACHE_TTL
-            {
-                return pressured;
-            }
-        }
-        // Fail safe on `/proc/meminfo` read error: treat as pressured so reclaim still protects
-        // the host from OOM (procfs runs outside the simulation).
-        let pressured = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|raw| meminfo_of(&raw))
-            .is_none_or(|(total, avail)| avail < disk_reclaim_watermark(total));
-        let mut guard =
-            g.host_pressure_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some((now, pressured));
-        pressured
-    }
-    #[cfg(not(all(target_os = "linux", not(madsim))))]
-    {
-        false
-    }
+    daemon.governor.disk_reclaim_pressured.load(Ordering::Relaxed)
 }
 
 /// Whether the VM process `pid` resides in a cgroup v2 hierarchy with a finite `memory.max` whose
@@ -294,7 +320,7 @@ pub fn full() -> bool {
 /// cladefs: what the governor last found and did, for the daemon's metrics and `GetStats`
 /// (board 8565): whether the host is full ([`full`]); whether the daemon is under memory pressure;
 /// whether its extent cache is actively refault-thrashing; how often the host became full; the
-/// floor it keeps and the raw headroom-adjusted target allowance (0 for a daemon not governed);
+/// floor it keeps and the raw headroom-adjusted target allowance (0 until the governor starts);
 /// the current 1-second DAX part refault rate; and the last observed memory PSI averages in basis
 /// points (hundredths of a percent).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -309,9 +335,9 @@ pub struct Governed {
     pub thrashing: bool,
     /// How often the host became full.
     pub fulls: u64,
-    /// The floor the governor keeps the daemon's memory at, 0 for a daemon not governed.
+    /// The floor the governor keeps the daemon's memory at, 0 until it starts.
     pub floor: u64,
-    /// The governor's headroom-adjusted target allowance, 0 for a daemon not governed.
+    /// The governor's headroom-adjusted target allowance, 0 until it starts.
     pub target: u64,
     /// Current 1-second sliding-window DAX part refault rate (parts/sec).
     pub refaults_per_sec: u64,
@@ -338,7 +364,7 @@ pub(super) fn governed_on(daemon: &Daemon) -> Governed {
         pressured: daemon.governor.pressured.load(Ordering::Relaxed),
         thrashing: daemon.governor.thrashing.load(Ordering::Relaxed),
         fulls: daemon.governor.fulls.load(Ordering::Relaxed),
-        floor: daemon.governor.floor.load(Ordering::Relaxed),
+        floor: daemon.governor.bounds.get().map_or(0, |bounds| bounds.floor),
         target: daemon.governor.target.load(Ordering::Relaxed),
         refaults_per_sec: daemon.governor.refaults_per_sec.load(Ordering::Relaxed),
         psi_some_avg10_bps: daemon.governor.psi_some_avg10_bps.load(Ordering::Relaxed),
@@ -651,16 +677,17 @@ fn full_until(floor: u64) -> u64 {
     floor.saturating_add(floor / 4)
 }
 
-/// What the daemon may hold, holding `held`, of `host`, leaving `headroom`, and `floor` at least
-/// ([`floor`]): whole slabs, one at least. cladefs: and whether the host is full, the room under
-/// the floor, `was` it as the last look found it ([`full_until`]).
-pub fn allowance(held: u64, host: HostMemory, headroom: u64, floor: u64, was: bool) -> Allowance {
-    let room = (held + host.available).saturating_sub(headroom);
+/// What the daemon may hold, holding `held`, of `host`, within `bounds`: what leaves the headroom,
+/// the floor at least and the ceiling at most, in whole slabs. cladefs: and whether the host is
+/// full, the room under the floor, whatever the ceiling, `was` it as the last look found it
+/// ([`full_until`]).
+pub fn allowance(held: u64, host: HostMemory, bounds: &MemoryBounds, was: bool) -> Allowance {
+    let room = (held + host.available).saturating_sub(bounds.headroom);
     let full = match was {
-        true => room < full_until(floor),
-        false => room < floor,
+        true => room < full_until(bounds.floor),
+        false => room < bounds.floor,
     };
-    Allowance { bytes: (room.max(floor) / SLAB * SLAB).max(SLAB), full }
+    Allowance { bytes: room.max(bounds.floor).min(bounds.ceiling) / SLAB * SLAB, full }
 }
 
 /// Each tenant's share of `target` bytes by its weight, of `tenants`' (ID, weight): what it keeps
@@ -685,19 +712,17 @@ pub fn shares(target: u64, tenants: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// configuration.
 /// cladefs: a supervised service on the daemon's runtime ([`super::run::service`]), as its shrinks
 /// wait for the pages they evict holding no thread (board 2946).
-pub(super) fn start_on(daemon: &Arc<Daemon>, cfg: MemoryGovernorConfig) -> Result<(), String> {
-    let host = host_memory().map_err(|err| format!("reading the host's memory: {err}"))?;
-    let limit = limit(host.total);
-    let (headroom, floor) = (headroom_for(limit, cfg.headroom), floor_for(limit, cfg.floor));
-    // cladefs: its host's support checked by the doctor before the daemon started (board 14217).
-    daemon.governor.floor.store(floor, Ordering::Relaxed);
+pub(super) fn start_on(daemon: &Arc<Daemon>, bounds: MemoryBounds) -> Result<(), String> {
+    daemon.governor.bounds.set(bounds).map_err(|_| "the memory governor started already")?;
+    // Its first look comes only once its thread runs: within the memory it may have till then.
+    memory::apply_initial_limits(daemon, bounds.memory);
     // Unify periodic memory governance with reactive slab relief onto one OS eviction thread
     // outside madsim/Shuttle (board 11703), avoiding a second eviction loop competing with relief.
     #[cfg(not(madsim))]
     {
         daemon.host.cache().relieve_pressure();
         let weak = Arc::downgrade(daemon);
-        let mut tick = GovernorLoop::new(daemon.host.cache().refaults(), headroom, floor);
+        let mut tick = GovernorLoop::new(daemon.host.cache().refaults(), bounds);
         let mut started = false;
         if daemon.host.slabs().attach_governor(INTERVAL, move |service_relief| {
             if !started {
@@ -710,17 +735,18 @@ pub(super) fn start_on(daemon: &Arc<Daemon>, cfg: MemoryGovernorConfig) -> Resul
             let Some(daemon) = weak.upgrade() else { return };
             if let Some((allowance, mode)) = tick.sample_and_decide(&daemon) {
                 memory::govern_with_sync_on(&daemon, allowance, mode, service_relief);
+                record_pass(&daemon);
             }
         }) {
             return Ok(());
         }
     }
     let governing = Arc::clone(daemon);
-    crate::run::service(daemon, "memory governor", move || govern_every(governing, headroom, floor))
+    crate::run::service(daemon, "memory governor", move || govern_every(governing, bounds))
         .map_err(|err| format!("starting the memory governor: {err}"))
 }
 
-/// The host's support for governed mode on Linux (board 14217's doctor runs these, every one, before
+/// The host's support for the governor on Linux (board 14217's doctor runs these, every one, before
 /// the daemon starts, refusing if any fails): `cachestat(2)`; MGLRU enabled; host swap
 /// (`SwapTotal >= floor`), on zram alone ([`swap`]); and what shared reclaim needs ([`reclaim`]), a
 /// writable cgroup2 `/sys/fs/cgroup` plus either `CAP_DAC_OVERRIDE` or explicit
@@ -811,7 +837,7 @@ fn cgroup2_writable() -> Result<String, String> {
     Ok("cgroup v2, writable".into())
 }
 
-/// Governed mode's prerequisites, as [`governed_checks`] finds them: the first failing.
+/// The governor's prerequisites, as [`governed_checks`] finds them: the first failing.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(), String> {
     match governed_checks(floor, vm_cgroup_delegated).into_iter().find(|(_, found)| found.is_err())
@@ -827,7 +853,7 @@ pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(),
 /// `min_ttl_ms` if zero, and provisions a zstd zram swap device sized to `MemTotal` (zero physical
 /// RAM used until pages compress into it at ~4–5×) if host swap is below the governed floor.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
+pub fn setup_host(cfg: MemoryGovernorConfig) -> Result<(), String> {
     use confine::spawn::Spawn;
 
     struct ZramCleanup(Option<u32>);
@@ -873,7 +899,9 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
         .map_err(|err| format!("setup-host: reading /proc/meminfo: {err}"))?;
     let (total, _) = meminfo_of(&meminfo)
         .ok_or_else(|| "setup-host: /proc/meminfo missing MemTotal/MemAvailable".to_owned())?;
-    let required = floor_for(limit(total), floor);
+    let required = MemoryBounds::of(cfg, total, limit(total))
+        .map_err(|err| format!("setup-host: {err}"))?
+        .floor;
     let swap_total = swap_total_of(&meminfo);
     if swap_total >= required {
         log::info!(
@@ -947,12 +975,6 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     cleanup.0 = None;
     log::info!("cladefsd --setup-host: provisioned {dev_path} ({disksize} bytes, priority 100)");
     Ok(())
-}
-
-/// Starts the process's default daemon's memory governor.
-#[cfg(not(madsim))]
-pub fn start() -> Result<(), String> {
-    start_on(Daemon::process(), MemoryGovernorConfig::default())
 }
 
 /// Part refaults/sec at or above which the governor considers the extent cache actively thrashing
@@ -1050,13 +1072,14 @@ pub enum ReclaimMode {
     /// (`>= floor`) so `cladefsd` stops growing without surrendering hot mapped DAX extents in a
     /// ratchet loop.
     IdleOnly,
-    /// Genuine memory pressure (own cgroup `memory.max` tight/emergency, own cgroup PSI active,
-    /// or host low with active kernel memory pressure or emergency headroom): reclaim derived
-    /// caches and idle extents immediately, and shrink mapped DAX extents by at most
-    /// `max_shrink_bytes` toward `allowance` (never below `floor`).
+    /// Past the ceiling, or genuine memory pressure (own cgroup `memory.max` tight/emergency, own
+    /// cgroup PSI active, or host low with active kernel memory pressure or emergency headroom):
+    /// reclaim derived caches and idle extents immediately, and shrink mapped DAX extents by at
+    /// most `max_shrink_bytes` toward `allowance` (never below `floor`).
     Mapped {
-        /// Maximum mapped DAX bytes to evict in this tick (`u64::MAX` when own `memory.max` is
-        /// below the emergency watermark `headroom / 4` to prevent cgroup OOM kills).
+        /// Maximum mapped DAX bytes to evict in this tick (`u64::MAX` past the ceiling, and when
+        /// own `memory.max` is below the emergency watermark `headroom / 4` to prevent cgroup OOM
+        /// kills).
         max_shrink_bytes: u64,
     },
 }
@@ -1139,18 +1162,18 @@ fn psi_delta_us(psi: Option<MemoryPressure>, prev: &mut Option<u64>) -> u64 {
 }
 
 /// Computes the governor's reclaim and backpressure decision for one tick from the daemon's
-/// governed bytes, host/cgroup memory and PSI sample, headroom, floor, 1-second refault rate, and
-/// elapsed time since the previous tick.
+/// governed bytes, host/cgroup memory and PSI sample, bounds, 1-second refault rate, and elapsed time
+/// since the previous tick.
 pub fn decide(
     held: u64,
     sample: MemorySample,
-    headroom: u64,
-    floor: u64,
+    bounds: &MemoryBounds,
     refaults_per_sec: u64,
     elapsed: Duration,
     state: &mut PolicyState,
 ) -> Decision {
-    let base = allowance(held, sample.host, headroom, floor, state.full);
+    let MemoryBounds { ceiling, headroom, floor, .. } = *bounds;
+    let base = allowance(held, sample.host, bounds, state.full);
     let thrashing = match state.thrashing {
         true => refaults_per_sec > REFAULT_THRASH_EXIT,
         false => refaults_per_sec >= REFAULT_THRASH_ENTER,
@@ -1191,9 +1214,10 @@ pub fn decide(
     let rate_limited = (excess / 4).clamp(MAPPED_SHRINK_MIN, MAPPED_SHRINK_MAX);
     let mode = if held <= base.bytes {
         ReclaimMode::None
-    } else if cgroup_emergency {
-        // Own cgroup `memory.max` critically low (< headroom / 4): shrink promptly to avoid
-        // cgroup OOM kill, even while refaulting.
+    } else if held > ceiling || cgroup_emergency {
+        // Past its ceiling, or own cgroup `memory.max` critically low (< headroom / 4): shrink
+        // promptly, to hold no more than it was given, or to avoid cgroup OOM kill, even while
+        // refaulting.
         ReclaimMode::Mapped { max_shrink_bytes: u64::MAX }
     } else if host_emergency {
         // Host `MemAvailable` critically low (< headroom / 4): never let `thrashing` veto host
@@ -1241,8 +1265,9 @@ pub fn decide(
 }
 
 struct GovernorLoop {
-    headroom: u64,
-    floor: u64,
+    bounds: MemoryBounds,
+    #[cfg(madsim)]
+    others: simulated::Others,
     policy: PolicyState,
     refaults: RefaultWindow,
     last_tick: std::time::Instant,
@@ -1253,11 +1278,12 @@ struct GovernorLoop {
 }
 
 impl GovernorLoop {
-    fn new(initial_refaults: u64, headroom: u64, floor: u64) -> Self {
+    fn new(initial_refaults: u64, bounds: MemoryBounds) -> Self {
         let now = std::time::Instant::now();
         Self {
-            headroom,
-            floor,
+            bounds,
+            #[cfg(madsim)]
+            others: simulated::Others::default(),
             policy: PolicyState::default(),
             refaults: RefaultWindow::new(initial_refaults),
             last_tick: now,
@@ -1271,6 +1297,10 @@ impl GovernorLoop {
     fn sample_and_decide(&mut self, daemon: &Arc<Daemon>) -> Option<(u64, ReclaimMode)> {
         let now = std::time::Instant::now();
         let elapsed = now.saturating_duration_since(self.last_tick).max(Duration::from_millis(1));
+        let held = memory::governed_bytes_on(daemon);
+        #[cfg(madsim)]
+        let sample = self.others.sample(self.bounds.ceiling, held);
+        #[cfg(not(madsim))]
         let sample = match memory_sample() {
             Ok(sample) => sample,
             Err(err) => {
@@ -1285,16 +1315,8 @@ impl GovernorLoop {
         let was_full = daemon.governor.full.load(Ordering::Relaxed);
         let was_thrashing = daemon.governor.thrashing.load(Ordering::Relaxed);
         self.policy.full = was_full;
-        let held = memory::governed_bytes_on(daemon);
-        let decision = decide(
-            held,
-            sample,
-            self.headroom,
-            self.floor,
-            refaults_per_sec,
-            elapsed,
-            &mut self.policy,
-        );
+        let decision =
+            decide(held, sample, &self.bounds, refaults_per_sec, elapsed, &mut self.policy);
         let reported_psi = sample.cgroup_psi.or(sample.host_psi).unwrap_or_default();
         daemon.governor.pressured.store(decision.pressured, Ordering::Relaxed);
         daemon.governor.thrashing.store(decision.thrashing, Ordering::Relaxed);
@@ -1320,7 +1342,7 @@ impl GovernorLoop {
                 "cladefsd: the host's memory is {}: {} bytes available, the floor {}",
                 if decision.full { "full, making no cell more" } else { "no longer full" },
                 sample.host.available,
-                self.floor
+                self.bounds.floor
             );
         }
         if decision.thrashing != was_thrashing {
@@ -1330,7 +1352,7 @@ impl GovernorLoop {
                 if decision.thrashing { "detected, holding mapped extents" } else { "cleared" },
                 sample.host.available,
                 decision.allowance,
-                self.floor
+                self.bounds.floor
             );
         }
         daemon.governor.full.store(decision.full, Ordering::Relaxed);
@@ -1341,7 +1363,7 @@ impl GovernorLoop {
                 self.last_cold_harvest = now;
                 if !decision.thrashing
                     && (decision.pressured
-                        || sample.host.available < self.headroom.saturating_mul(2))
+                        || sample.host.available < self.bounds.headroom.saturating_mul(2))
                 {
                     spawn_cold_harvest(daemon);
                 }
@@ -1350,7 +1372,7 @@ impl GovernorLoop {
                 self.last_reclaim = now;
                 // By the host's own `MemAvailable`, never the room in the daemon's cgroup, if
                 // limited: what is swapped out elsewhere makes none there.
-                let watermark = reclaim::watermark(self.headroom, self.floor, held);
+                let watermark = reclaim::watermark(self.bounds.headroom, self.bounds.floor, held);
                 let target = reclaim::target(watermark);
                 if sample.host_available < watermark
                     && reclaim::pass_budget(target, sample.host_available, sample.swap) > 0
@@ -1364,7 +1386,7 @@ impl GovernorLoop {
         // that it doesn't push the VMs' memory out only to take the room itself.
         #[cfg(all(target_os = "linux", not(madsim)))]
         let effective_allowance = if reclaim::holds_growth(daemon, now) {
-            let held_aligned = held.div_ceil(SLAB).saturating_mul(SLAB).max(self.floor);
+            let held_aligned = held.div_ceil(SLAB).saturating_mul(SLAB).max(self.bounds.floor);
             decision.allowance.min(held_aligned)
         } else {
             decision.allowance
@@ -1376,70 +1398,60 @@ impl GovernorLoop {
     }
 }
 
-/// cladefs: governs `daemon`'s memory now and every [`INTERVAL`] after, leaving `headroom` free
-/// and keeping `floor` ([`start_on`]), used when no OS eviction thread runs (madsim / Shuttle).
-async fn govern_every(daemon: Arc<Daemon>, headroom: u64, floor: u64) {
-    let mut tick = GovernorLoop::new(daemon.host.cache().refaults(), headroom, floor);
+/// cladefs: governs `daemon`'s memory now and every [`INTERVAL`] after, within `bounds`
+/// ([`start_on`]), used when no OS eviction thread runs (madsim / Shuttle).
+async fn govern_every(daemon: Arc<Daemon>, bounds: MemoryBounds) {
+    let mut tick = GovernorLoop::new(daemon.host.cache().refaults(), bounds);
     loop {
         if let Some((effective_allowance, mode)) = tick.sample_and_decide(&daemon) {
             memory::govern_with_on(&daemon, effective_allowance, mode).await;
+            record_pass(&daemon);
         }
         tokio::time::sleep(INTERVAL).await;
     }
 }
 
-/// cladefs: the memory of a daemon given its memory (`[memory].bytes`, board 17698, hotbed
-/// question 733): its caches', what a governed daemon's governor allows it, constant here, the
-/// extent cache and every cache the governor trims within its allowance
-/// ([`super::memory::govern_with_on`]: the cells' page cache, the parts held for framings, the
-/// recent parts and tails, the framings' spare buffers, the decoded maps kept), and its
-/// tenants' bytes in flight within a quarter of it; and the bounds of its work that went by a
-/// governed host's defaults, scaled to it: its uploads' memory and its cells' dirty pages. The
-/// rest of its work keeps its own bounds, as a governed daemon's headroom takes them
-/// (`crate::process::AnonBudget`). Before, the governor ran not at all for such a daemon, and its
-/// page cache and uploads went by their defaults (256 MiB, 512 MiB), so that a daemon given 64
-/// MiB held 183 MiB a cold restart after: the RewindVM's full_chaos suite saw a guest's kernel kill
-/// it so.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FixedBudget {
-    /// Its caches' memory, `[memory].bytes`: the governor's allowance.
-    pub caches: u64,
-    /// The upload memory: `[bucket].upload_memory`, or the caches' memory, no less than the
-    /// largest object an upload holds whole, an extent's, and no more than a small governed host's
-    /// ([`local_cell::upload::UPLOAD_BYTES`]).
-    pub uploads: u64,
-    /// The dirty bytes past which the cells' writers wait for write-back, which the page cache
-    /// holds past its caches' share: a fifth of the caches, as the governor sizes the page cache's
-    /// own bound (`local_cell::pages::PageCache::size_to`), 8 MiB at least.
-    pub dirty: u64,
-}
+/// A simulated host's memory, which the governor governs its daemon by as by a real host's: the
+/// process's `/proc` is the test host's, which every simulated host would share.
+#[cfg(madsim)]
+mod simulated {
+    use super::{HostMemory, HostSwap, MemorySample};
 
-impl FixedBudget {
-    /// The budget of a daemon given `caches`, its uploads' memory `uploads` if set.
-    pub fn of(caches: u64, uploads: Option<u64>) -> Self {
-        let uploads = uploads.unwrap_or_else(|| Self::default_uploads(caches));
-        Self { caches, uploads, dirty: (caches / 5).max(8 << 20) }
+    /// All the memory of a host whose daemon may hold `ceiling`: twice that, so that, the headroom
+    /// (half of so small a host) left, the daemon may hold its ceiling while nothing else takes any.
+    pub(super) fn total(ceiling: u64) -> u64 {
+        ceiling.saturating_mul(2)
     }
 
-    /// The upload memory of a daemon given `caches`, unless set: as much, an extent's at least,
-    /// and no more than a small governed host's.
-    pub fn default_uploads(caches: u64) -> u64 {
-        caches.clamp(cladefs_core::OpenCell::MAX_EXTENT, local_cell::upload::UPLOAD_BYTES)
+    /// What else on the host, its VMs, holds of its memory.
+    #[derive(Default)]
+    pub(super) struct Others {
+        bytes: u64,
     }
 
-    /// The options of the page cache of a daemon of this budget: dirty within [`Self::dirty`],
-    /// written back from a quarter of it, clean within the caches', which the governor sizes it to.
-    pub fn pages(&self) -> local_cell::pages::Options {
-        local_cell::pages::Options {
-            background: self.dirty / 4,
-            hard: self.dirty,
-            most: self.caches,
-            ..local_cell::pages::Options::default()
+    impl Others {
+        /// The host's memory as a daemon of `ceiling` holding `held` finds it, others taking some of
+        /// it and giving it back as the run says: a quarter of the ceiling at most, which leaves the
+        /// daemon three quarters, so never full, as a run's cells are to be made.
+        pub(super) fn sample(&mut self, ceiling: u64, held: u64) -> MemorySample {
+            if bucket_cell::buggify!(0.1) {
+                self.bytes = bucket_cell::buggify::below(ceiling / 4 + 1);
+            }
+            let total = total(ceiling);
+            let available = total.saturating_sub(held).saturating_sub(self.bytes);
+            MemorySample {
+                host: HostMemory { total, available },
+                host_available: available,
+                cgroup_available: None,
+                host_psi: None,
+                cgroup_psi: None,
+                swap: HostSwap::default(),
+            }
         }
     }
 }
 
-/// Highest cache total held for three consecutive fixed-budget passes. A stats poll
+/// Highest cache total held for three consecutive passes. A stats poll
 /// can miss a trim entirely or see one between-pass spike for several reads (board 18868).
 #[derive(Default)]
 struct Sustained {
@@ -1459,7 +1471,7 @@ impl Sustained {
     }
 }
 
-fn record_fixed_pass(daemon: &Daemon) {
+fn record_pass(daemon: &Daemon) {
     if daemon.stats_file.get().is_some_and(Option::is_some) {
         let now = memory::Held::on(daemon);
         daemon.governor.sustained.lock().unwrap().record(now);
@@ -1487,38 +1499,6 @@ fn sustained_cache_peak_requires_three_consecutive_passes() {
         window.record(memory::Held { slabs, ..Default::default() });
         assert_eq!(window.peak.map(|held| held.caches()), expected);
     }
-}
-
-/// cladefs: governs `daemon`'s memory within `budget` now and every [`INTERVAL`] after, as
-/// [`start_on`] does a governed daemon's, but for its allowance, the budget's caches' share
-/// whatever the host's memory: a supervised service on the daemon's runtime under madsim, else
-/// a tick of the eviction thread.
-pub(super) fn start_fixed_on(daemon: &Arc<Daemon>, budget: FixedBudget) -> Result<(), String> {
-    daemon.governor.fixed.set(budget).map_err(|_| "the memory governor started already")?;
-    let allowance = budget.caches;
-    memory::apply_initial_fixed_limits(daemon, allowance);
-    let mode = ReclaimMode::Mapped { max_shrink_bytes: u64::MAX };
-    #[cfg(not(madsim))]
-    {
-        daemon.host.cache().relieve_pressure();
-        let weak = Arc::downgrade(daemon);
-        if daemon.host.slabs().attach_governor(INTERVAL, move |service_relief| {
-            let Some(daemon) = weak.upgrade() else { return };
-            memory::govern_with_sync_on(&daemon, allowance, mode, service_relief);
-            record_fixed_pass(&daemon);
-        }) {
-            return Ok(());
-        }
-    }
-    let governing = Arc::clone(daemon);
-    crate::run::service(daemon, "memory governor", move || async move {
-        loop {
-            memory::govern_with_on(&governing, allowance, mode).await;
-            record_fixed_pass(&governing);
-            tokio::time::sleep(INTERVAL).await;
-        }
-    })
-    .map_err(|err| format!("starting the memory governor: {err}"))
 }
 
 /// Runs one non-overlapping background blocking task guarded by an `AtomicBool` on `daemon`,
@@ -1608,11 +1588,4 @@ pub fn pressured(was: bool, spare: u64, headroom: u64) -> bool {
 /// so a disk recovering in the hysteresis band still throttles its writers.
 pub(super) fn pressure_threshold(was: bool, headroom: u64) -> u64 {
     if was { headroom.saturating_add(headroom / 4) } else { headroom }
-}
-
-/// The size of physical memory for a governed daemon: all of the host's, in whole slabs. The
-/// host's limit on mappings bounds none of it, as the daemon maps none of it (doc-26).
-pub fn memory_bytes() -> Result<u64, String> {
-    let host = host_memory().map_err(|err| format!("reading the host's memory: {err}"))?;
-    Ok(host.total / SLAB * SLAB)
 }

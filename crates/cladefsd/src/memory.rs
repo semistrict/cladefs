@@ -8,7 +8,7 @@
 //! past the tenant's, any tenant's past the total; with none left to evict, what would take more
 //! fails with `ENOMEM` (the slabs' relief, with `crate::cache`'s evictor), and the daemon
 //! goes on. cladefs: but for a page-in past the total, as the host's memory is full, which waits
-//! for a page rather than fail its guest's fault, which killed its VM (`slabs::room_may_come`,
+//! for a page rather than fail its guest's fault, which killed its VM (`HostSlabs::room_may_come`,
 //! board 5662); the governor keeps a floor and refuses cells meanwhile (`super::governor`).
 //! cladefs: the private pages of a window that copies on write are its VM process's
 //! memory, not the daemon's, and count against none of this (backlog doc-13, TASK-501). Its
@@ -29,9 +29,6 @@ pub(super) struct State {
     /// The tenants alive, and their limits, under one lock, so that a tenant made as its limit is
     /// set is limited as it was set.
     registry: Mutex<Registry>,
-    /// cladefs: what the governor allows every tenant's memory together, as the host's free memory
-    /// goes ([`super::governor`], TASK-358): unlimited for a daemon not governed.
-    governed: AtomicU64,
     /// cladefs: the parts of segments the daemon's cells pack as they fill, held until their
     /// framings (`local_cell::HeldParts`, TASK-400).
     held_parts: Arc<local_cell::HeldParts>,
@@ -64,8 +61,8 @@ impl State {
                 budgets: HashMap::new(),
                 in_flight: None,
                 total: None,
+                governed: None,
             }),
-            governed: AtomicU64::new(u64::MAX),
             held_parts: local_cell::HeldParts::new(),
             tenant_in_flight: Arc::new(AtomicU64::new(DEFAULT_TENANT_IN_FLIGHT)),
             total_in_flight: Arc::new(InFlight::made(DefaultBudget::Fixed(
@@ -139,6 +136,30 @@ struct Registry {
     /// cladefs: the limit on every tenant's memory together the control API set, if it did, which
     /// the governor's allowance lowers further ([`govern`]).
     total: Option<u64>,
+    /// cladefs: what the governor allows every tenant's memory together, as the host's free memory
+    /// goes ([`super::governor`], TASK-358), once it has said.
+    governed: Option<GovernedCap>,
+}
+
+/// The governor's cap on every tenant's memory together.
+#[derive(Clone, Copy, Debug)]
+struct GovernedCap {
+    bytes: u64,
+    /// The most it comes to, however much memory the host has free: the slabs' share of the
+    /// governor's ceiling ([`Pinned::slabs_of`]).
+    most: u64,
+}
+
+/// The cap on every tenant's memory together, the least of the control API's limit, `total`, and the
+/// governor's, `governed`; and whether it grows as the host's memory comes back, being under the
+/// most the two ever let it be, in whole pages, as the cap is kept
+/// (`cladefs_core::slabs::HostSlabs::set_total_cap`).
+fn total_cap(total: Option<u64>, governed: Option<GovernedCap>) -> (Option<u64>, bool) {
+    let total = total.unwrap_or(u64::MAX);
+    let (bytes, most) = governed.map_or((u64::MAX, u64::MAX), |cap| (cap.bytes, cap.most));
+    let (cap, most) = (total.min(bytes), total.min(most));
+    let page = cladefs_core::slabs::page_size();
+    ((cap != u64::MAX).then_some(cap), cap / page < most / page)
 }
 
 impl Registry {
@@ -163,23 +184,14 @@ impl Registry {
     }
 
     /// Limits every tenant's memory together to the least of the control API's limit and the
-    /// governor's allowance, which is the host's memory if `hosts`.
-    fn apply_total(&self, host: &cladefs_core::Host, governed: u64, hosts: bool) {
-        let cap = self.total.unwrap_or(u64::MAX).min(governed);
-        host.slabs().set_total_cap((cap != u64::MAX).then_some(cap));
-        // cladefs: whose the cap is: the governor's of the host's memory, which page-ins finding no
-        // page wait out, as the host's memory comes back; or the control API's, or a fixed
-        // budget's, which never grows, which they fail past (board 5662, board 17698).
-        host.cache().set_total_is_the_hosts(
-            hosts && governed != u64::MAX && governed <= self.total.unwrap_or(u64::MAX),
-        );
+    /// governor's cap.
+    fn apply_total(&self, host: &cladefs_core::Host) {
+        let (cap, grows) = total_cap(self.total, self.governed);
+        // cladefs: a cap the host's memory sets is waited out by page-ins finding no page, as that
+        // comes back; at the control API's, or the governor's ceiling, which never grows, they fail
+        // (board 5662, board 17698).
+        host.slabs().set_total_cap(cap, grows);
     }
-}
-
-/// cladefs: whether `daemon`'s governor allows its memory the host's, which comes back, rather than
-/// a fixed budget's, which never grows (`crate::governor::FixedBudget`, board 17698).
-fn hosts_memory(daemon: &Daemon) -> bool {
-    crate::governor::fixed_on(daemon).is_none()
 }
 
 /// The tenant of the ID `id` on `daemon`, whose cells are in `dirs` (canonical, sorted), alive,
@@ -235,8 +247,7 @@ pub(super) fn set_limit_on(
     let Some(id) = tenant else {
         let mut registry = daemon.memory.registry.lock().unwrap();
         registry.total = bytes;
-        let governed = daemon.memory.governed.load(Ordering::Relaxed);
-        registry.apply_total(&daemon.host, governed, hosts_memory(daemon));
+        registry.apply_total(&daemon.host);
         return Ok(());
     };
     crate::grants::check_tenant(id)?;
@@ -410,20 +421,17 @@ pub(super) async fn govern_on(daemon: &Arc<Daemon>, allowance: u64) {
     .await
 }
 
-/// Applies the initial fixed-budget bounds on `daemon` before the first periodic governor tick
-/// runs so `in_flight`, `F_DISK` commit queues, and `BlockDevice` buffers are constrained from
-/// startup.
-pub(super) fn apply_initial_fixed_limits(daemon: &Daemon, allowance: u64) {
-    trim_derived_caches(daemon, allowance);
-    let registry = daemon.memory.registry.lock().unwrap();
-    registry.apply_total(&daemon.host, allowance, hosts_memory(daemon));
+/// Holds `daemon`'s memory within `allowance` before its governor's first look, so that `in_flight`,
+/// `F_DISK` commit queues, and `BlockDevice` buffers are constrained from startup.
+pub(super) fn apply_initial_limits(daemon: &Daemon, allowance: u64) {
+    let pinned = trim_derived_caches(daemon, allowance);
+    let slab_allowance = pinned.slabs_of(allowance);
+    apply_governed_cap(daemon, pinned, slab_allowance);
 }
 
-/// Trims all derived (non-slab) caches on `daemon` to fit within `allowance`, and returns the
-/// slab budget remaining after active `F_DISK` commit buffers and `BlockDevice` dirty/plan buffers
-/// are accounted for.
-fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> u64 {
-    daemon.memory.governed.store(allowance, Ordering::Relaxed);
+/// Trims all derived (non-slab) caches on `daemon` to fit within `allowance`, and returns what of
+/// them stays, which the slabs do without ([`Pinned::slabs_of`]).
+fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> Pinned {
     // cladefs: every tenant's bytes in flight within a share of what it allows (board 8465).
     let commit_limit = allowance / GOVERNED_IN_FLIGHT_SHARE;
     total_in_flight_on(daemon).govern(commit_limit);
@@ -484,18 +492,34 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> u64 {
     if cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host) > room {
         cladefs_core::host_cell::evict_decoded_on(&daemon.host, room);
     }
-    // Deduct un-evictable non-slab cache holders (active F_DISK commits, BlockDevice buffers,
-    // pinned held-parts, versions, and any dirty-page overshoot past the page cache's dirty budget)
-    // from the slab allowance so total sustained caches remain within `allowance + dirty`, while
-    // keeping a floor of `allowance / 2` so transient `held-parts` spikes cannot crush
-    // `ExtentCache` below active page-ins and trigger `ENOMEM`.
-    let dirty_slack = (allowance / 5).max(8 << 20);
-    let pinned_non_slab = disk_and_block
-        .saturating_add(parts.bytes())
-        .saturating_add(daemon.versions.bytes(daemon))
-        .saturating_add(pages.usage().dirty.saturating_sub(dirty_slack));
-    let slab_floor = (allowance / 2 / SLAB * SLAB).max(SLAB);
-    (allowance.saturating_sub(pinned_non_slab) / SLAB * SLAB).max(slab_floor)
+    Pinned {
+        held: disk_and_block
+            .saturating_add(parts.bytes())
+            .saturating_add(daemon.versions.bytes(daemon)),
+        dirty: pages.usage().dirty,
+    }
+}
+
+/// What the daemon's caches beside the slabs hold that can't be evicted.
+#[derive(Clone, Copy, Debug)]
+struct Pinned {
+    /// Active F_DISK commits, BlockDevice buffers, held parts and versions.
+    held: u64,
+    /// The cells' dirty pages.
+    dirty: u64,
+}
+
+impl Pinned {
+    /// The slabs' share of `allowance`: what this leaves of it, any dirty pages past their budget
+    /// among it, so that total sustained caches remain within `allowance + dirty`; half of it at
+    /// least, so that transient `held-parts` spikes cannot crush `ExtentCache` below active page-ins
+    /// and trigger `ENOMEM`.
+    fn slabs_of(self, allowance: u64) -> u64 {
+        let dirty_slack = (allowance / 5).max(8 << 20);
+        let pinned = self.held.saturating_add(self.dirty.saturating_sub(dirty_slack));
+        let slab_floor = (allowance / 2 / SLAB * SLAB).max(SLAB);
+        (allowance.saturating_sub(pinned) / SLAB * SLAB).max(slab_floor)
+    }
 }
 
 fn weighted_tenants(daemon: &Daemon) -> Vec<(u64, u64)> {
@@ -557,10 +581,12 @@ fn record_idle_scan(
     }
 }
 
-fn apply_governed_cap(daemon: &Daemon, effective_cap: u64) {
-    let registry = daemon.memory.registry.lock().unwrap();
-    daemon.memory.governed.store(effective_cap, Ordering::Relaxed);
-    registry.apply_total(&daemon.host, effective_cap, hosts_memory(daemon));
+/// Caps every tenant's memory together at `cap`, the daemon's other caches holding `pinned`.
+fn apply_governed_cap(daemon: &Daemon, pinned: Pinned, cap: u64) {
+    let most = pinned.slabs_of(crate::governor::ceiling_on(daemon));
+    let mut registry = daemon.memory.registry.lock().unwrap();
+    registry.governed = Some(GovernedCap { bytes: cap, most });
+    registry.apply_total(&daemon.host);
 }
 
 /// cladefs: `daemon`'s governor's look at the host's memory under `mode`: always trims derived
@@ -607,11 +633,11 @@ pub(super) async fn govern_with_on(
     // cladefs: its shrinks wait for what they evict this long at most, together (board 8535,
     // board 14813).
     let mut budget = WaitBudget::new();
-    let slab_allowance = trim_derived_caches(daemon, allowance);
+    let pinned = trim_derived_caches(daemon, allowance);
+    let slab_allowance = pinned.slabs_of(allowance);
 
     if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= slab_allowance {
-        let registry = daemon.memory.registry.lock().unwrap();
-        registry.apply_total(&daemon.host, slab_allowance, hosts_memory(daemon));
+        apply_governed_cap(daemon, pinned, slab_allowance);
         return;
     }
 
@@ -630,7 +656,7 @@ pub(super) async fn govern_with_on(
     }
 
     let effective_cap = effective_cap_for(daemon, slab_allowance, mode);
-    apply_governed_cap(daemon, effective_cap);
+    apply_governed_cap(daemon, pinned, effective_cap);
 
     if let ReclaimMode::Mapped { .. } = mode
         && daemon.host.slabs().arenas_bytes() > effective_cap
@@ -691,12 +717,12 @@ fn govern_with_sync_on_wait(
     use cladefs_core::cache::EvictScope;
 
     let mut budget = WaitBudget::new();
-    let slab_allowance = trim_derived_caches(daemon, allowance);
+    let pinned = trim_derived_caches(daemon, allowance);
+    let slab_allowance = pinned.slabs_of(allowance);
     wait.service_relief();
 
     if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= slab_allowance {
-        let registry = daemon.memory.registry.lock().unwrap();
-        registry.apply_total(&daemon.host, slab_allowance, hosts_memory(daemon));
+        apply_governed_cap(daemon, pinned, slab_allowance);
         return;
     }
 
@@ -721,7 +747,7 @@ fn govern_with_sync_on_wait(
     }
 
     let effective_cap = effective_cap_for(daemon, slab_allowance, mode);
-    apply_governed_cap(daemon, effective_cap);
+    apply_governed_cap(daemon, pinned, effective_cap);
 
     if let ReclaimMode::Mapped { .. } = mode
         && daemon.host.slabs().arenas_bytes() > effective_cap
@@ -1365,4 +1391,34 @@ pub(super) fn in_flight_of_a_tenant(daemon: &Daemon) -> Arc<InFlight> {
         DefaultBudget::Shared(Arc::clone(&daemon.memory.tenant_in_flight)),
         RESERVED_IN_FLIGHT,
     )
+}
+
+/// Which cap a page-in finding no page waits out: one the host's memory, coming back, would raise.
+/// Any other would keep the fault waiting for good (review 1843).
+#[cfg(test)]
+#[test]
+fn only_a_cap_the_hosts_memory_raises_is_waited_out() {
+    const MIB: u64 = 1 << 20;
+    const CEILING: u64 = 64 * MIB;
+    let grows = |total: Option<u64>, held: u64, cap: u64| {
+        let most = Pinned { held, dirty: 0 }.slabs_of(CEILING);
+        total_cap(total, Some(GovernedCap { bytes: cap, most })).1
+    };
+    // The host short: until its memory comes back.
+    assert!(grows(None, 0, CEILING - SLAB));
+    // At the ceiling, though the governor allows less for now: mapped extents hold it all
+    // (`ReclaimMode::IdleOnly`), other caches holding some of it or not.
+    assert!(!grows(None, 0, CEILING));
+    assert!(!grows(None, 8 * MIB, CEILING - 8 * MIB));
+    assert!(!grows(None, 40 * MIB, CEILING / 2), "the slabs' half, whatever the others hold");
+    // At the control API's limit, to the page: the governor's cap the same, or a little under.
+    let limit = 32 * MIB;
+    for total in [limit, limit + 1, limit - 1] {
+        assert!(!grows(Some(total), 0, limit), "{total}");
+        assert!(!grows(Some(total), 0, CEILING), "{total}");
+    }
+    assert!(grows(Some(limit + SLAB), 0, limit));
+    // No governor yet.
+    assert_eq!(total_cap(Some(limit), None), (Some(limit), false));
+    assert_eq!(total_cap(None, None), (None, false));
 }

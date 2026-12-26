@@ -73,8 +73,8 @@ impl MemoryTracker {
         self.retain_cap.load(Ordering::Relaxed).min(usize::MAX as u64) as usize
     }
 
-    /// Governed dirty-buffer ceiling advised to writers (such as FUSE), or `u64::MAX` when
-    /// ungoverned.
+    /// Governed dirty-buffer ceiling advised to writers (such as FUSE), or `u64::MAX` until
+    /// the governor says.
     pub fn dirty_limit(&self) -> u64 {
         self.dirty_limit.load(Ordering::Relaxed)
     }

@@ -17,12 +17,12 @@ pub const UPLOAD_BYTES: u64 = 512 << 20;
 /// budget.
 pub const MAX_DEFAULT_UPLOAD_BYTES: u64 = 4 << 30;
 
-/// Computes the default host-wide upload memory budget from available host/daemon memory
-/// (board 17253): `host_memory / 32`, clamped to [`UPLOAD_BYTES`]..=[`MAX_DEFAULT_UPLOAD_BYTES`].
-/// Keeps the 512 MiB default on hosts <= 16 GiB RAM (and small-RAM tests) while scaling
-/// up to 4 GiB on 128+ GiB hosts.
-pub fn default_upload_memory_for(host_memory: u64) -> u64 {
-    (host_memory / 32).clamp(UPLOAD_BYTES, MAX_DEFAULT_UPLOAD_BYTES)
+/// Computes the default host-wide upload memory budget of a daemon that may have `memory`
+/// (board 17253): `memory / 32`, clamped to [`UPLOAD_BYTES`]..=[`MAX_DEFAULT_UPLOAD_BYTES`], so
+/// 512 MiB with 16 GiB or less and 4 GiB with 128 GiB or more; but no more than `memory` itself,
+/// for one given little (board 17698).
+pub fn default_upload_memory_for(memory: u64) -> u64 {
+    (memory / 32).clamp(UPLOAD_BYTES, MAX_DEFAULT_UPLOAD_BYTES).min(memory)
 }
 
 /// What a host gives its cells' uploaders: the runtime they run on, sized by the host, not by

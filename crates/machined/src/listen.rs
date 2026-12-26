@@ -307,8 +307,6 @@ pub async fn start(config: Config) -> io::Result<Server> {
         #[cfg(target_os = "linux")]
         config.cgroup_base,
         #[cfg(target_os = "linux")]
-        config.allow_ungoverned_cgroup,
-        #[cfg(target_os = "linux")]
         config.vm_uid_base,
     )?);
     let service = Service::new(machines.clone());
@@ -434,8 +432,6 @@ mod external_tests {
             cladefs: CladefsMode::External(cladefs_socket),
             #[cfg(target_os = "linux")]
             cgroup_base: None,
-            #[cfg(target_os = "linux")]
-            allow_ungoverned_cgroup: true,
             #[cfg(target_os = "linux")]
             vm_uid_base: None,
         }

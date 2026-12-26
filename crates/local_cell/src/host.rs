@@ -330,7 +330,7 @@ impl Host {
         self.bucket_threads.store(threads.clamp(1, 64), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Bounds this host's page cache as `options` say (a daemon given its memory, board 17698):
+    /// Bounds this host's page cache as `options` say (a daemon scaling it to its memory, board 17698):
     /// made with them if it isn't yet, bounded anew if it is, as a host a daemon boots on again
     /// has it ([`crate::pages::PageCache::bound`]).
     pub fn configure_pages(&self, options: crate::pages::Options) {

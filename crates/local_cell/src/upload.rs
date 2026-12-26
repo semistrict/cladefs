@@ -3695,7 +3695,10 @@ mod in_flight_window_tests {
     }
 
     #[test]
-    fn default_upload_memory_scales_with_host_ram() {
+    fn default_upload_memory_scales_with_the_daemons_memory() {
+        assert_eq!(default_upload_memory_for(64 << 20), 64 << 20);
+        assert_eq!(default_upload_memory_for(96 << 20), 96 << 20);
+        assert_eq!(default_upload_memory_for(1 << 30), UPLOAD_BYTES);
         assert_eq!(default_upload_memory_for(4 << 30), UPLOAD_BYTES);
         assert_eq!(default_upload_memory_for(16 << 30), UPLOAD_BYTES);
         assert_eq!(default_upload_memory_for(32 << 30), 1 << 30);

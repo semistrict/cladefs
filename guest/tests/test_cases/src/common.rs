@@ -449,12 +449,11 @@ fn mem_total(meminfo: &str) -> anyhow::Result<u64> {
 
 /// An extent daemon of the test's own, CLADEFSD_BIN, serving at `socket`, and its control API
 /// beside it ([`control`]), once this returns, with `env` in its environment. Its memory is
-/// `memory` bytes, fixed, if given: a case that tests the daemon at a known size passes one, and
-/// says why. Otherwise it is CLADEFSD_MEMORY's, `env`'s or this process's, if set (an A/B's fixed
-/// side, scripts/test-e2e.sh); otherwise governed, as production's daemon is (no MEMORY_BYTES:
-/// `cladefsd::governor`, board 14529), and on a host that can't run governed the daemon refuses
-/// to start, saying why (`cladefsd --doctor`), and so does the case: no case quietly tests another
-/// mode than production's. It logs to `<name>.log` in the test's directory.
+/// governed, as production's daemon's is (`cladefsd::governor`, board 14529), and at most `memory`
+/// bytes if given: a case that tests the daemon at a known size passes one, and says why. Otherwise
+/// at most CLADEFSD_MEMORY's, `env`'s or this process's, if set (an A/B's sides alike,
+/// scripts/test-e2e.sh). On a host that can't run its governor the daemon refuses to start, saying
+/// why (`cladefsd --doctor`), and so does the case. It logs to `<name>.log` in the test's directory.
 /// cladefs: it keeps what its cells read from their bucket in a part cache of its own,
 /// `<name>-cache` in the test's directory, as production's daemon keeps it on the host's disk
 /// (`CLADEFSD_PART_CACHE`, doc-7), unless `env` or this process says otherwise, empty for none: one
@@ -469,7 +468,7 @@ pub fn spawn_daemon(
     env: &[(&str, &std::ffi::OsStr)],
     memory: Option<u64>,
 ) -> anyhow::Result<std::process::Child> {
-    spawn(test_setup, socket, name, env, memory.map_or(Memory::Production, Memory::Fixed))
+    spawn(test_setup, socket, name, env, memory.map_or(Memory::Production, Memory::AtMost))
 }
 
 /// cladefs: as [`spawn_daemon`], a daemon standing for one host of several a case runs on one
@@ -477,8 +476,8 @@ pub fn spawn_daemon(
 /// of its own of that `memory.max` ([`crate::cgroups`]), as a production host's daemon governed
 /// under its service's `MemoryMax` sizes itself to it (`governor::limit`), rather than take the
 /// machine's free memory as its own, as each of several would (board 14529). CLADEFSD_MEMORY, if
-/// set, fixes it as it fixes every daemon of a run (an A/B's fixed side). On macOS, which has no
-/// cgroups, its memory is the host's, fixed: no Mac host stands for a production one.
+/// set, caps it as it caps every daemon of a run. On macOS, which has no cgroups, the host's memory
+/// is the most it may hold: no Mac host stands for a production one.
 pub fn spawn_host_daemon(
     test_setup: &TestSetup,
     socket: &Path,
@@ -555,11 +554,11 @@ enum Memory {
     /// Governed, in this cgroup, whatever CLADEFSD_MEMORY says.
     #[cfg(target_os = "linux")]
     Governed(crate::cgroups::Cgroup),
-    /// As production's: governed, unless CLADEFSD_MEMORY fixes it.
+    /// As production's, or at most CLADEFSD_MEMORY, if set.
     Production,
-    /// Fixed, at so many bytes, whatever CLADEFSD_MEMORY says.
-    Fixed(u64),
-    /// Governed within a host's memory of so many bytes, unless CLADEFSD_MEMORY fixes it.
+    /// At most so many bytes, whatever CLADEFSD_MEMORY says.
+    AtMost(u64),
+    /// Within a host's memory of so many bytes, and at most CLADEFSD_MEMORY, if set.
     Host(u64),
 }
 
@@ -750,11 +749,11 @@ fn spawn(
     }
 
     let mut command = std::process::Command::new(bin);
-    let fixed_by_run = || lookup_nonempty("CLADEFSD_MEMORY");
-    match (memory, fixed_by_run()) {
+    let most_of_run = || lookup_nonempty("CLADEFSD_MEMORY");
+    match (memory, most_of_run()) {
         #[cfg(target_os = "linux")]
         (Memory::Governed(cgroup), _) => cgroup.enter_on_exec(&mut command),
-        (Memory::Fixed(bytes), _) => {
+        (Memory::AtMost(bytes), _) => {
             cfg.memory.bytes = Some(cladefs::config::ByteSize(bytes));
         }
         (Memory::Production, Some(raw)) => {
@@ -766,7 +765,7 @@ fn spawn(
         }
         (Memory::Production, None) => {}
         // On Linux, always apply the simulated host's cgroup memory cap for `Memory::Host(bytes)`,
-        // even when `CLADEFSD_MEMORY` fixes the daemon's slab cache size (review 884 #5196).
+        // even when `CLADEFSD_MEMORY` caps the daemon's memory (review 884 #5196).
         #[cfg(target_os = "linux")]
         (Memory::Host(bytes), maybe_raw) => {
             if let Some(raw) = maybe_raw {
