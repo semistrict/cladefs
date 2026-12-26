@@ -302,6 +302,15 @@ impl ExecCtx {
         }
     }
 
+    /// Waits for `host`, healed, to serve VM processes: one just started boots first.
+    async fn serving_healed(&self, host: u8) {
+        let healing = madsim::time::Instant::now();
+        while !self.cluster.state.daemon(host).is_some_and(|daemon| daemon.serving()) {
+            assert!(healing.elapsed() < STARTED_WITHIN, "host {host} serves no VM, healed");
+            madsim::time::sleep(AGAIN_AFTER).await;
+        }
+    }
+
     /// Each making that a crash cut short is settled ([`cut_short_settled`]).
     async fn verify_cut_short_settled(&mut self) {
         let told = |cell: &super::model::CellModel| CellId { tenant: cell.tenant, id: cell.cell };
@@ -555,6 +564,10 @@ impl ExecCtx {
         for idx in 0..self.model.cells.len() {
             self.drop_left_copies(idx).await;
         }
+        // The hosts that dropped one go on, with whatever they remember of it.
+        for idx in 0..self.model.cells.len() {
+            self.verify_versions(idx).await;
+        }
         // No writer left, nor anything of one in flight: each host drained, then down.
         for h in 1..=self.host_count() {
             let drained = self.cluster.drain_host(h, DRAINED_WITHIN).await;
@@ -628,6 +641,7 @@ impl ExecCtx {
         let hosts = 1..=self.host_count();
         let there = cell.versions.iter().filter(|v| !v.dropped && !v.maybe_dropped);
         for (version, host) in there.flat_map(|v| hosts.clone().map(move |h| (v, h))) {
+            self.serving_healed(host).await;
             let healing = madsim::time::Instant::now();
             let reader = loop {
                 match self.open_version_on(host, idx, version).await {

@@ -1251,7 +1251,9 @@ impl ExecCtx {
         self.verify_healed(idx, guest).await;
     }
 
-    /// Ends a promotion that a step prepared, or whose answer it didn't get.
+    /// Ends a promotion that a step prepared, or whose answer it didn't get: at the host the cell
+    /// is on, where it may have moved since. One that a crash cut short goes with the cell, which
+    /// opens nowhere until it is finished; one only prepared doesn't, and there is none to end.
     async fn end_promotion(&mut self, idx: usize) {
         let Some(eph) = self.model.cells[idx].ephemeral.clone() else { return };
         if !eph.promotion_prepared && !eph.promotion_unanswered {
@@ -1286,8 +1288,15 @@ impl ExecCtx {
                     madsim::time::timeout(STEP_RPC_TIMEOUT, asked).await.map(|r| r.map(drop))
                 };
                 said = format!("{ended:?}");
-                if let Ok(Ok(())) = ended {
-                    return;
+                match ended {
+                    Ok(Ok(())) => return,
+                    // None is prepared there, or its end landed, unanswered.
+                    Ok(Err(status))
+                        if !eph.promotion_unanswered && status.code() == tonic::Code::NotFound =>
+                    {
+                        return;
+                    }
+                    _ => {}
                 }
             }
             match self.place_of(idx).await {
@@ -1296,11 +1305,6 @@ impl ExecCtx {
                 // So did a deletion of the cell.
                 Some(Place::Gone) if self.model.cells[idx].maybe_deleted => return,
                 _ => {}
-            }
-            // Refused as there is none to end.
-            let head = self.head_of(idx).await.flatten();
-            if !eph.promotion_unanswered && head.is_some_and(|head| head.promoting.is_none()) {
-                return;
             }
             let late = madsim::time::Instant::now() >= deadline;
             assert!(!late, "the promotion of cell {cell} can't be ended, healed: {said}");
