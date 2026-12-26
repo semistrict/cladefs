@@ -54,14 +54,19 @@ const FRAME_HEADER_LEN: usize = 12;
 pub const MAX_RECORD_BYTES: usize = 64 << 20;
 /// Maximum own extents carried by a single commit record.
 pub const MAX_OWN_EXTENTS: usize = 4096;
-/// The most a peer holds of a cell, in bytes of its files (256 MiB): the recovery limit of every
-/// daemon, but a test's lower one ([`PeerWalStore::open`]). A taker reads any number, a record at a
-/// time ([`ReplicaRecords`]); those of the builds before 2026-12-25 held all of it in memory, and
-/// refuse more. It can be raised once none of them may take a cell.
-pub const MAX_RECOVERY_BYTES: u64 = 256 << 20;
+/// The most a peer holds of a cell, in bytes of its files (1 GiB): what one cell far ahead of its
+/// bucket may take of its peer's disk, and what a host taking it has to read. A taker itself reads
+/// any number, a record at a time ([`ReplicaRecords`]).
+pub const MAX_RECOVERY_BYTES: u64 = 1 << 30;
+/// The most until every host that may take a cell reads so (256 MiB): those of the builds before
+/// [`STREAMED_TAKES`] held all they read in memory, and refuse more.
+pub const MAX_RECOVERY_BYTES_AT_ONCE: u64 = 256 << 20;
 /// Those builds refuse more records than this too. A record takes a block at least, so what is
 /// within the bytes is within the records.
-const _: () = assert!(MAX_RECOVERY_BYTES / DIRECT_BLOCK <= 65_536);
+const _: () = assert!(MAX_RECOVERY_BYTES_AT_ONCE / DIRECT_BLOCK <= 65_536);
+/// The first storage version whose every reader reads a peer a record at a time: a host of an
+/// earlier build takes no cell of a bucket at it.
+const STREAMED_TAKES: u32 = 14;
 /// How much a peer reads of a replica's file at once, unless a record is longer.
 const READ_AT_ONCE: u64 = 1 << 20;
 
@@ -673,10 +678,37 @@ impl CellBackup {
     }
 }
 
+/// The most bytes of a cell a peer holds (rule `bounded_backlog`).
+#[derive(Clone, Debug)]
+pub enum RecoveryLimit {
+    /// What every host that may take a cell of a bucket reads, at the storage version this says it
+    /// is at: more, with no restart, once the bucket is ratcheted to [`STREAMED_TAKES`].
+    Of(Arc<formats::Ratchet>),
+    /// As a test or a benchmark says.
+    Fixed(u64),
+}
+
+impl RecoveryLimit {
+    /// The limit now. It only rises.
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Self::Of(ratchet) if ratchet.storage() >= STREAMED_TAKES => MAX_RECOVERY_BYTES,
+            Self::Of(_) => MAX_RECOVERY_BYTES_AT_ONCE,
+            Self::Fixed(bytes) => *bytes,
+        }
+    }
+}
+
+impl From<u64> for RecoveryLimit {
+    fn from(bytes: u64) -> Self {
+        Self::Fixed(bytes)
+    }
+}
+
 /// Process-scoped NVMe backup store owned by a `cladefsd` instance.
 pub struct PeerWalStore {
     incarnation: [u8; 16],
-    recovery_limit: u64,
+    recovery_limit: RecoveryLimit,
     disks: Vec<PeerWalDisk>,
     draining: AtomicBool,
     cells: Mutex<BTreeMap<CellId, CellBackup>>,
@@ -699,8 +731,11 @@ impl std::fmt::Debug for PeerWalStore {
 impl PeerWalStore {
     /// Initializes a process-scoped Peer WAL store across `disks`, minting a fresh random UUIDv7
     /// `incarnation` and wiping any stale `<disk>/peer-wal/` scratch directories left by a prior
-    /// process. It holds up to `recovery_limit` bytes of a cell ([`MAX_RECOVERY_BYTES`]).
-    pub async fn open(disks: Vec<PeerWalDisk>, recovery_limit: u64) -> Result<Arc<Self>, Error> {
+    /// process. It holds up to `recovery_limit` of a cell.
+    pub async fn open(
+        disks: Vec<PeerWalDisk>,
+        recovery_limit: impl Into<RecoveryLimit>,
+    ) -> Result<Arc<Self>, Error> {
         ensure!(!disks.is_empty(), "PeerWalStore requires at least one managed disk");
         for disk in &disks {
             let dir = disk.root.join(PEER_WAL_SUBDIR);
@@ -718,7 +753,7 @@ impl PeerWalStore {
         }
         Ok(Arc::new(Self {
             incarnation: new_wal_uuid_v7(),
-            recovery_limit,
+            recovery_limit: recovery_limit.into(),
             disks,
             draining: AtomicBool::new(false),
             cells: Mutex::new(BTreeMap::new()),
@@ -733,9 +768,9 @@ impl PeerWalStore {
         self.incarnation
     }
 
-    /// The most bytes of a cell it holds.
+    /// The most bytes of a cell it holds now.
     pub fn recovery_limit(&self) -> u64 {
-        self.recovery_limit
+        self.recovery_limit.bytes()
     }
 
     /// Whether this backup peer is draining (`SIGTERM`) and rejecting new sessions.
@@ -856,9 +891,8 @@ impl PeerWalStore {
             let active = cells.get_mut(&cell).ok_or_else(|| not_open.clone())?.of(session)?;
             // A writer waits for room itself (`PeerWalReplicator`): this holds one that doesn't, of
             // an older build, to what every taker reads (rule `bounded_backlog`).
-            let held = active.held();
-            if held.saturating_add(write_len) > self.recovery_limit {
-                let limit = self.recovery_limit;
+            let (held, limit) = (active.held(), self.recovery_limit());
+            if held.saturating_add(write_len) > limit {
                 let refused = PeerWalError::BacklogFull { held, needed: write_len, limit };
                 if !active.reopened {
                     bucket_cell::buggify::violated(|| format!("a writer of {cell}: {refused}"));
@@ -967,7 +1001,7 @@ impl PeerWalStore {
         let files: VecDeque<Reading> = segments
             .map(|segment| Reading { file: Arc::clone(&segment.file), at: 0, len: segment.offset })
             .collect();
-        let (held, limit) = (files.iter().map(|file| file.len).sum::<u64>(), self.recovery_limit);
+        let (held, limit) = (files.iter().map(|file| file.len).sum::<u64>(), self.recovery_limit());
         if held > limit {
             // Every commit in it was answered, and a host of an earlier build can't take the cell.
             bucket_cell::buggify::violated(|| {
@@ -1166,7 +1200,7 @@ pub trait PeerWalStream: Send + Sync {
 /// Transport-agnostic client interface used by `local_cell` writers and recovery to talk to
 /// remote backup peers (backed by mTLS gRPC in `cladefsd::peers`, or in-memory mocks in tests).
 pub trait PeerWalClient: Send + Sync {
-    /// The most bytes of a cell that a backup peer may hold ([`MAX_RECOVERY_BYTES`]).
+    /// The most bytes of a cell that a backup peer may hold now ([`RecoveryLimit`]).
     fn recovery_limit(&self) -> u64;
     /// Picks a candidate backup peer address from the live peer list, excluding addresses in
     /// `exclude` and preferring a distinct `zone` / failure domain when configured.
@@ -1392,6 +1426,15 @@ mod tests {
         let mut empty_rec = rec;
         empty_rec.framed_record.clear();
         assert!(encode_frame(&empty_rec).is_err());
+    }
+
+    /// A host of a build that reads storage 13 may refuse a cell whose peer holds more than 256 MiB
+    /// of it, which would lose what the peer answered.
+    #[test]
+    fn a_peer_holds_more_only_once_no_host_that_refuses_it_may_take_a_cell() {
+        let at = |storage| RecoveryLimit::Of(Arc::new(formats::Ratchet::at(storage))).bytes();
+        assert_eq!([12, 13].map(at), [256 << 20; 2]);
+        assert_eq!([14, 15, u32::MAX].map(at), [MAX_RECOVERY_BYTES; 3]);
     }
 
     #[test]

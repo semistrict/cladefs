@@ -19,8 +19,8 @@ use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use host_fs::aio;
 use local_cell::peer_wal::{
-    InProcessPeerWalClient, MAX_RECOVERY_BYTES, PeerWalClient, PeerWalDisk, PeerWalError,
-    PeerWalStore, PeerWalStream, ReplicaRecords,
+    InProcessPeerWalClient, MAX_RECOVERY_BYTES, MAX_RECOVERY_BYTES_AT_ONCE, PeerWalClient,
+    PeerWalDisk, PeerWalError, PeerWalStore, PeerWalStream, RecoveryLimit, ReplicaRecords,
 };
 use object_store::memory::InMemory;
 use std::ffi::OsString;
@@ -154,7 +154,7 @@ impl Cluster {
     }
 
     /// One whose peer holds at most `limit` bytes of a cell.
-    async fn recovering(limit: u64) -> Self {
+    async fn recovering(limit: impl Into<RecoveryLimit>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let gated = Arc::new(Gated::over(Arc::new(InMemory::new())));
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "peer-wal"));
@@ -448,12 +448,13 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// A host takes a cell whose peer has more of it than the host may hold in memory, and more than
-/// it could once read off a peer at all.
+/// it could once read off a peer at all: a bucket at storage 14 lets its writer go on past that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_takeover_takes_no_more_memory_the_more_its_peer_has() {
     const COMMIT: usize = 4 << 20;
-    const COMMITS: u64 = MAX_RECOVERY_BYTES / COMMIT as u64 + 8;
-    let cluster = Cluster::recovering(u64::MAX).await;
+    const COMMITS: u64 = MAX_RECOVERY_BYTES_AT_ONCE / COMMIT as u64 + 8;
+    let ratcheted = RecoveryLimit::Of(Arc::new(formats::Ratchet::at(14)));
+    let cluster = Cluster::recovering(ratcheted).await;
     let open = cluster.opened_by("first").await.unwrap();
     write(&open, 1, &pattern(1, BLOCK)).await;
     open.commit(Some(&[1])).await.unwrap();
@@ -463,7 +464,7 @@ async fn a_takeover_takes_no_more_memory_the_more_its_peer_has() {
         timeout(SOON, open.commit_ordered(Some(&[n as u8]))).await.unwrap().unwrap();
     }
     let held = cluster.disk.wal.get();
-    assert!(held > MAX_RECOVERY_BYTES, "the peer has but {} MiB", held >> 20);
+    assert!(held > MAX_RECOVERY_BYTES_AT_ONCE, "the peer has but {} MiB", held >> 20);
     let taken = cluster.opened_by("taker").await.unwrap();
     assert_eq!(taken.root(), Ok(vec![1 + COMMITS as u8]));
     let mut data = vec![0; COMMIT];

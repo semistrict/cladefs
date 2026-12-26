@@ -24,6 +24,7 @@ use crate::{
 };
 use bucket_cell::cache::Cache;
 use bucket_cell::object_bucket::ObjectBucket;
+use local_cell::peer_wal::RecoveryLimit;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -598,13 +599,13 @@ impl Daemon {
         self.peer_wal_store().map(|s| s.incarnation())
     }
 
-    /// The most bytes of a cell a backup peer holds.
-    pub(super) fn recovery_limit(&self) -> u64 {
+    /// The most bytes of a cell a backup peer holds, by the storage version of the daemon's bucket.
+    pub(super) fn recovery_limit(&self) -> RecoveryLimit {
         #[cfg(any(test, feature = "testing"))]
         if let Some(limit) = self.recovery_limit.get() {
-            return *limit;
+            return RecoveryLimit::Fixed(*limit);
         }
-        local_cell::peer_wal::MAX_RECOVERY_BYTES
+        RecoveryLimit::Of(Arc::clone(self.host.bucket_host().ratchet()))
     }
 
     /// Sets [`Self::recovery_limit`] before the daemon boots, for a test that reaches it with

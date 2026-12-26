@@ -18,8 +18,8 @@ use cladefs_core::bucket::peers::{Region, admits_site};
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
 use local_cell::peer_wal::{
-    DrainReceiver, PeerWalClient, PeerWalError, PeerWalStore, PeerWalStream, ReplicaRecord,
-    ReplicaRecords, ReplicaSession, drain_channel,
+    DrainReceiver, PeerWalClient, PeerWalError, PeerWalStore, PeerWalStream, RecoveryLimit,
+    ReplicaRecord, ReplicaRecords, ReplicaSession, drain_channel,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
@@ -519,7 +519,7 @@ pub(crate) struct GrpcPeerWalClient {
     region: Option<Region>,
     site: String,
     zone: Option<String>,
-    recovery_limit: u64,
+    recovery_limit: RecoveryLimit,
     pick_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -553,7 +553,7 @@ impl GrpcPeerWalClient {
 
 impl PeerWalClient for GrpcPeerWalClient {
     fn recovery_limit(&self) -> u64 {
-        self.recovery_limit
+        self.recovery_limit.bytes()
     }
 
     fn pick_peer(&self, exclude: &[String]) -> Option<String> {

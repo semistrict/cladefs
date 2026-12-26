@@ -5,15 +5,15 @@
 # Killer: bucket::peer_wal::a_commit_waiting_for_room_goes_on_once_the_bucket_takes_segments
 --- a/crates/local_cell/src/peer_wal/mod.rs
 +++ b/crates/local_cell/src/peer_wal/mod.rs
-@@ -731,7 +731,7 @@
+@@ -892,7 +892,7 @@
              // A writer waits for room itself (`PeerWalReplicator`): this holds one that doesn't, of
              // an older build, to what every taker reads (rule `bounded_backlog`).
-             let held = active.held();
--            if held.saturating_add(write_len) > self.recovery_limit {
-+            if held.saturating_add(write_len) > self.recovery_limit.max(u64::MAX) {
-                 let limit = self.recovery_limit;
+             let (held, limit) = (active.held(), self.recovery_limit());
+-            if held.saturating_add(write_len) > limit {
++            if held.saturating_add(write_len) > limit.max(u64::MAX) {
                  let refused = PeerWalError::BacklogFull { held, needed: write_len, limit };
                  if !active.reopened {
+                     bucket_cell::buggify::violated(|| format!("a writer of {cell}: {refused}"));
 --- a/crates/local_cell/src/peer_wal/replicator.rs
 +++ b/crates/local_cell/src/peer_wal/replicator.rs
 @@ -159,7 +159,7 @@
