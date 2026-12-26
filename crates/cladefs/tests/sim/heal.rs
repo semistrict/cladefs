@@ -381,9 +381,7 @@ impl ExecCtx {
         let id = CellId { tenant: cell.tenant, id: cell.cell };
         let guest = match self.open_healed(idx).await {
             Ok(guest) => guest,
-            Err(_) if cell.maybe_deleted => {
-                return self.observer().milestone("final_cell_maybe_deleted");
-            }
+            Err(errno) if cell.maybe_deleted => return self.settle_half_deleted(idx, errno).await,
             Err(errno) => panic!(
                 "ephemeral cell opens not, healed ({errno:?}): {cell:?}, its head {:?}",
                 self.head_healed(id).await
@@ -391,6 +389,24 @@ impl ExecCtx {
         };
         self.verify_healed(idx, guest).await;
         self.observer().milestone("final_ephemeral_verified");
+    }
+
+    /// Has the deletion of ephemeral cell `idx`, once refused, done at last, as the cell opens not
+    /// (`errno`): it went far enough for that, or the cell is lost. Its host finishes the first, and
+    /// has nothing of the second to delete, whose head lives on.
+    async fn settle_half_deleted(&mut self, idx: usize, errno: Errno) {
+        let cell = &mut self.model.cells[idx];
+        let id = CellId { tenant: cell.tenant, id: cell.cell };
+        cell.ending = Some(Ending::Delete);
+        self.settle_ending(idx).await;
+        let head = self.head_healed(id).await;
+        assert!(
+            head.as_ref().is_none_or(|head| head.deleted() || head.shredded),
+            "LOST CELL {id}: ephemeral, it opens not ({errno:?}) and its deletion finds it not: \
+             {:?}, its head {head:?}",
+            self.model.cells[idx]
+        );
+        self.observer().milestone("final_cell_maybe_deleted");
     }
 
     /// Reads all the model knows of cell `idx` through `guest`, and closes it.
