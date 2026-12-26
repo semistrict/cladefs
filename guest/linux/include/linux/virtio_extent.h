@@ -102,7 +102,8 @@
  * cladefs: the DAX window is the cell's block device, byte for byte: the guest reads and writes the
  * disk in place, in its window, and its driver makes a disk of it (drivers/virtio_extent/disk.c).
  * INFO's capacity is the disk's bytes; COMMIT, of no root, commits what the window was written
- * since the last; UNMAP discards: its pages read zeros after, in the window and in the cell. READ,
+ * since the last; UNMAP discards: its pages read zeros after, in the window and in the cell, or, with
+ * EAGAIN, as before, the host holding all the discards it will until the next COMMIT. READ,
  * WRITE, FREE, ROOT, MAP and PRIVATE are refused. Offered with F_PMEM_WINDOW (board 14870).
  */
 #define VIRTIO_EXTENT_F_DISK 16
