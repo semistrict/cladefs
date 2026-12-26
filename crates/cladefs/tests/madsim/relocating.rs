@@ -23,7 +23,9 @@ use super::{
 };
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
-use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest, DropVersionsRequest};
+use cladefs::cladefsd::control::proto::{
+    CellKind, CreateCellRequest, DropVersionsRequest, ListVersionsRequest,
+};
 use cladefs::cladefsd::guest::Guest;
 use cladefs::{CellId, Errno};
 use madsim::rand::{Rng as _, thread_rng};
@@ -42,11 +44,11 @@ const HOT_EVERY: u64 = 16;
 const COLD_WRITTEN: u64 = 3;
 const HOT_WRITTEN: u64 = 13;
 
-/// The most the bucket holds of the cell, once written over for long: its segments half live at
-/// least, but those written since the last round, 64 of 64 KiB, and room for its checkpoints. With
-/// nothing relocated it holds over 20 MiB, each of the last 300 commits' segments with a few live
-/// pages.
-const MOST_HELD: u64 = 14 << 20;
+/// The most the bucket comes to hold of the cell, written over for long and then lightly: twice what
+/// is live, and two rounds' segments, of 64 commits of a page and the image's own few: those since
+/// the last round, and those it emptied, which the next one deletes. With nothing relocated it holds
+/// 50 MiB, each of the last 300 commits' segments with a few live pages.
+const MOST_HELD: u64 = 2 * PAGES * PAGE + 2 * 64 * 4 * PAGE;
 
 /// How long an attempt at what faults may fail is made for.
 const TRIED_FOR: Duration = Duration::from_secs(120);
@@ -68,6 +70,17 @@ fn page_of(tag: u64) -> Vec<u8> {
     };
     let words = (0..PAGE / 8).map(|word| if word == 0 { tag } else { noise(word) });
     words.flat_map(u64::to_le_bytes).collect()
+}
+
+/// What a guest writes, a commit after another.
+#[derive(Clone, Copy, PartialEq)]
+enum Writes {
+    /// Until something fails, at the level drawn, with versions made and pages discarded.
+    Drawn,
+    /// As many commits, each uploaded, over every page in turn.
+    Every(u64),
+    /// As many commits, each uploaded, of a hot page alone.
+    Light(u64),
 }
 
 /// What the guest asked for, and what it was told.
@@ -117,16 +130,20 @@ impl Asked {
     }
 
     /// The pages of the next commit, with what it writes to each.
-    fn next(&mut self) -> BTreeMap<u64, u64> {
+    fn next(&mut self, writes: Writes) -> BTreeMap<u64, u64> {
+        let (cold, hot) = match writes {
+            Writes::Drawn | Writes::Every(_) => (COLD_WRITTEN, HOT_WRITTEN),
+            Writes::Light(_) => (0, 1),
+        };
         let mut pages = BTreeMap::new();
-        for _ in 0..COLD_WRITTEN {
+        for _ in 0..cold {
             self.next_cold = (self.next_cold + 1) % PAGES;
             if self.next_cold.is_multiple_of(HOT_EVERY) {
                 self.next_cold += 1;
             }
             pages.insert(self.next_cold, 0);
         }
-        while pages.len() < (COLD_WRITTEN + HOT_WRITTEN) as usize {
+        while pages.len() < (cold + hot) as usize {
             pages.insert(thread_rng().gen_range(0..PAGES / HOT_EVERY) * HOT_EVERY, 0);
         }
         for tag in pages.values_mut() {
@@ -167,13 +184,17 @@ async fn write(
     guest.block_commit(&runs, size, level).await
 }
 
-/// Writes and commits at the level drawn, noting each commit before it is asked for, as one not
-/// answered may be made: until `commits` are done, if given, all uploaded, or something fails.
-async fn write_on(guest: &Guest, asked: &Mutex<Asked>, commits: Option<u64>) -> Result<(), Errno> {
+/// Writes and commits as `writes` says, noting each commit before it is asked for, as one not
+/// answered may be made.
+async fn write_on(guest: &Guest, asked: &Mutex<Asked>, writes: Writes) -> Result<(), Errno> {
+    let (drawn, commits) = match writes {
+        Writes::Drawn => (true, u64::MAX),
+        Writes::Every(commits) | Writes::Light(commits) => (false, commits),
+    };
     let read_back = read_whole(guest).await?;
     asked.lock().unwrap().recovered(&read_back);
-    for done in 0..commits.unwrap_or(u64::MAX) {
-        if commits.is_none() && thread_rng().gen_ratio(1, 12) {
+    for done in 0..commits {
+        if drawn && thread_rng().gen_ratio(1, 12) {
             // A commit of its own: the image let go of meanwhile may make it alone.
             let from = thread_rng().gen_range(0..PAGES - 8);
             let discarded = (from..from + thread_rng().gen_range(1..=8)).map(|page| (page, 0));
@@ -181,7 +202,7 @@ async fn write_on(guest: &Guest, asked: &Mutex<Asked>, commits: Option<u64>) -> 
             asked.lock().unwrap().commit(&discarded);
             guest.block_discard(from * PAGE, discarded.len() as u64 * PAGE).await?;
         }
-        let versioned = match commits.is_none() && thread_rng().gen_ratio(1, 30) {
+        let versioned = match drawn && thread_rng().gen_ratio(1, 30) {
             true => {
                 let image = asked.lock().unwrap().now();
                 Some((guest.make_version().await?, image))
@@ -189,13 +210,13 @@ async fn write_on(guest: &Guest, asked: &Mutex<Asked>, commits: Option<u64>) -> 
             false => None,
         };
         let level = match thread_rng().gen_range(0..4) {
-            0 if commits.is_none() && versioned.is_none() => (false, false),
-            1 if commits.is_none() && versioned.is_none() => (true, false),
+            0 if drawn && versioned.is_none() => (false, false),
+            1 if drawn && versioned.is_none() => (true, false),
             _ => (true, true),
         };
         let (pages, commit) = {
             let mut asked = asked.lock().unwrap();
-            let pages = asked.next();
+            let pages = asked.next(writes);
             asked.commit(&pages);
             (pages, asked.commits.len() - 1)
         };
@@ -268,6 +289,28 @@ async fn versions_read_as_made(cell: u64, versions: Vec<(u64, Arc<Image>)>) {
     }
 }
 
+/// Drops every version of `cell` through `host`, those its guest made and was not told of too: again
+/// and again until none is listed, as a guest attaching meanwhile has it refused.
+async fn drop_every_version(host: usize, cell: u64) {
+    let until = madsim::time::Instant::now() + TRIED_FOR;
+    loop {
+        let mut daemon = connect(host as u8 + 1).await;
+        let refused = match daemon.list_versions(ListVersionsRequest { tenant: 0, cell }).await {
+            Ok(listed) => {
+                let versions = listed.into_inner().versions;
+                if versions.is_empty() {
+                    return;
+                }
+                let versions = versions.iter().map(|version| version.id).collect();
+                daemon.drop_versions(DropVersionsRequest { tenant: 0, cell, versions }).await.err()
+            }
+            Err(refused) => Some(refused),
+        };
+        assert!(madsim::time::Instant::now() < until, "versions never dropped: {refused:?}");
+        madsim::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// The bytes the bucket holds of `cell`.
 async fn held(bucket: &ObjectBucket, cell: u64) -> u64 {
     let prefix = bucket_cell::layout::CellId { tenant: 0, id: cell }.prefix();
@@ -330,7 +373,7 @@ async fn relocating_keeps_the_image_and_bounds_its_cell() {
             on(holder).spawn(async move {
                 loop {
                     let guest = attached(cell, None).await;
-                    let failed = write_on(&guest, &asked, None).await;
+                    let failed = write_on(&guest, &asked, Writes::Drawn).await;
                     log::info!("writing cell {cell}, to go on: {failed:?}");
                     guest.close();
                 }
@@ -360,49 +403,41 @@ async fn relocating_keeps_the_image_and_bounds_its_cell() {
 
     faults.set(Odds::NONE);
     let versions = std::mem::take(&mut asked.lock().unwrap().versions);
-    let dropped = versions.iter().map(|(version, _)| *version).collect();
     on(1 - holder).spawn(versions_read_as_made(cell, versions)).await.unwrap();
-    let dropping = manager.spawn(async move {
-        let dropping = DropVersionsRequest { tenant: 0, cell, versions: dropped };
-        let until = madsim::time::Instant::now() + TRIED_FOR;
-        // Refused as the guest below attaches: the cell is neither open nor free to be opened.
-        while let Err(refused) =
-            connect(holder as u8 + 1).await.drop_versions(dropping.clone()).await
-        {
-            assert!(madsim::time::Instant::now() < until, "versions never dropped: {refused:?}");
-            madsim::time::sleep(Duration::from_millis(100)).await;
-        }
-    });
+    let dropping = manager.spawn(drop_every_version(holder, cell));
 
     // Every page written over, once at least, with nothing in the way.
     let relocated = local_cell::relocated_bytes();
-    let writing = asked.clone();
-    let written = on(holder).spawn(async move {
-        let guest = attached(cell, None).await;
-        write_on(&guest, &writing, Some(PAGES / COLD_WRITTEN + 80)).await.unwrap();
-        guest
-    });
-    let guest = written.await.unwrap();
+    let write = |writes: Writes, guest: Option<Guest>| {
+        let asked = asked.clone();
+        on(holder).spawn(async move {
+            let guest = match guest {
+                Some(guest) => guest,
+                None => attached(cell, None).await,
+            };
+            write_on(&guest, &asked, writes).await.unwrap();
+            guest
+        })
+    };
+    let mut guest = write(Writes::Every(PAGES / COLD_WRITTEN + 80), None).await.unwrap();
     dropping.await.unwrap();
-    let until = madsim::time::Instant::now() + Duration::from_secs(1200);
-    loop {
+    // Then lightly, a checkpoint's segments at a time, as the cell's rounds go by them: what one
+    // empties, the next deletes. One may be long, recovering versions dropped meanwhile. Not for
+    // long, as with nothing relocated the image fills its cell.
+    let mut rounds = 0;
+    let held = loop {
+        guest = write(Writes::Light(64), Some(guest)).await.unwrap();
+        madsim::time::sleep(Duration::from_secs(5)).await;
         let held = held(&bucket, cell).await;
         if held <= MOST_HELD {
-            let relocated = local_cell::relocated_bytes() - relocated;
-            log::info!(
-                "cell {cell} holds {held} bytes of a {} byte image, {relocated} relocated",
-                PAGES * PAGE
-            );
-            assert!(relocated > 0, "nothing was relocated");
-            break;
+            break held;
         }
-        assert!(
-            madsim::time::Instant::now() < until,
-            "the bucket holds {held} bytes of a {} byte image",
-            PAGES * PAGE
-        );
-        madsim::time::sleep(Duration::from_secs(10)).await;
-    }
+        rounds += 1;
+        assert!(rounds < 5, "the bucket holds {held} bytes of a {} byte image", PAGES * PAGE);
+    };
+    let relocated = local_cell::relocated_bytes() - relocated;
+    log::info!("cell {cell} holds {held} bytes after {rounds} rounds, {relocated} relocated");
+    assert!(relocated > 0, "nothing was relocated");
     let last = asked.lock().unwrap().now();
     let image = on(holder).spawn(async move { read_whole(&guest).await.unwrap() });
     assert!(image.await.unwrap() == *last, "the image is not as last committed");

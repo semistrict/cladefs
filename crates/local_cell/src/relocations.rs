@@ -38,7 +38,6 @@ const REQUEST: u64 = 8 << 20;
 
 /// A request of a cell's to the block device over it: that it empty `extents`, writing what is live
 /// in them again, and free them.
-#[derive(Debug)]
 pub struct Relocation {
     /// The extents, each with its bytes.
     pub extents: Vec<(ExtentId, u64)>,
