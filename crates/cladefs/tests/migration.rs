@@ -437,7 +437,8 @@ impl Forked {
             0 => (&mut self.source, &self.target),
             _ => (&mut self.target, &self.source),
         };
-        other.process.until_disconnected(&self.peers[host][0], || killed.kill());
+        killed.kill();
+        other.process.wait_disconnected(&self.peers[host][0]);
         *killed = daemon_logging(&dir, &bucket, &self.peers[host], env, log);
     }
 

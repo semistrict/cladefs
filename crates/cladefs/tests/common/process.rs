@@ -87,24 +87,21 @@ impl SpawnedDaemon {
         }
     }
 
-    /// Has `kill` kill the daemon serving peers at `address`, and returns once this one has closed
-    /// every connection it had to it.
+    /// Returns once this daemon has closed every connection it had to the daemon that served peers
+    /// at `address`, which was killed, and before another is started there.
     ///
     /// The kernel ends those connections at the kill, but this daemon uses one until its thread
     /// that polls them has run: on a busy host another daemon could be serving at `address` by
     /// then, and a call to it, sent down the old connection, was lost (`ENOTCONN`, board 19980).
-    ///
-    /// Nothing else may open a connection to or from this daemon meanwhile: a socket it opens after
-    /// the first look is taken for one to `address`, as one reset is in no table that says.
     #[cfg(target_os = "linux")]
-    pub fn until_disconnected(&self, address: &str, kill: impl FnOnce()) {
-        // First, so that a connection made at any time before the kill is in one set or the other.
-        let before = self.sockets();
-        let mut old = connected_to(address);
-        kill();
-        old.extend(self.sockets().difference(&before));
+    pub fn wait_disconnected(&self, address: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !old.is_disjoint(&self.sockets()) {
+        loop {
+            let open = self.sockets();
+            let known = SocketTables::read(address);
+            if open.is_disjoint(&known.connected) && open.is_subset(&known.listed) {
+                return;
+            }
             assert!(Instant::now() < deadline, "a daemon keeps its connections to {address}, gone");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -133,22 +130,45 @@ impl SpawnedDaemon {
     }
 }
 
-/// The inodes of the sockets connected to `address`, an IPv4 one, those whose other end has closed
-/// among them (proc_net_tcp(5)).
+/// What the kernel's tables say of the sockets there are, by inode.
 #[cfg(target_os = "linux")]
-fn connected_to(address: &str) -> BTreeSet<u64> {
-    let address: std::net::SocketAddrV4 = address.parse().unwrap();
-    let there = format!("{:08X}:{:04X}", u32::from_ne_bytes(address.ip().octets()), address.port());
-    std::fs::read_to_string("/proc/net/tcp")
-        .unwrap()
-        .lines()
-        .skip(1)
-        .map(|socket| socket.split_ascii_whitespace().collect::<Vec<_>>())
-        .filter(|socket| socket[2] == there)
-        .map(|socket| socket[9].parse().unwrap())
-        // A socket no process has any more.
-        .filter(|&inode| inode != 0)
-        .collect()
+struct SocketTables {
+    /// Those connected to an address, the ones whose other end has closed among them.
+    connected: BTreeSet<u64>,
+    /// Those in any table. A TCP socket is in none once reset, though its process still has it
+    /// open, nor before it connects.
+    listed: BTreeSet<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl SocketTables {
+    /// Reads them, `address` being the one asked about, an IPv4 one (proc_net_tcp(5)).
+    fn read(address: &str) -> Self {
+        let address: std::net::SocketAddrV4 = address.parse().unwrap();
+        let ip = u32::from_ne_bytes(address.ip().octets());
+        let address = format!("{ip:08X}:{:04X}", address.port());
+        let mut tables = Self { connected: BTreeSet::new(), listed: BTreeSet::new() };
+        // Each table, and its column of the inode.
+        for (table, inode) in
+            [("tcp", 9), ("tcp6", 9), ("udp", 9), ("udp6", 9), ("unix", 6), ("netlink", 9)]
+        {
+            let sockets = match std::fs::read_to_string(format!("/proc/net/{table}")) {
+                Ok(sockets) => sockets,
+                // A kernel without the protocol, as IPv6 may be off, has no socket of it.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => panic!("reading the {table} sockets: {err}"),
+            };
+            for socket in sockets.lines().skip(1) {
+                let socket: Vec<_> = socket.split_ascii_whitespace().collect();
+                let inode = socket[inode].parse().unwrap();
+                tables.listed.insert(inode);
+                if table == "tcp" && socket[2] == address {
+                    tables.connected.insert(inode);
+                }
+            }
+        }
+        tables
+    }
 }
 
 impl Drop for SpawnedDaemon {
