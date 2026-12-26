@@ -28,13 +28,12 @@
 
 use super::collect::Collecting;
 use anyhow::{Context as _, Error, ensure};
-use async_trait::async_trait;
 use cladefs_core::open_cell::UploadLag;
 use cladefs_core::read_only::{ReadOnlyCell, VersionReader};
 use cladefs_core::{Commit, Errno, OpenCell, VolatileSlice, VolatileSliceMut};
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
 use extent_device::{
-    BeforeCommit, Device, ExtentId, NoExtent, SealedExtent, WriteFlags, WriteOptions,
+    BeforeCommit, Device, DeviceFuture, ExtentId, NoExtent, SealedExtent, WriteFlags, WriteOptions,
 };
 use std::sync::Arc;
 
@@ -198,7 +197,6 @@ impl OpenCellDevice {
     }
 }
 
-#[async_trait]
 impl Device for OpenCellDevice {
     fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
         self.allocator.allocate_buffer(size)
@@ -215,195 +213,224 @@ impl Device for OpenCellDevice {
     /// Blocks within the extent never written, and past its end, read as zeros. cladefs: a read of
     /// its image's, its tree's or its data's, which its cell's boot takes, if within it: of a fork
     /// of a version, what its version's read evidence records, as of a VM's guest (board 16943).
-    async fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        mut buffer: MutableBufferRef<'_>,
-    ) -> Result<(), Error> {
-        let began = self.cell.records_reads().then(std::time::Instant::now);
-        let bytes = buffer.as_mut_slice();
-        let len = bytes.len() as u64;
-        let res = if self.cached {
-            self.cell.read(extent, offset, &mut [VolatileSliceMut::from(bytes)]).await
-        } else {
-            self.cell.read_uncached(extent, offset, bytes).await
-        };
-        match res {
-            Ok(()) => {
-                if let Some(began) = began {
-                    self.cell.guest_read(extent, offset, len, began);
-                }
-                Ok(())
-            }
-            Err(Errno::ENOENT) => Err(NoExtent(extent).into()),
-            Err(errno) => Err(Error::new(errno).context(format!("reading {extent:?} at {offset}"))),
-        }
-    }
-
-    async fn read_no_fill(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        mut buffer: MutableBufferRef<'_>,
-    ) -> Result<(), Error> {
-        let bytes = buffer.as_mut_slice();
-        let res = if self.cached {
-            self.cell.read_no_fill(extent, offset, bytes).await
-        } else {
-            self.cell.read_uncached(extent, offset, bytes).await
-        };
-        match res {
-            Ok(()) => Ok(()),
-            Err(Errno::ENOENT) => Err(NoExtent(extent).into()),
-            Err(errno) => Err(Error::new(errno).context(format!("reading {extent:?} at {offset}"))),
-        }
-    }
-
-    async fn write_with_opts(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        buffer: BufferRef<'_>,
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), Error> {
-        self.write_slices_with_opts(extent, offset, &[buffer.as_slice()], write_opts).await
-    }
-
-    async fn write_slices_with_opts(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        slices: &[&[u8]],
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), Error> {
-        self.write_slices_with_post_durable(extent, offset, slices, write_opts, None).await
-    }
-
-    async fn write_slices_with_post_durable(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        slices: &[&[u8]],
-        write_opts: WriteOptions<'_>,
-        mut on_durable: Option<extent_device::DurableCallback<'_>>,
-    ) -> Result<(), Error> {
-        let flags = write_opts.flags;
-        ensure!(
-            (flags - (WriteFlags::PRE_BARRIER | WriteFlags::POST_BARRIER)).is_empty(),
-            "write flags {flags:?}"
-        );
-        if self.cached && flags == WriteFlags::POST_BARRIER && offset == 0 {
-            let fut = self.cell.write_and_commit_ordered_with_cb(
-                extent,
-                slices,
-                write_opts.root,
-                write_opts.capacity,
-                on_durable.take(),
-                self.lag,
-            );
-            #[cfg(not(madsim))]
-            let res = if tokio::runtime::Handle::try_current().is_ok() {
-                fut.await
+        mut buffer: MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let began = self.cell.records_reads().then(std::time::Instant::now);
+            let bytes = buffer.as_mut_slice();
+            let len = bytes.len() as u64;
+            let res = if self.cached {
+                self.cell.read(extent, offset, &mut [VolatileSliceMut::from(bytes)]).await
             } else {
-                let runtime = local_cell::upload::bucket_runtime_on(self.cell.host.local())?;
-                runtime.block_on(fut)
+                self.cell.read_uncached(extent, offset, bytes).await
             };
-            #[cfg(madsim)]
-            let res = fut.await;
             match res {
                 Ok(()) => {
-                    if let Some(collecting) = &self.collecting {
-                        collecting.after_commit();
+                    if let Some(began) = began {
+                        self.cell.guest_read(extent, offset, len, began);
                     }
-                    return Ok(());
+                    Ok(())
                 }
-                Err((local_cell::WriteCommitPhase::Write, err)) => {
-                    return Err(unwritten(extent, offset, err));
-                }
-                Err((local_cell::WriteCommitPhase::Commit, err)) => {
-                    return Err(self.refused(write_opts.root, err));
+                Err(Errno::ENOENT) => Err(NoExtent(extent).into()),
+                Err(errno) => {
+                    Err(Error::new(errno).context(format!("reading {extent:?} at {offset}")))
                 }
             }
-        }
-        if flags.contains(WriteFlags::PRE_BARRIER) {
-            self.commit(None, None, Commit::Ordered)
-                .await
-                .map_err(|err| err.context(BeforeCommit))?;
-        }
-        let res = match slices {
-            [a] => self.cell.write_or_say_why(extent, offset, &[VolatileSlice::from(*a)]).await,
-            [a, b] => {
-                let both = [VolatileSlice::from(*a), VolatileSlice::from(*b)];
-                self.cell.write_or_say_why(extent, offset, &both).await
+        })
+    }
+
+    fn read_no_fill<'a>(
+        &'a self,
+        extent: ExtentId,
+        offset: u64,
+        mut buffer: MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let bytes = buffer.as_mut_slice();
+            let res = if self.cached {
+                self.cell.read_no_fill(extent, offset, bytes).await
+            } else {
+                self.cell.read_uncached(extent, offset, bytes).await
+            };
+            match res {
+                Ok(()) => Ok(()),
+                Err(Errno::ENOENT) => Err(NoExtent(extent).into()),
+                Err(errno) => {
+                    Err(Error::new(errno).context(format!("reading {extent:?} at {offset}")))
+                }
             }
-            many => {
-                let v_slices: Vec<VolatileSlice<'_>> =
-                    many.iter().map(|s| VolatileSlice::from(*s)).collect();
-                self.cell.write_or_say_why(extent, offset, &v_slices).await
+        })
+    }
+
+    fn write_with_opts<'a>(
+        &'a self,
+        extent: ExtentId,
+        offset: u64,
+        buffer: BufferRef<'a>,
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.write_slices_with_opts(extent, offset, &[buffer.as_slice()], write_opts).await
+        })
+    }
+
+    fn write_slices_with_opts<'a>(
+        &'a self,
+        extent: ExtentId,
+        offset: u64,
+        slices: &'a [&'a [u8]],
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.write_slices_with_post_durable(extent, offset, slices, write_opts, None).await
+        })
+    }
+
+    fn write_slices_with_post_durable<'a>(
+        &'a self,
+        extent: ExtentId,
+        offset: u64,
+        slices: &'a [&'a [u8]],
+        write_opts: WriteOptions<'a>,
+        mut on_durable: Option<extent_device::DurableCallback<'a>>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let flags = write_opts.flags;
+            ensure!(
+                (flags - (WriteFlags::PRE_BARRIER | WriteFlags::POST_BARRIER)).is_empty(),
+                "write flags {flags:?}"
+            );
+            if self.cached && flags == WriteFlags::POST_BARRIER && offset == 0 {
+                let fut = self.cell.write_and_commit_ordered_with_cb(
+                    extent,
+                    slices,
+                    write_opts.root,
+                    write_opts.capacity,
+                    on_durable.take(),
+                    self.lag,
+                );
+                #[cfg(not(madsim))]
+                let res = if tokio::runtime::Handle::try_current().is_ok() {
+                    fut.await
+                } else {
+                    let runtime = local_cell::upload::bucket_runtime_on(self.cell.host.local())?;
+                    runtime.block_on(fut)
+                };
+                #[cfg(madsim)]
+                let res = fut.await;
+                match res {
+                    Ok(()) => {
+                        if let Some(collecting) = &self.collecting {
+                            collecting.after_commit();
+                        }
+                        return Ok(());
+                    }
+                    Err((local_cell::WriteCommitPhase::Write, err)) => {
+                        return Err(unwritten(extent, offset, err));
+                    }
+                    Err((local_cell::WriteCommitPhase::Commit, err)) => {
+                        return Err(self.refused(write_opts.root, err));
+                    }
+                }
             }
-        };
-        res.map_err(|err| unwritten(extent, offset, err))?;
-        if flags.contains(WriteFlags::POST_BARRIER) {
-            self.commit(write_opts.root, write_opts.capacity, Commit::Ordered)
-                .await
-                .map_err(|err| self.refused(write_opts.root, err))?;
-        }
-        if let Some(cb) = on_durable {
-            cb();
-        }
-        Ok(())
+            if flags.contains(WriteFlags::PRE_BARRIER) {
+                self.commit(None, None, Commit::Ordered)
+                    .await
+                    .map_err(|err| err.context(BeforeCommit))?;
+            }
+            let res = match slices {
+                [a] => self.cell.write_or_say_why(extent, offset, &[VolatileSlice::from(*a)]).await,
+                [a, b] => {
+                    let both = [VolatileSlice::from(*a), VolatileSlice::from(*b)];
+                    self.cell.write_or_say_why(extent, offset, &both).await
+                }
+                many => {
+                    let v_slices: Vec<VolatileSlice<'_>> =
+                        many.iter().map(|s| VolatileSlice::from(*s)).collect();
+                    self.cell.write_or_say_why(extent, offset, &v_slices).await
+                }
+            };
+            res.map_err(|err| unwritten(extent, offset, err))?;
+            if flags.contains(WriteFlags::POST_BARRIER) {
+                self.commit(write_opts.root, write_opts.capacity, Commit::Ordered)
+                    .await
+                    .map_err(|err| self.refused(write_opts.root, err))?;
+            }
+            if let Some(cb) = on_durable {
+                cb();
+            }
+            Ok(())
+        })
     }
 
     fn cell(&self) -> u64 {
         self.cell.cell().id
     }
 
-    async fn next_sequence(&self) -> Result<u64, Error> {
-        Ok(self.cell.info().map_err(Error::new)?.next_sequence)
+    fn next_sequence(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+        Box::pin(async move { Ok(self.cell.info().map_err(Error::new)?.next_sequence) })
     }
 
-    async fn sequence_floor(&self) -> Result<u64, Error> {
-        Ok(self.cell.info().map_err(Error::new)?.sequence_floor)
+    fn sequence_floor(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+        Box::pin(async move { Ok(self.cell.info().map_err(Error::new)?.sequence_floor) })
     }
 
     fn supports_exact_orphan_scan(&self) -> bool {
         true
     }
 
-    async fn live_extents_since(&self, since: u64) -> Result<Option<Vec<ExtentId>>, Error> {
-        Ok(Some(self.cell.live_extents_since(since).map_err(Error::new)?))
+    fn live_extents_since(
+        &self,
+        since: u64,
+    ) -> DeviceFuture<'_, Result<Option<Vec<ExtentId>>, Error>> {
+        Box::pin(async move { Ok(Some(self.cell.live_extents_since(since).map_err(Error::new)?)) })
     }
 
-    async fn free(&self, extent: ExtentId) -> Result<(), Error> {
-        self.cell.free(extent).map_err(Error::new)
+    fn free(&self, extent: ExtentId) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move { self.cell.free(extent).map_err(Error::new) })
     }
 
-    async fn root(&self) -> Result<Vec<u8>, Error> {
-        self.cell.root().map_err(Error::new)
+    fn root(&self) -> DeviceFuture<'_, Result<Vec<u8>, Error>> {
+        Box::pin(async move { self.cell.root().map_err(Error::new) })
     }
 
-    async fn commit_root(&self, root: &[u8]) -> Result<(), Error> {
-        self.commit(Some(root), None, Commit::Ordered)
-            .await
-            .map_err(|err| self.refused(Some(root), err))
-            .context("committing the image's root")
+    fn commit_root<'a>(&'a self, root: &'a [u8]) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.commit(Some(root), None, Commit::Ordered)
+                .await
+                .map_err(|err| self.refused(Some(root), err))
+                .context("committing the image's root")
+        })
     }
 
-    async fn commit_root_with_capacity(&self, root: &[u8], capacity: u64) -> Result<(), Error> {
-        self.commit(Some(root), Some(capacity), Commit::Ordered)
-            .await
-            .map_err(|err| self.refused(Some(root), err))
-            .context("committing the image's root and capacity")
+    fn commit_root_with_capacity<'a>(
+        &'a self,
+        root: &'a [u8],
+        capacity: u64,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.commit(Some(root), Some(capacity), Commit::Ordered)
+                .await
+                .map_err(|err| self.refused(Some(root), err))
+                .context("committing the image's root and capacity")
+        })
     }
 
     /// Commits, uploaded: a closed image's cell is whole in its bucket.
-    async fn close(&self) -> Result<(), Error> {
-        self.commit(None, None, Commit::Uploaded).await.context("uploading the image's commits")
+    fn close(&self) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.commit(None, None, Commit::Uploaded).await.context("uploading the image's commits")
+        })
     }
 
-    async fn flush(&self) -> Result<(), Error> {
-        self.commit(None, None, Commit::Ordered).await.context("flushing the image")
+    fn flush(&self) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.commit(None, None, Commit::Ordered).await.context("flushing the image")
+        })
     }
 
     fn atomic_commits(&self) -> bool {
@@ -462,7 +489,6 @@ impl VersionDevice {
     }
 }
 
-#[async_trait]
 impl Device for VersionDevice {
     fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
         self.allocator.allocate_buffer(size)
@@ -479,48 +505,50 @@ impl Device for VersionDevice {
     fn is_read_only(&self) -> bool {
         true
     }
-    async fn next_sequence(&self) -> Result<u64, Error> {
-        Ok(self.reader.info()?.next_sequence)
+    fn next_sequence(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+        Box::pin(async move { Ok(self.reader.info()?.next_sequence) })
     }
-    async fn root(&self) -> Result<Vec<u8>, Error> {
-        Ok(self.reader.root()?)
+    fn root(&self) -> DeviceFuture<'_, Result<Vec<u8>, Error>> {
+        Box::pin(async move { Ok(self.reader.root()?) })
     }
-    async fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        mut buffer: MutableBufferRef<'_>,
-    ) -> Result<(), Error> {
-        let bytes = buffer.as_mut_slice();
-        let result = if self.cached {
-            self.reader.read(extent, offset, &mut [VolatileSliceMut::from(bytes)]).await
-        } else {
-            self.reader.read_uncached(extent, offset, bytes).await
-        };
-        match result {
-            Err(Errno::ENOENT) => Err(NoExtent(extent).into()),
-            other => other.map_err(Error::new),
-        }
+        mut buffer: MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let bytes = buffer.as_mut_slice();
+            let result = if self.cached {
+                self.reader.read(extent, offset, &mut [VolatileSliceMut::from(bytes)]).await
+            } else {
+                self.reader.read_uncached(extent, offset, bytes).await
+            };
+            match result {
+                Err(Errno::ENOENT) => Err(NoExtent(extent).into()),
+                other => other.map_err(Error::new),
+            }
+        })
     }
-    async fn write_with_opts(
-        &self,
+    fn write_with_opts<'a>(
+        &'a self,
         _: ExtentId,
         _: u64,
-        _: BufferRef<'_>,
-        _: WriteOptions<'_>,
-    ) -> Result<(), Error> {
-        Err(Errno::EROFS.into())
+        _: BufferRef<'a>,
+        _: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move { Err(Errno::EROFS.into()) })
     }
-    async fn free(&self, _: ExtentId) -> Result<(), Error> {
-        Err(Errno::EROFS.into())
+    fn free(&self, _: ExtentId) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move { Err(Errno::EROFS.into()) })
     }
-    async fn commit_root(&self, _: &[u8]) -> Result<(), Error> {
-        Err(Errno::EROFS.into())
+    fn commit_root<'a>(&'a self, _: &'a [u8]) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move { Err(Errno::EROFS.into()) })
     }
-    async fn close(&self) -> Result<(), Error> {
-        Ok(())
+    fn close(&self) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move { Ok(()) })
     }
-    async fn flush(&self) -> Result<(), Error> {
-        Ok(())
+    fn flush(&self) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move { Ok(()) })
     }
 }

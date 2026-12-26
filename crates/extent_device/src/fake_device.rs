@@ -14,10 +14,11 @@
 
 use crate::Mutex;
 use crate::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
-use crate::{Device, DeviceHolder, ExtentId, NoExtent, OpenExtents, OtherCell, SealedExtent};
+use crate::{
+    Device, DeviceFuture, DeviceHolder, ExtentId, NoExtent, OpenExtents, OtherCell, SealedExtent,
+};
 use crate::{WriteFlags, WriteOptions};
 use anyhow::{Error, ensure};
-use async_trait::async_trait;
 use futures::future::BoxFuture;
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
@@ -853,8 +854,6 @@ impl FakeDevice {
     }
 }
 
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
 impl Device for FakeDevice {
     fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
         assert!(!self.closed.load(Ordering::Relaxed));
@@ -870,159 +869,178 @@ impl Device for FakeDevice {
     }
 
     /// Blocks within the extent never written, and past its end, read as zeros.
-    async fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        mut buffer: MutableBufferRef<'_>,
-    ) -> Result<(), Error> {
-        ensure!(!self.closed.load(Ordering::Relaxed));
-        (self.operation_closure)(Op::Read)?;
-        self.check_alignment(offset, buffer.len())?;
-        let _in_flight = match &self.round_trips {
-            Some(trips) => Some(trips.reads.issue().await),
-            None => None,
-        };
-        self.answer().await;
-        {
-            let inner = self.inner.lock();
-            if let Some(data) = inner.extents.get(&extent) {
-                let offset = offset as usize;
-                let held = data.len().saturating_sub(offset).min(buffer.len());
-                let (mut held_part, mut rest) = buffer.reborrow().split_at_mut(held);
-                if held > 0 {
-                    held_part.copy_from_slice(&data[offset..offset + held]);
+        mut buffer: MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            ensure!(!self.closed.load(Ordering::Relaxed));
+            (self.operation_closure)(Op::Read)?;
+            self.check_alignment(offset, buffer.len())?;
+            let _in_flight = match &self.round_trips {
+                Some(trips) => Some(trips.reads.issue().await),
+                None => None,
+            };
+            self.answer().await;
+            {
+                let inner = self.inner.lock();
+                if let Some(data) = inner.extents.get(&extent) {
+                    let offset = offset as usize;
+                    let held = data.len().saturating_sub(offset).min(buffer.len());
+                    let (mut held_part, mut rest) = buffer.reborrow().split_at_mut(held);
+                    if held > 0 {
+                        held_part.copy_from_slice(&data[offset..offset + held]);
+                    }
+                    rest.fill(0);
+                    return Ok(());
                 }
-                rest.fill(0);
-                return Ok(());
             }
-        }
-        Err(NoExtent(extent).into())
+            Err(NoExtent(extent).into())
+        })
     }
 
-    async fn write_with_opts(
-        &self,
+    fn write_with_opts<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        buffer: BufferRef<'_>,
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), Error> {
-        if let Some(hook) = &self.write_hook {
-            hook(extent).await;
-        }
-        ensure!(!self.closed.load(Ordering::Relaxed));
-        ensure!(!self.read_only.load(Ordering::Relaxed));
-        self.check_alignment(offset, buffer.len())?;
-        if let Some(root) = write_opts.root {
-            Self::check_root(root)?;
-        }
-        let _in_flight = match &self.round_trips {
-            Some(trips) => Some(trips.writes.issue().await),
-            None => None,
-        };
-        let seals = write_opts.flags.intersects(WriteFlags::PRE_BARRIER | WriteFlags::POST_BARRIER);
-        let _passage = self.passage(seals).await;
-        let mut inner = self.inner.lock();
-
-        if write_opts.flags.contains(WriteFlags::PRE_BARRIER) {
-            self.barrier(&mut inner);
-        }
-
-        (self.operation_closure)(Op::Write)?;
-        // As doc-4 has it, only the device's cell writes, and an extent sealed by a barrier can't
-        // be written.
-        if extent.cell != self.cell {
-            return Err(OtherCell(extent).into());
-        }
-        if inner.extents.contains_key(&extent)
-            && !inner.open.contains(&extent)
-            && !inner.sealing.contains(&extent)
-        {
-            return Err(SealedExtent(extent).into());
-        }
-        let offset = offset as usize;
-        let end = offset + buffer.len();
-        let held = inner.extents.get(&extent).map_or(0, |data| data.len());
-        let grows = end.saturating_sub(held) as u64;
-        ensure!(
-            inner.stored + grows <= self.capacity,
-            "the device is full: {} of {} bytes held, writing {} more",
-            inner.stored,
-            self.capacity,
-            grows
-        );
-        // cladefs: past its grant, refused, as a full host refuses it (board 14982).
-        if let Some(grants) = &self.grants {
-            let granted = grants.granted.load(Ordering::Acquire);
-            if inner.stored + grows > granted {
-                return Err(anyhow::Error::new(crate::NoRoom(inner.stored + grows))
-                    .context(format!("past its grant of {granted} bytes")));
+        buffer: BufferRef<'a>,
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            if let Some(hook) = &self.write_hook {
+                hook(extent).await;
             }
-        }
-        inner.stored += grows;
-        inner.next_sequence = inner.next_sequence.max(extent.sequence + 1);
-        inner.open.insert(extent);
-        let data = inner.extents.entry(extent).or_default();
-        if data.len() < end {
-            data.resize(end, 0);
-        }
-        buffer.copy_to_slice(&mut data[offset..end]);
-        let block_size = self.allocator.block_size();
-        for offset in (offset..end).step_by(block_size) {
-            inner.since_barrier.push(Change::Write { extent, offset });
-        }
-        if write_opts.flags.contains(WriteFlags::POST_BARRIER) {
-            // As a flush after the write, or a commit of the root; failing, as a full store's
-            // commit, it seals nothing.
-            (self.operation_closure)(Op::PostBarrier)?;
-            self.barrier(&mut inner);
+            ensure!(!self.closed.load(Ordering::Relaxed));
+            ensure!(!self.read_only.load(Ordering::Relaxed));
+            self.check_alignment(offset, buffer.len())?;
             if let Some(root) = write_opts.root {
-                inner.root = root.to_vec();
+                Self::check_root(root)?;
             }
-        }
-        Ok(())
+            let _in_flight = match &self.round_trips {
+                Some(trips) => Some(trips.writes.issue().await),
+                None => None,
+            };
+            let seals =
+                write_opts.flags.intersects(WriteFlags::PRE_BARRIER | WriteFlags::POST_BARRIER);
+            let _passage = self.passage(seals).await;
+            let mut inner = self.inner.lock();
+
+            if write_opts.flags.contains(WriteFlags::PRE_BARRIER) {
+                self.barrier(&mut inner);
+            }
+
+            (self.operation_closure)(Op::Write)?;
+            // As doc-4 has it, only the device's cell writes, and an extent sealed by a barrier can't
+            // be written.
+            if extent.cell != self.cell {
+                return Err(OtherCell(extent).into());
+            }
+            if inner.extents.contains_key(&extent)
+                && !inner.open.contains(&extent)
+                && !inner.sealing.contains(&extent)
+            {
+                return Err(SealedExtent(extent).into());
+            }
+            let offset = offset as usize;
+            let end = offset + buffer.len();
+            let held = inner.extents.get(&extent).map_or(0, |data| data.len());
+            let grows = end.saturating_sub(held) as u64;
+            ensure!(
+                inner.stored + grows <= self.capacity,
+                "the device is full: {} of {} bytes held, writing {} more",
+                inner.stored,
+                self.capacity,
+                grows
+            );
+            // cladefs: past its grant, refused, as a full host refuses it (board 14982).
+            if let Some(grants) = &self.grants {
+                let granted = grants.granted.load(Ordering::Acquire);
+                if inner.stored + grows > granted {
+                    return Err(anyhow::Error::new(crate::NoRoom(inner.stored + grows))
+                        .context(format!("past its grant of {granted} bytes")));
+                }
+            }
+            inner.stored += grows;
+            inner.next_sequence = inner.next_sequence.max(extent.sequence + 1);
+            inner.open.insert(extent);
+            let data = inner.extents.entry(extent).or_default();
+            if data.len() < end {
+                data.resize(end, 0);
+            }
+            buffer.copy_to_slice(&mut data[offset..end]);
+            let block_size = self.allocator.block_size();
+            for offset in (offset..end).step_by(block_size) {
+                inner.since_barrier.push(Change::Write { extent, offset });
+            }
+            if write_opts.flags.contains(WriteFlags::POST_BARRIER) {
+                // As a flush after the write, or a commit of the root; failing, as a full store's
+                // commit, it seals nothing.
+                (self.operation_closure)(Op::PostBarrier)?;
+                self.barrier(&mut inner);
+                if let Some(root) = write_opts.root {
+                    inner.root = root.to_vec();
+                }
+            }
+            Ok(())
+        })
     }
 
     fn cell(&self) -> u64 {
         self.cell
     }
 
-    async fn next_sequence(&self) -> Result<u64, Error> {
-        ensure!(!self.closed.load(Ordering::Relaxed));
-        Ok(self.inner.lock().next_sequence)
+    fn next_sequence(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+        Box::pin(async move {
+            ensure!(!self.closed.load(Ordering::Relaxed));
+            Ok(self.inner.lock().next_sequence)
+        })
     }
 
-    async fn sequence_floor(&self) -> Result<u64, Error> {
-        ensure!(!self.closed.load(Ordering::Relaxed));
-        Ok(self.sequence_floor.load(Ordering::Relaxed))
+    fn sequence_floor(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+        Box::pin(async move {
+            ensure!(!self.closed.load(Ordering::Relaxed));
+            Ok(self.sequence_floor.load(Ordering::Relaxed))
+        })
     }
 
-    async fn live_extents_since(&self, _since: u64) -> Result<Option<Vec<ExtentId>>, Error> {
-        ensure!(!self.closed.load(Ordering::Relaxed));
-        Ok(None)
+    fn live_extents_since(
+        &self,
+        _since: u64,
+    ) -> DeviceFuture<'_, Result<Option<Vec<ExtentId>>, Error>> {
+        Box::pin(async move {
+            ensure!(!self.closed.load(Ordering::Relaxed));
+            Ok(None)
+        })
     }
 
-    async fn free(&self, extent: ExtentId) -> Result<(), Error> {
-        self.free_extents(&[extent]).await.pop().expect("a result")
+    fn free(&self, extent: ExtentId) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move { self.free_extents(&[extent]).await.pop().expect("a result") })
     }
 
     /// cladefs: as one request, as a guest's `FREE_MANY`, which waits and answers once.
-    async fn free_extents(&self, extents: &[ExtentId]) -> Vec<Result<(), Error>> {
-        let mut results = Vec::with_capacity(extents.len());
-        for _ in extents {
-            results.push(self.free_begins());
-        }
-        if let Some(held) = &self.frees_held_by {
-            drop(held.lock().await);
-        }
-        self.answer().await;
-        let mut inner = self.inner.lock();
-        for (extent, result) in extents.iter().zip(&results) {
-            if result.is_ok() {
-                inner.free(*extent);
+    fn free_extents<'a>(
+        &'a self,
+        extents: &'a [ExtentId],
+    ) -> DeviceFuture<'a, Vec<Result<(), Error>>> {
+        Box::pin(async move {
+            let mut results = Vec::with_capacity(extents.len());
+            for _ in extents {
+                results.push(self.free_begins());
             }
-        }
-        results
+            if let Some(held) = &self.frees_held_by {
+                drop(held.lock().await);
+            }
+            self.answer().await;
+            let mut inner = self.inner.lock();
+            for (extent, result) in extents.iter().zip(&results) {
+                if result.is_ok() {
+                    inner.free(*extent);
+                }
+            }
+            results
+        })
     }
 
     fn is_open(&self, extent: ExtentId) -> bool {
@@ -1033,35 +1051,43 @@ impl Device for FakeDevice {
         self.known_open.minted(extent);
     }
 
-    async fn root(&self) -> Result<Vec<u8>, Error> {
-        ensure!(!self.closed.load(Ordering::Relaxed));
-        (self.operation_closure)(Op::Read)?;
-        Ok(self.inner.lock().root.clone())
+    fn root(&self) -> DeviceFuture<'_, Result<Vec<u8>, Error>> {
+        Box::pin(async move {
+            ensure!(!self.closed.load(Ordering::Relaxed));
+            (self.operation_closure)(Op::Read)?;
+            Ok(self.inner.lock().root.clone())
+        })
     }
 
-    async fn commit_root(&self, root: &[u8]) -> Result<(), Error> {
-        ensure!(!self.closed.load(Ordering::Relaxed));
-        ensure!(!self.read_only.load(Ordering::Relaxed));
-        Self::check_root(root)?;
-        (self.operation_closure)(Op::Flush)?;
-        let _passage = self.passage(true).await;
-        let mut inner = self.inner.lock();
-        self.barrier(&mut inner);
-        inner.root = root.to_vec();
-        Ok(())
+    fn commit_root<'a>(&'a self, root: &'a [u8]) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            ensure!(!self.closed.load(Ordering::Relaxed));
+            ensure!(!self.read_only.load(Ordering::Relaxed));
+            Self::check_root(root)?;
+            (self.operation_closure)(Op::Flush)?;
+            let _passage = self.passage(true).await;
+            let mut inner = self.inner.lock();
+            self.barrier(&mut inner);
+            inner.root = root.to_vec();
+            Ok(())
+        })
     }
 
-    async fn close(&self) -> Result<(), Error> {
-        self.closed.store(true, Ordering::Relaxed);
-        Ok(())
+    fn close(&self) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.closed.store(true, Ordering::Relaxed);
+            Ok(())
+        })
     }
 
-    async fn flush(&self) -> Result<(), Error> {
-        let _passage = self.passage(true).await;
-        // cladefs: first: a flush that fails seals nothing, as a commit that fails doesn't.
-        (self.operation_closure)(Op::Flush)?;
-        self.barrier(&mut self.inner.lock());
-        Ok(())
+    fn flush(&self) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            let _passage = self.passage(true).await;
+            // cladefs: first: a flush that fails seals nothing, as a commit that fails doesn't.
+            (self.operation_closure)(Op::Flush)?;
+            self.barrier(&mut self.inner.lock());
+            Ok(())
+        })
     }
 
     fn reopen(&self, read_only: bool) {
@@ -1083,14 +1109,16 @@ impl Device for FakeDevice {
         self.grants.is_some()
     }
 
-    async fn grant(&self, ceiling: u64) -> Result<(), Error> {
-        let Some(grants) = &self.grants else { return Ok(()) };
-        let current = grants.granted.load(Ordering::Acquire);
-        if ceiling > current && ceiling > grants.room.load(Ordering::Acquire) {
-            return Err(crate::NoRoom(ceiling).into());
-        }
-        grants.granted.store(ceiling, Ordering::Release);
-        Ok(())
+    fn grant(&self, ceiling: u64) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            let Some(grants) = &self.grants else { return Ok(()) };
+            let current = grants.granted.load(Ordering::Acquire);
+            if ceiling > current && ceiling > grants.room.load(Ordering::Acquire) {
+                return Err(crate::NoRoom(ceiling).into());
+            }
+            grants.granted.store(ceiling, Ordering::Release);
+            Ok(())
+        })
     }
 
     fn atomic_commits(&self) -> bool {

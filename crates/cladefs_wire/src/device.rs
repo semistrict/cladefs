@@ -11,10 +11,9 @@
 
 use crate::CellClient;
 use anyhow::{Context as _, Error, ensure};
-use async_trait::async_trait;
 use cladefs_core::{Commit, VolatileSlice, VolatileSliceMut, WriteBarriers};
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
-use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
+use extent_device::{Device, DeviceFuture, ExtentId, WriteFlags, WriteOptions};
 use std::sync::Arc;
 
 /// The most bytes of transfer buffers alive at once.
@@ -42,7 +41,6 @@ impl DaemonDevice {
     }
 }
 
-#[async_trait]
 impl Device for DaemonDevice {
     fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
         self.allocator.allocate_buffer(size)
@@ -56,122 +54,153 @@ impl Device for DaemonDevice {
         self.block_count
     }
 
-    async fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        mut buffer: MutableBufferRef<'_>,
-    ) -> Result<(), Error> {
-        let bytes = buffer.as_mut_slice();
-        let mut slices = [VolatileSliceMut::from(bytes)];
-        let read = self.client.read_async(extent, offset, &mut slices).await;
-        read.map_err(Error::new).with_context(|| format!("reading {extent:?} at {offset}"))
+        mut buffer: MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let bytes = buffer.as_mut_slice();
+            let mut slices = [VolatileSliceMut::from(bytes)];
+            let read = self.client.read_async(extent, offset, &mut slices).await;
+            read.map_err(Error::new).with_context(|| format!("reading {extent:?} at {offset}"))
+        })
     }
 
-    async fn write_with_opts(
-        &self,
+    fn write_with_opts<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        buffer: BufferRef<'_>,
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), Error> {
-        self.write_slices_with_opts(extent, offset, &[buffer.as_slice()], write_opts).await
+        buffer: BufferRef<'a>,
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.write_slices_with_opts(extent, offset, &[buffer.as_slice()], write_opts).await
+        })
     }
 
-    async fn write_slices_with_opts(
-        &self,
+    fn write_slices_with_opts<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        slices: &[&[u8]],
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), Error> {
-        let flags = write_opts.flags;
-        ensure!(
-            (flags - (WriteFlags::PRE_BARRIER | WriteFlags::POST_BARRIER)).is_empty(),
-            "write flags {flags:?}"
-        );
-        let barriers = WriteBarriers {
-            before: flags.contains(WriteFlags::PRE_BARRIER),
-            after: flags.contains(WriteFlags::POST_BARRIER).then_some(Commit::Ordered),
-            root: write_opts.root,
-        };
-        let written = match slices {
-            [a] => {
-                self.client
-                    .write_with_barriers_async(extent, offset, &[VolatileSlice::from(*a)], barriers)
-                    .await
-            }
-            [a, b] => {
-                self.client
-                    .write_with_barriers_async(
-                        extent,
-                        offset,
-                        &[VolatileSlice::from(*a), VolatileSlice::from(*b)],
-                        barriers,
-                    )
-                    .await
-            }
-            many => {
-                let v_slices: Vec<VolatileSlice<'_>> =
-                    many.iter().map(|s| VolatileSlice::from(*s)).collect();
-                self.client.write_with_barriers_async(extent, offset, &v_slices, barriers).await
-            }
-        };
-        written.map_err(Error::new).with_context(|| format!("writing {extent:?} at {offset}"))
+        slices: &'a [&'a [u8]],
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let flags = write_opts.flags;
+            ensure!(
+                (flags - (WriteFlags::PRE_BARRIER | WriteFlags::POST_BARRIER)).is_empty(),
+                "write flags {flags:?}"
+            );
+            let barriers = WriteBarriers {
+                before: flags.contains(WriteFlags::PRE_BARRIER),
+                after: flags.contains(WriteFlags::POST_BARRIER).then_some(Commit::Ordered),
+                root: write_opts.root,
+            };
+            let written = match slices {
+                [a] => {
+                    self.client
+                        .write_with_barriers_async(
+                            extent,
+                            offset,
+                            &[VolatileSlice::from(*a)],
+                            barriers,
+                        )
+                        .await
+                }
+                [a, b] => {
+                    self.client
+                        .write_with_barriers_async(
+                            extent,
+                            offset,
+                            &[VolatileSlice::from(*a), VolatileSlice::from(*b)],
+                            barriers,
+                        )
+                        .await
+                }
+                many => {
+                    let v_slices: Vec<VolatileSlice<'_>> =
+                        many.iter().map(|s| VolatileSlice::from(*s)).collect();
+                    self.client.write_with_barriers_async(extent, offset, &v_slices, barriers).await
+                }
+            };
+            written.map_err(Error::new).with_context(|| format!("writing {extent:?} at {offset}"))
+        })
     }
 
     fn cell(&self) -> u64 {
         self.client.cell()
     }
 
-    async fn next_sequence(&self) -> Result<u64, Error> {
-        Ok(self.client.info_async().await.map_err(Error::new)?.next_sequence)
+    fn next_sequence(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+        Box::pin(
+            async move { Ok(self.client.info_async().await.map_err(Error::new)?.next_sequence) },
+        )
     }
 
-    async fn sequence_floor(&self) -> Result<u64, Error> {
-        Ok(self.client.info_async().await.map_err(Error::new)?.sequence_floor)
+    fn sequence_floor(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+        Box::pin(
+            async move { Ok(self.client.info_async().await.map_err(Error::new)?.sequence_floor) },
+        )
     }
 
     fn supports_exact_orphan_scan(&self) -> bool {
         true
     }
 
-    async fn live_extents_since(&self, since: u64) -> Result<Option<Vec<ExtentId>>, Error> {
-        Ok(Some(self.client.live_extents_since_async(since).await.map_err(Error::new)?))
+    fn live_extents_since(
+        &self,
+        since: u64,
+    ) -> DeviceFuture<'_, Result<Option<Vec<ExtentId>>, Error>> {
+        Box::pin(async move {
+            Ok(Some(self.client.live_extents_since_async(since).await.map_err(Error::new)?))
+        })
     }
 
-    async fn free(&self, extent: ExtentId) -> Result<(), Error> {
-        self.client.free_async(extent).await.map_err(Error::new)
+    fn free(&self, extent: ExtentId) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move { self.client.free_async(extent).await.map_err(Error::new) })
     }
 
     /// In as few requests as the daemon takes (`FREE_MANY`): if one fails, each is said to have,
     /// those freed before it too, which freeing again does nothing to.
-    async fn free_extents(&self, extents: &[ExtentId]) -> Vec<Result<(), Error>> {
-        match self.client.free_many_async(extents).await {
-            Ok(()) => extents.iter().map(|_| Ok(())).collect(),
-            Err(errno) => extents.iter().map(|_| Err(Error::new(errno))).collect(),
-        }
+    fn free_extents<'a>(
+        &'a self,
+        extents: &'a [ExtentId],
+    ) -> DeviceFuture<'a, Vec<Result<(), Error>>> {
+        Box::pin(async move {
+            match self.client.free_many_async(extents).await {
+                Ok(()) => extents.iter().map(|_| Ok(())).collect(),
+                Err(errno) => extents.iter().map(|_| Err(Error::new(errno))).collect(),
+            }
+        })
     }
 
-    async fn root(&self) -> Result<Vec<u8>, Error> {
-        self.client.root_async().await.map_err(Error::new)
+    fn root(&self) -> DeviceFuture<'_, Result<Vec<u8>, Error>> {
+        Box::pin(async move { self.client.root_async().await.map_err(Error::new) })
     }
 
-    async fn commit_root(&self, root: &[u8]) -> Result<(), Error> {
-        self.client.commit_async(Some(root), Commit::Ordered).await.map_err(Error::new)
+    fn commit_root<'a>(&'a self, root: &'a [u8]) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.client.commit_async(Some(root), Commit::Ordered).await.map_err(Error::new)
+        })
     }
 
     /// Waits for what it committed to be in object storage, as a closed image's cell is whole
     /// in its bucket.
-    async fn close(&self) -> Result<(), Error> {
-        if self.client.is_read_only() {
-            return Ok(());
-        }
-        self.client.commit_async(None, Commit::Uploaded).await.map_err(Error::new)
+    fn close(&self) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            if self.client.is_read_only() {
+                return Ok(());
+            }
+            self.client.commit_async(None, Commit::Uploaded).await.map_err(Error::new)
+        })
     }
 
-    async fn flush(&self) -> Result<(), Error> {
-        self.client.commit_async(None, Commit::Ordered).await.map_err(Error::new)
+    fn flush(&self) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.client.commit_async(None, Commit::Ordered).await.map_err(Error::new)
+        })
     }
 
     fn is_read_only(&self) -> bool {

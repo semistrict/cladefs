@@ -14,7 +14,7 @@
 //!   `cold >= max_peer_acked`, clear `B1`, and attach a fresh peer `B2`.
 //! - Clean writer shutdown (`Detach`): wait for `cold >= committed`, clear `wal_peer = None`,
 //!   and `Drop(B1)`.
-//! - A peer holds no more of the cell than a taker reads (`bounded_backlog`): a record past that
+//! - A peer holds no more of the cell than every taker reads (`bounded_backlog`): a record past that
 //!   waits for the bucket to have some of what the peer holds, or the record itself ([`Backlog`]).
 //! - The cell's uploader stopped for good ([`PeerWalReplicator::uploads_ended`]): every wait for S3
 //!   fails with why.
@@ -122,7 +122,7 @@ impl Drop for Sending {
 /// Active backup peer stream, and how far it has the writer's log without a gap.
 ///
 /// What a peer has is worth its ack only joined to the bucket: a taker reads the log on from where
-/// the bucket's ends, and refuses a gap (`stage_recovered_records`). It also needs each segment
+/// the bucket's ends, and refuses a gap ([`super::Takeover`]). It also needs each segment
 /// from its start, its 4 KiB `LogHeader` first (review #1552 #6510). So a peer takes a record that
 /// follows the last it has, or one that starts a segment, once the bucket has the log before it
 /// (rule `ack_only_joined`).
@@ -1168,7 +1168,7 @@ impl PeerWalReplicator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peer_wal::ReplicaRecord;
+    use crate::peer_wal::{ReplicaRecord, ReplicaRecords};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1289,8 +1289,8 @@ mod tests {
             _cell: CellId,
             _new_epoch: u64,
             _peer: &WalPeer,
-        ) -> BoxFuture<'static, Result<Vec<ReplicaRecord>, PeerWalError>> {
-            Box::pin(async { Ok(Vec::new()) })
+        ) -> BoxFuture<'static, Result<ReplicaRecords, PeerWalError>> {
+            Box::pin(async { Ok(futures::StreamExt::boxed(futures::stream::empty())) })
         }
         fn open_stream(
             &self,
@@ -1565,7 +1565,7 @@ mod tests {
                 cell: CellId,
                 new_epoch: u64,
                 peer: &WalPeer,
-            ) -> BoxFuture<'static, Result<Vec<ReplicaRecord>, PeerWalError>> {
+            ) -> BoxFuture<'static, Result<ReplicaRecords, PeerWalError>> {
                 self.inner.fence_and_read(cell, new_epoch, peer)
             }
             fn open_stream(
