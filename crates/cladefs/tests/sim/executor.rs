@@ -9,7 +9,7 @@
 //! real `bucket_cell::collector::Collector`, real Peer WAL streams, real ephemeral live migrations,
 //! and real GCS/in-memory buckets, while feeding protocol transitions into [`ProtocolObserver`].
 
-use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, control, peer};
+use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, cells_marked, control, peer};
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::model::{
@@ -3133,12 +3133,15 @@ impl ExecCtx {
     /// The hand-over of cell `idx` ended with nothing moved.
     fn handing_aborted(&mut self, idx: usize) {
         let cell = &mut self.model.cells[idx];
-        let started = cell.handing.as_ref().is_some_and(|handing| handing.digests.is_some());
         cell.handing_aborted();
-        // Its source had it as the hand-over began: whether it has it still, after what was asked of
-        // it since, is in doubt.
-        if started && cell.contested && !cell.needs_reopen {
-            self.observer().milestone("handover_aborted_in_doubt");
+        // A drop asked meanwhile, and not told done, went far enough that no guest opens the cell on
+        // its source, whose description (`store`) went first (board 19981).
+        if !cell.needs_reopen {
+            let id = CellId { tenant: cell.tenant, id: cell.cell };
+            let source = self.cluster.host_node(cell.owner);
+            if !cells_marked(source, local_cell::DESCRIPTION).contains_key(&id) {
+                self.observer().milestone("handover_aborted_half_dropped");
+            }
         }
     }
 
