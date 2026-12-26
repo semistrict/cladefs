@@ -275,7 +275,7 @@ impl ExecCtx {
 
     /// No host keeps what a making or a hand-over that failed left on its disks: healed, each clears
     /// it with no restart (board 19734).
-    async fn verify_nothing_left_over(&self) {
+    async fn verify_nothing_left_over(&mut self) {
         let healing = madsim::time::Instant::now();
         for h in 1..=self.host_count() {
             let node = Cluster::node_handle(self.cluster.host_node(h));
@@ -566,9 +566,10 @@ impl ExecCtx {
         let healing = madsim::time::Instant::now();
         loop {
             let token = self.model.alloc_token();
-            let refused = match self.take_or_place(idx, host, token, false).await {
+            let taken = self.take_or_place(idx, host, token, false).await;
+            let refused = match taken.map_err(|why| why.refused) {
                 Ok(()) => {
-                    self.model.cells[idx].taken(host, token);
+                    self.model.cells[idx].taken(host, token, false);
                     match self.open_guest_on_cell(idx).await {
                         Ok(guest) => return Ok(guest),
                         Err(Errno::EBUSY)
@@ -589,7 +590,7 @@ impl ExecCtx {
                             let cell = &mut self.model.cells[idx];
                             cell.maybe_dropped();
                             if made.is_ok() {
-                                cell.taken(host, token);
+                                cell.taken(host, token, false);
                             }
                             self.observer().milestone("final_public_copy_dropped");
                             format!("a public base, made again: {made:?}")
