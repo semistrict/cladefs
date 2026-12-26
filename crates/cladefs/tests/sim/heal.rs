@@ -310,8 +310,9 @@ impl ExecCtx {
                 Err(status) => status,
             };
             // The cell is another host's, or another token's, by its head: neither this call nor the
-            // one before it ends it.
-            if cell.contested && refused.message().contains("ESTALE") {
+            // one before it ends it. A shredding is of any token's.
+            let deleting = ending == Ending::Delete;
+            if deleting && cell.contested && refused.message().contains("ESTALE") {
                 return self.observer().milestone("final_ending_fenced");
             }
             // An ephemeral cell on its way to another host is not deleted from under it. Nor is one
@@ -328,9 +329,10 @@ impl ExecCtx {
                 }
             }
             if healing.elapsed() >= HEALED_WITHIN {
-                // Moving, or promoted for all its manager knows: by now the call before this one is
-                // over as well, and the cell is held against the model as it is.
-                let excused = moving || cell.contested;
+                // Moving, or its promotion cut short: by now the call before this one is over as
+                // well, and the cell is held against the model as it is.
+                let underway = cell.is_ephemeral() && (moving || cell.contested);
+                let excused = deleting && underway && refused.message().contains("EBUSY");
                 assert!(excused, "{ending:?} answers not, healed ({refused}): {cell:?}");
                 return self.observer().milestone("final_ending_refused");
             }

@@ -155,8 +155,8 @@ pub struct Handing {
     pub digests: Option<Vec<Vec<u8>>>,
     /// True once its target lost its disk (board 19633, as [`EphemeralModel::target_lost`]).
     pub target_lost: bool,
-    /// Whether its source's copy was a public base as it began, which its target's is then, though
-    /// its source lose its own meanwhile.
+    /// Whether its target's copy, once installed, is a public base: as its source's was as it
+    /// began, though its source lose its own meanwhile, but for what its files were asked since.
     pub public: Publicness,
 }
 
@@ -602,6 +602,7 @@ impl CellModel {
     /// Its owner's copy is a public base.
     pub fn made_public(&mut self) {
         self.public_on.insert(self.owner, Publicness::Yes);
+        self.handing_copies_either(Publicness::No);
     }
 
     /// `host` has no copy of the cell from before now: what it has, if any, was made since.
@@ -613,6 +614,17 @@ impl CellModel {
     pub fn copy_in_doubt(&mut self, host: u8) {
         if let Some(public) = self.public_on.get_mut(&host) {
             *public = Publicness::Maybe;
+        }
+        if host == self.owner {
+            self.handing_copies_either(Publicness::Yes);
+        }
+    }
+
+    /// Its owner's copy, `before` until now, may be a public base or not from now on: a hand-over
+    /// under way may copy it as it was, or as it is.
+    fn handing_copies_either(&mut self, before: Publicness) {
+        if let Some(handing) = self.handing.as_mut().filter(|handing| handing.public == before) {
+            handing.public = Publicness::Maybe;
         }
     }
 
@@ -662,6 +674,7 @@ impl CellModel {
     /// Its making a public base ended without a sure outcome.
     pub fn maybe_made_public(&mut self) {
         self.public_on.entry(self.owner).or_insert(Publicness::Maybe);
+        self.handing_copies_either(Publicness::No);
     }
 
     /// Its hand-over ended with its target placed: `installed` there, or gone with the disk its
@@ -669,14 +682,9 @@ impl CellModel {
     pub fn handed_over(&mut self, installed: bool) {
         let Some(handing) = self.handing.take() else { return };
         self.stale_tokens.push(self.token);
-        // Its target's copy is its source's, file for file, as it was at some moment since it began.
-        let public = match handing.public == self.public() {
-            true => handing.public,
-            false => Publicness::Maybe,
-        };
         self.copy_gone(handing.target);
-        if installed && public != Publicness::No {
-            self.public_on.insert(handing.target, public);
+        if installed && handing.public != Publicness::No {
+            self.public_on.insert(handing.target, handing.public);
         }
         self.owner = handing.target;
         self.fenced(handing.plan.cells[0].target_token);
