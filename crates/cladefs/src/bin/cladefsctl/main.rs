@@ -99,14 +99,9 @@
 //! `HOST:PORT`, none without any, all of the daemon's own site (`SetScopedPeers`); with `--bucket
 //! URL`, with or without the daemon, it publishes them to the bucket at URL instead, for every
 //! daemon on it to take, and prints `generation N`, the peer list's new generation.
-//! `migrate-ephemeral` begins the live migration of the ephemeral cell TENANT/CELL to the daemon
-//! whose peer address is PEER, and prints `migration ID` (`MigrateEphemeralCell`);
-//! `hand-over-ephemeral` hands the ephemeral cell over to its migration's target
-//! (`HandOverEphemeralCell`); `wait-ephemeral-hand-over` waits on the target daemon until an
-//! incoming ephemeral hand-over of TENANT/CELL is accepted or fails (`WaitEphemeralHandOver`);
-//! `abort-ephemeral-migration` ends its migration, the cell then free to migrate again
-//! (`AbortEphemeralMigration`). Bucket-backed cells move through the bucket instead (`sync`,
-//! `take`/`place`, `drop`). `memory-limit` limits the memory the daemon holds extents' pages in to
+//! Bucket-backed cells move through the bucket (`sync`, `take`/`place`, `drop`); a VM manager moves
+//! ephemeral ones by the hand-over calls of the control API (`StartCellHandover`).
+//! `memory-limit` limits the memory the daemon holds extents' pages in to
 //! BYTES, or lifts the limit with `none` (`SetMemoryLimit`); `memory-weight` weighs a tenant's
 //! memory against the others' (`SetMemoryWeight`); `in-flight` sets the bytes in flight a tenant's
 //! connections share, or the default with `default` (`SetTenantInFlight`); `shrink-memory` evicts

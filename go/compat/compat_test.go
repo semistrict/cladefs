@@ -154,7 +154,7 @@ func TestARenamedOrRenumberedFieldIsRefused(t *testing.T) {
 	}
 	for _, flagged := range []string{
 		`cladefs/cladefsd/v1/cladefsd.proto:`,
-		`Field "2" with name "target_peer" on message "MigrateEphemeralCellRequest" changed option "json_name" from "peer" to "targetPeer".`,
+		`Field "2" with name "target_peer" on message "ServePostCopyMemoryRequest" changed option "json_name" from "peer" to "targetPeer".`,
 		"crates/cladefs_proto/proto: breaks a caller of " + r.base + "'s, and no commit since changing it names the user's agreement",
 	} {
 		if !strings.Contains(said, flagged) {
