@@ -262,8 +262,8 @@ pub struct PeerWalModel {
     /// Writers lose records of commits before a peer has them (needs `allow_mid_segment`, whose
     /// logs say which commits they hold).
     pub allow_lost_records: bool,
-    /// The most commits a taker reads off a peer, which refuses one that would read more: zero, any
-    /// number. Not with `allow_mid_segment`, whose peers are never told what S3 has.
+    /// The most commits a taker of an older build reads off a peer, refusing one that has more: zero,
+    /// any number, as takers read since. Not with `allow_mid_segment`, whose peers are never told what S3 has.
     pub recovery_limit: u8,
     pub allow_failover: bool,
     pub allow_orphan_drain: bool,

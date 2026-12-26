@@ -43,7 +43,7 @@ use cladefs::cladefsd::control::proto::{
 use cladefs::cladefsd::control::{ServedMemory, connect};
 use cladefs::cladefsd::disk::DiskConfig;
 use cladefs::cladefsd::governor::DiskHeadroom;
-use cladefs::cladefsd::memory_backend::{Budget, Limits};
+use cladefs::cladefsd::memory_backend::{Budget, Limits, fuzz_hooks};
 use cladefs::extent_requests::protocol as doc4;
 use cladefs::memory_backend::{Entry, FrameError, FromVmm, GuestRegion, ToVmm, recv, send};
 use cladefs::pages::page_size;
@@ -55,7 +55,6 @@ use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
 use std::ops::Range;
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -3189,34 +3188,16 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
     let thp_off = thp_va - (pmem_base as u64);
     assert!(thp_off + THP_BYTES <= INITIAL_DISK_SIZE);
 
-    let pagemap = File::open("/proc/self/pagemap").expect("open /proc/self/pagemap");
-    let is_shared_zero_page = |addr: u64| -> bool {
-        let mut raw = [0u8; 8];
-        if pagemap.read_exact_at(&mut raw, (addr / ps) * 8).is_err() {
-            return false;
-        }
-        let e = u64::from_ne_bytes(raw);
-        let present = ((e >> 63) & 1) != 0;
-        let swap = ((e >> 62) & 1) != 0;
-        let file = ((e >> 61) & 1) != 0;
-        let excl = ((e >> 56) & 1) != 0;
-        present && !swap && !file && !excl
+    // As the daemon's scan has it, not `/proc/self/pagemap`'s bits, which call the huge zero page a
+    // file's (board 20187).
+    let zero_pages = |va: u64, len: u64| {
+        fuzz_hooks::zero_page_runs(va, va + len).expect("scanning /proc/self/pagemap")
     };
-    // Deterministically transition an all-zero `Entry::Zeros` span `[va, va + len)` into shared
-    // `ZERO_PAGE` (`PAGE_IS_PFNZERO`) PTEs:
-    // - First attempts the real Linux 6.12+ THP split path (`MADV_COLD(va, ps)`).
-    // - If best-effort THP allocation did not occur (e.g. THP disabled, memory fragmented, or
-    //   kernel < 6.12 without `try_to_map_unused_to_zeropage`), falls back to `MADV_DONTNEED` +
-    //   volatile read of every page in `[va, va + len)`, which produces the exact same
-    //   `PAGE_IS_PFNZERO` PTEs on every Linux kernel.
-    // Returns `true` when the real `MADV_COLD` THP split path itself produced `ZERO_PAGE`.
-    let force_shared_zero_pages = |va: u64, len: u64, label: &str| -> bool {
-        // SAFETY: Page-aligned address inside the live `WINDOW_LEN` mapping.
-        let rc = unsafe { libc::madvise(va as *mut libc::c_void, ps_usize, MADV_COLD) };
-        assert_eq!(rc, 0, "MADV_COLD ({label}) failed: {}", io::Error::last_os_error());
-        if is_shared_zero_page(va) {
-            return true;
-        }
+    let is_shared_zero_page = |va: u64| !zero_pages(va, ps).is_empty();
+    // Drops the all-zero `Entry::Zeros` span `[va, va + len)` and reads each of its pages, which
+    // maps the shared `ZERO_PAGE` (`PAGE_IS_PFNZERO`) on every Linux kernel: the huge one where the
+    // span is a whole 2 MiB and the host maps it.
+    let drop_to_shared_zero_pages = |va: u64, len: u64, label: &str| {
         // SAFETY: Page-aligned `Entry::Zeros` subrange inside the live `WINDOW_LEN` mapping;
         // dropping all-zero private pages and faulting them read-only installs `ZERO_PAGE`.
         unsafe {
@@ -3229,11 +3210,28 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
                 off += ps;
             }
         }
-        assert!(
-            is_shared_zero_page(va),
-            "expected shared ZERO_PAGE PTE after fallback ({label}): {}",
+        assert_eq!(
+            zero_pages(va, len),
+            [va..va + len],
+            "expected shared ZERO_PAGE after MADV_DONTNEED ({label}): {}",
             describe_vma_and_pagemap(va)
         );
+    };
+    // Deterministically transition an all-zero `Entry::Zeros` span `[va, va + len)` into shared
+    // `ZERO_PAGE` (`PAGE_IS_PFNZERO`) PTEs:
+    // - First attempts the real Linux 6.12+ THP split path (`MADV_COLD(va, ps)`).
+    // - If best-effort THP allocation did not occur (e.g. THP disabled, memory fragmented, or
+    //   kernel < 6.12 without `try_to_map_unused_to_zeropage`), falls back to
+    //   `drop_to_shared_zero_pages`.
+    // Returns `true` when the real `MADV_COLD` THP split path itself produced `ZERO_PAGE`.
+    let force_shared_zero_pages = |va: u64, len: u64, label: &str| -> bool {
+        // SAFETY: Page-aligned address inside the live `WINDOW_LEN` mapping.
+        let rc = unsafe { libc::madvise(va as *mut libc::c_void, ps_usize, MADV_COLD) };
+        assert_eq!(rc, 0, "MADV_COLD ({label}) failed: {}", io::Error::last_os_error());
+        if is_shared_zero_page(va) {
+            return true;
+        }
+        drop_to_shared_zero_pages(va, len, label);
         false
     };
 
@@ -3343,12 +3341,22 @@ fn fdisk_thp_split_zero_page_preserves_reclaim_commit_and_verify() {
         })
         .expect("initial 6 MiB non-zero commit failed");
 
-    // Overwrite all 6 MiB with zeros and transition each 2 MiB THP to `PAGE_IS_PFNZERO`.
+    // Overwrite all 6 MiB with zeros and transition each 2 MiB THP to `PAGE_IS_PFNZERO`: the second
+    // to the huge zero page where the host maps one, whatever its THP split does. Where it doesn't
+    // (`use_zero_page` 0), a read of a dropped THP makes a private one, which only a split undoes.
+    let has_huge_zero_page =
+        std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/use_zero_page")
+            .is_ok_and(|on| on.trim() == "1");
     let zeros_6m = vec![0u8; large_len as usize];
     shadow2.write_live(pmem_base2, thp_off2, &zeros_6m);
     for t in 0..3u64 {
         let va = thp_va2 + t * THP_BYTES;
-        force_shared_zero_pages(va, THP_BYTES, &format!("part2-thp-{t}"));
+        let label = format!("part2-thp-{t}");
+        if t == 1 && has_huge_zero_page {
+            drop_to_shared_zero_pages(va, THP_BYTES, &label);
+        } else {
+            force_shared_zero_pages(va, THP_BYTES, &label);
+        }
     }
 
     // Commit the 6 MiB range via `commit_dirty` (> LARGE_DIRTY_CLAIM_BYTES), then flush durable
