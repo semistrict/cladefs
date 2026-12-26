@@ -57,7 +57,8 @@ pub(crate) async fn making_managed_cell<T, E: From<Errno> + std::fmt::Display>(
 /// told anyone the ID (board 16305): its directory here and its head in the bucket, as DeleteCell
 /// would, so that no cell is left behind that nobody can name, holding disk and pinning the version
 /// it forked. What can't be cleared now, the disk or the bucket failing, is tried again while the
-/// daemon runs, and by its next start (board 19989). Its caller holds the path no more.
+/// daemon runs (board 19989); its next start clears what it can tell is nobody's ([`leftover`]). Its
+/// caller holds the path no more.
 pub(crate) async fn clear_untold(
     daemon: &Arc<Daemon>,
     cell: CellId,
@@ -99,8 +100,7 @@ async fn untold_cleared(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Resu
 }
 
 /// Ends the head of `cell`, whose ID nobody was told, if its making got as far, whichever kind it
-/// is of; one of no head gets one ended from the first, so that a creation of it still in flight
-/// lands on none (`bucket_cell::lifecycle::delete`).
+/// is of (`bucket_cell::lifecycle::delete_untold`).
 async fn end_untold_head(daemon: &Arc<Daemon>, cell: CellId) -> Result<(), String> {
     use bucket_cell::{Bucket as _, lifecycle};
     let bucket = match daemon_bucket_on(daemon) {
@@ -111,9 +111,14 @@ async fn end_untold_head(daemon: &Arc<Daemon>, cell: CellId) -> Result<(), Strin
     let failed = |err: bucket_cell::Error| format!("ending the head of {cell}: {err:#}");
     let token = cladefs_core::bucket::host_token_on(&daemon.host)
         .map_err(|err| format!("the host's token: {err:#}"))?;
-    match lifecycle::delete(&*bucket, cell, bucket.random_u64(), token).await {
+    match lifecycle::delete_untold(&*bucket, cell, (bucket.random_u64(), token)).await {
+        Ok(true) => return Ok(()),
+        Ok(false) => {
+            log::error!("cladefsd: cell {cell}, told to nobody, holds commits: its head is left");
+            return Ok(());
+        }
         Err(bucket_cell::Error::Stale) => {}
-        ended => return ended.map_err(failed),
+        Err(err) => return Err(failed(err)),
     }
     // An ephemeral one, which its host's incarnation alone ends.
     let incarnation = cladefs_core::ephemeral_host::incarnation_on(&daemon.host);
@@ -169,8 +174,9 @@ const CLEARED_AGAIN_AT_MOST: std::time::Duration = std::time::Duration::from_sec
 
 /// Clears what a prior run left on `pool`'s disks as `daemon` starts, and returns how many: its
 /// staging directories, the cells a crash cut the making of short that no caller will ask for
-/// ([`Leftover::Making`]), each with the bucket's record of its cell if it has one of its own (review
-/// 444 #2816, board 19197), and what is left of the cells it was removing ([`Leftover::Removal`]). One that can't be cleared now is tried again while the daemon runs
+/// ([`Leftover::Making`]), each with the bucket's record of its cell if it has one of its own
+/// (review 444 #2816, board 19197), and what is left of the cells it was removing
+/// ([`Leftover::Removal`]). One that can't be cleared now is tried again while the daemon runs
 /// (boards 19734, 19750), as are the staging directories a directory unread may hold; the cells such
 /// a one may, by the next start.
 pub(crate) async fn clear_leftovers(daemon: &Arc<Daemon>, pool: &DiskPool) -> usize {
@@ -255,6 +261,7 @@ fn leftover(host: &cladefs_core::Host, path: &Path) -> Result<Option<Leftover>, 
     }
     let Some(described) = unmade_described(host, path)? else {
         // Empty, it holds nothing and says nothing, yet a cell of its ID is refused for it.
+        // sync host_fs: run off the async workers, with the looks above (`leftover_cells_cleared`).
         let empty = match host_fs::read_dir(path) {
             Ok(mut entries) => entries.next().transpose().map_err(failed)?.is_none(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,

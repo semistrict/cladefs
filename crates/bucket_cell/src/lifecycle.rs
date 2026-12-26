@@ -1236,12 +1236,13 @@ pub enum UnmadeHead {
     OwnedBy { holder: u64 },
 }
 
+/// Whether `found` says that nothing was ever committed to its cell in the bucket.
+fn holds_nothing(found: &Head) -> bool {
+    found.end == 0 && found.checkpoint.is_none() && found.versions.is_empty()
+}
+
 fn unmade_head_matches(found: &Head, expected: UnmadeHead) -> bool {
-    let untaken = found.epoch == 0
-        && found.end == 0
-        && found.checkpoint.is_none()
-        && found.versions.is_empty()
-        && found.wal_peer.is_none();
+    let untaken = found.epoch == 0 && holds_nothing(found) && found.wal_peer.is_none();
     match expected {
         UnmadeHead::Untaken => untaken,
         UnmadeHead::OwnedBy { holder } => {
@@ -1331,6 +1332,21 @@ async fn delete_if(
     .await?;
     failpoint!("lifecycle::head_ended");
     Ok(deleted)
+}
+
+/// cladefs: deletes `cell`, a new one whose making failed and whose ID nobody was told, as
+/// [`delete`] does, so that a creation of its head landing late finds it deleted; but only if
+/// nothing was ever committed to it: its ID is its bucket's allocator's, which gives none twice, and
+/// should one have been, the cell that holds something is not the one to go. Returns whether it is
+/// deleted: `false` for one left as it is.
+#[cfg(feature = "full")]
+pub async fn delete_untold(
+    bucket: &impl Bucket,
+    cell: CellId,
+    (holder, token): (u64, u64),
+) -> Result<bool, Error> {
+    let none = ended(Head::of(Made::Own, holder), holder);
+    delete_if(bucket, cell, (holder, token), none, holds_nothing).await
 }
 
 /// Deletes `child`, the child of a fork of a version, as [`delete`] does, but only if its cell is

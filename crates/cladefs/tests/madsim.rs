@@ -1398,7 +1398,7 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
                 drop(staging_local);
 
                 // 3. Crash-interrupted canonical `cells/<tenant>/<cell>` ephemeral cell (UNMADE
-                //    kept on disk, as in an interrupted `fork_ephemeral_in`).
+                //    kept on disk, as in an interrupted ephemeral fork).
                 let canonical_path = tenant_dir.join("00000000crash");
                 let (canonical_local, _, _hold2) =
                     cladefs_core::host_cell::create_ephemeral_unmade_on(
