@@ -177,17 +177,20 @@ pub(super) fn opening_at(
     opening: Opening,
 ) -> futures::future::BoxFuture<'_, Result<OpenCell, cladefs_core::Error>> {
     match new {
-        Some(New { capacity, kind, tenant, ephemeral: true, .. }) => {
-            Box::pin(OpenCell::create_ephemeral_kind_with(path, capacity, (tenant, kind), opening))
-        }
-        Some(New { capacity, kind, tenant, cell, ephemeral: false }) => {
+        Some(New { capacity, kind, tenant, cell, ephemeral }) => {
             // cladefs: a cell named here is one its bucket's allocator just gave
             // ([`new_managed_cell`]): no head of it anywhere (board 16305).
             let of = match cell {
                 Some(minted) => CellOf::Minted(minted),
                 None => CellOf::New(tenant),
             };
-            Box::pin(OpenCell::create_kind_with(path, capacity, (of, kind), opening))
+            match ephemeral {
+                true => {
+                    let of = (of, kind);
+                    Box::pin(OpenCell::create_ephemeral_kind_with(path, capacity, of, opening))
+                }
+                false => Box::pin(OpenCell::create_kind_with(path, capacity, (of, kind), opening)),
+            }
         }
         None => Box::pin(OpenCell::open_with(path, opening)),
     }
@@ -367,34 +370,15 @@ pub(crate) fn errno_of(what: std::fmt::Arguments<'_>, err: cladefs_core::Error) 
     })
 }
 
-/// Makes an empty cell at `path`, which must not exist (`EEXIST`), of `capacity` bytes, and
-/// returns its cell: a new one, or `cell`, if given, kept in the daemon's bucket, which the
-/// daemon takes once it opens it (`cladefsctl take`); placed at `token` if given ([`place`]).
+/// Makes a cell directory at `path`, which must not exist (`EEXIST`), of `capacity` bytes, of
+/// `cell`, kept in the daemon's bucket, which the daemon takes once it opens it (`cladefsctl take`),
+/// at an `fsync` level, dropping its Peer WAL if `force_drop_wal` (board 16717); placed at `token`
+/// if given ([`place`]).
 /// cladefs: made as [`OpenCell::create_placed_on`] makes it, its head taken with `token`, not the
 /// daemon's, so that a kept cell placed later than the one on another host that took the cell last
 /// takes it over (TASK-266: `ESTALE`, its head taken with the daemon's token before it was
 /// placed). Its future boxed, made in a frame of its own, as [`open_cell_at`]'s (board 16360).
-pub(crate) fn create(
-    daemon: &Arc<Daemon>,
-    path: PathBuf,
-    capacity: u64,
-    cell: CellId,
-    making: Making,
-) -> futures::future::BoxFuture<'_, Result<CellId, CellError>> {
-    create_with_wal(
-        daemon,
-        path,
-        capacity,
-        cell,
-        making,
-        bucket_cell::layout::Fsync::Ordered,
-        false,
-    )
-}
-
-/// Like [`create`], forwarding an explicit `fsync` level and `force_drop_wal` override (board
-/// 16717).
-pub(crate) fn create_with_wal(
+pub(crate) fn take_with_wal(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     capacity: u64,
@@ -406,32 +390,32 @@ pub(crate) fn create_with_wal(
     Box::pin(made_cell(daemon, path, capacity, cell, making, fsync, force_drop_wal))
 }
 
-/// How [`create`] makes a cell: placed at a token, of a kind, with its uploader interval,
-/// ephemeral or not.
-pub(super) type Making = (Option<u64>, Kind, Option<std::time::Duration>, bool);
+/// How [`take_with_wal`] makes a cell's directory: placed at a token, of a kind, with its uploader
+/// interval.
+pub(super) type Making = (Option<u64>, Kind, Option<std::time::Duration>);
 
-/// [`create`]'s making, unboxed.
+/// [`take_with_wal`]'s making, unboxed.
 pub(super) async fn made_cell(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     capacity: u64,
     cell: CellId,
-    (token, kind, upload_interval, ephemeral): Making,
+    (token, kind, upload_interval): Making,
     fsync: bucket_cell::layout::Fsync,
     force_drop_wal: bool,
 ) -> Result<CellId, CellError> {
     // Let go of once the work is done.
     let _held = hold(daemon, &path).await?;
-    // cladefs: what a making its host died in left, unmade, is no cell: made anew (TASK-196).
-    // Retire any published bucket child before removing an unmade directory when creating a new
-    // cell (review 425 #2631). For an explicit-ID `Taken` attach (`cell.id != 0`), if an existing
-    // unmade directory at `path` holds a DIFFERENT cell with an owned marker, retire that old
-    // abandoned cell first; if it holds the SAME cell (attach retry) or is unmarked, clear it
-    // locally WITHOUT writing `store.deleted` so a live writer is never tombstoned (review 444
-    // #2815).
+    // No caller names a new cell (TASK-364).
     if cell.id == 0 {
-        remove_unmade_bucket_cell(daemon, &path).await?;
-    } else {
+        return Err(Errno::EINVAL.into());
+    }
+    // cladefs: what a making its host died in left, unmade, is no cell: made anew (TASK-196).
+    // If an existing unmade directory at `path` holds a DIFFERENT cell with an owned marker, retire
+    // that old abandoned cell first; if it holds the SAME cell (attach retry) or is unmarked, clear
+    // it locally WITHOUT writing `store.deleted` so a live writer is never tombstoned (review 444
+    // #2815).
+    {
         let checked = path.clone();
         let host = daemon.host.clone();
         let retire_other = blocking(move || -> Result<bool, Errno> {
@@ -479,51 +463,11 @@ pub(super) async fn made_cell(
     if exists(&path).await? {
         return Err(Errno::EEXIST.into());
     }
-    if ephemeral {
-        if cell.id != 0 || token.is_some() || upload_interval.is_some() {
-            return Err(Errno::EINVAL.into());
-        }
-        return attached_detailed(daemon, &path, async |keeping| {
-            OpenCell::create_ephemeral_closed_on(
-                &daemon.host,
-                &path,
-                capacity,
-                cell.tenant,
-                kind,
-                &keeping,
-            )
-            .await
-        })
-        .await;
-    }
-    // cladefs: a cell of 0 is a new one, its ID, its cell's too, the bucket's to give: no
-    // caller names a new cell; a cell named, one the bucket has, of a cell named (TASK-364).
-    let of = match (cell.id, cell.id) {
-        (0, 0) => CellOf::New(cell.tenant),
-        (_, 0) | (0, _) => return Err(Errno::EINVAL.into()),
-        (_, _) => CellOf::Taken(cell),
-    };
-    // cladefs: apply any per-cell uploader interval override (hotbed question 534). For a newly
-    // minted cell created in a `.staging-*` directory, keep `UNMADE` (`owned-holder:<hex>`) on
-    // disk until `commit_staged` publishes the canonical directory (review 446 #2820).
-    let staged_new = cell.id == 0
-        && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".staging-"));
     let made = attached_detailed(daemon, &path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
         let keeping = local_cell::upload::Options { interval, fsync, force_drop_wal, ..keeping };
-        if staged_new {
-            OpenCell::create_placed_staged_on(
-                &daemon.host,
-                &path,
-                (capacity, of, token),
-                kind,
-                keeping,
-            )
-            .await
-        } else {
-            OpenCell::create_placed_on(&daemon.host, &path, (capacity, of, token), kind, keeping)
-                .await
-        }
+        let taken = (capacity, CellOf::Taken(cell), token);
+        OpenCell::create_placed_on(&daemon.host, &path, taken, kind, keeping).await
     })
     .await?;
     if let Some(interval) = upload_interval {
@@ -595,6 +539,59 @@ pub(crate) async fn take_disk_cell_open(
     held.open_cell.start_disk_evidence_prediction();
     release_held(held).await;
     Ok(made)
+}
+
+/// Makes the minted cell `minted`, of `kind` and `capacity` bytes, a standalone ephemeral one, at
+/// `path` on `daemon`, which must not exist (`EEXIST`), and closes it.
+pub(crate) async fn create_minted_ephemeral(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    capacity: u64,
+    minted: CellId,
+    kind: Kind,
+) -> Result<CellId, CellError> {
+    let _held = hold(daemon, path).await?;
+    if exists(path).await? {
+        return Err(Errno::EEXIST.into());
+    }
+    attached_detailed(daemon, path, async |keeping| {
+        let of = CellOf::Minted(minted);
+        OpenCell::create_ephemeral_closed_on(&daemon.host, path, capacity, of, kind, &keeping).await
+    })
+    .await
+}
+
+/// Makes a new managed cell of `tenant`'s, a standalone ephemeral one, on one of `daemon`'s disks
+/// ([`create_minted_ephemeral`], [`making_managed_cell`]).
+pub(crate) async fn create_managed_ephemeral(
+    daemon: &Arc<Daemon>,
+    disk: &Arc<crate::disks::ManagedDisk>,
+    tenant: u64,
+    capacity: u64,
+    kind: Kind,
+) -> Result<CellId, CellError> {
+    let making = async |path: PathBuf, minted| {
+        let made = create_minted_ephemeral(daemon, &path, capacity, minted, kind).await?;
+        Ok::<_, CellError>((made, path))
+    };
+    let (made, path) = making_managed_cell(daemon, disk, (tenant, None), making).await?;
+    if let Some(pool) = daemon.disk_pool() {
+        pool.register_cell(made, path);
+    }
+    Ok(made)
+}
+
+/// Makes a new ephemeral cell of the default tenant's, of `kind` and `capacity` bytes, at `path`, on
+/// no managed disk.
+#[cfg(test)]
+pub(crate) async fn create_ephemeral_at(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    capacity: u64,
+    kind: Kind,
+) -> Result<CellId, CellError> {
+    let minted = new_cell(daemon, cladefs_core::host_cell::DEFAULT_TENANT).await?;
+    create_minted_ephemeral(daemon, path, capacity, minted, kind).await
 }
 
 /// Creates the minted cell `minted` in its canonical directory `path` on `daemon` (which must not

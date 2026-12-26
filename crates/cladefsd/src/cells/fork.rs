@@ -263,7 +263,7 @@ pub(crate) async fn fork_version_with_fsync(
             Ok((reader, source_capacity))
         })
         .await?;
-    making_managed_cell(daemon, disk, child_tenant, async move |path, child| {
+    making_managed_cell(daemon, disk, (child_tenant, token), async move |path, child| {
         let of = ((cell, version), reader, source_capacity);
         fork_made(daemon, of, (&path, child), (token, capacity), fsync).await?;
         Ok((child, path))
@@ -410,7 +410,7 @@ pub(crate) async fn fork_ephemeral_of_version_on(
     let child_tenant = tenant.unwrap_or(cell.tenant);
     // The version first: refused, nothing is minted.
     let forking = |reader: Arc<VersionReader>| {
-        making_managed_cell(daemon, disk, child_tenant, async move |path, child| {
+        making_managed_cell(daemon, disk, (child_tenant, None), async move |path, child| {
             fork_ephemeral_to(daemon, &reader, (cell, child), &path).await?;
             Ok::<_, CellError>((child, path))
         })

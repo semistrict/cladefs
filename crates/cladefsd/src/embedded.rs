@@ -462,7 +462,7 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let disk = pool.pick_disk()?;
-            cells::making_managed_cell(&daemon, &disk, tenant, async |path, id| {
+            cells::making_managed_cell(&daemon, &disk, (tenant, None), async |path, id| {
                 let new = cells::New { capacity, kind, tenant, cell: Some(id), ephemeral: false };
                 let arena = arena_of(&daemon, tenant)?;
                 let embedded = embed(&daemon, &path, Some(new), arena, false).await?;
@@ -529,7 +529,7 @@ impl Daemon {
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let disk = pool.pick_disk()?;
             let forked = (CellId { tenant: from.tenant, id: from.cell }, from.version);
-            cells::making_managed_cell(&daemon, &disk, tenant, async |path, id| {
+            cells::making_managed_cell(&daemon, &disk, (tenant, None), async |path, id| {
                 let to = (path.as_path(), Some(tenant), Some(id));
                 cells::fork_version(&daemon, forked, capacity, to).await?;
                 let arena = arena_of(&daemon, tenant)?;

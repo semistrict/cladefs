@@ -198,12 +198,11 @@ impl Disk {
         let tenant = super::default_tenant().unwrap();
         let memory = dir.join("memory");
         let cell = daemon.block_on(async {
-            crate::cells::create(
+            crate::cells::create_ephemeral_at(
                 daemon,
-                memory.clone(),
-                16 << 20,
-                cladefs_core::CellId { tenant: 0, id: 0 },
-                (None, bucket_cell::cell::Kind::Memory, None, true),
+                &memory,
+                N << 20,
+                bucket_cell::cell::Kind::Memory,
             )
             .await
             .unwrap();

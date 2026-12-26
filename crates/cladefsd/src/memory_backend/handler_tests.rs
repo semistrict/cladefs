@@ -1478,12 +1478,11 @@ mod uffd_eagain_tests {
 
         // Linux-only unit test, outside the simulation.
         let (embedded, cached, placement) = daemon.block_on(async {
-            let cell_id = crate::cells::create(
+            let cell_id = crate::cells::create_ephemeral_at(
                 daemon,
-                cell_path.clone(),
-                16 << 20,
-                cladefs_core::CellId { tenant: 0, id: 0 },
-                (None, bucket_cell::cell::Kind::Disk, None, true),
+                &cell_path,
+N << 20,
+                bucket_cell::cell::Kind::Disk,
             )
             .await
             .unwrap();
@@ -1887,12 +1886,11 @@ mod uffd_eagain_tests {
         let cell_path = dir.path().join("mem-cell");
         // Linux-only unit test, outside the simulation.
         let embedded = daemon.block_on(async {
-            crate::cells::create(
+            crate::cells::create_ephemeral_at(
                 daemon,
-                cell_path.clone(),
-                16 << 20,
-                cladefs_core::CellId { tenant: 0, id: 0 },
-                (None, bucket_cell::cell::Kind::Memory, None, true),
+                &cell_path,
+N << 20,
+                bucket_cell::cell::Kind::Memory,
             )
             .await
             .unwrap();

@@ -31,7 +31,7 @@ pub(super) struct Opening<'a>(&'a Connection);
 impl Opening<'_> {
     /// The connection has `open_cell`, at `path`, from now on, writing it under `hold`
     /// ([`Phase::Writing`]). Checked without the phase's lock, which a panic would poison.
-    pub(super) fn opened(self, path: &Path, open_cell: Arc<OpenCell>, hold: cells::Hold) {
+    pub(super) fn opened(&self, path: &Path, open_cell: Arc<OpenCell>, hold: cells::Hold) {
         // cladefs: its guest's reads traced from now, if the daemon traces them (TASK-702.1).
         if let Some(trace) = crate::reads::Trace::opened(self.0.daemon(), open_cell.cell().id) {
             drop(self.0.reads.set(trace));
@@ -47,7 +47,7 @@ impl Opening<'_> {
 
     /// The connection has `read_only_cell` from now on, reading it strictly read-only
     /// ([`Phase::Reading`], board 16957).
-    pub(super) fn opened_read_only(self, read_only_cell: Arc<cladefs_core::ReadOnlyCell>) {
+    pub(super) fn opened_read_only(&self, read_only_cell: Arc<cladefs_core::ReadOnlyCell>) {
         let cell = read_only_cell.cell();
         let label = format!("ro:{cell}");
         drop(self.0.named.set(label.as_str().into()));
@@ -303,7 +303,8 @@ impl Connection {
             return Ok((cell, false, capacity));
         }
         // cladefs: a new cell, of whose ID its VM process hears by this opening alone, is cleared
-        // if the opening fails, wherever ([`cells::making_managed_cell`], [`cells::clear_untold`]).
+        // if the opening fails, wherever ([`cells::making_managed_cell`]); `opening` reserves the
+        // connection until it is.
         let target = if let Some(pool) = self.daemon().disk_pool() {
             let AuthorizedCell { cell: req_cell, read_only, .. } = self.named(path)?;
             if read_only && matches!(how, codec::Opening::CreateEphemeral(_, _)) {
@@ -345,54 +346,12 @@ impl Connection {
                     | codec::Opening::ExistingEphemeralMemory { .. } => {
                         return Err(Errno::EINVAL);
                     }
-                    codec::Opening::Create(_, _) => {
+                    codec::Opening::Create(_, _) | codec::Opening::CreateEphemeral(_, _) => {
                         let making = async |path, cell| {
-                            self.open_target(opening, Target::minted(path, how, cell), build).await
+                            self.open_target(&opening, Target::minted(path, how, cell), build).await
                         };
-                        let tenant = req_cell.tenant;
-                        return cells::making_managed_cell(daemon, &disk, tenant, making).await;
-                    }
-                    codec::Opening::CreateEphemeral(capacity, kind) => {
-                        let staging =
-                            crate::disks::DiskPool::staging_path(&disk, req_cell.tenant).await?;
-                        let made = cells::create(
-                            daemon,
-                            staging.clone(),
-                            capacity,
-                            cladefs_core::CellId { tenant: req_cell.tenant, id: 0 },
-                            (None, kind, None, true),
-                        )
-                        .await;
-                        let made = match made {
-                            Ok(made) => made,
-                            Err(err) => {
-                                cells::cleanup_staged_cell(daemon, &staging).await;
-                                return Err(err.errno);
-                            }
-                        };
-                        let final_path = match pool
-                            .commit_staged(&disk, made, &staging)
-                            .await
-                            .map_err(|err| err.errno())
-                        {
-                            Ok(final_path) => final_path,
-                            Err(err) => {
-                                cells::cleanup_staged_cell(daemon, &staging).await;
-                                return Err(err);
-                            }
-                        };
-                        let target = Target {
-                            path: final_path.clone(),
-                            how: codec::Opening::Existing,
-                            named_cell: None,
-                            drainer_cell: Some(made),
-                            read_only: false,
-                        };
-                        let opened = self.open_target(opening, target, build).await;
-                        if let Err(failed) = &opened {
-                            cells::clear_untold(daemon, made, final_path, failed).await;
-                        }
-                        return opened;
+                        let of = (req_cell.tenant, None);
+                        return cells::making_managed_cell(daemon, &disk, of, making).await;
                     }
                     codec::Opening::ForkOf { tenant, .. } => {
                         // Allocate the child cell ID up front so `open_held` forks and opens it
@@ -404,10 +363,11 @@ impl Connection {
                             named => named,
                         };
                         let making = async |path, child| {
-                            self.open_target(opening, Target::minted(path, how, child), build).await
+                            self.open_target(&opening, Target::minted(path, how, child), build)
+                                .await
                         };
-                        return cells::making_managed_cell(daemon, &disk, child_tenant, making)
-                            .await;
+                        let of = (child_tenant, None);
+                        return cells::making_managed_cell(daemon, &disk, of, making).await;
                     }
                 }
             }
@@ -427,7 +387,7 @@ impl Connection {
             let path = path.to_owned();
             Target { path, how, named_cell: None, drainer_cell: None, read_only: false }
         };
-        self.open_target(opening, target, build).await
+        self.open_target(&opening, target, build).await
     }
 
     /// Opens the cell `target` says, as [`Connection::open`] does, which `opening` reserved the
@@ -437,7 +397,7 @@ impl Connection {
     /// [`Connection::open`] awaits it at several places.
     fn open_target<'a>(
         &'a self,
-        opening: Opening<'a>,
+        opening: &'a Opening<'a>,
         target: Target,
         build: &'a str,
     ) -> futures::future::BoxFuture<'a, Result<(cladefs_core::CellId, bool, u64), Errno>> {
@@ -447,7 +407,7 @@ impl Connection {
     /// [`Connection::open_target`]'s opening, unboxed.
     async fn opening_target(
         &self,
-        opening: Opening<'_>,
+        opening: &Opening<'_>,
         target: Target,
         build: &str,
     ) -> Result<(cladefs_core::CellId, bool, u64), Errno> {
@@ -664,7 +624,7 @@ impl Connection {
                     capacity: *capacity,
                     kind: *kind,
                     tenant: self.tenant.id,
-                    cell: None,
+                    cell: named_cell,
                     ephemeral: true,
                 };
                 let open_cell = Arc::new(open_cell_at(daemon, path, Some(new), arena).await?);

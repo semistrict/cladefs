@@ -187,7 +187,12 @@ impl Storage {
         let task_host = host.clone();
         on_bucket_runtime_on(host, async move {
             let (local, bucket, keys) = host_cell::create_ephemeral_unmade_on(
-                &task_host, &path, size, tenant, kind, &keeping,
+                &task_host,
+                &path,
+                size,
+                host_cell::CellOf::New(tenant),
+                kind,
+                &keeping,
             )
             .await?;
             let opening = Opening::keeping_on(

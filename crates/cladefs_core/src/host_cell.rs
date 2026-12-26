@@ -1554,21 +1554,28 @@ fn make_dir(path: &Path) -> Result<(), Error> {
 }
 
 /// cladefs: creates a standalone (parentless) host-local ephemeral cell of `kind` and `capacity`
-/// bytes for `tenant` at `path` on `host`, unmade until the caller marks it whole: encrypted under
-/// a tenant-wrapped cell KEK via the host's KMS, writing nothing to the bucket and holding no
-/// bucket reference or `[disk].ephemeral_journal` entry.
+/// bytes at `path` on `host`, the new cell `of` says (`EINVAL` for one the bucket may have: none
+/// is taken so), unmade until the caller marks it whole: encrypted under a tenant-wrapped cell KEK
+/// via the host's KMS, writing nothing to the bucket and holding no bucket reference or
+/// `[disk].ephemeral_journal` entry.
 pub async fn create_ephemeral_unmade_on(
     host: &crate::Host,
     path: &Path,
     capacity: u64,
-    tenant: u64,
+    of: CellOf,
     kind: cell::Kind,
     keeping: &upload::Options,
 ) -> Result<(Arc<LocalCell<HostDir>>, Arc<ObjectBucket>, bucket_cell::keys::RingHold), Failure> {
     let url = bucket_for_on(host, path)?;
     let bucket =
         bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
-    let cell = new_cell(&bucket, tenant).await?;
+    let cell = match of {
+        CellOf::New(tenant) => new_cell(&bucket, tenant).await?,
+        CellOf::Minted(cell) => cell,
+        CellOf::Named(_) | CellOf::Taken(_) => {
+            return Err(Failure::from(anyhow::Error::new(Errno::EINVAL)));
+        }
+    };
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, cell);
     let runtime = crate::bucket::runtime_on(host)?;
     let owner = node_local::sim_random_u64().unwrap_or_else(rand::random);
@@ -1634,18 +1641,18 @@ pub async fn create_ephemeral_unmade_on(
     }
 }
 
-/// cladefs: creates a standalone (parentless) host-local ephemeral cell at `path` on `host`,
-/// marked whole (`made`).
+/// cladefs: creates a standalone (parentless) host-local ephemeral cell at `path` on `host`, as
+/// [`create_ephemeral_unmade_on`] does, marked whole (`made`).
 pub async fn create_ephemeral_on(
     host: &crate::Host,
     path: &Path,
     capacity: u64,
-    tenant: u64,
+    of: CellOf,
     kind: cell::Kind,
     keeping: &upload::Options,
 ) -> Result<(Arc<LocalCell<HostDir>>, Arc<ObjectBucket>, bucket_cell::keys::RingHold), Failure> {
     let (local, bucket, ring_hold) =
-        create_ephemeral_unmade_on(host, path, capacity, tenant, kind, keeping).await?;
+        create_ephemeral_unmade_on(host, path, capacity, of, kind, keeping).await?;
     if let Err(err) = host_fs::blocking_async(|| local.made()).await {
         let cell = local.description().cell;
         let incarnation = crate::ephemeral_host::incarnation_on(host);
