@@ -215,7 +215,10 @@ def run_one(item):
     cwd = runfiles_main if os.path.isdir(runfiles_main) else os.getcwd()
     cmd = [abs_bin, *run_flags, name]
     if use_sudo and os.geteuid() != 0:
-        cmd = ["sudo", "--preserve-env", "env", f"PATH={env.get('PATH', '')}", f"HOME={env.get('HOME', '')}", *cmd]
+        # TMPDIR too: the loader drops it from a setuid program's environment, as sudo is one.
+        kept = [f"{name}={env.get(name, '')}" for name in ("PATH", "HOME")]
+        kept += [f"TMPDIR={env['TMPDIR']}"] if "TMPDIR" in env else []
+        cmd = ["sudo", "--preserve-env", "env", *kept, *cmd]
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
