@@ -283,6 +283,10 @@ async fn leftover_cells_cleared(
                 Some(Leftover::Removal) => {
                     host_fs::blocking_async(|| removal_finished(daemon, path)).await?;
                 }
+                Some(Leftover::Empty) => {
+                    retire_ephemeral_at(daemon, path).await?;
+                    host_fs::blocking_async(|| emptied_removed(daemon, path)).await?;
+                }
             }
             Ok(true)
         };
@@ -301,9 +305,11 @@ enum Leftover {
     /// (board 19787), which holds nothing.
     Making,
     /// A failure or a crash cut its removal short, past the point of no return: its description
-    /// renamed to its tombstone, or all of it gone but the directory. Whoever asked for it may
-    /// never ask again, or, a call having failed that told nobody the ID, can't (board 19989).
+    /// renamed to its tombstone. Whoever asked for it may never ask again, or, a call having failed
+    /// that told nobody the ID, can't (board 19989).
     Removal,
+    /// Its directory alone, nothing in it: a removal's last state, or a making's first.
+    Empty,
 }
 
 /// What the cell directory at `path` is a [`Leftover`] of, if it is one. Any other is a cell, or its
@@ -319,12 +325,11 @@ fn leftover(host: &cladefs_core::Host, path: &Path) -> Result<Option<Leftover>, 
     let for_nobody = match described {
         UnmadeDescription::Whole(described) => described.ephemeral && marked.is_owned(),
         UnmadeDescription::Absent if marked == UnmadeOwnership::Absent => {
-            // Nothing says what it is of. One with nothing in it at all is a removal's, which goes
-            // last, or a making's not begun; any other is not known to be either.
+            // Nothing says what it is of, unless it is empty.
             // sync host_fs: run off the async workers, with the looks above (`leftover_cells_cleared`).
             let mut entries = host_fs::read_dir(path).map_err(failed)?;
             let empty = entries.next().transpose().map_err(failed)?.is_none();
-            return Ok(empty.then_some(Leftover::Removal));
+            return Ok(empty.then_some(Leftover::Empty));
         }
         UnmadeDescription::Absent | UnmadeDescription::Torn(_) => marked != UnmadeOwnership::Absent,
     };
@@ -333,19 +338,25 @@ fn leftover(host: &cladefs_core::Host, path: &Path) -> Result<Option<Leftover>, 
 
 /// Finishes the removal cut short of the cell directory at `path`, here alone: what a deletion does
 /// in the bucket it does before its tombstone is there (`local_cell::delete_host_on`), and a drop
-/// does nothing there. One with no tombstone goes only if it is still empty.
+/// does nothing there.
 fn removal_finished(daemon: &Daemon, path: &Path) -> Result<(), Errno> {
     let host = daemon.host.local();
-    let tombstoned = local_cell::deleting_host(path).map_err(|err| stat_failed(path, err))?;
-    let removed = match tombstoned {
-        true => local_cell::TombstonedDir::lock_on(host, path).and_then(|dir| match dir {
-            Some(dir) => dir.remove(host, local_cell::ExpectedTombstone::Any),
-            None => Ok(()),
-        }),
-        false => local_cell::remove_empty_cell_dir_on(host, path).map(drop),
-    };
+    let removed = local_cell::TombstonedDir::lock_on(host, path).and_then(|dir| match dir {
+        Some(dir) => dir.remove(host, local_cell::ExpectedTombstone::Any),
+        None => Ok(()),
+    });
+    not_removed(path, removed)
+}
+
+/// Removes the cell directory at `path`, here alone, if it is still empty.
+fn emptied_removed(daemon: &Daemon, path: &Path) -> Result<(), Errno> {
+    not_removed(path, local_cell::remove_empty_cell_dir_on(daemon.host.local(), path).map(drop))
+}
+
+/// The errno of `removed`, what removing the leftover at `path` came to, logged.
+fn not_removed(path: &Path, removed: Result<(), anyhow::Error>) -> Result<(), Errno> {
     removed.map_err(|err| {
-        log::warn!("cladefsd: finishing the removal of {}: {err:#}", path.display());
+        log::warn!("cladefsd: removing what is left at {}: {err:#}", path.display());
         Errno::EIO
     })
 }

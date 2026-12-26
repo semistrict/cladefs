@@ -376,6 +376,19 @@ async fn retire_unmade(
     Ok(())
 }
 
+/// Ends the head of the cell whose own path `path` is, if it is an ephemeral one of this host's: all
+/// that an empty directory there, a fork's or a cell's whose making a crash cut short, may have
+/// left in the bucket and be known to have.
+pub(super) async fn retire_ephemeral_at(daemon: &Arc<Daemon>, path: &Path) -> Result<(), Errno> {
+    let Some(cell) = daemon.disk_pool().and_then(|pool| pool.cell_at(path)) else { return Ok(()) };
+    let bucket = match daemon_bucket_on(daemon) {
+        Ok(bucket) => bucket,
+        Err(Errno::ENOENT) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    retire_unmade(daemon, path, &bucket, cell, (None, true)).await
+}
+
 /// Result of deleting or dropping a cell on the daemon, preserving whether the local cell
 /// directory was already unlinked even when a subsequent parent-directory sync failed (hotbed
 /// review 405 #2474, review 406 #2483).
