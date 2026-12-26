@@ -86,7 +86,7 @@ pub struct StressConfig {
     pub enable_mmap: bool,
     /// Require that a mapping shows what is written to its file after it was made: Firecracker's
     /// guests, not `unkernel`'s. Its programs have no page tables, so a mapping of anything but one
-    /// written extent is a copy, stored back by `msync` and `munmap` (board 64405).
+    /// written extent is a copy, stored back by `msync` and `munmap` (board 20354).
     pub maps_follow_writes: bool,
     pub enable_threads: bool,
     pub require_dax: bool,
