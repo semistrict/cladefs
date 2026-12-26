@@ -98,8 +98,8 @@ pub fn write_zeros_with(
     static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
 
     for at in range.clone().step_by(ZEROS.len()) {
-        let left = usize::try_from(range.end.saturating_sub(at)).ok();
-        write(at, left.and_then(|left| ZEROS.get(..left)).unwrap_or(&ZEROS))?;
+        let len = range.end.saturating_sub(at).min(ZEROS.len() as u64) as usize;
+        write(at, ZEROS.get(..len).unwrap_or(&ZEROS))?;
     }
     Ok(())
 }
