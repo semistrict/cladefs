@@ -20,9 +20,10 @@ from pathlib import Path
 
 from script import SCRIPTS
 
-# A fake hotbed: a run of `test-cpu.sh build` is the part "build" to it; its node is `state` as cloud ls has it, each run exits as RUNS says of its part
-# (0 unless named; "hang" waits), and the node goes when asked to unless FAKE_STAYS;
-# FAKE_DESTROY_FAILS refuses the asking. FAKE_SLOW names a command that takes a second.
+# A fake hotbed. A run of `test-cpu.sh build` is the part "build" to it. Its node is FAKE_STATE as cloud
+# ls has it, each run exits as FAKE_RUNS says of its part (0 unless named; "hang" waits, through a
+# SIGTERM with FAKE_DEAF), and the node goes when asked to unless FAKE_STAYS; FAKE_DESTROY_FAILS refuses
+# the asking. FAKE_SLOW names a command that takes a second.
 HOTBED = r'''#!/usr/bin/env python3
 import json, os, signal, sys, time
 args = sys.argv[1:]
@@ -32,6 +33,8 @@ node = {"hostname": "aws-1", "state": os.environ.get("FAKE_STATE", "CLOUD_NODE_S
         "detail": "", "hourlyUsd": 1.33}
 if args[0] == "run":
     outcome = json.loads(os.environ.get("FAKE_RUNS", "{}")).get("build" if "build" in args else args[-1], 0)
+    if os.environ.get("FAKE_DEAF"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if outcome == "hang":
         for _ in range(600):
             if '"destroy"' in open(os.environ["FAKE_LOG"]).read():
@@ -63,7 +66,8 @@ if '"destroy"' in asked and args[:2] == ["cloud", "ls"]:
         node["state"] = "CLOUD_NODE_STATE_DESTROYED"
 if args[:2] == ["workspace", "download"]:
     os.makedirs(args[args.index("-o") + 1], exist_ok=True)
-data = {"workspace snapshot": {"id": "snap-1"}, "cloud create": node, "cloud ls": {"nodes": [node]}, "session start": {"id": f"s-{os.getpid()}"}}
+data = {"workspace snapshot": {"id": "snap-1"}, "cloud create": node,
+        "cloud ls": {"nodes": [node]}, "session start": {"id": f"s-{os.getpid()}"}}
 print(json.dumps({"ok": True, "data": data.get(" ".join(args[:2]), {})}))
 '''
 
@@ -145,10 +149,10 @@ class IntelChecks(unittest.TestCase):
         self.assertEqual(self.runs(), [])
         self.assert_deleted()
 
-    def ended_after(self, *asked, ending=signal.SIGTERM, status=143, **fake):
+    def ended_after(self, *asked, ending=signal.SIGTERM, status=143, options=(), **fake):
         """Ends a run, by `ending` to its whole process group as a terminal's Ctrl-C is, once it has
         asked hotbed for `asked`; what it says on stderr."""
-        with subprocess.Popen(self.command("unit"), env=self.environment(**fake), text=True,
+        with subprocess.Popen(self.command("unit", *options), env=self.environment(**fake), text=True,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                               start_new_session=True) as running:
             deadline = time.monotonic() + 20
@@ -162,6 +166,12 @@ class IntelChecks(unittest.TestCase):
     def test_terminated_it_deletes_the_node_without_waiting_for_its_runs(self):
         self.ended_after("run", FAKE_RUNS='{"unit": "hang"}')
         self.assert_deleted()
+
+    def test_terminated_on_a_node_that_stays_it_ends_its_runs(self):
+        self.ended_after("run", options=("--node", "mine"), FAKE_RUNS='{"unit": "hang"}', FAKE_DEAF="1")
+        self.assertEqual(self.asked("cloud"), [])
+        self.assertEqual(len(self.asked("session", "end")), 2)
+        self.assertEqual(len(self.asked("workspace", "snapshot-rm")), 1)
 
     def test_terminated_as_it_orders_it_deletes_what_it_ordered(self):
         self.ended_after("cloud", "create", FAKE_ORDER_SECS="1")

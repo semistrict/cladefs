@@ -164,15 +164,24 @@ def session():
                 lambda name: hotbed("session", "end", session=name))
 
 
-def run(session, log, what, options, *command):
-    """Runs `command` in a workspace of `session`'s, printing to the file `log`; its status."""
+def run(session, log, what, options, *command, clients=None):
+    """Runs `command` in a workspace of `session`'s, printing to the file `log`; its status. Its client
+    joins `clients`, whose end is the run's, as far as this waits for it (stopping)."""
     with open(log, "w") as out:
-        return subprocess.run(
+        client = subprocess.Popen(
             ["hotbed", "run", "--wait", "0", "--soft-limit", "0", *options,
              "--env", f"CLADEFS_CPU_RESULTS={RESULTS}", "-d", f"cladefs's CPU-dependent checks: {what}",
              "--", *command],
             cwd=ROOT, env={**os.environ, "HOTBED_SESSION": session}, stdout=out,
-            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    if clients is not None:
+        clients.append(client)
+    try:
+        return client.wait()
+    except BaseException:
+        client.kill()
+        client.wait()
+        raise
 
 
 def build(parts, output):
@@ -189,7 +198,20 @@ def build(parts, output):
         return hotbed("workspace", "snapshot", "--name", "intel-checks", "--release", session=building)["id"]
 
 
-def run_part(host, vendor, part, snapshot, until, output):
+@contextmanager
+def stopping(running, clients):
+    """Ends the parts `running` with the block if it fails or is interrupted, as nothing else does on a
+    node that stays: kills their `clients`, a late one too, upon which each ends its session."""
+    try:
+        yield
+    except BaseException:
+        while wait(running, timeout=0.1).not_done:
+            for client in tuple(clients):
+                client.kill()
+        raise
+
+
+def run_part(host, vendor, part, snapshot, until, output, clients):
     """Runs `part` on `host`, `until` a time since the epoch at most; whether it passed."""
     name = part.replace(":", "-").replace("/", "-")
     with session() as running:
@@ -198,7 +220,7 @@ def run_part(host, vendor, part, snapshot, until, output):
                      ["--node", host, "--kvm", "--from-snapshot", snapshot, "--no-sync", "--hard-limit", "0",
                       "--mem", MEM.get(part, GUESTS_MEM), "--keep-idle", "--kind", "test",
                       "--env", "CLADEFS_CPU_PREBUILT=1", "--env", f"CLADEFS_CPU_UNTIL={int(until)}"],
-                     "scripts/test-cpu.sh", vendor, part)
+                     "scripts/test-cpu.sh", vendor, part, clients=clients)
         try:
             hotbed("workspace", "download", f"{RESULTS}/logs.tar.gz", "-o", str(output / name), session=running)
         except NotRun as error:
@@ -210,11 +232,11 @@ def run_part(host, vendor, part, snapshot, until, output):
 def run_parts(args, parts, output):
     """Builds and runs `parts`; whether every one passed."""
     with held(build(parts, output), lambda snapshot: hotbed("workspace", "snapshot-rm", snapshot)) as snapshot, \
-            ThreadPoolExecutor(len(parts)) as pool:
+            ThreadPoolExecutor(len(parts)) as pool, stopping(running := [], clients := []):
         with interruptible():
             pass  # Before it costs anything.
         until = time.time() + args.max_minutes * 60 - LOGS_SECS
-        # The node goes before the pool waits for its runs: interrupted, they end with it.
+        # The node goes before the parts are waited for.
         with nullcontext({"hostname": args.node}) if args.node else \
                 held(rent(args), lambda node: delete(node["hostname"])) as node:
             host = node["hostname"]
@@ -223,7 +245,8 @@ def run_parts(args, parts, output):
                       f"{args.max_minutes} minutes at the latest)", flush=True)
                 wait_ready(host)
             # Started with signals held, as a thread that takes one hands it to this one.
-            running = [pool.submit(run_part, host, args.vendor, part, snapshot, until, output) for part in parts]
+            running += [pool.submit(run_part, host, args.vendor, part, snapshot, until, output, clients)
+                        for part in parts]
             with interruptible():
                 wait(running)
             return all([part.result() for part in running])
