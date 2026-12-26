@@ -133,7 +133,7 @@ fn names(message: &str, cell: u64) -> bool {
 enum At {
     Source,
     Target,
-    /// Taken by a call that its caller got no answer to: before, or since.
+    /// Taken, or deleted, by a call that its caller got no answer to: before, or since.
     Taken,
 }
 
@@ -368,7 +368,7 @@ impl ExecCtx {
         let (src, dst) = (asked.src, asked.dst);
         let idx = asked.cells[0];
         for &cell in &asked.cells {
-            self.model.cells[cell].moving = true;
+            self.model.cells[cell].begins_to_move();
         }
         self.moves.push(asked);
         if after != 0 {
@@ -504,7 +504,7 @@ impl ExecCtx {
                 && self.migrate(idx, dst).await == Outcome::Done
                 && let Some(asked) = self.hand_over(idx, dst).await
             {
-                self.model.cells[idx].moving = true;
+                self.model.cells[idx].begins_to_move();
                 self.moves.push(asked);
                 if self.settle(idx, false).await {
                     let c = &self.model.cells[idx];
@@ -575,7 +575,7 @@ impl ExecCtx {
             Path::to_path_buf,
         );
         host_fs::faults::kill_disk(self.cluster.host_node(host), &cells);
-        for cell in self.model.cells.iter_mut().filter(|c| c.owner == host && c.moving) {
+        for cell in self.model.cells.iter_mut().filter(|c| c.owner == host && c.is_moving()) {
             cell.closing_refused = true;
         }
         self.disks_out.push(DiskOut { host, cells, boots: self.cluster.state.boots(host) });
@@ -698,8 +698,8 @@ impl ExecCtx {
         }
         self.agrees(&m, &places);
         for (&cell, place) in m.cells.iter().zip(places) {
-            self.model.cells[cell].moving = false;
             self.settled(&m, cell, place);
+            self.model.cells[cell].moving = None;
         }
         if m.plan.is_some() {
             self.last_plan = Some(m);
@@ -851,6 +851,7 @@ impl ExecCtx {
                 At::Target
             }
             Place::Persistent { token } if c.takes_asked.contains(&token) => At::Taken,
+            Place::Gone if c.maybe_deleted => At::Taken,
             _ => panic!(
                 "cell {}, handed over from host {} to {} ({:?}), is {place:?}",
                 c.cell, m.src, m.dst, m.told
@@ -955,7 +956,7 @@ impl ExecCtx {
     pub(super) async fn settle_crashes(&mut self) {
         for idx in 0..self.model.cells.len() {
             let c = &self.model.cells[idx];
-            if c.deleted || c.moving || c.crash.is_none() {
+            if c.deleted || c.is_moving() || c.crash.is_none() {
                 continue;
             }
             match self.place_of(idx).await {
@@ -1135,10 +1136,14 @@ impl ExecCtx {
 
         // A copy `dst` has of a cell, from before it left there, is in the way: nothing if none.
         for &idx in &cells {
-            let c = &self.model.cells[idx];
+            let c = &mut self.model.cells[idx];
+            if c.is_ephemeral() || c.contested {
+                continue;
+            }
+            c.copy_in_doubt(dst);
             let dropping = DropCellRequest { tenant, cell: c.cell };
-            if !c.is_ephemeral() && !c.contested && told(dst_cli.drop_cell(dropping)).await.is_ok()
-            {
+            if told(dst_cli.drop_cell(dropping)).await.is_ok() {
+                c.copy_gone(dst);
                 self.observer().milestone("stale_copy_dropped");
             }
         }
@@ -1271,6 +1276,11 @@ impl ExecCtx {
             if matches!(answered, Ok(Ok(_))) {
                 break;
             }
+            // A deletion that gave no answer landed meanwhile.
+            if self.model.cells[idx].maybe_deleted && self.place_of(idx).await == Some(Place::Gone)
+            {
+                return;
+            }
             // It may fail once it is all there (`buggify!`), and is asked for again.
             assert!(
                 healing.elapsed() < HEALED_WITHIN,
@@ -1318,7 +1328,7 @@ impl ExecCtx {
     /// Ends a promotion that a step prepared, or whose answer it didn't get: at the host the cell
     /// is on, where it may have moved since. One that a crash cut short goes with the cell, which
     /// opens nowhere until it is finished; one only prepared doesn't, and there is none to end.
-    async fn end_promotion(&mut self, idx: usize) {
+    pub(super) async fn end_promotion(&mut self, idx: usize) {
         let Some(eph) = self.model.cells[idx].ephemeral.clone() else { return };
         if !eph.promotion_prepared && !eph.promotion_unanswered {
             return;

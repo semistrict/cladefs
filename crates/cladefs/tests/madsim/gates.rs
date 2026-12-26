@@ -282,3 +282,21 @@ async fn metadata_of_an_unread_format_refuses_boot() {
         GateSetup { left: Leaves::Metadata(left.clone()), kept: Kept::NONE, foreign_kms: false };
     GateWorld::boot(Odds::NONE, setup).await.none_boots(&left).await;
 }
+
+/// A boot whose bucket is out of reach tries for as long as one read of it may take (30 s here), and
+/// fails: not again for each thing it might read next, its host's supervisor none the wiser.
+#[madsim::test]
+async fn a_boot_out_of_reach_of_its_bucket_gives_up_once() {
+    let setup = GateSetup {
+        left: Leaves::Metadata(metadata_at(CURRENT_STORAGE)),
+        kept: Kept::NONE,
+        foreign_kms: false,
+    };
+    let world = GateWorld::boot(Odds { fail_before: 1.0, ..Odds::NONE }, setup).await;
+    madsim::time::sleep(Duration::from_secs(45)).await;
+    for host in 1..=HOSTS {
+        let said = sim::cluster::boot_failure(world.node(host).id());
+        let said = said.unwrap_or_else(|| panic!("host {host} tries still"));
+        assert!(said.contains("reading home bucket"), "{said}");
+    }
+}

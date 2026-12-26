@@ -13,7 +13,7 @@ use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, control, peer};
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::model::{
-    BlockSpec, CellModel, ClusterModel, Crash, PinnedReader, Publicness, VersionSnapshot,
+    BlockSpec, CellModel, ClusterModel, Crash, Ending, PinnedReader, Publicness, VersionSnapshot,
     is_loss_error, says_wal_held,
 };
 use super::observer::{
@@ -208,7 +208,7 @@ impl ExecCtx {
     fn pick_live_host(&self, selector: u8) -> Option<u8> {
         let n = self.host_count();
         for offset in 0..n {
-            let h = ((selector + offset) % n) + 1;
+            let h = (selector % n + offset) % n + 1;
             if !self.cluster.down_hosts.contains(&h) {
                 return Some(h);
             }
@@ -370,14 +370,16 @@ impl ExecCtx {
             (cell.opened_by_owner, cell.on_left_copy) = (true, false);
             (cell.closing_refused, cell.uncommitted) = (false, false);
         }
-        if cell.settings_told {
-            let refused = matches!(opened, Err(Errno::EPERM));
-            assert!(
-                if cell.public == Publicness::Yes { opened.is_err() } else { !refused },
-                "opened to write: {:?}; public as told: {cell:?}",
-                opened.as_ref().map(|_| ())
-            );
-        }
+        let refused = matches!(opened, Err(Errno::EPERM));
+        assert!(
+            match cell.public() {
+                Publicness::Yes => opened.is_err(),
+                Publicness::Maybe => true,
+                Publicness::No => !refused,
+            },
+            "opened to write: {:?}; public as told: {cell:?}",
+            opened.as_ref().map(|_| ())
+        );
         opened
     }
 
@@ -523,7 +525,7 @@ impl ExecCtx {
             return;
         }
         // One that the bucket can't tell yet whether its lost host had promoted.
-        let unsettled = |c: &CellModel| !c.moving && c.crash.is_some();
+        let unsettled = |c: &CellModel| !c.is_moving() && c.crash.is_some();
         if target_cell.is_some_and(|i| unsettled(&self.model.cells[i])) {
             return;
         }
@@ -810,6 +812,7 @@ impl ExecCtx {
             }
             taken => {
                 taken?;
+                cell.copy_gone(host);
                 cell.on_left_copy = false;
                 return Ok(());
             }
@@ -842,7 +845,7 @@ impl ExecCtx {
     }
 
     /// Drops the copy of cell `idx` that it left on `host`, and has the cell made there again.
-    async fn make_again(
+    pub(super) async fn make_again(
         &mut self,
         idx: usize,
         host: u8,
@@ -852,7 +855,9 @@ impl ExecCtx {
         let mut cli = self.connect_on_manager(host).await.map_err(|_| None)?;
         let cell = &mut self.model.cells[idx];
         cell.takes_asked.insert(token);
+        cell.copy_in_doubt(host);
         told(cli.drop_cell(DropCellRequest { tenant: cell.tenant, cell: cell.cell })).await?;
+        cell.copy_gone(host);
         told(cli.create_cell(taking(cell, token, force_drop_wal))).await?;
         cell.on_left_copy = false;
         self.observer().milestone("stale_copy_dropped");
@@ -1043,7 +1048,7 @@ impl ExecCtx {
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].deletion_unsure();
+                    self.model.cells[idx].ending_unanswered(Ending::Delete);
                     Outcome::GaveUp
                 }
             }
@@ -1072,11 +1077,11 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
-                    self.model.cells[idx].settings_told = false;
+                    self.model.cells[idx].capacity_told = false;
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].settings_told = false;
+                    self.model.cells[idx].capacity_told = false;
                     Outcome::GaveUp
                 }
             }
@@ -1099,10 +1104,12 @@ impl ExecCtx {
                     let stat = resp.into_inner();
                     let c = &self.model.cells[idx];
                     assert_eq!((stat.tenant, stat.cell), (c.tenant, c.cell));
-                    if c.settings_told {
-                        let public = c.public == Publicness::Yes;
-                        let (told, says) = ((c.capacity, public), (stat.capacity, stat.public));
-                        assert_eq!(says, told, "StatCell of cell {:x}: {stat:?}", c.cell);
+                    if c.capacity_told {
+                        assert_eq!(stat.capacity, c.capacity, "StatCell of {:x}: {stat:?}", c.cell);
+                    }
+                    if c.public() != Publicness::Maybe {
+                        let public = c.public() == Publicness::Yes;
+                        assert_eq!(stat.public, public, "StatCell of {:x}: {stat:?}", c.cell);
                     }
                     Outcome::Done
                 }
@@ -1159,7 +1166,7 @@ impl ExecCtx {
             };
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.make_public(req)).await {
                 Ok(Ok(_)) => {
-                    self.model.cells[idx].public = Publicness::Yes;
+                    self.model.cells[idx].made_public();
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
@@ -2362,7 +2369,7 @@ impl ExecCtx {
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].deletion_unsure();
+                    self.model.cells[idx].ending_unanswered(Ending::Shred);
                     self.forget_shredded(cell_id).await;
                     Outcome::GaveUp
                 }
@@ -2371,7 +2378,7 @@ impl ExecCtx {
     }
 
     /// Takes from the model what `cell_id`'s shredding, told or maybe done, makes unreadable.
-    async fn forget_shredded(&mut self, cell_id: u64) {
+    pub(super) async fn forget_shredded(&mut self, cell_id: u64) {
         // Cryptographic erasure destroys `cell_id`'s KEK, halting any pinned
         // version readers of `cell_id` (and rendering extents with `ext.cell ==
         // cell_id` unreadable with `EACCES` in forks too).
@@ -2543,8 +2550,11 @@ impl ExecCtx {
             let settled = self.model.cells.iter().enumerate().filter(|(_, cell)| {
                 cell.owner == h
                     && cell.at_rest
-                    && !(cell.deleted || cell.maybe_deleted || cell.needs_reopen || cell.moving)
-                    && cell.public == Publicness::No
+                    && !(cell.deleted
+                        || cell.maybe_deleted
+                        || cell.needs_reopen
+                        || cell.is_moving())
+                    && cell.public() == Publicness::No
                     && !self.open_guests.contains_key(&cell.cell)
             });
             let settled: Vec<usize> = settled.map(|(idx, _)| idx).collect();
