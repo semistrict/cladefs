@@ -721,7 +721,9 @@ Ask again: a hand-over the peer did take answers as it did.
 
 `ENOENT` from `HandOverEphemeralCell` asked again says that its source, restarted since, forgot the migration, or that the hand-over was done.
 Until somebody calls `AbortEphemeralMigration` on the source, the cell may be reserved for that hand-over, and opens on no host (`EBUSY` on the source, `ENOENT` on the target).
-The abort answers `EEXIST` if the target has the cell, and OK, `EAGAIN` or `ENOENT` if nothing is under way any more; ask again on any other error.
+The abort answers `EEXIST` if the target has the cell, and OK or `EAGAIN` if the source keeps it.
+`ENOENT` says only that nothing is under way: call `StatCell` on the source, which has the cell still if it answers, and handed it over if that is `ENOENT` too.
+Ask again on any other error.
 
 A VM's `Ordered` commits are answered from memory, and made local (on the host's disk) moments later.
 A hand-over takes them all, or fails:
@@ -751,8 +753,9 @@ A disk cell must be released first (`EBUSY` otherwise):
 - `PromoteEphemeralCell(tenant, cell, [token])` — at a paused/quiesced cutover (a disk's extent device `Released`), uploads the delta, atomically swaps the bucket head and initial checkpoint, converts the local cell directory to bucket-backed, and clears `promoting`.
 - `AbortEphemeralPromotion(tenant, cell)` — cancels a prepared promotion cleanly.
 
-A `PromoteEphemeralCell` that failed or went unanswered may have passed the point where it can be given up.
-The cell then opens on no host (`EBUSY`), and `AbortEphemeralPromotion` answers `EEXIST`, until `PromoteEphemeralCell` is asked again and succeeds, also after a restart of the host.
+Ask a `PromoteEphemeralCell` that failed or went unanswered again, also after a restart of the host: one that was done answers OK.
+One cut short past the point where it can be given up leaves the cell opening on no host (`EBUSY`) until it is asked again and succeeds.
+`AbortEphemeralPromotion` answers `EEXIST` in both cases, done or past that point.
 
 ## Live migration of bucket-backed cells
 

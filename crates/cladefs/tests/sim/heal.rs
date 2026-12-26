@@ -361,6 +361,13 @@ impl ExecCtx {
             if cells_marked(self.cluster.host_node(cell.owner), "promoting").contains_key(&id) {
                 assert!(cell.contested, "nobody asked to promote cell {id}: {cell:?}");
                 if self.finish_promotion(idx).await {
+                    // Its owner's files first, which finishing it left; then, another host taking
+                    // it, what the bucket has.
+                    let opened = self.open_healed(idx).await;
+                    let guest = opened.unwrap_or_else(|errno| {
+                        panic!("cell {id}, promoted, opens not on its owner ({errno:?}): {cell:?}")
+                    });
+                    self.verify_healed(idx, guest).await;
                     self.verify_persistent(idx).await;
                 }
                 return;
@@ -395,6 +402,12 @@ impl ExecCtx {
             let token = self.model.alloc_token();
             let asking = PromoteEphemeralCellRequest { tenant, cell, token };
             let Err(status) = cli.promote_ephemeral_cell(asking).await else {
+                // By the token of whichever asking swapped its head: an earlier one may have.
+                let head = self.head_healed(CellId { tenant, id: cell }).await;
+                let swapped = head.filter(|head| {
+                    !head.deleted() && head.ephemeral_owner.or(head.promoting).is_none()
+                });
+                let token = swapped.expect("a promoted cell's head is the bucket's alone").token;
                 let known = &mut self.model.cells[idx];
                 (known.ephemeral, known.token) = (None, token);
                 known.promote_all_to_cold();
@@ -464,14 +477,28 @@ impl ExecCtx {
         self.observer().milestone("final_hand_over_settled");
     }
 
-    /// Whether ephemeral cell `idx`'s head names another host's incarnation of before it lost its
-    /// disk (board 19633).
+    /// The host, but its source, that `head` has ephemeral cell `idx` on, its incarnation there, and
+    /// whether that is one of before the host lost its disk (board 19633). None if it is nowhere the
+    /// model says it may have gone: to its hand-over's target, and to one lost only if that lost its
+    /// disk since the migration began; or, a later start unanswered, to a host nobody was told.
+    fn handed_to(&self, idx: usize, head: Option<&Head>) -> Option<(u8, u64, bool)> {
+        let owner = head.and_then(|head| head.ephemeral_owner.or(head.promoting))?;
+        let cell = &self.model.cells[idx];
+        let ephemeral = cell.ephemeral.as_ref()?;
+        let anywhere = ephemeral.migrating == Migrating::Maybe;
+        let lost = self.model.lost_incarnations.iter().map(|&(host, was)| (host, was, true));
+        let live = (1..=self.host_count()).map(|h| (h, self.ephemeral_incarnation(h), false));
+        lost.chain(live).find(|&(host, incarnation, lost)| {
+            let told = ephemeral.maybe_on == Some(host) && (!lost || ephemeral.target_lost);
+            incarnation == owner && host != cell.owner && (anywhere || told)
+        })
+    }
+
+    /// Whether ephemeral cell `idx` was handed over to a host that lost its disk since.
     async fn on_lost_disk(&self, idx: usize) -> bool {
         let cell = &self.model.cells[idx];
         let head = self.head_healed(CellId { tenant: cell.tenant, id: cell.cell }).await;
-        let owner = head.and_then(|head| head.ephemeral_owner.or(head.promoting));
-        let mut lost = self.model.lost_incarnations.iter();
-        lost.any(|&(host, incarnation)| host != cell.owner && owner == Some(incarnation))
+        self.handed_to(idx, head.as_ref()).is_some_and(|(_, _, lost)| lost)
     }
 
     /// Gives up the hand-over of ephemeral cell `idx`, which can't be asked for again, on its source,
@@ -536,17 +563,15 @@ impl ExecCtx {
     /// there: if that is one's incarnation of before it lost its disk (board 19633).
     async fn handed_over_by_head(&mut self, idx: usize, cell: CellId) -> bool {
         let head = self.head_healed(cell).await;
-        let owner = head.as_ref().and_then(|head| head.ephemeral_owner.or(head.promoting));
-        let source = self.model.cells[idx].owner;
-        let live = (1..=self.host_count()).map(|host| (host, self.ephemeral_incarnation(host)));
-        let named = |&(host, incarnation): &(u8, u64)| host != source && owner == Some(incarnation);
-        let lost = self.model.lost_incarnations.iter().copied().find(named);
-        let (host, incarnation) = lost.or_else(|| live.filter(named).next()).unwrap_or_else(|| {
-            panic!("cell {cell} is handed over, and to no other host: its head {head:?}")
+        let (host, incarnation, lost) = self.handed_to(idx, head.as_ref()).unwrap_or_else(|| {
+            panic!(
+                "cell {cell} is handed over, and to no host it was to go to: {:?}, its head {head:?}",
+                self.model.cells[idx]
+            )
         });
         let known = &mut self.model.cells[idx];
         if let Some(ephemeral) = known.ephemeral.as_mut() {
-            ephemeral.target_lost = lost.is_some();
+            ephemeral.target_lost = lost;
         }
         known.ephemeral_handed_over(host, incarnation);
         known.lost
