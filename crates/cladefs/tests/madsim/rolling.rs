@@ -117,6 +117,30 @@ async fn resumed(node: &NodeHandle, host: u8, mut disk: Disk) -> Guest {
     Guest { pause, writing }
 }
 
+/// Starts the move `plan` at its source, `from`, the VM's RAM exported as `transfer`: its cells'
+/// digests. A disk closed a moment ago may have its host write its record yet, clearing its backup
+/// peer, on which a start fails as if another writer had taken the cell (board 19987): the manager
+/// calls it off and starts it again.
+async fn started(from: u8, plan: &CellHandover, transfer: &[u8]) -> Vec<Vec<u8>> {
+    for _ in 0..10 {
+        let request =
+            StartCellHandoverRequest { plan: Some(plan.clone()), transfer: transfer.to_vec() };
+        match connect(from).await.start_cell_handover(request).await {
+            Ok(started) => return started.into_inner().digests,
+            Err(err) => {
+                assert!(err.message().contains("another writer took the cell"), "{err}");
+                abort(from, plan.clone()).await;
+            }
+        }
+    }
+    panic!("the move never started");
+}
+
+async fn abort(from: u8, plan: CellHandover) {
+    let request = AbortCellHandoverRequest { plan: Some(plan) };
+    connect(from).await.abort_cell_handover(request).await.unwrap();
+}
+
 /// Moves the VM, its `guests` running, from host `from` to the next, a new one, where they go on.
 /// The manager may call a first try off, and the target may crash as it receives: it asks again
 /// until the move is done.
@@ -176,21 +200,18 @@ async fn moved(
     let crash_after = madsim::rand::thread_rng()
         .gen_bool(if target_backs { 0.0 } else { 0.5 })
         .then(|| Duration::from_micros(madsim::rand::thread_rng().gen_range(0..200_000)));
-    let start = move |plan: CellHandover, transfer: Vec<u8>| async move {
-        let request = StartCellHandoverRequest { plan: Some(plan), transfer };
-        connect(from).await.start_cell_handover(request).await.unwrap().into_inner().digests
-    };
     if called_off {
         let mut plan = CellHandover { source_memory_cell: 0, ..plan.clone() };
         plan.secret.fill(from + 100);
         let trying = async move {
-            start(plan.clone(), Vec::new()).await;
-            let abort = AbortCellHandoverRequest { plan: Some(plan) };
-            connect(from).await.abort_cell_handover(abort).await.unwrap();
+            started(from, &plan, &[]).await;
+            abort(from, plan).await;
         };
         manager.spawn(trying).await.unwrap();
     }
-    let digests = manager.spawn(start(plan.clone(), transfer.clone())).await.unwrap();
+    let (starting, ticket) = (plan.clone(), transfer.clone());
+    let starting = async move { started(from, &starting, &ticket).await };
+    let digests = manager.spawn(starting).await.unwrap();
     let receive = ReceiveCellHandoverRequest {
         plan: Some(plan.clone()),
         peer: peer(from).to_string(),
