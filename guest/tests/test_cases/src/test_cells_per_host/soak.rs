@@ -9,8 +9,8 @@
 //!
 //! Each minute it says one line, `cells-per-host: soak t_s=...`: the VMs' turns and probes; what
 //! went to swap and came back, what the daemon evicted and read in again; the host's CPUs, its
-//! memory stalls and its swap; and the daemon's own memory, `unnamed` what of it the daemon counts
-//! as none of its holders' (`cladefsd::memory::Held`). Its results are of the whole hold.
+//! memory stalls and its swap; and the daemon's own memory, `unnamed` the most of it that may be
+//! none of its holders' (`cladefsd::memory::Held`). Its results are of the whole hold.
 //!
 //! It fails if a VM does (one that reads back anything but what it wrote among them); if the
 //! governor reclaims more than [`super::CHURN`] a second; or if the hold's last quarter is worse
@@ -18,7 +18,7 @@
 
 use super::host::{Cells, Heard, Host, MIB, check, percentile};
 use super::work::{LONGEST_SLEEP, TURNS};
-use super::{CHURN, PROBES};
+use super::{CHURN, PROBES, TURN_SECS};
 use crate::common::Measured;
 use crate::measure::meminfo;
 use anyhow::{Context as _, ensure};
@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 
 /// How long a window of the hold is, about: the hold is a whole number of them, one at least.
 const WINDOW: Duration = Duration::from_secs(60);
-/// How long a VM may go without ending a turn: its longest sleep, and five minutes for the turn.
-const TURN_WITHIN: Duration = Duration::from_secs(LONGEST_SLEEP + 300);
+/// How long a VM may go without ending a turn: its longest sleep, and the turn.
+const TURN_WITHIN: Duration = Duration::from_secs(LONGEST_SLEEP + TURN_SECS);
 /// What the last quarter's median may be of the first's, and how much more than that in
 /// milliseconds: a host's other work moves both.
 const DRIFT: f64 = 1.5;
@@ -125,6 +125,11 @@ impl Counted {
     }
 }
 
+/// The daemon's holders that say no memory which only they do: a part of `pages`; maps of extents,
+/// which `extents` has too; and the room that requests took for the longest replies they may have,
+/// most of it never allocated. What the daemon can't name is at most what the others leave.
+const NOT_ITS_OWN: [&str; 4] = ["pages-dirty", "decoded-kept", "versions", "in-flight"];
+
 /// What the host and its daemon hold now, in bytes.
 fn holds(host: &Host) -> anyhow::Result<BTreeMap<String, u64>> {
     let memory = meminfo(&std::fs::read_to_string("/proc/meminfo")?);
@@ -155,11 +160,14 @@ fn holds(host: &Host) -> anyhow::Result<BTreeMap<String, u64>> {
     );
     let mut named = 0;
     for (holder, bytes) in host.daemon_holds()? {
-        // Its cache, said above, and a part of `pages`.
-        if holder != "slabs" && holder != "pages-dirty" {
-            named += bytes;
-            holds.insert(format!("daemon_{}", holder.replace('-', "_")), bytes);
+        // Its cache, which isn't its anonymous memory, and is said above.
+        if holder == "slabs" {
+            continue;
         }
+        if !NOT_ITS_OWN.contains(&holder.as_str()) {
+            named += bytes;
+        }
+        holds.insert(format!("daemon_{}", holder.replace('-', "_")), bytes);
     }
     holds.insert("daemon_unnamed".to_owned(), anon.saturating_sub(named));
     Ok(holds)

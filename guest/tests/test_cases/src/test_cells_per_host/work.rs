@@ -77,20 +77,22 @@ mod guest {
     /// As many of its last turns as the Python turn's database keeps, a slot each.
     const SLOTS: u64 = 4;
 
-    /// Its arguments: the VM, the turn, its slot, and the turns whose rows the database holds.
+    /// Its arguments: the VM, the turn, its slot, and what the database holds, each slot's turn.
     const PYTHON: &str = r#"
 import asyncio, decimal, email.message, http.client, json, sqlite3, ssl, sys, urllib.parse
-vm, (turn, slot, *held) = sys.argv[1], map(int, sys.argv[2:])
+vm, turn, slot = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+held = [tuple(map(int, row.split(":"))) for row in sys.argv[4:]]
 def rows(turn, count):
     return [{"id": i, "name": f"row {i} of turn {turn} of {vm}", "tags": [i % 7, i % 11]} for i in range(count)]
 made = rows(turn, 20000)
 assert json.loads(json.dumps(made)) == made, "the rows, read back"
 db = sqlite3.connect("turns.db")
 db.execute("create table if not exists turns (slot integer primary key, turn integer, body text)")
-found = {of: json.loads(body) for of, body in db.execute("select turn, body from turns")}
-assert sorted(found) == sorted(held), f"the turns held are {sorted(found)}, not {sorted(held)}"
-for of, body in found.items():
-    assert body == rows(of, 1000), f"turn {of}'s rows"
+found = db.execute("select slot, turn, body from turns order by slot").fetchall()
+slots = [(at, of) for at, of, _ in found]
+assert slots == held, f"the slots' turns are {slots}, not {held}"
+for _, of, body in found:
+    assert json.loads(body) == rows(of, 1000), f"turn {of}'s rows"
 db.execute("insert or replace into turns values (?, ?, ?)", (slot, turn, json.dumps(made[:1000])))
 db.commit()
 "#;
@@ -222,28 +224,32 @@ db.commit()
 
         fn python(&mut self) {
             let slot = self.turns % SLOTS;
-            let numbers = [self.turns, slot].into_iter().chain(self.slots.values().copied());
-            let numbers: Vec<String> = numbers.map(|number| number.to_string()).collect();
-            let vm = format!("{:x}", self.vm);
-            let mut argv = vec!["python3", "turn.py", &vm];
-            argv.extend(numbers.iter().map(String::as_str));
+            let mut args = vec![format!("{:x}", self.vm), self.turns.to_string(), slot.to_string()];
+            args.extend(self.slots.iter().map(|(slot, turn)| format!("{slot}:{turn}")));
+            let mut argv = vec!["python3", "turn.py"];
+            argv.extend(args.iter().map(String::as_str));
             self.run(".", &argv);
             self.slots.insert(slot, self.turns);
         }
 
         fn compile(&self) {
-            // Its answer is the turn's own, so that a stale or torn binary fails it.
+            // Its answer is the turn's and the VM's own, so that a stale or torn binary, and another
+            // VM's, fail it.
             let turn = self.turns;
+            let says = format!("turn {turn} of {:x} adds up to", self.vm);
             let source = format!(
-                "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\
-                 int main(int argc, char **argv) {{\n\
+                "#include <stdio.h>\n\
+                 int main(void) {{\n\
                  unsigned long sum = 0;\n\
                  for (unsigned long i = 0; i <= {turn}; i++) sum += i;\n\
-                 return argc == 2 && sum == strtoul(argv[1], NULL, 10) ? 0 : 1;\n}}\n"
+                 return printf(\"{says} %lu\\n\", sum) < 0;\n}}\n"
             );
             fs::write(format!("{DIR}/tmp/turn.c"), source).expect("writing turn.c");
             self.run("tmp", &["gcc", "-O1", "-o", "turn", "turn.c"]);
-            self.run("tmp", &["./turn", &(turn * (turn + 1) / 2).to_string()]);
+            let said = self.run("tmp", &["./turn"]);
+            let said = String::from_utf8_lossy(&said);
+            let right = format!("{says} {}\n", turn * (turn + 1) / 2);
+            assert!(said == right, "turn {turn}: its program says {said:?}, not {right:?}");
         }
 
         /// The file of notes that turn `turn` commits, and what it holds.
@@ -256,28 +262,36 @@ db.commit()
             let turn = self.turns;
             let (name, notes) = self.notes(turn);
             fs::write(format!("{DIR}/repo/{name}"), notes).expect("writing notes");
-            self.run("repo", &["git", "add", "--all"]);
+            // Never what another file reads as by now, which would make it right.
+            self.run("repo", &["git", "add", &name]);
             self.run("repo", &["git", "commit", "-q", "-m", &format!("Turn {turn}")]);
             self.commits.push_front(turn);
             self.commits.truncate(COMMITS);
             self.run("repo", &["git", "diff", "--quiet", "HEAD"]);
             // As many of the commits before as it takes, and no more as they add up: a turn's work
-            // is the same hours later. A line of a diff starts with its sign, never as a subject.
+            // is the same hours later. Each is of its turn's file alone. A line of the notes starts
+            // with its sign and a small letter, never as a subject or a file's name.
             let last = format!("-{COMMITS}");
             let log = self.run("repo", &["git", "log", "-p", "--format=%s", &last]);
             let log = String::from_utf8_lossy(&log);
-            let subjects: Vec<_> = log.lines().filter(|line| line.starts_with("Turn ")).collect();
-            let made: Vec<_> = self.commits.iter().map(|turn| format!("Turn {turn}")).collect();
-            assert!(
-                subjects == made,
-                "turn {turn}: the last commits are {subjects:?}, not {made:?}"
-            );
-            // This turn's notes and an earlier commit's, as git keeps them.
+            let named = |line: &&str| line.starts_with("Turn ") || line.starts_with("+++ ");
+            let commits: Vec<_> = log.lines().filter(named).collect();
+            let made: Vec<_> = (self.commits.iter())
+                .flat_map(|turn| [format!("Turn {turn}"), format!("+++ b/{}", self.notes(*turn).0)])
+                .collect();
+            assert!(commits == made, "turn {turn}: the last commits are {commits:?}, not {made:?}");
+            // This turn's notes and an earlier commit's, as git keeps them, and as the file of that
+            // name holds them, a later commit's if one wrote it since.
             for back in [0, self.random.between(0, self.commits.len() as u64 - 1)] {
                 let of = self.commits[back as usize];
                 let (name, notes) = self.notes(of);
                 let kept = self.run("repo", &["git", "show", &format!("HEAD~{back}:{name}")]);
                 assert!(kept == notes, "turn {turn}: turn {of}'s commit holds other notes");
+                let (_, notes) = (self.commits.iter().map(|turn| self.notes(*turn)))
+                    .find(|(last, _)| *last == name)
+                    .expect("that commit's own, or a later one's");
+                let read = fs::read(format!("{DIR}/repo/{name}")).expect("reading notes");
+                assert!(read == notes, "turn {turn}: {name} holds other notes than it was written");
             }
         }
 

@@ -43,8 +43,8 @@
 //! a fill fails if it reclaims more than [`CHURN`] bytes a second then.
 //!
 //! A VM exiting unexpectedly, hanging up, going silent for [`SILENT_SECS`], failing to become ready
-//! within `CLADEFS_CELLS_READY_SECS` (default 120), or the daemon letting a VM process go is a bug
-//! (test failure), never a limit.
+//! within `CLADEFS_CELLS_READY_SECS` (default 120) or to stop within [`TURN_SECS`] of being told
+//! to, or the daemon letting a VM process go is a bug (test failure), never a limit.
 //!
 //! In `cells-per-host-dax-zygote` (board 7084), only one zygote VM boots on a fork of the base,
 //! warms its probes, signals `"ready-to-snap"`, and is paused and snapshotted via `persist_memory`
@@ -101,9 +101,15 @@ const CHURN: u64 = 32 << 20;
 /// How often the VMs of a soak run their probes: seldom enough that one asleep goes cold.
 const SOAK_PROBE_SECS: u64 = 10;
 
-/// How long a ready guest may stay silent before the case fails it as hung.
+/// How long a ready guest may stay silent before the case fails it as hung, whether it spoke again
+/// after or not.
 #[cfg_attr(feature = "guest", allow(dead_code))]
 const SILENT_SECS: u64 = 60;
+
+/// The longest a VM's turn of work may take ([`work`]), and so how long the VMs told to stop may
+/// take to: one in the midst of a turn ends it first.
+#[cfg_attr(feature = "guest", allow(dead_code))]
+const TURN_SECS: u64 = 300;
 
 /// Formats a guest's per-round probe timings (microseconds) in [`PROBES`] order.
 #[cfg_attr(feature = "host", allow(dead_code))]
@@ -160,6 +166,7 @@ mod host {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     pub(super) const MIB: u64 = 1 << 20;
@@ -461,14 +468,39 @@ mod host {
     }
 
     impl Heard {
-        /// The VMs that ended no turn of work for `long`, those that never did since they were ready.
+        /// The VMs that once ended no turn of work for `long`, the time since they were ready
+        /// counted for their first.
         pub(super) fn no_turn_for(&self, long: Duration) -> Vec<usize> {
             (self.vms.iter())
-                .filter(|(_, guest)| {
-                    guest.turned.or(guest.ready_at).is_some_and(|last| last.elapsed() > long)
-                })
+                .filter(|(_, guest)| guest.turns.longest(guest.ready_at) > long)
                 .map(|(vm, _)| *vm)
                 .collect()
+        }
+    }
+
+    /// Something a guest is to do again and again: when it last did, and the longest it took to do
+    /// it again, so that a pause too long is found out however soon it ended.
+    #[derive(Default)]
+    struct Recurring {
+        last: Option<Instant>,
+        longest: Duration,
+    }
+
+    impl Recurring {
+        /// It did it at `now`: again, or for the first time since `began`.
+        fn did(&mut self, now: Instant, began: Option<Instant>) {
+            self.longest = self.longest_by(now, began);
+            self.last = Some(now);
+        }
+
+        /// The longest it went without so far, the time since it last did it, or `began`, counted.
+        fn longest(&self, began: Option<Instant>) -> Duration {
+            self.longest_by(Instant::now(), began)
+        }
+
+        fn longest_by(&self, now: Instant, began: Option<Instant>) -> Duration {
+            let since = self.last.or(began).map(|last| now.saturating_duration_since(last));
+            self.longest.max(since.unwrap_or_default())
         }
     }
 
@@ -476,10 +508,10 @@ mod host {
     struct Guest {
         ready_ms: Option<u64>,
         ready_at: Option<Instant>,
-        /// When its probes, or what goes with them, last said something.
-        last: Option<Instant>,
-        /// When it last ended a turn of work, which says nothing of its probes.
-        turned: Option<Instant>,
+        /// Its probes, and what goes with them, saying something.
+        said: Recurring,
+        /// Its ending a turn of work, which says nothing of its probes.
+        turns: Recurring,
         gone: Option<String>,
         memory: Option<BTreeMap<String, u64>>,
     }
@@ -495,7 +527,8 @@ mod host {
                     heard.sampled_vms.insert(vm);
                 } else if let Some(turn) = work::turn_of(&line) {
                     heard.turns.push(turn);
-                    heard.vms.entry(vm).or_default().turned = Some(now);
+                    let guest = heard.vms.entry(vm).or_default();
+                    guest.turns.did(now, guest.ready_at);
                     continue;
                 } else if let Some(ms) = line.strip_prefix("ready uptime_ms=") {
                     let ms = ms.parse().map_err(|_| format!("it said {line:?}"))?;
@@ -507,7 +540,7 @@ mod host {
                 } else {
                     return Err(format!("it said {line:?}"));
                 }
-                heard.vms.entry(vm).or_default().last = Some(now);
+                heard.vms.entry(vm).or_default().said.did(now, None);
             }
             Err("it hung up".to_owned())
         })()
@@ -579,6 +612,8 @@ mod host {
         firecracker: Firecracker,
         to_guest: Option<UnixStream>,
         to_guest_rx: Option<mpsc::Receiver<UnixStream>>,
+        /// What hears its guest, to the end.
+        hearing: JoinHandle<()>,
     }
 
     impl Cell {
@@ -979,18 +1014,19 @@ mod host {
             let guest = heard.vms.get(&vm);
             if let Some(gone) = guest.and_then(|guest| guest.gone.as_ref()) {
                 failed.push(format!("vm: {}'s guest: {gone}", cell.name));
-            } else if let Some(last) = guest.and_then(|guest| guest.last)
-                && last.elapsed() > Duration::from_secs(SILENT_SECS)
-            {
-                failed.push(format!(
-                    "vm: {}'s guest's probes said nothing for {:.0} s",
-                    cell.name,
-                    last.elapsed().as_secs_f64()
-                ));
+            } else if let Some(guest) = guest {
+                failed.extend(silent(&cell.name, guest.said.longest(None)));
             }
         }
         failed.extend(host.let_go()?.into_iter().map(|line| format!("let go: {line}")));
         Ok(failed)
+    }
+
+    /// The failure of the VM `name`, whose guest's probes said nothing for `longest` at most, if any.
+    fn silent(name: &str, longest: Duration) -> Option<String> {
+        let secs = longest.as_secs_f64();
+        (secs > SILENT_SECS as f64)
+            .then(|| format!("vm: {name}'s guest's probes said nothing for {secs:.0} s"))
     }
 
     fn image(root: &Path, layout: &Path) -> anyhow::Result<()> {
@@ -1120,7 +1156,7 @@ mod host {
                             let (tx, rx) = mpsc::sync_channel(1);
                             let cancel = cells.cancel.clone();
                             let heard = heard.clone();
-                            std::thread::spawn(move || {
+                            let hearing = std::thread::spawn(move || {
                                 accept_and_hear(
                                     vm, listening, started_at, within, cancel, heard, tx,
                                 );
@@ -1130,6 +1166,7 @@ mod host {
                                 firecracker,
                                 to_guest: None,
                                 to_guest_rx: Some(rx),
+                                hearing,
                             });
                             began.push(started_at);
                             restore_started.push(restored);
@@ -1265,7 +1302,7 @@ mod host {
             // Verify clean guest shutdown before emitting the completion line consumed by
             // `scripts/cells-per-host.py` so a failed shutdown can never be certified as passing
             // (hotbed review 542, finding #3497).
-            self.stop(&mut cells, measured)?;
+            self.stop(&mut cells, &heard, measured)?;
             eprintln!("cells-per-host: held={} limit={limit}", ramp.held);
             measured.higher("cells.held", "VMs", ramp.held as f64);
             if let Some((per_vm, mut boots, mut cell_work, judged)) = last {
@@ -1292,7 +1329,13 @@ mod host {
             Ok(())
         }
 
-        fn stop(&self, cells: &mut Cells, measured: &mut Measured) -> anyhow::Result<()> {
+        /// Has every VM stop, within [`TURN_SECS`] of being told, and end as it is to.
+        fn stop(
+            &self,
+            cells: &mut Cells,
+            heard: &Mutex<Heard>,
+            measured: &mut Measured,
+        ) -> anyhow::Result<()> {
             cells.cancel.store(true, Ordering::Relaxed);
             for cell in &mut cells.list {
                 if let Some(to_guest) = cell.to_guest() {
@@ -1301,13 +1344,32 @@ mod host {
                     }
                 }
             }
+            let told = Instant::now();
             let mut failed = Vec::new();
-            for cell in cells.list.drain(..) {
-                let (status, console) = cell.firecracker.wait()?;
-                let said = crate::vm::guest_stdout(&std::fs::read(&console)?);
-                if !status.success() || !said.lines().any(|line| line == "OK cell") {
-                    failed.push(format!("vm: {} exited {status}, saying {said:?}", cell.name));
+            for (vm, mut cell) in cells.list.drain(..).enumerate() {
+                let left = Duration::from_secs(TURN_SECS).saturating_sub(told.elapsed());
+                if cell.firecracker.exits_within(left)? {
+                    let (status, console) = cell.firecracker.wait()?;
+                    let said = crate::vm::guest_stdout(&std::fs::read(&console)?);
+                    if !status.success() || !said.lines().any(|line| line == "OK cell") {
+                        failed.push(format!("vm: {} exited {status}, saying {said:?}", cell.name));
+                    }
+                } else {
+                    let console = cell.firecracker.kill()?;
+                    failed.push(format!(
+                        "vm: {} hadn't stopped {TURN_SECS} s after it was told to: see {}",
+                        cell.name,
+                        console.display()
+                    ));
                 }
+                // All that its guest said, a probe that began before the last check among it. Since
+                // its last word it is to say nothing, however long its last turn took.
+                if cell.hearing.join().is_err() {
+                    failed.push(format!("vm: what heard {}'s guest panicked", cell.name));
+                }
+                let heard = heard.lock().unwrap();
+                let longest = heard.vms.get(&vm).map(|guest| guest.said.longest);
+                failed.extend(silent(&cell.name, longest.unwrap_or_default()));
                 let api = Vm::api_socket(&cell.name);
                 match std::fs::remove_file(&api) {
                     Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
