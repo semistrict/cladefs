@@ -296,10 +296,10 @@ impl ExecCtx {
         }
     }
 
-    /// The incarnation `host` holds ephemeral cells as; 0 if it is down.
+    /// The incarnation `host` holds ephemeral cells as, though it be down or booting; 0 if it never
+    /// had one on its disk.
     pub(super) fn ephemeral_incarnation(&self, host: u8) -> u64 {
-        let daemon = self.cluster.state.daemon(host);
-        daemon.map_or(0, |d| cladefs::ephemeral_host::incarnation_on(d.host()))
+        self.cluster.state.incarnation(host).unwrap_or(0)
     }
 
     async fn connect_guest_for(&self, host: u8, tenant: u64) -> Result<Guest, Errno> {
@@ -702,17 +702,8 @@ impl ExecCtx {
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.create_cell(req)).await {
                 Ok(Ok(resp)) => {
                     let cell_id = resp.into_inner().cell;
-                    let eph_inc = if use_ephemeral {
-                        let inc = self
-                            .cluster
-                            .state
-                            .daemon(h)
-                            .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
-                            .map_or(0, |e| e.incarnation());
-                        Some(inc)
-                    } else {
-                        None
-                    };
+                    let eph_inc =
+                        if use_ephemeral { Some(self.ephemeral_incarnation(h)) } else { None };
                     let effective_fsync = if use_ephemeral { SimFsync::Ordered } else { fsync };
                     self.model.cells.push(CellModel::new(
                         cell_id,
@@ -1382,17 +1373,8 @@ impl ExecCtx {
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.fork_cell(req)).await {
                 Ok(Ok(resp)) => {
                     let child_id = resp.into_inner().cell;
-                    let eph_inc = if !use_persistent {
-                        let inc = self
-                            .cluster
-                            .state
-                            .daemon(dst)
-                            .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
-                            .map_or(0, |e| e.incarnation());
-                        Some(inc)
-                    } else {
-                        None
-                    };
+                    let eph_inc =
+                        if !use_persistent { Some(self.ephemeral_incarnation(dst)) } else { None };
                     let cross_host = dst != self.model.cells[idx].owner;
                     let cross_tenant = dst_tenant != parent_tenant;
                     let eff_fsync = if use_persistent { fsync } else { SimFsync::Ordered };
@@ -1878,7 +1860,7 @@ impl ExecCtx {
             let lost_before = self.model.lost_incarnations.len();
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.migrate_ephemeral_cell(req)).await {
                 Ok(Ok(_)) => {
-                    let incarnation = Some(self.ephemeral_incarnation(dst)).filter(|&i| i != 0);
+                    let incarnation = self.cluster.state.incarnation(dst);
                     let offer = Offer { host: dst, incarnation, lost_before };
                     self.model.cells[idx].ephemeral_migrating(offer);
                     self.observer().milestone("ephemeral_migration_started");
@@ -2714,12 +2696,7 @@ impl ExecCtx {
             {
                 return Outcome::Skipped;
             }
-            let eph_inc = self
-                .cluster
-                .state
-                .daemon(h)
-                .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
-                .map_or(0, |e| e.incarnation());
+            let eph_inc = self.ephemeral_incarnation(h);
             self.close_all_guests_on_host(h).await;
             self.cluster.crash_host(h, lose_disk, restart_now).await;
             self.model.on_host_crash(h, lose_disk, eph_inc);
