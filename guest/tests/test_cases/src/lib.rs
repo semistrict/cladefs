@@ -251,6 +251,7 @@ pub fn test_cases() -> Vec<TestCase> {
         broad_xfstests("dax-disk-xfstests-xfs-broad-3", 3),
         broad_xfstests("dax-disk-xfstests-xfs-broad-4", 4),
         TestCase::new("dax-disk-sparse", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Sparse)),
+        TestCase::new("dax-disk-discards", &[Tag::Nightly], Box::new(TestDaxDisk::Discards)),
         // How many VMs on XFS-DAX forks of one base a host holds (board 5581), each boot's cell work
         // within its budget: scripts/gcs-budgets.sh runs the first against real GCS (board 16307).
         TestCase::new(

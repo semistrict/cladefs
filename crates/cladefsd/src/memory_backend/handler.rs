@@ -121,6 +121,11 @@ pub(super) use vq_decode::{
 /// How long a map waits for Firecracker's answer before the VM is taken for gone.
 const ANSWER: Duration = Duration::from_secs(30);
 
+/// The most separate discards a disk holds that its guest hasn't committed, 1 MiB of them
+/// ([`Limits::disk_pending_discards`]). A trim of a fragmented disk has a million (board 19760): the
+/// guest's driver commits as it goes.
+pub(crate) const MAX_DISK_PENDING_DISCARDS: usize = 64 << 10;
+
 /// How long a VM's memory backend waits for its VM process, how long a persist may take, how many
 /// mappings it lists, and how many private disk window bytes it retains before reclaiming clean
 /// committed nodes: past the first, the backend lets its memory cell go; past the second, the VM
@@ -139,6 +144,9 @@ pub struct Limits {
     /// to `disk_private_bytes`. When `false` (e.g. `disk_private_bytes == 0` or failpoint/unit
     /// tests), reclaim enforces `disk_private_bytes` unconditionally (board 15816).
     pub disk_private_reclaim_on_pressure: bool,
+    /// How many separate ranges each `F_DISK` disk's guest may discard between two commits: one more
+    /// is refused with `EAGAIN` (board 19785).
+    pub disk_pending_discards: usize,
 }
 
 impl Default for Limits {
@@ -157,6 +165,7 @@ impl Default for Limits {
             mappings: Budget::host(),
             disk_private_bytes,
             disk_private_reclaim_on_pressure,
+            disk_pending_discards: MAX_DISK_PENDING_DISCARDS,
         }
     }
 }
@@ -1285,6 +1294,8 @@ struct Vm {
     handshake_deadline: Option<(Instant, Duration)>,
     /// The mappings it lists at most.
     budget: Budget,
+    /// [`Limits::disk_pending_discards`].
+    disk_pending_discards: usize,
     /// Whether it said its guest memory passed its budget: said once.
     over_budget: bool,
     /// Reusable dirty-run scratch buffer for `commit_disk` (kept on `Vm` rather than inside
@@ -1564,6 +1575,7 @@ impl Vm {
             persist_deadline: limits.persist,
             handshake_deadline: Some((connect_deadline, limits.connect)),
             budget: limits.mappings,
+            disk_pending_discards: limits.disk_pending_discards,
             over_budget: false,
             #[cfg(target_os = "linux")]
             commit_runs_buf: Vec::new(),

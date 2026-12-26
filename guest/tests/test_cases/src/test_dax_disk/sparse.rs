@@ -10,13 +10,13 @@ use nix::libc;
 use std::fs::{self, File};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
-const PAGE: usize = 4096;
+pub(super) const PAGE: usize = 4096;
 const SECTION: u64 = 128 << 20;
 
 #[repr(align(4096))]
-struct Page([u8; PAGE]);
+pub(super) struct Page(pub(super) [u8; PAGE]);
 
-fn check_page(disk: &File, at: u64, expected: u8) {
+pub(super) fn check_page(disk: &File, at: u64, expected: u8) {
     let mut page = Page([!expected; PAGE]);
     disk.read_exact_at(&mut page.0, at).unwrap();
     if let Some(i) = page.0.iter().position(|&b| b != expected) {
@@ -34,11 +34,6 @@ pub(super) fn profile(device: &str, window: u64, role: &str) {
         let info = fs::read_to_string("/proc/meminfo").unwrap();
         let free = info.lines().find_map(|line| line.strip_prefix("MemFree:")).unwrap();
         free.split_whitespace().next().unwrap().parse::<u64>().unwrap()
-    };
-    let flushes = || {
-        let stats = fs::read_to_string("/sys/block/vext0/flushes").unwrap();
-        let (count, ns) = stats.trim().split_once(' ').unwrap();
-        (count.parse::<u64>().unwrap(), ns.parse::<u64>().unwrap())
     };
     let (count, ns) = flushes();
     let before = disk_window(window);
@@ -61,7 +56,14 @@ pub(super) fn profile(device: &str, window: u64, role: &str) {
     finish(writing);
 }
 
-fn open(device: &str, role: &str) -> (File, bool) {
+/// The disk's flushes and the nanoseconds they took, all told.
+pub(super) fn flushes() -> (u64, u64) {
+    let stats = fs::read_to_string("/sys/block/vext0/flushes").unwrap();
+    let (count, ns) = stats.trim().split_once(' ').unwrap();
+    (count.parse().unwrap(), ns.parse().unwrap())
+}
+
+pub(super) fn open(device: &str, role: &str) -> (File, bool) {
     let writing = match role {
         "write" => true,
         "read" => false,
@@ -116,7 +118,7 @@ fn probe(disk: &File, window: u64, offsets: &[u64], writing: bool) {
     }
 }
 
-fn finish(writing: bool) {
+pub(super) fn finish(writing: bool) {
     if writing {
         crate::guest_init::say_out("WRITTEN");
         crate::guest_init::crash();
