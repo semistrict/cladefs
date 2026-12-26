@@ -300,10 +300,8 @@ pub struct Options {
     /// unavailable backup peer incarnation, clearing `Record::wal_peer` and dropping un-uploaded
     /// commits.
     pub force_drop_wal: bool,
-    /// Recovery-only orphan self-drainer guard: when `Some(peer)`, require
-    /// `head.wal_peer == Some(peer)` on every head check and takeover CAS attempt so a stale
-    /// drainer never fences a live replacement writer.
-    pub require_wal_peer: Option<bucket_cell::layout::WalPeer>,
+    /// What the cell's head has to say still for this uploader to take it.
+    pub still: head::Still,
 }
 
 /// cladefs: the budget of a host's fetchers' GETs and the memory they keep tails and parts in
@@ -339,7 +337,7 @@ impl Default for Options {
             peer_wal: None,
             fsync: bucket_cell::layout::Fsync::Ordered,
             force_drop_wal: false,
-            require_wal_peer: None,
+            still: head::Still::Anything,
         }
     }
 }
@@ -2550,12 +2548,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let wal_lost =
                 self.options.force_drop_wal || head::peer_lost(&**bucket, &found).await?;
             head::check_takeable(cell, &found, placement, recovering.kind(), false)?;
-            if let Some(required_peer) = &self.options.require_wal_peer
-                && (found.wal_peer.as_ref() != Some(required_peer)
-                    || found.epoch != required_peer.epoch)
-            {
-                return Err(Failure::from(bucket_cell::Error::Fenced));
-            }
+            self.options.still.check(&found, self.options.copy)?;
             // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without
             // Peer WAL enabled so a non-WAL host never fences a live writer before failing.
             let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
@@ -2649,10 +2642,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // upgrading an `Ordered` head to `Fsync::Wal` (which must persist `head.level = Some(Wal)`
         // via `head::take`, review 916 #5357); nor of another directory of the cell's, which the
         // head would go on naming.
-        let kept = self
-            .options
-            .require_wal_peer
-            .is_none()
+        let kept = (!matches!(self.options.still, head::Still::Peer(_)))
             .then(|| {
                 self.host.as_ref().and_then(|host| {
                     host.takings.take((cell, recovering.bucket()), placement, &read)
@@ -2717,7 +2707,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             for_promotion: false,
             force_drop_wal: self.options.force_drop_wal,
             peer_wal_enabled: self.options.peer_wal.is_some(),
-            require_wal_peer: self.options.require_wal_peer.clone(),
+            still: self.options.still.clone(),
             level: (self.options.fsync == bucket_cell::layout::Fsync::Wal)
                 .then_some(bucket_cell::layout::Fsync::Wal),
         }

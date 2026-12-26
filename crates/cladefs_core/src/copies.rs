@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 /// The copy of a directory whose name gives none: one its maker chose the path of, outside an
 /// extent daemon's disks, where a cell has the one directory and is never handed over. No copy
 /// drawn is it ([`draw`]).
-pub const UNNAMED: u64 = 1;
+pub const UNNAMED: u64 = bucket_cell::layout::UNNAMED_COPY;
 
 /// A new copy, no directory's yet.
 pub fn draw() -> u64 {

@@ -114,7 +114,7 @@ pub(crate) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
 }
 
 /// Opens an orphaned Peer WAL cell in a scratch directory strictly guarded by
-/// `require_wal_peer = Some(self_peer)` so the backup peer can self-drain the un-uploaded tail to
+/// `Still::Peer(self_peer)` so the backup peer can self-drain the un-uploaded tail to
 /// object storage and clear `<C>head.wal_peer = None` without ever fencing a replacement writer.
 pub(crate) async fn open_orphan_peer_wal(
     daemon: &Arc<Daemon>,
@@ -128,7 +128,7 @@ pub(crate) async fn open_orphan_peer_wal(
     let keeping = local_cell::upload::Options {
         token,
         fsync: bucket_cell::layout::Fsync::Ordered,
-        require_wal_peer: Some(self_peer),
+        still: bucket_cell::head::Still::Peer(self_peer),
         ..keeping
     };
     let opening =

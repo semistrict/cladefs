@@ -225,6 +225,10 @@ pub struct Origin {
     pub epoch: u64,
 }
 
+/// cladefs: the copy ([`Head::copy`]) of a directory whose name gives none, one its maker chose the
+/// path of: any number may go by it, on any hosts.
+pub const UNNAMED_COPY: u64 = 1;
+
 /// A cell's head as a reader finds it (doc-33): what made it and whose it is ([`crate::record`]),
 /// its keys ([`crate::keys`]), its kind ([`crate::cell`]), its writer's taking (of the epoch after
 /// the taking before, by `holder`, with the fencing token `token`), and what the cell holds: its
@@ -734,6 +738,12 @@ impl Head {
     /// Whether the cell was deleted: no writer takes it again.
     pub fn deleted(&self) -> bool {
         self.epoch == Self::FINAL
+    }
+
+    /// cladefs: whether the cell is in the local directory `copy`, and in no other: not one of the
+    /// name every directory outside an extent daemon's disks goes by ([`UNNAMED_COPY`]).
+    pub fn is_in(&self, copy: Option<u64>) -> bool {
+        copy.is_some_and(|copy| copy > UNNAMED_COPY) && self.copy == copy
     }
 
     /// cladefs: `cell`'s head as a reader finds it of `record` and its newest state, `state`, if it

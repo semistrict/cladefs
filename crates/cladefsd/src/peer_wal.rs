@@ -856,7 +856,7 @@ impl PeerWalClient for GrpcPeerWalClient {
 /// checks `<C>head` after `ORPHAN_GRACE` (or immediately on `SIGTERM` controlled drain):
 /// - If `<C>head.wal_peer` no longer names this `(incarnation, writer_epoch)` (or the cell is
 ///   deleted), it drops the stale local replica immediately.
-/// - Otherwise, it takes the cell with `require_wal_peer = Some(self_peer)` (never fencing a live
+/// - Otherwise, it takes the cell with `Still::Peer(self_peer)` (never fencing a live
 ///   replacement writer), stages and uploads the recovered tail to object storage, clears
 ///   `<C>head.wal_peer = None`, and drops the replica.
 pub(crate) fn spawn_orphan_drainer(daemon: Arc<Daemon>, store: Arc<PeerWalStore>) {
