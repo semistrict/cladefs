@@ -348,8 +348,8 @@ fn bucket_backed_refusal(rpc: &str) -> Status {
     crate::control::saying(
         Errno::ENOTSUP,
         format!(
-            "{rpc} serves ephemeral cells only; move bucket-backed cells with StartCellHandover \
-             and ReceiveCellHandover"
+            "{rpc} serves ephemeral cells only; move bucket-backed cells with \
+             QuiesceCellHandover, StartCellHandover and ReceiveCellHandover"
         ),
     )
 }

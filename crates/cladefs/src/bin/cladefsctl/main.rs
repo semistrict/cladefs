@@ -106,7 +106,8 @@
 //! incoming ephemeral hand-over of TENANT/CELL is accepted or fails (`WaitEphemeralHandOver`);
 //! `abort-ephemeral-migration` ends its migration, the cell then free to migrate again
 //! (`AbortEphemeralMigration`). A running VM's bucket-backed cells move by the control API's
-//! `StartCellHandover` and `ReceiveCellHandover` alone. `memory-limit` limits the memory the daemon holds extents' pages in to
+//! hand-over alone, whose steps docs/operating.md gives ("Live migration of bucket-backed cells").
+//! `memory-limit` limits the memory the daemon holds extents' pages in to
 //! BYTES, or lifts the limit with `none` (`SetMemoryLimit`); `memory-weight` weighs a tenant's
 //! memory against the others' (`SetMemoryWeight`); `in-flight` sets the bytes in flight a tenant's
 //! connections share, or the default with `default` (`SetTenantInFlight`); `shrink-memory` evicts
