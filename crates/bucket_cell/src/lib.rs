@@ -33,7 +33,7 @@ macro_rules! failpoint {
             target_os = "linux",
             not(any(test, feature = "testing"))
         ))]
-        if $crate::buggify::fires_named($name, 0.10) {
+        if $crate::buggify::fails_named($name, 0.10) {
             return Err($crate::Error::Read(format!("buggify failpoint {}", $name)));
         }
     }};
