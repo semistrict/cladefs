@@ -7,7 +7,7 @@
 //! `reopen_cells`, `restore`). Nothing else of machined touches a VM.
 //!
 //! - On Linux: [`firecracker`] spawns Firecracker directly (`--api-sock`, `--enable-pci`), places
-//!   each VM in a per-VM cgroup v2 leaf for `cladefsd`'s TMO+zram governor, configures `F_DISK`
+//!   each VM in a per-VM cgroup v2 leaf for `cladefsd`'s memory governor, configures `F_DISK`
 //!   XFS-DAX (`cladefs` + backend-served `pmem` + `Mappings` memory backend), optional
 //!   `virtio-balloon` (`free_page_reporting: true`), and optional TAP + userspace egress-policy
 //!   networking (`machine_net`).

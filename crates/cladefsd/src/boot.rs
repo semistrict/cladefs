@@ -185,6 +185,7 @@ pub(super) async fn boot_embedded_with_vars(
         governed: config.memory.bytes.is_none(),
         floor: config.memory.floor.map(cladefs_config::ByteSize::bytes),
         vm_cgroup_delegated: config.memory.vm_cgroup_delegated.unwrap_or(false),
+        daemon: None,
     })?;
 
     let enable_part_cache = config.disk.part_cache;

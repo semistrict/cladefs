@@ -1616,28 +1616,28 @@ fn render_subsystems(daemon: &Daemon, out: &mut String) {
         out,
         "cladefsd_memory_kernel_cold_harvested_bytes_total",
         "counter",
-        "Cached extent bytes harvested via cachestat(2) after MGLRU paged them out to swap.",
+        "Cached extent bytes evicted once the kernel had swapped half of their part out as cold.",
         governed.kernel_cold_harvested_bytes,
     );
     single(
         out,
         "cladefsd_vm_reclaim_bytes_total",
         "counter",
-        "Bytes proactively reclaimed from low-PSI connected VM cgroups via memory.reclaim.",
+        "Cold memory of the daemon and its VMs together the kernel took as the governor asked, bytes.",
         governed.vm_reclaim_bytes,
     );
     single(
         out,
         "cladefsd_vm_reclaim_attempts_total",
         "counter",
-        "Proactive memory.reclaim writes issued against connected VM cgroups.",
+        "Requests the governor made for cold memory (memory.reclaim writes).",
         governed.vm_reclaim_attempts,
     );
     single(
         out,
         "cladefsd_vm_reclaim_errors_total",
         "counter",
-        "Proactive memory.reclaim writes that failed with an error other than EAGAIN.",
+        "Requests for cold memory the kernel refused, rather than met in part.",
         governed.vm_reclaim_errors,
     );
 

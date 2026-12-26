@@ -70,10 +70,15 @@ mod host {
 
     /// The daemon's metrics reported, by their names less `cladefsd_`: besides them, any gauge
     /// of private pages.
-    const REPORTED: [&str; 12] = [
+    const REPORTED: [&str; 15] = [
         "memory_bytes",
-        // cladefs: what its governor reclaimed of its VMs' cgroups (board 14533).
+        // cladefs: what its governor had the kernel reclaim of its and its VMs' cold memory, what it
+        // evicted of its cache for that, and what was read into it, again if evicted in use (board
+        // 14533, board 14532).
         "vm_reclaim_bytes_total",
+        "memory_kernel_cold_harvested_bytes_total",
+        "page_in_bytes_total",
+        "fetched_bytes_total",
         // cladefs: what a page-in finding no pages had to go on (board 5662).
         "memory_limit_bytes",
         "memory_capacity_bytes",

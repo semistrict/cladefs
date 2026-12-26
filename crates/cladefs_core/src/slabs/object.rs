@@ -13,17 +13,23 @@ use std::os::fd::FromRawFd;
 use std::os::fd::{AsRawFd, OwnedFd};
 
 /// Kernel page-cache residency counts for a slab's range of an arena's `memfd`, from Linux's
-/// `cachestat(2)` syscall (Linux 6.5+). For `shmem` (`memfd`), pages aged out by MGLRU into swap
-/// entries appear in `evicted_pages`, letting `cladefsd` harvest cold slabs without touching hot
-/// working sets.
+/// `cachestat(2)` syscall (Linux 6.5+). For `shmem` (`memfd`), the pages the kernel swapped out, as
+/// the coldest of the host's, appear in `evicted_pages`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SlabResidency {
     /// Pages currently resident in host RAM.
     pub cached_pages: u64,
     /// Pages evicted from RAM (for `memfd`, currently stored in shmem swap entries).
     pub evicted_pages: u64,
-    /// Subset of `evicted_pages` still inside MGLRU's workingset refault window.
-    pub recently_evicted_pages: u64,
+}
+
+impl SlabResidency {
+    /// Whether at least half of the pages it holds are swapped out: none are, of a slab that holds
+    /// none.
+    #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+    pub fn half_swapped_out(self) -> bool {
+        self.evicted_pages > 0 && self.evicted_pages >= self.cached_pages
+    }
 }
 
 /// An arena's memory object (see the module docs). It only grows.
@@ -285,11 +291,7 @@ impl Object {
             }
             return None;
         }
-        Some(SlabResidency {
-            cached_pages: out.nr_cache,
-            evicted_pages: out.nr_evicted,
-            recently_evicted_pages: out.nr_recently_evicted,
-        })
+        Some(SlabResidency { cached_pages: out.nr_cache, evicted_pages: out.nr_evicted })
     }
 
     #[cfg(all(target_os = "linux", not(madsim)))]
@@ -312,8 +314,8 @@ impl Object {
     }
 
     /// Probes `SYS_cachestat` on a temporary 1-page `memfd` at startup so governed daemons fail
-    /// hard on kernels lacking Linux 6.5+ `cachestat(2)` instead of silently disabling MGLRU
-    /// cold-slab harvesting.
+    /// hard on kernels lacking Linux 6.5+ `cachestat(2)` instead of leaving what the kernel swapped
+    /// out of their cache in swap for good.
     #[cfg(all(target_os = "linux", not(madsim)))]
     pub(super) fn require_cachestat() -> io::Result<()> {
         let obj = Self::new()?;

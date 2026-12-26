@@ -51,12 +51,20 @@ class Examples(unittest.TestCase):
             self.assertEqual(set(line.split()), caps, key)
         self.assertRegex(unit, r"(?m)^User=cladefsd$")
         # What needs them: the grant's chown, mode and link, the check of a VM process, and
-        # proactive cgroup memory.reclaim on connected VMs.
+        # shared reclaim's memory.reclaim, of a cgroup of root's.
         grants = (DAEMON / "lib.rs").read_text()
         self.assertIn("std::os::unix::fs::chown(&bound, uid, gid)?;", grants)
         self.assertIn("std::fs::hard_link(&bound, socket)?;", grants)
         self.assertIn("process.signal(0)", (DAEMON / "server" / "vm_process.rs").read_text())
-        self.assertIn('dir.join("memory.reclaim")', (DAEMON / "governor.rs").read_text())
+        self.assertIn('.join("memory.reclaim")',
+                      (DAEMON / "governor" / "reclaim.rs").read_text())
+
+    def test_the_unit_leaves_the_daemons_memory_to_its_governor(self):
+        """board 14532: MemoryLow kept the daemon's cold cache in memory at its VMs' expense, and
+        at MemoryMax the kernel swapped out its hottest pages, which VMs alone use. The doctor warns
+        of either, so the reference unit sets none."""
+        unit = (EXAMPLES / "cladefsd.service").read_text()
+        self.assertEqual(re.findall(r"(?m)^Memory(?:Min|Low|High|Max)=.*$", unit), [])
 
     def test_the_docs_open_files_are_the_daemons(self):
         """board 12889: the docs restated a cell's open files (136), the floor (35,840) and the

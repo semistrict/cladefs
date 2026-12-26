@@ -116,7 +116,7 @@ Run it standalone without starting the daemon:
 
 ```sh
 cladefsd --doctor [--config PATH | MEMORY_BYTES]
-cladefsd --doctor --vm <firecracker-pid|cgroup-path>
+cladefsd --doctor --daemon <cladefsd-pid> --vm <firecracker-pid|cgroup-path>
 ```
 
 Passing `MEMORY_BYTES` (or a config with `[memory].bytes` set) skips the memory governor's prerequisites.
@@ -136,15 +136,20 @@ ok       cachestat: cachestat(2) works
 - **Open files (`RLIMIT_NOFILE`)** under its own 1,024 plus room for 256 cells' files at their most (212 each, 55,296 total): the daemon serves fewer connections at once.
   Raise via systemd's `LimitNOFILE=` (or `ulimit -Hn`).
 - **`vm.max_map_count`** under 262,144: VM processes' windows map fewer runs of pages at once (recommended: `sysctl vm.max_map_count=1048576`).
-- **Memory pressure stall information (PSI)** missing (`/proc/pressure/memory`) in governed mode: the governor falls back to watermarks alone and does not proactively reclaim VM memory.
-- **Swap sizing** in governed mode: warns if `SwapTotal` is under 50% of `MemTotal` (high-density TMO compresses ~30–40 MiB/VM into zram; `cladefsd --setup-host` sizes zstd zram to `MemTotal`).
+- **Memory pressure stall information (PSI)** missing (`/proc/pressure/memory`) in governed mode: the governor falls back to watermarks alone and reclaims no cold memory.
+- **Swap sizing** in governed mode: warns if `SwapTotal` is under 50% of `MemTotal` (each idle VM leaves ~30–40 MiB in zram; `cladefsd --setup-host` sizes zstd zram to `MemTotal`).
+- **The daemon's own memory limits** in governed mode: warns if the daemon's cgroup sets `memory.min`, `memory.low`, `memory.high` or `memory.max` (`MemoryMin=`, `MemoryLow=`, `MemoryHigh=`, `MemoryMax=` of its unit).
+  Set none of them there: [why](#governed-mode-recommended-on-vm-hosts).
 
 **Linux host requirements** (the daemon refuses to start if any fails):
 
 - **Linux 6.5 or later (`SO_PEERPIDFD`):** the daemon identifies the process at the far end of a VM socket by its pidfd so it can kill a stalled VM process without PID-reuse races.
 - **Page size from 4 KiB to 1 MiB:** required for 1 MiB part slabs.
-- **In governed mode (`[memory].bytes` unset):** Linux 6.5+ `cachestat(2)`, MGLRU enabled (`/sys/kernel/mm/lru_gen/enabled != 0`), `SwapTotal >= floor`, writable `/sys/fs/cgroup` (cgroup v2), and `CAP_DAC_OVERRIDE` (or `[memory].vm_cgroup_delegated = true` when VM cgroups are delegated to `cladefsd`'s user).
+- **In governed mode (`[memory].bytes` unset):** Linux 6.5+ `cachestat(2)`, MGLRU enabled (`/sys/kernel/mm/lru_gen/enabled != 0`), `SwapTotal >= floor`, swap on zram alone, writable `/sys/fs/cgroup` (cgroup v2), and `CAP_DAC_OVERRIDE` (or `[memory].vm_cgroup_delegated = true` when the cgroup over the daemon and its VMs, and each VM's, is delegated to `cladefsd`'s user).
   Run `cladefsd --config /etc/cladefs/cladefs.toml --setup-host` as root (`ExecStartPre=+`) to enable MGLRU, set `lru_gen/min_ttl_ms=1000`, and provision zstd zram swap automatically.
+- **No swap on a disk, in governed mode:** the daemon and `--setup-host` refuse a host with any swap device or file that isn't zram, an encrypted one too, or with a zram that writes back to a disk (`backing_dev`).
+  What is swapped out is tenants' data decrypted, the daemon's cache and VMs' RAM: on a disk it would outlive them, and [shredding](#encryption-kms-backends-and-shredding) a tenant's keys would leave it readable.
+  Turn it off yourself, as `--setup-host` turns no swap off: `swapoff DEVICE`, then remove its line in `/etc/fstab` or its systemd `.swap` unit, so that it stays off after a reboot.
 - **Configuration checks at boot:**
   - At least one disk in `[[disks]]`, each locked exclusively at startup (refusing a second daemon or duplicate path), pointing to an existing directory.
   - A working part cache when `[disk].part_cache = true`: `<disk>/part-cache` on a filesystem that supports bypassing the OS page cache (`O_DIRECT` on Linux, `F_NOCACHE` on macOS).
@@ -157,7 +162,9 @@ ok       cachestat: cachestat(2) works
 - **Guest kernel and KVM async PF:** pair that with guest kernel `6.18.65+` (carrying `81d99abe2bd8`, preventing NMI `#PF` from consuming async-PF flags) and keep KVM PV async PF enabled in guests.
   Do **not** pass `no-kvmapf`: host KVM still dispatches `async_pf_execute` kworkers via `KVM_REQ_APF_HALT`, while disabling guest PV async PF degrades 1–2 vCPU p99 interactive latency by 9–18× at 20 ms bucket-fetch latency (4–6× at 50 µs zram/cache latency) and slows 8-thread cold page-in by 12–69% across 50 µs, 1 ms, and 20 ms fault tiers on 1–4 vCPUs (20–47% at 20 ms, up to 59% at 1 ms, up to 69% at 50 µs).
 
-Run `cladefsd --doctor --vm <firecracker-pid|cgroup-path>` as `cladefsd`'s service user (or root) to verify end-to-end that a live VM lives in its own cgroup v2 leaf (not `/` or `cladefsd`'s cgroup) with `+memory`, observable `memory.pressure` (PSI), non-zero effective `memory.swap.max`, and writable `memory.reclaim`.
+Run `cladefsd --doctor --daemon <cladefsd-pid> --vm <firecracker-pid|cgroup-path>` as `cladefsd`'s service user, with its capabilities (or as root), to verify that a live VM is placed as [shared reclaim](#governed-mode-recommended-on-vm-hosts) needs it: in its own cgroup v2 leaf (not `/`, `cladefsd`'s cgroup or one over it) with `+memory`, observable `memory.pressure` (PSI) and non-zero effective `memory.swap.max`.
+It also checks that the `memory.reclaim` of the VM's cgroup and of the lowest one over the daemon and the VM are writable, and names both.
+Without `--daemon` it takes the doctor's own cgroup, your shell's, for the daemon's.
 
 ## Disk import host dependencies
 
@@ -193,10 +200,14 @@ The [reference unit](examples/cladefsd.service) configures the following setting
 - **`RuntimeDirectory=cladefsd`:** holds the VM, control, and tenant sockets, removed automatically when the daemon stops so a restarted daemon never collides with stale sockets.
 - **`LimitNOFILE=1048576`:** `cladefsd` raises its soft limit to this hard limit and serves at most three-quarters of it divided by a cell's worst-case open files (212 by default: its segments, sealed and open extents, open/full segments, flushes, sockets, and VM pidfd) — 3,709 connections at 1,048,576, 195 at the floor; under 55,296 `--doctor` warns.
 - **`KillSignal=SIGTERM`, `TimeoutStopSec=90`:** kept above `[daemon].drain_secs = 60` so systemd never sends `SIGKILL` before a clean drain finishes uploading cells.
-- **`MemoryLow` and `MemoryMax`:** set `MemoryLow` to at least the shared DAX cache floor (default `1/8` of host/cgroup memory, or `[memory].floor`) on both the service and its ancestor slice (e.g. a dedicated top-level `Slice=cladefs.slice`, since Linux cgroup v2 caps effective `memory.low` by every ancestor).
-  In fixed-cache mode (`[memory].bytes` set), set `MemoryMax` above `[memory].bytes` by the daemon's own heap (`cladefsd_process_anon_budget_bytes`).
+- **No `MemoryLow` or `MemoryMax` (nor `MemoryMin`, `MemoryHigh`) in governed mode**, on the service or on a slice of its own: they set the daemon's memory apart from its VMs', and the kernel then takes hot memory from one side while the other's lies cold ([why](#governed-mode-recommended-on-vm-hosts)).
+  The governor bounds the daemon's memory itself, and keeps `[memory].floor`; `--doctor` warns of any of the four.
+  Only in fixed mode (`[memory].bytes` set), set `MemoryMax` above `[memory].bytes` by the daemon's own heap (`cladefsd_process_anon_budget_bytes`).
 - **`OOMScoreAdjust=-900`:** instructs the kernel OOM killer to take individual VMs before the daemon.
-- **Capabilities (`CAP_CHOWN`, `CAP_FOWNER`, `CAP_KILL`, `CAP_DAC_OVERRIDE` — and no others):** `CAP_CHOWN` + `CAP_FOWNER` let `Grant` give a tenant's socket to its jails' uid/gid; `CAP_KILL` lets the daemon verify it can signal jailed VM processes (`Peer::connected`); `CAP_DAC_OVERRIDE` lets the memory governor write `memory.reclaim` to connected VM cgroups (drop `CAP_DAC_OVERRIDE` and set `[memory].vm_cgroup_delegated = true` if VM cgroups are delegated to `User=cladefsd`).
+- **Capabilities (`CAP_CHOWN`, `CAP_FOWNER`, `CAP_KILL`, `CAP_DAC_OVERRIDE` — and no others):** `CAP_CHOWN` + `CAP_FOWNER` let `Grant` give a tenant's socket to its jails' uid/gid; `CAP_KILL` lets the daemon verify it can signal jailed VM processes (`Peer::connected`); `CAP_DAC_OVERRIDE` lets the memory governor write the `memory.reclaim` of the lowest cgroup over the daemon and its VMs, and of each VM's, which root owns.
+  To drop `CAP_DAC_OVERRIDE`, give `User=cladefsd` those files (`chown cladefsd <cgroup>/memory.reclaim`: the one over them at each boot, before the daemon starts, and each VM's as its cgroup is made) and set `[memory].vm_cgroup_delegated = true`.
+  Which cgroup is the lowest goes by the VMs connected at the time: with the daemon in `/cladefs/daemon` and VMs in `/cladefs/vms/<vm>` it is always `/cladefs`, while with VMs in `/cladefs/vms/<vm>` and in `/other/<vm>` it is `/cladefs` or the root.
+  So have every VM's cgroup branch off from the daemon's at the same cgroup, as in the first case, or delegate each cgroup it can be.
 - **`SupplementaryGroups=kvm`, `LoadCredential`, `EnvironmentFile`:** `kvm` grants `/dev/userfaultfd`; pass the bucket KMS master key via `LoadCredential=master-key:...` + `CLADEFS_MASTER_KEY_FILE=%d/master-key`; keep cloud credentials and optional `CLADEFSD_TOKEN` in a root-owned `0600` `EnvironmentFile`.
 - **Sandboxing:** `NoNewPrivileges=yes`, `ProtectSystem=strict` (with `ReadWritePaths` covering disk roots, state, runtime, and `/sys/fs/cgroup`), `ProtectHome=yes`, `PrivateTmp=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`.
   Do **not** attach a seccomp filter or AppArmor profile: blocking an infrequent syscall kills the daemon and every VM on the host.
@@ -217,8 +228,32 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
 - **Headroom and floor:** the governor uses available host/cgroup memory minus `[memory].headroom` (default `max(limit / 16, 1 GiB)`, capped at `limit / 2`), and never shrinks below the shared working-set floor `[memory].floor` (default `limit / 8`, e.g. 8 GiB on a 64 GiB host).
 - **Pressure response:** on a soft `MemAvailable` dip without kernel PSI pressure, the governor sheds derived caches, spare slabs, and idle (unmapped) extents and stops growing without evicting actively mapped DAX extents.
   It shrinks mapped extents gradually only under own-cgroup limits, real Linux PSI pressure, or emergency shortage (`< headroom / 4`), backing off above emergency if refault thrashing is detected.
-- **Cold-slab harvesting:** a budgeted background worker polls `cachestat(2)` outside extent locks and harvests individual parts MGLRU has completely paged out to swap on two consecutive scans (never during thrashing).
-- **Proactive VM reclaim (TMO):** when raw host `MemAvailable < headroom` (plus what the daemon lacks while it holds less than 1.25 × its floor) and host swap has room above reserve (`max(SwapTotal / 8, 256 MiB)`), the governor discovers connected VM cgroups race-free via `SO_PEERPIDFD` and writes deficit-budgeted `memory.reclaim` (`swappiness=max`) only to VMs with low PSI (`some avg10 < 1%`, `full avg10 == 0`), holding cache growth for 5 s after progress.
+- **Shared reclaim:** as the host runs short, the governor has the kernel swap cold memory out to zram, the daemon's cache or its VMs' own RAM, whichever is the coldest.
+  Only the kernel sees both used: VMs use the cache's pages directly, without the daemon.
+  - **When:** the host's own `MemAvailable` is under `headroom` (plus what the daemon lacks while it holds less than 1.25 × its floor), and swap has room above its reserve (`max(SwapTotal / 8, 256 MiB)`).
+    It stops 128 MiB past that, as a host found full refuses VMs until it is back there.
+  - **From where:** by the `memory.reclaim` (`swappiness=max`) of two kinds of cgroup, side by side.
+    The lowest cgroup over the daemon and every connected VM is asked for a sample of 16 MiB, the coldest memory of them all, which shows whose that is.
+    Each VM's own cgroup is asked for its portion of the rest, by what the VM gave of the last sample.
+    If most of a sample was the daemon's, such as a cache that VMs no longer use, its portion of the rest is asked of the first cgroup again.
+    The kernel takes a fraction of a second over a sample, and many seconds on a host with its CPUs busy, during which it goes on by the last one.
+    A VM in a cgroup the daemon can't see, as when the daemon runs in a cgroup namespace of its own, stops it for all of them, as an error.
+    With the daemon in `system.slice` and the VMs elsewhere the cgroup over them is the root, so some cold memory of the host's other services is swapped out too.
+    To keep them out of it, put the daemon's slice and the VMs' in one parent slice of their own; to keep one service's memory in place, set `MemorySwapMax=0` on it, but never on the daemon.
+  - **How much:** at most the shortage, 512 MiB a second, and an eighth of each VM's resident memory (64 MiB at most), counting only VMs in a cgroup of their own that don't stall on memory (PSI `some avg10 < 1%`, `full avg10 == 0`).
+    Put nothing but the VM in its cgroup: whatever else stalls there counts as the VM stalling.
+    If every VM stalls, nothing is reclaimed so.
+  - **When what was taken is used again:** if more than half of what a VM gave is back in memory by the next time, a second or more later, it was in use, and the VM isn't asked for 2 s, twice as long each time in a row, up to 32 s.
+    So too one that gave less than it was asked for, and the daemon.
+    Nobody is asked for more in its place.
+    A full host with nothing cold left still moves some memory out to zram and back, mostly the samples: some 10 MiB/s on a host of 12 GiB (`cladefsd_vm_reclaim_bytes_total`).
+  - The cache doesn't grow for 5 s after a reclaim.
+- **Cold cache is evicted for good:** while the host is under memory pressure or has less than twice `headroom` available, the governor evicts every 5 s the cache's parts (1 MiB each) at least half swapped out, 512 MiB at most a time, never while the cache thrashes.
+  Their data is in the part cache or the bucket, so keeping them in zram would only cost memory.
+- **Set no `memory.min`, `memory.low`, `memory.high` or `memory.max` on the daemon's cgroup:** each splits what must be weighed together.
+  Measured with four VMs beside a cache they used (Linux 6.18): asked of all together, the kernel took only cold memory (over 99%), whichever side was cold.
+  With the cache cold and the VMs' RAM hot, protecting the daemon with `memory.low` made everything taken hot RAM, and so did asking each VM's cgroup alone, as cladefs did before.
+  With the cache hot and the VMs' RAM cold, limiting the daemon with `memory.max` made everything taken hot cache, and a pass over it in a guest went from 5.5 ms to 42 s.
 - **Linux private DAX reclaim target:** `[memory].disk_private_bytes` (default `2 GiB`; `0` reclaims eagerly after every commit) sets a target for clean private pages under host or VM-cgroup memory pressure.
   Private memory can exceed it.
 
@@ -234,7 +269,8 @@ In either mode:
   If nothing can be evicted, allocations fail with `ENOMEM` (an I/O error in the guest) and the daemon continues running.
 - `ShrinkMemory` evicts pages down to a target immediately.
 - Under cgroup v2, arena `memfd`s are shmem charged to the cgroup of the process that first faults each page — `cladefsd`.
-  Give `cladefsd` its own cgroup whose `memory.max` accommodates the extent cache plus its heap (`cladefsd_process_anon_budget_bytes`: its uploads' memory, framings, fetches, open-cell metadata and connection buffers), and limit individual tenants through the control API rather than cgroups.
+  Give `cladefsd` its own cgroup, and limit individual tenants through the control API rather than cgroups.
+  In fixed mode its `memory.max`, if set, must accommodate the extent cache plus the daemon's heap (`cladefsd_process_anon_budget_bytes`: its uploads' memory, framings, fetches, open-cell metadata and connection buffers); in governed mode set none.
 
 ## The host's disk and JBOD pool
 
@@ -998,7 +1034,9 @@ Any host program can load it into SQLite (Linux, SQLite >= 3.21; requires `/dev/
 
 - **Linux VM memory and cgroups.**
   The VM process's cgroup accounts for private DAX pages until reclaimed, including clean private pages retained across flushes.
-  Size each VM's cgroup for guest RAM + private pages together, leave `memory.swap.max` non-zero (e.g. `max`) so `cladefsd`'s memory governor can proactively swap cold anonymous RAM into zram under pressure.
+  Size each VM's cgroup for guest RAM + private pages together, leave `memory.swap.max` non-zero (e.g. `max`) so that [shared reclaim](#governed-mode-recommended-on-vm-hosts) can move its cold RAM to zram as the host runs short.
+  Give each VM a cgroup of its own, with no other service in it: the governor goes by that cgroup's size and memory pressure as the VM's.
+  A VM in the daemon's cgroup has none of its own, and adds nothing to what is reclaimed.
 - **Free page reporting: not always on.**
   With Firecracker's virtio-balloon `free_page_reporting`, the guest reports the memory it frees about 2 s later and Firecracker discards it, so the guest's next touch of each page faults on the host (about 22 µs, against about 2 µs for a fault the guest takes alone).
   A guest that frees and reuses memory, such as one running builds, pays that on every reuse: one deployment measured 38–40 s, against 4–7 s with reporting off, to touch 6 GiB on a 16 GiB guest.
@@ -1075,7 +1113,7 @@ Key metric families present from boot:
 | `cladefsd_grpc_client_calls_total`, `_errors_total`, `_duration_seconds` | Outbound peer gRPC calls (parts, migrations). |
 | `cladefsd_migrations{state}`, `cladefsd_migrations_total{outcome}`, `cladefsd_migration_rounds_total`, `cladefsd_migration_sent_bytes_total`, `cladefsd_migration_taken_bytes_total`, `cladefsd_migrations_taken_given_up_total` | In-flight ephemeral migrations (`preparing`, `moving`, `taking`), outcomes (`prepared`, `aborted`, `accepted`, `refused`, `given_up`), rounds, bytes transferred, and timed-out/aborted incoming migrations (`[peers].migration_idle_secs`). |
 | `cladefsd_page_cache_bytes`, `_dirty_bytes`, `_writeback_bytes`, `_stuck_bytes`, `_limit_bytes`, `_dirty_limit_bytes`, `_flush_stalls_total`, `_flush_stalled_seconds_total`, `_flusher_died` | Cell page cache residency, dirty/writeback/stuck bytes, limits, writer stalls, and flusher health. |
-| `cladefsd_memory_full`, `_pressure`, `_thrashing`, `_full_entered_total`, `_refaults_total`, `_refaults_per_second`, `_floor_bytes`, `_target_bytes`, `_psi_some_avg10_bps`, `_psi_full_avg10_bps`, `_kernel_cold_harvested_bytes_total`, `cladefsd_vm_reclaim_bytes_total`, `_attempts_total`, `_errors_total` | Memory governor state, floor/target, PSI (basis points), refaults, `cachestat(2)` cold-slab harvests, and proactive VM `memory.reclaim` activity (also returned by `GetStats`). |
+| `cladefsd_memory_full`, `_pressure`, `_thrashing`, `_full_entered_total`, `_refaults_total`, `_refaults_per_second`, `_floor_bytes`, `_target_bytes`, `_psi_some_avg10_bps`, `_psi_full_avg10_bps`, `_kernel_cold_harvested_bytes_total`, `cladefsd_vm_reclaim_bytes_total`, `_attempts_total`, `_errors_total` | Memory governor state, floor/target, PSI (basis points), refaults, cold cache evicted once half swapped out (`_kernel_cold_harvested_`), and shared reclaim: the cold memory of the daemon and its VMs together the kernel took as asked, the requests made, and those refused (`cladefsd_vm_reclaim_*`; also returned by `GetStats`). |
 | `cladefsd_host_disk_*_bytes{device}`, `cladefsd_host_disk_pressure`, `_cap_bytes`, `_cache_cap_bytes`, `_state`, `_placement`, `cladefsd_part_cache_shard_state` | Per-disk (`MAJOR:MINOR`) size, free, headroom, allowance, cells/unframed/reserved/pledged/cache/spare/other bytes, pressure, caps, health state, placement mode, and part-cache shard health. |
 | `cladefsd_peer_wal_info{incarnation}`, `cladefsd_peer_wal_active_replicas` | Process-scoped Peer WAL incarnation UUID and count of active backup replicas held on local NVMe (byte usage is accounted under `cladefsd_host_disk_wal_bytes{device}`). |
 | `cladefsd_otel_spans_exported_total`, `_dropped_total`, `_failed_total` | OTLP span export counters (enable via `[telemetry].otlp = true`; see [`docs/tracing.md`](tracing.md)). |
@@ -1113,7 +1151,7 @@ curl -X POST http://ZPAGES/z/log    # reset to startup filter
 | `CladefsdMemoryExhausted` | critical | `cladefsd_memory_exhausted_arenas > 0` for 5m: reads failing with `ENOMEM`. |
 | `CladefsdMemoryLeaked` | warning | `cladefsd_memory_leaked_bytes > 0`: daemon bug. |
 | `CladefsdMemoryThrashing` | warning | `cladefsd_memory_thrashing == 1` for 5m: DAX extent cache refault-thrashing under pressure. |
-| `CladefsdVmReclaimFailing` | warning | `cladefsd_vm_reclaim_errors_total` rising for 10m: proactive VM `memory.reclaim` failing. |
+| `CladefsdVmReclaimFailing` | warning | `cladefsd_vm_reclaim_errors_total` rising for 10m: the kernel refuses shared reclaim; the daemon's log names the `memory.reclaim` it can't write. |
 | `CladefsdHeapOverBudget` | warning | `cladefsd_process_anon_over_budget_total` increased in 15m: heap exceeded budget. |
 | `CladefsdVmProcessesWedged` | warning | `cladefsd_vm_processes_wedged > 0` for 15m: killed VM processes have not exited. |
 | `CladefsdDiskPressure` | warning | `cladefsd_host_disk_pressure == 1` for 10m: uploads urged, tenants held to weighted shares. |
@@ -1284,12 +1322,17 @@ Host by host if every host has `[bucket] ratchet = "manual"`, the default; under
    - clean completion logs `drained in ...: every cell closed` and exits `0`: every commit is in the bucket.
      Timeout logs what remained and exits `1`; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since, a cell that closed without its last commits, unless a VM opened it since, and an export or FUSE disk file that didn't close.
      **On exit `1`, keep the host's disk:** it may hold the only copy of those commits, which the next daemon to open their cells there uploads.
-4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`, `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit using your deployment system.
+4. **Bring a governed host to what the new build requires** (once, coming from a build without shared reclaim, whose `--doctor` takes no `--daemon`):
+   - Turn every swap off but zram's ([how](#host-prerequisites-and-cladefsd---doctor)): the new daemon refuses to start beside one on a disk.
+   - Remove `MemoryLow=`, `MemoryMin=`, `MemoryHigh=` and `MemoryMax=` from the daemon's unit, its drop-ins and its slice, then `systemctl daemon-reload`.
+   - If `[memory].vm_cgroup_delegated = true`, give the daemon's user the `memory.reclaim` of the lowest cgroup over the daemon and its VMs too, beside each VM's own, which was enough before.
+   - If that cgroup is the root (the new build's `cladefsd --doctor --daemon PID --vm PID` names it, beside the old daemon too), set `MemorySwapMax=0` on any other service of the host whose memory must not be swapped out.
+5. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`, `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit using your deployment system.
    Boot new VMs with a matching guest driver.
-5. **Start `cladefsd` and verify:** check health (`SERVING`), `cladefsd_build_info{commit="..."} 1` on `/metrics`, and `cladefsctl formats <BUCKET_URL>`.
+6. **Start `cladefsd` and verify:** run `cladefsd --doctor` with the daemon's config, check health (`SERVING`), `cladefsd_build_info{commit="..."} 1` on `/metrics`, and `cladefsctl formats <BUCKET_URL>`.
    Re-issue `Grant` for every tenant (grants do not persist across restarts).
-6. **Uncordon the host** and migrate/schedule VMs back (`cladefsd_vm_build_info` confirms VMs are running on the new Firecracker build).
-7. **Ratchet (under `"manual"`):** once **every** host and `cladefs-gc` runs the new build, `CladefsdBuildsDiffer` is clear and you no longer need to go back, run `cladefsctl ratchet <BUCKET_URL>`.
+7. **Uncordon the host** and migrate/schedule VMs back (`cladefsd_vm_build_info` confirms VMs are running on the new Firecracker build).
+8. **Ratchet (under `"manual"`):** once **every** host and `cladefs-gc` runs the new build, `CladefsdBuildsDiffer` is clear and you no longer need to go back, run `cladefsctl ratchet <BUCKET_URL>`.
 
 ### Rolling back
 
