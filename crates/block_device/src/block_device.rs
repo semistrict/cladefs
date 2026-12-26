@@ -1907,7 +1907,6 @@ impl BlockDevice {
     }
 
     /// Async variant of [`BlockDevice::resize`].
-    #[cfg(madsim)]
     pub async fn resize_async(&self, size: u64) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock_async().await?;
