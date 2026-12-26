@@ -18,8 +18,8 @@
 //!   nothing but relocation sees to, as no commit frees such a segment's extent.
 
 use super::{
-    collect_pass, collector, connect, guest, hosts, kill_down, manager, restart_host, try_take,
-    world,
+    Bound, collect_pass, collector, connect, guest, hosts, kill_down, manager, restart_host,
+    try_take, world,
 };
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -52,6 +52,9 @@ const MOST_HELD: u64 = 2 * PAGES * PAGE + 2 * 64 * 4 * PAGE;
 
 /// How long an attempt at what faults may fail is made for.
 const TRIED_FOR: Duration = Duration::from_secs(120);
+
+/// How long what a checkpoint's light commits set off is waited for.
+const LIGHT_ROUND: Duration = Duration::from_secs(20);
 
 /// An image: what each of its pages holds, as [`page_of`] makes it, or nothing.
 type Image = Vec<u64>;
@@ -243,7 +246,7 @@ async fn write_on(guest: &Guest, asked: &Mutex<Asked>, writes: Writes) -> Result
 /// of it if given.
 async fn attached(cell: u64, version: Option<u64>) -> Guest {
     let id = CellId { tenant: 0, id: cell };
-    let until = madsim::time::Instant::now() + TRIED_FOR;
+    let bound = Bound::new(TRIED_FOR);
     loop {
         let guest = guest().await;
         let opened = match version {
@@ -259,8 +262,8 @@ async fn attached(cell: u64, version: Option<u64>) -> Guest {
         };
         guest.close();
         assert!(
-            madsim::time::Instant::now() < until,
-            "cell {cell} (version {version:?}) never opened: {failed:?}"
+            !bound.passed(),
+            "cell {cell} (version {version:?}) never opened: {failed:?} ({bound})"
         );
         madsim::time::sleep(Duration::from_millis(100)).await;
     }
@@ -269,7 +272,7 @@ async fn attached(cell: u64, version: Option<u64>) -> Guest {
 /// Each version made reads as it was made.
 async fn versions_read_as_made(cell: u64, versions: Vec<(u64, Arc<Image>)>) {
     for (version, made) in versions {
-        let until = madsim::time::Instant::now() + TRIED_FOR;
+        let bound = Bound::new(TRIED_FOR);
         loop {
             let guest = attached(cell, Some(version)).await;
             let read = read_whole(&guest).await;
@@ -279,10 +282,9 @@ async fn versions_read_as_made(cell: u64, versions: Vec<(u64, Arc<Image>)>) {
                     assert!(image == *made, "version {version} does not read as it was made");
                     break;
                 }
-                Err(errno) => assert!(
-                    madsim::time::Instant::now() < until,
-                    "version {version} never read: {errno:?}"
-                ),
+                Err(errno) => {
+                    assert!(!bound.passed(), "version {version} never read: {errno:?} ({bound})");
+                }
             }
             madsim::time::sleep(Duration::from_millis(100)).await;
         }
@@ -292,7 +294,7 @@ async fn versions_read_as_made(cell: u64, versions: Vec<(u64, Arc<Image>)>) {
 /// Drops every version of `cell` through `host`, those its guest made and was not told of too: again
 /// and again until none is listed, as a guest attaching meanwhile has it refused.
 async fn drop_every_version(host: usize, cell: u64) {
-    let until = madsim::time::Instant::now() + TRIED_FOR;
+    let bound = Bound::new(TRIED_FOR);
     loop {
         let mut daemon = connect(host as u8 + 1).await;
         let refused = match daemon.list_versions(ListVersionsRequest { tenant: 0, cell }).await {
@@ -306,7 +308,7 @@ async fn drop_every_version(host: usize, cell: u64) {
             }
             Err(refused) => Some(refused),
         };
-        assert!(madsim::time::Instant::now() < until, "versions never dropped: {refused:?}");
+        assert!(!bound.passed(), "versions never dropped: {refused:?} ({bound})");
         madsim::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -381,9 +383,9 @@ async fn relocating_keeps_the_image_and_bounds_its_cell() {
         };
         // Long enough for rounds of relocation, then at any moment of one or none.
         let done = asked.lock().unwrap().done + thread_rng().gen_range(20..150);
-        let until = madsim::time::Instant::now() + 2 * TRIED_FOR;
+        let bound = Bound::new(2 * TRIED_FOR);
         while asked.lock().unwrap().done < done && !writing.is_finished() {
-            assert!(madsim::time::Instant::now() < until, "round {round}: writes go nowhere");
+            assert!(!bound.passed(), "round {round}: writes go nowhere ({bound})");
             madsim::time::sleep(Duration::from_millis(20)).await;
         }
         madsim::time::sleep(Duration::from_micros(thread_rng().gen_range(0..100_000))).await;
@@ -422,17 +424,24 @@ async fn relocating_keeps_the_image_and_bounds_its_cell() {
     let mut guest = write(Writes::Every(PAGES / COLD_WRITTEN + 80), None).await.unwrap();
     dropping.await.unwrap();
     // Then lightly, a checkpoint's segments at a time, as the cell's rounds go by them: what one
-    // empties, the next deletes. One may be long, recovering versions dropped meanwhile. Not for
-    // long, as with nothing relocated the image fills its cell.
+    // empties, the next deletes. Not for long, as with nothing relocated the image fills its cell:
+    // so what a few come to is waited for, as one that recovers the versions dropped meanwhile takes
+    // seconds over each, and relocates and deletes nothing until it is through (board 20232).
     let mut rounds = 0;
     let held = loop {
         guest = write(Writes::Light(64), Some(guest)).await.unwrap();
-        madsim::time::sleep(Duration::from_secs(5)).await;
-        let held = held(&bucket, cell).await;
+        rounds += 1;
+        let bound = Bound::new(LIGHT_ROUND);
+        let held = loop {
+            let held = held(&bucket, cell).await;
+            if held <= MOST_HELD || bound.passed() {
+                break held;
+            }
+            madsim::time::sleep(Duration::from_millis(500)).await;
+        };
         if held <= MOST_HELD {
             break held;
         }
-        rounds += 1;
         assert!(rounds < 5, "the bucket holds {held} bytes of a {} byte image", PAGES * PAGE);
     };
     let relocated = local_cell::relocated_bytes() - relocated;
