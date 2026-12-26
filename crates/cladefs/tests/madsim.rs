@@ -2046,11 +2046,11 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
         }
 
         // Wait briefly if `guest.close()` is still releasing the cell handle on the daemon. One that
-        // fails once all is uploaded (`buggify!`) is asked for again, which uploads nothing more:
-        // then, no answer counts what was.
+        // fails once all is uploaded (`buggify!`) is asked for again: that uploads nothing more if
+        // the cell's head was swapped, and all of the cell anew, pre-copied or not, if it wasn't.
         let promoted = mgr
             .spawn(async move {
-                let mut failed = false;
+                let mut failures = 0;
                 for _ in 0..20 {
                     match connect(1)
                         .await
@@ -2061,10 +2061,10 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
                         })
                         .await
                     {
-                        Ok(resp) => return (!failed).then(|| resp.into_inner()),
+                        Ok(resp) => return (failures, resp.into_inner().segments_uploaded),
                         Err(status) => match cladefs::cladefsd::control::errno(&status) {
                             Some(cladefs::Errno::EBUSY) => {}
-                            Some(cladefs::Errno::EIO) => failed = true,
+                            Some(cladefs::Errno::EIO) => failures += 1,
                             _ => panic!("PromoteEphemeralCell failed: {status}"),
                         },
                     }
@@ -2075,14 +2075,14 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
             .await
             .unwrap();
 
-        let min_segments = if use_precopy { 2 } else { 1 };
-        if let Some(promoted) = promoted {
-            assert!(
-                promoted.segments_uploaded >= min_segments,
-                "use_precopy={use_precopy}: expected >= {min_segments} uploaded segments, got {}",
-                promoted.segments_uploaded
-            );
-        }
+        let (failures, uploaded) = promoted;
+        // Failed twice, it may have uploaded all anew in between.
+        let anew = failures > 1 || failures == 1 && uploaded > 0;
+        let min_segments = if use_precopy && !anew { 2 } else { 1 };
+        assert!(
+            uploaded >= min_segments || failures > 0 && uploaded == 0,
+            "use_precopy={use_precopy}: expected >= {min_segments} uploaded segments, got {uploaded}"
+        );
 
         let grandchild = mgr
             .spawn(async move {
@@ -2637,7 +2637,8 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
     assert_eq!(left, Vec::<String>::new(), "the cell, or its staging, left on the target");
 
     manager.spawn(migrate()).await.unwrap().unwrap();
-    manager.spawn(hand_over()).await.unwrap().unwrap();
+    // Asked again if the target's answer is lost (`buggify!`): it answers as it did.
+    manager.spawn(async move { answering(1, hand_over).await }).await.unwrap().unwrap();
     assert_eq!(read_all(1).await.unwrap(), (child, written));
 }
 
