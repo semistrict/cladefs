@@ -885,7 +885,8 @@ async fn peer_wal_takeover_cut_off_from_its_peer_midway_ends_and_is_made_again()
     let LostWriter { cell, backup, replacement, .. } = lost;
     let [peer, taker] = [backup, replacement].map(|h| lost.nodes[(h - 1) as usize].id());
     let before = madsim::rand::Rng::gen_range(&mut madsim::rand::thread_rng(), 0..4);
-    let reads = std::sync::atomic::AtomicU32::new(0);
+    let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let read = Arc::clone(&reads);
     let cut = Arc::new(std::sync::Mutex::new(None));
     let cut_off = Arc::clone(&cut);
     let simulation = std::thread::current().id();
@@ -900,7 +901,17 @@ async fn peer_wal_takeover_cut_off_from_its_peer_midway_ends_and_is_made_again()
     })
     .unwrap();
     let taking = lost.mgr.spawn(async move {
-        connect(replacement).await.create_cell(take_wal_request(cell, 15, false)).await.map(drop)
+        loop {
+            let take = take_wal_request(cell, 15, false);
+            let taken = connect(replacement).await.create_cell(take).await.map(drop);
+            // Its fence never came to the peer (`peer_wal.fence_lost`): nothing began to be cut off.
+            let refused =
+                taken.as_ref().is_err_and(|err| err.code() == tonic::Code::FailedPrecondition);
+            if !refused || read.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                return taken;
+            }
+            madsim::time::sleep(Duration::from_millis(100)).await;
+        }
     });
     let taken = within(Duration::from_secs(45), taking)
         .await
