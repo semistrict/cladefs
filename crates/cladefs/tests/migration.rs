@@ -18,7 +18,7 @@ use cladefs::cladefsd::control::proto::{
     HandOverEphemeralCellRequest, ListEphemeralHostsRequest, MakeVersionRequest,
     MigrateEphemeralCellRequest, StatCellRequest, SyncCellRequest,
 };
-use cladefs::testing::Control;
+use cladefs::testing::{Control, HeldAddress};
 use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -112,12 +112,7 @@ fn daemon_logging(
     let config_path = dir.join("cladefs.toml");
     std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
     command.args(["--config", config_path.to_str().unwrap()]).stderr(log);
-    let process = SpawnedDaemon::start(&mut command, &vms);
-    // The daemon binds the VM socket first. A queued VM connection says nothing
-    // about whether control is listening yet, especially on restart (board 17864).
-    common::process::wait_for_sockets(&[&control], |socket| {
-        format!("the daemon never served control at {}", socket.display())
-    });
+    let process = SpawnedDaemon::serving(&mut command, &[&vms, &control]);
     let control = Control::connect(&control).unwrap();
     Daemon { process, vms, control, ephemeral }
 }
@@ -169,12 +164,6 @@ impl Daemon {
     }
 }
 
-/// Two loopback addresses no one listens at yet.
-fn addresses() -> [String; 2] {
-    let listeners = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-    listeners.map(|listener| listener.local_addr().unwrap().to_string())
-}
-
 /// Bytes of extent `sequence` that don't compress.
 fn data(sequence: u64) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ sequence;
@@ -218,7 +207,8 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     for path in [&bucket, &hosts[0], &hosts[1]] {
         std::fs::create_dir(path).unwrap();
     }
-    let [source_at, target_at] = addresses();
+    let held = [HeldAddress::new(), HeldAddress::new()];
+    let [source_at, target_at] = held.each_ref().map(HeldAddress::to_string);
     let source = daemon(&hosts[0], &bucket, &[source_at.clone(), target_at.clone()]);
     let target = daemon(&hosts[1], &bucket, &[target_at.clone(), source_at]);
 
@@ -330,15 +320,19 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     );
 }
 
-/// A cell forked on the source, written there, closed: the directory the bucket and both
-/// hosts are in, each host's peers, the source's and target's daemons, and the cell's ID.
+/// A cell forked on the source, written there, closed: the source's and target's daemons, the
+/// cell's ID, each host's peers, their addresses held for its daemon's every start, and the
+/// directory the bucket and both hosts are in.
 struct Forked {
-    dir: tempfile::TempDir,
-    peers: [[String; 2]; 2],
+    // Dropped in this order: the daemons first, killed, then the directory they serve from. The
+    // directory gone under a daemon still closing a cell, it logged that it lost the cell's files.
     source: Daemon,
     target: Daemon,
     child: CellId,
     inherited: ExtentId,
+    peers: [[String; 2]; 2],
+    _held: [HeldAddress; 2],
+    dir: tempfile::TempDir,
 }
 
 /// Forks an ephemeral cell on a source, of a version of a base there, and writes `extents` of its
@@ -350,7 +344,8 @@ fn forked(extents: u64) -> Forked {
     for path in [&bucket, &hosts[0], &hosts[1]] {
         std::fs::create_dir(path).unwrap();
     }
-    let [source_at, target_at] = addresses();
+    let held = [HeldAddress::new(), HeldAddress::new()];
+    let [source_at, target_at] = held.each_ref().map(HeldAddress::to_string);
     let peers = [[source_at.clone(), target_at.clone()], [target_at, source_at]];
     let source = daemon(&hosts[0], &bucket, &peers[0]);
     let target = daemon(&hosts[1], &bucket, &peers[1]);
@@ -397,7 +392,7 @@ fn forked(extents: u64) -> Forked {
         write(&client, ExtentId { cell: child.id, sequence });
     }
     drop(client);
-    Forked { dir, peers, source, target, child, inherited }
+    Forked { source, target, child, inherited, peers, _held: held, dir }
 }
 
 impl Forked {
@@ -434,14 +429,15 @@ impl Forked {
     }
 
     /// Host `host`'s daemon, killed, as a crash does, and started again with `env` besides, what
-    /// it logs going to `log`.
+    /// it logs going to `log`. The other has closed its connections to the one killed by then, so
+    /// that what it is asked next, it asks the one started.
     fn restart_logging(&mut self, host: usize, env: &[(&str, &str)], log: Stdio) {
         let (dir, bucket) = (self.host(host), self.bucket());
-        let killed = match host {
-            0 => &mut self.source,
-            _ => &mut self.target,
+        let (killed, other) = match host {
+            0 => (&mut self.source, &self.target),
+            _ => (&mut self.target, &self.source),
         };
-        killed.kill();
+        other.process.until_disconnected(&self.peers[host][0], || killed.kill());
         *killed = daemon_logging(&dir, &bucket, &self.peers[host], env, log);
     }
 
