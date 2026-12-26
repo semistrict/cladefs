@@ -438,13 +438,15 @@ async fn a_refused_taker_is_told_what_the_peer_answered() {
 /// `len` bytes that no compression makes fewer, those of `seed`.
 fn noise(seed: u64, len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15 ^ (seed << 32);
-    let words = std::iter::repeat_with(|| {
+    let mut bytes = vec![0; len];
+    // A word at a time: an iterator over the bytes took most of a test's time, unoptimized.
+    for word in bytes.chunks_mut(8) {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        state.to_le_bytes()
-    });
-    words.take(len.div_ceil(8)).flatten().take(len).collect()
+        word.copy_from_slice(&state.to_le_bytes()[..word.len()]);
+    }
+    bytes
 }
 
 /// A host takes a cell whose peer has more of it than the host may hold in memory, and more than
