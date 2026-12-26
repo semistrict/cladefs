@@ -17,7 +17,7 @@
 //! ([`Limited`]). A refusal says nothing of this host's bucket.
 
 use crate::Daemon;
-use crate::grpc::Served;
+use crate::grpc::{Served, boxed_service};
 use cladefs_core::bucket::peers::{Asked, Link, Peers, Refusal, Region, admits_site};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -1597,20 +1597,19 @@ struct Server {
     serving: cladefs_core::bucket::Serving,
 }
 
-#[tonic::async_trait]
-impl proto::peer_server::Peer for Server {
-    type ReadCellTailStream = crate::migration::handover::Tail;
-    async fn read_cell_tail(
+impl Server {
+    async fn read_cell_tail_rpc(
         &self,
         request: Request<proto::ReadCellTailRequest>,
-    ) -> Result<Response<Self::ReadCellTailStream>, Status> {
+    ) -> Result<Response<crate::migration::handover::Tail>, Status> {
         let req = request.into_inner();
         if req.site != self.site {
             return Err(Status::failed_precondition("different peer sites"));
         }
         crate::migration::handover::read(&self.daemon, req).await.map(Response::new)
     }
-    async fn check_cell_handover(
+
+    async fn check_cell_handover_rpc(
         &self,
         request: Request<proto::CheckCellHandoverRequest>,
     ) -> Result<Response<proto::CheckCellHandoverResponse>, Status> {
@@ -1622,7 +1621,7 @@ impl proto::peer_server::Peer for Server {
         Ok(Response::new(proto::CheckCellHandoverResponse {}))
     }
 
-    async fn read_guest_ram(
+    async fn read_guest_ram_rpc(
         &self,
         request: Request<proto::ReadGuestRamRequest>,
     ) -> Result<Response<proto::ReadGuestRamResponse>, Status> {
@@ -1638,7 +1637,7 @@ impl proto::peer_server::Peer for Server {
         Err(Status::unimplemented("requires Linux userfaultfd"))
     }
 
-    async fn peer_incarnation(
+    async fn peer_incarnation_rpc(
         &self,
         request: Request<proto::PeerIncarnationRequest>,
     ) -> Result<Response<proto::PeerIncarnationResponse>, Status> {
@@ -1654,7 +1653,7 @@ impl proto::peer_server::Peer for Server {
         }))
     }
 
-    async fn pre_copy_ephemeral_handover(
+    async fn pre_copy_ephemeral_handover_rpc(
         &self,
         request: Request<proto::PreCopyEphemeralHandoverRequest>,
     ) -> Result<Response<proto::PreCopyEphemeralHandoverResponse>, Status> {
@@ -1683,7 +1682,7 @@ impl proto::peer_server::Peer for Server {
         }))
     }
 
-    async fn cancel_ephemeral_pre_copy(
+    async fn cancel_ephemeral_pre_copy_rpc(
         &self,
         request: Request<proto::CancelEphemeralPreCopyRequest>,
     ) -> Result<Response<proto::CancelEphemeralPreCopyResponse>, Status> {
@@ -1698,7 +1697,7 @@ impl proto::peer_server::Peer for Server {
         Ok(Response::new(proto::CancelEphemeralPreCopyResponse {}))
     }
 
-    async fn receive_ephemeral_handover(
+    async fn receive_ephemeral_handover_rpc(
         &self,
         request: Request<proto::ReceiveEphemeralHandoverRequest>,
     ) -> Result<Response<proto::ReceiveEphemeralHandoverResponse>, Status> {
@@ -1731,7 +1730,7 @@ impl proto::peer_server::Peer for Server {
         }))
     }
 
-    async fn get_part(
+    async fn get_part_rpc(
         &self,
         request: Request<GetPartRequest>,
     ) -> Result<Response<GetPartResponse>, Status> {
@@ -1796,12 +1795,10 @@ impl proto::peer_server::Peer for Server {
         }
     }
 
-    type PeerWalStreamStream = crate::peer_wal::PeerWalServerStream;
-
-    async fn peer_wal_stream(
+    async fn peer_wal_stream_rpc(
         &self,
         request: Request<tonic::Streaming<proto::PeerWalClientMsg>>,
-    ) -> Result<Response<Self::PeerWalStreamStream>, Status> {
+    ) -> Result<Response<crate::peer_wal::PeerWalServerStream>, Status> {
         crate::peer_wal::serve_stream(
             Arc::clone(&self.daemon),
             self.bucket.clone(),
@@ -1812,7 +1809,7 @@ impl proto::peer_server::Peer for Server {
         .await
     }
 
-    async fn peer_wal_check(
+    async fn peer_wal_check_rpc(
         &self,
         request: Request<proto::PeerWalCheckRequest>,
     ) -> Result<Response<proto::PeerWalCheckResponse>, Status> {
@@ -1820,12 +1817,10 @@ impl proto::peer_server::Peer for Server {
             .await
     }
 
-    type PeerWalFenceAndReadStream = crate::peer_wal::PeerWalChunkStream;
-
-    async fn peer_wal_fence_and_read(
+    async fn peer_wal_fence_and_read_rpc(
         &self,
         request: Request<proto::PeerWalFenceAndReadRequest>,
-    ) -> Result<Response<Self::PeerWalFenceAndReadStream>, Status> {
+    ) -> Result<Response<crate::peer_wal::PeerWalChunkStream>, Status> {
         crate::peer_wal::serve_fence_and_read(
             &self.daemon,
             &self.bucket,
@@ -1836,12 +1831,44 @@ impl proto::peer_server::Peer for Server {
         .await
     }
 
-    async fn peer_wal_drop(
+    async fn peer_wal_drop_rpc(
         &self,
         request: Request<proto::PeerWalDropRequest>,
     ) -> Result<Response<proto::PeerWalDropResponse>, Status> {
         crate::peer_wal::serve_drop(&self.daemon, &self.bucket, self.region, &self.site, request)
             .await
+    }
+}
+
+boxed_service! {
+    impl proto::peer_server::Peer for Server {
+        type ReadCellTailStream = crate::migration::handover::Tail;
+        type PeerWalStreamStream = crate::peer_wal::PeerWalServerStream;
+        type PeerWalFenceAndReadStream = crate::peer_wal::PeerWalChunkStream;
+
+        rpc read_cell_tail(proto::ReadCellTailRequest)
+            -> crate::migration::handover::Tail = read_cell_tail_rpc;
+        rpc check_cell_handover(proto::CheckCellHandoverRequest)
+            -> proto::CheckCellHandoverResponse = check_cell_handover_rpc;
+        rpc read_guest_ram(proto::ReadGuestRamRequest)
+            -> proto::ReadGuestRamResponse = read_guest_ram_rpc;
+        rpc peer_incarnation(proto::PeerIncarnationRequest)
+            -> proto::PeerIncarnationResponse = peer_incarnation_rpc;
+        rpc pre_copy_ephemeral_handover(proto::PreCopyEphemeralHandoverRequest)
+            -> proto::PreCopyEphemeralHandoverResponse = pre_copy_ephemeral_handover_rpc;
+        rpc cancel_ephemeral_pre_copy(proto::CancelEphemeralPreCopyRequest)
+            -> proto::CancelEphemeralPreCopyResponse = cancel_ephemeral_pre_copy_rpc;
+        rpc receive_ephemeral_handover(proto::ReceiveEphemeralHandoverRequest)
+            -> proto::ReceiveEphemeralHandoverResponse = receive_ephemeral_handover_rpc;
+        rpc get_part(GetPartRequest) -> GetPartResponse = get_part_rpc;
+        rpc peer_wal_stream(tonic::Streaming<proto::PeerWalClientMsg>)
+            -> crate::peer_wal::PeerWalServerStream = peer_wal_stream_rpc;
+        rpc peer_wal_check(proto::PeerWalCheckRequest)
+            -> proto::PeerWalCheckResponse = peer_wal_check_rpc;
+        rpc peer_wal_fence_and_read(proto::PeerWalFenceAndReadRequest)
+            -> crate::peer_wal::PeerWalChunkStream = peer_wal_fence_and_read_rpc;
+        rpc peer_wal_drop(proto::PeerWalDropRequest)
+            -> proto::PeerWalDropResponse = peer_wal_drop_rpc;
     }
 }
 
