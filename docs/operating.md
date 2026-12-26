@@ -38,6 +38,7 @@ On Apple Silicon, see [DAX on macOS](architecture.md#dax-on-macos) for the libma
   - [Forking a base on any number of hosts at once](#forking-a-base-on-any-number-of-hosts-at-once)
   - [Ephemeral cells: suspend/resume, peer migration, and promotion](#ephemeral-cells-suspendresume-peer-migration-and-promotion)
   - [Live migration of bucket-backed cells](#live-migration-of-bucket-backed-cells)
+  - [Starting a stopped VM on another host](#starting-a-stopped-vm-on-another-host)
   - [Host and remote storage interfaces](#host-and-remote-storage-interfaces)
   - [Limits and sizing](#limits-and-sizing)
   - [How a VM process exits](#how-a-vm-process-exits)
@@ -116,7 +117,7 @@ So the VMs must have moved before the signal reaches it.
    Each VM moves as in [Moving a host's VMs](#moving-a-hosts-vms), a few at a time, while the rest keep running.
 3. **At its own deadline, `sandbox-host` stops the VMs that are left.**
    That deadline is `terminationGracePeriodSeconds`, less `[daemon].drain_secs`, less a margin.
-   Those VMs lose their RAM, and the control plane starts them elsewhere from their disks once the drain has uploaded them.
+   Those VMs lose their RAM, and the control plane [starts them elsewhere from their disks](#starting-a-stopped-vm-on-another-host) once the drain has uploaded them.
    It settles the moves still under way [as below](#a-move-cut-short), without waiting for a peer that doesn't answer: the time that is left is the drain's, for every other VM's disks.
 4. **`sandbox-host` exits, and only then does `cladefsd` get `SIGTERM`.**
    It drains within `drain_secs` and exits, and the pod goes, its disk too.
@@ -634,8 +635,8 @@ It can use a bucket-backed memory cell with `ServeMemory` in either case.
 | Stop and save memory | Pause the VM, [take a persistent snapshot](#snapshotting-and-restoring-across-hosts) and keep the Firecracker state file. Wait for `SyncCell` on both disk and memory before relying on the bucket for restore. |
 | Live migration (required behavior) | Resume the same running VM on a peer. Transfer live RAM directly between hosts. Migration alone must never cause a RAM upload, even after resume. Disk uploads can continue in the background. |
 
-[Moving a VM through the bucket](#moving-through-the-bucket) does not meet the live migration row: it can upload a memory version and waits for outstanding disk uploads.
-Use the [direct transfer](#moving-a-hosts-vms) for it, whose pause has no established bound.
+[Moving a host's VMs](#moving-a-hosts-vms) is the live migration row.
+Its pause has no established bound.
 
 The `cladefsd` memory governor budgets the shared pages that back guest mappings.
 Private pages count against the VM process.
@@ -902,56 +903,39 @@ A disk cell must be released first (`EBUSY` otherwise):
 
 ## Live migration of bucket-backed cells
 
-The bucket path works without peer networking.
-To move a whole host's VMs directly to other hosts, see [Moving a host's VMs](#moving-a-hosts-vms) below.
+A running VM moves straight from its host to another, and no step waits for an upload.
+Commits the bucket doesn't have yet go from host to host with the disk, and the new host uploads them later.
+The bucket must still be reachable, as it holds the record of who owns each cell.
+Both hosts must share a bucket and a [peer site](#peer-networking-and-sites), and run Linux.
 
-### Moving through the bucket
+This is the only way to move a running VM.
+One that can't move so, as to another peer site, is stopped and [started there from its disks](#starting-a-stopped-vm-on-another-host).
 
-1. **Optional pre-copy (memory):** while the VM is running, you may pause briefly, run `PUT /snapshot/create` with `"snapshot_type": "Full"` and `"for_migration": true` (persisting memory to a new version `v1`), resume the VM, and `SyncCell` the memory cell in the background.
-2. **Pause, cutover snapshot, and release on the source:**
-   - Flush guest data (`syncfs`) and pause the source VM (`PATCH /vm` `{"state": "Paused"}`).
-   - Capture the cutover snapshot with `PUT /snapshot/create` and `"for_migration": true`.
-     For `F_DISK`, the daemon commits outstanding disk changes and checks quiescence while the VM is paused.
-     The snapshot names the existing cell with `version = 0` and an empty mapping list.
-     No disk version or guest `fsfreeze` is required.
-     Persist the memory cell or capture a diff for the target.
-   - Release each extent device's cell on the paused source VM via `PATCH /cladefs/{id}` with `{"state": "Released"}` (the VM stays alive; `Resume` and `CreateSnapshot` are refused while any cell is released).
-3. **Upload remaining commits on the source:**
-   - Call `SyncCell(tenant, cell)` on the source daemon for each released disk cell (and the memory cell if migrated via a memory version).
-4. **Take the cell at a higher fencing token and load on the target:**
-   - On the target daemon, call `CreateCell(tenant, cell, capacity, kind, token=<new_fencing_token>)`, where `<new_fencing_token>` is strictly greater than the source's placement token.
-     If the target already has a local copy of the cell (`EEXIST`), call `PlaceCell(tenant, cell, token=<new_fencing_token>)` instead.
-   - Fork and `ServeMemory` the memory cell (with `diff_files` if using diff overlays).
-   - Call `PUT /snapshot/load` with `cladefs_overrides` referencing `"TENANT/CELL"` (opening with `version == 0`, taking `<C>head` at the new fencing token and fencing the source), `vsock_override`, and `mem_backend`.
-5. **Clean up (or abort before step 4):**
-   - Call `DropCell(tenant, cell)` on the source daemon to remove its local cell directory (leaving the bucket cell intact) and stop the paused source VM process.
-   - To **abort** before step 4, reopen the released cell on the paused source VM with `PATCH /cladefs/{id}` `{"state": "Open"}` and resume (`PATCH /vm` `{"state": "Resumed"}`).
-
-The direct path below moves a VM's cells as one group.
+A move takes a VM's cells as one group.
 Each member's taking record in the bucket holds a reservation, which preserves the current holder and WAL while blocking ordinary takes, including a forced WAL takeover.
 The first member's record carries the group's decision, acceptance or abort, until all other placements have been published.
 While the decision is pending, keep the source paused.
 A timeout leaves the outcome unknown.
 
-### Transferring live RAM directly between Linux hosts
+### Transferring live RAM
 
-With the post-copy Firecracker build and two Linux daemons in the same [peer site](#peer-networking-and-sites), you can replace the memory steps above.
-To move only RAM directly, keep steps 3 and 4 for disk and SQLite cells.
+This needs the post-copy Firecracker build.
+It moves RAM alone: [Moving a host's VMs](#moving-a-hosts-vms) has the whole order, with the disks and SQLite cells.
 Use mTLS for guest data.
 Anyone able to observe an insecure peer connection can read RAM and the transfer ticket.
 
 1. Prepare a fresh, empty memory cell for the same tenant on the destination.
-   Skip the optional memory snapshot.
    Keep the source `ServeMemory` session open.
 2. Pause the source and send `PUT /snapshot/create` with `{"snapshot_type":"Full","snapshot_path":"vm.state","for_migration":true,"post_copy":true}`.
    Omit `mem_file_path`.
    This captures CPU and device state and leaves RAM in the paused VM.
    Call `StartMemoryPostCopy(tenant, cell)` on its daemon.
    Treat the returned ticket as a secret.
-   Release the disks as above.
+   Release each disk's cell with `PATCH /cladefs/{id}` and `{"state": "Released"}`, once quiesced.
+   The VM process stays, and refuses to resume or take a snapshot while any cell is released.
 3. Call `ServePostCopyMemory` on the destination with the new cell's `ServeMemoryRequest`, the source peer address and the ticket.
    Omit diff files.
-   After taking the disks, load the state file with the new Mappings socket, disk overrides and vsock override.
+   Once the disks are installed there, load the state file with the new Mappings socket, `cladefs_overrides` naming each disk's `"TENANT/CELL"`, and `vsock_override`.
    Resume the destination.
    Leave the source paused.
 4. Call `WaitMemoryPostCopy` on the destination with its cell and the ticket.
@@ -965,7 +949,8 @@ Anyone able to observe an insecure peer connection can read RAM and the transfer
    Until the wait succeeds, missing pages depend on the paused source.
    A lost source or prolonged peer outage can lose the running VM.
    A failed wait never authorizes resuming the old VM after cutover.
-   Once the wait succeeds, call `EndMemoryPostCopy` on the source with its cell and the ticket, then stop it.
+   Once the wait succeeds, `FinishVmMigration` ends the export, and the source VM can stop.
+   A VM with no cell in a `CellHandover` plan has no such call: use `EndMemoryPostCopy` on the source with its cell and the ticket.
    The transferred pages remain volatile.
    Only an explicit memory save persists them.
 
@@ -1096,6 +1081,23 @@ No bound on either interval has been established.
 A normal stop discards live RAM unless you explicitly save it.
 With `persistent=false`, both disk and memory are local.
 Use the existing ephemeral hand-over for supported forks.
+
+## Starting a stopped VM on another host
+
+A stopped VM's disks and SQLite cells open on any host that shares the bucket, whatever its peer site.
+The VM boots anew: its RAM is gone, unless it was [saved as a snapshot](#snapshotting-and-restoring-across-hosts).
+
+1. **Have the old host upload, if it is still there.**
+   Once the VM is stopped, call `SyncCell` there for each cell, or wait for the daemon's clean drain.
+   A lost host can't: a `WAL` cell's last commits then come from its backup peer, and an `ORDERED` cell goes on from its last upload.
+2. **Take each cell on the new host.**
+   Call `CreateCell` with the cell's tenant, ID, capacity and kind, and a `token` greater than its last.
+   If that host already has a copy of the cell (`EEXIST`), call `PlaceCell` with that token instead.
+   The old host is fenced once the cell opens here.
+3. **Boot the VM with those disks.**
+4. **If the old host is still up, call `DropCell` there** for each cell, which leaves the bucket's copy alone.
+
+Never do this with a VM that is still running, or in place of [settling a move cut short](#a-move-cut-short).
 
 ## Host and remote storage interfaces
 
@@ -1472,7 +1474,7 @@ That is a `Recreate` rollout: stop every VM first.
 Host by host if every host has `[bucket] ratchet = "manual"`, the default; under `"latest"`, or to a build whose notes say so, all hosts and `cladefs-gc` together.
 
 1. **Cordon the host:** stop the scheduler from placing new VMs on it.
-2. **Move or stop its VMs:** live, as in [Moving a host's VMs](#moving-a-hosts-vms), or by snapshot and restore through the bucket.
+2. **Move or stop its VMs:** live, as in [Moving a host's VMs](#moving-a-hosts-vms), or stop them and [start them elsewhere from their disks](#starting-a-stopped-vm-on-another-host).
    Confirm `/metrics` reports `cladefsd_connections 0`.
 3. **Stop `cladefsd` with `SIGTERM`** and wait for its drain.
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`, `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit using your deployment system.
