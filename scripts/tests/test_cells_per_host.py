@@ -24,6 +24,8 @@ cells-per-host: step=2 vms=17 added=16 room_mib=17200 per_vm_mib=105.0 spawn_s=1
 cells-per-host: step=3 vms=33 added=16 room_mib=15500 per_vm_mib=104.0 spawn_s=1.0 ready_s=3.9 boot_p99_ms=2600 cell_p99_ms=70 samples=330 tick_p99_ms=7 tick_max_ms=20 echo_p99_ms=9 echo_max_ms=30 cat_p99_ms=5 cat_max_ms=9 fsync_p99_ms=300 fsync_max_ms=900 past=fsync
 cells-per-host: step=4 vms=33 added=0 room_mib=15400 per_vm_mib=104.5 spawn_s=0.0 ready_s=0.0 boot_p99_ms=0 cell_p99_ms=0 samples=330 tick_p99_ms=7 tick_max_ms=19 echo_p99_ms=9 echo_max_ms=31 cat_p99_ms=5 cat_max_ms=8 fsync_p99_ms=310 fsync_max_ms=950 past=fsync
 cells-per-host: held=17 limit=latency:fsync
+cells-per-host: churn_mib_s=0.0
+cells-per-host: passed
 """
 
 
@@ -39,12 +41,12 @@ def results_with(logs):
 
 class CellsPerHost(unittest.TestCase):
     def test_a_case_held_the_vms_of_its_last_step_within_every_budget(self):
-        steps, end = cells.parse(LOG.splitlines())
+        steps, _, end = cells.parse(LOG.splitlines())
         self.assertEqual([step["vms"] for step in steps], [1, 17, 33, 33])
         self.assertEqual(steps[2]["past"], "fsync")
-        self.assertEqual(end, {"held": 17, "limit": "latency:fsync"})
+        self.assertEqual(end, {"held": 17, "limit": "latency:fsync", "passed": True})
         self.assertEqual(cells.summary(steps, end), {
-            "held": 17, "limit": "latency:fsync", "room_mib": 17200, "per_vm_mib": 105.0,
+            "held": 17, "limit": "latency:fsync", "passed": True, "room_mib": 17200, "per_vm_mib": 105.0,
             "ready_s": 3.4, "boot_p99_ms": 2100, "cell_p99_ms": 60, "tick_p99_ms": 4,
             "echo_p99_ms": 6,
             "cat_p99_ms": 3, "fsync_p99_ms": 40, "guest_reserved_mib": 37.0, "guest_used_mib": 45.0,
@@ -55,10 +57,21 @@ class CellsPerHost(unittest.TestCase):
         })
 
     def test_a_case_that_said_no_end_has_no_summary(self):
-        steps, end = cells.parse(LOG.splitlines()[:-1])
+        steps, _, end = cells.parse(LOG.splitlines()[:-3])
         self.assertEqual(len(steps), 4)
         self.assertIsNone(end)
         self.assertIsNone(cells.summary(steps, end))
+
+    def test_a_case_that_failed_after_its_end_fails_the_run(self):
+        results = results_with({"cells-per-host-soak": LOG.replace("cells-per-host: passed\n", "")})
+        ran = subprocess.run(
+            [sys.executable, script.SCRIPTS / "cells-per-host.py", "--case", "cells-per-host-soak",
+             results], capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 1)
+        self.assertEqual(
+            ran.stderr,
+            "cells-per-host: cells-per-host-soak: failed after it held 17 VMs: its log says of what\n",
+        )
 
     def test_a_run_fails_on_a_case_below_its_floor_or_without_an_end(self):
         results = results_with({
@@ -116,13 +129,36 @@ class CellsPerHost(unittest.TestCase):
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertNotIn("| cells-per-host-dax |", ran.stdout)
 
+    def test_a_soak_is_said_by_the_quarters_of_its_hold(self):
+        minutes = "".join(
+            f"cells-per-host: soak t_s={60 * at} vms=17 python_n=9 python_p50_ms={100 * at} "
+            f"swap_in_mib_s=1.50{' wake_p50_ms=900' if at == 4 else ''}\n" for at in range(1, 11))
+        results = results_with({"cells-per-host-soak": LOG.replace(
+            "cells-per-host: held=17", minutes + "cells-per-host: held=17")})
+        out = results / "cells.json"
+        ran = subprocess.run(
+            [sys.executable, script.SCRIPTS / "cells-per-host.py", "--json", out, "--case",
+             "cells-per-host-soak", results], capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertIn("| until (s) | 180 | 300 | 420 | 600 |", ran.stdout)
+        self.assertIn("| python_p50_ms | 200 | 450.0 | 650.0 | 900 |", ran.stdout)
+        self.assertIn("| wake_p50_ms |  | 900 |  |  |", ran.stdout)
+        written = json.loads(out.read_text())["cases"]["cells-per-host-soak"]
+        self.assertEqual(len(written["minutes"]), 10)
+        # Its minutes are no steps.
+        self.assertEqual(len(written["steps"]), 4)
+        # The ends are the minutes the soak judges, however few there are.
+        for count, until in ((1, [1]), (2, [1, 2]), (3, [1, 2, 3]), (5, [2, 3, 5]), (120, [30, 60, 90, 120])):
+            held = cells.quarters([{"t_s": at} for at in range(1, count + 1)])
+            self.assertEqual([part["t_s"] for part in held], until, count)
+
     def test_a_floor_names_a_case(self):
         ran = subprocess.run([sys.executable, script.SCRIPTS / "cells-per-host.py", "--floor",
                               "nope=3", tempfile.mkdtemp()], capture_output=True, text=True)
         self.assertEqual(ran.returncode, 2)
         self.assertIn(
-            "--floor is CASE=N, CASE one of cells-per-host-dax, cells-per-host-dax-zygote: "
-            "not nope=3",
+            "--floor is CASE=N, CASE one of cells-per-host-dax, cells-per-host-dax-zygote, "
+            "cells-per-host-soak, cells-per-host-soak-zygote: not nope=3",
             ran.stderr,
         )
 
