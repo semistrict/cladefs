@@ -694,6 +694,7 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
     let versions = peers::formats_on(&d.host)
         .map_err(|err| Status::failed_precondition(format!("handing over cell {cell}: {err}")))?;
     let tracked = d.peers_work.track();
+    let daemon = Arc::clone(d);
     drop(d.spawn(async move {
         // Drop the cell hold before notifying revoke that the reader is gone.
         let mut revoked = revoked;
@@ -705,11 +706,20 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
             let digest = walk(&path, Pass::Send(&tx, &have)).await?;
             tx.send(Ok(CellTailChunk { digest, ..Default::default() })).await.map_err(|_| stale())
         };
-        let limit = if req.live { Duration::from_secs(300) } else { LIMIT };
+        // A live copy ends as this host drains, whether or not its reader reads. A closing one goes
+        // on, within its limit: its VM is paused, and the target is where it can run again.
+        let send = async {
+            if req.live {
+                let sent = crate::drain::or_started(&daemon, send);
+                tokio::time::timeout(Duration::from_secs(300), sent).await
+            } else {
+                tokio::time::timeout(LIMIT, send).await
+            }
+        };
         let result = tokio::select! {
             biased;
             _ = async { if let Some(stop) = &mut revoked { stop.changed().await } else { std::future::pending().await } } => return,
-            result = tokio::time::timeout(limit, send) => result,
+            result = send => result,
         };
         if let Ok(Err(err)) = result {
             // A cancelled receiver has no one left to notify.
@@ -825,7 +835,20 @@ impl Install {
         Ok(counts)
     }
 
+    /// Pulls the cell from `peer` into `tmp`, which nothing owns until the hand-over is accepted:
+    /// so a drain ends it, whatever `peer` does, and a closing copy's source keeps its cell.
     async fn pull(
+        &self,
+        d: &Daemon,
+        p: &Plan,
+        peer: &str,
+        expected: Option<&[u8]>,
+        tmp: &Path,
+    ) -> Result<Counts, Status> {
+        crate::drain::or_started(d, self.pull_all(d, p, peer, expected, tmp)).await
+    }
+
+    async fn pull_all(
         &self,
         d: &Daemon,
         p: &Plan,

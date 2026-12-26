@@ -15,7 +15,8 @@
 //! 2. The daemon drains: its VM sockets take no more connections,
 //!    the daemon's own and every tenant's, their listeners shut down; the control API refuses
 //!    calls (`UNAVAILABLE`); its buckets hear it stops, so that a wait on another host's take
-//!    gives up (`bucket_cell::Bucket::stopping`, board 18482); its FUSE disk files' images are committed and let go of, their
+//!    gives up (`bucket_cell::Bucket::stopping`, board 18482); what waits on a peer with nothing
+//!    decided, as a cell's copy does, gives up likewise ([`or_started`]); its FUSE disk files' images are committed and let go of, their
 //!    requests failing from then on, their mount detached, lazily if something has it open
 //!    (`crate::fuse`, board 16153); and every VM process's connection is closed, its VM told its daemon went, as at any daemon's
 //!    exit (`CladefsdLost`), its requests received served, its commits made durable and uploaded,
@@ -42,6 +43,7 @@ use crate::Daemon;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
+use tonic::Status;
 
 /// Whether `daemon` drains.
 pub(super) fn draining(daemon: &Daemon) -> bool {
@@ -53,6 +55,23 @@ pub(super) async fn started(daemon: &Daemon) {
     let mut draining = daemon.draining.subscribe();
     // The sender lives as long as `daemon`.
     let _ = draining.wait_for(|draining| *draining).await;
+}
+
+/// `work`'s answer, or `UNAVAILABLE` once `daemon` drains, `work` dropped: for work counted among
+/// what a drain waits for that itself waits on another host, and has decided nothing yet. That host
+/// may have crashed, which its connection tells only as its pings go unanswered, or be slow, and
+/// what it would have sent is of no use to a daemon about to exit (board 17949).
+pub(super) async fn or_started<T>(
+    daemon: &Daemon,
+    work: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    tokio::select! {
+        biased;
+        () = started(daemon) => {
+            Err(Status::unavailable("the extent daemon drains, as it is about to exit"))
+        }
+        answer = work => answer,
+    }
 }
 
 /// Returns once `daemon` is ready to disconnect established VM storage connections (after active
