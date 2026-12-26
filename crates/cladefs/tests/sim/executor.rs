@@ -1985,11 +1985,11 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
-                    // Its source knows of none, or the cell was promoted since, as none is while
-                    // one is under way: the start that gave no answer came to nothing.
+                    // Its source knows of none: the start that gave no answer came to nothing. Or
+                    // the cell was promoted since, as none is while one is under way.
                     let errno = cladefs::cladefsd::control::errno(&st);
-                    if matches!(errno, Some(Errno::ENOENT | Errno::ENOTSUP))
-                        && migrating == Migrating::Maybe
+                    if errno == Some(Errno::ENOTSUP)
+                        || errno == Some(Errno::ENOENT) && migrating == Migrating::Maybe
                     {
                         self.model.cells[idx].ephemeral_migrating_none();
                     }

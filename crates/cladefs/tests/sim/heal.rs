@@ -207,7 +207,7 @@ impl ExecCtx {
         loop {
             let unsure = self.model.cells[idx].migrating() == Migrating::Maybe;
             let ended = self.op_abort_ephemeral_migration(Some(idx), false).await;
-            let settled = unsure && self.model.cells[idx].migrating() == Migrating::No;
+            let settled = self.model.cells[idx].migrating() == Migrating::No;
             if settled || matches!(ended, Outcome::Done | Outcome::Skipped | OVER) {
                 break;
             }
@@ -353,6 +353,9 @@ impl ExecCtx {
         if cell.lost {
             return self.observer().milestone("final_ephemeral_lost");
         }
+        if !cell.is_ephemeral() {
+            return self.verify_persistent(idx).await;
+        }
         let id = CellId { tenant: cell.tenant, id: cell.cell };
         let healing = madsim::time::Instant::now();
         let guest = loop {
@@ -393,8 +396,11 @@ impl ExecCtx {
     /// Asks for the promotion of ephemeral cell `idx`, cut short on its owner, until it is done, as
     /// its caller must: it is a persistent cell then. False if the cell was deleted instead.
     async fn finish_promotion(&mut self, idx: usize) -> bool {
-        // No cell is promoted while it migrates (`EBUSY`).
-        self.end_migration(idx).await;
+        // No cell is promoted while it migrates (`EBUSY`). Its head swapped, none is under way, and an
+        // abort would take the cell for one that moved, and delete its directory (board 19657).
+        if !self.promoted(idx).await {
+            self.end_migration(idx).await;
+        }
         let (tenant, cell) = (self.model.cells[idx].tenant, self.model.cells[idx].cell);
         let mut cli = self.control_healed(self.model.cells[idx].owner).await;
         let healing = madsim::time::Instant::now();
@@ -427,8 +433,21 @@ impl ExecCtx {
         }
     }
 
+    /// Whether cell `idx`, ephemeral for all its manager was told, is the bucket's by its head: a
+    /// promotion asked for, whose outcome is unknown, made it a persistent one.
+    async fn promoted(&self, idx: usize) -> bool {
+        let cell = &self.model.cells[idx];
+        let head = self.head_healed(CellId { tenant: cell.tenant, id: cell.cell }).await;
+        let promoted = head.is_some_and(|head| {
+            !head.deleted() && head.ephemeral_owner.is_none() && head.promoting.is_none()
+        });
+        assert!(!promoted || cell.contested, "nobody asked to promote {cell:?}");
+        promoted
+    }
+
     /// Asks a hand-over of ephemeral cell `idx` that gave no sure answer again, as its caller
-    /// must: it answers as it did.
+    /// must: it answers as it did. Or the cell was promoted since, its source having forgotten the
+    /// hand-over: it is a persistent one then.
     async fn settle_hand_over(&mut self, idx: usize) {
         let cell = &self.model.cells[idx];
         let (tenant, id, source) = (cell.tenant, cell.cell, cell.owner);
@@ -445,6 +464,10 @@ impl ExecCtx {
                 // restart (board 19639).
                 Err(status) if status.code() == tonic::Code::NotFound => {
                     return self.give_hand_over_up(idx).await;
+                }
+                Err(_) if self.promoted(idx).await => {
+                    self.model.cells[idx].ephemeral = None;
+                    return self.observer().milestone("final_hand_over_ended_by_promotion");
                 }
                 // Its target took it, and lost it with its disk: it can answer nothing else.
                 Err(_) if self.on_lost_disk(idx).await => {
@@ -554,7 +577,12 @@ impl ExecCtx {
                 known.ephemeral_stayed();
                 self.observer().milestone("final_hand_over_decommissioned");
             }
-            Some(None) | None => {}
+            Some(None) => {
+                assert!(known.contested, "nobody asked to promote {known:?}");
+                known.ephemeral = None;
+                self.observer().milestone("final_hand_over_ended_by_promotion");
+            }
+            None => {}
         }
     }
 
