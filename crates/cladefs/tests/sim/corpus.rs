@@ -779,7 +779,7 @@ fn unanswered_forced_take_seeds() -> Vec<Aimed> {
         Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: true },
     ];
     // Each cuts the take short past its change of the head.
-    let seeds = [59, 97, 202, 207, 270, 315].into_iter();
+    let seeds = [9, 18, 44, 73, 176, 270].into_iter();
     seeds
         .map(|seed| Aimed {
             tape: tape::encode_schedule(&base_schedule(seed, cfg, ops.clone())),
@@ -799,7 +799,7 @@ fn refused_forced_take_seeds() -> Vec<Aimed> {
     let outcomes = [
         (InMemory, Healthy, 0, dropped),
         (InMemory, Healthy, 1, kept),
-        (GcsRegional, BlackHole, 0, kept),
+        (GcsRegional, BlackHole, 3, kept),
         (GcsZonal, BlackHole, 9, kept),
     ];
     let aimed = |(bucket, level, seed, reaches)| Aimed {
@@ -995,7 +995,7 @@ fn rebooted_daemon_seeds() -> Vec<Aimed> {
     let (synced, made): (&[_], &[_]) =
         (&["synced_since_a_reboot"], &["version_made_since_a_reboot"]);
     // Each kills the host as it is asked, and has it up again within the step.
-    let seeds = [95, 201, 357].into_iter();
+    let seeds = [95, 237, 466].into_iter();
     seeds.flat_map(|seed| [schedule(sync, seed, synced), schedule(version, seed, made)]).collect()
 }
 
