@@ -123,7 +123,7 @@ async fn wait_for_attached_peer(
     }
 }
 
-async fn open_cell_retrying(g: &cladefs::cladefsd::guest::Guest, cell: u64) -> bool {
+pub(super) async fn open_cell_retrying(g: &cladefs::cladefsd::guest::Guest, cell: u64) -> bool {
     for _ in 0..40 {
         if g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.is_ok() {
             return true;
@@ -1145,11 +1145,20 @@ async fn a_stream_that_never_opens_a_replica_holds_up_no_drain() {
     let (nodes, _roots) = hosts_keeping(1, &bucket, Kept::peer_wal(1));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let mgr = manager();
-    let silent = mgr.spawn(async {
+    let (connected, connecting) = futures::channel::oneshot::channel();
+    let silent = mgr.spawn(async move {
         let _ = connect(1).await;
-        let mut client = PeerClient::connect(format!("http://{}", peer(1))).await.unwrap();
+        // Its peers' listener may come up after its control API.
+        let mut client = loop {
+            match PeerClient::connect(format!("http://{}", peer(1))).await {
+                Ok(client) => break client,
+                Err(_) => madsim::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        connected.send(()).unwrap();
         client.peer_wal_stream(futures::stream::pending::<PeerWalClientMsg>()).await.map(drop)
     });
+    connecting.await.unwrap();
     madsim::time::sleep(Duration::from_secs(1)).await;
     assert!(!silent.is_finished(), "the peer answered a stream that said nothing");
     drain_within(&nodes[0], Duration::from_secs(20)).await;
