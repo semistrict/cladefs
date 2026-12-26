@@ -269,20 +269,24 @@ class Ext4:
                 # The root of the names' hash tree: 24 bytes of `.` and `..`, 8 of its own, then
                 # its limit, its count and the entries, and a checksum after the last there is
                 # room for.
-                limit = u16(buf, 0x20)
-                tail = 0x20 + 8 * limit
+                def tail_and_csum(buf):
+                    """Where the checksum goes, by the limit and the count the block now has, and
+                    what it is. None if they leave no room for it: then none can be right."""
+                    tail, end = (0x20 + 8 * u16(buf, field) for field in (0x20, 0x22))
+                    if max(tail, end) > self.block - 8:
+                        return None
+                    crc = crc32c(crc32c(seed, buf[:end]), buf[tail : tail + 4])
+                    return tail + 4, crc32c(crc, bytes(4))
 
-                def csum(buf, tail=tail):
-                    crc = crc32c(seed, buf[: 0x20 + 8 * u16(buf, 0x22)])
-                    return crc32c(crc32c(crc, buf[tail : tail + 4]), bytes(4))
-
-                def write_names(buf, at=at, tail=tail):
-                    # A count past the block's end has no checksum that can be right.
-                    if 0x20 + 8 * u16(buf, 0x22) <= tail:
-                        struct.pack_into("<I", buf, tail + 4, csum(buf))
+                def write_names(buf, at=at):
+                    if found := tail_and_csum(buf):
+                        struct.pack_into("<I", buf, *found)
                     self.write(at, buf)
 
-                self.check(f"hash tree of {ino}", u32(buf, tail + 4), csum(buf))
+                found = tail_and_csum(buf)
+                if found is None:
+                    raise SystemExit(f"hash tree of {ino}: no room for its checksum")
+                self.check(f"hash tree of {ino}", u32(buf, found[0]), found[1])
                 live = [(0x18, 0x20 + 8 * u16(buf, 0x22))]
                 yield "hash tree", f"hash tree of {ino}", buf, live, write_names
             elif buf[-5] == 0xDE:
@@ -324,12 +328,18 @@ def corrupt_named(fs, kind):
         if u16(buf, 0x28 + 6) == 0:
             struct.pack_into("<HI", buf, 0x28 + 12 + 6, 0, 0)
 
+    def too_deep(buf):
+        # Its first extent becomes the one entry of an index, whose block is the extent's first.
+        start = u32(buf, 0x28 + 12 + 8)
+        struct.pack_into("<H", buf, 0x28 + 2, 1)
+        struct.pack_into("<H", buf, 0x28 + 6, 33)
+        struct.pack_into("<IHH", buf, 0x28 + 12 + 4, start, 0, 0)
+
     changes = {
         "superblock_inodes_per_group": ("superblock", lambda b: struct.pack_into("<I", b, 0x28, 0)),
         "descriptor_inode_table": ("descriptor", inode_tables_outside),
         "descriptor_free_blocks": ("descriptor", free_blocks_fewer),
-        "inode_extent_depth": ("inode", regular_only(
-            lambda b: struct.pack_into("<H", b, 0x28 + 6, 33))),
+        "inode_extent_depth": ("inode", regular_only(too_deep)),
         "inode_extent_on_superblock": ("inode", regular_only(on_the_superblock)),
         "extents_entries": ("extents", lambda b: struct.pack_into("<H", b, 2, u16(b, 4) + 1)),
         "names_rec_len": ("names", lambda b: struct.pack_into("<H", b, 4, 3)),
