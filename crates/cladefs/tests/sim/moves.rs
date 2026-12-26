@@ -12,6 +12,7 @@
 use super::cluster::{Cluster, peer};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, answer, told, verify_extents_on_guest};
+use super::heal::{AGAIN_AFTER, HEALED_WITHIN};
 use super::model::{CellModel, Crash};
 use super::observer::Outcome;
 use super::ops::{Beside, During, HandoverAction, NetFaultKind};
@@ -866,7 +867,7 @@ impl ExecCtx {
     }
 
     /// An ephemeral cell is `dst`'s from here on: whole, and on its disk.
-    fn note_ephemeral_moved(&mut self, idx: usize, dst: u8) {
+    pub(super) fn note_ephemeral_moved(&mut self, idx: usize, dst: u8) {
         let incarnation = self.incarnation(dst).unwrap_or(0);
         self.model.cells[idx].ephemeral_handed_over(dst, incarnation);
         // The last check's own apart, which says nothing of what the steps reach.
@@ -1197,14 +1198,23 @@ impl ExecCtx {
     pub(super) async fn finish_promotion(&mut self, idx: usize) {
         let CellId { tenant, id: cell } = self.cell_of(idx);
         let (owner, token) = (self.model.cells[idx].owner, self.model.cells[idx].token);
-        let mut cli = self.connect_on_manager(owner).await.expect("a healed host answers");
-        let req = PromoteEphemeralCellRequest { tenant, cell, token };
-        let asked = cli.promote_ephemeral_cell(req);
-        let answered = madsim::time::timeout(ANSWER_TIMEOUT, asked).await;
-        assert!(
-            matches!(answered, Ok(Ok(_))),
-            "the promotion of cell {cell}, which landed, can't be finished, healed: {answered:?}"
-        );
+        let healing = madsim::time::Instant::now();
+        loop {
+            let mut cli = self.connect_on_manager(owner).await.expect("a healed host answers");
+            let req = PromoteEphemeralCellRequest { tenant, cell, token };
+            let asked = cli.promote_ephemeral_cell(req);
+            let answered = madsim::time::timeout(ANSWER_TIMEOUT, asked).await;
+            if matches!(answered, Ok(Ok(_))) {
+                break;
+            }
+            // It may fail once it is all there (`buggify!`), and is asked for again.
+            assert!(
+                healing.elapsed() < HEALED_WITHIN,
+                "the promotion of cell {cell}, which landed, can't be finished, healed: \
+                 {answered:?}"
+            );
+            madsim::time::sleep(AGAIN_AFTER).await;
+        }
         self.model.cells[idx].promotion_unfinished = false;
         self.observer().milestone("landed_promotion_finished");
     }
@@ -1272,9 +1282,12 @@ impl ExecCtx {
                     return;
                 }
             }
-            // It landed, unanswered.
-            if let Some(Place::Persistent { .. }) = self.place_of(idx).await {
-                return;
+            match self.place_of(idx).await {
+                // It landed, unanswered.
+                Some(Place::Persistent { .. }) => return,
+                // So did a deletion of the cell.
+                Some(Place::Gone) if self.model.cells[idx].maybe_deleted => return,
+                _ => {}
             }
             // Refused as there is none to end.
             let head = self.head_of(idx).await.flatten();

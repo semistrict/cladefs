@@ -683,6 +683,11 @@ impl CellModel {
         (self.deleted, self.lost) = (true, true);
     }
 
+    /// It didn't: its target had a whole copy by then.
+    pub fn moved_from_a_lost_disk(&mut self) {
+        (self.deleted, self.lost) = (false, false);
+    }
+
     /// It is the host's still that crashed meanwhile, if one did.
     pub fn settle_crash(&mut self) {
         match self.crash.take() {

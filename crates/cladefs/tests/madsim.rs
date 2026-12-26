@@ -1560,6 +1560,219 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
     }
 }
 
+/// Two hosts with no fault of their own, for a test that crashes the first at its disk calls
+/// ([`crashing_at_any_call`]).
+async fn hosts_to_crash() -> Cluster {
+    Cluster::boot(sim::config::ClusterConfig {
+        host_count: 2,
+        buggify: false,
+        ..sim::config::ClusterConfig::standard_3host()
+    })
+    .await
+}
+
+/// A cell on host 1 of `cluster` with one block, and a version of it, both in the bucket.
+async fn versioned(cluster: &Cluster) -> (u64, u64) {
+    let guest = cluster.connect_guest(1).await.unwrap();
+    let making = Cluster::node_handle(cluster.host_node(1)).spawn(async move {
+        let cell = guest.open_new(0, 64 << 20).await.unwrap();
+        let extent = cladefs::ExtentId { cell, sequence: 1 };
+        guest.write(extent, 0, &block_of(99, 1)).await.unwrap();
+        guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+        let version = guest.make_version().await.unwrap();
+        guest.close();
+        (cell, version)
+    });
+    let (cell, version) = making.await.unwrap();
+    let syncing =
+        || async move { connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await };
+    calling(1, syncing).await.unwrap();
+    (cell, version)
+}
+
+/// What `call` answers as a crash may cut host 1 of `cluster` short at any of its disk calls, each
+/// section of them with odds of `odds`: none if it did. The host is up again then. An answer that
+/// says an errno fails the test, as nothing but the crash is in the call's way.
+async fn crashing_at_any_call<T>(
+    cluster: &Cluster,
+    odds: f64,
+    call: impl std::future::Future<Output = Result<T, tonic::Status>>,
+) -> Option<T> {
+    host_fs::faults::set_crash_cut(host_fs::faults::CrashCut {
+        nodes: vec![cluster.host_node(1)],
+        yield_odds: 0.0,
+        crash_odds: odds,
+        max_crashes: 1,
+        cooldown: Duration::ZERO,
+    });
+    let answer = madsim::time::timeout(Duration::from_secs(5), call).await;
+    host_fs::faults::set_crash_cut(host_fs::faults::CrashCut::NONE);
+    drop(connect(1).await);
+    // Unanswered, or its connection lost, if its host died.
+    let refused = |status: &tonic::Status| cladefs::cladefsd::control::errno(status);
+    answer.ok()?.map_err(|status| assert_eq!(refused(&status), None, "refused: {status}")).ok()
+}
+
+/// Board 19787, board 19828: a fork of a version to an ephemeral cell, cut short by a crash at any
+/// of its disk calls, leaves nothing once its host is up again: a directory not whole goes, and
+/// with it the head that the bucket was given first.
+#[madsim::test]
+async fn forks_cut_short_leave_nothing() {
+    use bucket_cell::layout::CellId;
+    const FORKS: usize = 60;
+
+    let cluster = hosts_to_crash().await;
+    let manager = cluster.manager_handle();
+    let forking = manager.spawn(async move {
+        let (cell, version) = versioned(&cluster).await;
+        let mut told = std::collections::BTreeSet::from([CellId { tenant: 0, id: cell }]);
+        for _ in 0..FORKS {
+            let mut control = connect(1).await;
+            let forking = control.fork_cell(ForkCellRequest {
+                version,
+                tenant: 0,
+                cell,
+                persistent: Some(false),
+                ..ForkCellRequest::default()
+            });
+            if let Some(forked) = crashing_at_any_call(&cluster, 0.3, forking).await {
+                told.insert(CellId { tenant: 0, id: forked.into_inner().cell });
+            }
+        }
+        let settled = sim::heal::cut_short_settled(&cluster, &told).await;
+        assert_eq!(settled.kept, 0, "an ephemeral cell's directory, for nobody, is kept");
+        assert!(settled.retired > 0, "no crash cut the making of a fork short");
+    });
+    forking.await.unwrap();
+}
+
+/// Board 19835: a promotion cut short by a crash at any of its disk calls leaves a cell that its
+/// host drops, that cut short or not: once its head is swapped, the copy alone, and another host reads all that was
+/// committed from the bucket; before, the ephemeral cell, its head ended.
+#[madsim::test]
+async fn promotions_cut_short_leave_copies_that_drop() {
+    use bucket_cell::layout::CellId;
+    use cladefs::cladefsd::control::proto::{
+        CellKind, DropCellRequest, PromoteEphemeralCellRequest,
+    };
+    /// How many are to be cut short once their head was swapped, about one in 25; and the most
+    /// promoted for that.
+    const LEFT_MARKED: usize = 3;
+    const PROMOTIONS: u64 = 500;
+
+    let mut cluster = hosts_to_crash().await;
+    let manager = cluster.manager_handle();
+    let promoting = manager.spawn(async move {
+        let (parent, version) = versioned(&cluster).await;
+        let mut left_marked = 0;
+        let mut rounds = 1..=PROMOTIONS;
+        while left_marked < LEFT_MARKED {
+            let round = rounds.next().expect("no crash cut promotions short, their head swapped");
+            let forking = || async move {
+                let persistent = Some(false);
+                let request =
+                    ForkCellRequest { version, cell: parent, persistent, ..Default::default() };
+                connect(1).await.fork_cell(request).await
+            };
+            let cell = calling(1, forking).await.unwrap().into_inner().cell;
+            let id = CellId { tenant: 0, id: cell };
+            let written = cladefs::ExtentId { cell, sequence: 1 };
+            let guest = cluster.connect_guest(1).await.unwrap();
+            let writing = Cluster::node_handle(cluster.host_node(1)).spawn(async move {
+                guest.open_cell(id).await.unwrap();
+                guest.write(written, 0, &block_of(round, 1)).await.unwrap();
+                guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+                guest.close();
+            });
+            writing.await.unwrap();
+
+            let mut control = connect(1).await;
+            let request = PromoteEphemeralCellRequest { tenant: 0, cell, token: 1 };
+            let promotion = control.promote_ephemeral_cell(request);
+            let promoted = crashing_at_any_call(&cluster, 0.15, promotion).await.is_some();
+            let head = sim::heal::head_healed(&cluster, id).await.expect("a fork's head");
+            let swapped = head.ephemeral_owner.is_none() && head.promoting.is_none();
+            assert!(swapped || !promoted, "cell {id}, promoted, is ephemeral: {head:?}");
+
+            let copy = sim::cluster::cells_marked(cluster.host_node(1), "promoting");
+            left_marked += usize::from(swapped && copy.contains_key(&id));
+            // Itself cut short, a drop is asked for again, and finds nothing if it was done.
+            let request = DropCellRequest { tenant: 0, cell };
+            let mut control = connect(1).await;
+            let dropping = control.drop_cell(request.clone());
+            if crashing_at_any_call(&cluster, 0.3, dropping).await.is_none() {
+                let request = &request;
+                let dropping = || async move { connect(1).await.drop_cell(request.clone()).await };
+                let dropped = calling(1, dropping).await.map(drop);
+                let gone = matches!(dropped, Ok(()) | Err(cladefs::Errno::ENOENT));
+                assert!(gone, "cell {id}'s copy drops not ({dropped:?}): {head:?}");
+            }
+            let left = sim::cluster::cells_on(cluster.host_node(1));
+            assert!(!left.contains(&id), "cell {id}'s copy, dropped, is there: {head:?}");
+            if !swapped {
+                let head = sim::heal::head_healed(&cluster, id).await;
+                assert!(head.is_none_or(|head| head.deleted()), "cell {id}, dropped, has a head");
+                continue;
+            }
+
+            let taking = || async move {
+                let request = CreateCellRequest {
+                    cell,
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk.into(),
+                    token: Some(2),
+                    ..Default::default()
+                };
+                connect(2).await.create_cell(request).await
+            };
+            calling(2, taking).await.unwrap();
+            let guest = cluster.connect_guest(2).await.unwrap();
+            let reading = Cluster::node_handle(cluster.host_node(2)).spawn(async move {
+                guest.open_cell(id).await.unwrap();
+                let block = guest.read(written, 0, 4096).await;
+                guest.close();
+                block
+            });
+            let block = reading.await.unwrap();
+            assert_eq!(block.ok(), Some(block_of(round, 1)), "cell {id}, promoted and taken");
+        }
+
+        // By hand, what a crash that kept the last of a removal's calls and not the first leaves,
+        // too rare to draw: the marker alone, in the directory of a cell of the parent's tenant.
+        assert!(
+            sim::cluster::cells_on(cluster.host_node(1))
+                .contains(&CellId { tenant: 0, id: parent })
+        );
+        let id = CellId { tenant: 0, id: parent + 0x1000 };
+        let leaving = move || {
+            let tenant = base32_id::Padded(0).to_string();
+            let cells = Path::new("/sim-hosts/host1/cells").join(tenant);
+            let left = cladefs_core::copies::path(&cells, id, cladefs_core::copies::draw());
+            host_fs::create_dir_all_durably(&left).unwrap();
+            host_fs::write(left.join("promoting"), b"1").unwrap();
+            host_fs::File::open(left.join("promoting")).unwrap().sync_all().unwrap();
+            host_fs::sync_dir(&left).unwrap();
+        };
+        let node = Cluster::node_handle(cluster.host_node(1));
+        node.spawn(async move { host_fs::may_block(leaving) }).await.unwrap();
+        cluster.crash_host(1, false, true).await;
+        // It names no cell a drop could be of: its host clears it as it boots, and says there is none.
+        let cleared = async {
+            while sim::cluster::cells_on(cluster.host_node(1)).contains(&id) {
+                madsim::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let cleared = madsim::time::timeout(Duration::from_secs(10), cleared).await;
+        assert!(cleared.is_ok(), "a removal cut short is not finished");
+        let dropping = || async move {
+            connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell: id.id }).await
+        };
+        let dropped = calling(1, dropping).await.map(drop);
+        assert_eq!(dropped, Err(cladefs::Errno::ENOENT));
+    });
+    promoting.await.unwrap();
+}
+
 #[test]
 fn ephemeral_cells_survive_disk_faults() {
     run_seed_profile(sim::SeedProfile::EphemeralDisk);
@@ -1901,9 +2114,12 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
                 .unwrap();
         }
 
-        // Wait briefly if `guest.close()` is still releasing the cell handle on the daemon.
+        // Wait briefly if `guest.close()` is still releasing the cell handle on the daemon. One that
+        // fails once all is uploaded (`buggify!`) is asked for again, which uploads nothing more:
+        // then, no answer counts what was.
         let promoted = mgr
             .spawn(async move {
+                let mut failed = false;
                 for _ in 0..20 {
                     match connect(1)
                         .await
@@ -1914,27 +2130,28 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
                         })
                         .await
                     {
-                        Ok(resp) => return resp.into_inner(),
-                        Err(status)
-                            if cladefs::cladefsd::control::errno(&status)
-                                == Some(cladefs::Errno::EBUSY) =>
-                        {
-                            madsim::time::sleep(Duration::from_millis(50)).await;
-                        }
-                        Err(status) => panic!("PromoteEphemeralCell failed: {status}"),
+                        Ok(resp) => return (!failed).then(|| resp.into_inner()),
+                        Err(status) => match cladefs::cladefsd::control::errno(&status) {
+                            Some(cladefs::Errno::EBUSY) => {}
+                            Some(cladefs::Errno::EIO) => failed = true,
+                            _ => panic!("PromoteEphemeralCell failed: {status}"),
+                        },
                     }
+                    madsim::time::sleep(Duration::from_millis(50)).await;
                 }
-                panic!("PromoteEphemeralCell stayed EBUSY");
+                panic!("PromoteEphemeralCell stayed EBUSY or EIO");
             })
             .await
             .unwrap();
 
         let min_segments = if use_precopy { 2 } else { 1 };
-        assert!(
-            promoted.segments_uploaded >= min_segments,
-            "use_precopy={use_precopy}: expected >= {min_segments} uploaded segments, got {}",
-            promoted.segments_uploaded
-        );
+        if let Some(promoted) = promoted {
+            assert!(
+                promoted.segments_uploaded >= min_segments,
+                "use_precopy={use_precopy}: expected >= {min_segments} uploaded segments, got {}",
+                promoted.segments_uploaded
+            );
+        }
 
         let grandchild = mgr
             .spawn(async move {
@@ -2333,15 +2550,11 @@ async fn recover_staged_promotion(restart: bool) {
     assert_eq!(staged.promoting, Some(destination));
     manager
         .spawn(async move {
-            connect(2)
-                .await
-                .promote_ephemeral_cell(PromoteEphemeralCellRequest {
-                    tenant: 0,
-                    cell: child,
-                    token: 2,
-                })
-                .await
-                .unwrap();
+            let promoting = || async move {
+                let request = PromoteEphemeralCellRequest { tenant: 0, cell: child, token: 2 };
+                connect(2).await.promote_ephemeral_cell(request).await
+            };
+            answering(2, promoting).await.unwrap();
         })
         .await
         .unwrap();
