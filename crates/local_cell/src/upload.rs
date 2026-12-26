@@ -623,6 +623,9 @@ pub enum CloseRequest {
     Delete,
     /// The hand-over the cell is closed for takes the local log along.
     HandOver,
+    /// The daemon wants the cell to itself, to place or to move it on: a guest's writer leaves as
+    /// it would with nobody waiting, and what uploads for no guest steps aside.
+    StepAside,
 }
 
 #[derive(Default)]
@@ -1174,6 +1177,7 @@ impl<D: Dir> Uploader<D> {
                     let mut progress = shared.progress();
                     (progress.cut, progress.handed_over) = (true, true);
                 }
+                CloseRequest::StepAside => return,
             }
             shared.wake.notify_one();
         }

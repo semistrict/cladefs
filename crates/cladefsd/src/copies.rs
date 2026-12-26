@@ -45,13 +45,17 @@ async fn head_of(bucket: &ObjectBucket, cell: CellId) -> Result<Option<Head>, Er
     head.map_err(|err| failed("reading the head of", cell, err))
 }
 
-/// Whether the directory at `path` is `cell`, a live one: as its head says, which names one alone.
-pub(crate) async fn is_named(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<bool, Errno> {
+/// The head of `cell`, a live one, if the directory at `path` is the cell: the one it names.
+pub(crate) async fn naming(
+    d: &Arc<Daemon>,
+    cell: CellId,
+    path: &Path,
+) -> Result<Option<Head>, Errno> {
     let bucket = daemon_bucket_on(d)?;
     let head = cladefs_core::caller::until_gone(head_of(&bucket, cell)).await;
     let live = |head: &Head| !head.deleted() && !head.shredded && head.forking().is_none();
-    let head = head.ok_or(Errno::ECONNABORTED)??.filter(live);
-    Ok(head.is_some_and(|head| head.copy == Some(copies::at(path))))
+    let here = |head: &Head| head.copy == Some(copies::at(path));
+    Ok(head.ok_or(Errno::ECONNABORTED)??.filter(|head| live(head) && here(head)))
 }
 
 /// The incarnation `head` has its cell on the host of: none for a persistent cell's.

@@ -358,8 +358,13 @@ async fn upload(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<(), CellEr
             return Ok(None);
         }
         let to_upload = !cells::never_uploads(path).await?
-            && copies::is_named(d, cell, path).await?
-            && cells::lacks_uploads(d, path).await?;
+            && match copies::naming(d, cell, path).await? {
+                None => false,
+                // A take that never ended, as of a cell moved as soon as it was made: what the
+                // bucket has can't be told, however long that is waited for, until another take.
+                Some(head) if head.mid_take() => true,
+                Some(_) => cells::lacks_uploads(d, path).await?,
+            };
         if !to_upload {
             d.host.local().strike_closed(path);
             return Ok(None);
@@ -379,11 +384,9 @@ async fn upload(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<(), CellEr
     let hurry = open.hurry_close();
     let cut = move |request| {
         hurry(request);
-        // A deletion has an uploader finish, as it may be given up with nobody to open the cell
-        // again: this one's cell is on the record still, and is seen to again then.
-        if request == CloseRequest::Delete {
-            hurry(CloseRequest::Reopen);
-        }
+        // Whatever it is that waits: a guest's uploader may finish first, as nobody may open its
+        // cell again, but this one's cell is on the record still, and is seen to again.
+        hurry(CloseRequest::Reopen);
     };
     let (wanted, asked_for) = once_wanted(Some(Arc::new(cut)));
     hold.when_wanted(wanted);

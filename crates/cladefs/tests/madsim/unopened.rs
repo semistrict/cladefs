@@ -19,7 +19,7 @@ use bucket_cell::head;
 use cladefs::cladefsd::control::errno;
 use cladefs::cladefsd::control::proto::{
     AbortCellHandoverRequest, CellHandover, CellKind, DeleteCellRequest, FsyncLevel, HandoverCell,
-    ReceiveCellHandoverRequest, StatCellResponse,
+    PlaceCellRequest, ReceiveCellHandoverRequest, StatCellResponse,
 };
 use cladefs::cladefsd::migration::TargetFault;
 use cladefs::cladefsd::{drain::Left, guest::Guest};
@@ -613,33 +613,126 @@ async fn a_drain_vouches_for_no_disk_it_never_saw() {
     scene.found_by(3, &cell).await;
 }
 
-/// The deletion of a cell just moved waits for no upload of it, which over a slow link takes long.
-#[madsim::test]
-async fn a_deletion_waits_for_no_upload() {
+/// A cell moved as soon as it was made: its source took it and never wrote to it, so that its head
+/// is as a take under way leaves it. A drain doesn't wait for that take to end, which it never does.
+async fn a_cell_moved_as_it_was_made_holds_up_no_drain(level: FsyncLevel) {
+    let scene = Scene::new(3).await;
+    // What it holds up may have the source write to every cell before it moves.
+    bucket_cell::buggify::disable();
+    let mut moved = Vec::new();
+    // Its source gets to write to one now and then all the same.
+    for _ in 0..20 {
+        let request = CreateCellRequest {
+            token: Some(MADE),
+            capacity: 64 << 20,
+            kind: CellKind::Disk as i32,
+            fsync: level as i32,
+            ..CreateCellRequest::default()
+        };
+        let making = async move { connect(SOURCE).await.create_cell(request).await };
+        let made = scene.manager.spawn(making).await.unwrap().unwrap().into_inner();
+        let cell = Written { cell: made.cell, level, blocks: BTreeMap::new() };
+        scene.moves(plan(&cell, MADE, 0, 0), SOURCE, 2).await;
+        let left_so = scene.head(&cell).await.mid_take();
+        moved.push(cell);
+        if left_so {
+            break;
+        }
+    }
+    let last = scene.head(moved.last().unwrap()).await;
+    assert!(last.mid_take(), "the source wrote to all of them");
+    a_while(Duration::from_secs(3)).await;
+    // Less than whoever reads such a head waits for its first state.
+    let drained = within(Duration::from_secs(6), scene.drained(2, DRAIN)).await;
+    drained.unwrap_or_else(|bound| panic!("the drain waited: {bound}")).unwrap();
+    scene.gone(2).await;
+    for cell in &moved {
+        scene.found_by(3, cell).await;
+    }
+}
+of_each_level!(a_cell_moved_as_it_was_made_holds_up_no_drain);
+
+/// Who may want a cell while what a move brought of it is uploaded.
+#[derive(Clone, Copy, PartialEq)]
+enum Wants {
+    Deletion,
+    Placement,
+    Move,
+    Guest,
+}
+
+/// Whoever wants a cell just moved waits for no upload of it, which over a slow link takes long.
+async fn nobody_waits_for_an_upload(wants: Wants) {
     let (_, gate) = world();
     let (bucket, link) = wan_world();
-    let scene = Scene::of(2, Kept::peer_wal(2), (bucket, gate)).await;
+    let scene = Scene::of(4, Kept::peer_wal(4), (bucket, gate)).await;
     let cell = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered).await;
     let mut cell = Written { cell, level: FsyncLevel::Ordered, blocks: BTreeMap::new() };
+    let slow = link.clone();
     let writing = async move {
         let guest = guest().await;
         guest.open_cell(cell.id()).await.unwrap();
         write(&guest, &mut cell, 1).await;
         guest.commit(Commit::Uploaded).await.unwrap();
         // A head goes in a moment, the cell's blocks in minutes.
-        link.set_wan(Duration::ZERO, 2 << 10);
+        slow.set_wan(Duration::ZERO, 2 << 10);
         write(&guest, &mut cell, 100).await;
         (cell, guest)
     };
     let (cell, guest) = scene.node(SOURCE).spawn(writing).await.unwrap();
-    let plan = scene.quiesced(&cell, guest).await;
-    scene.moves(plan, SOURCE, 2).await;
+    let first = scene.quiesced(&cell, guest).await;
+    scene.moves(first, SOURCE, 2).await;
     a_while(Duration::from_secs(10)).await;
-    let deleting = async move {
-        let request = DeleteCellRequest { tenant: 0, cell: cell.cell };
-        within(Duration::from_secs(20), connect(2).await.delete_cell(request)).await
+    let wanted = async {
+        let id = cell.cell;
+        match wants {
+            Wants::Deletion => {
+                let request = DeleteCellRequest { tenant: 0, cell: id };
+                let deleting = async move { connect(2).await.delete_cell(request).await };
+                scene.manager.spawn(deleting).await.unwrap().map(drop)
+            }
+            Wants::Placement => {
+                let request = PlaceCellRequest { cell: id, token: MADE + 3, ..Default::default() };
+                let placing = async move { connect(2).await.place_cell(request).await };
+                scene.manager.spawn(placing).await.unwrap().map(drop)
+            }
+            Wants::Move => {
+                scene.moves(plan(&cell, MADE + 2, 0, 0), 2, 3).await;
+                Ok(())
+            }
+            Wants::Guest => {
+                scene.has(2, &cell).await;
+                Ok(())
+            }
+        }
     };
-    let deleted = scene.manager.spawn(deleting).await.unwrap();
-    deleted.unwrap_or_else(|bound| panic!("the deletion waited: {bound}")).unwrap();
-    scene.drained(2, DRAIN).await.unwrap();
+    let got = within(Duration::from_secs(20), wanted).await;
+    got.unwrap_or_else(|bound| panic!("the upload was waited for: {bound}")).unwrap();
+    // Each left the upload to be done all the same.
+    link.set_wan(Duration::ZERO, 0);
+    let holder = if wants == Wants::Move { 3 } else { 2 };
+    scene.retired(holder).await;
+    if wants != Wants::Deletion {
+        scene.found_by(4, &cell).await;
+    }
+}
+
+#[madsim::test]
+async fn a_deletion_waits_for_no_upload() {
+    nobody_waits_for_an_upload(Wants::Deletion).await;
+}
+
+#[madsim::test]
+async fn a_placement_waits_for_no_upload() {
+    nobody_waits_for_an_upload(Wants::Placement).await;
+}
+
+#[madsim::test]
+async fn a_move_waits_for_no_upload() {
+    nobody_waits_for_an_upload(Wants::Move).await;
+}
+
+#[madsim::test]
+async fn a_guest_waits_for_no_upload() {
+    nobody_waits_for_an_upload(Wants::Guest).await;
 }

@@ -257,6 +257,7 @@ pub(crate) async fn resize(
         .table
         .resize_cell(
             &key,
+            CLOSING_WAIT,
             new_capacity,
             |writer, cap| async move { writer.resize(cap).await },
             |mut hold| {

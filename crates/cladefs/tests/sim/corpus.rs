@@ -1069,20 +1069,24 @@ fn uploaded_cell(host: u8, cell_idx: u8) -> [Op; 2] {
 }
 
 /// Schedules that bring a cell back to a copy it left, a public base there still (board 19988): by
-/// its manager, or by the last check, which finds its owner's disk lost.
+/// its manager, or by the last check, which finds its owner's disk lost. The latter by several
+/// seeds: the last check may drain the host with that copy too, whose disk goes then.
 fn left_public_copy_seeds() -> Vec<Vec<u8>> {
     let take = |target_host| Op::TakeCell { cell_idx: 0, target_host, force_drop_wal: false };
     let lost = Op::CrashHost { host: 3, lose_disk: true, restart_now: true };
     let mut cfg = ClusterConfig::standard_3host();
     cfg.buggify = false;
-    [(303, [take(2), take(1)]), (304, [take(3), lost])]
+    let by_last_check = [304, 320, 321, 322, 323, 324].map(|seed| (seed, [take(3), lost]));
+    [(303, [take(2), take(1)])]
+        .into_iter()
+        .chain(by_last_check)
         .map(|(seed, moved)| {
             let mut ops = uploaded_cell(1, 0).to_vec();
             ops.push(Op::MakePublic { cell_idx: 0 });
             ops.extend(moved);
             tape::encode_schedule(&base_schedule(seed, cfg, ops))
         })
-        .to_vec()
+        .collect()
 }
 
 /// Schedules whose last calls delete cells, or shred them, the bucket out of reach: given up on by
