@@ -62,6 +62,7 @@ _MEMBER_CARGO_MANIFESTS = [
     "//crates/cladefs_wire:Cargo.toml",
     "//crates/cladefsd:Cargo.toml",
     "//crates/confine:Cargo.toml",
+    "//crates/ext4_layout:Cargo.toml",
     "//crates/extent_device:Cargo.toml",
     "//crates/extent_frame:Cargo.toml",
     "//crates/extent_keys:Cargo.toml",

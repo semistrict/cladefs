@@ -207,6 +207,10 @@ hostile //crates/confine:confine_test confine/src/role/tests.rs the_gofer_is_ref
 e2e //crates/confine:confine_test confine/src/spawn/tests.rs a_child_is_given_only_what_its_parent_hands_it
   spawn.rs spawn/tests.rs
 
+crate ext4_layout production
+e2e //crates/cladefs:import_test cladefs/tests/import.rs an_ext4_import_has_an_inode_for_every_file
+  lib.rs
+
 crate extent_device production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   buffer.rs extent.rs fake_device.rs lib.rs
