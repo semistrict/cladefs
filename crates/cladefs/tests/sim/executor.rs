@@ -1894,6 +1894,27 @@ impl ExecCtx {
         })
     }
 
+    /// Waits on host `dst` for the hand-over of `cell` to it, which its source said is done. A
+    /// connection that a lost packet ended ([`Self::fault_free`]) is made again, and the host asked
+    /// again, for as long as a step may take.
+    async fn wait_handed_over(&self, dst: u8, tenant: u64, cell: u64) -> Result<(), Outcome> {
+        const NO_CONNECTION: Outcome = Outcome::Refused(tonic::Code::Unavailable as i32);
+        let asking = madsim::time::Instant::now();
+        loop {
+            let waited = match self.connect_on_manager(dst).await {
+                Ok(mut cli) => {
+                    let waiting = WaitEphemeralHandOverRequest { tenant, cell, migration: 0 };
+                    answer(cli.wait_ephemeral_hand_over(waiting)).await.map(drop)
+                }
+                Err(_) => Err(NO_CONNECTION),
+            };
+            if waited != Err(NO_CONNECTION) || asking.elapsed() >= STEP_RPC_TIMEOUT {
+                return waited;
+            }
+            madsim::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     fn op_hand_over_ephemeral(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
@@ -1911,15 +1932,11 @@ impl ExecCtx {
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.hand_over_ephemeral_cell(req)).await {
                 Ok(Ok(_)) => {
                     // Also exercise WaitEphemeralHandOver on the destination daemon!
-                    if let Ok(mut dst_cli) = self.connect_on_manager(dst).await {
-                        let waiting =
-                            WaitEphemeralHandOverRequest { tenant, cell: cell_id, migration: 0 };
-                        let waited = answer(dst_cli.wait_ephemeral_hand_over(waiting)).await;
-                        assert!(
-                            waited.is_ok() || !self.fault_free(),
-                            "cell {cell_id:x} handed over, host {dst} says: {waited:?}"
-                        );
-                    }
+                    let waited = self.wait_handed_over(dst, tenant, cell_id).await;
+                    assert!(
+                        waited.is_ok() || !self.fault_free(),
+                        "cell {cell_id:x} handed over, host {dst} says: {waited:?}"
+                    );
                     let incarnation = self.ephemeral_incarnation(dst);
                     self.model.cells[idx].ephemeral_handed_over(dst, incarnation);
                     self.observer().milestone("ephemeral_handed_over");
