@@ -50,8 +50,8 @@ mod test_dax_disk_zeroes;
 use test_dax_disk_zeroes::TestDaxDiskZeroes;
 mod test_fio_powerloss;
 use test_fio_powerloss::TestFioPowerloss;
-mod test_saved_vm;
-use test_saved_vm::{TestSavedVmMultiHop, TestSavedVmOversizedRam};
+mod test_live_migration_full;
+use test_live_migration_full::{TestLiveMigrationEphemeralMultiHop, TestLiveMigrationOversizedRam};
 mod test_extent_guest;
 use test_extent_guest::{TestExtentGuestBadConfig, TestExtentGuestOtherVersion};
 mod test_pgbench;
@@ -107,8 +107,8 @@ pub enum ShouldRun {
 pub const LINUX_ONLY_LOOP: &str = "a loop device over an image, as production's local disks are";
 
 /// Linux TAP networking (`ip tuntap`) for Firecracker guest packet delivery verification across
-/// a VM's hosts (review 550 #3566).
-pub const LINUX_ONLY_TAP: &str = "Linux TAP networking (ip tuntap), checked across hosts";
+/// live migration hops (review 550 #3566).
+pub const LINUX_ONLY_TAP: &str = "Linux TAP networking (ip tuntap) for live migration verification";
 
 /// Linux `/proc` and cgroup v2 memory accounting, which `cells-per-host` needs to measure per-VM
 /// PSS/anonymous/shared pages, KVM `SecPageTables`, and governor room (board 5581).
@@ -417,8 +417,16 @@ pub fn test_cases() -> Vec<TestCase> {
         // one daemon serving both: a measurement.
         TestCase::new("sqlite-xfs-dax-disk", &[Tag::Manual], Box::new(TestSqlite)),
         TestCase::new("runner-deadlock", &[Tag::Manual], Box::new(TestRunnerDeadlock)),
-        TestCase::new("saved-vm-multi-hop", &[Tag::Nightly], Box::new(TestSavedVmMultiHop)),
-        TestCase::new("saved-vm-oversized-ram", &[Tag::Nightly], Box::new(TestSavedVmOversizedRam)),
+        TestCase::new(
+            "live-migration-ephemeral-multi-hop",
+            &[Tag::Nightly],
+            Box::new(TestLiveMigrationEphemeralMultiHop),
+        ),
+        TestCase::new(
+            "live-migration-oversized-ram",
+            &[Tag::Nightly],
+            Box::new(TestLiveMigrationOversizedRam),
+        ),
         TestCase::new(
             "extent-guest-other-version",
             &[Tag::E2e, Tag::Nightly],
@@ -753,7 +761,7 @@ mod tests {
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
                 ("sqlite-xfs-dax-disk", "libsqlite_cladefs_ext.so, Linux's alone"),
-                ("saved-vm-multi-hop", LINUX_ONLY_TAP),
+                ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),
                 ("ext4-loop-persists", looped),
                 ("free-page-reporting-paused", "Firecracker's balloon metrics"),
             ]

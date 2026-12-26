@@ -118,8 +118,8 @@ run_uffd_commit_vq() {
     fi
 
     # Concurrently hammer host-a with governor shrink-memory eviction pressure while UFFD +
-    # F_COMMIT_VQ + live `--promote-live` (`mem_handle_swap`) + `--reclaim-nodes 12`
-    # (`fdisk_reclaim_ran` / `fdisk_retired_piece_recovered`) are actively running.
+    # F_COMMIT_VQ + `--reclaim-nodes 12` (`fdisk_reclaim_ran` /
+    # `fdisk_retired_piece_recovered`) are actively running.
     (
         sleep 0.04
         _i=0
@@ -131,11 +131,11 @@ run_uffd_commit_vq() {
     ) &
     SHRINK_PID=$!
 
-    # Foreground Phase 1: high-contention UFFD + F_COMMIT_VQ + live promotion + clean-node
+    # Foreground Phase 1: high-contention UFFD + F_COMMIT_VQ + clean-node
     # reclaim + reopen integrity stress on host-a.
     _vq_rounds="${CHAOS_VQ_ROUNDS}"
     [ "$_vq_rounds" -lt 10 ] && _vq_rounds=10
-    _stress_out=$(agent_exec 10.0.0.2 6000 "/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds ${_vq_rounds} --threads ${CHAOS_VQ_THREADS} --promote-live --reclaim-nodes 4")
+    _stress_out=$(agent_exec 10.0.0.2 6000 "/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds ${_vq_rounds} --threads ${CHAOS_VQ_THREADS} --reclaim-nodes 4")
     _stress_hdr=$(printf '%s\n' "$_stress_out" | head -n 1)
     printf '%s\n' "$_stress_out"
     wait "$SHRINK_PID" || true

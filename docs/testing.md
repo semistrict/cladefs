@@ -50,7 +50,7 @@ The runner, agent and harness originated in libkrun ([license](../guest/tests/LI
 | `dax-disk-xfstests-xfs-broad-1` to `-4` | Nightly xfstests groups `quick`, `clone`, `log` and `shutdown` on XFS with `dax=always`, in four parts. |
 | `extent-guest-other-version` and the `extent-guest-bad-*` cases | Driver refusal of incompatible versions and malformed configuration. |
 | `pgbench-xfs-dax-disk` | PostgreSQL on XFS with DAX. |
-| `saved-vm-multi-hop`, `saved-vm-oversized-ram` | Nightly cases of a VM saved with its RAM on one host and started on another. |
+| `live-migration-ephemeral-multi-hop`, `live-migration-oversized-ram` | Additional migration cases in `nightly`. |
 | `ext4-loop-persists` | Nightly virtio-blk baseline on a loop device, checking readback after a guest reset. |
 
 The xfstests cases fail on any failure not in their `KNOWN_FAILURES`, on a listed test that passes, and on a test that skips itself for a reason not in `KNOWN_SKIPS`.

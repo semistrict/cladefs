@@ -2,43 +2,37 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! VMs saved on one host and started on another through the bucket, matching Hotbed's Linux flow.
-//! A VM's process is gone before the next host has any of it: a running VM moves by a hand-over
-//! instead (`dax-disk-post-copy`).
+//! End-to-end Firecracker live migration of VMs whose cells are ephemeral, by the hand-over of each
+//! cells between the hosts' daemons (`PreCopyCellHandover`, `StartCellHandover`,
+//! `ReceiveCellHandover`), as Hotbed's Linux flow is to:
 //!
-//! 1. **`saved-vm-multi-hop`**:
+//! 1. **`live-migration-ephemeral-multi-hop`**:
 //!    - Cold-boots a VM on daemon A using `initrd_path` (zero virtio-blk drives), an **ephemeral**
 //!      standalone `Kind::Memory` cell served via `ServeMemory` (`Mappings`), an **ephemeral**
 //!      standalone `Kind::Disk` cell (`cladefs:rootfs`, `stream: {port, listener}` + DAX window,
 //!      XFS `-o dax=always`), `vsock`, `virtio-net` (when host permits TAP creation), and the
 //!      `T2A` custom CPU template (`cpu-config`) on AMD x86_64.
-//!    - **Hop 1 (daemon A -> daemon B):** live-promotes the ephemeral memory cell while
-//!      Firecracker is running, prepares ephemeral promotion of `rootfs`, saves the VM and lets it
-//!      go on (`PUT /snapshot/create(Full, for_migration: true)` -> `v1` + `SyncCell(mem1)`),
-//!      mutates RAM & DAX files, saves it again (`v2`), releases `rootfs`, promotes it, uploads
-//!      `mem1`, stops the source Firecracker and drops its copy of `rootfs`. Then target daemon B
-//!      runs `CreateCell`+`PlaceCell(token=2)` (disk) + `ForkCell(mem1, v2, ephemeral=true)` +
-//!      `ServeMemory` + `PUT /snapshot/load` (`vsock_override`, `network_overrides`,
-//!      `cladefs_overrides` with `stream`, `clock_realtime: true`), and the source `mem1` is deleted.
-//!    - **Hop 2 (daemon B -> daemon C):** live-promotes the **forked** ephemeral memory cell
-//!      (`mem2`, whose parent `mem1` was already deleted!), saves the VM running (`v3`) and to stop
-//!      it (`v4`), starts it on daemon C with `rootfs` (`token=3`) and `mem2` -> `mem3`, deletes
-//!      `mem2`, and verifies all guest RAM buffers, DAX files, `eth0` (when attached), and
-//!      `xfs_repair -n`.
+//!    - **Hop 1 (daemon A -> daemon B):** `PreCopyCellHandover` of both cells while Firecracker is
+//!      running, whose guest goes on to mutate RAM & DAX files; the cutover pauses it, runs
+//!      `PUT /snapshot/create(Full, for_migration: true)`, `PATCH /cladefs/rootfs {state:
+//!      "Released"}`, and ends the source's Firecracker; `StartCellHandover` + `ReceiveCellHandover`
+//!      move both cells, each keeping its ID; then daemon B runs
+//!      `ServeMemory` of the memory cell and `PUT /snapshot/load` (`vsock_override`,
+//!      `network_overrides`, `cladefs_overrides` with `stream`, `clock_realtime: true`) -> resumes.
+//!    - **Hop 2 (daemon B -> daemon C):** the same again, of cells that were handed over before, and
+//!      verifies all guest RAM buffers, DAX files, `eth0` (when attached), and `xfs_repair -n`.
 //!
-//! 2. **`saved-vm-oversized-ram`**:
+//! 2. **`live-migration-oversized-ram`**:
 //!    - Cold-boots a VM with `initrd_path`, ephemeral `ServeMemory` (`Mappings`), `T2A` on x86_64,
 //!      and virtual `mem_size_mib` (`12..=32 GiB`) strictly exceeding both the host's physical RAM
 //!      on `<=28 GiB` hosts (`ubu2`, GitHub runners, `ubu1`) and the combined per-side cgroup RAM
-//!      cap (no-swap VMM plus daemon, including KASAN shadow) on larger hosts,
-//!      live-promotes memory, saves the VM with `PUT /snapshot/create(Full, for_migration: true)`,
-//!      stops it, starts it with `ForkCell(v, ephemeral=true)` -> `ServeMemory` ->
-//!      `PUT /snapshot/load`, and verifies all resident guest memory survives intact.
+//!      cap (no-swap VMM plus daemon, including KASAN shadow) on larger hosts, moves its memory cell
+//!      as above, and verifies all resident guest memory survives intact.
 
 use macros::{guest, host};
 
-pub struct TestSavedVmMultiHop;
-pub struct TestSavedVmOversizedRam;
+pub struct TestLiveMigrationEphemeralMultiHop;
+pub struct TestLiveMigrationOversizedRam;
 
 const MIB: u64 = 1 << 20;
 #[cfg(feature = "host")]
@@ -58,21 +52,18 @@ mod host {
     use super::*;
     use crate::common::{
         cladefs_guest_should_run, control, create_ephemeral_disk_cell, memory_socket,
-        serve_ephemeral_forked_memory, setup_rootfs, spawn_host_daemon,
+        serve_existing_memory, setup_rootfs, spawn_host_daemon,
     };
     use crate::vm::{Firecracker, Vm};
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
-    use cladefs::cladefsd::control::proto::{
-        CellKind, CreateCellRequest, DeleteCellRequest, DropCellRequest, ListVersionsRequest,
-        PlaceCellRequest, PrepareEphemeralPromotionRequest, PromoteEphemeralCellRequest,
-        SyncCellRequest,
-    };
+    use cladefs::cladefsd::control::cell_move::{self, CellMove};
+    use cladefs::cladefsd::control::proto::{DeleteCellRequest, StatCellRequest};
     use std::io::{BufRead, BufReader, ErrorKind, Write};
     use std::net::{SocketAddr, UdpSocket};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
@@ -96,6 +87,124 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         reader.read_line(&mut line)?;
         ensure!(line.trim() == expected, "guest said {line:?}, expected {expected:?}");
         Ok(())
+    }
+
+    /// A host of the test: its daemon, which moves ephemeral cells to and from the others'.
+    struct Node {
+        sock: PathBuf,
+        ctrl: cladefs::testing::Control,
+        peer: String,
+    }
+
+    impl Node {
+        /// A daemon of `host_memory` for each of `labels`, all of one bucket, their sockets in
+        /// `sockets`.
+        fn spawn_all(
+            test_setup: &TestSetup,
+            sockets: &Path,
+            labels: &[&str],
+            host_memory: u64,
+        ) -> anyhow::Result<Vec<Self>> {
+            let dir = &test_setup.tmp_dir;
+            let bucket_dir = dir.join("shared-bucket");
+            std::fs::create_dir_all(&bucket_dir)?;
+            let bucket_url = format!("file://{}/", bucket_dir.display());
+            // Each bound at once, so that no two are given the same port.
+            let bound: Vec<_> = labels
+                .iter()
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+                .collect::<std::io::Result<_>>()?;
+            let peers: Vec<_> = bound
+                .iter()
+                .map(|listener| Ok(listener.local_addr()?.to_string()))
+                .collect::<std::io::Result<_>>()?;
+            drop(bound);
+            let mut nodes = Vec::new();
+            for (idx, (label, peer)) in labels.iter().zip(peers).enumerate() {
+                let cells_root = dir.join(format!("{label}-cells"));
+                let eph_dir = dir.join(format!("{label}-ephemeral"));
+                std::fs::create_dir_all(&cells_root)?;
+                std::fs::create_dir_all(&eph_dir)?;
+                let sock = sockets.join(format!("{label}.sock"));
+                let token = (idx + 1).to_string();
+                spawn_host_daemon(
+                    test_setup,
+                    &sock,
+                    label,
+                    &[
+                        ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
+                        ("CLADEFSD_TOKEN", std::ffi::OsStr::new(&token)),
+                        ("CLADEFSD_ROOTS", cells_root.as_os_str()),
+                        ("CLADEFSD_EPHEMERAL", eph_dir.as_os_str()),
+                        ("CLADEFSD_PEER_ADDRESS", std::ffi::OsStr::new(&peer)),
+                        ("CLADEFSD_PEER_LOOPBACK", std::ffi::OsStr::new("1")),
+                    ],
+                    host_memory,
+                )?;
+                let ctrl = control(&sock)?;
+                nodes.push(Self { sock, ctrl, peer });
+            }
+            Ok(nodes)
+        }
+
+        /// Begins moving `cells` to `to`, which copies what it can of them while a VM has them open
+        /// here.
+        fn begin_moving(&self, to: &Self, cells: &[cladefs::CellId]) -> anyhow::Result<CellMove> {
+            let source = self.ctrl.call(async |c| cell_move::incarnation(c).await)?;
+            let target = to.ctrl.call(async |c| cell_move::incarnation(c).await)?;
+            let moving = CellMove::new(cells, (source, &self.peer), target);
+            self.ctrl
+                .call(async |c| moving.allow(c).await)
+                .with_context(|| format!("letting {cells:?} be copied"))?;
+            to.ctrl
+                .call(async |c| moving.pre_copy(c, 3).await)
+                .with_context(|| format!("copying {cells:?} ahead"))?;
+            Ok(moving)
+        }
+
+        /// Hands `cells`, whose VM is gone, over to `to` by `moving`: each is there, whole, and not
+        /// here.
+        fn hand_over(
+            &self,
+            to: &Self,
+            mut moving: CellMove,
+            cells: &[cladefs::CellId],
+        ) -> anyhow::Result<()> {
+            let errno = |err: &anyhow::Error| err.downcast_ref::<cladefs::Error>()?.errno();
+            // Closing still, just after its VM's process ended.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while let Err(err) = self.ctrl.call(async |c| moving.start(c).await) {
+                if errno(&err) != Some(cladefs::Errno::EBUSY) || Instant::now() >= deadline {
+                    return Err(err).context(format!("offering {cells:?}"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            to.ctrl
+                .call(async |c| moving.receive(c).await)
+                .with_context(|| format!("taking {cells:?}"))?;
+            // Their source has none left to take back, and drops what it has of them.
+            let kept = self.ctrl.call(async |c| moving.abort(c).await);
+            ensure!(
+                kept.as_ref().is_err_and(|err| errno(err) == Some(cladefs::Errno::EEXIST)),
+                "{cells:?}, moved, are their source's still: {kept:?}"
+            );
+            for &cladefs::CellId { tenant, id: cell } in cells {
+                let stat = to
+                    .ctrl
+                    .call(async |c| c.stat_cell(StatCellRequest { tenant, cell }).await)
+                    .with_context(|| format!("asking for {cell}, moved"))?;
+                ensure!(stat.ephemeral, "{cell}, moved, is not ephemeral: {stat:?}");
+            }
+            Ok(())
+        }
+
+        fn delete(&self, cell: cladefs::CellId) -> anyhow::Result<()> {
+            let cladefs::CellId { tenant, id: cell } = cell;
+            self.ctrl
+                .call(async |c| c.delete_cell(DeleteCellRequest { tenant, cell }).await)
+                .with_context(|| format!("deleting {cell}"))?;
+            Ok(())
+        }
     }
 
     struct TapGuard {
@@ -374,45 +483,15 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 .unwrap_or(false)
     }
 
-    impl TestSavedVmMultiHop {
+    impl TestLiveMigrationEphemeralMultiHop {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             let dir = &test_setup.tmp_dir;
 
-            let bucket_dir = dir.join("shared-bucket");
-            std::fs::create_dir_all(&bucket_dir)?;
-            let bucket_url = format!("file://{}/", bucket_dir.display());
             let sockets = tempfile::Builder::new().prefix("cladefs-lmfull").tempdir()?;
-
-            let mut daemons = Vec::new();
-            let mut socks = Vec::new();
-            let mut ctrls = Vec::new();
-            for (idx, label) in ["node-a", "node-b", "node-c"].iter().enumerate() {
-                let cells_root = dir.join(format!("{label}-cells"));
-                let eph_dir = dir.join(format!("{label}-ephemeral"));
-                std::fs::create_dir_all(&cells_root)?;
-                std::fs::create_dir_all(&eph_dir)?;
-                let sock = sockets.path().join(format!("{label}.sock"));
-                let token = (idx + 1).to_string();
-                let daemon = spawn_host_daemon(
-                    test_setup,
-                    &sock,
-                    label,
-                    &[
-                        ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
-                        ("CLADEFSD_TOKEN", std::ffi::OsStr::new(&token)),
-                        ("CLADEFSD_ROOTS", cells_root.as_os_str()),
-                        ("CLADEFSD_EPHEMERAL", eph_dir.as_os_str()),
-                        ("CLADEFSD_UPLOAD_INTERVAL", std::ffi::OsStr::new("3600")),
-                    ],
-                    2 << 30,
-                )?;
-                let ctrl = control(&sock)?;
-                daemons.push(daemon);
-                socks.push(sock);
-                ctrls.push(ctrl);
-            }
-            let _daemons = daemons;
+            let labels = ["node-a", "node-b", "node-c"];
+            let nodes = Node::spawn_all(test_setup, sockets.path(), &labels, 2 << 30)?;
+            let [node_a, node_b, node_c] = nodes.as_slice() else { unreachable!("a node a label") };
 
             // Require TAP interfaces for virtio-net + network_overrides and verify live UDP packet
             // delivery across every hop (review 541 #3515).
@@ -430,23 +509,23 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             tap_a.activate(&host_cidr, GW_MAC)?;
             let udp_echo = UdpEchoServer::start()?;
             eprintln!(
-                "saved-vm-multi-hop: virtio-net host={host_ip}:{} guest={guest_ip}",
+                "live-migration-ephemeral-multi-hop: virtio-net host={host_ip}:{} guest={guest_ip}",
                 udp_echo.port
             );
 
             // 1. Cold-boot VM on node A with initrd_path, ephemeral memory cell, ephemeral disk
             //    cell (`rootfs`, F_DISK + DAX window + vsock stream), vsock, virtio-net, and T2A.
-            let disk_cell = create_ephemeral_disk_cell(&socks[0], DISK_CAP)?;
+            let disk_cell = create_ephemeral_disk_cell(&node_a.sock, DISK_CAP)?;
             let uds_a = uds("lmfull", "node-a");
             let listen_a = listen(&uds_a, MULTI_PORT)?;
             let mut vm_a = Vm::new(2, RAM_MIB)?;
-            vm_a.memory_backend_ephemeral(&socks[0]);
+            vm_a.memory_backend_ephemeral(&node_a.sock);
             vm_a.guest_kernel()?;
             vm_a.initrd_root();
             if host_is_amd() {
                 vm_a.cpu_config(t2a_custom_cpu_config());
             }
-            vm_a.cell_id_served("rootfs", disk_cell, DISK_CAP, 0, &socks[0]);
+            vm_a.cell_id_served("rootfs", disk_cell, DISK_CAP, 0, &node_a.sock);
             vm_a.disk_window(WINDOW);
             vm_a.vsock(&uds_a);
             vm_a.network_interface("eth0", &tap_a.name, "06:00:ac:10:00:02");
@@ -462,132 +541,47 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 "node-a",
                 &Vm::api_socket("lmfull-a"),
             )?;
-            let mem_a = fc_a.memory.context("node-a missing memory cell")?;
+            let mem_cell = fc_a.memory.context("node-a missing memory cell")?;
             let stream_a = fc_a.accept_within(&listen_a, Some(Duration::from_secs(120)))?;
             let mut reader_a = BufReader::new(stream_a.try_clone()?);
             hear(&mut reader_a, "hop0-ready")?;
 
-            // --- HOP 1: node A -> node B ---
-            // Live-promote ephemeral standalone memory cell while Firecracker is running, and
-            // start background pre-copy promotion on the ephemeral disk cell.
-            let prom_mem_a = ctrls[0]
-                .call(async |c| {
-                    c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
-                        tenant: mem_a.tenant,
-                        cell: mem_a.id,
-                        token: 0,
-                    })
-                    .await
-                })
-                .context("hop1 promote_ephemeral_cell(mem_a)")?;
-            ensure!(prom_mem_a.cell == mem_a.id, "promoted memory cell ID mismatch");
-            ctrls[0]
-                .call(async |c| {
-                    c.prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest {
-                        tenant: disk_cell.tenant,
-                        cell: disk_cell.id,
-                        token: 0,
-                    })
-                    .await
-                })
-                .context("hop1 prepare_ephemeral_promotion(disk_cell)")?;
+            let cells = [mem_cell, disk_cell];
 
-            // Save it running: pause -> PUT /snapshot/create(Full, for_migration: true) -> v1 -> resume
-            // + SyncCell(mem_a) while VM continues mutating RAM & DAX disk!
-            fc_a.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
-            let snap_pre1 = dir.join("hop1-pre.state");
-            let v1 = fc_a.persist_memory_for_migration(&snap_pre1)?;
-            ensure!(v1.version != 0, "pre-copy persist must create real bucket version: {v1:?}");
-            ensure!(!v1.ephemeral, "promoted memory persist must not be ephemeral: {v1:?}");
+            // --- HOP 1: node A -> node B ---
+            // Both cells begin to move while the VM goes on to dirty its RAM and DAX files.
+            let moving = node_a.begin_moving(node_b, &cells)?;
             drop(reader_a);
             drop(stream_a);
-            fc_a.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
-            ctrls[0]
-                .call(async |c| {
-                    c.sync_cell(SyncCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
-                })
-                .context("hop1 pre-copy sync_cell(mem_a)")?;
-
-            // Let guest dirty RAM and DAX files after pre-copy.
             let mut stream_a2 = fc_a.accept_within(&listen_a, Some(Duration::from_secs(120)))?;
             writeln!(stream_a2, "after-precopy-1")?;
-            let mut reader_a2 = BufReader::new(stream_a2.try_clone()?);
-            hear(&mut reader_a2, "hop1-cutover-ready")?;
+            hear(&mut BufReader::new(stream_a2.try_clone()?), "hop1-cutover-ready")?;
 
-            // Cutover 1: pause -> second Full for_migration snapshot -> v2 -> release rootfs ->
-            // PromoteEphemeralCell(rootfs) + SyncCell(mem_a).
+            // Cutover 1: pause -> Full for_migration snapshot -> release rootfs -> the VM's process
+            // ended -> hand-over of both cells.
             fc_a.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
-            let snap_cut1 = dir.join("hop1-cut.state");
-            let v2 = fc_a.persist_memory_for_migration(&snap_cut1)?;
-            ensure!(v2.version != 0 && v2.version != v1.version, "cutover v2 mismatch: {v2:?}");
-            crate::dax_oracle::assert_handed_over(&socks[0], disk_cell, "hop1-cutover")?;
+            let snap1 = dir.join("hop1.state");
+            let kept = fc_a.persist_memory_for_migration(&snap1)?;
+            ensure!(kept.ephemeral && kept.cell == mem_cell.id, "hop 1 kept memory: {kept:?}");
+            crate::dax_oracle::assert_handed_over(&node_a.sock, disk_cell, "hop1-cutover")?;
             fc_a.request("PATCH", "/cladefs/rootfs", &serde_json::json!({ "state": "Released" }))?;
-
-            ctrls[0]
-                .call(async |c| {
-                    c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
-                        tenant: disk_cell.tenant,
-                        cell: disk_cell.id,
-                        token: 0,
-                    })
-                    .await
-                })
-                .context("hop1 promote_ephemeral_cell(disk_cell)")?;
-            ctrls[0]
-                .call(async |c| {
-                    c.sync_cell(SyncCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
-                })
-                .context("hop1 sync_cell(mem_a)")?;
-
-            // The VM stops, and node A lets go of its disk.
-            drop(reader_a2);
             drop(stream_a2);
             fc_a.kill()?;
+            node_a.hand_over(node_b, moving, &cells)?;
             tap_a.deactivate()?;
-            ctrls[0]
-                .call(async |c| {
-                    c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
-                        .await
-                })
-                .context("hop1 node-a drop_cell(disk_cell)")?;
+            tap_b.activate(&host_cidr, GW_MAC)?;
 
-            // Target node B: take + place disk at token=2, fork mem_a@v2 ephemerally, ServeMemory,
-            // PUT /snapshot/load with vsock_override, network_overrides, cladefs_overrides + stream,
-            // and clock_realtime: true!
-            ctrls[1]
-                .call(async |c| {
-                    c.create_cell(CreateCellRequest {
-                        capacity: DISK_CAP,
-                        tenant: disk_cell.tenant,
-                        cell: disk_cell.id,
-                        kind: CellKind::Disk.into(),
-                        ..Default::default()
-                    })
-                    .await
-                })
-                .context("hop1 node-b create_cell(disk_cell)")?;
-            ctrls[1]
-                .call(async |c| {
-                    c.place_cell(PlaceCellRequest {
-                        tenant: disk_cell.tenant,
-                        cell: disk_cell.id,
-                        token: 2,
-                        require_fsync: None,
-                    })
-                    .await
-                })
-                .context("hop1 node-b place_cell(disk_cell)")?;
-
+            // Node B: ServeMemory of the memory cell, PUT /snapshot/load with vsock_override,
+            // network_overrides, cladefs_overrides + stream, and clock_realtime: true!
             let uds_b = uds("lmfull", "node-b");
             let listen_b = listen(&uds_b, MULTI_PORT)?;
             let mem_sock_b = memory_socket("lmfull-b");
-            let mem_b = serve_ephemeral_forked_memory(&socks[1], v2, &mem_sock_b)?;
+            serve_existing_memory(&node_b.sock, mem_cell, &mem_sock_b)?;
             let mut fc_b =
                 Firecracker::spawn(dir, "node-b", &Vm::api_socket("lmfull-b"), None, &[])?;
-            fc_b.memory = Some(mem_b);
-
+            fc_b.memory = Some(mem_cell);
             let load_b = serde_json::json!({
-                "snapshot_path": snap_cut1,
+                "snapshot_path": snap1,
                 "mem_backend": { "backend_type": "Mappings", "backend_path": mem_sock_b },
                 "resume_vm": true,
                 "clock_realtime": true,
@@ -596,7 +590,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     serde_json::json!([{
                         "id": "rootfs",
                         "path_on_host": disk_cell.to_string(),
-                        "cladefsd_socket": socks[1],
+                        "cladefsd_socket": node_b.sock,
                     }]),
                     &["rootfs"],
                     &uds_b,
@@ -608,121 +602,45 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             });
             fc_b.request("PUT", "/snapshot/load", &load_b)?;
 
-            // Cut the host-side gateway IP over to tap_b.
-            tap_b.activate(&host_cidr, GW_MAC)?;
-            ctrls[0]
-                .call(async |c| {
-                    c.delete_cell(DeleteCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
-                })
-                .context("hop1 node-a delete_cell(mem_a)")?;
-
             let mut stream_b = fc_b.accept_within(&listen_b, Some(Duration::from_secs(120)))?;
             writeln!(stream_b, "on-node-b")?;
             let mut reader_b = BufReader::new(stream_b.try_clone()?);
             hear(&mut reader_b, "hop1-verified")?;
 
-            // --- HOP 2: node B -> node C (live-promoting forked ephemeral mem_b after mem_a deleted!) ---
-            let prom_mem_b = ctrls[1]
-                .call(async |c| {
-                    c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
-                        tenant: mem_b.tenant,
-                        cell: mem_b.id,
-                        token: 0,
-                    })
-                    .await
-                })
-                .context("hop2 promote_ephemeral_cell(mem_b)")?;
-            ensure!(prom_mem_b.cell == mem_b.id, "hop 2 promoted memory cell ID mismatch");
-
-            // Pre-copy 2
-            fc_b.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
-            let snap_pre2 = dir.join("hop2-pre.state");
-            let v3 = fc_b.persist_memory_for_migration(&snap_pre2)?;
-            ensure!(v3.version != 0 && !v3.ephemeral, "hop 2 pre-copy v3 invalid: {v3:?}");
+            // --- HOP 2: node B -> node C ---
+            // Both cells begin to move while the VM goes on to dirty its RAM and DAX files.
+            let moving = node_b.begin_moving(node_c, &cells)?;
             drop(reader_b);
             drop(stream_b);
-            fc_b.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
-            ctrls[1]
-                .call(async |c| {
-                    c.sync_cell(SyncCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
-                })
-                .context("hop2 pre-copy sync_cell(mem_b)")?;
-
             let mut stream_b2 = fc_b.accept_within(&listen_b, Some(Duration::from_secs(120)))?;
             writeln!(stream_b2, "after-precopy-2")?;
-            let mut reader_b2 = BufReader::new(stream_b2.try_clone()?);
-            hear(&mut reader_b2, "hop2-cutover-ready")?;
+            hear(&mut BufReader::new(stream_b2.try_clone()?), "hop2-cutover-ready")?;
 
-            // Cutover 2
+            // Cutover 2: pause -> Full for_migration snapshot -> release rootfs -> the VM's process
+            // ended -> hand-over of both cells.
             fc_b.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
-            let snap_cut2 = dir.join("hop2-cut.state");
-            let v4 = fc_b.persist_memory_for_migration(&snap_cut2)?;
-            ensure!(
-                v4.version != 0 && v4.version != v3.version,
-                "hop 2 cutover v4 invalid: {v4:?}"
-            );
-            crate::dax_oracle::assert_handed_over(&socks[1], disk_cell, "hop2-cutover")?;
+            let snap2 = dir.join("hop2.state");
+            let kept = fc_b.persist_memory_for_migration(&snap2)?;
+            ensure!(kept.ephemeral && kept.cell == mem_cell.id, "hop 2 kept memory: {kept:?}");
+            crate::dax_oracle::assert_handed_over(&node_b.sock, disk_cell, "hop2-cutover")?;
             fc_b.request("PATCH", "/cladefs/rootfs", &serde_json::json!({ "state": "Released" }))?;
-            ctrls[1]
-                .call(async |c| {
-                    c.sync_cell(SyncCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
-                        .await
-                })
-                .context("hop2 sync_cell(disk_cell)")?;
-            ctrls[1]
-                .call(async |c| {
-                    c.sync_cell(SyncCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
-                })
-                .context("hop2 sync_cell(mem_b)")?;
-
-            // The VM stops, and node B lets go of its disk.
-            drop(reader_b2);
             drop(stream_b2);
             fc_b.kill()?;
+            node_b.hand_over(node_c, moving, &cells)?;
             tap_b.deactivate()?;
-            ctrls[1]
-                .call(async |c| {
-                    c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
-                        .await
-                })
-                .context("hop2 node-b drop_cell(disk_cell)")?;
+            tap_c.activate(&host_cidr, GW_MAC)?;
 
-            // Target node C: take + place disk at token=3, fork mem_b@v4 ephemerally, ServeMemory,
-            // PUT /snapshot/load -> resume!
-            ctrls[2]
-                .call(async |c| {
-                    c.create_cell(CreateCellRequest {
-                        capacity: DISK_CAP,
-                        tenant: disk_cell.tenant,
-                        cell: disk_cell.id,
-                        kind: CellKind::Disk.into(),
-                        ..Default::default()
-                    })
-                    .await
-                })
-                .context("hop2 node-c create_cell(disk_cell)")?;
-            ctrls[2]
-                .call(async |c| {
-                    c.place_cell(PlaceCellRequest {
-                        tenant: disk_cell.tenant,
-                        cell: disk_cell.id,
-                        token: 3,
-                        require_fsync: None,
-                    })
-                    .await
-                })
-                .context("hop2 node-c place_cell(disk_cell)")?;
-
+            // Node C: ServeMemory of the memory cell, PUT /snapshot/load with vsock_override,
+            // network_overrides, cladefs_overrides + stream, and clock_realtime: true!
             let uds_c = uds("lmfull", "node-c");
             let listen_c = listen(&uds_c, MULTI_PORT)?;
             let mem_sock_c = memory_socket("lmfull-c");
-            let mem_c = serve_ephemeral_forked_memory(&socks[2], v4, &mem_sock_c)?;
+            serve_existing_memory(&node_c.sock, mem_cell, &mem_sock_c)?;
             let mut fc_c =
                 Firecracker::spawn(dir, "node-c", &Vm::api_socket("lmfull-c"), None, &[])?;
-            fc_c.memory = Some(mem_c);
-
+            fc_c.memory = Some(mem_cell);
             let load_c = serde_json::json!({
-                "snapshot_path": snap_cut2,
+                "snapshot_path": snap2,
                 "mem_backend": { "backend_type": "Mappings", "backend_path": mem_sock_c },
                 "resume_vm": true,
                 "clock_realtime": true,
@@ -731,7 +649,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     serde_json::json!([{
                         "id": "rootfs",
                         "path_on_host": disk_cell.to_string(),
-                        "cladefsd_socket": socks[2],
+                        "cladefsd_socket": node_c.sock,
                     }]),
                     &["rootfs"],
                     &uds_c,
@@ -743,14 +661,6 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             });
             fc_c.request("PUT", "/snapshot/load", &load_c)?;
 
-            // Cut the host-side gateway IP over to tap_c.
-            tap_c.activate(&host_cidr, GW_MAC)?;
-            ctrls[1]
-                .call(async |c| {
-                    c.delete_cell(DeleteCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
-                })
-                .context("hop2 node-b delete_cell(mem_b)")?;
-
             let mut stream_c = fc_c.accept_within(&listen_c, Some(Duration::from_secs(120)))?;
             writeln!(stream_c, "on-node-c")?;
             hear(&mut BufReader::new(stream_c), "done-hop2")?;
@@ -761,34 +671,16 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     "host UDP echo server never received {probe:?} over migrated virtio-net"
                 );
             }
-            ctrls[2]
-                .call(async |c| {
-                    c.delete_cell(DeleteCellRequest { tenant: mem_c.tenant, cell: mem_c.id }).await
-                })
-                .context("node-c delete_cell(mem_c)")?;
+            for cell in cells {
+                node_c.delete(cell)?;
+            }
 
-            // Confirm 0 versions were ever created on the handed-over disk cell.
-            let disk_versions = ctrls[2]
-                .call(async |c| {
-                    c.list_versions(ListVersionsRequest {
-                        tenant: disk_cell.tenant,
-                        cell: disk_cell.id,
-                    })
-                    .await
-                })
-                .context("node-c list_versions(disk_cell)")?;
-            ensure!(
-                disk_versions.versions.is_empty(),
-                "migrated disk cell should have 0 versions: {:?}",
-                disk_versions.versions
-            );
-
-            println!("OK saved-vm-multi-hop");
+            println!("OK live-migration-ephemeral-multi-hop");
             Ok(())
         }
     }
 
-    impl Test for TestSavedVmMultiHop {
+    impl Test for TestLiveMigrationEphemeralMultiHop {
         fn linux_only(&self) -> Option<&'static str> {
             Some(crate::LINUX_ONLY_TAP)
         }
@@ -811,14 +703,16 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
             let output = String::from_utf8_lossy(&stdout);
-            if !output.contains("OK saved-vm-multi-hop") {
-                return TestOutcome::Fail(format!("missing OK saved-vm-multi-hop\n{output}"));
+            if !output.contains("OK live-migration-ephemeral-multi-hop") {
+                return TestOutcome::Fail(format!(
+                    "missing OK live-migration-ephemeral-multi-hop\n{output}"
+                ));
             }
             TestOutcome::Pass
         }
     }
 
-    /// Simulated host RAM limit for each `cladefsd` daemon in `saved-vm-oversized-ram`.
+    /// Simulated host RAM limit for each `cladefsd` daemon in `live-migration-oversized-ram`.
     const OVERSIZED_DAEMON_HOST_MEMORY: u64 = 3 << 30;
     /// Generic KASAN populates one shadow byte per eight bytes of guest RAM during boot.
     /// At 32 GiB the shadow alone consumes the entire 4 GiB no-swap VMM budget (board 18051).
@@ -850,7 +744,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         u32::try_from(chosen).context("oversized_mib overflow")
     }
 
-    impl TestSavedVmOversizedRam {
+    impl TestLiveMigrationOversizedRam {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             let dir = &test_setup.tmp_dir;
@@ -866,54 +760,29 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     "guest RAM must exceed the combined VMM and daemon memory limits"
                 );
                 eprintln!(
-                    "saved-vm-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB, vmm_cgroup={} MiB, daemon_host={} MiB",
+                    "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB, vmm_cgroup={} MiB, daemon_host={} MiB",
                     vmm_max / MIB,
                     OVERSIZED_DAEMON_HOST_MEMORY / MIB,
                 );
             } else {
                 eprintln!(
-                    "saved-vm-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB (uncapped: no OS cgroup cap)"
+                    "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB (uncapped: no OS cgroup cap)"
                 );
             }
 
-            let bucket_dir = dir.join("shared-bucket");
-            std::fs::create_dir_all(&bucket_dir)?;
-            let bucket_url = format!("file://{}/", bucket_dir.display());
             let sockets = tempfile::Builder::new().prefix("cladefs-lmovr").tempdir()?;
-
-            let mut daemons = Vec::new();
-            let mut socks = Vec::new();
-            let mut ctrls = Vec::new();
-            for (idx, label) in ["src", "dst"].iter().enumerate() {
-                let cells_root = dir.join(format!("{label}-cells"));
-                let eph_dir = dir.join(format!("{label}-ephemeral"));
-                std::fs::create_dir_all(&cells_root)?;
-                std::fs::create_dir_all(&eph_dir)?;
-                let sock = sockets.path().join(format!("{label}.sock"));
-                let token = (idx + 1).to_string();
-                let daemon = spawn_host_daemon(
-                    test_setup,
-                    &sock,
-                    label,
-                    &[
-                        ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
-                        ("CLADEFSD_TOKEN", std::ffi::OsStr::new(&token)),
-                        ("CLADEFSD_ROOTS", cells_root.as_os_str()),
-                        ("CLADEFSD_EPHEMERAL", eph_dir.as_os_str()),
-                    ],
-                    OVERSIZED_DAEMON_HOST_MEMORY,
-                )?;
-                let ctrl = control(&sock)?;
-                daemons.push(daemon);
-                socks.push(sock);
-                ctrls.push(ctrl);
-            }
-            let _daemons = daemons;
+            let nodes = Node::spawn_all(
+                test_setup,
+                sockets.path(),
+                &["src", "dst"],
+                OVERSIZED_DAEMON_HOST_MEMORY,
+            )?;
+            let [src, dst] = nodes.as_slice() else { unreachable!("a node a label") };
 
             let uds_src = uds("lmovr", "src");
             let listen_src = listen(&uds_src, OVERSIZED_PORT)?;
             let mut vm_src = Vm::new(2, oversized_mib)?;
-            vm_src.memory_backend_ephemeral(&socks[0]);
+            vm_src.memory_backend_ephemeral(&src.sock);
             vm_src.cgroup_memory_max(vmm_max);
             vm_src.guest_kernel()?;
             vm_src.initrd_root();
@@ -927,36 +796,23 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 "src",
                 &Vm::api_socket("lmovr-src"),
             )?;
-            let mem_src = fc_src.memory.context("src missing memory cell")?;
+            let mem_cell = fc_src.memory.context("src missing memory cell")?;
             let stream_src = fc_src.accept_within(&listen_src, Some(Duration::from_secs(120)))?;
             hear(&mut BufReader::new(stream_src), "oversized-ready")?;
 
-            // Live-promote memory cell, persist, sync, fork ephemerally on dst, load & resume.
-            ctrls[0]
-                .call(async |c| {
-                    c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
-                        tenant: mem_src.tenant,
-                        cell: mem_src.id,
-                        token: 0,
-                    })
-                    .await
-                })
-                .context("src promote_ephemeral_cell(mem_src)")?;
+            // Its memory cell begins to move as the VM runs, and is handed over once it is gone.
+            let moving = src.begin_moving(dst, &[mem_cell])?;
             fc_src.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap = dir.join("oversized.state");
-            let v1 = fc_src.persist_memory_for_migration(&snap)?;
-            ensure!(v1.version != 0 && !v1.ephemeral, "oversized persist invalid: {v1:?}");
-            ctrls[0]
-                .call(async |c| {
-                    c.sync_cell(SyncCellRequest { tenant: mem_src.tenant, cell: mem_src.id }).await
-                })
-                .context("src sync_cell(mem_src)")?;
+            let kept = fc_src.persist_memory_for_migration(&snap)?;
+            ensure!(kept.ephemeral && kept.cell == mem_cell.id, "oversized kept memory: {kept:?}");
             fc_src.kill()?;
+            src.hand_over(dst, moving, &[mem_cell])?;
 
             let uds_dst = uds("lmovr", "dst");
             let listen_dst = listen(&uds_dst, OVERSIZED_PORT)?;
             let mem_sock_dst = memory_socket("lmovr-dst");
-            let mem_dst = serve_ephemeral_forked_memory(&socks[1], v1, &mem_sock_dst)?;
+            serve_existing_memory(&dst.sock, mem_cell, &mem_sock_dst)?;
             let mut fc_dst = Firecracker::spawn_with_memory_max(
                 dir,
                 "dst",
@@ -965,7 +821,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 &[],
                 Some(vmm_max),
             )?;
-            fc_dst.memory = Some(mem_dst);
+            fc_dst.memory = Some(mem_cell);
             fc_dst.request(
                 "PUT",
                 "/snapshot/load",
@@ -978,31 +834,19 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 }),
             )?;
 
-            ctrls[0]
-                .call(async |c| {
-                    c.delete_cell(DeleteCellRequest { tenant: mem_src.tenant, cell: mem_src.id })
-                        .await
-                })
-                .context("src delete_cell(mem_src) after its VM process was killed")?;
-
             let mut stream_dst =
                 fc_dst.accept_within(&listen_dst, Some(Duration::from_secs(120)))?;
             writeln!(stream_dst, "verify-oversized")?;
             hear(&mut BufReader::new(stream_dst), "done-oversized")?;
             fc_dst.kill()?;
-            ctrls[1]
-                .call(async |c| {
-                    c.delete_cell(DeleteCellRequest { tenant: mem_dst.tenant, cell: mem_dst.id })
-                        .await
-                })
-                .context("dst delete_cell(mem_dst) after its VM process was killed")?;
+            dst.delete(mem_cell)?;
 
-            println!("OK saved-vm-oversized-ram");
+            println!("OK live-migration-oversized-ram");
             Ok(())
         }
     }
 
-    impl Test for TestSavedVmOversizedRam {
+    impl Test for TestLiveMigrationOversizedRam {
         fn should_run(&self) -> ShouldRun {
             cladefs_guest_should_run()
         }
@@ -1017,8 +861,10 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
             let output = String::from_utf8_lossy(&stdout);
-            if !output.contains("OK saved-vm-oversized-ram") {
-                return TestOutcome::Fail(format!("missing OK saved-vm-oversized-ram\n{output}"));
+            if !output.contains("OK live-migration-oversized-ram") {
+                return TestOutcome::Fail(format!(
+                    "missing OK live-migration-oversized-ram\n{output}"
+                ));
             }
             TestOutcome::Pass
         }
@@ -1217,7 +1063,7 @@ mod guest {
         }
     }
 
-    impl Test for TestSavedVmMultiHop {
+    impl Test for TestLiveMigrationEphemeralMultiHop {
         fn in_guest(self: Box<Self>) {
             let host_ip = std::env::var("HOST_NET_IP").expect("HOST_NET_IP must be set");
             let guest_ip = std::env::var("GUEST_NET_IP").expect("GUEST_NET_IP must be set");
@@ -1298,7 +1144,7 @@ mod guest {
         }
     }
 
-    impl Test for TestSavedVmOversizedRam {
+    impl Test for TestLiveMigrationOversizedRam {
         fn in_guest(self: Box<Self>) {
             let buf = pattern(4 * MIB as usize, 0xa5);
             let stream = connect_host(OVERSIZED_PORT);
