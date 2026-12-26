@@ -482,10 +482,9 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
             crate::disk::line()
         );
         if name == "out of service" {
-            // Every writer's commit (extent and F_DISK alike) waits at the lag bound, and has since
-            // its guests had written a lag's worth while the bucket failed, two thirds of the
-            // failure at most. Looked at now, so that no wait of before the failure or after it
-            // counts.
+            // Every writer's commit (extent and F_DISK alike) waits at the lag bound, and has for the
+            // last eighth of the failure at least, its guests having written a lag's worth before.
+            // Looked at now, so that no wait of before the failure or after it counts.
             let at_least = run.mul_f64(0.05);
             for (vm, wrote) in wrote.iter().enumerate() {
                 let cell = *wrote.cell.get().unwrap();
