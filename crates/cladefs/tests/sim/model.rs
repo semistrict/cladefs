@@ -7,6 +7,7 @@
 //! `VersionReader`s).
 
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
+use super::logs::Logs;
 use super::observer::{CellAbstractState, WalPhase};
 use cladefs::cladefsd::control::proto::CellHandover;
 use cladefs_core::ExtentId;
@@ -264,14 +265,11 @@ pub struct CellModel {
     pub settled: BTreeMap<ExtentId, Settled>,
     /// What a read settled last of each extent, there or not, whatever became of it since.
     pub last_settled: BTreeMap<ExtentId, bool>,
-    /// The hosts that may have a log of the cell to go on from. One the cell left does so as long as
-    /// no commit of a later owner's is in the bucket (rule `wal_follows`), and brings back what its
-    /// log holds, whatever the hosts between read.
-    pub logs: BTreeSet<u8>,
-    /// The hosts whose log may hold a commit of an extent that the bucket may lack.
-    pub logged: BTreeMap<ExtentId, BTreeSet<u8>>,
-    /// True once a commit that changed the cell was told on its owner, since that took it: in the
-    /// bucket, it ends every other host's log.
+    /// What its hosts' logs and its Peer WAL may hold that the bucket lacks, and may bring back
+    /// whatever the hosts between read.
+    pub logs: Logs,
+    /// True once a commit that changed the cell was told on its owner, or on the one that handed it
+    /// over to it, since that took it: in the bucket, it ends every other host's log.
     pub changed_by_owner: bool,
     /// Extents whose write or free was interrupted by error, crash, forced takeover, or rival race:
     /// allowed to read either exact `BlockSpec::bytes()` or `ENOENT`, NEVER corrupted bytes.
@@ -346,8 +344,7 @@ impl CellModel {
             ordered_freed: BTreeMap::new(),
             settled: BTreeMap::new(),
             last_settled: BTreeMap::new(),
-            logs: BTreeSet::from([owner]),
-            logged: BTreeMap::new(),
+            logs: Logs::new(owner),
             changed_by_owner: false,
             unsure: BTreeMap::new(),
             wal,
@@ -462,7 +459,7 @@ impl CellModel {
     /// The write of `extent` was acknowledged by a commit of `commit`.
     pub fn write_acknowledged(&mut self, extent: ExtentId, spec: BlockSpec, commit: SimCommit) {
         self.next_seq = self.next_seq.max(extent.sequence + 1);
-        self.logged_by_owner(extent);
+        self.committed(extent);
         if commit == SimCommit::Ordered && self.wal_may_be_dropped() {
             self.unsure.insert(extent, spec);
             return;
@@ -471,7 +468,7 @@ impl CellModel {
         self.unsure.remove(&extent);
         match commit {
             SimCommit::Uploaded => {
-                self.logged.remove(&extent);
+                self.logs.uploaded(self.owner, extent);
                 self.freed.remove(&extent);
                 self.durable.insert(extent, spec);
             }
@@ -493,7 +490,7 @@ impl CellModel {
             self.free_interrupted(extent);
             return;
         }
-        self.logged_by_owner(extent);
+        self.committed(extent);
         // One freed before changes nothing.
         let held = self.must_read_extents(true).remove(&extent);
         self.changed_by_owner |= held.is_some();
@@ -502,7 +499,7 @@ impl CellModel {
         self.settled.remove(&extent);
         match commit {
             SimCommit::Uploaded => {
-                self.logged.remove(&extent);
+                self.logs.uploaded(self.owner, extent);
                 self.durable.remove(&extent);
                 self.unsure.remove(&extent);
                 self.freed.insert(extent);
@@ -514,7 +511,7 @@ impl CellModel {
 
     /// The free of `extent` failed, or its commit did: it may have landed all the same.
     pub fn free_interrupted(&mut self, extent: ExtentId) {
-        self.logged_by_owner(extent);
+        self.committed(extent);
         let held = [&mut self.durable, &mut self.wal_durable, &mut self.ordered_pending]
             .map(|extents| extents.remove(&extent));
         let settled = self.settled.remove(&extent).map(|settled| settled.spec);
@@ -523,26 +520,9 @@ impl CellModel {
         }
     }
 
-    fn logged_by_owner(&mut self, extent: ExtentId) {
-        self.logged.entry(extent).or_default().insert(self.owner);
-    }
-
-    /// The owner's log may hold what any log did: it was handed them, or read them from a Peer WAL.
-    fn logs_all_known(&mut self) {
-        for hosts in self.logged.values_mut() {
-            hosts.insert(self.owner);
-        }
-    }
-
-    /// Whether another host than its owner may go on from a log that says otherwise of `extent`.
-    fn left_in_a_log(&self, extent: ExtentId) -> bool {
-        let hosts = self.logged.get(&extent).into_iter().flatten();
-        hosts.into_iter().any(|host| *host != self.owner && self.logs.contains(host))
-    }
-
-    /// `host` has nothing of the cell more: no log to go on from.
-    pub fn copy_dropped(&mut self, host: u8) {
-        self.logs.remove(&host);
+    /// A commit that wrote or freed `extent` may have landed on its owner.
+    fn committed(&mut self, extent: ExtentId) {
+        self.logs.committed(self.owner, extent, self.is_wal());
     }
 
     /// Settles `unsure` extents by what the live owner read. That proves an extent present or
@@ -577,20 +557,22 @@ impl CellModel {
         let mut freed = std::mem::take(&mut self.wal_freed);
         freed.append(&mut self.ordered_freed);
         if std::mem::take(&mut self.changed_by_owner) {
-            self.logs = BTreeSet::from([self.owner]);
+            self.logs.end_all_but(self.owner);
         }
         let settled = std::mem::take(&mut self.settled);
         let before = settled.len();
         for (extent, settled) in settled {
             match settled.there {
-                _ if self.left_in_a_log(extent) => self.settled.insert(extent, settled).map(drop),
+                _ if self.logs.left(self.owner, extent) => {
+                    self.settled.insert(extent, settled).map(drop)
+                }
                 true => written.insert(extent, settled.spec).map(drop),
                 false => freed.insert(extent, settled.spec).map(drop),
             };
         }
         let sealed = self.settled.len() < before;
         for extent in written.keys().chain(freed.keys()) {
-            self.logged.remove(extent);
+            self.logs.uploaded(self.owner, *extent);
         }
         for (extent, spec) in written {
             self.freed.remove(&extent);
@@ -626,8 +608,14 @@ impl CellModel {
         self.head_durable || !self.wal_durable.is_empty() || !self.wal_freed.is_empty()
     }
 
-    /// The cell taken on `owner`, with `token`.
-    pub fn taken(&mut self, owner: u8, token: u64) {
+    /// The cell taken on `owner`, with `token`, its Peer WAL dropped as told if `force_drop_wal`.
+    pub fn taken(&mut self, owner: u8, token: u64, force_drop_wal: bool) {
+        if force_drop_wal {
+            self.wal_dropped();
+            self.logs.taken_without_wal(owner);
+        } else {
+            self.logs.taken(owner);
+        }
         if self.owner != owner {
             self.stale_tokens.push(self.token);
             self.moves = self.moves.saturating_add(1);
@@ -641,10 +629,6 @@ impl CellModel {
         }
         self.settings_told &= self.owner == owner && !self.needs_reopen;
         self.owner = owner;
-        self.logs.insert(owner);
-        if self.is_wal() {
-            self.logs_all_known();
-        }
         self.fenced(token);
         self.needs_reopen = false;
         self.contested = false;
@@ -659,7 +643,7 @@ impl CellModel {
 
     /// The cell's files are gone from its host, as with the host's disk.
     pub fn dropped(&mut self) {
-        self.copy_dropped(self.owner);
+        self.logs.dropped(self.owner);
         self.files_left();
     }
 
@@ -690,8 +674,8 @@ impl CellModel {
         self.wal.phase = WalPhase::DeclaredLost;
     }
 
-    /// Its WAL was dropped by a take told to, or may be yet by one ([`Self::forced_take_timed_out`]).
-    pub fn wal_dropped(&mut self) {
+    /// Its WAL was dropped by a take told to, or may be yet by one ([`Self::forced_take_unsure`]).
+    fn wal_dropped(&mut self) {
         self.demote_wal_to_unsure();
         self.wal.phase = WalPhase::DeclaredLost;
     }
@@ -699,7 +683,7 @@ impl CellModel {
     /// The commit of `written` ended without a sure outcome.
     pub fn maybe_written(&mut self, written: Vec<(ExtentId, BlockSpec)>) {
         for (extent, _) in &written {
-            self.logged_by_owner(*extent);
+            self.committed(*extent);
         }
         self.unsure.extend(written);
     }
@@ -717,17 +701,16 @@ impl CellModel {
     pub fn handed_over(&mut self, installed: bool) {
         let Some(handing) = self.handing.take() else { return };
         self.stale_tokens.push(self.token);
-        self.owner = handing.target;
-        self.changed_by_owner = false;
+        let source = std::mem::replace(&mut self.owner, handing.target);
         self.fenced(handing.plan.cells[0].target_token);
         self.moves = self.moves.saturating_add(1);
         self.contested = false;
         (self.needs_reopen, self.disk_lost) = (!installed, !installed);
         self.opened_by_owner = false;
         if installed {
-            self.logs.insert(self.owner);
-            self.logs_all_known();
+            self.logs.handed(source, self.owner);
         } else {
+            self.changed_by_owner = false;
             self.settings_told = false;
             self.demote_ordered_to_unsure();
             self.owner_files_left();
@@ -764,10 +747,10 @@ impl CellModel {
     /// The ephemeral cell was handed over to `host`, whose incarnation is `incarnation`: lost there
     /// if that host's disk was, as only the incarnation before could have taken it.
     pub fn ephemeral_handed_over(&mut self, host: u8, incarnation: u64) {
-        self.owner = host;
+        let source = std::mem::replace(&mut self.owner, host);
         // Its source has it no more, and no host takes it.
-        self.logs = BTreeSet::from([host]);
-        self.logs_all_known();
+        self.logs.handed(source, host);
+        self.logs.end_all_but(host);
         self.moves = self.moves.saturating_add(1);
         if let Some(ephemeral) = self.ephemeral.as_mut() {
             (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::No, None);
@@ -885,7 +868,7 @@ impl CellModel {
             extents.retain(|extent, _| extent.cell != cell);
         }
         self.settled.retain(|extent, _| extent.cell != cell);
-        self.logged.retain(|extent, _| extent.cell != cell);
+        self.logs.forget_extents_of(cell);
         for version in &mut self.versions {
             version.durable.retain(|extent, _| extent.cell != cell);
             version.unsure.retain(|extent, _| extent.cell != cell);
@@ -1031,7 +1014,7 @@ impl ClusterModel {
                 continue;
             }
             if lose_disk {
-                cell.copy_dropped(host);
+                cell.logs.dropped(host);
                 if let Some(handing) = cell.handing.as_mut().filter(|h| h.target == host) {
                     handing.target_lost = true;
                 }

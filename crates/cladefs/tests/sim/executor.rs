@@ -22,12 +22,12 @@ use super::observer::{
 use super::ops::{
     DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk,
 };
+use super::reopening::ObjectsCopy;
 use super::rpc::{
     CreateSpec, ForkSpec, TakeSpec, create_cell_req, fork_cell_req, set_disk_governance_req,
     set_scoped_peers_req, take_cell_req,
 };
 use super::tape;
-use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::Daemon;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
@@ -169,6 +169,8 @@ pub(super) struct ExecCtx {
     pub(super) large_extents_written: usize,
     /// The hosts whose daemon was started during the last call ([`ExecCtx::ask`]).
     pub(super) rebooted: BTreeSet<u8>,
+    /// Whether the last call's daemon was gone before it answered, not only slow to.
+    pub(super) hung_up: bool,
 }
 
 /// Why a cell was not taken ([`ExecCtx::take_or_place`]).
@@ -306,10 +308,12 @@ impl ExecCtx {
     ) -> Result<T, Option<tonic::Status>> {
         let answered = madsim::time::timeout(STEP_RPC_TIMEOUT, call).await;
         self.rebooted = self.note_reboots();
+        let gone = |status: &tonic::Status| status.code() == tonic::Code::Unavailable;
+        self.hung_up = matches!(&answered, Ok(Err(status)) if gone(status));
         match answered {
             Ok(Ok(answer)) => Ok(answer.into_inner()),
             // No daemon says so: the connection does, once its host is gone.
-            Ok(Err(status)) if status.code() == tonic::Code::Unavailable => Err(None),
+            Ok(Err(_)) if self.hung_up => Err(None),
             Ok(Err(status)) => Err(Some(status)),
             Err(_) => Err(None),
         }
@@ -333,24 +337,19 @@ impl ExecCtx {
         let cell = &self.model.cells[idx];
         let dropping = DropCellRequest { tenant: cell.tenant, cell: cell.cell };
         self.ask(cli.drop_cell(dropping)).await?;
-        self.model.cells[idx].copy_dropped(host);
+        self.model.cells[idx].logs.dropped(host);
         Ok(())
     }
 
-    /// Whether cell `idx`'s head is at `token` or past it: a taking with it landed. `None` if the
-    /// bucket tells not.
-    async fn landed(&self, idx: usize, token: u64) -> Option<bool> {
+    /// Whether cell `idx`'s head is at `token` or past it: a taking with it landed.
+    async fn landed(&self, idx: usize, token: u64) -> bool {
         let cell = &self.model.cells[idx];
         let id = CellId { tenant: cell.tenant, id: cell.cell };
-        let head = match &self.cluster.objects {
-            // The objects themselves, whatever the bucket's faults.
-            Some(objects) => {
-                let bucket = ObjectBucket::new(objects.clone(), "");
-                bucket_cell::head::get(&bucket, id).await.expect("a bucket of no faults reads")
-            }
-            None => self.bucket_head_get(id).await,
-        };
-        head.map(|head| head.token >= token)
+        // The objects themselves, whatever the bucket's faults.
+        let ObjectsCopy { bucket, writing } = self.cluster.copy_objects();
+        writing.await;
+        let head = bucket_cell::head::get(&*bucket, id).await;
+        head.expect("a bucket of no faults reads").is_some_and(|head| head.token >= token)
     }
 
     /// Tells the model of a take of cell `idx` with `token`, told to drop its Peer WAL, that ended as
@@ -364,15 +363,14 @@ impl ExecCtx {
         let over = why.refused.as_ref().is_some_and(|status| {
             !matches!(status.code(), tonic::Code::DeadlineExceeded | tonic::Code::Cancelled)
         });
-        if over && landed == Some(false) {
+        if over && !landed {
             return self.observer().milestone("wal_kept_by_a_refused_drop");
         }
         self.model.cells[idx].forced_take_unsure();
-        if landed == Some(true) {
-            self.observer().milestone(match why.refused {
-                Some(_) => "wal_dropped_by_a_refused_take",
-                None => "wal_dropped_unanswering",
-            });
+        if landed && why.refused.is_some() {
+            self.observer().milestone("wal_dropped_by_a_refused_take");
+        } else if landed && self.hung_up {
+            self.observer().milestone("wal_dropped_by_a_dying_daemon");
         }
     }
 
@@ -462,7 +460,7 @@ impl ExecCtx {
             let cell = &mut self.model.cells[cell_idx];
             cell.maybe_dropped();
             if made.is_ok() {
-                cell.taken(owner, token);
+                cell.taken(owner, token, false);
                 opened = self.open_guest_on(cell_idx, owner).await;
             }
         }
@@ -884,7 +882,10 @@ impl ExecCtx {
             }
             taken => {
                 taken.map_err(NotTaken::taking)?;
-                self.model.cells[idx].on_left_copy = false;
+                // Made there, it had no files there to go on from.
+                let cell = &mut self.model.cells[idx];
+                cell.logs.dropped(host);
+                cell.on_left_copy = false;
                 return Ok(());
             }
         }
@@ -971,15 +972,10 @@ impl ExecCtx {
                         !force_drop_wal && c.is_wal() && c.wal.phase == WalPhase::WriterLostLocal;
                     // A take of a cell whose writer and backup are both lost may succeed only if all
                     // was uploaded before: its WAL's commits are still expected, and read back.
-                    let mut wal_milestone = None;
-                    if force_drop_wal {
-                        c.wal_dropped();
-                        wal_milestone = Some("wal_force_dropped");
-                    }
-                    c.taken(dst, new_token);
+                    c.taken(dst, new_token, force_drop_wal);
                     c.head_durable = true;
-                    if let Some(m) = wal_milestone {
-                        self.observer().milestone(m);
+                    if force_drop_wal {
+                        self.observer().milestone("wal_force_dropped");
                     }
                     // Recovered once all its lost writer was told reads back.
                     if recovered && self.op_guest_read_verify(Some(idx)).await == Outcome::Done {
@@ -2910,7 +2906,7 @@ impl ExecCtx {
                 Ok(()) => {
                     let cell_id = self.model.cells[idx].cell;
                     self.close_open_guest_for_cell(cell_id).await;
-                    self.model.cells[idx].taken(rival, new_tok);
+                    self.model.cells[idx].taken(rival, new_tok, false);
                     self.observer().milestone("rival_take_succeeded");
                     Outcome::Done
                 }
@@ -3462,6 +3458,7 @@ async fn execute_schedule(
                 reopened: 0,
                 large_extents_written: 0,
                 rebooted: BTreeSet::new(),
+                hung_up: false,
             };
 
             // Wait for initial hosts' control APIs to come online before issuing steps.

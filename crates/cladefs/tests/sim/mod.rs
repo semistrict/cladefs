@@ -17,6 +17,7 @@ pub mod corpus;
 pub mod coverage_guards;
 pub mod executor;
 pub mod heal;
+pub mod logs;
 pub mod model;
 pub mod observer;
 pub mod ops;
