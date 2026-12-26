@@ -922,6 +922,9 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "network_lossy",
         "reopen_equivalence_checked",
         "final_cell_verified",
+        "final_public_copy_dropped",
+        "final_ending_over",
+        "final_shredding_settled",
         "final_version_verified",
     ] {
         assert!(

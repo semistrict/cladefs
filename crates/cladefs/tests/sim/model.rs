@@ -102,7 +102,14 @@ pub struct PinnedReader {
     pub expected_unsure: BTreeMap<ExtentId, BlockSpec>,
 }
 
-/// Whether a cell is a public base on its owner, for all its manager was told.
+/// A call that ends a cell for good. A shredding outranks a deletion: asked again, it settles both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Ending {
+    Delete,
+    Shred,
+}
+
+/// Whether a host's copy of a cell is a public base, for all its manager was told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Publicness {
     No,
@@ -148,6 +155,9 @@ pub struct Handing {
     pub digests: Option<Vec<Vec<u8>>>,
     /// True once its target lost its disk (board 19633, as [`EphemeralModel::target_lost`]).
     pub target_lost: bool,
+    /// Whether its target's copy, once installed, is a public base: as its source's was as it
+    /// began, though its source lose its own meanwhile, but for what its files were asked since.
+    pub public: Publicness,
 }
 
 /// Peer WAL lifecycle state tracked for `SimFsync::Wal` cells.
@@ -218,6 +228,9 @@ pub struct CellModel {
     pub contested: bool,
     /// True once a deletion or a shredding ended without a sure outcome.
     pub maybe_deleted: bool,
+    /// The deletion or the shredding that gave no answer, if any did: its host goes on with it, so
+    /// that it may land at any moment, until asked again and answered.
+    pub ending: Option<Ending>,
     /// True if the last commit was told uploaded with nothing written, freed or failed since: a
     /// fresh daemon finds the cell as its owner has it.
     pub at_rest: bool,
@@ -228,13 +241,15 @@ pub struct CellModel {
     /// its head stays until its host is decommissioned. Or if its hand-over was stranded
     /// ([`Self::handing_stranded`]).
     pub lost: bool,
-    /// True while the capacity and the publicness the model holds are what its owner told: not
-    /// once it moved, its owner died, or their setting gave no answer.
-    pub settings_told: bool,
+    /// True while the capacity the model holds is what its owner told: not once it moved, its owner
+    /// died, or its setting gave no answer.
+    pub capacity_told: bool,
     /// True if the cell was shredded (cryptographically erased; reads must fail).
     pub shredded: bool,
-    /// Whether `owner` made the cell a public base, which it is on that host alone.
-    pub public: Publicness,
+    /// The hosts whose copy of the cell is a public base, or may be: a file of each copy's own says
+    /// so, which a copy the cell left keeps until it is dropped, and has when the cell is placed on
+    /// it again (board 19988). [`Self::public`] is its owner's.
+    public_on: BTreeMap<u8, Publicness>,
     /// True if a long-lived guest session is currently open on `owner`.
     pub guest_open: bool,
     /// Extents acknowledged durable in cold storage (survive any crash/takeover).
@@ -308,12 +323,13 @@ impl CellModel {
             on_left_copy: false,
             contested: false,
             maybe_deleted: false,
+            ending: None,
             at_rest: false,
             deleted: false,
             lost: false,
-            settings_told: true,
+            capacity_told: true,
             shredded: false,
-            public: Publicness::No,
+            public_on: BTreeMap::new(),
             guest_open: false,
             durable: BTreeMap::new(),
             freed: BTreeSet::new(),
@@ -370,7 +386,7 @@ impl CellModel {
         child_model.unsure = ver.unsure.clone();
         child_model.forked = true;
         // Its capacity is the version's, which the parent may have outgrown since.
-        child_model.settings_told = false;
+        child_model.capacity_told = false;
         child_model
     }
 
@@ -556,12 +572,8 @@ impl CellModel {
             self.moves = self.moves.saturating_add(1);
             self.demote_ordered_to_unsure();
             self.owner_files_left();
-            self.public = Publicness::No;
-        } else if self.disk_lost && self.public == Publicness::Yes {
-            // The marker is a file of its owner's, as the rest.
-            self.public = Publicness::Maybe;
         }
-        self.settings_told &= self.owner == owner && !self.needs_reopen;
+        self.capacity_told &= self.owner == owner && !self.needs_reopen;
         self.owner = owner;
         self.fenced(token);
         self.needs_reopen = false;
@@ -572,11 +584,51 @@ impl CellModel {
     /// The cell's drop from its host ended without a sure outcome: its local files may be gone.
     pub fn maybe_dropped(&mut self) {
         self.contested = true;
-        self.dropped();
+        self.copy_in_doubt(self.owner);
+        self.files_lost();
     }
 
     /// The cell's files are gone from its host, as with the host's disk.
     pub fn dropped(&mut self) {
+        self.copy_gone(self.owner);
+        self.files_lost();
+    }
+
+    /// Whether its owner's copy is a public base, which opens to no writer.
+    pub fn public(&self) -> Publicness {
+        self.public_on.get(&self.owner).copied().unwrap_or(Publicness::No)
+    }
+
+    /// Its owner's copy is a public base.
+    pub fn made_public(&mut self) {
+        self.public_on.insert(self.owner, Publicness::Yes);
+        self.handing_copies_either(Publicness::No);
+    }
+
+    /// `host` has no copy of the cell from before now: what it has, if any, was made since.
+    pub fn copy_gone(&mut self, host: u8) {
+        self.public_on.remove(&host);
+    }
+
+    /// The files of `host`'s copy may be gone, each for itself.
+    pub fn copy_in_doubt(&mut self, host: u8) {
+        if let Some(public) = self.public_on.get_mut(&host) {
+            *public = Publicness::Maybe;
+        }
+        if host == self.owner {
+            self.handing_copies_either(Publicness::Yes);
+        }
+    }
+
+    /// Its owner's copy, `before` until now, may be a public base or not from now on: a hand-over
+    /// under way may copy it as it was, or as it is.
+    fn handing_copies_either(&mut self, before: Publicness) {
+        if let Some(handing) = self.handing.as_mut().filter(|handing| handing.public == before) {
+            handing.public = Publicness::Maybe;
+        }
+    }
+
+    fn files_lost(&mut self) {
         self.disk_lost = true;
         self.demote_ordered_to_unsure();
         self.owner_files_left();
@@ -613,12 +665,16 @@ impl CellModel {
         self.unsure.extend(written);
     }
 
+    /// `ending`, asked of the cell's owner, gave no answer.
+    pub fn ending_unanswered(&mut self, ending: Ending) {
+        self.maybe_deleted = true;
+        self.ending = self.ending.max(Some(ending));
+    }
+
     /// Its making a public base ended without a sure outcome.
     pub fn maybe_made_public(&mut self) {
-        self.settings_told = false;
-        if self.public == Publicness::No {
-            self.public = Publicness::Maybe;
-        }
+        self.public_on.entry(self.owner).or_insert(Publicness::Maybe);
+        self.handing_copies_either(Publicness::No);
     }
 
     /// Its hand-over ended with its target placed: `installed` there, or gone with the disk its
@@ -626,6 +682,10 @@ impl CellModel {
     pub fn handed_over(&mut self, installed: bool) {
         let Some(handing) = self.handing.take() else { return };
         self.stale_tokens.push(self.token);
+        self.copy_gone(handing.target);
+        if installed && handing.public != Publicness::No {
+            self.public_on.insert(handing.target, handing.public);
+        }
         self.owner = handing.target;
         self.fenced(handing.plan.cells[0].target_token);
         self.moves = self.moves.saturating_add(1);
@@ -633,7 +693,7 @@ impl CellModel {
         (self.needs_reopen, self.disk_lost) = (!installed, !installed);
         self.opened_by_owner = false;
         if !installed {
-            self.settings_told = false;
+            self.capacity_told = false;
             self.demote_ordered_to_unsure();
             self.owner_files_left();
         }
@@ -906,6 +966,7 @@ impl ClusterModel {
                 continue;
             }
             if lose_disk {
+                cell.copy_gone(host);
                 if let Some(handing) = cell.handing.as_mut().filter(|h| h.target == host) {
                     handing.target_lost = true;
                 }
@@ -930,7 +991,7 @@ impl ClusterModel {
             }
             if cell.owner == host {
                 cell.guest_open = false;
-                cell.settings_told = false;
+                cell.capacity_told = false;
                 cell.disk_lost |= lose_disk;
                 cell.owner_files_left();
                 if cell.is_ephemeral() {

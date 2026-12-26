@@ -12,14 +12,15 @@
 use super::cluster::{Cluster, STARTED_WITHIN, cells_marked};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
-use super::model::{Migrating, Publicness, is_loss_error};
+use super::model::{Ending, Migrating, Publicness, is_loss_error};
 use super::observer::{CoverageReport, Outcome};
 use super::reopening::is_staging;
 use bucket_cell::layout::{CellId, Head};
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
-    AbortEphemeralMigrationRequest, DropCellRequest, HandOverEphemeralCellRequest,
-    ListDisksRequest, SetDiskLimitRequest, SetMemoryLimitRequest, SyncCellRequest,
+    AbortEphemeralMigrationRequest, AbortEphemeralPromotionRequest, DeleteCellRequest,
+    DropCellRequest, HandOverEphemeralCellRequest, ListDisksRequest, SetDiskLimitRequest,
+    SetMemoryLimitRequest, ShredCellRequest, SyncCellRequest,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
@@ -110,6 +111,10 @@ impl ExecCtx {
     /// so, that the collector leaves no garbage and takes nothing live.
     pub(super) async fn heal_and_verify(mut self) -> (Cluster, CoverageReport, StateTrace) {
         self.heal().await;
+        // First of all: what still lands takes a cell from under whatever reads it.
+        for idx in 0..self.model.cells.len() {
+            Box::pin(self.settle_ending(idx)).await;
+        }
         // Before anything is closed: what a daemon's memory got wrong goes with the cell's closing.
         for h in 1..=self.host_count() {
             self.check_reopened(h).await;
@@ -268,9 +273,85 @@ impl ExecCtx {
         head_healed(&self.cluster, cell).await
     }
 
-    /// Holds cell `idx` against the model: everything told durable reads back, everything told
-    /// freed stays so, and it syncs, which leaves nothing in a Peer WAL.
-    async fn verify_surviving_cell(&mut self, idx: usize) {
+    /// Asks a deletion or a shredding of cell `idx` that gave no answer again, as its manager must:
+    /// its host went on with it, and answers this one once that one is over.
+    async fn settle_ending(&mut self, idx: usize) {
+        let Some(ending) = self.model.cells[idx].ending.take() else { return };
+        if self.model.cells[idx].deleted {
+            return;
+        }
+        self.settle_handing_healed(idx).await;
+        let cell = self.model.cells[idx].clone();
+        if cell.deleted {
+            return;
+        }
+        self.close_open_guest_for_cell(cell.cell).await;
+        let mut cli = self.control_healed(cell.owner).await;
+        let healing = madsim::time::Instant::now();
+        loop {
+            let (tenant, cell_id) = (cell.tenant, cell.cell);
+            let asked = match ending {
+                Ending::Delete => {
+                    let deleting = DeleteCellRequest { tenant, cell: cell_id };
+                    cli.delete_cell(deleting).await.map(drop)
+                }
+                Ending::Shred => {
+                    let shredding = ShredCellRequest { tenant, cell: cell_id };
+                    cli.shred_cell(shredding).await.map(drop)
+                }
+            };
+            let refused = match asked {
+                Ok(()) => break,
+                // Over, and its host has the cell no more; or it never began, and the cell is
+                // elsewhere. Its head says which.
+                Err(status) if status.code() == tonic::Code::NotFound => {
+                    return self.observer().milestone("final_ending_over");
+                }
+                Err(status) => status,
+            };
+            // The cell is another host's, or another token's, by its head: neither this call nor the
+            // one before it ends it. A shredding is of any token's.
+            let deleting = ending == Ending::Delete;
+            if deleting && cell.contested && refused.message().contains("ESTALE") {
+                return self.observer().milestone("final_ending_fenced");
+            }
+            // An ephemeral cell on its way to another host is not deleted from under it. Nor is one
+            // whose promotion is prepared, for all its manager was told: that is given up first.
+            let moving = cell.migrating() != Migrating::No
+                || cell.ephemeral.as_ref().is_some_and(|e| e.maybe_on.is_some());
+            if cell.is_ephemeral() && !moving {
+                let aborting = AbortEphemeralPromotionRequest { tenant, cell: cell_id };
+                // Refused if none is prepared. The next deletion tells whether one was in the way.
+                if cli.abort_ephemeral_promotion(aborting).await.is_ok()
+                    && let Some(ephemeral) = self.model.cells[idx].ephemeral.as_mut()
+                {
+                    ephemeral.promotion_prepared = false;
+                }
+            }
+            if healing.elapsed() >= HEALED_WITHIN {
+                // Moving, or its promotion cut short: by now the call before this one is over as
+                // well, and the cell is held against the model as it is.
+                let underway = cell.is_ephemeral() && (moving || cell.contested);
+                let excused = deleting && underway && refused.message().contains("EBUSY");
+                assert!(excused, "{ending:?} answers not, healed ({refused}): {cell:?}");
+                return self.observer().milestone("final_ending_refused");
+            }
+            madsim::time::sleep(AGAIN_AFTER).await;
+        }
+        self.model.cells[idx].deleted = true;
+        match ending {
+            Ending::Delete => self.observer().milestone("final_deletion_settled"),
+            Ending::Shred => {
+                self.model.cells[idx].shredded = true;
+                // What was written, or forked from it, since it was first asked.
+                self.forget_shredded(cell.cell).await;
+                self.observer().milestone("final_shredding_settled");
+            }
+        }
+    }
+
+    /// Settles the hand-over cell `idx` is under, if any, trying a while; or finds it stranded.
+    async fn settle_handing_healed(&mut self, idx: usize) {
         let healing = madsim::time::Instant::now();
         while let Err(why) = self.settle_handing(idx).await {
             if healing.elapsed() >= HEALED_WITHIN {
@@ -285,6 +366,12 @@ impl ExecCtx {
             }
             madsim::time::sleep(AGAIN_AFTER).await;
         }
+    }
+
+    /// Holds cell `idx` against the model: everything told durable reads back, everything told
+    /// freed stays so, and it syncs, which leaves nothing in a Peer WAL.
+    async fn verify_surviving_cell(&mut self, idx: usize) {
+        self.settle_handing_healed(idx).await;
         let cell = self.model.cells[idx].clone();
         let id = CellId { tenant: cell.tenant, id: cell.cell };
         let head = self.head_healed(id).await;
@@ -479,15 +566,14 @@ impl ExecCtx {
     /// another host if it can, so that what is read back came from the bucket and the Peer WAL,
     /// not from the owner's files.
     async fn reopen_healed(&mut self, idx: usize) -> Guest {
-        let mut cell = self.model.cells[idx].clone();
+        let cell = self.model.cells[idx].clone();
         let its_owners = !cell.needs_reopen && cell.surely_its_owners();
-        if its_owners && cell.public != Publicness::Yes {
+        if its_owners && cell.public() != Publicness::Yes {
             match self.open_healed(idx).await {
                 Ok(guest) => return guest,
                 // Made one after all.
-                Err(Errno::EPERM) if cell.public == Publicness::Maybe => {
-                    cell.public = Publicness::Yes;
-                    self.model.cells[idx].public = cell.public;
+                Err(Errno::EPERM) if cell.public() == Publicness::Maybe => {
+                    self.model.cells[idx].made_public();
                 }
                 // Up since it told what its log holds, the owner is refused all the same: board 19745.
                 // Declared, it must have it all.
@@ -505,7 +591,7 @@ impl ExecCtx {
                 }
             }
         }
-        if its_owners && cell.public == Publicness::Yes {
+        if its_owners && self.model.cells[idx].public() == Publicness::Yes {
             // No writer opens a public base where it is one, which opening it asserts.
             assert!(self.open_guest_on_cell(idx).await.is_err());
             self.sync_healed(idx).await;
@@ -564,6 +650,23 @@ impl ExecCtx {
                         // What a head whose Peer WAL is out of reach opens with.
                         Err(Errno::EBUSY) if self.held_by_dead_peer(idx).await => {
                             return Err(WalHeld);
+                        }
+                        // Placed on a copy that is a public base, which no writer opens: its
+                        // manager, who wants it written, drops the copy and has the cell made there
+                        // again. All that an owner's copy holds is uploaded before.
+                        Err(Errno::EPERM) if self.model.cells[idx].public() != Publicness::No => {
+                            if !self.model.cells[idx].on_left_copy {
+                                self.sync_healed(idx).await;
+                            }
+                            let token = self.model.alloc_token();
+                            let made = self.make_again(idx, host, token, false).await;
+                            let cell = &mut self.model.cells[idx];
+                            cell.maybe_dropped();
+                            if made.is_ok() {
+                                cell.taken(host, token);
+                            }
+                            self.observer().milestone("final_public_copy_dropped");
+                            format!("a public base, made again: {made:?}")
                         }
                         Err(errno) => format!("opening: {errno:?}"),
                     }
@@ -687,7 +790,10 @@ impl ExecCtx {
             loop {
                 let dropping = DropCellRequest { tenant: cell.tenant, cell: cell.cell };
                 match cli.drop_cell(dropping).await {
-                    Ok(_) => break self.observer().milestone("final_left_copy_dropped"),
+                    Ok(_) => {
+                        self.model.cells[idx].copy_gone(h);
+                        break self.observer().milestone("final_left_copy_dropped");
+                    }
                     Err(status) if status.code() == tonic::Code::NotFound => break,
                     Err(status) => {
                         assert!(
