@@ -28,10 +28,11 @@ cladefs_rust_shared_library(
 
 # The same over the daemon's test variant, which asks nothing of the host for its memory governor, for
 # what embeds a daemon through the extension in a test's sandbox.
+# Its crate, and so its file, has a name of its own, as one build of both can't write one file twice;
+# a program that loads it names no entry point, or `sqlite3_extension_init`.
 cladefs_rust_shared_library(
     name = "sqlite_cladefs_ext_for_test",
     srcs = glob(["src/**/*.rs"]),
-    crate_name = "sqlite_cladefs_ext",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     target_compatible_with = ["@platforms//os:linux"],
     deps = ["//crates/sqlite_cladefs:sqlite_cladefs_for_test"] + all_crate_deps(normal = True),
