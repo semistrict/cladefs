@@ -88,6 +88,46 @@ fn fuzz_gc_forks_and_cleanup() {
     assert_sancov_progress("madsim_gc_forks_and_cleanup", &stats);
 }
 
+/// What a making that gave no answer excuses of a cell's head, and no more (board 20058): asked to
+/// keep one version, it may land after two told made since, or never.
+#[test]
+fn a_late_making_excuses_what_it_can_drop_alone() {
+    use sim::model::CellModel;
+    use sim::{SimCellKind::Disk, SimFsync::Ordered};
+    let told = |keep: u8, since: &[u64]| {
+        let mut cell = CellModel::new(1, 0, Disk, Ordered, 64 << 20, 1, 1, None);
+        cell.version_made(1, 0);
+        cell.version_unanswered(keep);
+        for &id in since {
+            cell.version_made(id, 0);
+        }
+        cell
+    };
+    let explained = |cell: &CellModel, named: &[u64]| cell.versions_unexplained(named).is_none();
+
+    let cell = told(1, &[2, 3]);
+    // It never landed, or did before each of the two, or after both, leaving its own, 9.
+    for named in [&[1, 2, 3][..], &[9, 2, 3], &[9, 3], &[9]] {
+        assert!(explained(&cell, named), "{named:?} of {:?}", cell.versions);
+    }
+    // One gone from amid the others, and all gone with nothing left in their place.
+    for named in [&[1, 3][..], &[1, 2], &[2, 9], &[1, 9], &[]] {
+        assert!(!explained(&cell, named), "{named:?} of {:?}", cell.versions);
+    }
+
+    // Keeping two, it leaves one more than its own, unless that is dropped by its ID.
+    let mut cell = told(2, &[2, 3]);
+    assert!(explained(&cell, &[3, 9]) && !explained(&cell, &[9]));
+    cell.versions[2].dropped = true;
+    assert!(explained(&cell, &[9]) && !explained(&cell, &[]) && !explained(&cell, &[3, 9]));
+
+    // Its host died: it lands after none told made since.
+    let mut cell = told(1, &[2]);
+    cell.late_keeps.clear();
+    cell.version_made(3, 0);
+    assert!(explained(&cell, &[9, 3]) && !explained(&cell, &[9]));
+}
+
 /// Regression guard: repeated MadSim schedule runs must release all runtime/daemon/cache heap
 /// cleanly so long coverage-guided runs never OOM (board 14732).
 #[test]

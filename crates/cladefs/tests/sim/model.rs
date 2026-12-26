@@ -97,8 +97,17 @@ pub struct VersionSnapshot {
     pub unsure: BTreeMap<ExtentId, BlockSpec>,
     pub shared: bool,
     pub dropped: bool,
-    /// True once a drop of it ended without a sure outcome.
+    /// True once a drop of it, by its ID, ended without a sure outcome.
     pub maybe_dropped: bool,
+    /// The fewest versions kept by a making that may have dropped it, if one may have.
+    pub maybe_pruned: Option<usize>,
+}
+
+impl VersionSnapshot {
+    /// Whether its cell's head names it, for all its manager was told.
+    fn surely_there(&self) -> bool {
+        !self.dropped && !self.maybe_dropped && self.maybe_pruned.is_none()
+    }
 }
 
 /// An open read-only `VersionReader` handle pinned on a host to exercise GC ref-retention.
@@ -425,6 +434,7 @@ impl CellModel {
             shared: false,
             dropped: false,
             maybe_dropped: false,
+            maybe_pruned: None,
         }
     }
 
@@ -857,15 +867,51 @@ impl CellModel {
         let perhaps = surely.into_iter().chain(perhaps).chain(late).min();
         let (mut sure_newer, mut maybe_newer) = (0, self.unseen_versions);
         for version in self.versions.iter_mut().rev().filter(|v| !v.dropped) {
-            let sure = !version.maybe_dropped;
+            let sure = version.surely_there();
             if surely.is_some_and(|keep| sure_newer >= keep) {
-                (version.dropped, version.maybe_dropped) = (true, false);
-            } else if perhaps.is_some_and(|keep| maybe_newer >= keep) {
-                version.maybe_dropped = true;
+                version.dropped = true;
+                (version.maybe_dropped, version.maybe_pruned) = (false, None);
+            } else if let Some(keep) = perhaps.filter(|&keep| maybe_newer >= keep) {
+                let fewest = version.maybe_pruned.map_or(keep, |had| had.min(keep));
+                version.maybe_pruned = Some(fewest);
             }
             sure_newer += usize::from(sure);
             maybe_newer += 1;
         }
+    }
+
+    /// Why the cell's head can't name `named`, and no more, of its versions, if it can't.
+    ///
+    /// A making that keeps the last few drops the oldest, and leaves as many as it keeps, itself
+    /// among them. So a version it took leaves none older, and at least that many newer, but for
+    /// those dropped by their IDs since.
+    pub fn versions_unexplained(&self, named: &[u64]) -> Option<String> {
+        let there = |version: &VersionSnapshot| named.contains(&version.id);
+        for (at, version) in self.versions.iter().enumerate() {
+            let id = version.id;
+            match (there(version), version.maybe_pruned) {
+                (true, _) if version.dropped => return Some(format!("version {id} was dropped")),
+                (true, _) => {}
+                (false, _) if version.dropped || version.maybe_dropped => {}
+                (false, None) => return Some(format!("nothing dropped version {id}")),
+                (false, Some(keep)) => {
+                    let (older, newer) = (&self.versions[..at], &self.versions[at + 1..]);
+                    if let Some(older) = older.iter().find(|version| there(version)) {
+                        return Some(format!("version {id} went before {}, older", older.id));
+                    }
+                    let since = newer
+                        .iter()
+                        .filter(|&newer| !there(newer) && (newer.dropped || newer.maybe_dropped));
+                    let left = named.len() + since.count();
+                    if left < keep {
+                        return Some(format!(
+                            "version {id} went for {left} newer, of the {keep} kept at least"
+                        ));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Demote non-WAL `ordered_pending`/`ordered_freed`, and what a read settled, to `unsure` (e.g.,
