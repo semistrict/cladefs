@@ -687,6 +687,9 @@ pub struct UploadStatus {
     /// The epoch of the cell's latest commit acknowledged in the bucket (`head_acknowledged`,
     /// board 16616, board 16774).
     pub uploaded: u64,
+    /// The epoch of the latest commit whose acknowledgement the cell recorded, what its write-ahead
+    /// log held up to it released: behind `uploaded` for as long as the cell's disk takes.
+    pub released: u64,
     /// The bytes of its write-ahead log not yet recorded as acknowledged on the cell's local disk.
     pub pending_bytes: u64,
     /// When the uploader first saw the oldest commit not yet uploaded, if one is not: within its
@@ -815,6 +818,7 @@ impl<D: Dir> Uploader<D> {
         Ok(UploadStatus {
             taking: progress.taking,
             uploaded: progress.head_acknowledged,
+            released: progress.recorded,
             pending_bytes,
             oldest_pending: progress.seen.front().map(|(_, seen)| *seen),
             stalls: progress.stalls,

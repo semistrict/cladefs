@@ -298,6 +298,9 @@ pub struct LocalCell<D: Dir> {
     snapshot: Arc<StateSnapshot>,
     /// Held by a commit.
     committing: AsyncMutex<()>,
+    /// cladefs: whether its user was answered for commits it never made
+    /// ([`LocalCell::lose_unmade_commits`]).
+    unmade: std::sync::atomic::AtomicBool,
     /// When its commits are durable: those ordered that no flush has taken yet, oldest first, for
     /// [`LocalCell::flush`] to make durable, and the last that is.
     durability: Arc<SharedLock<Mutex<Durability<Pending<D::File>>>>>,
@@ -1081,6 +1084,7 @@ impl<D: Dir> LocalCell<D> {
             )),
             snapshot,
             committing: AsyncMutex::new("store commit", ()),
+            unmade: std::sync::atomic::AtomicBool::new(false),
             durability: Arc::new(SharedLock::new(
                 "store durability",
                 Mutex::new(Durability::new(epoch)),
@@ -1551,10 +1555,11 @@ impl<D: Dir> LocalCell<D> {
             let durability = self.durability.with(Mutex::lock);
             (durability.ordered(), durability.local())
         };
-        if committed == local {
+        let unmade = self.unmade.load(std::sync::atomic::Ordering::Acquire);
+        if committed == local && !unmade {
             return None;
         }
-        let lost = crate::LostCommits { cell: self.cell, committed, local };
+        let lost = crate::LostCommits { cell: self.cell, committed, local, unmade };
         let dir = self.dir.footprint().and_then(|footprint| footprint.path());
         if last != LastFlush::Tell
             && let (Some(host), Some(dir)) = (self.dir.host(), dir)
@@ -1565,6 +1570,13 @@ impl<D: Dir> LocalCell<D> {
         }
         log::error!("extent store: {lost}");
         Some(lost)
+    }
+
+    /// cladefs: commits its user was answered for, from a queue in front of the cell, are given up,
+    /// never made: lost as those it closes without are, which its host says once it is closed
+    /// ([`crate::Host::lost_commits`], board 19753).
+    pub fn lose_unmade_commits(&self) {
+        self.unmade.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// cladefs: what the cell's last opening closed without, which nobody goes on without yet
