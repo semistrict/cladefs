@@ -336,6 +336,10 @@ impl ExecCtx {
     /// its host went on with it, and answers this one once that one is over.
     async fn settle_ending(&mut self, idx: usize) {
         let Some(ending) = self.model.cells[idx].ending.take() else { return };
+        if self.model.cells[idx].deleted {
+            return;
+        }
+        self.close_open_guest_for_cell(self.model.cells[idx].cell).await;
         // An ephemeral cell on its way to another host, or whose promotion is prepared or under way,
         // is not deleted from under it: that is ended first.
         assert!(self.settle(idx, true).await, "a healed hand-over is settled");
@@ -352,9 +356,11 @@ impl ExecCtx {
             if ending == Ending::Shred {
                 self.forget_shredded(cell.cell).await;
             }
+            if !cell.lost {
+                self.observer().milestone("final_ending_landed");
+            }
             return;
         }
-        self.close_open_guest_for_cell(cell.cell).await;
         let mut cli = self.control_healed(cell.owner).await;
         let healing = madsim::time::Instant::now();
         loop {

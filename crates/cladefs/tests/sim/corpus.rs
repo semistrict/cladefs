@@ -1055,14 +1055,30 @@ fn ending_unanswered_seeds() -> Vec<Vec<u8>> {
     let shred: fn(u8) -> Op = |cell_idx| Op::ShredCell { cell_idx };
     let mut cfg = ClusterConfig::standard_3host();
     cfg.buggify = false;
-    [(305, delete), (306, shred)]
-        .map(|(seed, end)| {
-            let mut ops: Vec<Op> = (0..4).flat_map(|cell| uploaded_cell(1, cell)).collect();
-            ops.push(Op::BucketFault { level: BucketFaultLevel::BlackHole });
-            ops.extend((0..3).map(end));
-            tape::encode_schedule(&base_schedule(seed, cfg, ops))
-        })
-        .to_vec()
+    let ended = [(305, delete), (306, shred)].map(|(seed, end)| {
+        let mut ops: Vec<Op> = (0..4).flat_map(|cell| uploaded_cell(1, cell)).collect();
+        ops.push(Op::BucketFault { level: BucketFaultLevel::BlackHole });
+        ops.extend((0..3).map(end));
+        (seed, ops)
+    });
+    // One asked to move as it is deleted: neither its source nor its target has it in the end.
+    let mut moving = [uploaded_cell(1, 0), uploaded_cell(1, 1)].concat();
+    moving.extend([
+        Op::BucketFault { level: BucketFaultLevel::BlackHole },
+        Op::DeleteCell { cell_idx: 0 },
+        Op::HandoverCell {
+            cell_idx: 0,
+            target_host: 2,
+            action: HandoverAction::CommitWithoutPreCopy,
+            with_others: false,
+            beside: Beside::WAIT,
+        },
+    ]);
+    ended
+        .into_iter()
+        .chain([(307, moving)])
+        .map(|(seed, ops)| tape::encode_schedule(&base_schedule(seed, cfg, ops)))
+        .collect()
 }
 
 /// Seeds covering real deployment configs (GCS regional/zonal, scoped site peers, multi-disk JBOD,

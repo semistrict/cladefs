@@ -133,7 +133,7 @@ fn names(message: &str, cell: u64) -> bool {
 enum At {
     Source,
     Target,
-    /// Taken by a call that its caller got no answer to: before, or since.
+    /// Taken, or deleted, by a call that its caller got no answer to: before, or since.
     Taken,
 }
 
@@ -823,6 +823,7 @@ impl ExecCtx {
                 At::Target
             }
             Place::Persistent { token } if c.takes_asked.contains(&token) => At::Taken,
+            Place::Gone if c.maybe_deleted => At::Taken,
             _ => panic!(
                 "cell {}, handed over from host {} to {} ({:?}), is {place:?}",
                 c.cell, m.src, m.dst, m.told
