@@ -781,6 +781,10 @@ A disk cell must be released first (`EBUSY` otherwise):
 - `PromoteEphemeralCell(tenant, cell, [token])` — at a paused/quiesced cutover (a disk's extent device `Released`), uploads the delta, atomically swaps the bucket head and initial checkpoint, converts the local cell directory to bucket-backed, and clears `promoting`.
 - `AbortEphemeralPromotion(tenant, cell)` — cancels a prepared promotion cleanly.
 
+Ask a `PromoteEphemeralCell` that failed or went unanswered again, also after a restart of the host: one that was done answers OK.
+One cut short past the point where it can be given up leaves the cell opening on no host (`EBUSY`) until it is asked again and succeeds.
+`AbortEphemeralPromotion` answers `EEXIST` in both cases, done or past that point.
+
 ## Live migration of bucket-backed cells
 
 The bucket path works without peer networking.

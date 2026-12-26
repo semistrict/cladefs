@@ -688,6 +688,9 @@ async fn moved_by_target(
     };
     let received = within(PIECE_BOUND, peer_client.receive_ephemeral_handover(receive)).await?;
     count(&COUNTS.sent_bytes, received.transferred_bytes);
+    if bucket_cell::buggify!(0.20) {
+        return Err(Status::unavailable("buggify: the target has the cell, its answer lost"));
+    }
     Ok(())
 }
 

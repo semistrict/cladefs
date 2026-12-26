@@ -9,7 +9,7 @@
 //! a cell until it is settled: its answer, or the abort that `docs/operating.md` prescribes when
 //! there is none, says where it is, and the cell's head must agree.
 
-use super::cluster::{Cluster, peer};
+use super::cluster::{Cluster, cells_marked, peer};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, answer, told, verify_extents_on_guest};
 use super::heal::{AGAIN_AFTER, HEALED_WITHIN};
@@ -151,13 +151,13 @@ pub(super) enum Place {
 }
 
 impl ExecCtx {
-    /// `host`'s incarnation, if its daemon is up.
+    /// The incarnation that `host`'s disk has it hold ephemeral cells as, though it be down or
+    /// booting; none if no daemon opened a journal there.
     pub(super) fn incarnation(&self, host: u8) -> Option<u64> {
-        let daemon = self.cluster.state.daemon(host)?;
-        cladefs::ephemeral_host::host_on(daemon.host()).ok().map(|e| e.incarnation())
+        self.cluster.state.incarnation(host)
     }
 
-    /// Notes whose each incarnation is, while its host is up to say so.
+    /// Notes whose each incarnation is, before its host's disk is lost.
     pub(super) fn note_incarnations(&mut self) {
         for host in 1..=self.host_count() {
             if let Some(incarnation) = self.incarnation(host) {
@@ -490,6 +490,10 @@ impl ExecCtx {
     /// Decommissions `dst`, which `src` hands cells over to, and loses it with its disk: a move
     /// asked for in between never lands. One under way as it was decommissioned may.
     async fn decommission_target(&mut self, idx: usize, src: u8, dst: u8) -> bool {
+        // Down, it would start again as the host that was decommissioned.
+        if self.is_host_down(dst) {
+            return false;
+        }
         let Some(incarnation) = self.incarnation(dst) else { return false };
         let Ok(mut cli) = self.connect_on_manager(src).await else { return false };
         self.decommissioned.insert(incarnation);
@@ -1305,7 +1309,13 @@ impl ExecCtx {
         if !eph.promotion_prepared && !eph.promotion_unanswered {
             return;
         }
+        // Past the point where it can be given up: no host opens the cell until it is finished.
+        let marked = cells_marked(self.cluster.host_node(self.model.cells[idx].owner), "promoting");
+        let cut_short = marked.contains_key(&self.cell_of(idx));
         self.promotion_ended(idx, &eph).await;
+        if cut_short {
+            self.observer().milestone("final_promotion_finished");
+        }
         // It is asked for once: the cell may move next, to a host that knows of none.
         if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
             (eph.promotion_prepared, eph.promotion_unanswered) = (false, false);

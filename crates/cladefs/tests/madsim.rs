@@ -912,6 +912,8 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "ephemeral_created",
         "ephemeral_migration_started",
         "ephemeral_migration_unsure_aborted",
+        "ephemeral_lost_with_its_disk",
+        "final_promotion_finished",
         "ephemeral_handed_over",
         "hand_over_disturbed",
         "ephemeral_moved_unanswered",
@@ -2163,11 +2165,11 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
         }
 
         // Wait briefly if `guest.close()` is still releasing the cell handle on the daemon. One that
-        // fails once all is uploaded (`buggify!`) is asked for again, which uploads nothing more:
-        // then, no answer counts what was.
+        // fails once all is uploaded (`buggify!`) is asked for again: that uploads nothing more if
+        // the cell's head was swapped, and all of the cell anew, pre-copied or not, if it wasn't.
         let promoted = mgr
             .spawn(async move {
-                let mut failed = false;
+                let mut failures = 0;
                 for _ in 0..20 {
                     match connect(1)
                         .await
@@ -2178,10 +2180,10 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
                         })
                         .await
                     {
-                        Ok(resp) => return (!failed).then(|| resp.into_inner()),
+                        Ok(resp) => return (failures, resp.into_inner().segments_uploaded),
                         Err(status) => match cladefs::cladefsd::control::errno(&status) {
                             Some(cladefs::Errno::EBUSY) => {}
-                            Some(cladefs::Errno::EIO) => failed = true,
+                            Some(cladefs::Errno::EIO) => failures += 1,
                             _ => panic!("PromoteEphemeralCell failed: {status}"),
                         },
                     }
@@ -2192,14 +2194,14 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
             .await
             .unwrap();
 
-        let min_segments = if use_precopy { 2 } else { 1 };
-        if let Some(promoted) = promoted {
-            assert!(
-                promoted.segments_uploaded >= min_segments,
-                "use_precopy={use_precopy}: expected >= {min_segments} uploaded segments, got {}",
-                promoted.segments_uploaded
-            );
-        }
+        let (failures, uploaded) = promoted;
+        // Failed twice, it may have uploaded all anew in between.
+        let anew = failures > 1 || failures == 1 && uploaded > 0;
+        let min_segments = if use_precopy && !anew { 2 } else { 1 };
+        assert!(
+            uploaded >= min_segments || failures > 0 && uploaded == 0,
+            "use_precopy={use_precopy}: expected >= {min_segments} uploaded segments, got {uploaded}"
+        );
 
         let grandchild = mgr
             .spawn(async move {
@@ -2685,7 +2687,12 @@ async fn an_abort_beside_its_hand_over_has_the_last_word() {
             committing(source, round).await.unwrap();
         }
         let handed = handing.await.unwrap();
-        assert_eq!(handed.is_ok(), moved, "round {round}: {handed:?} beside {aborted:?}");
+        // Its target's answer lost (`buggify!`), it says nothing of where the cell is.
+        let unanswered = handed == Err(Some(Errno::ENOTCONN));
+        assert!(
+            unanswered || handed.is_ok() == moved,
+            "round {round}: {handed:?} beside {aborted:?}"
+        );
         if moved {
             (source, target) = (target, source);
         }
