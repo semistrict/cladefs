@@ -45,3 +45,4 @@ peer-acks-past-a-gap: a condition's term taken out (the bucket having the log be
 peer-wal-waits-past-the-uploader: a wake taken out whole: a wait's condition and its wake are in different modules, which a syntactic rule can't pair (board 19602)
 peer-commit-cut-short-waited-for: a count of more than recovery keeps added: which commits a peer's records make whole is the protocol's (board 19602)
 peer-holds-more-than-a-taker-reads: two bounds replaced by none (what a peer holds of a cell): which bound is the protocol's, whose model holds it (bounded_backlog, board 19613)
+a-takeover-holds-all-its-peer-has: a loop split in two, what it reads collected between: how much of a stream may be held is the memory bound of its reader, which a syntactic rule does not know (board 19922)

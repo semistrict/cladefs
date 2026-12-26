@@ -1,0 +1,20 @@
+# A taker holds in memory all that the backup peer has of a cell before it checks and writes any, as
+# it did: a writer far ahead of its bucket has whoever takes its cell run out of memory, or past any
+# bound on that be refused the cell (board 19922).
+# Kind: memory
+# Killer: bucket::peer_wal::a_takeover_takes_no_more_memory_the_more_its_peer_has
+--- a/crates/local_cell/src/peer_wal/recovery.rs
++++ b/crates/local_cell/src/peer_wal/recovery.rs
+@@ -111,8 +111,11 @@ impl Takeover<'_> {
+             Failure::from(err.refusing_take(cell, peer))
+         };
+         let mut records = client.fence_and_read(cell, epoch, peer).await.map_err(refused)?;
++        let mut all = Vec::new();
+         while let Some(record) = records.next().await {
+-            let record = record.map_err(refused)?;
++            all.push(record.map_err(refused)?);
++        }
++        for record in all {
+             host_fs::blocking_async(|| restoring.take(record)).await?;
+             if bucket_cell::buggify!(0.02) {
+                 bucket_cell::buggify::hold(Duration::from_millis(500)).await;

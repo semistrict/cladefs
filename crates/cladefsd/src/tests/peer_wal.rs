@@ -7,8 +7,11 @@
 
 use bucket_cell::host_disk::HostDisk;
 use cladefs_core::CellId;
+use cladefs_core::heap::Snapshot;
+use futures::stream::TryStreamExt as _;
 use local_cell::peer_wal::{
-    PEER_WAL_SUBDIR, PeerWalClient, PeerWalDisk, PeerWalError, PeerWalStore, ReplicaRecord,
+    MAX_RECOVERY_BYTES, PEER_WAL_SUBDIR, PeerWalClient, PeerWalDisk, PeerWalError, PeerWalStore,
+    ReplicaRecord,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,13 +46,18 @@ struct Served {
     addr: String,
 }
 
-/// Runs `test` on a daemon that serves [`Served`].
+/// Runs `test` on a daemon that serves [`Served`], and holds up to [`LIMIT`] of a cell.
 fn served<F: Future<Output = ()>>(test: impl FnOnce(Served) -> F) {
+    served_up_to(LIMIT, test);
+}
+
+/// Runs `test` on a daemon that serves [`Served`], and holds up to `limit` bytes of a cell.
+fn served_up_to<F: Future<Output = ()>>(limit: u64, test: impl FnOnce(Served) -> F) {
     super::host();
     let daemon = crate::Daemon::process();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_owned();
-    daemon.set_recovery_limit_for_test(LIMIT);
+    daemon.set_recovery_limit_for_test(limit);
     daemon.configure_disks(&[root.join("disk")]).unwrap();
     let parts = root.join("parts");
     std::fs::create_dir(&parts).unwrap();
@@ -62,7 +70,7 @@ fn served<F: Future<Output = ()>>(test: impl FnOnce(Served) -> F) {
     let host_disk = HostDisk::of(&root).unwrap();
     daemon.block_on(async {
         let disks = vec![PeerWalDisk { root, host_disk: Arc::clone(&host_disk) }];
-        let store = PeerWalStore::open(disks, LIMIT).await.unwrap();
+        let store = PeerWalStore::open(disks, limit).await.unwrap();
         daemon.set_peer_wal_store(Arc::clone(&store));
         crate::peers::start_on(daemon, &own, listener, Vec::<String>::new()).await.unwrap();
         let client = daemon.peer_wal_client().unwrap();
@@ -125,8 +133,35 @@ fn a_peer_that_cannot_read_its_replica_says_so() {
         let logs = logs(&dir.path().join(PEER_WAL_SUBDIR));
         assert_eq!(logs.len(), 1, "{logs:?}");
         std::fs::File::options().write(true).open(&logs[0]).unwrap().set_len(0).unwrap();
-        let read = client.fence_and_read(CELL, 2, stream.peer()).await;
-        let read = read.map(|records| records.len());
+        let records = client.fence_and_read(CELL, 2, stream.peer()).await.unwrap();
+        let read = records.try_collect::<Vec<_>>().await;
         assert!(matches!(&read, Err(PeerWalError::Io(why)) if why.contains("reading")), "{read:?}");
+    });
+}
+
+/// A taker and its peer hold a few records each, on both ends of the connection, however many the
+/// peer has: more here than a taker once read at all.
+#[test]
+fn a_taker_reads_its_peer_a_record_at_a_time() {
+    const RECORD: usize = 4 << 20;
+    const RECORDS: u64 = MAX_RECOVERY_BYTES / RECORD as u64 + 8;
+    served_up_to(u64::MAX, |Served { dir: _dir, client, addr, .. }| async move {
+        let stream = client.open_stream(CELL, 1, 0, &addr).await.unwrap();
+        let sent = |n| ReplicaRecord {
+            framed_record: vec![n as u8; RECORD],
+            ..Arc::unwrap_or_clone(record(n))
+        };
+        for n in 1..=RECORDS {
+            stream.append(Arc::new(sent(n))).await.unwrap();
+        }
+        let heap = Snapshot::start();
+        let mut records = client.fence_and_read(CELL, 2, stream.peer()).await.unwrap();
+        for n in 1..=RECORDS {
+            let read = records.try_next().await.unwrap().unwrap();
+            assert!(read.commit_seq == n && read.framed_record == vec![n as u8; RECORD], "{n}");
+        }
+        assert_eq!(records.try_next().await, Ok(None));
+        let peak = heap.elapsed().peak_delta;
+        assert!(peak < 24 * RECORD as u64, "{} MiB", peak >> 20);
     });
 }
