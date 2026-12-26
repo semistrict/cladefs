@@ -412,7 +412,7 @@ mod host {
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -475,10 +475,18 @@ mod host {
         }
     }
 
+    /// A line of a VM's console.
+    struct Line {
+        text: String,
+        /// Whether it was said to its end. The kill may cut the last one short, and what is there of
+        /// a step's number may then be another step's.
+        whole: bool,
+    }
+
     /// A VM, killed when dropped.
     struct Vm {
         process: Child,
-        lines: mpsc::Receiver<std::io::Result<String>>,
+        lines: mpsc::Receiver<std::io::Result<Line>>,
     }
 
     impl Drop for Vm {
@@ -492,7 +500,7 @@ mod host {
 
     impl Vm {
         /// Its console's next line, or none once it has ended.
-        fn line(&self) -> Result<Option<String>> {
+        fn line(&self) -> Result<Option<Line>> {
             match self.lines.recv_timeout(QUIET) {
                 Ok(line) => Ok(Some(line.context("reading the VM's console")?)),
                 Err(mpsc::RecvTimeoutError::Disconnected) => Ok(None),
@@ -591,13 +599,14 @@ mod host {
             loop {
                 let mut line = Vec::new();
                 let read = console.read_until(b'\n', &mut line);
-                if read.is_ok() && line.last() != Some(&b'\n') {
-                    // The end, and perhaps a line the kill cut short: of a step's number it may hold
-                    // the first digits alone, another step's. The VM did not finish saying it.
+                if matches!(read, Ok(0)) {
                     break;
                 }
                 let failed = read.is_err();
-                let line = read.map(|_| String::from_utf8_lossy(&line).trim_end().to_owned());
+                let line = read.map(|_| Line {
+                    text: String::from_utf8_lossy(&line).trim_end().to_owned(),
+                    whole: line.last() == Some(&b'\n'),
+                });
                 if tell.send(line).is_err() || failed {
                     break;
                 }
@@ -615,17 +624,28 @@ mod host {
     fn follow(vm: &mut Vm, durable: u64, kill: Option<KillAt>) -> Result<u64> {
         let mut heard = durable;
         let mut checked = false;
-        let kill_after = |vm: &mut Vm, after: Duration| -> Result<ExitStatus> {
+        // How it ended, if of itself after all: said only once its console was read to the end, as
+        // what the VM says there tells more.
+        let mut of_itself = None;
+        let mut kill_after = |vm: &mut Vm, after: Duration| -> Result<()> {
             std::thread::sleep(after);
-            vm.process.kill()?;
-            Ok(vm.process.wait()?)
+            of_itself = vm.process.try_wait()?;
+            if of_itself.is_none() {
+                vm.process.kill()?;
+                of_itself =
+                    Some(vm.process.wait()?).filter(|at| at.signal() != Some(libc::SIGKILL));
+            }
+            Ok(())
         };
-        let mut killed = None;
-        while let Some(line) = vm.line()? {
+        let mut killed = false;
+        while let Some(Line { text: line, whole }) = vm.line()? {
             // The kernel's messages share the console, and may come before a line of the VM's.
             let said = line.find("VM ").map_or("", |at| &line[at..]);
             if let Some(why) = said.strip_prefix(says::FAILED) {
-                bail!("{why}");
+                bail!("{why}{}", if whole { "" } else { " (cut short)" });
+            } else if !whole {
+                // Of the VM's words, only a failure begins as FAILED does.
+                ensure!(!said.starts_with("VM F"), "the VM was failing: {line:?}");
             } else if let Some(probe) = said.strip_prefix(says::PROBE) {
                 buggify::probe(probe);
             } else if let Some(number) = said.strip_prefix(says::DURABLE) {
@@ -641,29 +661,31 @@ mod host {
             } else if !said.starts_with("VM ") {
                 println!("console: {line}");
             }
-            if killed.is_some() {
+            if killed {
                 // What it had said by then; the console ends with it.
                 continue;
             }
             match kill {
                 Some(KillAt::Mounting(after)) if said == says::MOUNTING => {
-                    killed = Some(kill_after(vm, after)?);
+                    kill_after(vm, after)?;
+                    killed = true;
                     buggify::probe("vm_crash_killed_mounting");
                 }
                 Some(KillAt::Step(step, after)) if heard >= durable + step => {
-                    killed = Some(kill_after(vm, after)?);
+                    kill_after(vm, after)?;
+                    killed = true;
                     buggify::probe("vm_crash_killed_writing");
                 }
                 _ => {}
             }
         }
         if kill.is_some() {
-            // Killing a process that ended just before succeeds too, until it is waited for.
-            let ended = killed.map_or_else(|| vm.process.wait(), Ok)?;
-            ensure!(
-                ended.signal() == Some(libc::SIGKILL),
-                "the VM ended before it was killed: {ended}"
-            );
+            if !killed {
+                of_itself = Some(vm.process.wait()?);
+            }
+            if let Some(ended) = of_itself {
+                bail!("the VM ended before it was killed: {ended}");
+            }
         } else {
             let ended = vm.process.wait()?;
             ensure!(checked, "the VM ended without a check: {ended}");
