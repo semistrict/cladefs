@@ -11,7 +11,7 @@ use super::cluster::{Cluster, ClusterState, HostSeat, boot_cluster_host};
 use super::config::{BucketFaultLevel, ClusterConfig};
 use super::coverage_guards::SimCellKind;
 use super::executor::{ExecCtx, connect_guest_of, open_cell_of};
-use super::model::{Migrating, is_loss_error};
+use super::model::is_loss_error;
 use super::observer::Outcome;
 use bucket_cell::cell::Kind;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -345,11 +345,7 @@ impl ExecCtx {
         for &cell in held.cells.keys().chain(held.failed.keys()) {
             let known = self.model.cells.iter().find(|known| known.cell == cell.id);
             let elsewhere = known.is_none_or(|known| {
-                let moving = known.ephemeral.as_ref();
-                known.owner != h
-                    || !known.surely_its_owners()
-                    || known.maybe_deleted
-                    || moving.is_some_and(|e| e.migrating != Migrating::No || e.maybe_on.is_some())
+                known.owner != h || !known.surely_its_owners() || known.maybe_deleted
             });
             let id = bucket_cell::layout::CellId { tenant: cell.tenant, id: cell.id };
             let head = bucket_cell::head::get(bucket, id).await.expect("a copied bucket reads");
@@ -385,7 +381,7 @@ pub(super) struct ObjectsCopy {
 
 impl Cluster {
     /// The bucket's objects as they landed, now, behind its faults.
-    fn copy_objects(&self) -> ObjectsCopy {
+    pub(super) fn copy_objects(&self) -> ObjectsCopy {
         use futures::FutureExt as _;
         use object_store::ObjectStoreExt as _;
         let (objects, writing) = match (&self.objects, &self.gcs_server) {

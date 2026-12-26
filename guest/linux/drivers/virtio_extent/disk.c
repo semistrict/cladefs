@@ -14,7 +14,8 @@
  * half in the image: a block written by a bio is in a commit whole or not at all, as a disk's
  * sectors are. DAX's stores are not: they tear as pmem's do, which filesystems and databases on
  * DAX expect. A discard is an UNMAP of the window's whole pages it covers, which reads zeros after,
- * in the window and in the cell.
+ * in the window and in the cell. A zeroed range is one too if it is large, and stores of zeros if
+ * not (vext_disk_write_zeroes).
  */
 
 #include <linux/bio.h>
@@ -29,6 +30,7 @@
 #include <linux/moduleparam.h>
 #include <linux/rwsem.h>
 #include <linux/sched.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/virtio.h>
@@ -40,6 +42,25 @@
 
 #define VEXT_DISK_MAX_FLUSH_RUNS \
 	(VIRTIO_EXTENT_MAX_COMMIT_DIRTY / sizeof(struct virtio_extent_dirty_run))
+
+/*
+ * The least a zeroed range's whole pages come to for it to be an UNMAP, not stores of zeros. An
+ * UNMAP holds off all of the disk's I/O for a call to the host, which waits there for the commits
+ * queued before it: milliseconds, whatever its length, where 2 MiB of zeros are stored in a
+ * fraction of one. A filesystem zeroes every block it allocates under DAX, as the task that is
+ * about to write there waits, and which then faults in again the pages an UNMAP dropped. So its
+ * ranges are UNMAPs only once storing them takes about as long, faults aside
+ * (dax-disk-zeroes-profile): few writes are that long, and what nobody writes after isn't
+ * committed.
+ *
+ * A kernel thread's ranges are taken for ones nobody waits for or writes next. That is a guess at
+ * what is faster: a loop device's thread zeroes for a task that may do both, and only waits longer.
+ * It is made for ext4lazyinit, which zeroes the inode table of each block group an ext4's growth
+ * added, 2 MiB of a 128 MiB group's, most of them never written: stored, they would be committed
+ * and uploaded.
+ */
+#define VEXT_DISK_UNMAP_ZEROES_MIN SZ_32M
+#define VEXT_DISK_UNMAP_ZEROES_MIN_KTHREAD SZ_2M
 
 struct vext_disk {
 	struct virtio_extent *vext;
@@ -303,6 +324,13 @@ static int vext_disk_drain_locked(struct vext_disk *vd, unsigned int *n_runs, bo
 	return 0;
 }
 
+/* Counts a flush that began at `start`, a ktime_get_ns(). */
+static void vext_disk_count_flush(struct vext_disk *vd, u64 start)
+{
+	atomic64_inc(&vd->flushes);
+	atomic64_add(ktime_get_ns() - start, &vd->flush_ns);
+}
+
 /* Drains dirty bitmap and commits all dirty runs. Caller holds `vd->copying` for writing. */
 static int vext_disk_flush_locked(struct vext_disk *vd)
 {
@@ -398,8 +426,7 @@ static int vext_disk_flush(struct vext_disk *vd)
 	err = vext_disk_flush_locked(vd);
 	up_write(&vd->copying);
 
-	atomic64_inc(&vd->flushes);
-	atomic64_add(ktime_get_ns() - start, &vd->flush_ns);
+	vext_disk_count_flush(vd, start);
 
 	vext_disk_complete_waiters(&batch, err);
 	vext_disk_flush_handoff(vd);
@@ -412,6 +439,11 @@ static int vext_disk_flush(struct vext_disk *vd)
  * Do not clear dirty bitmap bits here: a concurrent DAX writer could write to the replacement zero
  * mapping before UNMAP returns, and letting the next commit read zeros turns unchanged pages into
  * cheap holes without risking a lost DAX write.
+ *
+ * The host holds only so many separate discards between two commits, and refuses one more with
+ * EAGAIN: commit them, and what was written before them, and ask again. `copying`, held throughout,
+ * keeps every other discard out meanwhile. A filesystem would take the refusal for a block left
+ * untrimmed: XFS says nothing of it, and ext4 skips the rest of the block group.
  */
 static int vext_disk_discard(struct vext_disk *vd, u64 offset, u64 len)
 {
@@ -423,39 +455,108 @@ static int vext_disk_discard(struct vext_disk *vd, u64 offset, u64 len)
 		return 0;
 	down_write(&vd->copying);
 	err = vext_disk_call(vd, VIRTIO_EXTENT_T_UNMAP, start, end - start);
+	if (err == -EAGAIN) {
+		u64 began = ktime_get_ns();
+
+		err = vext_disk_flush_locked(vd);
+		vext_disk_count_flush(vd, began);
+		if (!err)
+			err = vext_disk_call(vd, VIRTIO_EXTENT_T_UNMAP, start, end - start);
+	}
 	up_write(&vd->copying);
 	return err;
 }
 
 /*
+ * Where the disk's `len` bytes at `offset` are in the window: 0, or a -errno. Hold the DAX read
+ * lock from before this until done with `*kaddr`, so that the mapping stays live.
+ */
+static int vext_disk_address(struct vext_disk *vd, u64 offset, size_t len, void **kaddr)
+{
+	long pages = DIV_ROUND_UP(offset_in_page(offset) + len, PAGE_SIZE);
+	long got;
+
+	got = dax_direct_access(vd->dax, offset >> PAGE_SHIFT, pages, DAX_ACCESS, kaddr, NULL);
+	if (got < 0)
+		return got;
+	if (got < pages)
+		return -EIO;
+	*kaddr += offset_in_page(offset);
+	return 0;
+}
+
+/*
  * Copies `bvec`, at the disk's byte `offset`, into the window (`write`) or out of it: 0, or a
- * -errno. Hold the DAX read lock across the copy so the mapping stays live.
+ * -errno.
  */
 static int vext_disk_copy(struct vext_disk *vd, struct bio_vec *bvec, u64 offset, bool write,
 			  bool mark_dirty)
 {
-	pgoff_t pgoff = offset >> PAGE_SHIFT;
-	long pages = DIV_ROUND_UP(offset_in_page(offset) + bvec->bv_len, PAGE_SIZE);
 	void *kaddr;
-	long got;
-	int id;
+	int err, id;
 
 	id = dax_read_lock();
-	got = dax_direct_access(vd->dax, pgoff, pages, DAX_ACCESS, &kaddr, NULL);
-	if (got >= pages) {
-		kaddr += offset_in_page(offset);
-		if (write) {
-			memcpy_from_bvec(kaddr, bvec);
-			if (mark_dirty)
-				vext_disk_mark_dirty(vd, offset, bvec->bv_len);
-		} else {
-			memcpy_to_bvec(bvec, kaddr);
-		}
+	err = vext_disk_address(vd, offset, bvec->bv_len, &kaddr);
+	if (!err && write) {
+		memcpy_from_bvec(kaddr, bvec);
+		if (mark_dirty)
+			vext_disk_mark_dirty(vd, offset, bvec->bv_len);
+	} else if (!err) {
+		memcpy_to_bvec(bvec, kaddr);
 	}
 	dax_read_unlock(id);
-	if (got < 0)
-		return got;
-	return got < pages ? -EIO : 0;
+	return err;
+}
+
+/* Stores zeros over `[offset, end)` in the window. Caller holds `vd->copying`. */
+static int vext_disk_store_zeroes(struct vext_disk *vd, u64 offset, u64 end)
+{
+	int err = 0;
+
+	while (!err && offset < end) {
+		size_t len = min_t(u64, end - offset, PAGE_SIZE - offset_in_page(offset));
+		void *kaddr;
+		int id;
+
+		id = dax_read_lock();
+		err = vext_disk_address(vd, offset, len, &kaddr);
+		if (!err) {
+			memset(kaddr, 0, len);
+			vext_disk_mark_dirty(vd, offset, len);
+		}
+		dax_read_unlock(id);
+		offset += len;
+		/* As vext_disk_rw_locked: the window's fault may have waited on the host. */
+		cond_resched();
+	}
+	return err;
+}
+
+/*
+ * Zeroes `len` bytes from `offset`, all of them, where a discard may leave some: the whole pages
+ * of a large range are discarded, and what it covers of a page at either end, and a small range,
+ * stored. REQ_NOUNMAP, which asks for the space to stay allocated, means nothing here: a commit
+ * writes to space of its own, whatever was there before.
+ */
+static int vext_disk_write_zeroes(struct vext_disk *vd, u64 offset, u64 len)
+{
+	u64 end = offset + len;
+	u64 unmap_start = round_up(offset, vd->map_alignment);
+	u64 unmap_end = round_down(end, vd->map_alignment);
+	u64 min = current->flags & PF_KTHREAD ? VEXT_DISK_UNMAP_ZEROES_MIN_KTHREAD :
+						VEXT_DISK_UNMAP_ZEROES_MIN;
+	int err;
+
+	if (unmap_end < unmap_start || unmap_end - unmap_start < min)
+		unmap_start = unmap_end = end;
+	down_read(&vd->copying);
+	err = vext_disk_store_zeroes(vd, offset, unmap_start);
+	if (!err)
+		err = vext_disk_store_zeroes(vd, unmap_end, end);
+	up_read(&vd->copying);
+	if (!err)
+		err = vext_disk_discard(vd, unmap_start, unmap_end - unmap_start);
+	return err;
 }
 
 /* A read's or write's bytes, copied, as pmem_submit_bio's: caller holds copying. */
@@ -560,8 +661,7 @@ static void vext_disk_submit_bio(struct bio *bio)
 				vext_disk_requeue_runs(vd, n_runs);
 		}
 		up_write(&vd->copying);
-		atomic64_inc(&vd->flushes);
-		atomic64_add(ktime_get_ns() - start, &vd->flush_ns);
+		vext_disk_count_flush(vd, start);
 		vext_disk_complete_waiters(&batch, err);
 		goto out;
 	}
@@ -576,6 +676,11 @@ static void vext_disk_submit_bio(struct bio *bio)
 		case REQ_OP_DISCARD:
 			err = vext_disk_discard(vd, (u64)bio->bi_iter.bi_sector << SECTOR_SHIFT,
 						bio->bi_iter.bi_size);
+			break;
+		case REQ_OP_WRITE_ZEROES:
+			err = vext_disk_write_zeroes(vd,
+						     (u64)bio->bi_iter.bi_sector << SECTOR_SHIFT,
+						     bio->bi_iter.bi_size);
 			break;
 		case REQ_OP_FLUSH:
 			/* REQ_PREFLUSH's alone: flushed above. */
@@ -694,6 +799,7 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 		.max_hw_sectors = UINT_MAX,
 		.max_hw_discard_sectors = UINT_MAX,
 		.discard_granularity = config->map_alignment,
+		.max_write_zeroes_sectors = UINT_MAX,
 		.features = BLK_FEAT_WRITE_CACHE | BLK_FEAT_FUA | BLK_FEAT_DAX,
 	};
 	struct vext_disk *vd;

@@ -26,6 +26,15 @@ pub(crate) fn disk_window(len: u64) -> DiskWindow {
     DiskWindow { made: field("made "), made_ns: field("made_ns ") }
 }
 
+/// Waits for the disk, which its driver adds once the kernel booted, as init starts.
+pub(crate) fn wait_for_disk() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !std::path::Path::new("/sys/block/vext0").exists() {
+        assert!(std::time::Instant::now() < deadline, "no disk 30 s after boot");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub(crate) fn fs_bytes(mount: &str) -> u64 {
     let target = CString::new(mount).unwrap();
     // SAFETY: zeroed `statvfs` filled by kernel for valid C string `target`.

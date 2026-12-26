@@ -94,7 +94,7 @@ Three more facts carry the rest:
 
 ### Listing by prefix
 
-A holder may hand an origin to another: an ephemeral cell migrates to a new incarnation, or is promoted and its reference becomes a fork's.
+A holder may hand an origin to another: an ephemeral cell migrates to a new incarnation.
 Each writes the new key before it retires the old, both under `<C>refs/<at>/`.
 
 A listing key by key that runs to several pages can still show neither: the new key is written behind the page already read, the old one retired ahead of the page to come.

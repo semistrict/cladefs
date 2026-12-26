@@ -63,6 +63,7 @@ See [Production: a host is a pod](operating.md#production-a-host-is-a-pod).
 2. **Track changes.**
    The driver marks pages dirty for block writes and through the kernel's DAX flush hook.
    Discard sends `UNMAP` for the whole mapping units covered.
+   The daemon holds a bounded number of uncommitted discards; at the limit the driver commits and sends the discard again.
    Discarded blocks read as zeros.
    A store to the window alone carries no persistence guarantee.
 3. **Flush.**
@@ -163,11 +164,10 @@ An ephemeral cell keeps its changes on one host.
 It can inherit a bucket version, held by its `<child>head` record (`ephemeral_owner`) and one permanent `<parent>refs/<at>/<child>` reference, or start without a parent.
 Its closed segments stay local and it has no uploader or versions of its own.
 The daemon records its incarnation in `[disk].ephemeral_journal`.
-They end with their host unless handed over or promoted first.
+They end with their host unless handed over first.
 `DecommissionHost` writes a tombstone for a lost host's incarnation so the collector can abandon its cells.
 
-For a live hand-over of a fork, the target copies segments while the guest runs.
+For a live hand-over, the target copies segments while the guest runs.
 The source releases the cell before the target takes it.
 The [ephemeral model](../crates/spec_models/src/ephemeral.rs) checks this ordering.
-A disk cell can also be promoted into its home bucket.
-See [ephemeral migration and promotion](operating.md#ephemeral-cells-suspendresume-peer-migration-and-promotion) and [bucket-backed migration](operating.md#live-migration-of-bucket-backed-cells).
+See [ephemeral migration](operating.md#ephemeral-cells-suspendresume-and-peer-migration) and [bucket-backed migration](operating.md#live-migration-of-bucket-backed-cells).

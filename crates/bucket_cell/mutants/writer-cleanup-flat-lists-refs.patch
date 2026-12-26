@@ -1,7 +1,7 @@
 # Mutant (board 18874 / spec_models::bucket writer_prefixes): list <C>refs/ flat key by key (bucket::list)
-# instead of by delimiter (refs::list_bounded), allowing an ephemeral migration or promotion across
+# instead of by delimiter (refs::list_bounded), allowing an ephemeral migration across
 # listing pages to hide a live origin so inline cleanup deletes its checkpoint and data.
-# Killer: handoff::writer_inline_cleanup_preserves_migrating_and_promoting_origins
+# Killer: handoff::writer_inline_cleanup_preserves_a_handed_off_origin
 --- a/crates/bucket_cell/src/cleanup.rs
 +++ b/crates/bucket_cell/src/cleanup.rs
 @@ -52,3 +52,18 @@

@@ -191,7 +191,7 @@ cladefsd's `tests::transient` is the oracle; a new path of the daemon's (a liste
 
 Every tool below runs through Bazel (never raw `cargo`):
 
-- **Unified Coverage-Guided MadSim + BUGGIFY (`bazel test --config=madsim //crates/cladefs:madsim_test //crates/cladefs:madsim_fuzz_test`):** Single deterministic multi-host simulator (`crates/cladefs/tests/sim/`) running real `cladefsd` daemons, collectors, Peer WAL, ephemeral migrations/promotions, persistent handovers, GCS regional/zonal servers, and bucket/disk/network faults under one seed with always-on LLVM SanCov 8-bit edge counters + CmpLog + protocol `StateTrace` (`//crates/fuzz_engine:sancov_rt`).
+- **Unified Coverage-Guided MadSim + BUGGIFY (`bazel test --config=madsim //crates/cladefs:madsim_test //crates/cladefs:madsim_fuzz_test`):** Single deterministic multi-host simulator (`crates/cladefs/tests/sim/`) running real `cladefsd` daemons, collectors, Peer WAL, ephemeral migrations, persistent handovers, GCS regional/zonal servers, and bucket/disk/network faults under one seed with always-on LLVM SanCov 8-bit edge counters + CmpLog + protocol `StateTrace` (`//crates/fuzz_engine:sancov_rt`).
   Inject rare interleavings in production code with `bucket_cell::buggify!` / `buggify::hold(...)` (enabled via `buggify::enable(seed)`), and record protocol violations with `buggify::violated(...)`.
 - **Stateright (`bazel test //crates/spec_models:all_specs` or `//crates/spec_models:<name>_spec_test`):** Model-checked protocol specs in `crates/spec_models/` (with `SYMMETRY`/`VIEW` reduction via `Representative` and exact `WF`/`SF` liveness checking in `liveness.rs`).
   Every rule/guard must ship with a failing mutation (`check_mutation`) and reachability witness (`check_reaches`).

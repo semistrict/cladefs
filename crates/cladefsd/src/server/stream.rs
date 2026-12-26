@@ -1501,31 +1501,6 @@ impl Connection {
                 open_cell: self.named.get().cloned(),
             });
         answer.named(kind_of(type_), guest_request.as_ref());
-        let mut written = vec![0u8; writable];
-        // cladefs board 14804: a window's requests within its window ([`Self::window_bounds`]);
-        // cladefs board 14870: a disk's guest's, its disk's alone.
-        let bounds = match self.is_disk() {
-            true => match of_disk(type_) {
-                Some(false) => Ok(BOUNDS),
-                Some(true) => self.window_bounds(),
-                None => Err(Errno::EINVAL),
-            },
-            false => match (on_stream(type_), of_window(type_)) {
-                (true, _) => Ok(BOUNDS),
-                (false, true) => self.window_bounds(),
-                (false, false) => Err(Errno::EINVAL),
-            },
-        };
-        let bounds = match bounds {
-            Ok(bounds) => bounds,
-            Err(errno) => {
-                // Its response alone, the last bytes of what it writes: the rest zeros.
-                let response = Response { status: errno.raw() as u32, reserved: 0 };
-                let at = writable - size_of::<Response>();
-                written[at..].copy_from_slice(response.as_bytes());
-                return answer.complete(written, Err(errno));
-            }
-        };
         // cladefs: its bytes held in its tenant's bytes in flight, as a socket's request's data is
         // (TASK-149.35): answered with nothing written if the connection ends waiting for room.
         // Tiny fixed-size control requests that wait on the VM wire (`PRIVATE`, `UNMAP`, `RESIZED`)
@@ -1560,6 +1535,33 @@ impl Connection {
             // Held until its reply is written, as its bytes are.
             answer.hold(InFlight { connection: self.clone(), bytes });
         }
+        // Only now, its room held: requests waiting for room hold nothing of the size their guest
+        // declares, which it pipelines as many of as its stream's credit allows (board 20198).
+        let mut written = vec![0u8; writable];
+        // cladefs board 14804: a window's requests within its window ([`Self::window_bounds`]);
+        // cladefs board 14870: a disk's guest's, its disk's alone.
+        let bounds = match self.is_disk() {
+            true => match of_disk(type_) {
+                Some(false) => Ok(BOUNDS),
+                Some(true) => self.window_bounds(),
+                None => Err(Errno::EINVAL),
+            },
+            false => match (on_stream(type_), of_window(type_)) {
+                (true, _) => Ok(BOUNDS),
+                (false, true) => self.window_bounds(),
+                (false, false) => Err(Errno::EINVAL),
+            },
+        };
+        let bounds = match bounds {
+            Ok(bounds) => bounds,
+            Err(errno) => {
+                // Its response alone, the last bytes of what it writes: the rest zeros.
+                let response = Response { status: errno.raw() as u32, reserved: 0 };
+                let at = writable - size_of::<Response>();
+                written[at..].copy_from_slice(response.as_bytes());
+                return answer.complete(written, Err(errno));
+            }
+        };
         let mut buffers = Buffers::new();
         // SAFETY: The future's own bytes, which outlive the request's serving, below, and which
         // nothing else accesses meanwhile.
@@ -2232,7 +2234,7 @@ pub(super) struct DaxDisk {
     mapped_chunks: std::collections::BTreeMap<u64, u64>,
     /// Sorted, non-overlapping byte ranges discarded since the last `blocks.flush()`, overlaid
     /// onto `blocks.runs()` so newly faulted chunks never see stale committed extents.
-    pending_discards: Vec<std::ops::Range<u64>>,
+    pending_discards: block_device::ranges::BoundedRanges,
     failed: bool,
 }
 
