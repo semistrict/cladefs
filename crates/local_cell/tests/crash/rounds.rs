@@ -10,7 +10,9 @@
 
 use bucket_cell::layout::NewVersion;
 use extent_device::{ExtentId, SealedExtent};
-use local_cell::{Description, Dir as _, File as _, LocalCell, MemDir, Options};
+use local_cell::{
+    Description, Dir as _, EphemeralOpening, File as _, LocalCell, LocalCheckpoint, MemDir, Options,
+};
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +36,49 @@ pub const OPTIONS: Options = Options {
     // cladefs: flushes of either kind, holding their runs or checking them (TASK-301).
     held_most: 8 << 10,
 };
+
+/// cladefs: what a round's cell is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// A persistent cell, which the bucket holds nothing of.
+    Persistent,
+    /// An ephemeral cell: its closed segments covered by a local checkpoint as they add up, which
+    /// its openings go on from, and what it let go of given back.
+    #[allow(
+        dead_code,
+        reason = "the crash test's rounds have some; Shuttle's, sharing these, none"
+    )]
+    Ephemeral,
+}
+
+impl Kept {
+    /// A new cell in `dir`.
+    fn made(self, dir: MemDir) -> LocalCell<MemDir> {
+        let description = Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
+        if self == Self::Persistent {
+            return LocalCell::create(dir, description, OPTIONS).unwrap();
+        }
+        let checkpoint = LocalCheckpoint::root(description.capacity, Vec::new());
+        let encrypting = bucket_cell::testing::encrypting(CELL);
+        LocalCell::make_ephemeral(&dir, description, None, None, &checkpoint, encrypting, |_| {
+            Ok(())
+        })
+        .unwrap();
+        let cell = self.opened(dir).unwrap();
+        cell.made().unwrap();
+        cell
+    }
+
+    /// The cell in `dir`, opened.
+    fn opened(self, dir: MemDir) -> anyhow::Result<LocalCell<MemDir>> {
+        if self == Self::Persistent {
+            return LocalCell::open(dir, OPTIONS);
+        }
+        let keys = bucket_cell::testing::ring([CELL]);
+        let opening = EphemeralOpening { parent: None, keys, cache: None, held: None };
+        LocalCell::recover_unmade(dir)?.open_ephemeral(OPTIONS, opening)
+    }
+}
 
 /// What a cell holds: its extents' contents, and its root.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -368,10 +413,10 @@ async fn crashed_round(
     round: u64,
     dir: MemDir,
     first: First,
+    kept: Kept,
 ) -> (MemDir, Vec<Model>, usize, StdRng) {
     let mut rng = StdRng::seed_from_u64(round);
-    let description = Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
-    let cell = LocalCell::create(dir.clone(), description, OPTIONS).unwrap();
+    let cell = kept.made(dir.clone());
     let mut epochs = vec![Model::default()];
     dir.fail_after(Some(rng.random_range(0..600)));
     let (durable, _) = workload(&mut rng, &cell, &mut epochs, Model::default(), 0).await;
@@ -482,27 +527,33 @@ pub fn same(round: u64, first: &Left, second: &Left) {
 /// recovers a prefix of its commits, carries on, and crashes again after a flush, keeping what it
 /// committed. Returns the directories it left, and whether its first crash was in a commit.
 pub async fn recovering(round: u64, dir: MemDir) -> (Left, bool) {
-    recovering_after(round, dir, First::PowerLoss).await
+    recovering_after(round, dir, First::PowerLoss, Kept::Persistent).await
 }
 
 /// Round `round` of the recovering rounds, its cell first stopping as `first` says, then as
 /// [`recovering`] says. cladefs: killed first, its host up, it recovers past what it made durable,
 /// to what its unsynced writes hold: a power loss after it carried on and flushed keeps what it
-/// committed since (board 5744).
-pub async fn recovering_after(round: u64, dir: MemDir, first: First) -> (Left, bool) {
-    let (crashed, epochs, durable, mut rng) = crashed_round(round, dir, first).await;
+/// committed since (board 5744). And one as soon as it recovered leaves what opens as a prefix too:
+/// recovering removed nothing that only what it read, durable or not, says is not needed.
+pub async fn recovering_after(round: u64, dir: MemDir, first: First, kept: Kept) -> (Left, bool) {
+    let (crashed, epochs, durable, mut rng) = crashed_round(round, dir, first, kept).await;
     let mut left = vec![("its first crash", digest(&crashed))];
     let mid_commit = durable + 1 < epochs.len();
 
-    let cell = LocalCell::open(crashed.clone(), OPTIONS)
-        .unwrap_or_else(|e| panic!("round {round}: the cell doesn't open: {e:?}"));
-    let epoch = cell.last_commit().unwrap() as usize;
-    assert!(
-        (durable..epochs.len()).contains(&epoch),
-        "round {round}: recovered epoch {epoch}, of {durable}..{}",
-        epochs.len()
-    );
-    assert_eq!(contents(&cell), epochs[epoch], "round {round}: epoch {epoch} differs");
+    let recovered = |dir: MemDir, after: &str| {
+        let cell = (kept.opened(dir))
+            .unwrap_or_else(|e| panic!("round {round}, {after}: the cell doesn't open: {e:?}"));
+        let epoch = cell.last_commit().unwrap() as usize;
+        assert!(
+            (durable..epochs.len()).contains(&epoch),
+            "round {round}, {after}: recovered epoch {epoch}, of {durable}..{}",
+            epochs.len()
+        );
+        assert_eq!(contents(&cell), epochs[epoch], "round {round}, {after}: epoch {epoch} differs");
+        (cell, epoch)
+    };
+    let (cell, epoch) = recovered(crashed.clone(), "crashed");
+    drop(recovered(crashed_again(&crashed, first, round + 2 * ROUNDS), "crashed as it recovered"));
     // What it recovered is sealed, and minting resumes past it.
     let info = cell.info().unwrap();
     for (extent, _) in cell.extents().unwrap() {
@@ -525,7 +576,7 @@ pub async fn recovering_after(round: u64, dir: MemDir, first: First) -> (Left, b
     drop(cell);
     let crashed = crashed_again(&crashed, first, round + ROUNDS);
     left.push(("its second crash", digest(&crashed)));
-    let cell = LocalCell::open(crashed.clone(), OPTIONS).unwrap();
+    let cell = kept.opened(crashed.clone()).unwrap();
     assert_eq!(contents(&cell), epochs[durable], "round {round}: carrying on");
     // And closing its open segment, its footers say what it holds.
     rebuilds(round, &cell).await;

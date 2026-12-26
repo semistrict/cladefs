@@ -25,7 +25,7 @@ use kept::{
     stale_acknowledged_framed_segment_does_not_shadow_newer_log,
 };
 use local_cell::MemDir;
-use rounds::{First, ROUNDS, recovering, recovering_after, same, twice, versioning};
+use rounds::{First, Kept, ROUNDS, recovering, recovering_after, same, twice, versioning};
 
 /// cladefs: each round runs twice, at once, and its two runs' crashes leave the same directories,
 /// and they end with the same: a round is a function of its seed alone, so that a round that failed
@@ -52,7 +52,19 @@ async fn recovers_a_prefix_of_its_commits() {
 #[tokio::test(flavor = "multi_thread")]
 async fn keeps_what_it_recovered_after_a_kill_through_a_power_loss() {
     for round in 0..ROUNDS {
-        recovering_after(round, MemDir::serial(), First::Kill).await;
+        recovering_after(round, MemDir::serial(), First::Kill, Kept::Persistent).await;
+    }
+}
+
+/// cladefs: an ephemeral cell, which no bucket has a copy of, recovers as a persistent one does,
+/// however it stopped: from its local checkpoint and the segments after it, a crash between a
+/// checkpoint and what it removes, or between its being put in place and synced, among them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ephemeral_cell_recovers_a_prefix_of_its_commits() {
+    for round in 0..ROUNDS {
+        for first in [First::Kill, First::PowerLoss, First::TornPowerLoss] {
+            recovering_after(round, MemDir::serial(), first, Kept::Ephemeral).await;
+        }
     }
 }
 
@@ -121,7 +133,7 @@ async fn openings_cut_at_each_write_open_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn recovers_a_prefix_of_its_commits_through_torn_writes() {
     for round in 0..ROUNDS {
-        recovering_after(round, MemDir::serial(), First::TornPowerLoss).await;
+        recovering_after(round, MemDir::serial(), First::TornPowerLoss, Kept::Persistent).await;
     }
 }
 
