@@ -99,14 +99,21 @@ pub struct VersionSnapshot {
     pub dropped: bool,
     /// True once a drop of it, by its ID, ended without a sure outcome.
     pub maybe_dropped: bool,
-    /// The fewest versions kept by a making that may have dropped it, if one may have.
-    pub maybe_pruned: Option<usize>,
+    /// How many versions its making kept, if it dropped the rest.
+    pub keeps: Option<usize>,
+    /// If a making may have dropped it, the versions gone before the first that may have.
+    pub maybe_pruned: Option<BTreeSet<u64>>,
 }
 
 impl VersionSnapshot {
     /// Whether its cell's head names it, for all its manager was told.
     fn surely_there(&self) -> bool {
         !self.dropped && !self.maybe_dropped && self.maybe_pruned.is_none()
+    }
+
+    /// Whether its manager asked for its drop by its ID, or a making surely dropped it.
+    fn told_to_go(&self) -> bool {
+        self.dropped || self.maybe_dropped
     }
 }
 
@@ -304,6 +311,8 @@ pub struct CellModel {
     pub versions: Vec<VersionSnapshot>,
     /// How many versions its head may name besides: makings that ended without a sure outcome.
     pub unseen_versions: usize,
+    /// How many versions those makings kept, of those that dropped the rest.
+    pub unseen_keeps: BTreeSet<usize>,
     /// By host, the fewest versions that a making asked of it which gave no answer keeps, if any
     /// drops the rest: it may be made yet, after others told made since, until its daemon ends.
     pub late_keeps: BTreeMap<u8, usize>,
@@ -378,6 +387,7 @@ impl CellModel {
             wal,
             versions: Vec::new(),
             unseen_versions: 0,
+            unseen_keeps: BTreeSet::new(),
             late_keeps: BTreeMap::new(),
             forked: false,
             moves: 0,
@@ -434,6 +444,7 @@ impl CellModel {
             shared: false,
             dropped: false,
             maybe_dropped: false,
+            keeps: None,
             maybe_pruned: None,
         }
     }
@@ -837,7 +848,8 @@ impl CellModel {
         // A version is a commit of its own, whether the guest changed anything or not.
         self.changed_by_owner = true;
         let sealed = self.promote_all_to_cold();
-        self.versions.push(self.snapshot_version(id));
+        let made = VersionSnapshot { keeps: window(keep), ..self.snapshot_version(id) };
+        self.versions.push(made);
         self.kept_last(window(keep), None);
         sealed
     }
@@ -846,6 +858,7 @@ impl CellModel {
     /// same, but no later than now.
     pub fn version_maybe_made(&mut self, keep: u8) {
         self.unseen_versions += 1;
+        self.unseen_keeps.extend(window(keep));
         self.kept_last(None, window(keep));
     }
 
@@ -865,53 +878,85 @@ impl CellModel {
     fn kept_last(&mut self, surely: Option<usize>, perhaps: Option<usize>) {
         let late = self.late_keeps.get(&self.owner).copied();
         let perhaps = surely.into_iter().chain(perhaps).chain(late).min();
+        let gone: BTreeSet<u64> =
+            self.versions.iter().filter(|version| version.dropped).map(|gone| gone.id).collect();
         let (mut sure_newer, mut maybe_newer) = (0, self.unseen_versions);
         for version in self.versions.iter_mut().rev().filter(|v| !v.dropped) {
             let sure = version.surely_there();
             if surely.is_some_and(|keep| sure_newer >= keep) {
                 version.dropped = true;
                 (version.maybe_dropped, version.maybe_pruned) = (false, None);
-            } else if let Some(keep) = perhaps.filter(|&keep| maybe_newer >= keep) {
-                let fewest = version.maybe_pruned.map_or(keep, |had| had.min(keep));
-                version.maybe_pruned = Some(fewest);
+            } else if perhaps.is_some_and(|keep| maybe_newer >= keep) {
+                version.maybe_pruned.get_or_insert_with(|| gone.clone());
             }
             sure_newer += usize::from(sure);
             maybe_newer += 1;
         }
     }
 
-    /// Why the cell's head can't name `named`, and no more, of its versions, if it can't.
-    ///
-    /// A making that keeps the last few drops the oldest, and leaves as many as it keeps, itself
-    /// among them. So a version it took leaves none older, and at least that many newer, but for
-    /// those dropped by their IDs since.
+    /// Why the cell's head can't name `named`, in this order and no more, if it can't.
     pub fn versions_unexplained(&self, named: &[u64]) -> Option<String> {
         let there = |version: &VersionSnapshot| named.contains(&version.id);
-        for (at, version) in self.versions.iter().enumerate() {
-            let id = version.id;
-            match (there(version), version.maybe_pruned) {
-                (true, _) if version.dropped => return Some(format!("version {id} was dropped")),
-                (true, _) => {}
-                (false, _) if version.dropped || version.maybe_dropped => {}
-                (false, None) => return Some(format!("nothing dropped version {id}")),
-                (false, Some(keep)) => {
-                    let (older, newer) = (&self.versions[..at], &self.versions[at + 1..]);
-                    if let Some(older) = older.iter().find(|version| there(version)) {
-                        return Some(format!("version {id} went before {}, older", older.id));
-                    }
-                    let since = newer
-                        .iter()
-                        .filter(|&newer| !there(newer) && (newer.dropped || newer.maybe_dropped));
-                    let left = named.len() + since.count();
-                    if left < keep {
-                        return Some(format!(
-                            "version {id} went for {left} newer, of the {keep} kept at least"
-                        ));
-                    }
-                }
-            }
+        if let Some(back) = self.versions.iter().find(|version| version.dropped && there(version)) {
+            return Some(format!("version {} was dropped", back.id));
         }
-        None
+        let lost = |version: &&VersionSnapshot| !there(version) && version.surely_there();
+        if let Some(lost) = self.versions.iter().find(lost) {
+            return Some(format!("nothing dropped version {}", lost.id));
+        }
+        // A making drops the oldest: none older than the newest it dropped is there.
+        let pruned = |version: &VersionSnapshot| !there(version) && !version.told_to_go();
+        let newest = self.versions.iter().rposition(pruned)?;
+        let id = self.versions[newest].id;
+        if let Some(older) = self.versions[..newest].iter().find(|version| there(version)) {
+            return Some(format!("version {id} went before {}, older", older.id));
+        }
+        (!self.pruned_up_to(newest, named))
+            .then(|| format!("no making that drops version {id} leaves those"))
+    }
+
+    /// Whether a making can have dropped version `newest`, by its index, and those older, and left
+    /// `named`.
+    ///
+    /// The last that dropped any left just as many as it keeps, itself the newest. None of them went
+    /// since, but by its ID, and what is newer was made later.
+    fn pruned_up_to(&self, newest: usize, named: &[u64]) -> bool {
+        let index = |id: u64| self.versions.iter().position(|version| version.id == id);
+        let before = self.versions[newest].maybe_pruned.clone().unwrap_or_default();
+        // How many of those older than version `end`, by its index, may have been left, and went.
+        let went_since = |end: usize| {
+            let since = self.versions.get(newest + 1..end).unwrap_or_default();
+            let went = |version: &&VersionSnapshot| {
+                !named.contains(&version.id)
+                    && version.told_to_go()
+                    && !before.contains(&version.id)
+            };
+            since.iter().filter(went).count()
+        };
+        let next_told =
+            |at: usize| named[at..].iter().find_map(|&id| index(id)).unwrap_or(self.versions.len());
+        // It is there: one its manager was told of, or one it wasn't, whose place says when.
+        let there = named.iter().enumerate().any(|(at, &id)| {
+            let left = at + 1;
+            let fits = |keep: usize, end: usize| (left..=left + went_since(end)).contains(&keep);
+            match index(id) {
+                Some(told) => self.versions[told].keeps.is_some_and(|keep| fits(keep, told)),
+                None => self.unseen_keeps.iter().any(|&keep| fits(keep, next_told(left))),
+            }
+        });
+        // Or it went by its ID, from between two that are there.
+        let gone = self.versions.iter().enumerate().skip(newest + 1).any(|(told, version)| {
+            let Some(keep) = version.keeps.filter(|_| version.told_to_go()) else { return false };
+            if named.contains(&version.id) || before.contains(&version.id) {
+                return false;
+            }
+            let older = |&id: &u64| index(id).is_some_and(|at| at < told);
+            let newer = |&id: &u64| index(id).is_some_and(|at| at > told);
+            let fewest = named.iter().rposition(older).map_or(0, |at| at + 1);
+            let most = named.iter().position(newer).unwrap_or(named.len());
+            (fewest..=most + went_since(told + 1)).contains(&keep)
+        });
+        there || gone
     }
 
     /// Demote non-WAL `ordered_pending`/`ordered_freed`, and what a read settled, to `unsure` (e.g.,

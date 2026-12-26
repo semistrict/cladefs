@@ -110,16 +110,33 @@ fn a_late_making_excuses_what_it_can_drop_alone() {
     for named in [&[1, 2, 3][..], &[9, 2, 3], &[9, 3], &[9]] {
         assert!(explained(&cell, named), "{named:?} of {:?}", cell.versions);
     }
-    // One gone from amid the others, and all gone with nothing left in their place.
-    for named in [&[1, 3][..], &[1, 2], &[2, 9], &[1, 9], &[]] {
+    // One gone from amid the others, one gone with nothing that dropped it, and all gone.
+    for named in [&[1, 3][..], &[1, 2], &[2, 9], &[1, 9], &[2, 3], &[3], &[]] {
         assert!(!explained(&cell, named), "{named:?} of {:?}", cell.versions);
     }
 
-    // Keeping two, it leaves one more than its own, unless that is dropped by its ID.
+    // Keeping two, it leaves the one before its own, unless that is dropped by its ID since.
     let mut cell = told(2, &[2, 3]);
-    assert!(explained(&cell, &[3, 9]) && !explained(&cell, &[9]));
+    assert!(explained(&cell, &[3, 9]) && !explained(&cell, &[9, 3]) && !explained(&cell, &[9]));
     cell.versions[2].dropped = true;
     assert!(explained(&cell, &[9]) && !explained(&cell, &[]) && !explained(&cell, &[3, 9]));
+
+    // Dropped by its ID before, one is not what a making left.
+    let mut cell = told(0, &[2]);
+    cell.versions[1].dropped = true;
+    (0..2).for_each(|_| cell.version_unanswered(2));
+    for named in [&[1][..], &[1, 9], &[8, 9]] {
+        assert!(explained(&cell, named), "{named:?} of {:?}", cell.versions);
+    }
+    assert!(!explained(&cell, &[9]));
+
+    // A making its manager was told of dropped more than was sure, and was dropped by its ID.
+    let mut cell = told(0, &[2]);
+    cell.version_made(3, 3);
+    assert!(explained(&cell, &[1, 2, 3, 9]) && explained(&cell, &[2, 9, 3]));
+    assert!(!explained(&cell, &[2, 3, 9]) && !explained(&cell, &[2, 3]));
+    cell.versions[2].dropped = true;
+    assert!(explained(&cell, &[2, 9]) && !explained(&cell, &[2]) && !explained(&cell, &[9]));
 
     // Its host died: it lands after none told made since.
     let mut cell = told(1, &[2]);
