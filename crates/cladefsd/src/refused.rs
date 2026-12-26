@@ -147,12 +147,14 @@ pub(crate) struct Refused {
 pub(crate) struct Refusals {
     tries: Tries,
     uploads: Uploads,
+    /// Whether the last try had the room of the cell's that those before it had wasted, taken back.
+    is_rid_of_waste: bool,
 }
 
 impl Refusals {
     /// None yet: made as the first is.
     pub(crate) fn new() -> Self {
-        Self { tries: Tries::new(), uploads: Uploads::new() }
+        Self { tries: Tries::new(), uploads: Uploads::new(), is_rid_of_waste: false }
     }
 
     /// `open_cell` refused `blocks` a batch of `bytes`, for `err`. Fails with the errno to give the
@@ -160,8 +162,8 @@ impl Refusals {
     /// its own.
     ///
     /// Each try wrote the batch's extents anew, up to the one refused, which wastes room of the
-    /// cell's until its next commit: what they wasted is taken back first, if much, so that no batch
-    /// is without room for its own tries.
+    /// cell's until its next commit: what they wasted is taken back, if much, before the next, so that
+    /// no batch is without room for its own tries.
     pub(crate) async fn refused(
         &mut self,
         err: &anyhow::Error,
@@ -172,16 +174,18 @@ impl Refusals {
         let Some(errno) = refused_for_now(err, blocks, open_cell) else {
             return Err(commit_errno(err));
         };
-        // Taken back just now, the waste may be what left the batch no room, and the next try tells.
-        // Refused too, the disk is still in trouble, and how full the cell is can't be told: failed
-        // for good, it says so by the next try.
-        let wasted_none = open_cell.take_back_waste().await == Ok(false);
+        // Not taken back before this try, as the disk was in trouble, the waste may be what left the
+        // batch no room, and the next try tells. A try may waste much by itself, in a small cell, so
+        // it isn't whether there was any now that says. If the cell failed for good, so does the
+        // next try.
+        let is_rid_of_waste = open_cell.take_back_waste().await.is_ok();
+        let had_its_room = std::mem::replace(&mut self.is_rid_of_waste, is_rid_of_waste);
         let mut waits_for_uploads = false;
         if errno == Errno::ENOSPC {
             urge_upload(open_cell);
             self.uploads.are_at(uploads_pending(open_cell));
             waits_for_uploads = self.uploads.get_on();
-            if wasted_none && self.uploads.are_no_help() && may_be_full(open_cell, bytes) {
+            if had_its_room && self.uploads.are_no_help() && may_be_full(open_cell, bytes) {
                 return Err(errno);
             }
         }

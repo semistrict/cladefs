@@ -597,9 +597,8 @@ impl OpenCell {
     /// cladefs: has the cell take back what a client's tries wasted of its room, writing again and
     /// again what the disk refuses, if that is much ([`local_cell::LocalCell::take_back_waste`]).
     /// For a client whose root says which of the cell's extents count, as a block device's does:
-    /// those it wrote since its last root are committed with no root naming them. Whether there was
-    /// much, taken back.
-    pub async fn take_back_waste(&self) -> Result<bool> {
+    /// those it wrote since its last root are committed with no root naming them.
+    pub async fn take_back_waste(&self) -> Result<()> {
         self.admit(Changing::Contents)?.local().take_back_waste().await.map_err(errno)
     }
 

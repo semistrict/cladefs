@@ -49,10 +49,15 @@ impl Scene {
 
     /// With a cell kept in the bucket.
     async fn kept_in_the_bucket() -> Self {
+        Self::kept_in_the_bucket_of(64 << 20).await
+    }
+
+    /// The same, of `capacity` bytes.
+    async fn kept_in_the_bucket_of(capacity: u64) -> Self {
         let mut scene = Self::without_a_cell().await;
         let making = async move {
             let guest = guest().await;
-            let cell = guest.open_new(0, 64 << 20).await.unwrap();
+            let cell = guest.open_new(0, capacity).await.unwrap();
             guest.close();
             cell
         };
@@ -663,6 +668,22 @@ async fn a_block_images_batch_keeps_its_room_however_often_it_is_tried() {
 #[madsim::test]
 async fn a_block_images_batch_keeps_its_room_in_a_cell_almost_full() {
     a_batch_keeps_its_room(&Scene::new().await, 28).await;
+}
+
+/// A batch that the cell has no room for, whose every try wastes more than is left standing, is given
+/// up all the same: a cell can close that nothing makes room in, without it.
+#[madsim::test]
+async fn a_block_images_batch_without_room_is_given_up_however_much_its_tries_waste() {
+    let scene = Scene::kept_in_the_bucket_of(8 << 20).await;
+    let vm = BlockVm::on(&scene, 1).await;
+    for (block, len) in [(1, 2 << 20), (2, 7 << 20)] {
+        vm.guest.commit_blocks(0, &vec![block; len], 8 << 20, false).await.unwrap();
+        madsim::time::sleep(SETTLED).await;
+    }
+    vm.goes();
+    madsim::time::sleep(SETTLED * 10).await;
+    let vm = BlockVm::on(&scene, 1).await;
+    assert!(vm.guest.read_blocks(0, 1 << 20).await.unwrap() == [1; 1 << 20], "half a commit");
 }
 
 /// The image has `full` more blocks of 2 MiB, of the 32 the cell has room for.

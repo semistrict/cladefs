@@ -204,8 +204,10 @@ fn a_cell_is_not_at_rest_until_a_root_names_what_it_holds() {
     on_a_host(async |node| {
         let cell = Cell::new(node).cell;
         cell.commit(Some(b"before")).await.unwrap();
-        while !cell.take_back_waste().await.unwrap() {
+        let commits = cell.last_commit().unwrap();
+        while cell.last_commit().unwrap() == commits {
             cell.write(ExtentId { cell: CELL.id, sequence: 0 }, 0, &[1; FILLING]).await.unwrap();
+            cell.take_back_waste().await.unwrap();
         }
         assert_eq!((cell.root().unwrap(), cell.at_rest().unwrap()), (b"before".to_vec(), false));
         cell.commit_ordered(None).await.unwrap();
