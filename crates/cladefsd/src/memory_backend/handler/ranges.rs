@@ -6,7 +6,7 @@
 
 use super::*;
 
-pub(super) use block_device::ranges::{add_range, sub_range};
+pub(super) use block_device::ranges::{BoundedRanges, Full, add_range, sub_range};
 
 /// Zeroes any subranges of `buf` (representing `[start, start + buf.len())`) covered by sorted,
 /// disjoint uncommitted `discards` (board 15661).

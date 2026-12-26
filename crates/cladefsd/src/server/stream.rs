@@ -2232,7 +2232,7 @@ pub(super) struct DaxDisk {
     mapped_chunks: std::collections::BTreeMap<u64, u64>,
     /// Sorted, non-overlapping byte ranges discarded since the last `blocks.flush()`, overlaid
     /// onto `blocks.runs()` so newly faulted chunks never see stale committed extents.
-    pending_discards: Vec<std::ops::Range<u64>>,
+    pending_discards: block_device::ranges::BoundedRanges,
     failed: bool,
 }
 

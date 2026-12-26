@@ -6,6 +6,9 @@
 //! the extent device's window is a pmem device's memory, the memory backend's, which serves it from
 //! the cell's image, and the guest's virtio-extent driver makes a disk of it, `/dev/vext0`.
 //!
+//! The discards case trims a raw disk of more separate pages than the daemon holds uncommitted
+//! (discards.rs).
+//!
 //! All cases reset a writer and boot a reader on the same cell. The sparse cases probe
 //! raw disk offsets directly (sparse.rs). The ext4 case also exercises journal replay:
 //!
@@ -22,11 +25,15 @@
 use macros::{guest, host};
 
 #[cfg(feature = "guest")]
+mod discards;
+#[cfg(feature = "guest")]
 mod sparse;
 
 pub enum TestDaxDisk {
     Ext4,
     Sparse,
+    /// More separate discards, with no flush, than the daemon holds uncommitted.
+    Discards,
     LargeSparse,
     LargeXfs,
     /// Compare the same set of sparse I/Os on different window sizes and kernels.
@@ -39,6 +46,7 @@ impl TestDaxDisk {
             Self::Ext4 => 256 << 20,
             Self::LargeSparse | Self::LargeXfs => 10 << 40,
             Self::Sparse => 64 << 30,
+            Self::Discards => 8 << 30,
             Self::Profile(window) => *window,
         }
     }
@@ -158,7 +166,12 @@ RUN apk add --no-cache e2fsprogs util-linux
         }
 
         fn timeout_secs(&self) -> u64 {
-            180
+            match self {
+                // 66,536 requests one by one: under nested KVM, two minutes of them, and six with
+                // two more such guests beside it.
+                Self::Discards => 900,
+                _ => 180,
+            }
         }
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
@@ -317,25 +330,18 @@ mod guest {
         file.sync_all().unwrap();
     }
 
-    /// The disk's flushes and the nanoseconds they took, all told.
-    fn flushes() -> (u64, u64) {
-        let text = fs::read_to_string("/sys/block/vext0/flushes").unwrap();
-        let mut counts = text.split_whitespace().map(|n| n.parse::<u64>().unwrap());
-        (counts.next().unwrap(), counts.next().unwrap())
-    }
-
     /// What 4 KiB written and fdatasync'd 50 times over costs a flush, with the files above written
     /// before: their pages are found unwritten since, so each flush writes a page or so, not
     /// them again. Said, not checked: a measurement.
     fn small_fsyncs() -> String {
         let file = fs::OpenOptions::new().read(true).write(true).create(true).open(SMALL).unwrap();
         let page = vec![0x77u8; 4096];
-        let (count, ns) = flushes();
+        let (count, ns) = sparse::flushes();
         for i in 0..SMALL_PAGES as u64 {
             file.write_all_at(&page, i * 4096).unwrap();
             file.sync_data().unwrap();
         }
-        let (after, after_ns) = flushes();
+        let (after, after_ns) = sparse::flushes();
         let n = after - count;
         format!("{n} flushes, {} µs each", (after_ns - ns) / n.max(1) / 1000)
     }
@@ -375,6 +381,7 @@ mod guest {
                 TestDaxDisk::Sparse | TestDaxDisk::LargeSparse => {
                     return sparse::exercise(DEVICE, self.window(), &role);
                 }
+                TestDaxDisk::Discards => return discards::exercise(DEVICE, self.window(), &role),
                 TestDaxDisk::Profile(window) => return sparse::profile(DEVICE, window, &role),
                 TestDaxDisk::Ext4 | TestDaxDisk::LargeXfs => {}
             }

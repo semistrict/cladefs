@@ -377,7 +377,7 @@ impl Vm {
                 disk.blocks.clone(),
                 disk.size,
                 disk.lazy_ranges.clone(),
-                disk.pending_discards.clone(),
+                disk.pending_discards.to_vec(),
                 disk.blocks.cell().cell(),
             )
         };
