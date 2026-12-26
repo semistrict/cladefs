@@ -568,8 +568,11 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
 
     // 2c. A migration forgotten by its source's restart, its hand-over refused, then one to another
     //     host, whose start is answered or, the bucket out of reach, is not. A hand-over from then
-    //     on is to the second's target.
-    for answered in [true, false] {
+    //     on is to the second's target, whose disk or the first's may be lost since.
+    let crashed = |host, lose_disk| Op::CrashHost { host, lose_disk, restart_now: true };
+    for (seed, answered, lost) in
+        [(205, true, None), (206, false, None), (207, false, Some(1)), (208, false, Some(2))]
+    {
         let mut cfg = ClusterConfig::standard_3host();
         cfg.ephemeral = true;
         cfg.buggify = false;
@@ -584,14 +587,14 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 short_upload_interval: false,
             },
             Op::MigrateEphemeral { cell_idx: 0, target_host: 1 },
-            Op::CrashHost { host: 3, lose_disk: false, restart_now: true },
+            crashed(3, false),
             Op::HandOverEphemeral { cell_idx: 0 },
         ];
         if !answered {
             ops.push(Op::BucketFault { level: BucketFaultLevel::BlackHole });
         }
         ops.push(Op::MigrateEphemeral { cell_idx: 0, target_host: 2 });
-        let seed = if answered { 205 } else { 206 };
+        ops.extend(lost.map(|host| crashed(host, true)));
         out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 

@@ -407,26 +407,41 @@ impl ExecCtx {
             );
             madsim::time::sleep(AGAIN_AFTER).await;
         };
-        // Where a later start gave no answer, that one may be what was handed over, to a host its
-        // manager was never told: its head tells.
-        let target = match self.model.cells[idx].migrating() {
-            Migrating::Maybe if moved => {
-                self.observer().milestone("final_hand_over_of_unsure_migration");
-                let head = self.head_healed(CellId { tenant, id }).await;
-                let owner = head.and_then(|head| head.ephemeral_owner.or(head.promoting));
-                let of_owner = |&host: &u8| owner == Some(self.ephemeral_incarnation(host));
-                (1..=self.host_count()).find(of_owner).unwrap_or(target)
-            }
-            _ => target,
-        };
-        let incarnation = self.ephemeral_incarnation(target);
-        let cell = &mut self.model.cells[idx];
-        if moved {
-            cell.ephemeral_handed_over(target, incarnation);
+        if !moved {
+            self.model.cells[idx].ephemeral_stayed();
+        } else if self.model.cells[idx].migrating() == Migrating::Maybe {
+            // A later start gave no answer: that one may be what was handed over, to a host its
+            // manager was never told.
+            self.handed_over_by_head(idx, CellId { tenant, id }).await;
         } else {
-            cell.ephemeral_stayed();
+            let incarnation = self.ephemeral_incarnation(target);
+            self.model.cells[idx].ephemeral_handed_over(target, incarnation);
         }
         self.observer().milestone("final_hand_over_settled");
+    }
+
+    /// Has ephemeral cell `idx`, handed over, on the host its head names: lost, if that is one's
+    /// incarnation of before it lost its disk (board 19633).
+    async fn handed_over_by_head(&mut self, idx: usize, cell: CellId) {
+        let head = self.head_healed(cell).await;
+        let owner = head.as_ref().and_then(|head| head.ephemeral_owner.or(head.promoting));
+        let source = self.model.cells[idx].owner;
+        let live = (1..=self.host_count()).map(|host| (host, self.ephemeral_incarnation(host)));
+        let named = |&(host, incarnation): &(u8, u64)| host != source && owner == Some(incarnation);
+        let lost = self.model.lost_incarnations.iter().copied().find(named);
+        let (host, incarnation) = lost.or_else(|| live.filter(named).next()).unwrap_or_else(|| {
+            panic!("cell {cell} is handed over, and to no other host: its head {head:?}")
+        });
+        let known = &mut self.model.cells[idx];
+        if let Some(ephemeral) = known.ephemeral.as_mut() {
+            ephemeral.target_lost = lost.is_some();
+        }
+        known.ephemeral_handed_over(host, incarnation);
+        let settled = match known.lost {
+            true => "final_hand_over_of_unsure_migration_lost",
+            false => "final_hand_over_of_unsure_migration",
+        };
+        self.observer().milestone(settled);
     }
 
     /// Reads all the model knows of cell `idx` through `guest`, and closes it.

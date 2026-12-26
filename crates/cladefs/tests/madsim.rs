@@ -901,6 +901,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "ephemeral_migration_started",
         "ephemeral_migration_unsure_aborted",
         "final_hand_over_of_unsure_migration",
+        "final_hand_over_of_unsure_migration_lost",
         "ephemeral_handed_over",
         "ephemeral_promoted",
         "handover_committed",
