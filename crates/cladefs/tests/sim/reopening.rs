@@ -193,7 +193,8 @@ impl Shadow {
 
 /// The cell directories at their own paths on `shadow`'s disk that a crash cut the making of short
 /// and no caller will ask for, and that its boot doesn't clear in good time (board 19787): those
-/// whose description doesn't name their cell, and the ephemeral, whose IDs their calls minted.
+/// whose description doesn't name their cell, and the ephemeral, whose IDs their calls minted; and
+/// those whose removal was cut short, whether or not anything of their making is left (board 19989).
 async fn kept_for_nobody(
     shadow: &madsim::runtime::NodeHandle,
     disks: &Disks,
@@ -221,9 +222,12 @@ async fn kept_for_nobody(
                 .collect::<Vec<_>>()
         }));
         let kept = reading.await.map_err(|err| format!("the shadow's unmade cells: {err}"))?;
-        if kept.is_empty() || looking.elapsed() > SHADOW_WITHIN {
-            let said = |dir| format!("{dir}: unmade, for nobody, and kept by a fresh daemon");
-            return Ok(kept.into_iter().map(said).collect());
+        let removed = super::cluster::cells_half_removed(shadow.id());
+        if (kept.is_empty() && removed.is_empty()) || looking.elapsed() > SHADOW_WITHIN {
+            let unmade = |dir| format!("{dir}: unmade, for nobody, and kept by a fresh daemon");
+            let half = |cell| format!("cell {cell}: half removed, and kept so by a fresh daemon");
+            let unmade = kept.into_iter().map(unmade);
+            return Ok(unmade.chain(removed.into_iter().map(half)).collect());
         }
         madsim::time::sleep(Duration::from_secs(1)).await;
     }

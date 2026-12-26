@@ -259,6 +259,8 @@ pub struct Host {
     /// cladefs: what its cells' closed openings left, their takings, which their next openings
     /// here go on from.
     pub(crate) takings: crate::takings::Takings,
+    /// cladefs: what it took the new cells being made on it as.
+    pub(crate) makings: crate::takings::Makings,
     /// cladefs: its cells whose bucket may lack commits they answered for.
     pub(crate) unuploaded: crate::unuploaded::Unuploaded,
     /// cladefs: its cells that closed without commits they answered for.
@@ -292,6 +294,7 @@ impl Host {
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
+            makings: crate::takings::Makings::default(),
             unuploaded: crate::unuploaded::Unuploaded::default(),
             lost: crate::lost::Lost::default(),
             upload_metrics: UploadHostMetrics::default(),
@@ -2288,14 +2291,7 @@ impl TombstonedDir {
             if fstatat_exists(fd, c"store")? {
                 return Err(io_ebusy("live store appeared in locked directory").into());
             }
-            match (expected, self.deleted_kind()?) {
-                (ExpectedTombstone::Any, _) => {}
-                (ExpectedTombstone::BucketCell(cell), DeletedKind::Bucket { cell: found, .. })
-                    if found == cell => {}
-                (ExpectedTombstone::BucketCell(_), DeletedKind::None) => {}
-                (ExpectedTombstone::NoneOnly, DeletedKind::None) => {}
-                _ => return Err(io_ebusy("conflicting tombstone in locked directory").into()),
-            }
+            self.check_tombstone(expected)?;
             // Check path identity BEFORE clearing deferral/footprint or modifying any entries
             // inside `fd` (hotbed review 406 #2482). If `self.path` was replaced or our directory
             // was moved away (`nlink > 0`), leave the displaced directory intact and return
@@ -2401,15 +2397,27 @@ impl TombstonedDir {
             if host_fs::exists(self.path.join(DESCRIPTION))? {
                 return Err(io_ebusy("live store appeared in locked directory").into());
             }
-            match (expected, self.deleted_kind()?) {
-                (ExpectedTombstone::Any, _) => {}
-                (ExpectedTombstone::BucketCell(cell), DeletedKind::Bucket { cell: found, .. })
-                    if found == cell => {}
-                (ExpectedTombstone::BucketCell(_), DeletedKind::None) => {}
-                (ExpectedTombstone::NoneOnly, DeletedKind::None) => {}
-                _ => return Err(io_ebusy("conflicting tombstone in locked directory").into()),
-            }
+            self.check_tombstone(expected)?;
             remove_cell_dir_on(host, &self.path)
+        }
+    }
+
+    /// Whether the tombstone, if any, is one `expected` allows: `EBUSY` if not. Any at all goes
+    /// unread, as one of a cell whose durability was deferred may have been torn by a crash, which
+    /// must not keep its directory for good (board 19989).
+    fn check_tombstone(&self, expected: ExpectedTombstone) -> Result<(), Error> {
+        let allowed = match expected {
+            ExpectedTombstone::Any => true,
+            ExpectedTombstone::NoneOnly => self.deleted_kind()? == DeletedKind::None,
+            ExpectedTombstone::BucketCell(cell) => match self.deleted_kind()? {
+                DeletedKind::Bucket { cell: found, .. } => found == cell,
+                DeletedKind::None => true,
+                DeletedKind::Ephemeral(..) => false,
+            },
+        };
+        match allowed {
+            true => Ok(()),
+            false => Err(io_ebusy("conflicting tombstone in locked directory").into()),
         }
     }
 

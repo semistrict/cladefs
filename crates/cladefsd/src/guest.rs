@@ -164,6 +164,12 @@ impl Guest {
         self.open(Path::new(&sentinel), capacity).await
     }
 
+    /// Creates and opens a new managed cell as [`Self::open_new`] does, a standalone ephemeral one.
+    pub async fn open_new_ephemeral(&self, tenant: u64, capacity: u64) -> Result<u64, Errno> {
+        let sentinel = cladefs_core::CellId { tenant, id: 0 }.to_string();
+        self.opening(Path::new(&sentinel), Opening::CreateEphemeral(capacity, Kind::Disk)).await
+    }
+
     /// Writes `data` at `offset` in `extent`.
     pub async fn write(&self, extent: ExtentId, offset: u64, data: &[u8]) -> Result<(), Errno> {
         self.write_barriers(extent, offset, data, WriteBarriers::default()).await

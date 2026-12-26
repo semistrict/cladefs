@@ -287,74 +287,92 @@ fn move_records(daemon: &Daemon, cell: cladefs_core::CellId, from: &Path, to: &P
 /// cancellation while awaiting the hold cleans up `staging`, and wraps publication, marker
 /// finalization, and metadata relocation in `finish_to_end` so cancellation cannot release the
 /// hold mid-publication (board 15967, review 515 #3300, review 524 #3371-#3373, review 528 #3400).
+///
+/// What can't be published goes, `staging`. One published, its directory not known durable, or marked
+/// unmade still, stays there, `made`'s: a cell its caller named, for the caller to ask for again, or
+/// a new one, which its maker clears ([`cells::making_managed_cell`]).
 async fn commit_staged(
     daemon: &Arc<Daemon>,
     disk: Arc<crate::disks::ManagedDisk>,
     made: cladefs_core::CellId,
     staging: PathBuf,
-) -> Result<PathBuf, Status> {
+) -> Result<(), cells::CellError> {
     let daemon_owned = Arc::clone(daemon);
     let work = async move {
-        let pool = match disk_pool_of(&daemon_owned) {
-            Ok(pool) => Arc::clone(pool),
-            Err(err) => {
-                cladefs_core::caller::finish_to_end(cleanup_staging(&daemon_owned, staging)).await;
-                return Err(err);
-            }
+        let published = match daemon_owned.disk_pool() {
+            Some(pool) => publish_staged(&daemon_owned, pool, &disk, made, &staging).await,
+            None => Err((staging.clone(), Errno::ENOTSUP)),
         };
-        let expected_final_path = crate::disks::DiskPool::cell_path(&disk, made);
-        let held = match cells::hold(&daemon_owned, &expected_final_path).await {
-            Ok(held) => held,
-            Err(errno) => {
-                cladefs_core::caller::finish_to_end(cleanup_staging(&daemon_owned, staging)).await;
-                return Err(status(errno));
-            }
-        };
-        cladefs_core::caller::finish_to_end(async move {
-            let _held = held;
-            match pool.commit_staged(&disk, made, &staging).await {
-                Ok(final_path) => {
-                    // Clear any `UNMADE` ownership marker carried through staging publication now
-                    // that `final_path` is durably published (review 446 #2820).
-                    let local = Arc::clone(daemon_owned.host.local());
-                    let made_path = final_path.clone();
-                    let finalized = cells::blocking(move || {
-                        local_cell::made_host_on(&local, &made_path).map_err(|err| {
-                            log::warn!(
-                                "cladefsd: finalizing published cell at {}: {err:#}",
-                                made_path.display()
-                            );
-                            Errno::EIO
-                        })
-                    })
-                    .await;
-                    // Relocate the records kept by path unconditionally once `pool.commit_staged`
-                    // has published `final_path`, even if `made_host_on`'s dir sync fails (review
-                    // 524 #3372).
-                    move_records(&daemon_owned, made, &staging, &final_path);
-                    finalized.map_err(status)?;
-                    Ok(final_path)
-                }
-                Err(crate::disks::CommitStagedError::PublishedSyncFailed { final_path, errno }) => {
-                    // The atomic rename already published `final_path` before parent-dir `sync_dir`
-                    // failed: migrate the records kept by path directly without probing disk again
-                    // (review 342 #2049, review 344 #2057, board 15967).
-                    move_records(&daemon_owned, made, &staging, &final_path);
-                    Err(status(errno))
-                }
-                Err(crate::disks::CommitStagedError::NotPublished(errno)) => {
-                    cleanup_staging(&daemon_owned, staging).await;
-                    Err(status(errno))
-                }
-            }
-        })
-        .await
+        let Err((at, errno)) = published else { return Ok(()) };
+        if at == staging {
+            let clearing = cleanup_staging(&daemon_owned, staging);
+            cladefs_core::caller::finish_to_end(clearing).await;
+        }
+        Err(cells::CellError::from(errno))
     };
     #[cfg(not(madsim))]
     let detached = cladefs_core::caller::detached_on(daemon.runtime().handle(), work);
     #[cfg(madsim)]
     let detached = cladefs_core::caller::detached(work);
-    detached.await.unwrap_or_else(|unfinished| Err(Status::unavailable(unfinished.to_string())))
+    detached.await.map_err(|unfinished| {
+        let reason = Some(format!("publishing cell {made}: {unfinished}"));
+        cells::CellError { errno: Errno::ECONNABORTED, reason }
+    })?
+}
+
+/// [`commit_staged`]'s publishing, to its end once the cell's own path is held: failing, where the
+/// directory is, and why.
+async fn publish_staged(
+    daemon: &Arc<Daemon>,
+    pool: &Arc<crate::disks::DiskPool>,
+    disk: &crate::disks::ManagedDisk,
+    made: cladefs_core::CellId,
+    staging: &Path,
+) -> Result<(), (PathBuf, Errno)> {
+    let not_published = |errno| (staging.to_owned(), errno);
+    let held = cells::hold(daemon, &crate::disks::DiskPool::cell_path(disk, made)).await;
+    let held = held.map_err(not_published)?;
+    cladefs_core::caller::finish_to_end(async move {
+        let _held = held;
+        let (final_path, synced) = match pool.commit_staged(disk, made, staging).await {
+            Ok(final_path) => (final_path, Ok(())),
+            // The atomic rename already published `final_path` before parent-dir `sync_dir` failed.
+            Err(crate::disks::CommitStagedError::PublishedSyncFailed { final_path, errno }) => {
+                (final_path, Err(errno))
+            }
+            Err(crate::disks::CommitStagedError::NotPublished(errno)) => {
+                return Err(not_published(errno));
+            }
+        };
+        let finalized = match synced {
+            // Clear any `UNMADE` ownership marker carried through staging publication now that
+            // `final_path` is durably published (review 446 #2820).
+            Ok(()) => {
+                let local = Arc::clone(daemon.host.local());
+                let made_path = final_path.clone();
+                cells::blocking(move || {
+                    local_cell::made_host_on(&local, &made_path).map_err(|err| {
+                        log::warn!(
+                            "cladefsd: finalizing published cell at {}: {err:#}",
+                            made_path.display()
+                        );
+                        Errno::EIO
+                    })
+                })
+                .await
+            }
+            Err(errno) => Err(errno),
+        };
+        // Relocate the records kept by path unconditionally once `final_path` is published, even if
+        // a sync fails, without probing disk again (review 342 #2049, review 344 #2057, board
+        // 15967, review 524 #3372).
+        move_records(daemon, made, staging, &final_path);
+        match finalized {
+            Ok(()) => Ok(()),
+            Err(errno) => Err((final_path, errno)),
+        }
+    })
+    .await
 }
 
 /// Imports an OCI image layout, tar archive, or host directory into a new managed `F_DISK`
@@ -370,27 +388,39 @@ async fn import_disk(
     if options.ephemeral && options.make_version {
         return Err(status(Errno::EINVAL));
     }
+    importing_managed_cell(daemon, tenant, async |staging, of| {
+        cells::import_disk(daemon, staging, capacity, image, reference, of, options).await
+    })
+    .await
+}
+
+/// A new managed cell of `tenant`'s, as `importing` imports it into the staging directory it is
+/// given, published once whole: its ID, minted before anything is imported, so that whatever fails,
+/// what was made of it is cleared ([`cells::making_managed_cell`]), and its version, if one was made.
+async fn importing_managed_cell(
+    daemon: &Arc<Daemon>,
+    tenant: u64,
+    importing: impl AsyncFnOnce(
+        PathBuf,
+        cladefs_core::CellOf,
+    ) -> Result<(cladefs_core::CellId, Option<u64>), cells::CellError>,
+) -> Result<(cladefs_core::CellId, Option<u64>), Status> {
     room_for_a_cell(daemon)?;
     let (disk, staging) = stage_for(daemon, tenant).await?;
-    let (made, version) = match cells::import_disk(
-        daemon,
-        staging.clone(),
-        capacity,
-        image,
-        reference,
-        tenant,
-        options,
-    )
-    .await
-    {
-        Ok(imported) => imported,
-        Err(err) => {
-            cleanup_staging(daemon, staging).await;
-            return Err(cell_status(err));
+    let making = async |_: PathBuf, minted: cladefs_core::CellId| {
+        let importing = importing(staging.clone(), cladefs_core::CellOf::Minted(minted));
+        match importing.await {
+            Ok(imported) => {
+                commit_staged(daemon, Arc::clone(&disk), minted, staging).await?;
+                Ok(imported)
+            }
+            Err(err) => {
+                cleanup_staging(daemon, staging).await;
+                Err(err)
+            }
         }
     };
-    let _final_path = commit_staged(daemon, disk, made, staging).await?;
-    Ok((made, version))
+    cells::making_managed_cell(daemon, &disk, (tenant, None), making).await.map_err(cell_status)
 }
 
 impl Daemon {
@@ -441,27 +471,10 @@ impl Daemon {
         let daemon = Arc::clone(self);
         let work = async move {
             room_for_a_cell(&daemon).map_err(|s| errno(&s).unwrap_or(Errno::ENOMEM))?;
-            let (disk, staging) =
-                stage_for(&daemon, tenant).await.map_err(|s| errno(&s).unwrap_or(Errno::EIO))?;
-            let made = match cells::create(
-                &daemon,
-                staging.clone(),
-                capacity,
-                cladefs_core::CellId { tenant, id: 0 },
-                (None, Kind::Memory, None, true),
-            )
-            .await
-            {
-                Ok(made) => made,
-                Err(err) => {
-                    cladefs_core::caller::finish_to_end(cleanup_staging(&daemon, staging)).await;
-                    return Err(err.errno);
-                }
-            };
-            commit_staged(&daemon, disk, made, staging)
+            let disk = daemon.disk_pool().ok_or(Errno::ENOTSUP)?.pick_disk()?;
+            cells::create_managed_ephemeral(&daemon, &disk, tenant, capacity, Kind::Memory)
                 .await
-                .map_err(|s| errno(&s).unwrap_or(Errno::EIO))?;
-            Ok(made)
+                .map_err(|err| err.errno)
         };
         #[cfg(not(madsim))]
         let detached = cladefs_core::caller::detached_on(self.runtime().handle(), work);
@@ -717,12 +730,12 @@ impl Control {
                     cell: made.id,
                 }));
             }
-            let made = match cells::create_with_wal(
+            let made = match cells::take_with_wal(
                 &self.daemon,
                 staging.clone(),
                 capacity,
                 target_id,
-                (token, kind, upload_interval, false),
+                (token, kind, upload_interval),
                 fsync,
                 force_drop_wal,
             )
@@ -734,7 +747,7 @@ impl Control {
                     return Err(cell_status(err));
                 }
             };
-            commit_staged(&self.daemon, disk, made, staging).await?;
+            commit_staged(&self.daemon, disk, made, staging).await.map_err(cell_status)?;
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
         if !ephemeral {
@@ -742,41 +755,27 @@ impl Control {
             // directory on the host, its head created behind (board 16305, doc-33 "Cells made off
             // the bucket path"): the call waits for no bucket at the Ordered level.
             let disk = pick_for_fsync(&self.daemon, fsync)?;
-            let (path, minted) =
-                cells::new_managed_cell(&self.daemon, &disk, tenant).await.map_err(status)?;
             let asked = (token, kind, upload_interval);
-            let made = cells::create_minted_with_fsync(
-                &self.daemon,
-                path.clone(),
-                capacity,
-                minted,
-                asked,
-                fsync,
-            )
-            .await;
-            let made = made.map_err(cell_status)?;
+            let making = async |path: PathBuf, minted| {
+                let to = path.clone();
+                let made = cells::create_minted_with_fsync(
+                    &self.daemon,
+                    to,
+                    capacity,
+                    minted,
+                    asked,
+                    fsync,
+                );
+                Ok::<_, cells::CellError>((made.await?, path))
+            };
+            let made = cells::making_managed_cell(&self.daemon, &disk, (tenant, token), making).await;
+            let (made, path) = made.map_err(cell_status)?;
             pool.register_cell(made, path);
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
-        let (disk, staging) = stage_for_cell(&self.daemon, tenant, fsync).await?;
-        let made = match cells::create_with_wal(
-            &self.daemon,
-            staging.clone(),
-            capacity,
-            cladefs_core::CellId { tenant, id: 0 },
-            (token, kind, upload_interval, ephemeral),
-            fsync,
-            false,
-        )
-        .await
-        {
-            Ok(made) => made,
-            Err(err) => {
-                cleanup_staging(&self.daemon, staging).await;
-                return Err(cell_status(err));
-            }
-        };
-        commit_staged(&self.daemon, disk, made, staging).await?;
+        let disk = pick_for_fsync(&self.daemon, fsync)?;
+        let making = cells::create_managed_ephemeral(&self.daemon, &disk, tenant, capacity, kind);
+        let made = making.await.map_err(cell_status)?;
         Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }))
     }
 
@@ -816,25 +815,11 @@ impl Control {
         if ephemeral && make_version {
             return Err(status(Errno::EINVAL));
         }
-        room_for_a_cell(&self.daemon)?;
-        let (disk, staging) = stage_for(&self.daemon, tenant).await?;
-        let (made, version) = match cells::import_memory(
-            &self.daemon,
-            staging.clone(),
-            file,
-            tenant,
-            make_version,
-            ephemeral,
-        )
-        .await
-        {
-            Ok(imported) => imported,
-            Err(err) => {
-                cleanup_staging(&self.daemon, staging).await;
-                return Err(cell_status(err));
-            }
+        let daemon = &self.daemon;
+        let importing = async |staging, of| {
+            cells::import_memory(daemon, staging, file, of, make_version, ephemeral).await
         };
-        let _final_path = commit_staged(&self.daemon, disk, made, staging).await?;
+        let (made, version) = importing_managed_cell(daemon, tenant, importing).await?;
         Ok(Response::new(ImportMemoryResponse {
             tenant: made.tenant,
             cell: made.id,
@@ -892,18 +877,14 @@ impl Control {
         let pool = Arc::clone(self.disk_pool()?);
         if is_ephemeral {
             let disk = pick_for_fsync(&self.daemon, fsync)?;
-            let tenant_dir = crate::disks::DiskPool::ensure_tenant_dir(&disk, dest_tenant)
-                .await
-                .map_err(status)?;
-            let (forked, final_path) = match cells::fork_ephemeral_of_version_in(
+            let of_version = (of, version);
+            let forking = cells::fork_ephemeral_of_version_on(
                 &self.daemon,
-                of,
-                version,
-                tenant_dir,
+                of_version,
+                &disk,
                 explicit_tenant,
-            )
-            .await
-            {
+            );
+            let (forked, final_path) = match forking.await {
                 Ok(forked) => forked,
                 Err(err) => return Err(self.status_for_cell(of, err).await),
             };
@@ -1333,9 +1314,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = host_fs::may_block(|| host_fs::canonicalize(dir.path())).unwrap();
         let path = root.join("memory");
-        let new = cladefs_core::CellId { tenant: 0, id: 0 };
-        let making = (None, Kind::Memory, None, true);
-        let cell = cells::create(daemon, path.clone(), 16 << 20, new, making).await.unwrap();
+        let cell =
+            cells::create_ephemeral_at(daemon, &path, 16 << 20, Kind::Memory).await.unwrap();
 
         // Its last flush panics, and its close finds the commits gone.
         let arena = crate::server::default_tenant().unwrap().memory_arena().clone();

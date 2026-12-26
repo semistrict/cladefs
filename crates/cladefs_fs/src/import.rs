@@ -80,8 +80,8 @@ pub async fn import_memory(
 ) -> Result<(cladefs_core::CellId, Option<u64>), Error> {
     let host = cladefs_core::Host::process();
     let keeping = cladefs_core::host_cell::keeping_on(host).map_err(Error::new)?;
-    let tenant = cladefs_core::host_cell::DEFAULT_TENANT;
-    import_memory_keeping_on(host, path.as_ref(), file, tenant, make_version, false, keeping).await
+    let of = cladefs_core::CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT);
+    import_memory_keeping_on(host, path.as_ref(), file, of, make_version, false, keeping).await
 }
 
 /// Opens `path` as a regular file without blocking on FIFOs (boards 15614, 15621): passes
@@ -141,14 +141,14 @@ pub(crate) fn open_regular_file(
     Ok((opened, metadata))
 }
 
-/// cladefs: makes a memory cell at `path` on `host` as [`import_memory`] does, of `tenant`'s, kept
-/// as `keeping` says (board 11222); when `ephemeral` is true, creates a standalone host-local
+/// cladefs: makes a memory cell at `path` on `host` as [`import_memory`] does, the new cell `of`
+/// says, kept as `keeping` says (board 11222); when `ephemeral` is true, creates a standalone host-local
 /// ephemeral memory cell with zero bucket uploads (`make_version` must be false).
 pub async fn import_memory_keeping_on(
     host: &std::sync::Arc<cladefs_core::Host>,
     path: &Path,
     file: &Path,
-    tenant: u64,
+    of: cladefs_core::CellOf,
     make_version: bool,
     ephemeral: bool,
     keeping: local_cell::upload::Options,
@@ -180,7 +180,7 @@ pub async fn import_memory_keeping_on(
         Storage::create_unmade_ephemeral_kind_keeping_on(
             host,
             path,
-            (capacity, tenant),
+            (capacity, of),
             bucket_cell::cell::Kind::Memory,
             keeping,
         )
@@ -189,7 +189,7 @@ pub async fn import_memory_keeping_on(
         Storage::create_unmade_kind_keeping_on(
             host,
             path,
-            (capacity, tenant),
+            (capacity, of),
             bucket_cell::cell::Kind::Memory,
             keeping,
         )
@@ -203,39 +203,30 @@ pub async fn import_memory_keeping_on(
         }
         crate::storage::Kind::Memory => unreachable!("created on disk"),
     };
-    let write_all = move || -> Result<(), Error> {
-        let blocks = block_device::BlockDevice::open(device, block_device::Options::default())
-            .map_err(Error::new)?;
-        blocks.resize(size).map_err(Error::new)?;
+    let writing = async move {
+        let opening = block_device::BlockDevice::open_async(device, Default::default());
+        let blocks = opening.await.map_err(Error::new)?;
+        blocks.resize_async(size).await.map_err(Error::new)?;
         let page = blocks.block_size() as usize;
         let mut buffer = vec![0u8; MEMORY_IMPORT_BYTES];
         let mut offset = 0u64;
         while offset < size {
             let len = (size - offset).min(MEMORY_IMPORT_BYTES as u64) as usize;
             let chunk = &mut buffer[..len];
-            source.read_exact(chunk).map_err(Error::new)?;
+            host_fs::blocking_async(|| source.read_exact(chunk)).await.map_err(Error::new)?;
             for (at, run) in runs_of_zeros(chunk, page) {
                 let at = offset + at as u64;
-                match run {
-                    PageRun::Zeros(len) => blocks.discard(at, len as u64).map_err(Error::new)?,
-                    PageRun::Data(bytes) => blocks.write(at, bytes).map_err(Error::new)?,
-                }
+                let written = match run {
+                    PageRun::Zeros(len) => blocks.discard_async(at, len as u64).await,
+                    PageRun::Data(bytes) => blocks.write_async(at, bytes).await,
+                };
+                written.map_err(Error::new)?;
             }
             offset += len as u64;
         }
-        blocks.flush().map_err(Error::new)?;
-        Ok(())
+        blocks.flush_async().await.map_err(Error::new)
     };
-    // sync host_fs: non-madsim blocking-pool offload of synchronous `BlockDevice` writes; madsim
-    // uses `blocking_async` below.
-    #[cfg(not(madsim))]
-    let written = tokio::task::spawn_blocking(move || host_fs::may_block(write_all))
-        .await
-        .map_err(Error::new)
-        .and_then(|res| res);
-    #[cfg(madsim)]
-    let written = host_fs::blocking_async(write_all).await;
-    if let Err(err) = written {
+    if let Err(err) = writing.await {
         cladefs_core::open_cell::release(open_cell).await;
         unfinished.delete().await;
         return Err(err);

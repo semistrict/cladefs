@@ -612,11 +612,12 @@ impl<D: Dir> LocalCell<D> {
         let _pledge = dir.footprint().map(|footprint| footprint.admit_made()).transpose()?;
         dir.take().context("taking the cell directory")?;
         let made = || -> Result<(), Error> {
-            create_cell_dirs(dir, cell.id)?;
+            // First: were it cut short with anything else there, nothing would say it is unmade.
             let unmade = dir.create(UNMADE, false)?;
             if let Some(marker) = unmade_marker {
                 unmade.write_at(marker, 0)?;
             }
+            create_cell_dirs(dir, cell.id)?;
             // Its name too, at once with its bytes: a crash that kept what follows and not it would
             // leave a directory that nothing says is unmade.
             let mut marking = Making::new(dir);

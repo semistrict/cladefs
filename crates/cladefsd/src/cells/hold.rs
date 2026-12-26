@@ -85,7 +85,7 @@ pub(crate) async fn hold_cell_alone_within(
 
 /// cladefs: returns once nothing of `daemon`'s process has the directory at `path` claimed, waiting
 /// for a close in flight (`EBUSY` if it lasts, `ECONNABORTED` if the caller goes).
-async fn unclaimed(daemon: &Daemon, path: &Path) -> Result<(), Errno> {
+pub(super) async fn unclaimed(daemon: &Daemon, path: &Path) -> Result<(), Errno> {
     cladefs_core::caller::until_gone(local_cell::unclaimed_on(daemon.host.local(), path))
         .await
         .ok_or(Errno::ECONNABORTED)?

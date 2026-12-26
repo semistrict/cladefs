@@ -120,12 +120,13 @@ pub(crate) enum CommitStagedError {
     PublishedSyncFailed { final_path: PathBuf, errno: Errno },
 }
 
-impl CommitStagedError {
-    pub(crate) fn errno(&self) -> Errno {
-        match *self {
-            Self::NotPublished(errno) | Self::PublishedSyncFailed { errno, .. } => errno,
-        }
-    }
+/// What a [`CellReservation`] is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reserved {
+    /// A call for a cell whose ID its caller named.
+    Named,
+    /// The making of a new cell whose ID nobody was told yet, or its clearing, having failed.
+    Untold,
 }
 
 /// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` or
@@ -186,7 +187,7 @@ pub(crate) struct DiskPool {
     /// Cached mapping from `CellId` to its canonical on-disk cell directory across the pool.
     index: Mutex<HashMap<CellId, PathBuf>>,
     /// Caller-named cells currently being created/taken across the pool.
-    inflight: Mutex<HashSet<CellId>>,
+    inflight: Mutex<HashMap<CellId, Reserved>>,
 }
 
 impl DiskPool {
@@ -325,7 +326,7 @@ impl DiskPool {
             degraded,
             part_cache_dirs,
             index: Mutex::new(HashMap::new()),
-            inflight: Mutex::new(HashSet::new()),
+            inflight: Mutex::new(HashMap::new()),
         };
         for dev in shared_devs {
             pool.sync_shared_host_disk(dev);
@@ -583,23 +584,35 @@ impl DiskPool {
     /// an on-disk cell directory exists in `DiskPool` — matching `DropCell` (`find_managed_cell`)
     /// rather than answering `AlreadyExists` while `DropCell` answers `ENOENT`.
     pub(crate) fn reserve_cell(self: &Arc<Self>, cell: CellId) -> Result<CellReservation, Errno> {
+        self.reserve(cell, Reserved::Named)
+    }
+
+    /// Reserves `cell`, a new one whose ID nobody was told, as [`Self::reserve_cell`] does, and
+    /// hides it: whoever found the ID in the bucket finds no cell of it here ([`Self::find_cell`]),
+    /// whose commits its clearing, should its making fail, would lose.
+    pub(crate) fn reserve_untold(self: &Arc<Self>, cell: CellId) -> Result<CellReservation, Errno> {
+        self.reserve(cell, Reserved::Untold)
+    }
+
+    fn reserve(self: &Arc<Self>, cell: CellId, by: Reserved) -> Result<CellReservation, Errno> {
+        use std::collections::hash_map::Entry;
         let mut inflight = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !inflight.insert(cell) {
-            return Err(Errno::EBUSY);
-        }
+        let Entry::Vacant(free) = inflight.entry(cell) else { return Err(Errno::EBUSY) };
+        free.insert(by);
         Ok(CellReservation { pool: Arc::clone(self), cell })
     }
 
     /// Whether `cell` currently holds an active in-flight reservation in this pool.
     #[cfg(test)]
     pub(crate) fn is_cell_reserved(&self, cell: CellId) -> bool {
-        self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&cell)
+        self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&cell)
     }
 
     /// Finds the host directory of `cell` across the disk pool, checking the in-memory index first
     /// and falling back to probing `<disk.cells_dir>/<TENANT_PADDED>/<CELL_PADDED>`.
     /// A `stat` that fails is `EIO`, never taken for no cell there: a cell taken for absent would
-    /// be made anew on another disk (board 14795). If any disk booted degraded (offline), an
+    /// be made anew on another disk (board 14795). One nobody was told of yet is `EBUSY`
+    /// ([`Self::reserve_untold`]). If any disk booted degraded (offline), an
     /// inconclusive miss also returns `EIO` (review 424 #2633, review 427 #2663).
     pub(crate) async fn find_cell(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
         self.find_cell_with(cell, async |path: &Path| {
@@ -640,6 +653,13 @@ impl DiskPool {
     where
         F: AsyncFnMut(&Path) -> Result<bool, Errno>,
     {
+        let reserved = {
+            let held = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.get(&cell).copied()
+        };
+        if reserved == Some(Reserved::Untold) {
+            return Err(Errno::EBUSY);
+        }
         let cached = self.index.lock().unwrap().get(&cell).cloned();
         if let Some(cached) = cached {
             if entry_exists(&cached).await? {

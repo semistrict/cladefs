@@ -1333,6 +1333,62 @@ async fn delete_if(
     Ok(deleted)
 }
 
+/// A making of a new cell on a host, as the head it left may say it ([`delete_untold`]).
+#[cfg(feature = "full")]
+#[derive(Clone, Copy, Debug)]
+pub struct Maker<'a> {
+    /// The incarnation of its host, which an ephemeral cell's head names.
+    pub incarnation: u64,
+    /// The latest placement it was at, by its fencing token.
+    pub token: u64,
+    /// The holders it took the cell as, if it got as far.
+    pub holders: &'a [u64],
+}
+
+#[cfg(feature = "full")]
+impl Maker<'_> {
+    /// Whether `found` is as the making left it: of an ephemeral cell of its host's; or of a
+    /// persistent one that it took last, or that nobody took nor placed later. Another host may find
+    /// the ID in the bucket and take the cell, at whatever placement, which the head's holder says.
+    fn left(&self, found: &Head) -> bool {
+        if found.promoting.is_some() || found.transfer.is_some() {
+            return false;
+        }
+        match found.ephemeral_owner {
+            Some(owner) => owner == self.incarnation,
+            None => {
+                let ours = found.epoch == 0 || self.holders.contains(&found.holder);
+                ours && found.token <= self.token
+            }
+        }
+    }
+}
+
+/// cladefs: ends, as `holder`, the head of `cell`, a new one whose making, `maker`'s, failed, and
+/// whose ID nobody was told; one with none gets one ended from the first, so that a creation landing
+/// late finds it so, as in [`delete`]. Only a head as the making left it, though ([`Maker`]).
+/// Returns whether it is ended, now or before: `false` for one left as it is.
+#[cfg(feature = "full")]
+pub async fn delete_untold(
+    bucket: &impl Bucket,
+    cell: CellId,
+    holder: u64,
+    maker: Maker<'_>,
+) -> Result<bool, Error> {
+    let none = ended(Head::of(Made::Own, holder), holder);
+    let ended = change(bucket, cell, Start::ReadRecord, |found| match found {
+        None => Ok(Step::Write(none.clone(), true)),
+        Some(found) if found.deleted() => Ok(Step::Stop(true)),
+        Some(found) if !maker.left(&found) => Ok(Step::Stop(false)),
+        Some(found) => Ok(Step::Write(ended(found, holder), true)),
+    })
+    .await?;
+    if ended {
+        failpoint!("lifecycle::head_ended");
+    }
+    Ok(ended)
+}
+
 /// Deletes `child`, the child of a fork of a version, as [`delete`] does, but only if its cell is
 /// the one the fork made: its head names the fork's `owner`, or it has none yet, which gets one
 /// deleted from the first, for good, so that a create of its head landing late, a dead host's,
@@ -1349,4 +1405,67 @@ pub async fn delete_fork(
     let ours = |found: &Head| found.is_child_of(owner);
     let none = ended(Head::of(Made::Own, owner), holder);
     delete_if(bucket, child, (holder, token), none, ours).await
+}
+
+#[cfg(all(test, feature = "full"))]
+mod tests {
+    use super::*;
+    use crate::cell::Kind;
+    use crate::head::Taking;
+    use crate::object_bucket::ObjectBucket;
+
+    /// Board 19989: a failed making ends the head it left, or one landing after it, and no other's:
+    /// another host's taking of the cell, which says no more of itself than its holder, among them.
+    #[tokio::test]
+    async fn only_a_makings_own_head_is_ended_untold() {
+        const OURS: u64 = 5;
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let bucket = &ObjectBucket::new(store, "");
+        let ending = async |cell| {
+            let maker = Maker { incarnation: 101, token: 20, holders: &[OURS] };
+            delete_untold(bucket, cell, 7, maker).await.unwrap()
+        };
+        let taken = async |cell, holder, token| {
+            let taking = Taking { holder, token, kind: Some(Kind::Disk), ..Taking::default() };
+            let found = head::read(bucket, cell).await.unwrap();
+            head::take(bucket, cell, found, &taking).await.unwrap();
+        };
+        let created = async |n| {
+            let cell = layout::test_cell(n);
+            assert!(create(bucket, cell, 1).await.unwrap());
+            cell
+        };
+
+        let late = layout::test_cell(1);
+        assert!(ending(late).await);
+        assert!(!create(bucket, late, 1).await.unwrap(), "created after its making was given up");
+        assert!(ending(late).await, "ended already");
+
+        assert!(ending(created(2).await).await, "never taken");
+        let own = created(3).await;
+        taken(own, OURS, 20).await;
+        assert!(ending(own).await, "taken by its making");
+
+        // Its first taker another host, at the making's own placement.
+        let taken_first = created(4).await;
+        taken(taken_first, 1, 20).await;
+        assert!(!ending(taken_first).await);
+        let taken_again = created(5).await;
+        taken(taken_again, OURS, 19).await;
+        taken(taken_again, 2, 20).await;
+        assert!(!ending(taken_again).await);
+        // Placed, to be taken by another.
+        let placed_later = created(6).await;
+        place_token(bucket, placed_later, None, 21).await.unwrap();
+        assert!(!ending(placed_later).await);
+
+        for (n, incarnation) in [(7, 101), (8, 102)] {
+            let cell = layout::test_cell(n);
+            create_ephemeral(bucket, cell, 1, Kind::Disk, incarnation, None).await.unwrap();
+            assert_eq!(ending(cell).await, incarnation == 101);
+        }
+        for cell in [taken_first, taken_again, placed_later, layout::test_cell(8)] {
+            assert!(!head::get(bucket, cell).await.unwrap().unwrap().deleted());
+        }
+    }
 }

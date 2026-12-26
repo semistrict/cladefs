@@ -273,14 +273,6 @@ fn disconnected_failed_local_fork_retires_child() {
     let daemon = crate::Daemon::process();
     let dir = tempfile::tempdir().unwrap();
     let root = host_fs::canonicalize(dir.path()).unwrap();
-    let pool = futures::executor::block_on(crate::disks::DiskPool::from_roots(
-        daemon.host.bucket_host(),
-        &[root.join("disk")],
-    ))
-    .unwrap();
-    let disk = pool.pick_disk().unwrap();
-    let children =
-        futures::executor::block_on(crate::disks::DiskPool::ensure_tenant_dir(&disk, 0)).unwrap();
     let base = root.join("base");
     let (client, served) = connect(&base, 1 << 24);
     let parent = cladefs_core::CellId { tenant: 0, id: client.cell() };
@@ -290,8 +282,12 @@ fn disconnected_failed_local_fork_retires_child() {
     served.join().unwrap();
     let version = control(crate::cells::make_version(daemon, base.clone(), None)).unwrap();
     control(crate::cells::sync(daemon, base)).unwrap();
+    // After its parent's cell, which is on none of its disks.
+    daemon.configure_disks(&[root.join("disk")]).unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let children = control(crate::disks::DiskPool::ensure_tenant_dir(&disk, 0)).unwrap();
     let (retiring, started) = std::sync::mpsc::channel();
-    fail::cfg_callback("cladefsd::retiring_fork", move || {
+    fail::cfg_callback("cladefsd::clearing_untold", move || {
         retiring.send(()).unwrap();
         futures::executor::block_on(cladefs_core::caller::gone());
     })
@@ -328,7 +324,7 @@ fn disconnected_failed_local_fork_retires_child() {
     );
     drop(other_request);
     assert_eq!(finished.recv_timeout(wait).unwrap(), Err(Errno::ENOSPC));
-    fail::remove("cladefsd::retiring_fork");
+    fail::remove("cladefsd::clearing_untold");
     fail::remove("cladefsd::sizing_fork_err");
     let cleaned = runtime
         .block_on(async { tokio::time::timeout(wait, daemon.cleanup_work.done()).await.is_ok() });
