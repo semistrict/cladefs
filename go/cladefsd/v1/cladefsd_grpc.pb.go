@@ -413,15 +413,14 @@ type CladefsdClient interface {
 	// kept segments as they come while its guest runs. Returns the migration's ID.
 	// HandOverEphemeralCell ends it, or AbortEphemeralMigration. EBUSY while another migration of
 	// the cell is under way. Serves ephemeral cells only; bucket-backed cells are refused
-	// (FAILED_PRECONDITION, ENOTSUP) and move through the bucket instead (SyncCell on source,
-	// CreateCell + PlaceCell on target, PUT /snapshot/load, then DropCell on source).
+	// (FAILED_PRECONDITION, ENOTSUP) and move by StartCellHandover and ReceiveCellHandover instead.
 	MigrateEphemeralCell(ctx context.Context, in *MigrateEphemeralCellRequest, opts ...grpc.CallOption) (*MigrateEphemeralCellResponse, error)
 	// Hands an ephemeral cell over to the daemon its migration names, once nothing has it open
 	// (EBUSY otherwise: its guest paused, its VM process gone or cell released). Accepted, the cell
 	// directory here goes and its reference is retired; refused, it serves the cell again (EAGAIN).
 	// Asked again after a failure or a restart, it asks the other again, which answers as it did.
 	// Serves ephemeral cells only; bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP) and
-	// move through the bucket instead.
+	// move by StartCellHandover and ReceiveCellHandover instead.
 	HandOverEphemeralCell(ctx context.Context, in *HandOverEphemeralCellRequest, opts ...grpc.CallOption) (*HandOverEphemeralCellResponse, error)
 	// Ends the live migration of an ephemeral cell (board 8577). Serves ephemeral cells only;
 	// bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP).
@@ -1442,15 +1441,14 @@ type CladefsdServer interface {
 	// kept segments as they come while its guest runs. Returns the migration's ID.
 	// HandOverEphemeralCell ends it, or AbortEphemeralMigration. EBUSY while another migration of
 	// the cell is under way. Serves ephemeral cells only; bucket-backed cells are refused
-	// (FAILED_PRECONDITION, ENOTSUP) and move through the bucket instead (SyncCell on source,
-	// CreateCell + PlaceCell on target, PUT /snapshot/load, then DropCell on source).
+	// (FAILED_PRECONDITION, ENOTSUP) and move by StartCellHandover and ReceiveCellHandover instead.
 	MigrateEphemeralCell(context.Context, *MigrateEphemeralCellRequest) (*MigrateEphemeralCellResponse, error)
 	// Hands an ephemeral cell over to the daemon its migration names, once nothing has it open
 	// (EBUSY otherwise: its guest paused, its VM process gone or cell released). Accepted, the cell
 	// directory here goes and its reference is retired; refused, it serves the cell again (EAGAIN).
 	// Asked again after a failure or a restart, it asks the other again, which answers as it did.
 	// Serves ephemeral cells only; bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP) and
-	// move through the bucket instead.
+	// move by StartCellHandover and ReceiveCellHandover instead.
 	HandOverEphemeralCell(context.Context, *HandOverEphemeralCellRequest) (*HandOverEphemeralCellResponse, error)
 	// Ends the live migration of an ephemeral cell (board 8577). Serves ephemeral cells only;
 	// bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP).
