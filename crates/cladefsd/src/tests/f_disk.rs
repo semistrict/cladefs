@@ -201,7 +201,7 @@ impl Disk {
             crate::cells::create_ephemeral_at(
                 daemon,
                 &memory,
-                N << 20,
+                16 << 20,
                 bucket_cell::cell::Kind::Memory,
             )
             .await

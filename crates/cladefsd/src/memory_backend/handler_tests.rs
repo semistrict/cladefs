@@ -1481,7 +1481,7 @@ mod uffd_eagain_tests {
             let cell_id = crate::cells::create_ephemeral_at(
                 daemon,
                 &cell_path,
-N << 20,
+                16 << 20,
                 bucket_cell::cell::Kind::Disk,
             )
             .await
@@ -1889,7 +1889,7 @@ N << 20,
             crate::cells::create_ephemeral_at(
                 daemon,
                 &cell_path,
-N << 20,
+                16 << 20,
                 bucket_cell::cell::Kind::Memory,
             )
             .await
