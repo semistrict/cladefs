@@ -13,7 +13,7 @@ use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, cells_marked, control, 
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::model::{
-    BlockSpec, CellModel, ClusterModel, Handing, Migrating, PinnedReader, Publicness,
+    BlockSpec, CellModel, ClusterModel, Ending, Handing, Migrating, PinnedReader, Publicness,
     VersionSnapshot, is_loss_error,
 };
 use super::observer::{
@@ -361,7 +361,11 @@ impl ExecCtx {
         if cell.settings_told {
             let refused = matches!(opened, Err(Errno::EPERM));
             assert!(
-                if cell.public == Publicness::Yes { opened.is_err() } else { !refused },
+                match cell.public() {
+                    Publicness::Yes => opened.is_err(),
+                    Publicness::Maybe => true,
+                    Publicness::No => !refused,
+                },
                 "opened to write: {:?}; public as told: {cell:?}",
                 opened.as_ref().map(|_| ())
             );
@@ -767,6 +771,7 @@ impl ExecCtx {
             }
             taken => {
                 taken?;
+                cell.copy_gone(host);
                 cell.on_left_copy = false;
                 return Ok(());
             }
@@ -799,7 +804,7 @@ impl ExecCtx {
     }
 
     /// Drops the copy of cell `idx` that it left on `host`, and has the cell made there again.
-    async fn make_again(
+    pub(super) async fn make_again(
         &mut self,
         idx: usize,
         host: u8,
@@ -808,7 +813,9 @@ impl ExecCtx {
     ) -> Result<(), Option<tonic::Status>> {
         let mut cli = self.connect_on_manager(host).await.map_err(|_| None)?;
         let cell = &mut self.model.cells[idx];
+        cell.copy_in_doubt(host);
         told(cli.drop_cell(DropCellRequest { tenant: cell.tenant, cell: cell.cell })).await?;
+        cell.copy_gone(host);
         told(cli.create_cell(taking(cell, token, force_drop_wal))).await?;
         cell.on_left_copy = false;
         self.observer().milestone("stale_copy_dropped");
@@ -1005,7 +1012,7 @@ impl ExecCtx {
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].maybe_deleted = true;
+                    self.model.cells[idx].ending_unanswered(Ending::Delete);
                     Outcome::GaveUp
                 }
             }
@@ -1062,7 +1069,10 @@ impl ExecCtx {
                     let c = &self.model.cells[idx];
                     assert_eq!((stat.tenant, stat.cell), (c.tenant, c.cell));
                     if c.settings_told {
-                        let public = c.public == Publicness::Yes;
+                        let public = match c.public() {
+                            Publicness::Maybe => stat.public,
+                            known => known == Publicness::Yes,
+                        };
                         let (told, says) = ((c.capacity, public), (stat.capacity, stat.public));
                         assert_eq!(says, told, "StatCell of cell {:x}: {stat:?}", c.cell);
                     }
@@ -1121,7 +1131,7 @@ impl ExecCtx {
             };
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.make_public(req)).await {
                 Ok(Ok(_)) => {
-                    self.model.cells[idx].public = Publicness::Yes;
+                    self.model.cells[idx].made_public();
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
@@ -2481,7 +2491,7 @@ impl ExecCtx {
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].maybe_deleted = true;
+                    self.model.cells[idx].ending_unanswered(Ending::Shred);
                     self.forget_shredded(cell_id).await;
                     Outcome::GaveUp
                 }
@@ -2490,7 +2500,7 @@ impl ExecCtx {
     }
 
     /// Takes from the model what `cell_id`'s shredding, told or maybe done, makes unreadable.
-    async fn forget_shredded(&mut self, cell_id: u64) {
+    pub(super) async fn forget_shredded(&mut self, cell_id: u64) {
         // Cryptographic erasure destroys `cell_id`'s KEK, halting any pinned
         // version readers of `cell_id` (and rendering extents with `ext.cell ==
         // cell_id` unreadable with `EACCES` in forks too).
@@ -2663,7 +2673,7 @@ impl ExecCtx {
                 cell.owner == h
                     && cell.at_rest
                     && !(cell.deleted || cell.maybe_deleted || cell.needs_reopen)
-                    && cell.public == Publicness::No
+                    && cell.public() == Publicness::No
                     && !self.open_guests.contains_key(&cell.cell)
             });
             let settled: Vec<usize> = settled.map(|(idx, _)| idx).collect();
@@ -3049,10 +3059,13 @@ impl ExecCtx {
         };
 
         // A copy `dst` has of the cell, from before it left there, is in the way: nothing if none.
-        if !self.model.cells[idx].contested
-            && told(dst_cli.drop_cell(DropCellRequest { tenant, cell: cell_id })).await.is_ok()
-        {
-            self.observer().milestone("stale_copy_dropped");
+        if !self.model.cells[idx].contested {
+            self.model.cells[idx].copy_in_doubt(dst);
+            let dropping = DropCellRequest { tenant, cell: cell_id };
+            if told(dst_cli.drop_cell(dropping)).await.is_ok() {
+                self.model.cells[idx].copy_gone(dst);
+                self.observer().milestone("stale_copy_dropped");
+            }
         }
 
         if matches!(action, HandoverAction::PreCopyAndCommit | HandoverAction::PreCopyAndCancel) {

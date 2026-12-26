@@ -783,7 +783,67 @@ pub fn gc_forks_and_cleanup_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(302, cfg, ops)));
     }
 
+    out.extend(left_public_copy_seeds());
+    out.extend(ending_unanswered_seeds());
     out
+}
+
+/// A persistent disk cell made on `host`, and committed to the bucket as cell `cell_idx`.
+fn uploaded_cell(host: u8, cell_idx: u8) -> [Op; 2] {
+    [
+        Op::CreateCell {
+            host,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: false,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::GuestWriteCommit {
+            cell_idx,
+            commit: SimCommit::Uploaded,
+            size: WriteSize::Block4K,
+            burst_len: 2,
+            salt: 93 + cell_idx,
+        },
+    ]
+}
+
+/// Schedules that bring a cell back to a copy it left, a public base there still (board 19988): by
+/// its manager, or by the last check, which finds its owner's disk lost.
+fn left_public_copy_seeds() -> Vec<Vec<u8>> {
+    let take = |target_host| Op::TakeCell { cell_idx: 0, target_host, force_drop_wal: false };
+    let lost = Op::CrashHost { host: 3, lose_disk: true, restart_now: true };
+    let mut cfg = ClusterConfig::standard_3host();
+    cfg.buggify = false;
+    [(303, [take(2), take(1)]), (304, [take(3), lost])]
+        .map(|(seed, moved)| {
+            let mut ops = uploaded_cell(1, 0).to_vec();
+            ops.push(Op::MakePublic { cell_idx: 0 });
+            ops.extend(moved);
+            tape::encode_schedule(&base_schedule(seed, cfg, ops))
+        })
+        .to_vec()
+}
+
+/// Schedules whose last calls delete cells, or shred them, the bucket out of reach: given up on by
+/// their manager, and gone on with by their host, they land once the bucket is back, which is as
+/// the last check begins.
+fn ending_unanswered_seeds() -> Vec<Vec<u8>> {
+    // All but one of the cells: a schedule ends not its last live one.
+    let delete: fn(u8) -> Op = |cell_idx| Op::DeleteCell { cell_idx };
+    let shred: fn(u8) -> Op = |cell_idx| Op::ShredCell { cell_idx };
+    let mut cfg = ClusterConfig::standard_3host();
+    cfg.buggify = false;
+    [(305, delete), (306, shred)]
+        .map(|(seed, end)| {
+            let mut ops: Vec<Op> = (0..4).flat_map(|cell| uploaded_cell(1, cell)).collect();
+            ops.push(Op::BucketFault { level: BucketFaultLevel::BlackHole });
+            ops.extend((0..3).map(end));
+            tape::encode_schedule(&base_schedule(seed, cfg, ops))
+        })
+        .to_vec()
 }
 
 /// Seeds covering real deployment configs (GCS regional/zonal, scoped site peers, multi-disk JBOD,
