@@ -15,7 +15,6 @@
 
 use crate::buffer::{BufferFuture, BufferRef, MutableBufferRef};
 use anyhow::{Error, bail};
-use async_trait::async_trait;
 use bitflags::bitflags;
 use futures::channel::oneshot::{Sender, channel};
 use std::future::Future;
@@ -107,7 +106,12 @@ pub trait DeviceSync {}
 #[cfg(target_family = "wasm")]
 impl<T> DeviceSync for T {}
 
-/// Target-conditional boxed future for [`Device::write`] (board 15939).
+/// Target-conditional boxed future of a [`Device`]'s calls (board 15939).
+///
+/// The trait's methods return it themselves, of one lifetime, rather than have `async_trait` write
+/// them: those have `where` clauses, under which rustc proves that a call's future is `Send`, all
+/// that an open cell holds, again wherever it needs it, 50 s of the 60 s `cladefs_fs` took to
+/// compile (board 16821).
 #[cfg(not(target_family = "wasm"))]
 pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(target_family = "wasm")]
@@ -119,8 +123,17 @@ pub type DurableCallback<'a> = &'a mut (dyn FnMut() + Send);
 #[cfg(target_family = "wasm")]
 pub type DurableCallback<'a> = &'a mut dyn FnMut();
 
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+/// `on_durable`, for a call that borrows for less long than it: inside an `Option`, what a `&mut dyn`
+/// may hold doesn't shorten by itself.
+pub fn for_call<'a, 'b: 'a>(
+    on_durable: Option<DurableCallback<'b>>,
+) -> Option<DurableCallback<'a>> {
+    match on_durable {
+        Some(on_durable) => Some(on_durable),
+        None => None,
+    }
+}
+
 /// Abstract extent-store device.
 pub trait Device: DeviceSend + DeviceSync {
     /// Allocates a transfer buffer of at least `size` bytes for I/O with the device. The actual
@@ -147,22 +160,22 @@ pub trait Device: DeviceSend + DeviceSync {
 
     /// Fills `buffer` with blocks read from `offset` in `extent`. Reading an extent the device
     /// doesn't hold fails with [`NoExtent`].
-    async fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        buffer: MutableBufferRef<'_>,
-    ) -> Result<(), Error>;
+        buffer: MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>>;
 
     /// Like [`Device::read`], but avoids populating any intermediate shared extent cache on a miss
     /// (board 15816). Defaults to [`Device::read`].
-    async fn read_no_fill(
-        &self,
+    fn read_no_fill<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        buffer: MutableBufferRef<'_>,
-    ) -> Result<(), Error> {
-        self.read(extent, offset, buffer).await
+        buffer: MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        self.read(extent, offset, buffer)
     }
 
     /// Writes `buffer` to `extent` at `offset`. An extent is written once: from its first write
@@ -178,35 +191,37 @@ pub trait Device: DeviceSend + DeviceSync {
     }
 
     /// Writes `buffer` to `extent` at `offset` with explicit [`WriteOptions`].
-    async fn write_with_opts(
-        &self,
+    fn write_with_opts<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        buffer: BufferRef<'_>,
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), Error>;
+        buffer: BufferRef<'a>,
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>>;
 
     /// Writes the concatenation of `slices` to `extent` at `offset`, avoiding an intermediate
     /// [`Device::allocate_buffer`] copy on devices that gather slices directly (board 15417).
     /// Total length must be a multiple of [`Device::block_size`]. Defaults to copying into an
     /// allocated transfer buffer and calling [`Device::write_with_opts`]; callers must not hold
     /// live transfer buffers allocated from `self` across this call (reviews 299, 302).
-    async fn write_slices_with_opts(
-        &self,
+    fn write_slices_with_opts<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        slices: &[&[u8]],
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), Error> {
-        let len: usize = slices.iter().map(|s| s.len()).sum();
-        let mut buffer = self.allocate_buffer(len).await;
-        let dst = buffer.as_mut_slice();
-        let mut at = 0;
-        for slice in slices {
-            dst[at..at + slice.len()].copy_from_slice(slice);
-            at += slice.len();
-        }
-        self.write_with_opts(extent, offset, buffer.as_ref(), write_opts).await
+        slices: &'a [&'a [u8]],
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let len: usize = slices.iter().map(|s| s.len()).sum();
+            let mut buffer = self.allocate_buffer(len).await;
+            let dst = buffer.as_mut_slice();
+            let mut at = 0;
+            for slice in slices {
+                dst[at..at + slice.len()].copy_from_slice(slice);
+                at += slice.len();
+            }
+            self.write_with_opts(extent, offset, buffer.as_ref(), write_opts).await
+        })
     }
 
     /// Like [`Device::write_slices_with_opts`], invoking `on_durable` as soon as the device's
@@ -214,19 +229,21 @@ pub trait Device: DeviceSend + DeviceSync {
     /// within upload lag on `Fsync::Ordered`), before local writeback/apply completes when
     /// supported. Defaults to running `on_durable` after [`Device::write_slices_with_opts`]
     /// (review 1031 #5660).
-    async fn write_slices_with_post_durable(
-        &self,
+    fn write_slices_with_post_durable<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        slices: &[&[u8]],
-        write_opts: WriteOptions<'_>,
-        on_durable: Option<DurableCallback<'_>>,
-    ) -> Result<(), Error> {
-        self.write_slices_with_opts(extent, offset, slices, write_opts).await?;
-        if let Some(cb) = on_durable {
-            cb();
-        }
-        Ok(())
+        slices: &'a [&'a [u8]],
+        write_opts: WriteOptions<'a>,
+        on_durable: Option<DurableCallback<'a>>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.write_slices_with_opts(extent, offset, slices, write_opts).await?;
+            if let Some(cb) = on_durable {
+                cb();
+            }
+            Ok(())
+        })
     }
 
     /// The cell whose extents the device mints: the first half of their IDs.
@@ -234,12 +251,12 @@ pub trait Device: DeviceSend + DeviceSync {
 
     /// One more than the highest sequence number of any extent of the device's cell that the
     /// device holds or has held, freed or not: where minting resumes after a crash.
-    async fn next_sequence(&self) -> Result<u64, Error>;
+    fn next_sequence(&self) -> DeviceFuture<'_, Result<u64, Error>>;
 
     /// The lowest sequence number the writer may mint from: the device's cell may hold extents
     /// another writer minted below it that the device doesn't hold (doc-7, The head).
-    async fn sequence_floor(&self) -> Result<u64, Error> {
-        Ok(0)
+    fn sequence_floor(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+        Box::pin(async move { Ok(0) })
     }
 
     /// Whether [`Device::live_extents_since`] enumerates all live own extents directly without a
@@ -251,17 +268,25 @@ pub trait Device: DeviceSend + DeviceSync {
     /// Enumerates all live extents belonging to `self.cell()` with sequence number `>= since`
     /// when supported, returning `Ok(None)` to fall back to bounded sequence-range probing
     /// (review 541 #3504).
-    async fn live_extents_since(&self, _since: u64) -> Result<Option<Vec<ExtentId>>, Error> {
-        Ok(None)
+    fn live_extents_since(
+        &self,
+        _since: u64,
+    ) -> DeviceFuture<'_, Result<Option<Vec<ExtentId>>, Error>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// Frees `extent`, which nothing refers to any more. Freeing an extent the device does not
     /// hold does nothing.
-    async fn free(&self, extent: ExtentId) -> Result<(), Error>;
+    fn free(&self, extent: ExtentId) -> DeviceFuture<'_, Result<(), Error>>;
 
     /// Frees `extents`, in as few requests as the device takes, returning each's result in order.
-    async fn free_extents(&self, extents: &[ExtentId]) -> Vec<Result<(), Error>> {
-        futures::future::join_all(extents.iter().map(|extent| self.free(*extent))).await
+    fn free_extents<'a>(
+        &'a self,
+        extents: &'a [ExtentId],
+    ) -> DeviceFuture<'a, Vec<Result<(), Error>>> {
+        Box::pin(async move {
+            futures::future::join_all(extents.iter().map(|extent| self.free(*extent))).await
+        })
     }
 
     /// Whether `extent` is known to be open: minted since the last barrier, which seals it
@@ -274,23 +299,27 @@ pub trait Device: DeviceSend + DeviceSync {
     fn opened(&self, _extent: ExtentId) {}
 
     /// Returns the root: where the data structure on the device starts. Empty until set.
-    async fn root(&self) -> Result<Vec<u8>, Error>;
+    fn root(&self) -> DeviceFuture<'_, Result<Vec<u8>, Error>>;
 
     /// Flushes the device and sets the root to `root` across a barrier (doc-4, Ordering).
-    async fn commit_root(&self, root: &[u8]) -> Result<(), Error>;
+    fn commit_root<'a>(&'a self, root: &'a [u8]) -> DeviceFuture<'a, Result<(), Error>>;
 
     /// Like [`Device::commit_root`], atomically committing a new cell `capacity` alongside `root`
     /// in the same extent-store commit (board 15661, hotbed review 429 #2689). Devices that do
     /// not manage cell capacity fall back to [`Device::commit_root`].
-    async fn commit_root_with_capacity(&self, root: &[u8], _capacity: u64) -> Result<(), Error> {
-        self.commit_root(root).await
+    fn commit_root_with_capacity<'a>(
+        &'a self,
+        root: &'a [u8],
+        _capacity: u64,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        self.commit_root(root)
     }
 
     /// Closes the device. Close is idempotent; subsequent I/O fails.
-    async fn close(&self) -> Result<(), Error>;
+    fn close(&self) -> DeviceFuture<'_, Result<(), Error>>;
 
     /// Flushes the device across a barrier, sealing open extents.
-    async fn flush(&self) -> Result<(), Error>;
+    fn flush(&self) -> DeviceFuture<'_, Result<(), Error>>;
 
     /// Reopens the device, making it usable again (implemented by test devices and in-memory
     /// staging devices).
@@ -320,8 +349,8 @@ pub trait Device: DeviceSend + DeviceSync {
 
     /// Asks the host for a grant of `ceiling` bytes (doc-4's `RESERVE`), returning [`NoRoom`] if
     /// the host lacks room.
-    async fn grant(&self, _ceiling: u64) -> Result<(), Error> {
-        Ok(())
+    fn grant(&self, _ceiling: u64) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move { Ok(()) })
     }
 
     /// The IDs of the extents the device holds, in order (test devices only).

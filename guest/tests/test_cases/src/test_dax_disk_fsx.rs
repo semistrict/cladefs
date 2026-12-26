@@ -73,8 +73,8 @@ mod host {
         CellKind, CreateCellRequest, PlaceCellRequest, SyncCellRequest,
     };
     use std::ffi::{CString, OsStr};
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{SocketAddr, TcpStream};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::SocketAddr;
     use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::time::Duration;
@@ -91,36 +91,9 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
     /// once Firecracker exceeds 144 MiB while swap remains enabled to avoid OOM kills.
     const TIGHT_CGROUP_MAX: u64 = 288 * MIB;
 
-    #[derive(Debug, Default)]
-    struct DiskReclaimMetrics {
-        reclaimed_nodes: u64,
-        reclaimed_bytes: u64,
-        wp_faults: u64,
-    }
-
-    fn scrape_disk_reclaim(address: SocketAddr) -> anyhow::Result<DiskReclaimMetrics> {
-        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
-            .with_context(|| format!("connecting to daemon metrics at {address}"))?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream
-            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-        let mut response = String::new();
-        stream.read_to_string(&mut response)?;
-        let (head, body) = response.split_once("\r\n\r\n").context("malformed metrics response")?;
-        ensure!(head.starts_with("HTTP/1.1 200"), "metrics HTTP error: {head}");
-        let mut out = DiskReclaimMetrics::default();
-        for line in body.lines() {
-            if let Some((name, val)) = line.split_once(' ') {
-                let parsed = val.trim().parse::<u64>().ok();
-                match (name, parsed) {
-                    ("cladefsd_disk_reclaimed_nodes_total", Some(v)) => out.reclaimed_nodes = v,
-                    ("cladefsd_disk_reclaimed_bytes_total", Some(v)) => out.reclaimed_bytes = v,
-                    ("cladefsd_disk_wp_faults_total", Some(v)) => out.wp_faults = v,
-                    _ => {}
-                }
-            }
-        }
-        Ok(out)
+    /// The disk nodes the daemon whose metrics are at `address` has reclaimed.
+    fn reclaimed_nodes(address: SocketAddr) -> anyhow::Result<u64> {
+        crate::measure::counter(address, "cladefsd_disk_reclaimed_nodes_total")
     }
 
     fn sync_cell(cladefsd: &Path, cell: cladefs::CellId) -> anyhow::Result<()> {
@@ -286,13 +259,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             );
             place_cold_cell(&tight_sock, cell, 2)?;
             run_clean_phase(test_setup, &root, "tight", seed, ops, cell, &tight_sock, true)?;
-            let tight_metrics = scrape_disk_reclaim(tight_metrics_addr)?;
-            eprintln!("dax-disk-xfs-fsx-hostile: tight metrics={tight_metrics:?}");
+            let tight_reclaimed = reclaimed_nodes(tight_metrics_addr)?;
+            eprintln!("dax-disk-xfs-fsx-hostile: tight reclaimed_nodes={tight_reclaimed}");
             #[cfg(target_os = "linux")]
             ensure!(
-                tight_metrics.reclaimed_nodes > 0,
-                "Phase 1 (tight background reclaim + cgroup memory.high) reclaimed 0 F_DISK nodes: \
-                 {tight_metrics:?}"
+                tight_reclaimed > 0,
+                "Phase 1 (tight background reclaim + cgroup memory.high) reclaimed 0 F_DISK nodes"
             );
             wait_closed(&tight_sock, cell)?;
             sync_cell(&tight_sock, cell).context("syncing phase 1 cell to bucket")?;
@@ -350,13 +322,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 "eager guest sent unexpected vsock line {line:?}"
             );
 
-            let eager_metrics = scrape_disk_reclaim(eager_metrics_addr)?;
-            eprintln!("dax-disk-xfs-fsx-hostile: eager metrics={eager_metrics:?}");
+            let eager_reclaimed = reclaimed_nodes(eager_metrics_addr)?;
+            eprintln!("dax-disk-xfs-fsx-hostile: eager reclaimed_nodes={eager_reclaimed}");
             #[cfg(target_os = "linux")]
             ensure!(
-                eager_metrics.reclaimed_nodes > 0,
-                "Phase 2 (eager CLADEFS_DISK_PRIVATE_BYTES=0) reclaimed 0 F_DISK nodes: \
-                 {eager_metrics:?}"
+                eager_reclaimed > 0,
+                "Phase 2 (eager CLADEFS_DISK_PRIVATE_BYTES=0) reclaimed 0 F_DISK nodes"
             );
 
             // Confirm the guest and its background stressors are still healthy right up to SIGKILL

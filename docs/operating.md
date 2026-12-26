@@ -365,8 +365,9 @@ zone = "us-east-1a"               # optional failure-domain hint for cross-AZ ba
   - If the **writer** crashes, the replacement host reads `<C>head.wal_peer`, verifies `B1`'s incarnation via `PeerWalCheck`, takes `<C>head`, fences and streams the replicated tail from `B1` via `PeerWalFenceAndRead`, verifies all MACs, uploads the tail to object storage, clears `wal_peer`, and drops `B1`.
   - If the **backup peer** crashes while the writer is alive, the writer transparently falls back to object storage for in-flight commits, drains its tail, clears the dead peer, and attaches a fresh backup peer `B2`.
 
-A backup peer holds at most 256 MiB of a cell that object storage lacks, as much as a replacement host reads off it.
-A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead, rather than go on to where no host could take it over.
+A backup peer holds at most 256 MiB of a cell that object storage lacks, as much as a replacement host of a build before 2026-12-25 reads off it.
+Later builds read any amount, a record at a time, onto the replacement host's disk.
+A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead, rather than go on to where such a host could not take it over.
 
 #### Permanent double-node loss (`declare-wal-lost`)
 
@@ -719,6 +720,12 @@ Peer live migration serves **ephemeral cells only** and refuses bucket-backed ce
 It doesn't say whether the peer took the cell.
 Ask again: a hand-over the peer did take answers as it did.
 
+`ENOENT` from `HandOverEphemeralCell` asked again says that its source, restarted since, forgot the migration, or that the hand-over was done.
+Until somebody calls `AbortEphemeralMigration` on the source, the cell may be reserved for that hand-over, and opens on no host (`EBUSY` on the source, `ENOENT` on the target).
+The abort answers `EEXIST` if the target has the cell, and OK or `EAGAIN` if the source keeps it.
+`ENOENT` says only that nothing is under way: call `StatCell` on the source, which has the cell still if it answers, and handed it over if that is `ENOENT` too.
+Ask again on any other error.
+
 A VM's `Ordered` commits are answered from memory, and made local (on the host's disk) moments later.
 A hand-over takes them all, or fails:
 
@@ -747,6 +754,10 @@ A disk cell must be released first (`EBUSY` otherwise):
 - `PrepareEphemeralPromotion(tenant, cell, [token])` — optionally pre-copies sealed live extents into the bucket while the VM continues running.
 - `PromoteEphemeralCell(tenant, cell, [token])` — at a paused/quiesced cutover (a disk's extent device `Released`), uploads the delta, atomically swaps the bucket head and initial checkpoint, converts the local cell directory to bucket-backed, and clears `promoting`.
 - `AbortEphemeralPromotion(tenant, cell)` — cancels a prepared promotion cleanly.
+
+Ask a `PromoteEphemeralCell` that failed or went unanswered again, also after a restart of the host: one that was done answers OK.
+One cut short past the point where it can be given up leaves the cell opening on no host (`EBUSY`) until it is asked again and succeeds.
+`AbortEphemeralPromotion` answers `EEXIST` in both cases, done or past that point.
 
 ## Live migration of bucket-backed cells
 
