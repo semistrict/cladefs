@@ -703,6 +703,15 @@ fn block_of(round: u64, sequence: u64) -> Vec<u8> {
     block
 }
 
+/// Clears the failpoint of this name as it drops.
+struct RemoveFailpoint(&'static str);
+
+impl Drop for RemoveFailpoint {
+    fn drop(&mut self) {
+        fail::remove(self.0);
+    }
+}
+
 fn token_of(round: u64) -> u64 {
     100 + round
 }
