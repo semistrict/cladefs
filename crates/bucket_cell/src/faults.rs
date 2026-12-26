@@ -762,7 +762,8 @@ impl Gate {
 
     /// Holds every write from now on of a key that `holds` says, unanswered, until told otherwise:
     /// a bucket whose uploads of some objects get nowhere, while its other requests are answered.
-    /// None lets go of those it held.
+    /// None lets go of those it held. A multipart upload is held as it is begun: one begun before
+    /// goes on to its end.
     pub fn hold_writes(&self, holds: Option<fn(&str) -> bool>) {
         self.held.send_modify(|held| held.holds = holds);
     }
