@@ -1692,8 +1692,10 @@ fn refusal(status: tonic::Status) -> cladefs::Errno {
 #[madsim::test]
 async fn makings_refused_leave_nothing() {
     use bucket_cell::layout::CellId;
-    const ROUNDS: usize = 20;
-    let disk = host_fs::faults::Odds { fail: 0.1, reads: 0.05 };
+    const ROUNDS: usize = 24;
+    // Often, so that clearing up fails too; and seldom, so that some are made.
+    let disk =
+        [(0.1, 0.05), (0.01, 0.005)].map(|(fail, reads)| host_fs::faults::Odds { fail, reads });
     let requests = bucket_cell::faults::Odds {
         fail_before: 0.1,
         fail_after: 0.1,
@@ -1712,7 +1714,7 @@ async fn makings_refused_leave_nothing() {
         for round in 0..ROUNDS {
             for asking in Asking::ALL {
                 let failing = || {
-                    host_fs::faults::set(disk);
+                    host_fs::faults::set(disk[round / 2 % 2]);
                     if round % 2 == 1 {
                         cluster.faults.set(requests);
                     }
@@ -1743,6 +1745,7 @@ async fn makings_refused_leave_nothing() {
         }
         assert_eq!(refused.len(), Asking::ALL.len(), "each fails at times: {refused:?}");
         assert!(reserved > 0, "no clearing failed");
+        assert!(made.values().any(|asking| asking.forks()), "no fork was made: {made:?}");
         sim::heal::untold_cleared(&cluster, 1, &told).await;
 
         // Nor would a cell holding commits go, were its making given up by mistake.

@@ -120,14 +120,6 @@ pub(crate) enum CommitStagedError {
     PublishedSyncFailed { final_path: PathBuf, errno: Errno },
 }
 
-impl CommitStagedError {
-    pub(crate) fn errno(&self) -> Errno {
-        match *self {
-            Self::NotPublished(errno) | Self::PublishedSyncFailed { errno, .. } => errno,
-        }
-    }
-}
-
 /// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` or
 /// handover calls so retries receive `EBUSY` instead of racing on `find_cell`,
 /// `removed_if_unmade_marked_on`, or `pick_disk` (or falsely reporting `EEXIST` for a cell not yet
