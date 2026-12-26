@@ -354,7 +354,6 @@ async fn cells_uploaded(daemon: &Arc<Daemon>) -> bool {
     daemon.connections_work.done().await;
     daemon.embedded_work.done().await;
     daemon.calls_work.done().await;
-    crate::promote::stop_all(daemon).await;
     crate::cells::close_all_kept(daemon).await;
     daemon.cleanup_work.done().await;
     let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);

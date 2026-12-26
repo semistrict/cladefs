@@ -19,9 +19,7 @@
 
 #[cfg(not(madsim))]
 use crate::control;
-use crate::{
-    cells, disk, drain, governor, memory, migration, peers, pool, process, promote, server, stats,
-};
+use crate::{cells, disk, drain, governor, memory, migration, peers, pool, process, server, stats};
 use bucket_cell::cache::Cache;
 use bucket_cell::object_bucket::ObjectBucket;
 use std::future::Future;
@@ -246,16 +244,12 @@ pub struct Daemon {
     pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
     pub(super) migrations: migration::State,
-    /// Active ephemeral-to-bucket promotion state (board 14975).
-    pub(super) promotions: promote::State,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) served through `unkernel`.
     pub(super) exports: crate::export::State,
     /// cladefs: its FUSE mount of disk cells, if `[fuse]` names one (board 16153).
     #[cfg(not(madsim))]
     pub(super) fuse: crate::fuse::State,
-    /// Live `ServeMemory` backends keyed by canonical cell directory path, allowing
-    /// `PromoteEphemeralCell` to swap an open ephemeral `Kind::Memory` cell to bucket-backed
-    /// without killing its VM process.
+    /// Live `ServeMemory` backends keyed by canonical cell directory path.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub(super) memory_backends: crate::memory_backend::LiveBackends,
     /// Simulated VMMs use the same exports without a userfaultfd listener.
@@ -348,7 +342,6 @@ const _: () = {
             peer_address,
             migration_idle,
             migrations,
-            promotions,
             exports,
             #[cfg(not(madsim))]
             fuse,
@@ -421,7 +414,6 @@ const _: () = {
         assert_send_sync(peer_address);
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
-        assert_send_sync(promotions);
         assert_send_sync(exports);
         #[cfg(not(madsim))]
         assert_send_sync(fuse);
@@ -506,7 +498,6 @@ impl Daemon {
             peer_address: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
-            promotions: promote::State::new(),
             exports: crate::export::State::default(),
             #[cfg(not(madsim))]
             fuse: crate::fuse::State::default(),

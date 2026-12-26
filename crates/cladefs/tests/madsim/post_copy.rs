@@ -329,7 +329,7 @@ async fn check_placement(
         if moved {
             target.unwrap();
             assert!(matches!(
-                head::check_takeable(m.cell, &h, before.token, None, false),
+                head::check_takeable(m.cell, &h, before.token, None),
                 Err(Error::Stale)
             ));
         } else {
@@ -552,8 +552,6 @@ async fn a_restarted_destination_needs_a_fresh_ticket() {
 /// the destination until the source has disappeared.
 #[madsim::test]
 async fn a_fork_and_its_local_tail_outlive_the_same_source_as_ram() {
-    use cladefs::cladefsd::control::proto::HandOverEphemeralCellRequest;
-
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
@@ -571,7 +569,7 @@ async fn a_fork_and_its_local_tail_outlive_the_same_source_as_ram() {
         })
     };
     write(1).await.unwrap();
-    manager.spawn(async move { migrating(1, 2, child).await.unwrap() }).await.unwrap();
+    let moving = manager.spawn(migrating(1, 2, child)).await.unwrap().unwrap();
     write(2).await.unwrap();
     let (source, key) = nodes[0]
         .spawn(async {
@@ -581,22 +579,7 @@ async fn a_fork_and_its_local_tail_outlive_the_same_source_as_ram() {
         })
         .await
         .unwrap();
-    manager
-        .spawn(async move {
-            calling(1, || async move {
-                connect(1)
-                    .await
-                    .hand_over_ephemeral_cell(HandOverEphemeralCellRequest {
-                        tenant: 0,
-                        cell: child,
-                    })
-                    .await
-            })
-            .await
-            .unwrap();
-        })
-        .await
-        .unwrap();
+    manager.spawn(handed_over((1, 2), moving)).await.unwrap().unwrap();
     let bytes = nodes[1].spawn(drain(key.clone(), false)).await.unwrap();
     nodes[0]
         .spawn(async move {
