@@ -14,6 +14,7 @@ use crate::fs_seed::{crc32c, decode_seed_blocks};
 use crate::volume::{MountConfig, MountedVolume};
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -35,11 +36,11 @@ const PRIMARY_SUPERBLOCK: usize = 1024;
 
 // `struct ext4_super_block` (Linux `fs/ext4/ext4.h`), little-endian.
 const SB_SIZE: usize = 1024;
-const SB_MAGIC: std::ops::Range<usize> = 0x38..0x3a;
-const SB_FEATURE_INCOMPAT: std::ops::Range<usize> = 0x60..0x64;
-const SB_UUID: std::ops::Range<usize> = 0x68..0x78;
-const SB_HASH_SEED: std::ops::Range<usize> = 0xec..0xfc;
-const SB_CHECKSUM: std::ops::Range<usize> = 0x3fc..0x400;
+const SB_MAGIC: Range<usize> = 0x38..0x3a;
+const SB_FEATURE_INCOMPAT: Range<usize> = 0x60..0x64;
+const SB_UUID: Range<usize> = 0x68..0x78;
+const SB_HASH_SEED: Range<usize> = 0xec..0xfc;
+const SB_CHECKSUM: Range<usize> = 0x3fc..0x400;
 const MAGIC: [u8; 2] = 0xef53_u16.to_le_bytes();
 /// The metadata's checksums are seeded by a field of the superblock's, not by the UUID.
 const INCOMPAT_CSUM_SEED: u32 = 0x2000;
@@ -101,7 +102,7 @@ pub fn parse_seed(seed: &[u8], identity: Identity) -> Result<BTreeMap<u32, [u8; 
             "the ext4's checksums are seeded by the UUID of the superblock in block {index}"
         );
 
-        let mut set = |field, bytes: &[u8]| -> Result<()> {
+        let mut set = |field: Range<usize>, bytes: &[u8]| -> Result<()> {
             superblock.get_mut(field).context("short ext4 superblock")?.copy_from_slice(bytes);
             Ok(())
         };

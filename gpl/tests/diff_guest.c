@@ -2187,13 +2187,19 @@ static void run_ext4_fuzz(const char *dir, uint64_t seed, int ops, int threads, 
 /* Entries a walk looks at: more than the image holds, bounded where a directory leads to itself. */
 #define CORRUPT_WALK_BUDGET 1024
 
-static void walk_corrupt_dir(const char *path, int depth, int *budget, int *euclean) {
+/* What a program is told of a file it can't have: EUCLEAN, or, of data read through the page cache,
+ * EIO. */
+static bool corrupt_errno(void) {
+	return errno == EUCLEAN || errno == EIO;
+}
+
+static void walk_corrupt_dir(const char *path, int depth, int *budget, int *refused) {
 	if (depth > 6 || *budget <= 0)
 		return;
 	DIR *d = opendir(path);
 	if (!d) {
-		if (errno == EUCLEAN)
-			(*euclean)++;
+		if (corrupt_errno())
+			(*refused)++;
 		return;
 	}
 	struct dirent *de;
@@ -2207,26 +2213,26 @@ static void walk_corrupt_dir(const char *path, int depth, int *budget, int *eucl
 			continue;
 		struct stat st;
 		if (lstat(child, &st) != 0) {
-			if (errno == EUCLEAN)
-				(*euclean)++;
+			if (corrupt_errno())
+				(*refused)++;
 			continue;
 		}
 		if (S_ISDIR(st.st_mode)) {
-			walk_corrupt_dir(child, depth + 1, budget, euclean);
+			walk_corrupt_dir(child, depth + 1, budget, refused);
 		} else if (S_ISREG(st.st_mode)) {
 			int fd = open(child, O_RDONLY | O_CLOEXEC);
 			if (fd < 0) {
-				if (errno == EUCLEAN)
-					(*euclean)++;
+				if (corrupt_errno())
+					(*refused)++;
 				continue;
 			}
 			uint8_t buf[4096];
-			if (pread(fd, buf, sizeof(buf), 0) < 0 && errno == EUCLEAN)
-				(*euclean)++;
+			if (pread(fd, buf, sizeof(buf), 0) < 0 && corrupt_errno())
+				(*refused)++;
 			if (st.st_size > 4096 &&
 			    pread(fd, buf, sizeof(buf), st.st_size - 4096) < 0 &&
-			    errno == EUCLEAN)
-				(*euclean)++;
+			    corrupt_errno())
+				(*refused)++;
 			void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
 			if (m != MAP_FAILED) {
 				volatile uint8_t b = ((const uint8_t *)m)[0];
@@ -2251,16 +2257,16 @@ static void run_ext4_corrupt(const char *dev) {
 		return;
 	}
 	int budget = CORRUPT_WALK_BUDGET;
-	int euclean = 0;
-	walk_corrupt_dir("/mnt", 0, &budget, &euclean);
+	int refused = 0;
+	walk_corrupt_dir("/mnt", 0, &budget, &refused);
 	(void)umount("/mnt");
-	printf("EXT4-CORRUPT-SURVIVED budget_left=%d euclean=%d\n", budget, euclean);
+	printf("EXT4-CORRUPT-SURVIVED budget_left=%d refused=%d\n", budget, refused);
 	fflush(stdout);
 }
 
-static void record_rw_err(int err, int *rw_err, int *euclean) {
+static void record_rw_err(int err, int *rw_err, int *refused) {
 	if (err == EUCLEAN) {
-		(*euclean)++;
+		(*refused)++;
 		*rw_err = EUCLEAN;
 	} else if (*rw_err == 0 && err != 0) {
 		*rw_err = err;
@@ -2274,9 +2280,9 @@ static void run_ext4_corrupt_rw(const char *dev) {
 		return;
 	}
 	int budget = CORRUPT_WALK_BUDGET;
-	int euclean = 0;
+	int refused = 0;
 	int rw_err = 0;
-	walk_corrupt_dir("/mnt", 0, &budget, &euclean);
+	walk_corrupt_dir("/mnt", 0, &budget, &refused);
 
 	/*
 	 * Force reads of the group descriptors and of both bitmaps: create a file of extents apart
@@ -2286,14 +2292,14 @@ static void run_ext4_corrupt_rw(const char *dev) {
 	int short_writes = 0;
 	int fd = open("/mnt/.probe", O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
 	if (fd < 0) {
-		record_rw_err(errno, &rw_err, &euclean);
+		record_rw_err(errno, &rw_err, &refused);
 	} else {
 		uint8_t blk[4096];
 		memset(blk, 0x5a, sizeof(blk));
 		for (int i = 0; i < 64; i++) {
 			ssize_t wr = pwrite(fd, blk, sizeof(blk), (off_t)i * 8192);
 			if (wr < 0) {
-				record_rw_err(errno, &rw_err, &euclean);
+				record_rw_err(errno, &rw_err, &refused);
 				break;
 			}
 			if (wr != (ssize_t)sizeof(blk)) {
@@ -2302,37 +2308,37 @@ static void run_ext4_corrupt_rw(const char *dev) {
 			}
 		}
 		if (fsync(fd) != 0)
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 		if (ftruncate(fd, 0) != 0)
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 		if (fsync(fd) != 0)
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 		close(fd);
 		if (unlink("/mnt/.probe") != 0)
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 	}
 	for (int i = 0; i < 16; i++) {
 		char p[64];
 		snprintf(p, sizeof(p), "/mnt/.probe_ino_%d", i);
 		int ifd = open(p, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
 		if (ifd < 0) {
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 			break;
 		}
 		uint8_t b = (uint8_t)i;
 		ssize_t wr = pwrite(ifd, &b, 1, 0);
 		if (wr < 0)
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 		else if (wr != 1)
 			short_writes++;
 		close(ifd);
 		if (unlink(p) != 0)
-			record_rw_err(errno, &rw_err, &euclean);
+			record_rw_err(errno, &rw_err, &refused);
 	}
 	sync();
 	(void)umount("/mnt");
-	printf("EXT4-CORRUPT-SURVIVED budget_left=%d euclean=%d rw_err=%d short_writes=%d\n",
-	       budget, euclean, rw_err, short_writes);
+	printf("EXT4-CORRUPT-SURVIVED budget_left=%d refused=%d rw_err=%d short_writes=%d\n",
+	       budget, refused, rw_err, short_writes);
 	fflush(stdout);
 }
 

@@ -185,9 +185,9 @@ if [[ "$corrupt_cases" -gt 0 ]]; then
 superblock_inodes_per_group|ro|invalid inodes per group|${refused}(22|117)
 descriptor_inode_table|ro|Inode table for group .* not in group|${refused}117
 descriptor_free_blocks|rw|block bitmap and bg descriptor inconsistent|^EXT4-CORRUPT-SURVIVED
-inode_extent_depth|ro|bad header/extent: too large eh_depth|euclean=[1-9]
-inode_extent_on_superblock|ro|bad header/extent: invalid extent entries|euclean=[1-9]
-extents_entries|ro|bad header/extent: invalid eh_entries|euclean=[1-9]
+inode_extent_depth|ro|bad header/extent: too large eh_depth|refused=[1-9]
+inode_extent_on_superblock|ro|bad header/extent: invalid extent entries|refused=[1-9]
+extents_entries|ro|bad header/extent: invalid eh_entries|refused=[1-9]
 names_rec_len|ro|bad entry in directory: rec_len is smaller than minimal|^EXT4-CORRUPT-SURVIVED
 hash_tree_limit|ro|dx entry: limit [0-9]+ != root limit|^EXT4-CORRUPT-SURVIVED
 TARGETS

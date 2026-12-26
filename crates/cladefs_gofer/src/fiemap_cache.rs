@@ -1016,16 +1016,11 @@ mod tests {
     #[test]
     fn poisoned_inode_slot_drop_releases_extent_budget() {
         let total = Arc::new(AtomicUsize::new(10));
-        let slot = Arc::new(InodeSlot::new(Arc::clone(&total), false));
+        let slot = Arc::new(InodeSlot::new(Arc::clone(&total)));
         slot.set_cache_state(CacheState::Cached(ExtentMap {
             file_size: 40960,
             extents: vec![
-                CachedExtent {
-                    logical: 0,
-                    physical: 0,
-                    length: 4096,
-                    unwritten: false,
-                };
+                CachedExtent { logical: 0, physical: 0, length: 4096, unwritten: false };
                 10
             ],
         }));
