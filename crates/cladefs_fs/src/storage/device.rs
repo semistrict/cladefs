@@ -29,13 +29,14 @@
 use super::collect::Collecting;
 use anyhow::{Context as _, Error, ensure};
 use async_trait::async_trait;
-use cladefs_core::open_cell::UploadLag;
+use cladefs_core::open_cell::{CommitRequest, UploadLag};
 use cladefs_core::read_only::{ReadOnlyCell, VersionReader};
 use cladefs_core::{Commit, Errno, OpenCell, VolatileSlice, VolatileSliceMut};
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
 use extent_device::{
     BeforeCommit, Device, ExtentId, NoExtent, SealedExtent, WriteFlags, WriteOptions,
 };
+use local_cell::WriteCommitPhase;
 use std::sync::Arc;
 
 /// The most bytes of transfer buffers alive at once.
@@ -126,7 +127,7 @@ impl OpenCellDevice {
 
     /// cladefs: the device, its ordered commits (its flushes and roots) completing once ordered,
     /// without the wait for the host's WAL a `Fsync::Wal` cell's ordered commit has
-    /// ([`OpenCell::commit_ordered_unwaited`]): for a user that acknowledges nothing it committed
+    /// ([`CommitRequest::Barrier`]): for a user that acknowledges nothing it committed
     /// until [`OpenCell::durable`] returns, which makes many cells' commits durable at once (a
     /// SQLite cell of a process holding thousands, board 16889).
     pub fn deferring_durability(self) -> Self {
@@ -134,7 +135,8 @@ impl OpenCellDevice {
     }
 
     /// Commits the cell as `commit` says, `root` its root if given, on the bucket runtime; then
-    /// starts a pass of the image's own bucket's collector, if one is due.
+    /// starts a pass of the image's own bucket's collector, if one is due. Refused before it began,
+    /// it says so ([`BeforeCommit`]).
     async fn commit(
         &self,
         root: Option<&[u8]>,
@@ -142,20 +144,20 @@ impl OpenCellDevice {
         commit: Commit,
     ) -> Result<(), Error> {
         let (cell, root) = (self.cell.clone(), root.map(<[u8]>::to_vec));
-        let lag = self.lag;
-        let unwaited = self.unwaited;
-        let committing = async move {
-            match (commit, capacity) {
-                (Commit::Ordered, _) if lag == UploadLag::OnGuestAdmission => {
-                    cell.commit_admitted_disk(root.as_deref(), capacity).await
-                }
-                (Commit::Uploaded, None) => cell.commit(root.as_deref()).await,
-                (Commit::Ordered, None) if unwaited => {
-                    cell.commit_ordered_unwaited(root.as_deref()).await
-                }
-                (Commit::Ordered, None) => cell.commit_ordered(root.as_deref()).await,
-                (_, Some(cap)) => cell.commit_ordered_with_capacity(root.as_deref(), cap).await,
+        let request = match commit {
+            Commit::Ordered if self.lag == UploadLag::OnGuestAdmission => {
+                CommitRequest::AdmittedDisk
             }
+            // The capacity's, a database's rare one, waits.
+            Commit::Ordered if self.unwaited && capacity.is_none() => CommitRequest::Barrier,
+            commit => CommitRequest::Commit(commit),
+        };
+        let committing = async move {
+            let committed = cell.commit_as(root.as_deref(), capacity, request).await;
+            committed.map_err(|(phase, errno)| match phase {
+                WriteCommitPhase::Write => Error::new(errno).context(BeforeCommit),
+                WriteCommitPhase::Commit => Error::new(errno),
+            })
         };
         let runtime = local_cell::upload::bucket_runtime_on(self.cell.host.local())?;
         // Dedicated OS threads (`CommitWorker` for DAX `BlockDevice` cells, where `self.cached` is
@@ -297,17 +299,17 @@ impl Device for OpenCellDevice {
                     }
                     return Ok(());
                 }
-                Err((local_cell::WriteCommitPhase::Write, Errno::EPERM)) => {
+                Err((WriteCommitPhase::Write, Errno::EPERM)) => {
                     return Err(Error::new(SealedExtent(extent))
                         .context(Errno::EPERM)
                         .context(BeforeCommit))
                     .with_context(|| format!("writing {extent:?} at {offset}"));
                 }
-                Err((local_cell::WriteCommitPhase::Write, errno)) => {
+                Err((WriteCommitPhase::Write, errno)) => {
                     return Err(Error::new(errno).context(BeforeCommit))
                         .with_context(|| format!("writing {extent:?} at {offset}"));
                 }
-                Err((local_cell::WriteCommitPhase::Commit, errno)) => {
+                Err((WriteCommitPhase::Commit, errno)) => {
                     return Err(Error::new(errno));
                 }
             }

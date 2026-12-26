@@ -20,21 +20,25 @@ impl<D: Dir> LocalCell<D> {
     /// written before it. A crash keeps a prefix of the commits, which [`LocalCell::flush`] makes
     /// durable in order: doc-4's `COMMIT` without `COMMIT_UPLOADED`.
     pub async fn commit_ordered(&self, root: Option<&[u8]>) -> Result<(), Error> {
-        let committing = self.acquire_committing().await?;
-        self.commit_locked(&committing, root, None).await
+        self.commit_ordered_as(root, None).await.map_err(|(_, err)| err)
     }
 
     /// Like [`LocalCell::commit_ordered`], atomically setting the cell's durable capacity to
-    /// `capacity` in the same commit as `root` (board 15661, hotbed review 429 #2689). Only
-    /// commits calling this method alter capacity; unrelated root commits never consume a staged
-    /// headroom guard.
-    pub async fn commit_ordered_with_capacity(
+    /// `capacity`, if given, in the same commit as `root` (board 15661, hotbed review 429 #2689).
+    /// Only commits given one alter capacity; unrelated root commits never consume a staged
+    /// headroom guard. One that fails says whether it had begun, as
+    /// [`LocalCell::write_and_commit_ordered_deferred`] does.
+    pub async fn commit_ordered_as(
         &self,
         root: Option<&[u8]>,
-        capacity: u64,
-    ) -> Result<(), Error> {
-        let committing = self.acquire_committing().await?;
-        self.commit_locked(&committing, root, Some(capacity)).await
+        capacity: Option<u64>,
+    ) -> Result<(), (WriteCommitPhase, Error)> {
+        // Refused, for want of room or framing behind, nothing of it is attempted, and it may be
+        // tried again.
+        let committing =
+            self.acquire_committing().await.map_err(|err| (WriteCommitPhase::Write, err))?;
+        let committed = self.commit_locked(&committing, root, capacity).await;
+        committed.map_err(|err| (WriteCommitPhase::Commit, err))
     }
 
     /// Writes `slices` at offset 0 of `extent` and immediately orders a commit setting `root`

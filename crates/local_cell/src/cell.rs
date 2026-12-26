@@ -647,7 +647,8 @@ impl<D: Dir> Drop for Write<'_, D> {
 }
 
 /// Phase at which [`LocalCell::write_and_commit_ordered_deferred`] failed so callers can distinguish
-/// write-side errors (such as [`SealedExtent`]) from commit-side errors.
+/// write-side errors (such as [`SealedExtent`]) from commit-side errors: `Write`, nothing of the
+/// commit was attempted, as of one alone ([`LocalCell::commit_ordered_as`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteCommitPhase {
     Write,

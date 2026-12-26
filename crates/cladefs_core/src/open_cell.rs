@@ -49,7 +49,7 @@ use bucket_cell::trace;
 use extent_device::{ExtentId, NoExtent, OtherCell, SealedExtent};
 use local_cell::{
     HostDir, LocalCell, NoSpace, NotQuiescent, SpentExtent, TooLong, TooSmall, Unaligned,
-    Unsectored,
+    Unsectored, WriteCommitPhase,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -334,9 +334,14 @@ pub struct WriteBarriers<'a> {
 /// (`WRITE_BARRIER`), which orders prior writes ahead of the write it precedes without waiting for
 /// durability.
 #[derive(Clone, Copy)]
-enum CommitRequest {
+pub enum CommitRequest {
+    /// An ordered image update whose caller already applied upload backpressure.
     AdmittedDisk,
     Commit(Commit),
+    /// Ordered and within its uploader's lag, but not waiting for the host's WAL that a `Fsync::Wal`
+    /// cell's ordered commit waits for: for a caller that acknowledges nothing until
+    /// [`OpenCell::durable`] says too, allowing durability waits for different cells to overlap
+    /// (board 16889).
     Barrier,
 }
 
@@ -1313,7 +1318,8 @@ impl OpenCell {
             return Err(Errno::EINVAL);
         }
         if barriers.before {
-            self.commit_request(None, None, CommitRequest::Barrier).await?;
+            let barrier = self.commit_as(None, None, CommitRequest::Barrier).await;
+            barrier.map_err(|(_, errno)| errno)?;
         }
         self.write(extent, offset, buffers).await?;
         match barriers.after {
@@ -1385,43 +1391,16 @@ impl OpenCell {
         self.commit_with(root, Commit::Ordered).await
     }
 
-    /// Finish an ordered image update whose caller already applied upload backpressure.
-    pub async fn commit_admitted_disk(
-        &self,
-        root: Option<&[u8]>,
-        capacity: Option<u64>,
-    ) -> Result<()> {
-        self.commit_request(root, capacity, CommitRequest::AdmittedDisk).await
-    }
-
-    /// cladefs: commits as [`OpenCell::commit_ordered`] does, completing once ordered and within
-    /// its uploader's lag, but not waiting for the host's WAL that a `Fsync::Wal` cell's ordered
-    /// commit waits for: for a caller that acknowledges nothing until [`OpenCell::durable`] says,
-    /// allowing durability waits for different cells to overlap (board 16889).
-    pub async fn commit_ordered_unwaited(&self, root: Option<&[u8]>) -> Result<()> {
-        self.commit_request(root, None, CommitRequest::Barrier).await
-    }
-
     /// cladefs: returns once the commits ordered so far are crash-durable: replicated to Peer WAL
     /// for a `Fsync::Wal` cell ([`OpenCell::waits_for_wal`]), else uploaded to the bucket
     /// ([`OpenCell::make_uploaded`], or flushed locally if the cell has no uploader). What
-    /// [`OpenCell::commit_ordered_unwaited`] leaves to its caller.
+    /// [`CommitRequest::Barrier`] leaves to its caller.
     pub async fn durable(&self) -> Result<()> {
         if self.waits_for_wal() {
             self.make_wal_durable().await
         } else {
             self.make_uploaded().await
         }
-    }
-
-    /// Like [`OpenCell::commit_ordered`], atomically setting the cell's durable capacity to
-    /// `capacity` in the same commit as `root` (board 15661, hotbed review 429 #2689).
-    pub async fn commit_ordered_with_capacity(
-        &self,
-        root: Option<&[u8]>,
-        capacity: u64,
-    ) -> Result<()> {
-        self.commit_request(root, Some(capacity), CommitRequest::Commit(Commit::Ordered)).await
     }
 
     /// cladefs: closes the open segment at a commit, as a commit waiting for its upload does, and
@@ -1620,7 +1599,7 @@ impl OpenCell {
         slices: &[&[u8]],
         root: Option<&[u8]>,
         capacity: Option<u64>,
-    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
+    ) -> std::result::Result<(), (WriteCommitPhase, Errno)> {
         self.write_and_commit_ordered_with_cb(
             extent,
             slices,
@@ -1640,19 +1619,19 @@ impl OpenCell {
         capacity: Option<u64>,
         on_durable: Option<&mut (dyn FnMut() + Send)>,
         lag: UploadLag,
-    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
+    ) -> std::result::Result<(), (WriteCommitPhase, Errno)> {
         let span = trace::Span::start("store.commit");
         span.set_cell(self.cell());
         let level = if self.waits_for_wal() { "wal" } else { "ordered" };
         span.set(trace::LEVEL, level);
-        let mut phase = local_cell::WriteCommitPhase::Write;
+        let mut phase = WriteCommitPhase::Write;
         let res = span
             .run_async(async {
                 let admitted = self.admit(Changing::Contents)?;
                 if capacity.is_some() {
-                    phase = local_cell::WriteCommitPhase::Commit;
+                    phase = WriteCommitPhase::Commit;
                     drop(self.admit(Changing::Capacity)?);
-                    phase = local_cell::WriteCommitPhase::Write;
+                    phase = WriteCommitPhase::Write;
                 }
                 let started = std::time::Instant::now();
                 // Hold `opening.read` ONLY across the local write+commit, releasing it before
@@ -1672,7 +1651,7 @@ impl OpenCell {
                     stats::add_since(Counter::CommitStoreNs, committing);
                     out
                 };
-                phase = local_cell::WriteCommitPhase::Commit;
+                phase = WriteCommitPhase::Commit;
                 let waiting = std::time::Instant::now();
                 let waited = async {
                     if let Some(uploader) = self.uploader.as_ref()
@@ -1741,16 +1720,19 @@ impl OpenCell {
     /// children are its phases: `commit.seal` and `commit.write`, the open cell's; then, local or
     /// uploaded, `store.flush`, and `commit.upload_wait` as it waits for object storage.
     async fn commit_with(&self, root: Option<&[u8]>, commit: Commit) -> Result<()> {
-        self.commit_request(root, None, CommitRequest::Commit(commit)).await
+        let committed = self.commit_as(root, None, CommitRequest::Commit(commit)).await;
+        committed.map_err(|(_, errno)| errno)
     }
 
-    /// Commits for `request`, tracing and counting the commit (board 7409).
-    async fn commit_request(
+    /// Commits `root`, and `capacity` as the cell's durable one, in the same commit (board 15661),
+    /// each if given, completing as `request` says; traced and counted (board 7409). One that
+    /// fails says whether it had begun, as [`OpenCell::write_and_commit_ordered`] does.
+    pub async fn commit_as(
         &self,
         root: Option<&[u8]>,
         capacity: Option<u64>,
         request: CommitRequest,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), (WriteCommitPhase, Errno)> {
         let span = trace::Span::start("store.commit");
         span.set_cell(self.cell());
         let level = match request {
@@ -1762,35 +1744,39 @@ impl OpenCell {
             other => other.level(),
         };
         span.set(trace::LEVEL, level);
-        span.run_async(async {
+        let mut phase = WriteCommitPhase::Write;
+        let committed = span.run_async(async {
             let admitted = self.admit(Changing::Contents)?;
             if capacity.is_some() {
                 drop(self.admit(Changing::Capacity)?);
             }
             let started = std::time::Instant::now();
-            let committed = self.commit_and_wait(&admitted, root, capacity, request).await;
+            let committed =
+                self.commit_and_wait(&admitted, root, capacity, request, &mut phase).await;
             stats::count_since(Counter::Commits, Counter::CommitNs, started);
             committed
-        })
-        .await
+        });
+        committed.await.map_err(|errno| (phase, errno))
     }
 
     /// Commits, and waits as `request` says: for the uploader's lag, the host's disk, or object
-    /// storage; the commit's phases, each counted ([`stats::Stats::commits`]).
+    /// storage; the commit's phases, each counted ([`stats::Stats::commits`]). `phase` says how far
+    /// it came.
     async fn commit_and_wait(
         &self,
         admitted: &Admitted<'_>,
         root: Option<&[u8]>,
         capacity: Option<u64>,
         request: CommitRequest,
+        phase: &mut WriteCommitPhase,
     ) -> Result<()> {
         let committing = std::time::Instant::now();
-        match capacity {
-            Some(cap) => {
-                admitted.local().commit_ordered_with_capacity(root, cap).await.map_err(errno)?
-            }
-            None => admitted.local().commit_ordered(root).await.map_err(errno)?,
-        }
+        let committed = admitted.local().commit_ordered_as(root, capacity).await;
+        committed.map_err(|(failed, err)| {
+            *phase = failed;
+            errno(err)
+        })?;
+        *phase = WriteCommitPhase::Commit;
         stats::add_since(Counter::CommitStoreNs, committing);
         let waiting = std::time::Instant::now();
         let waited = match request {

@@ -220,6 +220,13 @@ fn a_commit_refused_before_it_begins_says_so() {
         assert!(refused(&error, libc::ENOSPC), "{error:#}");
         assert_eq!(phase, WriteCommitPhase::Write);
         assert_ne!(cell.cell.root().unwrap(), b"root");
+        // Nor of a root committed alone, as an image with nothing to write commits it, or one that
+        // writes its last extent before.
+        let alone = promptly(cell.cell.commit_ordered_as(Some(b"root"), None)).await;
+        let (phase, error) = alone.expect_err("the disk takes a segment");
+        assert!(refused(&error, libc::ENOSPC), "{error:#}");
+        assert_eq!(phase, WriteCommitPhase::Write);
+        assert_ne!(cell.cell.root().unwrap(), b"root");
         cell.disk_recovers_at("segments");
         madsim::time::sleep(PAST_A_TRY).await;
         image().await.map_err(|(_, error)| error).unwrap();

@@ -62,8 +62,8 @@ pub struct SealedExtent(pub ExtentId);
 #[error("extent {0:?} is another cell's")]
 pub struct OtherCell(pub ExtentId);
 
-/// Marker attached to a fused `POST_BARRIER` write error when the failure happened before the
-/// root commit began, so callers such as `BlockDevice` know the committed root is untouched and
+/// Marker attached to the error of a commit, of a root alone or fused to a `POST_BARRIER` write, when
+/// the failure happened before the root commit began, so callers such as `BlockDevice` know the committed root is untouched and
 /// the device remains usable for retry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("write failed before root commit")]
