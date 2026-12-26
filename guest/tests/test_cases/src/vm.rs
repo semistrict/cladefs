@@ -189,8 +189,7 @@ impl Vm {
     /// this VM's Firecracker cgroup on Linux without disabling host swap, driving both kernel
     /// direct reclaim and `cladefsd`'s `pid_cgroup_pressured` background `F_DISK` reclaim.
     pub fn cgroup_memory_pressure(&mut self, high: u64, max: u64) -> &mut Self {
-        self.cgroup_memory =
-            CgroupMemory { high: Some(high), max: Some(max), disable_swap: false };
+        self.cgroup_memory = CgroupMemory { high: Some(high), max: Some(max), disable_swap: false };
         self
     }
 
@@ -1027,8 +1026,8 @@ impl Firecracker {
             .with_context(|| format!("the memory backend's persist answered {answer}"))
     }
 
-    /// cladefs: live-migration snapshot (`for_migration: true`, no `mem_file_path`): skips extent
-    /// device versioning while persisting guest RAM through the `Mappings` memory backend into a
+    /// cladefs: a snapshot of a VM that goes on with its own disks (`for_migration: true`, no
+    /// `mem_file_path`), here or on another host: skips extent device versioning while persisting guest RAM through the `Mappings` memory backend into a
     /// memory cell version.
     pub fn persist_memory_for_migration(
         &self,
@@ -1875,11 +1874,7 @@ pub fn verify_clean_console(
             saw_ok = true;
         }
     }
-    ensure!(
-        !saw_failed,
-        "phase {phase} guest agent failed or panicked: see {}",
-        console.display()
-    );
+    ensure!(!saw_failed, "phase {phase} guest agent failed or panicked: see {}", console.display());
     ensure!(
         saw_ok,
         "phase {phase} guest exited without completing ({}): see {}",
@@ -1902,9 +1897,8 @@ pub fn verify_crash_console(phase: &str, console: &Path) -> anyhow::Result<()> {
         console.display()
     );
     let stderr = without_kernel_lines(&guest_stderr(&raw));
-    if let Some(line) = stderr
-        .lines()
-        .find(|line| line.contains("panicked at ") || line.contains("CORRUPTION"))
+    if let Some(line) =
+        stderr.lines().find(|line| line.contains("panicked at ") || line.contains("CORRUPTION"))
     {
         anyhow::bail!(
             "phase {phase} guest panicked before SIGKILL (see {}): {}",
@@ -2269,7 +2263,9 @@ mod tests {
     /// Rust panics, silent early reboots, and kernel warnings even when Firecracker exits 0.
     #[test]
     fn wait_clean_rejects_panics_and_early_reboots_on_exit_zero() {
-        use crate::{AGENT_EXIT_FAILED, AGENT_EXIT_OK, STDERR_END, STDERR_START, STDOUT_END, STDOUT_START};
+        use crate::{
+            AGENT_EXIT_FAILED, AGENT_EXIT_OK, STDERR_END, STDERR_START, STDOUT_END, STDOUT_START,
+        };
 
         let dir = tempfile::Builder::new().prefix("wait-clean").tempdir().unwrap();
 
@@ -2290,7 +2286,8 @@ mod tests {
         assert_eq!(guest_stdout(&std::fs::read(&console).unwrap()), "FSX_PHASE_OK tight\n");
 
         // 2. Kernel soft-lockup panic with reboot=k (exit status 0) fails naming the complaint.
-        let softlockup = b"[   53.119414] watchdog: BUG: soft lockup - CPU#3 stuck for 26s! [guest-agent:1]\r\n\
+        let softlockup =
+            b"[   53.119414] watchdog: BUG: soft lockup - CPU#3 stuck for 26s! [guest-agent:1]\r\n\
                            [   53.507191] Kernel panic - not syncing: softlockup: hung tasks\r\n";
         let err = spawn_with_console("softlockup", &["true"], softlockup)
             .wait_clean("tight")
@@ -2309,7 +2306,10 @@ mod tests {
             .wait_clean("verify")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("phase verify guest agent failed or panicked"), "unexpected err: {err}");
+        assert!(
+            err.contains("phase verify guest agent failed or panicked"),
+            "unexpected err: {err}"
+        );
 
         // 4. Kernel panic without BUG:/Oops: line (e.g. init death) still fails naming Kernel panic.
         let init_panic = b"[    1.234567] Kernel panic - not syncing: Attempted to kill init!\r\n";
@@ -2327,9 +2327,8 @@ mod tests {
         assert!(err.contains("exited without completing"), "unexpected err: {err}");
 
         // 6. Kernel warning even when guest reached AGENT_EXIT_OK fails immediately.
-        let warn_ok = format!(
-            "[    4.000000] WARNING: CPU: 0 PID: 1 at fs/dax.c:42\r\n\n{AGENT_EXIT_OK}\n"
-        );
+        let warn_ok =
+            format!("[    4.000000] WARNING: CPU: 0 PID: 1 at fs/dax.c:42\r\n\n{AGENT_EXIT_OK}\n");
         let err = spawn_with_console("warn", &["true"], warn_ok.as_bytes())
             .wait_clean("tight")
             .unwrap_err()

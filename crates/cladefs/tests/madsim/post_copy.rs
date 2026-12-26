@@ -681,6 +681,66 @@ async fn paused_writer(
         .unwrap()
 }
 
+/// The ticket of the RAM of a VM paused on `node`, its memory cell `memory`, which the daemon there
+/// now exports to another host.
+async fn exported_ram(node: &madsim::runtime::NodeHandle, memory: u64) -> Vec<u8> {
+    node.spawn(async move {
+        let bytes = image();
+        let vm = Endpoint::new(
+            CellId { tenant: 0, id: memory },
+            regions(0),
+            move |addr, out| {
+                let from = addr as usize;
+                out.copy_from_slice(&bytes[from..from + out.len()]);
+                Ok(())
+            },
+            None,
+        );
+        serving().await.ram_exports().start(&vm).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// Copies all the RAM host 1 exports by the ticket `key` ([`exported_ram`]) to a VM on `node`. Returns
+/// the VM's endpoint, which holds its place on the host, and who received the RAM, as
+/// `FinishVmMigration` asks.
+async fn received_ram(
+    node: &madsim::runtime::NodeHandle,
+    memory: u64,
+    key: Vec<u8>,
+) -> (Endpoint, Vec<u8>) {
+    node.spawn(async move {
+        let d = serving().await;
+        let mut copy =
+            Incoming::bind(&d, 0, regions(0), (peer(1).to_string(), key.clone())).await.unwrap();
+        let endpoint = Endpoint::new(
+            CellId { tenant: 0, id: memory },
+            regions(0),
+            |_, _| unreachable!(),
+            Some(&copy),
+        );
+        let mut data = vec![0xff; RAM];
+        loop {
+            fill(&mut copy);
+            match copy.advance().unwrap() {
+                Progress::Ready { index, start, bytes } => {
+                    let offset = regions(0)[index].offset as usize + start as usize;
+                    data[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                    copy.installed(index, start);
+                }
+                Progress::Pending => madsim::time::sleep(Duration::from_millis(1)).await,
+                Progress::Done => break,
+            }
+        }
+        assert!(data == image());
+        let receiver = endpoint.clone().wait(&key).await.unwrap();
+        (endpoint, receiver)
+    })
+    .await
+    .unwrap()
+}
+
 #[madsim::test]
 async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
     let (bucket, gate) = world();
@@ -791,6 +851,144 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().swaps, after.head.swaps);
 }
 
+/// Whether the object at `key` holds a cell's data.
+fn holds_data(key: &str) -> bool {
+    use bucket_cell::layout::Kind;
+    let kind = bucket_cell::layout::kind(key);
+    matches!(kind, Kind::Segment { .. } | Kind::Extent { .. } | Kind::Checkpoint { .. })
+}
+
+/// A move waits for no upload, from the guest's pause until its source host is let go: the bucket
+/// takes no commit of the VM's disks from before the guest writes them until it has read them on the
+/// other host, whose copy is the only one by then, its source gone with its disk. All a move may wait
+/// for in the bucket is the cells' records.
+#[madsim::test]
+async fn a_move_waits_for_no_upload() {
+    use cladefs::cladefsd::control::proto::{
+        FinishHostMigrationRequest, FinishVmMigrationRequest, ReceiveCellHandoverRequest,
+    };
+    /// Far more than any of a move's steps takes, and any backoff of its bucket's requests.
+    const STEP: Duration = Duration::from_secs(60);
+    /// The VM's RAM, on either host.
+    const MEMORY: u64 = u64::MAX - 1;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    // The `Wal` disk's commits are durable on this backup peer. Without one they wait for the bucket,
+    // as they must, and so would the guest, whether it is moved or not.
+    mgr.spawn(answers_peers(2)).await.unwrap();
+    let mut plan = CellHandover {
+        source_memory_cell: MEMORY,
+        tenant: 0,
+        secret: vec![91; 32],
+        ..Default::default()
+    };
+    let mut disks = Vec::new();
+    for level in [FsyncLevel::Ordered, FsyncLevel::Wal] {
+        disks.push((made_cell(&mgr, CellKind::Disk, level).await, 0));
+    }
+    gate.hold_writes(Some(holds_data));
+    for (cell, sequence) in &mut disks {
+        let writing = paused_writer(&nodes[0], *cell, cladefs::Commit::Ordered);
+        let written = madsim::time::timeout(STEP, writing).await;
+        let (at, barrier) = written.expect("pausing the guest waited for an upload");
+        *sequence = at;
+        plan.cells.push(HandoverCell {
+            cell: *cell,
+            source_token: 10,
+            target_token: 12,
+            committed: barrier.committed,
+            writer_epoch: barrier.writer_epoch,
+            ..Default::default()
+        });
+    }
+    plan.cells.sort_by_key(|cell| cell.cell);
+    let transfer = exported_ram(&nodes[0], MEMORY).await;
+    let (moved, ticket) = (plan.clone(), transfer.clone());
+    let moving = mgr.spawn(async move {
+        let start = StartCellHandoverRequest { plan: Some(moved.clone()), transfer: ticket };
+        let digests = connect(1).await.start_cell_handover(start).await.unwrap().into_inner();
+        let receive = ReceiveCellHandoverRequest {
+            plan: Some(moved),
+            peer: peer(1).to_string(),
+            digests: digests.digests,
+        };
+        connect(2).await.receive_cell_handover(receive).await.unwrap().into_inner().receipt
+    });
+    let moving = madsim::time::timeout(STEP, moving).await;
+    let receipt = moving.expect("the disks' hand-over waited for an upload").unwrap();
+    // The guest runs on the new host from here on, before all its RAM is there, and has its disks
+    // open until its old host is gone.
+    let opened = async || {
+        let disks = disks.clone();
+        let opening = nodes[1].spawn(async move {
+            let mut opened = Vec::new();
+            for (cell, sequence) in disks {
+                let g = guest().await;
+                g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+                opened.push((g, cladefs::ExtentId { cell, sequence }));
+            }
+            opened
+        });
+        let opened = madsim::time::timeout(STEP, opening).await;
+        opened.expect("opening a moved disk waited for an upload").unwrap()
+    };
+    let read = async |opened: Vec<(cladefs::cladefsd::guest::Guest, cladefs::ExtentId)>| {
+        let reading = nodes[1].spawn(async move {
+            for (g, extent) in &opened {
+                let read = g.read(*extent, 0, 4096).await.unwrap();
+                assert!(read == block_of(77, extent.sequence), "{extent:?} differs");
+            }
+            opened
+        });
+        let read = madsim::time::timeout(STEP, reading).await;
+        read.expect("reading a moved disk waited for an upload").unwrap()
+    };
+    let running = read(opened().await).await;
+    let receiving = received_ram(&nodes[1], MEMORY, transfer.clone());
+    let received = madsim::time::timeout(STEP, receiving).await;
+    let (_vm, receiver) = received.expect("the VM's RAM waited for an upload");
+    let finishing = mgr.spawn(async move {
+        let mut source = connect(1).await;
+        let transfers = vec![transfer.clone()];
+        let vm = FinishVmMigrationRequest {
+            plan: Some(plan),
+            transfer,
+            receiver,
+            receipt,
+            peer: peer(2).to_string(),
+        };
+        source.finish_vm_migration(vm).await.unwrap();
+        source.finish_host_migration(FinishHostMigrationRequest { transfers }).await.unwrap();
+    });
+    let finished = madsim::time::timeout(STEP, finishing).await;
+    finished.expect("letting go of the source host waited for an upload").unwrap();
+    fence_host(nodes[0].id()).await;
+    for (g, _) in read(running).await {
+        g.close();
+    }
+    // Opened anew, they are read from what the new host alone keeps.
+    for (g, _) in read(opened().await).await {
+        g.close();
+    }
+    // Neither disk's commits are in the bucket yet, and they go there, from the new host, once it
+    // takes them.
+    let mut uploads = Vec::new();
+    for (cell, _) in disks {
+        let mut upload = mgr.spawn(async move {
+            connect(2).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+        });
+        let early = madsim::time::timeout(Duration::from_secs(5), &mut upload).await;
+        assert!(early.is_err(), "{cell} was uploaded, so its move had no upload to wait for");
+        uploads.push(upload);
+    }
+    gate.hold_writes(None);
+    for upload in uploads {
+        madsim::time::timeout(STEP, upload).await.expect("a released upload is stuck").unwrap();
+    }
+}
+
 // The manager owns the inventory. Three VMs share two migration slots.
 // The first two completions reuse one slot while the other VM is stalled.
 #[madsim::test]
@@ -820,23 +1018,7 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
             stalled.take().unwrap()
         } else {
             let memory = u64::MAX - u64::from(n);
-            let transfer = nodes[0]
-                .spawn(async move {
-                    let bytes = image();
-                    let vm = Endpoint::new(
-                        CellId { tenant: 0, id: memory },
-                        regions(0),
-                        move |addr, out| {
-                            let from = addr as usize;
-                            out.copy_from_slice(&bytes[from..from + out.len()]);
-                            Ok(())
-                        },
-                        None,
-                    );
-                    serving().await.ram_exports().start(&vm).unwrap()
-                })
-                .await
-                .unwrap();
+            let transfer = exported_ram(&nodes[0], memory).await;
             if n == 0 {
                 stalled = Some((memory, transfer));
                 continue;
@@ -983,39 +1165,7 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
                 .await
                 .unwrap();
         }
-        let key = transfer.clone();
-        let (endpoint, receiver) = nodes[1]
-            .spawn(async move {
-                let d = serving().await;
-                let mut copy =
-                    Incoming::bind(&d, 0, regions(0), (peer(1).to_string(), key.clone()))
-                        .await
-                        .unwrap();
-                let endpoint = Endpoint::new(
-                    CellId { tenant: 0, id: memory },
-                    regions(0),
-                    |_, _| unreachable!(),
-                    Some(&copy),
-                );
-                let mut data = vec![0xff; RAM];
-                loop {
-                    fill(&mut copy);
-                    match copy.advance().unwrap() {
-                        Progress::Ready { index, start, bytes } => {
-                            let offset = regions(0)[index].offset as usize + start as usize;
-                            data[offset..offset + bytes.len()].copy_from_slice(&bytes);
-                            copy.installed(index, start);
-                        }
-                        Progress::Pending => madsim::time::sleep(Duration::from_millis(1)).await,
-                        Progress::Done => break,
-                    }
-                }
-                assert!(data == image());
-                let receiver = endpoint.clone().wait(&key).await.unwrap();
-                (endpoint, receiver)
-            })
-            .await
-            .unwrap();
+        let (endpoint, receiver) = received_ram(&nodes[1], memory, transfer.clone()).await;
         roster.transfers.push(transfer.clone());
         let mut vm = FinishVmMigrationRequest {
             receipt: vec![],
@@ -2811,23 +2961,7 @@ async fn finish_vm_migration_accepts_mixed_persistent_and_ephemeral_plan() {
         .unwrap();
 
     let memory = u64::MAX - 19;
-    let transfer = nodes[0]
-        .spawn(async move {
-            let bytes = image();
-            let vm = Endpoint::new(
-                CellId { tenant: 0, id: memory },
-                regions(0),
-                move |addr, out| {
-                    let from = addr as usize;
-                    out.copy_from_slice(&bytes[from..from + out.len()]);
-                    Ok(())
-                },
-                None,
-            );
-            serving().await.ram_exports().start(&vm).unwrap()
-        })
-        .await
-        .unwrap();
+    let transfer = exported_ram(&nodes[0], memory).await;
 
     let mut plan = CellHandover {
         source_memory_cell: memory,
@@ -2869,38 +3003,7 @@ async fn finish_vm_migration_accepts_mixed_persistent_and_ephemeral_plan() {
         .await
         .unwrap();
 
-    let key = transfer.clone();
-    let (_endpoint, receiver) = nodes[1]
-        .spawn(async move {
-            let d = serving().await;
-            let mut copy = Incoming::bind(&d, 0, regions(0), (peer(1).to_string(), key.clone()))
-                .await
-                .unwrap();
-            let endpoint = Endpoint::new(
-                CellId { tenant: 0, id: memory },
-                regions(0),
-                |_, _| unreachable!(),
-                Some(&copy),
-            );
-            let mut data = vec![0xff; RAM];
-            loop {
-                fill(&mut copy);
-                match copy.advance().unwrap() {
-                    Progress::Ready { index, start, bytes } => {
-                        let offset = regions(0)[index].offset as usize + start as usize;
-                        data[offset..offset + bytes.len()].copy_from_slice(&bytes);
-                        copy.installed(index, start);
-                    }
-                    Progress::Pending => madsim::time::sleep(Duration::from_millis(1)).await,
-                    Progress::Done => break,
-                }
-            }
-            assert!(data == image());
-            let receiver = endpoint.clone().wait(&key).await.unwrap();
-            (endpoint, receiver)
-        })
-        .await
-        .unwrap();
+    let (_endpoint, receiver) = received_ram(&nodes[1], memory, transfer.clone()).await;
 
     let receipt = mgr
         .spawn({

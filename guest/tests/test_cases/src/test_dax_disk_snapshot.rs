@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! VM snapshots, forks, and live migration of `F_DISK` DAX block-device VMs (`/dev/vext0`):
+//! VM snapshots, forks, and moves to another host of `F_DISK` DAX block-device VMs (`/dev/vext0`):
 //!
 //! 1. **`dax-disk-snapshot`**:
 //!    - Boots a VM with a 1 GiB DAX window and a 320 MiB `F_DISK` cell (`XFS`, `-o dax=always`).
@@ -17,7 +17,8 @@
 //!      DAX reads all three files (`before-grow`, `after-grow`, `dirty-at-snap`), independent writes
 //!      stay isolated, and `xfs_repair -n` passes on both forks.
 //!
-//! 2. **`dax-disk-live-migration`**:
+//! 2. **`dax-disk-stop-and-restore`** and **`dax-disk-post-copy`**, a VM that goes from daemon A
+//!    to daemon B:
 //!    - Boots a VM on daemon A with an `F_DISK` cell (`XFS`, `-o dax=always`), takes a base
 //!      memory-backend snapshot, and loads `src` with `track_dirty_pages: true`.
 //!    - Writes `round1` (4 MiB, synced) plus `dirty-abort` (1 MiB, unsynced).
@@ -25,18 +26,21 @@
 //!      versions created), exercises abort-safe `PATCH /cladefs/extents Released` (verifies
 //!      `Resume` and `CreateSnapshot` are refused while released), then `Open` + `Resumed`!
 //!    - Verifies `src` continues running, reads `round1` and `dirty-abort`, and writes `round2`.
-//!    - Pauses `src`, takes `Diff` snapshot `diff2` with `for_migration: true`, releases the disk
-//!      cell (`Released`), `SyncCell` on daemon A, `CreateCell` + `PlaceCell(token=2)` on daemon B,
-//!      `PUT /snapshot/load` on `dst` with `serve_forked_memory_with_diffs(&[diff1, diff2])`,
-//!      resumes `dst`, `DropCell` on daemon A.
+//!    - `dax-disk-post-copy` moves it running, straight between the daemons: the disk copied ahead
+//!      while the guest runs, then handed over, and RAM by post-copy, daemon A killed after.
+//!    - `dax-disk-stop-and-restore` stops it, and starts it from the bucket: takes `Diff` snapshot
+//!      `diff2`, releases the disk cell (`Released`), `SyncCell` on daemon A, kills `src` and drops
+//!      its cell, then `CreateCell` + `PlaceCell(token=2)` on daemon B, and `PUT /snapshot/load` on
+//!      `dst` with `serve_forked_memory_with_diffs(&[diff1, diff2])`.
 //!    - Verifies `dst` sees all files with DAX, writes `after-migration`, unmounts, and passes
-//!      `xfs_repair -n`, with 0 cell versions created on the migrated disk cell.
+//!      `xfs_repair -n`, with 0 cell versions created on the disk cell.
 
 use macros::{guest, host};
 
 pub struct TestDaxDiskSnapshot;
 pub struct TestDaxDiskVersion;
-pub struct TestDaxDiskLiveMigration {
+pub struct TestDaxDiskToAnotherHost {
+    /// Moved running, straight between the daemons, not stopped and restored from the bucket.
     pub post_copy: bool,
 }
 
@@ -476,7 +480,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         Ok(())
     }
 
-    impl TestDaxDiskLiveMigration {
+    impl TestDaxDiskToAnotherHost {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             let dir = &test_setup.tmp_dir;
@@ -712,7 +716,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let mut reader = BufReader::new(stream.try_clone()?);
             hear(&mut reader, "round2-ready")?;
 
-            // 4. Live migrate src to daemon B over peers or through the shared bucket.
+            // 4. Move src to daemon B over peers, or stop it and restore it there.
             let uds_dst = uds("daxdisk-mig", "dst");
             let listen_dst = listen(&uds_dst, MIG_PORT)?;
             let mut dst_fc = Firecracker::spawn(dir, "dst", &Vm::api_socket("dst"), None, &[])?;
@@ -811,6 +815,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 &serde_json::json!({ "state": "Released" }),
             )?;
 
+            let drop_source = || {
+                src_ctrl.call(async |c| {
+                    c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
+                })
+            };
             let handover = if let (Some(quiesced), Some(ticket), Some(peers)) =
                 (quiesced, &transfer, &peers)
             {
@@ -833,11 +842,13 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     .await
                 })?;
                 ensure!(installed.reused_bytes > 0, "no live disk bytes survived cutover");
-                Some((plan, installed.receipt, peers[1].clone()))
+                Some((plan, installed.receipt, peers[1].clone(), src_fc))
             } else {
                 src_ctrl.call(async |c| {
                     c.sync_cell(SyncCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
                 })?;
+                src_fc.kill()?;
+                drop_source()?;
                 dst_ctrl.call(async |c| {
                     c.create_cell(CreateCellRequest {
                         capacity: INITIAL,
@@ -943,7 +954,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     disk_src_id,
                     "post-copy complete",
                 )?;
-                let (plan, receipt, peer) = handover.context("missing disk hand-over")?;
+                let (plan, receipt, peer, src_fc) = handover.context("missing disk hand-over")?;
                 src_ctrl.call(async |c| {
                     c.finish_vm_migration(FinishVmMigrationRequest {
                         plan: Some(plan),
@@ -970,16 +981,10 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     })?;
                     ensure!(list.versions.is_empty(), "migration persisted RAM on {mem}");
                 }
-            }
-            // Source releases the migrated cell completely after destination starts.
-            drop(reader);
-            drop(stream);
-            src_fc.kill()?;
-            src_ctrl.call(async |c| {
-                c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
-            })?;
-
-            if let Some(ticket) = transfer {
+                drop(reader);
+                drop(stream);
+                src_fc.kill()?;
+                drop_source()?;
                 // The VM process has exited. The daemon may still be unregistering it.
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 loop {
@@ -1020,12 +1025,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 dst_versions.versions
             );
 
-            println!("OK dax-disk-live-migration");
+            println!("OK dax-disk-to-another-host");
             Ok(())
         }
     }
 
-    impl Test for TestDaxDiskLiveMigration {
+    impl Test for TestDaxDiskToAnotherHost {
         fn linux_only(&self) -> Option<&'static str> {
             self.post_copy.then_some("post-copy requires Firecracker userfaultfd")
         }
@@ -1048,8 +1053,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
             let output = String::from_utf8_lossy(&stdout);
-            if !output.contains("OK dax-disk-live-migration") {
-                return TestOutcome::Fail(format!("missing OK dax-disk-live-migration\n{output}"));
+            if !output.contains("OK dax-disk-to-another-host") {
+                return TestOutcome::Fail(format!("missing OK dax-disk-to-another-host\n{output}"));
             }
             TestOutcome::Pass
         }
@@ -1263,7 +1268,7 @@ mod guest {
         }
     }
 
-    impl Test for TestDaxDiskLiveMigration {
+    impl Test for TestDaxDiskToAnotherHost {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
             run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", DEVICE]);
@@ -1290,7 +1295,7 @@ mod guest {
             verify_file("/mnt/round1", &round1);
             verify_file("/mnt/dirty-abort", &dirty_abort);
 
-            // Round 2 on `src`: synced + dirty unsynced data before real live migration to `dst`.
+            // Round 2 on `src`: synced + dirty unsynced data before it goes to `dst`.
             let round2 = pattern(4 * MIB as usize, 0x74);
             let dirty_mig = pattern(MIB as usize, 0x85);
             write_file("/mnt/round2", &round2, true);

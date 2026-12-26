@@ -41,14 +41,15 @@ The runner, agent and harness originated in libkrun ([license](../guest/tests/LI
 |---|---|
 | [dax-disk](../guest/tests/test_cases/src/test_dax_disk.rs) | ext4 on `/dev/vext0`, DAX writes and mmap, reset, journal replay, e2fsck and readback. |
 | `dax-disk-import-xfs`, `dax-disk-import-ext4` | Mount and check host-imported disk images. |
-| `dax-disk-resize`, `dax-disk-snapshot`, `dax-disk-live-migration` | Online growth, snapshot/restore and migration. |
+| `dax-disk-resize`, `dax-disk-snapshot`, `dax-disk-stop-and-restore` | Online growth, snapshot/restore, and a VM stopped on one host and started on another. |
+| `dax-disk-post-copy` | A running VM moved straight to another host, its disk by a hand-over and its RAM by post-copy, the source daemon killed after. |
 | `dax-disk-fio-powerloss-xfs`, `dax-disk-fio-powerloss-ext4` | `fio` `--verify=xxhash --verify_state_save=1` across `mmap`, `psync`, `io_uring`, `direct=0/1`, `fallocate=native`, 4 KiB–8 MiB, `SIGKILL`, cold restore, fsck and `--verify_only`. |
 | `dax-disk-lmdb-crash`, `dax-disk-rocksdb-crash` | Nightly real-world `MAP_SHARED` (LMDB) and `mmap`/`O_DIRECT`/compaction/unlink (RocksDB) multi-`SIGKILL` + cold-restore suites on XFS `dax=always`. |
 | `dax-disk-xfstests-xfs`, `dax-disk-xfstests-ext4` | Nightly [upstream xfstests](../guest/tests/test_cases/src/test_dax_xfstests.rs): the `dax` group, then `fsx` over 2 MiB extents, with a cold boot's fsck and readback. |
 | `dax-disk-xfstests-xfs-broad-1` to `-4` | Nightly xfstests groups `quick`, `clone`, `log` and `shutdown` on XFS with `dax=always`, in four parts. |
 | `extent-guest-other-version` and the `extent-guest-bad-*` cases | Driver refusal of incompatible versions and malformed configuration. |
 | `pgbench-xfs-dax-disk` | PostgreSQL on XFS with DAX. |
-| `live-migration-ephemeral-multi-hop`, `live-migration-oversized-ram` | Additional migration cases in `nightly`. |
+| `saved-vm-multi-hop`, `saved-vm-oversized-ram` | Nightly cases of a VM saved with its RAM on one host and started on another. |
 | `ext4-loop-persists` | Nightly virtio-blk baseline on a loop device, checking readback after a guest reset. |
 
 The xfstests cases fail on any failure not in their `KNOWN_FAILURES`, on a listed test that passes, and on a test that skips itself for a reason not in `KNOWN_SKIPS`.

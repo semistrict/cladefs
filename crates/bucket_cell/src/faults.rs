@@ -669,6 +669,8 @@ pub struct Gate {
     waiting: Mutex<Vec<futures::channel::oneshot::Sender<()>>>,
     /// cladefs: told as a request comes to wait, which wakes a scheduler asleep for want of one.
     arrived: tokio::sync::Notify,
+    /// Whether it holds a write of this key ([`Gate::hold_writes`]). None holds none.
+    holds: tokio::sync::watch::Sender<Option<fn(&str) -> bool>>,
 }
 
 /// What a [`Gate`] does to a request it lets through.
@@ -745,7 +747,23 @@ impl Gate {
         use rand::SeedableRng as _;
         let rng = Mutex::new(rand::rngs::StdRng::seed_from_u64(seed));
         let (waiting, arrived) = (Mutex::new(Vec::new()), tokio::sync::Notify::new());
-        Self { odds: Mutex::new(odds), rng, out_until: Mutex::new(None), waiting, arrived }
+        let holds = tokio::sync::watch::Sender::new(None);
+        Self { odds: Mutex::new(odds), rng, out_until: Mutex::new(None), waiting, arrived, holds }
+    }
+
+    /// Holds every write from now on of a key that `holds` says, unanswered, until told otherwise:
+    /// a bucket whose uploads of some objects get nowhere, while its other requests are answered.
+    /// None lets go of those it held. A multipart upload is held as it is begun: one begun before
+    /// goes on to its end.
+    pub fn hold_writes(&self, holds: Option<fn(&str) -> bool>) {
+        self.holds.send_replace(holds);
+    }
+
+    /// Waits until a write of `key` is not held.
+    async fn write(&self, key: &Path) {
+        let mut holds = self.holds.subscribe();
+        // The gate has the sender, so it isn't dropped while this waits.
+        let _ = holds.wait_for(|holds| !holds.is_some_and(|holds| holds(key.as_ref()))).await;
     }
 
     /// cladefs: lets one request go each `every`, the one the seed picks of those waiting, for as
@@ -888,6 +906,7 @@ impl ObjectStore for SeededBackend {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        self.0.gate.write(location).await;
         let fate = self.0.request().await?;
         Seeded::fated(fate, self.0.objects.put_opts(location, payload, opts).await)
     }
@@ -897,6 +916,7 @@ impl ObjectStore for SeededBackend {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.0.gate.write(location).await;
         let fate = self.0.request().await?;
         Seeded::fated(fate, self.0.objects.put_multipart_opts(location, opts).await)
     }
@@ -992,6 +1012,7 @@ impl ObjectStore for SeededBackend {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
+        self.0.gate.write(to).await;
         let fate = self.0.request().await?;
         Seeded::fated(fate, self.0.objects.copy_opts(from, to, options).await)
     }
