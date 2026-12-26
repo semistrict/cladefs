@@ -411,6 +411,54 @@ fn a_pass_keeps_what_a_writer_uploads_as_it_lists() {
     explore(RandomScheduler::new(runs() / 10), || listed_while_committing().unwrap());
 }
 
+/// Commits, asks for the commit as `ask` does, and waits until it is uploaded: for ever, were its
+/// acknowledgement put off to be coalesced, as the session's clock never comes to it.
+fn commit_uploaded(session: &mut Session, at: u64, ask: fn(&Session)) {
+    session.write(at, 1);
+    shuttle::future::block_on(session.open_cell.commit_ordered(None)).unwrap();
+    ask(session);
+    let waiting = Waiting::For(Awaited::Uploaded, session.open_cell.last_commit().unwrap());
+    shuttle::future::block_on(session.uploader.wait(&waiting)).unwrap();
+}
+
+/// One schedule: a segment that closed with no one waiting uploads, its acknowledgement put off,
+/// as a commit after it is waited for.
+fn waited_for_as_an_acknowledgement_is_put_off(ask: fn(&Session)) {
+    let bucket = Turns::new();
+    let mut session = Session::open(&bucket, CELL, 1);
+    session.write(0, 1);
+    shuttle::future::block_on(session.open_cell.commit(None)).unwrap();
+    session.open_cell.close_segment().unwrap();
+    shuttle::future::block_on(session.open_cell.commit(None)).unwrap();
+    shuttle::future::block_on(session.open_cell.flush()).unwrap();
+    commit_uploaded(&mut session, 1, ask);
+    session.end().unwrap();
+}
+
+/// One schedule: commits waited for one after another, each made and asked for as the uploader
+/// ends its turn for the one before, wherever in the turn that finds it.
+fn waited_for_one_after_another(ask: fn(&Session)) {
+    let bucket = Turns::new();
+    let mut session = Session::open(&bucket, CELL, 1);
+    (0..8).for_each(|at| commit_uploaded(&mut session, at, ask));
+    session.end().unwrap();
+}
+
+/// Board 19944: a commit waited for is acknowledged at once, whatever earlier acknowledgement ends
+/// while its own segment is still framing, and whether what asked for it named it or, as its disk
+/// under pressure and the peer WAL do, only urged the uploader.
+#[test]
+fn a_waited_for_commit_is_not_coalesced() {
+    let urge = |session: &Session| bucket_cell::host_disk::Urge::urge(&*session.uploader);
+    for ask in [Session::ask, urge] {
+        for schedule in [waited_for_as_an_acknowledgement_is_put_off, waited_for_one_after_another]
+        {
+            explore(RandomScheduler::new(runs()), move || schedule(ask));
+            explore(PctScheduler::new(3, runs()), move || schedule(ask));
+        }
+    }
+}
+
 /// One schedule: a writer with `checkpoint_every: 1` and `inline_cleanup: true` writes and frees
 /// extents so checkpoint-round inline cleanup runs concurrently with either a clean close
 /// (`cut == false`) or an abrupt drain (`cut == true`).

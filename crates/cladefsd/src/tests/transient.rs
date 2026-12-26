@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a path may take to work again once a fault window ends: the daemon tries a failed accept
@@ -463,13 +463,24 @@ impl Rig {
                 assert_eq!(Some(failure), error.map(Failure::Errno).as_ref());
             }
         }
+        // What the recovery was at, for a failure to say where the time went.
+        let at = Arc::new(Mutex::new(""));
+        let step = {
+            let at = at.clone();
+            move |doing| *at.lock().unwrap() = doing
+        };
+        let began = Instant::now();
         exempt_within(&rig.injector, HEALED_WITHIN, move || {
+            step("committing anew");
             disk.write(7, 8);
             disk.ordered(7)?;
+            step("reading on the same attachment");
             disk.check(0, 1);
             disk.check(1, 2);
             // Detach only after proving recovery on the original attachment.
+            step("attaching anew");
             let mut disk = disk.cold();
+            step("reading the committed image");
             disk.check(0, 1);
             disk.check(1, 2);
             if ordered.is_ok() || barrier.is_ok() {
@@ -478,11 +489,16 @@ impl Rig {
                 }
             }
             disk.check(7, 8);
+            step("uploading");
             disk.uploaded()?;
+            step("detaching");
             disk.finish();
             Ok(())
         })
-        .unwrap();
+        .unwrap_or_else(|failure| {
+            panic!("F_DISK not recovered, {}: {failure:?}", at.lock().unwrap())
+        });
+        eprintln!("F_DISK recovered within {:?}", began.elapsed());
     }
 }
 
