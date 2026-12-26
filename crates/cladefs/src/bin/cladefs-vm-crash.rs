@@ -230,6 +230,26 @@ mod guest {
         Ok(File::open(MOUNT)?.sync_all()?)
     }
 
+    /// Waits until the disk opens. Its node alone doesn't do: the kernel makes that first, and until
+    /// it has added the disk itself, opening it is ENXIO.
+    fn wait_for_disk() -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut early = false;
+        while let Err(error) = File::open(DEVICE) {
+            match error.raw_os_error() {
+                Some(libc::ENOENT) => {}
+                Some(libc::ENXIO) => early = true,
+                _ => return Err(error).context(DEVICE),
+            }
+            ensure!(Instant::now() < deadline, "{DEVICE} 30 s after boot: {error}");
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        if early {
+            say(&format!("{}vm_crash_disk_node_early", says::PROBE))?;
+        }
+        Ok(())
+    }
+
     /// Makes the disk's file system and its files, of zeros, all durable.
     fn format() -> Result<()> {
         let made = std::process::Command::new("/bin/mkfs.xfs")
@@ -343,11 +363,7 @@ mod guest {
         mount("proc", "/proc", "proc", "")?;
         mount("sysfs", "/sys", "sysfs", "")?;
         let given = given()?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !Path::new(DEVICE).exists() {
-            ensure!(Instant::now() < deadline, "no {DEVICE} 30 s after boot");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_for_disk()?;
         if given.format == 1 {
             format()?;
         } else {
@@ -394,8 +410,9 @@ mod host {
     use bucket_cell::buggify;
     use cladefs::cladefsd::control::{self, proto};
     use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -461,7 +478,7 @@ mod host {
     /// A VM, killed when dropped.
     struct Vm {
         process: Child,
-        lines: mpsc::Receiver<String>,
+        lines: mpsc::Receiver<std::io::Result<String>>,
     }
 
     impl Drop for Vm {
@@ -477,7 +494,7 @@ mod host {
         /// Its console's next line, or none once it has ended.
         fn line(&self) -> Result<Option<String>> {
             match self.lines.recv_timeout(QUIET) {
-                Ok(line) => Ok(Some(line)),
+                Ok(line) => Ok(Some(line.context("reading the VM's console")?)),
                 Err(mpsc::RecvTimeoutError::Disconnected) => Ok(None),
                 Err(mpsc::RecvTimeoutError::Timeout) => bail!("the VM said nothing for {QUIET:?}"),
             }
@@ -570,10 +587,18 @@ mod host {
         let console = process.stdout.take().context("its console")?;
         let (tell, lines) = mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(console).split(b'\n') {
-                let Ok(line) = line else { break };
-                let line = String::from_utf8_lossy(&line).trim_end().to_owned();
-                if tell.send(line).is_err() {
+            let mut console = BufReader::new(console);
+            loop {
+                let mut line = Vec::new();
+                let read = console.read_until(b'\n', &mut line);
+                if read.is_ok() && line.last() != Some(&b'\n') {
+                    // The end, and perhaps a line the kill cut short: of a step's number it may hold
+                    // the first digits alone, another step's. The VM did not finish saying it.
+                    break;
+                }
+                let failed = read.is_err();
+                let line = read.map(|_| String::from_utf8_lossy(&line).trim_end().to_owned());
+                if tell.send(line).is_err() || failed {
                     break;
                 }
             }
@@ -590,13 +615,12 @@ mod host {
     fn follow(vm: &mut Vm, durable: u64, kill: Option<KillAt>) -> Result<u64> {
         let mut heard = durable;
         let mut checked = false;
-        let kill_after = |vm: &mut Vm, after: Duration| -> Result<()> {
+        let kill_after = |vm: &mut Vm, after: Duration| -> Result<ExitStatus> {
             std::thread::sleep(after);
             vm.process.kill()?;
-            vm.process.wait()?;
-            Ok(())
+            Ok(vm.process.wait()?)
         };
-        let mut killed = false;
+        let mut killed = None;
         while let Some(line) = vm.line()? {
             // The kernel's messages share the console, and may come before a line of the VM's.
             let said = line.find("VM ").map_or("", |at| &line[at..]);
@@ -605,34 +629,46 @@ mod host {
             } else if let Some(probe) = said.strip_prefix(says::PROBE) {
                 buggify::probe(probe);
             } else if let Some(number) = said.strip_prefix(says::DURABLE) {
-                heard = number.parse().with_context(|| line.clone())?;
+                let number: u64 = number.parse().with_context(|| line.clone())?;
+                ensure!(number == heard + 1, "step {number} said durable after step {heard}");
+                heard = number;
             } else if said == says::CHECKED {
                 checked = true;
+                if durable > 0 {
+                    // explore.py wants it reached: a run without it checked empty disks alone.
+                    buggify::probe("vm_crash_steps_checked");
+                }
             } else if !said.starts_with("VM ") {
                 println!("console: {line}");
             }
-            if killed {
+            if killed.is_some() {
                 // What it had said by then; the console ends with it.
                 continue;
             }
             match kill {
                 Some(KillAt::Mounting(after)) if said == says::MOUNTING => {
-                    kill_after(vm, after)?;
-                    killed = true;
+                    killed = Some(kill_after(vm, after)?);
                     buggify::probe("vm_crash_killed_mounting");
                 }
                 Some(KillAt::Step(step, after)) if heard >= durable + step => {
-                    kill_after(vm, after)?;
-                    killed = true;
+                    killed = Some(kill_after(vm, after)?);
                     buggify::probe("vm_crash_killed_writing");
                 }
                 _ => {}
             }
         }
         if kill.is_some() {
-            ensure!(killed, "the VM ended before it was killed: {}", vm.process.wait()?);
+            // Killing a process that ended just before succeeds too, until it is waited for.
+            let ended = killed.map_or_else(|| vm.process.wait(), Ok)?;
+            ensure!(
+                ended.signal() == Some(libc::SIGKILL),
+                "the VM ended before it was killed: {ended}"
+            );
         } else {
-            ensure!(checked, "the VM ended without a check: {}", vm.process.wait()?);
+            let ended = vm.process.wait()?;
+            ensure!(checked, "the VM ended without a check: {ended}");
+            // It exits with an error after the guest's triple fault (`reboot=t`), but it exits.
+            ensure!(ended.code().is_some(), "Firecracker died: {ended}");
         }
         Ok(heard)
     }

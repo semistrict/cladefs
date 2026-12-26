@@ -61,6 +61,7 @@ SKIP_ROOTFS_BUILD="${SKIP_ROOTFS_BUILD:-0}"
 SANCOV="${SANCOV:-0}"
 
 EXPLORE_SUITES="${EXPLORE_SUITES:-full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq vm_crash}"
+read -r -a SUITES <<< "${EXPLORE_SUITES//,/ }"
 EXPLORE_BUDGET_S="${EXPLORE_BUDGET_S:-600}"
 EXPLORE_BRANCHES="${EXPLORE_BRANCHES:-2000}"
 EXPLORE_WALL_TIMEOUT_S="${EXPLORE_WALL_TIMEOUT_S:-300}"
@@ -179,7 +180,9 @@ else
 fi
 # The vm_* suites boot cladefs's own Firecracker and guest kernel, from an image that holds them.
 VM=0
-case " ${EXPLORE_SUITES//,/ }" in *" vm_"*) VM=1 ;; esac
+for suite in "${SUITES[@]}"; do
+    case "$suite" in vm_*) VM=1 ;; esac
+done
 if [ "$SKIP_ROOTFS_BUILD" != 1 ] || [ ! -f "$ROOTFS" ] || { [ "$VM" = 1 ] && [ ! -f "$VM_ROOTFS" ]; }; then
     VM="$VM" SANCOV="$SANCOV" FALSIM_INITRD="$FALSIM_INITRD" OUT_DIR="$ARTIFACTS_DIR" \
         "$REPO_ROOT/tools/rewind/build_rootfs.sh"
@@ -227,7 +230,6 @@ bounded() {
     fi
     return "$rc"
 }
-read -r -a SUITES <<< "${EXPLORE_SUITES//,/ }"
 EXTRA_ARGS=()
 [ -n "$EXPLORE_EXTRA_ARGS" ] && read -r -a EXTRA_ARGS <<< "$EXPLORE_EXTRA_ARGS"
 

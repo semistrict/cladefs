@@ -137,6 +137,8 @@ def build_vm_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -
     rounds = args.vm_rounds
     if args.warm_ms is not None:
         raise ValueError(f"--warm-ms: {args.suite}'s branches fork once its disk is formatted, at a signal")
+    if args.no_buggify:
+        raise ValueError(f"--no-buggify: {args.suite} draws its steps and its kills through BUGGIFY")
     print(
         f"=== cladefs-explore-{args.suite} (rootfs={rootfs.name}, rounds={rounds}, steps={args.vm_steps}, "
         f"max_virtual_ms={args.max_virtual_ms}, mem_mib={args.vm_host_mem_mib}) ==="
@@ -404,8 +406,11 @@ def why_unexplored(report: dict, suite: str, buggify: bool) -> list[str]:
         reasons.append("cladefsd reached none of its probes: it did not find Falsim's coverage region")
     if buggify and not report.get("buggify_sites"):
         reasons.append("no BUGGIFY site was drawn: there were no faults to inject")
-    if buggify and suite in VM_SUITES and "vm_crash_seed_drawn" not in report.get("probes", []):
-        reasons.append("no branch drew a seed of its own: they all took the same steps")
+    if suite in VM_SUITES:
+        if "vm_crash_seed_drawn" not in report.get("probes", []):
+            reasons.append("no branch drew a seed of its own: they all took the same steps")
+        if "vm_crash_steps_checked" not in report.get("probes", []):
+            reasons.append("no VM checked a step after a crash: each was killed before its first")
     if report.get("aborted_reason"):
         reasons.append(f"Falsim stopped it early: {report['aborted_reason']}")
     return reasons
