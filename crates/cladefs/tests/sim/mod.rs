@@ -42,6 +42,7 @@ pub use ops::{Op, Schedule};
 pub use seed_gen::SeedProfile;
 
 use fuzz_engine::{FuzzConfig, StateTrace};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Builds the canonical [`FuzzConfig`] for unified MadSim coverage-guided harnesses, pre-configured
@@ -68,6 +69,8 @@ pub fn fuzz_config(name: &str, seeds: Vec<Vec<u8>>, default_smoke_iters: usize) 
 pub fn replay_corpus_and_report() -> (CoverageReport, usize) {
     let mut cov = fuzz_engine::CoverageMap::new();
     let mut merged = CoverageReport::default();
+    let aims: BTreeMap<_, _> =
+        corpus::aimed_seeds().into_iter().map(|aimed| (aimed.tape, aimed.reaches)).collect();
     for seed in corpus::all_seeds() {
         let mut trace = StateTrace::default();
         let report = run_tape(&seed, &mut trace);
@@ -81,6 +84,14 @@ pub fn replay_corpus_and_report() -> (CoverageReport, usize) {
             "the corpus's schedule of seed {} made no cell",
             schedule.madsim_seed
         );
+        for milestone in aims.get(&seed).copied().into_iter().flatten() {
+            assert!(
+                report.milestones.contains(milestone),
+                "the corpus's schedule of seed {} reached not {milestone}: {:?}",
+                schedule.madsim_seed,
+                schedule.ops
+            );
+        }
         merged.merge(&report);
     }
     (merged, cov.covered_edges())

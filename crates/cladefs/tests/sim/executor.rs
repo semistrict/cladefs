@@ -27,7 +27,9 @@ use super::rpc::{
     set_scoped_peers_req, take_cell_req,
 };
 use super::tape;
+use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::Daemon;
+use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
     AbortCellHandoverRequest, AbortEphemeralMigrationRequest, AbortEphemeralPromotionRequest,
     AllowCellPreCopyRequest, CancelCellPreCopyRequest, CellHandover, CreateCellRequest,
@@ -49,6 +51,7 @@ use fuzz_engine::StateTrace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tonic::transport::Channel;
 
 const STEP_RPC_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long a collector's pass may take, in a bucket that may be failing.
@@ -164,6 +167,26 @@ pub(super) struct ExecCtx {
     /// How many reopening checks ran, each its shadow at an address of its own.
     pub(super) reopened: usize,
     pub(super) large_extents_written: usize,
+    /// The hosts whose daemon was started during the last call ([`ExecCtx::ask`]).
+    pub(super) rebooted: BTreeSet<u8>,
+}
+
+/// Why a cell was not taken ([`ExecCtx::take_or_place`]).
+pub(super) struct NotTaken {
+    /// What refused it; `None` if a call gave no answer.
+    pub refused: Option<tonic::Status>,
+    /// Whether a taking may have begun: not if a call before it failed.
+    pub begun: bool,
+}
+
+impl NotTaken {
+    fn before(refused: Option<tonic::Status>) -> NotTaken {
+        NotTaken { refused, begun: false }
+    }
+
+    fn taking(refused: Option<tonic::Status>) -> NotTaken {
+        NotTaken { refused, begun: true }
+    }
 }
 
 impl ExecCtx {
@@ -252,18 +275,18 @@ impl ExecCtx {
         }
     }
 
-    /// Tells the model of the hosts that died unasked and are up again by themselves: whether any
-    /// were since it was told last.
-    fn note_reboots(&mut self) -> bool {
-        let mut any = false;
+    /// Tells the model of the hosts that died unasked and are up again by themselves: those that did
+    /// since it was told last.
+    fn note_reboots(&mut self) -> BTreeSet<u8> {
+        let mut rebooted = BTreeSet::new();
         for h in 1..=self.host_count() {
             if self.cluster.state.take_unasked_boot(h) && !self.is_host_down(h) {
                 self.note_unasked_crash(h);
                 self.model.on_host_restart(h);
-                any = true;
+                rebooted.insert(h);
             }
         }
-        any
+        rebooted
     }
 
     fn note_unasked_crash(&mut self, host: u8) {
@@ -282,16 +305,11 @@ impl ExecCtx {
         call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
     ) -> Result<T, Option<tonic::Status>> {
         let answered = madsim::time::timeout(STEP_RPC_TIMEOUT, call).await;
-        if self.note_reboots() && matches!(answered, Ok(Ok(_))) {
-            self.observer().milestone("answered_since_a_reboot");
-        }
+        self.rebooted = self.note_reboots();
         match answered {
             Ok(Ok(answer)) => Ok(answer.into_inner()),
             // No daemon says so: the connection does, once its host is gone.
-            Ok(Err(status)) if status.code() == tonic::Code::Unavailable => {
-                self.observer().milestone("daemon_died_unanswering");
-                Err(None)
-            }
+            Ok(Err(status)) if status.code() == tonic::Code::Unavailable => Err(None),
             Ok(Err(status)) => Err(Some(status)),
             Err(_) => Err(None),
         }
@@ -303,6 +321,59 @@ impl ExecCtx {
         call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
     ) -> Result<T, Outcome> {
         self.ask(call).await.map_err(not_done)
+    }
+
+    /// Has `host` drop the copy it has of cell `idx`, whose owner another is or is to be anew.
+    async fn drop_copy(
+        &mut self,
+        cli: &mut CladefsdClient<Channel>,
+        idx: usize,
+        host: u8,
+    ) -> Result<(), Option<tonic::Status>> {
+        let cell = &self.model.cells[idx];
+        let dropping = DropCellRequest { tenant: cell.tenant, cell: cell.cell };
+        self.ask(cli.drop_cell(dropping)).await?;
+        self.model.cells[idx].copy_dropped(host);
+        Ok(())
+    }
+
+    /// Whether cell `idx`'s head is at `token` or past it: a taking with it landed. `None` if the
+    /// bucket tells not.
+    async fn landed(&self, idx: usize, token: u64) -> Option<bool> {
+        let cell = &self.model.cells[idx];
+        let id = CellId { tenant: cell.tenant, id: cell.cell };
+        let head = match &self.cluster.objects {
+            // The objects themselves, whatever the bucket's faults.
+            Some(objects) => {
+                let bucket = ObjectBucket::new(objects.clone(), "");
+                bucket_cell::head::get(&bucket, id).await.expect("a bucket of no faults reads")
+            }
+            None => self.bucket_head_get(id).await,
+        };
+        head.map(|head| head.token >= token)
+    }
+
+    /// Tells the model of a take of cell `idx` with `token`, told to drop its Peer WAL, that ended as
+    /// `why` says: the WAL is as it was only if the take surely never got to it.
+    async fn forced_take_failed(&mut self, idx: usize, token: u64, why: &NotTaken) {
+        if !why.begun {
+            return;
+        }
+        let landed = self.landed(idx, token).await;
+        // Refused, its daemon asks the bucket no more, unless it gave up waiting for it.
+        let over = why.refused.as_ref().is_some_and(|status| {
+            !matches!(status.code(), tonic::Code::DeadlineExceeded | tonic::Code::Cancelled)
+        });
+        if over && landed == Some(false) {
+            return self.observer().milestone("wal_kept_by_a_refused_drop");
+        }
+        self.model.cells[idx].forced_take_unsure();
+        if landed == Some(true) {
+            self.observer().milestone(match why.refused {
+                Some(_) => "wal_dropped_by_a_refused_take",
+                None => "wal_dropped_unanswering",
+            });
+        }
     }
 
     fn is_host_down(&self, host: u8) -> bool {
@@ -321,15 +392,7 @@ impl ExecCtx {
         (1..=self.host_count()).find(|&h| peer(h).to_string() == addr)
     }
 
-    async fn connect_on_manager(
-        &self,
-        host: u8,
-    ) -> Result<
-        cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient<
-            tonic::transport::Channel,
-        >,
-        String,
-    > {
+    async fn connect_on_manager(&self, host: u8) -> Result<CladefsdClient<Channel>, String> {
         if self.is_host_down(host) {
             return Err(format!("host {host} is down"));
         }
@@ -797,16 +860,16 @@ impl ExecCtx {
     /// again with its disk does, is told to place it instead: its local WAL stays, for its next
     /// opening to go on from or refuse (`Wal::rebase`). A copy the cell left, which answers
     /// `ESTALE`, is dropped and the cell made there again, as CreateCell's `ALREADY_EXISTS` asks.
-    /// `Err(None)` if a call gave no answer. Any hand-over of the cell is settled before
-    /// ([`Self::settle_handing`]).
+    /// Any hand-over of the cell is settled before ([`Self::settle_handing`]).
     pub(super) async fn take_or_place(
         &mut self,
         idx: usize,
         host: u8,
         token: u64,
         force_drop_wal: bool,
-    ) -> Result<(), Option<tonic::Status>> {
-        let mut cli = self.connect_on_manager(host).await.map_err(|_| None)?;
+    ) -> Result<(), NotTaken> {
+        let connected = self.connect_on_manager(host).await;
+        let mut cli = connected.map_err(|_| NotTaken::before(None))?;
         let cell = &self.model.cells[idx];
         assert!(cell.handing.is_none(), "taken with its hand-over unsettled: {cell:?}");
         let (owner, left) = (cell.owner, host != cell.owner || cell.contested);
@@ -816,11 +879,11 @@ impl ExecCtx {
         match self.ask(cli.create_cell(taking)).await {
             Err(Some(st)) if st.code() == tonic::Code::AlreadyExists => {
                 if host == owner && force_drop_wal {
-                    return Err(Some(st));
+                    return Err(NotTaken::before(Some(st)));
                 }
             }
             taken => {
-                taken?;
+                taken.map_err(NotTaken::taking)?;
                 self.model.cells[idx].on_left_copy = false;
                 return Ok(());
             }
@@ -841,7 +904,7 @@ impl ExecCtx {
                     self.observer().milestone("cut_short_drop_finished");
                 }
                 placed => {
-                    placed?;
+                    placed.map_err(NotTaken::taking)?;
                     self.model.cells[idx].on_left_copy |= left;
                     return Ok(());
                 }
@@ -857,13 +920,12 @@ impl ExecCtx {
         host: u8,
         token: u64,
         force_drop_wal: bool,
-    ) -> Result<(), Option<tonic::Status>> {
-        let mut cli = self.connect_on_manager(host).await.map_err(|_| None)?;
-        let cell = &self.model.cells[idx];
-        let dropping = DropCellRequest { tenant: cell.tenant, cell: cell.cell };
-        let taking = taking(cell, token, force_drop_wal);
-        self.ask(cli.drop_cell(dropping)).await?;
-        self.ask(cli.create_cell(taking)).await?;
+    ) -> Result<(), NotTaken> {
+        let connected = self.connect_on_manager(host).await;
+        let mut cli = connected.map_err(|_| NotTaken::before(None))?;
+        self.drop_copy(&mut cli, idx, host).await.map_err(NotTaken::before)?;
+        let taking = taking(&self.model.cells[idx], token, force_drop_wal);
+        self.ask(cli.create_cell(taking)).await.map_err(NotTaken::taking)?;
         self.model.cells[idx].on_left_copy = false;
         self.observer().milestone("stale_copy_dropped");
         Ok(())
@@ -897,7 +959,12 @@ impl ExecCtx {
             }
             let new_token = self.model.alloc_token();
             let take_outcome = self.take_or_place(idx, dst, new_token, force_drop_wal).await;
-            match take_outcome {
+            if let Err(why) = &take_outcome
+                && force_drop_wal
+            {
+                self.forced_take_failed(idx, new_token, why).await;
+            }
+            match take_outcome.map_err(|why| why.refused) {
                 Ok(()) => {
                     let c = &mut self.model.cells[idx];
                     let recovered =
@@ -927,13 +994,6 @@ impl ExecCtx {
                         !is_loss_error(st.message()),
                         "TakeCell reported data loss/corruption: {st}"
                     );
-                    // Refused before the bucket is asked, the WAL is as it was. Failed later, the
-                    // head may have dropped it, or may yet, the cell made nowhere.
-                    let unasked = [tonic::Code::AlreadyExists, tonic::Code::InvalidArgument];
-                    if force_drop_wal && !unasked.contains(&st.code()) {
-                        c.forced_take_unsure();
-                        self.observer().milestone("wal_force_drop_unsure");
-                    }
                     if st.code() == tonic::Code::FailedPrecondition
                         && self.model.cells[idx].is_wal()
                         && !force_drop_wal
@@ -950,15 +1010,11 @@ impl ExecCtx {
                 }
                 Err(None) => {
                     // It may have landed before `dst` died of it, or, still in flight, may once
-                    // faults heal: fencing `old_owner`, and dropping the WAL if told to.
+                    // faults heal: fencing `old_owner`.
                     let c = &mut self.model.cells[idx];
                     c.contested = true;
                     if old_owner != dst {
                         c.demote_ordered_to_unsure();
-                    }
-                    if force_drop_wal {
-                        c.forced_take_unsure();
-                        self.observer().milestone("wal_force_drop_unsure");
                     }
                     Outcome::GaveUp
                 }
@@ -1130,7 +1186,12 @@ impl ExecCtx {
             };
             match self.ask(cli.sync_cell(req)).await {
                 Ok(_) => {
-                    self.model.cells[idx].promote_all_to_cold();
+                    if self.model.cells[idx].promote_all_to_cold() {
+                        self.observer().milestone("settled_by_a_sync");
+                    }
+                    if self.rebooted.contains(&h) {
+                        self.observer().milestone("synced_since_a_reboot");
+                    }
                     if !self.model.cells[idx].settled.is_empty() {
                         self.observer().milestone("synced_beside_a_left_log");
                     }
@@ -1193,8 +1254,13 @@ impl ExecCtx {
             match self.ask(cli.make_version(req)).await {
                 Ok(resp) => {
                     let made = resp.version;
-                    self.model.cells[idx].version_made(made, keep_last % 4);
+                    if self.model.cells[idx].version_made(made, keep_last % 4) {
+                        self.observer().milestone("settled_by_a_version");
+                    }
                     self.observer().milestone("version_made");
+                    if self.rebooted.contains(&h) {
+                        self.observer().milestone("version_made_since_a_reboot");
+                    }
                     Outcome::Done
                 }
                 Err(Some(st)) => {
@@ -2761,12 +2827,9 @@ impl ExecCtx {
                 }
                 StaleAsk::Delete => {
                     // Only send stale delete against an older token / non-owning host via DropCell.
-                    if let Err(outcome) =
-                        self.answer(cli.drop_cell(DropCellRequest { tenant, cell: cell_id })).await
-                    {
-                        return outcome;
+                    if let Err(refused) = self.drop_copy(&mut cli, idx, h).await {
+                        return not_done(refused);
                     }
-                    self.model.cells[idx].logs.remove(&h);
                 }
                 StaleAsk::TakeBackOldToken => {
                     let Some(&stale_tok) = self.model.cells[idx].stale_tokens.first() else {
@@ -2842,7 +2905,8 @@ impl ExecCtx {
                 return Outcome::Skipped;
             }
             let new_tok = self.model.alloc_token();
-            match self.take_or_place(idx, rival, new_tok, false).await {
+            let taken = self.take_or_place(idx, rival, new_tok, false).await;
+            match taken.map_err(|why| why.refused) {
                 Ok(()) => {
                     let cell_id = self.model.cells[idx].cell;
                     self.close_open_guest_for_cell(cell_id).await;
@@ -3031,8 +3095,7 @@ impl ExecCtx {
         };
 
         // A copy `dst` has of the cell, from before it left there, is in the way: nothing if none.
-        if !self.model.cells[idx].contested
-            && self.ask(dst_cli.drop_cell(DropCellRequest { tenant, cell: cell_id })).await.is_ok()
+        if !self.model.cells[idx].contested && self.drop_copy(&mut dst_cli, idx, dst).await.is_ok()
         {
             self.observer().milestone("stale_copy_dropped");
         }
@@ -3398,6 +3461,7 @@ async fn execute_schedule(
                 collector_holder: 1,
                 reopened: 0,
                 large_extents_written: 0,
+                rebooted: BTreeSet::new(),
             };
 
             // Wait for initial hosts' control APIs to come online before issuing steps.

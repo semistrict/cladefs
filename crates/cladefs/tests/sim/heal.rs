@@ -556,7 +556,8 @@ impl ExecCtx {
         let healing = madsim::time::Instant::now();
         loop {
             let token = self.model.alloc_token();
-            let refused = match self.take_or_place(idx, host, token, false).await {
+            let taken = self.take_or_place(idx, host, token, false).await;
+            let refused = match taken.map_err(|why| why.refused) {
                 Ok(()) => {
                     self.model.cells[idx].taken(host, token);
                     match self.open_guest_on_cell(idx).await {
