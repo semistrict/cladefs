@@ -509,7 +509,9 @@ async fn a_block_image_drops_what_its_disk_refuses_as_its_vm_goes() {
     madsim::time::sleep(SETTLED).await;
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
-    assert_eq!(BlockVm::on(&scene, 1).await.missing(&memory).await, [3, 4]);
+    let vm = BlockVm::on(&scene, 1).await;
+    assert_eq!(vm.missing(&memory).await, [3, 4]);
+    vm.goes();
     madsim::time::sleep(SETTLED).await;
     memory.0.retain(|&sequence, _| sequence < 3);
     scene.migrate().await;

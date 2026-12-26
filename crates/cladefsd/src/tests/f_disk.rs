@@ -267,6 +267,18 @@ pub(super) struct HungUp {
     backend: JoinHandle<Result<(), memory_backend::Error>>,
 }
 
+/// Why the cell at `path` can't be opened, if it can't: let go of again if it can.
+pub(super) fn opening_fails(path: &Path) -> Option<Errno> {
+    match super::try_connect(path, SIZE as u64) {
+        Ok((client, served)) => {
+            drop(client);
+            served.join().unwrap();
+            None
+        }
+        Err(err) => err.errno(),
+    }
+}
+
 impl HungUp {
     /// Opens the cell again, the window's pages faulted back in from its committed image.
     pub fn attach(self) -> Disk {
