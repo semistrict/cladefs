@@ -78,6 +78,15 @@ pub fn is_loss_error(message: &str) -> bool {
         .any(|needle| message.contains(needle))
 }
 
+/// Whether `refused` says that Peer WAL `incarnation` holds the cell
+/// (`bucket_cell::Error::WalHeld`), which it does by naming it. A cell that something else has for
+/// now is refused with the same code, and its head may name a dead backup all the same (board
+/// 20041): that passes by itself, and a hold only by the backup's return or its declared loss.
+pub fn says_wal_held(refused: &tonic::Status, incarnation: [u8; 16]) -> bool {
+    refused.code() == tonic::Code::FailedPrecondition
+        && refused.message().contains(&bucket_cell::layout::format_wal_uuid(incarnation))
+}
+
 /// Point-in-time snapshot of a cell's model when `MakeVersion` succeeded.
 #[derive(Clone, Debug)]
 pub struct VersionSnapshot {

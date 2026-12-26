@@ -703,6 +703,15 @@ fn block_of(round: u64, sequence: u64) -> Vec<u8> {
     block
 }
 
+/// Clears the failpoint of this name as it drops.
+struct RemoveFailpoint(&'static str);
+
+impl Drop for RemoveFailpoint {
+    fn drop(&mut self) {
+        fail::remove(self.0);
+    }
+}
+
 fn token_of(round: u64) -> u64 {
     100 + round
 }
@@ -896,6 +905,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "wal_remote_recovered",
         "wal_held_refused_naming_incarnation",
         "wal_declared_lost",
+        "final_take_refused_beside_dead_backup",
         "bucket_ratcheted",
         "ephemeral_created",
         "ephemeral_migration_started",

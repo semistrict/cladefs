@@ -41,6 +41,7 @@ Only the host needs to know which sealed extents hold those bytes.
 2. **Track changes.**
    The driver marks pages dirty for block writes and through the kernel's DAX flush hook.
    Discard sends `UNMAP` for the whole mapping units covered.
+   The daemon holds a bounded number of uncommitted discards; at the limit the driver commits and sends the discard again.
    Discarded blocks read as zeros.
    A store to the window alone carries no persistence guarantee.
 3. **Flush.**
