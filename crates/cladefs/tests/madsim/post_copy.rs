@@ -49,7 +49,7 @@ fn regions(base: u64) -> Vec<GuestRegion> {
     ]
 }
 
-async fn serving() -> Arc<Daemon> {
+pub(super) async fn serving() -> Arc<Daemon> {
     for _ in 0..6000 {
         if let Some(d) = current_daemon().filter(|d| d.serving()) {
             return d;
@@ -626,7 +626,7 @@ use cladefs::cladefsd::control::proto::{
     QuiesceCellHandoverResponse, StartCellHandoverRequest,
 };
 
-async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: FsyncLevel) -> u64 {
+pub(super) async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: FsyncLevel) -> u64 {
     mgr.spawn(async move {
         let mut client = connect(1).await;
         let made = client
@@ -659,7 +659,7 @@ async fn quiesce(cell: u64) -> QuiesceCellHandoverResponse {
     barrier
 }
 
-async fn paused_writer(
+pub(super) async fn paused_writer(
     source: &madsim::runtime::NodeHandle,
     cell: u64,
     durability: cladefs::Commit,
@@ -2115,7 +2115,7 @@ fn handover_stage_path(
     ))
 }
 
-fn final_cell_path(disk_root: &std::path::Path, cell: u64) -> std::path::PathBuf {
+pub(super) fn final_cell_path(disk_root: &std::path::Path, cell: u64) -> std::path::PathBuf {
     disk_root
         .join("cells")
         .join(base32_id::Padded(0).to_string())

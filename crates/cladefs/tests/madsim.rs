@@ -25,6 +25,8 @@ mod cold_base;
 mod device;
 #[path = "madsim/gates.rs"]
 mod gates;
+#[path = "madsim/handover.rs"]
+mod handover;
 #[path = "madsim/post_copy.rs"]
 mod post_copy;
 #[path = "madsim/read_only.rs"]

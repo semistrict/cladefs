@@ -893,6 +893,8 @@ impl Install {
                 }
                 break;
             };
+            #[cfg(madsim)]
+            let msg = super::damaged(d, msg);
             if pieces.next().is_none()
                 || msg.path.len() > 512
                 || msg.path.split('/').count() > 8
@@ -1658,3 +1660,6 @@ pub async fn stalled_pre_copy(
     .into_inner();
     Ok(move || stream.is_closed())
 }
+
+#[cfg(test)]
+mod tests;

@@ -129,6 +129,28 @@ impl Scene {
         memory
     }
 
+    /// The cell, on host 1, closes without the second of its VM's two commits, answered both, and
+    /// its directory stays: a drop has it close, its disk failing, and then fails itself, by a look
+    /// at the same disk ([`TOMBSTONE`], which nothing before it asks for).
+    async fn loses_commits(&self) -> Memory {
+        let mut vm = self.vm(1).await;
+        vm.write().await;
+        madsim::time::sleep(SETTLED).await;
+        self.disk_fails();
+        vm.write().await;
+        let memory = vm.goes();
+        madsim::time::sleep(SETTLED).await;
+        self.disk_fails_at(TOMBSTONE);
+        let request = DropCellRequest { tenant: 0, cell: self.child };
+        let dropping = async move { connect(1).await.drop_cell(request).await };
+        let dropped = promptly(self.manager.spawn(dropping)).await.unwrap().unwrap_err();
+        assert_eq!(cladefs::cladefsd::control::errno(&dropped), Some(Errno::EIO), "{dropped:?}");
+        self.disk_recovers_at(TOMBSTONE);
+        self.disk_recovers();
+        madsim::time::sleep(SETTLED).await;
+        memory
+    }
+
     /// A VM on host `host` with the cell open, or why it couldn't open it.
     async fn try_vm(&self, host: usize) -> Result<Vm, Errno> {
         let cell = self.cell();
@@ -373,28 +395,13 @@ async fn a_paused_vm_is_told_its_commits_are_not_local() {
     scene.arrives_with(&memory).await;
 }
 
-/// A drop has a cell whose disk fails close without its last commits, and then fails itself, by a
-/// look at the same disk ([`TOMBSTONE`], which nothing before it asks for). What is left of the
-/// cell is not the cell: its host refuses to move it, saying so, and keeps it. A VM opens it again
-/// as after a crash of its host, and then it moves.
+/// What is left of a cell that closed without commits it had answered for is not the cell: its host
+/// refuses to move it, saying so, and keeps it. A VM opens it again as after a crash of its host, and
+/// then it moves.
 #[madsim::test]
 async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     let scene = Scene::new().await;
-    let mut vm = scene.vm(1).await;
-    vm.write().await;
-    madsim::time::sleep(SETTLED).await;
-    scene.disk_fails();
-    vm.write().await;
-    let memory = vm.goes();
-    madsim::time::sleep(SETTLED).await;
-    scene.disk_fails_at(TOMBSTONE);
-    let request = DropCellRequest { tenant: 0, cell: scene.child };
-    let dropping = async move { connect(1).await.drop_cell(request).await };
-    let dropped = promptly(scene.manager.spawn(dropping)).await.unwrap().unwrap_err();
-    assert_eq!(cladefs::cladefsd::control::errno(&dropped), Some(Errno::EIO), "{dropped:?}");
-    scene.disk_recovers_at(TOMBSTONE);
-    scene.disk_recovers();
-    madsim::time::sleep(SETTLED).await;
+    let memory = scene.loses_commits().await;
 
     scene.migrate().await;
     let refused = scene.hand_over().await.unwrap_err();
@@ -406,4 +413,16 @@ async fn a_cell_that_lost_commits_is_not_moved_until_a_vm_goes_on_from_it() {
     let mut left = vm.goes();
     left.0.extend(memory.0.into_iter().filter(|&(sequence, _)| sequence == 1));
     scene.arrives_with(&left).await;
+}
+
+/// Nor is a host done whose cell closed so: its drain ends at once, nothing left to wait for, and
+/// fails for that cell alone. An ephemeral cell has no uploader whose commits left would say it.
+#[madsim::test]
+async fn a_drain_fails_for_a_cell_that_lost_commits() {
+    use cladefs::cladefsd::drain::Left;
+    let scene = Scene::new().await;
+    scene.loses_commits().await;
+    let draining = async { current_daemon().unwrap().drain(Duration::from_secs(60)).await };
+    let drained = promptly(scene.nodes[0].spawn(draining)).await.unwrap();
+    assert_eq!(drained, Err(Left { lost: 1, ..Left::default() }));
 }

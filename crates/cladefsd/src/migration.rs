@@ -105,11 +105,30 @@ pub enum TargetFault {
     /// tests cannot race a periodic reaper tick before `restart_host` (board 19223).
     AfterAccept,
     FileUnanswered,
+    /// Flips a bit of the next piece with data that a persistent hand-over's target reads from its
+    /// source, live or closed, once: as what carried it, or either host's memory, may.
+    PieceDamaged,
 }
 
 #[cfg(madsim)]
 pub fn target_fault(daemon: &Daemon, fault: Option<TargetFault>) {
     *daemon.migrations.fault.lock().unwrap() = fault;
+}
+
+/// `piece`, damaged if [`TargetFault::PieceDamaged`] is armed on `daemon`, which it then no longer is.
+#[cfg(madsim)]
+fn damaged(
+    daemon: &Daemon,
+    mut piece: crate::peers::proto::MigrateFileRequest,
+) -> crate::peers::proto::MigrateFileRequest {
+    let mut fault = daemon.migrations.fault.lock().unwrap();
+    if let Some(byte) = piece.bytes.first_mut()
+        && *fault == Some(TargetFault::PieceDamaged)
+    {
+        *byte ^= 1;
+        *fault = None;
+    }
+    piece
 }
 
 /// State of an outgoing ephemeral migration tracked by canonical cell path.
