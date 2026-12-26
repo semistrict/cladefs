@@ -490,7 +490,8 @@ impl MmapSlice {
         let delta = off - map_off;
         let map_len = delta + len;
         let prot = if writable { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_READ };
-        // SAFETY: Kernel chooses address; caller ensures `off + len <= file_len`.
+        // SAFETY: Kernel chooses address; caller ensures that the range ends in the file's last page
+        // at most.
         let base = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -643,6 +644,12 @@ fn mmap_write_pte_chunked(
         done += chunk;
     }
     Ok(())
+}
+
+/// The bytes of a file's last page past its end, `end`: where they start, and how many. Only a
+/// mapping reaches them.
+fn past_end(end: usize) -> (usize, usize) {
+    (end, end.next_multiple_of(PAGE) - end)
 }
 
 const PM_PRESENT: u64 = 1u64 << 63;
@@ -1313,6 +1320,10 @@ enum Op {
         off: usize,
         len: usize,
     },
+    /// Stores through a mapping past the file's end, within its last page: no part of the file.
+    StorePastEnd {
+        idx: usize,
+    },
     CopyFileRange {
         src: usize,
         dst: usize,
@@ -1443,6 +1454,14 @@ impl FileModel {
                 let msync_mode = (rng.next_u64() % 3) as u8;
                 Op::MmapWrite { idx, off, len, msync_mode }
             }
+            // Most files end amid a page; the few that don't are read.
+            40..=42 if self.cfg.enable_mmap => {
+                let idx = rng.usize_lt(n);
+                match self.files[idx].len() {
+                    cur if cur % PAGE == 0 => Op::Pread { idx, off: cur - PAGE, len: PAGE },
+                    _ => Op::StorePastEnd { idx },
+                }
+            }
             40..=45 => {
                 let idx = rng.usize_lt(n);
                 let cur = self.files[idx].len();
@@ -1555,7 +1574,11 @@ impl FileModel {
                 }
                 fill_payload(&mut self.files[idx][off..off + len], seq, off);
             }
-            Op::Pread { .. } | Op::MmapRead { .. } | Op::FallocKeepSize { .. } | Op::FsyncAll => {}
+            Op::Pread { .. }
+            | Op::MmapRead { .. }
+            | Op::StorePastEnd { .. }
+            | Op::FallocKeepSize { .. }
+            | Op::FsyncAll => {}
             Op::Recreate { idx, len } => {
                 self.files[idx] = make_payload(len, seq, 0);
             }
@@ -1704,6 +1727,12 @@ impl FileModel {
                 mmap_write_pte_chunked(&handles[idx], off, &payload, msync_mode)?;
                 report.mmap_writes += 1;
             }
+            Op::StorePastEnd { idx } => {
+                let (end, len) = past_end(self.files[idx].len());
+                MmapSlice::new(&handles[idx], end, len, true)?
+                    .write_from(&make_payload(len, next_seq, end));
+                report.mmap_writes += 1;
+            }
             Op::MmapRead { idx, off, len } => {
                 let mut got = vec![0u8; len];
                 mmap_read_pte_chunked(&handles[idx], off, &mut got)?;
@@ -1749,14 +1778,19 @@ impl FileModel {
             }
             Op::FallocCollapseRange { idx, off, len } => {
                 fallocate_raw(&handles[idx], FALLOC_FL_COLLAPSE_RANGE, off, len)?;
+                self.check_past_end(&handles[idx], self.files[idx].len() - len)?;
                 report.falloc_ops += 1;
             }
             Op::FallocInsertRange { idx, off, len } => {
                 fallocate_raw(&handles[idx], FALLOC_FL_INSERT_RANGE, off, len)?;
+                self.check_past_end(&handles[idx], self.files[idx].len() + len)?;
                 report.falloc_ops += 1;
             }
             Op::Truncate { idx, new_len } => {
                 handles[idx].set_len(new_len as u64)?;
+                if new_len < self.files[idx].len() {
+                    self.check_past_end(&handles[idx], new_len)?;
+                }
                 report.truncates += 1;
             }
             Op::Recreate { idx, len } => {
@@ -1775,6 +1809,18 @@ impl FileModel {
             }
         }
         Ok(())
+    }
+
+    /// Checks that a new mapping of a file whose end just moved, to `end`, has zeros past it, not
+    /// what [`Op::StorePastEnd`] stored past the old one.
+    fn check_past_end(&self, file: &File, end: usize) -> io::Result<()> {
+        if !self.cfg.enable_mmap || end % PAGE == 0 {
+            return Ok(());
+        }
+        let (end, len) = past_end(end);
+        let mut got = vec![0u8; len];
+        MmapSlice::new(file, end, len, false)?.read_into(&mut got);
+        check_bytes("past the end", file, end, &got, &vec![0u8; len], &self.history_dump())
     }
 
     fn verify_pool(&self, model_dir: &Path, handles: &[File]) -> io::Result<()> {

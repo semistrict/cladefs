@@ -1569,6 +1569,18 @@ static uint64_t run_fsx_model(const char *dir, uint64_t seed, int ops, bool ext4
 						failf("fsx munmap");
 				}
 			}
+			/* A store past the file's end, within its last page, is no part of it, however the
+			 * file grows or moves after (ext4; not every kernel's tmpfs zeroes it). */
+			size_t past = mf[f].size % 4096;
+			if (ext4 && !verify_only && past != 0) {
+				uint8_t *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fds[f],
+				                  (off_t)(mf[f].size - past));
+				if (m == MAP_FAILED)
+					failf("fsx MAP_SHARED past the end");
+				memset(m + past, 0xe0 | (op & 0xf), 4096 - past);
+				if (munmap(m, 4096) != 0)
+					failf("fsx munmap past the end");
+			}
 		} else if (kind == 7) {
 			/* MAP_PRIVATE write must leave file untouched */
 			if (!verify_only && mf[f].size >= 4096) {
