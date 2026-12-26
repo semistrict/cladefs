@@ -504,7 +504,8 @@ impl PeerWalStream for GrpcPeerWalStream {
     fn close(&self, drop_replica: bool) -> BoxFuture<'static, ()> {
         let tx = self.tx.clone();
         Box::pin(async move {
-            if drop_replica {
+            // Lost: the writer gone before it is sent, or the connection.
+            if drop_replica && !bucket_cell::buggify!(0.25, DROP_LOST) {
                 let msg = proto::PeerWalClientMsg {
                     body: Some(proto::peer_wal_client_msg::Body::Drop(proto::PeerWalStreamDrop {})),
                 };
@@ -514,6 +515,9 @@ impl PeerWalStream for GrpcPeerWalStream {
         })
     }
 }
+
+/// The BUGGIFY sites that lose a writer's, or a taker's, drop of a replica on its way to the peer.
+const DROP_LOST: &str = "peer_wal.drop_lost";
 
 /// gRPC-backed [`PeerWalClient`] owned by [`Daemon`].
 pub(crate) struct GrpcPeerWalClient {
@@ -825,6 +829,9 @@ impl PeerWalClient for GrpcPeerWalClient {
             let Some(daemon) = daemon else {
                 return Err(PeerWalError::Unavailable("daemon dropped".into()));
             };
+            if bucket_cell::buggify!(0.25, DROP_LOST) {
+                return Err(PeerWalError::Unavailable("its drop lost, simulated".into()));
+            }
             if Self::is_self_addr(&daemon, &peer.addr) {
                 let store = daemon
                     .peer_wal_store()
@@ -931,7 +938,9 @@ async fn drain_one_orphan(
     };
     if head.wal_peer.as_ref() != Some(&self_peer) {
         // Already superseded, detached, or replaced: safe to drop our local replica, unless the
-        // writer opened another stream to it while the head was read, which names it next.
+        // writer opened another stream to it while the head was read, which names it next. One a
+        // taker fenced too, whose `Drop` never came: the taker lets go of the head only once the
+        // bucket has all the replica holds.
         store.drop_session(orphan).await;
         return;
     }
