@@ -146,7 +146,7 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
             },
             Op::BucketFault { level: BucketFaultLevel::Healthy },
             // Drain host 2 (zone-0, the cross-zone backup peer for host 1 in zone-1) -> B1 -> B2 handoff!
-            Op::DrainHost { host: 2, restart_after: true },
+            Op::DrainHost { host: 2, restart_after: true, lose_disk: true },
             Op::GuestWriteCommit {
                 cell_idx: 0,
                 commit: SimCommit::Ordered,
@@ -801,6 +801,45 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 
+    // 2e. A persistent cell written and moved at once, that nobody opens on its target before that
+    //     host drains and its disk goes (board 20186). Two of each: a run takes the move back now
+    //     and then. No zombie's put is held, which would outlast the drain's bound.
+    for (seed, fsync) in (260..).zip([SimFsync::Ordered, SimFsync::Wal].repeat(2)) {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.buggify = false;
+        let ops = vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            // At it until the move closes the cell, with commits not uploaded yet.
+            Op::GuestOpen { cell_idx: 0 },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Ordered,
+                size: WriteSize::Block4K,
+                burst_len: 3,
+                salt: 111,
+            },
+            Op::HandoverCell {
+                cell_idx: 0,
+                target_host: 2,
+                action: HandoverAction::CommitWithoutPreCopy,
+                with_others: false,
+                beside: Beside::WAIT,
+            },
+            Op::DrainHost { host: 2, restart_after: true, lose_disk: true },
+            Op::TakeCell { cell_idx: 0, target_host: 3, force_drop_wal: false },
+            Op::GuestReadVerify { cell_idx: 0 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
+    }
+
     // 3. Persistent cell handover: PreCopyAndCancel, StartAndAbort, PreCopyAndCommit, CommitWithoutPreCopy.
     {
         let cfg = ClusterConfig::standard_3host();
@@ -1338,8 +1377,8 @@ pub fn op_dictionary() -> Vec<Vec<u8>> {
         Op::CrashHost { host: 3, lose_disk: true, restart_now: false },
         Op::RestartHost { host: 1 },
         Op::RestartHost { host: 2 },
-        Op::DrainHost { host: 2, restart_after: false },
-        Op::DrainHost { host: 3, restart_after: false },
+        Op::DrainHost { host: 2, restart_after: false, lose_disk: true },
+        Op::DrainHost { host: 3, restart_after: false, lose_disk: false },
         Op::DeclareWalLost { cell_idx: 0 },
         Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false },
         Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: false },

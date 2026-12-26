@@ -82,6 +82,32 @@ fn push_last_commit_refused(rng: &mut Rng, ops: &mut Vec<Op>) {
     }
 }
 
+/// A cell moves right after a commit, its guest at it until then, and the host it moved to ends,
+/// drained, its disk gone with it, as a rolling update ends pods: whatever nobody opened there is
+/// that host's to upload. Steps drawn one by one hardly ever come to it (board 20186).
+fn a_move_then_its_targets_end(rng: &mut Rng) -> [Op; 4] {
+    let (cell_idx, target) = (rng.next_u8(), rng.next_u8());
+    [
+        // One closed as its writes are done uploads them all first.
+        Op::GuestOpen { cell_idx },
+        Op::GuestWriteCommit {
+            cell_idx,
+            commit: SimCommit::Ordered,
+            size: WriteSize::from_index(rng.next_u8()),
+            burst_len: rng.next_u8() % 3 + 1,
+            salt: rng.next_u8(),
+        },
+        Op::HandoverCell {
+            cell_idx,
+            target_host: target,
+            action: HandoverAction::CommitWithoutPreCopy,
+            with_others: rng.chance(1, 2),
+            beside: Beside::WAIT,
+        },
+        Op::DrainHost { host: target, restart_after: rng.chance(3, 4), lose_disk: true },
+    ]
+}
+
 /// Feature profile controlling what [`generate_schedule`] mixes into a seeded run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeedProfile {
@@ -146,6 +172,7 @@ impl SeedProfile {
 
         // Seed 1-2 initial cells appropriate to the profile so schedules are immediately productive.
         self.push_initial_ops(&mut rng, &mut ops);
+        let first = ops.len();
 
         for _ in 0..op_count {
             if self.moves_ephemeral_cells() && rng.chance(1, 20) {
@@ -168,6 +195,10 @@ impl SeedProfile {
         let buggify_salt = (rng.next_u64() & 0xffff) as u16;
         // Drawn last, so that the seeds kept draw the rest as they did.
         config.low_recovery_limit = matches!(self, Self::PeerWal | Self::Swarm) && rng.chance(1, 2);
+        if config.peers && self != Self::WalFollows && rng.chance(1, 3) {
+            let at = rng.range(first, ops.len() + 1);
+            ops.splice(at..at, a_move_then_its_targets_end(&mut rng));
+        }
         Schedule { madsim_seed: seed, buggify_salt, config, ops, verify_gc_quiet }
     }
 
@@ -439,7 +470,7 @@ impl SeedProfile {
                         BucketFaultLevel::Healthy
                     },
                 },
-                6 => Op::DrainHost { host: a, restart_after: b % 2 == 0 },
+                6 => Op::DrainHost { host: a, restart_after: b % 2 == 0, lose_disk: b % 4 < 2 },
                 7 => Op::CrashHost { host: a, lose_disk: b % 2 == 0, restart_now: b % 3 == 0 },
                 8 => Op::TakeCell { cell_idx: a, target_host: b, force_drop_wal: false },
                 9 => Op::DeclareWalLost { cell_idx: a },
@@ -631,7 +662,7 @@ impl SeedProfile {
                 12 => Op::VerifyCloseVersionReader { reader_idx: a },
                 13 => Op::DropVersion { cell_idx: a, ver_idx: b },
                 14 => Op::ShareVersion { cell_idx: a, ver_idx: b, shared: (b & 1) == 0 },
-                15 => Op::DrainHost { host: a, restart_after: true },
+                15 => Op::DrainHost { host: a, restart_after: true, lose_disk: b % 2 == 0 },
                 16 => Op::CrashHost { host: a, lose_disk: (b & 1) == 0, restart_now: (b & 2) == 0 },
                 17 => Op::RestartHost { host: a },
                 18 => Op::HandoverCell {

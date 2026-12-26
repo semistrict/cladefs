@@ -619,6 +619,34 @@ impl ExecCtx {
         }
     }
 
+    /// `host` drained, and said that the bucket has all it answered for: also of a persistent cell
+    /// whose hand-over isn't settled, if the cell's head says that it is `host`'s, whatever becomes
+    /// of the hand-over and of `host`'s disk after.
+    pub(super) async fn note_moving_drained(&mut self, host: u8) {
+        let mut its = Vec::new();
+        for m in &self.moves {
+            let kept = |at: u8, losses: u64| at == host && self.disk_losses(host) == losses;
+            let planned = m.plan.iter().flat_map(|plan| &plan.cells);
+            for (idx, planned) in m.cells.iter().zip(planned) {
+                let c = &self.model.cells[*idx];
+                debug_assert_eq!(c.cell, planned.cell);
+                let whole = !c.contested && !c.disk_lost && !c.on_left_copy && c.crash.is_none();
+                if kept(m.src, m.src_losses) && c.owner == host && whole {
+                    its.push((*idx, c.token));
+                }
+                if kept(m.dst, m.dst_losses) && self.cluster.state.boots(host) == m.dst_boots {
+                    its.push((*idx, planned.target_token));
+                }
+            }
+        }
+        for (idx, token) in its {
+            if token > 0 && self.place_of(idx).await == Some(Place::Persistent { token }) {
+                self.model.cells[idx].drained();
+                self.observer().milestone("moving_cells_host_drained");
+            }
+        }
+    }
+
     /// Whether a flush on `host` may fail.
     pub(super) fn disk_in_trouble(&self, host: u8) -> bool {
         self.disk_faults_on || self.disk_is_out(host)

@@ -205,7 +205,9 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
             with_others: (c & 4) != 0,
             beside: Beside { after: d, during: During::from_index(e) },
         },
-        31 => Op::DrainHost { host: host_of(a), restart_after: (b & 1) != 0 },
+        31 => {
+            Op::DrainHost { host: host_of(a), restart_after: (b & 1) != 0, lose_disk: (c & 1) != 0 }
+        }
         32 => Op::DeclareWalLost { cell_idx: a },
         33 => Op::SetPeers { host: host_of(a), peer_mask: b.max(1) },
         34 => Op::DiskGovernance {
@@ -470,7 +472,9 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
             let a = a | u8::from(with_others) << 2;
             [tag, cell_idx, h(target_host), a, beside.after, beside.during as u8]
         }
-        Op::DrainHost { host, restart_after } => [tag, h(host), u8::from(restart_after), 0, 0, 0],
+        Op::DrainHost { host, restart_after, lose_disk } => {
+            [tag, h(host), u8::from(restart_after), u8::from(lose_disk), 0, 0]
+        }
         Op::SetPeers { host, peer_mask } => [tag, h(host), peer_mask, 0, 0, 0],
         Op::DiskGovernance { host, action } => {
             let a = match action {

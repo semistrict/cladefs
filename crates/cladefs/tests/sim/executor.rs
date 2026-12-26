@@ -681,7 +681,9 @@ impl ExecCtx {
             Op::HandoverCell { target_host, action, with_others, beside, .. } => {
                 self.op_handover_cell(target_cell, target_host, action, with_others, beside)
             }
-            Op::DrainHost { host, restart_after } => self.op_drain_host(host, restart_after),
+            Op::DrainHost { host, restart_after, lose_disk } => {
+                self.op_drain_host(host, restart_after, lose_disk)
+            }
             Op::DeclareWalLost { .. } => self.op_declare_wal_lost(target_cell),
             Op::SetPeers { host, peer_mask } => self.op_set_peers(host, peer_mask),
             Op::DiskGovernance { host, action } => self.op_disk_governance(host, action),
@@ -1996,7 +1998,54 @@ impl ExecCtx {
         })
     }
 
-    fn op_drain_host(&mut self, host: u8, restart_after: bool) -> OpFuture<'_> {
+    /// Drains host `h`, `within` its bound, and stops it. One that drained cleanly has every commit
+    /// it answered for in the bucket, and its disk may go with it, which it does if `lose_disk`:
+    /// one that says it didn't keeps its disk, as its operator is told to.
+    pub(super) async fn drain_and_stop(
+        &mut self,
+        h: u8,
+        within: Duration,
+        lose_disk: bool,
+        restart_now: bool,
+    ) -> Result<(), String> {
+        self.forget_guests_on_host(h);
+        let drained = self.cluster.drain_host(h, within).await;
+        let crash = match &drained {
+            Ok(()) => {
+                if self.model.on_host_drained(h) {
+                    self.observer().milestone("unopened_cell_host_drained");
+                }
+                self.note_moving_drained(h).await;
+                if lose_disk { Crash::DiskLost } else { Crash::Stopped }
+            }
+            Err(_) => Crash::PowerLost,
+        };
+        if crash == Crash::DiskLost {
+            self.observer().milestone("host_drained_disk_lost");
+        }
+        self.host_goes(h, crash, restart_now).await;
+        drained
+    }
+
+    /// Kills host `h`, which loses what `crash` says.
+    async fn host_goes(&mut self, h: u8, crash: Crash, restart_now: bool) {
+        self.note_incarnations();
+        let lose_disk = crash == Crash::DiskLost;
+        let eph_inc = self.incarnation(h).filter(|_| lose_disk).unwrap_or(0);
+        self.forget_guests_on_host(h);
+        self.cluster.crash_host(h, lose_disk, restart_now).await;
+        self.model.on_host_crash(h, crash, eph_inc);
+        if lose_disk {
+            *self.disk_losses.entry(h).or_default() += 1;
+            let its = self.incarnations.iter().filter(|(_, host)| **host == h);
+            self.cluster.lost_ephemeral_incarnations.extend(its.map(|(inc, _)| *inc));
+        }
+        if restart_now {
+            self.model.on_host_restart(h);
+        }
+    }
+
+    fn op_drain_host(&mut self, host: u8, restart_after: bool, lose_disk: bool) -> OpFuture<'_> {
         Box::pin(async move {
             let h = self.pick_host(host);
             if self.is_host_down(h) {
@@ -2017,14 +2066,9 @@ impl ExecCtx {
                 self.observer().note_wal_phase(WalPhase::BackupDraining);
                 self.observer().milestone("wal_backup_draining");
             }
-            self.forget_guests_on_host(h);
-            let res = self.cluster.drain_host(h, Duration::from_secs(6)).await;
-            self.cluster.crash_host(h, false, restart_after).await;
-            // A drain that ended closed every cell, and so left nothing unsynced to lose.
-            let crash = if res.is_ok() { Crash::Stopped } else { Crash::PowerLost };
-            self.model.on_host_crash(h, crash, 0);
+            let within = Duration::from_secs(6);
+            let res = self.drain_and_stop(h, within, lose_disk, restart_after).await;
             if restart_after {
-                self.model.on_host_restart(h);
                 // Wait briefly for restarted host to come back.
                 let _ = self.connect_on_manager(h).await;
             }
@@ -2542,23 +2586,12 @@ impl ExecCtx {
             {
                 return Outcome::Skipped;
             }
-            self.note_incarnations();
-            let eph_inc = self.incarnation(h).unwrap_or(0);
-            self.forget_guests_on_host(h);
-            self.cluster.crash_host(h, lose_disk, restart_now).await;
             let crash = if lose_disk { Crash::DiskLost } else { Crash::PowerLost };
-            self.model.on_host_crash(h, crash, eph_inc);
-            if lose_disk {
-                *self.disk_losses.entry(h).or_default() += 1;
-                let its = self.incarnations.iter().filter(|(_, host)| **host == h);
-                self.cluster.lost_ephemeral_incarnations.extend(its.map(|(inc, _)| *inc));
-                self.observer().milestone("host_crashed_disk_lost");
-            } else {
-                self.observer().milestone("host_crashed");
-            }
-            if restart_now {
-                self.model.on_host_restart(h);
-            }
+            self.host_goes(h, crash, restart_now).await;
+            self.observer().milestone(match lose_disk {
+                true => "host_crashed_disk_lost",
+                false => "host_crashed",
+            });
             Outcome::Done
         })
     }
