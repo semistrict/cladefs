@@ -196,7 +196,7 @@ impl ExecCtx {
     fn pick_live_host(&self, selector: u8) -> Option<u8> {
         let n = self.host_count();
         for offset in 0..n {
-            let h = ((selector + offset) % n) + 1;
+            let h = (selector % n + offset) % n + 1;
             if !self.cluster.down_hosts.contains(&h) {
                 return Some(h);
             }
