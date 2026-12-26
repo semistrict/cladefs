@@ -240,19 +240,11 @@ pub(crate) fn opening_count() -> usize {
 /// `budget` is 75% of `files`, or `None` when `RLIM_INFINITY`.
 #[cfg(not(madsim))]
 pub(crate) fn nofile_budget() -> Result<Option<(usize, usize)>, Errno> {
-    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: Reads the process's open-file soft limit into `limit`.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        let err = std::io::Error::last_os_error();
+    let files = crate::open_files_limit().map_err(|err| {
         log::error!("cladefsd: reading RLIMIT_NOFILE for FD admission: {err}");
-        return Err(io_errno(&err));
-    }
-    if limit.rlim_cur == libc::RLIM_INFINITY {
-        return Ok(None);
-    }
-    let files = usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX);
-    let budget = files.saturating_sub(files / 4);
-    Ok(Some((files, budget)))
+        io_errno(&err)
+    })?;
+    Ok(files.map(|files| (files, files - files / 4)))
 }
 
 /// Admits one embedded cell opening if the process retains at least 25% of `RLIMIT_NOFILE`

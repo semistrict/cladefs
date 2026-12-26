@@ -1674,7 +1674,13 @@ impl Asking {
         failing: impl FnOnce(),
     ) -> Result<u64, cladefs::Errno> {
         let mut control = connect(1).await;
-        let guest = cluster.connect_guest(1).await.unwrap();
+        // Connected before anything fails; and only for those it asks for, which close it.
+        let guest = match self {
+            Self::GuestNew | Self::GuestNewEphemeral | Self::GuestFork => {
+                Some(cluster.connect_guest(1).await.unwrap())
+            }
+            _ => None,
+        };
         failing();
         if let Some(creating) = self.creating() {
             let made = control.create_cell(creating).await;
@@ -1696,6 +1702,7 @@ impl Asking {
             return imported.map(|imported| imported.into_inner().cell).map_err(refusal);
         }
         let (cell, version) = of;
+        let guest = guest.expect("a guest asks");
         let opening = Cluster::node_handle(cluster.host_node(1)).spawn(async move {
             let opened = match self {
                 Self::GuestNew => guest.open_new(0, Self::CAPACITY).await,

@@ -185,16 +185,14 @@ pub(crate) const RESERVED_CONNECTIONS: usize = 64;
 /// failed for files held every tenant's new VM processes, retried every [`ACCEPT_AGAIN`],
 /// whichever tenant had taken them.
 pub(crate) fn most_connections() -> usize {
-    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: Reads the process's limit into `limit`.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        let err = std::io::Error::last_os_error();
-        // A call with a valid resource and buffer, which never fails: none served if it does.
-        log::error!("cladefsd: reading the limit of open files: {err}: serving no connection");
-        return 0;
-    }
-    // Unlimited, RLIM_INFINITY, as many as a usize counts.
-    let files = usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX);
+    let files = match crate::open_files_limit() {
+        Ok(files) => files.unwrap_or(usize::MAX),
+        Err(err) => {
+            // A call with a valid resource and buffer, which never fails: none served if it does.
+            log::error!("cladefsd: reading the limit of open files: {err}: serving no connection");
+            return 0;
+        }
+    };
     // A few hundred files: as many as a usize counts.
     let per_connection = usize::try_from(crate::cell_open_files()).unwrap_or(usize::MAX);
     (files - files / 4) / per_connection
