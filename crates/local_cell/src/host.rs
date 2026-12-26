@@ -1439,6 +1439,15 @@ pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
     removing_dir_on(host, cell_dir, || remove_cell(cell_dir))
 }
 
+/// Removes the directory at `path` on `host`, which a hand-over left and no head names, unless it
+/// went already: its description first of all, durably, so that a removal cut short leaves nothing
+/// that reads as a cell, and that removing it again finishes.
+pub fn remove_left_dir_on(host: &Host, path: &Path) -> std::io::Result<()> {
+    remove_description(path)?;
+    remove(remove_dir_all_on(host, path))?;
+    host_fs::sync_dir(parent(path))
+}
+
 /// Removes a local-only `unmade` cell directory (such as an interrupted `Taken` attach) WITHOUT
 /// ever renaming `store -> store.deleted`, so a crash or I/O error mid-removal can never leave a
 /// deletion tombstone naming a live production bucket cell, while keeping `unmade` on disk until
@@ -2971,17 +2980,24 @@ fn remove_dir_entries_at(
     Ok(())
 }
 
+/// Removes the description of the cell directory at `cell_dir`, durably, before anything else of it
+/// goes. One gone already is made sure of too: whoever removed it may have been killed before the
+/// sync, or met its failure, and a power loss could bring it back once the files it describes are
+/// gone (board 19979).
+fn remove_description(cell_dir: &Path) -> std::io::Result<()> {
+    remove(removals::remove_file(&cell_dir.join(DESCRIPTION)))?;
+    remove(removals::sync_dir(cell_dir))
+}
+
 /// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir_on`] says.
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let name = DELETED;
     let deleted = cell_dir.join(name);
     let removing = || -> Result<(), Error> {
-        match removals::rename(&cell_dir.join(DESCRIPTION), &deleted) {
-            Ok(()) => removals::sync_dir(cell_dir)?,
-            // Going already, or no cell: a deletion that stopped, or a making that did.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
+        // Gone already if a deletion stopped, or a making did: durably only once synced, as
+        // [`remove_description`] says.
+        remove(removals::rename(&cell_dir.join(DESCRIPTION), &deleted))?;
+        remove(removals::sync_dir(cell_dir))?;
         let entries = match host_fs::read_dir(cell_dir) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             entries => Some(entries?),
@@ -3085,13 +3101,7 @@ fn remove_unmade_local_only(cell_dir: &Path, allow_owned: bool) -> Result<(), Er
         }
         // Unlink `DESCRIPTION` directly rather than renaming to `DELETED` so interruption never
         // leaves a bucket-deletion tombstone naming a live production cell.
-        if has_store {
-            match removals::remove_file(&cell_dir.join(DESCRIPTION)) {
-                Ok(()) => removals::sync_dir(cell_dir)?,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
+        remove_description(cell_dir)?;
         let entries = match host_fs::read_dir(cell_dir) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             entries => Some(entries?),

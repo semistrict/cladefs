@@ -304,7 +304,7 @@ pub(crate) async fn remove(
     cladefs_core::host_cell::forget_directory_on(&d.host, path);
     let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
     blocking(move || {
-        removed(&local, &dir).map_err(|err| {
+        local_cell::remove_left_dir_on(&local, &dir).map_err(|err| {
             log::warn!("cladefsd: removing {}: {err}", dir.display());
             Errno::EIO
         })
@@ -312,24 +312,6 @@ pub(crate) async fn remove(
     .await?;
     pool.forget(cell, path);
     Ok(())
-}
-
-fn removed(local: &Arc<local_cell::Host>, path: &Path) -> std::io::Result<()> {
-    // sync host_fs: `remove` runs all of this on a blocking thread.
-    if host_fs::exists(path.join(local_cell::DESCRIPTION))? {
-        host_fs::remove_file(path.join(local_cell::DESCRIPTION))?;
-        host_fs::sync_dir(path)?;
-        // What a disk that fails here leaves: the rest of the directory, its markers among it.
-        if bucket_cell::buggify!(0.2) {
-            return Err(std::io::Error::other("buggify: failed after removing the description"));
-        }
-    }
-    // sync host_fs: as above.
-    if host_fs::exists(path)? {
-        local_cell::remove_dir_all_on(local, path)?;
-    }
-    // sync host_fs: as above.
-    path.parent().map_or(Ok(()), host_fs::sync_dir)
 }
 
 /// Sees to every directory that anything left on this daemon's disks: what makings, this daemon's or

@@ -191,6 +191,76 @@ fn a_wait_for_framed_segments_never_made_durable_says_so() {
     });
 }
 
+/// A directory of a cell's removed while its disk fails now and then, again and again, as whoever
+/// removes one tries, then by a host that loses power: whatever still reads as a cell is whole. A
+/// removal's first step may have landed and its sync failed, and the next must not take it as done.
+#[test]
+fn a_directory_removed_in_part_reads_as_no_cell() {
+    type Removal = fn(&Host, &Path) -> bool;
+    let removals: [Removal; 3] = [
+        |host, dir| local_cell::remove_left_dir_on(host, dir).is_ok(),
+        |host, dir| local_cell::remove_cell_dir_on(host, dir).is_ok(),
+        |host, dir| local_cell::remove_unmade_local_only_force_on(host, dir).is_ok(),
+    ];
+    let whole = || -> Vec<PathBuf> {
+        let dir = Path::new("/disk/cell");
+        ["store", "wal-start", "segments/1", "segments/2", "logs/3"].map(|f| dir.join(f)).into()
+    };
+    let there = |path: &PathBuf| host_fs::exists(path).unwrap();
+    let (mut tried_again, mut brought_back) = (0, 0);
+    for seed in 0..900 {
+        let config = madsim::Config::default();
+        let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, config);
+        let node = runtime.create_node().name("host").build();
+        let removal = removals[seed as usize % removals.len()];
+        let unmade = seed % 3 == 2;
+        let tries = node.spawn(async move {
+            host_fs::may_block(|| {
+                let dir = Path::new("/disk/cell");
+                for sub in ["segments", "logs"] {
+                    host_fs::create_dir_all(dir.join(sub)).unwrap();
+                }
+                let marker = unmade.then(|| dir.join("unmade"));
+                for path in whole().into_iter().chain(marker) {
+                    host_fs::write(&path, b"held").unwrap();
+                    host_fs::File::open(&path).unwrap().sync_all().unwrap();
+                }
+                for synced in ["/disk/cell/segments", "/disk/cell/logs", "/disk/cell", "/disk", "/"]
+                {
+                    host_fs::sync_dir(synced).unwrap();
+                }
+                let host = Host::new();
+                host_fs::faults::set(host_fs::faults::Odds { fail: 0.3, reads: 0.0 });
+                let tries = 1 + madsim::rand::random::<u64>() % 4;
+                let gone = (1..=tries).find(|_| removal(&host, dir));
+                host_fs::faults::set(host_fs::faults::Odds::NONE);
+                (gone.unwrap_or(tries), whole().into_iter().filter(there).count())
+            })
+        });
+        let (tries, before) = runtime.block_on(tries).unwrap();
+        tried_again += (tries > 1) as u64;
+        // Its disk as a power loss leaves it: madsim's own restart leaves it as it was.
+        let id = node.id();
+        runtime.block_on(async move { node_local::restart(id).await });
+        let node = runtime.handle().get_node(node.id()).expect("the host, started again");
+        let left = node.spawn(async move {
+            host_fs::may_block(|| {
+                let dir = Path::new("/disk/cell");
+                let reads = there(&dir.join("store")) && !there(&dir.join("unmade"));
+                let (held, gone): (Vec<_>, Vec<_>) = whole().into_iter().partition(there);
+                // An unmade one says it is until the last of it goes.
+                let broken = reads && (unmade || !gone.is_empty());
+                (held.len(), broken.then_some(gone))
+            })
+        });
+        let (after, broken) = runtime.block_on(left).unwrap();
+        brought_back += (after > before) as u64;
+        assert_eq!(broken, None, "seed {seed}: what is gone of what reads as a cell");
+    }
+    assert!(tried_again > 100, "{tried_again} removals were tried again");
+    assert!(brought_back > 100, "{brought_back} power losses brought files back");
+}
+
 /// The bucket runtime's `block_on`, which the daemon's paths are rid of step by step (doc-24).
 #[test]
 #[should_panic(expected = "would block the simulation's one thread: upload::block_on")]
