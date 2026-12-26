@@ -650,6 +650,56 @@ async fn a_block_image_says_its_disk_is_full_though_uploads_are_to_make_room() {
     assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
 }
 
+/// The disk refuses a cell's uploader for longer than what waits for an upload is patient, the
+/// commits' records or the framed segments they go in: that is told so, rather than hang on a disk
+/// that may be dead (board 5359), and the uploader goes on. Once the disk works, what the cell was
+/// answered for is uploaded, and its next commit too: before, the uploader ended, or the cell failed,
+/// and every commit after it, until the cell was opened again.
+#[madsim::test]
+async fn an_uploader_outlasts_its_disk_and_says_so_meanwhile() {
+    let scene = Scene::kept_in_the_bucket().await;
+    let (mut vm, open) = (scene.vm(1).await, scene.opening().await);
+    for refused in ["logs", "segments"] {
+        vm.write_last(&open).await;
+        scene.disk_fails_at(refused);
+        let last = open.committed().unwrap();
+        assert_eq!(promptly(open.uploaded(last)).await, Err(Errno::EIO), "{refused}");
+        // And at once, now that it is known.
+        let asked = madsim::time::Instant::now();
+        assert_eq!(promptly(open.uploaded(last)).await, Err(Errno::EIO), "{refused}");
+        assert!(asked.elapsed() < FLUSH_EVERY, "{refused}: {:?}", asked.elapsed());
+        madsim::time::sleep(SETTLED).await;
+        scene.disk_recovers_at(refused);
+        madsim::time::sleep(SETTLED).await;
+        promptly(open.uploaded(last)).await.unwrap();
+        vm.write().await;
+        promptly(scene.sync()).await.unwrap();
+        assert_eq!(vm.missing(&vm.memory).await, [0; 0], "{refused}");
+    }
+}
+
+/// The disk refuses the record of what the bucket acknowledged alone: uploads go on without it, and
+/// nothing that waits for one is told of the disk.
+#[madsim::test]
+async fn a_cell_uploads_on_a_disk_that_records_no_acknowledgement() {
+    let scene = Scene::kept_in_the_bucket().await;
+    let mut vm = scene.vm(1).await;
+    scene.disk_fails_at("wal");
+    for _ in 0..3 {
+        vm.write().await;
+        promptly(scene.sync()).await.unwrap();
+        madsim::time::sleep(SETTLED).await;
+    }
+    scene.disk_recovers_at("wal");
+    vm.write().await;
+    promptly(scene.sync()).await.unwrap();
+    madsim::time::sleep(SETTLED).await;
+    let open = scene.opening().await;
+    let status = open.upload_status().unwrap().unwrap();
+    assert_eq!(status.released, open.committed().unwrap(), "{status:?}");
+    assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
+}
+
 /// A cell's uploader panicked while its disk refused its block image's commits: the cell takes none
 /// from then on, so they are given up once the disk works again. No read shows the image as it was
 /// before them, and the cell is let go of as its VM goes.

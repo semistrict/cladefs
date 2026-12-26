@@ -35,7 +35,7 @@ const FILLING: usize = 16 << 10;
 /// One that doesn't.
 const SMALL: usize = 4 << 10;
 
-/// Longer than a cell tries a framing that its disk refuses before it would fail.
+/// Longer than a cell tries a framing that its disk refuses before what waits for it is told.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Longer than until its next try, before which a wait is told what the last met.
@@ -144,24 +144,29 @@ fn a_wait_for_a_framing_refused_for_long_says_so() {
     });
 }
 
-/// The same of a full disk, every commit local: what waits may be what keeps the disk full, as the
-/// flusher of a cell to be deleted is, which its connection's end waits for. The cell goes on once
-/// the disk has room.
+/// The same with every commit local, of a disk full or failing: what waits may be what keeps a disk
+/// full, as the flusher of a cell to be deleted is, which its connection's end waits for. The cell
+/// goes on once the disk does: it doesn't fail for it, however long that took, as a daemon's queue
+/// may have answered for commits the cell has yet to take (board 19855).
 #[test]
-fn a_wait_for_a_framing_on_a_full_disk_says_so() {
-    on_a_host(async |node| {
-        let mut cell = Cell::new(node);
-        cell.commit(1, SMALL).await;
-        cell.cell.flush().await.unwrap();
-        cell.disk_fails_at("segments", libc::ENOSPC);
-        cell.close_segment().await;
-        let error = promptly(cell.cell.closed(1)).await.err().expect("the segment is framed");
-        assert!(refused(&error, libc::ENOSPC), "{error:#}");
-        cell.disk_recovers_at("segments");
-        madsim::time::sleep(PAST_A_TRY).await;
-        assert_eq!(promptly(cell.cell.closed(1)).await.unwrap().len(), 1);
-        cell.cell.close().await.unwrap();
-    });
+fn a_cell_outlasts_a_disk_that_refuses_its_framings() {
+    for errno in [libc::ENOSPC, libc::EIO] {
+        on_a_host(async move |node| {
+            let mut cell = Cell::new(node);
+            cell.commit(1, SMALL).await;
+            cell.cell.flush().await.unwrap();
+            cell.disk_fails_at("segments", errno);
+            cell.close_segment().await;
+            let error = promptly(cell.cell.closed(1)).await.err().expect("the segment is framed");
+            assert!(refused(&error, errno), "{error:#}");
+            madsim::time::sleep(PATIENCE).await;
+            cell.disk_recovers_at("segments");
+            madsim::time::sleep(PAST_A_TRY).await;
+            assert_eq!(promptly(cell.cell.closed(1)).await.unwrap().len(), 1);
+            cell.commit(1, SMALL).await;
+            cell.cell.close().await.unwrap();
+        });
+    }
 }
 
 /// Segments framed that the disk refuses to make durable, as many as may wait for that, so that the

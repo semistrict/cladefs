@@ -202,8 +202,8 @@ pub(crate) struct Refused {
     kind: std::io::ErrorKind,
     message: String,
     /// Whether it was refused so often that nothing says when it ends, and what waits for it is told
-    /// why instead: tried still, as a full disk may have room again, and, on one that seems to fail
-    /// for good, for the cell's last commits (`Framer::again`, board 19668).
+    /// why instead: tried still, as the disk may have room, or work, again (`Framer::again`, board
+    /// 19668).
     pub overdue: bool,
 }
 

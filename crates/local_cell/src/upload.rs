@@ -44,6 +44,7 @@
 //! writer's segment landed late where its next went, took the cell again, TASK-204: no segment
 //! lands where another's goes now, each at a key of its writer's epoch; doc-7, The head.)
 
+use crate::cell::{is_eio_io, is_transient_io};
 use crate::takings::Kept;
 use crate::{Dir, DirHold, HeldParts, LocalCell, Opening, Recovering, relocations};
 use bucket_cell::cache::Cache;
@@ -643,6 +644,41 @@ pub enum CloseRequest {
     Delete,
 }
 
+/// What the uploader does on its cell's disk, which may refuse it for a while.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// Taking the cell's closed segments, its commits made local and its open segment closed first
+    /// ([`Shared::gather`]): no commit after them is uploaded before.
+    Gathering,
+    /// Recording what the bucket acknowledged ([`Shared::acknowledge_pending`]), which lets the
+    /// cell's write-ahead log go: uploads go on without.
+    Recording,
+}
+
+/// How the cell's disk refused a step of the uploader's, each time it tried since the disk last took
+/// it. Tried until the disk does, or the uploader stops: a disk works again, and an uploader ended
+/// takes with it the commits its cell was answered for (boards 15015, 19855).
+#[derive(Default)]
+struct Refusals {
+    /// How often in a row.
+    times: u32,
+    /// How many of them with `EIO`.
+    eio: u32,
+    /// Its last error, once it refused the step with `EIO` for so long that nothing says when it
+    /// ends: what waits for the step fails with it meanwhile, rather than hang on a dead disk (board
+    /// 5359). A full disk's waits go on, as uploads are what makes room.
+    overdue: Option<Failure>,
+}
+
+impl Progress {
+    fn refusals(&mut self, step: Step) -> &mut Refusals {
+        match step {
+            Step::Gathering => &mut self.gathering,
+            Step::Recording => &mut self.recording,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Progress {
     /// The last epoch whose acknowledgement the cell recorded on its disk, its write-ahead log let
@@ -654,6 +690,9 @@ struct Progress {
     head_acknowledged: u64,
     /// Why uploading stopped, if it did: set by [`Shared::end`] alone.
     failed: Option<Failure>,
+    /// How the cell's disk refuses what the uploader does on it, by step ([`Shared::refused`]).
+    gathering: Refusals,
+    recording: Refusals,
     /// Whether a commit waits to be uploaded: the next batch goes now.
     wanted: bool,
     /// How many commits waited for the lag to shrink.
@@ -1401,7 +1440,6 @@ struct UploadLoop {
     urgent: bool,
     waiting_for_framing: bool,
     waiting_for_ack_framing: bool,
-    gather_eio_attempts: u32,
     gather_retry_wait: Option<BoxFuture<'static, ()>>,
     ack_retry_wait: Option<BoxFuture<'static, ()>>,
 }
@@ -1428,7 +1466,6 @@ impl UploadLoop {
             urgent: false,
             waiting_for_framing: false,
             waiting_for_ack_framing: false,
-            gather_eio_attempts: 0,
             gather_retry_wait: None,
             ack_retry_wait: None,
         }
@@ -1529,6 +1566,36 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
     }
 
+    /// Whether `step`, which failed with `err`, is to be tried again, as the cell's disk refused it for
+    /// now: noted, and what waits for it told once it is overdue ([`Refusals`]).
+    fn refused(&self, step: Step, err: &Arc<anyhow::Error>) -> bool {
+        if !is_transient_io(err) || self.cell().is_failed() {
+            return false;
+        }
+        let mut progress = self.progress();
+        let refusals = progress.refusals(step);
+        refusals.times = refusals.times.saturating_add(1);
+        refusals.eio = refusals.eio.saturating_add(u32::from(is_eio_io(err)));
+        let first_overdue = refusals.eio > MAX_LOCAL_EIO_RETRIES && refusals.overdue.is_none();
+        if first_overdue {
+            refusals.overdue = Some(Failure::Local(err.clone()));
+        }
+        if refusals.times == 1 || first_overdue {
+            let cell = self.cell().description().cell;
+            log::warn!("cladefs: cell {cell}: {step:?}, for its upload: {err:#}: trying again");
+        }
+        drop(progress);
+        if first_overdue {
+            self.changed.notify(usize::MAX);
+        }
+        true
+    }
+
+    /// The cell's disk took `step`.
+    fn accepted(&self, step: Step) {
+        *self.progress().refusals(step) = Refusals::default();
+    }
+
     /// The epoch of the cell's latest commit uploaded and acknowledged, the acknowledgement
     /// recorded on the cell's disk.
     pub(crate) fn last_uploaded(&self) -> u64 {
@@ -1604,10 +1671,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     pub(crate) fn ask(&self, epoch: u64, awaited: Awaited) -> Result<bool, Failure> {
         self.observe()?;
         let mut progress = self.progress();
-        if self.reached(&progress, epoch, awaited).transpose()?.is_some() {
+        let found = self.reached(&progress, epoch, awaited);
+        if let Some(Ok(())) = found {
             return Ok(true);
         }
+        // Wanted still if the disk refuses it for now, though nothing waits for it then.
         progress.wanted = true;
+        if let Some(Err(err)) = found {
+            return Err(err);
+        }
         if awaited == Awaited::Lag {
             progress.stalls += 1;
             let pending = self.cell().wal_bytes()?;
@@ -1626,7 +1698,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// nothing yet, `None`. The commits up to `epoch` the bucket acknowledged are done, whether or
     /// not uploading failed since, its record of that acknowledgement among it (board 16616); the
     /// lag, which a commit made since waits for, is never done once it failed, that commit its
-    /// cell's no more (TASK-550).
+    /// cell's no more (TASK-550). What isn't done fails too while the cell's disk refuses what it
+    /// waits for, for long ([`Refusals::overdue`]).
     fn reached(
         &self,
         progress: &Progress,
@@ -1634,16 +1707,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         awaited: Awaited,
     ) -> Option<Result<(), Failure>> {
         let failed = || progress.failed.clone().map(Err);
+        let gathering = || progress.gathering.overdue.clone().map(Err);
+        let recording = || progress.recording.overdue.clone().map(Err);
         match awaited {
             Awaited::Lag => {
                 failed().or_else(|| match self.within_lag(progress.head_acknowledged, epoch) {
                     Ok(true) => Some(Ok(())),
-                    Ok(false) => None,
+                    Ok(false) => gathering().or_else(recording),
                     Err(err) => Some(Err(err)),
                 })
             }
             Awaited::Uploaded if progress.head_acknowledged >= epoch => Some(Ok(())),
-            Awaited::Uploaded => failed(),
+            Awaited::Uploaded => failed().or_else(gathering),
         }
     }
 
@@ -2042,26 +2117,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let closing = (state.close || stop, state.urgent || stop);
         let gathered = match self.gather(writer, &mut state.in_flight, closing).await {
             Ok(gathered) => {
-                state.gather_eio_attempts = 0;
+                self.accepted(Step::Gathering);
                 state.gather_retry_wait = None;
                 Some(gathered)
             }
-            Err(Failure::Local(ref err)) if !stop && transient_resource(err) => {
-                log::warn!("cladefs: gathering cell {}: {err:#}: trying again", writer.cell());
+            Err(Failure::Local(ref err)) if !stop && self.refused(Step::Gathering, err) => {
                 // Arm a non-blocking backoff timer and fall through to poll in-flight
                 // uploads and acknowledgements that may free disk space (review 245).
-                state.gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
-                None
-            }
-            Err(Failure::Local(ref err))
-                if !stop && is_eio(err) && state.gather_eio_attempts < MAX_LOCAL_EIO_RETRIES =>
-            {
-                state.gather_eio_attempts += 1;
-                log::warn!(
-                    "cladefs: gathering cell {} (attempt {}): {err:#}: trying again",
-                    writer.cell(),
-                    state.gather_eio_attempts
-                );
                 state.gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
                 None
             }
@@ -3269,10 +3331,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     /// cladefs: has the cell record the segments the writer acknowledged, in order, which leave it
     /// then, and counts their commits uploaded: as many as its disk lets it, the rest kept for the
-    /// next pass, as a full disk fails the record of an acknowledgement, which leaves the one
-    /// before it whole (`wal::StartFile`), and the cell goes on; any other failure is the
-    /// uploader's (TASK-539.12). Before, the cell failed for it. A disk failing otherwise (EIO) is
-    /// no full one: tried again for ever, it left every wait on an upload hanging (board 5359).
+    /// next pass, as a disk full, or failing for now, fails the record of an acknowledgement, which
+    /// leaves the one before it whole (`wal::StartFile`), and the cell goes on
+    /// ([`Shared::refused`]); any other failure is the uploader's (TASK-539.12).
     /// Non-blocking when a background framer/syncer has not yet finished local durability for the
     /// segments, so the uploader keeps polling other in-flight uploads (review 255 #1391).
     async fn acknowledge_pending(&self, in_flight: &mut InFlight) -> Result<AckOutcome, Failure> {
@@ -3290,35 +3351,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 });
             }
             Ok((done, worker_running)) => {
-                in_flight.acknowledging_failed = false;
-                in_flight.acknowledging_eio_attempts = 0;
+                self.accepted(Step::Recording);
                 let epoch = in_flight.acknowledging.drain(..done).last().map(|seg| seg.epoch());
                 (epoch, worker_running)
             }
-            Err(err) if transient_resource(&err) => {
-                if !std::mem::replace(&mut in_flight.acknowledging_failed, true) {
-                    log::warn!(
-                        "cladefs: cell {} records no acknowledgement for now, tried again \
-                         each pass: {err:#}",
-                        self.cell().description().cell
-                    );
-                }
-                return Ok(AckOutcome::RetryLater);
+            Err(err) => {
+                return match Failure::from(err) {
+                    Failure::Local(ref err) if self.refused(Step::Recording, err) => {
+                        Ok(AckOutcome::RetryLater)
+                    }
+                    failure => Err(failure),
+                };
             }
-            Err(err)
-                if is_eio(&err) && in_flight.acknowledging_eio_attempts < MAX_LOCAL_EIO_RETRIES =>
-            {
-                in_flight.acknowledging_eio_attempts += 1;
-                if !std::mem::replace(&mut in_flight.acknowledging_failed, true) {
-                    log::warn!(
-                        "cladefs: cell {} records no acknowledgement on transient EIO, \
-                         retrying: {err:#}",
-                        self.cell().description().cell
-                    );
-                }
-                return Ok(AckOutcome::RetryLater);
-            }
-            Err(err) => return Err(err.into()),
         };
         let still_waiting = !in_flight.acknowledging.is_empty();
         if let Some(epoch) = epoch {
@@ -3450,10 +3494,6 @@ struct InFlight {
     /// recording it failing on its disk, as a full one fails it: tried again at each pass
     /// ([`Shared::acknowledge_pending`], TASK-539.12).
     acknowledging: VecDeque<Uploading>,
-    /// cladefs: whether the cell's last try failed so: said once until one succeeds.
-    acknowledging_failed: bool,
-    /// Bounded retry count for transient EIO recording acknowledgements (board 15015, board 5359).
-    acknowledging_eio_attempts: u32,
 }
 
 impl InFlight {
@@ -3589,40 +3629,9 @@ impl InFlight {
 /// board 15015).
 const LOCAL_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Maximum retries on local `EIO` in the uploader before failing permanently so a dead disk never
-/// hangs `uploader.uploaded()` forever (board 5359) while brief `EIO` hiccups recover (board 15015,
-/// hotbed question 666).
+/// How often the uploader tries again what the cell's disk refuses with `EIO` before what waits for it
+/// is told ([`Refusals::overdue`]).
 const MAX_LOCAL_EIO_RETRIES: u32 = 20;
-
-/// cladefs: whether `err` is a transient host resource shortage (`ENOSPC`, `EDQUOT`, `EMFILE`,
-/// `ENFILE`, `ENOMEM`, `ENOBUFS`, `EAGAIN`), which passes once disk room or descriptors free up
-/// (board 5359, board 15015).
-fn transient_resource(err: &anyhow::Error) -> bool {
-    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
-    err.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>()).any(|io| {
-        matches!(io.kind(), StorageFull | QuotaExceeded)
-            || matches!(
-                io.raw_os_error(),
-                Some(
-                    libc::ENOSPC
-                        | libc::EDQUOT
-                        | libc::EMFILE
-                        | libc::ENFILE
-                        | libc::ENOMEM
-                        | libc::ENOBUFS
-                        | libc::EAGAIN
-                )
-            )
-    })
-}
-
-/// cladefs: whether `err` is a host `EIO` (retried with a bounded budget in the uploader so brief
-/// I/O hiccups recover while permanent disk failure still fails waiters; board 5359, board 15015).
-fn is_eio(err: &anyhow::Error) -> bool {
-    err.chain()
-        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .any(|io| io.raw_os_error() == Some(libc::EIO))
-}
 
 /// Reads `cell`'s persisted bucket head durability level (`Head::level`), returning `Ok(None)` if
 /// the cell has no published head or uses the default `Ordered` level.
