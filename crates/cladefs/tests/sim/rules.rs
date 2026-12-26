@@ -22,18 +22,28 @@ pub fn assert_rule_needed(
     first_seed: u64,
     max_seeds: u64,
 ) {
-    for offset in 0..max_seeds {
-        let seed = first_seed + offset;
-        let schedule = profile.generate(seed);
+    let passes = |schedule: &_, rules| {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut trace = StateTrace::default();
-            let _ = run_schedule_with_rules(&schedule, rules, &mut trace);
+            let _ = run_schedule_with_rules(schedule, rules, &mut trace);
         }));
         // Always restore Rules::ALL even on unwind.
         bucket_cell::set_rules(bucket_cell::Rules::ALL);
-        if outcome.is_err() {
-            return;
+        outcome.is_ok()
+    };
+    for offset in 0..max_seeds {
+        let seed = first_seed + offset;
+        let schedule = profile.generate(seed);
+        if passes(&schedule, rules) {
+            continue;
         }
+        // Any panic would do as a catch: only that the same schedule passes with every rule on
+        // shows that it was the rule's absence that was caught.
+        assert!(
+            passes(&schedule, bucket_cell::Rules::ALL),
+            "seed {seed} of {profile:?} fails with every rule on: it says nothing of `{rule_name}`"
+        );
+        return;
     }
     panic!(
         "negative rule search failed: disabling `{rule_name}` was NOT caught across {max_seeds} \

@@ -204,8 +204,8 @@ impl GateWorld {
 }
 
 /// `[bucket] ratchet = "latest"`: hosts boot on a bucket an older build left, under
-/// faults and beside an operator's own ratchet of it, and raise it to this build's storage version,
-/// saying still that it may hold the older one's objects.
+/// faults and, in half the seeds, beside an operator's own ratchet of it, and raise it to this
+/// build's storage version, saying still that it may hold the older one's objects.
 #[madsim::test]
 async fn hosts_raise_an_older_builds_bucket_to_their_storage_version() {
     use madsim::rand::Rng as _;
@@ -216,13 +216,18 @@ async fn hosts_raise_an_older_builds_bucket_to_their_storage_version() {
     };
     let world = GateWorld::boot(ODDS, setup).await;
     let seen = world.seen.clone();
+    // Not always: an operator there raises it for hosts that can't.
     let after = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..2000));
-    let operator = madsim::task::spawn(async move {
-        madsim::time::sleep(after).await;
-        bucket_cell::gates::ratchet(&*seen, CURRENT_STORAGE).await.unwrap();
+    let operator = madsim::rand::thread_rng().gen_bool(0.5).then(|| {
+        madsim::task::spawn(async move {
+            madsim::time::sleep(after).await;
+            bucket_cell::gates::ratchet(&*seen, CURRENT_STORAGE).await.unwrap();
+        })
     });
     world.all_write(CURRENT_STORAGE).await;
-    operator.await.unwrap();
+    if let Some(operator) = operator {
+        operator.await.unwrap();
+    }
     world.faults.set(Odds::NONE);
     let metadata = world.metadata().await;
     assert_eq!(metadata.storage, CURRENT_STORAGE);

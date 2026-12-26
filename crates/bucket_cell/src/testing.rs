@@ -921,8 +921,12 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             Kind::Hold { .. } => true,
             Kind::Reference { .. } => !retirable.contains(key) && !unnamed.contains(key),
             Kind::Evidence { .. } => !doomed.contains(key.as_str()),
+            // A WAL loss declaration is permanent.
             Kind::Unknown => {
-                key == layout::EVENTS || key == layout::METADATA || probing.contains(key.as_str())
+                key == layout::EVENTS
+                    || key == layout::METADATA
+                    || key.starts_with(layout::LOST_WAL_VOLUMES)
+                    || probing.contains(key.as_str())
             }
             _ => false,
         };

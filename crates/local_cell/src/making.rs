@@ -5,8 +5,8 @@
 //! cladefs: a cell's directory as its maker writes it, unmade (board 7420): what goes in it beside
 //! its description, made durable with the description at once, not each before the next.
 //!
-//! A cell's making syncs its [`UNMADE`](crate::cell::UNMADE) file first: from then on, until its
-//! maker says it is whole, a crash leaves a directory no one trusts, which is deleted whole
+//! A cell's making syncs its [`UNMADE`](crate::cell::UNMADE) file, and its name, first: until its
+//! maker says it is whole, a crash from then on leaves a directory no one trusts, deleted whole
 //! (`unmade_host`, TASK-196). What is written meanwhile needs no order among its syncs: each file's
 //! data, each directory's entries, the parent's entry for the directory, are durable together once
 //! they all are, which the cell's being made whole waits for. One after another, each sync waited

@@ -54,6 +54,9 @@ pub const EVENTS: &str = "events";
 /// cladefs: the bucket's metadata ([`crate::metadata`], board 17383): the storage versions it may
 /// hold objects of, which a writer adds its own to. No cell's, and no candidate of any pass.
 pub const METADATA: &str = "metadata.json";
+/// cladefs: what the key of every WAL loss declaration starts with (`wal_loss`), each permanent. No
+/// cell's, and no candidate of any pass.
+pub const LOST_WAL_VOLUMES: &str = "lost-wal-volumes/";
 
 /// The epoch a key names: its writer's (rule `epoch_keys`); without the rule, none, every writer's
 /// objects of one number at one key, as a test shows it needed.

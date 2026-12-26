@@ -166,7 +166,7 @@ pub async fn registry_once(bucket: &impl Bucket) -> Result<Option<Registry>, Err
 #[cfg(feature = "full")]
 pub fn unreached(err: &Error) -> bool {
     let read = |key: &str| matches!(err, Error::Read(why) if why.starts_with(key));
-    read("lost-wal-volumes/")
+    read(layout::LOST_WAL_VOLUMES)
         || read(layout::IDENTITY)
         || read(layout::BUCKETS)
         || read(layout::METADATA)

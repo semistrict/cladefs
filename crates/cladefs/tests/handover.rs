@@ -30,7 +30,7 @@ fn daemon(dir: &Path) -> (SpawnedDaemon, PathBuf) {
     let config_path = common::write_config(&dir.join("cladefs.toml"), &cfg);
     let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
     command.args(["--config", config_path.to_str().unwrap()]);
-    let daemon = SpawnedDaemon::start(&mut command, &socket);
+    let daemon = SpawnedDaemon::serving(&mut command, &[&socket]);
     (daemon, socket)
 }
 

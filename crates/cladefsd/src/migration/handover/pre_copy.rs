@@ -143,6 +143,16 @@ pub(super) async fn discard(d: &Daemon, path: &Path) -> Result<(), Status> {
     Ok(())
 }
 
+/// Goes on trying to [`discard`] `path`, which failed with `err`: a copy that no round of
+/// pre-copy knows, so that no [`forget`] comes for it (board 19734).
+pub(super) fn discard_later(d: &Arc<Daemon>, path: &Path, err: &Status) {
+    let discarding = path.to_owned();
+    cells::clear_later(d, path.display().to_string(), err.to_string(), move |d| {
+        let path = discarding.clone();
+        async move { discard(&d, &path).await.map_err(|err| err.to_string()) }
+    });
+}
+
 pub(super) async fn forget(d: &Daemon, cell: CellId, key: Key) -> Result<(), Status> {
     let state = &d.migrations.pre_copy;
     let path = {

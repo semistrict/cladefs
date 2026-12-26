@@ -1278,11 +1278,13 @@ impl Cache {
     #[cfg(madsim)]
     pub fn holdings(&self) -> Holdings {
         let mut busy = false;
+        let mut left = std::collections::BTreeSet::new();
         let initialized: Vec<bool> = self.shards.iter().map(Shard::is_initialized).collect();
         let budgets: Vec<u64> =
             self.shards.iter().map(|shard| shard.budget.load(Ordering::Relaxed)).collect();
         let shards = (self.shards.iter())
-            .map(|shard| {
+            .enumerate()
+            .map(|(at, shard)| {
                 if !shard.is_ready() {
                     busy = true;
                     return None;
@@ -1293,6 +1295,7 @@ impl Cache {
                     let mut out = BTreeMap::new();
                     for (key, object) in &index.objects {
                         busy |= object.forgotten || !object.busy.is_empty();
+                        left.extend(object.left.iter().map(|&part| (at, key.clone(), part)));
                         if object.forgotten || index.removing.contains(key) || !object.readable() {
                             continue;
                         }
@@ -1312,7 +1315,7 @@ impl Cache {
             })
             .collect();
         let bytes = (!busy).then(|| self.bytes());
-        Holdings { shards, initialized, budgets, bytes }
+        Holdings { shards, initialized, budgets, bytes, left }
     }
 
     /// cladefs: what it kept as it opened ([`Cache::holdings`]): what it found on its disks, those
@@ -1337,4 +1340,7 @@ pub struct Holdings {
     pub initialized: Vec<bool>,
     pub budgets: Vec<u64>,
     pub bytes: Option<u64>,
+    /// The parts, by shard and object, a write that failed or was cancelled may have left on the
+    /// disk, which it doesn't count (board 19888).
+    pub left: std::collections::BTreeSet<(usize, String, u64)>,
 }

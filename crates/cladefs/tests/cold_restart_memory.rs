@@ -17,6 +17,9 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+use common::process::SpawnedDaemon;
+
 use cladefs::cladefsd::governor::FixedBudget;
 use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
 use std::collections::HashMap;
@@ -104,7 +107,7 @@ impl Setup {
     }
 
     /// A daemon started, serving its control API, and watched from its start.
-    fn start(&self) -> (Daemon, Watch) {
+    fn start(&self) -> (SpawnedDaemon, Watch) {
         let _ = std::fs::remove_file(&self.control);
         let _ = std::fs::remove_file(&self.stats);
         let child = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
@@ -112,25 +115,11 @@ impl Setup {
             .env("CLADEFS_BUCKET_FAULTS", &self.faults)
             .spawn()
             .unwrap();
-        let watch = Watch::start(child.id(), self.stats.clone());
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while std::os::unix::net::UnixStream::connect(&self.control).is_err() {
-            assert!(Instant::now() < deadline, "cladefsd never served {}", self.control.display());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        (Daemon { child }, watch)
-    }
-}
-
-struct Daemon {
-    child: std::process::Child,
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        // SIGKILL: as a crashed host's daemon ends, nothing of it drained.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut daemon = SpawnedDaemon::new(child);
+        // Watched from its start, before it serves.
+        let watch = Watch::start(daemon.id(), self.stats.clone());
+        daemon.wait_serving(&[&self.control], Duration::from_secs(60));
+        (daemon, watch)
     }
 }
 

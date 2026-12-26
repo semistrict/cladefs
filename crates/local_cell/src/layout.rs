@@ -205,6 +205,26 @@ impl CellFile {
         })
     }
 
+    /// The description `bytes`, an unmade directory's, which a crash may have torn as its making
+    /// wrote it: why it is no whole one, if it isn't. Fails only if it is another build's, its
+    /// first line whole and naming a version this one doesn't read.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub(crate) fn parse_unmade(bytes: &[u8]) -> Result<Result<Self, Error>, Format> {
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) => return Ok(Err(err.into())),
+        };
+        if let Some((first, _)) = text.split_once('\n')
+            && formats::header_version(first, DESCRIPTION_HEADER).is_some()
+        {
+            version_of(first)?;
+        }
+        if !text.ends_with('\n') {
+            return Ok(Err(anyhow!("cut short after {} bytes", text.len())));
+        }
+        Ok(Self::parse(text))
+    }
+
     /// The description, at the version a bucket at `storage`, one this build writes, has.
     pub(crate) fn text_for_storage(&self, storage: u32) -> Result<String, Error> {
         let format = format_for_storage(storage).map_err(bucket_cell::Error::from)?;
@@ -755,5 +775,24 @@ mod tests {
 
         let unknown = format!("{text}unknown_key 1\n");
         assert!(CellFile::parse(&unknown).is_err(), "unknown key must be refused");
+    }
+
+    /// An unmade directory's description cut short anywhere, or of garbage, is torn; whole, it is
+    /// what it says; and another build's, its first line whole, is refused by name.
+    #[test]
+    fn an_unmade_description_is_whole_torn_or_another_builds() {
+        let text = described().text();
+        assert_eq!(CellFile::parse_unmade(text.as_bytes()).unwrap().unwrap(), described());
+        let mut torn: Vec<Vec<u8>> =
+            (0..text.len()).map(|cut| text.as_bytes()[..cut].into()).collect();
+        torn.extend([vec![0; text.len()], vec![0xff; text.len()]]);
+        for torn in torn {
+            let parsed = CellFile::parse_unmade(&torn);
+            // One cut at a line's end may read as a whole one of fewer fields.
+            let whole = torn.ends_with(b"\n") && matches!(parsed, Ok(Ok(_)));
+            assert!(whole || matches!(parsed, Ok(Err(_))), "{torn:?}: {parsed:?}");
+        }
+        let other = format!("{DESCRIPTION_HEADER}{}\nof another build", FORMAT.current + 1);
+        assert!(CellFile::parse_unmade(other.as_bytes()).is_err());
     }
 }

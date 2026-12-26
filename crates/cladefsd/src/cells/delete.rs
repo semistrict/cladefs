@@ -148,6 +148,7 @@ pub(crate) fn remove_unmade_bucket_cell<'a>(
 
 /// [`remove_unmade_bucket_cell`]'s removal, unboxed.
 pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<(), Errno> {
+    /// What of the directory's cell the bucket may hold, to be retired first.
     enum UnmadeBucket {
         Skip,
         LocalOnly {
@@ -155,19 +156,20 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
         },
         Retire {
             cell: CellId,
-            token: Option<u64>,
+            /// Whether its description names it; else its path does alone.
+            described: bool,
             bucket_url: Option<String>,
-            expected: bucket_cell::lifecycle::UnmadeHead,
-            dir_inode: Option<(u64, u64)>,
-        },
-        RetireEphemeral {
-            cell: CellId,
-            bucket_url: Option<String>,
+            /// Its head as a persistent cell's, if it may be one: the token of its placement, and
+            /// what its marker says of it.
+            persistent: Option<(Option<u64>, bucket_cell::lifecycle::UnmadeHead)>,
+            /// Whether it may be an ephemeral cell's.
+            ephemeral: bool,
             dir_inode: Option<(u64, u64)>,
         },
     }
     let host = daemon.host.clone();
     let inspected_path = path.to_owned();
+    let named = daemon.disk_pool().and_then(|pool| pool.cell_at(path));
     let plan = blocking(move || {
         let dir_inode = local_cell::host_dir_inode(&inspected_path)
             .map_err(|err| stat_failed(&inspected_path, err))?;
@@ -183,139 +185,73 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
         if !unmade_on(&host, &inspected_path)? {
             return Ok(UnmadeBucket::Skip);
         }
-        let not_found = |err: &anyhow::Error| {
-            err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-            })
-        };
         // Only retire a bucket head if `unmade` explicitly carries an owned-child marker written
         // for newly created/forked children. An interrupted `Taken`/`Named` attach (or an
         // unmarked 0-byte `unmade` file) is cleaned up strictly locally without
         // touching the existing bucket cell or creating `store.deleted`, avoiding both `ESTALE`
-        // wedges and live production cell deletion; non-`NotFound` errors reading `store` are
-        // propagated so transient I/O errors never silently drop reconciliation identity (board
-        // 15718, review 437 #2763/#2764/#2772, review 439 #2793/#2798).
-        let expected = match local_cell::unmade_ownership_host(&inspected_path) {
-            Ok(ownership) => match ownership.unmade_head() {
-                Some(expected) => expected,
-                None if ownership == local_cell::UnmadeOwnership::Absent => {
-                    return Ok(UnmadeBucket::LocalOnly { dir_inode });
-                }
-                None => {
-                    match local_cell::host_cell(&inspected_path) {
-                        Ok(cell) => {
-                            log::warn!(
-                                "cladefsd: cleaning unmarked unmade directory at {} locally \
-                                 without retiring bucket cell {cell} (interrupted Taken attach)",
-                                inspected_path.display()
-                            );
-                        }
-                        Err(err) if not_found(&err) => {}
-                        Err(err) => {
-                            log::warn!(
-                                "cladefsd: reading unmarked unmade cell id at {}: {err:#}",
-                                inspected_path.display()
-                            );
-                            return Err(Errno::EIO);
-                        }
-                    }
-                    return Ok(UnmadeBucket::LocalOnly { dir_inode });
-                }
-            },
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: reading unmade marker at {}: {err}",
-                    inspected_path.display()
-                );
-                return Err(Errno::EIO);
-            }
-        };
-        let ephemeral = match local_cell::host_ephemeral(&inspected_path) {
-            Ok(ephemeral) => ephemeral,
-            Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: reading unmade cell description at {}: {err:#}",
-                    inspected_path.display()
-                );
-                return Err(Errno::EIO);
-            }
-        };
-        if ephemeral {
-            let cell = match local_cell::host_cell(&inspected_path) {
-                Ok(cell) => cell,
-                Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-                Err(err) => {
-                    log::warn!(
-                        "cladefsd: reading unmade ephemeral cell id at {}: {err:#}",
-                        inspected_path.display()
-                    );
-                    return Err(Errno::EIO);
-                }
-            };
-            let bucket_url = match local_cell::host_bucket(&inspected_path) {
-                Ok(url) => url,
-                Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-                Err(err) => {
-                    log::warn!(
-                        "cladefsd: reading unmade ephemeral cell bucket at {}: {err:#}",
-                        inspected_path.display()
-                    );
-                    return Err(Errno::EIO);
-                }
-            };
-            return Ok(UnmadeBucket::RetireEphemeral { cell, bucket_url, dir_inode });
+        // wedges and live production cell deletion; errors reading `store` are propagated so
+        // transient I/O errors never silently drop reconciliation identity (board 15718, review
+        // 437 #2763/#2764/#2772, review 439 #2793/#2798).
+        let shown = inspected_path.display();
+        let ownership = local_cell::unmade_ownership_host(&inspected_path).map_err(|err| {
+            log::warn!("cladefsd: reading unmade marker at {shown}: {err}");
+            Errno::EIO
+        })?;
+        if ownership == local_cell::UnmadeOwnership::Absent {
+            return Ok(UnmadeBucket::LocalOnly { dir_inode });
         }
-        let version = match local_cell::host_version(&inspected_path) {
-            Ok(version) => version,
-            Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-            Err(err) => {
+        let described = local_cell::unmade_description_host(&inspected_path).map_err(|err| {
+            log::warn!("cladefsd: reading unmade cell description at {shown}: {err:#}");
+            Errno::EIO
+        })?;
+        let expected = ownership.unmade_head();
+        let described = match described {
+            local_cell::UnmadeDescription::Whole(described) => described,
+            // A crash cut the making short before its description was durable: it will never name
+            // its cell, so that keeping the directory for a later try would keep it for good
+            // (board 19787). A fork's head is published before its directory is made, or, its
+            // durability deferred, before that is durable: at its cell's own path, the path names
+            // it, of whichever kind. A marker of no bytes is an attach's, or a making's whose crash
+            // kept its name alone: only an ephemeral head says itself that it is this host's, and
+            // no attach is to one, so that kind alone is ended (board 19828).
+            unnamed => {
                 log::warn!(
-                    "cladefsd: reading unmade cell version at {}: {err:#}",
-                    inspected_path.display()
+                    "cladefsd: removing {shown}, whose making a crash cut short: marked \
+                     {ownership:?}, described {unnamed:?}, its path naming {named:?}"
                 );
-                return Err(Errno::EIO);
+                return Ok(match named {
+                    Some(cell) => UnmadeBucket::Retire {
+                        cell,
+                        described: false,
+                        bucket_url: None,
+                        persistent: expected.map(|expected| (None, expected)),
+                        ephemeral: true,
+                        dir_inode,
+                    },
+                    None => UnmadeBucket::LocalOnly { dir_inode },
+                });
             }
+        };
+        let local_cell::UnmadeCell { cell, bucket: bucket_url, version, ephemeral, token } =
+            described;
+        let Some(expected) = expected else {
+            log::warn!(
+                "cladefsd: cleaning unmarked unmade directory at {shown} locally without \
+                 retiring bucket cell {cell} (interrupted Taken attach)"
+            );
+            return Ok(UnmadeBucket::LocalOnly { dir_inode });
         };
         if version.is_some() {
             return Ok(UnmadeBucket::LocalOnly { dir_inode });
         }
-        let cell = match local_cell::host_cell(&inspected_path) {
-            Ok(cell) => cell,
-            Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: reading unmade cell id at {}: {err:#}",
-                    inspected_path.display()
-                );
-                return Err(Errno::EIO);
-            }
-        };
-        let token = match local_cell::host_token(&inspected_path) {
-            Ok(token) => token,
-            Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: reading unmade cell token at {}: {err:#}",
-                    inspected_path.display()
-                );
-                return Err(Errno::EIO);
-            }
-        };
-        let bucket_url = match local_cell::host_bucket(&inspected_path) {
-            Ok(url) => url,
-            Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
-            Err(err) => {
-                log::warn!(
-                    "cladefsd: reading unmade cell bucket at {}: {err:#}",
-                    inspected_path.display()
-                );
-                return Err(Errno::EIO);
-            }
-        };
-        Ok(UnmadeBucket::Retire { cell, token, bucket_url, expected, dir_inode })
+        Ok(UnmadeBucket::Retire {
+            cell,
+            described: true,
+            bucket_url,
+            persistent: (!ephemeral).then_some((token, expected)),
+            ephemeral,
+            dir_inode,
+        })
     })
     .await?;
 
@@ -345,7 +281,7 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
             })
             .await;
         }
-        UnmadeBucket::Retire { cell, token: placed_token, bucket_url, expected, dir_inode } => {
+        UnmadeBucket::Retire { cell, described, bucket_url, persistent, ephemeral, dir_inode } => {
             let bucket = match bucket_url {
                 Some(_) => Some(bucket_of(daemon, path).await?),
                 None => match daemon_bucket_on(daemon) {
@@ -358,88 +294,9 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
                 if bucket_cell::buggify_fault!("cells::remove_unmade_retire", 0.10) {
                     return Err(Errno::EIO);
                 }
-                let token = match placed_token {
-                    Some(token) => token,
-                    None => cladefs_core::bucket::host_token_on(&daemon.host).map_err(|err| {
-                        log::warn!(
-                            "cladefsd: resolving host token for unmade cell {cell} at {}: {err:#}",
-                            path.display()
-                        );
-                        Errno::EIO
-                    })?,
-                };
-                match bucket_cell::lifecycle::delete_unmade_child(
-                    &*bucket,
-                    cell,
-                    bucket.random_u64(),
-                    token,
-                    expected,
-                )
-                .await
-                {
-                    Ok(_) => {}
-                    Err(bucket_cell::Error::Stale) => {
-                        // Another writer already took or promoted this cell in the bucket: leave
-                        // the live bucket head untouched and clean up only the abandoned local
-                        // directory (without writing `store.deleted`; review 444 #2812/#2815).
-                        log::warn!(
-                            "cladefsd: unmade bucket child {cell} at {} already owned by another \
-                             writer; removing local directory without retiring bucket head",
-                            path.display()
-                        );
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "cladefsd: retiring unmade bucket child {cell} at {}: {err:#}",
-                            path.display()
-                        );
-                        return Err(cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO));
-                    }
-                }
+                retire_unmade(daemon, path, &bucket, cell, (persistent, ephemeral)).await?;
             }
-            (Some(cell), dir_inode)
-        }
-        UnmadeBucket::RetireEphemeral { cell, bucket_url, dir_inode } => {
-            let bucket = match bucket_url {
-                Some(_) => Some(bucket_of(daemon, path).await?),
-                None => match daemon_bucket_on(daemon) {
-                    Ok(bucket) => Some(bucket),
-                    Err(Errno::ENOENT) => None,
-                    Err(err) => return Err(err),
-                },
-            };
-            if let Some(bucket) = bucket {
-                if bucket_cell::buggify_fault!("cells::remove_unmade_retire", 0.10) {
-                    return Err(Errno::EIO);
-                }
-                let incarnation = cladefs_core::ephemeral_host::incarnation_on(&daemon.host);
-                match bucket_cell::lifecycle::delete_ephemeral(
-                    &*bucket,
-                    cell,
-                    incarnation,
-                    bucket.random_u64(),
-                )
-                .await
-                {
-                    Ok(_) => {}
-                    Err(bucket_cell::Error::Stale) => {
-                        log::warn!(
-                            "cladefsd: unmade ephemeral child {cell} at {} already owned by \
-                             another host or transfer; removing local directory without retiring \
-                             bucket head",
-                            path.display()
-                        );
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "cladefsd: retiring unmade ephemeral child {cell} at {}: {err:#}",
-                            path.display()
-                        );
-                        return Err(cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO));
-                    }
-                }
-            }
-            (Some(cell), dir_inode)
+            (described.then_some(cell), dir_inode)
         }
     };
 
@@ -464,6 +321,59 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
         })
     })
     .await
+}
+
+/// Ends the head in `bucket` of `cell`, whose unmade directory is at `path`, as each kind of cell
+/// it may be of: `persistent`, with the token of its placement and the head its maker left;
+/// `ephemeral`. A head another writer took, or promoted, is left untouched, and only the abandoned
+/// local directory is the caller's to clear (without writing `store.deleted`; review 444
+/// #2812/#2815).
+async fn retire_unmade(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    bucket: &bucket_cell::object_bucket::ObjectBucket,
+    cell: CellId,
+    (persistent, ephemeral): (Option<(Option<u64>, bucket_cell::lifecycle::UnmadeHead)>, bool),
+) -> Result<(), Errno> {
+    let retired = |ended: Result<bool, bucket_cell::Error>| match ended {
+        Ok(_) => Ok(true),
+        Err(bucket_cell::Error::Stale) => Ok(false),
+        Err(err) => {
+            log::warn!("cladefsd: retiring unmade cell {cell} at {}: {err:#}", path.display());
+            Err(cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO))
+        }
+    };
+    let holder = bucket.random_u64();
+    if let Some((placed, expected)) = persistent {
+        let token = match placed {
+            Some(token) => token,
+            None => cladefs_core::bucket::host_token_on(&daemon.host).map_err(|err| {
+                log::warn!(
+                    "cladefsd: resolving host token for unmade cell {cell} at {}: {err:#}",
+                    path.display()
+                );
+                Errno::EIO
+            })?,
+        };
+        let ending =
+            bucket_cell::lifecycle::delete_unmade_child(bucket, cell, holder, token, expected);
+        if retired(ending.await)? {
+            return Ok(());
+        }
+    }
+    if ephemeral {
+        let incarnation = cladefs_core::ephemeral_host::incarnation_on(&daemon.host);
+        let ending = bucket_cell::lifecycle::delete_ephemeral(bucket, cell, incarnation, holder);
+        if retired(ending.await)? {
+            return Ok(());
+        }
+    }
+    log::warn!(
+        "cladefsd: unmade cell {cell} at {} is another writer's or transfer's in the bucket; \
+         removing its local directory without retiring its head",
+        path.display()
+    );
+    Ok(())
 }
 
 /// Result of deleting or dropping a cell on the daemon, preserving whether the local cell
@@ -586,12 +496,20 @@ pub(super) async fn delete_alone(
     path: PathBuf,
     delete_bucket: bool,
 ) -> DeleteResult {
+    match torn_unmade_removed(daemon, &path, delete_bucket).await {
+        Ok(false) => {}
+        Ok(true) => {
+            use cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata;
+            return DeleteResult { outcome: Ok(LocalRemovedMissingMetadata), local_removed: true };
+        }
+        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
+    }
     let key = cell_dir_key(&path);
     // Acquire `taking(child)` BEFORE `hold_alone(path)` (matching `target::take_over`,
     // `target::give_up`, and `target::reap_idle`) so ephemeral deletion and retirement are
     // serialized by child ID against `target::prepare` without lock-order inversion (review 331
     // #1953/#1957).
-    let (taking, held) = loop {
+    let (child, taking, held) = loop {
         let child = match peek_ephemeral_child(&path).await {
             Ok(child) => child,
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
@@ -616,7 +534,7 @@ pub(super) async fn delete_alone(
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         };
         match peek_ephemeral_child(&path).await {
-            Ok(now) if now == child => break (taking, held),
+            Ok(now) if now == child => break (child, taking, held),
             Ok(_) => {}
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         }
@@ -632,63 +550,39 @@ pub(super) async fn delete_alone(
         Ok(guard) => guard,
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
-    // Refuse deleting a cell given up to a live migration, an unaccepted incoming migration
-    // (`Migrating::Receiving`), or a cell that already flipped to bucket-backed while
-    // `PROMOTING_MARKER` is still on disk (board 11530, board 14975, board 15089, review 323
-    // #1893). An ephemeral cell still carrying `PROMOTING_MARKER` after a failed promotion proceeds
-    // into `OpenCell::delete_on`, which ends any unpromoted `Head` (`end == 0`) or refuses with
-    // `EBUSY` if the bucket `Head` was already promoted (`end > 0`) (board 15065).
+    // Refused: a cell given up to a live migration, or an unaccepted incoming one
+    // (`Migrating::Receiving`; board 11530, board 15089, review 323 #1893). One whose promotion was
+    // cut short is not, whatever its marker says (board 19835): before its head is swapped,
+    // `OpenCell::delete_on` ends the head; from then on the bucket holds every commit of the cell,
+    // and a drop removes the copy alone ([`promoted_beside`]); once `store` says so too, it is any
+    // persistent cell's; and with no `store`, it is what a removal cut short left. But a deletion
+    // between the swap and `store` is, until its promotion is asked for again.
     let ephemeral_on_disk = match is_ephemeral_dir(&path).await {
         Ok(ephemeral) => ephemeral,
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
     let is_ephemeral = ephemeral_on_disk || taking.is_some();
-    let promoting_blocks = match async {
-        if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
-            if exists(&path.join(local_cell::DESCRIPTION)).await? {
-                let check = path.clone();
-                blocking(move || match local_cell::host_ephemeral(&check) {
-                    Ok(ephemeral) => Ok(!ephemeral),
-                    Err(err) => {
-                        log::warn!("cladefsd: reading {} description: {err:#}", check.display());
-                        Err(Errno::EIO)
-                    }
-                })
-                .await
-            } else {
-                // Once `delete_on` has passed `delete_unpromoted` and renamed `store` to
-                // `store.deleted`, a leftover `PROMOTING_MARKER` must not block retries from
-                // finishing removal (review 337 #2009).
-                let check = path.clone();
-                blocking(move || {
-                    Ok(!local_cell::deleting_host(&check)
-                        .map_err(|err| stat_failed(&check, err))?)
-                })
-                .await
-            }
-        } else {
-            Ok(false)
-        }
-    }
-    .await
-    {
-        Ok(blocked) => blocked,
-        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
-    };
-    if promoting_blocks {
-        return DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false };
-    }
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
     let _guards = (taking, held, deleting, deleting_promote);
     // Ephemeral cells have no durable copy outside this host, so `DropCell` destroys them and must
     // end `<child>head` in the bucket just like `DeleteCell` (storage v11).
-    let bucket = if delete_bucket || is_ephemeral {
-        match bucket_of(daemon, &path).await {
-            Ok(bucket) => Some(bucket),
-            Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
+    let ending = async {
+        if !delete_bucket && !is_ephemeral {
+            return Ok(None);
         }
-    } else {
-        None
+        let bucket = bucket_of(daemon, &path).await?;
+        let left = match child {
+            Some(cell) if !delete_bucket => promoted_beside(daemon, &path, &bucket, cell).await?,
+            _ => false,
+        };
+        Ok((!left).then_some(bucket))
+    };
+    let bucket = match ending.await {
+        Ok(bucket) => bucket,
+        Err(errno) => {
+            let errno: Errno = errno;
+            return DeleteResult { outcome: Err(errno.into()), local_removed: false };
+        }
     };
     let deleted = OpenCell::delete_on_outcome(&daemon.host, &path, bucket.as_deref()).await;
     // Clear path-local upload interval ONLY when local directory removal succeeded (including
@@ -706,6 +600,74 @@ pub(super) async fn delete_alone(
     }
     let outcome = deleted.map_err(|err| error_of(format_args!("deleting {}", path.display()), err));
     DeleteResult { outcome, local_removed }
+}
+
+/// Whether the ephemeral cell `cell`, whose directory at `path` still says it is ephemeral, was
+/// promoted: a promotion, which marks the directory once all of it is uploaded and nothing may
+/// commit to it any more, was cut short after it swapped the cell's head in its bucket, `bucket`.
+/// The directory is a left copy then, wherever the cell went on to; as is one whose drop, having
+/// found that, was itself cut short, whose bucket its tombstone names.
+async fn promoted_beside(
+    daemon: &Daemon,
+    path: &Path,
+    bucket: &bucket_cell::object_bucket::ObjectBucket,
+    cell: CellId,
+) -> Result<bool, Errno> {
+    let deleting = path.to_owned();
+    let deleted = blocking(move || {
+        local_cell::host_deleted_ephemeral_cell(&deleting).map_err(|err| {
+            log::warn!("cladefsd: reading {}'s tombstone: {err:#}", deleting.display());
+            Errno::EIO
+        })
+    })
+    .await?;
+    let named = match deleted {
+        Some((_, Some(url))) => {
+            let loading = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &url);
+            Some(loading.await.map_err(|err| {
+                log::warn!(
+                    "cladefsd: opening bucket {url}, of the cell at {}: {err:#}",
+                    path.display()
+                );
+                Errno::EIO
+            })?)
+        }
+        Some((_, None)) => None,
+        None if exists(&path.join(local_cell::PROMOTING_MARKER)).await? => None,
+        None => return Ok(false),
+    };
+    let bucket = named.as_deref().unwrap_or(bucket);
+    let head = bucket_cell::head::get(bucket, cell).await.map_err(|err| {
+        log::warn!("cladefsd: the head of {cell}, whose copy is dropped: {err:#}");
+        cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
+    })?;
+    Ok(head.is_some_and(|head| {
+        !head.deleted() && head.ephemeral_owner.is_none() && head.promoting.is_none()
+    }))
+}
+
+/// Removes the cell directory at `path` if a crash cut its making short with its description torn,
+/// and says whether it did. It names no cell for a deletion to go by, as one with no description at
+/// all doesn't, and holds nothing (board 19787).
+async fn torn_unmade_removed(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    delete_bucket: bool,
+) -> Result<bool, Errno> {
+    let torn = || async {
+        let described = host_fs::blocking_async(|| unmade_described(&daemon.host, path)).await?;
+        Ok::<_, Errno>(matches!(described, Some(local_cell::UnmadeDescription::Torn(_))))
+    };
+    if !torn().await? {
+        return Ok(false);
+    }
+    let _held = hold_for_removal(daemon, path, delete_bucket).await?;
+    // Made anew, or cleared, before it was held.
+    if !torn().await? {
+        return Ok(false);
+    }
+    remove_unmade_bucket_cell(daemon, path).await?;
+    Ok(true)
 }
 
 /// Whether `path` holds an ephemeral cell's description (`store`). Returns `Ok(false)` if `store`

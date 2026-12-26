@@ -69,25 +69,19 @@ pub enum SeedProfile {
     GcsGrpcRegional,
     /// Simulated GCS gRPC server (zonal appendable).
     GcsGrpcZonal,
-    /// Paused hosts / zombie writers / rival takes.
+    /// Paused and cut-off hosts, their zombie writers' late commits, rival takes and stale managers.
     Zombies,
-    /// Recreated cells / drop + retake churn.
+    /// Cells dropped from their hosts, placed and taken again, and deleted.
     Recreated,
-    /// Stale VM manager requests against cut/paused hosts.
-    Stale,
-    /// Late-arriving commits + rival takes + restarts.
-    Late,
     /// Versions, cross-host forks, version drops, pinned `VersionReader`s.
     Forks,
     /// Heavy write/free/re-write + GC cycles.
     Freed,
-    /// Forked cells under late rival takes and collector passes.
-    ForkedLate,
-    /// Collector passes abandoned/killed mid-way.
-    Abandoning,
     /// Heavy disk crash cuts & host restarts.
     Cutting,
-    /// Dying collector + stale lease takeover.
+    /// Hosts short of memory and disk, both lifted again, their disks weighed and drained.
+    Pressure,
+    /// Collector passes killed mid-way + stale lease takeover.
     CollectorDies,
     /// Writer inline cleanup + pinned `VersionReader` + `KeepLast` version drops.
     InlineCleanup,
@@ -129,7 +123,6 @@ impl SeedProfile {
                 | Self::Freed
                 | Self::InlineCleanup
                 | Self::CollectorDies
-                | Self::Abandoning
         );
 
         let buggify_salt = (rng.next_u64() & 0xffff) as u16;
@@ -196,7 +189,7 @@ impl SeedProfile {
                 cfg.host_count = 2;
                 cfg.initial_bucket_faults = BucketFaultLevel::Medium;
             }
-            Self::Collected | Self::Abandoning | Self::CollectorDies => {
+            Self::Collected | Self::CollectorDies => {
                 cfg.host_count = 3;
                 cfg.background_collector = true;
                 cfg.inline_cleanup = false;
@@ -222,7 +215,7 @@ impl SeedProfile {
                 cfg.bucket = BucketBackend::GcsZonal;
                 cfg.initial_bucket_faults = BucketFaultLevel::Light;
             }
-            Self::Zombies | Self::Stale | Self::Late | Self::ForkedLate => {
+            Self::Zombies => {
                 cfg.host_count = 3;
                 cfg.initial_bucket_faults = BucketFaultLevel::Medium;
             }
@@ -233,6 +226,11 @@ impl SeedProfile {
             Self::Cutting => {
                 cfg.host_count = 2;
                 cfg.nvme_latency = true;
+            }
+            Self::Pressure => {
+                cfg.host_count = 3;
+                cfg.tight_part_cache = true;
+                cfg.extra_rw_disks = 1;
             }
             Self::InlineCleanup => {
                 cfg.host_count = 3;
@@ -361,6 +359,24 @@ impl SeedProfile {
         let r = rng.next_u8();
         let a = rng.next_u8();
         let b = rng.next_u8();
+        // The profiles named for them meet disk faults in every schedule, not one in a few.
+        if matches!(self, Self::Cutting | Self::EphemeralDisk) && rng.chance(1, 6) {
+            return disk_fault(b);
+        }
+        if self == Self::Pressure && rng.chance(1, 3) {
+            return match r % 4 {
+                0 => disk_governance(a, b),
+                _ => pressure(a, b),
+            };
+        }
+        if self == Self::Recreated && rng.chance(1, 3) {
+            return match r % 6 {
+                0 | 1 => Op::DropCell { cell_idx: a },
+                2 => Op::PlaceCell { cell_idx: a },
+                3 => Op::DeleteCell { cell_idx: a },
+                _ => Op::TakeCell { cell_idx: a, target_host: b, force_drop_wal: false },
+            };
+        }
         match self {
             Self::PeerWal | Self::WalFollows => match r % 16 {
                 0 => Op::GuestOpen { cell_idx: a },
@@ -433,15 +449,7 @@ impl SeedProfile {
                 8 => Op::GuestReadVerify { cell_idx: a },
                 9 => Op::CrashHost { host: a, lose_disk: true, restart_now: true },
                 10 => Op::DecommissionHost { inc_idx: a },
-                11 => Op::DiskGovernance {
-                    host: a,
-                    action: match b % 4 {
-                        0 => DiskGovAction::ListOnly,
-                        1 => DiskGovAction::SetDrain,
-                        2 => DiskGovAction::SetReadWrite,
-                        _ => DiskGovAction::CapAndClear,
-                    },
-                },
+                11 => disk_governance(a, b),
                 12 => Op::GovernorPressure {
                     host: a,
                     action: if b % 2 == 0 {
@@ -478,7 +486,7 @@ impl SeedProfile {
                 10 => Op::WarmVersion { cell_idx: a, ver_idx: b, on_host: r },
                 _ => Op::GuestReadVerify { cell_idx: a },
             },
-            Self::Stale | Self::Zombies | Self::Late | Self::ForkedLate => match r % 10 {
+            Self::Zombies => match r % 10 {
                 0..=2 => Op::GuestWriteCommit {
                     cell_idx: a,
                     commit: if b % 2 == 0 { SimCommit::Uploaded } else { SimCommit::Ordered },
@@ -511,7 +519,7 @@ impl SeedProfile {
                 _ => Op::SyncCell { cell_idx: a },
             },
             // Comprehensive Swarm & all other profiles draw across the full Op surface!
-            _ => match r % 33 {
+            _ => match r % 34 {
                 0 => Op::CreateCell {
                     host: a,
                     tenant: b % 3,
@@ -565,29 +573,11 @@ impl SeedProfile {
                 22 => Op::CollectPass {
                     cell_idx: a,
                     one_cell: (b & 1) == 0,
-                    kill_midway: matches!(self, Self::Abandoning | Self::CollectorDies)
-                        || (b & 6) == 6,
+                    kill_midway: self == Self::CollectorDies || (b & 6) == 6,
                 },
                 23 => Op::SetPeers { host: a, peer_mask: b | 1 },
-                24 => Op::DiskGovernance {
-                    host: a,
-                    action: match b % 4 {
-                        0 => DiskGovAction::ListOnly,
-                        1 => DiskGovAction::SetDrain,
-                        2 => DiskGovAction::SetReadWrite,
-                        _ => DiskGovAction::CapAndClear,
-                    },
-                },
-                25 => Op::GovernorPressure {
-                    host: a,
-                    action: match b % 5 {
-                        0 => PressureAction::TightMemory { mib: 24 },
-                        1 => PressureAction::ShrinkMemory,
-                        2 => PressureAction::TightDisk { mib: 32 },
-                        3 => PressureAction::WeightsAndInFlight,
-                        _ => PressureAction::LiftAll,
-                    },
-                },
+                24 => disk_governance(a, b),
+                25 => pressure(a, b),
                 26 => Op::NetworkFault {
                     kind: match b % 5 {
                         0 => NetFaultKind::Heal,
@@ -607,8 +597,37 @@ impl SeedProfile {
                 29 => Op::RivalTake { cell_idx: a, rival_host: b },
                 30 => Op::CheckReopenEquivalence { host: a },
                 31 => Op::RatchetBucket,
+                32 => disk_fault(b),
                 _ => Op::InspectHost { host: a },
             },
         }
     }
+}
+
+/// What `b` picks to tell `host` of its disks.
+fn disk_governance(host: u8, b: u8) -> Op {
+    let action = match b % 4 {
+        0 => DiskGovAction::ListOnly,
+        1 => DiskGovAction::SetDrain,
+        2 => DiskGovAction::SetReadWrite,
+        _ => DiskGovAction::CapAndClear,
+    };
+    Op::DiskGovernance { host, action }
+}
+
+/// The limits of `host` that `b` picks, or none any more.
+fn pressure(host: u8, b: u8) -> Op {
+    let action = match b % 5 {
+        0 => PressureAction::TightMemory { mib: 24 },
+        1 => PressureAction::ShrinkMemory,
+        2 => PressureAction::TightDisk { mib: 32 },
+        3 => PressureAction::WeightsAndInFlight,
+        _ => PressureAction::LiftAll,
+    };
+    Op::GovernorPressure { host, action }
+}
+
+/// The disks' faults `b` picks: failing calls, crash cuts amid them, both, or neither any more.
+fn disk_fault(b: u8) -> Op {
+    Op::DiskFault { io_faults: b & 1 != 0, nvme_latency: b & 4 != 0, crash_cut: b & 2 != 0 }
 }

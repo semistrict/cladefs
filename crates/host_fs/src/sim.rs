@@ -235,6 +235,7 @@ pub fn clear_thread_state() {
     LOST.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
     DEAD.lock().unwrap().retain(|(((_, tid), _), _, _)| *tid != thread);
     ODDS.lock().unwrap().retain(|((_, tid), _)| *tid != thread);
+    FAILED.lock().unwrap().retain(|((_, tid), _)| *tid != thread);
     {
         let mut lat = LATENCY.lock().unwrap();
         lat.retain(|((_, tid), _)| *tid != thread);
@@ -414,6 +415,14 @@ pub mod faults {
         }
     }
 
+    /// How many calls of the hosts' disks failed as the odds ([`set`]) said, since the simulation
+    /// began: a test that turned them on sees by it that they failed anything.
+    pub fn failed_calls() -> usize {
+        let simulation = super::current_sim();
+        let failed = super::FAILED.lock().unwrap();
+        failed.iter().find(|(of, _)| *of == simulation).map_or(0, |(_, calls)| *calls)
+    }
+
     /// Simulated per-operation disk latency bounds (in microseconds) for async disk scopes
     /// ([`crate::blocking_async`]).
     ///
@@ -550,11 +559,12 @@ pub mod faults {
     /// scopes under MadSim (board 17174).
     ///
     /// When active, [`crate::sim::run_blocking_async`] probabilistically yields between individual
-    /// `aio` syscalls and injects simulated node kills (`node_local::exit_and_restart()`) right
-    /// after mutating or sync syscalls (`write`, `sync_data`, `rename`, `sync_dir`, `create`,
-    /// `remove`, `set_len`, `punch_hole`) on the allowlisted `nodes`, exposing torn mid-protocol
-    /// local disk states to crash recovery. With [`CrashCut::NONE`], zero RNG draws or extra yields
-    /// occur.
+    /// `aio` syscalls and injects simulated node kills (`node_local::exit_and_restart()`) before or
+    /// after any mutating or sync syscall (`write`, `sync_data`, `rename`, `sync_dir`, `create`,
+    /// `remove`, `set_len`, `punch_hole`) on the allowlisted `nodes`, those in the middle of a
+    /// [`crate::blocking_async`] scope of many as likely as its last (board 19828), exposing torn
+    /// mid-protocol local disk states to crash recovery. With [`CrashCut::NONE`], zero RNG draws or
+    /// extra yields occur.
     #[derive(Clone, Debug, PartialEq)]
     pub struct CrashCut {
         /// Simulated nodes eligible for mid-syscall kills (e.g. daemon host nodes; never runner
@@ -564,8 +574,8 @@ pub mod faults {
         /// `blocking_async` syscall on eligible nodes (or any node when `nodes` is empty and
         /// `crash_odds == 0.0`).
         pub yield_odds: f64,
-        /// Probability in `[0.0, 1.0]` of crashing the current node via
-        /// `node_local::exit_and_restart()` immediately after a mutating or sync syscall.
+        /// Probability in `[0.0, 1.0]`, for each scope with a mutating or sync syscall, of
+        /// crashing the current node via `node_local::exit_and_restart()` at one of them.
         pub crash_odds: f64,
         /// Maximum total mid-syscall crashes injected before disarming (prevents livelock).
         pub max_crashes: usize,
@@ -693,9 +703,55 @@ struct ScopeActivity {
     writes: u64,
     syncs: u64,
     meta: u64,
-    mutating: bool,
+    cut: Cut,
     extra_delay: Duration,
     stalled: Vec<(u64, watch::Receiver<bool>)>,
+}
+
+/// Whether a crash cuts a scope short, and where ([`faults::CrashCut`]): drawn at its first
+/// mutating call.
+#[derive(Default)]
+enum Cut {
+    #[default]
+    Undrawn,
+    Spared,
+    /// At one of the `calls` seen so far, each as likely: its disk as it was before that one.
+    Short {
+        calls: u32,
+        disk: Box<mem::Fs>,
+    },
+}
+
+impl Cut {
+    /// A mutating call comes next.
+    fn before_call(&mut self) {
+        use madsim::rand::Rng as _;
+        let now = || Box::new(disk().fs.lock().unwrap().clone());
+        match self {
+            Self::Spared => {}
+            Self::Undrawn if !crash_cut_drawn() => *self = Self::Spared,
+            Self::Undrawn => *self = Self::Short { calls: 1, disk: now() },
+            Self::Short { calls, disk } => {
+                *calls += 1;
+                if madsim::rand::thread_rng().gen_ratio(1, *calls) {
+                    *disk = now();
+                }
+            }
+        }
+    }
+
+    /// The scope ran to its end: whether its node dies, its disk then as the cut left it. A scope
+    /// runs with nothing of its node beside it, so what it did past the cut is on its disk alone.
+    fn made(self) -> bool {
+        use madsim::rand::Rng as _;
+        let Self::Short { calls, disk: cut } = self else { return false };
+        // Past its last call too.
+        if !madsim::rand::thread_rng().gen_ratio(1, calls + 1) {
+            *disk().fs.lock().unwrap() = *cut;
+        }
+        crash_cuts_spent();
+        true
+    }
 }
 
 impl ScopeActivity {
@@ -704,7 +760,9 @@ impl ScopeActivity {
         self.writes += other.writes;
         self.syncs += other.syncs;
         self.meta += other.meta;
-        self.mutating |= other.mutating;
+        if matches!(other.cut, Cut::Short { .. }) {
+            self.cut = other.cut;
+        }
         self.extra_delay = self.extra_delay.saturating_add(other.extra_delay);
         for (id, rx) in other.stalled {
             if !self.stalled.iter().any(|(existing, _)| *existing == id) {
@@ -808,32 +866,13 @@ fn bump_global_op(kind: OpKind) {
 fn bump_scope_op(scope: &mut ScopeActivity, kind: OpKind) {
     match kind {
         OpKind::Read => scope.reads += 1,
-        OpKind::Write => {
-            scope.writes += 1;
-            scope.mutating = true;
-        }
-        OpKind::Sync => {
-            scope.syncs += 1;
-            scope.mutating = true;
-        }
-        OpKind::Meta => scope.meta += 1,
-        OpKind::MutMeta => {
-            scope.meta += 1;
-            scope.mutating = true;
-        }
+        OpKind::Write => scope.writes += 1,
+        OpKind::Sync => scope.syncs += 1,
+        OpKind::Meta | OpKind::MutMeta => scope.meta += 1,
     }
-}
-
-#[inline]
-fn mark_scope_mutating() {
-    if !sim_timing_active() {
-        return;
+    if matches!(kind, OpKind::Write | OpKind::Sync | OpKind::MutMeta) {
+        scope.cut.before_call();
     }
-    ACTIVE_SCOPE.with(|slot| {
-        if let Some(scope) = slot.borrow_mut().as_mut() {
-            scope.mutating = true;
-        }
-    });
 }
 
 fn record_op_at(kind: OpKind, at: &[OsString]) {
@@ -949,9 +988,10 @@ fn crash_cut_should_yield() -> bool {
     }
 }
 
-fn crash_cut_should_kill(mutating: bool) -> bool {
+/// Whether a crash cuts the scope whose first mutating call comes next, which then counts.
+fn crash_cut_drawn() -> bool {
     use madsim::rand::Rng as _;
-    if !mutating || CRASH_CUT_COUNT.load(Ordering::Acquire) == 0 || node_local::dying() {
+    if CRASH_CUT_COUNT.load(Ordering::Acquire) == 0 || node_local::dying() {
         return false;
     }
     let simulation = current_sim();
@@ -977,12 +1017,19 @@ fn crash_cut_should_kill(mutating: bool) -> bool {
     }
     state.crashes = state.crashes.saturating_add(1);
     state.last_crash_by_node.insert(node, now);
-    if state.crashes >= state.config.max_crashes && state.config.yield_odds <= 0.0 {
-        state.active = false;
-        let count = all.iter().filter(|(_, s)| s.active).count();
-        CRASH_CUT_COUNT.store(count, Ordering::Release);
-    }
     true
+}
+
+/// Disarms this simulation's crash cuts once the last they may make is made: not as it is drawn, as
+/// its scope's calls are seen only while they are armed.
+fn crash_cuts_spent() {
+    let simulation = current_sim();
+    let mut all = CRASH_CUT.lock().unwrap();
+    for (_, state) in all.iter_mut().filter(|(of, _)| *of == simulation) {
+        state.active &= state.crashes < state.config.max_crashes || state.config.yield_odds > 0.0;
+    }
+    let count = all.iter().filter(|(_, s)| s.active).count();
+    CRASH_CUT_COUNT.store(count, Ordering::Release);
 }
 
 /// Runs `work` under [`crate::may_block`], simulating pre-op queueing yield/delay, per-op disk
@@ -1012,7 +1059,7 @@ pub(crate) async fn run_blocking_async<T>(work: impl FnOnce() -> T) -> T {
         (out, activity)
     };
 
-    if crash_cut_should_kill(activity.mutating) {
+    if activity.cut.made() {
         log::info!(
             "host_fs: mid-syscall crash cut on node {} (writes={} syncs={} meta={})",
             madsim::plugin::node(),
@@ -1067,6 +1114,22 @@ fn dead_at(path: &Path) -> io::Result<()> {
 /// The odds the disks' calls fail at ([`faults::set`]), of each simulation: by its runtime and
 /// thread, so simulations sharing a process or thread don't share them.
 static ODDS: Mutex<Vec<(SimKey, faults::Odds)>> = Mutex::new(Vec::new());
+/// How many calls the odds failed ([`faults::failed_calls`]), of each simulation.
+static FAILED: Mutex<Vec<(SimKey, usize)>> = Mutex::new(Vec::new());
+
+/// The failure `code` of `what`, which the odds drew: logged, and counted.
+fn injected(what: std::fmt::Arguments<'_>, code: i32) -> io::Error {
+    let simulation = current_sim();
+    let mut failed = FAILED.lock().unwrap();
+    failed.retain(|(of, _)| sim_alive(*of));
+    match failed.iter_mut().find(|(of, _)| *of == simulation) {
+        Some((_, calls)) => *calls += 1,
+        None => failed.push((simulation, 1)),
+    }
+    let error = errno(code);
+    log::warn!("host_fs: {what}, failed as the seed says: {error}");
+    error
+}
 
 /// Fails `what`, a call changing a simulated host's disk, adding data if `adds`, as the odds say:
 /// drawn only while they are above none, so that a seed's run with none draws as before; and
@@ -1082,9 +1145,7 @@ fn faulted(what: std::fmt::Arguments<'_>, adds: bool) -> io::Result<()> {
         true => libc::ENOSPC,
         false => libc::EIO,
     };
-    let error = errno(code);
-    log::warn!("host_fs: {what}, failed as the seed says: {error}");
-    Err(error)
+    Err(injected(what, code))
 }
 
 /// cladefs: fails `what`, a read of a file's data on a simulated host's disk, as the odds of reads
@@ -1095,9 +1156,7 @@ fn read_faulted(what: std::fmt::Arguments<'_>) -> io::Result<()> {
     if !madsim::rand::thread_rng().gen_bool(reads.min(1.0)) {
         return Ok(());
     }
-    let error = errno(libc::EIO);
-    log::warn!("host_fs: {what}, failed as the seed says: {error}");
-    Err(error)
+    Err(injected(what, libc::EIO))
 }
 
 /// The odds `of` the simulation's faults say, if above none and on a host's node: the
@@ -1265,7 +1324,8 @@ impl OpenOptions {
     pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         assert_may_block("OpenOptions::open");
         let path = path.as_ref();
-        record_op_path(OpKind::Meta, path);
+        let mutates = self.create || self.create_new || self.truncate;
+        record_op_path(if mutates { OpKind::MutMeta } else { OpKind::Meta }, path);
         dead_at(path)?;
         let disk = disk();
         let mut fs = disk.fs.lock().unwrap();
@@ -1279,7 +1339,6 @@ impl OpenOptions {
                 if self.truncate && !stat.dir && stat.len > 0 {
                     faulted(format_args!("truncating {}", path.display()), false)?;
                     fs.set_len(inode, 0)?;
-                    mark_scope_mutating();
                 }
                 inode
             }
@@ -1289,7 +1348,6 @@ impl OpenOptions {
                 fs.parent(path)?;
                 faulted(format_args!("creating {}", path.display()), true)?;
                 let inode = fs.create(path)?;
-                mark_scope_mutating();
                 inode
             }
             Err(err) => return Err(err),

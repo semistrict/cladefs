@@ -39,6 +39,15 @@ parts=${CLADEFS_TEST_PARTS:-$parts}
 part() { # name: whether CLADEFS_TEST_PARTS has it
     [[ " $parts " == *" $1 "* ]]
 }
+# CLADEFS_TEST_BUILD_ONLY=1 builds what the parts unit and firecracker run, as they build it, and
+# runs none of it: ahead of a run on a host whose time is dear (scripts/test-cpu.sh).
+build_only=${CLADEFS_TEST_BUILD_ONLY:-0}
+if [[ $build_only == 1 ]]; then
+    for name in $parts; do
+        [[ $name == unit || $name == firecracker ]] ||
+            { echo "scripts/test.sh: CLADEFS_TEST_BUILD_ONLY is for the parts unit and firecracker, not $name" >&2; exit 2; }
+    done
+fi
 # Every part but the scripts' compiles, which a measurement (hotbed run --bench) refuses to (TASK-368).
 source "$root/scripts/lib/measurement.sh"
 read -ra listed <<< "$parts"
@@ -172,6 +181,12 @@ if part unit; then
         tag_filters+=",-fuse"
         unit_bazel_args+=(--test_env=CLADEFS_SKIP_FUSE=1)
     fi
+    # CLADEFS_TEST_HERE=1 runs every test on this host now: Bazel's cache takes a pass made on another
+    # CPU for one of this one's, and hotbed's remote execution runs a test on whichever node is free
+    # (scripts/test-cpu.sh).
+    if [[ ${CLADEFS_TEST_HERE:-0} == 1 ]]; then
+        unit_bazel_args+=(--nocache_test_results "--strategy=TestRunner=sandboxed,local")
+    fi
     (
         cd "$root"
         selection=("--test_tag_filters=$tag_filters" -- "${unit_targets[@]}")
@@ -181,7 +196,9 @@ if part unit; then
             bazel build --keep_going --build_tests_only "${unit_bazel_args[@]}" "${selection[@]}"
             unit_bazel_args+=(--config=hotbed-unit)
         fi
-        bazel test --keep_going "${unit_bazel_args[@]}" "${selection[@]}"
+        verb="test"
+        [[ $build_only != 1 ]] || verb=build
+        bazel $verb --keep_going "${unit_bazel_args[@]}" "${selection[@]}"
     )
 fi
 if part sim; then
@@ -416,6 +433,7 @@ if part firecracker; then
     (
         cd "$root"
         bazel build //:firecracker_tests
+        [[ $build_only != 1 ]] || exit 0
         CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 \
             bazel_run_filtered_tests "$vmm_regex" //vendor:vmm_test
         # The jailer's /proc/misc parsing tests (no KVM or root needed).
@@ -426,8 +444,11 @@ if part firecracker; then
         # run sequentially (`--sequential`, sharing host resources such as tap device `hostname`).
         if [[ -w /dev/kvm ]]; then
             if [[ ${CLADEFS_FIRECRACKER_TESTS:-} == all ]]; then
-                CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 \
-                    bazel_run_filtered_tests --sequential '.' //vendor:vmm_test
+                # As root, as upstream runs them: its network devices' open tap devices. Their files
+                # in memory: dump_dirty_correctness counts a sparse file's blocks, which XFS and
+                # ext4 add their own to once its extents outgrow the inode.
+                CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 TMPDIR=/dev/shm \
+                    bazel_run_filtered_tests --sudo --sequential '.' //vendor:vmm_test
             else
                 # Exercise pmem slot teardown and restore address checks alongside PCI.
                 kvm_regex='(transport::pci::|device_manager::(pci_mngr|persist)::|pmem::|builder::tests::test_(pmem_|restore_rejects_pmem))'

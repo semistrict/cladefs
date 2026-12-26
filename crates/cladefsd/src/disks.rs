@@ -34,6 +34,9 @@ pub(crate) struct ManagedDisk {
     policy: Mutex<DiskPolicy>,
     /// True if another [`ManagedDisk`] in this pool shares the same `st_dev` (single-FS tests).
     shared_fs: bool,
+    /// In the name of every staging directory made on it ([`DiskPool::staging_path`]), drawn as
+    /// it is opened: what tells one a prior run left from one being made.
+    opened: u64,
     /// cladefs: its root, locked for the daemon's life: one extent daemon owns a disk, and its
     /// cells, which nothing else opens beside it (the user, 2026-11-26, board 14305).
     #[allow(dead_code, reason = "held for its lock")]
@@ -313,6 +316,7 @@ impl DiskPool {
                 host_disk,
                 policy: Mutex::new(policy),
                 shared_fs,
+                opened: nonce(),
                 owned,
             }));
         }
@@ -492,6 +496,15 @@ impl DiskPool {
             .join(base32_id::Padded(cell.id).to_string())
     }
 
+    /// The cell whose own path ([`Self::cell_path`]) on one of the pool's disks `path` is: none of a
+    /// staging directory's, or of one elsewhere.
+    pub(crate) fn cell_at(&self, path: &Path) -> Option<CellId> {
+        let parsed = |name: Option<&std::ffi::OsStr>| base32_id::parse_padded(name?.to_str()?);
+        let id = parsed(path.file_name())?;
+        let cell = CellId { tenant: parsed(path.parent()?.file_name())?, id };
+        self.disks.iter().any(|disk| Self::cell_path(disk, cell) == path).then_some(cell)
+    }
+
     /// Ensures `<disk.cells_dir>/<TENANT_PADDED>` exists durably on `disk` and returns it.
     pub(crate) async fn ensure_tenant_dir(
         disk: &ManagedDisk,
@@ -524,13 +537,12 @@ impl DiskPool {
         Ok(dirs)
     }
 
-    /// Returns a unique staging path inside `<disk.cells_dir>/<TENANT_PADDED>/.staging-<rand>`
-    /// (not yet created on disk) so a cell being created/forked/imported is attributed to `tenant`'s
+    /// Returns a unique staging path inside
+    /// `<disk.cells_dir>/<TENANT_PADDED>/.staging-<opened>-<rand>` (not yet created on disk) so a cell being created/forked/imported is attributed to `tenant`'s
     /// allotment on `disk` immediately and renames atomically into `<CELL_PADDED>` on the same FS.
     pub(crate) async fn staging_path(disk: &ManagedDisk, tenant: u64) -> Result<PathBuf, Errno> {
         let tenant_dir = Self::ensure_tenant_dir(disk, tenant).await?;
-        let nonce: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
-        Ok(tenant_dir.join(format!(".staging-{nonce:016x}")))
+        Ok(tenant_dir.join(format!("{}{:016x}", Self::staged_since_open(disk), nonce())))
     }
 
     /// Atomically moves a newly constructed cell from `staging` into its canonical `<TENANT>/<CELL>`
@@ -797,91 +809,71 @@ impl DiskPool {
         first.host_disk.set_policy(merged);
     }
 
-    /// Removes non-owned leftover `.staging-*` directories left by a prior crash across all disks,
-    /// returning `(removed_count, pending_owned)` where `pending_owned` holds any `.staging-*`
-    /// directories carrying `store` plus an owned (or unreadable) `unmade` marker so startup can
-    /// reconcile bucket retirement before removing them (review 444 #2816).
-    pub(crate) async fn reap_staging_with_pending(
-        &self,
-        local: &local_cell::Host,
-    ) -> (usize, Vec<PathBuf>) {
-        let mut removed = 0;
-        let mut pending_owned = Vec::new();
+    /// How the name of each staging directory made on `disk` since it was opened starts.
+    fn staged_since_open(disk: &ManagedDisk) -> String {
+        format!("{STAGING}{:016x}-", disk.opened)
+    }
+
+    /// What a prior run left on the pool's disks.
+    pub(crate) async fn leftovers(&self) -> Leftovers {
+        let mut left = Leftovers::default();
         for disk in &self.disks {
-            let Ok(mut tenants) = host_fs::aio::read_dir(&disk.cells_dir).await else { continue };
-            loop {
-                let tenant_entry = match tenants.next_entry().await {
-                    Ok(Some(entry)) => entry,
-                    Ok(None) => break,
-                    Err(err) => {
-                        log::warn!("cladefsd: reading {}: {err}", disk.cells_dir.display());
-                        continue;
-                    }
-                };
-                let tenant_dir = tenant_entry.path();
-                let Ok(mut entries) = host_fs::aio::read_dir(&tenant_dir).await else {
-                    continue;
-                };
-                loop {
-                    let entry = match entries.next_entry().await {
-                        Ok(Some(entry)) => entry,
-                        Ok(None) => break,
-                        Err(err) => {
-                            log::warn!("cladefsd: reading {}: {err}", tenant_dir.display());
-                            continue;
+            let since_open = Self::staged_since_open(disk);
+            for (_, tenant_dir) in left.entries(&disk.cells_dir).await {
+                for (name, path) in left.entries(&tenant_dir).await {
+                    if name.starts_with(STAGING) {
+                        if !name.starts_with(&since_open) {
+                            left.staging.push(path);
                         }
-                    };
-                    let name = entry.file_name();
-                    if name.to_str().is_some_and(|s| s.starts_with(".staging-")) {
-                        let path = entry.path();
-                        let has_store = !matches!(
-                            host_fs::aio::exists(path.join(local_cell::DESCRIPTION)).await,
-                            Ok(false)
-                        );
-                        let preserve = if has_store {
-                            !matches!(
-                                host_fs::blocking_async(|| local_cell::unmade_ownership_host(
-                                    &path
-                                ))
-                                .await,
-                                Ok(local_cell::UnmadeOwnership::Absent
-                                    | local_cell::UnmadeOwnership::Unmarked)
-                            )
-                        } else {
-                            false
-                        };
-                        if preserve {
-                            pending_owned.push(path);
-                            continue;
-                        }
-                        if let Err(err) =
-                            host_fs::blocking_async(|| local_cell::remove_dir_all_on(local, &path))
-                                .await
-                        {
-                            log::warn!("cladefsd: reaping staging {}: {err}", path.display());
-                        } else {
-                            removed += 1;
-                        }
-                    } else if name.to_str().is_some_and(|s| !s.starts_with('.')) {
-                        // A crash-interrupted ephemeral fork/create written directly into its
-                        // canonical `cells/<tenant>/<cell>` directory leaves `UNMADE` marked
-                        // `OwnedUntaken` alongside `store` (`ephemeral = true`): retire its v11
-                        // `<child>head` and remove the unmade directory on boot (board 19197).
-                        let path = entry.path();
-                        let owned_ephemeral = host_fs::blocking_async(|| {
-                            matches!(
-                                local_cell::unmade_ownership_host(&path),
-                                Ok(local_cell::UnmadeOwnership::OwnedUntaken)
-                            ) && matches!(local_cell::host_ephemeral(&path), Ok(true))
-                        })
-                        .await;
-                        if owned_ephemeral {
-                            pending_owned.push(path);
-                        }
+                    } else if !name.starts_with('.') {
+                        left.cells.push(path);
                     }
                 }
             }
         }
-        (removed, pending_owned)
+        left
+    }
+}
+
+/// How the name of every staging directory starts.
+const STAGING: &str = ".staging-";
+
+fn nonce() -> u64 {
+    node_local::sim_random_u64().unwrap_or_else(rand::random)
+}
+
+/// [`DiskPool::leftovers`].
+#[derive(Debug, Default)]
+pub(crate) struct Leftovers {
+    /// The staging directories a prior run made: this one's own are not among them.
+    pub(crate) staging: Vec<PathBuf>,
+    /// The directories at cells' own paths, which one left by a crash amid a cell's making is
+    /// among.
+    pub(crate) cells: Vec<PathBuf>,
+    /// The last directory that could not be read, whose leftovers are missing here.
+    pub(crate) unread: Option<String>,
+}
+
+impl Leftovers {
+    /// The names and paths of what is in `dir`, as far as it can be read.
+    async fn entries(&mut self, dir: &Path) -> Vec<(String, PathBuf)> {
+        let mut found = Vec::new();
+        let reading = async {
+            let mut entries = host_fs::aio::read_dir(dir).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                // Every name cladefs gives is UTF-8.
+                if let Ok(name) = entry.file_name().into_string() {
+                    found.push((name, entry.path()));
+                }
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        match reading.await {
+            Ok(()) => {}
+            // A stray file beside the tenants' directories.
+            Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {}
+            Err(err) => self.unread = Some(format!("reading {}: {err}", dir.display())),
+        }
+        found
     }
 }

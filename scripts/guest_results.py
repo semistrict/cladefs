@@ -9,7 +9,9 @@ the scripts that drive them read in place of grepping logs.
 A run's results directory (test-e2e.sh's CLADEFS_E2E_RESULTS) holds:
 
 - run.json: the run's commit (scripts/build-commit.sh), its knobs, every CLADEFS_*, CLADEFSD_* and PJDFSTEST_*
-  variable it was given but those that say where it writes (WHERE), its repeats and its cases;
+  variable it was given but those that say where it writes (WHERE), its repeats, its cases, and the
+  CPU of the host it ran on (pylib/host_cpu.py): KVM's bugs, and a guest kernel's, can be one
+  vendor's alone;
 - CASE/repeat-K.json: each repeat's outcome, as the runner writes it (`runner test --outcome`):
   pass, fail, timeout, skip or report, why, the checks failed, what it took of its limit, the commit, the
   knobs, its own among them (CLADEFS_SEED), the command that replays it, and the first report of
@@ -36,6 +38,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from pylib import host_cpu
 from pylib.repo import ROOT
 from pylib.stats import fields
 
@@ -161,7 +164,7 @@ def start(results, repeats, cases):
                             capture_output=True, text=True).stdout.strip()
     results.mkdir(parents=True, exist_ok=True)
     write(results / "run.json", {"commit": commit, "knobs": knobs(os.environ), "repeats": repeats,
-                                 "cases": cases})
+                                 "cases": cases, "cpu": host_cpu.model()})
     summarize(results)
 
 

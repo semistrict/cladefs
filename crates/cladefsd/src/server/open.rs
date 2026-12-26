@@ -349,7 +349,7 @@ impl Connection {
                         let made = match made {
                             Ok(made) => made,
                             Err(err) => {
-                                cells::discard_staged(daemon.host.local(), &staging).await;
+                                cells::cleanup_staged_cell(daemon, &staging).await;
                                 return Err(err.errno);
                             }
                         };
@@ -360,7 +360,7 @@ impl Connection {
                         {
                             Ok(final_path) => final_path,
                             Err(err) => {
-                                cells::discard_staged(daemon.host.local(), &staging).await;
+                                cells::cleanup_staged_cell(daemon, &staging).await;
                                 return Err(err);
                             }
                         };
