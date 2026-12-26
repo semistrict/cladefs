@@ -31,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -55,6 +55,7 @@ LOGS_SECS = 10 * 60
 # How long its deletion may take (45 s or so, measured).
 GONE_SECS = float(os.environ.get("INTEL_CHECKS_GONE_SECS", 300))
 
+ENDINGS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 COMING_UP = ("CLOUD_NODE_STATE_CREATING", "CLOUD_NODE_STATE_BOOTING")
 
 
@@ -90,13 +91,23 @@ def cloud_node(host):
 
 
 @contextmanager
-def uninterrupted():
-    """Holds an interrupt back until the block ends."""
-    held = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+def interruptible():
+    """Lets this be interrupted while the block waits. Everywhere else a signal is held until the next
+    such block (main), or for good: nothing is made or deleted in part, nor its name lost."""
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, ENDINGS)
     try:
         yield
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+        signal.pthread_sigmask(signal.SIG_BLOCK, ENDINGS)
+
+
+@contextmanager
+def held(made, unmake):
+    """`made`, unmade with the block, however it ends."""
+    try:
+        yield made
+    finally:
+        unmake(made)
 
 
 def rent(args):
@@ -104,24 +115,26 @@ def rent(args):
     try:
         made = hotbed("cloud", "create", "--provider", "aws", "--plan", args.plan, "--region", args.region,
                       "--max-lifetime", f"{args.max_minutes}m", "--idle-destroy-after", IDLE)
-        return made.get("node", made)
+        node = made.get("node", made)
     except NotRun as error:
-        # Said here: an interrupt held back until now ends this in place of the exception.
-        print(f"intel-checks: {error}\n  See `hotbed cloud ls` before ordering again: AWS may have made it.",
-              file=sys.stderr, flush=True)
-        raise NotRun("no node was had") from error
+        raise NotRun("no node was had: see `hotbed cloud ls` before ordering again, as AWS may have made it") from error
+    print(f"ordered {node['hostname']} ({args.plan}, ${node.get('hourlyUsd', 0):.2f}/h, deleted in "
+          f"{args.max_minutes} minutes at the latest)", flush=True)
+    return node["hostname"]
 
 
 def wait_ready(host):
     deadline = time.monotonic() + READY_SECS
     while True:
-        node = cloud_node(host)
+        with interruptible():
+            node = cloud_node(host)
         state = node["state"] if node else "gone"
         if state == "CLOUD_NODE_STATE_READY":
             return
         if state not in COMING_UP or time.monotonic() > deadline:
             raise NotRun(f"{host} is {state} {(node or {}).get('detail', '')}".rstrip())
-        time.sleep(POLL_SECS)
+        with interruptible():
+            time.sleep(POLL_SECS)
 
 
 def delete(host):
@@ -129,8 +142,7 @@ def delete(host):
     goes on asking if AWS refuses."""
     why = "it is still there"
     try:
-        with uninterrupted():
-            hotbed("cloud", "destroy", host, "--force")
+        hotbed("cloud", "destroy", host, "--force")
     except NotRun as error:
         why = str(error)
     deadline = time.monotonic() + GONE_SECS
@@ -148,14 +160,10 @@ def delete(host):
         time.sleep(POLL_SECS)
 
 
-@contextmanager
 def session():
     """A hotbed session of this run's, ended with the block, and its workspaces with it."""
-    name = hotbed("session", "start", "-p", "cladefs", "--omit-memories", "--omit-skills")["id"]
-    try:
-        yield name
-    finally:
-        hotbed("session", "end", session=name)
+    return held(hotbed("session", "start", "-p", "cladefs", "--omit-memories", "--omit-skills")["id"],
+                lambda name: hotbed("session", "end", session=name))
 
 
 def run(session, log, what, options, *command):
@@ -169,38 +177,30 @@ def run(session, log, what, options, *command):
             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
 
 
-@contextmanager
-def built(parts, output):
-    """A snapshot of a workspace where `parts` are built, deleted with the block: built once, for all
-    of them, where hours are free."""
+def build(parts, output):
+    """A snapshot of a workspace where `parts` are built: once, for all of them, on a usual node."""
     log = output / "build.log"
-    snapshot = None
-    try:
-        with session() as building:
-            kinds = dict.fromkeys(part.partition(":")[0] for part in parts)
-            if run(building, log, "build", ["--arch", "amd64", "--mem", BUILD_MEM, "--kind", "build"],
-                   "scripts/test-cpu.sh", "build", *kinds):
-                raise NotRun(f"they don't build: {log}")
-            with uninterrupted():
-                snapshot = hotbed("workspace", "snapshot", "--name", "intel-checks", "--release",
-                                  session=building)["id"]
+    kinds = dict.fromkeys(part.partition(":")[0] for part in parts)
+    with session() as building:
+        with interruptible():
+            status = run(building, log, "build", ["--arch", "amd64", "--mem", BUILD_MEM, "--kind", "build"],
+                         "scripts/test-cpu.sh", "build", *kinds)
+        if status:
+            raise NotRun(f"they don't build: {log}")
         print(f"built: {log}", flush=True)
-        yield snapshot
-    finally:
-        if snapshot:
-            hotbed("workspace", "snapshot-rm", snapshot)
+        return hotbed("workspace", "snapshot", "--name", "intel-checks", "--release", session=building)["id"]
 
 
-def run_part(host, vendor, part, snapshot, deadline, output):
-    """Runs `part` on `host`, until `deadline` at most, if it has one; whether it passed."""
+def run_part(host, vendor, part, snapshot, until, output):
+    """Runs `part` on `host`, `until` a time since the epoch at most; whether it passed."""
     name = part.replace(":", "-").replace("/", "-")
-    limit = max(1, int(deadline - time.monotonic())) if deadline else 0
     with session() as running:
+        # No limit of hotbed's, two hours unless told: at `until` the part ends itself, and keeps its logs.
         status = run(running, output / f"{name}.log", f"{part} on {vendor}",
-                     ["--node", host, "--kvm", "--from-snapshot", snapshot, "--no-sync",
+                     ["--node", host, "--kvm", "--from-snapshot", snapshot, "--no-sync", "--hard-limit", "0",
                       "--mem", MEM.get(part, GUESTS_MEM), "--keep-idle", "--kind", "test",
-                      "--env", "CLADEFS_CPU_PREBUILT=1"],
-                     "timeout", "--kill-after=2m", str(limit), "scripts/test-cpu.sh", vendor, part)
+                      "--env", "CLADEFS_CPU_PREBUILT=1", "--env", f"CLADEFS_CPU_UNTIL={int(until)}"],
+                     "scripts/test-cpu.sh", vendor, part)
         try:
             hotbed("workspace", "download", f"{RESULTS}/logs.tar.gz", "-o", str(output / name), session=running)
         except NotRun as error:
@@ -209,22 +209,28 @@ def run_part(host, vendor, part, snapshot, deadline, output):
     return status == 0
 
 
-@contextmanager
-def rented(args):
-    """The name of a node ordered, ready, and when its runs must have ended; deleted with the block."""
-    host = None
-    try:
-        with uninterrupted():
-            node = rent(args)
-            host = node["hostname"]
-        deadline = time.monotonic() + args.max_minutes * 60 - LOGS_SECS
-        print(f"ordered {host} ({args.plan}, ${node.get('hourlyUsd', 0):.2f}/h, deleted in "
-              f"{args.max_minutes} minutes at the latest)", flush=True)
-        wait_ready(host)
-        yield host, deadline
-    finally:
-        if host:
-            delete(host)
+def run_parts(args, parts, output):
+    """Builds and runs `parts`; whether every one passed."""
+    with held(build(parts, output), lambda snapshot: hotbed("workspace", "snapshot-rm", snapshot)) as snapshot, \
+            ThreadPoolExecutor(len(parts)) as pool:
+        with interruptible():
+            pass  # Before it costs anything.
+        until = time.time() + args.max_minutes * 60 - LOGS_SECS
+        # The node goes before the pool waits for its runs: interrupted, they end with it.
+        with nullcontext(args.node) if args.node else held(rent(args), delete) as host:
+            if not args.node:
+                wait_ready(host)
+            # Started with signals held, as a thread that takes one hands it to this one.
+            running = [pool.submit(run_part, host, args.vendor, part, snapshot, until, output) for part in parts]
+            with interruptible():
+                wait(running)
+            return all([part.result() for part in running])
+
+
+def reasons(error):
+    """What each NotRun of `error`'s said, the first first: a cleanup that fails hides no other."""
+    said = reasons(error.__context__) if error.__context__ else []
+    return [*said, str(error)] if isinstance(error, NotRun) else said
 
 
 def main(argv=None):
@@ -234,27 +240,24 @@ def main(argv=None):
     parser.add_argument("--vendor", choices=("intel", "amd"), default="intel", help="the CPU's, of --node's")
     parser.add_argument("--plan", default=PLAN)
     parser.add_argument("--region", default=REGION)
-    parser.add_argument("--max-minutes", type=int, default=180, help="the node's, at most")
+    parser.add_argument("--max-minutes", type=int, default=180,
+                        help="how long the node may live, or the runs on --node's take")
     parser.add_argument("--output", type=Path, help="where the logs go (default: a new directory)")
     args = parser.parse_args(argv)
     if args.vendor != "intel" and not args.node:
         parser.error("--vendor goes with --node: the nodes rented are Intel's")
     output = (args.output or Path(tempfile.mkdtemp(prefix="intel-checks."))).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    # Terminated, it still deletes the node, as it does interrupted.
+    # Terminated, it still deletes the node, as it does interrupted: see interruptible.
+    signal.pthread_sigmask(signal.SIG_BLOCK, ENDINGS)
     for ending in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(ending, lambda number, _: sys.exit(128 + number))
-    parts = args.parts or PARTS
     try:
-        # The node goes before the pool waits for its runs: interrupted, they end with it.
-        with built(parts, output) as snapshot, ThreadPoolExecutor(len(parts)) as pool, \
-                nullcontext((args.node, None)) if args.node else rented(args) as (host, deadline):
-            passed = list(pool.map(
-                lambda part: run_part(host, args.vendor, part, snapshot, deadline, output), parts))
+        return 0 if run_parts(args, args.parts or PARTS, output) else 1
     except NotRun as error:
-        print(f"intel-checks: {error}", file=sys.stderr)
+        for reason in reasons(error):
+            print(f"intel-checks: {reason}", file=sys.stderr)
         return 2
-    return 0 if all(passed) else 1
 
 
 if __name__ == "__main__":

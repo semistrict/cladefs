@@ -29,6 +29,7 @@
 #
 # Each part's log and the guest cases' results go in CLADEFS_CPU_RESULTS (default: a new directory
 # in /var/tmp), with the CPU they ran on in cpu.txt. Every part runs, whatever failed before it.
+# CLADEFS_CPU_UNTIL, in seconds since the epoch, is when a part still running is ended, and fails.
 # With CLADEFS_CPU_PREBUILT=1, the guest part runs what `build` left in the same directory, of the
 # same sources. On hotbed, scripts/intel-checks.py builds on a usual node, whose workspace it copies
 # to an Intel node it rents, and runs the parts there.
@@ -39,7 +40,8 @@ usage() {
     echo "usage: scripts/test-cpu.sh intel|amd|build [unit|firecracker|guest|guest:K/N ...]" >&2
     exit 2
 }
-case ${1:-} in
+mode=${1:-}
+case $mode in
     intel) want=GenuineIntel ;;
     amd) want=AuthenticAMD ;;
     build) want="" ;;
@@ -51,6 +53,16 @@ parts=("$@")
 for part in "${parts[@]}"; do
     [[ $part =~ ^(unit|firecracker|guest|guest:[1-9][0-9]*/[1-9][0-9]*)$ ]] || usage
 done
+
+if [[ -n ${CLADEFS_CPU_UNTIL:-} ]]; then
+    left=$(( CLADEFS_CPU_UNTIL - $(date +%s) ))
+    if (( left <= 0 )); then
+        echo "test-cpu.sh: no time is left to run ${parts[*]}" >&2
+        exit 1
+    fi
+    unset CLADEFS_CPU_UNTIL
+    exec timeout --kill-after=2m "$left" "$0" "$mode" "${parts[@]}"
+fi
 
 # CLADEFS_CPUINFO names the file that says this host's CPU, for the tests.
 cpuinfo=${CLADEFS_CPUINFO:-/proc/cpuinfo}
@@ -123,9 +135,11 @@ trap collect_logs EXIT
 trap 'echo "test-cpu.sh: ended before it was done" >&2; exit 143' TERM
 
 did="passed on $vendor" log_prefix=""
+# Never the caller's, which would have a part pass that ran no test.
+export CLADEFS_TEST_BUILD_ONLY=0
 if [[ -z $want ]]; then
     guest() { build_guest; }
-    export CLADEFS_TEST_BUILD_ONLY=1
+    CLADEFS_TEST_BUILD_ONLY=1
     did=built log_prefix=build-
 fi
 failed=()

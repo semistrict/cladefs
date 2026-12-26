@@ -8,9 +8,11 @@ CPU than the one named. hotbed is a fake here, which keeps what it was asked."""
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -20,7 +22,7 @@ from script import SCRIPTS
 
 # A fake hotbed: a run of `test-cpu.sh build` is the part "build" to it; its node is `state` as cloud ls has it, each run exits as RUNS says of its part
 # (0 unless named; "hang" waits), and the node goes when asked to unless FAKE_STAYS;
-# FAKE_DESTROY_FAILS refuses the asking.
+# FAKE_DESTROY_FAILS refuses the asking. FAKE_SLOW names a command that takes a second.
 HOTBED = r'''#!/usr/bin/env python3
 import json, os, signal, sys, time
 args = sys.argv[1:]
@@ -44,6 +46,13 @@ if args[:2] == ["cloud", "create"]:
     if os.environ.get("FAKE_UNCONFIRMED"):
         print(json.dumps({"ok": False, "error": {"message": "AWS did not answer", "suggestion": "aws-1 may exist"}}))
         sys.exit(1)
+if " ".join(args[:2]) == os.environ.get("FAKE_SLOW"):
+    time.sleep(1)
+    with open(os.environ["FAKE_LOG"], "a") as log:
+        log.write("done: " + " ".join(args[:2]) + "\n")
+if args[:2] == ["workspace", "snapshot-rm"] and os.environ.get("FAKE_SNAPSHOT_STAYS"):
+    print(json.dumps({"ok": False, "error": {"message": "the snapshot stays"}}))
+    sys.exit(1)
 if args[:2] == ["cloud", "destroy"] and os.environ.get("FAKE_DESTROY_FAILS"):
     print(json.dumps({"ok": False, "error": {"message": "the provider said no"}}))
     sys.exit(1)
@@ -80,7 +89,7 @@ class IntelChecks(unittest.TestCase):
                               capture_output=True, timeout=60)
 
     def asked(self, *start):
-        lines = [json.loads(line) for line in self.log.read_text().splitlines()]
+        lines = [json.loads(line) for line in self.log.read_text().splitlines() if line.startswith("{")]
         return [line for line in lines if line["args"][:len(start)] == list(start)]
 
     def runs(self):
@@ -119,8 +128,9 @@ class IntelChecks(unittest.TestCase):
     def test_a_part_ends_in_time_for_its_logs_to_come_back(self):
         self.assertEqual(self.run_it("unit", "--max-minutes", "30").returncode, 0)
         [run] = self.runs()
-        limit = int(run["args"][run["args"].index("timeout") + 2])
-        self.assertTrue(19 * 60 < limit <= 20 * 60, limit)
+        [until] = [arg.partition("=")[2] for arg in run["args"] if arg.startswith("CLADEFS_CPU_UNTIL=")]
+        self.assertTrue(19 * 60 < int(until) - time.time() <= 20 * 60, until)
+        self.assertEqual(run["args"][run["args"].index("--hard-limit") + 1], "0")
 
     def test_a_failed_part_fails_the_run_and_the_node_goes(self):
         ran = self.run_it(FAKE_RUNS=json.dumps({"guest:2/4": 1}))
@@ -163,8 +173,28 @@ class IntelChecks(unittest.TestCase):
         self.assert_deleted()
 
     def test_terminated_as_an_order_goes_unconfirmed_it_still_names_the_node(self):
-        said = self.ended_after("cloud", "create", FAKE_ORDER_SECS="1", FAKE_UNCONFIRMED="1")
+        said = self.ended_after("cloud", "create", status=2, FAKE_ORDER_SECS="1", FAKE_UNCONFIRMED="1")
         self.assertIn("aws-1 may exist", said)
+
+    def test_terminated_as_a_session_starts_it_ends_it(self):
+        self.ended_after("session", "start", FAKE_SLOW="session start")
+        self.assertEqual(self.runs(), [])
+        self.assertEqual(len(self.asked("session", "end")), 1)
+
+    def test_interrupted_as_it_cleans_up_it_cleans_up_all(self):
+        for step in (("cloud", "destroy"), ("workspace", "snapshot-rm")):
+            with self.subTest(step=step):
+                self.log.write_text("")
+                # Everything passed, and the interrupt comes too late to stop anything.
+                self.ended_after(*step, ending=signal.SIGINT, status=0, FAKE_SLOW=" ".join(step))
+                self.assert_deleted()
+                self.assertEqual(self.log.read_text().count("done: " + " ".join(step)), 1)
+
+    def test_a_snapshot_that_stays_does_not_hide_a_node_that_does(self):
+        ran = self.run_it("unit", FAKE_STAYS="1", FAKE_SNAPSHOT_STAYS="1")
+        self.assertEqual(ran.returncode, 2)
+        self.assertIn("hotbed cloud destroy aws-1", ran.stderr)
+        self.assertIn("the snapshot stays", ran.stderr)
 
     def test_an_order_aws_did_not_confirm_names_the_node(self):
         ran = self.run_it("unit", FAKE_UNCONFIRMED="1")
@@ -194,7 +224,47 @@ class IntelChecks(unittest.TestCase):
         self.assertEqual(self.asked("cloud"), [])
 
 
+# Stands for scripts/test.sh: says whether it was to build only, and takes FAKE_SECS.
+TEST_SH = """#!/bin/sh
+echo "build only: $CLADEFS_TEST_BUILD_ONLY"
+sleep "${FAKE_SECS:-0}"
+"""
+
+
 class TestCpu(unittest.TestCase):
+    def run_unit(self, mode, **environment):
+        """test-cpu.sh MODE unit on an Intel CPU, over TEST_SH; and the unit part's log it left."""
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = Path(tmp) / "scripts"
+            scripts.mkdir()
+            for name, text in (("test-cpu.sh", (SCRIPTS / "test-cpu.sh").read_text()), ("test.sh", TEST_SH),
+                               ("sudo", '#!/bin/sh\nshift\nexec "$@"\n')):
+                (scripts / name).write_text(text)
+                (scripts / name).chmod(0o755)
+            (Path(tmp) / "cpuinfo").write_text("vendor_id\t: GenuineIntel\n")
+            ran = subprocess.run([str(scripts / "test-cpu.sh"), mode, "unit"], text=True, capture_output=True,
+                                 env={**os.environ, "PATH": f"{scripts}:{os.environ['PATH']}",
+                                      "CLADEFS_CPUINFO": f"{tmp}/cpuinfo", "CLADEFS_CPU_RESULTS": f"{tmp}/results",
+                                      **environment})
+            with tarfile.open(f"{tmp}/results/logs.tar.gz") as logs:
+                # A Mac's tar adds a ._ file beside each.
+                [name] = [name for name in logs.getnames() if name in ("./unit.log", "./build-unit.log")]
+                return ran, logs.extractfile(name).read().decode()
+
+    def test_only_build_builds_only(self):
+        for mode, expected in (("intel", "0"), ("build", "1")):
+            with self.subTest(mode=mode):
+                ran, log = self.run_unit(mode, CLADEFS_TEST_BUILD_ONLY="1")
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(log, f"build only: {expected}\n")
+
+    @unittest.skipUnless(shutil.which("timeout"), "coreutils' timeout isn't here")
+    def test_out_of_time_it_fails_and_keeps_its_logs(self):
+        ran, log = self.run_unit("intel", FAKE_SECS="30", CLADEFS_CPU_UNTIL=str(int(time.time()) + 3))
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertNotIn("passed", ran.stdout)
+        self.assertEqual(log, "build only: 0\n")
+
     def run_it(self, vendor, *args):
         with tempfile.TemporaryDirectory() as tmp:
             cpuinfo = Path(tmp) / "cpuinfo"

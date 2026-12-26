@@ -41,8 +41,8 @@ part() { # name: whether CLADEFS_TEST_PARTS has it
 }
 # CLADEFS_TEST_BUILD_ONLY=1 builds what the parts unit and firecracker run, as they build it, and
 # runs none of it: ahead of a run on a host whose time is dear (scripts/test-cpu.sh).
-build_only=${CLADEFS_TEST_BUILD_ONLY:-}
-if [[ -n $build_only ]]; then
+build_only=${CLADEFS_TEST_BUILD_ONLY:-0}
+if [[ $build_only == 1 ]]; then
     for name in $parts; do
         [[ $name == unit || $name == firecracker ]] ||
             { echo "scripts/test.sh: CLADEFS_TEST_BUILD_ONLY is for the parts unit and firecracker, not $name" >&2; exit 2; }
@@ -197,7 +197,7 @@ if part unit; then
             unit_bazel_args+=(--config=hotbed-unit)
         fi
         verb="test"
-        [[ -z $build_only ]] || verb=build
+        [[ $build_only != 1 ]] || verb=build
         bazel $verb --keep_going "${unit_bazel_args[@]}" "${selection[@]}"
     )
 fi
@@ -433,7 +433,7 @@ if part firecracker; then
     (
         cd "$root"
         bazel build //:firecracker_tests
-        [[ -z $build_only ]] || exit 0
+        [[ $build_only != 1 ]] || exit 0
         CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 \
             bazel_run_filtered_tests "$vmm_regex" //vendor:vmm_test
         # The jailer's /proc/misc parsing tests (no KVM or root needed).
