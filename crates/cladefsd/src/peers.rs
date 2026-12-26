@@ -226,7 +226,7 @@ pub(super) struct PartsServed {
 }
 
 /// Peer setup prepared by [`prepare_on`] and ready for [`Prepared::serve`] to spawn its accept
-/// loop and abandoned-migration reaper once the rest of daemon boot finishes (board 5390, review
+/// loop once the rest of daemon boot finishes (board 5390, review
 /// 469 #2966). Dropping a [`Prepared`] before [`Prepared::serve`] closes the bound listener before
 /// releasing its `accepting_work` guard.
 pub(super) struct Prepared(Option<PreparedReady>);
@@ -236,13 +236,12 @@ struct PreparedReady {
     server: Server,
     /// Tuple `(listening, accepting)` drops the listener BEFORE releasing `accepting` on drop.
     bound: (Listening, crate::drain::Doing),
-    runtime: tokio::runtime::Handle,
 }
 
 impl Prepared {
-    /// Spawns the peer gRPC accept loop and abandoned-migration reaper for a prepared peer server.
+    /// Spawns the peer gRPC accept loop for a prepared peer server.
     pub(super) fn serve(self) -> Result<(), String> {
-        let Some(PreparedReady { daemon, server, bound, runtime }) = self.0 else {
+        let Some(PreparedReady { daemon, server, bound }) = self.0 else {
             return Ok(());
         };
         let failed = |what: &str| format!("serving peers: {what}");
@@ -263,15 +262,7 @@ impl Prepared {
                 std::process::exit(1);
             }
         });
-        serving.map_err(|err| failed(&err.to_string()))?;
-        // cladefs: the migrations to it their sources abandoned, given up (board 5734, board
-        // 11369): always spawned whenever peers are served, for both ephemeral and bucket-backed
-        // migrations. Supervised: its panic aborts the daemon, which would keep them for ever
-        // (board 9414).
-        let idle = crate::migration::idle_on(&daemon);
-        let reaping = crate::migration::target::reap(Arc::clone(&daemon), idle);
-        drop(runtime.spawn(crate::run::supervising(REAPING, reaping)));
-        Ok(())
+        serving.map_err(|err| failed(&err.to_string()))
     }
 }
 
@@ -331,8 +322,6 @@ pub(super) async fn prepare_on(
     }
     let linked = url.clone();
     let linked_site = site.clone();
-    let runtime = cladefs_core::bucket::bucket_runtime_on(&daemon.host)
-        .map_err(|err| failed(&err.to_string()))?;
     // Hold a weak reference to `daemon`: `ask_peers_on` stores `asking` on `daemon.host`, so a
     // strong `Arc<Daemon>` here would form a permanent `Daemon -> host -> Peers -> Daemon` cycle.
     let linking_daemon = Arc::downgrade(daemon);
@@ -356,7 +345,7 @@ pub(super) async fn prepare_on(
     let server = Server { daemon: Arc::clone(daemon), bucket: url, region, site, serving };
     #[cfg(not(madsim))]
     bound.0.set_nonblocking(true).map_err(|err| failed(&err.to_string()))?;
-    Ok(Prepared(Some(PreparedReady { daemon: Arc::clone(daemon), server, bound, runtime })))
+    Ok(Prepared(Some(PreparedReady { daemon: Arc::clone(daemon), server, bound })))
 }
 
 /// Has `daemon` serve the hosts sharing its bucket, at `address` (`[peers].address`),
@@ -1582,10 +1571,6 @@ where
     }
     crate::run::accepted_until("the peer listener", served, failed)
 }
-
-/// cladefs: what the reaping of the migrations to it their sources abandoned is called, as a panic
-/// in it names it (board 9414).
-const REAPING: &str = "cladefsd reap";
 
 /// What serves the daemon's peers, of its region and site alone: the parts `serving` reads, of
 /// any bucket, and live migration RPCs.

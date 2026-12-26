@@ -222,13 +222,19 @@ fn made_dirs(staging: &local_cell::HostDir, dir: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Periodically reaps expired handover pre-copy grants and scratch directories, and sweeps the
-/// others that hand-overs left ([`crate::copies::sweep_all`]).
-pub(crate) async fn reap(daemon: Arc<Daemon>, idle: Duration) {
-    loop {
-        tokio::time::sleep((idle / 4).max(Duration::from_millis(250))).await;
-        super::handover::reap(&daemon, idle).await;
-    }
+/// Has `daemon`, whether it serves peers or not, reap expired pre-copies from time to time, and
+/// sweep what makings and hand-overs left on its disks ([`crate::copies::sweep_all`]): a making that
+/// fails needs no peer to leave something. Supervised: its panic aborts the daemon, which would keep
+/// them for ever (board 9414).
+pub(crate) fn start_reaping_on(daemon: &Arc<Daemon>) -> std::io::Result<()> {
+    let idle = super::idle_on(daemon);
+    let reaping = Arc::clone(daemon);
+    crate::run::service(daemon, "cladefsd reap", move || async move {
+        loop {
+            tokio::time::sleep((idle / 4).max(Duration::from_millis(250))).await;
+            super::handover::reap(&reaping, idle).await;
+        }
+    })
 }
 
 /// Checks that `path` stays strictly inside `staged` (no empty, `.`, or `..` components).

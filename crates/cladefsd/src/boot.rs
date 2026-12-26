@@ -412,6 +412,7 @@ pub(super) async fn boot_embedded_with_vars(
         if let Some(peers) = prepared_peers {
             peers.serve().map_err(anyhow::Error::msg)?;
         }
+        crate::migration::target::start_reaping_on(daemon)?;
 
         let polled = config.daemon.events_poll_ms.map(Duration::from_millis);
         crate::events::start_on(daemon, polled)?;

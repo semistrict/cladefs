@@ -279,11 +279,16 @@ impl ExecCtx {
         let healing = madsim::time::Instant::now();
         for h in 1..=self.host_count() {
             let node = Cluster::node_handle(self.cluster.host_node(h));
+            let mut kept = false;
             loop {
                 let left = left_over(&node).await.unwrap_or_else(|err| panic!("host {h}: {err}"));
                 if left.is_empty() {
+                    if kept && !self.cluster.config.peers {
+                        self.observer().milestone("final_leftover_swept_without_peers");
+                    }
                     break;
                 }
+                kept = true;
                 let waited = healing.elapsed();
                 assert!(waited < LEFT_WITHIN, "host {h}, healed, keeps {left:#?}");
                 madsim::time::sleep(AGAIN_AFTER).await;

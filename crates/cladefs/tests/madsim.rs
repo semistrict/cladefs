@@ -914,6 +914,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "ephemeral_migration_unsure_aborted",
         "ephemeral_lost_with_its_disk",
         "final_promotion_finished",
+        "final_leftover_swept_without_peers",
         "ephemeral_handed_over",
         "hand_over_disturbed",
         "ephemeral_moved_unanswered",

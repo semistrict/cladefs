@@ -100,10 +100,10 @@ pub fn all_seeds() -> Vec<Vec<u8>> {
     seeds
 }
 
-/// Schedules that reach, a few of them each, what only a `buggify!` site has happen: on in about a
-/// seed in five, it then fires in one try in five. [`super::replay_corpus_and_report`] runs them,
-/// enough that no change of the code leaves none; the fuzzers, whom so many alike would only slow,
-/// start from [`all_seeds`].
+/// Schedules that reach, a few of them each, what only a `buggify!` site has happen, on in about a
+/// seed in five and then firing in one try in five, or two disk calls failing one after the other.
+/// [`super::replay_corpus_and_report`] runs them, enough that no change of the code leaves none;
+/// the fuzzers, whom so many alike would only slow, start from [`all_seeds`].
 pub fn rare_seeds() -> Vec<Vec<u8>> {
     const TRIES: u64 = 40;
     // Hand-overs whose target may take the cell and never say so, still under way as its source
@@ -116,10 +116,27 @@ pub fn rare_seeds() -> Vec<Vec<u8>> {
     // its manager asks for the promotion again.
     let promote = |cell_idx| Op::PromoteEphemeral { cell_idx };
     kinds.push(ephemeral_cells().chain(EPHEMERAL_CELLS.map(promote)).collect());
+    let mut among_peers = ClusterConfig::standard_3host();
+    among_peers.ephemeral = true;
+    let mut kinds: Vec<_> = kinds.into_iter().map(|ops| (among_peers, ops)).collect();
+    // Makings that fail on a failing disk, which keeps them from being cleared too, on hosts that
+    // serve no peers: each clears them once its disk works again, as one of many does.
+    let mut alone = ClusterConfig::standard_3host();
+    (alone.peers, alone.alternating_zones, alone.ephemeral) = (false, false, false);
+    let failing = Op::DiskFault { io_faults: true, nvme_latency: false, crash_cut: false };
+    let making = Op::CreateCell {
+        host: 1,
+        tenant: 0,
+        kind: SimCellKind::Disk,
+        fsync: SimFsync::Ordered,
+        ephemeral: false,
+        large_cap: false,
+        short_upload_interval: false,
+    };
+    let makings = std::iter::once(failing).chain(std::iter::repeat_n(making, 8));
+    kinds.push((alone, makings.collect()));
     let tries = (1000..).zip(kinds.iter().cycle().take(kinds.len() * TRIES as usize));
-    let schedule = |(seed, ops): (u64, &Vec<Op>)| {
-        let mut cfg = ClusterConfig::standard_3host();
-        cfg.ephemeral = true;
+    let schedule = |(seed, &(cfg, ref ops)): (u64, &(ClusterConfig, Vec<Op>))| {
         tape::encode_schedule(&base_schedule(seed, cfg, ops.clone()))
     };
     tries.map(schedule).collect()
