@@ -261,6 +261,10 @@ A new image is sized to the cell's capacity or the window, whichever is less, ro
   a journal's commit block, goes in one commit with the writes before it if their runs fit; if not,
   those are committed first, so that the commit block never lands ahead of what it commits.
 - **`UNMAP`** discards the whole pages it names: they read zeros from then on, in the window at once and in the image once committed.
+  Until a commit, the daemon holds the discards as separate ranges, 65,536 of them at most for a disk, as a guest needn't ever commit.
+  It refuses one more with `EAGAIN` and leaves its pages as they were; one that meets a range held is joined to it, and never refused for this.
+  The driver then commits, with what was written before, and asks again, so that a trim of a fragmented disk is whole.
+  A driver without this leaves such a block untrimmed, which ext4 and XFS take for a discard that failed, not for an error of the disk.
 - `STATS` works as ever.
   Every other request is refused (`EINVAL`).
 
