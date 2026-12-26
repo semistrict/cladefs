@@ -315,8 +315,8 @@ _Avoid_: reservation, ticket (post-copy's), grant (pre-copy's)
 **Whole** (a closed cell's log): Known by its host to hold, with the bucket, every commit of the cell's answered for, so that a backup peer has nothing it lacks (`local_cell`'s `WholeLogs`).
 What closed the cell without loss knows it, and a hand-over's target from the offer; a daemon that restarted doesn't.
 
-**Unattended** (a closed cell): One whose bucket may lack commits its directory holds, with no uploader running and no hand-over taking them along: just moved here, found at boot, or left by an uploader that failed (`local_cell`'s `Unuploaded`).
-The daemon opens it for its uploader alone (`cladefsd::unattended`), and a drain waits for that.
+**Unattended** (a closed cell): One whose bucket may lack commits its directory holds, with no uploader running: just moved here, found at boot, left by an uploader that failed, or closed for a hand-over (`local_cell`'s `Unuploaded`).
+The daemon opens it for its uploader alone (`cladefsd::unattended`), one closed for a hand-over only minutes later or as it drains, and a drain waits for that.
 _Avoid_: orphan (a replica whose writer is lost), unopened
 
 **Sweep of copies**: A daemon's removal of the copies that no cell's record names and no offer standing may yet move to (`cladefs_core::copies`, `cladefsd::copies`).

@@ -458,10 +458,17 @@ impl DiskPool {
                 of.push(copy.clone());
             }
             // Counted if its description can't be read: what looks at it then finds out.
-            if copy.state != CopyState::Staged
-                && !crate::cells::never_uploads(&copy.path).await.unwrap_or(false)
-            {
-                self.host.count_unattended(&copy.path, cell);
+            if crate::cells::never_uploads(&copy.path).await.unwrap_or(false) {
+                continue;
+            }
+            match copy.state {
+                CopyState::Cell => self.host.count_unattended(&copy.path, cell),
+                // The head says whose it is. A move here may have landed that this host heard
+                // nothing of, a crash or its bucket's trouble taking the answer.
+                CopyState::Offered | CopyState::Staged => {
+                    self.host.count_handing_over(&copy.path, cell);
+                }
+                CopyState::Left => {}
             }
         }
     }
@@ -686,7 +693,17 @@ impl DiskPool {
     /// Whether a cell not among those known may be on a disk of the pool's all the same: one that
     /// booted offline, or that a fault kept from being listed.
     pub(crate) fn partial(&self) -> bool {
-        !self.degraded.is_empty() || !self.unlisted.lock().unwrap().is_empty()
+        self.unknown() > 0
+    }
+
+    /// Whether a disk of the pool's is not listed that may be yet ([`Self::list_rest`]).
+    pub(crate) fn unlisted(&self) -> bool {
+        !self.unlisted.lock().unwrap().is_empty()
+    }
+
+    /// How many disks of the pool's may have cells not among those known ([`Self::partial`]).
+    pub(crate) fn unknown(&self) -> usize {
+        self.degraded.len() + self.unlisted.lock().unwrap().len()
     }
 
     /// Every directory of `cell`'s.
@@ -706,6 +723,7 @@ impl DiskPool {
     /// The directory at `path` is `cell`'s, and `state`. One that is the cell from now on, as a
     /// hand-over brought it, or left it here, holds commits that nobody uploads
     /// ([`local_cell::Host::unattended`]): said here, where it becomes so, whoever has it do so.
+    /// One whose offer ended is as it was before it was offered: closed for a hand-over.
     pub(crate) fn set(&self, cell: CellId, path: &Path, state: CopyState) {
         let before = {
             let mut copies = self.copies.lock().unwrap();
@@ -719,8 +737,9 @@ impl DiskPool {
             }
         };
         match (before, state) {
-            (Some(CopyState::Offered | CopyState::Staged), CopyState::Cell) => {
-                self.host.count_unattended(path, cell);
+            (Some(CopyState::Staged), CopyState::Cell) => self.host.count_unattended(path, cell),
+            (Some(CopyState::Offered), CopyState::Cell) => {
+                self.host.count_handing_over(path, cell);
             }
             (_, CopyState::Left) => self.host.strike_closed(path),
             _ => {}

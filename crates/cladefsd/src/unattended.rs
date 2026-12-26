@@ -8,15 +8,20 @@
 //! uploader stopped before it was done. An open cell's uploader sees to its commits; these no guest
 //! may ever open here again, and the disk may go with the host's next drain.
 //!
-//! One task of the daemon's ([`run`]) sees to them all, a few at a time, until each is off the
-//! host's record. It keeps no list of its own: what is on the record is what is left to do, so that
-//! a cell can't be counted and not be seen to, nor be forgotten as an attempt fails.
+//! One task of the daemon's ([`run`]) sees to them all, a few at a time, the one due longest first,
+//! until each is off the host's record. What is on the record is what is left to do, so that a cell
+//! can't be counted and not be seen to, nor be forgotten as an attempt fails: the task keeps only
+//! when it sees to each next ([`Turns`]).
 //!
 //! For each it looks at the cell's head, and at what the bucket has ([`upload`]): most closed cells
 //! lack nothing, and are struck off with no take. The others it opens as a connection does whose VM
 //! process is gone: whoever wants the cell gets it at once, the opening given up or the upload cut
 //! short, and goes on from the cell's log. It never takes a cell back from another host: only a
 //! head that still names the directory is taken (`bucket_cell::head::Still::Here`).
+//!
+//! A cell closed for a hand-over is left to it for long ([`HAND_OVER_FIRST`]): taking the cell would
+//! end its writer's epoch, which the plan names, and have every plan of it refused. Its commits are
+//! as safe as its paused VM's memory meanwhile; and a drain, which no plan outlives, takes it at once.
 
 use crate::{
     Daemon,
@@ -30,7 +35,8 @@ use cladefs_core::Errno;
 use cladefs_core::cell_table::{CloseRequest, HurryClose};
 use futures::channel::oneshot;
 use futures::stream::{FuturesUnordered, StreamExt as _};
-use std::collections::BTreeMap;
+use local_cell::Unattended;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -41,6 +47,10 @@ use tokio::time::Instant;
 /// or one reconnecting to a daemon that restarted: a take of the cell before that guest's costs the
 /// guest another write of the head, which a bucket may allow one of a second.
 const GUEST_FIRST: Duration = Duration::from_secs(1);
+
+/// How long a cell closed for a hand-over is left to it: longer than whoever moves its VM takes to
+/// begin the hand-over, and once one is given up, to begin another, or have the VM go on here.
+const HAND_OVER_FIRST: Duration = Duration::from_secs(300);
 
 /// How many cells are looked at, or uploaded, at once: each open costs descriptors and memory as any
 /// other open cell does.
@@ -53,32 +63,42 @@ const RETRY_MOST: Duration = Duration::from_secs(30);
 /// [`RETRY_MOST`] while the daemon drains, which has not long.
 const RETRY_DRAINING: Duration = Duration::from_secs(5);
 
+/// How long after a look at what hand-overs left unsettled a drain looks again.
+const SETTLED_AGAIN: Duration = Duration::from_secs(1);
+
 /// What a daemon keeps of its task.
 pub(crate) struct State {
     /// The task, for as long as it runs.
     running: Work,
-    /// Whether nothing brings the daemon cells any more: the task ends once none is left to do.
-    last: watch::Sender<bool>,
+    ending: watch::Sender<Ending>,
+}
+
+/// How far the daemon is with its drain, as its cells go.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Ending {
+    /// Guests may open them, and hand-overs move them.
+    Not,
+    /// Nothing opens them any more, nor begins a hand-over: none is left to either.
+    NoneOpens,
+    /// Nothing brings a cell any more, either: the task ends once none is left to do.
+    NoneComes,
 }
 
 impl State {
     pub(crate) fn new() -> Self {
-        Self { running: Work::new(), last: watch::channel(false).0 }
+        Self { running: Work::new(), ending: watch::channel(Ending::Not).0 }
     }
-}
-
-/// When a cell is seen to next.
-struct Turn {
-    at: Instant,
-    /// How long the one after it waits, should this one leave the cell on the record.
-    retry: Duration,
-    running: bool,
 }
 
 /// Starts seeing to `d`'s cells that nobody has open, for as long as it runs.
 pub(crate) fn start(d: &Arc<Daemon>) -> std::io::Result<()> {
     let running = d.unattended.running.track();
-    let seeing_to = run(Arc::downgrade(d), d.host.local().clone(), watched(d));
+    let told = Told {
+        host: d.host.local().clone(),
+        draining: d.draining.subscribe(),
+        ending: d.unattended.ending.subscribe(),
+    };
+    let seeing_to = run(Arc::downgrade(d), told);
     crate::run::service(d, "cladefsd unattended uploads", move || async move {
         let _running = running;
         seeing_to.await;
@@ -86,68 +106,199 @@ pub(crate) fn start(d: &Arc<Daemon>) -> std::io::Result<()> {
 }
 
 /// Returns once no cell of `d`'s is left with commits that only this host has, but those whose
-/// uploaders run: for a drain, once nothing brings `d` cells, nor opens them, any more. One handed
-/// over is its target's to upload once its head says so, which a sweep of late may not have seen.
+/// uploaders run: for a drain, once nothing opens `d`'s cells, nor hands them over, any more.
 pub(crate) async fn finish(d: &Arc<Daemon>) {
-    copies::sweep_unsettled(d).await;
-    d.unattended.last.send_replace(true);
+    d.unattended.ending.send_replace(Ending::NoneOpens);
+    while !settled(d).await {
+        tokio::time::sleep(SETTLED_AGAIN).await;
+    }
+    d.unattended.ending.send_replace(Ending::NoneComes);
     d.unattended.running.done().await;
 }
 
-/// What a drain tells the task: that it began, and that nothing more comes.
-struct Watched {
+/// Whether every cell of `d`'s that a hand-over closed or brought is known to be here or not, as its
+/// head says by now, and every disk that can be is listed. A cell offered is its target's to upload
+/// once it moved, and one staged is this host's.
+async fn settled(d: &Arc<Daemon>) -> bool {
+    let Some(pool) = d.disk_pool() else { return true };
+    pool.list_rest().await;
+    let unsettled = || -> Vec<CellId> {
+        let unattended = d.host.local().unattended().into_iter();
+        let handed = |state| matches!(state, Some(CopyState::Offered | CopyState::Staged));
+        let unsettled = unattended.filter(|(path, left)| handed(pool.state(left.cell, path)));
+        unsettled.map(|(_, left)| left.cell).collect()
+    };
+    copies::sweep_each(d, unsettled()).await;
+    unsettled().is_empty() && !pool.unlisted()
+}
+
+/// What the task hears of.
+struct Told {
+    /// Of the cells it is to see to.
+    host: Arc<local_cell::Host>,
     draining: watch::Receiver<bool>,
-    last: watch::Receiver<bool>,
+    ending: watch::Receiver<Ending>,
 }
 
-fn watched(d: &Daemon) -> Watched {
-    Watched { draining: d.draining.subscribe(), last: d.unattended.last.subscribe() }
+/// The cell in the directory at `path` that the task is to see to, if it is one still: not one
+/// offered or staged, whose hand-over has it until it is given up or its move landed.
+fn left_at(d: &Daemon, path: &Path) -> Option<Unattended> {
+    let left = d.host.local().unattended_at(path)?;
+    let state = d.disk_pool()?.state(left.cell, path);
+    (state == Some(CopyState::Cell)).then_some(left)
 }
 
-async fn run(d: Weak<Daemon>, host: Arc<local_cell::Host>, mut told: Watched) {
-    let mut turns: BTreeMap<PathBuf, Turn> = BTreeMap::new();
+/// When a cell is seen to next.
+struct Turn {
+    /// What was left of it, as this was decided.
+    left: Unattended,
+    /// None while it is seen to.
+    at: Option<Instant>,
+    /// How long the turn after it waits, should this one leave the cell on the record.
+    retry: Duration,
+}
+
+/// The cells to see to, by their directories, and by when.
+struct Turns {
+    of: BTreeMap<PathBuf, Turn>,
+    due: BTreeSet<(Instant, PathBuf)>,
+    draining: bool,
+    ending: Ending,
+}
+
+impl Turns {
+    fn new() -> Self {
+        Self { of: BTreeMap::new(), due: BTreeSet::new(), draining: false, ending: Ending::Not }
+    }
+
+    /// When a cell that was `left` just now is seen to first.
+    fn first(&self, left: Unattended) -> Instant {
+        let to_wait = match left.handing_over {
+            true if self.ending < Ending::NoneOpens => HAND_OVER_FIRST,
+            false if !self.draining => GUEST_FIRST,
+            _ => Duration::ZERO,
+        };
+        Instant::now() + to_wait
+    }
+
+    fn set(&mut self, path: PathBuf, turn: Turn) {
+        self.forget(&path);
+        if let Some(at) = turn.at {
+            self.due.insert((at, path.clone()));
+        }
+        self.of.insert(path, turn);
+    }
+
+    fn forget(&mut self, path: &Path) {
+        if let Some((path, Turn { at: Some(at), .. })) = self.of.remove_entry(path) {
+            self.due.remove(&(at, path));
+        }
+    }
+
+    /// The cell in the directory at `path` is `left` so now, or none's to see to.
+    fn hear(&mut self, path: PathBuf, left: Option<Unattended>) {
+        let known = self.of.get(&path);
+        match left {
+            // Looked at again as it ends.
+            _ if known.is_some_and(|turn| turn.at.is_none()) => {}
+            None => self.forget(&path),
+            Some(left) if known.is_some_and(|turn| turn.left == left) => {}
+            Some(left) => {
+                let turn = Turn { left, at: Some(self.first(left)), retry: RETRY };
+                self.set(path, turn);
+            }
+        }
+    }
+
+    /// The daemon drains, or is further with it: what waits for a guest, a hand-over or its next try
+    /// waits as long as it does now.
+    fn drains(&mut self, draining: bool, ending: Ending) {
+        (self.draining, self.ending) = (draining, ending);
+        for (at, path) in std::mem::take(&mut self.due) {
+            if let Some(turn) = self.of.remove(&path) {
+                let at = at.min(self.first(turn.left));
+                self.set(path, Turn { at: Some(at), ..turn });
+            }
+        }
+    }
+
+    /// The first that is due by now, seen to from here on until [`Self::ended`].
+    fn begin(&mut self) -> Option<PathBuf> {
+        if self.due.first()?.0 > Instant::now() {
+            return None;
+        }
+        let (_, path) = self.due.pop_first()?;
+        if let Some(turn) = self.of.get_mut(&path) {
+            turn.at = None;
+        }
+        Some(path)
+    }
+
+    /// Whether the turn of the directory at `path` was decided of a cell `left` so.
+    fn is_of(&self, path: &Path, left: &Unattended) -> bool {
+        self.of.get(path).is_some_and(|turn| turn.left == *left)
+    }
+
+    /// The cell in the directory at `path`, seen to, is `left` still, or is done.
+    fn ended(&mut self, path: PathBuf, left: Option<Unattended>) {
+        let Some(turn) = self.of.remove(&path) else { return };
+        let Some(left) = left else { return };
+        let retry = turn.retry.min(if self.draining { RETRY_DRAINING } else { RETRY_MOST });
+        let at = Some(Instant::now() + retry);
+        self.set(path, Turn { left, at, retry: retry * 2 });
+    }
+
+    /// Returns once the next is due.
+    async fn due(&self) {
+        match self.due.first() {
+            Some((at, _)) => tokio::time::sleep_until(*at).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+async fn run(d: Weak<Daemon>, mut told: Told) {
+    let mut turns = Turns::new();
     let mut under_way = FuturesUnordered::new();
     loop {
-        let draining = *told.draining.borrow_and_update();
-        let last = *told.last.borrow_and_update();
+        let (draining, ending) =
+            (*told.draining.borrow_and_update(), *told.ending.borrow_and_update());
         {
             // Weak, as the daemon's end is this task's.
             let Some(d) = d.upgrade() else { return };
-            let left = left_to_do(&d);
-            turns.retain(|path, turn| turn.running || left.contains_key(path));
-            let now = Instant::now();
-            for (path, &cell) in &left {
-                let turn = turns.entry(path.clone()).or_insert_with(|| Turn {
-                    at: if draining { now } else { now + GUEST_FIRST },
-                    retry: RETRY,
-                    running: false,
-                });
-                if turn.running || turn.at > now || under_way.len() >= AT_ONCE {
+            if (draining, ending) != (turns.draining, turns.ending) {
+                turns.drains(draining, ending);
+            }
+            while under_way.len() < AT_ONCE
+                && let Some(path) = turns.begin()
+            {
+                let left = left_at(&d, &path);
+                let Some(left) = left.filter(|left| turns.is_of(&path, left)) else {
+                    // Changed since, which is as good as another cell.
+                    turns.forget(&path);
+                    turns.hear(path, left);
                     continue;
-                }
-                turn.running = true;
-                let (d_of, path) = (Arc::clone(&d), path.clone());
+                };
                 // A task each: its opening's deep stack is its own.
                 let task = d.spawn({
-                    let path = path.clone();
-                    async move { upload(&d_of, cell, &path).await }
+                    let (d, path) = (Arc::clone(&d), path.clone());
+                    async move { upload(&d, left.cell, &path).await }
                 });
-                under_way.push(async move { (cell, path, task.await) });
+                under_way.push(async move { (left.cell, path, task.await) });
             }
-            if last && left.is_empty() && under_way.is_empty() {
-                return;
+            if ending == Ending::NoneComes && turns.of.is_empty() {
+                // By the record, which says what is left.
+                let unattended = d.host.local().unattended().into_iter();
+                for (path, _) in unattended {
+                    let left = left_at(&d, &path);
+                    turns.hear(path, left);
+                }
+                if turns.of.is_empty() {
+                    return;
+                }
+                continue;
             }
         }
-        let next = match under_way.len() < AT_ONCE {
-            true => turns.values().filter(|turn| !turn.running).map(|turn| turn.at).min(),
-            false => None,
-        };
-        let due = async {
-            match next {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             biased;
             Some((cell, path, ended)) = under_way.next() => {
@@ -160,38 +311,31 @@ async fn run(d: Weak<Daemon>, host: Arc<local_cell::Host>, mut told: Watched) {
                         path.display()
                     );
                 }
-                // Its next, should it be on the record still.
-                if let Some(turn) = turns.get_mut(&path) {
-                    let most = if draining { RETRY_DRAINING } else { RETRY_MOST };
-                    let retry = turn.retry.min(most);
-                    *turn = Turn { at: Instant::now() + retry, retry: retry * 2, running: false };
-                }
+                let Some(d) = d.upgrade() else { return };
+                let left = left_at(&d, &path);
+                turns.ended(path, left);
             }
             changed = told.draining.changed() => {
                 // The daemon went, and its cells' uploaders with it.
                 if changed.is_err() {
                     return;
                 }
-                // What waits for a guest, or for its next try, waits no longer.
-                turns.retain(|_, turn| turn.running);
             }
-            changed = told.last.changed() => {
+            changed = told.ending.changed() => {
                 if changed.is_err() {
                     return;
                 }
             }
-            () = host.left_unattended() => {}
-            () = due => {}
+            left = told.host.left_unattended() => {
+                let Some(d) = d.upgrade() else { return };
+                for path in left {
+                    let left = left_at(&d, &path);
+                    turns.hear(path, left);
+                }
+            }
+            () = turns.due(), if under_way.len() < AT_ONCE => {}
         }
     }
-}
-
-/// The cells of `d`'s disks that nobody sees to, by their directories: but those closed for a
-/// hand-over, which are its, until it gives them up.
-fn left_to_do(d: &Daemon) -> BTreeMap<PathBuf, CellId> {
-    let Some(pool) = d.disk_pool() else { return BTreeMap::new() };
-    let unattended = d.host.local().unattended().into_iter();
-    unattended.filter(|(path, cell)| pool.state(*cell, path) == Some(CopyState::Cell)).collect()
 }
 
 /// Has the bucket get what the directory at `path` has of `cell` that it lacks, if anything, or
@@ -232,7 +376,16 @@ async fn upload(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<(), CellEr
         cladefs_core::open_cell::release(open).await;
         return Err(err.into());
     }
-    let (wanted, asked_for) = once_wanted(Some(open.hurry_close()));
+    let hurry = open.hurry_close();
+    let cut = move |request| {
+        hurry(request);
+        // A deletion has an uploader finish, as it may be given up with nobody to open the cell
+        // again: this one's cell is on the record still, and is seen to again then.
+        if request == CloseRequest::Delete {
+            hurry(CloseRequest::Reopen);
+        }
+    };
+    let (wanted, asked_for) = once_wanted(Some(Arc::new(cut)));
     hold.when_wanted(wanted);
     // Closing from here on, to all others: a fork or a stat goes through it, and an opening has it
     // close.

@@ -10,6 +10,7 @@
 use crate::cell::{LocalCell, UNMADE};
 use crate::dir::{Dir, File as _, HostDir};
 use crate::layout::{CellFile, DESCRIPTION, Description};
+use crate::unuploaded::{SeenTo, Unattended};
 use anyhow::{Context as _, Error};
 use bucket_cell::cell::Kind;
 use extent_frame::segment::CellId;
@@ -374,7 +375,16 @@ impl Host {
     /// directory this host has from before, or got from another, whose bucket may lack what it
     /// holds, and which nobody has open.
     pub fn count_unattended(&self, cell_dir: &Path, cell: CellId) {
-        let by = crate::unuploaded::SeenTo::Nobody;
+        self.count(cell_dir, cell, SeenTo::Nobody);
+    }
+
+    /// cladefs: as [`Host::count_unattended`], of a cell a hand-over has: one it was closed for, or
+    /// one whose move here may land from now on, whether or not this host hears that it did.
+    pub fn count_handing_over(&self, cell_dir: &Path, cell: CellId) {
+        self.count(cell_dir, cell, SeenTo::HandOver);
+    }
+
+    fn count(&self, cell_dir: &Path, cell: CellId, by: SeenTo) {
         self.unuploaded.set(&crate::deferral::key(cell_dir), cell, by);
     }
 
@@ -384,17 +394,20 @@ impl Host {
         self.unuploaded.remove_closed(&crate::deferral::key(cell_dir));
     }
 
-    /// cladefs: those of [`Host::unuploaded`] whose commits nobody sees to, by their directories:
-    /// no uploader of theirs runs, nor were they closed for a hand-over, which takes their commits
-    /// along.
-    pub fn unattended(&self) -> Vec<(PathBuf, CellId)> {
+    /// cladefs: those of [`Host::unuploaded`] whose uploaders don't run, by their directories.
+    pub fn unattended(&self) -> Vec<(PathBuf, Unattended)> {
         self.unuploaded.unattended()
     }
 
-    /// cladefs: returns once a cell more is among [`Host::unattended`], if none was since this last
-    /// returned: for the one task that sees to them.
-    pub async fn left_unattended(&self) {
-        self.unuploaded.left_unattended().await;
+    /// cladefs: the one of [`Host::unattended`] in the directory `dir`, as that names it.
+    pub fn unattended_at(&self, dir: &Path) -> Option<Unattended> {
+        self.unuploaded.unattended_at(dir)
+    }
+
+    /// cladefs: the directories of the cells that came to be among [`Host::unattended`] since this
+    /// last returned, or changed there, once there is any: for the one task that sees to them.
+    pub async fn left_unattended(&self) -> std::collections::BTreeSet<PathBuf> {
+        self.unuploaded.told().await
     }
 
     /// cladefs: the commits the cell in the directory at `cell_dir` had answered for and closed

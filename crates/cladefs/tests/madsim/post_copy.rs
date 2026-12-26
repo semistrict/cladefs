@@ -2123,7 +2123,7 @@ async fn written_plan(
 }
 
 /// Arms `fault` on the host `node`, or takes off the one there.
-async fn arm(
+pub(super) async fn arm(
     node: &madsim::runtime::NodeHandle,
     fault: Option<cladefs::cladefsd::migration::TargetFault>,
 ) {

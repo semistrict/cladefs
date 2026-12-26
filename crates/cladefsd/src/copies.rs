@@ -348,10 +348,14 @@ pub(crate) async fn sweep_all(d: &Arc<Daemon>) {
 }
 
 /// Sees to every directory that a hand-over closed or brought ([`sweep`]).
-pub(crate) async fn sweep_unsettled(d: &Arc<Daemon>) {
+async fn sweep_unsettled(d: &Arc<Daemon>) {
     let Some(pool) = d.disk_pool() else { return };
-    let swept = futures::stream::iter(pool.unsettled());
-    swept
+    sweep_each(d, pool.unsettled()).await;
+}
+
+/// [`sweep`]s each of `cells`: what fails is left for the next sweep.
+pub(crate) async fn sweep_each(d: &Arc<Daemon>, cells: Vec<CellId>) {
+    futures::stream::iter(cells)
         .for_each_concurrent(SWEPT_AT_ONCE, |cell| async move {
             if let Err(err) = sweep(d, cell).await {
                 log::warn!("cladefsd: sweeping the directories of cell {cell}, for later: {err}");

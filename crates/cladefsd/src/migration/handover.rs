@@ -1007,6 +1007,15 @@ async fn accept(
     if staged.iter().any(|s| !s.disk.accepts_new_cells()) {
         return Err(Status::resource_exhausted("hand-over disk no longer takes cells"));
     }
+    // Before the first is asked for: one that lands has this host hold commits that the bucket may
+    // lack, whether or not its answer gets here, or this host's own note of it is made.
+    let persistent = staged.iter().filter(|s| !s.coming.placement.is_ephemeral());
+    host_fs::blocking_async(|| {
+        for s in persistent {
+            d.host.local().count_handing_over(&s.path, s.coming.placement.cell);
+        }
+    })
+    .await;
     let moves = staged.iter().map(|s| moved(&b, p, s));
     let moves = futures::future::join_all(moves).await;
     #[cfg(madsim)]

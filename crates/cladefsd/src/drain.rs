@@ -32,7 +32,8 @@
 //! 4. It asks which cells of this host the bucket may lack commits of still, whoever opened them
 //!    last, or nobody ([`local_cell::Host::unuploaded`]):
 //!    with any, it fails, saying which. A host whose disk goes with it is ended once its daemon
-//!    says it drained, and those commits would go with it.
+//!    says it drained, and those commits would go with it. So it does with a disk it could not
+//!    list, which may have such cells.
 //!
 //! All of it within a bound, `[daemon].drain_secs` seconds ([`bound`]): past it, what is left is
 //! logged, and the daemon exits anyway, failing; its cells' commits that weren't durable are
@@ -131,6 +132,8 @@ pub struct Left {
     /// cladefs: cells that closed without commits they had answered for, which their directories
     /// here lack, and no VM opened since (board 19668).
     pub lost: usize,
+    /// cladefs: disks not listed, as they failed: what commits their cells have there is not known.
+    pub disks: usize,
     /// Un-dropped Peer WAL backup replica sessions still held on this host past the drain bound.
     pub peer_wal_replicas: usize,
 }
@@ -150,6 +153,7 @@ impl std::fmt::Display for Left {
             uploaders,
             unuploaded,
             lost,
+            disks,
             peer_wal_replicas,
         } = self;
         write!(
@@ -162,6 +166,9 @@ impl std::fmt::Display for Left {
         }
         if *lost > 0 {
             write!(f, ", and {lost} cells closed without their last commits")?;
+        }
+        if *disks > 0 {
+            write!(f, ", and {disks} disks whose cells can't be listed")?;
         }
         if *peer_wal_replicas > 0 {
             write!(f, ", and {peer_wal_replicas} Peer WAL backup replicas")?;
@@ -288,6 +295,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     for lost in &lost {
         log::error!("cladefsd: draining: {lost}");
     }
+    let disks = daemon.disk_pool().map_or(0, |pool| pool.unknown());
     match drained {
         Ok(true)
             if !health
@@ -295,6 +303,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                 && fuse_failed == 0
                 && unuploaded.is_empty()
                 && lost.is_empty()
+                && disks == 0
                 && peer_wal_replicas == 0 =>
         {
             Ok(())
@@ -318,6 +327,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
             unuploaded: unuploaded.len(),
             lost: lost.len(),
+            disks,
             peer_wal_replicas,
         }),
     }

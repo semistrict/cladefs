@@ -11,14 +11,17 @@
 //! The bucket is out of reach as the last commits are made, so that no host can have uploaded them
 //! before the move or the crash.
 
-use super::post_copy::{made_cell, quiesce, receive_cells_at, serving, start_at};
+use super::cold_base::wan_world;
+use super::post_copy::{arm, made_cell, quiesce, receive_cells_at, serving, start_at};
 use super::*;
 use bucket_cell::faults::{Gate, Odds};
 use bucket_cell::head;
 use cladefs::cladefsd::control::errno;
 use cladefs::cladefsd::control::proto::{
-    CellHandover, CellKind, FsyncLevel, HandoverCell, ReceiveCellHandoverRequest, StatCellResponse,
+    AbortCellHandoverRequest, CellHandover, CellKind, DeleteCellRequest, FsyncLevel, HandoverCell,
+    ReceiveCellHandoverRequest, StatCellResponse,
 };
+use cladefs::cladefsd::migration::TargetFault;
 use cladefs::cladefsd::{drain::Left, guest::Guest};
 use cladefs::{CellId, Commit, ExtentId};
 use std::collections::BTreeMap;
@@ -65,6 +68,7 @@ struct Scene {
     bucket: Arc<ObjectBucket>,
     gate: Arc<Gate>,
     nodes: Vec<madsim::runtime::NodeHandle>,
+    roots: Vec<PathBuf>,
     manager: madsim::runtime::NodeHandle,
     _ended: Ended,
 }
@@ -96,11 +100,14 @@ async fn write(guest: &Guest, cell: &mut Written, count: u64) {
 
 impl Scene {
     async fn new(count: u8) -> Self {
-        let (bucket, gate) = world();
+        Self::of(count, Kept::peer_wal(count), world()).await
+    }
+
+    async fn of(count: u8, kept: Kept, (bucket, gate): (Arc<ObjectBucket>, Arc<Gate>)) -> Self {
         gate.set(Odds::NONE);
-        let (nodes, _roots) = hosts_keeping(count, &bucket, Kept::peer_wal(count));
+        let (nodes, roots) = hosts_keeping(count, &bucket, kept);
         let ended = Ended(nodes.iter().map(|node| node.id()).collect());
-        let scene = Self { bucket, gate, nodes, manager: manager(), _ended: ended };
+        let scene = Self { bucket, gate, nodes, roots, manager: manager(), _ended: ended };
         for host in 1..=count {
             scene.serves(host).await;
         }
@@ -160,18 +167,31 @@ impl Scene {
     /// move, as its VM manager makes it; the bucket within reach again.
     async fn closed(&self, level: FsyncLevel) -> (Written, CellHandover) {
         let (written, guest) = self.writing(level, 1).await.remove(0);
-        let cell = written.cell;
+        let plan = self.quiesced(&written, guest).await;
+        self.gate.set(Odds::NONE);
+        let stat = self.stat(SOURCE, &written).await.expect("the source's cell");
+        assert!(stat.uploaded < stat.committed, "the source uploaded all of it: {stat:?}");
+        (written, plan)
+    }
+
+    /// Closes `cell`, which `guest` has open at the source, for a move, as its VM manager does: the
+    /// move's plan.
+    async fn quiesced(&self, cell: &Written, guest: Guest) -> CellHandover {
+        let id = cell.cell;
         let quiesced = async move {
-            let barrier = quiesce(cell).await;
+            let barrier = quiesce(id).await;
             guest.close();
             barrier
         };
         let barrier = self.node(SOURCE).spawn(quiesced).await.unwrap();
-        self.gate.set(Odds::NONE);
-        let stat = self.stat(SOURCE, &written).await.expect("the source's cell");
-        assert!(stat.uploaded < stat.committed, "the source uploaded all of it: {stat:?}");
-        let plan = plan(&written, MADE, barrier.committed, barrier.writer_epoch);
-        (written, plan)
+        plan(cell, MADE, barrier.committed, barrier.writer_epoch)
+    }
+
+    /// Has the source end the hand-over of `plan`.
+    async fn aborted(&self, plan: CellHandover) {
+        let request = AbortCellHandoverRequest { plan: Some(plan) };
+        let abort = async move { connect(SOURCE).await.abort_cell_handover(request).await };
+        self.manager.spawn(abort).await.unwrap().unwrap();
     }
 
     /// Moves the cells of `plan` from host `from` to host `to`.
@@ -513,3 +533,113 @@ async fn a_drain_in_an_outage_says_what_it_left(level: FsyncLevel) {
     scene.found_by(3, &cell).await;
 }
 of_each_level!(a_drain_in_an_outage_says_what_it_left);
+
+/// A cell closed for a move that is given up, or never begun, is the source's to upload.
+async fn a_drain_uploads_a_cell_that_never_moved(level: FsyncLevel) {
+    let scene = Scene::new(3).await;
+    let (cell, plan) = scene.closed(level).await;
+    match madsim::rand::random::<u8>() % 3 {
+        0 => {}
+        1 => scene.aborted(plan).await,
+        _ => {
+            drop(scene.offered(plan.clone(), SOURCE).await);
+            scene.aborted(plan).await;
+        }
+    }
+    scene.retired(SOURCE).await;
+    scene.found_by(3, &cell).await;
+}
+of_each_level!(a_drain_uploads_a_cell_that_never_moved);
+
+/// Long after a hand-over was given up, its VM paused all the while, another begins with the same
+/// plan's writer: the source uploads nothing that would have it refused. A Wal cell's backup peer
+/// waits less for its writer: a minute, then takes the cell to upload what it has of it.
+async fn a_cell_given_up_moves_by_another_plan(level: FsyncLevel) {
+    let scene = Scene::new(3).await;
+    let (cell, first) = scene.closed(level).await;
+    drop(scene.offered(first.clone(), SOURCE).await);
+    scene.aborted(first.clone()).await;
+    a_while(Duration::from_secs(if level == FsyncLevel::Ordered { 200 } else { 40 })).await;
+    let second = CellHandover { secret: vec![0x76; 32], ..first };
+    scene.moves(second, SOURCE, 2).await;
+    scene.retired(2).await;
+    scene.found_by(3, &cell).await;
+}
+of_each_level!(a_cell_given_up_moves_by_another_plan);
+
+/// A move that landed, its target stopped before it noted that: its drain asks the cell's head, as
+/// the drain of the next daemon there does.
+async fn a_drain_uploads_what_moved_unheard(level: FsyncLevel) {
+    let scene = Scene::new(3).await;
+    let (cell, plan) = scene.closed(level).await;
+    let offered = scene.offered(plan, SOURCE).await;
+    arm(&scene.node(2), Some(TargetFault::AfterAccept)).await;
+    let moved = async move { receive_cells_at(2, offered).await };
+    scene.manager.spawn(moved).await.unwrap().unwrap_err();
+    // Board 20242: a daemon that restarted needs the backup peer of a Wal cell, which it may be.
+    if level == FsyncLevel::Ordered && madsim::rand::random() {
+        restart_host(scene.node(2).id()).await;
+        scene.serves(2).await;
+    }
+    scene.retired(2).await;
+    scene.found_by(3, &cell).await;
+}
+of_each_level!(a_drain_uploads_what_moved_unheard);
+
+/// A daemon that booted without one of its disks can't say what is there, whether or not that is the
+/// one with commits of its cell's: its drain says so, and the next daemon with the disk uploads them.
+#[madsim::test]
+async fn a_drain_vouches_for_no_disk_it_never_saw() {
+    let kept = Kept { extra_rw_disks: 1, ..Kept::peer_wal(3) };
+    let scene = Scene::of(3, kept, world()).await;
+    let (cell, guest) = scene.writing(FsyncLevel::Ordered, 1).await.remove(0);
+    // Past the flush of the last commits, which a loss of power takes else.
+    madsim::time::sleep(Duration::from_secs(2)).await;
+    let node = scene.node(SOURCE).id();
+    kill_down(node).await;
+    drop(guest);
+    scene.gate.set(Odds::NONE);
+    let disk = if madsim::rand::random() { "disk0" } else { "disk1" };
+    let disk = scene.roots[0].join(disk);
+    host_fs::faults::kill_disk(node, &disk);
+    node_local::start(node);
+    scene.serves(SOURCE).await;
+    let left = scene.drained(SOURCE, Duration::from_secs(20)).await.unwrap_err();
+    assert_eq!(left.disks, 1, "{left}");
+    host_fs::faults::revive_disk(node, &disk);
+    restart_host(node).await;
+    scene.serves(SOURCE).await;
+    scene.retired(SOURCE).await;
+    scene.found_by(3, &cell).await;
+}
+
+/// The deletion of a cell just moved waits for no upload of it, which over a slow link takes long.
+#[madsim::test]
+async fn a_deletion_waits_for_no_upload() {
+    let (_, gate) = world();
+    let (bucket, link) = wan_world();
+    let scene = Scene::of(2, Kept::peer_wal(2), (bucket, gate)).await;
+    let cell = made_cell(&scene.manager, CellKind::Disk, FsyncLevel::Ordered).await;
+    let mut cell = Written { cell, level: FsyncLevel::Ordered, blocks: BTreeMap::new() };
+    let writing = async move {
+        let guest = guest().await;
+        guest.open_cell(cell.id()).await.unwrap();
+        write(&guest, &mut cell, 1).await;
+        guest.commit(Commit::Uploaded).await.unwrap();
+        // A head goes in a moment, the cell's blocks in minutes.
+        link.set_wan(Duration::ZERO, 2 << 10);
+        write(&guest, &mut cell, 100).await;
+        (cell, guest)
+    };
+    let (cell, guest) = scene.node(SOURCE).spawn(writing).await.unwrap();
+    let plan = scene.quiesced(&cell, guest).await;
+    scene.moves(plan, SOURCE, 2).await;
+    a_while(Duration::from_secs(10)).await;
+    let deleting = async move {
+        let request = DeleteCellRequest { tenant: 0, cell: cell.cell };
+        within(Duration::from_secs(20), connect(2).await.delete_cell(request)).await
+    };
+    let deleted = scene.manager.spawn(deleting).await.unwrap();
+    deleted.unwrap_or_else(|bound| panic!("the deletion waited: {bound}")).unwrap();
+    scene.drained(2, DRAIN).await.unwrap();
+}
