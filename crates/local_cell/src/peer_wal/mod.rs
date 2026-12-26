@@ -367,6 +367,7 @@ impl Reading {
     /// none, at its end.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn next(&mut self) -> Result<Vec<ReplicaRecord>, PeerWalError> {
+        fail::fail_point!("peer_wal::read", |_| Err(PeerWalError::Io("failpoint".into())));
         let left = self.len.saturating_sub(self.at);
         let mut wanted = READ_AT_ONCE.min(left);
         let mut records = Vec::new();

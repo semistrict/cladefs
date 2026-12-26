@@ -17,8 +17,8 @@
 
 use super::device::MadsimGuestDevice;
 use super::{
-    Bound, Cuts, Kept, block_of, connect, daemon_on, guest, hosts_keeping, kill_down, manager,
-    peer, within, world, world_of_objects,
+    Bound, Cuts, Kept, RemoveFailpoint, block_of, connect, daemon_on, guest, hosts_keeping,
+    kill_down, manager, peer, within, world, world_of_objects,
 };
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -789,7 +789,8 @@ struct LostWriter {
 }
 
 impl LostWriter {
-    /// The bucket has the cell's first commit, and the peer one more of each of `lens` bytes.
+    /// The bucket has the cell's first commit, and the peer one more of each of `lens` bytes, which
+    /// no compression makes fewer.
     async fn after(lens: Vec<usize>) -> Self {
         let (bucket, faults) = world();
         faults.set(Odds::NONE);
@@ -821,9 +822,10 @@ impl LostWriter {
             attached_tx.send(()).unwrap();
 
             write_tail_rx.await.unwrap();
-            for (idx, len) in lens.into_iter().enumerate() {
+            for len in lens {
                 let seq = g.next_sequence().await.unwrap();
-                let bytes = wal_block(311 + idx as u64, seq, len);
+                let mut bytes = vec![0; len];
+                madsim::rand::RngCore::fill_bytes(&mut madsim::rand::thread_rng(), &mut bytes);
                 g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &bytes).await.unwrap();
                 g.commit(cladefs::Commit::Ordered).await.unwrap();
                 expected.insert(seq, bytes);
@@ -872,27 +874,42 @@ async fn peer_wal_writer_crash_recovers_acked_tail_from_backup_peer() {
     LostWriter::after(vec![4096, 16 * 1024, 96 * 1024, 8192]).await.is_taken_whole().await;
 }
 
-/// The peer answers no more, at some moment of a takeover: it ends all the same, and once the peer
-/// is back the cell is taken whole.
+/// The peer answers no more once it has sent some of what it holds, or none: the takeover ends all
+/// the same, and once the peer is back the cell is taken whole.
 #[madsim::test]
 async fn peer_wal_takeover_cut_off_from_its_peer_midway_ends_and_is_made_again() {
     let _latency = WalLatencyGuard::nvme();
-    let lost = LostWriter::after((0..24).map(|n| 4096 << (n % 5)).collect()).await;
+    // Several times what the peer reads at once. What it read is on its way at once, and a cut
+    // holds back only what is sent after it.
+    let lost = LostWriter::after(vec![96 * 1024; 48]).await;
     let LostWriter { cell, backup, replacement, .. } = lost;
+    let [peer, taker] = [backup, replacement].map(|h| lost.nodes[(h - 1) as usize].id());
+    let before = madsim::rand::Rng::gen_range(&mut madsim::rand::thread_rng(), 0..4);
+    let reads = std::sync::atomic::AtomicU32::new(0);
+    let cut = Arc::new(std::sync::Mutex::new(None));
+    let cut_off = Arc::clone(&cut);
+    let simulation = std::thread::current().id();
+    let reading = RemoveFailpoint("peer_wal::read");
+    fail::cfg_callback("peer_wal::read", move || {
+        if std::thread::current().id() != simulation || madsim::plugin::node() != peer {
+            return;
+        }
+        if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= before {
+            cut_off.lock().unwrap().get_or_insert_with(|| Cuts::default().both_ways(peer, taker));
+        }
+    })
+    .unwrap();
     let taking = lost.mgr.spawn(async move {
         connect(replacement).await.create_cell(take_wal_request(cell, 15, false)).await.map(drop)
     });
-    let midway = madsim::rand::Rng::gen_range(&mut madsim::rand::thread_rng(), 0..80);
-    madsim::time::sleep(Duration::from_millis(midway)).await;
-    let cuts = Cuts::default();
-    let [backup, replacement] = [backup, replacement].map(|h| lost.nodes[(h - 1) as usize].id());
-    let cut = cuts.both_ways(backup, replacement);
-    // Taken before the cut, refused, or refused as it is another's by a token since: it ends.
-    within(Duration::from_secs(45), taking)
+    let taken = within(Duration::from_secs(45), taking)
         .await
         .expect("the takeover waits for good")
-        .unwrap()
-        .ok();
+        .unwrap();
+    drop(reading);
+    let cut = cut.lock().unwrap().take();
+    assert!(cut.is_some(), "the peer was not cut off: {taken:?}");
+    assert!(taken.is_err(), "the cell was taken without what its peer had yet to send");
     drop(cut);
     lost.is_taken_whole().await;
 }
@@ -1236,12 +1253,6 @@ async fn peer_wal_clean_close_detaches_before_checkpoint() {
     // after we arm the `writer::checkpoint` failpoint and restore the bucket.
     madsim::time::sleep(Duration::from_millis(50)).await;
 
-    struct RemoveFailpoint(&'static str);
-    impl Drop for RemoveFailpoint {
-        fn drop(&mut self) {
-            fail::remove(self.0);
-        }
-    }
     let (cp_tx, mut cp_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
     let objects_cb = Arc::clone(&objects);
     let head_path = object_store::path::Path::from(bucket_cell::layout::head(cell_id));
@@ -1343,12 +1354,6 @@ async fn peer_wal_cut_short_interrupts_stalled_detach() {
     expected.insert(s1, b1);
     let attached = wait_for_attached_peer(&bucket, cell, ATTACH_WITHIN).await;
 
-    struct RemoveFailpoint(&'static str);
-    impl Drop for RemoveFailpoint {
-        fn drop(&mut self) {
-            fail::remove(self.0);
-        }
-    }
     let detach_stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stalled_cb = Arc::clone(&detach_stalled);
     let faults_cb = Arc::clone(&faults);
