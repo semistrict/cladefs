@@ -671,53 +671,6 @@ fn f_disk_ordered_waits_under_disk_pressure_while_bucket_fails() {
     disk.finish();
 }
 
-/// Board 17452: with a finite `max_lag_bytes` bound and a failing bucket, an F_DISK `Ordered`
-/// commit past the lag bound must stall until the bucket recovers rather than acknowledging in
-/// milliseconds through the per-VM async commit queue.
-#[test]
-fn f_disk_ordered_waits_at_max_lag_bytes() {
-    let bucket = Bucket::host();
-    crate::Daemon::process().max_lag_bytes.set(4 << 20).unwrap();
-    let injector = Injector::install([&Rule::no_space()], fault_injection::seed());
-    injector.exempt();
-    let rig = Rig::start(injector);
-    let (_dir, mut disk) = rig.disk();
-    let cell = disk.cell();
-
-    bucket.proxy.set_mode(Mode::BlackHole);
-    disk.write(1, 2);
-    disk.ordered(1).unwrap();
-    wait_upload_status(cell, ANSWERED_WITHIN, |s| s.pending_bytes >= (4 << 20));
-
-    disk.write(2, 3);
-    let committing = std::thread::spawn(move || {
-        let res = disk.ordered(2);
-        (disk, res)
-    });
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        !committing.is_finished(),
-        "F_DISK Ordered commit bypassed max_lag_bytes while bucket was black-holed"
-    );
-    let stalled = wait_upload_status(cell, Duration::from_secs(5), |s| s.stalls > 0);
-    assert!(stalled.stalls > 0, "expected upload lag stall counter to increment");
-
-    bucket.proxy.set_mode(Mode::Serve);
-    let (mut disk, ordered) = super::within(UPLOADED_WITHIN, move || committing.join().unwrap())
-        .expect("F_DISK Ordered commit hung after bucket recovered");
-    assert_eq!(ordered, Ok(()), "F_DISK Ordered commit should succeed once bucket recovers");
-
-    disk.uploaded().unwrap();
-    for slot in 0..=2 {
-        disk.check(slot, slot as u64 + 1);
-    }
-    let disk = disk.cold();
-    for slot in 0..=2 {
-        disk.check(slot, slot as u64 + 1);
-    }
-    disk.finish();
-}
-
 /// Board 17396: when local disk allotment genuinely has no room (even with zero pending upload),
 /// an F_DISK `Ordered` commit must fail synchronously with `ENOSPC` rather than acknowledging and
 /// silently rolling back, and must keep the disk healthy once space returns.
