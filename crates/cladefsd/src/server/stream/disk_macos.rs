@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::server::Peer;
+use block_device::ranges::{BoundedRanges, Full};
 use block_device::{Relocated, Relocating, Unflushed};
 use cladefs_fs::{Relocator, Stopping};
 use std::sync::Weak;
@@ -99,7 +100,7 @@ impl Connection {
             window_len,
             size,
             mapped_chunks: std::collections::BTreeMap::new(),
-            pending_discards: Vec::new(),
+            pending_discards: BoundedRanges::new(crate::memory_backend::MAX_DISK_PENDING_DISCARDS),
             failed: false,
         });
         Ok(size)
@@ -352,11 +353,13 @@ impl Connection {
         if len == 0 || !at.is_multiple_of(unit) || !len.is_multiple_of(unit) {
             return Err(Errno::EINVAL);
         }
+        // As the memory backend's (`Vm::discard_disk`): the guest commits, and asks again.
+        let added = disk.pending_discards.add(at..end).map_err(|Full| Errno::EAGAIN)?;
         if let Err(err) = disk.blocks.discard(at, len) {
+            disk.pending_discards.undo(added);
             log::error!("cladefsd: discarding {len} bytes of DAX disk at {at:#x}: {err:#}");
             return Err(Errno::EIO);
         }
-        block_device::ranges::add_range(&mut disk.pending_discards, at..end);
         // For already-populated chunk ranges `[chunk_start..mapped_end)`, publish `Zeros`
         // (`Private::End`) into `DaxWindow` so live sibling blocks in the same 16 KiB Apple
         // Silicon host page stay mapped while any `Unit::Private` / `Unit::CleanPrivate` within

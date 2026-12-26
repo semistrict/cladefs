@@ -10,7 +10,7 @@
 //! pipeline for direct SQLite (`sqlite_cladefs`) and unkernel DAX (`cladefs_gofer`) clients.
 
 use super::*;
-use block_device::ranges::{add_range, sub_range};
+use block_device::ranges::{BoundedRanges, Full};
 use block_device::{BlockDevice, Contents, Relocated, Relocating, Unflushed};
 use cladefs_fs::{Relocator, Stopping};
 use cladefs_wire::codec::{BlockAttached, BlockRun};
@@ -61,7 +61,8 @@ const ENOSPC_RETRY_DELAY: Duration = Duration::from_millis(50);
 /// while permanent disk-full never hangs `drain()` or wedges clients retrying `ENOSPC` forever).
 const MAX_ENOSPC_RETRY_WITHOUT_UPLOADS: Duration = Duration::from_secs(5);
 
-/// Maximum coalesced disjoint discard ranges queued between `BLOCK_DISCARD` and `BLOCK_COMMIT`.
+/// Maximum coalesced disjoint discard ranges queued between `BLOCK_DISCARD` and `BLOCK_COMMIT`:
+/// one more is refused with `EAGAIN`.
 const MAX_PENDING_DISCARDS: usize = 4096;
 
 /// Maximum retries in `fault_map` if a concurrent flush advances `BlockDevice::tree_epoch()`.
@@ -208,19 +209,6 @@ impl Drop for BudgetedBuf {
     }
 }
 
-/// Inserts `range` into a sorted, coalesced discard list, refusing disjoint growth past
-/// [`MAX_PENDING_DISCARDS`] so a client cannot grow daemon memory without committing.
-fn add_discard_range(ranges: &mut Vec<Range<u64>>, range: Range<u64>) -> Result<(), Errno> {
-    add_range(ranges, range.clone());
-    // One more than before, so `range` met none of the others: taking it out leaves them as they
-    // were.
-    if ranges.len() > MAX_PENDING_DISCARDS {
-        sub_range(ranges, range);
-        return Err(Errno::EAGAIN);
-    }
-    Ok(())
-}
-
 struct QueuedCommit {
     seq: u64,
     enqueued_at: tokio::time::Instant,
@@ -244,7 +232,7 @@ struct QueueState {
     closing: bool,
     failed: Option<Errno>,
     has_staged: bool,
-    pending_discards: Vec<Range<u64>>,
+    pending_discards: BoundedRanges,
     buf_pool: Vec<BudgetedBuf>,
     buf_pool_cap: usize,
 }
@@ -263,7 +251,7 @@ impl Default for QueueState {
             closing: false,
             failed: None,
             has_staged: false,
-            pending_discards: Vec::new(),
+            pending_discards: BoundedRanges::new(MAX_PENDING_DISCARDS),
             buf_pool: Vec::new(),
             buf_pool_cap: 0,
         }
@@ -486,7 +474,10 @@ impl BlockImage {
         if s.closing {
             return Err(Errno::EIO);
         }
-        add_discard_range(&mut s.pending_discards, offset..offset + len)
+        match s.pending_discards.add(offset..offset + len) {
+            Ok(_) => Ok(()),
+            Err(Full) => Err(Errno::EAGAIN),
+        }
     }
 
     /// Pure synchronous fast path for non-blocking `Ordered` commits (`!sync && !uploaded && !more`)
@@ -526,7 +517,7 @@ impl BlockImage {
             let seq = s.next_seq;
             s.next_seq = seq.wrapping_add(1).max(1);
             s.enqueued_seq = seq;
-            let discards = std::mem::take(&mut s.pending_discards);
+            let discards = s.pending_discards.take();
             bytes.copy_into(&mut bbuf.buf);
             s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
             s.queue.push_back(QueuedCommit {
@@ -589,7 +580,7 @@ impl BlockImage {
                     let seq = s.next_seq;
                     s.next_seq = seq.wrapping_add(1).max(1);
                     s.enqueued_seq = seq;
-                    let discards = std::mem::take(&mut s.pending_discards);
+                    let discards = s.pending_discards.take();
                     bbuf.buf.resize(bytes.len(), 0);
                     bytes.copy_to(&mut bbuf.buf);
                     s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
@@ -653,7 +644,7 @@ impl BlockImage {
                             let seq = s.next_seq;
                             s.next_seq = seq.wrapping_add(1).max(1);
                             s.enqueued_seq = seq;
-                            let discards = std::mem::take(&mut s.pending_discards);
+                            let discards = s.pending_discards.take();
                             bbuf.buf.resize(bytes.len(), 0);
                             bytes.copy_to(&mut bbuf.buf);
                             s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
@@ -723,7 +714,7 @@ impl BlockImage {
                     let seq = s.next_seq;
                     s.next_seq = seq.wrapping_add(1).max(1);
                     s.enqueued_seq = seq;
-                    let discards = std::mem::take(&mut s.pending_discards);
+                    let discards = s.pending_discards.take();
                     bbuf.buf.resize(bytes.len(), 0);
                     bytes.copy_to(&mut bbuf.buf);
                     s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
@@ -778,7 +769,7 @@ impl BlockImage {
                 let seq = s.next_seq;
                 s.next_seq = seq.wrapping_add(1).max(1);
                 s.enqueued_seq = seq;
-                let discards = std::mem::take(&mut s.pending_discards);
+                let discards = s.pending_discards.take();
                 s.queue.push_back(QueuedCommit {
                     seq,
                     enqueued_at: tokio::time::Instant::now(),
