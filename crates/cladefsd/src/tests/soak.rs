@@ -39,7 +39,9 @@
 //! `BlockDevice::stage` takes in part, while the daemon reclaims the disk's private pages: it reads
 //! each slot back before writing it again, and the whole disk cold from its committed image at the
 //! end. It writes at the same rate as an extent writer so it crosses the lag bound while the bucket
-//! fails, and every rate, lag, and stall oracle holds all five writers (board 17452).
+//! fails, and every lag and stall oracle holds all five writers (board 17452). The rate's holds it
+//! but while the bucket is slow: the soak's daemon has no part cache, so that a slot uploaded reads
+//! back from the bucket, a MiB each of its latencies. It catches up once the bucket is slow no more.
 //! `crates/cladefs/mutants.sh` puts back TASK-314's dropped failures and TASK-317's copy of each
 //! upload's bytes for each try, and sees this fail.
 
@@ -445,10 +447,12 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
         // Before the bucket fails, every writer kept to its rate, at which they write past
         // the lag bound while it fails: a host too slow to write that fast commits nothing waiting
         // at the bound, which says nothing of the daemon (board 7056, a debug build on CI's
-        // runners).
+        // runners). But the F_DISK writer while the bucket is slow, whose reads of what it wrote
+        // wait for the bucket, whatever the host: that it stalls at the bound is checked below.
         if fault.failing == Failing::Not && answered_again.is_none() {
+            let held = if fault.latency.is_zero() { VMS } else { EXTENT_VMS };
             let due = (rate as f64 * began.elapsed().as_secs_f64() * 0.9) as u64;
-            for (vm, wrote) in wrote.iter().enumerate() {
+            for (vm, wrote) in wrote[..held].iter().enumerate() {
                 let bytes = wrote.bytes.load(Ordering::Relaxed);
                 assert!(
                     bytes >= due,
