@@ -13,10 +13,10 @@
 mod common;
 
 use cladefs::cladefsd::control::proto::{FsyncLevel, StatCellRequest};
+use cladefs::testing::HeldAddress;
 use common::{WAL, by_name, create, grant, load, of_cell, open, rows, take};
 use rusqlite::{Connection, params};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::net::TcpListener;
 use std::path::Path;
 use std::sync::mpsc;
 
@@ -139,11 +139,7 @@ fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
     for sub in ["disk0", "peer-disk0", "bucket"] {
         std::fs::create_dir(dir.path().join(sub)).unwrap();
     }
-    let (port_a, port_b) = {
-        let la = TcpListener::bind("127.0.0.1:0").unwrap();
-        let lb = TcpListener::bind("127.0.0.1:0").unwrap();
-        (la.local_addr().unwrap().port(), lb.local_addr().unwrap().port())
-    };
+    let (at, peer_at) = (HeldAddress::new(), HeldAddress::new());
     let peer_config_path = dir.path().join("peer.toml");
     std::fs::write(
         &peer_config_path,
@@ -151,7 +147,7 @@ fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
             "[daemon]\ncontrol_socket = \"{}\"\nvm_socket = \"{}\"\ntoken = 2\n\
              [bucket]\nurl = \"file://{}/\"\n\
              [memory]\nbytes = \"256MiB\"\n\
-             [peers]\naddress = \"127.0.0.1:{port_b}\"\npeers = [\"127.0.0.1:{port_a}\"]\n\
+             [peers]\naddress = \"{peer_at}\"\npeers = [\"{at}\"]\n\
              insecure_disable_mtls = true\n\
              [[disks]]\nid = \"disk0\"\npath = \"{}\"\n",
             peer_control.display(),
@@ -168,7 +164,7 @@ fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
             "[daemon]\ncontrol_socket = \"{}\"\ntoken = 1\n\
              [bucket]\nurl = \"file://{}/\"\n\
              [memory]\nbytes = \"256MiB\"\n\
-             [peers]\naddress = \"127.0.0.1:{port_a}\"\npeers = [\"127.0.0.1:{port_b}\"]\n\
+             [peers]\naddress = \"{at}\"\npeers = [\"{peer_at}\"]\n\
              insecure_disable_mtls = true\n\
              [[disks]]\nid = \"disk0\"\npath = \"{}\"\n",
             control.display(),

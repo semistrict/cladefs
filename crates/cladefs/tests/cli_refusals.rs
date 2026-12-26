@@ -78,6 +78,13 @@ fn malformed_arguments_are_rejected_before_startup() {
     let bucket = ["--listen", "0.0.0.0:9000", "--data-dir", "/data/s3", "--bucket", "cladefs",
         "--faults", "--invalid"];
     refuses(s3, &bucket, 1, "unknown argument \"--invalid\"");
+    let vm_crash = env!("CARGO_BIN_EXE_cladefs-vm-crash");
+    refuses(vm_crash, &["--invalid"], 1, "its role is host");
+    refuses(vm_crash, &["host", "control.sock"], 1, "usage: cladefs-vm-crash host");
+    #[rustfmt::skip]
+    let host = ["host", "/run/cladefsd/control.sock", "/run/cladefsd/vms.sock", "/vm", "/run/vm",
+        "--rounds", "3", "--steps", "24", "--invalid"];
+    refuses(vm_crash, &host, 1, "unexpected [\"--invalid\"]");
 }
 
 #[test]

@@ -8,9 +8,9 @@
 # and `unkernel-fs-hardened`) into a single directory suitable for shipping or
 # hosting alongside distributed binaries.
 #
-# Reads the exact pinned Linux commit directly from
-# `gpl/unkernel/kernel/build.sh` so the bundle can never drift from
-# the sources that built the binaries.
+# Reads the exact pinned commits of Linux and rekernel (its patches to Rust's std)
+# directly from `gpl/unkernel/kernel/build.sh` and `tools/bazel/unkernel.bzl` so the
+# bundle can never drift from the sources that built the binaries.
 #
 # Usage:
 #   ./gpl/bundle-source.sh <output-dir>
@@ -51,6 +51,14 @@ if [[ -z "$LINUX_REPO" || -z "$LINUX_BASE" ]]; then
     exit 1
 fi
 
+BAZEL_PINS=$(git -C "$ROOT" show "$CLADEFS_COMMIT:tools/bazel/unkernel.bzl")
+REKERNEL_REPO=$(sed -n 's/^_REKERNEL_REPO = "\(.*\)"$/\1/p' <<< "$BAZEL_PINS")
+REKERNEL_COMMIT=$(sed -n 's/^_REKERNEL_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' <<< "$BAZEL_PINS")
+if [[ -z "$REKERNEL_REPO" || -z "$REKERNEL_COMMIT" ]]; then
+    echo "error: failed to parse _REKERNEL_REPO/_REKERNEL_COMMIT from tools/bazel/unkernel.bzl" >&2
+    exit 1
+fi
+
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
 # An older bundle can contain archives that are no longer in the manifest.
@@ -72,14 +80,21 @@ git -C "$ROOT" show "$CLADEFS_COMMIT:gpl/LICENSE" > "$OUT_DIR/LICENSE"
 git -C "$ROOT" archive -o "$OUT_DIR/cladefs-unkernel-patches.tar.gz" "$CLADEFS_COMMIT:gpl" patches
 git -C "$ROOT" archive -o "$OUT_DIR/cladefs-unkernel-dax-src.tar.gz" "$CLADEFS_COMMIT:gpl" cladefs_unkernel_dax
 
-echo "==> Fetching upstream Linux source at $LINUX_BASE ($LINUX_REPO)"
-LINUX_TMP=$(mktemp -d)
-trap 'rm -rf "$LINUX_TMP"' EXIT
-git init -q "$LINUX_TMP/linux"
-git -C "$LINUX_TMP/linux" remote add origin "$LINUX_REPO"
-git -C "$LINUX_TMP/linux" fetch --depth 1 origin "$LINUX_BASE"
-git -C "$LINUX_TMP/linux" archive --format=tar.gz --prefix="linux-${LINUX_BASE:0:12}/" "$LINUX_BASE" \
-    -o "$OUT_DIR/linux-${LINUX_BASE:0:12}.tar.gz"
+FETCH_TMP=$(mktemp -d)
+trap 'rm -rf "$FETCH_TMP"' EXIT
+# archive_upstream NAME REPO COMMIT [PATH...] archives COMMIT of REPO, or its PATHs alone.
+archive_upstream() {
+    local name=$1 repo=$2 commit=$3
+    shift 3
+    echo "==> Fetching upstream $name source at $commit ($repo)"
+    git init -q "$FETCH_TMP/$name"
+    git -C "$FETCH_TMP/$name" fetch --depth 1 "$repo" "$commit"
+    git -C "$FETCH_TMP/$name" archive --format=tar.gz --prefix="$name-${commit:0:12}/" \
+        -o "$OUT_DIR/$name-${commit:0:12}.tar.gz" "$commit" "$@"
+}
+archive_upstream linux "$LINUX_REPO" "$LINUX_BASE"
+archive_upstream rekernel "$REKERNEL_REPO" "$REKERNEL_COMMIT" \
+    examples/codex-wasm64/LICENSE-{MIT,APACHE} examples/codex-wasm64/patches
 
 echo "==> Writing MANIFEST.txt"
 (
@@ -91,6 +106,8 @@ echo "==> Writing MANIFEST.txt"
         echo "wabt_commit=$WABT_COMMIT"
         echo "linux_repo=$LINUX_REPO"
         echo "linux_commit=$LINUX_BASE"
+        echo "rekernel_repo=$REKERNEL_REPO"
+        echo "rekernel_commit=$REKERNEL_COMMIT"
         echo ""
         echo "# SHA-256 checksums"
         ARCHIVES=(
@@ -102,6 +119,7 @@ echo "==> Writing MANIFEST.txt"
             unkernel-src.tar.gz
             wabt-src.tar.gz
             "linux-${LINUX_BASE:0:12}.tar.gz"
+            "rekernel-${REKERNEL_COMMIT:0:12}.tar.gz"
         )
         if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${ARCHIVES[@]}"

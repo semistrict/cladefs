@@ -1579,6 +1579,161 @@ async fn cancelling_an_unread_stream_releases_the_writer_and_idle_cleanup_retrie
         .unwrap();
 }
 
+/// Which copy of a cell between two hosts a drain meets.
+#[derive(Clone, Copy, PartialEq)]
+enum Copying {
+    /// Live, at the host that pulls it.
+    LiveIn,
+    /// Of the closed cell, at the host that pulls it, the hand-over undecided.
+    ClosingIn,
+    /// Live, at the host that sends it.
+    LiveOut,
+}
+
+/// Drains a host in the middle of `copying`, its connection to the other host open and silent, as
+/// that of one whose kernel crashed is until a ping goes unanswered: the drain waits for nothing of
+/// it, and leaves the cell to its source. The source's disk stalls, or the target doesn't read.
+async fn a_drain_leaves_a_copy(copying: Copying) {
+    use cladefs::cladefsd::{
+        control::proto::{
+            AbortCellHandoverRequest, AllowCellPreCopyRequest, PreCopyCellHandoverRequest,
+            ReceiveCellHandoverRequest,
+        },
+        migration::stalled_pre_copy,
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let plan = CellHandover {
+        source_memory_cell: 0,
+        tenant: 0,
+        secret: vec![74; 32],
+        cells: vec![HandoverCell {
+            cell,
+            source_token: 10,
+            target_token: 12,
+            ..Default::default()
+        }],
+    };
+    let allowed = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
+    let closing = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: vec![] };
+    let digests = mgr
+        .spawn(async move {
+            connect(2).await;
+            let mut source = connect(1).await;
+            if copying == Copying::ClosingIn {
+                source.start_cell_handover(closing).await.unwrap().into_inner().digests
+            } else {
+                source.allow_cell_pre_copy(allowed).await.unwrap();
+                vec![]
+            }
+        })
+        .await
+        .unwrap();
+    let source_disk = roots[0].join("cells");
+    if copying != Copying::LiveOut {
+        host_fs::faults::stall_disk(nodes[0].id(), &source_disk);
+    }
+    let live = plan.clone();
+    let abort = plan.clone();
+    let pulling = match copying {
+        Copying::LiveOut => None,
+        Copying::LiveIn => Some(mgr.spawn(async move {
+            let copy = PreCopyCellHandoverRequest {
+                plan: Some(live),
+                peer: peer(1).to_string(),
+                max_rounds: 16,
+                stop_below_bytes: 0,
+            };
+            connect(2).await.pre_copy_cell_handover(copy).await.map(drop)
+        })),
+        Copying::ClosingIn => Some(mgr.spawn(async move {
+            let receive =
+                ReceiveCellHandoverRequest { plan: Some(live), digests, peer: peer(1).to_string() };
+            connect(2).await.receive_cell_handover(receive).await.map(drop)
+        })),
+    };
+    let tenant = roots[1].join("cells").join(base32_id::Padded(0).to_string());
+    let staged = move || {
+        host_fs::may_block(|| match host_fs::read_dir(&tenant) {
+            Ok(entries) => entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".staging-"))
+                .count(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => panic!("listing the target's cells: {err}"),
+        })
+    };
+    // The drain's bound is far below the copies' limits, and a daemon with nothing to wait for
+    // takes a moment.
+    const PROMPT: Duration = Duration::from_secs(3);
+    let draining = if copying == Copying::LiveOut { &nodes[0] } else { &nodes[1] };
+    draining
+        .spawn(async move {
+            let d = serving().await;
+            let unread = if copying == Copying::LiveOut {
+                Some(stalled_pre_copy(&d, plan).await.unwrap())
+            } else {
+                while staged() == 0 {
+                    madsim::time::sleep(Duration::from_micros(100)).await;
+                }
+                None
+            };
+            // Whatever was on the wire has arrived: the copy waits for what doesn't come.
+            madsim::time::sleep(Duration::from_millis(500)).await;
+            if let Some(closed) = &unread {
+                assert!(!closed(), "the live copy ended before the drain");
+            } else {
+                assert_eq!(staged(), 1, "the copy ended before the drain");
+            }
+            assert_eq!(d.drain(PROMPT).await, Ok(()), "the drain waited for a silent host");
+            if let Some(closed) = &unread {
+                assert!(closed(), "the live copy outlived the drain");
+            } else {
+                assert_eq!(staged(), 0, "the copy's files outlived it");
+            }
+        })
+        .await
+        .unwrap();
+    if let Some(pulling) = pulling {
+        let err = pulling.await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+    }
+    if copying != Copying::LiveOut {
+        host_fs::faults::unstall_disk(nodes[0].id(), &source_disk);
+    }
+    let id = CellId { tenant: 0, id: cell };
+    if copying == Copying::ClosingIn {
+        let h = head::get(&*bucket, id).await.unwrap().unwrap();
+        assert_eq!(h.transfer.unwrap().decision(), None, "a cut-off copy decided the hand-over");
+        mgr.spawn(async move {
+            let abort = AbortCellHandoverRequest { plan: Some(abort) };
+            connect(1).await.abort_cell_handover(abort).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    let h = head::get(&*bucket, id).await.unwrap().unwrap();
+    assert!(h.transfer.is_none());
+}
+
+#[madsim::test]
+async fn a_drain_leaves_a_live_copy_from_a_silent_host() {
+    a_drain_leaves_a_copy(Copying::LiveIn).await;
+}
+
+#[madsim::test]
+async fn a_drain_leaves_a_closing_copy_from_a_silent_host() {
+    a_drain_leaves_a_copy(Copying::ClosingIn).await;
+}
+
+#[madsim::test]
+async fn a_drain_leaves_a_live_copy_to_a_silent_host() {
+    a_drain_leaves_a_copy(Copying::LiveOut).await;
+}
+
 // Delay initial disk selection, before scratch exists. Destination-only
 // cancellation must stop the whole call even while the source still grants it.
 #[madsim::test]

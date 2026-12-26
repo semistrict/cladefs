@@ -40,6 +40,11 @@ impl Ages {
         }
     }
 
+    /// The latest one waiting, if any waits.
+    pub(super) fn latest(&self) -> Option<u64> {
+        self.0.back().map(|&(epoch, _)| epoch)
+    }
+
     /// When the oldest one waiting was seen first, if any waits.
     pub(super) fn oldest(&self) -> Option<SystemTime> {
         self.0.front().map(|&(_, seen)| seen)
