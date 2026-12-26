@@ -72,7 +72,7 @@ pub fn replay_corpus_and_report() -> (CoverageReport, usize) {
     let mut merged = CoverageReport::default();
     let aims: BTreeMap<_, _> =
         corpus::aimed_seeds().into_iter().map(|aimed| (aimed.tape, aimed.reaches)).collect();
-    for seed in corpus::all_seeds() {
+    for seed in corpus::all_seeds().into_iter().chain(corpus::rare_seeds()) {
         let mut trace = StateTrace::default();
         let report = run_tape(&seed, &mut trace);
         let _ = cov.harvest();

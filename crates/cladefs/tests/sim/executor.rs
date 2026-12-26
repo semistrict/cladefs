@@ -13,8 +13,8 @@ use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, cells_marked, control, 
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::model::{
-    BlockSpec, CellModel, ClusterModel, Ending, Handing, Migrating, PinnedReader, Publicness,
-    VersionSnapshot, is_loss_error, says_wal_held,
+    BlockSpec, CellModel, ClusterModel, Ending, Handing, Migrating, Offer, PinnedReader,
+    Publicness, VersionSnapshot, is_loss_error, says_wal_held,
 };
 use super::observer::{
     ActiveFaults, CoverageReport, Outcome, ProtocolObserver, StepObservation, WalPhase, steps_told,
@@ -433,10 +433,10 @@ impl ExecCtx {
         }
     }
 
-    /// The incarnation `host` holds ephemeral cells as; 0 if it is down.
+    /// The incarnation `host` holds ephemeral cells as, though it be down or booting; 0 if it never
+    /// had one on its disk.
     pub(super) fn ephemeral_incarnation(&self, host: u8) -> u64 {
-        let daemon = self.cluster.state.daemon(host);
-        daemon.map_or(0, |d| cladefs::ephemeral_host::incarnation_on(d.host()))
+        self.cluster.state.incarnation(host).unwrap_or(0)
     }
 
     async fn connect_guest_for(&self, host: u8, tenant: u64) -> Result<Guest, Errno> {
@@ -841,17 +841,8 @@ impl ExecCtx {
             match self.ask(cli.create_cell(req)).await {
                 Ok(resp) => {
                     let cell_id = resp.cell;
-                    let eph_inc = if use_ephemeral {
-                        let inc = self
-                            .cluster
-                            .state
-                            .daemon(h)
-                            .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
-                            .map_or(0, |e| e.incarnation());
-                        Some(inc)
-                    } else {
-                        None
-                    };
+                    let eph_inc =
+                        if use_ephemeral { Some(self.ephemeral_incarnation(h)) } else { None };
                     let effective_fsync = if use_ephemeral { SimFsync::Ordered } else { fsync };
                     self.model.cells.push(CellModel::new(
                         cell_id,
@@ -1506,17 +1497,8 @@ impl ExecCtx {
             match self.ask(cli.fork_cell(req)).await {
                 Ok(resp) => {
                     let child_id = resp.cell;
-                    let eph_inc = if !use_persistent {
-                        let inc = self
-                            .cluster
-                            .state
-                            .daemon(dst)
-                            .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
-                            .map_or(0, |e| e.incarnation());
-                        Some(inc)
-                    } else {
-                        None
-                    };
+                    let eph_inc =
+                        if !use_persistent { Some(self.ephemeral_incarnation(dst)) } else { None };
                     let cross_host = dst != self.model.cells[idx].owner;
                     let cross_tenant = dst_tenant != parent_tenant;
                     let eff_fsync = if use_persistent { fsync } else { SimFsync::Ordered };
@@ -2004,23 +1986,46 @@ impl ExecCtx {
                 tenant: self.model.cells[idx].tenant,
                 cell: self.model.cells[idx].cell,
             };
+            let lost_before = self.model.lost_incarnations.len();
             match self.ask(cli.migrate_ephemeral_cell(req)).await {
                 Ok(_) => {
-                    self.model.cells[idx].ephemeral_migrating(dst);
+                    let incarnation = self.cluster.state.incarnation(dst);
+                    let offer = Offer { host: dst, incarnation, lost_before };
+                    self.model.cells[idx].ephemeral_migrating(offer);
                     self.observer().milestone("ephemeral_migration_started");
                     Outcome::Done
                 }
                 Err(Some(st)) => Outcome::refused(&st),
                 // Its source goes on with it, whether or not anyone waits (board 19956).
                 Err(None) => {
-                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                        eph.migrating = Migrating::Maybe;
-                    }
+                    let offer = Offer { host: dst, incarnation: None, lost_before };
+                    self.model.cells[idx].ephemeral_maybe_migrating(offer);
                     self.observer().milestone("ephemeral_migration_unsure");
                     Outcome::GaveUp
                 }
             }
         })
+    }
+
+    /// Waits on host `dst` for the hand-over of `cell` to it, which its source said is done. A
+    /// connection that a lost packet ended ([`Self::fault_free`]) is made again, and the host asked
+    /// again, for as long as a step may take.
+    async fn wait_handed_over(&mut self, dst: u8, tenant: u64, cell: u64) -> Result<(), Outcome> {
+        let asking = madsim::time::Instant::now();
+        loop {
+            let (waited, unheard) = match self.connect_on_manager(dst).await {
+                Ok(mut cli) => {
+                    let waiting = WaitEphemeralHandOverRequest { tenant, cell, migration: 0 };
+                    let waited = self.answer(cli.wait_ephemeral_hand_over(waiting)).await;
+                    (waited.map(drop), self.hung_up)
+                }
+                Err(_) => (Err(Outcome::GaveUp), true),
+            };
+            if !unheard || asking.elapsed() >= STEP_RPC_TIMEOUT {
+                return waited;
+            }
+            madsim::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     fn op_hand_over_ephemeral(&mut self, target_cell: Option<usize>) -> OpFuture<'_> {
@@ -2040,15 +2045,11 @@ impl ExecCtx {
             match self.ask(cli.hand_over_ephemeral_cell(req)).await {
                 Ok(_) => {
                     // Also exercise WaitEphemeralHandOver on the destination daemon!
-                    if let Ok(mut dst_cli) = self.connect_on_manager(dst).await {
-                        let waiting =
-                            WaitEphemeralHandOverRequest { tenant, cell: cell_id, migration: 0 };
-                        let waited = self.answer(dst_cli.wait_ephemeral_hand_over(waiting)).await;
-                        assert!(
-                            waited.is_ok() || !self.fault_free(),
-                            "cell {cell_id:x} handed over, host {dst} says: {waited:?}"
-                        );
-                    }
+                    let waited = self.wait_handed_over(dst, tenant, cell_id).await;
+                    assert!(
+                        waited.is_ok() || !self.fault_free(),
+                        "cell {cell_id:x} handed over, host {dst} says: {waited:?}"
+                    );
                     let incarnation = self.ephemeral_incarnation(dst);
                     self.model.cells[idx].ephemeral_handed_over(dst, incarnation);
                     self.observer().milestone("ephemeral_handed_over");
@@ -2108,14 +2109,13 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 Err(Some(st)) => {
-                    // Its source knows of none, or the cell was promoted since, as none is while
-                    // one is under way: the start that gave no answer came to nothing.
+                    // Its source knows of none: the start that gave no answer came to nothing. Or
+                    // the cell was promoted since, as none is while one is under way.
                     let errno = cladefs::cladefsd::control::errno(&st);
-                    if matches!(errno, Some(Errno::ENOENT | Errno::ENOTSUP))
-                        && migrating == Migrating::Maybe
-                        && let Some(eph) = self.model.cells[idx].ephemeral.as_mut()
+                    if errno == Some(Errno::ENOTSUP)
+                        || errno == Some(Errno::ENOENT) && migrating == Migrating::Maybe
                     {
-                        eph.migrating = Migrating::No;
+                        self.model.cells[idx].ephemeral_migrating_none();
                     }
                     Outcome::refused(&st)
                 }
@@ -2775,12 +2775,7 @@ impl ExecCtx {
             {
                 return Outcome::Skipped;
             }
-            let eph_inc = self
-                .cluster
-                .state
-                .daemon(h)
-                .and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok())
-                .map_or(0, |e| e.incarnation());
+            let eph_inc = self.ephemeral_incarnation(h);
             self.close_all_guests_on_host(h);
             self.cluster.crash_host(h, lose_disk, restart_now).await;
             self.model.on_host_crash(h, lose_disk, eph_inc);
