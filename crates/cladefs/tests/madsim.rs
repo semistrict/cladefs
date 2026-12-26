@@ -138,6 +138,18 @@ async fn guest() -> cladefs::cladefsd::guest::Guest {
     cladefs::cladefsd::guest::Guest::connect(&daemon).unwrap()
 }
 
+/// Returns once host `host` answers its peers, which it may do later than its control API.
+async fn answers_peers(host: u8) {
+    use cladefs::cladefsd::peers::proto::peer_client::PeerClient;
+    let answering = async {
+        while PeerClient::connect(format!("http://{}", peer(host))).await.is_err() {
+            madsim::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let answered = madsim::time::timeout(STARTED_WITHIN, answering).await;
+    answered.unwrap_or_else(|_| panic!("host {host} never answered its peers"));
+}
+
 /// The VM manager's node, which calls the hosts' control APIs.
 fn manager() -> madsim::runtime::NodeHandle {
     sim::cluster::manager_node()

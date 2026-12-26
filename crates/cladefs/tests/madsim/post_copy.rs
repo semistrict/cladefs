@@ -875,6 +875,9 @@ async fn a_move_waits_for_no_upload() {
     gate.set(Odds::NONE);
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
+    // The `Wal` disk's commits are durable on this backup peer. Without one they wait for the bucket,
+    // as they must, and so would the guest, whether it is moved or not.
+    mgr.spawn(answers_peers(2)).await.unwrap();
     let mut plan = CellHandover {
         source_memory_cell: MEMORY,
         tenant: 0,
