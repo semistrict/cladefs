@@ -51,6 +51,9 @@ pub(crate) struct DiskCommitMemory {
     next_waiter_id: AtomicU64,
     #[cfg(target_os = "linux")]
     waiters: Mutex<Vec<(u64, std::sync::Weak<Bell>)>>,
+    /// How many VMs' queues are stuck behind a batch their disk refuses ([`StuckQueue`]).
+    #[cfg(target_os = "linux")]
+    stuck_queues: AtomicUsize,
     #[cfg(target_os = "linux")]
     workers: Mutex<Vec<std::sync::Weak<dyn DiskCommitQueue>>>,
 }
@@ -78,6 +81,8 @@ impl DiskCommitMemory {
             next_waiter_id: AtomicU64::new(1),
             #[cfg(target_os = "linux")]
             waiters: Mutex::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            stuck_queues: AtomicUsize::new(0),
             #[cfg(target_os = "linux")]
             workers: Mutex::new(Vec::new()),
         });
@@ -316,6 +321,20 @@ impl DiskCommitMemory {
         }
     }
 
+    /// Reserves `bytes` whether or not there is room: for [`FlushShared::try_reserve`], which bounds
+    /// how often.
+    #[cfg(target_os = "linux")]
+    pub(super) fn reserve_past_limit(self: &Arc<Self>, bytes: usize) -> CommitReservation {
+        self.add_active(bytes);
+        CommitReservation { bytes, memory: Arc::clone(self) }
+    }
+
+    /// Whether what is reserved may be so until a disk in trouble works again.
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_stuck_queues(&self) -> bool {
+        self.stuck_queues.load(Ordering::Acquire) > 0
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn add_active(&self, bytes: usize) {
         if bytes == 0 {
@@ -376,6 +395,28 @@ impl DiskCommitMemory {
             prev >= bytes as u64,
             "DiskCommitMemory pooled_bytes underflow: {prev} < {bytes}"
         );
+    }
+}
+
+/// A VM's queue stuck behind a batch its disk refuses, which holds what it reserved of the budget
+/// until the disk takes it.
+#[cfg(target_os = "linux")]
+pub(super) struct StuckQueue(Arc<DiskCommitMemory>);
+
+#[cfg(target_os = "linux")]
+impl StuckQueue {
+    /// Those waiting for the budget look again, as they may go past it now.
+    pub(super) fn on(memory: &Arc<DiskCommitMemory>) -> Self {
+        memory.stuck_queues.fetch_add(1, Ordering::AcqRel);
+        memory.wake_waiters();
+        Self(Arc::clone(memory))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StuckQueue {
+    fn drop(&mut self) {
+        self.0.stuck_queues.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

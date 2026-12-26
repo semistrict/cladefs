@@ -266,8 +266,10 @@ pub(super) struct FlushState<B = CellBlocks> {
     pub(super) idle_shrink_at: Option<Instant>,
     /// The batch in flight, if its cell refused it, until it is tried again.
     pub(super) held: Option<Held<B>>,
-    /// Whether its cell refused the batch in flight past a blip: nothing is queued behind it.
-    pub(super) stuck: bool,
+    /// Its cell refused the batch in flight past a blip: nothing is queued behind it.
+    pub(super) stuck: Option<StuckQueue>,
+    /// The disks the VM is hanging up, whose cells are to close once their commits are made.
+    pub(super) hung_up: BTreeSet<u64>,
     /// The VM process is gone, and its cells are to close once their commits are made.
     pub(super) gone: bool,
     pub(super) closed: bool,
@@ -305,7 +307,8 @@ impl<B> Default for FlushState<B> {
             delayed_deadline: None,
             idle_shrink_at: None,
             held: None,
-            stuck: false,
+            stuck: None,
+            hung_up: BTreeSet::new(),
             gone: false,
             closed: false,
             panicked: false,
@@ -385,6 +388,21 @@ impl<B> Drop for UrgentFlushGuard<'_, B> {
     }
 }
 
+/// A disk its VM is hanging up ([`FlushShared::hangs_up`]).
+#[cfg(target_os = "linux")]
+pub(super) struct HangingUp<B = CellBlocks> {
+    queue: Arc<FlushShared<B>>,
+    disk: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl<B> Drop for HangingUp<B> {
+    fn drop(&mut self) {
+        let mut s = self.queue.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.hung_up.remove(&self.disk);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) enum TryEnqueue<B = CellBlocks> {
     Enqueued(u64),
@@ -420,6 +438,25 @@ impl<B> FlushShared<B> {
     /// The VM process is gone: its cells close once their commits are made.
     pub(super) fn vm_is_gone(&self) {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).gone = true;
+    }
+
+    /// The VM hangs up `disk`, until what this returns is dropped, the disk detached or gone on with.
+    pub(super) fn hangs_up(self: Arc<Self>, disk: u64) -> HangingUp<B> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).hung_up.insert(disk);
+        HangingUp { queue: self, disk }
+    }
+
+    /// Reserves `bytes` for a commit, if the daemon's budget of them has room, or if other VMs' disks
+    /// in trouble may be what takes it up, for as long as the trouble lasts, and this VM has nothing
+    /// queued: a commit at a time goes past the budget then, so that no VM's disk keeps another's
+    /// commits waiting. What a VM takes past it is so what it has on its way to its queue as it
+    /// has nothing there, at most, whether its own disk is in trouble or not.
+    pub(super) fn try_reserve(&self, bytes: usize) -> Option<CommitReservation> {
+        self.memory.try_reserve_active(bytes).or_else(|| {
+            let past_budget = self.memory.has_stuck_queues()
+                && self.state.lock().unwrap_or_else(PoisonError::into_inner).is_idle();
+            past_budget.then(|| self.memory.reserve_past_limit(bytes))
+        })
     }
 
     pub(super) fn notify_pool(&self) {
@@ -463,7 +500,7 @@ impl<B> FlushShared<B> {
     }
 
     pub(super) fn try_take_buf(&self, min_cap: usize) -> Option<CommitBuf> {
-        let reservation = self.memory.try_reserve_active(min_cap)?;
+        let reservation = self.try_reserve(min_cap)?;
         Some(self.take_buf_reserved(reservation))
     }
 
@@ -709,7 +746,7 @@ impl FlushShared<CellBlocks> {
             Ok(Err(err)) => {
                 let mut refusals = Refusals::new();
                 let closing =
-                    self.state.lock().unwrap_or_else(PoisonError::into_inner).is_closing();
+                    self.state.lock().unwrap_or_else(PoisonError::into_inner).closes(disk_id);
                 if let Ok(again) = commit.blocks.refused(&mut refusals, &err, len as u64, closing) {
                     log::warn!(
                         "cladefsd: disk {disk_id} refused a commit, to be tried again: {err:#}"
@@ -723,7 +760,7 @@ impl FlushShared<CellBlocks> {
                             refusals,
                             again_at: Instant::now() + again.after,
                         };
-                        s.hold(held, again.is_stuck);
+                        s.hold(&self.memory, held, again.is_stuck);
                     }
                     self.notify_pool();
                     return Ok(TryInlineFlush::Held(seq));

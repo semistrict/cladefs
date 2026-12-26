@@ -497,7 +497,8 @@ fn f_disk_in_trouble_as_its_vm_goes(rule: Rule, trouble: Errno, goes: fn(Disk) -
         let next = super::isolated_test_dir();
         disk.write(1, 2);
         disk.write(2, 3);
-        let rule = rule.clone().threads(the_daemons()).under(&disk.path).odds(odds);
+        let path = disk.path.clone();
+        let rule = rule.clone().threads(the_daemons()).under(&path).odds(odds);
         let window = rig.injector.fault(rule);
         // Both answered within the blip, one of them queued behind the batch refused.
         disk.ordered(1).unwrap();
@@ -510,6 +511,11 @@ fn f_disk_in_trouble_as_its_vm_goes(rule: Rule, trouble: Errno, goes: fn(Disk) -
         });
         std::thread::sleep(Duration::from_millis(1500));
         let gone = going.is_finished();
+        if !gone && odds == 1.0 {
+            let meanwhile =
+                super::within(ANSWERED_WITHIN, move || super::f_disk::opening_fails(&path));
+            assert_eq!(meanwhile, Ok(Some(trouble)), "who opens the cell isn't told of its disk");
+        }
         let failed = window.end();
         eprintln!("odds {odds}: {failed:?}, gone meanwhile: {gone}");
         assert!(!gone || odds < 1.0, "a cell let go without commits answered for");

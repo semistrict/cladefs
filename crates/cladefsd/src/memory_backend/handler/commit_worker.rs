@@ -664,7 +664,7 @@ where
                         let closing = {
                             let s =
                                 self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            s.is_closing()
+                            s.closes(disk_id)
                         };
                         let blocks = &batch[0].blocks;
                         let again = match batch_aborts {
@@ -680,6 +680,7 @@ where
                                 );
                             }
                             let again_at = Instant::now() + again.after;
+                            let mut behind = Vec::new();
                             let mut s =
                                 self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                             let held = Held {
@@ -689,10 +690,17 @@ where
                                 refusals,
                                 again_at,
                             };
-                            s.hold(held, again.is_stuck);
+                            s.hold(&self.shared.memory, held, again.is_stuck);
+                            if again.is_stuck {
+                                behind = s.closing_behind(disk_id);
+                            }
                             s.delayed_deadline = Some(again_at);
                             next_delay = Some(again_at);
                             self.shared.condvar.notify_all();
+                            drop(s);
+                            for blocks in behind {
+                                blocks.waits_behind(again.errno);
+                            }
                             break;
                         }
                         let err = match batch_aborts {

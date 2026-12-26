@@ -158,7 +158,11 @@ impl Refusals {
     /// `open_cell` refused `blocks` a batch of `bytes`, for `err`. Fails with the errno to give the
     /// batch up for if the cell won't ever take it, by what can be told: failed, or without room of
     /// its own.
-    pub(crate) fn refused(
+    ///
+    /// Each try wrote the batch's extents anew, up to the one refused, which wastes room of the
+    /// cell's until its next commit: what they wasted is taken back first, if much, so that no batch
+    /// is without room for its own tries.
+    pub(crate) async fn refused(
         &mut self,
         err: &anyhow::Error,
         blocks: &BlockDevice,
@@ -168,12 +172,15 @@ impl Refusals {
         let Some(errno) = refused_for_now(err, blocks, open_cell) else {
             return Err(commit_errno(err));
         };
+        // Refused too, the disk is still in trouble, and how full the cell is can't be told: failed
+        // for good, it says so by the next try.
+        let is_rid_of_waste = open_cell.take_back_waste().await.is_ok();
         let mut waits_for_uploads = false;
         if errno == Errno::ENOSPC {
             urge_upload(open_cell);
             self.uploads.are_at(uploads_pending(open_cell));
             waits_for_uploads = self.uploads.get_on();
-            if self.uploads.are_no_help() && may_be_full(open_cell, bytes) {
+            if is_rid_of_waste && self.uploads.are_no_help() && may_be_full(open_cell, bytes) {
                 return Err(errno);
             }
         }

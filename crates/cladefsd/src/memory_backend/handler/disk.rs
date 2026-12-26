@@ -1346,7 +1346,7 @@ impl Vm {
                 s.has_room(chunk_len)
             };
             if per_vm_ok {
-                if let Some(reservation) = memory.try_reserve_active(chunk_len) {
+                if let Some(reservation) = shared.try_reserve(chunk_len) {
                     return Ok(reservation);
                 }
                 memory.urge_all();
@@ -1363,13 +1363,13 @@ impl Vm {
     fn wait_for_global_commit_budget(&mut self, bytes: usize) -> Result<CommitReservation, Error> {
         let shared = self.committer.as_ref().expect("commit worker spawned above").flush_shared();
         let memory = shared.memory().clone();
-        if let Some(reservation) = memory.try_reserve_active(bytes) {
+        if let Some(reservation) = shared.try_reserve(bytes) {
             return Ok(reservation);
         }
         let _wait_guard = memory.register_waiter(&shared.bell);
         loop {
             shared.bell.answer();
-            if let Some(reservation) = memory.try_reserve_active(bytes) {
+            if let Some(reservation) = shared.try_reserve(bytes) {
                 return Ok(reservation);
             }
             memory.urge_all();
@@ -2168,6 +2168,15 @@ impl Vm {
         if !disk.blocks.cell().same(cell) {
             return Ok(Err(Errno::EBUSY));
         }
+        // Its cell is to close: should it refuse the last commits, what waits for the cell is told.
+        #[cfg(target_os = "linux")]
+        let _hanging_up =
+            self.committer.as_ref().map(|worker| worker.flush_shared().hangs_up(disk.id));
+        self.detach_disk_at(index)
+    }
+
+    /// [`Self::detach_disk`], of the disk of region `index`.
+    fn detach_disk_at(&mut self, index: usize) -> Result<Result<(), Errno>, Error> {
         // Fence: revoke any direct commit virtqueue on this region, drain in-flight cold faults,
         // stop and join all lookahead tasks (so no upgraded `Arc<BlockDevice>` or `Arc<OpenCell>`
         // survives past detach; review 380 finding 2299), and drain queued async `Ordered` commits

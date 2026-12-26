@@ -119,7 +119,7 @@ impl LastCommits {
         }
     }
 
-    fn say_stuck(&self, errno: Errno) {
+    pub(super) fn say_stuck(&self, errno: Errno) {
         self.stuck.get_or_init(|| errno);
         self.said_stuck.notify(usize::MAX);
         if let Some(when_stuck) = self.when_stuck.get() {

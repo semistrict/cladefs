@@ -1371,7 +1371,7 @@ async fn make_batch(
             log::warn!("cladefsd: block image flush refused: {err:#}");
             Refusals::new()
         });
-        let refused = match refusals.refused(&err, blocks, open_cell, bytes) {
+        let refused = match refusals.refused(&err, blocks, open_cell, bytes).await {
             Ok(refused) => refused,
             Err(errno) => {
                 log::error!("cladefsd: block image flush failed: {err:#}");

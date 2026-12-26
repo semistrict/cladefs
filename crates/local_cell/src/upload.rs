@@ -128,6 +128,12 @@ pub const IN_FLIGHT: usize = 32;
 /// coalesced acknowledgements.
 pub const MAX_UNACKNOWLEDGED_SEGMENTS: usize = IN_FLIGHT * 2;
 
+/// Most segments the bucket acknowledged that a cell's disk refuses to record so
+/// ([`Shared::acknowledge_pending`]) before the uploader takes no more: what it holds of each, in
+/// memory, is let go of once recorded. Many, as uploads needn't wait for the record: a cell whose
+/// VM syncs small commits ten times a second gets there in minutes.
+pub const MAX_UNRECORDED_SEGMENTS: usize = 1024;
+
 /// How many segments go between checkpoints, by default ([`Options::checkpoint_every`]).
 pub const CHECKPOINT_EVERY: u64 = 64;
 
@@ -693,6 +699,9 @@ struct Progress {
     /// How the cell's disk refuses what the uploader does on it, by step ([`Shared::refused`]).
     gathering: Refusals,
     recording: Refusals,
+    /// Whether uploads wait for the recording, as many as may be go unrecorded
+    /// ([`MAX_UNRECORDED_SEGMENTS`]).
+    uploads_wait_for_records: bool,
     /// Whether a commit waits to be uploaded: the next batch goes now.
     wanted: bool,
     /// How many commits waited for the lag to shrink.
@@ -1718,7 +1727,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 })
             }
             Awaited::Uploaded if progress.head_acknowledged >= epoch => Some(Ok(())),
-            Awaited::Uploaded => failed().or_else(gathering),
+            Awaited::Uploaded => failed()
+                .or_else(gathering)
+                .or_else(|| progress.uploads_wait_for_records.then(recording).flatten()),
         }
     }
 
@@ -2018,6 +2029,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             if !stop
                 && self.cell().local_punch_enabled()
                 && (state.in_flight.room() == 0
+                    || state.in_flight.waits_for_records()
                     || !self.options.upload_closed
                     || state.gather_retry_wait.is_some())
             {
@@ -2110,6 +2122,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if !((state.close || state.more || stop)
             && !state.waiting_for_framing
             && state.in_flight.room() > 0
+            && (!state.in_flight.waits_for_records() || stop)
             && (state.gather_retry_wait.is_none() || stop))
         {
             return GatherStep::Proceed;
@@ -2243,6 +2256,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let local_punch_backlog = !stop
             && self.cell().local_punch_enabled()
             && (state.in_flight.room() == 0
+                || state.in_flight.waits_for_records()
                 || !self.options.upload_closed
                 || state.gather_retry_wait.is_some());
         let watch_closed = state.waiting_for_ack_framing
@@ -3322,11 +3336,22 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             self.changed.notify(usize::MAX);
         }
         in_flight.acknowledging.extend(acked);
+        self.note_unrecorded(in_flight);
         if retry_waiting {
             return Ok((count, AckOutcome::Done));
         }
         let outcome = self.acknowledge_pending(in_flight).await?;
         Ok((count, outcome))
+    }
+
+    /// Notes whether uploads wait for what `in_flight` has yet to have recorded: what waits for one
+    /// is told of the recording's refusals then, too ([`Shared::reached`]).
+    fn note_unrecorded(&self, in_flight: &InFlight) {
+        let wait = in_flight.waits_for_records();
+        let waited = std::mem::replace(&mut self.progress().uploads_wait_for_records, wait);
+        if wait && !waited {
+            self.changed.notify(usize::MAX);
+        }
     }
 
     /// cladefs: has the cell record the segments the writer acknowledged, in order, which leave it
@@ -3353,6 +3378,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             Ok((done, worker_running)) => {
                 self.accepted(Step::Recording);
                 let epoch = in_flight.acknowledging.drain(..done).last().map(|seg| seg.epoch());
+                self.note_unrecorded(in_flight);
                 (epoch, worker_running)
             }
             Err(err) => {
@@ -3620,6 +3646,12 @@ impl InFlight {
         put_room.min(MAX_UNACKNOWLEDGED_SEGMENTS.saturating_sub(self.segments.len()))
     }
 
+    /// Whether as many segments as may be are acknowledged and not recorded so by the cell: no more
+    /// are taken until some are, but by an uploader that stops, which has no more after.
+    fn waits_for_records(&self) -> bool {
+        self.acknowledging.len() >= MAX_UNRECORDED_SEGMENTS
+    }
+
     fn is_empty(&self) -> bool {
         self.uploads.is_empty()
     }
@@ -3705,6 +3737,21 @@ mod in_flight_window_tests {
             });
         }
         assert_eq!(giant.room(), IN_FLIGHT);
+
+        // Case 3: acknowledged, but not recorded so on the cell's disk, segments take no room of
+        // those uploading, only up to a bound of their own.
+        let mut unrecorded = InFlight::default();
+        for seg in 0..MAX_UNRECORDED_SEGMENTS as u64 {
+            assert!(!unrecorded.waits_for_records());
+            unrecorded.acknowledging.push_back(Uploading {
+                segment: seg,
+                spec: crate::cell::AckSpec::Single { number: seg, shifted: None, reencoded: None },
+                tag: seg,
+                continues: false,
+            });
+        }
+        assert!(unrecorded.waits_for_records());
+        assert_eq!(unrecorded.room(), IN_FLIGHT);
     }
 
     #[test]

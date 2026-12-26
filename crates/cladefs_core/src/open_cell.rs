@@ -594,6 +594,20 @@ impl OpenCell {
         self.last_commits.again_after(tries, refused, closing)
     }
 
+    /// cladefs: has the cell take back what a client's tries wasted of its room, writing again and
+    /// again what the disk refuses, if that is much ([`local_cell::LocalCell::take_back_waste`]).
+    /// For a client whose root says which of the cell's extents count, as a block device's does:
+    /// those it wrote since its last root are committed with no root naming them.
+    pub async fn take_back_waste(&self) -> Result<()> {
+        self.admit(Changing::Contents)?.local().take_back_waste().await.map_err(errno)
+    }
+
+    /// cladefs: the close waits for commits of another cell's, which that one refuses for now, for
+    /// `refused`: what waits for it is told, as of its own ([`OpenCell::tries_again`]).
+    pub fn close_waits_for(&self, refused: Errno) {
+        self.last_commits.say_stuck(refused);
+    }
+
     /// cladefs: commits its VM was answered for never reach the cell: its host says so of the
     /// cell's directory once it is closed ([`local_cell::Host::lost_commits`], board 19753).
     pub fn lose_unmade_commits(&self) {

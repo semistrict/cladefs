@@ -19,10 +19,10 @@ use super::*;
 use crate::refused::{Refusals, commit_errno};
 
 /// What a queue's commits go to.
-pub(super) trait FlushTarget: Send + Sync + 'static {
+pub(super) trait FlushTarget: Clone + Send + Sync + 'static {
     /// It refused a batch of `bytes` for `err`, `refusals` being the batch's: when to try it again.
-    /// With the VM gone, and so its cell `closing`, what waits for the cell is told once it is
-    /// stuck. Fails if the batch is to be given up.
+    /// With its cell `closing`, as the VM is gone or hung up its disk, what waits for the cell is
+    /// told once it is stuck. Fails if the batch is to be given up.
     fn refused(
         &self,
         _refusals: &mut Refusals,
@@ -32,6 +32,10 @@ pub(super) trait FlushTarget: Send + Sync + 'static {
     ) -> Result<Again, Errno> {
         Err(commit_errno(err))
     }
+
+    /// Its cell is closing, and its commits queued behind another disk's batch, whose cell refuses
+    /// it for `errno`: what waits for the cell is told.
+    fn waits_behind(&self, _errno: Errno) {}
 
     /// Takes what no commit holds yet out of the image.
     fn roll_back(&self) -> anyhow::Result<()> {
@@ -54,11 +58,20 @@ impl FlushTarget for CellBlocks {
     ) -> Result<Again, Errno> {
         // A version takes no commits.
         let cell = self.cell().live_cell().ok_or_else(|| commit_errno(err))?;
-        let refused = refusals.refused(err, self, cell, bytes)?;
+        // cladefs: outside the simulation: a thread of the flush pool's blocks, as the flush did that
+        // was refused.
+        let refused = futures::executor::block_on(refusals.refused(err, self, cell, bytes))?;
         let after = cell
             .tries_again_after(refusals.tries(), refused.errno, closing)
             .ok_or(refused.errno)?;
-        Ok(Again { after, is_stuck: refused.is_stuck })
+        // Whether or not uploads are to make room: a guest's commit waits, and is told of nothing.
+        Ok(Again { after, errno: refused.errno, is_stuck: refusals.tries().are_stuck() })
+    }
+
+    fn waits_behind(&self, errno: Errno) {
+        if let Some(cell) = self.cell().live_cell() {
+            cell.close_waits_for(errno);
+        }
     }
 
     fn roll_back(&self) -> anyhow::Result<()> {
@@ -75,6 +88,8 @@ impl FlushTarget for CellBlocks {
 /// When to try a batch again that was refused.
 pub(super) struct Again {
     pub(super) after: Duration,
+    /// Why it was refused.
+    pub(super) errno: Errno,
     /// Whether nothing is to be queued behind it meanwhile.
     pub(super) is_stuck: bool,
 }
@@ -154,16 +169,27 @@ impl<B> QueuedCommit<B> {
 impl<B> FlushState<B> {
     /// Whether a commit of `len` bytes may be queued, or is to wait.
     pub(super) fn has_room(&self, len: usize) -> bool {
-        (!self.stuck
+        (self.stuck.is_none()
             && self.queued_bytes.saturating_add(self.in_flight_bytes).saturating_add(len)
                 <= MAX_QUEUED_DISK_COMMIT_BYTES
             && self.queue.len() < MAX_QUEUED_DISK_COMMITS)
-            || (self.queue.is_empty() && self.in_flight.is_none())
+            || self.is_idle()
+    }
+
+    /// Whether nothing is queued, nor in flight: what else the VM holds is a buffer at most of each
+    /// of its threads that commit, on its way to the queue.
+    pub(super) fn is_idle(&self) -> bool {
+        self.queue.is_empty() && self.in_flight.is_none()
     }
 
     /// Whether the VM is gone, and nothing more is queued.
     pub(super) fn is_closing(&self) -> bool {
         self.closed || self.gone
+    }
+
+    /// Whether the cell of `disk` closes once its commits are made: the VM gone, or hanging it up.
+    pub(super) fn closes(&self, disk: u64) -> bool {
+        self.is_closing() || self.hung_up.contains(&disk)
     }
 
     /// Whether `batch`, `disk`'s, is the parts of a commit whose end is not to come: rolled back
@@ -178,15 +204,18 @@ impl<B> FlushState<B> {
 
     /// The batch in flight was refused: it is tried again at `held.again_at`, nothing being queued
     /// behind it meanwhile if that `is_stuck`.
-    pub(super) fn hold(&mut self, held: Held<B>, is_stuck: bool) {
+    pub(super) fn hold(&mut self, memory: &Arc<DiskCommitMemory>, held: Held<B>, is_stuck: bool) {
         self.held = Some(held);
-        self.stuck = is_stuck;
+        match is_stuck {
+            true => _ = self.stuck.get_or_insert_with(|| StuckQueue::on(memory)),
+            false => self.stuck = None,
+        }
         self.worker_active = false;
     }
 
     /// Nothing is in flight any more.
     pub(super) fn clear_in_flight(&mut self) {
-        self.stuck = false;
+        self.stuck = None;
         self.in_flight = None;
         self.in_flight_flushes = false;
         self.in_flight_bytes = 0;
@@ -200,6 +229,16 @@ impl<B> FlushState<B> {
 }
 
 impl<B: FlushTarget> FlushState<B> {
+    /// The disks but `refused`, whose batch is stuck, that have commits queued behind it and are to
+    /// close: to be told so, the state let go of ([`FlushTarget::waits_behind`]).
+    pub(super) fn closing_behind(&self, refused: u64) -> Vec<B> {
+        let mut seen = BTreeSet::from([refused]);
+        (self.queue.iter().map(|(commit, ..)| commit))
+            .filter(|commit| self.closes(commit.disk_id) && seen.insert(commit.disk_id))
+            .map(|commit| commit.blocks.clone())
+            .collect()
+    }
+
     /// Fails `disk` for good, for `error`, with `batch` of its commits in flight, each with whether
     /// its guest waits for it. They and those queued are dropped, and lost, if the guest was
     /// answered for any.
@@ -279,6 +318,7 @@ mod tests {
     struct Target {
         cell: Arc<Mutex<Cell>>,
         lost: Arc<AtomicBool>,
+        behind: Arc<Mutex<Option<Errno>>>,
     }
 
     impl FlushTarget for Target {
@@ -291,8 +331,14 @@ mod tests {
         ) -> Result<Again, Errno> {
             match *self.cell.lock().unwrap() {
                 Cell::Failed => Err(commit_errno(err)),
-                _ => Ok(Again { after: Duration::from_millis(1), is_stuck: true }),
+                _ => {
+                    Ok(Again { after: Duration::from_millis(1), errno: Errno::EIO, is_stuck: true })
+                }
             }
+        }
+
+        fn waits_behind(&self, errno: Errno) {
+            *self.behind.lock().unwrap() = Some(errno);
         }
 
         fn lose_commits(&self) {
@@ -319,7 +365,8 @@ mod tests {
     /// A worker whose flushes go as `cell` says, but a rollback, which always does. How many of
     /// each it made are counted.
     fn worker(cell: Cell) -> (Worker, Target, Arc<[AtomicU64; 2]>) {
-        let target = Target { cell: Arc::new(Mutex::new(cell)), lost: Arc::default() };
+        let cell = Arc::new(Mutex::new(cell));
+        let target = Target { cell, lost: Arc::default(), behind: Arc::default() };
         let made = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
         let (cell, count) = (target.cell.clone(), made.clone());
         let flush = move |_: &mut Vec<u8>, batch: &[QueuedCommit<Target>], _: &mut Made| {
@@ -351,7 +398,7 @@ mod tests {
     fn a_batch_refused_holds_back_others_and_outlives_its_vm() {
         let (worker, target, made) = worker(Cell::Stuck);
         assert!(worker.enqueue(target.commit(true)).unwrap());
-        until(&worker, |s| s.stuck);
+        until(&worker, |s| s.stuck.is_some());
         for _ in 0..200 {
             let queued = worker.flush.try_enqueue_bounded(target.commit(true), false).unwrap();
             assert!(matches!(queued, TryEnqueue::QueueFull(_)));
@@ -368,6 +415,54 @@ mod tests {
         gone.join().unwrap();
         assert_eq!(made[0].load(Ordering::Relaxed), 1);
         assert!(!target.lost.load(Ordering::Acquire));
+    }
+
+    /// A disk hung up whose commits are behind another's batch, refused, is told so, as its cell
+    /// can't close; one its VM goes on with isn't.
+    #[test]
+    fn a_disk_hung_up_behind_one_in_trouble_is_told_so() {
+        let (worker, target, _) = worker(Cell::Stuck);
+        assert!(worker.enqueue(target.commit(true)).unwrap());
+        let others = [2, 3].map(|disk_id| {
+            let other = Target { behind: Arc::default(), ..target.clone() };
+            assert!(worker.enqueue(QueuedCommit { disk_id, ..other.commit(true) }).unwrap());
+            other
+        });
+        let hanging_up = worker.flush_shared().hangs_up(2);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while others[0].behind.lock().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "never told");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*others[0].behind.lock().unwrap(), Some(Errno::EIO));
+        assert_eq!(*others[1].behind.lock().unwrap(), None);
+        *target.cell.lock().unwrap() = Cell::Takes;
+        until(&worker, FlushState::is_idle);
+        drop(hanging_up);
+    }
+
+    /// The commits stuck behind a disk in trouble may take up the daemon's budget of them: another
+    /// VM's are made all the same, one at a time.
+    #[test]
+    fn a_disk_in_trouble_keeps_no_other_vm_from_committing() {
+        const LEN: usize = 1 << 20;
+        let memory = DiskCommitMemory::new(Arc::new(block_device::MemoryTracker::new()));
+        memory.govern(LEN as u64, LEN as u64, 0);
+        let vm = |memory: &Arc<DiskCommitMemory>| {
+            FlushShared::<()>::with_memory_for_test(memory.clone(), Arc::new(Bell::new().unwrap()))
+        };
+        let (in_trouble, other) = (vm(&memory), vm(&memory));
+        let held = in_trouble.try_take_buf(LEN).unwrap();
+        assert!(other.try_take_buf(LEN).is_none(), "past the budget, and no disk in trouble");
+        in_trouble.state.lock().unwrap().stuck = Some(StuckQueue::on(&memory));
+        let its = other.try_take_buf(LEN).expect("another VM's disk holds it up");
+        other.state.lock().unwrap().in_flight = Some(1);
+        assert!(other.try_take_buf(LEN).is_none(), "one at a time");
+        drop(its);
+        other.state.lock().unwrap().in_flight = None;
+        in_trouble.state.lock().unwrap().clear_in_flight();
+        assert!(other.try_take_buf(LEN).is_none(), "no disk in trouble any more");
+        drop(held);
     }
 
     /// Given up, or its flush panicking, a commit is lost if its guest was answered for it, in
@@ -413,7 +508,7 @@ mod tests {
     fn parts_without_an_end_do_not_wait_for_the_disk() {
         let (worker, target, made) = worker(Cell::Stuck);
         assert!(worker.enqueue(target.commit(false)).unwrap());
-        until(&worker, |s| s.stuck);
+        until(&worker, |s| s.stuck.is_some());
         drop(worker);
         assert_eq!(made[0].load(Ordering::Relaxed), 0);
         assert_eq!(made[1].load(Ordering::Relaxed), 1);

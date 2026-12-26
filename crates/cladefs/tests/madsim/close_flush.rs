@@ -650,6 +650,36 @@ async fn a_block_image_says_its_disk_is_full_though_uploads_are_to_make_room() {
     assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
 }
 
+/// The disk fails for long, as a batch of a block image's commits is on the daemon's queue that takes
+/// the cell a good part of its room: each try to make it writes it anew, and what that wastes doesn't
+/// take the room of the next, so that the cell has the batch once the disk works again.
+#[madsim::test]
+async fn a_block_images_batch_keeps_its_room_however_often_it_is_tried() {
+    const LEN: usize = 2 << 20;
+    let scene = Scene::kept_in_the_bucket().await;
+    let vm = BlockVm::on(&scene, 1).await;
+    let write = async |block: u8, len: usize| {
+        let blocks: Vec<u8> = (0..len).map(|at| block ^ (at / 4096) as u8 ^ at as u8).collect();
+        vm.guest.commit_blocks(0, &blocks, LEN as u64, false).await.unwrap();
+        blocks
+    };
+    write(1, 4096).await;
+    madsim::time::sleep(SETTLED).await;
+    scene.disk_fails();
+    // The cell takes the first, whose flush the disk refuses, and none after it.
+    write(2, 4096).await;
+    madsim::time::sleep(FLUSH_EVERY * 2).await;
+    let last = write(3, LEN).await;
+    madsim::time::sleep(Duration::from_secs(60)).await;
+    scene.disk_recovers();
+    madsim::time::sleep(SETTLED).await;
+    for at in (0..LEN).step_by(1 << 20) {
+        let read = promptly(vm.guest.read_blocks(at as u64, 1 << 20)).await.unwrap();
+        assert!(read == last[at..at + (1 << 20)], "not the last commit at {at}");
+    }
+    promptly(scene.sync()).await.unwrap();
+}
+
 /// The disk refuses a cell's uploader for longer than what waits for an upload is patient, the
 /// commits' records or the framed segments they go in: that is told so, rather than hang on a disk
 /// that may be dead (board 5359), and the uploader goes on. Once the disk works, what the cell was
@@ -697,6 +727,31 @@ async fn a_cell_uploads_on_a_disk_that_records_no_acknowledgement() {
     let open = scene.opening().await;
     let status = open.upload_status().unwrap().unwrap();
     assert_eq!(status.released, open.committed().unwrap(), "{status:?}");
+    assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
+}
+
+/// The same for so long that the uploader holds as many acknowledgements unrecorded as it may: what
+/// waits for an upload is told of the disk from then on, and all goes on once that works.
+#[madsim::test]
+async fn acknowledgements_a_disk_does_not_record_are_bounded() {
+    let scene = Scene::kept_in_the_bucket().await;
+    let mut vm = scene.vm(1).await;
+    scene.disk_fails_at("wal");
+    let most = local_cell::upload::MAX_UNRECORDED_SEGMENTS;
+    let mut uploads = 0;
+    let refused = loop {
+        vm.write().await;
+        match promptly(scene.sync()).await {
+            Ok(_) => uploads += 1,
+            Err(refused) => break refused,
+        }
+        assert!(uploads < 2 * most, "acknowledgements held without bound");
+    };
+    assert_eq!(cladefs::cladefsd::control::errno(&refused), Some(Errno::EIO), "{refused:?}");
+    assert!(uploads >= most, "told of the disk after {uploads} uploads");
+    scene.disk_recovers_at("wal");
+    madsim::time::sleep(SETTLED).await;
+    promptly(scene.sync()).await.unwrap();
     assert_eq!(vm.missing(&vm.memory).await, [0; 0]);
 }
 
