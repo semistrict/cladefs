@@ -113,9 +113,25 @@ for seed in $fuzz_seeds; do
 done
 
 # ---- Part 3: SIGKILL crash-point fuzzing on clean ext4 ----
-# The first round is killed as the guest makes its first files, before any commit perhaps. Each
-# later one is killed after so many of its threads' commits, spread over the run and short of the
-# last, so that the verifier must find some.
+# last_steps LINE FILE: the last step of each thread that FILE's lines of LINE name, as "tN STEP".
+last_steps() {
+    { grep -aoE "^$1 t[0-9]+ [0-9]+" "$2" || true; } |
+        awk '$3 > last[$2] + 0 { last[$2] = $3 } END { for (t in last) print t, last[t] }' | sort
+}
+
+# check_kept WHAT ACKED FOUND: every step a thread was told was committed, in ACKED, is still there,
+# or a later one, by FOUND.
+check_kept() {
+    local what="$1" thread step found
+    while read -r thread step; do
+        found="$(awk -v t="$thread" '$1 == t { print $2 }' "$3")"
+        [[ "${found:-0}" -ge "$step" ]] || fail "$what: $thread's commit $step lost, ${found:-none} found"
+    done <"$2"
+}
+
+# With several rounds, the first is killed as the guest makes its first files, before any commit
+# perhaps. Any other is killed after so many of its threads' commits, spread over the run and short of
+# the last. What was committed before the kill must all be there after it.
 crash_ops=300
 crash_commits=$((4 * crash_ops / 25))
 for r in $(seq 1 "$crash_rounds"); do
@@ -127,6 +143,9 @@ for r in $(seq 1 "$crash_rounds"); do
         --disk "$img" -- --ext4-fuzz "${fuzz[@]}" >"$out" 2>"$err" &
     pid=$!
     after=$(((r - 1) * (crash_commits - 8) / crash_rounds))
+    if [[ "$crash_rounds" -eq 1 ]]; then
+        after=$((crash_commits / 4))
+    fi
     if [[ "$after" -eq 0 ]]; then
         sleep 0.12
     fi
@@ -138,16 +157,16 @@ for r in $(seq 1 "$crash_rounds"); do
     rc=0
     wait "$pid" 2>/dev/null || rc=$?
     [[ "$rc" -eq 137 ]] || fail "ext4-fuzz ended by itself (rc=$rc), round=$r"
+    last_steps EXT4-FUZZ-COMMITTED "$out" >"$work/acked"
+    [[ "$after" -eq 0 || -s "$work/acked" ]] || fail "no commit read, round=$r"
 
     # Replay the journal via RW mount + clean unmount.
     expect "ext4-replay after SIGKILL round=$r" "EXT4-REPLAY-OK" 45 2 --disk "$img" -- --ext4-replay /dev/wda
     check_ext4 "$img" "after SIGKILL replay round=$r"
     expect "ext4-fuzz-verify after SIGKILL round=$r" "EXT4-FUZZ-VERIFY-OK " 45 4 \
         --disk "$img:ro" -- --ext4-fuzz-verify "${fuzz[@]}"
-    if [[ "$after" -gt 0 ]]; then
-        grep -q "^EXT4-FUZZ-VERIFY-OK .* committed_threads=[1-9]" "$out" ||
-            fail "no commit found after $after, round=$r"
-    fi
+    last_steps EXT4-FUZZ-FOUND "$out" >"$work/found"
+    check_kept "SIGKILL round=$r" "$work/acked" "$work/found"
     rm -f "$img"
 done
 
@@ -201,10 +220,14 @@ for idx in $(seq 1 "$corrupt_cases"); do
     corrupt "corrupt ext4 case=$idx" "$idx" ro
     if [[ "$rc" -eq 254 ]]; then
         trapped=$((trapped + 1))
+    elif [[ "$rc" -ne 0 ]]; then
+        fail "corrupt ext4 case=$idx exited rc=$rc"
     elif grep -q "$refused" "$out"; then
         rejected=$((rejected + 1))
     elif grep -q "^EXT4-CORRUPT-SURVIVED " "$out"; then
         survived=$((survived + 1))
+    else
+        fail "corrupt ext4 case=$idx: neither refused nor walked"
     fi
 done
 

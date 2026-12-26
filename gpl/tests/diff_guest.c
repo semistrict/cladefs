@@ -2039,7 +2039,7 @@ static void *ext4_fuzz_worker(void *p) {
 				if (rename(tmp_m, dst_m) != 0)
 					failf("ext4_fuzz rename commit");
 				fsync_dir_path(a->dir);
-				/* The crash test kills the guest after so many of these. */
+				/* The crash test kills the guest after so many of these, and holds it to each. */
 				printf("EXT4-FUZZ-COMMITTED t%d %d\n", a->tid, step);
 				fflush(stdout);
 			}
@@ -2171,8 +2171,12 @@ static void run_ext4_fuzz(const char *dir, uint64_t seed, int ops, int threads, 
 		if (pthread_create(&th[t], NULL, ext4_fuzz_worker, &args[t]) != 0)
 			failf("ext4_fuzz pthread_create");
 	}
-	for (int t = 0; t < threads; t++)
+	for (int t = 0; t < threads; t++) {
 		pthread_join(th[t], NULL);
+		/* What the crash test holds against the last EXT4-FUZZ-COMMITTED of the thread. */
+		if (verify_only)
+			printf("EXT4-FUZZ-FOUND t%d %d\n", t, args[t].max_step);
+	}
 
 	if (verify_only)
 		printf("EXT4-FUZZ-VERIFY-OK seed=%llu ops=%d threads=%d committed_threads=%d\n",
