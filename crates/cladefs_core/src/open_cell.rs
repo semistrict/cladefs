@@ -1445,8 +1445,7 @@ impl OpenCell {
 
     /// Makes the commits ordered so far durable on the Peer WAL and guarantees
     /// `<C>head.wal == Some(wal_id)` via CAS before returning (board 16717, board 17272), then
-    /// respects local cell-disk pressure via [`Self::within_lag`] (ignoring upload lag bounds
-    /// while the local disk has room).
+    /// respects local cell-disk pressure via [`Self::within_lag`].
     async fn make_wal_durable(&self) -> Result<()> {
         self.sync_ordered_wal().await?;
         self.within_lag().await
@@ -1773,14 +1772,15 @@ impl OpenCell {
         waited
     }
 
-    /// Non-blocking check for whether this cell currently satisfies its upload lag bound and
-    /// local-disk-pressure backpressure (board 17452). Returns `Ok(true)` immediately when no
+    /// Non-blocking check for whether this cell is currently within its lag bound, its share of a
+    /// disk under pressure (board 17452). Returns `Ok(true)` immediately when no
     /// uploader is attached or no backpressure wait is needed, `Ok(false)` when a caller should
     /// await [`Self::within_lag`], and `Err` on a terminal uploader or local-cell failure.
     pub fn is_within_lag(&self) -> Result<bool> {
         let Some(uploader) = self.uploader.as_ref() else { return Ok(true) };
-        let epoch = self.local.last_commit().map_err(errno)?;
-        uploader.is_within_lag(epoch).map_err(upload_errno)
+        // Its cell's failure first, whatever its uploader says, as [`Self::within_lag`] does.
+        self.local.last_commit().map_err(errno)?;
+        uploader.is_within_lag().map_err(upload_errno)
     }
 
     /// Whether local disk headroom for an incoming write of `incoming_bytes` plus `margin` is
@@ -1789,16 +1789,14 @@ impl OpenCell {
         self.disk_footprint().upgrade().is_some_and(|fp| fp.headroom_tight(incoming_bytes, margin))
     }
 
-    /// cladefs: returns once the open cell's commits are within the lag its uploader allows
-    /// (doc-12) for non-WAL cells: a lost host costs what is past the bucket, no more, and the
-    /// host's disk holds no more (doc-14). For `Fsync::Wal` cells backed by the Peer WAL
-    /// (board 17272), `Uploader::lag` bypasses `max_lag` / `max_lag_bytes` while still enforcing
-    /// cell-disk pressure and immediately surfacing any terminal uploader failure (TASK-550,
-    /// TASK-582).
+    /// cladefs: returns once the open cell is within its lag bound: at once, unless it is past its
+    /// share of a disk under pressure with segments not uploaded, whatever its `Fsync` (doc-7, The
+    /// lag bound), so that the host's disk holds no more. Fails at once if its uploader did for
+    /// good (TASK-550, TASK-582).
     pub async fn within_lag(&self) -> Result<()> {
         let Some(uploader) = self.uploader.as_ref() else { return Ok(()) };
         let epoch = self.local.last_commit().map_err(errno)?;
-        upload_wait(epoch).run_async(uploader.lag(epoch)).await.map_err(upload_errno)
+        upload_wait(epoch).run_async(uploader.lag()).await.map_err(upload_errno)
     }
 
     /// The root as of the last commit, empty if none set one (`ROOT`).

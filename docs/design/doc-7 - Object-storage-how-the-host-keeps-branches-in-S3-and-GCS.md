@@ -293,7 +293,7 @@ When nobody waits for an acknowledgement, those of 1.5 s are made with one GET.
 What waits to be uploaded is on the host's disk, so the disk is the bound.
 A cell's commits stall while its disk is under pressure, the cell's tenant is past its fair share of it, and the cell has segments waiting.
 A tenant within its share commits on, so that one tenant's backlog does not stop its neighbours.
-A caller of `local_cell` may also set a bound in commits or bytes; the default is none.
+No count of commits or bytes bounds the lag besides.
 
 **Failures.**
 A request that fails is retried for as long as it fails, 50 ms apart at first, then up to 5 s: the backend may be out of reach for hours, and commits wait.
