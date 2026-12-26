@@ -896,6 +896,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "wal_remote_recovered",
         "wal_held_refused_naming_incarnation",
         "wal_declared_lost",
+        "final_take_refused_beside_dead_backup",
         "bucket_ratcheted",
         "ephemeral_created",
         "ephemeral_migration_started",

@@ -14,7 +14,7 @@ use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::model::{
     BlockSpec, CellModel, ClusterModel, Handing, Migrating, PinnedReader, Publicness,
-    VersionSnapshot, is_loss_error,
+    VersionSnapshot, is_loss_error, says_wal_held,
 };
 use super::observer::{
     ActiveFaults, CoverageReport, Outcome, ProtocolObserver, StepObservation, WalPhase, steps_told,
@@ -872,17 +872,12 @@ impl ExecCtx {
                         !is_loss_error(st.message()),
                         "TakeCell reported data loss/corruption: {st}"
                     );
-                    if st.code() == tonic::Code::FailedPrecondition
-                        && self.model.cells[idx].is_wal()
+                    if self.model.cells[idx].is_wal()
                         && !force_drop_wal
+                        && expected_inc.is_some_and(|inc| says_wal_held(&st, inc))
                     {
-                        if let Some(inc) = expected_inc {
-                            let inc_str = bucket_cell::layout::format_wal_uuid(inc);
-                            if st.message().contains(&inc_str) {
-                                self.observer().milestone("wal_held_refused_naming_incarnation");
-                                return Outcome::WalHeldRefused;
-                            }
-                        }
+                        self.observer().milestone("wal_held_refused_naming_incarnation");
+                        return Outcome::WalHeldRefused;
                     }
                     Outcome::refused(&st)
                 }
