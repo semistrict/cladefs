@@ -1595,8 +1595,9 @@ impl BlockDevice {
     pub async fn free_dying_async(&self, cancel: &AtomicBool) -> Result<(), Error> {
         // Another's frees under way done, and none begun until these are committed.
         let turn = self.reclaiming.lock_async().await;
-        let all = self.reclaim_in_turn(&turn, cancel).await;
-        // Locked, so that no flush is writing extents, which the commit would seal.
+        self.reclaim_in_turn(&turn, cancel).await;
+        // Locked, so that no flush is writing extents, which the commit would seal; nor has taken
+        // what is dying for its root to name, to put it back.
         let inner = self.lock_async().await?;
         if inner.staged.is_some() {
             return Ok(()); // Its flush, soon, commits them; unless it fails.
@@ -1606,8 +1607,10 @@ impl BlockDevice {
             self.reclaim().frees_uncommitted |= committed.is_err();
             committed.context("committing the frees of what was relocated")?;
         }
-        if all {
-            self.reclaim().relocation_owes_frees = false;
+        let mut reclaim = self.reclaim();
+        // A block device with a window frees them as it is flushed.
+        if self.window.is_some() || reclaim.dying.is_empty() {
+            reclaim.relocation_owes_frees = false;
         }
         Ok(())
     }
@@ -1625,13 +1628,11 @@ impl BlockDevice {
         self.reclaim_in_turn(&turn, cancel).await;
     }
 
-    /// [`Self::reclaim_deferred_dying`], `_turn` being the one of `self.reclaiming`: whether it
-    /// left none dying of those that were as it began, but of a block device with a window, whose
-    /// flushes free them.
-    async fn reclaim_in_turn(&self, _turn: &HybridGuard<'_, ()>, cancel: &AtomicBool) -> bool {
+    /// [`Self::reclaim_deferred_dying`], `_turn` being the one of `self.reclaiming`.
+    async fn reclaim_in_turn(&self, _turn: &HybridGuard<'_, ()>, cancel: &AtomicBool) {
         const CHUNK: usize = 256;
         if self.window.is_some() {
-            return true;
+            return;
         }
         struct FreeingGuard<'a> {
             blocks: &'a BlockDevice,
@@ -1650,12 +1651,12 @@ impl BlockDevice {
         }
         loop {
             if cancel.load(Ordering::Acquire) {
-                return false;
+                return;
             }
             let next_batch = {
                 let mut reclaim = self.reclaim();
                 if reclaim.active_runs > 0 || reclaim.failed || reclaim.dying.is_empty() {
-                    return reclaim.dying.is_empty();
+                    return;
                 }
                 let take_n = reclaim.dying.len().min(CHUNK);
                 let split_at = reclaim.dying.len() - take_n;
@@ -1680,7 +1681,7 @@ impl BlockDevice {
                 free_guard.armed = false;
             }
             if had_failure {
-                return false;
+                return;
             }
         }
     }
@@ -2426,6 +2427,7 @@ impl BlockDevice {
         if self.is_busy(&inner, unflushed)? {
             return Ok(Relocated::Busy(relocating));
         }
+        self.owe_frees();
         self.flush_locked_sync(&mut inner, Flush::default())?;
         self.plan_relocating(&inner, &mut relocating);
         let flush = Flush { relocating: Some(&mut relocating), ..Flush::default() };
@@ -2448,6 +2450,7 @@ impl BlockDevice {
         if self.is_busy(&inner, unflushed)? {
             return Ok(Relocated::Busy(relocating));
         }
+        self.owe_frees();
         self.flush_commit_async(&mut inner, Flush::default()).await?;
         self.plan_relocating(&inner, &mut relocating);
         let flush = Flush { relocating: Some(&mut relocating), ..Flush::default() };
@@ -2455,10 +2458,14 @@ impl BlockDevice {
         Self::relocated(&mut inner, relocating, flushed)
     }
 
+    /// A relocation is about to flush: whatever comes of that, as a flush that fails frees what it
+    /// wrote, and of the first too, of what its user had not flushed ([`Self::owes_frees`]).
+    fn owe_frees(&self) {
+        self.reclaim().relocation_owes_frees = true;
+    }
+
     /// Gets what is `relocating` ready for a flush of the contents as they are.
     fn plan_relocating(&self, inner: &Inner, relocating: &mut Relocating) {
-        // Whatever comes of the flush: one that fails frees what it wrote.
-        self.reclaim().relocation_owes_frees = true;
         // Dying already, a list of them among them: freed soon, nothing live in them.
         let mut dying: BTreeSet<ExtentId> =
             inner.dying_lists.iter().copied().chain(inner.list).collect();
@@ -3230,6 +3237,64 @@ mod tests {
             most = most.max(block_on(blocks.lock_async()).unwrap().pages.cached_owners());
         }
         assert!((1..=MOST).contains(&most), "the owners of {most} extents cached");
+    }
+
+    /// What a relocation left dying, a reader having it pinned, is owed still after a flush of the
+    /// user's had taken it, for its root to name, as it was to be freed.
+    #[test]
+    fn frees_a_flush_has_in_hand_are_owed_still() {
+        const BS: usize = 4096;
+        type Freeing = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
+        let freeing: Arc<Mutex<Option<Freeing>>> = Arc::default();
+        let mut fake = FakeDevice::new(1 << 12, BS as u32).with_atomic_commits();
+        let as_it_commits = freeing.clone();
+        fake.set_op_callback(move |op| {
+            if matches!(op, Op::PostBarrier)
+                && let Some(freeing) = &mut *as_it_commits.lock().unwrap()
+            {
+                // It finds nothing dying, and waits for the flush.
+                let waker = std::task::Waker::noop();
+                let polled = freeing.as_mut().poll(&mut std::task::Context::from_waker(waker));
+                assert!(polled.is_pending(), "{polled:?}");
+            }
+            Ok(())
+        });
+        let options = Options { max_extent_blocks: 64 };
+        let blocks = BlockDevice::open(DeviceHolder::new(fake), options).unwrap();
+        blocks.write(0, &vec![7; 8 * BS]).unwrap();
+        blocks.flush().unwrap();
+        let runs = blocks.runs(0, BS as u64).unwrap();
+        let Some(Contents::Extent { extent, .. }) = runs[0].1 else { panic!("{runs:?}") };
+        let len = blocks.device().extent_len(extent).unwrap();
+
+        let pin = blocks.pin_runs();
+        let mut relocating = blocks.relocating(vec![(extent, len)]);
+        loop {
+            relocating = match blocks.relocate(relocating, Unflushed::Wait).unwrap() {
+                Relocated::Unread(mut lacking) => {
+                    block_on(blocks.read_relocating(&mut lacking)).unwrap();
+                    lacking
+                }
+                Relocated::Emptied(_) => break,
+                other => panic!("{other:?}"),
+            };
+        }
+        let free = blocks.clone();
+        *freeing.lock().unwrap() =
+            Some(Box::pin(async move { free.free_dying_async(&AtomicBool::new(false)).await }));
+        blocks.write(16 * BS as u64, &[8; BS]).unwrap();
+        blocks.flush().unwrap();
+        let freeing = freeing.lock().unwrap().take().unwrap();
+        block_on(freeing).unwrap();
+        assert!(blocks.dying_extents().contains(&extent), "freed, pinned");
+        assert!(blocks.owes_frees(), "what is left is nobody's to free");
+
+        drop(pin);
+        blocks.free_dying(&AtomicBool::new(false)).unwrap();
+        assert!(!blocks.owes_frees());
+        let crashed = blocks.device().snapshot().unwrap();
+        crashed.discard_random_since_last_flush().unwrap();
+        assert!(!crashed.extents().contains(&extent), "not freed for good");
     }
 
     fn read_whole(blocks: &BlockDevice) -> Vec<u8> {

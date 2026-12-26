@@ -318,21 +318,44 @@ mod tests {
     use extent_device::fake_device::{FakeDevice, Op};
     use extent_device::{BeforeCommit, DeviceHolder, ExtentId};
     use local_cell::Asking;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     const PAGE: usize = 4096;
 
-    /// A block device, and its one extent of data, with its bytes. While the flag is set its device
-    /// refuses to commit a free before it begins to, as a cell behind in framing does.
-    fn one_extent() -> (Arc<BlockDevice>, (ExtentId, u64), Arc<AtomicBool>) {
-        let refusing = Arc::new(AtomicBool::new(false));
-        let (refuse, freed) = (refusing.clone(), AtomicBool::new(false));
+    /// Which commits its device refuses before they begin, as a cell behind in framing does.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Refused {
+        None,
+        OfFrees,
+        All,
+    }
+
+    /// What a device was asked for.
+    struct Asked {
+        refused: Refused,
+        /// A free since its last commit: its cell is not at rest, and no version of it can be made.
+        uncommitted: bool,
+    }
+
+    /// A block device, and its one extent of data, with its bytes.
+    fn one_extent() -> (Arc<BlockDevice>, (ExtentId, u64), Arc<Mutex<Asked>>) {
+        let asked = Arc::new(Mutex::new(Asked { refused: Refused::None, uncommitted: false }));
+        let of_device = asked.clone();
         let mut device = FakeDevice::new(1 << 12, PAGE as u32).with_atomic_commits();
         device.set_op_callback(move |op| {
-            freed.fetch_or(matches!(op, Op::Free), Ordering::SeqCst);
-            let commits = matches!(op, Op::PostBarrier | Op::Flush);
-            let refused = commits && [&refuse, &freed].iter().all(|set| set.load(Ordering::SeqCst));
-            anyhow::ensure!(!refused, BeforeCommit);
+            let mut asked = of_device.lock().unwrap();
+            match op {
+                Op::Free => asked.uncommitted = true,
+                Op::PostBarrier | Op::Flush => {
+                    let refused = match asked.refused {
+                        Refused::None => false,
+                        Refused::OfFrees => asked.uncommitted,
+                        Refused::All => true,
+                    };
+                    anyhow::ensure!(!refused, BeforeCommit);
+                    asked.uncommitted = false;
+                }
+                Op::Read | Op::Write => {}
+            }
             Ok(())
         });
         let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
@@ -341,7 +364,7 @@ mod tests {
         let runs = blocks.runs(0, PAGE as u64).unwrap();
         let Some(Contents::Extent { extent, .. }) = runs[0].1 else { panic!("{runs:?}") };
         let len = blocks.device().extent_len(extent).unwrap();
-        (blocks, (extent, len), refusing)
+        (blocks, (extent, len), asked)
     }
 
     /// Whether a crash now leaves `extent`.
@@ -351,41 +374,67 @@ mod tests {
         crashed.extents().contains(&extent)
     }
 
-    /// What a relocation could not free, a reader having it pinned, or not commit as freed, the cell
-    /// refusing it, is freed for good once it can be: though the block device's user writes no more,
-    /// nor its cell asks for more.
+    /// What keeps a relocation from freeing for good.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kept {
+        /// A reader has what it emptied pinned.
+        Pinned,
+        /// The cell refuses to commit the frees.
+        Refused,
+        /// The cell refuses the relocation's first flush, of what the user had not flushed: what
+        /// that wrote is freed, and that not committed.
+        RefusedFirst,
+    }
+
+    /// What a relocation could not free, or not commit as freed, is freed for good once it can be:
+    /// though the block device's user writes no more, nor its cell asks for more.
     #[tokio::test]
     async fn what_a_relocation_owes_is_freed_though_nothing_more_happens() {
-        for pinned in [true, false] {
-            let (blocks, (extent, len), refusing) = one_extent();
+        for kept in [Kept::Pinned, Kept::Refused, Kept::RefusedFirst] {
+            let (blocks, (extent, len), asked) = one_extent();
             let asking = Asking::default();
             let (stop, stopping) = watch::channel(false);
             let run = Run {
                 turn: Arc::default(),
                 run: |blocks: Arc<BlockDevice>, job, _| async move {
-                    relocate(&blocks, job, Unflushed::Wait, free_dying(&blocks)).await
+                    relocate(&blocks, job, Unflushed::Flush, free_dying(&blocks)).await
                 },
                 stopping: Stopping(stopping),
             };
             let (requests, serving) = (asking.relocations(), Arc::downgrade(&blocks));
             let served = tokio::spawn(async move { run.serve(requests, &serving).await });
 
-            let pin = pinned.then(|| blocks.pin_runs());
-            refusing.store(!pinned, Ordering::SeqCst);
-            let written = asking.relocate(vec![(extent, len)]).await.expect("taken").unwrap();
-            assert!(written >= 8 * PAGE as u64, "{written} bytes written");
+            let pin = (kept == Kept::Pinned).then(|| blocks.pin_runs());
+            asked.lock().unwrap().refused = match kept {
+                Kept::Pinned => Refused::None,
+                Kept::Refused => Refused::OfFrees,
+                Kept::RefusedFirst => Refused::All,
+            };
+            let first_fails = kept == Kept::RefusedFirst;
+            if first_fails {
+                blocks.write(16 * PAGE as u64, &[8; PAGE]).unwrap();
+            }
+            let relocated = asking.relocate(vec![(extent, len)]).await.expect("taken");
+            match relocated {
+                Ok(written) => assert!(!first_fails && written >= 8 * PAGE as u64, "{written}"),
+                Err(error) => assert!(first_fails, "{kept:?}: {error:#}"),
+            }
             // Tried more than once, to no avail.
             tokio::time::sleep(BUSY.0 * 5).await;
-            assert!(left(&blocks, extent), "freed for good, pinned: {pinned}");
+            let done = || {
+                let uncommitted = asked.lock().unwrap().uncommitted;
+                !uncommitted && (first_fails || !left(&blocks, extent))
+            };
+            assert!(!done(), "freed for good, though {kept:?}");
             drop(pin);
-            refusing.store(false, Ordering::SeqCst);
+            asked.lock().unwrap().refused = Refused::None;
             let freed = async {
-                while left(&blocks, extent) {
+                while !done() {
                     tokio::time::sleep(BUSY.0).await;
                 }
             };
             let freed = tokio::time::timeout(10 * OWED_AGAIN, freed).await;
-            assert!(freed.is_ok(), "never freed for good, pinned: {pinned}");
+            assert!(freed.is_ok(), "never freed for good: {kept:?}");
             assert!(!blocks.is_failed());
             stop.send_replace(true);
             served.await.unwrap();
