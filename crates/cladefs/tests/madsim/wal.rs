@@ -1061,11 +1061,8 @@ async fn a_replica_that_stays_leaves_the_hosts_own_cells_their_drain() {
     let taker = 5 - backup;
     let holder = nodes[usize::from(backup - 1)].clone();
 
-    // The taker gone once the cell is its own, before it has read its peer's replica out, as
-    // nothing of the peer's reaches it.
-    let taker_node = nodes[usize::from(taker - 1)].id();
-    let net = madsim::net::NetSim::current();
-    net.clog_link(holder.id(), taker_node);
+    // The taker gone once the cell is its own, before it has read its peer's replica out.
+    bucket_cell::buggify::force("peer_wal.fence_lost");
     let taking = mgr.spawn(async move { take_wal_cell(taker, cell, 20, false).await });
     let id = bucket_cell::layout::CellId { tenant: 0, id: cell };
     loop {
@@ -1076,9 +1073,8 @@ async fn a_replica_that_stays_leaves_the_hosts_own_cells_their_drain() {
         }
         madsim::time::sleep(Duration::from_micros(200)).await;
     }
-    kill_down(taker_node).await;
+    kill_down(nodes[usize::from(taker - 1)].id()).await;
     taking.abort();
-    net.unclog_link(holder.id(), taker_node);
 
     // A guest on the peer's host, writing until the drain ends its connection.
     let own = mgr
@@ -1136,6 +1132,27 @@ async fn a_replica_that_stays_leaves_the_hosts_own_cells_their_drain() {
     let restarted = madsim::runtime::Handle::current().get_node(nodes[0].id()).unwrap();
     mgr.spawn(async move { super::try_take(1, own, 20).await.unwrap() }).await.unwrap();
     verify_blocks(restarted, own, answered).await;
+}
+
+/// A peer whose Peer WAL stream never says which replica it is for holds up no drain.
+#[madsim::test]
+async fn a_stream_that_never_opens_a_replica_holds_up_no_drain() {
+    use cladefs::cladefsd::peers::proto::{PeerWalClientMsg, peer_client::PeerClient};
+
+    let (bucket, faults) = world();
+    faults.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(1, &bucket, Kept::peer_wal(1));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let mgr = manager();
+    let silent = mgr.spawn(async {
+        let _ = connect(1).await;
+        let mut client = PeerClient::connect(format!("http://{}", peer(1))).await.unwrap();
+        client.peer_wal_stream(futures::stream::pending::<PeerWalClientMsg>()).await.map(drop)
+    });
+    madsim::time::sleep(Duration::from_secs(1)).await;
+    assert!(!silent.is_finished(), "the peer answered a stream that said nothing");
+    drain_within(&nodes[0], Duration::from_secs(20)).await;
+    assert_eq!(silent.await.unwrap().unwrap_err().code(), tonic::Code::Unavailable);
 }
 
 #[madsim::test]
