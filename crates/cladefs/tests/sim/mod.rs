@@ -68,7 +68,7 @@ pub fn fuzz_config(name: &str, seeds: Vec<Vec<u8>>, default_smoke_iters: usize) 
 pub fn replay_corpus_and_report() -> (CoverageReport, usize) {
     let mut cov = fuzz_engine::CoverageMap::new();
     let mut merged = CoverageReport::default();
-    for seed in corpus::all_seeds() {
+    for seed in corpus::all_seeds().into_iter().chain(corpus::rare_seeds()) {
         let mut trace = StateTrace::default();
         let report = run_tape(&seed, &mut trace);
         let _ = cov.harvest();

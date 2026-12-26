@@ -1074,7 +1074,7 @@ impl Plan {
                         offset,
                         &slices[..n],
                         options,
-                        on_durable.take(),
+                        extent_device::for_call(on_durable.take()),
                     )
                     .await
             } else {
