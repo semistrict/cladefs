@@ -2,42 +2,43 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! End-to-end Firecracker live migration verification matching Hotbed's Linux flow:
+//! VMs saved on one host and started on another through the bucket, matching Hotbed's Linux flow.
+//! A VM's process is gone before the next host has any of it: a running VM moves by a hand-over
+//! instead (`dax-disk-post-copy`).
 //!
-//! 1. **`live-migration-ephemeral-multi-hop`**:
+//! 1. **`saved-vm-multi-hop`**:
 //!    - Cold-boots a VM on daemon A using `initrd_path` (zero virtio-blk drives), an **ephemeral**
 //!      standalone `Kind::Memory` cell served via `ServeMemory` (`Mappings`), an **ephemeral**
 //!      standalone `Kind::Disk` cell (`cladefs:rootfs`, `stream: {port, listener}` + DAX window,
 //!      XFS `-o dax=always`), `vsock`, `virtio-net` (when host permits TAP creation), and the
 //!      `T2A` custom CPU template (`cpu-config`) on AMD x86_64.
 //!    - **Hop 1 (daemon A -> daemon B):** live-promotes the ephemeral memory cell while
-//!      Firecracker is running, prepares ephemeral promotion of `rootfs`, runs pre-copy
-//!      `PUT /snapshot/create(Full, for_migration: true)` -> `v1` -> resumes + `SyncCell(mem1)`,
-//!      mutates RAM & DAX files, cuts over with a second `PUT /snapshot/create(Full,
-//!      for_migration: true)` -> `v2` + `PATCH /cladefs/rootfs {state: "Released"}` ->
-//!      `PromoteEphemeralCell(rootfs)` + `SyncCell(mem1)`, then target daemon B runs
-//!      `CreateCell`+`PlaceCell(token=2)` (disk) + `ForkCell(mem1, v2, ephemeral=true)` +
+//!      Firecracker is running, prepares ephemeral promotion of `rootfs`, saves the VM and lets it
+//!      go on (`PUT /snapshot/create(Full, for_migration: true)` -> `v1` + `SyncCell(mem1)`),
+//!      mutates RAM & DAX files, saves it again (`v2`), releases `rootfs`, promotes it, uploads
+//!      `mem1`, stops the source Firecracker and drops its copy of `rootfs`. Then target daemon B
+//!      runs `CreateCell`+`PlaceCell(token=2)` (disk) + `ForkCell(mem1, v2, ephemeral=true)` +
 //!      `ServeMemory` + `PUT /snapshot/load` (`vsock_override`, `network_overrides`,
-//!      `cladefs_overrides` with `stream`, `clock_realtime: true`) -> resumes, while source runs
-//!      `DropCell(rootfs)`, stops source Firecracker, and runs `DeleteCell(mem1)`.
+//!      `cladefs_overrides` with `stream`, `clock_realtime: true`), and the source `mem1` is deleted.
 //!    - **Hop 2 (daemon B -> daemon C):** live-promotes the **forked** ephemeral memory cell
-//!      (`mem2`, whose parent `mem1` was already deleted!), runs pre-copy (`v3`) + cutover (`v4`),
-//!      migrates `rootfs` (`token=3`) and `mem2` -> `mem3` onto daemon C, deletes `mem2`, and
-//!      verifies all guest RAM buffers, DAX files, `eth0` (when attached), and `xfs_repair -n`.
+//!      (`mem2`, whose parent `mem1` was already deleted!), saves the VM running (`v3`) and to stop
+//!      it (`v4`), starts it on daemon C with `rootfs` (`token=3`) and `mem2` -> `mem3`, deletes
+//!      `mem2`, and verifies all guest RAM buffers, DAX files, `eth0` (when attached), and
+//!      `xfs_repair -n`.
 //!
-//! 2. **`live-migration-oversized-ram`**:
+//! 2. **`saved-vm-oversized-ram`**:
 //!    - Cold-boots a VM with `initrd_path`, ephemeral `ServeMemory` (`Mappings`), `T2A` on x86_64,
 //!      and virtual `mem_size_mib` (`12..=32 GiB`) strictly exceeding both the host's physical RAM
 //!      on `<=28 GiB` hosts (`ubu2`, GitHub runners, `ubu1`) and the combined per-side cgroup RAM
 //!      cap (no-swap VMM plus daemon, including KASAN shadow) on larger hosts,
-//!      live-promotes memory, migrates via `PUT /snapshot/create(Full, for_migration: true)` ->
-//!      `ForkCell(v, ephemeral=true)` -> `ServeMemory` -> `PUT /snapshot/load`, and verifies all
-//!      resident guest memory survives intact.
+//!      live-promotes memory, saves the VM with `PUT /snapshot/create(Full, for_migration: true)`,
+//!      stops it, starts it with `ForkCell(v, ephemeral=true)` -> `ServeMemory` ->
+//!      `PUT /snapshot/load`, and verifies all resident guest memory survives intact.
 
 use macros::{guest, host};
 
-pub struct TestLiveMigrationEphemeralMultiHop;
-pub struct TestLiveMigrationOversizedRam;
+pub struct TestSavedVmMultiHop;
+pub struct TestSavedVmOversizedRam;
 
 const MIB: u64 = 1 << 20;
 #[cfg(feature = "host")]
@@ -373,7 +374,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 .unwrap_or(false)
     }
 
-    impl TestLiveMigrationEphemeralMultiHop {
+    impl TestSavedVmMultiHop {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             let dir = &test_setup.tmp_dir;
@@ -429,7 +430,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             tap_a.activate(&host_cidr, GW_MAC)?;
             let udp_echo = UdpEchoServer::start()?;
             eprintln!(
-                "live-migration-ephemeral-multi-hop: virtio-net host={host_ip}:{} guest={guest_ip}",
+                "saved-vm-multi-hop: virtio-net host={host_ip}:{} guest={guest_ip}",
                 udp_echo.port
             );
 
@@ -491,7 +492,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 })
                 .context("hop1 prepare_ephemeral_promotion(disk_cell)")?;
 
-            // Pre-copy: pause -> PUT /snapshot/create(Full, for_migration: true) -> v1 -> resume
+            // Save it running: pause -> PUT /snapshot/create(Full, for_migration: true) -> v1 -> resume
             // + SyncCell(mem_a) while VM continues mutating RAM & DAX disk!
             fc_a.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap_pre1 = dir.join("hop1-pre.state");
@@ -537,6 +538,18 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     c.sync_cell(SyncCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
                 })
                 .context("hop1 sync_cell(mem_a)")?;
+
+            // The VM stops, and node A lets go of its disk.
+            drop(reader_a2);
+            drop(stream_a2);
+            fc_a.kill()?;
+            tap_a.deactivate()?;
+            ctrls[0]
+                .call(async |c| {
+                    c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
+                        .await
+                })
+                .context("hop1 node-a drop_cell(disk_cell)")?;
 
             // Target node B: take + place disk at token=2, fork mem_a@v2 ephemerally, ServeMemory,
             // PUT /snapshot/load with vsock_override, network_overrides, cladefs_overrides + stream,
@@ -595,17 +608,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             });
             fc_b.request("PUT", "/snapshot/load", &load_b)?;
 
-            // Clean up source node A and cut host-side gateway IP over to tap_b.
-            ctrls[0]
-                .call(async |c| {
-                    c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
-                        .await
-                })
-                .context("hop1 node-a drop_cell(disk_cell)")?;
-            drop(reader_a2);
-            drop(stream_a2);
-            fc_a.kill()?;
-            tap_a.deactivate()?;
+            // Cut the host-side gateway IP over to tap_b.
             tap_b.activate(&host_cidr, GW_MAC)?;
             ctrls[0]
                 .call(async |c| {
@@ -672,6 +675,18 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 })
                 .context("hop2 sync_cell(mem_b)")?;
 
+            // The VM stops, and node B lets go of its disk.
+            drop(reader_b2);
+            drop(stream_b2);
+            fc_b.kill()?;
+            tap_b.deactivate()?;
+            ctrls[1]
+                .call(async |c| {
+                    c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
+                        .await
+                })
+                .context("hop2 node-b drop_cell(disk_cell)")?;
+
             // Target node C: take + place disk at token=3, fork mem_b@v4 ephemerally, ServeMemory,
             // PUT /snapshot/load -> resume!
             ctrls[2]
@@ -728,17 +743,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             });
             fc_c.request("PUT", "/snapshot/load", &load_c)?;
 
-            // Clean up node B and cut host-side gateway IP over to tap_c.
-            ctrls[1]
-                .call(async |c| {
-                    c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
-                        .await
-                })
-                .context("hop2 node-b drop_cell(disk_cell)")?;
-            drop(reader_b2);
-            drop(stream_b2);
-            fc_b.kill()?;
-            tap_b.deactivate()?;
+            // Cut the host-side gateway IP over to tap_c.
             tap_c.activate(&host_cidr, GW_MAC)?;
             ctrls[1]
                 .call(async |c| {
@@ -778,12 +783,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 disk_versions.versions
             );
 
-            println!("OK live-migration-ephemeral-multi-hop");
+            println!("OK saved-vm-multi-hop");
             Ok(())
         }
     }
 
-    impl Test for TestLiveMigrationEphemeralMultiHop {
+    impl Test for TestSavedVmMultiHop {
         fn linux_only(&self) -> Option<&'static str> {
             Some(crate::LINUX_ONLY_TAP)
         }
@@ -806,16 +811,14 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
             let output = String::from_utf8_lossy(&stdout);
-            if !output.contains("OK live-migration-ephemeral-multi-hop") {
-                return TestOutcome::Fail(format!(
-                    "missing OK live-migration-ephemeral-multi-hop\n{output}"
-                ));
+            if !output.contains("OK saved-vm-multi-hop") {
+                return TestOutcome::Fail(format!("missing OK saved-vm-multi-hop\n{output}"));
             }
             TestOutcome::Pass
         }
     }
 
-    /// Simulated host RAM limit for each `cladefsd` daemon in `live-migration-oversized-ram`.
+    /// Simulated host RAM limit for each `cladefsd` daemon in `saved-vm-oversized-ram`.
     const OVERSIZED_DAEMON_HOST_MEMORY: u64 = 3 << 30;
     /// Generic KASAN populates one shadow byte per eight bytes of guest RAM during boot.
     /// At 32 GiB the shadow alone consumes the entire 4 GiB no-swap VMM budget (board 18051).
@@ -847,7 +850,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         u32::try_from(chosen).context("oversized_mib overflow")
     }
 
-    impl TestLiveMigrationOversizedRam {
+    impl TestSavedVmOversizedRam {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             let dir = &test_setup.tmp_dir;
@@ -863,13 +866,13 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     "guest RAM must exceed the combined VMM and daemon memory limits"
                 );
                 eprintln!(
-                    "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB, vmm_cgroup={} MiB, daemon_host={} MiB",
+                    "saved-vm-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB, vmm_cgroup={} MiB, daemon_host={} MiB",
                     vmm_max / MIB,
                     OVERSIZED_DAEMON_HOST_MEMORY / MIB,
                 );
             } else {
                 eprintln!(
-                    "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB (uncapped: no OS cgroup cap)"
+                    "saved-vm-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB (uncapped: no OS cgroup cap)"
                 );
             }
 
@@ -948,6 +951,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     c.sync_cell(SyncCellRequest { tenant: mem_src.tenant, cell: mem_src.id }).await
                 })
                 .context("src sync_cell(mem_src)")?;
+            fc_src.kill()?;
 
             let uds_dst = uds("lmovr", "dst");
             let listen_dst = listen(&uds_dst, OVERSIZED_PORT)?;
@@ -974,7 +978,6 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 }),
             )?;
 
-            fc_src.kill()?;
             ctrls[0]
                 .call(async |c| {
                     c.delete_cell(DeleteCellRequest { tenant: mem_src.tenant, cell: mem_src.id })
@@ -994,12 +997,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 })
                 .context("dst delete_cell(mem_dst) after its VM process was killed")?;
 
-            println!("OK live-migration-oversized-ram");
+            println!("OK saved-vm-oversized-ram");
             Ok(())
         }
     }
 
-    impl Test for TestLiveMigrationOversizedRam {
+    impl Test for TestSavedVmOversizedRam {
         fn should_run(&self) -> ShouldRun {
             cladefs_guest_should_run()
         }
@@ -1014,10 +1017,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
             let output = String::from_utf8_lossy(&stdout);
-            if !output.contains("OK live-migration-oversized-ram") {
-                return TestOutcome::Fail(format!(
-                    "missing OK live-migration-oversized-ram\n{output}"
-                ));
+            if !output.contains("OK saved-vm-oversized-ram") {
+                return TestOutcome::Fail(format!("missing OK saved-vm-oversized-ram\n{output}"));
             }
             TestOutcome::Pass
         }
@@ -1216,7 +1217,7 @@ mod guest {
         }
     }
 
-    impl Test for TestLiveMigrationEphemeralMultiHop {
+    impl Test for TestSavedVmMultiHop {
         fn in_guest(self: Box<Self>) {
             let host_ip = std::env::var("HOST_NET_IP").expect("HOST_NET_IP must be set");
             let guest_ip = std::env::var("GUEST_NET_IP").expect("GUEST_NET_IP must be set");
@@ -1297,7 +1298,7 @@ mod guest {
         }
     }
 
-    impl Test for TestLiveMigrationOversizedRam {
+    impl Test for TestSavedVmOversizedRam {
         fn in_guest(self: Box<Self>) {
             let buf = pattern(4 * MIB as usize, 0xa5);
             let stream = connect_host(OVERSIZED_PORT);
