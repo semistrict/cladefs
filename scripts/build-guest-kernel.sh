@@ -103,6 +103,7 @@ commit 0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch
 commit 0026-xfs-dont-read-ahead-past-the-end-of-the-target-in-log-recovery.patch
 commit 0027-xfs-assert-a-new-size-of-the-data-fork-alone.patch
 commit 0028-ext4-zero-the-block-past-the-old-end-before-an-appending-dax-write.patch
+commit 0029-ext4-zero-the-block-past-the-end-before-a-dax-shift.patch
 rm -f "$index"
 kgit reset -q --hard "$series"
 rm -f "$out"/patches/*.patch

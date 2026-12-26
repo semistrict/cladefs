@@ -64,7 +64,8 @@ for patch in \\
     0025-mm-filemap-annotate-lockless-reads-of-mapping-nrpages.patch \\
     0026-xfs-dont-read-ahead-past-the-end-of-the-target-in-log-recovery.patch \\
     0027-xfs-assert-a-new-size-of-the-data-fork-alone.patch \\
-    0028-ext4-zero-the-block-past-the-old-end-before-an-appending-dax-write.patch; do
+    0028-ext4-zero-the-block-past-the-old-end-before-an-appending-dax-write.patch \\
+    0029-ext4-zero-the-block-past-the-end-before-a-dax-shift.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 

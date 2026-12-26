@@ -71,7 +71,8 @@ pub enum Suite {
 
 /// What [`Suite::Dax`] picks: the group, and the tests of what a mapping stores past a file's end, in
 /// its last block, which must read as zeros once the file grows over it: each filesystem has code
-/// of its own for that under DAX, which ext4's lacked for `write(2)` (guest/linux/patches' 0028).
+/// of its own for that under DAX, which ext4's lacked for `write(2)` and for
+/// `fallocate(2)`'s shifts (guest/linux/patches' 0028 and 0029).
 #[cfg_attr(feature = "host", allow(dead_code))]
 const DAX: [&str; 3] = ["dax", "generic/363", "generic/794"];
 
