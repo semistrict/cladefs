@@ -98,9 +98,10 @@ fn pass(
 /// listens. Picked by binding port 0 and closing the socket, a port is free again at once: the
 /// kernel gives it to the next socket that asks for any port, another test's or a connection's own
 /// end, and the daemon then refuses to boot, its address in use (board 19980). Here the socket
-/// stays bound, never listening, so that the kernel gives the port to no one, while a daemon still
-/// binds it by name: both set `SO_REUSEADDR`, as `std`'s listeners do, which Linux allows as long
-/// as none listens. With no daemon there, a connection to it is refused, as to any free port.
+/// stays bound, never listening, so that the kernel gives the port to no one (as long as
+/// `ip_autobind_reuse` is off, its default), while a daemon still binds it by name: both set
+/// `SO_REUSEADDR`, as `std`'s listeners do, which Linux allows as long as none listens. With no
+/// daemon there, a connection to it is refused, as to any free port.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub struct HeldAddress {
     _held: tokio::net::TcpSocket,

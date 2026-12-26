@@ -93,12 +93,16 @@ impl SpawnedDaemon {
     /// The kernel ends those connections at the kill, but this daemon uses one until its thread
     /// that polls them has run: on a busy host another daemon could be serving at `address` by
     /// then, and a call to it, sent down the old connection, was lost (`ENOTCONN`, board 19980).
+    ///
+    /// Nothing else may open a connection to or from this daemon meanwhile: a socket it opens after
+    /// the first look is taken for one to `address`, as one reset is in no table that says.
     #[cfg(target_os = "linux")]
     pub fn until_disconnected(&self, address: &str, kill: impl FnOnce()) {
+        // First, so that a connection made at any time before the kill is in one set or the other.
+        let before = self.sockets();
         let mut old = connected_to(address);
         kill();
-        // One made since the first look.
-        old.extend(connected_to(address));
+        old.extend(self.sockets().difference(&before));
         let deadline = Instant::now() + Duration::from_secs(30);
         while !old.is_disjoint(&self.sockets()) {
             assert!(Instant::now() < deadline, "a daemon keeps its connections to {address}, gone");
@@ -109,17 +113,23 @@ impl SpawnedDaemon {
     /// The inodes of the sockets the daemon has open: none, if it is dead.
     #[cfg(target_os = "linux")]
     fn sockets(&self) -> BTreeSet<u64> {
-        let open = match std::fs::read_dir(format!("/proc/{}/fd", self.id())) {
-            Ok(open) => open,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
-            Err(err) => panic!("reading a daemon's descriptors: {err}"),
-        };
-        open.filter_map(|fd| {
-            // One closed since it was listed.
-            let file = std::fs::read_link(fd.ok()?.path()).ok()?;
-            file.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
-        })
-        .collect()
+        // Not there: the process is gone, or the descriptor closed since it was listed.
+        fn there<T>(read: std::io::Result<T>) -> Option<T> {
+            match read {
+                Ok(read) => Some(read),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => panic!("reading a daemon's descriptors: {err}"),
+            }
+        }
+        there(std::fs::read_dir(format!("/proc/{}/fd", self.id())))
+            .into_iter()
+            .flatten()
+            .filter_map(|fd| there(std::fs::read_link(there(fd)?.path())))
+            .filter_map(|file| {
+                let inode = file.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
+                Some(inode.parse().unwrap())
+            })
+            .collect()
     }
 }
 
