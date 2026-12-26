@@ -21,12 +21,11 @@
 //! `CLADEFS_BENCH_DIR` overrides the directory used for benchmark files.
 
 use anyhow::Error;
-use async_trait::async_trait;
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::{Host, OpenCell, OpenCellDevice, Opening};
 use cladefs_core::host_cell::Opened;
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
-use extent_device::{Device, DeviceHolder, DurableCallback, ExtentId, WriteOptions};
+use extent_device::{Device, DeviceFuture, DeviceHolder, DurableCallback, ExtentId, WriteOptions};
 use futures::TryStreamExt as _;
 use local_cell::peer_wal::{
     InProcessPeerWalClient, MAX_RECOVERY_BYTES, PeerWalClient, PeerWalDisk, PeerWalStore,
@@ -140,7 +139,6 @@ impl DeviceCounters {
     }
 }
 
-#[async_trait]
 impl Device for CountingDevice {
     fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
         self.inner.allocate_buffer(size)
@@ -154,118 +152,137 @@ impl Device for CountingDevice {
         self.inner.block_count()
     }
 
-    async fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        buffer: MutableBufferRef<'_>,
-    ) -> Result<(), Error> {
-        let len = buffer.len();
-        let res = self.inner.read(extent, offset, buffer).await;
-        if let Err(ref err) = res {
-            eprintln!("BENCH READ ERR ext={extent:?} off={offset} len={len}: {err:#}");
-        }
-        res
+        buffer: MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let len = buffer.len();
+            let res = self.inner.read(extent, offset, buffer).await;
+            if let Err(ref err) = res {
+                eprintln!("BENCH READ ERR ext={extent:?} off={offset} len={len}: {err:#}");
+            }
+            res
+        })
     }
 
-    async fn read_no_fill(
-        &self,
+    fn read_no_fill<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        buffer: MutableBufferRef<'_>,
-    ) -> Result<(), Error> {
-        let len = buffer.len();
-        let res = self.inner.read_no_fill(extent, offset, buffer).await;
-        if let Err(ref err) = res {
-            eprintln!("BENCH READ_NO_FILL ERR ext={extent:?} off={offset} len={len}: {err:#}");
-        }
-        res
+        buffer: MutableBufferRef<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let len = buffer.len();
+            let res = self.inner.read_no_fill(extent, offset, buffer).await;
+            if let Err(ref err) = res {
+                eprintln!("BENCH READ_NO_FILL ERR ext={extent:?} off={offset} len={len}: {err:#}");
+            }
+            res
+        })
     }
 
-    async fn write_with_opts(
-        &self,
+    fn write_with_opts<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        buffer: BufferRef<'_>,
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), Error> {
-        self.written_bytes.fetch_add(buffer.len() as u64, Ordering::Relaxed);
-        self.write_ops.fetch_add(1, Ordering::Relaxed);
-        self.inner.write_with_opts(extent, offset, buffer, write_opts).await
+        buffer: BufferRef<'a>,
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.written_bytes.fetch_add(buffer.len() as u64, Ordering::Relaxed);
+            self.write_ops.fetch_add(1, Ordering::Relaxed);
+            self.inner.write_with_opts(extent, offset, buffer, write_opts).await
+        })
     }
 
-    async fn write_slices_with_opts(
-        &self,
+    fn write_slices_with_opts<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        slices: &[&[u8]],
-        write_opts: WriteOptions<'_>,
-    ) -> Result<(), Error> {
-        let len: u64 = slices.iter().map(|s| s.len() as u64).sum();
-        self.written_bytes.fetch_add(len, Ordering::Relaxed);
-        self.write_ops.fetch_add(1, Ordering::Relaxed);
-        self.inner.write_slices_with_opts(extent, offset, slices, write_opts).await
+        slices: &'a [&'a [u8]],
+        write_opts: WriteOptions<'a>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let len: u64 = slices.iter().map(|s| s.len() as u64).sum();
+            self.written_bytes.fetch_add(len, Ordering::Relaxed);
+            self.write_ops.fetch_add(1, Ordering::Relaxed);
+            self.inner.write_slices_with_opts(extent, offset, slices, write_opts).await
+        })
     }
 
-    async fn write_slices_with_post_durable(
-        &self,
+    fn write_slices_with_post_durable<'a>(
+        &'a self,
         extent: ExtentId,
         offset: u64,
-        slices: &[&[u8]],
-        write_opts: WriteOptions<'_>,
-        on_durable: Option<DurableCallback<'_>>,
-    ) -> Result<(), Error> {
-        let len: u64 = slices.iter().map(|s| s.len() as u64).sum();
-        self.written_bytes.fetch_add(len, Ordering::Relaxed);
-        self.write_ops.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .write_slices_with_post_durable(extent, offset, slices, write_opts, on_durable)
-            .await
+        slices: &'a [&'a [u8]],
+        write_opts: WriteOptions<'a>,
+        on_durable: Option<DurableCallback<'a>>,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let len: u64 = slices.iter().map(|s| s.len() as u64).sum();
+            self.written_bytes.fetch_add(len, Ordering::Relaxed);
+            self.write_ops.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .write_slices_with_post_durable(extent, offset, slices, write_opts, on_durable)
+                .await
+        })
     }
 
     fn cell(&self) -> u64 {
         self.inner.cell()
     }
 
-    async fn next_sequence(&self) -> Result<u64, Error> {
-        self.inner.next_sequence().await
+    fn next_sequence(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+        self.inner.next_sequence()
     }
 
-    async fn sequence_floor(&self) -> Result<u64, Error> {
-        self.inner.sequence_floor().await
+    fn sequence_floor(&self) -> DeviceFuture<'_, Result<u64, Error>> {
+        self.inner.sequence_floor()
     }
 
     fn supports_exact_orphan_scan(&self) -> bool {
         self.inner.supports_exact_orphan_scan()
     }
 
-    async fn live_extents_since(&self, since: u64) -> Result<Option<Vec<ExtentId>>, Error> {
-        self.inner.live_extents_since(since).await
+    fn live_extents_since(
+        &self,
+        since: u64,
+    ) -> DeviceFuture<'_, Result<Option<Vec<ExtentId>>, Error>> {
+        self.inner.live_extents_since(since)
     }
 
-    async fn free(&self, extent: ExtentId) -> Result<(), Error> {
-        self.freed_extents.fetch_add(1, Ordering::Relaxed);
-        self.inner.free(extent).await
+    fn free(&self, extent: ExtentId) -> DeviceFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.freed_extents.fetch_add(1, Ordering::Relaxed);
+            self.inner.free(extent).await
+        })
     }
 
-    async fn root(&self) -> Result<Vec<u8>, Error> {
-        self.inner.root().await
+    fn root(&self) -> DeviceFuture<'_, Result<Vec<u8>, Error>> {
+        self.inner.root()
     }
 
-    async fn commit_root(&self, root: &[u8]) -> Result<(), Error> {
-        self.inner.commit_root(root).await
+    fn commit_root<'a>(&'a self, root: &'a [u8]) -> DeviceFuture<'a, Result<(), Error>> {
+        self.inner.commit_root(root)
     }
 
-    async fn commit_root_with_capacity(&self, root: &[u8], capacity: u64) -> Result<(), Error> {
-        self.inner.commit_root_with_capacity(root, capacity).await
+    fn commit_root_with_capacity<'a>(
+        &'a self,
+        root: &'a [u8],
+        capacity: u64,
+    ) -> DeviceFuture<'a, Result<(), Error>> {
+        self.inner.commit_root_with_capacity(root, capacity)
     }
 
-    async fn close(&self) -> Result<(), Error> {
-        self.inner.close().await
+    fn close(&self) -> DeviceFuture<'_, Result<(), Error>> {
+        self.inner.close()
     }
 
-    async fn flush(&self) -> Result<(), Error> {
-        self.inner.flush().await
+    fn flush(&self) -> DeviceFuture<'_, Result<(), Error>> {
+        self.inner.flush()
     }
 
     fn atomic_commits(&self) -> bool {
