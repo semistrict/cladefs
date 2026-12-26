@@ -64,12 +64,14 @@ See [operating.md](../operating.md#permanent-double-node-loss-declare-wal-lost).
    A taker reads on from where S3's log ends, and refuses a gap.
    So `W` sends a record to a peer only if it follows the last record that peer has, or starts a segment once S3 has the log before it (`ack_only_joined`; during a handoff, S3 will have `need_cold` by the CAS that names `B2`).
    Any other record waits for S3, whose upload `W` urges, and the next segment goes to the peer again.
-7. `B1` holds no more of a cell than any taker reads off it, the **recovery limit** (256 MiB of `B1`'s files, `MAX_RECOVERY_BYTES`), or a host might not be able to take the cell, and what `B1` acknowledged would be lost with `W` (`bounded_backlog`).
-   Only takers of a build before 2026-12-25 have such a limit, as they held all they read in memory; later ones read any amount (section 5).
-   So the limit can be raised once no host of those builds may take a cell, to what `B1`'s disk and the time a takeover may take allow.
+7. `B1` holds no more of a cell than the **recovery limit** (`RecoveryLimit`), in bytes of `B1`'s files: 1 GiB once the bucket is at storage 14, 256 MiB before (`bounded_backlog`).
+   Takers of a build before 2026-12-25 refuse more than 256 MiB, as they held all they read in memory, and what `B1` acknowledged would be lost with `W`.
+   None of those builds reads storage 14, so none may take a cell of a bucket at it, and later ones read any amount (section 5).
+   What is left to bound is what one cell takes of `B1`'s disk, which `B1`'s own cells share, and how long a takeover takes.
+   Each end goes by the storage version it last read of the bucket, and `B1` may be behind: a record that `W` sends past what `B1` still allows is refused, and `W` falls back to S3 (section 4).
    `W` counts each record against it from before it is sent until the `Trim` of its segment is on the stream, after which `B1` drops the segment before it reads anything sent later.
    A record past the limit waits, its upload and that of all before it urged, until a `Trim` makes room for it or S3 has it.
-   So a cell committing faster than its bucket takes segments slows to the bucket's speed once 256 MiB ahead of it, and a commit larger than the limit is S3's alone.
+   So a cell committing faster than its bucket takes segments slows to the bucket's speed once that far ahead of it, and a commit larger than the limit is S3's alone.
    `B1` refuses a record past the limit too, for a writer of an older build, which counts nothing and then falls back to S3 (section 4).
 8. A wait for S3 ends with `W`'s uploader: stopped for good, another host having taken the cell, it fails the `fsync` with why.
 
