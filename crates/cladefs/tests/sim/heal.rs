@@ -186,7 +186,7 @@ impl ExecCtx {
         if disks.into_inner().disks.iter().all(|disk| !disk.device.is_empty()) {
             return;
         }
-        self.close_all_guests_on_host(host).await;
+        self.close_all_guests_on_host(host);
         self.cluster.crash_host(host, false, true).await;
         self.model.on_host_crash(host, false, 0);
         self.model.on_host_restart(host);
@@ -556,9 +556,10 @@ impl ExecCtx {
         let healing = madsim::time::Instant::now();
         loop {
             let token = self.model.alloc_token();
-            let refused = match self.take_or_place(idx, host, token, false).await {
+            let taken = self.take_or_place(idx, host, token, false).await;
+            let refused = match taken.map_err(|why| why.refused) {
                 Ok(()) => {
-                    self.model.cells[idx].taken(host, token);
+                    self.model.cells[idx].taken(host, token, false);
                     match self.open_guest_on_cell(idx).await {
                         Ok(guest) => return Ok(guest),
                         // What a head whose Peer WAL is out of reach opens with.

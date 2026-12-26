@@ -385,7 +385,7 @@ pub(super) struct ObjectsCopy {
 
 impl Cluster {
     /// The bucket's objects as they landed, now, behind its faults.
-    fn copy_objects(&self) -> ObjectsCopy {
+    pub(super) fn copy_objects(&self) -> ObjectsCopy {
         use futures::FutureExt as _;
         use object_store::ObjectStoreExt as _;
         let (objects, writing) = match (&self.objects, &self.gcs_server) {
