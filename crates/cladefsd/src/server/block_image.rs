@@ -1339,7 +1339,6 @@ async fn make_batch(
     unmapped: &mut Option<block_device::PinnedRuns>,
 ) -> (Outcome, Vec<QueuedCommit>) {
     let is_answered = batch.entries.iter().all(|entry| entry.sync_reply.is_none());
-    let bytes: u64 = batch.entries.iter().map(|entry| entry.bytes.buf.len() as u64).sum();
     let mut refusals = None;
     let outcome = loop {
         let (applied, tried) = apply_and_flush_batch(Arc::clone(blocks), batch).await;
@@ -1371,7 +1370,7 @@ async fn make_batch(
             log::warn!("cladefsd: block image flush refused: {err:#}");
             Refusals::new()
         });
-        let refused = match refusals.refused(&err, blocks, open_cell, bytes).await {
+        let refused = match refusals.refused(&err, blocks, open_cell).await {
             Ok(refused) => refused,
             Err(errno) => {
                 log::error!("cladefsd: block image flush failed: {err:#}");

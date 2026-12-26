@@ -13,12 +13,12 @@
 
 use block_device::BlockDevice;
 use cladefs_core::Errno;
-use cladefs_core::open_cell::{OpenCell, Tries};
+use cladefs_core::open_cell::{OpenCell, Tries, is_cell_full};
 use std::time::Duration;
 
-/// How long a batch is tried again that the cell itself may have no room for, once no uploads are
-/// under way to make some: nothing else of the image's can, as all of it waits behind the batch, and the
-/// cell could never close. A disk that is full is waited for.
+/// How long a batch is tried again that the cell itself has no room for, once no uploads are under
+/// way to make some: nothing else of the image's can, as all of it waits behind the batch, and the
+/// cell could never close. A disk that is full is waited for, and so is a tenant's limit.
 const FULL_CELL_TRIES: Duration = Duration::from_secs(5);
 
 /// How long no upload ends before those that are to make room for a batch are taken to be stalled, as
@@ -34,6 +34,10 @@ pub(crate) fn commit_errno(err: &anyhow::Error) -> Errno {
 /// The errno the cell failed the `BlockDevice` with, if it is the cell's that `err` says, not the
 /// block device's own, as of an image it can't make out.
 fn cell_errno(err: &anyhow::Error) -> Option<Errno> {
+    // One that says more was put over its cause, which only the error itself tells, not its chain.
+    if let Some(&errno) = err.downcast_ref::<Errno>() {
+        return Some(errno);
+    }
     for cause in err.chain() {
         if let Some(&errno) = cause.downcast_ref::<Errno>() {
             return Some(errno);
@@ -73,14 +77,6 @@ fn refused_for_now(
     cell_errno(err).filter(|&errno| {
         [Errno::EIO, Errno::ENOSPC, Errno::ENOMEM, Errno::EAGAIN, Errno::ETIMEDOUT].contains(&errno)
     })
-}
-
-/// Whether `open_cell`, and not its host's disk, may be what has no room for a batch of `bytes`: if
-/// it has less left than the batch takes at most, a node of the tree for each block of it, and the
-/// nodes above.
-fn may_be_full(open_cell: &OpenCell, bytes: u64) -> bool {
-    let most = bytes.saturating_mul(4).saturating_add(1 << 20);
-    open_cell.info().is_ok_and(|info| info.available < most)
 }
 
 /// How far the uploads got that are to make room for a batch, on the disk and in the cell: the last
@@ -147,19 +143,19 @@ pub(crate) struct Refused {
 pub(crate) struct Refusals {
     tries: Tries,
     uploads: Uploads,
-    /// Whether the last try had the room of the cell's that those before it had wasted, taken back.
-    is_rid_of_waste: bool,
+    /// Since when every try found the cell itself full, though what those before had wasted of its
+    /// room was taken back.
+    cell_full_since: Option<tokio::time::Instant>,
 }
 
 impl Refusals {
     /// None yet: made as the first is.
     pub(crate) fn new() -> Self {
-        Self { tries: Tries::new(), uploads: Uploads::new(), is_rid_of_waste: false }
+        Self { tries: Tries::new(), uploads: Uploads::new(), cell_full_since: None }
     }
 
-    /// `open_cell` refused `blocks` a batch of `bytes`, for `err`. Fails with the errno to give the
-    /// batch up for if the cell won't ever take it, by what can be told: failed, or without room of
-    /// its own.
+    /// `open_cell` refused `blocks` a batch, for `err`. Fails with the errno to give the batch up for
+    /// if the cell won't ever take it, by what can be told: failed, or without room of its own.
     ///
     /// Each try wrote the batch's extents anew, up to the one refused, which wastes room of the
     /// cell's until its next commit: what they wasted is taken back, if much, before the next, so that
@@ -169,23 +165,24 @@ impl Refusals {
         err: &anyhow::Error,
         blocks: &BlockDevice,
         open_cell: &OpenCell,
-        bytes: u64,
     ) -> Result<Refused, Errno> {
         let Some(errno) = refused_for_now(err, blocks, open_cell) else {
             return Err(commit_errno(err));
         };
-        // Not taken back before this try, as the disk was in trouble, the waste may be what left the
-        // batch no room, and the next try tells. A try may waste much by itself, in a small cell, so
-        // it isn't whether there was any now that says. If the cell failed for good, so does the
-        // next try.
+        // Not taken back, as the disk is in trouble, the waste may be what leaves the batch no room. A
+        // try may waste much by itself, in a small cell, so it isn't whether there was any that says.
+        // If the cell failed for good, so does the next try.
         let is_rid_of_waste = open_cell.take_back_waste().await.is_ok();
-        let had_its_room = std::mem::replace(&mut self.is_rid_of_waste, is_rid_of_waste);
+        let full_since = (is_rid_of_waste && is_cell_full(err))
+            .then(|| self.cell_full_since.unwrap_or_else(tokio::time::Instant::now));
+        self.cell_full_since = full_since;
         let mut waits_for_uploads = false;
         if errno == Errno::ENOSPC {
             urge_upload(open_cell);
             self.uploads.are_at(uploads_pending(open_cell));
             waits_for_uploads = self.uploads.get_on();
-            if had_its_room && self.uploads.are_no_help() && may_be_full(open_cell, bytes) {
+            let is_full = full_since.is_some_and(|since| since.elapsed() >= FULL_CELL_TRIES);
+            if is_full && self.uploads.are_no_help() {
                 return Err(errno);
             }
         }

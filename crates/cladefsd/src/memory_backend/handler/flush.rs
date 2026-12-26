@@ -756,7 +756,7 @@ impl FlushShared<CellBlocks> {
                 let mut refusals = Refusals::new();
                 let closing =
                     self.state.lock().unwrap_or_else(PoisonError::into_inner).closes(disk_id);
-                if let Ok(again) = commit.blocks.refused(&mut refusals, &err, len as u64, closing) {
+                if let Ok(again) = commit.blocks.refused(&mut refusals, &err, closing) {
                     log::warn!(
                         "cladefsd: disk {disk_id} refused a commit, to be tried again: {err:#}"
                     );

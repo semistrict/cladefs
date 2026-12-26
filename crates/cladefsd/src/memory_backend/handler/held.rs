@@ -20,14 +20,13 @@ use crate::refused::{Refusals, commit_errno};
 
 /// What a queue's commits go to.
 pub(super) trait FlushTarget: Clone + Send + Sync + 'static {
-    /// It refused a batch of `bytes` for `err`, `refusals` being the batch's: when to try it again.
+    /// It refused a batch for `err`, `refusals` being the batch's: when to try it again.
     /// With its cell `closing`, as the VM is gone or hung up its disk, what waits for the cell is
     /// told once it is stuck. Fails if the batch is to be given up.
     fn refused(
         &self,
         _refusals: &mut Refusals,
         err: &anyhow::Error,
-        _bytes: u64,
         _closing: bool,
     ) -> Result<Again, Errno> {
         Err(commit_errno(err))
@@ -53,14 +52,13 @@ impl FlushTarget for CellBlocks {
         &self,
         refusals: &mut Refusals,
         err: &anyhow::Error,
-        bytes: u64,
         closing: bool,
     ) -> Result<Again, Errno> {
         // A version takes no commits.
         let cell = self.cell().live_cell().ok_or_else(|| commit_errno(err))?;
         // cladefs: outside the simulation: a thread of the flush pool's blocks, as the flush did that
         // was refused.
-        let refused = futures::executor::block_on(refusals.refused(err, self, cell, bytes))?;
+        let refused = futures::executor::block_on(refusals.refused(err, self, cell))?;
         let after = cell
             .tries_again_after(refusals.tries(), refused.errno, closing)
             .ok_or(refused.errno)?;
@@ -321,13 +319,7 @@ mod tests {
     }
 
     impl FlushTarget for Target {
-        fn refused(
-            &self,
-            _: &mut Refusals,
-            err: &anyhow::Error,
-            _: u64,
-            _: bool,
-        ) -> Result<Again, Errno> {
+        fn refused(&self, _: &mut Refusals, err: &anyhow::Error, _: bool) -> Result<Again, Errno> {
             match *self.cell.lock().unwrap() {
                 Cell::Failed => Err(commit_errno(err)),
                 _ => {

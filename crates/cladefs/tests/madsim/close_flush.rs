@@ -128,6 +128,12 @@ impl Scene {
         self.disk_recovers_at("logs");
     }
 
+    /// Has cells take at most `bytes` of the first host's disk (`[disk].cap`).
+    async fn cap_disk(&self, bytes: Option<u64>) {
+        let open = self.opening().await;
+        open.disk_footprint().upgrade().unwrap().disk().unwrap().set_cap(bytes);
+    }
+
     /// `vm` goes, the disk in trouble for the 20 ms around that alone.
     async fn goes_in_trouble(&self, vm: Vm) -> Memory {
         self.disk_fails();
@@ -660,14 +666,21 @@ async fn a_block_image_says_its_disk_is_full_though_uploads_are_to_make_room() {
 /// take the room of the next, so that the cell has the batch once the disk works again.
 #[madsim::test]
 async fn a_block_images_batch_keeps_its_room_however_often_it_is_tried() {
-    a_batch_keeps_its_room(&Scene::kept_in_the_bucket().await, 0).await;
+    a_batch_keeps_its_room(&Scene::kept_in_the_bucket().await, 0, false).await;
 }
 
 /// The same with little room left in the cell, which no uploads are to make any of: the batch, which
 /// fits, isn't given up once the disk works for the room its tries had taken until then.
 #[madsim::test]
 async fn a_block_images_batch_keeps_its_room_in_a_cell_almost_full() {
-    a_batch_keeps_its_room(&Scene::new().await, 28).await;
+    a_batch_keeps_its_room(&Scene::new().await, 28, false).await;
+}
+
+/// The same, and once the disk works its host allows cells no more of it for longer than a cell that
+/// is full is waited for: this one has room, though not much, and has the batch once its host does.
+#[madsim::test]
+async fn a_block_images_batch_waits_for_its_hosts_disk_in_a_cell_almost_full() {
+    a_batch_keeps_its_room(&Scene::new().await, 28, true).await;
 }
 
 /// A batch that the cell has no room for, whose every try wastes more than is left standing, is given
@@ -686,8 +699,9 @@ async fn a_block_images_batch_without_room_is_given_up_however_much_its_tries_wa
     assert!(vm.guest.read_blocks(0, 1 << 20).await.unwrap() == [1; 1 << 20], "half a commit");
 }
 
-/// The image has `full` more blocks of 2 MiB, of the 32 the cell has room for.
-async fn a_batch_keeps_its_room(scene: &Scene, full: usize) {
+/// The image has `full` more blocks of 2 MiB, of the 32 the cell has room for. If `capped`, its
+/// host's cap of the disk refuses the batch for a while after the disk works again.
+async fn a_batch_keeps_its_room(scene: &Scene, full: usize, capped: bool) {
     const LEN: usize = 2 << 20;
     let vm = BlockVm::on(scene, 1).await;
     let write = async |block: u8, at: usize, len: usize| {
@@ -708,6 +722,12 @@ async fn a_batch_keeps_its_room(scene: &Scene, full: usize) {
     madsim::time::sleep(FLUSH_EVERY * 2).await;
     let last = write(3, 0, LEN).await;
     madsim::time::sleep(Duration::from_secs(60)).await;
+    if capped {
+        scene.cap_disk(Some(1)).await;
+        scene.disk_recovers();
+        madsim::time::sleep(SETTLED * 10).await;
+        scene.cap_disk(None).await;
+    }
     scene.disk_recovers();
     madsim::time::sleep(SETTLED).await;
     for at in (0..LEN).step_by(1 << 20) {

@@ -660,7 +660,6 @@ where
                         // for it. A disk in trouble refuses it for a moment.
                         let is_first = refusals.is_none();
                         let mut refusals = refusals.unwrap_or_else(Refusals::new);
-                        let bytes = batch.iter().map(|item| item.bytes.len() as u64).sum();
                         let closing = {
                             let s =
                                 self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -670,7 +669,7 @@ where
                         let again = match batch_aborts {
                             true => None,
                             // Given up, the disk fails for `err`, which says more than the errno.
-                            false => blocks.refused(&mut refusals, &err, bytes, closing).ok(),
+                            false => blocks.refused(&mut refusals, &err, closing).ok(),
                         };
                         if let Some(again) = again {
                             if is_first {
