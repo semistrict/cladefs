@@ -153,6 +153,44 @@ mod tests {
         }
     }
 
+    /// Ranges zeroed in a cell read as zeros to the byte, whatever their edges, and a large one
+    /// keeps nothing of itself in the cell: a growing ext4 zeroes 2 MiB for each group it adds.
+    #[test]
+    fn a_cell_zeroes_a_range_exactly_and_stores_none_of_a_large_one() {
+        const LEN: usize = 6 << 20;
+        let device = cladefs_fs::Storage::memory(64 << 20).into_device();
+        let blocks =
+            block_device::BlockDevice::open(device, block_device::Options::default()).unwrap();
+        blocks.resize(LEN as u64).unwrap();
+        let cell = CladefsCellBacking::from_block_device(blocks.clone(), false, None).unwrap();
+        let mut model: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8 + 1).collect();
+        cell.write_at(0, &model).unwrap();
+        const MIB: usize = 1 << 20;
+        for (at, len) in [
+            (0, 0),
+            (512, 512),
+            (3584, 1024),
+            (4096, MIB - 4096),
+            (MIB + 512, MIB),
+            (2 * MIB + 512, MIB + 4096),
+            (4 * MIB, 2 * MIB),
+        ] {
+            cell.write_zeroes(at as u64, len as u64).unwrap();
+            model[at..at + len].fill(0);
+        }
+        cell.flush().unwrap();
+        let mut read = vec![0; LEN];
+        cell.read_at(0, &mut read).unwrap();
+        assert!(
+            read == model,
+            "differs at {:?}",
+            read.iter().zip(&model).position(|(a, b)| a != b)
+        );
+        let stored = blocks.committed_non_hole_runs_in(&[0..LEN as u64]).unwrap();
+        assert!(stored.iter().all(|range| range.end <= 4 * MIB as u64), "{stored:?}");
+        assert!(cell.write_zeroes(u64::MAX, 2).is_err());
+    }
+
     #[test]
     fn callback_backing_refuses_rw_flush_without_flush_fn() {
         unsafe extern "C" fn dummy_read(
