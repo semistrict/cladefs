@@ -6,6 +6,18 @@
 Use its terms in new code, docs and tasks; where it lists a word as ambiguous, say the qualified form.
 A new term of art, or one that changed meaning, goes into it with the change.
 
+## Production: a host is a pod, and none comes back
+
+How production runs (the user, 2026-12-26): `cladefsd` and the sandbox host are in one Kubernetes Deployment, not a StatefulSet.
+Their pods are ended often, the VMs moved to other hosts first; a separate control plane outlives them all and sets how many there are ([docs/operating.md](docs/operating.md#production-a-host-is-a-pod)).
+What follows for design, code and tests:
+
+- **A host's end is the ordinary case,** not a fault: moving every VM off and draining clean is a path to test and measure, many times over.
+- **Nothing may need a host, its disk or its address to come back.**
+  "The next daemon on this host will finish it" holds only for a daemon that crashed in a pod still there; what a pod's end leaves half done, another host must be able to finish from the bucket.
+- **No remedy may ask for a lost host's disk,** and none may wait for an operator where the control plane could act.
+- A **fixed host** (a test host, a Mac) keeps its disk: never take what works there as proof for production.
+
 ## Markdown: a line per sentence
 
 The user's rule (2026-12-24): every Markdown file keeps each sentence on a line of its own, however long, so that a diff shows the sentences that changed.

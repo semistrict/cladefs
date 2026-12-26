@@ -1,12 +1,14 @@
 # cladefs Operator and Integrator Manual
 
 This manual covers running, configuring, observing, and upgrading `cladefsd` hosts, and integrating a VM manager or host storage consumer with `cladefsd`.
+In production [a host is a pod](#production-a-host-is-a-pod) of a Kubernetes Deployment, replaced often and never repaired; the manual assumes that unless it says **fixed host**.
 The systemd, cgroup, KVM and Firecracker instructions apply to Linux.
 On Apple Silicon, see [DAX on macOS](architecture.md#dax-on-macos) for the libmachine path.
 
 - Control API reference (every RPC, field, and errno): [`crates/cladefs_proto/proto/cladefs/cladefsd/v1/cladefsd.proto`](../crates/cladefs_proto/proto/cladefs/cladefsd/v1/cladefsd.proto) (Go package: `go/cladefsd/v1`).
 - Example unified configuration: [`docs/cladefs.example.toml`](cladefs.example.toml).
-- Reference systemd unit and Prometheus alerts: [`docs/examples/cladefsd.service`](examples/cladefsd.service) and [`docs/examples/cladefsd-alerts.yml`](examples/cladefsd-alerts.yml).
+- Reference Deployment and Prometheus alerts: [`docs/examples/cladefsd-deployment.yaml`](examples/cladefsd-deployment.yaml) and [`docs/examples/cladefsd-alerts.yml`](examples/cladefsd-alerts.yml).
+- Reference systemd unit, for a fixed host: [`docs/examples/cladefsd.service`](examples/cladefsd.service).
 - Internals, testing, and tracing: [`docs/architecture.md`](architecture.md), [`docs/testing.md`](testing.md), [`docs/tracing.md`](tracing.md), and [`docs/glossary.md`](glossary.md).
 
 ---
@@ -14,12 +16,13 @@ On Apple Silicon, see [DAX on macOS](architecture.md#dax-on-macos) for the libma
 ## Contents
 
 - [Part I: Host Setup & Configuration](#part-i-host-setup--configuration)
+  - [Production: a host is a pod](#production-a-host-is-a-pod)
   - [Configuration (three-tier model)](#configuration-three-tier-model)
   - [Building and installing release binaries](#building-and-installing-release-binaries)
   - [Host prerequisites and `cladefsd --doctor`](#host-prerequisites-and-cladefsd---doctor)
   - [Disk import host dependencies](#disk-import-host-dependencies)
   - [Access to `/dev/userfaultfd`](#access-to-devuserfaultfd)
-  - [Running under systemd](#running-under-systemd)
+  - [A fixed host, under systemd](#a-fixed-host-under-systemd)
 - [Part II: Resource Governance, Storage & Security](#part-ii-resource-governance-storage--security)
   - [The daemon's memory](#the-daemons-memory)
   - [The host's disk and JBOD pool](#the-hosts-disk-and-jbod-pool)
@@ -35,6 +38,7 @@ On Apple Silicon, see [DAX on macOS](architecture.md#dax-on-macos) for the libma
   - [Forking a base on any number of hosts at once](#forking-a-base-on-any-number-of-hosts-at-once)
   - [Ephemeral cells: suspend/resume, peer migration, and promotion](#ephemeral-cells-suspendresume-peer-migration-and-promotion)
   - [Live migration of bucket-backed cells](#live-migration-of-bucket-backed-cells)
+  - [Starting a stopped VM on another host](#starting-a-stopped-vm-on-another-host)
   - [Host and remote storage interfaces](#host-and-remote-storage-interfaces)
   - [Limits and sizing](#limits-and-sizing)
   - [How a VM process exits](#how-a-vm-process-exits)
@@ -43,11 +47,154 @@ On Apple Silicon, see [DAX on macOS](architecture.md#dax-on-macos) for the libma
   - [Prometheus alerts](#prometheus-alerts)
   - [`cladefsctl`: the control API from a shell](#cladefsctl-the-control-api-from-a-shell)
   - [Explaining collection](#explaining-collection)
-  - [Upgrading and rolling back a host](#upgrading-and-rolling-back-a-host)
+  - [Upgrading and rolling back](#upgrading-and-rolling-back)
 
 ---
 
 # Part I: Host Setup & Configuration
+
+## Production: a host is a pod
+
+A production host is one pod of a Kubernetes Deployment.
+The pod holds `sandbox-host`, which is the VM manager and starts the VM processes, `cladefsd`, and the disk they share.
+They start together and end together.
+Rollouts, scale-downs and node drains end pods all the time, and the pod that comes instead is another host: its disk is empty, its address is new, and it knows nothing of the one before.
+
+The **control plane** is a separate service that outlives every host.
+It sets how many hosts there are and decides which VM runs on which.
+`cladefsd`'s control API is a Unix socket in the pod, so the control plane reaches a daemon through that pod's `sandbox-host`.
+
+**Nothing may count on a host coming back.**
+What has to outlive a host is in the bucket, on a Peer WAL backup, moved to another host before the pod ends, or in the control plane's own records.
+
+### What a host's end takes with it
+
+| What | The pod ended after its VMs moved | The pod was lost |
+|---|---|---|
+| Uploaded commits | kept | kept |
+| `WAL` commits not yet uploaded | moved with their cell, or uploaded by the drain | read back from the backup peer by the next host to take the cell |
+| `ORDERED` commits not yet uploaded | moved with their cell, or uploaded by the drain | **lost** |
+| Ephemeral cells | moved by a hand-over | **lost** |
+| Guest RAM | moved by post-copy | **lost**, but for a snapshot already uploaded |
+| Part cache | the new host starts with none | the same |
+| Grants, peers, limits and weights | in the daemon's memory: set again on each new host | the same |
+
+Use [`FSYNC_LEVEL_WAL`](#durability-and-peer-wal) for any cell whose acknowledged writes must survive the loss of its host.
+Recovery from the host's own disk helps in one case alone: `cladefsd` crashes and Kubernetes restarts its container in the same pod, whose volumes are still there.
+The VMs are gone then (they exit 158 or 160), and `sandbox-host` starts them again from their cells.
+
+### What the control plane keeps and does
+
+- **Fencing tokens.**
+  Give every placement a token of its own, greater than the cell's last, in `CreateCell.token`, `ForkCell.token`, `PlaceCell` or the hand-over's plan.
+  `[daemon].token` is the same in every pod of a Deployment, and the bucket lets a host take a cell at a token equal to its holder's: two pods left to that default can take a cell from each other.
+- **Hand-over records.**
+  Plans, RAM tickets, digests and receipts must be saved outside the pod before the call that uses them.
+  Either host can be gone at the next step, and only the same request can be retried.
+- **Peers.**
+  Send every daemon the current hosts with `SetScopedPeers`, each with its `zone`, whenever a host starts or ends, and to each daemon as it starts.
+  `[peers].peers` can't name pods that don't exist yet.
+  A lone host has no backup peer, and its `WAL` commits wait for the bucket.
+- **Lost hosts.**
+  A pod with a new disk is a new ephemeral incarnation.
+  Record `GetStatsResponse.incarnation` of each host that keeps ephemeral cells.
+  Once a pod is certainly gone, not just unreachable, have any live daemon `DecommissionHost` that incarnation, or the collector keeps its ephemeral cells' data for good.
+  `ENOENT` means that no cell names it, so there is nothing to do.
+- **Per-host settings.**
+  `Grant`, `SetDiskLimit`, `SetDiskWeight`, `SetMemoryLimit` and `SetMemoryWeight` start from nothing on each host.
+
+### How a host ends
+
+**`cladefsd` moves nothing when it gets `SIGTERM`.**
+Its drain refuses new calls, hand-overs included, disconnects the VMs still there, and uploads what their cells hold.
+So the VMs must have moved before the signal reaches it.
+
+1. **The control plane stops placing VMs on the host.**
+   To scale down, it moves the VMs off the hosts it picked first, then lowers `replicas`.
+   The Deployment chooses which pods end: `controller.kubernetes.io/pod-deletion-cost` on the empty ones tells it which you prefer, but promises nothing.
+   So any host must be ready for step 2 with its VMs still running.
+2. **`sandbox-host` gets `SIGTERM`** and tells the control plane, which picks destinations.
+   Each VM moves as in [Moving a host's VMs](#moving-a-hosts-vms), a few at a time, while the rest keep running.
+3. **At its own deadline, `sandbox-host` stops the VMs that are left.**
+   That deadline is `terminationGracePeriodSeconds`, less `[daemon].drain_secs`, less a margin.
+   Those VMs lose their RAM, and the control plane [starts them elsewhere from their disks](#starting-a-stopped-vm-on-another-host) once the drain has uploaded them.
+   It settles the moves still under way [as below](#a-move-cut-short), without waiting for a peer that doesn't answer: the time that is left is the drain's, for every other VM's disks.
+4. **`sandbox-host` exits, and only then does `cladefsd` get `SIGTERM`.**
+   It drains within `drain_secs` and exits, and the pod goes, its disk too.
+
+If the grace period runs out, Kubernetes kills what is left, and the host counts as lost.
+The same goes for a forced deletion, a node that dies, and a pod evicted for going past its disk limit.
+
+**An exit status of `1` can't be repaired afterwards.**
+The disk that held the commits is gone with the pod.
+The daemon's log names the cells (`draining: commits of cells ... are on this host's disk alone`): a `WAL` cell's next host reads the tail from its backup peer, and an `ORDERED` cell goes on from its last upload.
+Other failures name no cell: a commit lost earlier (`draining: ...` lines of their own), a replica not released, or a connection left past the bound.
+So ship the logs off the pod, those of level `info` too, and alert on every ended host whose last `cladefsd` container never logged `drained in ...: every cell closed`.
+That is the one sign of a clean drain, and its absence also covers a daemon killed before it could say anything.
+Look at the last container alone: one that drained and was started again in the same pod says nothing of the next.
+
+### A move cut short
+
+A VM's disks change hands at one point, the destination's **acceptance** in `ReceiveCellHandover`, and its RAM only later.
+At the deadline, the control plane finds out which side of that point each unfinished move is on.
+Only two answers prove anything: a successful `AbortCellHandover` on the source, and a successful `ReceiveCellHandover`, each for the move's own plan.
+Any other answer, `ESTALE` included, says neither.
+
+1. **`StartCellHandover` was never called:** the disks are the source's.
+   Cancel the pre-copy, stop the VM, and upload as in step 2.
+2. **Otherwise call `AbortCellHandover` on the source.**
+   If it succeeds, the disks are the source's.
+   Stop the VM there, then call `SyncCell` on the source for each cell of the plan.
+   `QuiesceCellHandover` has the cell close without uploading its last commits, and the drain uploads only cells that are open: without `SyncCell` those commits go with the pod.
+   Leave time for it before `sandbox-host` exits, and treat a cell it fails for as one whose host was lost.
+3. **If the abort does anything else, retry the same `ReceiveCellHandover` on the destination.**
+   If it succeeds, the disks are the destination's, and the VM must never start on the source again.
+   RAM that hasn't all arrived (`WaitMemoryPostCopy` hasn't succeeded) goes with the source: stop the VM on the destination and start it there from its disks, as after a crash.
+4. **If neither succeeds,** as with the bucket out of reach, nobody knows.
+   Start the VM nowhere, keep the plan and its digests, and let the source end.
+
+Once the source is gone, settle what is left on the destination.
+Retry `ReceiveCellHandover` first: it succeeds if the destination had accepted, which needs nothing more of the source.
+If it doesn't, call `AbortCellHandover` on the destination until it succeeds.
+That frees the cells and brings back nothing: any host can then take them as a lost host's, with what the bucket and a `WAL` cell's backup peer have.
+
+`FinishVmMigration` needs the live receiver, so don't wait for it here, nor for `FinishHostMigration`.
+
+### The reference Deployment
+
+[`docs/examples/cladefsd-deployment.yaml`](examples/cladefsd-deployment.yaml) sets the following.
+
+- **`cladefsd` is a sidecar container** (an init container with `restartPolicy: Always`).
+  Kubernetes starts it before `sandbox-host`, and sends it `SIGTERM` only once `sandbox-host` has exited.
+  Two plain containers get the signal together, and the drain then cuts off the VMs being moved.
+- **`terminationGracePeriodSeconds`** covers the whole of the host's end.
+  There is no built-in bound on how long moving a VM takes: size it from moves you have measured on your largest cells, with as many at a time as you allow.
+- **`sandbox-host` is ready only once VMs can move to it:** registered with the control plane, its `cladefsd` told its peers.
+  Kubernetes takes a container without a readiness probe for ready as soon as it runs, and then ends an old host whose VMs have nowhere to go.
+  The probe's path and port are the example's: `sandbox-host` must serve them.
+- **`maxUnavailable: 0`** with a surge, so that new hosts are up before old ones end.
+  A PodDisruptionBudget limits node drains and other evictions, not a rollout.
+- **One pod a node.**
+  A writer and its backup peer on one machine are lost together.
+  Two daemons on a node would also each count its free disk and memory as their own.
+  A surge then needs a node to go to.
+- **`shareProcessNamespace: true`**, as `cladefsd` serves a VM process only if it may signal it.
+- **The `cladefs.toml` is a pod's**, not the fixed host's of [`docs/cladefs.example.toml`](cladefs.example.toml): one disk on the pod's volume, no peers named, and `[peers].address` the pod's IP, written in as the pod starts, which the daemon binds and peers know it by.
+- **The disk is an `emptyDir` on local NVMe.**
+  Set each `[[disks]].cap` well under its `sizeLimit`, as Kubernetes evicts a pod past the limit.
+  Don't use a `hostPath` directory shared by one pod after another.
+  A new daemon refuses to start while the old one still holds it, and what an old host left there belongs to no host any more.
+- **The node** meets the [host prerequisites](#host-prerequisites-and-cladefsd---doctor): set them up in the node's image or with `cladefsd --setup-host` on the node, and check them with `cladefsd --doctor` in the pod.
+
+### Known limits
+
+- After a completed hand-over, the source keeps its copies of the persistent cells moved, and its drain counts commits it never uploaded itself as left behind, exiting `1`.
+  Call `DropCell` on the source for each of them, once `FinishVmMigration` has succeeded.
+- A Peer WAL replica that no writer releases can use up the whole of `drain_secs`, leaving the host's own cells no time to upload.
+- A destination whose disk is lost after it accepted a group, before the placements settled, strands the group's cells: they open on no host.
+  Never end a destination with a hand-over under way.
+- VMs move live only between builds with the same `VIRTIO_EXTENT_VERSION`.
+  A rollout that changes it must [stop them and boot them again](#rolling-out-a-build).
 
 ## Configuration (three-tier model)
 
@@ -183,7 +330,10 @@ sudo udevadm control --reload && sudo udevadm trigger --name-match=userfaultfd
 
 Both `cladefsd` and any host process loading `libsqlite_cladefs_ext.so` need read/write access to `/dev/userfaultfd`.
 
-## Running under systemd
+## A fixed host, under systemd
+
+A **fixed host** is a machine that keeps its disk from one `cladefsd` to the next, such as a test host, a build worker or a developer's machine.
+Everything above about losing a host holds for it too; besides, a daemon started again finds the cells of the one before and uploads what they still hold.
 
 `cladefsd` expects a supervisor because a panic under a lock shared beyond one cell aborts the daemon.
 When systemd restarts `cladefsd`, the VM manager must start new VMs to reopen their cells.
@@ -287,6 +437,8 @@ A bucket-backed cell has **one writer at a time**, enforced by conditional write
   - If `token < head.token`, the take fails with `ESTALE` (`Error::Stale`).
   - If `token >= head.token`, the host advances `head.epoch` and writes its `token` into the head, fencing any earlier placement with a lower token so a partitioned host can never reclaim or delete the cell.
   - Because `>=` is allowed, the same placement can reopen its cell after a VM or daemon restart using the same token; moving a cell to another host requires a strictly greater token.
+  - For the same reason hosts must not share a token.
+    Every pod of a Deployment has the same `[daemon].token`, which only places cells given none of their own: [give each placement its own](#what-the-control-plane-keeps-and-does).
 - `StatCell` reports `placement_token` (this host's placement token for the cell, whether open or closed) and `taken_token` (the token currently held by an active uploader).
 
 ### Formatting a bucket
@@ -322,11 +474,11 @@ An existing Wal cell retains its recorded policy when reopened.
 
 | Policy | When the daemon can reply | Recovery |
 |---|---|---|
-| `FSYNC_LEVEL_ORDERED` (default) | Once the daemon has captured the changes in order. On Linux the block device flush can still be queued. | A crash can lose acknowledged changes. |
+| `FSYNC_LEVEL_ORDERED` (default) | Once the daemon has captured the changes in order. On Linux the block device flush can still be queued. | A crash of the daemon can lose the last acknowledged changes. The loss of the host loses all that were not uploaded. |
 | `FSYNC_LEVEL_WAL` | Once the commit is replicated to one backup peer's process-scoped local NVMe (`Record::wal_peer`) — or uploaded to object storage if no backup peer is available. | Survives any single-node loss with zero StatefulSets or persistent disks. Controlled backup shutdown hands off `B1 -> B2` with zero `fsync` pause. |
 
 Ephemeral cells accept only Ordered and never upload their changes while ephemeral.
-**Local** describes a commit synced on host storage.
+**Local** describes a commit synced on host storage, which ends with the pod.
 A [FUSE disk file](#host-and-remote-storage-interfaces) has its own fsync setting.
 A resize, and a version a guest's VM process makes, of a Wal cell are answered on the same condition as its guest's `fsync`; of any other cell, once Local.
 
@@ -346,7 +498,8 @@ Compute nodes run purely on stateless ephemeral local NVMe over the existing mTL
   A host needs `[peers].address` to create, take or fork a cell at this level (`ENOTSUP` otherwise).
   An ephemeral cell can't use it (`EINVAL`).
 - **Failure-domain placement (`[peers].zone`):** configure each host's availability zone or rack under `[peers]`, and give every peer's `zone` in `SetScopedPeers`, so that writers prefer a backup peer in a different zone.
-  `cladefsctl set-peers` and `[peers].peers` give no zone, so writers can't prefer among the peers they name:
+  `cladefsctl set-peers` and `[peers].peers` give no zone, so writers can't prefer among the peers they name.
+  Two pods on one node are one failure domain, whatever their zones: [run one a node](#the-reference-deployment).
 
 ```toml
 [[disks]]
@@ -459,7 +612,7 @@ Hosts sharing a bucket can serve cached parts to one another (`GetPart`) and liv
 
 # Part III: Integrator Guide
 
-This part is for whoever writes the VM manager or host service talking to `cladefsd`.
+This part is for whoever writes the VM manager, the control plane or a host service talking to `cladefsd`.
 The VM manager is trusted; VM processes are untrusted (treat any VM process as potentially compromised).
 
 Go clients use `go/cladefsd/v1` from the same commit as `cladefsd`, whose `NewClient` attaches the daemon's errno to returned errors (`errors.Is(err, syscall.ENOENT)`):
@@ -482,8 +635,8 @@ It can use a bucket-backed memory cell with `ServeMemory` in either case.
 | Stop and save memory | Pause the VM, [take a persistent snapshot](#snapshotting-and-restoring-across-hosts) and keep the Firecracker state file. Wait for `SyncCell` on both disk and memory before relying on the bucket for restore. |
 | Live migration (required behavior) | Resume the same running VM on a peer. Transfer live RAM directly between hosts. Migration alone must never cause a RAM upload, even after resume. Disk uploads can continue in the background. |
 
-[Moving a VM through the bucket](#moving-through-the-bucket) does not meet the live migration row: it can upload a memory version and waits for outstanding disk uploads.
-Use the [direct transfer](#retiring-a-source-host) for it, whose pause has no established bound.
+[Moving a host's VMs](#moving-a-hosts-vms) is the live migration row.
+Its pause has no established bound.
 
 The `cladefsd` memory governor budgets the shared pages that back guest mappings.
 Private pages count against the VM process.
@@ -494,6 +647,9 @@ The `ephemeral` flag on `CreateCell` applies to one cell.
 For example, an [ephemeral memory cell](#host-local-suspendresume-zero-bucket-uploads) can checkpoint RAM on the host's disk without uploading it.
 
 ## Per-host VM manager setup and isolation
+
+The VM manager is the program on the host that runs its VMs, `sandbox-host` in production.
+It ends with the host, so what must outlive the host is the [control plane's to keep](#what-the-control-plane-keeps-and-does).
 
 1. Start `cladefsd --config /etc/cladefs/cladefs.toml` with `[[disks]]` and `[daemon].control_socket`.
    Keep the control socket out of all jails — it is mode `0600`, owned by `cladefsd`'s user (run the VM manager as that user or root).
@@ -511,7 +667,7 @@ On the VM socket (`OPEN`), Firecracker passes `"TENANT/CELL"` in Crockford base 
 On a granted tenant's socket, `"0/0"` belongs to that tenant and any other tenant's cell is refused with `EACCES`.
 Raw host paths are refused with `EINVAL`.
 
-**Restarts:** grants do not survive a `cladefsd` restart.
+**Restarts:** grants do not survive a `cladefsd` restart, and a new host has none.
 After any restart, call `Grant` again for each tenant and bind-mount the new socket.
 
 ## Booting a VM: memory cell, extent-device streams, and DAX pmem windows
@@ -690,6 +846,8 @@ Or from a shell: `cladefsctl version TENANT/CELL`, then `cladefsctl fork TENANT/
 ## Ephemeral cells: suspend/resume, peer migration, and promotion
 
 Ephemeral cells (`ForkCell(..., persistent: false)` or standalone `CreateCell(..., ephemeral: true)` / `ImportMemory(..., ephemeral: true)`) live only on one host's local disk with zero bucket uploads until promoted.
+They end with their host, a pod's end included: before it, hand each over, promote it, or accept its loss.
+A host-local suspend is for a VM that resumes before then.
 
 ### Host-local suspend/resume (zero bucket uploads)
 
@@ -733,7 +891,7 @@ A hand-over takes them all, or fails:
   A VM booted on it goes on from what the disk holds, as after a crash of the host, and the cell can be moved again.
   `cladefsd` remembers this in memory alone: after its restart, what the disk holds is the cell, as after any crash.
 
-If a host holding ephemeral cells is lost permanently, call `DecommissionHost(incarnation)` (discoverable via `ListEphemeralHosts`, which counts the cells each owns) to write its tombstone in the bucket so the collector abandons its ephemeral cells.
+When a pod that held ephemeral cells is gone, call `DecommissionHost(incarnation)` (discoverable via `ListEphemeralHosts`, which counts the cells each owns) to write its tombstone in the bucket so the collector abandons its ephemeral cells.
 An incarnation no cell names is refused with `ENOENT`, as it is most likely mistyped; `--none-ok` (`none_ok`) tombstones it anyway, for a host that may have made none.
 The daemon's own incarnation is refused with `EINVAL`.
 
@@ -749,56 +907,39 @@ A disk cell must be released first (`EBUSY` otherwise):
 
 ## Live migration of bucket-backed cells
 
-The bucket path works without peer networking.
-For a host drain with direct transfer, see [Retiring a source host](#retiring-a-source-host) below.
+A running VM moves straight from its host to another, and no step waits for an upload.
+Commits the bucket doesn't have yet go from host to host with the disk, and the new host uploads them later.
+The bucket must still be reachable, as it holds the record of who owns each cell.
+Both hosts must share a bucket and a [peer site](#peer-networking-and-sites), and run Linux.
 
-### Moving through the bucket
+This is the only way to move a running VM.
+One that can't move so, as to another peer site, is stopped and [started there from its disks](#starting-a-stopped-vm-on-another-host).
 
-1. **Optional pre-copy (memory):** while the VM is running, you may pause briefly, run `PUT /snapshot/create` with `"snapshot_type": "Full"` and `"for_migration": true` (persisting memory to a new version `v1`), resume the VM, and `SyncCell` the memory cell in the background.
-2. **Pause, cutover snapshot, and release on the source:**
-   - Flush guest data (`syncfs`) and pause the source VM (`PATCH /vm` `{"state": "Paused"}`).
-   - Capture the cutover snapshot with `PUT /snapshot/create` and `"for_migration": true`.
-     For `F_DISK`, the daemon commits outstanding disk changes and checks quiescence while the VM is paused.
-     The snapshot names the existing cell with `version = 0` and an empty mapping list.
-     No disk version or guest `fsfreeze` is required.
-     Persist the memory cell or capture a diff for the target.
-   - Release each extent device's cell on the paused source VM via `PATCH /cladefs/{id}` with `{"state": "Released"}` (the VM stays alive; `Resume` and `CreateSnapshot` are refused while any cell is released).
-3. **Upload remaining commits on the source:**
-   - Call `SyncCell(tenant, cell)` on the source daemon for each released disk cell (and the memory cell if migrated via a memory version).
-4. **Take the cell at a higher fencing token and load on the target:**
-   - On the target daemon, call `CreateCell(tenant, cell, capacity, kind, token=<new_fencing_token>)`, where `<new_fencing_token>` is strictly greater than the source's placement token.
-     If the target already has a local copy of the cell (`EEXIST`), call `PlaceCell(tenant, cell, token=<new_fencing_token>)` instead.
-   - Fork and `ServeMemory` the memory cell (with `diff_files` if using diff overlays).
-   - Call `PUT /snapshot/load` with `cladefs_overrides` referencing `"TENANT/CELL"` (opening with `version == 0`, taking `<C>head` at the new fencing token and fencing the source), `vsock_override`, and `mem_backend`.
-5. **Clean up (or abort before step 4):**
-   - Call `DropCell(tenant, cell)` on the source daemon to remove its local cell directory (leaving the bucket cell intact) and stop the paused source VM process.
-   - To **abort** before step 4, reopen the released cell on the paused source VM with `PATCH /cladefs/{id}` `{"state": "Open"}` and resume (`PATCH /vm` `{"state": "Resumed"}`).
-
-The direct path below moves a VM's cells as one group.
+A move takes a VM's cells as one group.
 Each member's taking record in the bucket holds a reservation, which preserves the current holder and WAL while blocking ordinary takes, including a forced WAL takeover.
 The first member's record carries the group's decision, acceptance or abort, until all other placements have been published.
 While the decision is pending, keep the source paused.
 A timeout leaves the outcome unknown.
 
-### Transferring live RAM directly between Linux hosts
+### Transferring live RAM
 
-With the post-copy Firecracker build and two Linux daemons in the same [peer site](#peer-networking-and-sites), you can replace the memory steps above.
-To move only RAM directly, keep steps 3 and 4 for disk and SQLite cells.
+This needs the post-copy Firecracker build.
+It moves RAM alone: [Moving a host's VMs](#moving-a-hosts-vms) has the whole order, with the disks and SQLite cells.
 Use mTLS for guest data.
 Anyone able to observe an insecure peer connection can read RAM and the transfer ticket.
 
 1. Prepare a fresh, empty memory cell for the same tenant on the destination.
-   Skip the optional memory snapshot.
    Keep the source `ServeMemory` session open.
 2. Pause the source and send `PUT /snapshot/create` with `{"snapshot_type":"Full","snapshot_path":"vm.state","for_migration":true,"post_copy":true}`.
    Omit `mem_file_path`.
    This captures CPU and device state and leaves RAM in the paused VM.
    Call `StartMemoryPostCopy(tenant, cell)` on its daemon.
    Treat the returned ticket as a secret.
-   Release the disks as above.
+   Release each disk's cell with `PATCH /cladefs/{id}` and `{"state": "Released"}`, once quiesced.
+   The VM process stays, and refuses to resume or take a snapshot while any cell is released.
 3. Call `ServePostCopyMemory` on the destination with the new cell's `ServeMemoryRequest`, the source peer address and the ticket.
    Omit diff files.
-   After taking the disks, load the state file with the new Mappings socket, disk overrides and vsock override.
+   Once the disks are installed there, load the state file with the new Mappings socket, `cladefs_overrides` naming each disk's `"TENANT/CELL"`, and `vsock_override`.
    Resume the destination.
    Leave the source paused.
 4. Call `WaitMemoryPostCopy` on the destination with its cell and the ticket.
@@ -812,7 +953,8 @@ Anyone able to observe an insecure peer connection can read RAM and the transfer
    Until the wait succeeds, missing pages depend on the paused source.
    A lost source or prolonged peer outage can lose the running VM.
    A failed wait never authorizes resuming the old VM after cutover.
-   Once the wait succeeds, call `EndMemoryPostCopy` on the source with its cell and the ticket, then stop it.
+   Once the wait succeeds, `FinishVmMigration` ends the export, and the source VM can stop.
+   A VM with no cell in a `CellHandover` plan has no such call: use `EndMemoryPostCopy` on the source with its cell and the ticket.
    The transferred pages remain volatile.
    Only an explicit memory save persists them.
 
@@ -820,29 +962,33 @@ To abort **before taking any disk and before starting the destination**, discard
 Retry a busy revoke while the source remains paused.
 A new attempt needs a new ticket and a fresh target cell.
 
-### Retiring a source host
+### Moving a host's VMs
 
-The VM manager fences scheduling on the source first.
-Keep that fence across daemon restarts.
+This is how every host ends in production, so expect to run it many times a day.
+See [How a host ends](#how-a-host-ends) for when it starts and what bounds it.
+
+The control plane fences scheduling on the source first.
+Keep that fence until the pod is gone, a restart of its daemon included.
 Inventory every running VM, its writable disks and its SQLite cell.
 The daemon knows which memory backends are live.
-Only the manager knows which disks belong to each VM.
+Only the control plane and the VM manager know which disks belong to each VM.
 Drain any independent workloads and finish any ephemeral hand-overs separately.
-Keep each destination stable until its own VM finishes.
+Keep each destination up until the VMs it is receiving are finished.
+A destination is a pod too: never pick one that is ending, or about to.
 Use peers in the same site and bucket with mTLS.
 Setting `insecure_disable_mtls` exposes live data and capabilities to the network.
 
-The manager limits how many VMs migrate at once.
+Limit how many VMs migrate at once.
 For example, on a host with 1,000 VMs and four slots, start four moves.
 Whenever one finishes, stop its source VM and start the next move immediately.
 A stalled VM occupies only its own slot.
 Keep queued VMs running.
 Each slot covers pre-copy through RAM completion, so the limit also bounds the number of paused sources.
-Choose the limit for the available network, disk and memory capacity.
+Choose the limit for the available network, disk and memory capacity, and for all the hosts ending at once in a rollout.
 
 For **each VM**, use the following sequence.
 
-1. Record one `CellHandover` plan in the manager's durable inventory.
+1. Record one `CellHandover` plan in the control plane's durable inventory, not on either host.
    Set `source_memory_cell` to the ID of this VM's memory cell.
    Include only this VM's writable disks and SQLite cells.
    No two plans may claim the same cell.
@@ -899,14 +1045,18 @@ For **each VM**, use the following sequence.
    Skip `EndMemoryPostCopy` on this path.
    Retry the same request on reply loss or while a read is in flight.
    After success, record completion and stop this paused source VM.
+   Then call `DropCell` on the source for each persistent cell of the plan.
+   The copies left there are out of date, and [its drain would count them as not uploaded](#known-limits).
    Other VMs can still be running or copying.
 
-After all source VMs have exited, call **`FinishHostMigration`** on the source with the RAM tickets from the entire inventory, once each in any order.
+Once every VM of the source has exited, and at least one moved this way, call **`FinishHostMigration`** on the source with the RAM tickets of all the finished moves, once each in any order.
 The daemon checks the tickets against its completed moves, requires no live memory backends or active exports and closes admission under the same lock as registration.
 It does no peer or bucket I/O.
-Only success permits shutting down the source daemon.
+After it succeeds `sandbox-host` exits, which has Kubernetes send `cladefsd` its `SIGTERM`.
 Retry while the last backend unregisters.
-Keep the manager's inventory across restarts.
+It is a check, not a step of the drain, and says nothing of a VM that was stopped instead of moved.
+A host none of whose VMs moved live, an empty one included, gets `EBUSY` for good: don't call it there.
+What every host needs before `sandbox-host` exits is that its VM processes have exited, no VM can be placed there any more, and each unfinished move is [settled](#a-move-cut-short).
 A source daemon restart loses volatile RAM, tickets and completion records.
 A fresh daemon cannot certify a previous drain, even if it has no live VMs.
 
@@ -935,6 +1085,23 @@ No bound on either interval has been established.
 A normal stop discards live RAM unless you explicitly save it.
 With `persistent=false`, both disk and memory are local.
 Use the existing ephemeral hand-over for supported forks.
+
+## Starting a stopped VM on another host
+
+A stopped VM's disks and SQLite cells open on any host that shares the bucket, whatever its peer site.
+The VM boots anew: its RAM is gone, unless it was [saved as a snapshot](#snapshotting-and-restoring-across-hosts).
+
+1. **Have the old host upload, if it is still there.**
+   Once the VM is stopped, call `SyncCell` there for each cell, or wait for the daemon's clean drain.
+   A lost host can't: a `WAL` cell's last commits then come from its backup peer, and an `ORDERED` cell goes on from its last upload.
+2. **Take each cell on the new host.**
+   Call `CreateCell` with the cell's tenant, ID, capacity and kind, and a `token` greater than its last.
+   If that host already has a copy of the cell (`EEXIST`), call `PlaceCell` with that token instead.
+   The old host is fenced once the cell opens here.
+3. **Boot the VM with those disks.**
+4. **If the old host is still up, call `DropCell` there** for each cell, which leaves the bucket's copy alone.
+
+Never do this with a VM that is still running, or in place of [settling a move cut short](#a-move-cut-short).
 
 ## Host and remote storage interfaces
 
@@ -1095,6 +1262,7 @@ curl -X POST http://ZPAGES/z/log    # reset to startup filter
 **Signals:**
 
 - `SIGTERM`, `SIGINT`, `SIGHUP`: initiate a clean drain within `[daemon].drain_secs` (default 60 s) and exit.
+  The drain moves no VM and disconnects those left: [move them first](#how-a-host-ends).
   A second signal during drain is ignored.
 - `SIGQUIT` (Linux): dumps every thread's stack to the log via `eu-stack` (bounded to 30 s).
 - `SIGKILL`: terminates immediately (unclean; VMs exit 158/160).
@@ -1120,6 +1288,9 @@ curl -X POST http://ZPAGES/z/log    # reset to startup filter
 | `CladefsdDiskFull` | critical | `cladefsd_host_disk_free_bytes < cladefsd_host_disk_headroom_bytes` for 5m: writes risk `ENOSPC`. |
 | `CladefsdUnqualifiedBuild` | warning | `cladefsd_build_info` reports a `-dirty` or `unknown` commit. |
 | `CladefsdBuildsDiffer` | warning | Hosts run more than one `cladefsd_build_info{commit}` for 24h (incomplete rollout). |
+
+A pod that ended leaves no target to scrape, so `CladefsdDown` says nothing of it: it fires for a daemon down in a pod that still runs.
+Whether a host ended with VMs or commits left is in its last log lines and the control plane's records.
 
 ## `cladefsctl`: the control API from a shell
 
@@ -1199,7 +1370,7 @@ The command fails without an estimate on a detected change to the cell's listing
 Retry at a quiet cut.
 Detailed recovery reads more checkpoint data than a normal dry run.
 
-## Upgrading and rolling back a host
+## Upgrading and rolling back
 
 ### Why a drain
 
@@ -1207,7 +1378,7 @@ Detailed recovery reads more checkpoint data than a normal dry run.
 That process owns the VM's shared memory, open cells and connections.
 The VM cannot reconnect after a restart, even if the new process uses the same binary and socket path.
 
-Migrate or stop every VM before restarting or upgrading `cladefsd`.
+So no daemon is ever upgraded under its VMs: they move to a host of the new build, or stop and boot there.
 If the daemon exits unexpectedly, connected Firecracker processes exit with `158` (`CladefsdLost`) or `160` (`MemoryBackendLost`).
 Start new VM processes from their cells or snapshots after recovery.
 
@@ -1265,25 +1436,52 @@ Under `"manual"`, before the ratchet, old and new hosts work together over `[pee
 
 - `GetPart` works across builds transparently.
 - Bucket-backed cells move freely between old and new hosts (VMs restoring snapshots require matching `VIRTIO_EXTENT_VERSION`).
-- Ephemeral live migration checks that the target reads what the source writes; if one is refused, either migrate ephemeral cells to a host of the same build or promote/stop them before draining.
+- Ephemeral live migration checks that the target reads what the source writes; if one is refused, either migrate ephemeral cells to a host of the same build or promote/stop them before their host ends.
 
-### Step-by-step host upgrade
+### What a drain does
+
+On `SIGTERM` the daemon drains (`crates/cladefsd/src/drain.rs`) within `[daemon].drain_secs` (default 60 s):
+
+- health service reports `NOT_SERVING` (bounded to 1 s);
+- if this host holds any Peer WAL backup replicas for remote writers, it signals `DrainRequested` on every active `PeerWalStream` (so writers perform zero-pause `B1 -> B2` handoff), self-drains any orphaned replicas from crashed writers to object storage, and waits for its Peer WAL store to empty, its peer gRPC service still up;
+- VM sockets and the control API (`UNAVAILABLE`) stop accepting new work, then remote exports (`Serve9p`/`ServeNfs`) and FUSE disk files flush and close;
+- any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control and peer calls finish, and promotions stop;
+- copies of cells this host pulls from another end at once, answering `UNAVAILABLE`, as do live copies it sends, whose stream just ends: their hand-overs are undecided, so the cells stay with their sources, where the hand-over is aborted, or tried again once this host is back;
+- every locally open cell's uploader finishes uploading local commits to object storage, checkpoints if due, clears `Record::wal_peer = None`, drops its backup peer replica, and stops;
+- clean completion logs `drained in ...: every cell closed` and exits `0`: every commit is in the bucket.
+  Timeout logs what remained and exits `1`; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since, a cell that closed without its last commits, unless a VM opened it since, and an export or FUSE disk file that didn't close.
+  On a fixed host, keep the disk then: it may hold the only copy of those commits, which the next daemon to open their cells there uploads.
+  A pod's disk can't be kept: see [How a host ends](#how-a-host-ends).
+
+### Rolling out a build
+
+A new build is a new pod template, and each host ends and is replaced as [any other](#how-a-host-ends).
+
+1. **Build one image set from one commit:** `cladefsd`, `cladefsctl`, Firecracker and, if used, `libsqlite_cladefs_ext.so`, as [the wire between them](#frozen-formats-and-storage-version-ratchets) is exact.
+   Containers of one pod are replaced together, so they never mix.
+2. **Compare `VIRTIO_EXTENT_VERSION` with the running build's.**
+   If it changed, no VM can move live from an old host to a new one.
+   `sandbox-host` must then stop each VM and boot it on a new host from its disk, with the new guest driver, and its RAM is lost.
+3. **Leave `[bucket] ratchet` at `"manual"`,** the default: old and new hosts run side by side for the whole rollout.
+   Under `"latest"`, the first new pod cuts off every old host.
+4. **Apply the template and watch:** `cladefsd_build_info{commit="..."}` on each new host, the VMs left on old ones, and any host whose drain failed.
+   Kubernetes doesn't wait for a host that is ending: it goes on to the next as soon as the replacement is ready, so many can be moving their VMs at once, past `maxSurge`.
+   The control plane has to limit the moves across all of them, and the nodes need room for the old hosts and the new.
+   Move VMs only to hosts of the new build: any other is about to end too.
+5. **Upgrade `cladefs-gc`** to the same build.
+6. **Ratchet:** once every host and `cladefs-gc` runs the new build, `CladefsdBuildsDiffer` is clear and you no longer need to go back, run `cladefsctl ratchet <BUCKET_URL>`.
+
+A build whose notes say that it can't share a bucket with the one before needs every old host gone before the first new one starts.
+That is a `Recreate` rollout: stop every VM first.
+
+### Upgrading a fixed host
 
 Host by host if every host has `[bucket] ratchet = "manual"`, the default; under `"latest"`, or to a build whose notes say so, all hosts and `cladefs-gc` together.
 
 1. **Cordon the host:** stop the scheduler from placing new VMs on it.
-2. **Evacuate or stop VMs:** move VMs to another host (via live migration or snapshot/restore through the bucket) or stop them.
+2. **Move or stop its VMs:** live, as in [Moving a host's VMs](#moving-a-hosts-vms), or stop them and [start them elsewhere from their disks](#starting-a-stopped-vm-on-another-host).
    Confirm `/metrics` reports `cladefsd_connections 0`.
-3. **Stop `cladefsd` with `SIGTERM`:** the daemon executes its clean drain (`crates/cladefsd/src/drain.rs`) within `[daemon].drain_secs` (default 60 s):
-   - health service reports `NOT_SERVING` (bounded to 1 s);
-   - if this host holds any Peer WAL backup replicas for remote writers, it signals `DrainRequested` on every active `PeerWalStream` (so writers perform zero-pause `B1 -> B2` handoff), self-drains any orphaned replicas from crashed writers to object storage, and waits for its Peer WAL store to empty, its peer gRPC service still up;
-   - VM sockets and the control API (`UNAVAILABLE`) stop accepting new work, then remote exports (`Serve9p`/`ServeNfs`) and FUSE disk files flush and close;
-   - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control and peer calls finish, and promotions stop;
-   - copies of cells this host pulls from another end at once, answering `UNAVAILABLE`, as do live copies it sends, whose stream just ends: their hand-overs are undecided, so the cells stay with their sources, where the hand-over is aborted, or tried again once this host is back;
-   - every locally open cell's uploader finishes uploading local commits to object storage, checkpoints if due, clears `Record::wal_peer = None`, drops its backup peer replica, and stops;
-   - clean completion logs `drained in ...: every cell closed` and exits `0`: every commit is in the bucket.
-     Timeout logs what remained and exits `1`; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since, a cell that closed without its last commits, unless a VM opened it since, and an export or FUSE disk file that didn't close.
-     **On exit `1`, keep the host's disk:** it may hold the only copy of those commits, which the next daemon to open their cells there uploads.
+3. **Stop `cladefsd` with `SIGTERM`** and wait for its drain.
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`, `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit using your deployment system.
    Boot new VMs with a matching guest driver.
 5. **Start `cladefsd` and verify:** check health (`SERVING`), `cladefsd_build_info{commit="..."} 1` on `/metrics`, and `cladefsctl formats <BUCKET_URL>`.
@@ -1293,6 +1491,6 @@ Host by host if every host has `[bucket] ratchet = "manual"`, the default; under
 
 ### Rolling back
 
-- **Before the bucket is ratcheted:** the same drain procedure, back to the previous build, which reads everything the new one wrote.
+- **Before the bucket is ratcheted:** roll out the previous build in the same way, as it reads everything the new one wrote.
 - **After:** a build whose current storage version is below the bucket's refuses it at boot.
   Under `ratchet = "latest"` that is as soon as the new build has booted once.

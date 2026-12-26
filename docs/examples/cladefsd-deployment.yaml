@@ -1,0 +1,150 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# cladefs hosts as pods of a Kubernetes Deployment: a reference manifest (docs/operating.md,
+# "Production: a host is a pod"). A pod is a whole host: sandbox-host, which runs the VM processes,
+# cladefsd, and the disk they share. It is replaced, never repaired, and its disk goes with it. The
+# images, sizes and names are this example's.
+#
+# Needs Kubernetes 1.29 or later, for sidecar containers (stable since 1.33). To fill in: the images,
+# the bucket and its KMS, the sizes, and two secrets, `cladefsd` (the cloud's credentials, as
+# environment variables) and `cladefs-peer-tls` (ca.crt, peer.crt, peer.key).
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cladefsd
+data:
+  # A pod's settings: docs/cladefs.example.toml explains these and has the rest.
+  cladefs.toml: |
+    [daemon]
+    vm_socket = "/run/cladefsd/vm.sock"
+    control_socket = "/run/cladefsd/control.sock"
+    tenants_dir = "/run/cladefsd/tenants"
+    # Every pod's, so the control plane gives each placement a token of its own, greater than this.
+    token = 1
+    drain_secs = 120
+
+    [bucket]
+    url = "s3://my-cladefs-bucket/prod"
+
+    [kms]
+    url = "aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}"
+
+    [disk]
+    ephemeral_journal = "/var/lib/cladefsd/ephemeral"
+
+    # On the `data` volume, the cap well under its sizeLimit.
+    [[disks]]
+    id = "data"
+    path = "/var/lib/cladefsd/disk"
+    cap = "800GiB"
+
+    [peers]
+    # The `config` container writes the pod's IP here. No `peers`: SetScopedPeers names them. This
+    # is for IPv4 pods: for IPv6, write "[POD_IP]:9185" here and "[::]:9184" for the metrics.
+    address = "POD_IP:9185"
+    tls_dir = "/etc/cladefs/peer-tls"
+
+    [telemetry]
+    metrics = "0.0.0.0:9184"
+    # The /z/ pages show tenants' cells: not to the network.
+    zpages = "off"
+    log_format = "json"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sandbox-host
+spec:
+  # No `replicas`: the control plane sets it, and applying this file must not set it back.
+  selector:
+    matchLabels: {app: sandbox-host}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # New hosts are up before old ones end: a host's VMs need somewhere to go.
+      maxSurge: 1
+      maxUnavailable: 0
+  # A new host stays ready this long before an old one ends for it.
+  minReadySeconds: 10
+  template:
+    metadata:
+      labels: {app: sandbox-host}
+    spec:
+      # The whole of a host's end: moving its VMs, then cladefsd's drain. sandbox-host gives up
+      # moving [daemon].drain_secs and a margin before this runs out. Size it from host migrations
+      # you have measured; the default, 30 s, is shorter than the drain alone.
+      terminationGracePeriodSeconds: 1800
+      # cladefsd serves a VM process only if it may signal it, so it must see sandbox-host's.
+      shareProcessNamespace: true
+      affinity:
+        podAntiAffinity:
+          # One host a node: a writer and its Peer WAL backup must not share a machine, and each
+          # daemon takes the node's free disk and memory for its own.
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels: {app: sandbox-host}
+      initContainers:
+        # [peers].address is the address the daemon both binds and is known by: this pod's.
+        - name: config
+          image: busybox:1.37
+          command: ["sh", "-c", "sed \"s/POD_IP/$POD_IP/\" /template/cladefs.toml > /etc/cladefs/cladefs.toml"]
+          env:
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          volumeMounts:
+            - {name: template, mountPath: /template}
+            - {name: config, mountPath: /etc/cladefs}
+        # A sidecar (restartPolicy: Always), not a container beside sandbox-host: Kubernetes starts
+        # it first, and sends it SIGTERM only once sandbox-host has exited. As a plain container it
+        # would get SIGTERM with sandbox-host, and disconnect the VMs being moved.
+        - name: cladefsd
+          image: registry.example.com/cladefsd:COMMIT
+          restartPolicy: Always
+          command: ["/usr/local/bin/cladefsd", "--config", "/etc/cladefs/cladefs.toml"]
+          envFrom:
+            - secretRef: {name: cladefsd}
+          securityContext: {privileged: true}
+          startupProbe:
+            exec:
+              command: ["/usr/local/bin/cladefsctl", "--config", "/etc/cladefs/cladefs.toml", "--timeout", "5", "disks"]
+            timeoutSeconds: 10
+            periodSeconds: 2
+            failureThreshold: 60
+          volumeMounts:
+            - {name: config, mountPath: /etc/cladefs}
+            - {name: peer-tls, mountPath: /etc/cladefs/peer-tls, readOnly: true}
+            - {name: run, mountPath: /run/cladefsd}
+            - {name: data, mountPath: /var/lib/cladefsd}
+      containers:
+        # Runs the VMs. On SIGTERM it has the control plane move them, and exits once none is left.
+        - name: sandbox-host
+          image: registry.example.com/sandbox-host:COMMIT
+          command: ["/usr/local/bin/sandbox-host"]
+          securityContext: {privileged: true}
+          # Ready once VMs can move here: registered with the control plane, and this host's cladefsd
+          # told its peers. Without a probe the pod counts as ready as soon as this container runs,
+          # and the rollout ends an old host whose VMs have nowhere to go.
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: run, mountPath: /run/cladefsd}
+      volumes:
+        - name: template
+          configMap: {name: cladefsd}
+        - name: config
+          emptyDir: {}
+        - name: peer-tls
+          secret: {secretName: cladefs-peer-tls}
+        # The sockets. They outlive a crash of cladefsd's container, which clears its own away.
+        - name: run
+          emptyDir: {medium: Memory}
+        # On the node's NVMe: cells/, peer-wal/, part-cache/ and the ephemeral journal. It outlives a
+        # crash of cladefsd's container, not the pod. Set [[disks]].cap well under sizeLimit: a pod
+        # past its limit is evicted, VMs and all.
+        - name: data
+          emptyDir: {sizeLimit: 1Ti}

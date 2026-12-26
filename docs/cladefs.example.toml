@@ -19,8 +19,11 @@
 vm_socket = "/run/cladefsd/vm.sock"
 control_socket = "/run/cladefsd/control.sock"
 tenants_dir = "/run/cladefsd/tenants"
-# Placement fencing token (or omit here and inject via --token / CLADEFSD_TOKEN).
+# Placement fencing token (or omit here and inject via --token / CLADEFSD_TOKEN), for cells placed
+# with none of their own. Pods of one Deployment share it, so there the control plane gives every
+# placement its own (docs/operating.md, "Production: a host is a pod").
 token = 1
+# In a pod, terminationGracePeriodSeconds covers this and the moving of the host's VMs before it.
 drain_secs = 60
 # Graceful drain mode on SIGTERM/SIGINT/SIGHUP:
 #   "bucket" (default) — wait for all open cells to finish uploading to object storage
@@ -121,11 +124,13 @@ placement = "read_write"
 # --- Cluster & observability --------------------------------------------------
 
 [peers]
+# Bound, and what peers know this host by: a pod's own IP, filled in as it starts.
 address = "10.0.0.1:9185"
 # Optional intra-site locality label (direct TCP peering stays within the same site).
 # site = "us-east-1"
 # Optional failure-domain zone hint (Peer WAL prefers a backup peer in a different zone).
 # zone = "us-east-1a"
+# The peers at boot, for fixed hosts. Pods come and go: tell each daemon with SetScopedPeers.
 peers = ["10.0.0.2:9185", "10.0.0.3:9185"]
 tls_dir = "/etc/cladefs/peer-tls"
 # Instead of tls_dir, on a network every host of which is trusted: peer calls in the clear,

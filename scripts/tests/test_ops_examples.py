@@ -5,10 +5,12 @@
 """The reference files of docs/operating.md (board 8609) against the daemon they are for:
 each metric the alerting rules name is one cladefsd serves, as a rule on a metric renamed or gone
 never fires and says nothing (promtool, scripts/check-alerts.sh, checks only that the rules load
-and fire on series their tests make up); and the unit's stop waits past the drain it configures,
-as systemd's SIGKILL at TimeoutStopSec would cut a drain short, its cells left unuploaded."""
+and fire on series their tests make up); the unit's stop waits past the drain it configures,
+as systemd's SIGKILL at TimeoutStopSec would cut a drain short, its cells left unuploaded; and the
+Deployment has cladefsd outlive the program whose VMs it serves, for as long as its drain takes."""
 
 import re
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -100,6 +102,59 @@ class Examples(unittest.TestCase):
         drain = int(re.search(r"^drain_secs\s*=\s*(\d+)$", example, re.MULTILINE).group(1))
         stop = int(re.search(r"^TimeoutStopSec=(\d+)$", unit, re.MULTILINE).group(1))
         self.assertGreater(stop, drain)
+
+    def deployment(self):
+        """The reference Deployment: its cladefs.toml, its sidecars by name, its containers by name,
+        and the whole manifest."""
+        manifest = (EXAMPLES / "cladefsd-deployment.yaml").read_text()
+        toml = re.search(r"^  cladefs\.toml: \|\n((?: {4}.*\n|\n)+)---$", manifest, re.MULTILINE)
+        config = tomllib.loads(re.sub(r"(?m)^ {4}", "", toml.group(1)))
+        # The pod's own keys are indented by six spaces, its containers' names by eight.
+        lists = re.search(r"^ {6}initContainers:\n(.*?)^ {6}containers:\n(.*?)^ {6}\w", manifest,
+                          re.MULTILINE | re.DOTALL).groups()
+        init, containers = ({re.match(r"\S+", part).group(): part
+                             for part in re.split(r"(?m)^ {8}- name: ", text)[1:]}
+                            for text in lists)
+        return config, init, containers, manifest
+
+    def test_the_deployments_daemon_drains_once_its_vms_have_moved(self):
+        """cladefsd's drain disconnects every VM still there, and a pod's disk goes with it. As a
+        sidecar it gets SIGTERM only after sandbox-host exits; as a plain container, with it."""
+        config, init, containers, manifest = self.deployment()
+        self.assertEqual(list(init), ["config", "cladefsd"])
+        self.assertEqual(list(containers), ["sandbox-host"])
+        self.assertRegex(init["cladefsd"], r"(?m)^ {10}restartPolicy: Always$")
+        self.assertIn('command: ["/usr/local/bin/cladefsd", ', init["cladefsd"])
+        self.assertIn('command: ["/usr/local/bin/sandbox-host"', containers["sandbox-host"])
+        # Else an old host ends before the new one can take its VMs.
+        self.assertIn("\n          readinessProbe:\n", containers["sandbox-host"])
+        self.assertRegex(manifest, r"(?m)^ {6}shareProcessNamespace: true$")
+        grace = int(re.search(r"^ {6}terminationGracePeriodSeconds: (\d+)$", manifest,
+                              re.MULTILINE).group(1))
+        # Moving the VMs takes the most of it: a grace near the drain's bound leaves no time to.
+        self.assertGreater(grace, 5 * config["daemon"]["drain_secs"])
+
+    def test_the_deployments_config_is_a_pods(self):
+        """A path off the pod's volumes is the container's own layer, gone as its container
+        restarts, its cells with it; an address not the pod's own can't be bound."""
+        config, init, _, manifest = self.deployment()
+        mounts = dict(re.findall(r"- \{name: (\S+), mountPath: ([^,}]+)", init["cladefsd"]))
+        for path in [config["disk"]["ephemeral_journal"], *(d["path"] for d in config["disks"])]:
+            self.assertTrue(path.startswith(mounts["data"] + "/"), path)
+        for socket in ["vm_socket", "control_socket", "tenants_dir"]:
+            self.assertTrue(config["daemon"][socket].startswith(mounts["run"] + "/"), socket)
+        self.assertTrue(config["peers"]["address"].startswith("POD_IP:"))
+        self.assertIn("s/POD_IP/$POD_IP/", init["config"])
+        self.assertNotIn("peers", config["peers"])
+        self.assertEqual(config["peers"]["tls_dir"], mounts["peer-tls"])
+        limit = int(re.search(r"sizeLimit: (\d+)Ti\}", manifest).group(1)) << 10
+        caps = sum(int(re.fullmatch(r"(\d+)GiB", d["cap"]).group(1)) for d in config["disks"])
+        self.assertLess(caps, 0.9 * limit)
+        # The daemon refuses a key it doesn't know: each is one the example shows, set or not.
+        example = (ROOT / "docs" / "cladefs.example.toml").read_text()
+        for section, keys in config.items():
+            for key in (keys[0] if isinstance(keys, list) else keys):
+                self.assertRegex(example, rf"(?ms)^\[+{section}\]+$.*?^(# )?{key} = ")
 
 
 if __name__ == "__main__":

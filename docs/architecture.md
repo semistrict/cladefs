@@ -30,6 +30,28 @@ Its metadata I/O goes to the same disk as file data.
 The host sees disk offsets and lengths.
 Only the host needs to know which sealed extents hold those bytes.
 
+## Where a host begins and ends
+
+In production a host is one pod of a Kubernetes Deployment: `sandbox-host`, the VM manager, which starts the VM processes; `cladefsd`; and the disk they share.
+They start and end together.
+Rollouts, scale-downs and node drains replace hosts all the time, and a replacement has an empty disk, a new address and no memory of the host before it.
+A separate control plane outlives them all, sets how many there are and decides which VM runs where.
+
+The design follows from that:
+
+- **No host is waited for.**
+  The bucket's records say who may write a cell, and any host can take it from there with a greater fencing token.
+- **The host's disk is a staging area and a cache.**
+  A commit there alone is safe from a crash of the daemon, not from the loss of the host.
+  What must survive that goes to a backup peer (Wal) or the bucket.
+- **A host ends by moving its VMs, not by stopping them.**
+  Host migration is the ordinary path, and `cladefsd`'s drain only cleans up after it.
+- **What must be remembered across hosts is the control plane's:** fencing tokens, hand-over plans and receipts, and which hosts are gone.
+
+A **fixed host**, which keeps its disk between daemons, adds recovery from that disk.
+Nothing in production relies on it but the restart of a crashed `cladefsd` in the same pod.
+See [Production: a host is a pod](operating.md#production-a-host-is-a-pod).
+
 ## Following a disk write
 
 1. **Access the window.**
@@ -90,13 +112,13 @@ They do not request upload, even when issued during guest `sync` or unmount.
 
 - **Ordered** is the default.
   On Linux the daemon can reply once it has copied the dirty bytes into its ordered queue, before the block device flushes.
-  A daemon or host crash can lose acknowledged writes.
-  Background work then makes them durable in the cell's directory, for recovery on the same host, and uploads them.
+  A daemon crash can lose the last acknowledged writes, and the loss of the host all those not uploaded.
+  Background work makes them durable in the cell's directory, for a daemon restarted on the same disk, and uploads them.
 - **Wal** replicates commits to a remote backup peer (`Peer WAL`) and records that peer in the bucket's taking record while uploads lag.
   A replacement host fences and reads the tail from the backup peer before clearing it.
   Upload proceeds in the background.
 
-**Local** describes data synced on the host.
+**Local** describes data synced on the host, whose disk ends with it.
 **Uploaded** means the bucket acknowledged the commit.
 To move a version to another host, make the version and wait for `SyncCell` on its source cell.
 This covers cell commits as of the call.
@@ -114,9 +136,9 @@ An embedded daemon shares the process's trust boundary.
 Its memory mappings and open cells belong to that instance.
 If the daemon exits, the VM exits too.
 Even a replacement running the same build cannot take over a running VM.
-See [why a host upgrade requires a drain](operating.md#why-a-drain).
+See [why an upgrade requires a drain](operating.md#why-a-drain).
 
-- **Control plane.**
+- **Control API.**
   The VM manager uses the [gRPC API](../crates/cladefs_proto/proto/cladefs/cladefsd/v1/cladefsd.proto) on `[daemon].control_socket`.
   It grants tenants, creates and places cells and manages versions.
   The daemon places cells under `[[disks]]`.
@@ -141,6 +163,7 @@ An ephemeral cell keeps its changes on one host.
 It can inherit a bucket version, held by its `<child>head` record (`ephemeral_owner`) and one permanent `<parent>refs/<at>/<child>` reference, or start without a parent.
 Its closed segments stay local and it has no uploader or versions of its own.
 The daemon records its incarnation in `[disk].ephemeral_journal`.
+They end with their host unless handed over or promoted first.
 `DecommissionHost` writes a tombstone for a lost host's incarnation so the collector can abandon its cells.
 
 For a live hand-over of a fork, the target copies segments while the guest runs.
