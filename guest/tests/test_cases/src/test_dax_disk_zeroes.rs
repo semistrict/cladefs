@@ -381,16 +381,22 @@ mod guest {
     fn wait_for_zeroed_tables() {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let said = Command::new("dumpe2fs").arg(DEVICE).output().unwrap();
-            let said = String::from_utf8_lossy(&said.stdout);
+            let dumped = Command::new("dumpe2fs").arg(DEVICE).output().unwrap();
+            let said = String::from_utf8_lossy(&dumped.stdout);
             // A group's line: "Group 0: (Blocks 0-32767) csum 0x2a6f [ITABLE_ZEROED]".
             let lines = || said.lines().filter(|line| line.contains(": (Blocks "));
             let groups = lines().count() as u64;
             let zeroed = lines().filter(|line| line.contains("ITABLE_ZEROED")).count() as u64;
-            if groups == FS_GROWN / GROUP && zeroed == groups {
+            // It says what it could read of the groups even as it fails.
+            if dumped.status.success() && groups == FS_GROWN / GROUP && zeroed == groups {
                 return;
             }
-            assert!(Instant::now() < deadline, "{zeroed} of {groups} groups' inode tables zeroed");
+            assert!(
+                Instant::now() < deadline,
+                "{zeroed} of {groups} groups' inode tables zeroed; dumpe2fs: {}, {}",
+                dumped.status,
+                String::from_utf8_lossy(&dumped.stderr)
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
     }
