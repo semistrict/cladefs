@@ -42,6 +42,8 @@ mod uffd;
 mod window;
 
 pub use error::Error;
+#[cfg(target_os = "macos")]
+pub(crate) use handler::MAX_DISK_PENDING_DISCARDS;
 pub use handler::{
     Budget, DiffOverlay, Limits, Listening, open_diff_files, serve, serve_with_diffs,
     serve_with_diffs_cancellable,
