@@ -1,0 +1,164 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-26-cpu-checks-build-40g",
+  "recorded_at": "2026-12-26T16:30:00Z",
+  "kind": "benchmark",
+  "title": "The CPU checks' build as reserved at 40G: 16 jobs in a 48 GiB VM",
+  "tags": [
+    "bazel",
+    "hotbed",
+    "memory",
+    "baseline"
+  ],
+  "source": {
+    "commit": "fe65beb0a",
+    "branch": "t3/cladefs-builds-smaller-memory",
+    "dirty": true,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "linux",
+    "kernel": "Hotbed guest (version unrecorded)",
+    "cpu_model": "AMD EPYC",
+    "cpus": 48,
+    "filesystem": "cladefs",
+    "isolated_bench": false,
+    "build_config": "scripts/test-cpu.sh build, --jobs=16, in a VM of 48 GiB"
+  },
+  "command": "hotbed run --fork --mem 16G --vm-mem 48G -- bash -c '[ cold = 1 ] && rm -rf target/guest-kernels && export XDG_CACHE_HOME=/work/cold; scripts/test-cpu.sh build unit firecracker guest', a sampler reading MemTotal - MemAvailable each second beside it",
+  "cases": [
+    {
+      "suite": "cpu-checks-build",
+      "name": "cold",
+      "parameters": {
+        "parts": "unit firecracker guest"
+      },
+      "metrics": [
+        {
+          "name": "wall_time",
+          "value": 4097,
+          "unit": "s",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "unit_wall_time",
+          "value": 1266,
+          "unit": "s",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "firecracker_wall_time",
+          "value": 467,
+          "unit": "s",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "guest_wall_time",
+          "value": 2364,
+          "unit": "s",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "peak_memory_used",
+          "value": 11.8,
+          "unit": "GiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cpus_busy_mean",
+          "value": 3.2,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "cpus_stolen_mean",
+          "value": 7.1,
+          "unit": "count",
+          "direction": "informational"
+        }
+      ]
+    },
+    {
+      "suite": "cpu-checks-build",
+      "name": "usual",
+      "parameters": {
+        "parts": "unit firecracker guest"
+      },
+      "metrics": [
+        {
+          "name": "wall_time",
+          "value": 1572.0,
+          "unit": "s",
+          "direction": "lower_is_better",
+          "samples": [
+            1906,
+            1238
+          ]
+        },
+        {
+          "name": "unit_wall_time",
+          "value": 525.0,
+          "unit": "s",
+          "direction": "lower_is_better",
+          "samples": [
+            589,
+            461
+          ]
+        },
+        {
+          "name": "firecracker_wall_time",
+          "value": 218.5,
+          "unit": "s",
+          "direction": "lower_is_better",
+          "samples": [
+            217,
+            220
+          ]
+        },
+        {
+          "name": "guest_wall_time",
+          "value": 828.0,
+          "unit": "s",
+          "direction": "lower_is_better",
+          "samples": [
+            1100,
+            556
+          ]
+        },
+        {
+          "name": "peak_memory_used",
+          "value": 10.5,
+          "unit": "GiB",
+          "direction": "lower_is_better",
+          "samples": [
+            11.1,
+            9.9
+          ]
+        },
+        {
+          "name": "cpus_busy_mean",
+          "value": 4.9,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            5.1,
+            4.7
+          ]
+        },
+        {
+          "name": "cpus_stolen_mean",
+          "value": 4.15,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            3.1,
+            5.2
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "hotbed sizes the VM at 32 GiB for a reservation up to that and at 48 GiB for 40G, and .hotbed/build-resources.sh takes the jobs from the VM's memory; the 48 GiB runs reserved 16G too, as 40G seldom fits the fleet. Cold: no Bazel output nor guest kernel, the two sides side by side. Usual: from a base older than the tree, most of it rebuilt. The host was shared: compare wall times with cpus_stolen_mean beside them. Runs cold-build-of-spu5, usual-build-of-iogp, usual-build-of-i2zq; the second usual one built the tree with the gRPC calls boxed (board 16821)."
+}

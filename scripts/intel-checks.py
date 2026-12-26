@@ -38,11 +38,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # The guest suite in shares, as it is most of the time: side by side, each in a VM of its own.
 PARTS = ("unit", "firecracker", "guest:1/4", "guest:2/4", "guest:3/4", "guest:4/4")
-# The memory each run reserves, which .hotbed/build-resources.sh gives Bazel its CPUs by: 2 GiB each,
-# past the first 4.
-BUILD_MEM = "40G"
-MEM = {"unit": "24G"}
-GUESTS_MEM = "8G"
+# The memory each run reserves of its node: its peak, and some room. It doesn't set how many jobs Bazel
+# gets: .hotbed/build-resources.sh goes by the VM's memory, which hotbed makes 32 GiB for any
+# reservation up to that, on a node with as much. The build peaks at 12 GiB, from nothing or from a
+# base, and its 13 jobs take no longer than the 16 a reservation of 40G gave it, as some 4 CPUs are busy
+# on average (profiles/runs/2026-12-26-cpu-checks-build-*.json).
+BUILD_MEM = "16G"
+# Of the parts, a share of the guest suite reaches 13 GiB with its VMs; the others stay under 4.
+MEM = {"unit": "8G", "firecracker": "8G"}
+GUESTS_MEM = "14G"
 PLAN = "r8id.4xlarge"
 REGION = "us-east-2"
 IDLE = "30m"
