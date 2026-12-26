@@ -41,7 +41,8 @@
 //! end. It writes at the same rate as an extent writer so it crosses the lag bound while the bucket
 //! fails, and every lag and stall oracle holds all five writers (board 17452). The rate's holds it
 //! but while the bucket is slow: the soak's daemon has no part cache, so that a slot uploaded reads
-//! back from the bucket, a MiB each of its latencies. It catches up once the bucket is slow no more.
+//! back from the bucket, a MiB each of its latencies. It catches up once the bucket is slow no
+//! more.
 //! `crates/cladefs/mutants.sh` puts back TASK-314's dropped failures and TASK-317's copy of each
 //! upload's bytes for each try, and sees this fail.
 
@@ -70,12 +71,12 @@ const VMS: usize = EXTENT_VMS + cfg!(all(target_os = "linux", not(madsim))) as u
 const UPLOAD_MEMORY: u64 = 1536 << 20;
 
 /// What the cells may take of their disk before it is under pressure, their lag bound: half of what
-/// the extent writers write while the bucket fails. Not nearer to all of it, as what waits for the bucket takes
-/// less of the disk than its bytes: the daemon punches what the writers free out of segments not
-/// uploaded yet (`local_cell`'s `punch_dead_local_segments`), and of 7.8 GiB waiting as a soak of
-/// 1,800 s had its outage end, the disk held 4.5. And twice [`UPLOAD_MEMORY`], so that what waits
-/// fills that as the bucket answers again. The soak's own, as a host's disk with plenty free would
-/// have no commit wait (board 17466).
+/// the extent writers write while the bucket fails. Not nearer to all of it, as what waits for the
+/// bucket takes less of the disk than its bytes: the daemon punches what the writers free out of
+/// segments not uploaded yet (`local_cell`'s `punch_dead_local_segments`), and of 7.8 GiB waiting
+/// as a soak of 1,800 s had its outage end, the disk held 4.5. And twice [`UPLOAD_MEMORY`], so that
+/// what waits fills that as the bucket answers again. The soak's own, as a host's disk with plenty
+/// free would have no commit wait (board 17466).
 const UNPRESSED: u64 = WRITTEN_WHILE_FAILING / 2;
 const _: () = assert!(UNPRESSED >= 2 * UPLOAD_MEMORY);
 
