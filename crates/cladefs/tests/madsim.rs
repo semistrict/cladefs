@@ -908,7 +908,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "final_hand_over_unanswered_lost",
         "final_hand_over_refused_by_lost_target",
         "final_promotion_finished",
-        "final_hand_over_ended_by_promotion",
+        "final_promotion_beside_hand_over",
         "ephemeral_handed_over",
         "ephemeral_promoted",
         "handover_committed",

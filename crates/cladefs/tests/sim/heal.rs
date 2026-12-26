@@ -348,6 +348,7 @@ impl ExecCtx {
 
     /// Holds an ephemeral cell against the model: on its host's disk alone.
     async fn verify_surviving_ephemeral(&mut self, idx: usize) {
+        let handed = self.model.cells[idx].ephemeral.as_ref().is_some_and(|e| e.maybe_on.is_some());
         self.settle_hand_over(idx).await;
         let cell = self.model.cells[idx].clone();
         if cell.lost {
@@ -364,6 +365,9 @@ impl ExecCtx {
             if marked.contains_key(&id) || self.promoted(idx).await {
                 assert!(cell.contested, "nobody asked to promote cell {id}: {cell:?}");
                 if self.finish_promotion(idx).await {
+                    if handed {
+                        self.observer().milestone("final_promotion_beside_hand_over");
+                    }
                     // Its owner's files first, which finishing it left; then, another host taking
                     // it, what the bucket has.
                     let opened = self.open_healed(idx).await;
@@ -466,8 +470,7 @@ impl ExecCtx {
                     return self.give_hand_over_up(idx).await;
                 }
                 Err(_) if self.promoted(idx).await => {
-                    self.model.cells[idx].ephemeral_stayed();
-                    return self.observer().milestone("final_hand_over_ended_by_promotion");
+                    return self.model.cells[idx].ephemeral_stayed();
                 }
                 // Its target took it, and lost it with its disk: it can answer nothing else.
                 Err(_) if self.on_lost_disk(idx).await => {
@@ -580,7 +583,6 @@ impl ExecCtx {
             Some(None) => {
                 assert!(known.contested, "nobody asked to promote {known:?}");
                 known.ephemeral_stayed();
-                self.observer().milestone("final_hand_over_ended_by_promotion");
             }
             None => {}
         }

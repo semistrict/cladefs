@@ -746,6 +746,8 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
             Op::AbortEphemeralMigration { cell_idx: 0, try_handover_first: true },
             Op::BucketFault { level: BucketFaultLevel::BlackHole },
             Op::PromoteEphemeral { cell_idx: 0 },
+            // Out of reach for so long that the promotion is at it still as the hand-over settles.
+            Op::AdvanceTime { millis: 5000 },
         ];
         out.push(tape::encode_schedule(&base_schedule(220, cfg, ops)));
     }
