@@ -347,7 +347,7 @@ impl ExecCtx {
             let elsewhere = known.is_none_or(|known| {
                 let moving = known.ephemeral.as_ref();
                 known.owner != h
-                    || known.contested
+                    || !known.surely_its_owners()
                     || known.maybe_deleted
                     || moving.is_some_and(|e| e.migrating_to.is_some() || e.maybe_on.is_some())
             });

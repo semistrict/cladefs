@@ -902,6 +902,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "ephemeral_handed_over",
         "ephemeral_promoted",
         "handover_committed",
+        "handover_aborted_half_dropped",
         "version_made",
         "fork_created",
         "version_reader_pinned",

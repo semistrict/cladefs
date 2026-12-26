@@ -9,7 +9,7 @@
 //! real `bucket_cell::collector::Collector`, real Peer WAL streams, real ephemeral live migrations,
 //! and real GCS/in-memory buckets, while feeding protocol transitions into [`ProtocolObserver`].
 
-use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, control, peer};
+use super::cluster::{Cluster, Cut, SCHEDULE_DISK_FAULTS, cells_marked, control, peer};
 use super::config::BucketFaultLevel;
 use super::coverage_guards::{SimCellKind, SimCommit, SimFsync};
 use super::model::{
@@ -747,7 +747,8 @@ impl ExecCtx {
     /// again with its disk does, is told to place it instead: its local WAL stays, for its next
     /// opening to go on from or refuse (`Wal::rebase`). A copy the cell left, which answers
     /// `ESTALE`, is dropped and the cell made there again, as CreateCell's `ALREADY_EXISTS` asks.
-    /// `Err(None)` if a call gave no answer.
+    /// `Err(None)` if a call gave no answer. Any hand-over of the cell is settled before
+    /// ([`Self::settle_handing`]).
     pub(super) async fn take_or_place(
         &mut self,
         idx: usize,
@@ -755,10 +756,9 @@ impl ExecCtx {
         token: u64,
         force_drop_wal: bool,
     ) -> Result<(), Option<tonic::Status>> {
-        // Why it can't yet is no refusal of the taking: it was not asked.
-        self.settle_handing(idx).await.map_err(|_| None)?;
         let mut cli = self.connect_on_manager(host).await.map_err(|_| None)?;
         let cell = &mut self.model.cells[idx];
+        assert!(cell.handing.is_none(), "taken with its hand-over unsettled: {cell:?}");
         match told(cli.create_cell(taking(cell, token, force_drop_wal))).await {
             Err(Some(st)) if st.code() == tonic::Code::AlreadyExists => {
                 if host == cell.owner && force_drop_wal {
@@ -829,6 +829,10 @@ impl ExecCtx {
             let dst = self.pick_host(target_host);
             if self.is_host_down(dst) {
                 return Outcome::Skipped;
+            }
+            // Unsettled, its taking is not asked, and leaves no doubt of its own.
+            if self.settle_handing(idx).await.is_err() {
+                return Outcome::GaveUp;
             }
             let cell_id = self.model.cells[idx].cell;
             let old_owner = self.model.cells[idx].owner;
@@ -2416,7 +2420,8 @@ impl ExecCtx {
                 Err(outcome) => return outcome,
             };
             for (cell, _) in self.open_guests.iter().filter(|(_, open)| open.host == h) {
-                let known = self.model.cells.iter().any(|c| c.cell == *cell && !c.contested);
+                let known =
+                    self.model.cells.iter().any(|c| c.cell == *cell && c.surely_its_owners());
                 assert!(
                     !known || listed.iter().any(|listed| listed.cell == *cell),
                     "cell {cell:x}, a guest's on host {h}, isn't among those it serves: {listed:?}"
@@ -2828,6 +2833,9 @@ impl ExecCtx {
             if self.model.cells[idx].is_ephemeral() {
                 return Outcome::Skipped;
             }
+            if self.settle_handing(idx).await.is_err() {
+                return Outcome::GaveUp;
+            }
             let owner = self.model.cells[idx].owner;
             let rival = self.pick_other_host(owner, rival_host);
             if self.is_host_down(rival) {
@@ -3085,30 +3093,24 @@ impl ExecCtx {
 
         // From its start on, until its target tells it received or its source aborted, neither
         // host's for sure, and no other's.
-        let cell = &mut self.model.cells[idx];
-        let contested = std::mem::replace(&mut cell.contested, true);
-        cell.handing = Some(Box::new(Handing {
+        self.model.cells[idx].handing = Some(Box::new(Handing {
             plan: plan.clone(),
             target: dst,
             digests: None,
             target_lost: false,
-            contested,
         }));
         let starting = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
         let digests = match answer(src_cli.start_cell_handover(starting)).await {
             Ok(started) => started.digests,
             Err(outcome) => return outcome,
         };
-        if let Some(handing) = &mut self.model.cells[idx].handing {
-            // Its source held the cell, by the token the model has.
-            (handing.digests, handing.contested) = (Some(digests.clone()), false);
-        }
+        self.model.cells[idx].handing_started(digests.clone());
 
         if action == HandoverAction::StartAndAbort {
             let aborting = AbortCellHandoverRequest { plan: Some(plan) };
             return match answer(src_cli.abort_cell_handover(aborting)).await {
                 Ok(_) => {
-                    self.model.cells[idx].handing_aborted();
+                    self.handing_aborted(idx);
                     self.observer().milestone("handover_aborted");
                     Outcome::Done
                 }
@@ -3125,6 +3127,21 @@ impl ExecCtx {
                 Outcome::Done
             }
             Err(outcome) => outcome,
+        }
+    }
+
+    /// The hand-over of cell `idx` ended with nothing moved.
+    fn handing_aborted(&mut self, idx: usize) {
+        let cell = &mut self.model.cells[idx];
+        cell.handing_aborted();
+        // A drop asked meanwhile, and not told done, went far enough that no guest opens the cell on
+        // its source, whose description (`store`) went first (board 19981).
+        if !cell.needs_reopen {
+            let id = CellId { tenant: cell.tenant, id: cell.cell };
+            let source = self.cluster.host_node(cell.owner);
+            if !cells_marked(source, local_cell::DESCRIPTION).contains_key(&id) {
+                self.observer().milestone("handover_aborted_half_dropped");
+            }
         }
     }
 
@@ -3156,7 +3173,7 @@ impl ExecCtx {
         let aborting = AbortCellHandoverRequest { plan: Some(handing.plan.clone()) };
         match told(cli.abort_cell_handover(aborting)).await {
             Ok(_) => {
-                self.model.cells[idx].handing_aborted();
+                self.handing_aborted(idx);
                 self.observer().milestone("handover_aborted_late");
                 return Ok(());
             }
@@ -3180,7 +3197,7 @@ impl ExecCtx {
                 Ok(())
             }
             _ => {
-                self.model.cells[idx].handing_aborted();
+                self.handing_aborted(idx);
                 Ok(())
             }
         }
