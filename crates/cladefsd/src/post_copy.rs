@@ -57,9 +57,20 @@ impl crate::Daemon {
         return &self.memory_backends.exports;
     }
 
+    /// Confirms that the VM and its cells are on the target, revokes its RAM's export, then drops
+    /// the persistent cells' copies left here. A retry of what failed part way drops what is left.
     pub(crate) async fn finish_vm_migration(
         self: &Arc<Self>,
         vm: FinishVmMigrationRequest,
+    ) -> Result<(), Status> {
+        self.complete_vm_migration(&vm).await?;
+        let plan = vm.plan.as_ref().ok_or_else(|| status(Errno::EINVAL))?;
+        crate::migration::handover::drop_left(self, plan).await
+    }
+
+    async fn complete_vm_migration(
+        self: &Arc<Self>,
+        vm: &FinishVmMigrationRequest,
     ) -> Result<(), Status> {
         let exports = self.ram_exports();
         let key: Ticket = vm.transfer.as_slice().try_into().map_err(|_| status(Errno::EINVAL))?;

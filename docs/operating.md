@@ -892,8 +892,11 @@ For **each VM**, use the following sequence.
 7. Save a `FinishVmMigrationRequest` with the plan, RAM ticket, receiver ID, installation receipt and destination peer.
    Call **`FinishVmMigration` on the source**.
    It checks the live receiver, installed cells and settled placements, then revokes only this VM's export.
+   It then removes the source's directories of the persistent cells in the plan, whose commits the destination now uploads, so that they don't hold up the source's drain.
+   Ephemeral cells' directories stay.
    Skip `EndMemoryPostCopy` on this path.
-   Retry the same request on reply loss or while a read is in flight.
+   Retry the same request on reply loss, on `EIO`, or while a read is in flight: it removes what an earlier try left.
+   A retry never touches a cell that came back to this host since, under a later token.
    After success, record completion and stop this paused source VM.
    Other VMs can still be running or copying.
 
