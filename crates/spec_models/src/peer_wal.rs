@@ -226,6 +226,7 @@ pub struct Rules {
     pub refuse_lost_peer_without_declare: bool,
     pub ack_only_joined: bool,
     pub bounded_backlog: bool,
+    pub sweep_only_unnamed: bool,
 }
 
 impl Rules {
@@ -249,6 +250,7 @@ impl Rules {
         refuse_lost_peer_without_declare: true,
         ack_only_joined: true,
         bounded_backlog: true,
+        sweep_only_unnamed: true,
     };
 }
 
@@ -265,6 +267,9 @@ pub struct PeerWalModel {
     /// The most commits a taker reads off a peer, which refuses one that would read more: zero, any
     /// number. Not with `allow_mid_segment`, whose peers are never told what S3 has.
     pub recovery_limit: u8,
+    /// A taker's `Drop` may never reach the peer, which then finds by itself that the head no longer
+    /// names what it holds (`SweepReplica`).
+    pub allow_lost_drops: bool,
     pub allow_failover: bool,
     pub allow_orphan_drain: bool,
     pub allow_double_loss: bool,
@@ -281,6 +286,7 @@ impl PeerWalModel {
         allow_mid_segment: false,
         allow_lost_records: false,
         recovery_limit: 0,
+        allow_lost_drops: false,
         allow_failover: true,
         allow_orphan_drain: true,
         allow_double_loss: true,
@@ -296,6 +302,7 @@ impl PeerWalModel {
         allow_mid_segment: false,
         allow_lost_records: false,
         recovery_limit: 0,
+        allow_lost_drops: false,
         allow_failover: false,
         allow_orphan_drain: true,
         allow_double_loss: true,
@@ -311,6 +318,7 @@ impl PeerWalModel {
         allow_mid_segment: false,
         allow_lost_records: false,
         recovery_limit: 0,
+        allow_lost_drops: false,
         allow_failover: false,
         allow_orphan_drain: false,
         allow_double_loss: false,
@@ -326,6 +334,7 @@ impl PeerWalModel {
         allow_mid_segment: true,
         allow_lost_records: false,
         recovery_limit: 0,
+        allow_lost_drops: false,
         allow_failover: false,
         allow_orphan_drain: false,
         allow_double_loss: false,
@@ -340,6 +349,7 @@ impl PeerWalModel {
         allow_mid_segment: true,
         allow_lost_records: true,
         recovery_limit: 0,
+        allow_lost_drops: false,
         allow_failover: true,
         allow_orphan_drain: false,
         allow_double_loss: false,
@@ -350,6 +360,14 @@ impl PeerWalModel {
         Self { max_commits: 2, allow_lost_records: true, ..Self::HANDOFF_MID_SEGMENT };
     pub const LIMITED: Self =
         Self { max_commits: 3, max_crashes: 1, recovery_limit: 1, ..Self::CORE };
+    pub const LOST_DROPS: Self = Self {
+        max_commits: 1,
+        max_crashes: 1,
+        allow_lost_drops: true,
+        allow_failover: false,
+        allow_double_loss: false,
+        ..Self::CORE
+    };
     pub const LIMITED_HANDOFF: Self = Self { max_commits: 3, recovery_limit: 1, ..Self::HANDOFF };
 
     /// Whether the peer whose log is `log` holds all that a taker reads.
@@ -409,6 +427,7 @@ pub struct State {
     pub w_double_loss_declared: bool,
     pub w_full_peer_waited_for_s3: bool,
     pub w_append_after_trim: bool,
+    pub w_fenced_replica_swept: bool,
 }
 
 impl State {
@@ -453,6 +472,7 @@ impl State {
             w_double_loss_declared: self.w_double_loss_declared,
             w_full_peer_waited_for_s3: self.w_full_peer_waited_for_s3,
             w_append_after_trim: self.w_append_after_trim,
+            w_fenced_replica_swept: self.w_fenced_replica_swept,
         }
     }
 }
@@ -481,8 +501,9 @@ pub enum Action {
     /// Recovering host `h` uploads recovered tail to S3 (`cold = max(cold, recovered_end)`).
     UploadRecovered { h: u8 },
     /// Recovering host `h` finishes recovery, clearing `head_peer = None` (and entering `Serving`
-    /// unless `orphan_drain`, in which case it closes cleanly).
-    FinishRecovery { h: u8 },
+    /// unless `orphan_drain`, in which case it closes cleanly). Its `Drop` of `prev_peer`'s replica
+    /// comes after, and may be lost.
+    FinishRecovery { h: u8, drop_lost: bool },
     /// Recovering host `h` takes past a dead `prev_peer` (allowed only if declared lost).
     ForceRecover { h: u8 },
 
@@ -538,6 +559,9 @@ pub enum Action {
     FinishDetach { h: u8 },
     /// Serving host `h` sends `Drop` to peer `b` (deletes `b`'s replica log).
     DropReplica { h: u8, b: u8 },
+    /// Backup peer `b` drops a replica no writer streams to, which the head doesn't name (rule
+    /// `sweep_only_unnamed`), fenced by a taker or not.
+    SweepReplica { b: u8 },
 
     /// Host `h` crashes and restarts (wipes its `replica[h]`, `promised[h]`, `writer[h]`, bumps `inc[h]`).
     CrashHost { h: u8 },
@@ -578,6 +602,7 @@ impl State {
             w_double_loss_declared: false,
             w_full_peer_waited_for_s3: false,
             w_append_after_trim: false,
+            w_fenced_replica_swept: false,
         }
     }
 
@@ -618,6 +643,30 @@ impl State {
 
     fn peer_is_live(&self, p: PeerRef) -> bool {
         self.inc[idx(p.host)] == p.inc
+    }
+
+    /// The replica `b` holds, as a head would name it.
+    fn held_by(&self, b: u8) -> Option<PeerRef> {
+        self.replica[idx(b)].map(|log| PeerRef {
+            epoch: log.writer_epoch,
+            host: b,
+            inc: self.inc[idx(b)],
+        })
+    }
+
+    /// Whether a live writer, a zombie too, has a stream to `peer`.
+    fn streams_to(&self, peer: PeerRef) -> bool {
+        self.writer.iter().flatten().any(|writer| match *writer {
+            WriterPhase::Recovering { .. } => false,
+            WriterPhase::Serving { ctrl, .. } => match ctrl {
+                PeerCtrl::Detached => false,
+                PeerCtrl::Attaching { target: at, .. }
+                | PeerCtrl::Attached { peer: at }
+                | PeerCtrl::Failover { old: at }
+                | PeerCtrl::Detaching { old: at, .. } => at == peer,
+                PeerCtrl::Handoff { old, new_peer, .. } => old == peer || new_peer == peer,
+            },
+        })
     }
 
     fn current_serving_writer(&self) -> Option<(u8, u8, PeerCtrl)> {
@@ -806,6 +855,18 @@ impl Model for PeerWalModel {
             }
         }
 
+        // A backup peer sweeping what no writer streams to it.
+        if self.allow_lost_drops {
+            for b in 1..=(NUM_HOSTS as u8) {
+                if let Some(held) = state.held_by(b)
+                    && !state.streams_to(held)
+                    && (state.head_peer != Some(held) || !self.rules.sweep_only_unnamed)
+                {
+                    actions.push(Action::SweepReplica { b });
+                }
+            }
+        }
+
         // 2. Per-host writer actions (including zombie writers!).
         for h in 1..=(NUM_HOSTS as u8) {
             let Some(phase) = state.writer[idx(h)] else {
@@ -828,7 +889,10 @@ impl Model for PeerWalModel {
                             actions.push(Action::UploadRecovered { h });
                         }
                         if state.cold >= recovered_end || !self.rules.upload_before_clear {
-                            actions.push(Action::FinishRecovery { h });
+                            actions.push(Action::FinishRecovery { h, drop_lost: false });
+                            if self.allow_lost_drops {
+                                actions.push(Action::FinishRecovery { h, drop_lost: true });
+                            }
                         }
                     }
                 }
@@ -1186,7 +1250,7 @@ impl Model for PeerWalModel {
                     s.cold = recovered_end;
                 }
             }
-            Action::FinishRecovery { h } => {
+            Action::FinishRecovery { h, drop_lost } => {
                 let Some(WriterPhase::Recovering {
                     epoch,
                     prev_peer,
@@ -1203,7 +1267,7 @@ impl Model for PeerWalModel {
                 }
                 s.head_peer = None;
                 // Drop old peer replica after clearing `head_peer`.
-                if last.inc[idx(prev_peer.host)] == prev_peer.inc {
+                if !drop_lost && last.inc[idx(prev_peer.host)] == prev_peer.inc {
                     if matches!(
                         last.replica[idx(prev_peer.host)],
                         Some(log) if log.writer_epoch == prev_peer.epoch
@@ -1661,6 +1725,11 @@ impl Model for PeerWalModel {
             Action::DropReplica { b, .. } => {
                 s.replica[idx(b)] = None;
             }
+            Action::SweepReplica { b } => {
+                s.w_fenced_replica_swept |= self.track_witnesses
+                    && last.held_by(b).is_some_and(|held| last.promised[idx(b)] > held.epoch);
+                s.replica[idx(b)] = None;
+            }
             Action::CrashHost { h } => {
                 s.crashes = last.crashes + 1;
                 s.inc[idx(h)] = last.inc[idx(h)] + 1;
@@ -1713,6 +1782,7 @@ pub fn run_all(threads: usize) {
     //      `cas_sent` cutoff, and `FailHandoffNewAppend`.
     //    - LOST_RECORDS, LOST_RECORDS_IN_HANDOFF: writers with commits they can send no peer
     //      (`LoseRecord`), attached, failing over and handing off.
+    //    - LOST_DROPS: takers whose `Drop` never comes, and peers that sweep what is left.
     //    - LIMITED, LIMITED_HANDOFF: peers that refuse a taker more commits than one reads, and
     //      writers that go further than that ahead of S3.
     let (core_unique, _) = crate::check::check_intact_sym(PeerWalModel::CORE, threads);
@@ -1736,6 +1806,11 @@ pub fn run_all(threads: usize) {
         "LostRecordsInHandoff ({lost_handoff_unique}) loses no records HandoffMidSegment \
          ({mid_seg_unique}) doesn't"
     );
+    let (lost_drops_unique, _) = crate::check::check_intact_sym(PeerWalModel::LOST_DROPS, threads);
+    assert!(
+        lost_drops_unique > 1_000,
+        "unexpectedly small LostDrops state space: {lost_drops_unique}"
+    );
 
     let (limited_unique, _) = crate::check::check_intact_sym(PeerWalModel::LIMITED, threads);
     assert!(limited_unique > 1_000, "unexpectedly small Limited state space: {limited_unique}");
@@ -1754,6 +1829,7 @@ pub fn run_all(threads: usize) {
         allow_mid_segment: false,
         allow_lost_records: false,
         recovery_limit: 0,
+        allow_lost_drops: false,
         allow_failover: false,
         allow_orphan_drain: false,
         allow_double_loss: false,
@@ -1941,6 +2017,16 @@ pub fn run_all(threads: usize) {
             "TakeNeverRefused",
             |_, s| !s.take_refused,
         ),
+        (
+            "NoSweepOnlyUnnamed",
+            PeerWalModel {
+                allow_lost_drops: true,
+                rules: Rules { sweep_only_unnamed: false, ..Rules::ALL },
+                ..base_mut
+            },
+            "AckedNeverLost",
+            |m, s| s.acked_never_lost(m),
+        ),
     ];
 
     for &(label, model, expected_invariant, invariant) in mutations {
@@ -1995,6 +2081,12 @@ pub fn run_all(threads: usize) {
             PeerWalModel { track_witnesses: true, max_epochs: 1, ..PeerWalModel::LIMITED },
             "AppendAfterTrim",
             |_, s| s.w_append_after_trim,
+        ),
+        (
+            "ReachesFencedReplicaSwept",
+            PeerWalModel { track_witnesses: true, ..PeerWalModel::LOST_DROPS },
+            "FencedReplicaSwept",
+            |_, s| s.w_fenced_replica_swept,
         ),
         (
             "ReachesWriterCrashRecovery",

@@ -89,7 +89,10 @@ When backup `B1` receives `SIGTERM`:
    - `W` may give a handoff up only before the CAS is issued (`abort_only_before_cas`): after, which peer the head names is not known until the CAS answers.
    - With no `B2` to be had, `W` stops sending to `B1`, waits for S3 to have every commit, clears `wal_peer`, and drops `B1`.
      Its stream to `B1` stays open meanwhile: closed, `B1` would take the cell for an orphan (section 6) and fence `W`.
-3. Once every replica is dropped (typically 150–400 ms), `B1` exits cleanly.
+3. Beside all this, `B1` closes and uploads the cells it is itself the writer of.
+   Neither waits for the other: a replica that never goes takes no time from `B1`'s own cells, whose last commits may be on no other disk.
+   `B1` refuses every other peer call as its drain begins, but answers Peer WAL calls until its last replica is dropped: a writer cut off before would be taken for lost, and its cell taken from it.
+4. Once every replica is dropped (typically 150–400 ms) and its own cells are uploaded, `B1` exits cleanly.
    Past the drain's deadline it exits all the same, and the writers left fall back as for a lost backup.
 
 ### 3. Controlled Writer Shutdown
@@ -122,7 +125,8 @@ A `W` whose record `B1` refused isn't dead: `B1` answers nothing more on its str
 `W` may have opened another stream to `B1` in the same epoch by then: the last one opened alone appends to the replica, trims it, drops it or leaves it lost, whatever the earlier ones still say.
 If `W` dies and no host takes the cell, `B1` holds the only copy of its tail.
 So `B1` waits a grace period after `W`'s stream disconnects, 60 s, long enough that it doesn't fence a live `W` paused for a live migration or reopening (2 s once `B1` is itself draining), then checks `<C>head`:
-- If `head.wal_peer != Some((E, B1, I1))`: `B1` deletes the local replica files, unless `W` opened another stream to it meanwhile.
+- If `head.wal_peer != Some((E, B1, I1))`: `B1` deletes the local replica files, unless `W` opened another stream to it meanwhile (`sweep_only_unnamed`).
+  That holds for a replica a taker has fenced and read, too: the taker's `Drop` may be lost, with its host or on the network, and nobody sends it again.
 - If it does, but `head.epoch` is past `E` or a hand-over is under way: another host has the cell or is taking it, and recovers the tail.
   `B1` keeps the replica and leaves the head alone.
 - Else `B1` performs the standard `Take -> Fence(self) -> Upload -> Clear(None) -> Drop(self)` recovery in the background, freeing its disk space and closing the single-copy vulnerability window.

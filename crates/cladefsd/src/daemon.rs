@@ -127,14 +127,8 @@ pub struct Daemon {
     pub(super) reported: watch::Sender<bool>,
     /// Whether this daemon serves the control API.
     pub(super) control_serving: AtomicBool,
-    /// Whether the daemon is draining (`drain`), refusing new work and starting graceful teardown.
-    pub(super) draining: watch::Sender<bool>,
-    /// Whether the daemon has moved past export shutdown and is disconnecting established VM
-    /// storage connections (board 16073, review 575 #3683).
-    pub(super) closing_connections: watch::Sender<bool>,
-    /// Signals the published control API listener to shut down and release its Unix socket / flock
-    /// at the end of `drain_daemon` (after health/calls/uploaders finish; board 16769).
-    pub(super) control_shutdown: watch::Sender<bool>,
+    /// How far the daemon's drain has come (`drain`).
+    pub(super) drain_phase: drain::Progress,
     /// Active VM socket and HTTP accept loops counted for drain so `drain_daemon` waits until every
     /// listening socket is actually closed (required on macOS where `shutdown(2)` on a listener is
     /// a no-op; board 13065, board 15191, board 16769).
@@ -303,9 +297,7 @@ const _: () = {
             serving,
             reported,
             control_serving,
-            draining,
-            closing_connections,
-            control_shutdown,
+            drain_phase,
             accepting_work,
             control_listener_work,
             connections_work,
@@ -378,9 +370,7 @@ const _: () = {
         assert_send_sync(serving);
         assert_send_sync(reported);
         assert_send_sync(control_serving);
-        assert_send_sync(draining);
-        assert_send_sync(closing_connections);
-        assert_send_sync(control_shutdown);
+        assert_send_sync(drain_phase);
         assert_send_sync(accepting_work);
         assert_send_sync(control_listener_work);
         assert_send_sync(connections_work);
@@ -465,9 +455,7 @@ impl Daemon {
             serving: watch::channel(false).0,
             reported: watch::channel(false).0,
             control_serving: AtomicBool::new(false),
-            draining: watch::channel(false).0,
-            closing_connections: watch::channel(false).0,
-            control_shutdown: watch::channel(false).0,
+            drain_phase: drain::Progress::new(),
             accepting_work: drain::Work::new(),
             control_listener_work: drain::Work::new(),
             connections_work: drain::Work::new(),
@@ -836,7 +824,7 @@ impl Daemon {
         let Some(work) = self.cleanup_work.begin(self) else {
             return;
         };
-        let mut draining = self.draining.subscribe();
+        let draining = self.drain_phase.until(drain::Phase::Draining);
         let daemon = Arc::clone(self);
         struct AbortOnDrop(tokio::task::JoinHandle<()>);
         impl Drop for AbortOnDrop {
@@ -848,7 +836,7 @@ impl Daemon {
             let _work = work;
             tokio::select! {
                 biased;
-                _ = draining.wait_for(|&d| d) => {}
+                () = draining => {}
                 () = crate::boot::warm_home_bucket_if_formatted(&daemon) => {}
             }
         }));

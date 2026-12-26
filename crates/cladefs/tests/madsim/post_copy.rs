@@ -1898,7 +1898,8 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let writer_a = nodes[0].spawn(async move {
         let g = guest().await;
-        g.open_cell(id_a).await.unwrap();
+        // Refused, to be asked again, while its backup peer can't be reached.
+        assert!(super::wal::open_cell_retrying(&g, cell_a).await);
         let s1 = g.next_sequence().await.unwrap();
         g.write(cladefs::ExtentId { cell: cell_a, sequence: s1 }, 0, &block_of(11, s1))
             .await

@@ -128,8 +128,8 @@ impl Drop for ForceCloseOnDrop {
 }
 
 /// Wraps an accepted control-API `UnixStream` so tonic's per-connection task closes its socket and
-/// drops its cloned `Routes` (`Arc<Daemon>`) as soon as `control_shutdown` stops the control
-/// server, keeping `daemon.control_listener_work` non-zero until the OS descriptor drops
+/// drops its cloned `Routes` (`Arc<Daemon>`) as soon as the drain stops the control
+/// server (`drain::Phase::StoppingControl`), keeping `daemon.control_listener_work` non-zero until the OS descriptor drops
 /// (review 931 #5392).
 #[cfg(not(madsim))]
 struct ShutdownUnixStream {
@@ -337,14 +337,10 @@ async fn serve_control_with(
                 )
             })
         });
-    let shutdown = async {
-        let mut rx = shutdown_daemon.control_shutdown.subscribe();
-        // Closing the channel also ends the wait.
-        let _ = rx.wait_for(|&stop| stop).await;
-    };
+    let shutdown = shutdown_daemon.drain_phase.until(crate::drain::Phase::StoppingControl);
     let server =
         tonic::transport::Server::builder().add_routes(routes).serve_with_incoming(incoming);
-    // Cancel the tonic server once `control_shutdown` fires (which happens only after
+    // Cancel the tonic server once the drain stops the control API (which it does only after
     // `stop_serving()` reported `NOT_SERVING` and `calls_work` reached 0), dropping `incoming`
     // (closing the `UnixListener`) and triggering `force_close` so every already-accepted HTTP/2
     // connection (including open `Health/Watch` streams) closes its socket and drops its cloned
@@ -467,8 +463,9 @@ enum DrainWork {
 
 /// cladefs: the API's service, `S`, its calls counted in `daemon.calls_work` (or
 /// `daemon.peers_work` for peer RPCs, board 5380) until they end, and refused (`UNAVAILABLE`) as
-/// `daemon` drains (TASK-141.4). Mutating control/migration calls run to their end in a detached
-/// task whether or not their caller waits for the answer (board 5599, [`crate::caller`]);
+/// `daemon` drains (TASK-141.4), at once or, a Peer WAL call, later
+/// ([`crate::peers::refused_from`]). Mutating control/migration calls run to their end in a
+/// detached task whether or not their caller waits for the answer (board 5599, [`crate::caller`]);
 /// read-only `GetPart` peer calls (`peers_cancellable`) run inline so caller cancellation drops
 /// the fetch immediately (review 460 #2922). The health service's calls are not wrapped, as its
 /// watches never end.
@@ -517,8 +514,29 @@ impl<M> Refusal for Result<tonic::Response<M>, Status> {
     }
 }
 
+/// cladefs: a call of a service's, as tonic hands it over: an HTTP request, or, in madsim's tonic, a
+/// path and a request.
+pub(crate) trait Called {
+    /// The path of the RPC called.
+    fn path(&self) -> &str;
+}
+
+impl<B> Called for http::Request<B> {
+    fn path(&self) -> &str {
+        self.uri().path()
+    }
+}
+
+#[cfg(madsim)]
+impl<M> Called for (http::uri::PathAndQuery, tonic::Request<M>) {
+    fn path(&self) -> &str {
+        self.0.path()
+    }
+}
+
 impl<S, Call> tower::Service<Call> for Drained<S>
 where
+    Call: Called,
     S: tower::Service<Call>,
     S::Future: Send + 'static,
     Result<S::Response, S::Error>: Refusal + Send + 'static,
@@ -541,7 +559,8 @@ where
             DrainWork::PeersDetached => &self.daemon.peers_work,
             DrainWork::PeersCancellable => &self.daemon.peers_work,
         };
-        let Some(call) = counter.begin(&self.daemon) else {
+        let refused_from = crate::peers::refused_from(request.path());
+        let Some((call, ())) = counter.begin_before(&self.daemon, refused_from, ()) else {
             let refused = Status::unavailable("the extent daemon drains, as it is about to exit");
             return Box::pin(std::future::ready(Refusal::refused(refused)));
         };

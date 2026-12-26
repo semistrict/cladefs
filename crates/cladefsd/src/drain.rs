@@ -27,7 +27,13 @@
 //!    for every cell's uploader
 //!    to have uploaded what its cell made durable, and stopped, as each does as its cell closes
 //!    ([`crate::bucket::uploaders`]).
-//! 4. It asks which cells' uploaders stopped with commits the bucket lacks, now or earlier in the
+//! 4. Beside that, and never before it, it waits for the Peer WAL replicas it holds of other hosts'
+//!    cells to go: told as the drain began, their writers hand off to another peer, and those of
+//!    writers lost are drained here (`crate::peer_wal`). Its peer service answers Peer WAL calls
+//!    until the last is gone, as a writer cut off before would have its cell taken from it, and
+//!    then stops. A replica that never goes fails the drain, but takes no time from this host's
+//!    own cells, whose commits are nowhere else once its disk is gone (board 19950).
+//! 5. It asks which cells' uploaders stopped with commits the bucket lacks, now or earlier in the
 //!    daemon's life, their cells not uploaded since ([`local_cell::Host::unuploaded`]):
 //!    with any, it fails, saying which. A host whose disk goes with it is ended once its daemon
 //!    says it drained, and those commits would go with it.
@@ -45,16 +51,63 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tonic::Status;
 
+/// How far a daemon's drain has come, each phase holding what those before it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Phase {
+    /// Not draining.
+    Serving,
+    /// Refusing new work, and tearing down gracefully.
+    Draining,
+    /// Past the exports' shutdown, disconnecting established VM storage connections (board 16073,
+    /// review 575 #3683).
+    ClosingConnections,
+    /// Holding no other host's Peer WAL replica, stopping its peer service, which until now
+    /// answered Peer WAL calls alone ([`crate::peers::refused_from`]).
+    StoppingPeers,
+    /// Its calls and uploaders done, stopping the published control API's listener, which releases
+    /// its Unix socket and flock (board 16769).
+    StoppingControl,
+}
+
+/// The [`Phase`] of a daemon's drain, which only goes forward.
+pub(super) struct Progress(watch::Sender<Phase>);
+
+impl Progress {
+    pub fn new() -> Self {
+        Self(watch::channel(Phase::Serving).0)
+    }
+
+    /// Goes on to `phase`, unless the drain is there or further.
+    fn advance(&self, phase: Phase) {
+        self.0.send_if_modified(|now| {
+            let forward = *now < phase;
+            *now = phase.max(*now);
+            forward
+        });
+    }
+
+    pub fn reached(&self, phase: Phase) -> bool {
+        *self.0.borrow() >= phase
+    }
+
+    /// Returns once the drain has reached `phase`: at once if it has.
+    pub fn until(&self, phase: Phase) -> impl Future<Output = ()> + Send + use<> {
+        let mut progress = self.0.subscribe();
+        async move {
+            // The sender gone, so is the daemon, past every phase.
+            let _ = progress.wait_for(|now| *now >= phase).await;
+        }
+    }
+}
+
 /// Whether `daemon` drains.
 pub(super) fn draining(daemon: &Daemon) -> bool {
-    *daemon.draining.borrow()
+    daemon.drain_phase.reached(Phase::Draining)
 }
 
 /// Returns once `daemon` drains: at once if it does.
 pub(super) async fn started(daemon: &Daemon) {
-    let mut draining = daemon.draining.subscribe();
-    // The sender lives as long as `daemon`.
-    let _ = draining.wait_for(|draining| *draining).await;
+    daemon.drain_phase.until(Phase::Draining).await;
 }
 
 /// `work`'s answer, or `UNAVAILABLE` once `daemon` drains, `work` dropped: for work counted among
@@ -72,14 +125,6 @@ pub(super) async fn or_started<T>(
         }
         answer = work => answer,
     }
-}
-
-/// Returns once `daemon` is ready to disconnect established VM storage connections (after active
-/// remote exports have flushed and committed cleanly; review 575 #3683).
-pub(super) async fn closing_connections(daemon: &Daemon) {
-    let mut closing = daemon.closing_connections.subscribe();
-    // The sender lives as long as `daemon`.
-    let _ = closing.wait_for(|closing| *closing).await;
 }
 
 /// How long a drain takes at most when `[daemon].drain_secs` is unset: long enough for a few
@@ -201,22 +246,13 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         );
     }
     // Zero-pause controlled backup peer shutdown (`docs/design/peer-wal.md`): notify all active
-    // remote writers (`DrainRequested`) and wake the orphan self-drainer BEFORE shutting down the
-    // peer gRPC transport, so remote writers perform a make-before-break `B1 -> B2` handoff with
-    // zero guest `fsync` pause and send `Drop` to clear our NVMe replicas.
+    // remote writers (`DrainRequested`) and wake the orphan self-drainer, so remote writers perform
+    // a make-before-break `B1 -> B2` handoff with zero guest `fsync` pause and send `Drop` to clear
+    // our NVMe replicas, which `peers_stopped` waits for.
     if let Some(store) = daemon.peer_wal_store() {
         store.start_drain();
-        if tokio::time::timeout(within.saturating_sub(began.elapsed()), store.wait_empty())
-            .await
-            .is_err()
-        {
-            log::warn!(
-                "cladefsd: draining: peer WAL store still had {} active replica(s) after timeout",
-                store.active_count()
-            );
-        }
     }
-    daemon.draining.send_replace(true);
+    daemon.drain_phase.advance(Phase::Draining);
     // cladefs: its buckets told it stops, so that what waits through them on another host's
     // progress, as a fork's read of a parent another host is taking (whose taker may have crashed,
     // its take never to end), gives up now with the answer its waits give once spent, rather than
@@ -242,34 +278,28 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             .unwrap_or_else(|_| crate::fuse::open_count(daemon).max(1));
     #[cfg(madsim)]
     let fuse_failed = 0;
-    daemon.closing_connections.send_replace(true);
+    daemon.drain_phase.advance(Phase::ClosingConnections);
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
     let drained = async {
         tokio::time::timeout(within.saturating_sub(began.elapsed()), async {
-            daemon.accepting_work.done().await;
-            daemon.connections_work.done().await;
-            daemon.embedded_work.done().await;
-            daemon.calls_work.done().await;
-            daemon.peers_work.done().await;
-            daemon.peer_transport.done().await;
-            crate::promote::stop_all(daemon).await;
-            crate::cells::close_all_kept(daemon).await;
-            daemon.cleanup_work.done().await;
-            let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
-            let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
+            tokio::join!(cells_uploaded(daemon), peers_stopped(daemon));
+            // What the last calls of peers left, and the last replica drained here: nothing begins
+            // any more.
+            let uploaded = cells_uploaded(daemon).await;
             // Stop the published control API listener and wait for its socket + flock to release
             // once all control RPCs and uploaders have drained (board 16769).
-            daemon.control_shutdown.send_replace(true);
+            daemon.drain_phase.advance(Phase::StoppingControl);
             daemon.control_listener_work.done().await;
             uploaded
         })
         .await
     };
     let drained = drained.await;
-    // Always signal control listener shutdown even when the timed drain expired early so a
-    // lingering control server releases its Unix socket and `.lock` flock (review 928 #5387).
-    daemon.control_shutdown.send_replace(true);
+    // Always signal control listener shutdown, and the peers' before it, even when the timed drain
+    // expired early so a lingering control server releases its Unix socket and `.lock` flock (review
+    // 928 #5387).
+    daemon.drain_phase.advance(Phase::StoppingControl);
     let exports_left = exports_failed.max(crate::export::count(daemon));
     let peer_wal_replicas = daemon.peer_wal_store().map_or(0, |s| s.active_count());
     let unuploaded = daemon.host.local().unuploaded();
@@ -318,6 +348,31 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     }
 }
 
+/// Returns once `daemon` has let go of every cell it has open, and their uploaders have stopped:
+/// whether it could tell. A peer's call still running may open another after.
+async fn cells_uploaded(daemon: &Arc<Daemon>) -> bool {
+    daemon.connections_work.done().await;
+    daemon.embedded_work.done().await;
+    daemon.calls_work.done().await;
+    crate::promote::stop_all(daemon).await;
+    crate::cells::close_all_kept(daemon).await;
+    daemon.cleanup_work.done().await;
+    let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
+    uploaders.wait_for(|uploading| *uploading == 0).await.is_ok()
+}
+
+/// Returns once `daemon` holds no Peer WAL replica, and has stopped its peer service, after that,
+/// and every other listener but the control API's.
+async fn peers_stopped(daemon: &Arc<Daemon>) {
+    if let Some(store) = daemon.peer_wal_store() {
+        store.wait_empty().await;
+    }
+    daemon.drain_phase.advance(Phase::StoppingPeers);
+    daemon.accepting_work.done().await;
+    daemon.peers_work.done().await;
+    daemon.peer_transport.done().await;
+}
+
 /// Drains the process's default daemon within `within`.
 #[cfg(not(madsim))]
 pub async fn drain(within: Duration) -> Result<(), Left> {
@@ -345,11 +400,21 @@ impl Work {
     /// draining, `resource` is dropped (e.g. closing a pre-bound `UnixListener`) before `Doing`
     /// releases its count and wakes `drain_daemon` (review 364 #2144).
     pub fn begin_with<T>(&self, daemon: &Daemon, resource: T) -> Option<(Doing, T)> {
+        self.begin_before(daemon, Phase::Draining, resource)
+    }
+
+    /// Like [`Work::begin_with`], refusing once `daemon`'s drain has come to `phase`.
+    pub fn begin_before<T>(
+        &self,
+        daemon: &Daemon,
+        phase: Phase,
+        resource: T,
+    ) -> Option<(Doing, T)> {
         let doing = self.track();
         // Schedule shutdown between counting a request and observing the drain latch.
         #[cfg(all(test, feature = "shuttle"))]
         shuttle::thread::yield_now();
-        if draining(daemon) {
+        if daemon.drain_phase.reached(phase) {
             drop(resource);
             drop(doing);
             return None;
@@ -426,7 +491,7 @@ mod shuttle_tests {
                 .block_on(std::future::poll_fn(|cx| {
                     let result = drain.as_mut().poll(cx);
                     if result.is_pending()
-                        && *daemon.closing_connections.borrow()
+                        && daemon.drain_phase.reached(Phase::ClosingConnections)
                         && (daemon.calls_work.count() > 0 || daemon.cleanup_work.count() > 0)
                     {
                         thread::yield_now();

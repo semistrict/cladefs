@@ -17,6 +17,7 @@
 //! ([`Limited`]). A refusal says nothing of this host's bucket.
 
 use crate::Daemon;
+use crate::drain::Phase;
 use crate::grpc::Served;
 use cladefs_core::bucket::peers::{Asked, Link, Peers, Refusal, Region, admits_site};
 use futures::FutureExt as _;
@@ -619,12 +620,24 @@ async fn serve(
             let serving = router.serve(listening);
             tokio::select! {
                 biased;
-                () = crate::drain::started(&daemon) => Ok(()),
+                () = daemon.drain_phase.until(Phase::StoppingPeers) => Ok(()),
                 served = serving => served.map_err(std::io::Error::other),
             }
         };
         drop(accepting);
         res
+    }
+}
+
+/// The phase of the daemon's drain from which it refuses calls of the RPC at `path`, a peer's or the
+/// control API's: as the drain begins, but for the Peer WAL's. A writer whose replica the daemon
+/// holds goes on with it, and a taker reads and drops it, until none is left (`crate::drain`).
+pub(crate) fn refused_from(path: &str) -> Phase {
+    match path.strip_prefix("/cladefs.peer.v1.Peer/") {
+        Some("PeerWalStream" | "PeerWalCheck" | "PeerWalFenceAndRead" | "PeerWalDrop") => {
+            Phase::StoppingPeers
+        }
+        _ => Phase::Draining,
     }
 }
 
@@ -1312,7 +1325,7 @@ impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncW
         // while the peer is still reading the final response body cannot emit a Linux TCP RST
         // that discards unread response bytes (board 15981). `ForceClose` enforces termination
         // when `transport_grace` expires (review 558 #3590).
-        if crate::drain::draining(&self.daemon) {
+        if self.daemon.drain_phase.reached(Phase::StoppingPeers) {
             let mut scratch = [0u8; 512];
             for _ in 0..16 {
                 if self.force_close.is_closed() {
@@ -1463,7 +1476,7 @@ where
     let mut accept_task = AbortOnDrop(Some(tokio::spawn(async move {
         let mut accepted =
             Box::pin(crate::run::accepting("a peer's", incoming, accept_failed.clone()));
-        let mut draining = Box::pin(crate::drain::started(&accept_daemon));
+        let mut draining = Box::pin(accept_daemon.drain_phase.until(Phase::StoppingPeers));
         let ended_by_drain = loop {
             tokio::select! {
                 biased;
@@ -1499,7 +1512,7 @@ where
         drop(accepted);
         drop(tx);
         drop(accepting);
-        if !ended_by_drain && !crate::drain::draining(&accept_daemon) {
+        if !ended_by_drain && !accept_daemon.drain_phase.reached(Phase::StoppingPeers) {
             let err = accept_failed
                 .get()
                 .and_then(std::io::Error::raw_os_error)
@@ -1523,7 +1536,7 @@ where
     const PEER_TRANSPORT_DRAIN_GRACE: Duration = Duration::from_secs(1);
     const PEER_TRANSPORT_DRAIN_MAX: Duration = Duration::from_secs(10);
     let transport_grace = async {
-        crate::drain::started(&daemon).await;
+        daemon.drain_phase.until(Phase::StoppingPeers).await;
         daemon.accepting_work.done().await;
         daemon.peers_work.done().await;
         let deadline = std::time::Instant::now() + PEER_TRANSPORT_DRAIN_MAX;
@@ -1555,7 +1568,7 @@ where
         }
         served = router.serve_with_incoming_shutdown(
             tokio_stream::wrappers::ReceiverStream::new(rx),
-            crate::drain::started(&daemon),
+            daemon.drain_phase.until(Phase::StoppingPeers),
         ) => Some(served),
         () = transport_grace => {
             log::info!(
@@ -1577,7 +1590,8 @@ where
     let Some(served) = served else {
         return Ok(());
     };
-    if crate::drain::draining(&daemon) && served.is_ok() && failed.get().is_none() {
+    if daemon.drain_phase.reached(Phase::StoppingPeers) && served.is_ok() && failed.get().is_none()
+    {
         return Ok(());
     }
     crate::run::accepted_until("the peer listener", served, failed)

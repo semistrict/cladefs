@@ -1040,15 +1040,16 @@ impl PeerWalStore {
     }
 
     /// Returns the sessions whose writer stream disconnected at least `min_age` ago without
-    /// dropping the replica and without being fenced by a replacement writer (candidates for
-    /// orphan self-drain; review #1550 #6508). A writer back since has another session.
+    /// dropping the replica: candidates for orphan self-drain. A writer back since has another
+    /// session. Those a replacement writer fenced are among them, to drop once the head no longer
+    /// names them, as the replacement's own drop may be lost (board 19910), but never to take
+    /// ([`Self::is_disconnected`]).
     pub fn orphaned_since(&self, min_age: Duration) -> Vec<ReplicaSession> {
         let now = Instant::now();
         let cells = self.lock_cells();
         let mut out = Vec::new();
         for (&cell, entry) in &*cells {
             if let Some(active) = &entry.active
-                && entry.promised_epoch <= active.writer_epoch
                 && !active.stream_connected
                 && active
                     .disconnected_at
@@ -1451,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn orphaned_since_skips_fenced_replica() {
+    fn a_fenced_replica_is_an_orphan_to_drop_and_never_to_take() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let tmp = tempfile::tempdir().unwrap();
@@ -1470,11 +1471,15 @@ mod tests {
             let orphans = store.orphaned_since(Duration::ZERO);
             assert_eq!(orphans.iter().map(ReplicaSession::writer).collect::<Vec<_>>(), [(cell, 1)]);
 
-            // Once a replacement writer fences at epoch 2, the orphan drainer must skip this
-            // replica so it never fences the recovering taker (review #1550 #6508).
+            // Once a replacement writer fences at epoch 2, the orphan drainer must never take the
+            // cell, which would fence the recovering taker (review #1550 #6508), but still has the
+            // replica to drop, should the taker's own drop be lost (board 19910).
             let _ = store.fence_and_read(cell, 2, inc).await.unwrap();
             assert!(!store.is_disconnected(cell, 1));
-            assert!(store.orphaned_since(Duration::ZERO).is_empty());
+            let orphans = store.orphaned_since(Duration::ZERO);
+            assert_eq!(orphans.iter().map(ReplicaSession::writer).collect::<Vec<_>>(), [(cell, 1)]);
+            store.drop_session(&orphans[0]).await;
+            assert_eq!(store.active_count(), 0);
         });
     }
 

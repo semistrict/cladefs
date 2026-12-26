@@ -27,6 +27,29 @@ macro_rules! buggify {
     ($p:expr) => {
         $crate::buggify::fires(file!(), line!(), $p)
     };
+    ($p:expr, $name:expr) => {
+        $crate::buggify::forced($name) || $crate::buggify::fires(file!(), line!(), $p)
+    };
+}
+
+/// Whether a test has the sites named `name` fire each time ([`force`]): never, built normally.
+#[cfg(not(any(test, feature = "testing")))]
+#[inline(always)]
+pub fn forced(_name: &'static str) -> bool {
+    false
+}
+
+/// Whether a test has the sites named `name` fire each time ([`force`]).
+#[cfg(any(test, feature = "testing"))]
+pub fn forced(name: &'static str) -> bool {
+    FORCED.with(|forced| forced.borrow().contains(name))
+}
+
+/// Has the sites named `name` (`buggify!(p, name)`) fire each time on this thread, whatever its
+/// seed, until its next run begins ([`enable`]): for a test of what such a site does.
+#[cfg(any(test, feature = "testing"))]
+pub fn force(name: &'static str) {
+    FORCED.with(|forced| forced.borrow_mut().insert(name));
 }
 
 /// Whether the site at `file:line` fires, as [`buggify!`] says: never, built normally.
@@ -435,6 +458,9 @@ impl Run {
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
     static RUN: std::cell::RefCell<Option<Run>> = const { std::cell::RefCell::new(None) };
+    /// The sites a test forced.
+    static FORCED: std::cell::RefCell<std::collections::BTreeSet<&'static str>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
 }
 
 /// Has this thread's simulation run of `seed` buggify, if the seed says so (four in five): its
@@ -443,6 +469,7 @@ thread_local! {
 #[cfg(any(test, feature = "testing"))]
 pub fn enable(seed: u64) -> bool {
     let on = !mix(seed ^ 0xb066_1f1e).is_multiple_of(5);
+    FORCED.with(|forced| forced.borrow_mut().clear());
     RUN.with(|run| {
         let state = mix(seed ^ 0x5eed);
         *run.borrow_mut() = on.then(|| Run {
