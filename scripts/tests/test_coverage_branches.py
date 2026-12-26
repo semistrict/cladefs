@@ -54,25 +54,40 @@ class CoverageReport(unittest.TestCase):
         self.assertIn("old/peers.rs", missing.stderr)
         self.assertEqual(missing.stdout, "")
 
-    def test_only_full_stack_requires_the_daemon_and_core(self):
-        storage = self.export("local", sorted(report.STORAGE))
-        local = self.run_report(storage, "--simulation", "local")
-        self.assertEqual(local.returncode, 0, local.stderr)
-        self.assertIn("local_cell/src/cell/ephemeral.rs", local.stdout)
+    def simulation(self, *more):
+        """An export of a file of each crate the simulation is there for, and of `more`."""
+        for out in report.LEFT_OUT:
+            (self.root / "crates" / out).mkdir(parents=True, exist_ok=True)
+        return self.export("full", [*(f"{crate}/src/lib.rs" for crate in report.SIMULATED), *more])
 
-        # Every path the full stack requires but host_cell.rs, which only another crate's matches.
-        daemon = report.PROTOCOL["madsim"] - report.STORAGE - {"cladefs_core/src/host_cell.rs"}
-        full = self.export("full", [*sorted(daemon), "other_cladefs_core/src/host_cell.rs"])
-        missing = self.run_report(storage, full, "--simulation", "madsim")
-        self.assertNotEqual(missing.returncode, 0)
-        self.assertIn("cladefs_core/src/host_cell.rs", missing.stderr)
-
-        core = self.export("core", ["cladefs_core/src/host_cell.rs"])
-        result = self.run_report(storage, full, core, "--simulation", "madsim")
+    def test_the_simulation_reports_every_file_it_builds_but_those_left_out(self):
+        # The hand-over, the drain and the Peer WAL were in no report (board 20210).
+        new = ["cladefsd/src/drain.rs", "cladefsd/src/migration/handover.rs", "new_crate/src/lib.rs"]
+        out = [f"{out}/src/lib.rs" for out in report.LEFT_OUT]
+        full = self.simulation(*new, *out, "cladefs/tests/madsim.rs")
+        result = self.run_report(full, "--simulation")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("| cladefs_core/src/host_cell.rs |", result.stdout)
-        self.assertIn("| cladefsd/src/migration.rs |", result.stdout)
-        self.assertNotIn("other_cladefs_core", result.stdout)
+        for path in new:
+            self.assertIn(f"| {path} | 2 | 1 | 50.0% |", result.stdout)
+        for path in [*out, "cladefs/tests/madsim.rs"]:
+            self.assertNotIn(path, result.stdout)
+        sides = 2 * (len(report.SIMULATED) + len(new))
+        self.assertIn(f"| **All** | {sides} | {sides // 2} | 50.0% |", result.stdout)
+
+    def test_an_export_of_another_build_is_refused(self):
+        self.simulation()
+        result = self.run_report(self.export("other", ["cladefsd/src/lib.rs"]), "--simulation")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("local_cell", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_what_is_left_out_must_be_there(self):
+        full = self.simulation()
+        for out in report.LEFT_OUT:
+            (self.root / "crates" / out).rmdir()
+        result = self.run_report(full, "--simulation")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(next(iter(report.LEFT_OUT)), result.stderr)
 
 
 if __name__ == "__main__":

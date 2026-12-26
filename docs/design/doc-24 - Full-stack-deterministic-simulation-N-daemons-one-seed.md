@@ -232,7 +232,7 @@ A failure fails the run unless `crates/cladefs/tests/madsim-known` lists its tes
 | Nightly, hotbed | 20,000 others; the fuzzer an hour a harness, its corpus carried over |
 
 The nightly sizes come from `scripts/hunt-scale.py`.
-`scripts/sim-coverage.sh` reports nightly which branches of the protocol code the seeds never took.
+`scripts/sim-coverage.sh` reports nightly which branches of the crates it builds the seeds never took, file by file.
 
 A kept seed is a regression test only of the code of its day: a change that adds one random draw sends it down another path.
 So a bug's test is the generator, oracle or BUGGIFY site that finds its class, with the seed on top.
