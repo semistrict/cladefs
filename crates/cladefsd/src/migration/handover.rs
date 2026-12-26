@@ -765,6 +765,7 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
     let versions = peers::formats_on(&d.host)
         .map_err(|err| Status::failed_precondition(format!("handing over cell {cell}: {err}")))?;
     let tracked = d.peers_work.track();
+    let daemon = Arc::clone(d);
     drop(d.spawn(async move {
         // Drop the cell hold before notifying revoke that the reader is gone.
         let mut revoked = revoked;
@@ -777,11 +778,20 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
             let digest = digest.to_vec();
             tx.send(Ok(CellTailChunk { digest, ..Default::default() })).await.map_err(|_| stale())
         };
-        let limit = if req.live { Duration::from_secs(300) } else { LIMIT };
+        // A live copy ends as this host drains, whether or not its reader reads. A closing one goes
+        // on, within its limit: its VM is paused, and the target is where it can run again.
+        let send = async {
+            if req.live {
+                let sent = crate::drain::or_started(&daemon, send);
+                tokio::time::timeout(Duration::from_secs(300), sent).await
+            } else {
+                tokio::time::timeout(LIMIT, send).await
+            }
+        };
         let result = tokio::select! {
             biased;
             _ = async { if let Some(stop) = &mut revoked { stop.changed().await } else { std::future::pending().await } } => return,
-            result = tokio::time::timeout(limit, send) => result,
+            result = send => result,
         };
         if let Ok(Err(err)) = result {
             // A cancelled receiver has no one left to notify.
@@ -793,8 +803,19 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
 
 /// Copies the files of the cell of `m` at `peer` into the directory at `into`, but for the pieces
 /// `have` says it has: those of the closed cell, of the digest `expected`, or, if none is, of the
-/// live one as they are now.
+/// live one as they are now. The directory is no cell's before the hand-over moves one to it: so a
+/// drain ends the copy, whatever `peer` does, and the cell stays with its source.
 async fn pull(
+    d: &Daemon,
+    placed: (&Plan, &Placement),
+    peer: &str,
+    expected: Option<&Digest32>,
+    into: (&Path, Vec<u8>),
+) -> Result<Counts, Status> {
+    crate::drain::or_started(d, pull_all(d, placed, peer, expected, into)).await
+}
+
+async fn pull_all(
     d: &Daemon,
     (p, m): (&Plan, &Placement),
     peer: &str,
