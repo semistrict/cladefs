@@ -107,10 +107,18 @@ build_guest() ( # in a shell of its own, as the tests take every CPU
         cp "$kernel" "$results/artifacts/vmlinux-$kernel_build"
 )
 
+# A workspace forked from a snapshot on a node new to it fetches what it reads from the bucket: the
+# first two VMs on a rented node took Firecracker past the 10 s its API has to come up.
+read_artifacts() {
+    local started=$SECONDS
+    cat "$results"/artifacts/* > /dev/null &&
+        echo "test-cpu.sh: read the artifacts in $(( SECONDS - started )) s"
+}
+
 guest() { # [K/N]
     local shard=("${@/#/--shard=}")
     # Built as this user, then run as root, as podman and the jailer need.
-    { [[ ${CLADEFS_CPU_PREBUILT:-0} == 1 ]] || build_guest; } &&
+    if [[ ${CLADEFS_CPU_PREBUILT:-0} == 1 ]]; then read_artifacts; else build_guest; fi &&
         sudo --preserve-env env "PATH=$PATH" "HOME=$HOME" "TMPDIR=$results/tmp" \
             "CLADEFS_E2E_PREBUILT=$results/artifacts" \
             "CLADEFS_GUEST_KERNEL=$results/artifacts/vmlinux-$kernel_build" \
