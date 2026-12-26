@@ -186,7 +186,8 @@ mod tests {
             "differs at {:?}",
             read.iter().zip(&model).position(|(a, b)| a != b)
         );
-        let stored = blocks.committed_non_hole_runs_in(&[0..LEN as u64]).unwrap();
+        let stored =
+            blocks.committed_non_hole_runs_in(std::slice::from_ref(&(0..LEN as u64))).unwrap();
         assert!(stored.iter().all(|range| range.end <= 4 * MIB as u64), "{stored:?}");
         assert_refuses_zeroes_outside(&cell);
         cell.read_at(0, &mut read).unwrap();
