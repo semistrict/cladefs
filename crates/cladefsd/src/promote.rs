@@ -1190,7 +1190,9 @@ async fn finish_cutover(
                 .map_err(control_errno)?;
                 crossed_barrier = true;
 
-                if bucket_cell::buggify_fault!("promote::after_marker_err", 0.10) {
+                if bucket_cell::buggify_fault!("promote::after_marker_err", 0.10)
+                    || bucket_cell::buggify!(0.20)
+                {
                     return Err(saying(
                         Errno::EIO,
                         "buggify: failed after writing PROMOTING_MARKER".to_owned(),
