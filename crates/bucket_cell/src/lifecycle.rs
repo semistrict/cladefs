@@ -1333,6 +1333,24 @@ async fn delete_if(
     Ok(deleted)
 }
 
+/// A taking of a cell, as the head it left says it.
+#[cfg(feature = "full")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Taken {
+    /// The epoch it began.
+    pub epoch: u64,
+    /// Its holder, no other taking's.
+    pub holder: u64,
+}
+
+#[cfg(feature = "full")]
+impl Taken {
+    /// Whether `found` is as this taking left it, or a write of its holder's since.
+    pub fn left(&self, found: &Head) -> bool {
+        (found.epoch, found.holder) == (self.epoch, self.holder)
+    }
+}
+
 /// A making of a new cell on a host, as the head it left may say it ([`delete_untold`]).
 #[cfg(feature = "full")]
 #[derive(Clone, Copy, Debug)]
@@ -1341,8 +1359,9 @@ pub struct Maker<'a> {
     pub incarnation: u64,
     /// The latest placement it was at, by its fencing token.
     pub token: u64,
-    /// The holders it took the cell as, if it got as far.
-    pub holders: &'a [u64],
+    /// The takings it holds the cell by, if it got as far, each going on from the one before it:
+    /// none once another host took the cell, whose commits a later taking of its own would hold.
+    pub takings: &'a [Taken],
 }
 
 #[cfg(feature = "full")]
@@ -1357,7 +1376,7 @@ impl Maker<'_> {
         match found.ephemeral_owner {
             Some(owner) => owner == self.incarnation,
             None => {
-                let ours = found.epoch == 0 || self.holders.contains(&found.holder);
+                let ours = found.epoch == 0 || self.takings.iter().any(|own| own.left(found));
                 ours && found.token <= self.token
             }
         }
@@ -1422,7 +1441,8 @@ mod tests {
         let store = Arc::new(object_store::memory::InMemory::new());
         let bucket = &ObjectBucket::new(store, "");
         let ending = async |cell| {
-            let maker = Maker { incarnation: 101, token: 20, holders: &[OURS] };
+            let takings = &[Taken { epoch: 1, holder: OURS }];
+            let maker = Maker { incarnation: 101, token: 20, takings };
             delete_untold(bucket, cell, 7, maker).await.unwrap()
         };
         let taken = async |cell, holder, token| {
@@ -1454,6 +1474,11 @@ mod tests {
         taken(taken_again, OURS, 19).await;
         taken(taken_again, 2, 20).await;
         assert!(!ending(taken_again).await);
+        // And taken back from it by the making, over what it committed.
+        let taken_back = created(9).await;
+        taken(taken_back, 1, 20).await;
+        taken(taken_back, OURS, 20).await;
+        assert!(!ending(taken_back).await);
         // Placed, to be taken by another.
         let placed_later = created(6).await;
         place_token(bucket, placed_later, None, 21).await.unwrap();
@@ -1464,7 +1489,7 @@ mod tests {
             create_ephemeral(bucket, cell, 1, Kind::Disk, incarnation, None).await.unwrap();
             assert_eq!(ending(cell).await, incarnation == 101);
         }
-        for cell in [taken_first, taken_again, placed_later, layout::test_cell(8)] {
+        for cell in [taken_first, taken_again, taken_back, placed_later, layout::test_cell(8)] {
             assert!(!head::get(bucket, cell).await.unwrap().unwrap().deleted());
         }
     }

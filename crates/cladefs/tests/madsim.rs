@@ -1581,7 +1581,7 @@ async fn forks_cut_short_leave_nothing() {
         half_removed_cleared(&cluster).await;
         // Made whole, and its host dead before the call was answered.
         for unanswered in &sim::cluster::cells_on(cluster.host_node(1)) - &told {
-            let opened = opened_on(&cluster, 1, unanswered).await;
+            let opened = used_on(&cluster, 1, unanswered, |_| async {}).await;
             assert_eq!(opened, Ok(()), "host 1 keeps {unanswered}, which is no whole cell");
         }
     });
@@ -1730,26 +1730,56 @@ fn refusal(status: tonic::Status) -> cladefs::Errno {
     cladefs::cladefsd::control::errno(&status).unwrap_or_else(|| panic!("no answer: {status}"))
 }
 
-/// `cell` taken by `host` from the bucket, as whoever found its ID there may.
-async fn taking(host: u8, cell: bucket_cell::layout::CellId) -> Result<(), cladefs::Errno> {
-    let (cell, token) = (cell.id, Some(Asking::PLACED));
-    let taking = CreateCellRequest { cell, token, ..Asking::Create.creating().unwrap() };
-    connect(host).await.create_cell(taking).await.map(drop).map_err(refusal)
+/// What `cell` is of, as its head in `cluster`'s bucket says: a disk, if there is none.
+async fn kind_of(cluster: &Cluster, cell: bucket_cell::layout::CellId) -> bucket_cell::cell::Kind {
+    let head = sim::heal::head_healed(cluster, cell).await;
+    head.and_then(|head| head.kind).unwrap_or(bucket_cell::cell::Kind::Disk)
 }
 
-/// `cell` opened by a guest of `host` of `cluster`, and closed.
-async fn opened_on(
+/// `cell` taken by `host` of `cluster` from the bucket, as whoever found its ID there may.
+async fn taking(
     cluster: &Cluster,
     host: u8,
     cell: bucket_cell::layout::CellId,
 ) -> Result<(), cladefs::Errno> {
-    let guest = cluster.connect_guest(host).await.unwrap();
-    let opening = Cluster::node_handle(cluster.host_node(host)).spawn(async move {
-        let opened = guest.open_cell(cell).await;
-        guest.close();
-        opened
+    use bucket_cell::cell::Kind;
+    use cladefs::cladefsd::control::proto::CellKind;
+    let kind = match kind_of(cluster, cell).await {
+        Kind::Sqlite => CellKind::Sqlite,
+        Kind::Memory => CellKind::Memory,
+        Kind::Disk => CellKind::Disk,
+    };
+    let taking = CreateCellRequest {
+        cell: cell.id,
+        token: Some(Asking::PLACED),
+        kind: kind.into(),
+        ..Asking::Create.creating().unwrap()
+    };
+    connect(host).await.create_cell(taking).await.map(drop).map_err(refusal)
+}
+
+/// `cell` opened by a guest of `host` of `cluster`, `used` on it, and closed.
+async fn used_on<T: Send + 'static, F: std::future::Future<Output = T> + Send>(
+    cluster: &Cluster,
+    host: u8,
+    cell: bucket_cell::layout::CellId,
+    used: impl FnOnce(Arc<cladefs::cladefsd::guest::Guest>) -> F + Send + 'static,
+) -> Result<T, cladefs::Errno> {
+    let memory = kind_of(cluster, cell).await == bucket_cell::cell::Kind::Memory;
+    let guest = Arc::new(cluster.connect_guest(host).await.unwrap());
+    let using = Cluster::node_handle(cluster.host_node(host)).spawn(async move {
+        let opened = match memory {
+            true => guest.open_memory_cell(cell).await,
+            false => guest.open_cell(cell).await,
+        };
+        let done = match opened {
+            Ok(_) => Ok(used(Arc::clone(&guest)).await),
+            Err(errno) => Err(errno),
+        };
+        Arc::into_inner(guest).expect("used no more").close();
+        done
     });
-    opening.await.unwrap().map(drop)
+    using.await.unwrap()
 }
 
 /// As long as this is kept, a cluster's bucket goes out as a daemon begins to clear a cell whose
@@ -1800,7 +1830,7 @@ impl Drop for ClearedWithoutBucket {
 async fn a_cell_taken_before_its_making_is_cleared_stays() {
     use bucket_cell::layout::CellId;
     const TAKEN: usize = 6;
-    const ROUNDS: u64 = 400;
+    const ROUNDS: u64 = 2000;
 
     let cluster = hosts_to_crash().await;
     let _cleared = ClearedWithoutBucket::of(&cluster);
@@ -1809,51 +1839,58 @@ async fn a_cell_taken_before_its_making_is_cleared_stays() {
         let of = versioned(&cluster).await;
         let mut told = std::collections::BTreeSet::from([CellId { tenant: 0, id: of.0 }]);
         let mut taken = std::collections::BTreeMap::new();
+        // Those of the rounds before, whatever became of them.
+        let mut known = told.clone();
         let mut rounds = 1..=ROUNDS;
-        while taken.len() < TAKEN {
+        let some = |taken: &std::collections::BTreeMap<_, (Asking, _)>, is: fn(Asking) -> bool| {
+            taken.values().any(|(asking, _)| is(*asking))
+        };
+        while taken.len() < TAKEN || !some(&taken, Asking::forks) || !some(&taken, Asking::imports)
+        {
             let round = rounds.next().expect("too few cells were left to take");
+            // An import every other time: it fails late, its cell made, the least often.
             let asking = [Asking::ForkPlaced, Asking::ForkSized, Asking::CreatePlaced];
-            let asking = asking[round as usize % asking.len()];
+            let asking = match round % 2 {
+                0 => Asking::Import,
+                _ => asking[round as usize / 2 % asking.len()],
+            };
             let failing =
                 || host_fs::faults::set(host_fs::faults::Odds { fail: 0.05, reads: 0.02 });
             let made = made_or_uncleared(asking.ask(&cluster, of, failing)).await;
             cluster.heal_faults();
             if let Some(id) = made {
                 told.insert(CellId { tenant: 0, id });
+                known.insert(CellId { tenant: 0, id });
                 continue;
             }
-            for left in &sim::cluster::cells_on(cluster.host_node(1)) - &told {
-                if taken.contains_key(&left) || taking(2, left).await.is_err() {
+            for left in sim::heal::untold_headed(&cluster, &known).await {
+                if let Err(errno) = taking(&cluster, 2, left).await {
+                    log::info!("round {round}: {left}, of {asking:?}, not taken: {errno:?}");
                     continue;
                 }
-                let guest = cluster.connect_guest(2).await.unwrap();
-                let writing = Cluster::node_handle(cluster.host_node(2)).spawn(async move {
-                    guest.open_cell(left).await.unwrap();
+                let writing = used_on(&cluster, 2, left, move |guest| async move {
                     let extent = cladefs::ExtentId { cell: left.id, sequence: 1 };
                     guest.write(extent, 0, &block_of(round, 1)).await.unwrap();
                     guest.commit(cladefs::Commit::Uploaded).await.unwrap();
-                    guest.close();
                 });
                 writing.await.unwrap();
                 taken.insert(left, (asking, round));
             }
+            known.extend(sim::heal::headed(&cluster).await);
         }
-        let forks = taken.values().filter(|(asking, _)| asking.forks()).count();
-        assert!(forks > 0, "no fork was taken: {taken:?}");
-
         let started = madsim::time::Instant::now();
-        while !sim::cluster::cells_on(cluster.host_node(1)).is_subset(&told) {
+        let host = cluster.host_node(1);
+        while !sim::cluster::cells_on(host).is_subset(&told)
+            || !sim::heal::staged_on(host).is_empty()
+        {
             assert!(started.elapsed() < STARTED_WITHIN, "host 1 keeps its copies of {taken:?}");
             madsim::time::sleep(Duration::from_millis(200)).await;
         }
         for (cell, (asking, round)) in taken {
-            let guest = cluster.connect_guest(2).await.unwrap();
-            let reading = Cluster::node_handle(cluster.host_node(2)).spawn(async move {
-                guest.open_cell(cell).await.unwrap();
+            let reading = used_on(&cluster, 2, cell, move |guest| async move {
                 let extent = cladefs::ExtentId { cell: cell.id, sequence: 1 };
                 let block = guest.read(extent, 0, 4096).await;
                 guest.commit(cladefs::Commit::Uploaded).await.unwrap();
-                guest.close();
                 block
             });
             let block = reading.await.unwrap();
@@ -1954,8 +1991,10 @@ async fn makings_refused_leave_nothing() {
                 }
                 // Its clearing failed too, for now: somebody that found the cell can't have it.
                 for left in &sim::cluster::cells_on(cluster.host_node(1)) - &told {
-                    let taken = taking(1, left).await.expect_err("taken, uncleared");
-                    let opened = opened_on(&cluster, 1, left).await.expect_err("open, uncleared");
+                    let taken = taking(&cluster, 1, left).await.expect_err("taken, uncleared");
+                    let opened = used_on(&cluster, 1, left, |_| async {})
+                        .await
+                        .expect_err("open, uncleared");
                     let busy = [taken, opened].iter().all(|err| *err == cladefs::Errno::EBUSY);
                     reserved += usize::from(busy);
                 }

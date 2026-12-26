@@ -7,7 +7,8 @@
 //! the head is still that object ([`head::Read::left_by`]).
 
 use bucket_cell::head;
-use bucket_cell::layout::CellId;
+use bucket_cell::layout::{CellId, Head};
+use bucket_cell::lifecycle::Taken;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -100,20 +101,25 @@ impl Takings {
     }
 }
 
-/// What a host took each new cell being made on it as: the holders of its takings' heads
-/// ([`crate::Host::making_new`]).
+/// The takings by which a host's makings of new cells hold them, each going on from the one before
+/// it ([`crate::Host::making_new`]).
 #[derive(Default)]
-pub(crate) struct Makings(Mutex<BTreeMap<CellId, Vec<u64>>>);
+pub(crate) struct Makings(Mutex<BTreeMap<CellId, Vec<Taken>>>);
 
 impl Makings {
-    /// Notes that `cell` is about to be taken as `holder`, if it is a new one being made.
-    pub(crate) fn taking(&self, cell: CellId, holder: u64) {
-        if let Some(holders) = self.lock().get_mut(&cell) {
-            holders.push(holder);
+    /// Notes that `cell`, its head `found` if it has one, is about to be taken as `holder`, if it is
+    /// a new one being made: but one another host took meanwhile is that host's still, which may
+    /// have committed to it, whoever takes it after.
+    pub(crate) fn taking(&self, cell: CellId, found: Option<&Head>, holder: u64) {
+        let mut makings = self.lock();
+        let Some(takings) = makings.get_mut(&cell) else { return };
+        let from = found.map_or(0, |found| found.epoch);
+        if found.is_none_or(|found| found.epoch == 0 || takings.iter().any(|own| own.left(found))) {
+            takings.push(Taken { epoch: from.saturating_add(1), holder });
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<CellId, Vec<u64>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<CellId, Vec<Taken>>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
@@ -127,8 +133,8 @@ pub struct MakingNew {
 }
 
 impl MakingNew {
-    /// The holders its host took the cell as, or was about to.
-    pub fn holders(&self) -> Vec<u64> {
+    /// The takings its host holds the cell by, or was about to.
+    pub fn takings(&self) -> Vec<Taken> {
         self.host.makings.lock().get(&self.cell).cloned().unwrap_or_default()
     }
 }

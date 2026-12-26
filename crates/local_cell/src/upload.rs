@@ -1913,9 +1913,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.holders.lock().unwrap().0 = holder;
         // Set once: the first start's holder is the initial one; a later start's is not.
         let _ = self.initial_holder.set(holder);
-        if let Some(host) = &self.host {
-            host.makings.taking(recovering.cell(), holder);
-        }
         let start = self.start(recovering, options, bucket, holder, first, cancel, probe);
         match Box::pin(start).await {
             Ok(writer) => {
@@ -2675,6 +2672,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 // takeover begins, do not cancel and discard the replacement directory after
                 // fencing the prior writer (board 5599, review 261 #1430, review 267 #1469).
                 cancel.check()?;
+                if let Some(host) = &self.host {
+                    host.makings.taking(cell, read.head()?.as_ref(), holder);
+                }
                 let taking =
                     keys::taking_cancellable(&**bucket, kms, cell, read, taking, cancel.take());
                 let (held, cell_keys) = taking.await?.ok_or(Failure::Cancelled)?;
@@ -2753,6 +2753,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let kms = &self.keys.kms;
         let (head, cell_keys) = cancel.run(keys::root_taken(kms, cell, planned)).await?;
         cancel.check()?;
+        if let Some(host) = &self.host {
+            host.makings.taking(cell, None, holder);
+        }
         let held = lifecycle::create_taken(&**bucket, cell, head).await?;
         kms.refill(cell);
         let keys = keys::ring(&**bucket, &cell_keys, cell, &held.head, true).await?;

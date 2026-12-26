@@ -195,7 +195,7 @@ pub async fn import_memory_keeping_on(
         )
         .await?
     };
-    let unfinished = Unfinished { host: host.clone(), path: Some(path.to_owned()) };
+    let unfinished = Unfinished::of(host, path, of);
     let (device, kind) = storage.into_parts();
     let open_cell = match kind {
         crate::storage::Kind::Image { cell, .. } => {
@@ -260,13 +260,24 @@ pub async fn import_memory_keeping_on(
 /// [`finish`](Self::finish)ed: as filling it fails ([`delete`](Self::delete)), or panics, or the
 /// future making it is dropped, as this drops. The future filling it, which owns its storage, is
 /// made after this, so it is dropped first, closing the storage, which [`Storage::delete_on`] needs
-/// closed.
+/// closed. One whose ID its caller minted is the caller's to delete, which alone knows a head another
+/// host took since from the making's.
 struct Unfinished {
     host: std::sync::Arc<cladefs_core::Host>,
     path: Option<PathBuf>,
 }
 
 impl Unfinished {
+    /// The cell `of` says, being made at `path` on `host`.
+    fn of(
+        host: &std::sync::Arc<cladefs_core::Host>,
+        path: &Path,
+        of: cladefs_core::CellOf,
+    ) -> Self {
+        let deletes = !matches!(of, cladefs_core::CellOf::Minted(_));
+        Self { host: host.clone(), path: deletes.then(|| path.to_owned()) }
+    }
+
     /// Keeps the cell, made whole.
     fn finish(mut self) {
         self.path = None;
@@ -274,7 +285,9 @@ impl Unfinished {
 
     /// Deletes the cell, half made.
     async fn delete(mut self) {
-        delete_half_made(self.host.clone(), self.path.take().expect("a cell being made")).await;
+        if let Some(path) = self.path.take() {
+            delete_half_made(self.host.clone(), path).await;
+        }
     }
 }
 

@@ -246,15 +246,6 @@ async fn cleanup_staging(daemon: &Arc<Daemon>, staging: PathBuf) {
     cells::cleanup_staged_cell(daemon, &staging).await;
 }
 
-/// Picks a managed disk of `daemon`'s and allocates a fresh staging path inside
-/// `<disk>/cells/<TENANT>`.
-async fn stage_for(
-    daemon: &Daemon,
-    tenant: u64,
-) -> Result<(Arc<crate::disks::ManagedDisk>, PathBuf), Status> {
-    stage_for_cell(daemon, tenant, bucket_cell::layout::Fsync::Ordered).await
-}
-
 fn pick_for_fsync(
     daemon: &Daemon,
     _fsync: bucket_cell::layout::Fsync,
@@ -262,7 +253,8 @@ fn pick_for_fsync(
     disk_pool_of(daemon)?.pick_disk().map_err(status)
 }
 
-/// Like [`stage_for`], choosing a managed disk for staging a new cell directory.
+/// Picks a managed disk of `daemon`'s and allocates a fresh staging path inside
+/// `<disk>/cells/<TENANT>`.
 async fn stage_for_cell(
     daemon: &Daemon,
     tenant: u64,
@@ -288,9 +280,9 @@ fn move_records(daemon: &Daemon, cell: cladefs_core::CellId, from: &Path, to: &P
 /// finalization, and metadata relocation in `finish_to_end` so cancellation cannot release the
 /// hold mid-publication (board 15967, review 515 #3300, review 524 #3371-#3373, review 528 #3400).
 ///
-/// What can't be published goes, `staging`. One published, its directory not known durable, or marked
-/// unmade still, stays there, `made`'s: a cell its caller named, for the caller to ask for again, or
-/// a new one, which its maker clears ([`cells::making_managed_cell`]).
+/// `made` is a cell its caller named: what can't be published goes, `staging`; one published, its
+/// directory not known durable, or marked unmade still, stays there, for the caller to ask for again.
+/// A new cell's maker clears it, wherever it is ([`cells::making_staged_cell`]).
 async fn commit_staged(
     daemon: &Arc<Daemon>,
     disk: Arc<crate::disks::ManagedDisk>,
@@ -396,7 +388,7 @@ async fn import_disk(
 
 /// A new managed cell of `tenant`'s, as `importing` imports it into the staging directory it is
 /// given, published once whole: its ID, minted before anything is imported, so that whatever fails,
-/// what was made of it is cleared ([`cells::making_managed_cell`]), and its version, if one was made.
+/// what was made of it is cleared ([`cells::making_staged_cell`]), and its version, if one was made.
 async fn importing_managed_cell(
     daemon: &Arc<Daemon>,
     tenant: u64,
@@ -406,21 +398,15 @@ async fn importing_managed_cell(
     ) -> Result<(cladefs_core::CellId, Option<u64>), cells::CellError>,
 ) -> Result<(cladefs_core::CellId, Option<u64>), Status> {
     room_for_a_cell(daemon)?;
-    let (disk, staging) = stage_for(daemon, tenant).await?;
-    let making = async |_: PathBuf, minted: cladefs_core::CellId| {
-        let importing = importing(staging.clone(), cladefs_core::CellOf::Minted(minted));
-        match importing.await {
-            Ok(imported) => {
-                commit_staged(daemon, Arc::clone(&disk), minted, staging).await?;
-                Ok(imported)
-            }
-            Err(err) => {
-                cleanup_staging(daemon, staging).await;
-                Err(err)
-            }
-        }
+    let pool = disk_pool_of(daemon)?;
+    let disk = pool.pick_disk().map_err(status)?;
+    let making = async |staging: PathBuf, minted: cladefs_core::CellId| {
+        let imported = importing(staging.clone(), cladefs_core::CellOf::Minted(minted)).await?;
+        let published = publish_staged(daemon, pool, &disk, minted, &staging).await;
+        published.map_err(|(_, errno)| cells::CellError::from(errno))?;
+        Ok(imported)
     };
-    cells::making_managed_cell(daemon, &disk, (tenant, None), making).await.map_err(cell_status)
+    cells::making_staged_cell(daemon, &disk, tenant, making).await.map_err(cell_status)
 }
 
 impl Daemon {

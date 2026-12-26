@@ -105,36 +105,53 @@ pub async fn cut_short_settled(cluster: &Cluster, told: &BTreeSet<CellId>) -> Cu
     settled
 }
 
-/// Waits for `host` of `cluster`, healed, to clear every new cell whose making failed: it keeps the
-/// directory of no cell but those `told` to a caller, and the bucket no live head of any other
-/// (board 19989).
-pub async fn untold_cleared(cluster: &Cluster, host: u8, told: &BTreeSet<CellId>) {
+/// The cells that `cluster`'s bucket, healed, has a head of, live or ended.
+pub async fn headed(cluster: &Cluster) -> BTreeSet<CellId> {
     use bucket_cell::Bucket as _;
-    let healing = madsim::time::Instant::now();
-    loop {
-        let kept = &cells_on(cluster.host_node(host)) - told;
-        let mut headed = BTreeSet::new();
-        for listed in cluster.bucket.list("tenants/").await.unwrap() {
-            let bucket_cell::layout::Kind::Head { cell } = bucket_cell::layout::kind(&listed.key)
-            else {
-                continue;
-            };
-            if !told.contains(&cell)
-                && head_healed(cluster, cell).await.is_some_and(|head| !head.deleted())
-            {
-                headed.insert(cell);
-            }
+    let listed = cluster.bucket.list("tenants/").await.unwrap();
+    let headed = listed.iter().filter_map(|listed| match bucket_cell::layout::kind(&listed.key) {
+        bucket_cell::layout::Kind::Head { cell } => Some(cell),
+        _ => None,
+    });
+    headed.collect()
+}
+
+/// The cells but those `told` to a caller that `cluster`'s bucket, healed, has a live head of.
+pub async fn untold_headed(cluster: &Cluster, told: &BTreeSet<CellId>) -> BTreeSet<CellId> {
+    let mut live = BTreeSet::new();
+    for cell in &headed(cluster).await - told {
+        if head_healed(cluster, cell).await.is_some_and(|head| !head.deleted()) {
+            live.insert(cell);
         }
-        if kept.is_empty() && headed.is_empty() {
+    }
+    live
+}
+
+/// Waits for `host` of `cluster`, healed, to clear every new cell whose making failed: it keeps the
+/// directory of no cell but those `told` to a caller, nor one a cell was staged in, and the bucket
+/// no live head of any other (board 19989).
+pub async fn untold_cleared(cluster: &Cluster, host: u8, told: &BTreeSet<CellId>) {
+    let healing = madsim::time::Instant::now();
+    let node = cluster.host_node(host);
+    loop {
+        let kept = &cells_on(node) - told;
+        let staged = staged_on(node);
+        let headed = untold_headed(cluster, told).await;
+        if kept.is_empty() && staged.is_empty() && headed.is_empty() {
             return;
         }
         assert!(
             healing.elapsed() < STAGED_WITHIN,
-            "host {host}, healed, told nobody of the cells it keeps ({kept:?}), nor of those the \
-             bucket has a live head of ({headed:?})"
+            "host {host}, healed, told nobody of the cells it keeps ({kept:?}), staged or not \
+             ({staged:?}), nor of those the bucket has a live head of ({headed:?})"
         );
         madsim::time::sleep(AGAIN_AFTER).await;
     }
+}
+
+/// The staging directories on `node`'s disk.
+pub fn staged_on(node: madsim::task::NodeId) -> Vec<std::path::PathBuf> {
+    host_fs::walk_disk(node).into_keys().filter(|path| is_staging(path)).collect()
 }
 
 impl ExecCtx {
@@ -256,8 +273,7 @@ impl ExecCtx {
         let healing = madsim::time::Instant::now();
         for h in 1..=self.host_count() {
             loop {
-                let disk = host_fs::walk_disk(self.cluster.host_node(h));
-                let staged: Vec<_> = disk.into_keys().filter(|path| is_staging(path)).collect();
+                let staged = staged_on(self.cluster.host_node(h));
                 if staged.is_empty() {
                     break;
                 }
