@@ -53,9 +53,11 @@
  * (dax-disk-zeroes-profile): few writes are that long, and what nobody writes after isn't
  * committed.
  *
- * Nobody waits for a kernel thread's, nor writes there next. An ext4 has one (ext4lazyinit) that
- * zeroes the inode table of each block group its growth added, 2 MiB of a 128 MiB group's, most of
- * them never written: stored, they would be committed and uploaded.
+ * A kernel thread's ranges are taken for ones nobody waits for or writes next. That is a guess at
+ * what is faster: a loop device's thread zeroes for a task that may do both, and only waits longer.
+ * It is made for ext4lazyinit, which zeroes the inode table of each block group an ext4's growth
+ * added, 2 MiB of a 128 MiB group's, most of them never written: stored, they would be committed
+ * and uploaded.
  */
 #define VEXT_DISK_UNMAP_ZEROES_MIN SZ_32M
 #define VEXT_DISK_UNMAP_ZEROES_MIN_KTHREAD SZ_2M

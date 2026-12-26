@@ -12,8 +12,9 @@
 //!    thread's ranges reached through a loop device's; syncs now and then; reads the part as a
 //!    model of it says; syncs; and resets the VM, as a crash does.
 //! 2. `grow`: makes a small ext4 in another part of the disk, mounts it, grows it to eight times
-//!    its size, syncs, and resets the VM. The daemon's disks have then committed little: the new
-//!    groups' inode tables alone, written, would be [`GROWN_TABLES`].
+//!    its size, waits until ext4's kernel thread has zeroed every new group's inode table, syncs, and
+//!    resets the VM. The daemon's disks have then committed little: those tables alone, written,
+//!    would be [`GROWN_TABLES`].
 //! 3. `check`: reads the first part again as the model says; replays the ext4's journal, checks it
 //!    with e2fsck, and finds its size the grown one.
 //!
@@ -35,8 +36,12 @@ const ROLE: &str = "CLADEFS_DAX_DISK_ZEROES_ROLE";
 /// The ext4's size as made, and as grown.
 const FS_MADE: u64 = 4 << 30;
 const FS_GROWN: u64 = 32 << 30;
-/// The inode tables of the groups the growth adds: 2 MiB for each 128 MiB.
-const GROWN_TABLES: u64 = (FS_GROWN - FS_MADE) / (128 * MIB) * 2 * MIB;
+const GROUP: u64 = 128 * MIB;
+/// The inode tables of the groups the growth adds: 2 MiB for each.
+const GROWN_TABLES: u64 = (FS_GROWN - FS_MADE) / GROUP * 2 * MIB;
+/// The part of the disk `raw` works on, past the ext4's.
+const PART: u64 = FS_GROWN + 3 * MIB;
+const PART_LEN: u64 = 128 * MIB;
 
 #[host]
 mod host {
@@ -50,9 +55,13 @@ mod host {
     use std::ffi::{CString, OsStr};
     use std::path::Path;
 
+    /// Whether the daemon counts what its disks commit: a Mac's doesn't yet (board 20101), and a
+    /// counter that never moves is under any bound.
+    const COUNTED: bool = cfg!(target_os = "linux");
+
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache e2fsprogs
+RUN apk add --no-cache e2fsprogs e2fsprogs-extra
 ";
 
     fn boot(
@@ -117,11 +126,15 @@ RUN apk add --no-cache e2fsprogs
                 Self::Correct => {
                     boot(&test_setup, &root, "raw", cell, &socket)?;
                     let before = committed()?;
+                    ensure!(
+                        !COUNTED || before >= PART_LEN,
+                        "the part's {PART_LEN} bytes were synced, and {before} counted"
+                    );
                     boot(&test_setup, &root, "grow", cell, &socket)?;
                     let grown = committed()? - before;
                     eprintln!("making and growing the ext4 committed {grown} bytes");
                     ensure!(
-                        grown < GROWN_TABLES / 8,
+                        !COUNTED || (1..GROWN_TABLES / 8).contains(&grown),
                         "making and growing the ext4 committed {grown} bytes: its new inode \
                          tables are {GROWN_TABLES}, of zeros"
                     );
@@ -156,16 +169,14 @@ mod guest {
     use std::fs::{self, File};
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
-    use std::time::Instant;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
 
     const DEVICE: &str = "/dev/vext0";
     const MNT: &str = "/mnt/disk";
     const SECTOR: u64 = 512;
     const PAGE: u64 = 4096;
 
-    /// The part of the disk `raw` works on, past the ext4's.
-    const PART: u64 = FS_GROWN + 3 * MIB;
-    const PART_LEN: u64 = 128 * MIB;
     /// The driver's `VEXT_DISK_UNMAP_ZEROES_MIN` and `VEXT_DISK_UNMAP_ZEROES_MIN_KTHREAD`.
     const CUTOFF: u64 = 32 * MIB;
     const THREAD_CUTOFF: u64 = 2 * MIB;
@@ -365,9 +376,29 @@ mod guest {
         run("mkfs.ext4", &["-q", "-F", "-b", "4096", "-E", options, DEVICE, &blocks]);
     }
 
+    /// Waits until each of the grown ext4's groups says its inode table is zeroed, which ext4's
+    /// kernel thread begins up to 5 s after the growth: before, none of its writes would show.
+    fn wait_for_zeroed_tables() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let said = Command::new("dumpe2fs").arg(DEVICE).output().unwrap();
+            let said = String::from_utf8_lossy(&said.stdout);
+            // A group's line: "Group 0: (Blocks 0-32767) csum 0x2a6f [ITABLE_ZEROED]".
+            let lines = || said.lines().filter(|line| line.contains(": (Blocks "));
+            let groups = lines().count() as u64;
+            let zeroed = lines().filter(|line| line.contains("ITABLE_ZEROED")).count() as u64;
+            if groups == FS_GROWN / GROUP && zeroed == groups {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{zeroed} of {groups} groups' inode tables zeroed");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn grow() {
         make_ext4(FS_MADE);
-        mount(c"dax");
+        // With no pause from one group's table to the next: zeroing them is what's looked at.
+        mount(c"dax,init_itable=0");
         let made = crate::guest_dax::fs_bytes(MNT);
         let mnt = File::open(MNT).unwrap();
         let blocks = FS_GROWN / PAGE;
@@ -376,7 +407,9 @@ mod guest {
         assert_eq!(ret, 0, "growing the ext4: {}", std::io::Error::last_os_error());
         let grown = crate::guest_dax::fs_bytes(MNT);
         assert!(grown > 7 * made, "the ext4, {made} bytes, grew to {grown}");
-        mnt.sync_all().unwrap();
+        wait_for_zeroed_tables();
+        // SAFETY: takes no pointer.
+        assert_eq!(unsafe { libc::syncfs(mnt.as_raw_fd()) }, 0, "syncing the ext4");
     }
 
     fn check() {
