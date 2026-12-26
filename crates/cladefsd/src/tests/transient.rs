@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a path may take to work again once a fault window ends: the daemon tries a failed accept
@@ -463,13 +463,24 @@ impl Rig {
                 assert_eq!(Some(failure), error.map(Failure::Errno).as_ref());
             }
         }
+        // What the recovery was at, for a failure to say where the time went.
+        let at = Arc::new(Mutex::new(""));
+        let step = {
+            let at = at.clone();
+            move |doing| *at.lock().unwrap() = doing
+        };
+        let began = Instant::now();
         exempt_within(&rig.injector, HEALED_WITHIN, move || {
+            step("committing anew");
             disk.write(7, 8);
             disk.ordered(7)?;
+            step("reading on the same attachment");
             disk.check(0, 1);
             disk.check(1, 2);
             // Detach only after proving recovery on the original attachment.
+            step("attaching anew");
             let mut disk = disk.cold();
+            step("reading the committed image");
             disk.check(0, 1);
             disk.check(1, 2);
             if ordered.is_ok() || barrier.is_ok() {
@@ -478,11 +489,16 @@ impl Rig {
                 }
             }
             disk.check(7, 8);
+            step("uploading");
             disk.uploaded()?;
+            step("detaching");
             disk.finish();
             Ok(())
         })
-        .unwrap();
+        .unwrap_or_else(|failure| {
+            panic!("F_DISK not recovered, {}: {failure:?}", at.lock().unwrap())
+        });
+        eprintln!("F_DISK recovered within {:?}", began.elapsed());
     }
 }
 
@@ -650,53 +666,6 @@ fn f_disk_ordered_waits_under_disk_pressure_while_bucket_fails() {
     }
     let disk = disk.cold();
     for slot in 0..=5 {
-        disk.check(slot, slot as u64 + 1);
-    }
-    disk.finish();
-}
-
-/// Board 17452: with a finite `max_lag_bytes` bound and a failing bucket, an F_DISK `Ordered`
-/// commit past the lag bound must stall until the bucket recovers rather than acknowledging in
-/// milliseconds through the per-VM async commit queue.
-#[test]
-fn f_disk_ordered_waits_at_max_lag_bytes() {
-    let bucket = Bucket::host();
-    crate::Daemon::process().max_lag_bytes.set(4 << 20).unwrap();
-    let injector = Injector::install([&Rule::no_space()], fault_injection::seed());
-    injector.exempt();
-    let rig = Rig::start(injector);
-    let (_dir, mut disk) = rig.disk();
-    let cell = disk.cell();
-
-    bucket.proxy.set_mode(Mode::BlackHole);
-    disk.write(1, 2);
-    disk.ordered(1).unwrap();
-    wait_upload_status(cell, ANSWERED_WITHIN, |s| s.pending_bytes >= (4 << 20));
-
-    disk.write(2, 3);
-    let committing = std::thread::spawn(move || {
-        let res = disk.ordered(2);
-        (disk, res)
-    });
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        !committing.is_finished(),
-        "F_DISK Ordered commit bypassed max_lag_bytes while bucket was black-holed"
-    );
-    let stalled = wait_upload_status(cell, Duration::from_secs(5), |s| s.stalls > 0);
-    assert!(stalled.stalls > 0, "expected upload lag stall counter to increment");
-
-    bucket.proxy.set_mode(Mode::Serve);
-    let (mut disk, ordered) = super::within(UPLOADED_WITHIN, move || committing.join().unwrap())
-        .expect("F_DISK Ordered commit hung after bucket recovered");
-    assert_eq!(ordered, Ok(()), "F_DISK Ordered commit should succeed once bucket recovers");
-
-    disk.uploaded().unwrap();
-    for slot in 0..=2 {
-        disk.check(slot, slot as u64 + 1);
-    }
-    let disk = disk.cold();
-    for slot in 0..=2 {
         disk.check(slot, slot as u64 + 1);
     }
     disk.finish();

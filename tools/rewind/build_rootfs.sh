@@ -6,9 +6,12 @@
 # Builds the EROFS rootfs Falsim exploration's guests boot (tools/rewind/explore.py): what
 # //:rewind_bins holds, static (musl) with Falsim's probes, BUGGIFY and failpoints
 # (--config=rewind-x86_64; --config=rewind-sancov-x86_64 with SANCOV=1), a static busybox, and
-# e2fsprogs + xfsprogs with their shared libraries. Linux x86_64 only; run_kvm_explore.sh runs it.
+# e2fsprogs + xfsprogs with their shared libraries. With VM=1, also a second image, which adds
+# cladefs's Firecracker, its guest kernel and an initramfs, for the suites whose nodes run real VMs.
+# Linux x86_64 only; run_kvm_explore.sh runs it.
 #
 # Environment:
+#   VM             1 for the second image too, cladefs-rootfs-vm-x86_64.erofs (default 0)
 #   SANCOV         1 for LLVM SanCov edge counters on top of the probes (default 0)
 #   FALSIM_INITRD  Falsim's guest initrd, whose static busybox the rootfs takes when it has one
 #                  (default: busybox-static from apt)
@@ -27,6 +30,7 @@ if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
 fi
 
 SANCOV="${SANCOV:-0}"
+VM="${VM:-0}"
 FALSIM_INITRD="${FALSIM_INITRD:-}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/target/rewind-artifacts}"
 if [ -z "${CACHE_DIR:-}" ]; then
@@ -39,9 +43,11 @@ fi
 if [ "$SANCOV" = "1" ]; then
     BAZEL_CFG=rewind-sancov-x86_64
     EROFS="$OUT_DIR/cladefs-rootfs-sancov-x86_64.erofs"
+    VM_EROFS="$OUT_DIR/cladefs-rootfs-vm-sancov-x86_64.erofs"
 else
     BAZEL_CFG=rewind-x86_64
     EROFS="$OUT_DIR/cladefs-rootfs-rewind-x86_64.erofs"
+    VM_EROFS="$OUT_DIR/cladefs-rootfs-vm-x86_64.erofs"
 fi
 STAGE="$OUT_DIR/.stage-rootfs"
 mkdir -p "$OUT_DIR" "$CACHE_DIR"
@@ -148,7 +154,7 @@ print(f"fs tools closure OK ({len(seen)} ELFs, {len(os.listdir(lib_dir))} librar
 PYEOF
 fi
 
-rm -rf "$STAGE" "$EROFS.tmp"
+rm -rf "$STAGE"
 mkdir -p "$STAGE"/{bin,dev,proc,sys,tmp,run,data,etc,lib,lib64,usr/lib/x86_64-linux-gnu}
 printf '127.0.0.1 localhost\n10.0.0.1 bucket\n10.0.0.2 host-a\n10.0.0.3 host-b\n10.0.0.10 driver\n' > "$STAGE/etc/hosts"
 printf 'hosts: files\n' > "$STAGE/etc/nsswitch.conf"
@@ -200,7 +206,40 @@ for bin in "${BINS[@]}"; do
     "$STRIP" --strip-debug "$STAGE/bin/$(basename "$bin")"
 done
 
-mkfs.erofs -zlz4hc "$EROFS.tmp" "$STAGE"
-mv -f "$EROFS.tmp" "$EROFS"
+pack() {
+    rm -f "$1.tmp"
+    mkfs.erofs -zlz4hc "$1.tmp" "$STAGE"
+    mv -f "$1.tmp" "$1"
+    ls -lh "$1"
+}
+pack "$EROFS"
+
+# The VMs' image: what production boots, Firecracker built for musl with its seccomp filter and the
+# guest kernel of this tree, and an initramfs whose init is cladefs-vm-crash, with mkfs.xfs.
+if [ "$VM" = 1 ]; then
+    echo "=== Building Firecracker and the guest kernel ==="
+    bazel build --config=musl-x86_64 //vendor:firecracker
+    firecracker="$(bazel cquery --config=musl-x86_64 --output=files //vendor:firecracker 2>/dev/null)"
+    vmlinux="$(CLADEFS_GUEST_KERNEL_LOG="$OUT_DIR/guest-kernel.log" "$REPO_ROOT/scripts/guest-kernel.sh")"
+    command -v cpio >/dev/null 2>&1 || apt_install cpio
+
+    INITRAMFS="$OUT_DIR/.stage-initramfs"
+    rm -rf "$INITRAMFS"
+    mkdir -p "$INITRAMFS"/{bin,dev,proc,sys,mnt,lib64,usr/lib/x86_64-linux-gnu}
+    cp "$STAGE/bin/cladefs-vm-crash" "$INITRAMFS/init"
+    cp "$FS_TOOLS/bin/mkfs.xfs" "$INITRAMFS/bin/mkfs.xfs"
+    "$FS_TOOLS/lib/ld-linux-x86-64.so.2" --library-path "$FS_TOOLS/lib" --list "$FS_TOOLS/bin/mkfs.xfs" \
+        | awk '$2 == "=>" { print $3 }' \
+        | xargs -I{} cp {} "$INITRAMFS/usr/lib/x86_64-linux-gnu/"
+    cp "$FS_TOOLS/lib/ld-linux-x86-64.so.2" "$INITRAMFS/lib64/"
+
+    mkdir -p "$STAGE/vm"
+    (cd "$INITRAMFS" && find . | LC_ALL=C sort | cpio --quiet -o -H newc) > "$STAGE/vm/initrd"
+    "$STRIP" --strip-debug -o "$STAGE/vm/vmlinux" "$vmlinux"
+    "$STRIP" --strip-debug -o "$STAGE/bin/firecracker" "$firecracker"
+    chmod 755 "$STAGE/bin/firecracker"
+    ls -lh "$STAGE/vm"
+    pack "$VM_EROFS"
+    rm -rf "$INITRAMFS"
+fi
 rm -rf "$STAGE"
-ls -lh "$EROFS"

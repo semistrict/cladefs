@@ -108,11 +108,7 @@ fn daemon(
     let config_path = common::write_config(&dir.join("cladefs.toml"), &cfg);
     let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
     command.args(["--config", config_path.to_str().unwrap()]).envs(extra_env).stderr(stderr);
-    let child = command.spawn().unwrap();
-    let child = SpawnedDaemon::new(child);
-    common::process::wait_for_sockets(&[&control, &dir.join("vms.sock")], |socket| {
-        format!("the daemon never served at {}", socket.display())
-    });
+    let child = SpawnedDaemon::serving(&mut command, &[&control, &dir.join("vms.sock")]);
     (control, child)
 }
 

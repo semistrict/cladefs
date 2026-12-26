@@ -22,7 +22,8 @@ sh_binary(
 
 rust_wasm64_std(
     name = "std",
-    patches = glob(["patches/*.patch"]),
+    libc_patches = ["@rekernel_rust_patches//:libc"],
+    patches = ["@rekernel_rust_patches//:rust_std"] + glob(["patches/*.patch"]),
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
 )
@@ -40,6 +41,11 @@ rust_wasm64_library(
     crate_features = ["std"],
     crate_root_path = "src/lib.rs",
     edition = "2021",
+    # What libc's build script, which this rule doesn't run, sets for unkernel's musl (1.2.5).
+    rustc_cfgs = [
+        "musl_v1_2",
+        "linux_time_bits64",
+    ],
     src_tree = ":libc_src",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
