@@ -88,11 +88,9 @@ pub fn write_zeros_with(
     static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
 
     let end = offset.checked_add(len).ok_or_else(|| io::Error::from_raw_os_error(EINVAL))?;
-    let mut at = offset;
-    while at < end {
-        let piece = ZEROS.len().min(usize::try_from(end - at).unwrap_or(usize::MAX));
-        write(at, &ZEROS[..piece])?;
-        at += piece as u64;
+    for at in (offset..end).step_by(ZEROS.len()) {
+        let left = usize::try_from(end.saturating_sub(at)).ok();
+        write(at, left.and_then(|left| ZEROS.get(..left)).unwrap_or(&ZEROS))?;
     }
     Ok(())
 }

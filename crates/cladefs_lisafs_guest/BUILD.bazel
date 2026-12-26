@@ -20,7 +20,7 @@ cladefs_rust_library(
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(normal = True) + ["//crates/guest_disk"],
 )
 
 cladefs_rust_test(
