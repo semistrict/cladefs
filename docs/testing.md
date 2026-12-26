@@ -43,6 +43,7 @@ The runner, agent and harness originated in libkrun ([license](../guest/tests/LI
 | `dax-disk-import-xfs`, `dax-disk-import-ext4` | Mount and check host-imported disk images. |
 | `dax-disk-resize`, `dax-disk-snapshot`, `dax-disk-stop-and-restore` | Online growth, snapshot/restore, and a VM stopped on one host and started on another. |
 | `dax-disk-post-copy` | A running VM moved straight to another host, its disk by a hand-over and its RAM by post-copy, the source daemon killed after. |
+| `dax-disk-zeroes` | Zeroed ranges of every size read zeros after a crash, and growing an ext4 commits almost nothing (`dax-disk-zeroes-profile`, manual, measures what they cost). |
 | `dax-disk-fio-powerloss-xfs`, `dax-disk-fio-powerloss-ext4` | `fio` `--verify=xxhash --verify_state_save=1` across `mmap`, `psync`, `io_uring`, `direct=0/1`, `fallocate=native`, 4 KiB–8 MiB, `SIGKILL`, cold restore, fsck and `--verify_only`. |
 | `dax-disk-lmdb-crash`, `dax-disk-rocksdb-crash` | Nightly real-world `MAP_SHARED` (LMDB) and `mmap`/`O_DIRECT`/compaction/unlink (RocksDB) multi-`SIGKILL` + cold-restore suites on XFS `dax=always`. |
 | `dax-disk-xfstests-xfs`, `dax-disk-xfstests-ext4` | Nightly [upstream xfstests](../guest/tests/test_cases/src/test_dax_xfstests.rs): the `dax` group, then `fsx` over 2 MiB extents, with a cold boot's fsck and readback. |

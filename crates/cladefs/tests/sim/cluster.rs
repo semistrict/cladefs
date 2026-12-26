@@ -210,6 +210,8 @@ pub struct ClusterState {
     fenced: Mutex<BTreeSet<madsim::task::NodeId>>,
     boots: Mutex<Boots>,
     cut_short: Mutex<BTreeMap<(u8, CellId), bool>>,
+    /// What each host's daemons before the one it has now held ephemeral cells as.
+    incarnations: Mutex<BTreeMap<u8, u64>>,
 }
 
 /// Which hosts' next boot the harness asked for, and which booted unasked: a host whose process
@@ -239,7 +241,21 @@ impl ClusterState {
             boots.unasked.insert(host);
         }
         drop(boots);
+        self.incarnation(host);
         self.daemons.lock().unwrap().insert(host, daemon);
+    }
+
+    /// The incarnation that `host`'s disk has it hold ephemeral cells as, whether it is up, down or
+    /// booting: a daemon that has yet to open its journal knows of none, and would make one up
+    /// (`ephemeral_host::incarnation_on`). None if no daemon has opened a journal on that disk.
+    pub fn incarnation(&self, host: u8) -> Option<u64> {
+        let daemon = self.daemon(host);
+        let opened = daemon.and_then(|d| cladefs::ephemeral_host::host_on(d.host()).ok());
+        let mut known = self.incarnations.lock().unwrap();
+        if let Some(opened) = opened {
+            known.insert(host, opened.incarnation());
+        }
+        known.get(&host).copied()
     }
 
     pub fn daemon(&self, host: u8) -> Option<Arc<Daemon>> {
@@ -247,7 +263,14 @@ impl ClusterState {
     }
 
     pub fn forget(&self, host: u8) {
+        self.incarnation(host);
         self.daemons.lock().unwrap().remove(&host);
+    }
+
+    /// `host`, down and forgotten, lost its disk, its incarnation with it.
+    pub fn disk_lost(&self, host: u8) {
+        self.incarnations.lock().unwrap().remove(&host);
+        self.cut_short.lock().unwrap().retain(|&(of, _), _| of != host);
     }
 
     pub fn is_fenced(&self, node: madsim::task::NodeId) -> bool {
@@ -567,12 +590,8 @@ impl Cluster {
     pub async fn crash_host(&mut self, host: u8, lose_disk: bool, restart_now: bool) {
         let node = self.host_node(host);
         // Capture ephemeral incarnation before wipe if the host was running ephemeral cells.
-        if lose_disk
-            && self.config.ephemeral
-            && let Some(daemon) = self.state.daemon(host)
-            && let Ok(eph) = cladefs::ephemeral_host::host_on(daemon.host())
-        {
-            self.lost_ephemeral_incarnations.insert(eph.incarnation());
+        if lose_disk && let Some(incarnation) = self.state.incarnation(host) {
+            self.lost_ephemeral_incarnations.insert(incarnation);
         }
         if !restart_now {
             self.state.fence(node);
@@ -581,7 +600,7 @@ impl Cluster {
         self.state.forget(host);
         if lose_disk {
             host_fs::lose(node);
-            self.state.cut_short.lock().unwrap().retain(|&(of, _), _| of != host);
+            self.state.disk_lost(host);
         }
         if restart_now {
             self.state.unfence(node);

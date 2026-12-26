@@ -70,8 +70,8 @@ mod host {
         CellKind, CreateCellRequest, PlaceCellRequest, SyncCellRequest,
     };
     use std::ffi::{CString, OsStr};
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{SocketAddr, TcpStream};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::SocketAddr;
     use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::time::Duration;
@@ -81,34 +81,9 @@ FROM alpine:3.22
 RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 ";
 
-    #[derive(Debug, Default)]
-    struct DiskReclaimMetrics {
-        reclaimed_nodes: u64,
-        reclaimed_bytes: u64,
-    }
-
-    fn scrape_disk_reclaim(address: SocketAddr) -> anyhow::Result<DiskReclaimMetrics> {
-        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
-            .with_context(|| format!("connecting to daemon metrics at {address}"))?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream
-            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-        let mut response = String::new();
-        stream.read_to_string(&mut response)?;
-        let (head, body) = response.split_once("\r\n\r\n").context("malformed metrics response")?;
-        ensure!(head.starts_with("HTTP/1.1 200"), "metrics HTTP error: {head}");
-        let mut out = DiskReclaimMetrics::default();
-        for line in body.lines() {
-            if let Some((name, val)) = line.split_once(' ') {
-                let parsed = val.trim().parse::<u64>().ok();
-                match (name, parsed) {
-                    ("cladefsd_disk_reclaimed_nodes_total", Some(v)) => out.reclaimed_nodes = v,
-                    ("cladefsd_disk_reclaimed_bytes_total", Some(v)) => out.reclaimed_bytes = v,
-                    _ => {}
-                }
-            }
-        }
-        Ok(out)
+    /// The disk nodes the daemon whose metrics are at `address` has reclaimed.
+    fn reclaimed_nodes(address: SocketAddr) -> anyhow::Result<u64> {
+        crate::measure::counter(address, "cladefsd_disk_reclaimed_nodes_total")
     }
 
     fn sync_cell(cladefsd: &Path, cell: cladefs::CellId) -> anyhow::Result<()> {
@@ -322,13 +297,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 "reclaim_crash guest sent unexpected vsock line {line:?}"
             );
 
-            let crash_metrics = scrape_disk_reclaim(crash_metrics_addr)?;
-            eprintln!("dax-disk-xfs-reflink: reclaim_crash metrics={crash_metrics:?}");
+            let crash_reclaimed = reclaimed_nodes(crash_metrics_addr)?;
+            eprintln!("dax-disk-xfs-reflink: reclaim_crash reclaimed_nodes={crash_reclaimed}");
             #[cfg(target_os = "linux")]
             ensure!(
-                crash_metrics.reclaimed_nodes > 0,
-                "Phase 2 (eager reclaim during reflink stress) reclaimed 0 F_DISK nodes: \
-                 {crash_metrics:?}"
+                crash_reclaimed > 0,
+                "Phase 2 (eager reclaim during reflink stress) reclaimed 0 F_DISK nodes"
             );
 
             // Confirm the guest and its background reflink churn workers are still healthy right
