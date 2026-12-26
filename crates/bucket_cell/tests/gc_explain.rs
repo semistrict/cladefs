@@ -470,6 +470,30 @@ mod handoff {
     use super::*;
     use bucket_cell::bucket::{ByteRange, Error, Listing, Meta, Object, Page, PutMode, Version};
 
+    /// The incarnation of the host an ephemeral cell is on, and of one it is handed over to.
+    const HOST: u64 = 10;
+    const TARGET: u64 = 42;
+
+    /// The hand-over of [`prepare_hand_over`].
+    const HAND_OVER: [u8; 16] = [0x55; 16];
+
+    /// Leaves `cell` with a pending hand-over from [`HOST`] to [`TARGET`].
+    async fn prepare_hand_over(bucket: &impl Bucket, cell: CellId) {
+        use bucket_cell::head::handover::{Member, prepare};
+        let source = bucket_cell::head::read(bucket, cell).await.unwrap().into_held();
+        let source = source.unwrap().unwrap();
+        let member = Member { cell, source, holder: TARGET, token: 0 };
+        prepare(bucket, HAND_OVER, &[member]).await.unwrap();
+    }
+
+    /// Hands `cell` over from [`HOST`] to [`TARGET`].
+    async fn hand_over(bucket: &impl Bucket, cell: CellId) {
+        use bucket_cell::head::handover::resolve_single;
+        prepare_hand_over(bucket, cell).await;
+        let decision = layout::Decision::Accept;
+        resolve_single(bucket, cell, HAND_OVER, decision, HOST, TARGET).await.unwrap();
+    }
+
     /// The child of the fork that keeps the origin at first.
     const OLDER: CellId = test_cell(6);
     /// That of the fork that keeps it after, its reference's key before the other's.
@@ -658,9 +682,9 @@ mod handoff {
         });
     }
 
-    // Storage v11: collector::abandon trusts `<child>head` alone. When a pending `Transfer`
-    // names a live target incarnation (42), decommissioning the source (10) must preserve
-    // `<child>head`; only once BOTH 10 and 42 are decommissioned may GC abandon it.
+    // The collector trusts `<child>head` alone, a half promoted cell's too. When a pending
+    // `Transfer` names a live target incarnation (42), decommissioning the source (10) must
+    // preserve `<child>head`; only once BOTH 10 and 42 are decommissioned may GC abandon it.
     #[test]
     fn abandon_promotion_preserves_migrating_ephemeral_child() {
         block_on(async {
@@ -680,41 +704,9 @@ mod handoff {
             )
             .await
             .unwrap();
-            let keys = lifecycle::PromoteKeys {
-                owner: 99,
-                kek: None,
-                deks: Vec::new(),
-                inherited: Vec::new(),
-            };
-            lifecycle::promote_ephemeral(
-                &*inner,
-                child,
-                bucket_cell::cell::Kind::Disk,
-                Some(origin),
-                10,
-                &keys,
-            )
-            .await
-            .unwrap();
+            testing::leave_half_promoted(&*inner, child).await;
             // Prepare a pending handover from 10 -> 42 in `<child>head`.
-            let held = bucket_cell::head::read(&*inner, child)
-                .await
-                .unwrap()
-                .into_held()
-                .unwrap()
-                .unwrap();
-            bucket_cell::head::handover::prepare(
-                &*inner,
-                [0x55; 16],
-                &[bucket_cell::head::handover::Member {
-                    cell: child,
-                    source: held,
-                    holder: 42,
-                    token: 0,
-                }],
-            )
-            .await
-            .unwrap();
+            prepare_hand_over(&*inner, child).await;
             lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10).await.unwrap();
             bucket_cell::collector::collect_cell(&*inner, child, 81).await.unwrap();
             let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
@@ -1090,24 +1082,7 @@ mod handoff {
                 )
                 .await
                 .unwrap();
-                let held = bucket_cell::head::read(&*inner, child)
-                    .await
-                    .unwrap()
-                    .into_held()
-                    .unwrap()
-                    .unwrap();
-                bucket_cell::head::handover::prepare(
-                    &*inner,
-                    [0x66; 16],
-                    &[bucket_cell::head::handover::Member {
-                        cell: child,
-                        source: held,
-                        holder: 42,
-                        token: 0,
-                    }],
-                )
-                .await
-                .unwrap();
+                prepare_hand_over(&*inner, child).await;
                 lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10).await.unwrap();
                 let paged = PagedBucket::new(Arc::clone(&inner), 1, []);
                 bucket_cell::collector::collect_cell(&paged, child, 81).await.unwrap();
@@ -1150,11 +1125,11 @@ mod handoff {
         });
     }
 
-    // Review #1467 finding 6291: a host crashes after staging promotion head + parent clone ref
-    // and is decommissioned with no migration to another incarnation; child GC must abandon the
-    // staged head and retire the clone ref so parent GC can reclaim the dropped version.
+    // Review #1467 finding 6291: the host of a fork that a build before left half promoted is
+    // decommissioned, having handed the fork to nobody; child GC must abandon its
+    // head and retire the clone ref so parent GC can reclaim the dropped version.
     #[test]
-    fn abandon_promotion_reclaims_dead_staged_fork_and_parent_data() {
+    fn abandoning_a_half_promoted_fork_reclaims_it_and_its_parents_data() {
         block_on(async {
             let sim = SimBucket::new();
             let inner = Arc::new(Direct(sim));
@@ -1172,22 +1147,7 @@ mod handoff {
             )
             .await
             .unwrap();
-            let keys = lifecycle::PromoteKeys {
-                owner: 99,
-                kek: None,
-                deks: Vec::new(),
-                inherited: Vec::new(),
-            };
-            lifecycle::promote_ephemeral(
-                &*inner,
-                child,
-                bucket_cell::cell::Kind::Disk,
-                Some(origin),
-                10,
-                &keys,
-            )
-            .await
-            .unwrap();
+            testing::leave_half_promoted(&*inner, child).await;
             lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10).await.unwrap();
             writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
             let checkpoint = inner
@@ -1204,18 +1164,18 @@ mod handoff {
             let head = bucket_cell::head::get(&*inner, child).await.unwrap();
             assert!(
                 head.as_ref().is_none_or(|h| h.deleted()),
-                "dead staged promotion head was not abandoned: {head:?}"
+                "dead half promoted head was not abandoned: {head:?}"
             );
             let clone_ref = layout::reference(parent, origin.at, child);
             assert!(
                 !inner.0.keys().contains(&clone_ref),
-                "dead staged promotion clone ref {clone_ref} was not retired"
+                "dead half promoted fork's clone ref {clone_ref} was not retired"
             );
 
             bucket_cell::collector::collect_cell(&*inner, parent, 82).await.unwrap();
             assert!(
                 !inner.0.keys().contains(&checkpoint),
-                "dropped parent checkpoint {checkpoint} stayed pinned after dead staged promotion"
+                "dropped parent checkpoint {checkpoint} stayed pinned after the dead fork"
             );
         });
     }
@@ -1279,143 +1239,127 @@ mod handoff {
         });
     }
 
+    /// A bucket where something happens once a pass has read the cell, right before it looks
+    /// whether the cell's host, [`HOST`], is decommissioned.
+    struct Beside {
+        inner: Arc<Direct>,
+        happens: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+    }
+
+    impl Beside {
+        fn new(inner: &Arc<Direct>, happens: impl Future<Output = ()> + Send + 'static) -> Self {
+            let happens = std::sync::Mutex::new(Some(Box::pin(happens) as _));
+            Self { inner: Arc::clone(inner), happens }
+        }
+    }
+
+    impl Bucket for Beside {
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+            self.inner.ratchet_shared()
+        }
+
+        async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
+            self.inner.list(prefix).await
+        }
+        async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
+            self.inner.list_delimited(prefix, page).await
+        }
+        async fn get(&self, key: &str) -> Result<Object, Error> {
+            self.inner.get(key).await
+        }
+        async fn head(&self, key: &str) -> Result<Meta, Error> {
+            if key == layout::decommissioned(0, HOST) {
+                let happens = self.happens.lock().unwrap().take();
+                if let Some(happens) = happens {
+                    happens.await;
+                }
+            }
+            self.inner.head(key).await
+        }
+        async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
+            self.inner.get_range(key, range).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            bytes: bytes::Bytes,
+            mode: PutMode,
+        ) -> Result<Version, Error> {
+            self.inner.put(key, bytes, mode).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), Error> {
+            self.inner.delete(key).await
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        async fn stopping(&self) {
+            self.inner.stopping().await
+        }
+    }
+
+    /// A fork half promoted on [`HOST`], which is decommissioned.
+    async fn half_promoted_on_a_dead_host() -> (Arc<Direct>, CellId) {
+        let inner = Arc::new(Direct(SimBucket::new()));
+        let (parent, child) = (test_cell(1), test_cell(4));
+        let (_, origin) = image(&inner, parent, &[VERSION]).await;
+        lifecycle::fork_ephemeral(
+            &*inner,
+            child,
+            VERSION,
+            origin,
+            99,
+            bucket_cell::cell::Kind::Disk,
+            (HOST, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
+        )
+        .await
+        .unwrap();
+        testing::leave_half_promoted(&*inner, child).await;
+        lifecycle::decommission(&*inner, &BTreeSet::from([0]), HOST).await.unwrap();
+        (inner, child)
+    }
+
     // Storage v11: collector::abandon uses the exact pre-check version of `<child>head`. If
     // ownership migrates from 10 to live 42 after `read_pass_record` and before `abandon`'s CAS,
     // the pre-check version CAS fails with `Left::Reread` instead of clobbering live 42.
     #[test]
-    fn abandon_promotion_preserves_head_when_listed_incarnation_decommissions_late() {
-        struct MigrateOnDecommHead {
-            inner: Arc<Direct>,
-            trigger_tombstone: String,
-            child: CellId,
-            group: [u8; 16],
-            fired: std::sync::atomic::AtomicBool,
-        }
-
-        impl Bucket for MigrateOnDecommHead {
-            fn ratchet(&self) -> &formats::Ratchet {
-                self.inner.ratchet()
-            }
-            fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
-                self.inner.ratchet_shared()
-            }
-
-            async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
-                self.inner.list(prefix).await
-            }
-            async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
-                self.inner.list_delimited(prefix, page).await
-            }
-            async fn get(&self, key: &str) -> Result<Object, Error> {
-                self.inner.get(key).await
-            }
-            async fn head(&self, key: &str) -> Result<Meta, Error> {
-                if key == self.trigger_tombstone
-                    && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
-                    // Simulate concurrent handover completing to live incarnation 42 right before
-                    // the collector's decommission check finishes.
-                    let held = bucket_cell::head::read(&*self.inner, self.child)
-                        .await
-                        .unwrap()
-                        .into_held()
-                        .unwrap()
-                        .unwrap();
-                    bucket_cell::head::handover::prepare(
-                        &*self.inner,
-                        self.group,
-                        &[bucket_cell::head::handover::Member {
-                            cell: self.child,
-                            source: held,
-                            holder: 42,
-                            token: 0,
-                        }],
-                    )
-                    .await
-                    .unwrap();
-                    bucket_cell::head::handover::resolve_single(
-                        &*self.inner,
-                        self.child,
-                        self.group,
-                        layout::Decision::Accept,
-                        10,
-                        42,
-                    )
-                    .await
-                    .unwrap();
-                }
-                self.inner.head(key).await
-            }
-            async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
-                self.inner.get_range(key, range).await
-            }
-            async fn put(
-                &self,
-                key: &str,
-                bytes: bytes::Bytes,
-                mode: PutMode,
-            ) -> Result<Version, Error> {
-                self.inner.put(key, bytes, mode).await
-            }
-            async fn delete(&self, key: &str) -> Result<(), Error> {
-                self.inner.delete(key).await
-            }
-            fn now(&self) -> u64 {
-                self.inner.now()
-            }
-            async fn stopping(&self) {
-                self.inner.stopping().await
-            }
-        }
-
+    fn abandoning_preserves_a_head_handed_over_since_it_was_read() {
         block_on(async {
-            let sim = SimBucket::new();
-            let inner = Arc::new(Direct(sim));
-            let parent = test_cell(1);
-            let child = test_cell(4);
-            let (_, origin) = image(&inner, parent, &[VERSION]).await;
-            lifecycle::fork_ephemeral(
-                &*inner,
-                child,
-                VERSION,
-                origin,
-                99,
-                bucket_cell::cell::Kind::Disk,
-                (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
-            )
-            .await
-            .unwrap();
-            let keys = lifecycle::PromoteKeys {
-                owner: 99,
-                kek: None,
-                deks: Vec::new(),
-                inherited: Vec::new(),
-            };
-            lifecycle::promote_ephemeral(
-                &*inner,
-                child,
-                bucket_cell::cell::Kind::Disk,
-                Some(origin),
-                10,
-                &keys,
-            )
-            .await
-            .unwrap();
-            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10).await.unwrap();
-
-            let wrapper = MigrateOnDecommHead {
-                inner: Arc::clone(&inner),
-                trigger_tombstone: layout::decommissioned(0, 10),
-                child,
-                group: [0x77; 16],
-                fired: std::sync::atomic::AtomicBool::new(false),
-            };
+            let (inner, child) = half_promoted_on_a_dead_host().await;
+            let bucket = Arc::clone(&inner);
+            let wrapper = Beside::new(&inner, async move { hand_over(&*bucket, child).await });
             let _ = bucket_cell::collector::collect_cell(&wrapper, child, 81).await;
             let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
             assert!(
-                !head.deleted() && head.promoting == Some(42),
+                !head.deleted() && head.ephemeral_owner == Some(42),
                 "concurrent handover to live 42 was clobbered by collector abandon: {head:?}"
             );
+        });
+    }
+
+    // A host of a build before, which promoted cells, writes a cell's first state, all its data in
+    // the bucket, and is lost: the record's version, which the collector's write is conditional on,
+    // stays as the pass read it, and the cell is not to be ended.
+    #[test]
+    fn a_promotion_landing_beside_the_collector_is_not_ended() {
+        block_on(async {
+            for dry in [false, true] {
+                let (inner, child) = half_promoted_on_a_dead_host().await;
+                let bucket = Arc::clone(&inner);
+                let landing = async move { testing::land_half_promotion(&*bucket, child).await };
+                let wrapper = Beside::new(&inner, landing);
+                if dry {
+                    let dry = Collector::new().dry_run_cell(&wrapper, child).await.unwrap();
+                    assert!(dry.doomed.is_empty(), "{:?}", dry.doomed);
+                } else {
+                    let _ = bucket_cell::collector::collect_cell(&wrapper, child, 81).await;
+                }
+                let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
+                assert_eq!((head.end, head.deleted(), head.ephemeral_owner), (1, false, None));
+            }
         });
     }
 
