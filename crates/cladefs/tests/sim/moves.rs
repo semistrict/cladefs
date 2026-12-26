@@ -1253,12 +1253,20 @@ impl ExecCtx {
 
     /// Ends a promotion that a step prepared, or whose answer it didn't get.
     async fn end_promotion(&mut self, idx: usize) {
-        let CellId { tenant, id: cell } = self.cell_of(idx);
-        let owner = self.model.cells[idx].owner;
         let Some(eph) = self.model.cells[idx].ephemeral.clone() else { return };
         if !eph.promotion_prepared && !eph.promotion_unanswered {
             return;
         }
+        self.promotion_ended(idx, &eph).await;
+        // It is asked for once: the cell may move next, to a host that knows of none.
+        if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
+            (eph.promotion_prepared, eph.promotion_unanswered) = (false, false);
+        }
+    }
+
+    async fn promotion_ended(&mut self, idx: usize, eph: &super::model::EphemeralModel) {
+        let CellId { tenant, id: cell } = self.cell_of(idx);
+        let owner = self.model.cells[idx].owner;
         let deadline = madsim::time::Instant::now() + HEALED_TIMEOUT;
         loop {
             let token = self.model.alloc_token();

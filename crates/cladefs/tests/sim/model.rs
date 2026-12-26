@@ -662,6 +662,8 @@ impl CellModel {
         self.promote_all_to_cold();
         if let Some(ephemeral) = self.ephemeral.as_mut() {
             (ephemeral.migrating_to, ephemeral.owner_incarnation) = (None, incarnation);
+            // One being promoted doesn't move: whatever was asked of its promotion is over.
+            (ephemeral.promotion_prepared, ephemeral.promotion_unanswered) = (false, false);
         }
     }
 
