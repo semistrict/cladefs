@@ -4,7 +4,11 @@
 
 //! The disk commit pipeline's workers: the copy and flush pools and the per-disk `CommitWorker`.
 
+#[cfg(target_os = "linux")]
+use super::held::{FlushTarget, Held, Made};
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::refused::Refusals;
 
 /// Number of shared worker threads in [`DiskCopyPool`] and [`DiskFlushPool`]: scales with host
 /// CPUs (`2..=16`) instead of spawning two dedicated OS threads per VM.
@@ -350,7 +354,9 @@ pub(super) struct FlushDriverImpl<B, FF> {
 impl<B, FF> FlushDriverImpl<B, FF>
 where
     B: FlushTarget,
-    FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
+    FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>], &mut Made) -> anyhow::Result<DiskStats>
+        + Send
+        + 'static,
 {
     pub(super) fn schedule(self: &Arc<Self>) {
         let action = {
@@ -359,6 +365,16 @@ where
                 return;
             }
             let now = Instant::now();
+            if let Some(held) = &s.held {
+                let at = held.again_at;
+                if s.scheduled_ready || s.delayed_deadline.is_some_and(|d| d <= at) {
+                    return;
+                }
+                s.delayed_deadline = Some(at);
+                drop(s);
+                DiskFlushPool::global().schedule_delayed(at, self.clone());
+                return;
+            }
             let has_closed_staged = s.closed && !s.unflushed_group.is_empty();
             if !s.queue.is_empty() || has_closed_staged {
                 let linger = if has_closed_staged {
@@ -416,7 +432,9 @@ where
 impl<B, FF> FlushDriver for FlushDriverImpl<B, FF>
 where
     B: FlushTarget,
-    FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
+    FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>], &mut Made) -> anyhow::Result<DiskStats>
+        + Send
+        + 'static,
 {
     fn drive(self: Arc<Self>, coalesce_buf: &mut Vec<u8>) {
         {
@@ -434,10 +452,40 @@ where
         let mut batch_meta: Vec<(Instant, u64, bool)> = Vec::new();
         let mut next_delay: Option<Instant> = None;
         loop {
+            // Of the batch in hand, its refusals before, if its cell refused it, and what of it the
+            // image has.
+            let mut refusals: Option<Refusals> = None;
+            let mut made = Made::default();
             let (disk_id, max_seq, had_urgent, batch_flushes, batch_aborts) = {
                 let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let now = Instant::now();
-                if s.queue.is_empty() {
+                if let Some(again_at) = s.held.as_ref().map(|held| held.again_at)
+                    && again_at > now
+                {
+                    s.delayed_deadline = Some(again_at);
+                    next_delay = Some(again_at);
+                    s.worker_active = false;
+                    self.shared.condvar.notify_all();
+                    break;
+                }
+                if let Some(held) = s.held.take() {
+                    batch = held.batch;
+                    batch_meta = held.meta;
+                    made = held.made;
+                    refusals = Some(held.refusals);
+                    let target = batch[0].disk_id;
+                    if s.has_no_end(target, &batch) {
+                        // Parts of a commit whose end is not to come needn't wait for the disk.
+                        batch.truncate(1);
+                        batch_meta.truncate(1);
+                        batch[0].abort();
+                    }
+                    let last = batch.last().expect("a batch held is not empty");
+                    let (aborts, flushes) = (last.abort_staged, last.flush);
+                    let max_seq = batch_meta.iter().map(|&(_, seq, _)| seq).max().unwrap_or(0);
+                    let had_urgent = batch_meta.iter().any(|&(.., urgent)| urgent);
+                    (target, max_seq, had_urgent, flushes, aborts)
+                } else if s.queue.is_empty() {
                     if s.closed
                         && let Some(&target) = s.unflushed_group.keys().next()
                     {
@@ -540,9 +588,7 @@ where
                                 &self.shared.memory,
                                 bytes,
                             );
-                            batch[0].discards.clear();
-                            batch[0].slices.clear();
-                            batch[0].abort_staged = true;
+                            batch[0].abort();
                             batch_aborts = true;
                             batch_bytes = 0;
                             s.buf_pool_cap = pool_cap;
@@ -604,117 +650,72 @@ where
             let flush_started = Instant::now();
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut f = self.run_flush.lock().unwrap_or_else(PoisonError::into_inner);
-                (f)(coalesce_buf, &batch)
+                (f)(coalesce_buf, &batch, &mut made)
             }));
             let flush_elapsed = flush_started.elapsed();
             match res {
                 Ok(res) => {
-                    // Board 17396: if an already-acknowledged self-contained async batch hits a
-                    // transient `ENOSPC` while un-uploaded local segments exist (whose upload will
-                    // free local disk space), urge uploads and re-queue the batch instead of
-                    // dropping acknowledged commits and permanently killing the disk.
                     if let Err(err) = res {
-                        let retry = {
+                        // Boards 17396 and 19855: the guest was answered for the batch, or waits
+                        // for it. A disk in trouble refuses it for a moment.
+                        let is_first = refusals.is_none();
+                        let mut refusals = refusals.unwrap_or_else(Refusals::new);
+                        let closing = {
+                            let s =
+                                self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            s.closes(disk_id)
+                        };
+                        let blocks = &batch[0].blocks;
+                        let again = match batch_aborts {
+                            true => None,
+                            // Given up, the disk fails for `err`, which says more than the errno.
+                            false => blocks.refused(&mut refusals, &err, closing).ok(),
+                        };
+                        if let Some(again) = again {
+                            if is_first {
+                                log::warn!(
+                                    "cladefsd: disk {disk_id} refused a batch of commits, to be \
+                                     tried again: {err:#}"
+                                );
+                            }
+                            let again_at = Instant::now() + again.after;
+                            let mut behind = Vec::new();
                             let mut s =
                                 self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            let can_retry = !batch_aborts
-                                && !s.closed
-                                && !s.failed_disks.contains(&disk_id)
-                                && !s.unflushed_group.contains_key(&disk_id)
-                                && batch.len() == batch_meta.len()
-                                && disk_commit_errno(&err) == Errno::ENOSPC
-                                && batch.first().is_some_and(|item| item.blocks.can_retry_enospc());
-                            if can_retry {
-                                batch[0].blocks.urge_upload();
-                                s.in_flight = None;
-                                s.in_flight_flushes = false;
-                                s.in_flight_bytes = 0;
-                                s.in_flight_ranges.clear();
-                                s.in_flight_discard_ops.clear();
-                                let mut re_queued = std::collections::VecDeque::with_capacity(
-                                    batch.len() + s.queue.len(),
-                                );
-                                for (item, (enqueued_at, seq, urgent)) in
-                                    batch.drain(..).zip(batch_meta.drain(..))
-                                {
-                                    s.queued_bytes =
-                                        s.queued_bytes.saturating_add(item.bytes.len());
-                                    if urgent {
-                                        s.urgent_queued = s.urgent_queued.saturating_add(1);
-                                    }
-                                    re_queued.push_back((item, enqueued_at, seq, urgent));
-                                }
-                                re_queued.append(&mut s.queue);
-                                s.queue = re_queued;
-                                s.recompute_cached_pending_discards(disk_id);
-                                let at = Instant::now() + DISK_ENOSPC_RETRY_DELAY;
-                                s.delayed_deadline = Some(at);
-                                next_delay = Some(at);
-                                s.worker_active = false;
-                                self.shared.condvar.notify_all();
-                                true
-                            } else {
-                                false
+                            let held = Held {
+                                batch: std::mem::take(&mut batch),
+                                meta: std::mem::take(&mut batch_meta),
+                                made,
+                                refusals,
+                                again_at,
+                            };
+                            s.hold(&self.shared.memory, held, again.is_stuck);
+                            if again.is_stuck {
+                                behind = s.closing_behind(disk_id);
                             }
-                        };
-                        if retry {
-                            log::warn!(
-                                "cladefsd: disk {disk_id} hit transient ENOSPC with un-uploaded \
-                                 segments; urging uploads and retrying batch: {err:#}"
-                            );
-                            self.shared.ring_all();
+                            s.delayed_deadline = Some(again_at);
+                            next_delay = Some(again_at);
+                            self.shared.condvar.notify_all();
+                            drop(s);
+                            for blocks in behind {
+                                blocks.waits_behind(again.errno);
+                            }
                             break;
                         }
+                        let err = match batch_aborts {
+                            true => err,
+                            false => given_up(blocks, err),
+                        };
                         let recorded = self.shared.record_failure(disk_id, err);
                         let mut s =
                             self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        s.in_flight = None;
-                        s.in_flight_flushes = false;
-                        s.in_flight_bytes = 0;
-                        s.in_flight_ranges.clear();
-                        s.in_flight_discard_ops.clear();
-                        let mut pool_cap = s.buf_pool_cap;
-                        for item in batch.drain(..) {
-                            recycle_buf_locked(
-                                &mut s.buf_pool,
-                                &mut pool_cap,
-                                &self.shared.memory,
-                                item.bytes,
-                            );
-                        }
-                        batch_meta.clear();
-                        s.buf_pool_cap = pool_cap;
+                        let waits = batch_meta.drain(..).map(|(.., urgent)| urgent);
+                        let waits = waits.chain(std::iter::repeat(false));
+                        let dropped = batch.drain(..).zip(waits);
+                        s.fail_disk(&self.shared.memory, disk_id, dropped, recorded);
                         if s.buf_pool_cap > 0 {
                             s.idle_shrink_at = Some(Instant::now() + self.idle_shrink_delay);
                         }
-                        s.failed_disks.insert(disk_id);
-                        s.reject_new_enqueues.insert(disk_id);
-                        s.unflushed_group.remove(&disk_id);
-                        s.cached_pending_discards.remove(&disk_id);
-                        let entry = s.outcomes.entry(disk_id).or_default();
-                        if entry.error.is_none() {
-                            entry.error = Some(recorded);
-                        }
-                        let mut kept = std::collections::VecDeque::with_capacity(s.queue.len());
-                        let mut pool_cap = s.buf_pool_cap;
-                        while let Some((item, enqueued_at, seq, urgent)) = s.queue.pop_front() {
-                            if item.disk_id == disk_id {
-                                s.queued_bytes = s.queued_bytes.saturating_sub(item.bytes.len());
-                                if urgent {
-                                    s.urgent_queued = s.urgent_queued.saturating_sub(1);
-                                }
-                                recycle_buf_locked(
-                                    &mut s.buf_pool,
-                                    &mut pool_cap,
-                                    &self.shared.memory,
-                                    item.bytes,
-                                );
-                            } else {
-                                kept.push_back((item, enqueued_at, seq, urgent));
-                            }
-                        }
-                        s.buf_pool_cap = pool_cap;
-                        s.queue = kept;
                         self.shared.condvar.notify_all();
                         drop(s);
                         self.shared.ring_all();
@@ -722,11 +723,9 @@ where
                     }
                     let stats = res.expect("Err handled above");
                     let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    s.in_flight = None;
-                    s.in_flight_flushes = false;
-                    s.in_flight_bytes = 0;
                     let completed_ranges = std::mem::take(&mut s.in_flight_ranges);
                     let completed_discard_ops = std::mem::take(&mut s.in_flight_discard_ops);
+                    s.clear_in_flight();
                     // Only retain one `B` handle when this non-flushing batch may insert a new
                     // `unflushed_group` entry, and drop any unused handle BEFORE `notify_all()` /
                     // `drop(s)` / `ring_all()` so `drain_disk` / `detach_disk` can never observe a
@@ -805,19 +804,9 @@ where
                 // Record worker failure and wake pending requests below.
                 Err(_) => {
                     let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    s.panicked = true;
-                    s.in_flight = None;
-                    s.in_flight_flushes = false;
-                    s.in_flight_bytes = 0;
-                    s.in_flight_ranges.clear();
-                    s.in_flight_discard_ops.clear();
-                    s.unflushed_group.clear();
-                    s.cached_pending_discards.clear();
-                    s.queue.clear();
-                    s.queued_bytes = 0;
-                    s.urgent_queued = 0;
-                    s.worker_active = false;
-                    batch.clear();
+                    let waits = batch_meta.drain(..).map(|(.., urgent)| urgent);
+                    let waits = waits.chain(std::iter::repeat(false));
+                    s.panicked(batch.drain(..).zip(waits));
                     self.shared.condvar.notify_all();
                     drop(s);
                     self.shared.ring_all();
@@ -896,7 +885,7 @@ impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
                     (CopyOutcome::Sync(res), runs)
                 }
             },
-            |coalesce_buf, batch| flush_queued_batch(batch, coalesce_buf),
+            |coalesce_buf, batch, made| flush_queued_batch(batch, made, coalesce_buf),
             DISK_FLUSH_COALESCE_WINDOW,
             COMMIT_IDLE_SHRINK_DELAY,
             memory,
@@ -910,7 +899,9 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
     pub(super) fn spawn_with_handlers<FC, FF>(run_copy: FC, run_flush: FF) -> Result<Self, Error>
     where
         FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
-        FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
+        FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>], &mut Made) -> anyhow::Result<DiskStats>
+            + Send
+            + 'static,
     {
         Self::spawn_with_handlers_window(run_copy, run_flush, DISK_FLUSH_COALESCE_WINDOW)
     }
@@ -923,7 +914,9 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
     ) -> Result<Self, Error>
     where
         FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
-        FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
+        FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>], &mut Made) -> anyhow::Result<DiskStats>
+            + Send
+            + 'static,
     {
         Self::spawn_with_handlers_timing(
             run_copy,
@@ -942,7 +935,9 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
     ) -> Result<Self, Error>
     where
         FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
-        FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
+        FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>], &mut Made) -> anyhow::Result<DiskStats>
+            + Send
+            + 'static,
     {
         Self::spawn_with_handlers_timing_and_memory(
             run_copy,
@@ -962,7 +957,9 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
     ) -> Result<Self, Error>
     where
         FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
-        FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
+        FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>], &mut Made) -> anyhow::Result<DiskStats>
+            + Send
+            + 'static,
     {
         let copy_bell = Arc::new(Bell::new().map_err(|err| Error::io("a pipe", err))?);
         let flush_bell = Arc::new(Bell::new().map_err(|err| Error::io("a pipe", err))?);
@@ -1024,14 +1021,7 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
             true
         });
 
-        let flush = Arc::new(FlushShared {
-            state: Mutex::new(FlushState::default()),
-            condvar: Condvar::new(),
-            bell: flush_bell,
-            wake_pool: OnceLock::new(),
-            vq_bells: Mutex::new(Vec::new()),
-            memory: Arc::clone(&memory),
-        });
+        let flush = Arc::new(FlushShared::new(Arc::clone(&memory), flush_bell));
         let queue_ref: Arc<dyn DiskCommitQueue> = flush.clone();
         memory.register_queue(&queue_ref);
         let driver = Arc::new(FlushDriverImpl {

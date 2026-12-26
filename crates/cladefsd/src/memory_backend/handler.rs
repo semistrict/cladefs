@@ -71,6 +71,8 @@ mod diff;
 mod disk;
 mod faults;
 mod flush;
+#[cfg(target_os = "linux")]
+mod held;
 mod live;
 mod lookahead;
 mod persist;

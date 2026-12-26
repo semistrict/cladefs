@@ -35,7 +35,7 @@ const FILLING: usize = 16 << 10;
 /// One that doesn't.
 const SMALL: usize = 4 << 10;
 
-/// Longer than a cell tries a framing that its disk refuses before it would fail.
+/// Longer than a cell tries a framing that its disk refuses before what waits for it is told.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Longer than until its next try, before which a wait is told what the last met.
@@ -144,24 +144,29 @@ fn a_wait_for_a_framing_refused_for_long_says_so() {
     });
 }
 
-/// The same of a full disk, every commit local: what waits may be what keeps the disk full, as the
-/// flusher of a cell to be deleted is, which its connection's end waits for. The cell goes on once
-/// the disk has room.
+/// The same with every commit local, of a disk full or failing: what waits may be what keeps a disk
+/// full, as the flusher of a cell to be deleted is, which its connection's end waits for. The cell
+/// goes on once the disk does: it doesn't fail for it, however long that took, as a daemon's queue
+/// may have answered for commits the cell has yet to take (board 19855).
 #[test]
-fn a_wait_for_a_framing_on_a_full_disk_says_so() {
-    on_a_host(async |node| {
-        let mut cell = Cell::new(node);
-        cell.commit(1, SMALL).await;
-        cell.cell.flush().await.unwrap();
-        cell.disk_fails_at("segments", libc::ENOSPC);
-        cell.close_segment().await;
-        let error = promptly(cell.cell.closed(1)).await.err().expect("the segment is framed");
-        assert!(refused(&error, libc::ENOSPC), "{error:#}");
-        cell.disk_recovers_at("segments");
-        madsim::time::sleep(PAST_A_TRY).await;
-        assert_eq!(promptly(cell.cell.closed(1)).await.unwrap().len(), 1);
-        cell.cell.close().await.unwrap();
-    });
+fn a_cell_outlasts_a_disk_that_refuses_its_framings() {
+    for errno in [libc::ENOSPC, libc::EIO] {
+        on_a_host(async move |node| {
+            let mut cell = Cell::new(node);
+            cell.commit(1, SMALL).await;
+            cell.cell.flush().await.unwrap();
+            cell.disk_fails_at("segments", errno);
+            cell.close_segment().await;
+            let error = promptly(cell.cell.closed(1)).await.err().expect("the segment is framed");
+            assert!(refused(&error, errno), "{error:#}");
+            madsim::time::sleep(PATIENCE).await;
+            cell.disk_recovers_at("segments");
+            madsim::time::sleep(PAST_A_TRY).await;
+            assert_eq!(promptly(cell.cell.closed(1)).await.unwrap().len(), 1);
+            cell.commit(1, SMALL).await;
+            cell.cell.close().await.unwrap();
+        });
+    }
 }
 
 /// Segments framed that the disk refuses to make durable, as many as may wait for that, so that the
@@ -188,6 +193,28 @@ fn a_wait_for_framed_segments_never_made_durable_says_so() {
         cell.cell.flush().await.unwrap();
         promptly(cell.cell.wait_framed()).await.unwrap();
         cell.cell.close().await.unwrap();
+    });
+}
+
+/// What tries of a client's wasted, the disk refusing them, is taken back by a commit without a root:
+/// the cell is not at rest then, no version to be made of it, whose forks would hold for good extents
+/// that no root names, until its client's next commit sets one.
+#[test]
+fn a_cell_is_not_at_rest_until_a_root_names_what_it_holds() {
+    on_a_host(async |node| {
+        let cell = Cell::new(node).cell;
+        cell.commit(Some(b"before")).await.unwrap();
+        let commits = cell.last_commit().unwrap();
+        while cell.last_commit().unwrap() == commits {
+            cell.write(ExtentId { cell: CELL.id, sequence: 0 }, 0, &[1; FILLING]).await.unwrap();
+            cell.take_back_waste().await.unwrap();
+        }
+        assert_eq!((cell.root().unwrap(), cell.at_rest().unwrap()), (b"before".to_vec(), false));
+        cell.commit_ordered(None).await.unwrap();
+        assert!(!cell.at_rest().unwrap());
+        cell.commit(Some(b"after")).await.unwrap();
+        assert!(cell.at_rest().unwrap());
+        cell.close().await.unwrap();
     });
 }
 

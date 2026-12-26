@@ -939,7 +939,7 @@ impl<B: Bucket> Writer<B> {
     }
 
     /// Maximum consecutive local `EIO` retries when reading an admitted upload [`Body`]
-    /// (board 15186, matching `local_cell::upload::MAX_LOCAL_EIO_RETRIES`).
+    /// (board 15186).
     const MAX_BODY_EIO_RETRIES: u32 = 20;
 
     /// Waits until every offloaded `spawn_blocking` [`Body::read`] task started by this writer has

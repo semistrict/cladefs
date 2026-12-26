@@ -451,6 +451,21 @@ pub fn errno(error: anyhow::Error) -> Errno {
     }
 }
 
+/// cladefs: `error`, a write's, as its [`errno`], which says whether the cell itself has no room for
+/// the write ([`is_cell_full`]): to its guest that is a full disk, as its host's disk or its
+/// tenant's limits without room are, but those get room again without the cell.
+fn write_error(error: anyhow::Error) -> anyhow::Error {
+    let is_full = error.is::<NoSpace>();
+    let errno = errno(error);
+    if is_full { anyhow::Error::new(NoSpace).context(errno) } else { errno.into() }
+}
+
+/// cladefs: whether `error`, of a write to an open cell, is that the cell itself has no room for it,
+/// not its host's disk, nor its tenant's limits.
+pub fn is_cell_full(error: &anyhow::Error) -> bool {
+    error.is::<NoSpace>()
+}
+
 /// cladefs: whether `error` is the host's disk saying it is full.
 pub(crate) fn full_disk(error: &anyhow::Error) -> bool {
     error.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>()).any(|err| {
@@ -581,6 +596,31 @@ impl OpenCell {
     /// stuck. Given up for whatever reason, they are lost ([`OpenCell::lose_unmade_commits`]).
     pub async fn tries_again(&self, tries: &mut Tries, refused: Errno, closing: bool) -> bool {
         self.last_commits.again(tries, refused, closing).await
+    }
+
+    /// cladefs: [`OpenCell::tries_again`], for a caller that can't wait here: how long it is to, and
+    /// None if they are to be given up.
+    pub fn tries_again_after(
+        &self,
+        tries: &mut Tries,
+        refused: Errno,
+        closing: bool,
+    ) -> Option<std::time::Duration> {
+        self.last_commits.again_after(tries, refused, closing)
+    }
+
+    /// cladefs: has the cell take back what a client's tries wasted of its room, writing again and
+    /// again what the disk refuses, if that is much ([`local_cell::LocalCell::take_back_waste`]).
+    /// For a client whose root says which of the cell's extents count, as a block device's does:
+    /// those it wrote since its last root are committed with no root naming them.
+    pub async fn take_back_waste(&self) -> Result<()> {
+        self.admit(Changing::Contents)?.local().take_back_waste().await.map_err(errno)
+    }
+
+    /// cladefs: the close waits for commits of another cell's, which that one refuses for now, for
+    /// `refused`: what waits for it is told, as of its own ([`OpenCell::tries_again`]).
+    pub fn close_waits_for(&self, refused: Errno) {
+        self.last_commits.say_stuck(refused);
     }
 
     /// cladefs: commits its VM was answered for never reach the cell: its host says so of the
@@ -1309,6 +1349,17 @@ impl OpenCell {
         offset: u64,
         buffers: &[VolatileSlice<'_>],
     ) -> Result<()> {
+        self.write_or_say_why(extent, offset, buffers).await.map_err(errno)
+    }
+
+    /// cladefs: [`write`](Self::write), whose error is its errno and says whether the cell itself is
+    /// full ([`is_cell_full`]).
+    pub async fn write_or_say_why(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        buffers: &[VolatileSlice<'_>],
+    ) -> std::result::Result<(), anyhow::Error> {
         let admitted = self.admit(Changing::Contents)?;
         let len = buffers.iter().map(VolatileSlice::len).sum::<usize>();
         let _opening = self.opening.read(&self.halt).await?;
@@ -1318,7 +1369,7 @@ impl OpenCell {
             gather(buffers, at as usize, piece);
         };
         let written = admitted.local().write_with(extent, offset, len as u64, Self::PIECE, fill);
-        written.await.map_err(errno)
+        written.await.map_err(write_error)
     }
 
     /// Frees `extent`, if the open cell holds it (`FREE`).
@@ -1592,13 +1643,15 @@ impl OpenCell {
     /// Holding `LocalCell`'s commit lock and write gate across both steps guarantees `slices` are
     /// the exact plaintext of `extent`, allowing the WAL encoder to copy them directly without
     /// reading and AES-XTS decrypting `extent` back from `LocalCell`.
+    ///
+    /// Its error is its errno, and says whether the cell itself is full ([`is_cell_full`]).
     pub async fn write_and_commit_ordered(
         &self,
         extent: ExtentId,
         slices: &[&[u8]],
         root: Option<&[u8]>,
         capacity: Option<u64>,
-    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
+    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, anyhow::Error)> {
         self.write_and_commit_ordered_with_cb(
             extent,
             slices,
@@ -1618,7 +1671,7 @@ impl OpenCell {
         capacity: Option<u64>,
         on_durable: Option<&mut (dyn FnMut() + Send)>,
         lag: UploadLag,
-    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
+    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, anyhow::Error)> {
         let span = trace::Span::start("store.commit");
         span.set_cell(self.cell());
         let level = if self.waits_for_wal() { "wal" } else { "ordered" };
@@ -1645,7 +1698,7 @@ impl OpenCell {
                         .await
                         .map_err(|(err_phase, err)| {
                             phase = err_phase;
-                            errno(err)
+                            write_error(err)
                         })?;
                     stats::add_since(Counter::CommitStoreNs, committing);
                     out
@@ -1678,7 +1731,7 @@ impl OpenCell {
                 if let Some(behind) = behind {
                     behind.run().await;
                 }
-                waited
+                waited.map_err(anyhow::Error::from)
             })
             .await;
         res.map_err(|e| (phase, e))

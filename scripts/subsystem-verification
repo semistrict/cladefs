@@ -158,7 +158,7 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
   memory_backend/handler/commit_memory.rs memory_backend/handler/commit_queue.rs
   memory_backend/handler/commit_worker.rs
   memory_backend/handler/diff.rs memory_backend/handler/disk.rs memory_backend/handler/faults.rs
-  memory_backend/handler/flush.rs memory_backend/handler/live.rs
+  memory_backend/handler/flush.rs memory_backend/handler/held.rs memory_backend/handler/live.rs
   memory_backend/handler/lookahead.rs memory_backend/handler/persist.rs
   memory_backend/handler/ranges.rs memory_backend/handler/reclaim.rs
   memory_backend/handler/verify.rs memory_backend/handler/vq_decode.rs
@@ -166,7 +166,7 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
   memory_backend/uffd.rs memory_backend/window.rs peer_cred.rs server.rs server/stream.rs
   server/block_image.rs server/connection.rs server/flush.rs server/listen.rs server/open.rs
   server/stream/disk_linux.rs server/stream/disk_macos.rs server/tenant.rs server/transfer.rs
-  server/vm_process.rs in_flight.rs wire.rs wire/memory.rs
+  server/vm_process.rs in_flight.rs refused.rs wire.rs wire/memory.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs untouched_ram_survives_source_removal_and_peer_churn
   post_copy.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs retire_only_after_every_peer_has_ram_and_installed_cells
@@ -299,7 +299,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   framed.rs frames.rs framing.rs golden.rs held.rs host.rs kept.rs layout.rs lib.rs
   making.rs mem.rs metered.rs on_disk.rs pages.rs pool.rs
   raw.rs relocations.rs seals.rs segments.rs shared.rs
-  state.rs sync.rs takings.rs timings.rs untrusted.rs unuploaded.rs upload.rs upload/encrypted.rs upload/gather.rs
+  state.rs sync.rs takings.rs timings.rs untrusted.rs unuploaded.rs upload.rs upload/ages.rs upload/encrypted.rs upload/gather.rs
   upload/open.rs upload/runtime.rs upload/shuttle_tests.rs upload/version.rs upload/wal_attach.rs
   uploads.rs wal.rs written.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_writer_crash_recovers_acked_tail_from_backup_peer

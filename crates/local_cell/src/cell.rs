@@ -497,7 +497,7 @@ pub(crate) fn is_transient_io(error: &Error) -> bool {
 }
 
 /// Whether any `io::Error` in `error`'s chain carries raw OS `EIO`.
-fn is_eio_io(error: &Error) -> bool {
+pub(crate) fn is_eio_io(error: &Error) -> bool {
     error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<io::Error>())
@@ -505,9 +505,7 @@ fn is_eio_io(error: &Error) -> bool {
 }
 
 /// How often background framing and durable syncing try again what the host refuses before what
-/// waits for it is told; and, refused with `EIO`, before the cell fails, so that a permanent disk
-/// failure ends rather than loops forever (board 15015, review 245), once no commit waits for a flush
-/// (`Framer::again`).
+/// waits for it is told (board 15015): they go on trying (`Framer::again`).
 const MAX_FRAMING_RETRIES: u32 = 20;
 
 /// cladefs: the bytes what a flush took sealed, its footprint's reserve covering what the flush
@@ -803,8 +801,9 @@ pub(crate) struct ClosedForUpload<F> {
     pub closed: Vec<Closed<F>>,
     /// A background framer thread is running and will notify `segment_written` when done or failed.
     pub waiting_for_background_framer: bool,
-    /// Caller-thread framing deferred a transient error with no background worker running; the
-    /// uploader should schedule a retry timer even if a ready prefix was returned.
+    /// Caller-thread framing deferred a transient error with no background worker running, or the
+    /// disk refuses the one running for long; the uploader should schedule a retry timer even if a
+    /// ready prefix was returned.
     pub deferred_retry: bool,
 }
 

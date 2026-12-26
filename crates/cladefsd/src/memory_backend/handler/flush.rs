@@ -5,7 +5,11 @@
 //! The disk commit pipeline's state: queued and unflushed commits, their coalescing into large
 //! writes, and the writes themselves.
 
+#[cfg(target_os = "linux")]
+use super::held::{Changes, FlushTarget, Held, Made};
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::refused::Refusals;
 
 /// Maximum dirty byte span for a single asynchronous `Ordered` `F_DISK` commit (board 15487).
 /// Larger single commits stream synchronously in `PERSIST_CHUNK` pieces to avoid large temporary
@@ -29,11 +33,6 @@ pub(super) const MAX_QUEUED_DISK_COMMITS: usize = 256;
 /// the guest rather than silently rolling back previously acknowledged commits.
 #[cfg(target_os = "linux")]
 pub(super) const DISK_COMMIT_HEADROOM_MARGIN: u64 = (2 * MAX_QUEUED_DISK_COMMIT_BYTES) as u64;
-
-/// Backoff before retrying an already-acknowledged async `F_DISK` flush batch after a transient
-/// `ENOSPC` while un-uploaded local WAL segments are draining to object storage.
-#[cfg(target_os = "linux")]
-pub(super) const DISK_ENOSPC_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Maximum time the async flush worker lingers from the oldest queued `Ordered` commit to coalesce
 /// consecutive guest fsyncs into one `BlockDevice::flush()` before flushing anyway (board 15519;
@@ -118,72 +117,7 @@ pub(super) enum CopyOutcome {
     Sync(Result<DiskStats, CommitRunsError>),
 }
 
-/// Extracts the most specific POSIX errno from an `F_DISK` commit error chain so `ENOSPC` stays
-/// `ENOSPC` rather than collapsing to `EIO` (board 17396).
 #[cfg(target_os = "linux")]
-pub(super) fn disk_commit_errno(err: &anyhow::Error) -> Errno {
-    for cause in err.chain() {
-        if let Some(&errno) = cause.downcast_ref::<Errno>() {
-            return errno;
-        }
-        if cause.downcast_ref::<local_cell::footprint::DiskFull>().is_some() {
-            return Errno::ENOSPC;
-        }
-        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
-            && let Some(raw) = io_err.raw_os_error()
-        {
-            if raw == libc::ENOSPC {
-                return Errno::ENOSPC;
-            }
-            if raw == libc::EIO {
-                return Errno::EIO;
-            }
-        }
-    }
-    Errno::EIO
-}
-
-/// Retry a refused batch only while uploads can release space for it.
-#[cfg(target_os = "linux")]
-pub(super) trait FlushTarget: Send + Sync + 'static {
-    fn can_retry_enospc(&self) -> bool {
-        false
-    }
-    fn urge_upload(&self) {}
-}
-
-#[cfg(target_os = "linux")]
-impl FlushTarget for () {}
-
-#[cfg(target_os = "linux")]
-impl FlushTarget for CellBlocks {
-    fn can_retry_enospc(&self) -> bool {
-        // Retry only when the block device and live cell are healthy and un-uploaded local
-        // segments exist whose upload can free local disk space. A version has no uploads.
-        !self.is_failed()
-            && self.cell().live_cell().is_some_and(|cell| {
-                cell.halted().is_none()
-                    && matches!(
-                        (cell.committed(), cell.upload_status()),
-                        (Ok(last), Ok(Some(status)))
-                            if status.pending_bytes > 0 && status.uploaded < last
-                    )
-                    && cell.is_within_lag().is_ok()
-            })
-    }
-
-    fn urge_upload(&self) {
-        if let Some(disk) = self
-            .cell()
-            .live_cell()
-            .and_then(|cell| cell.disk_footprint().upgrade())
-            .and_then(|fp| fp.disk().cloned())
-        {
-            disk.urge();
-        }
-    }
-}
-
 /// One guest `Ordered` commit (or one bounded chunk of a large `Ordered` commit) whose dirty pages
 /// have already been copied out of guest RAM and are waiting to be coalesced and flushed into
 /// `blocks` (board 15487, board 16673).
@@ -330,6 +264,14 @@ pub(super) struct FlushState<B = CellBlocks> {
     pub(super) scheduled_ready: bool,
     pub(super) delayed_deadline: Option<Instant>,
     pub(super) idle_shrink_at: Option<Instant>,
+    /// The batch in flight, if its cell refused it, until it is tried again.
+    pub(super) held: Option<Held<B>>,
+    /// Its cell refused the batch in flight past a blip: nothing is queued behind it.
+    pub(super) stuck: Option<StuckQueue>,
+    /// The disks the VM is hanging up, whose cells are to close once their commits are made.
+    pub(super) hung_up: BTreeSet<u64>,
+    /// The VM process is gone, and its cells are to close once their commits are made.
+    pub(super) gone: bool,
     pub(super) closed: bool,
     pub(super) panicked: bool,
 }
@@ -364,6 +306,10 @@ impl<B> Default for FlushState<B> {
             scheduled_ready: false,
             delayed_deadline: None,
             idle_shrink_at: None,
+            held: None,
+            stuck: None,
+            hung_up: BTreeSet::new(),
+            gone: false,
             closed: false,
             panicked: false,
         }
@@ -384,12 +330,14 @@ pub(super) struct FlushShared<B = CellBlocks> {
     /// Daemon-scoped memory tracker and relief handle governing this queue's snapshot and pooled
     /// buffers alongside all other VMs on the same daemon.
     pub(super) memory: Arc<DiskCommitMemory>,
+    /// Whether the VM has a reservation past that memory's budget ([`PastBudget`]).
+    pub(super) is_past_budget: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
 impl<B> FlushShared<B> {
-    #[cfg(test)]
-    pub(super) fn with_memory_for_test(memory: Arc<DiskCommitMemory>, bell: Arc<Bell>) -> Self {
+    /// A queue of nothing, whose buffers count against `memory`, its waiters rung by `bell`.
+    pub(super) fn new(memory: Arc<DiskCommitMemory>, bell: Arc<Bell>) -> Self {
         Self {
             state: Mutex::new(FlushState::default()),
             condvar: Condvar::new(),
@@ -397,6 +345,7 @@ impl<B> FlushShared<B> {
             wake_pool: OnceLock::new(),
             vq_bells: Mutex::new(Vec::new()),
             memory,
+            is_past_budget: Arc::default(),
         }
     }
 }
@@ -442,6 +391,21 @@ impl<B> Drop for UrgentFlushGuard<'_, B> {
     }
 }
 
+/// A disk its VM is hanging up ([`FlushShared::hangs_up`]).
+#[cfg(target_os = "linux")]
+pub(super) struct HangingUp<B = CellBlocks> {
+    queue: Arc<FlushShared<B>>,
+    disk: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl<B> Drop for HangingUp<B> {
+    fn drop(&mut self) {
+        let mut s = self.queue.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.hung_up.remove(&self.disk);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) enum TryEnqueue<B = CellBlocks> {
     Enqueued(u64),
@@ -452,6 +416,8 @@ pub(super) enum TryEnqueue<B = CellBlocks> {
 #[cfg(target_os = "linux")]
 pub(super) enum TryInlineFlush {
     Done(Result<(), ()>),
+    /// Its cell refused it for now: it is held, to be tried again, under this sequence.
+    Held(u64),
     DiskFailed,
     Busy(QueuedCommit<CellBlocks>),
 }
@@ -470,6 +436,36 @@ impl<B> FlushShared<B> {
             return monitor.failed(disk_id, error);
         }
         format!("{error:#}")
+    }
+
+    /// The VM process is gone: its cells close once their commits are made.
+    pub(super) fn vm_is_gone(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).gone = true;
+    }
+
+    /// The VM hangs up `disk`, until what this returns is dropped, the disk detached or gone on with.
+    pub(super) fn hangs_up(self: Arc<Self>, disk: u64) -> HangingUp<B> {
+        self.is_to_hang_up(disk);
+        HangingUp { queue: self, disk }
+    }
+
+    /// The VM asked to hang up `disk`, which it is to do ([`FlushShared::hangs_up`]) once the thread
+    /// that does gets to it.
+    pub(super) fn is_to_hang_up(&self, disk: u64) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).hung_up.insert(disk);
+    }
+
+    /// Reserves `bytes` for a commit, if the daemon's budget of them has room, or if other VMs' disks
+    /// in trouble may be what takes it up, for as long as the trouble lasts: one buffer at a time of
+    /// each VM's goes past the budget then ([`PastBudget`]), however many threads of its commit, so
+    /// that no VM's disk keeps another's commits waiting.
+    pub(super) fn try_reserve(&self, bytes: usize) -> Option<CommitReservation> {
+        self.memory.try_reserve_active(bytes).or_else(|| {
+            let past = (self.memory.has_stuck_queues())
+                .then(|| PastBudget::take(&self.is_past_budget))
+                .flatten()?;
+            Some(self.memory.reserve_past_limit(bytes, past))
+        })
     }
 
     pub(super) fn notify_pool(&self) {
@@ -513,7 +509,7 @@ impl<B> FlushShared<B> {
     }
 
     pub(super) fn try_take_buf(&self, min_cap: usize) -> Option<CommitBuf> {
-        let reservation = self.memory.try_reserve_active(min_cap)?;
+        let reservation = self.try_reserve(min_cap)?;
         Some(self.take_buf_reserved(reservation))
     }
 
@@ -613,11 +609,7 @@ impl<B> FlushShared<B> {
             return Ok(TryEnqueue::DiskFailed);
         }
         let len = commit.bytes.len();
-        let within_cap = (s.queued_bytes.saturating_add(s.in_flight_bytes).saturating_add(len)
-            <= MAX_QUEUED_DISK_COMMIT_BYTES
-            && s.queue.len() < MAX_QUEUED_DISK_COMMITS)
-            || (s.queue.is_empty() && s.in_flight.is_none());
-        if !within_cap {
+        if !s.has_room(len) {
             return Ok(TryEnqueue::QueueFull(commit));
         }
         let seq = s.next_seq;
@@ -708,19 +700,21 @@ impl FlushShared<CellBlocks> {
         let flush_started = Instant::now();
         let mut empty_coalesce = Vec::new();
         let mut on_durable = Some(on_durable);
+        let mut made = Made::default();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             flush_queued_batch_with(
                 std::slice::from_ref(&commit),
+                &mut made,
                 &mut empty_coalesce,
                 on_durable.take(),
             )
         }));
         let flush_elapsed = flush_started.elapsed();
-        let QueuedCommit { bytes, blocks, .. } = commit;
-        drop(blocks);
 
         match res {
             Ok(Ok(stats)) => {
+                let QueuedCommit { bytes, blocks, .. } = commit;
+                drop(blocks);
                 let (need_ring, need_pool) = {
                     let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                     s.worker_active = false;
@@ -759,48 +753,34 @@ impl FlushShared<CellBlocks> {
                 Ok(TryInlineFlush::Done(Ok(())))
             }
             Ok(Err(err)) => {
-                let err = self.record_failure(disk_id, err);
+                let mut refusals = Refusals::new();
+                let closing =
+                    self.state.lock().unwrap_or_else(PoisonError::into_inner).closes(disk_id);
+                if let Ok(again) = commit.blocks.refused(&mut refusals, &err, closing) {
+                    log::warn!(
+                        "cladefsd: disk {disk_id} refused a commit, to be tried again: {err:#}"
+                    );
+                    {
+                        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        let held = Held {
+                            batch: vec![commit],
+                            meta: vec![(s.in_flight_since, seq, true)],
+                            made,
+                            refusals,
+                            again_at: Instant::now() + again.after,
+                        };
+                        s.hold(&self.memory, held, again.is_stuck);
+                    }
+                    self.notify_pool();
+                    return Ok(TryInlineFlush::Held(seq));
+                }
+                let err = self.record_failure(disk_id, given_up(&commit.blocks, err));
                 let need_pool = {
                     let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                     s.worker_active = false;
-                    s.in_flight = None;
-                    s.in_flight_flushes = false;
-                    s.in_flight_bytes = 0;
-                    s.in_flight_ranges.clear();
-                    s.in_flight_discard_ops.clear();
-                    let mut pool_cap = s.buf_pool_cap;
-                    recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, &self.memory, bytes);
-                    s.failed_disks.insert(disk_id);
-                    s.reject_new_enqueues.insert(disk_id);
-                    s.unflushed_group.remove(&disk_id);
-                    s.cached_pending_discards.remove(&disk_id);
-                    let entry = s.outcomes.entry(disk_id).or_default();
-                    if entry.error.is_none() {
-                        entry.error = Some(err);
-                    }
-                    let mut kept = std::collections::VecDeque::with_capacity(s.queue.len());
-                    while let Some((item, enqueued_at, qseq, urgent)) = s.queue.pop_front() {
-                        if item.disk_id == disk_id {
-                            s.queued_bytes = s.queued_bytes.saturating_sub(item.bytes.len());
-                            if urgent {
-                                s.urgent_queued = s.urgent_queued.saturating_sub(1);
-                            }
-                            recycle_buf_locked(
-                                &mut s.buf_pool,
-                                &mut pool_cap,
-                                &self.memory,
-                                item.bytes,
-                            );
-                        } else {
-                            kept.push_back((item, enqueued_at, qseq, urgent));
-                        }
-                    }
-                    s.buf_pool_cap = pool_cap;
-                    s.queue = kept;
-                    let need_pool =
-                        !s.queue.is_empty() || (s.closed && !s.unflushed_group.is_empty());
+                    s.fail_disk(&self.memory, disk_id, [(commit, true)], err);
                     self.condvar.notify_all();
-                    need_pool
+                    !s.queue.is_empty() || (s.closed && !s.unflushed_group.is_empty())
                 };
                 self.ring_all();
                 if need_pool {
@@ -812,18 +792,7 @@ impl FlushShared<CellBlocks> {
             Err(_) => {
                 {
                     let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    s.panicked = true;
-                    s.worker_active = false;
-                    s.in_flight = None;
-                    s.in_flight_flushes = false;
-                    s.in_flight_bytes = 0;
-                    s.in_flight_ranges.clear();
-                    s.in_flight_discard_ops.clear();
-                    s.queued_bytes = 0;
-                    s.urgent_queued = 0;
-                    s.queue.clear();
-                    s.unflushed_group.clear();
-                    s.cached_pending_discards.clear();
+                    s.panicked([(commit, true)]);
                     s.clear_buf_pool(&self.memory);
                     self.condvar.notify_all();
                 }
@@ -831,6 +800,15 @@ impl FlushShared<CellBlocks> {
                 Err(Error::internal("disk commit worker panicked"))
             }
         }
+    }
+}
+
+/// `err`, for which a batch of `blocks`' was given up, whose changes are taken out of the image.
+#[cfg(target_os = "linux")]
+pub(super) fn given_up<B: FlushTarget>(blocks: &B, err: anyhow::Error) -> anyhow::Error {
+    match blocks.roll_back() {
+        Ok(()) => err,
+        Err(abort) => err.context(format!("rollback also failed: {abort:#}")),
     }
 }
 
@@ -1149,6 +1127,7 @@ pub(super) fn recycle_buf_locked(
         && pool_cap.saturating_add(cap) <= MAX_POOLED_DISK_BUF_TOTAL_BYTES
         && memory.try_admit_pooled(cap)
     {
+        drop(commit_buf.past.take());
         let charged = std::mem::take(&mut commit_buf.charged);
         if charged > 0
             && let Some(mem) = commit_buf.memory.take()
@@ -1170,6 +1149,7 @@ pub(super) fn write_coalesced_commits(
     commits: &[QueuedCommit<CellBlocks>],
     coalesce_buf: &mut Vec<u8>,
     ps: u64,
+    changes: &mut Changes<'_>,
 ) -> anyhow::Result<()> {
     if commits.is_empty() {
         return Ok(());
@@ -1179,7 +1159,7 @@ pub(super) fn write_coalesced_commits(
         let commit = &commits[0];
         let mut off = 0usize;
         for &(at, len) in &commit.slices {
-            write_disk_pages(blocks, at, &commit.bytes[off..off + len], ps)?;
+            changes.next(|| write_disk_pages(blocks, at, &commit.bytes[off..off + len], ps))?;
             off += len;
         }
         return Ok(());
@@ -1201,7 +1181,7 @@ pub(super) fn write_coalesced_commits(
         if !coalesce_buf.is_empty()
             && (disk_off != run_end || coalesce_buf.len() + ps_usize > PERSIST_CHUNK)
         {
-            write_disk_pages(blocks, run_start, coalesce_buf, ps)?;
+            changes.next(|| write_disk_pages(blocks, run_start, coalesce_buf, ps))?;
             coalesce_buf.clear();
         }
         if coalesce_buf.is_empty() {
@@ -1218,7 +1198,7 @@ pub(super) fn write_coalesced_commits(
         run_end += ps;
     }
     if !coalesce_buf.is_empty() {
-        write_disk_pages(blocks, run_start, coalesce_buf, ps)?;
+        changes.next(|| write_disk_pages(blocks, run_start, coalesce_buf, ps))?;
         coalesce_buf.clear();
     }
     Ok(())
@@ -1228,18 +1208,21 @@ pub(super) fn write_coalesced_commits(
 /// `discards` in exact FIFO order before that commit's writes, and merging adjacent writes up to
 /// `PERSIST_CHUNK`), staging non-final chunks via [`BlockDevice::stage`] to bound dirty daemon RAM
 /// and flushing `BlockDevice` once at the end iff the final entry has `flush == true` (board
-/// 15487, board 16673, review 857 #5005, #5007).
+/// 15487, board 16673, review 857 #5005, #5007). Failing, it leaves the changes `made` in the image,
+/// for the next try to go on from, or for who gives the batch up to roll back.
 #[cfg(target_os = "linux")]
 pub(super) fn flush_queued_batch(
     batch: &[QueuedCommit<CellBlocks>],
+    made: &mut Made,
     coalesce_buf: &mut Vec<u8>,
 ) -> anyhow::Result<DiskStats> {
-    flush_queued_batch_with(batch, coalesce_buf, Option::<fn()>::None)
+    flush_queued_batch_with(batch, made, coalesce_buf, Option::<fn()>::None)
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn flush_queued_batch_with(
     batch: &[QueuedCommit<CellBlocks>],
+    made: &mut Made,
     coalesce_buf: &mut Vec<u8>,
     on_durable: Option<impl FnOnce() + Send>,
 ) -> anyhow::Result<DiskStats> {
@@ -1254,34 +1237,28 @@ pub(super) fn flush_queued_batch_with(
     let ps = page_size();
     let should_flush = batch.last().is_some_and(|c| c.flush);
     let t_write = Instant::now();
-    let write_res: anyhow::Result<()> = (|| {
+    made.rest(|changes| {
         let mut seg_start = 0usize;
         for (i, commit) in batch.iter().enumerate() {
             if commit.discards.is_empty() {
                 continue;
             }
-            write_coalesced_commits(blocks, &batch[seg_start..i], coalesce_buf, ps)?;
+            write_coalesced_commits(blocks, &batch[seg_start..i], coalesce_buf, ps, changes)?;
             for range in &commit.discards {
-                blocks
-                    .discard(range.start, range.end - range.start)
-                    .with_context(|| format!("discarding {range:#x?} on disk"))?;
+                changes.next(|| {
+                    blocks
+                        .discard(range.start, range.end - range.start)
+                        .with_context(|| format!("discarding {range:#x?} on disk"))
+                })?;
             }
-            let mut off = 0usize;
-            for &(at, len) in &commit.slices {
-                write_disk_pages(blocks, at, &commit.bytes[off..off + len], ps)?;
-                off += len;
-            }
+            let commit = std::slice::from_ref(commit);
+            write_coalesced_commits(blocks, commit, coalesce_buf, ps, changes)?;
             seg_start = i + 1;
         }
-        write_coalesced_commits(blocks, &batch[seg_start..], coalesce_buf, ps)
-    })();
-    let rollback = |err: anyhow::Error| match blocks.abort_staged() {
-        Ok(()) => err,
-        Err(abort) => err.context(format!("rollback also failed: {abort:#}")),
-    };
-    write_res.map_err(rollback)?;
+        write_coalesced_commits(blocks, &batch[seg_start..], coalesce_buf, ps, changes)
+    })?;
     if !should_flush {
-        blocks.stage().context("staging its image").map_err(rollback)?;
+        blocks.stage().context("staging its image")?;
         let write_ns = t_write.elapsed().as_nanos() as u64;
         return Ok(DiskStats { write_ns, flush_ns: 0, ..DiskStats::default() });
     }
@@ -1289,13 +1266,10 @@ pub(super) fn flush_queued_batch_with(
     let flush_before = blocks.flush_stats();
     let t_flush = Instant::now();
     match on_durable {
-        Some(cb) => {
-            blocks.flush_with_post_commit(cb).context("committing its image").map_err(rollback)?;
-        }
-        None => {
-            blocks.flush().context("committing its image").map_err(rollback)?;
-        }
+        Some(cb) => blocks.flush_with_post_commit(cb),
+        None => blocks.flush(),
     }
+    .context("committing its image")?;
     let flush_ns = t_flush.elapsed().as_nanos() as u64;
     let flush_delta = blocks.flush_stats().saturating_sub(flush_before);
     crate::metrics::record_disk_flush_phases(write_ns, flush_ns, flush_delta);
