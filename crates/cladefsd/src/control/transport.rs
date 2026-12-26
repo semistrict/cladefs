@@ -463,8 +463,9 @@ enum DrainWork {
 
 /// cladefs: the API's service, `S`, its calls counted in `daemon.calls_work` (or
 /// `daemon.peers_work` for peer RPCs, board 5380) until they end, and refused (`UNAVAILABLE`) as
-/// `daemon` drains (TASK-141.4). Mutating control/migration calls run to their end in a detached
-/// task whether or not their caller waits for the answer (board 5599, [`crate::caller`]);
+/// `daemon` drains (TASK-141.4), at once or, a Peer WAL call, later
+/// ([`crate::peers::refused_from`]). Mutating control/migration calls run to their end in a
+/// detached task whether or not their caller waits for the answer (board 5599, [`crate::caller`]);
 /// read-only `GetPart` peer calls (`peers_cancellable`) run inline so caller cancellation drops
 /// the fetch immediately (review 460 #2922). The health service's calls are not wrapped, as its
 /// watches never end.
@@ -513,8 +514,29 @@ impl<M> Refusal for Result<tonic::Response<M>, Status> {
     }
 }
 
+/// cladefs: a call of a service's, as tonic hands it over: an HTTP request, or, in madsim's tonic, a
+/// path and a request.
+pub(crate) trait Called {
+    /// The path of the RPC called.
+    fn path(&self) -> &str;
+}
+
+impl<B> Called for http::Request<B> {
+    fn path(&self) -> &str {
+        self.uri().path()
+    }
+}
+
+#[cfg(madsim)]
+impl<M> Called for (http::uri::PathAndQuery, tonic::Request<M>) {
+    fn path(&self) -> &str {
+        self.0.path()
+    }
+}
+
 impl<S, Call> tower::Service<Call> for Drained<S>
 where
+    Call: Called,
     S: tower::Service<Call>,
     S::Future: Send + 'static,
     Result<S::Response, S::Error>: Refusal + Send + 'static,
@@ -537,7 +559,8 @@ where
             DrainWork::PeersDetached => &self.daemon.peers_work,
             DrainWork::PeersCancellable => &self.daemon.peers_work,
         };
-        let Some(call) = counter.begin(&self.daemon) else {
+        let refused_from = crate::peers::refused_from(request.path());
+        let Some((call, ())) = counter.begin_before(&self.daemon, refused_from, ()) else {
             let refused = Status::unavailable("the extent daemon drains, as it is about to exit");
             return Box::pin(std::future::ready(Refusal::refused(refused)));
         };
