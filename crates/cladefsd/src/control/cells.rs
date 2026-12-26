@@ -755,7 +755,8 @@ impl Control {
                 );
                 Ok::<_, cells::CellError>((made.await?, path))
             };
-            let made = cells::making_managed_cell(&self.daemon, &disk, (tenant, token), making).await;
+            let made =
+                cells::making_managed_cell(&self.daemon, &disk, (tenant, token), making).await;
             let (made, path) = made.map_err(cell_status)?;
             pool.register_cell(made, path);
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
@@ -1301,8 +1302,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = host_fs::may_block(|| host_fs::canonicalize(dir.path())).unwrap();
         let path = root.join("memory");
-        let cell =
-            cells::create_ephemeral_at(daemon, &path, 16 << 20, Kind::Memory).await.unwrap();
+        let cell = cells::create_ephemeral_at(daemon, &path, 16 << 20, Kind::Memory).await.unwrap();
 
         // Its last flush panics, and its close finds the commits gone.
         let arena = crate::server::default_tenant().unwrap().memory_arena().clone();

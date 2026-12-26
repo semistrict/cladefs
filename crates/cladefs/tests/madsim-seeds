@@ -96,3 +96,4 @@
 20261224211147 board 19725: wal::peer_wal_orphan_self_drain_on_backup_shutdown gave the backup's drain 30 s, which BUGGIFY's holds of the orphan's take, upload and detach outlasted
 20261226000239 board 20041: healed, the owner's busy answer to a take, its cell ID reserved still by one that its caller gave up on, was taken for a hold of its dead backup's Peer WAL, before and after the loss was declared (peer_wal_survives_faults_drains_and_crashes)
 20261226000388 board 20041: the same
+116     board 19989: an unmade cell's removal took its marker before the rest was gone durably: a crash left the directory with an unmade.new alone, which no start of a daemon cleared (makings_refused_go_at_the_next_start)

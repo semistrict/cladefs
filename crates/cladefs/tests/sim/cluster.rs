@@ -279,7 +279,7 @@ impl ClusterState {
 }
 
 /// The cell whose directory at its own path `dir` is, as that names it.
-fn cell_named(dir: &Path) -> Option<CellId> {
+pub fn cell_named(dir: &Path) -> Option<CellId> {
     let tenant = dir.parent()?;
     let number = |dir: &Path| base32_id::parse_padded(dir.file_name()?.to_str()?);
     (tenant.parent()?.file_name()? == "cells").then_some(())?;
@@ -300,14 +300,11 @@ pub fn cells_marked(node: madsim::task::NodeId, marker: &str) -> BTreeMap<CellId
 }
 
 /// Those of [`cells_on`] whose removal began, and is past its point of no return, or whose making
-/// has just begun: described by a tombstone, or holding no file.
+/// has just begun: described by a tombstone, or by nothing, whatever else they hold.
 pub fn cells_half_removed(node: madsim::task::NodeId) -> BTreeSet<CellId> {
-    let files = host_fs::walk_disk(node).into_iter().filter(|(_, stat)| !stat.dir);
-    let holding: BTreeSet<CellId> =
-        files.filter_map(|(path, _)| path.ancestors().find_map(cell_named)).collect();
-    let mut removed = &cells_on(node) - &holding;
-    removed.extend(cells_marked(node, "store.deleted").into_keys());
-    removed
+    let marked = |marker| cells_marked(node, marker).into_keys().collect::<BTreeSet<_>>();
+    let undescribed = &(&cells_on(node) - &marked("store")) - &marked("unmade");
+    &undescribed | &marked("store.deleted")
 }
 
 /// One self-contained simulated cluster of 2..=4 hosts, a manager node, optional GCS & collector

@@ -1811,25 +1811,31 @@ struct ClearedWithoutBucket {
 impl ClearedWithoutBucket {
     const CLEARING: &str = "cladefsd::clearing_untold";
     const PUBLISHING: &str = "cladefsd::publishing_import";
+    /// An import failed before that, the bucket out from then on: what the importer did there itself
+    /// would come after another host's taking.
+    const IMPORT_FAILED: &str = "cladefs_fs::import_failed";
 
     fn of(cluster: &Cluster) -> Self {
         static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (faults, simulation) = (Arc::clone(&cluster.faults), std::thread::current().id());
+        let simulation = std::thread::current().id();
         fail::cfg_callback(Self::PUBLISHING, move || {
             if std::thread::current().id() == simulation {
                 host_fs::faults::set(host_fs::faults::Odds { fail: 0.3, reads: 0.0 });
             }
         })
         .unwrap();
-        fail::cfg_callback(Self::CLEARING, move || {
-            if std::thread::current().id() == simulation {
-                host_fs::faults::set(host_fs::faults::Odds::NONE);
-                let out = bucket_cell::faults::Odds::NONE;
-                faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..out });
-            }
-        })
-        .unwrap();
+        for failed in [Self::CLEARING, Self::IMPORT_FAILED] {
+            let faults = Arc::clone(&cluster.faults);
+            fail::cfg_callback(failed, move || {
+                if std::thread::current().id() == simulation {
+                    host_fs::faults::set(host_fs::faults::Odds::NONE);
+                    let out = bucket_cell::faults::Odds::NONE;
+                    faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..out });
+                }
+            })
+            .unwrap();
+        }
         Self { _alone }
     }
 }
@@ -1846,6 +1852,7 @@ impl Drop for ClearedWithoutBucket {
     fn drop(&mut self) {
         fail::remove(Self::CLEARING);
         fail::remove(Self::PUBLISHING);
+        fail::remove(Self::IMPORT_FAILED);
     }
 }
 

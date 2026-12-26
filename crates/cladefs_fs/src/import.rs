@@ -285,6 +285,7 @@ impl Unfinished {
 
     /// Deletes the cell, half made.
     async fn delete(mut self) {
+        fail::fail_point!("cladefs_fs::import_failed");
         if let Some(path) = self.path.take() {
             delete_half_made(self.host.clone(), path).await;
         }

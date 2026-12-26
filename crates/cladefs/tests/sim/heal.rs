@@ -25,7 +25,7 @@ use cladefs::cladefsd::control::proto::{
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
 use fuzz_engine::StateTrace;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// How long anything may take once every fault is healed: well past a take's wait for a lease of a
@@ -141,6 +141,7 @@ pub async fn untold_cleared(cluster: &Cluster, host: u8, told: &BTreeSet<CellId>
         if kept.is_empty() && staged.is_empty() && headed.is_empty() {
             return;
         }
+        let kept = files_of(node, &kept);
         assert!(
             healing.elapsed() < STAGED_WITHIN,
             "host {host}, healed, told nobody of the cells it keeps ({kept:?}), staged or not \
@@ -148,6 +149,23 @@ pub async fn untold_cleared(cluster: &Cluster, host: u8, told: &BTreeSet<CellId>
         );
         madsim::time::sleep(AGAIN_AFTER).await;
     }
+}
+
+/// The files in the directories of `cells` on `node`'s disk, by cell.
+fn files_of(
+    node: madsim::task::NodeId,
+    cells: &BTreeSet<CellId>,
+) -> BTreeMap<CellId, Vec<std::path::PathBuf>> {
+    let mut files: BTreeMap<_, _> = cells.iter().map(|&cell| (cell, Vec::new())).collect();
+    for (path, stat) in host_fs::walk_disk(node) {
+        let of = path.ancestors().find_map(super::cluster::cell_named);
+        if let Some(files) = of.and_then(|cell| files.get_mut(&cell))
+            && !stat.dir
+        {
+            files.push(path);
+        }
+    }
+    files
 }
 
 /// The staging directories on `node`'s disk.

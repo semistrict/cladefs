@@ -1535,8 +1535,7 @@ fn remove_verified_unmade_dir_unix(
         if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        remove_dir_entries_at(dir_fd.as_raw_fd(), &[c"unmade"], &|| Ok(()))?;
-        unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
+        remove_entries_at(dir_fd.as_raw_fd(), c"unmade", &|| Ok(()))?;
         let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
             if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
                 return Ok(false);
@@ -1675,8 +1674,7 @@ fn discard_created_unmade_dir_unix(
         if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        remove_dir_entries_at(dir_fd.as_raw_fd(), &[c"unmade"], &|| Ok(()))?;
-        unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
+        remove_entries_at(dir_fd.as_raw_fd(), c"unmade", &|| Ok(()))?;
         let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
             if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
                 return Ok(false);
@@ -2333,9 +2331,7 @@ impl TombstonedDir {
                 // Re-verify path identity before every batch and preserve `store.deleted` while
                 // wiping sibling entries, unlinking `store.deleted` right before `rmdir` (hotbed
                 // review 407 #2490).
-                remove_dir_entries_at(fd, &[c"store.deleted"], &ensure_still_at_path)?;
-                ensure_still_at_path()?;
-                unlinkat_ignore_enoent(fd, c"store.deleted", 0)?;
+                remove_entries_at(fd, c"store.deleted", &ensure_still_at_path)?;
                 // Hold the parent directory's exclusive `flock` across `fstatat` +
                 // `unlinkat(AT_REMOVEDIR)` so `create_cell_dir` can never race an empty
                 // replacement directory into `self.path` between the identity check and `rmdir`
@@ -2989,8 +2985,7 @@ fn remove_dir_entries_at(
 
 /// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir_on`] says.
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
-    let name = DELETED;
-    let deleted = cell_dir.join(name);
+    let deleted = cell_dir.join(DELETED);
     let removing = || -> Result<(), Error> {
         match removals::rename(&cell_dir.join(DESCRIPTION), &deleted) {
             Ok(()) => removals::sync_dir(cell_dir)?,
@@ -2998,21 +2993,9 @@ fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-        let entries = match host_fs::read_dir(cell_dir) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            entries => Some(entries?),
-        };
-        for entry in entries.into_iter().flatten() {
-            let entry = entry?;
-            if entry.file_name() == *name {
-                continue;
-            }
-            remove(match entry.file_type()?.is_dir() {
-                true => removals::remove_dir_all(&entry.path()),
-                false => removals::remove_file(&entry.path()),
-            })?;
-        }
-        remove(removals::remove_file(&deleted))?;
+        // A making that stopped before its description is told by its own marker alone.
+        let marker = if host_fs::exists(&deleted)? { DELETED } else { UNMADE };
+        remove_entries(cell_dir, marker)?;
         remove(removals::remove_dir(cell_dir))?;
         // Gone durably, the directory it was in synced. If syncing the parent fails after the
         // directory itself was already removed, mark it with `RemovedAfterSyncError` so callers
@@ -3108,25 +3091,50 @@ fn remove_unmade_local_only(cell_dir: &Path, allow_owned: bool) -> Result<(), Er
                 Err(err) => return Err(err.into()),
             }
         }
-        let entries = match host_fs::read_dir(cell_dir) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            entries => Some(entries?),
-        };
-        for entry in entries.into_iter().flatten() {
-            let entry = entry?;
-            if entry.file_name() == UNMADE {
-                continue;
-            }
-            remove(match entry.file_type()?.is_dir() {
-                true => removals::remove_dir_all(&entry.path()),
-                false => removals::remove_file(&entry.path()),
-            })?;
-        }
-        remove(removals::remove_file(&cell_dir.join(UNMADE)))?;
+        remove_entries(cell_dir, UNMADE)?;
         remove(removals::remove_dir(cell_dir))?;
         removals::sync_dir(parent(cell_dir)).map_err(|err| Error::new(RemovedAfterSyncError(err)))
     };
     removing().with_context(|| format!("removing local-only unmade {}", cell_dir.display()))
+}
+
+/// Removes all that is in `cell_dir`, `marker` last, the file that says it is no cell any more, or
+/// not yet: once the rest is gone durably, so that no crash leaves some of it with nothing to say so,
+/// which no start of a daemon would clear.
+fn remove_entries(cell_dir: &Path, marker: &str) -> Result<(), Error> {
+    let entries = match host_fs::read_dir(cell_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name() == marker {
+            continue;
+        }
+        remove(match entry.file_type()?.is_dir() {
+            true => removals::remove_dir_all(&entry.path()),
+            false => removals::remove_file(&entry.path()),
+        })?;
+    }
+    remove(removals::sync_dir(cell_dir))?;
+    remove(removals::remove_file(&cell_dir.join(marker)))?;
+    Ok(())
+}
+
+/// [`remove_entries`] of the cell directory open as `dir_fd`, as long as `ensure_still_at_path`.
+#[cfg(all(unix, not(madsim)))]
+fn remove_entries_at(
+    dir_fd: std::os::fd::RawFd,
+    marker: &std::ffi::CStr,
+    ensure_still_at_path: &impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    remove_dir_entries_at(dir_fd, &[marker], ensure_still_at_path)?;
+    // SAFETY: `dir_fd` is a valid open directory descriptor.
+    if unsafe { libc::fsync(dir_fd) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    ensure_still_at_path()?;
+    unlinkat_ignore_enoent(dir_fd, marker, 0)
 }
 
 /// The directory `path` is in.
