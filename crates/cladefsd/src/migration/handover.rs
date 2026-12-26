@@ -46,11 +46,14 @@ pub(crate) use pre_copy::{PreCopy, allow, cancel, pre_copy};
 /// ephemeral `.handover-*` staging directories on managed disks.
 pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
     pre_copy::reap(d, idle).await;
-    // While `TargetFault::AfterAccept` is armed, hold off background staging recovery so tests
-    // staging a post-accept crash cannot race a periodic reaper tick before restarting the target
+    // While a target is interrupted about its acceptance, hold off background staging recovery so
+    // tests staging a crash there cannot race a periodic reaper tick before restarting the target
     // (board 19223).
     #[cfg(madsim)]
-    if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::AfterAccept) {
+    if matches!(
+        *d.migrations.fault.lock().unwrap(),
+        Some(super::TargetFault::BeforeAccept | super::TargetFault::AfterAccept)
+    ) {
         return;
     }
     let Some(pool) = d.disk_pool().cloned() else {
@@ -150,8 +153,17 @@ struct Placement {
 }
 
 impl Placement {
-    fn is_ephemeral(&self) -> bool {
-        matches!(self.mode, Mode::Ephemeral { .. })
+    /// Whether `head`, the cell's, says that it is its source's still.
+    fn is_its_sources(&self, head: &bucket_cell::layout::Head) -> bool {
+        !head.deleted()
+            && !head.shredded
+            && match self.mode {
+                Mode::Persistent { source_token, .. } => {
+                    head.token == source_token
+                        && (self.writer_epoch == 0 || head.epoch >= self.writer_epoch)
+                }
+                Mode::Ephemeral { source_inc, .. } => head.ephemeral_owner == Some(source_inc),
+            }
     }
 }
 
@@ -306,6 +318,14 @@ async fn validate(
     .await
 }
 
+/// Refuses the cell directory at `path` if no daemon opens it any more: moved, no host could.
+async fn refuse_given_up(path: &Path) -> Result<(), Status> {
+    match cladefs_core::open_cell::given_up(path).await.map_err(failed)? {
+        true => Err(errno(Errno::EBUSY)),
+        false => Ok(()),
+    }
+}
+
 pub(crate) async fn start(
     d: &Arc<Daemon>,
     req: Option<CellHandover>,
@@ -332,6 +352,7 @@ pub(crate) async fn start(
     for m in &p.cells {
         let path = cells::managed_cell_dir(pool(d)?, m.cell).await.map_err(errno)?;
         holds.push(cells::hold_cell_alone(d, &path).await.map_err(errno)?);
+        refuse_given_up(&path).await?;
         // Whichever commit the plan names: what the cell answered for since, or before a cold move,
         // whose plan names none, only this host knows it lost.
         cells::check_whole(d, &path).await.map_err(|err| Status::data_loss(err.to_string()))?;
@@ -411,96 +432,96 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
         locks.push(target::taking(d, m.cell).await);
     }
     let anchor = held(&b, p.first).await?;
-    let offered = anchor.head.transfer.as_ref().is_some_and(|t| t.group() == p.group);
     // Single-cell ephemeral handover: one atomic CAS to clear `transfer` (`Decision::Abort`), unless
     // the target's `Decision::Accept` CAS won first.
-    if p.cells.len() == 1
-        && let Mode::Ephemeral { source_inc, target_inc } = p.cells[0].mode
-    {
-        let cell = p.first;
+    if let [Placement { mode: Mode::Ephemeral { source_inc, target_inc }, .. }] = p.cells[..] {
+        let offered = anchor.head.transfer.is_some();
+        let abort = Decision::Abort;
         let outcome =
-            handover::resolve_single(&*b, cell, p.group, Decision::Abort, source_inc, target_inc)
+            handover::resolve_single(&*b, p.first, p.group, abort, source_inc, target_inc)
                 .await
                 .map_err(failed)?;
-        discard_staged(d, &p).await?;
         if outcome == Decision::Accept {
-            return Err(moved(d, &p).await?);
+            // No longer the target's, the cell moved on as its head was read: asked again, it says
+            // where to.
+            let answer = moved(d, &b, &p).await?.unwrap_or_else(stale);
+            keep_accepted(d, &p).await?;
+            return Err(answer);
         }
         if offered {
             count(&COUNTS.taken_back, 1);
+        } else {
+            fence_first(d, &b, &p).await?;
         }
-        return Ok(());
+        return discard_staged(d, &p).await;
     }
     if anchor.head.transfer.is_some() {
-        handover::publish(&*b, p.first, p.group, Decision::Abort).await.map_err(failed)?;
-        handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
+        take_back(&b, &p).await?;
         count(&COUNTS.taken_back, p.cells.len() as u64);
-    } else {
-        // The first member's reservation goes last: with none on it, one ephemeral cell of the
-        // target's says that the whole group was accepted, and settled.
-        for m in p.cells.iter().filter(|m| m.is_ephemeral()) {
-            let h = held(&b, m.cell).await?.head;
-            if let Mode::Ephemeral { target_inc, .. } = m.mode
-                && h.ephemeral_owner == Some(target_inc)
-                && h.transfer.is_none()
-            {
-                discard_staged(d, &p).await?;
-                return Err(moved(d, &p).await?);
-            }
-        }
-        // A lost abort reply or a failed first prepare. Fence a conditional
-        // write still on its way only on the source while the anchor cell is
-        // still closed at the plan's taking; never bump the head under a
-        // reopened writer or during destination cleanup.
-        for m in &p.cells {
-            let h = held(&b, m.cell).await?.head;
-            let owner_matches = match m.mode {
-                Mode::Persistent { source_token, .. } => {
-                    h.token == source_token && (m.writer_epoch == 0 || h.epoch >= m.writer_epoch)
-                }
-                Mode::Ephemeral { source_inc, .. } => h.ephemeral_owner == Some(source_inc),
-            };
-            if h.transfer.is_some() || !owner_matches || h.deleted() || h.shredded {
-                return Err(stale());
-            }
-        }
-        let first = p.cells.first().ok_or_else(invalid)?;
-        if let Mode::Persistent { source_token, .. } = first.mode
-            && (first.writer_epoch == 0 || anchor.head.epoch == first.writer_epoch)
-            && let Some(path) = cells::find_managed_cell(pool(d)?, p.first).await.map_err(errno)?
-        {
-            match cells::hold_cell_alone(d, &path).await {
-                Ok(_closed) => {
-                    let current = held(&b, p.first).await?;
-                    if current.head.transfer.is_some() {
-                        handover::publish(&*b, p.first, p.group, Decision::Abort)
-                            .await
-                            .map_err(failed)?;
-                        handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
-                    } else if current.head.token != source_token
-                        || (first.writer_epoch != 0 && current.head.epoch < first.writer_epoch)
-                        || current.head.deleted()
-                        || current.head.shredded
-                    {
-                        return Err(stale());
-                    } else if first.writer_epoch == 0 || current.head.epoch == first.writer_epoch {
-                        head::swap(&*b, p.first, &current, current.head.clone())
-                            .await
-                            .map_err(failed)?;
-                    }
-                }
-                Err(Errno::EBUSY) => {
-                    // A live writer is already open on the source cell; skip
-                    // the fencing swap so we never fence it.
-                }
-                Err(err) => return Err(errno(err)),
-            }
+        return discard_staged(d, &p).await;
+    }
+    if let Some(answer) = moved(d, &b, &p).await? {
+        // The first member settled, every one is installed.
+        discard_staged(d, &p).await?;
+        return Err(answer);
+    }
+    // A lost abort reply or a failed first prepare.
+    for m in &p.cells {
+        let h = held(&b, m.cell).await?.head;
+        if h.transfer.is_some() || !m.is_its_sources(&h) {
+            return Err(stale());
         }
     }
+    fence_first(d, &b, &p).await?;
     discard_staged(d, &p).await
 }
 
-/// Removes what this host staged of `p`'s cells, a hand-over that no longer needs it.
+/// Publishes, on the first of `p`'s cells, that `p` is aborted, and settles every one of them.
+async fn take_back(b: &ObjectBucket, p: &Plan) -> Result<(), Status> {
+    handover::publish(b, p.first, p.group, Decision::Abort).await.map_err(failed)?;
+    handover::recover(b, p.first, p.group).await.map_err(failed)?;
+    Ok(())
+}
+
+/// Fences the reservation of `p`'s first cell, which its head has not: a conditional write of it may
+/// be on its way still, sent by a daemon of this host that crashed, and would, once `p`'s abort had
+/// answered, leave the cell reserved with nobody to end that. Only on the source, and only while the
+/// cell is closed as `p` began: never bumps the head under a reopened writer, or as a target cleans
+/// up.
+async fn fence_first(d: &Arc<Daemon>, b: &ObjectBucket, p: &Plan) -> Result<(), Status> {
+    let first = p.cells.first().ok_or_else(invalid)?;
+    if let Mode::Ephemeral { source_inc, .. } = first.mode
+        && source_inc != cladefs_core::ephemeral_host::incarnation_on(&d.host)
+    {
+        return Ok(());
+    }
+    let Some(path) = cells::find_managed_cell(pool(d)?, p.first).await.map_err(errno)? else {
+        return Ok(());
+    };
+    let _closed = match cells::hold_cell_alone(d, &path).await {
+        Ok(closed) => closed,
+        // A writer has it open, reopened since.
+        Err(Errno::EBUSY) => return Ok(()),
+        Err(err) => return Err(errno(err)),
+    };
+    let current = held(b, p.first).await?;
+    if current.head.transfer.is_some() {
+        // It landed since.
+        return take_back(b, p).await;
+    }
+    if !first.is_its_sources(&current.head) {
+        return Err(stale());
+    }
+    let retaken = matches!(first.mode, Mode::Persistent { .. })
+        && first.writer_epoch != 0
+        && current.head.epoch != first.writer_epoch;
+    if !retaken {
+        head::swap(b, p.first, &current, current.head.clone()).await.map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// Removes what this host staged of `p`'s cells, a hand-over that ended with nothing moved.
 async fn discard_staged(d: &Arc<Daemon>, p: &Plan) -> Result<(), Status> {
     for m in &p.cells {
         pre_copy::forget(d, m.cell, p.live).await?;
@@ -512,17 +533,71 @@ async fn discard_staged(d: &Arc<Daemon>, p: &Plan) -> Result<(), Status> {
     Ok(())
 }
 
-/// Removes, on their source, the directories of `p`'s ephemeral cells, which are the target's now
-/// as their heads say, and returns what its abort answers then: `EEXIST`. A persistent cell's stays
-/// until it is dropped, as any copy of one that another placement took.
-async fn moved(d: &Arc<Daemon>, p: &Plan) -> Result<Status, Status> {
-    let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
-    for m in &p.cells {
-        if matches!(m.mode, Mode::Ephemeral { source_inc, .. } if source_inc == here) {
-            remove_local_ephemeral(d, m.cell).await?;
+/// Removes what this host staged of `cell` for any hand-over but `group`, which reserves the cell:
+/// each other has ended. Before `group` is accepted, as from then on the cell's head says only whose
+/// it is, not which stage holds it, and a boot would install the first it found.
+async fn retire_other_stages(d: &Daemon, cell: CellId, group: Group) -> Result<(), Status> {
+    for disk in pool(d)?.disks() {
+        let path = DiskPool::cell_path(disk, cell);
+        let mut entries = match aio::read_dir(path.parent().ok_or_else(invalid)?).await {
+            Ok(entries) => entries,
+            // No cell of its tenant was ever on this disk.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(failed(err)),
+        };
+        while let Some(entry) = entries.next_entry().await.map_err(failed)? {
+            let staged = entry.file_name().to_str().and_then(parse_stage_name);
+            if staged.is_some_and(|(of, id)| id == cell.id && of != group) {
+                target::drop_staged(d.host.local(), &entry.path()).await.map_err(failed)?;
+            }
         }
     }
-    Ok(errno(Errno::EEXIST))
+    Ok(())
+}
+
+/// Keeps what this host staged of `p`'s one cell, a hand-over that was accepted: on the target, the
+/// one copy of the cell if its install was cut short, which the cell's next opening finishes.
+async fn keep_accepted(d: &Arc<Daemon>, p: &Plan) -> Result<(), Status> {
+    pre_copy::forget(d, p.first, p.live).await?;
+    for disk in pool(d)?.disks() {
+        let stage = stage_path(disk, p.first, p.group);
+        if aio::exists(&stage).await.map_err(failed)? {
+            d.migrations.note_pending_install(p.first, disk.clone(), stage);
+        }
+    }
+    Ok(())
+}
+
+/// What `p`'s abort answers if its target has any of its ephemeral cells, as their heads say: that it
+/// has them (`EEXIST`), or, if others have moved again since, that `p` says nothing of them any more
+/// (`ESTALE`). Removes this host's directories of those that are another's now, and of no other: one
+/// may have come back since, with what its guest wrote here after (board 20351). A persistent cell's
+/// stays until it is dropped, as any copy of one that another placement took.
+async fn moved(d: &Arc<Daemon>, b: &ObjectBucket, p: &Plan) -> Result<Option<Status>, Status> {
+    let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
+    let (mut theirs, mut others) = (0, 0);
+    let mut left = Vec::new();
+    // Every head is read before anything goes.
+    for m in &p.cells {
+        let Mode::Ephemeral { target_inc, .. } = m.mode else { continue };
+        let h = held(b, m.cell).await?.head;
+        match h.ephemeral_owner == Some(target_inc) {
+            true => theirs += 1,
+            false => others += 1,
+        }
+        // One on its way here may be installed already, its head yet to say so.
+        let coming = h.transfer.as_ref().is_some_and(|t| t.target_incarnation() == here);
+        if h.ephemeral_owner.is_some_and(|owner| owner != here) && !coming {
+            left.push(m.cell);
+        }
+    }
+    if theirs == 0 {
+        return Ok(None);
+    }
+    for cell in left {
+        remove_local_ephemeral(d, cell).await?;
+    }
+    Ok(Some(if others == 0 { errno(Errno::EEXIST) } else { stale() }))
 }
 
 async fn remove_local_ephemeral(d: &Arc<Daemon>, cell: CellId) -> Result<(), Status> {
@@ -1118,6 +1193,7 @@ async fn accept(
         }
         if t.decision().is_none() && h.head.ephemeral_owner == Some(source_inc) {
             remove_stale_ephemeral_target(d, m.cell, source_inc, target_inc).await?;
+            retire_other_stages(d, m.cell, p.group).await?;
         }
         let i = Install::locate(d, m, &p).await?;
         let _hold = cells::hold_cell_alone(d, &i.path).await.map_err(errno)?;
@@ -1126,6 +1202,10 @@ async fn accept(
             if !i.disk.accepts_new_cells() {
                 return Err(Status::resource_exhausted("hand-over disk no longer takes cells"));
             }
+        }
+        #[cfg(madsim)]
+        if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::BeforeAccept) {
+            return Err(Status::unavailable("interrupted before acceptance"));
         }
         let outcome = handover::resolve_single(
             &*b,
@@ -1202,13 +1282,17 @@ async fn accept(
             if let Mode::Ephemeral { source_inc, target_inc } = m.mode
                 && source_inc != target_inc
                 && h.head.ephemeral_owner == Some(source_inc)
-                && aio::exists(&i.path).await.map_err(failed)?
             {
-                // `_hold` on `i.path` is already held in `guards` above.
-                host_fs::blocking_async(|| local_cell::remove_cell_dir_on(d.host.local(), &i.path))
+                if aio::exists(&i.path).await.map_err(failed)? {
+                    // `_hold` on `i.path` is already held in `guards` above.
+                    host_fs::blocking_async(|| {
+                        local_cell::remove_cell_dir_on(d.host.local(), &i.path)
+                    })
                     .await
                     .map_err(failed)?;
-                pool(d)?.forget_cell(m.cell);
+                    pool(d)?.forget_cell(m.cell);
+                }
+                retire_other_stages(d, m.cell, p.group).await?;
             }
             counts.add(i.prepare(d, &p, peer, digest).await?);
         }

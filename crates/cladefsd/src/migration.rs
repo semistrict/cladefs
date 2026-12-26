@@ -72,6 +72,8 @@ pub enum TargetFault {
     /// install) and holds off `handover::reap` staging recovery while armed so restart-recovery
     /// tests cannot race a periodic reaper tick before `restart_host` (board 19223).
     AfterAccept,
+    /// Interrupts the target once it staged the cell, before it publishes `Decision::Accept`.
+    BeforeAccept,
     FileUnanswered,
 }
 

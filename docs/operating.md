@@ -736,6 +736,7 @@ What to do with each outcome:
 | Either fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
 | `AbortCellHandover` succeeds | On the source, and no late hand-over can take them | Open them on the source, or move them by a fresh plan. |
 | `AbortCellHandover` fails with `EEXIST` | On the target | Open them there: the source's copies of the ephemeral ones are removed. |
+| `AbortCellHandover` fails with `ESTALE` | Moved again since, one of them at least, by another plan | Go by the plan that moved each last: this one's abort leaves alone every cell the source has. |
 
 `ENOTCONN` says that a call between the two daemons, either way, failed or went unanswered, as when one of them has just restarted and the connection to it ended.
 It doesn't say whether the target took the cells.
@@ -767,7 +768,7 @@ This build can't, and a cell whose promotion was cut short is one of these:
 - **Its promotion had not reached the bucket:** the cell is ephemeral, and opens, moves and is deleted as any other.
 - **All its data had reached the bucket:** the cell is persistent, and any host takes it as any persistent cell.
   If its old host still has a copy marked `promoting`, `DropCell` there removes the copy alone.
-- **Its host's copy is marked `promoting`, and the bucket has none of its data:** opening it fails with `EBUSY`, and the daemon logs why.
+- **Its host's copy is marked `promoting`, and the bucket has none of its data:** opening or moving it fails with `EBUSY`, and the daemon logs why.
   Delete it, or finish its promotion with the build that began it.
 
 ## Live migration of bucket-backed cells

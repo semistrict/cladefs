@@ -67,7 +67,7 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
         if h.transfer.is_some() || !matches || h.deleted() || h.shredded {
             return Err(stale());
         }
-        cells::managed_cell_dir(pool(d)?, m.cell).await.map_err(errno)?;
+        refuse_given_up(&cells::managed_cell_dir(pool(d)?, m.cell).await.map_err(errno)?).await?;
         grants.push((
             m.cell,
             Grant {

@@ -560,6 +560,47 @@ fn a_source_told_that_several_cells_moved_keeps_none_of_them() {
     }
 }
 
+/// Board 20351: of two cells that moved together, one came back and was written to here. The abort of
+/// the first move, asked again as after an answer lost, takes nothing of it: it says that the plan
+/// knows no longer where the cells are, and removes no copy but one that is another host's.
+#[test]
+fn an_abort_asked_again_leaves_a_cell_that_came_back() {
+    use cladefs::Errno;
+    let forked = forked(2);
+    let returning = forked.fork_another(3);
+    let (here, there) = (forked.source.incarnation(), forked.target.incarnation());
+    let mut both =
+        CellMove::new(&[forked.child, returning], (here, forked.peers[0][0].as_str()), there);
+    forked.source.start(&mut both).unwrap();
+    forked.target.receive(&both).unwrap();
+    // Not told yet, the source has its copies of both still.
+    let mut back = CellMove::new(&[returning], (there, forked.peers[1][0].as_str()), here);
+    forked.target.start(&mut back).unwrap();
+    forked.source.receive(&back).unwrap();
+    let left = forked.target.abort(&back).unwrap_err();
+    assert_eq!(left.errno(), Some(Errno::EEXIST), "{left:#}");
+    let client = CellClient::connect_cell(&forked.source.vms, returning).unwrap();
+    write(&client, ExtentId { cell: returning.id, sequence: 4 });
+    drop(client);
+
+    let at = |host, cell| cell_dir(&forked.host(host), cell).exists();
+    for asked in ["first", "again"] {
+        let late = forked.source.abort(&both).unwrap_err();
+        assert_eq!(late.errno(), Some(Errno::ESTALE), "asked {asked}: {late:#}");
+        assert_eq!((at(0, returning), at(1, returning)), (true, false), "asked {asked}");
+        assert_eq!((at(0, forked.child), at(1, forked.child)), (false, true), "asked {asked}");
+    }
+    for (daemon, cell, extents) in
+        [(&forked.source, returning, 4), (&forked.target, forked.child, 2)]
+    {
+        let client = CellClient::connect_cell(&daemon.vms, cell).unwrap();
+        for sequence in 1..=extents {
+            let extent = ExtentId { cell: cell.id, sequence };
+            assert!(read(&client, extent) == data(sequence), "{cell}'s extent {sequence}");
+        }
+    }
+}
+
 /// Board 19531: a read of the bucket that fails for a moment, on the source as a hand-over starts
 /// or on the target as it receives it, is answered with its errno, which tells the caller to ask
 /// again; asked again once the bucket answers, each does what it was asked.
