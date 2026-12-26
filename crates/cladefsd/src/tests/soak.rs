@@ -383,6 +383,8 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
     // When the bucket answered again, and how long after it every commit made before was uploaded.
     let (mut answered_again, mut caught_up) = (None, None);
     let (mut failed_before, mut writes_failed_before) = (0, 0);
+    // Each cell's stalls by the time the bucket failed.
+    let mut stalled_before = std::collections::HashMap::new();
     for (name, fraction, fault) in PHASES {
         std::fs::write(&faults, fault.words()).unwrap_or_else(|err| {
             panic!("writing the bucket's faults {}: {err}", faults.display())
@@ -461,18 +463,23 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
             sample.anon_budget >> 20,
             cladefs_core::bucket::upload_memory(),
         );
+        if fault.failing == Failing::Not && answered_again.is_none() {
+            stalled_before = statuses.iter().map(|(id, status)| (id.id, status.stalls)).collect();
+        }
         if name == "out of service" {
-            // Its commits waited at the lag bound, every writer's (extent and F_DISK alike).
+            // Commits waited at the lag bound since the bucket failed, every writer's (extent and
+            // F_DISK alike).
             for wrote in &wrote {
                 let cell = *wrote.cell.get().unwrap();
                 let status = (statuses.iter().find(|(id, _)| id.id == cell))
                     .unwrap_or_else(|| panic!("cell {cell}: no uploader: {statuses:?}"));
                 // The disk said beside the bound: past it, the bound wasn't in force (board 17466);
                 // within it, the writers fell behind their rate.
+                let before = stalled_before[&cell];
                 assert!(
-                    status.1.stalls > 0,
+                    status.1.stalls > before,
                     "cell {cell}: no commit waited at the lag bound, the disk's cells taking {} \
-                     MiB, {} MiB of it pending upload: {:?}; {}",
+                     MiB, since the bucket failed, {before} before; {} MiB pending upload: {:?}; {}",
                     UNPRESSED >> 20,
                     status.1.pending_bytes >> 20,
                     status.1,

@@ -1778,8 +1778,7 @@ impl OpenCell {
     /// await [`Self::within_lag`], and `Err` on a terminal uploader or local-cell failure.
     pub fn is_within_lag(&self) -> Result<bool> {
         let Some(uploader) = self.uploader.as_ref() else { return Ok(true) };
-        let epoch = self.local.last_commit().map_err(errno)?;
-        uploader.is_within_lag(epoch).map_err(upload_errno)
+        uploader.is_within_lag().map_err(upload_errno)
     }
 
     /// Whether local disk headroom for an incoming write of `incoming_bytes` plus `margin` is
@@ -1795,7 +1794,7 @@ impl OpenCell {
     pub async fn within_lag(&self) -> Result<()> {
         let Some(uploader) = self.uploader.as_ref() else { return Ok(()) };
         let epoch = self.local.last_commit().map_err(errno)?;
-        upload_wait(epoch).run_async(uploader.lag(epoch)).await.map_err(upload_errno)
+        upload_wait(epoch).run_async(uploader.lag()).await.map_err(upload_errno)
     }
 
     /// The root as of the last commit, empty if none set one (`ROOT`).

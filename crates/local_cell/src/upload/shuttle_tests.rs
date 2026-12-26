@@ -280,7 +280,7 @@ impl Session {
 
     /// Asks the uploader for what the cell committed.
     fn ask(&self) {
-        self.uploader.ask(self.open_cell.last_commit().unwrap(), Awaited::Uploaded).unwrap();
+        self.uploader.ask(Awaited::Uploaded(self.open_cell.last_commit().unwrap())).unwrap();
     }
 
     /// The uploader uploads all the cell made durable, and stops; and the cell closes.
@@ -417,8 +417,8 @@ fn commit_uploaded(session: &mut Session, at: u64, ask: fn(&Session)) {
     session.write(at, 1);
     shuttle::future::block_on(session.open_cell.commit_ordered(None)).unwrap();
     ask(session);
-    let waiting = Waiting::For(Awaited::Uploaded, session.open_cell.last_commit().unwrap());
-    shuttle::future::block_on(session.uploader.wait(&waiting)).unwrap();
+    let awaited = Awaited::Uploaded(session.open_cell.last_commit().unwrap());
+    shuttle::future::block_on(session.uploader.wait(awaited)).unwrap();
 }
 
 /// One schedule: a segment that closed with no one waiting uploads, its acknowledgement put off,

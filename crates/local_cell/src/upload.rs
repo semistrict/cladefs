@@ -593,21 +593,14 @@ fn stalled(pending: u64, commits: u64, oldest: Option<Duration>) -> String {
 /// What a wait on the uploader waits for ([`Shared::ask`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Awaited {
-    /// The commits up to an epoch uploaded and acknowledged by the bucket: a commit's durability,
+    /// The commits up to this epoch uploaded and acknowledged by the bucket: a commit's durability,
     /// which uploading failing later takes nothing from, the record of that acknowledgement on the
     /// cell's disk among it (board 16616: the user's decision, 2026-12-06). That record, two fsyncs
     /// on a host's disk, follows: before, a waiter waited for it too, seconds on a loaded disk.
-    Uploaded,
+    Uploaded(u64),
     /// The cell within its lag bound ([`Shared::within_lag`]), for a commit made since: refused
     /// once uploading failed, as no commit made since is its cell's (TASK-550).
     Lag,
-}
-
-/// cladefs: what a waiter on the uploader waits for, having found it not there yet: what the
-/// waits' blocking and async forms share (TASK-685.3).
-enum Waiting {
-    /// What [`Shared::reached`] finds, up to an epoch.
-    For(Awaited, u64),
 }
 
 /// How much work a closing uploader may leave to its successor.
@@ -765,21 +758,21 @@ impl<D: Dir> Uploader<D> {
 
     /// What waiting for the commits up to `epoch` uploaded waits for, if they aren't, their
     /// upload asked for.
-    fn waiting_uploaded(&self, epoch: u64) -> Result<Option<Waiting>, Failure> {
-        let waiting = Waiting::For(Awaited::Uploaded, epoch);
-        Ok((!self.shared.ask(epoch, Awaited::Uploaded)?).then_some(waiting))
+    fn waiting_uploaded(&self, epoch: u64) -> Result<Option<Awaited>, Failure> {
+        let awaited = Awaited::Uploaded(epoch);
+        Ok((!self.shared.ask(awaited)?).then_some(awaited))
     }
 
     /// cladefs: returns once what `waiting` says is there, if anything, holding no thread while it
     /// waits ([`Shared::wait`], TASK-685.3).
     fn awaiting(
         &self,
-        waiting: Result<Option<Waiting>, Failure>,
+        waiting: Result<Option<Awaited>, Failure>,
     ) -> impl std::future::Future<Output = Result<(), Failure>> + Send + use<D> {
         let shared = self.shared.clone();
         async move {
             match waiting? {
-                Some(waiting) => shared.wait(&waiting).await,
+                Some(awaited) => shared.wait(awaited).await,
                 None => Ok(()),
             }
         }
@@ -834,33 +827,28 @@ impl<D: Dir> Uploader<D> {
         })
     }
 
-    /// Non-blocking check for whether the cell, its last commit `epoch`, is within its lag bound
-    /// (returns `Err` immediately on terminal uploader failure, `Ok(true)` if no wait is needed,
-    /// `Ok(false)` if the caller should await [`Uploader::lag`]). Does not increment the stall
-    /// counter.
-    pub fn is_within_lag(&self, epoch: u64) -> Result<bool, Failure> {
+    /// Non-blocking check for whether the cell is within its lag bound (returns `Err` immediately
+    /// on terminal uploader or cell failure, `Ok(true)` if no wait is needed, `Ok(false)` if the
+    /// caller should await [`Uploader::lag`]). Does not increment the stall counter.
+    pub fn is_within_lag(&self) -> Result<bool, Failure> {
         let progress = self.shared.progress();
-        match self.shared.reached(&progress, epoch, Awaited::Lag) {
+        match self.shared.reached(&progress, Awaited::Lag) {
             Some(Ok(())) => Ok(true),
             Some(Err(err)) => Err(err),
             None => Ok(false),
         }
     }
 
-    /// cladefs: returns once the cell, its last commit `epoch`, is within its lag bound: a future,
-    /// which holds no thread while it waits (TASK-685.3).
-    pub fn lag(
-        &self,
-        epoch: u64,
-    ) -> impl std::future::Future<Output = Result<(), Failure>> + Send + use<D> {
-        self.awaiting(self.waiting_lag(epoch))
+    /// cladefs: returns once the cell is within its lag bound: a future, which holds no thread
+    /// while it waits (TASK-685.3).
+    pub fn lag(&self) -> impl std::future::Future<Output = Result<(), Failure>> + Send + use<D> {
+        self.awaiting(self.waiting_lag())
     }
 
-    /// cladefs: what waiting for the cell within its lag bound, with `epoch`'s commit, waits for, if
-    /// it isn't, a stall counted ([`Uploader::lag`]).
-    fn waiting_lag(&self, epoch: u64) -> Result<Option<Waiting>, Failure> {
-        let waiting = Waiting::For(Awaited::Lag, epoch);
-        Ok((!self.shared.ask(epoch, Awaited::Lag)?).then_some(waiting))
+    /// cladefs: what waiting for the cell within its lag bound waits for, if it isn't, a stall
+    /// counted ([`Uploader::lag`]).
+    fn waiting_lag(&self) -> Result<Option<Awaited>, Failure> {
+        Ok((!self.shared.ask(Awaited::Lag)?).then_some(Awaited::Lag))
     }
 
     /// Makes the fork of the version the cell is at to `child` (`lifecycle::fork_version`): its
@@ -1579,19 +1567,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         Ok(())
     }
 
-    /// Whether what `awaited` waits for, up to `epoch`, is there ([`Shared::reached`]): if not,
-    /// asks the uploader for it, counting a stall if it is the lag.
-    pub(crate) fn ask(&self, epoch: u64, awaited: Awaited) -> Result<bool, Failure> {
+    /// Whether what `awaited` waits for is there ([`Shared::reached`]): if not, asks the uploader
+    /// for it, counting a stall if it is the lag.
+    pub(crate) fn ask(&self, awaited: Awaited) -> Result<bool, Failure> {
         self.observe()?;
         let mut progress = self.progress();
-        if self.reached(&progress, epoch, awaited).transpose()?.is_some() {
+        if self.reached(&progress, awaited).transpose()?.is_some() {
             return Ok(true);
         }
         progress.wanted = true;
         if awaited == Awaited::Lag {
             progress.stalls += 1;
             let pending = self.cell().wal_bytes()?;
-            let commits = epoch.saturating_sub(progress.head_acknowledged);
+            let commits = self.cell().last_commit()?.saturating_sub(progress.head_acknowledged);
             // A clock gone back: no age to say.
             let oldest = progress.seen.front().and_then(|(_, seen)| seen.elapsed().ok());
             log::warn!("{}", stalled(pending, commits, oldest));
@@ -1601,17 +1589,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         Ok(false)
     }
 
-    /// What waiting for `awaited` up to `epoch` finds in `progress`: done, or failed, or, if
-    /// nothing yet, `None`. The commits up to `epoch` the bucket acknowledged are done, whether or
-    /// not uploading failed since, its record of that acknowledgement among it (board 16616); the
-    /// lag, which goes by the cell's last commit whatever `epoch` is, and which a commit made since
-    /// waits for, is never done once it failed, that commit its cell's no more (TASK-550).
-    fn reached(
-        &self,
-        progress: &Progress,
-        epoch: u64,
-        awaited: Awaited,
-    ) -> Option<Result<(), Failure>> {
+    /// What waiting for `awaited` finds in `progress`: done, or failed, or, if nothing yet, `None`.
+    /// The commits up to an epoch the bucket acknowledged are done, whether or not uploading failed
+    /// since, its record of that acknowledgement among it (board 16616); the lag, which a commit
+    /// made since waits for, is never done once it failed, that commit its cell's no more
+    /// (TASK-550).
+    fn reached(&self, progress: &Progress, awaited: Awaited) -> Option<Result<(), Failure>> {
         let failed = || progress.failed.clone().map(Err);
         match awaited {
             Awaited::Lag => {
@@ -1621,8 +1604,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     Err(err) => Some(Err(err)),
                 })
             }
-            Awaited::Uploaded if progress.head_acknowledged >= epoch => Some(Ok(())),
-            Awaited::Uploaded => failed(),
+            Awaited::Uploaded(epoch) if progress.head_acknowledged >= epoch => Some(Ok(())),
+            Awaited::Uploaded(_) => failed(),
         }
     }
 
@@ -1655,18 +1638,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             && crate::dir::Dir::footprint(dir).is_none_or(|footprint| footprint.over_share())
     }
 
-    /// cladefs: what `waiting` finds in `progress`: done, or failed, or, if nothing yet, `None`
-    /// ([`Shared::reached`]).
-    fn found(&self, progress: &Progress, waiting: &Waiting) -> Option<Result<(), Failure>> {
-        match waiting {
-            Waiting::For(awaited, epoch) => self.reached(progress, *epoch, *awaited),
-        }
-    }
-
-    /// cladefs: returns once the progress has what `waiting` waits for, done or failed, holding no
+    /// cladefs: returns once the progress has what `awaited` waits for, done or failed, holding no
     /// thread while it waits (TASK-685.3). Listener is registered before checking state so
     /// lock-free fast-WAL / replicator durability updates can never lose a wakeup.
-    async fn wait(&self, waiting: &Waiting) -> Result<(), Failure> {
+    async fn wait(&self, awaited: Awaited) -> Result<(), Failure> {
         struct LagWaitGuard<'a> {
             host: Option<&'a crate::Host>,
             started: std::time::Instant,
@@ -1678,7 +1653,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
             }
         }
-        let _lag_guard = matches!(waiting, Waiting::For(Awaited::Lag, _)).then(|| LagWaitGuard {
+        let _lag_guard = (awaited == Awaited::Lag).then(|| LagWaitGuard {
             host: self.host.as_deref(),
             started: std::time::Instant::now(),
         });
@@ -1686,8 +1661,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let changed = self.changed.listen();
             {
                 let progress = self.progress();
-                if let Some(found) = self.found(&progress, waiting) {
-                    return found;
+                if let Some(reached) = self.reached(&progress, awaited) {
+                    return reached;
                 }
             }
             changed.await;
