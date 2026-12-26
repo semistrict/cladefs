@@ -653,13 +653,7 @@ impl DiskPool {
     where
         F: AsyncFnMut(&Path) -> Result<bool, Errno>,
     {
-        let reserved = {
-            let held = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            held.get(&cell).copied()
-        };
-        if reserved == Some(Reserved::Untold) {
-            return Err(Errno::EBUSY);
-        }
+        self.told(cell)?;
         let cached = self.index.lock().unwrap().get(&cell).cloned();
         if let Some(cached) = cached {
             if entry_exists(&cached).await? {
@@ -671,6 +665,8 @@ impl DiskPool {
         for disk in &self.disks {
             let candidate = Self::cell_path(disk, cell);
             if entry_exists(&candidate).await? {
+                // Its making may have begun since: it is reserved from before its directory is.
+                self.told(cell)?;
                 self.index.lock().unwrap().insert(cell, candidate.clone());
                 return Ok(Some(candidate));
             }
@@ -679,6 +675,15 @@ impl DiskPool {
             return Err(Errno::EIO);
         }
         Ok(None)
+    }
+
+    /// Fails (`EBUSY`) if `cell` is a new one whose ID nobody was told yet ([`Self::reserve_untold`]).
+    fn told(&self, cell: CellId) -> Result<(), Errno> {
+        let held = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match held.get(&cell) {
+            Some(Reserved::Untold) => Err(Errno::EBUSY),
+            Some(Reserved::Named) | None => Ok(()),
+        }
     }
 
     /// Records `cell` at `path` in the in-memory index.
@@ -895,5 +900,31 @@ impl Leftovers {
             Err(err) => self.unread = Some(format!("reading {}: {err}", dir.display())),
         }
         found
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+mod tests {
+    use super::*;
+
+    /// Board 19989: a lookup that began before the cell's making did, and finds the directory that
+    /// made meanwhile, doesn't hand it out, nor remember it: whoever writes to it would lose what it
+    /// wrote, should the making fail.
+    #[tokio::test]
+    async fn a_lookup_finds_no_cell_whose_making_began_meanwhile() {
+        let root = tempfile::tempdir().unwrap();
+        let host = bucket_cell::Host::new();
+        let pool = DiskPool::from_roots(&host, &[root.path().join("disk")]).await.unwrap();
+        let pool = Arc::new(pool);
+        let cell = CellId { tenant: 0, id: 1 };
+        let mut making = None;
+        let found = pool.find_cell_with(cell, async |_: &Path| {
+            making = Some(pool.reserve_untold(cell)?);
+            Ok(true)
+        });
+        assert_eq!(found.await, Err(Errno::EBUSY));
+        drop(making);
+        let found = pool.find_cell_with(cell, async |_: &Path| Ok(false)).await;
+        assert_eq!(found, Ok(None));
     }
 }
