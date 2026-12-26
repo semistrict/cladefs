@@ -364,12 +364,7 @@ mod guest {
 
     impl Test for TestDaxDisk {
         fn in_guest(self: Box<Self>) {
-            // Its driver adds the disk once the kernel booted, as init starts.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while !std::path::Path::new("/sys/block/vext0").exists() {
-                assert!(std::time::Instant::now() < deadline, "no disk 30 s after boot");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            crate::guest_dax::wait_for_disk();
             let sectors = fs::read_to_string("/sys/block/vext0/size").unwrap();
             assert_eq!(
                 sectors.trim().parse::<u64>().unwrap(),

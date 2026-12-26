@@ -13,7 +13,6 @@ tests-kms = ["testing", "cladefs_core/tests-kms"]
 
 [dependencies]
 anyhow.workspace = true
-async-trait.workspace = true
 base32_id.workspace = true
 bitflags.workspace = true
 block_device.workspace = true
