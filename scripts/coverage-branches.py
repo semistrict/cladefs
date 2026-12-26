@@ -80,8 +80,9 @@ def merged(
     exports: list[dict], wanted: Callable[[str, str], bool]
 ) -> dict[str, dict[tuple[int, int], list[int]]]:
     """The branch sides of each file under crates/ that is `wanted`, by its path there and its whole
-    one, and that has any, by (line, column): how often each was taken and not, over every export, once however many records name it (a branch in a
-    macro's expansion is recorded once per expansion)."""
+    one, and that has any, by (line, column): how often each was taken and not, over every export,
+    once however many records name it (a branch in a macro's expansion is recorded once per
+    expansion)."""
     files: dict[str, dict[tuple[int, int], list[int]]] = defaultdict(lambda: defaultdict(lambda: [0, 0]))
     for export in exports:
         for each in export["data"][0]["files"]:
