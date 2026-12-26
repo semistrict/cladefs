@@ -62,7 +62,9 @@ def tests(lines: list[str]) -> set[int]:
         opens = next((n for n in range(at + 1, len(lines)) if not lines[n].startswith("#[")), at)
         if re.match(r"(pub(\([^)]*\))? )?mod \w+ \{", lines[opens]):
             # rustfmt puts a top-level item's closing brace at the line's start, and nothing within.
-            closes = next((n for n in range(opens, len(lines)) if lines[n].startswith("}")), opens)
+            # But an empty one's, on the line that opens it.
+            ends = (n for n in range(opens + 1, len(lines)) if lines[n].startswith("}"))
+            closes = opens if lines[opens].rstrip().endswith("}") else next(ends, opens)
             found.update(range(at + 1, closes + 2))
     return found
 

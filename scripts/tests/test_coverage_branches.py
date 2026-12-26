@@ -93,14 +93,16 @@ class CoverageReport(unittest.TestCase):
         # As local_cell/src/wal.rs has.
         wal = "local_cell/src/wal.rs"
         source = ["fn a() { if x {} }", "#[cfg(test)]", "#[rustfmt::skip]", "mod tests {",
-                  "    fn t() { if x {} }", "}", "fn recovers() { if x {} }"]
-        branches = [[line, 10, line, 11, 1, 0] for line in (1, 5, 7)]
+                  "    fn t() { if x {} }", "}", "fn recovers() { if x {} }",
+                  "#[cfg(test)]", "mod none {}", "fn b() { if x {} }", "struct S {", "}"]
+        branches = [[line, 10, line, 11, 1, 0] for line in (1, 5, 7, 10)]
         full = self.simulation(more=[{"filename": f"/worker/crates/{wal}", "branches": branches}])
         (self.root / "crates" / wal).write_text("\n".join(source))
         result = self.run_report(full, "--simulation")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"| {wal} | 4 | 2 | 50.0% |", result.stdout)
+        self.assertIn(f"| {wal} | 6 | 3 | 50.0% |", result.stdout)
         self.assertIn("`recovers` (7)", result.stdout)
+        self.assertIn("`b` (10)", result.stdout)
         self.assertNotIn("`t`", result.stdout)
 
     def test_what_is_left_out_must_be_there(self):
