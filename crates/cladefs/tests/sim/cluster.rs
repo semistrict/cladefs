@@ -10,6 +10,7 @@
 
 use super::config::{BucketFaultLevel, ClusterConfig};
 use super::coverage_guards::BucketBackend;
+use bucket_cell::layout::CellId;
 use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket};
 use cladefs::cladefsd::Daemon;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
@@ -208,6 +209,7 @@ pub struct ClusterState {
     daemons: Mutex<HashMap<u8, Arc<Daemon>>>,
     fenced: Mutex<BTreeSet<madsim::task::NodeId>>,
     boots: Mutex<Boots>,
+    cut_short: Mutex<BTreeMap<(u8, CellId), bool>>,
 }
 
 /// Which hosts' next boot the harness asked for, and which booted unasked: a host whose process
@@ -259,6 +261,42 @@ impl ClusterState {
     pub fn unfence(&self, node: madsim::task::NodeId) {
         self.fenced.lock().unwrap().remove(&node);
     }
+
+    /// The cells whose making a crash of their host cut short, as each boot found their directories
+    /// ([`cells_marked`]), but for those of a disk lost since; and whether the crash left of their
+    /// `unmade` marker its name alone.
+    pub fn cut_short(&self) -> BTreeMap<(u8, CellId), bool> {
+        self.cut_short.lock().unwrap().clone()
+    }
+
+    /// Notes the makings that a crash cut short on the disk of `host`, which `node` boots.
+    fn note_cut_short(&self, host: u8, node: madsim::task::NodeId) {
+        let mut cut_short = self.cut_short.lock().unwrap();
+        for (cell, len) in cells_marked(node, "unmade") {
+            *cut_short.entry((host, cell)).or_default() |= len == 0;
+        }
+    }
+}
+
+/// The cell whose directory at its own path `dir` is, as that names it.
+fn cell_named(dir: &Path) -> Option<CellId> {
+    let tenant = dir.parent()?;
+    let number = |dir: &Path| base32_id::parse_padded(dir.file_name()?.to_str()?);
+    (tenant.parent()?.file_name()? == "cells").then_some(())?;
+    Some(CellId { tenant: number(tenant)?, id: number(dir)? })
+}
+
+/// The cells that have a directory on `node`'s disk at their own path.
+pub fn cells_on(node: madsim::task::NodeId) -> BTreeSet<CellId> {
+    let dirs = host_fs::walk_disk(node).into_iter().filter(|(_, stat)| stat.dir);
+    dirs.filter_map(|(dir, _)| cell_named(&dir)).collect()
+}
+
+/// Those of [`cells_on`] whose directory has the file `marker`; and its length.
+pub fn cells_marked(node: madsim::task::NodeId, marker: &str) -> BTreeMap<CellId, u64> {
+    let files = host_fs::walk_disk(node).into_iter();
+    let marked = files.filter(|(path, _)| path.ends_with(marker));
+    marked.filter_map(|(path, stat)| Some((cell_named(path.parent()?)?, stat.len))).collect()
 }
 
 /// One self-contained simulated cluster of 2..=4 hosts, a manager node, optional GCS & collector
@@ -543,6 +581,7 @@ impl Cluster {
         self.state.forget(host);
         if lose_disk {
             host_fs::lose(node);
+            self.state.cut_short.lock().unwrap().retain(|&(of, _), _| of != host);
         }
         if restart_now {
             self.state.unfence(node);
@@ -702,6 +741,8 @@ pub async fn boot_cluster_host(
         std::future::pending::<()>().await;
     }
     host_fs::may_block(|| while host_fs::create_dir_all_durably(root).is_err() {});
+    // Past its disk's first call, which finds it as the crash left it.
+    state.note_cut_short(host, madsim::plugin::node());
 
     let mut cfg = Config::default();
     cfg.daemon.vm_socket = Some(root.join("vms.sock"));

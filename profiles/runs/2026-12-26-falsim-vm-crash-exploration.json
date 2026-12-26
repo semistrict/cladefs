@@ -1,0 +1,97 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-26-falsim-vm-crash-exploration",
+  "recorded_at": "2026-12-26T03:14:00Z",
+  "kind": "simulation",
+  "title": "Falsim's suite vm_crash: what a branch that kills three real Firecracker VMs costs",
+  "tags": [
+    "falsim",
+    "nested-kvm",
+    "firecracker",
+    "baseline"
+  ],
+  "source": {
+    "commit": "cf4ab6f55",
+    "branch": "t3/falsim-real-vm",
+    "dirty": false,
+    "board_task": 19946,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+ (hotbed workspace VM)",
+    "cpu_model": "AMD EPYC",
+    "cpus": 48,
+    "filesystem": "guest XFS dax=always on F_DISK",
+    "isolated_bench": false,
+    "build_config": "bazel --config=rewind-x86_64; Falsim 26804dd6"
+  },
+  "command": "SKIP_ROOTFS_BUILD=1 EXPLORE_SUITES=vm_crash EXPLORE_BUDGET_S=300 EXPLORE_JOBS=4 tools/rewind/run_kvm_explore.sh",
+  "cases": [
+    {
+      "suite": "falsim-explore",
+      "name": "vm_crash",
+      "parameters": {
+        "jobs": 4,
+        "budget_s": 300,
+        "vm_rounds": 3,
+        "vm_steps": 24
+      },
+      "metrics": [
+        {
+          "name": "branches",
+          "value": 13,
+          "unit": "count",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "throughput",
+          "value": 0.0433,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "branch_wall_time",
+          "value": 96.81,
+          "unit": "s",
+          "direction": "lower_is_better",
+          "samples": [
+            57.22,
+            62.94,
+            69.38,
+            71.12,
+            71.31,
+            71.81,
+            96.81,
+            97.52,
+            100.38,
+            102.49,
+            106.8,
+            121.52,
+            122.34
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "falsim-explore",
+      "name": "vm_crash-alone",
+      "parameters": {
+        "jobs": 1,
+        "vm_rounds": 3,
+        "vm_steps": 24
+      },
+      "metrics": [
+        {
+          "name": "branch_wall_time",
+          "value": 37.74,
+          "unit": "s",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "The host ran other work beside it. A branch that ran alone, on the commit's working tree before it, spent most of its time booting the four inner kernels: over 25 s of it, 39% of the inner VM's exits were extract_entropy's clock reads (Falsim hides RDRAND, and a RDTSC exits), most others first touches of memory. Samples are sorted, not in the order measured."
+}

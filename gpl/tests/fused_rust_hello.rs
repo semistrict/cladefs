@@ -3,9 +3,9 @@
 
 //! The smallest fused Rust guest: a std program compiled for wasm64-unknown-linux-musl
 //! (//tools/rust_wasm64), linked into the unkernel kernel. It checks what the guest servers lean
-//! on: std's arguments, files (a round trip on the kernel's tmpfs), threads running on more than
-//! one CPU at once (given the CPU count as its argument), each with its own thread-local state,
-//! and libc.
+//! on: std's arguments, files (a round trip on the kernel's tmpfs, and a descriptor duplicated),
+//! threads running on more than one CPU at once (given the CPU count as its argument), each with
+//! its own thread-local state, and libc.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -42,6 +42,13 @@ fn main() {
     f.read_to_end(&mut back).unwrap_or_else(|e| fail(&format!("read: {e}")));
     if back != msg {
         fail("file round trip");
+    }
+    // std refuses most wasm targets this, with an error at run time alone; the NFS guest's vsock
+    // proxy needs it.
+    let mut dup = f.try_clone().unwrap_or_else(|e| fail(&format!("try_clone: {e}")));
+    dup.seek(SeekFrom::Start(1)).unwrap_or_else(|e| fail(&format!("seek of the clone: {e}")));
+    if f.stream_position().unwrap_or_else(|e| fail(&format!("position: {e}"))) != 1 {
+        fail("a cloned file has an offset of its own");
     }
     // Every thread sets its own thread-local, meets the others (so that all run at once), and
     // checks the value is still its own: TLS that two CPUs shared would show here.
