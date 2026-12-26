@@ -51,8 +51,9 @@ pub(crate) fn make_ext4(device: &str, bytes: Option<u64>) {
     let len = fs::File::open(device).unwrap().seek(SeekFrom::End(0)).unwrap();
     let bytes = bytes.unwrap_or(len);
     let blocks = (bytes / 4096).to_string();
+    let layout = ext4_layout::mke2fs_args(bytes, 0);
     let mut args = vec!["-q", "-F"];
-    args.extend(ext4_layout::mke2fs_args(bytes, 0));
+    args.extend(layout.iter().map(String::as_str));
     args.extend([device, &blocks]);
     run("mke2fs", &args);
 }

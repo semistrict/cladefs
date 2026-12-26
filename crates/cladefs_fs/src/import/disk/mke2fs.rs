@@ -27,10 +27,12 @@ use std::path::{Path, PathBuf};
 const MIN_E2FSPROGS: Version = Version(1, 47, 1);
 
 /// What an ext4 import runs `mke2fs` with for a disk of `disk_size` bytes, its image's path after
-/// them: a tar of `inodes` files and directories on standard input (`-d -`) populates it.
+/// them: a tar of `files` files and directories on standard input (`-d -`) populates it.
 /// [`checked`] runs it so too, on an empty tar.
-pub(super) fn args(disk_size: u64, inodes: u64) -> Vec<&'static str> {
-    [&["-q", "-F"][..], &ext4_layout::mke2fs_args(disk_size, inodes), &["-d", "-"]].concat()
+pub(super) fn args(disk_size: u64, files: u64) -> Vec<String> {
+    let mut args = ext4_layout::mke2fs_args(disk_size, files);
+    args.extend(["-q", "-F", "-d", "-"].map(str::to_owned));
+    args
 }
 
 /// An e2fsprogs release's number: major, minor, patch.

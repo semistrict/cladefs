@@ -182,7 +182,7 @@ mod guest {
     use super::*;
     use crate::Test;
     use crate::crash_harness::guest::{MNT, mkfs, mount_dax, umount};
-    use crate::guest_dax::{disk_window, fs_bytes, is_dax, run};
+    use crate::guest_dax::{disk_window, fs_bytes, fs_inodes, is_dax, run};
     use nix::libc;
     use std::fs;
     use std::io::{BufReader, Read, Write};
@@ -306,6 +306,12 @@ mod guest {
                         "grown fs {grown_fs} should exceed 2x initial ({})",
                         INITIAL * 2
                     );
+                    if matches!(self.fs, FsKind::Ext4) {
+                        // One for each 16 KiB, as of a disk made that large, but for the last
+                        // group's.
+                        let (inodes, want) = (fs_inodes(MNT), (GROWN - (128 * MIB)) >> 14);
+                        assert!(inodes >= want, "{inodes} inodes of {want} after growing");
+                    }
 
                     // Write more data than the original 320 MiB disk could ever hold.
                     write_file(SECOND, SECOND_LEN, 0x77);
