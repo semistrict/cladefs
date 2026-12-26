@@ -1646,6 +1646,39 @@ async fn forks_cut_short_leave_nothing() {
     forking.await.unwrap();
 }
 
+/// Board 19955: a persistent cell's making at a token above its host's own, cut short by a crash at
+/// any of its disk calls, leaves no head once its host is up again and cleared its directory, which
+/// didn't say the token yet.
+#[madsim::test]
+async fn makings_at_a_token_cut_short_leave_no_head() {
+    use bucket_cell::layout::CellId;
+    use cladefs::cladefsd::control::proto::CellKind;
+    const MAKINGS: usize = 60;
+    /// Above that of host 1, which is its number.
+    const TOKEN: u64 = 9;
+
+    let cluster = hosts_to_crash().await;
+    let manager = cluster.manager_handle();
+    let making = manager.spawn(async move {
+        let mut told = std::collections::BTreeSet::new();
+        for _ in 0..MAKINGS {
+            let mut control = connect(1).await;
+            let making = control.create_cell(CreateCellRequest {
+                capacity: 64 << 20,
+                kind: CellKind::Disk.into(),
+                token: Some(TOKEN),
+                ..Default::default()
+            });
+            if let Some(made) = crashing_at_any_call(&cluster, 0.15, making).await {
+                told.insert(CellId { tenant: 0, id: made.into_inner().cell });
+            }
+        }
+        let settled = sim::heal::cut_short_settled(&cluster, &told).await;
+        assert!(settled.retired > 0, "no crash cut the making of a cell short");
+    });
+    making.await.unwrap();
+}
+
 /// Board 19835: a promotion cut short by a crash at any of its disk calls leaves a cell that its
 /// host drops, that cut short or not: once its head is swapped, the copy alone, and another host reads all that was
 /// committed from the bucket; before, the ephemeral cell, its head ended.

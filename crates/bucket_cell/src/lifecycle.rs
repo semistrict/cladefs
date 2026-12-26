@@ -1281,6 +1281,7 @@ fn unmade_head_matches(found: &Head, expected: UnmadeHead) -> bool {
 /// (`Head::FINAL`). Never creates a head for a missing cell and — unlike [`delete_existing`]
 /// (which is used for tenant reaping) — refuses heads with `promoting.is_some()` or heads taken by
 /// another writer (`!unmade_head_matches`) with [`Error::Stale`] (board 15718, review 439 #2793).
+/// `token` fences only a head nobody took: one taken names its holder.
 pub async fn delete_unmade_child(
     bucket: &impl Bucket,
     cell: CellId,
@@ -1294,8 +1295,12 @@ pub async fn delete_unmade_child(
         Some(found) if found.promoting.is_some() || found.ephemeral_owner.is_some() => {
             Err(Error::Stale)
         }
-        Some(found) if rules().delete_tokens && found.token > token => Err(Error::Stale),
         Some(found) if !unmade_head_matches(&found, expected) => Err(Error::Stale),
+        // One this making took is its own whatever its token, which its directory may not say yet:
+        // whoever took or placed it since drew another holder.
+        Some(found) if rules().delete_tokens && found.epoch == 0 && found.token > token => {
+            Err(Error::Stale)
+        }
         Some(found) => Ok(Step::Write(ended(found, holder), true)),
     })
     .await?;
