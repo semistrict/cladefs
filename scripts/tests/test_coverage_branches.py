@@ -26,13 +26,14 @@ class CoverageReport(unittest.TestCase):
         self.report.parent.mkdir()
         shutil.copyfile(script.SCRIPTS / self.report.name, self.report)
 
-    def export(self, name, paths, counts=(1, 0)):
-        files = []
+    def export(self, name, paths, counts=(1, 0), branches=True, more=()):
+        files = list(more)
         for path in paths:
             source = self.root / "crates" / path
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_text("fn run() { if ready() {} }\n")
-            files.append({"filename": f"/worker/crates/{path}", "branches": [[1, 15, 1, 22, *counts]]})
+            branch = [[1, 15, 1, 22, *counts]] if branches else []
+            files.append({"filename": f"/worker/crates/{path}", "branches": branch})
         target = self.root / f"{name}.json"
         target.write_text(json.dumps({"data": [{"files": files}]}))
         return target
@@ -43,7 +44,7 @@ class CoverageReport(unittest.TestCase):
     def test_each_pattern_must_match_across_the_combined_exports(self):
         first = self.export("first", ["local_cell/src/upload.rs"])
         second = self.export("second", ["local_cell/src/upload.rs", "bucket_cell/src/head.rs"], (0, 1))
-        result = self.run_report(first, second, "upload.rs", "head.rs")
+        result = self.run_report(first, second, "crates/local_cell/src/upload.rs", "head.rs")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("| local_cell/src/upload.rs | 2 | 0 | 100.0% |", result.stdout)
         self.assertIn("never true", result.stdout)
@@ -54,17 +55,19 @@ class CoverageReport(unittest.TestCase):
         self.assertIn("old/peers.rs", missing.stderr)
         self.assertEqual(missing.stdout, "")
 
-    def simulation(self, *more):
-        """An export of a file of each crate the simulation is there for, and of `more`."""
+    def simulation(self, *paths, **options):
+        """An export of a file of each crate the simulation is there for, and of `paths`."""
         for out in report.LEFT_OUT:
             (self.root / "crates" / out).mkdir(parents=True, exist_ok=True)
-        return self.export("full", [*(f"{crate}/src/lib.rs" for crate in report.SIMULATED), *more])
+        required = [f"{crate}/src/lib.rs" for crate in report.SIMULATED]
+        return self.export("full", [*required, *paths], **options)
 
     def test_the_simulation_reports_every_file_it_builds_but_those_left_out(self):
         # The hand-over, the drain and the Peer WAL were in no report (board 20210).
         new = ["cladefsd/src/drain.rs", "cladefsd/src/migration/handover.rs", "new_crate/src/lib.rs"]
         out = [f"{out}/src/lib.rs" for out in report.LEFT_OUT]
-        full = self.simulation(*new, *out, "cladefs/tests/madsim.rs")
+        elsewhere = {"filename": "/worker/tools/src/main.rs", "branches": [[1, 1, 1, 2, 1, 0]]}
+        full = self.simulation(*new, *out, "cladefs/tests/madsim.rs", more=[elsewhere])
         result = self.run_report(full, "--simulation")
         self.assertEqual(result.returncode, 0, result.stderr)
         for path in new:
@@ -80,6 +83,25 @@ class CoverageReport(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("local_cell", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_an_export_without_branches_is_refused(self):
+        result = self.run_report(self.simulation(branches=False), "--simulation")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cladefsd", result.stderr)
+
+    def test_code_after_a_files_unit_tests_is_reported(self):
+        # As local_cell/src/wal.rs has.
+        wal = "local_cell/src/wal.rs"
+        source = ["fn a() { if x {} }", "#[cfg(test)]", "#[rustfmt::skip]", "mod tests {",
+                  "    fn t() { if x {} }", "}", "fn recovers() { if x {} }"]
+        branches = [[line, 10, line, 11, 1, 0] for line in (1, 5, 7)]
+        full = self.simulation(more=[{"filename": f"/worker/crates/{wal}", "branches": branches}])
+        (self.root / "crates" / wal).write_text("\n".join(source))
+        result = self.run_report(full, "--simulation")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"| {wal} | 4 | 2 | 50.0% |", result.stdout)
+        self.assertIn("`recovers` (7)", result.stdout)
+        self.assertNotIn("`t`", result.stdout)
 
     def test_what_is_left_out_must_be_there(self):
         full = self.simulation()

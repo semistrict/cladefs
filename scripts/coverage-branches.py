@@ -30,8 +30,8 @@ from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
-# The crates whose code the full-stack simulation is there to exercise. An export without one is of
-# another build, or of a run that failed.
+# The crates whose code the full-stack simulation is there to exercise. An export without branches of
+# one is of another build, or of one that didn't record them.
 SIMULATED = {"bucket_cell", "cladefs_core", "cladefsd", "local_cell"}
 
 # What `--simulation` leaves out, a crate, a directory or a file under crates/, and why. Each must
@@ -52,15 +52,19 @@ def enclosing_function(lines: list[str], line: int) -> tuple[int, str]:
     return 0, "(top level)"
 
 
-def tests_start(lines: list[str]) -> int:
-    """The line (1-based) where the file's own unit tests begin, a top-level `#[cfg(test)]` module,
-    which a simulation never runs: past the end if it has none."""
+def tests(lines: list[str]) -> set[int]:
+    """The lines (1-based) of the file's own unit tests, its top-level `#[cfg(test)]` modules, which
+    a simulation never runs. Code of the file's may follow them, as in local_cell/src/wal.rs."""
+    found: set[int] = set()
     for at, line in enumerate(lines):
-        if line.startswith("#[cfg(test)]"):
-            following = next((rest for rest in lines[at + 1 :] if not rest.startswith("#[")), "")
-            if re.match(r"(pub(\([^)]*\))? )?mod \w+ \{", following):
-                return at + 1
-    return len(lines) + 1
+        if not line.startswith("#[cfg(test)]"):
+            continue
+        opens = next((n for n in range(at + 1, len(lines)) if not lines[n].startswith("#[")), at)
+        if re.match(r"(pub(\([^)]*\))? )?mod \w+ \{", lines[opens]):
+            # rustfmt puts a top-level item's closing brace at the line's start, and nothing within.
+            closes = next((n for n in range(opens, len(lines)) if lines[n].startswith("}")), opens)
+            found.update(range(at + 1, closes + 2))
+    return found
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -68,21 +72,22 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def simulated(name: str) -> bool:
     """Whether the simulation's report has the file `name`, a path under crates/."""
-    return "/src/" in name and not any(
+    return name.split("/")[1] == "src" and not any(
         name == out or name.startswith(f"{out}/") for out in LEFT_OUT)
 
 
 def merged(
-    exports: list[dict], wanted: Callable[[str], bool]
+    exports: list[dict], wanted: Callable[[str, str], bool]
 ) -> dict[str, dict[tuple[int, int], list[int]]]:
-    """The branch sides of each file under crates/ that is `wanted`, by (line, column): how often
-    each was taken and not, over every export, once however many records name it (a branch in a
+    """The branch sides of each file under crates/ that is `wanted`, by its path there and its whole
+    one, and that has any, by (line, column): how often each was taken and not, over every export, once however many records name it (a branch in a
     macro's expansion is recorded once per expansion)."""
     files: dict[str, dict[tuple[int, int], list[int]]] = defaultdict(lambda: defaultdict(lambda: [0, 0]))
     for export in exports:
         for each in export["data"][0]["files"]:
-            name = re.sub(r"^(?:.*/)?crates/", "", each["filename"])
-            if not wanted(name):
+            path = each["filename"]
+            _, crates, name = f"/{path}".rpartition("/crates/")
+            if not (crates and "/" in name and each["branches"] and wanted(name, path)):
                 continue
             sides = files[name]
             for line, column, _end_line, _end_column, taken, not_taken, *_ in each["branches"]:
@@ -121,13 +126,19 @@ def main() -> int:
         parser.error("supply coverage JSON and either patterns or --simulation")
     exports = [json.loads(Path(path).read_text()) for path in paths]
     if args.simulation:
-        files = merged(exports, simulated)
+        files = merged(exports, lambda name, _: simulated(name))
         missing = SIMULATED - {name.split("/")[0] for name in files}
         if gone := [out for out in LEFT_OUT if not (ROOT / "crates" / out).exists()]:
             raise SystemExit("LEFT_OUT names what is gone: " + ", ".join(sorted(gone)))
     else:
-        files = merged(exports, lambda name: any(pattern in name for pattern in patterns))
-        missing = {pattern for pattern in patterns if not any(pattern in name for name in files)}
+        missing = patterns.copy()
+
+        def wanted(_: str, path: str) -> bool:
+            matches = {pattern for pattern in patterns if pattern in path}
+            missing.difference_update(matches)
+            return bool(matches)
+
+        files = merged(exports, wanted)
     if missing:
         raise SystemExit("coverage export missing: " + ", ".join(sorted(missing)))
     report, totals = [], [0, 0]
@@ -135,8 +146,8 @@ def main() -> int:
     print("|---|---:|---:|---:|")
     for name in sorted(files):
         lines = (ROOT / "crates" / name).read_text().splitlines()
-        end = tests_start(lines)
-        sides = {at: counts for at, counts in files[name].items() if at[0] < end}
+        aside = tests(lines)
+        sides = {at: counts for at, counts in files[name].items() if at[0] not in aside}
         missed = untaken(sides)
         total = 2 * len(sides)
         if not total:
