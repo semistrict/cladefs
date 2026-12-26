@@ -103,8 +103,8 @@ const FIFREEZE: libc::Ioctl = 0xc004_5877_u32 as libc::Ioctl;
 const FITHAW: libc::Ioctl = 0xc004_5878_u32 as libc::Ioctl;
 
 /// Freezes and thaws the filesystem mounted on `mount`, so that it has freed what it was freeing:
-/// `sync` alone leaves XFS's background inactivation of unlinked inodes (inodegc) queued and ext4's
-/// freed blocks waiting on its journal's commit callback, and a trim skips blocks not yet free.
+/// `sync` alone leaves freed blocks waiting on ext4's journal's commit callback, and a trim skips
+/// blocks not yet free.
 fn quiesce(mount: &str) {
     let mnt = fs::File::open(mount).unwrap();
     for (request, name) in [(FIFREEZE, "FIFREEZE"), (FITHAW, "FITHAW")] {

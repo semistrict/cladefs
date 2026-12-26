@@ -8,7 +8,7 @@
 //!
 //! - On Linux: [`firecracker`] spawns Firecracker directly (`--api-sock`, `--enable-pci`), places
 //!   each VM in a per-VM cgroup v2 leaf for `cladefsd`'s memory governor, configures `F_DISK`
-//!   XFS-DAX (`cladefs` + backend-served `pmem` + `Mappings` memory backend), optional
+//!   ext4-DAX (`cladefs` + backend-served `pmem` + `Mappings` memory backend), optional
 //!   `virtio-balloon` (`free_page_reporting: true`), and optional TAP + userspace egress-policy
 //!   networking (`machine_net`).
 //! - On arm64 macOS: [`hvf`] spawns `machined-vm` (board 13460) running `libmachine` on

@@ -143,7 +143,7 @@ impl ExtentDaemon {
     /// Imports an OCI image layout, tar archive, host directory, or raw disk image into a new
     /// `F_DISK` `block_device::BlockDevice` cell of `tenant`'s, of `capacity` bytes, on the daemon
     /// this process runs ([`ExtentDaemon::start`]). A machine boots from it with a disk extent
-    /// device (`disk: true`) and `root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw`.
+    /// device (`disk: true`) and `root=/dev/vext0 rootfstype=ext4 rootflags=dax=always rw`.
     pub fn import_disk(
         &self,
         tenant: u64,

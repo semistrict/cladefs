@@ -239,7 +239,7 @@ async fn serve_memory(
 }
 
 /// Imports an OCI image layout, tar archive, or host directory into a new managed `F_DISK`
-/// `block_device::BlockDevice` cell formatted as ext4 or XFS.
+/// `block_device::BlockDevice` cell formatted as ext4.
 async fn import_disk(
     daemon: &Arc<Daemon>,
     tenant: u64,

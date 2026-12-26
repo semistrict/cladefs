@@ -5,8 +5,11 @@ dax: add optional dax_operations->flush hook for dirty tracking
 Allow a DAX device driver (such as virtio_extent F_DISK) to supply an
 optional flush callback invoked by dax_flush() and after
 dax_copy_from_iter(), so the guest tracks dirty DAX byte ranges directly
-instead of relying on host-side UFFD write-protection faults. Also flush
-the destination range after copy-around and unshare copies in fs/dax.c.
+instead of relying on host-side UFFD write-protection faults.
+
+The copies fs/dax.c makes of shared extents (dax_iomap_copy_around(),
+dax_unshare_iter()) don't call it: ext4, the only filesystem on such a
+device, shares none.
 
 diff --git a/drivers/dax/super.c b/drivers/dax/super.c
 --- a/drivers/dax/super.c
@@ -61,27 +64,6 @@ diff --git a/drivers/dax/super.c b/drivers/dax/super.c
  EXPORT_SYMBOL_GPL(dax_flush);
  
  void dax_write_cache(struct dax_device *dax_dev, bool wc)
-diff --git a/fs/dax.c b/fs/dax.c
---- a/fs/dax.c
-+++ b/fs/dax.c
-@@ -1366,7 +1366,7 @@ static int dax_iomap_copy_around(loff_t pos, uint64_t length, size_t align_size,
- 		}
- 	}
- out:
--	if (zero_edge)
-+	if (!ret)
- 		dax_flush(srcmap->dax_dev, daddr, size);
- 	return ret ? -EIO : 0;
- }
-@@ -1469,6 +1469,8 @@ static int dax_unshare_iter(struct iomap_iter *iter)
- 
- 	if (copy_mc_to_kernel(daddr, saddr, copy_len) != 0)
- 		ret = -EIO;
-+	else
-+		dax_flush(iomap->dax_dev, daddr, copy_len);
- 
- out_unlock:
- 	dax_read_unlock(id);
 diff --git a/include/linux/dax.h b/include/linux/dax.h
 --- a/include/linux/dax.h
 +++ b/include/linux/dax.h

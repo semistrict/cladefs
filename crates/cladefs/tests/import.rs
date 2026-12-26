@@ -115,7 +115,7 @@ fn cladefsctl(control: &Path, args: &[&str]) -> (bool, String, String) {
 }
 
 /// `cladefsctl import` and the daemon's `ImportImage` RPC build sparse `BlockDevice`
-/// disk cells (XFS, ext4, raw) from OCI layouts, tarballs, and host directories, with optional
+/// disk cells (ext4, raw) from OCI layouts, tarballs, and host directories, with optional
 /// `--version` and `--ephemeral`, and refuse unspecified cell kinds and import filesystems.
 #[test]
 fn cladefsctl_and_daemon_import_disk_cells() {
@@ -176,7 +176,9 @@ fn cladefsctl_and_daemon_import_disk_cells() {
     drop(disk_client);
 
     // 2b. `cladefsctl create` defaults to `Kind::Disk`; `CellKind::Unspecified` and
-    //     `ImportFilesystem::Unspecified` are refused with INVALID_ARGUMENT (EINVAL).
+    //     `ImportFilesystem::Unspecified` are refused with INVALID_ARGUMENT (EINVAL), and
+    //     `ImportFilesystem::Xfs`, which older clients may ask for, with
+    //     FAILED_PRECONDITION (ENOTSUP).
     let (ok, disk_out, stderr) = cladefsctl(&control, &["create", "16777216"]);
     assert!(ok, "cladefsctl create failed: {stderr}");
     let created_disk: cladefs::CellId = disk_out.trim().parse().unwrap();
@@ -197,19 +199,24 @@ fn cladefsctl_and_daemon_import_disk_cells() {
         .unwrap_err();
     assert_eq!(unspecified_create.code(), tonic::Code::InvalidArgument);
 
-    let unspecified_import = daemon
-        .runtime
-        .block_on(daemon.client.import_image(ImportImageRequest {
-            capacity: 16 << 20,
-            image: layout.to_str().unwrap().to_owned(),
-            reference: "sample:1".to_owned(),
-            tenant: 0,
-            filesystem: ImportFilesystem::Unspecified as i32,
-            make_version: false,
-            ephemeral: false,
-        }))
-        .unwrap_err();
-    assert_eq!(unspecified_import.code(), tonic::Code::InvalidArgument);
+    for (filesystem, refusal) in [
+        (ImportFilesystem::Unspecified, tonic::Code::InvalidArgument),
+        (ImportFilesystem::Xfs, tonic::Code::FailedPrecondition),
+    ] {
+        let refused = daemon
+            .runtime
+            .block_on(daemon.client.import_image(ImportImageRequest {
+                capacity: 512 << 20,
+                image: layout.to_str().unwrap().to_owned(),
+                reference: "sample:1".to_owned(),
+                tenant: 0,
+                filesystem: filesystem.into(),
+                make_version: false,
+                ephemeral: false,
+            }))
+            .unwrap_err();
+        assert_eq!(refused.code(), refusal, "{filesystem:?}: {refused}");
+    }
 
     // 3. Host directory import into an ephemeral ext4 disk cell via control RPC.
     let host_dir = dir.path().join("host-dir");
@@ -351,59 +358,4 @@ fn a_small_ext4_import_grows_with_enough_inodes() {
         let said = dumped_ext4_import(size, 1);
         assert_eq!(dumped_field(&said, "Inodes per group"), "8192", "{size}: {said}");
     }
-}
-
-/// `DiskFs::Xfs` formats with XFS's modern `reflink=1` default (`XFS_SB_FEAT_RO_COMPAT_REFLINK`)
-/// while keeping `metadir=0` (`XFS_SB_FEAT_INCOMPAT_METADIR` unset) for Linux < 6.13 host/guest
-/// compatibility.
-#[test]
-fn xfs_import_enables_reflink_and_disables_metadir() {
-    use cladefs::import::{DiskFs, DiskImporter};
-    use std::process::Command;
-
-    let dir = tempfile::tempdir().unwrap();
-    let host_root = dir.path().join("root");
-    std::fs::create_dir_all(&host_root).unwrap();
-    std::fs::write(host_root.join("hello"), b"world\n").unwrap();
-
-    let mut importer = DiskImporter::new(300 << 20, DiskFs::Xfs).unwrap();
-    importer.apply_host_dir(&host_root).unwrap();
-    let img_path = dir.path().join("out.xfs");
-    importer.write_to_image_file(&img_path).unwrap();
-
-    let xfs_db = common::host_tool("xfs_db");
-    let out = Command::new(&xfs_db)
-        .args(["-r", "-c", "sb 0", "-c", "print features_ro_compat features_incompat"])
-        .arg(&img_path)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "xfs_db failed: {}", String::from_utf8_lossy(&out.stderr));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let parse_hex = |field: &str| -> u32 {
-        let line = stdout
-            .lines()
-            .find(|l| l.trim_start().starts_with(field))
-            .unwrap_or_else(|| panic!("missing {field} in xfs_db output: {stdout:?}"));
-        let hex = line
-            .split("0x")
-            .nth(1)
-            .and_then(|s| s.split_whitespace().next())
-            .unwrap_or_else(|| panic!("unexpected {field} line: {line:?}"));
-        u32::from_str_radix(hex, 16).unwrap_or_else(|e| panic!("parsing {field} hex {hex:?}: {e}"))
-    };
-
-    const XFS_SB_FEAT_RO_COMPAT_REFLINK: u32 = 1 << 2;
-    const XFS_SB_FEAT_INCOMPAT_METADIR: u32 = 1 << 8;
-    let ro_compat = parse_hex("features_ro_compat");
-    let incompat = parse_hex("features_incompat");
-    assert_ne!(
-        ro_compat & XFS_SB_FEAT_RO_COMPAT_REFLINK,
-        0,
-        "XFS image should use default reflink=1 (features_ro_compat = 0x{ro_compat:x})"
-    );
-    assert_eq!(
-        incompat & XFS_SB_FEAT_INCOMPAT_METADIR,
-        0,
-        "XFS image should keep metadir=0 (features_incompat = 0x{incompat:x})"
-    );
 }

@@ -47,18 +47,6 @@ pub fn cladefs_guest_should_run() -> ShouldRun {
     ShouldRun::Yes
 }
 
-/// cladefs: whether a test of Fxfs under the guest kernel's fault injection runs: on the debug
-/// kernel alone, CLADEFS_GUEST_KERNEL_BUILD=debug, whose fault injection it uses (failslab,
-/// fail_page_alloc), and where [`cladefs_guest_should_run`]'s do.
-pub fn fault_injection_should_run() -> ShouldRun {
-    if std::env::var("CLADEFS_GUEST_KERNEL_BUILD").as_deref() != Ok("debug") {
-        return ShouldRun::No(
-            "fault injection is the debug kernel's: CLADEFS_GUEST_KERNEL_BUILD=debug",
-        );
-    }
-    cladefs_guest_should_run()
-}
-
 /// cladefs: how many times slower than a release one the guest kernel is, by its kind,
 /// CLADEFS_GUEST_KERNEL_BUILD's (a release one if
 /// unset): what a test's time limits scale by (TASK-168). The debug kernel's measured: its checks
@@ -68,11 +56,11 @@ pub fn fault_injection_should_run() -> ShouldRun {
 pub fn guest_kernel_slowness() -> anyhow::Result<f64> {
     match std::env::var("CLADEFS_GUEST_KERNEL_BUILD").unwrap_or_default().as_str() {
         "" | "release" => Ok(1.0),
-        "debug" | "rust-checks" | "coverage" | "xfs-debug" | "ext4-debug" => Ok(1.5),
+        "debug" | "rust-checks" | "coverage" | "ext4-debug" => Ok(1.5),
         "kasan" => Ok(4.0),
         kind => anyhow::bail!(
-            "CLADEFS_GUEST_KERNEL_BUILD is release, debug, kasan, xfs-debug, ext4-debug, coverage or \
-             rust-checks, not {kind:?}"
+            "CLADEFS_GUEST_KERNEL_BUILD is release, debug, kasan, ext4-debug, coverage or rust-checks, \
+             not {kind:?}"
         ),
     }
 }

@@ -6,7 +6,7 @@
 # Linux and KVM (crates/libmachine/scripts/linux-test-env.sh builds it; the linux_test_env example
 # imports it into a cell of cladefs's daemon and boots a machine with nested virtualization on it).
 # The machine has no network: everything the tests fetch is fetched here.
-FROM rust:1-bookworm
+FROM rust:1-trixie
 
 # The host's packages, as a test host installs them (scripts/host-packages.sh).
 COPY work/scripts/host-packages.sh work/scripts/host-packages.txt /work/scripts/

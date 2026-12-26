@@ -10,25 +10,8 @@
 //! fresh daemon on an empty managed disk root and empty part cache, and placing the disk cell cold
 //! from the bucket with an incremented placement token.
 //!
-//! Guest side provides `/dev/vext0` readiness, XFS `dax=always` / ext4 `dax` formatting, mounting,
-//! crash journal replay, and `xfs_repair -n` / `e2fsck -f -n` verification.
-
-/// Filesystem hosted on `/dev/vext0` (`F_DISK` DAX block device).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FsKind {
-    Xfs,
-    Ext4,
-}
-
-#[cfg(feature = "host")]
-impl FsKind {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Xfs => "xfs",
-            Self::Ext4 => "ext4",
-        }
-    }
-}
+//! Guest side provides `/dev/vext0` readiness, making its ext4, mounting it `-o dax`, replaying its
+//! journal after a crash, and checking it with `e2fsck -f -n`.
 
 #[cfg(feature = "host")]
 pub mod host {
@@ -265,10 +248,9 @@ pub mod host {
 
 #[cfg(feature = "guest")]
 pub mod guest {
-    use super::FsKind;
     use crate::guest_dax::{make_ext4, run};
     use nix::libc;
-    use std::ffi::{CStr, CString};
+    use std::ffi::CString;
     use std::fs;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -291,19 +273,19 @@ pub mod guest {
         );
     }
 
-    fn mount_raw(fstype: &CStr, options: &str) {
+    fn mount(options: &str) {
         fs::create_dir_all(MNT).expect("create mountpoint");
         let source = CString::new(DEVICE).unwrap();
         let target = CString::new(MNT).unwrap();
         let data = CString::new(options).unwrap();
         // SAFETY: NUL-terminated C strings valid for the duration of the syscall.
         let ret = unsafe {
-            libc::mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), 0, data.as_ptr().cast())
+            libc::mount(source.as_ptr(), target.as_ptr(), c"ext4".as_ptr(), 0, data.as_ptr().cast())
         };
         assert_eq!(
             ret,
             0,
-            "mount({DEVICE}, {MNT}, {fstype:?}, {options:?}): {}",
+            "mount({DEVICE}, {MNT}, {options:?}): {}",
             std::io::Error::last_os_error()
         );
     }
@@ -315,39 +297,27 @@ pub mod guest {
         assert_eq!(ret, 0, "umount({MNT}): {}", std::io::Error::last_os_error());
     }
 
-    /// Formats `/dev/vext0` as `fs` (4 KiB blocks; skips full discard on fresh zero cells).
-    pub fn mkfs(fs: FsKind) {
-        match fs {
-            FsKind::Xfs => run("mkfs.xfs", &["-K", "-f", "-b", "size=4096", DEVICE]),
-            FsKind::Ext4 => make_ext4(DEVICE, None),
-        }
+    /// Makes `/dev/vext0`'s ext4, over all of it.
+    pub fn mkfs() {
+        make_ext4(DEVICE, None);
     }
 
-    /// Mounts `/dev/vext0` on `/mnt/disk` with DAX enabled (`dax=always` on XFS, `dax` on ext4).
-    pub fn mount_dax(fs: FsKind) {
-        match fs {
-            FsKind::Xfs => mount_raw(c"xfs", "dax=always"),
-            FsKind::Ext4 => mount_raw(c"ext4", "dax"),
-        }
+    /// Mounts `/dev/vext0` on `/mnt/disk` with DAX on.
+    pub fn mount_dax() {
+        mount("dax");
     }
 
     /// Replays the filesystem journal after an unclean `SIGKILL` crash (mount + clean unmount),
     /// then checks it ([`fsck`]).
-    pub fn replay_and_fsck(fs: FsKind) {
-        match fs {
-            FsKind::Xfs => mount_raw(c"xfs", "dax=always"),
-            FsKind::Ext4 => mount_raw(c"ext4", ""),
-        }
+    pub fn replay_and_fsck() {
+        mount("");
         umount();
-        fsck(fs);
+        fsck();
     }
 
-    /// Checks the unmounted filesystem of `/dev/vext0`, changing nothing (`xfs_repair -n` or
-    /// `e2fsck -f -n`), which must find no error.
-    pub fn fsck(fs: FsKind) {
-        match fs {
-            FsKind::Xfs => run("xfs_repair", &["-n", DEVICE]),
-            FsKind::Ext4 => run("e2fsck", &["-f", "-n", DEVICE]),
-        }
+    /// Checks the unmounted filesystem of `/dev/vext0`, changing nothing (`e2fsck
+    /// -f -n`), which must find no error.
+    pub fn fsck() {
+        run("e2fsck", &["-f", "-n", DEVICE]);
     }
 }

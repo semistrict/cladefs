@@ -612,7 +612,7 @@ pub(crate) async fn create_minted_with_fsync(
 }
 
 /// Makes an `F_DISK` `block_device::BlockDevice` cell at `path` on `daemon`, which must not exist
-/// (`EEXIST`), of `capacity` bytes, holding an XFS, ext4, or raw disk image built from `image`
+/// (`EEXIST`), of `capacity` bytes, holding an ext4 or raw disk image built from `image`
 /// (an OCI image layout, a single tar layer, a host directory, or a raw disk image file).
 pub(crate) async fn import_disk(
     daemon: &Arc<Daemon>,

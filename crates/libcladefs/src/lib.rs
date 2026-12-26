@@ -343,8 +343,7 @@ impl Daemon {
     }
 
     /// Imports an OCI image layout, tar archive, host directory, or raw disk image into a new
-    /// managed `F_DISK` `block_device::BlockDevice` cell formatted as `options.fs` (XFS, ext4, or
-    /// raw).
+    /// managed `F_DISK` `block_device::BlockDevice` cell formatted as `options.fs` (ext4 or raw).
     pub async fn import_disk(
         &self,
         tenant: u64,

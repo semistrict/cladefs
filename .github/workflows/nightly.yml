@@ -7,8 +7,7 @@
 # bucket on the runner (RustFS, scripts/test-e2e-rustfs.sh). The nightly suite (`runner list --tag
 # nightly`): the default suite's cases and the guest kernel's, which it lacked (snapshots,
 # volumes, pjdfstest), the others cheap on a release kernel (TASK-160.29), and xfstests: its dax
-# group on XFS and ext4, and quick, clone, log and shutdown on XFS with dax=always, their known
-# failures checked (board 19691). Built once, its
+# group and its wider ones, their known failures checked (board 19691). Built once, its
 # artifacts and kernel shared by a matrix of jobs, each a part of the suite (`--shard K/N`), within
 # a runner's time and its 16 GB; their results each job's artifact. And guest/sim whole, which CI
 # runs whole only when what it tests changed (scripts/guest-sim-scope.py): 3,000 seeds of each of
@@ -282,42 +281,33 @@ jobs:
             /mnt/nightly/results/**/*.log
             /mnt/nightly/results/**/*.json
 
-  # The guest kernels whose filesystem checks itself (scripts/build-guest-kernel.sh): XFS all the
-  # time (XFS_DEBUG) and when asked (online scrub; board 19711), and ext4 its free space, extents and
-  # journal (CLADEFS_GUEST_KERNEL_EXT4_DEBUG).
+  # The guest kernel whose ext4 checks its free space, extents and journal
+  # (scripts/build-guest-kernel.sh's CLADEFS_GUEST_KERNEL_EXT4_DEBUG).
   guest-fs-debug-kernel:
-    name: guest-fs-debug-kernel (${{ matrix.fs }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        fs: [xfs, ext4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/guest-host
       - uses: ./.github/actions/guest-kernel
         id: kernel
         with:
-          kind: ${{ matrix.fs }}-debug
+          kind: ext4-debug
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: guest-${{ matrix.fs }}-debug-kernel
+          name: guest-ext4-debug-kernel
           path: ${{ steps.kernel.outputs.vmlinux }}
           retention-days: 3
 
-  # xfstests' broad cases again, on those kernels: of XFS, the tests that inject errors into it, or
-  # scrub it, which no other kernel of the nightly's runs, and an online check of the filesystem
-  # after each other test.
+  # xfstests' broad cases again, on that kernel.
   guest-fs-debug:
-    name: guest-fs-debug (${{ matrix.fs }}, ${{ matrix.part }}/4)
+    name: guest-fs-debug (${{ matrix.part }}/4)
     needs: [guest-build, guest-fs-debug-kernel]
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
-        fs: [xfs, ext4]
         part: [1, 2, 3, 4]
     env:
       WORK: /mnt/nightly
@@ -329,7 +319,7 @@ jobs:
           name: guest-artifacts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: guest-${{ matrix.fs }}-debug-kernel
+          name: guest-ext4-debug-kernel
           path: fs-debug
       - name: Unpack the artifacts, with the kernel that checks itself
         run: |
@@ -340,7 +330,7 @@ jobs:
           rm guest.tar
           mv fs-debug/vmlinux "$WORK/vmlinux"
           cat "$WORK/artifacts/artifacts.txt"
-      - name: xfstests on the ${{ matrix.fs }}-debug kernel, part ${{ matrix.part }}
+      - name: xfstests on the ext4-debug kernel, part ${{ matrix.part }}
         timeout-minutes: 300
         run: |
           vmstat -w -t 60 &
@@ -348,10 +338,10 @@ jobs:
           trap 'kill "$vmstat"' EXIT
           sudo --preserve-env env "PATH=$PATH" "HOME=$HOME" "TMPDIR=$WORK/tmp" \
             "CLADEFS_E2E_PREBUILT=$WORK/artifacts" "CLADEFS_GUEST_KERNEL=$WORK/vmlinux" \
-            CLADEFS_GUEST_KERNEL_BUILD=${{ matrix.fs }}-debug \
+            CLADEFS_GUEST_KERNEL_BUILD=ext4-debug \
             CLADEFS_FIRECRACKER_JAIL=1 CLADEFS_FIRECRACKER_SECCOMP=real \
             "CLADEFS_E2E_RESULTS=$WORK/results" \
-            scripts/test-e2e-rustfs.sh dax-disk-xfstests-${{ matrix.fs }}-broad-${{ matrix.part }}
+            scripts/test-e2e-rustfs.sh dax-disk-xfstests-broad-${{ matrix.part }}
       - name: Give the results to the runner's user
         if: always()
         run: sudo chown -R "$USER" "$WORK"
@@ -361,15 +351,14 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: guest-${{ matrix.fs }}-debug-${{ matrix.part }}
+          name: guest-ext4-debug-${{ matrix.part }}
           path: |
             /mnt/nightly/results/**/*.txt
             /mnt/nightly/results/**/*.log
             /mnt/nightly/results/**/*.json
 
-  # The debug guest kernel (KCSAN, lockdep, DEBUG_ATOMIC_SLEEP, DEBUG_VM, FAILSLAB,
-  # FAIL_PAGE_ALLOC, XFS_DEBUG): exercises dax-disk-ext4-faults' and dax-disk-xfs-cow's
-  # fault-injection, dirty 2 MiB entries and always_cow, and checks data races/locking across F_DISK DAX paths under preempt=full.
+  # The debug guest kernel (KCSAN, lockdep, DEBUG_ATOMIC_SLEEP, DEBUG_VM): checks data races and
+  # locking across F_DISK's DAX paths under preempt=full.
   guest-debug-kernel:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -387,8 +376,8 @@ jobs:
           retention-days: 3
 
   # Focused DAX & kernel-patch cases on the debug kernel with full preemption (`preempt=full`),
-  # opening preemption windows across virtio_extent and fs/dax.c while KCSAN, lockdep, DEBUG_VM,
-  # XFS_DEBUG, and failslab/fail_page_alloc are active.
+  # opening preemption windows across virtio_extent and fs/dax.c while KCSAN, lockdep and
+  # DEBUG_VM are active.
   guest-debug:
     name: guest-debug
     needs: [guest-build, guest-debug-kernel]
@@ -428,11 +417,9 @@ jobs:
             CLADEFS_FIRECRACKER_JAIL=1 CLADEFS_FIRECRACKER_SECCOMP=real \
             "CLADEFS_E2E_RESULTS=$WORK/results" \
             scripts/test-e2e-rustfs.sh \
-              dax-disk-ext4-faults \
-              dax-disk-xfs-cow \
-              dax-disk-xfs-reflink \
-              dax-disk-dirty-tracking-xfs \
-              dax-disk-dirty-tracking-ext4 \
+              dax-disk-faults \
+              dax-disk-file-stress \
+              dax-disk-dirty-tracking \
               dax-disk-resize \
               dax-disk
       - name: Give the results to the runner's user

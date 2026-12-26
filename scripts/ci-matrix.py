@@ -280,11 +280,7 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
         ))
 
     if want("guest"):
-        linux.append(linux_entry(
-            "guest",
-            "guest",
-            packages="xfsprogs",
-        ))
+        linux.append(linux_entry("guest", "guest"))
 
     if want("go"):
         linux.append(linux_entry("go", "go"))

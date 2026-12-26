@@ -43,18 +43,18 @@ mod tests {
     fn lists() -> [(&'static str, String); 2] {
         [
             ("generic", "# made\n\n001 rw auto quick\n013 auto\n470 auto quick dax\n".into()),
-            ("xfs", "001 db auto quick\n550 auto quick dax\n".into()),
+            ("ext4", "001 auto quick\n550 auto quick dax\n".into()),
         ]
     }
 
     #[test]
     fn picks_are_groups_and_tests_each_once() {
-        let pick = |picks: &[&str]| select(&lists(), picks, &["xfs/550"]);
+        let pick = |picks: &[&str]| select(&lists(), picks, &["ext4/550"]);
         assert_eq!(
             pick(&["dax", "quick", "generic/013"]).unwrap(),
-            ["generic/001", "generic/013", "generic/470", "xfs/001"]
+            ["generic/001", "generic/013", "generic/470", "ext4/001"]
         );
-        assert_eq!(pick(&["xfs/550"]).unwrap(), ["xfs/550"]);
+        assert_eq!(pick(&["ext4/550"]).unwrap(), ["ext4/550"]);
     }
 
     #[test]
@@ -63,6 +63,6 @@ mod tests {
             assert!(select(&lists(), &["quick", nothing], &[]).unwrap_err().contains(nothing));
         }
         // Every test of the group excluded.
-        assert!(select(&lists(), &["dax"], &["generic/470", "xfs/550"]).is_err());
+        assert!(select(&lists(), &["dax"], &["generic/470", "ext4/550"]).is_err());
     }
 }
