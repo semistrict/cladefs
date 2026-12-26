@@ -6,7 +6,7 @@ Paths below are relative to the repository root.
 ## Trace a disk flush
 
 1. In [the guest driver](../guest/linux/drivers/virtio_extent), `driver.c` negotiates `VIRTIO_EXTENT_F_DISK` and registers the disks.
-   In `disk.c`, `vext_disk_submit_bio` handles block reads, writes, flushes and discards.
+   In `disk.c`, `vext_disk_submit_bio` handles block reads, writes, flushes, discards and zeroed ranges.
    `vext_disk_mark_dirty` also receives filesystem DAX flushes through the hook added by [patch 0016](../guest/linux/patches/0016-dax-ops-flush-hook.patch).
    Follow `vext_disk_flush_locked` to `vext_disk_commit_runs` for the dirty ranges sent to the host.
 2. In [virtio_extent](../crates/virtio_extent/src), `config.rs` defines the VMM's device settings.

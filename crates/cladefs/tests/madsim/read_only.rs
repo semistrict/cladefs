@@ -11,7 +11,8 @@
 //!   version drops, overwrites, and GC passes until the last reader closes.
 
 use super::{
-    Bound, Ended, block_of, connect, guest, hosts, manager, master_key, world, world_of_objects,
+    Bound, Ended, RemoveFailpoint, block_of, connect, guest, hosts, manager, master_key, world,
+    world_of_objects,
 };
 use bucket_cell::Bucket as _;
 use bucket_cell::collector::Collector;
@@ -1423,12 +1424,6 @@ async fn version_fork_and_open_recover_from_reader_pin_expiry() {
         })
         .await
         .unwrap();
-    struct RemoveFailpoint(&'static str);
-    impl Drop for RemoveFailpoint {
-        fn drop(&mut self) {
-            fail::remove(self.0);
-        }
-    }
     let retired = Arc::clone(&cached1);
     let fork_kept_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fired_cb = Arc::clone(&fork_kept_fired);
