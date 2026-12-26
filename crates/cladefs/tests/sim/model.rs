@@ -110,11 +110,21 @@ pub enum Publicness {
     Yes,
 }
 
+/// Whether an ephemeral cell's live migration is under way, for all its manager was told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Migrating {
+    No,
+    /// One's start gave no answer: it may be, to that one's target or to an earlier one's, until its
+    /// manager ends it.
+    Maybe,
+    /// To this host, which holds its prepared receiver.
+    To(u8),
+}
+
 /// Ephemeral-cell lifecycle state tracked alongside [`CellModel`].
 #[derive(Clone, Debug)]
 pub struct EphemeralModel {
-    /// Target host currently holding a prepared live-migration receiver (`MigrateEphemeral`).
-    pub migrating_to: Option<u8>,
+    pub migrating: Migrating,
     /// True after `PrepareEphemeralPromotion` staged cold data before `PromoteEphemeral`, or was
     /// asked to without an answer.
     pub promotion_prepared: bool,
@@ -296,7 +306,7 @@ impl CellModel {
             next_seq: 1,
             head_durable: false,
             ephemeral: ephemeral_incarnation.map(|owner_incarnation| EphemeralModel {
-                migrating_to: None,
+                migrating: Migrating::No,
                 promotion_prepared: false,
                 promotion_unanswered: false,
                 owner_incarnation,
@@ -338,6 +348,10 @@ impl CellModel {
 
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral.is_some()
+    }
+
+    pub fn migrating(&self) -> Migrating {
+        self.ephemeral.as_ref().map_or(Migrating::No, |ephemeral| ephemeral.migrating)
     }
 
     pub fn is_wal(&self) -> bool {
@@ -399,7 +413,7 @@ impl CellModel {
             | bit(self.durable.keys().any(|e| e.cell == self.cell), 6)
             | bit(self.forked, 7)
             | bit(self.is_ephemeral(), 8)
-            | bit(self.ephemeral.as_ref().is_some_and(|e| e.migrating_to.is_some()), 9)
+            | bit(self.migrating() != Migrating::No, 9)
             | bit(self.ephemeral.as_ref().is_some_and(|e| e.promotion_prepared), 10)
             | bit(self.guest_open, 11)
             | bit(!self.versions.is_empty(), 12)
@@ -669,7 +683,7 @@ impl CellModel {
         self.opened_by_owner = false;
         self.promote_all_to_cold();
         if let Some(ephemeral) = self.ephemeral.as_mut() {
-            (ephemeral.migrating_to, ephemeral.owner_incarnation) = (None, incarnation);
+            (ephemeral.migrating, ephemeral.owner_incarnation) = (Migrating::No, incarnation);
         }
     }
 

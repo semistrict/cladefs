@@ -11,7 +11,7 @@ use super::cluster::{Cluster, ClusterState, HostSeat, boot_cluster_host};
 use super::config::{BucketFaultLevel, ClusterConfig};
 use super::coverage_guards::SimCellKind;
 use super::executor::{ExecCtx, connect_guest_of, open_cell_of};
-use super::model::is_loss_error;
+use super::model::{Migrating, is_loss_error};
 use super::observer::Outcome;
 use bucket_cell::cell::Kind;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -363,9 +363,8 @@ impl ExecCtx {
                     || !known.surely_its_owners()
                     || known.maybe_deleted
                     || known.promotion_unfinished
-                    || ephemeral.is_some_and(|e| {
-                        e.migrating_to.is_some() || e.promotion_prepared || e.promotion_unanswered
-                    })
+                    || known.migrating() != Migrating::No
+                    || ephemeral.is_some_and(|e| e.promotion_prepared || e.promotion_unanswered)
             });
             let id = bucket_cell::layout::CellId { tenant: cell.tenant, id: cell.id };
             let head = bucket_cell::head::get(bucket, id).await.expect("a copied bucket reads");

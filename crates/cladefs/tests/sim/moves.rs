@@ -13,7 +13,7 @@ use super::cluster::{Cluster, peer};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, answer, told, verify_extents_on_guest};
 use super::heal::{AGAIN_AFTER, HEALED_WITHIN};
-use super::model::{CellModel, Crash};
+use super::model::{CellModel, Crash, Migrating};
 use super::observer::Outcome;
 use super::ops::{Beside, During, HandoverAction, NetFaultKind};
 use bucket_cell::layout::{CellId, Head};
@@ -234,15 +234,39 @@ impl ExecCtx {
         let req = MigrateEphemeralCellRequest { peer: peer(dst).to_string(), tenant, cell };
         match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.migrate_ephemeral_cell(req)).await {
             Ok(Ok(_)) => {
-                if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                    eph.migrating_to = Some(dst);
-                }
+                self.note_migrating(idx, Migrating::To(dst));
                 self.observer().milestone("ephemeral_migration_started");
                 Outcome::Done
             }
             Ok(Err(st)) => Outcome::refused(&st),
-            Err(_) => Outcome::GaveUp,
+            // Its source goes on with it, whether or not anyone waits (board 19956).
+            Err(_) => {
+                self.note_migrating(idx, Migrating::Maybe);
+                self.observer().milestone("ephemeral_migration_unsure");
+                Outcome::GaveUp
+            }
         }
+    }
+
+    fn note_migrating(&mut self, idx: usize, migrating: Migrating) {
+        if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
+            eph.migrating = migrating;
+        }
+    }
+
+    /// Ends the cell's migration, if one may be under way, as its manager must that gives it up:
+    /// whether its source said so. `last` once everything is healed, when it must.
+    pub(super) async fn abort_migration(&mut self, idx: usize, last: bool) -> bool {
+        let src = self.model.cells[idx].owner;
+        let dst = match self.model.cells[idx].migrating() {
+            Migrating::No => return true,
+            Migrating::To(dst) => dst,
+            // To any: nobody asked for its hand-over, so the cell is on its source still.
+            Migrating::Maybe => self.pick_other_host(src, 0),
+        };
+        let asked = self.asked(vec![idx], (src, dst), None);
+        self.begun(asked, Beside::WAIT).await;
+        self.settle_by(idx, last, true).await
     }
 
     pub(super) fn op_hand_over_ephemeral(
@@ -259,10 +283,18 @@ impl ExecCtx {
             if self.model.cells[idx].deleted {
                 return Outcome::Skipped;
             }
+            // One that may be under way, to a host its manager was never told, is ended first.
+            if self.model.cells[idx].migrating() == Migrating::Maybe
+                && !self.abort_migration(idx, false).await
+            {
+                return Outcome::GaveUp;
+            }
+            let c = &self.model.cells[idx];
+            if c.deleted || !c.is_ephemeral() {
+                return Outcome::Skipped;
+            }
             // One begins with its migration, if none is under way.
-            let migrating =
-                |ctx: &Self| ctx.model.cells[idx].ephemeral.as_ref().map(|e| e.migrating_to);
-            if migrating(self) == Some(None) {
+            if c.migrating() == Migrating::No {
                 let src = self.model.cells[idx].owner;
                 let dst = self.pick_other_host(src, target_host);
                 if self.is_host_down(src) || self.is_host_down(dst) {
@@ -273,7 +305,9 @@ impl ExecCtx {
                     return migrated;
                 }
             }
-            let Some(Some(dst)) = migrating(self) else { return Outcome::Skipped };
+            let Migrating::To(dst) = self.model.cells[idx].migrating() else {
+                return Outcome::Skipped;
+            };
             let Some(asked) = self.hand_over(idx, dst).await else { return Outcome::GaveUp };
             self.begun(asked, beside).await;
             if beside != Beside::WAIT {
@@ -741,7 +775,11 @@ impl ExecCtx {
                     return Some(Said::Source);
                 }
                 (Some(Ok(())), None) => {
-                    self.observer().milestone("ephemeral_migration_aborted");
+                    let migrating = self.model.cells[m.cells[0]].migrating();
+                    self.observer().milestone(match migrating {
+                        Migrating::Maybe => "ephemeral_migration_unsure_aborted",
+                        Migrating::No | Migrating::To(_) => "ephemeral_migration_aborted",
+                    });
                     return Some(Said::Source);
                 }
                 (Some(Err(Refused(Some(Errno::EEXIST), message))), Some(_)) => {
@@ -820,9 +858,7 @@ impl ExecCtx {
 
     /// The cell is at `place`, and its hand-over over.
     fn settled(&mut self, m: &Move, idx: usize, place: Place) {
-        if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-            eph.migrating_to = None;
-        }
+        self.note_migrating(idx, Migrating::No);
         match place {
             Place::Here(host) if host == self.model.cells[idx].owner => {
                 self.model.cells[idx].settle_crash();
@@ -831,6 +867,10 @@ impl ExecCtx {
             Place::Lost(_) => {
                 self.model.cells[idx].lost_with_its_disk();
                 self.observer().milestone("ephemeral_lost_with_its_disk");
+            }
+            // A deletion that gave no answer landed.
+            Place::Gone if self.model.cells[idx].maybe_deleted => {
+                self.model.cells[idx].deleted = true;
             }
             Place::Gone => {
                 let owner = self.model.cells[idx].owner;
@@ -915,13 +955,14 @@ impl ExecCtx {
                     false => Outcome::GaveUp,
                 };
             }
-            let src = self.model.cells[idx].owner;
-            let migrating = self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to);
-            let Some(dst) = migrating else {
+            let migrating = self.model.cells[idx].migrating();
+            if migrating == Migrating::No {
                 return self.stray_abort(idx, self.pick_host(on_host)).await;
-            };
-            let mut asked = self.asked(vec![idx], (src, dst), None);
-            if try_handover_first && let Some(mut handing) = self.hand_over(idx, dst).await {
+            }
+            let ended = if try_handover_first
+                && let Migrating::To(dst) = migrating
+                && let Some(mut handing) = self.hand_over(idx, dst).await
+            {
                 if let Some(answer) = handing.answer.as_mut()
                     && let Ok(answered) =
                         madsim::time::timeout(Duration::from_secs(2), answer).await
@@ -929,13 +970,12 @@ impl ExecCtx {
                     handing.answer = None;
                     handing.heard(answered.ok().flatten());
                 }
-                asked = handing;
-            }
-            self.begun(asked, Beside::WAIT).await;
-            match self.settle_by(idx, false, true).await {
-                true => Outcome::Done,
-                false => Outcome::GaveUp,
-            }
+                self.begun(handing, Beside::WAIT).await;
+                self.settle_by(idx, false, true).await
+            } else {
+                self.abort_migration(idx, false).await
+            };
+            if ended { Outcome::Done } else { Outcome::GaveUp }
         })
     }
 
@@ -1010,13 +1050,11 @@ impl ExecCtx {
     /// then, when the plan is refused: whether the cell is its host's still.
     async fn end_migration(&mut self, idx: usize) -> bool {
         let src = self.model.cells[idx].owner;
-        let migrating = self.model.cells[idx].ephemeral.as_ref().and_then(|e| e.migrating_to);
-        let Some(dst) = migrating.filter(|_| madsim::rand::thread_rng().gen_bool(0.7)) else {
+        let migrating = self.model.cells[idx].migrating() != Migrating::No;
+        if !migrating || !madsim::rand::thread_rng().gen_bool(0.7) {
             return true;
-        };
-        let asked = self.asked(vec![idx], (src, dst), None);
-        self.begun(asked, Beside::WAIT).await;
-        let ended = self.settle_by(idx, false, true).await;
+        }
+        let ended = self.abort_migration(idx, false).await;
         let c = &self.model.cells[idx];
         if ended && !c.deleted && c.owner == src {
             self.observer().milestone("migration_ended_for_a_plan");
@@ -1137,10 +1175,7 @@ impl ExecCtx {
                     "a plan like no other: {:?}",
                     asked.plan
                 );
-                let migrating = |&idx: &usize| {
-                    let eph = self.model.cells[idx].ephemeral.as_ref();
-                    eph.is_some_and(|eph| eph.migrating_to.is_some())
-                };
+                let migrating = |&idx: &usize| self.model.cells[idx].migrating() != Migrating::No;
                 if errno(&st) == Some(Errno::EBUSY) && asked.cells.iter().any(migrating) {
                     self.observer().milestone("plan_refused_a_migrating_cell");
                 }

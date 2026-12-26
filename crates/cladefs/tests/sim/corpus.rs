@@ -658,6 +658,12 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(210 + u64::from(seed), cfg, ops)));
     }
 
+    // One such run in ten opens the cell on its target only once its move is over, by its timing
+    // alone: several, for a change of the daemon's timing not to leave the corpus without.
+    for seed in 250..=253 {
+        out.push(tape::encode_schedule(&asked_for_on_its_target(seed)));
+    }
+
     // 2c. A guest's last commit made with its cell's disk out, the cell then closed, or moved.
     for (seed, moved) in [(240, false), (241, true)] {
         let mut cfg = ClusterConfig::standard_3host();
@@ -697,6 +703,59 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
             Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: false },
             Op::GuestReadVerify { cell_idx: 0 },
         ];
+        out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
+    }
+
+    // 2d. An ephemeral migration whose caller gives up while the bucket is out of reach, and which
+    //     its source begins all the same once it is back (board 19956).
+    {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.ephemeral = true;
+        let ops = vec![
+            Op::CreateCell {
+                host: 3,
+                tenant: 1,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: true,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::BucketFault { level: BucketFaultLevel::BlackHole },
+            Op::MigrateEphemeral { cell_idx: 0, target_host: 1 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(204, cfg, ops)));
+    }
+
+    // 2e. A migration forgotten by its source's restart, its hand-over refused, then one to another
+    //     host, whose start is answered or, the bucket out of reach, is not, and the disk of either
+    //     target lost since: ended with the run, the cell on its source, which then hands it over.
+    let crashed = |host, lose_disk| Op::CrashHost { host, lose_disk, restart_now: true };
+    for (seed, answered, lost) in
+        [(205, true, None), (206, false, None), (207, false, Some(1)), (208, false, Some(2))]
+    {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.ephemeral = true;
+        cfg.buggify = false;
+        let mut ops = vec![
+            Op::CreateCell {
+                host: 3,
+                tenant: 1,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: true,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::MigrateEphemeral { cell_idx: 0, target_host: 1 },
+            crashed(3, false),
+            Op::HandOverEphemeral { cell_idx: 0, target_host: 1, beside: Beside::WAIT },
+        ];
+        if !answered {
+            ops.push(Op::BucketFault { level: BucketFaultLevel::BlackHole });
+        }
+        ops.push(Op::MigrateEphemeral { cell_idx: 0, target_host: 2 });
+        ops.extend(lost.map(|host| crashed(host, true)));
         out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
     }
 

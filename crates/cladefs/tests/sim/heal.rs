@@ -12,7 +12,7 @@
 use super::cluster::{Cluster, STARTED_WITHIN, cells_marked};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
-use super::model::{Crash, Publicness, is_loss_error};
+use super::model::{Crash, Migrating, Publicness, is_loss_error};
 use super::moves::Place;
 use super::observer::{CoverageReport, Outcome};
 use super::reopening::left_over;
@@ -196,16 +196,15 @@ impl ExecCtx {
     }
 
     /// Ends each ephemeral migration still under way, as its caller would who gives it up: its rounds
-    /// go on for as long as nobody does. A source started since knows of none.
+    /// go on for as long as nobody does. A source started since knows of none. One whose start gave
+    /// no answer may be starting still, and is ended once it has.
     async fn end_migrations(&mut self) {
         for idx in 0..self.model.cells.len() {
-            let migrating = |ephemeral: &super::model::EphemeralModel| ephemeral.migrating_to;
             let cell = &self.model.cells[idx];
-            if cell.deleted || cell.ephemeral.as_ref().and_then(migrating).is_none() {
+            if cell.deleted || cell.migrating() == Migrating::No {
                 continue;
             }
-            let ended = self.op_abort_ephemeral_migration(Some(idx), cell.owner, false).await;
-            assert_eq!(ended, Outcome::Done, "a migration ends not, healed: cell {idx}");
+            assert!(self.abort_migration(idx, true).await, "a healed migration ends");
         }
     }
 

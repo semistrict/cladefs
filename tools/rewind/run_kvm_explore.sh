@@ -50,7 +50,7 @@ fi
 
 # semistrict/falsim main as of 2026-12-25, the Falsim this exploration last ran against. Falsim is
 # RewindVM's hard fork and successor (semistrict/rewindvm is archived), named Falsum until that day.
-PINNED_FALSIM_REV=2b11f8ce40464e91ae6c0c10a4e6843d868f4c7f
+PINNED_FALSIM_REV=26804dd63ca4b4740794f847e18e3cab804b80c4
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
