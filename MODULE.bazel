@@ -173,6 +173,7 @@ _MEMBER_MANIFESTS = [
     "//crates/fuzz_engine:Cargo.toml",
     "//crates/gc_wasm:Cargo.toml",
     "//crates/gcs_proto:Cargo.toml",
+    "//crates/guest_disk:Cargo.toml",
     "//crates/host_fs:Cargo.toml",
     "//crates/libcladefs:Cargo.toml",
     "//crates/libmachine:Cargo.toml",

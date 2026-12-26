@@ -4,11 +4,11 @@
 
 //! `cladefs-guest train --dev DEV`: the workload profile-guided optimization trains on
 //! (`unkernel_pgo_profile`). The servers spend their guest's time in the kernel's file paths on
-//! behalf of their clients, so this drives those paths the way they do: XFS mounted from `DEV`
-//! (and grown to it), and several threads at once creating, writing, syncing, reading, listing,
+//! behalf of their clients, so this drives those paths the way they do: the ext4 of `DEV`, mounted
+//! and grown to fill it, and several threads at once creating, writing, syncing, reading, listing,
 //! renaming and removing files. It prints `TRAIN-OK` and powers the guest off when done.
 
-use std::ffi::CString;
+use guest_disk::{GuestDisk, Options};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -21,21 +21,6 @@ const CHUNK: usize = 64 << 10;
 fn fail(what: &str, err: impl std::fmt::Display) -> ! {
     eprintln!("cladefs-guest train: {what}: {err}");
     std::process::exit(1);
-}
-
-fn mount(src: &str, target: &str, fstype: &str, data: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(target)?;
-    let c = |s: &str| CString::new(s).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL));
-    let (src, target, fstype, data) = (c(src)?, c(target)?, c(fstype)?, c(data)?);
-    // SAFETY: every pointer is a live NUL-terminated string for the call's duration.
-    let rc = unsafe {
-        libc::mount(src.as_ptr(), target.as_ptr(), fstype.as_ptr(), 0, data.as_ptr().cast())
-    };
-    if rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EBUSY) {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
 }
 
 /// One thread's share: its own directory, rounds of files written in chunks, synced, read back,
@@ -92,10 +77,11 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             std::process::exit(2);
         }
     };
-    mount("devtmpfs", "/dev", "devtmpfs", "").unwrap_or_else(|e| fail("mount /dev", e));
-    mount("proc", "/proc", "proc", "").unwrap_or_else(|e| fail("mount /proc", e));
-    let dev = dev.to_str().unwrap_or_else(|| fail("--dev", "not UTF-8"));
-    mount(dev, MOUNTPOINT, "xfs", "").unwrap_or_else(|e| fail("mount xfs", e));
+    guest_disk::prepare().unwrap_or_else(|e| fail("prepare", e));
+    let options = Options { dax: false, discard: false, read_only: false };
+    let disk =
+        GuestDisk::mount(&dev, Path::new(MOUNTPOINT), options).unwrap_or_else(|e| fail("mount", e));
+    disk.grow().unwrap_or_else(|e| fail("grow", e));
 
     let threads: Vec<_> = (0..THREADS)
         .map(|t| {
@@ -110,10 +96,6 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             Err(_panic) => fail("workload", "a thread panicked"),
         }
     }
-    let target = CString::new(MOUNTPOINT).unwrap_or_else(|e| fail("unmount", e));
-    // SAFETY: `target` is a live NUL-terminated string.
-    if unsafe { libc::umount2(target.as_ptr(), 0) } != 0 {
-        fail("unmount", std::io::Error::last_os_error());
-    }
+    disk.unmount().unwrap_or_else(|e| fail("unmount", e));
     println!("TRAIN-OK");
 }

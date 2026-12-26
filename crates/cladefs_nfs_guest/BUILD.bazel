@@ -48,5 +48,8 @@ rust_wasm64_library(
     crate_root = "src/lib.rs",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
-    deps = ["//tools/rust_wasm64:libc"],
+    deps = [
+        "//crates/guest_disk:guest_disk_wasm64",
+        "//tools/rust_wasm64:libc",
+    ],
 )

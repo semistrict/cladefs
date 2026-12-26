@@ -235,10 +235,10 @@ pub unsafe extern "C" fn cladefs_fskit_mount_target(
     }
 }
 
-/// Makes a new XFS filling the existing image file `image_path` (its size is the XFS's):
-/// [`crate::xfs_seed::make_xfs`], the embedded seed grown in the fused guest `kernel_path`.
+/// Makes a new ext4 filling the existing image file `image_path` (its size is the ext4's):
+/// [`crate::ext4_seed::make_ext4`], the embedded seed grown in the fused guest `kernel_path`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cladefs_fskit_make_xfs(
+pub unsafe extern "C" fn cladefs_fskit_make_ext4(
     image_path: *const c_char,
     kernel_path: *const c_char,
     err_buf: *mut c_char,
@@ -250,7 +250,7 @@ pub unsafe extern "C" fn cladefs_fskit_make_xfs(
         let kernel = unsafe { cstr_to_str(kernel_path) }
             .ok_or_else(|| anyhow::anyhow!("missing kernel_path"))?;
         let backing = Arc::new(FileBacking::open(std::path::Path::new(image), false)?);
-        crate::xfs_seed::make_xfs(backing, std::path::Path::new(kernel))
+        crate::ext4_seed::make_ext4(backing, std::path::Path::new(kernel))
     })) {
         Ok(Ok(())) => 0,
         Ok(Err(err)) => {
@@ -259,7 +259,7 @@ pub unsafe extern "C" fn cladefs_fskit_make_xfs(
         }
         // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
-            write_err(err_buf, err_cap, "panic in cladefs_fskit_make_xfs");
+            write_err(err_buf, err_cap, "panic in cladefs_fskit_make_ext4");
             libc::EIO
         }
     }
@@ -1166,7 +1166,7 @@ pub unsafe extern "C" fn cladefs_daemon_status(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
+pub unsafe extern "C" fn cladefs_daemon_create_ext4_cell(
     daemon: *const CladefsDaemon,
     tenant: u64,
     capacity_bytes: u64,
@@ -1184,7 +1184,7 @@ pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
         let kernel = unsafe { cstr_to_str(kernel_path) }
             .ok_or_else(|| anyhow::anyhow!("missing kernel_path"))?;
         // SAFETY: Checked non-null; caller guarantees valid daemon handle for the call duration.
-        unsafe { &*daemon }.inner.create_xfs_cell(
+        unsafe { &*daemon }.inner.create_ext4_cell(
             tenant,
             capacity_bytes,
             std::path::Path::new(kernel),
@@ -1200,7 +1200,7 @@ pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
         }
         // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
-            write_err(err_buf, err_cap, "panic in cladefs_daemon_create_xfs_cell");
+            write_err(err_buf, err_cap, "panic in cladefs_daemon_create_ext4_cell");
             libc::EIO
         }
     }

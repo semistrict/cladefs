@@ -410,7 +410,7 @@ mod guest {
     #[allow(dead_code)]
     mod reflink_stress {
         use nix::libc;
-        include!("../../../../crates/cladefs_lisafs_guest/src/reflink_stress.rs");
+        include!("reflink_stress.rs");
     }
 
     use reflink_stress::{

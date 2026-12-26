@@ -110,7 +110,6 @@ mod imp {
     const KW_EINVAL: c_int = 22;
     const KW_EROFS: c_int = 30;
     const KW_EOPNOTSUPP: c_int = 95;
-    const ZERO_CHUNK_BYTES: usize = 65_536;
     const MAX_GUEST_TX_PAYLOAD: usize = 64 * 1024;
     const MAX_PENDING_GUEST_TX_BYTES: usize = 4 * 1024 * 1024;
     const MAX_PENDING_RAW_RX_BYTES: usize = 4 * 1024 * 1024;
@@ -570,18 +569,10 @@ mod imp {
             if disk.read_only() {
                 return -KW_EROFS;
             }
-            let zeros = vec![0u8; ZERO_CHUNK_BYTES];
-            let mut rem = len;
-            let mut cur = offset;
-            while rem > 0 {
-                let n = rem.min(zeros.len());
-                if let Err(e) = disk.write_at(cur, &zeros[..n]) {
-                    return io_err_to_kw_errno(&e);
-                }
-                cur = cur.saturating_add(n as u64);
-                rem -= n;
+            match disk.write_zeroes(offset, len as u64) {
+                Ok(()) => 0,
+                Err(e) => io_err_to_kw_errno(&e),
             }
-            0
         }));
         res.unwrap_or(-KW_EIO)
     }

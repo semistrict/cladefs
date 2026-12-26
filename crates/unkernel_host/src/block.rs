@@ -68,8 +68,31 @@ pub trait BlockDisk: Send + Sync {
         Ok(())
     }
 
+    /// Makes the `len` bytes at `offset` zeros, all of them.
+    fn write_zeroes(&self, offset: u64, len: u64) -> io::Result<()> {
+        write_zeros_with(offset, len, |at, zeros| self.write_at(at, zeros))
+    }
+
     /// Optional discard/TRIM support.
     fn discard(&self, _offset: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Writes `len` zeros at `offset` through `write`, a piece at a time.
+pub fn write_zeros_with(
+    offset: u64,
+    len: u64,
+    mut write: impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+
+    let end = offset.checked_add(len).ok_or_else(|| io::Error::from_raw_os_error(EINVAL))?;
+    let mut at = offset;
+    while at < end {
+        let piece = ZEROS.len().min(usize::try_from(end - at).unwrap_or(usize::MAX));
+        write(at, &ZEROS[..piece])?;
+        at += piece as u64;
+    }
+    Ok(())
 }

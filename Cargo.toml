@@ -122,6 +122,7 @@ cladefsd = { path = "crates/cladefsd" }
 libcladefs = { path = "crates/libcladefs" }
 unkernel_host = { path = "crates/unkernel_host" }
 cladefs_9p_guest = { path = "crates/cladefs_9p_guest" }
+guest_disk = { path = "crates/guest_disk" }
 cladefs_lisafs_guest = { path = "crates/cladefs_lisafs_guest" }
 cladefs_nfs_guest = { path = "crates/cladefs_nfs_guest" }
 
