@@ -950,7 +950,6 @@ async fn a_move_waits_for_no_upload() {
     let received = madsim::time::timeout(STEP, receiving).await;
     let (_vm, receiver) = received.expect("the VM's RAM waited for an upload");
     let finishing = mgr.spawn(async move {
-        let mut source = connect(1).await;
         let transfers = vec![transfer.clone()];
         let vm = FinishVmMigrationRequest {
             plan: Some(plan),
@@ -959,8 +958,14 @@ async fn a_move_waits_for_no_upload() {
             receipt,
             peer: peer(2).to_string(),
         };
-        source.finish_vm_migration(vm).await.unwrap();
-        source.finish_host_migration(FinishHostMigrationRequest { transfers }).await.unwrap();
+        // Asked again if it fails, as its manager does.
+        let finish = || async { connect(1).await.finish_vm_migration(vm.clone()).await };
+        answering(1, finish).await.unwrap();
+        connect(1)
+            .await
+            .finish_host_migration(FinishHostMigrationRequest { transfers })
+            .await
+            .unwrap();
     });
     let finished = madsim::time::timeout(STEP, finishing).await;
     finished.expect("letting go of the source host waited for an upload").unwrap();
