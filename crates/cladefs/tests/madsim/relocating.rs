@@ -54,11 +54,20 @@ const TRIED_FOR: Duration = Duration::from_secs(120);
 /// An image: what each of its pages holds, as [`page_of`] makes it, or nothing.
 type Image = Vec<u64>;
 
+/// The page of `tag`, which its first word says, the others noise, so that none compresses.
 fn page_of(tag: u64) -> Vec<u8> {
-    match tag {
-        0 => vec![0; PAGE as usize],
-        _ => (0..PAGE / 8).flat_map(|word| (tag << 16 | word).to_le_bytes()).collect(),
+    if tag == 0 {
+        return vec![0; PAGE as usize];
     }
+    // splitmix64.
+    let noise = |word: u64| {
+        let mut z = (tag << 16 | word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let words = (0..PAGE / 8).map(|word| if word == 0 { tag } else { noise(word) });
+    words.flat_map(u64::to_le_bytes).collect()
 }
 
 /// What the guest asked for, and what it was told.
@@ -133,7 +142,7 @@ async fn read(guest: &Guest, pages: std::ops::Range<u64>) -> Result<Image, Errno
     let bytes = guest.block_read(pages.start * PAGE, (pages.end - pages.start) * PAGE).await?;
     assert_eq!(bytes.len() as u64, (pages.end - pages.start) * PAGE);
     let read = bytes.chunks_exact(PAGE as usize).zip(pages).map(|(page, number)| {
-        let tag = u64::from_le_bytes(page[..8].try_into().unwrap()) >> 16;
+        let tag = u64::from_le_bytes(page[..8].try_into().unwrap());
         assert!(page == page_of(tag), "page {number} is torn, or another's bytes");
         tag
     });
@@ -355,10 +364,18 @@ async fn relocating_keeps_the_image_and_bounds_its_cell() {
     on(1 - holder).spawn(versions_read_as_made(cell, versions)).await.unwrap();
     let dropping = manager.spawn(async move {
         let dropping = DropVersionsRequest { tenant: 0, cell, versions: dropped };
-        connect(holder as u8 + 1).await.drop_versions(dropping).await
+        let until = madsim::time::Instant::now() + TRIED_FOR;
+        // Refused as the guest below attaches: the cell is neither open nor free to be opened.
+        while let Err(refused) =
+            connect(holder as u8 + 1).await.drop_versions(dropping.clone()).await
+        {
+            assert!(madsim::time::Instant::now() < until, "versions never dropped: {refused:?}");
+            madsim::time::sleep(Duration::from_millis(100)).await;
+        }
     });
 
     // Every page written over, once at least, with nothing in the way.
+    let relocated = local_cell::relocated_bytes();
     let writing = asked.clone();
     let written = on(holder).spawn(async move {
         let guest = attached(cell, None).await;
@@ -366,12 +383,17 @@ async fn relocating_keeps_the_image_and_bounds_its_cell() {
         guest
     });
     let guest = written.await.unwrap();
-    dropping.await.unwrap().unwrap();
+    dropping.await.unwrap();
     let until = madsim::time::Instant::now() + Duration::from_secs(1200);
     loop {
         let held = held(&bucket, cell).await;
         if held <= MOST_HELD {
-            log::info!("cell {cell} holds {held} bytes of a {} byte image", PAGES * PAGE);
+            let relocated = local_cell::relocated_bytes() - relocated;
+            log::info!(
+                "cell {cell} holds {held} bytes of a {} byte image, {relocated} relocated",
+                PAGES * PAGE
+            );
+            assert!(relocated > 0, "nothing was relocated");
             break;
         }
         assert!(

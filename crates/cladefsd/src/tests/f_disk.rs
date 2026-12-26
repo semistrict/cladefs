@@ -438,9 +438,11 @@ fn a_disk_written_over_is_compacted_under_its_guest() {
         };
         pages.iter().flat_map(|page| run(page).as_bytes().to_vec()).collect()
     };
+    // Uploaded each: a commit that says so and names no pages writes the whole image again.
+    let uploaded = doc4::VIRTIO_EXTENT_COMMIT_DIRTY | doc4::VIRTIO_EXTENT_COMMIT_UPLOADED;
     let every: Vec<usize> = (0..PAGES).collect();
     for pages in every.chunks(64) {
-        disk.commit(doc4::VIRTIO_EXTENT_COMMIT_DIRTY, &dirty(pages)).unwrap();
+        disk.commit(uploaded, &dirty(pages)).unwrap();
     }
 
     let relocated = local_cell::relocated_bytes();
@@ -455,8 +457,7 @@ fn a_disk_written_over_is_compacted_under_its_guest() {
             seeds[page] = (PAGES * (commit + 1) + page) as u64;
             disk.write_at(page * ps, &noise(seeds[page], ps));
         }
-        disk.commit(doc4::VIRTIO_EXTENT_COMMIT_DIRTY, &dirty(&pages)).unwrap();
-        disk.uploaded().unwrap();
+        disk.commit(uploaded, &dirty(&pages)).unwrap();
         if commit % 50 == 49 {
             assert!(disk.read_at(0, PAGES * ps) == image(&seeds), "after commit {commit}");
         }

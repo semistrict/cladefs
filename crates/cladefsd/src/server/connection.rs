@@ -1054,11 +1054,22 @@ impl Drop for Connection {
         // Drop any DAX-window disk (`BlockDevice` -> `OpenCellDevice` -> `Arc<OpenCell>`) before
         // taking `self.open_cell` so `Arc::into_inner(open_cell)` sees the last strong reference.
         // A relocation has it locked only if the connection goes without its teardown, which
-        // detaches it: that lets go of it itself, soon.
+        // detaches it: the task below does then, and closes the cell after.
         #[cfg(all(target_os = "macos", not(madsim)))]
-        if let Ok(mut disk) = self.dax_disk.try_lock() {
-            drop(disk.take());
-        }
+        let relocating = match self.dax_disk.try_lock() {
+            Ok(mut disk) => {
+                drop(disk.take());
+                None
+            }
+            // Locked, which is all it can fail for.
+            Err(_) => {
+                let open_cell = self.open_cell.take();
+                if let Some(open_cell) = &open_cell {
+                    open_cell.mark_closing();
+                }
+                Some((Arc::clone(&self.dax_disk), open_cell))
+            }
+        };
         let open_cell = self.open_cell.take();
         let read_only_cell = self.read_only_cell.take();
         let disk_version = self.disk_version.take();
@@ -1076,6 +1087,13 @@ impl Drop for Connection {
         });
         let closing_ro = read_only_cell.and_then(Arc::into_inner);
         drop(self.tenant.daemon.spawn(async move {
+            #[cfg(all(target_os = "macos", not(madsim)))]
+            if let Some((disk, open_cell)) = relocating {
+                super::stream::detach_dax_disk(&disk).await;
+                if let Some(open_cell) = open_cell {
+                    cladefs_core::open_cell::release(open_cell).await;
+                }
+            }
             if let Some(cell) = closing {
                 // Logged by the close itself, its VM process gone, and what it lost kept by its
                 // host, for what takes the cell next (`local_cell::Host::lost_commits`).

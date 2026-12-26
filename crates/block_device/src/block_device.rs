@@ -259,6 +259,9 @@ struct ReclaimState {
     /// kept visible to `commit_root` so a concurrent `flush()` never omits them from a durable
     /// root before their free completes (review 387 finding 2328).
     freeing_batches: BTreeMap<u64, Vec<ExtentId>>,
+    /// Whether the device was asked for frees since the last commit began: a crash brings back what
+    /// they freed until one is made.
+    frees_uncommitted: bool,
     /// Mirrors `inner.list.is_some()` for lock-free threshold checks on snapshot exit.
     list_present: bool,
     /// Mirrors `inner.failed.is_some()` so snapshot exit never frees after an uncertain root commit.
@@ -1559,32 +1562,34 @@ impl BlockDevice {
     }
 
     /// Frees every dying extent, as [`Self::reclaim_deferred_dying`] does, and commits the frees
-    /// to the extent device, which the next flush would do otherwise: what the extents relocated
-    /// were in is dropped so though nothing is written to the block device after
-    /// ([`Self::relocate`]).
+    /// to the extent device, those a flush made of its own accord among them, which the next flush
+    /// would do otherwise: what the extents relocated were in is dropped so though nothing is
+    /// written to the block device after ([`Self::relocate`]).
     pub fn free_dying(&self, cancel: &AtomicBool) -> Result<(), Error> {
         block_on(self.free_dying_async(cancel))
     }
 
     /// Async variant of [`Self::free_dying`].
     pub async fn free_dying_async(&self, cancel: &AtomicBool) -> Result<(), Error> {
-        if !self.reclaim_deferred_dying_async(cancel).await {
-            return Ok(());
-        }
+        self.reclaim_deferred_dying_async(cancel).await;
         // Locked, so that no flush is writing extents, which the commit would seal.
         let inner = self.lock_async().await?;
         if inner.staged.is_some() {
             return Ok(()); // Its flush, soon, commits them.
         }
-        self.device.flush().await.context("committing the frees of what was relocated")
+        if !std::mem::take(&mut self.reclaim().frees_uncommitted) {
+            return Ok(());
+        }
+        let committed = self.device.flush().await;
+        self.reclaim().frees_uncommitted |= committed.is_err();
+        committed.context("committing the frees of what was relocated")
     }
 
-    /// Whether it freed any ([`Self::reclaim_deferred_dying`]).
-    async fn reclaim_deferred_dying_async(&self, cancel: &AtomicBool) -> bool {
+    /// Async variant of [`Self::reclaim_deferred_dying`].
+    async fn reclaim_deferred_dying_async(&self, cancel: &AtomicBool) {
         const CHUNK: usize = 256;
-        let mut freed = false;
         if self.window.is_some() {
-            return freed;
+            return;
         }
         struct FreeingGuard<'a> {
             blocks: &'a BlockDevice,
@@ -1603,12 +1608,12 @@ impl BlockDevice {
         }
         loop {
             if cancel.load(Ordering::Acquire) {
-                return freed;
+                return;
             }
             let next_batch = {
                 let mut reclaim = self.reclaim();
                 if reclaim.active_runs > 0 || reclaim.failed || reclaim.dying.is_empty() {
-                    return freed;
+                    return;
                 }
                 let take_n = reclaim.dying.len().min(CHUNK);
                 let split_at = reclaim.dying.len() - take_n;
@@ -1624,16 +1629,16 @@ impl BlockDevice {
             let failed = free(&**self.device, &batch).await;
             let free_ns = t_free.elapsed_ns();
             let had_failure = !failed.is_empty();
-            freed |= failed.len() < batch.len();
             {
                 let mut reclaim = self.reclaim();
                 reclaim.freeing_batches.remove(&batch_id);
+                reclaim.frees_uncommitted = true;
                 reclaim.dying.extend(failed);
                 reclaim.async_free_ns = reclaim.async_free_ns.saturating_add(free_ns);
                 free_guard.armed = false;
             }
             if had_failure {
-                return freed;
+                return;
             }
         }
     }
@@ -2360,7 +2365,7 @@ impl BlockDevice {
         extents: &[(ExtentId, u64)],
     ) -> Result<Option<Relocating>, Error> {
         ensure!(!self.read_only, "block device is read-only");
-        let (asked, journal, (snapshot, _pin)) = {
+        let (asked, journal, memory, (snapshot, _pin)) = {
             let inner = self.lock_async().await?;
             // Dying already, a list of them among them: freed soon, nothing live in them.
             let mut dying: BTreeSet<ExtentId> =
@@ -2374,10 +2379,10 @@ impl BlockDevice {
                 extents.iter().filter(|(extent, _)| !dying.contains(extent)).copied().collect();
             let journal: BTreeSet<ExtentId> =
                 inner.pages.journal_entries().iter().map(|entry| entry.extent).collect();
-            (asked, journal, self.pinned_root()?)
+            (asked, journal, inner.memory.clone(), self.pinned_root()?)
         };
         let (relocating, loaded) =
-            snapshot.read_relocating(&**self.device, &asked, &journal).await?;
+            snapshot.read_relocating(&**self.device, &asked, &journal, memory).await?;
         self.try_merge_loaded(loaded);
         Ok(relocating)
     }
@@ -2655,9 +2660,9 @@ impl BlockDevice {
         let t_free = crate::Timer::start();
         let failed = free(&**self.device, &dying).await;
         inner.flush_stats.free_ns += t_free.elapsed_ns();
-        if !failed.is_empty() {
-            self.reclaim().dying.extend(failed);
-        }
+        let mut reclaim = self.reclaim();
+        reclaim.frees_uncommitted = true;
+        reclaim.dying.extend(failed);
     }
 
     /// Commits the root naming `plan`'s tree: the plan's extents written first, the last write
@@ -2786,6 +2791,8 @@ impl BlockDevice {
                 }
             }
         };
+        // The commit takes the frees made before it; those made meanwhile may come after it.
+        let frees_committed = std::mem::take(&mut self.reclaim().frees_uncommitted);
         let t_write = crate::Timer::start();
         // Cancellation guard (review 514 #3281): if an async `flush_async()` future is dropped
         // mid-commit, mark the block device failed and restore pending reclamation state so a
@@ -2864,6 +2871,7 @@ impl BlockDevice {
                     CommitPayload::Journal { plan } => wrote.push(plan.extent),
                 }
                 let failed = free(device, &wrote).await;
+                self.reclaim().frees_uncommitted |= frees_committed;
                 carried.restore(self, inner, failed);
                 return Err(error);
             }

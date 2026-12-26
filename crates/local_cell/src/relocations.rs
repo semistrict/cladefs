@@ -23,7 +23,7 @@
 
 use crate::{Dir, Host, LocalCell};
 use bucket_cell::cleanup::{self, OriginKeep};
-use bucket_cell::fetch::{Budget, Priority};
+use bucket_cell::fetch::{Budget, Priority, Slot};
 use bucket_cell::layout::{CellId, Head};
 use bucket_cell::{Bucket, Writer, recovery};
 use extent_device::ExtentId;
@@ -42,10 +42,18 @@ const REQUEST: u64 = 8 << 20;
 pub struct Relocation {
     /// The extents, each with its bytes.
     pub extents: Vec<(ExtentId, u64)>,
+    /// Room for them in the budget of the host's uploads.
+    room: Option<Slot>,
     done: oneshot::Sender<anyhow::Result<u64>>,
 }
 
 impl Relocation {
+    /// What was live in them is read, and the block device counts it itself (its `MemoryTracker`).
+    /// Before it waits for a flush: one may wait for uploads, which wait for this room.
+    pub fn let_go_of_room(&mut self) {
+        self.room = None;
+    }
+
     /// The block device emptied and freed them, writing as many bytes to, or failed at it, which
     /// says nothing of the round's others. Dropped unanswered, it takes no more now, and the round
     /// asks for no more.
@@ -97,11 +105,16 @@ impl Relocator {
         self.requests.lock().unwrap().clone().filter(|requests| !requests.is_closed())
     }
 
-    /// Has `extents` relocated: the bytes written to, or none if the block device takes no more.
-    async fn relocate(&self, extents: Vec<(ExtentId, u64)>) -> Option<anyhow::Result<u64>> {
+    /// Has `extents`, which `room` is for, relocated: the bytes written to, or none if the block
+    /// device takes no more.
+    async fn relocate(
+        &self,
+        extents: Vec<(ExtentId, u64)>,
+        room: Slot,
+    ) -> Option<anyhow::Result<u64>> {
         let (done, answered) = oneshot::channel();
         // Its taker gone, the block device is: nothing is relocated, as with none.
-        self.taker()?.send(Relocation { extents, done }).await.ok()?;
+        self.taker()?.send(Relocation { extents, room: Some(room), done }).await.ok()?;
         // As above, or it takes no more for now ([`Relocation::done`]).
         answered.await.ok()
     }
@@ -384,55 +397,66 @@ async fn relocate<D: Dir>(
         held.into_iter().map(|(extent, at)| (extent, at.len)).collect()
     };
 
-    let mut left = allowance;
+    let mut spent = Spent { allowance, written: 0 };
     let sparse: Vec<_> = sparse.iter().flat_map(|segment| extents_of(&segment.key)).collect();
-    if !ask(cell, uploads, &sparse, &mut left).await {
-        return Ok(allowance - left);
+    if !ask(cell, uploads, &sparse, &mut spent).await {
+        return Ok(spent.written);
     }
     // Whole segments, smallest first, and two at least: one alone would become another as small.
     let (mut together, mut segments, mut bytes) = (Vec::new(), 0, 0);
     for segment in &small {
         let extents = extents_of(&segment.key);
         bytes += extents.iter().map(|(_, len)| len).sum::<u64>();
-        if bytes > left {
+        if bytes > spent.left() {
             break;
         }
         segments += usize::from(!extents.is_empty());
         together.extend(extents);
     }
     if segments >= 2 {
-        ask(cell, uploads, &together, &mut left).await;
+        ask(cell, uploads, &together, &mut spent).await;
     }
-    Ok(allowance - left)
+    Ok(spent.written)
 }
 
-/// Has `extents` relocated, in order, as long as `left` has room for the next, taking from it what
+/// What a round wrote of what it may: more, if the last it asked for took more nodes than thought.
+struct Spent {
+    allowance: u64,
+    written: u64,
+}
+
+impl Spent {
+    fn left(&self) -> u64 {
+        self.allowance.saturating_sub(self.written)
+    }
+}
+
+/// Has `extents` relocated, in order, as long as `spent` leaves room for the next, adding to it what
 /// that wrote: whether to go on, all of them asked for.
 async fn ask<D: Dir>(
     cell: &LocalCell<D>,
     uploads: &Arc<Budget>,
     mut extents: &[(ExtentId, u64)],
-    left: &mut u64,
+    spent: &mut Spent,
 ) -> bool {
     while !extents.is_empty() {
         // As many as make a request, and one at least, however long.
         let mut bytes = extents[0].1;
         let more = extents[1..].iter().take_while(|(_, len)| {
             bytes += len;
-            bytes <= REQUEST.min(*left)
+            bytes <= REQUEST.min(spent.left())
         });
         let (request, rest) = extents.split_at(1 + more.count());
         let bytes = request.iter().map(|(_, len)| len).sum();
-        if bytes > *left || pressed(cell) {
+        if bytes > spent.left() || pressed(cell) {
             return false;
         }
-        // What the block device holds of them until written: in the budget of the host's uploads,
-        // behind them.
-        let _held = uploads.hold(Priority::Ahead, bytes).await;
-        match cell.relocator().relocate(request.to_vec()).await {
+        // What the block device reads of them: in the budget of the host's uploads, behind them.
+        let room = uploads.hold(Priority::Ahead, bytes).await;
+        match cell.relocator().relocate(request.to_vec(), room).await {
             Some(Ok(written)) => {
                 crate::written::relocated(written);
-                *left = left.saturating_sub(written);
+                spent.written += written;
             }
             // Those after may do, and these the next round asks for again.
             Some(Err(error)) => {

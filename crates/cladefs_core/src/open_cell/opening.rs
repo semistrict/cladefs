@@ -670,6 +670,7 @@ impl OpenCell {
             uploader,
             keys: None,
             opening: CellRwLock::new("opening", ()),
+            relocating: Arc::default(),
             versions_ops: CellRwLock::new("versions_ops", ()),
             flush_turns: Default::default(),
             window_freed: Default::default(),

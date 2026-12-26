@@ -403,11 +403,7 @@ impl Connection {
     }
 
     pub(in crate::server) async fn detach_disk(&self) {
-        let disk = self.dax_disk.lock().await.take();
-        // Unlocked, as a relocation may be waiting for it.
-        if let Some(relocator) = disk.as_ref().and_then(|disk| disk.relocator.as_ref()) {
-            relocator.stop().await;
-        }
+        detach(&self.dax_disk).await;
     }
 }
 
@@ -520,6 +516,15 @@ impl DaxDisk {
     }
 }
 
+/// Closes the image of `disk`, if one is attached, a relocation of it under way done first.
+pub(in crate::server) async fn detach(disk: &tokio::sync::Mutex<Option<DaxDisk>>) {
+    let disk = disk.lock().await.take();
+    // Unlocked, as a relocation may be waiting for it.
+    if let Some(relocator) = disk.as_ref().and_then(|disk| disk.relocator.as_ref()) {
+        relocator.stop().await;
+    }
+}
+
 /// Relocates what was `read` of the image of `disk`, unless it has discards the guest has not
 /// flushed, or is detached; has the window map what replaced the extents dying; and frees them.
 async fn relocate(
@@ -528,7 +533,7 @@ async fn relocate(
     peer: Arc<Peer>,
     read: Option<Relocating>,
     mut stopping: Stopping,
-) -> anyhow::Result<Option<u64>> {
+) -> anyhow::Result<Option<Relocated>> {
     let (Some(disk), Some(open_cell)) = (disk.upgrade(), open_cell.upgrade()) else {
         return Ok(None);
     };
@@ -539,14 +544,14 @@ async fn relocate(
     };
     let Some(disk) = disk.as_mut().filter(|disk| !disk.failed) else { return Ok(None) };
     let freed_before = open_cell.window_freed_seq();
-    let pin = disk.blocks.pin_runs();
-    let relocated = match read {
-        Some(read) => cladefs_fs::relocate(&disk.blocks, read, Unflushed::Wait).await,
-        None => Ok(Relocated::Emptied(0)),
+    let blocks = Arc::clone(&disk.blocks);
+    let pin = blocks.pin_runs();
+    let free = async {
+        let dying = blocks.dying_extents();
+        disk.reclaim(&open_cell, &peer, freed_before, pin, &dying, true).await?;
+        Ok(())
     };
-    disk.failed |= disk.blocks.is_failed();
-    let Relocated::Emptied(written) = relocated? else { return Ok(None) };
-    let dying = disk.blocks.dying_extents();
-    disk.reclaim(&open_cell, &peer, freed_before, pin, &dying, true).await?;
-    Ok(Some(written))
+    let relocated = cladefs_fs::relocate(&blocks, read, Unflushed::Wait, free).await;
+    disk.failed |= blocks.is_failed();
+    relocated.map(Some)
 }

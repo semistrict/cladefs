@@ -676,9 +676,8 @@ impl Connection {
                     if *quiescent && !self.is_read_only() {
                         let _resizing = self.disk_resizing.lock().await;
                         self.disk_commit(open_cell.clone()).await?;
-                        if !open_cell.is_quiescent()? {
-                            open_cell.commit_ordered(None).await?;
-                        }
+                        let held = open_cell.hold_relocations().await;
+                        open_cell.commit_frees(&held).await?;
                         if !open_cell.is_quiescent()? {
                             return Err(Errno::EBUSY);
                         }
@@ -697,9 +696,10 @@ impl Connection {
                 if *quiescent {
                     if let Some(image) = self.block_image() {
                         image.drain().await?;
-                        if !open_cell.is_quiescent()? {
-                            open_cell.commit_ordered(None).await?;
-                        }
+                    }
+                    let held = open_cell.hold_relocations().await;
+                    if self.block_image().is_some() {
+                        open_cell.commit_frees(&held).await?;
                     }
                     if !open_cell.is_quiescent()? {
                         return Err(Errno::EBUSY);
@@ -724,6 +724,10 @@ impl Connection {
                         return Err(Errno::EBUSY);
                     }
                     image.drain().await?;
+                    let held = open_cell.hold_relocations().await;
+                    open_cell.commit_frees(&held).await?;
+                    drop(held);
+                    return open_cell.make_uploaded().await;
                 }
                 open_cell.commit(*root).await
             }
@@ -736,6 +740,8 @@ impl Connection {
                         return Err(Errno::EBUSY);
                     }
                     image.drain().await?;
+                    let held = open_cell.hold_relocations().await;
+                    return open_cell.commit_frees(&held).await;
                 }
                 open_cell.commit_ordered(*root).await
             }
@@ -752,9 +758,8 @@ impl Connection {
                 let _disk_guard = if self.is_disk() && !self.is_read_only() {
                     let guard = self.disk_resizing.lock().await;
                     self.disk_commit(open_cell.clone()).await?;
-                    if !open_cell.is_quiescent()? {
-                        open_cell.commit_ordered(None).await?;
-                    }
+                    let held = open_cell.hold_relocations().await;
+                    open_cell.commit_frees(&held).await?;
                     Some(guard)
                 } else {
                     None
@@ -763,9 +768,8 @@ impl Connection {
                     && !self.is_read_only()
                 {
                     image.drain().await?;
-                    if !open_cell.is_quiescent()? {
-                        open_cell.commit_ordered(None).await?;
-                    }
+                    let held = open_cell.hold_relocations().await;
+                    open_cell.commit_frees(&held).await?;
                 }
                 // A VM snapshot's: a version of a bucket-backed cell (doc-20), or a local-only
                 // quiesced checkpoint of an ephemeral cell (doc-25), refused while the window

@@ -60,7 +60,7 @@ impl<D: Dir> LocalCell<D> {
                 .await
                 .map_err(|err| (WriteCommitPhase::Write, err))?;
             let committing =
-                self.acquire_committing().await.map_err(|err| (WriteCommitPhase::Commit, err))?;
+                self.acquire_committing().await.map_err(|err| (WriteCommitPhase::Write, err))?;
             self.commit_locked(&committing, root, capacity)
                 .await
                 .map_err(|err| (WriteCommitPhase::Commit, err))?;
@@ -74,8 +74,10 @@ impl<D: Dir> LocalCell<D> {
         if extent.sequence == u64::MAX {
             return Err((WriteCommitPhase::Write, anyhow!(LastSequence(extent))));
         }
+        // Refused, for want of room or framing behind, nothing of this commit is attempted, and its
+        // writer may try again.
         let committing =
-            self.acquire_committing().await.map_err(|err| (WriteCommitPhase::Commit, err))?;
+            self.acquire_committing().await.map_err(|err| (WriteCommitPhase::Write, err))?;
         let writing = {
             let mut locked =
                 self.writable().map_err(|err| (WriteCommitPhase::Write, err))?.into_locked();

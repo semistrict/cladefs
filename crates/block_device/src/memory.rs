@@ -58,7 +58,7 @@ impl MemoryTracker {
     }
 
     /// Bytes currently held across all tracked [`BlockDevice`] `dirty_buf`, `plan_data`, and
-    /// `plan_owners` buffers.
+    /// `plan_owners` buffers, and in what they relocate.
     pub fn held(&self) -> u64 {
         self.held.load(Ordering::Relaxed)
     }
@@ -162,6 +162,30 @@ impl MemoryTracker {
                 break;
             }
             device.shrink_idle_buffers();
+        }
+    }
+}
+
+/// Bytes held beside the [`TrackedBuf`]s, counted against a [`MemoryTracker`], if there is one,
+/// until dropped.
+pub(crate) struct Charge {
+    bytes: usize,
+    tracker: Option<Arc<MemoryTracker>>,
+}
+
+impl Charge {
+    pub(crate) fn new(tracker: Option<Arc<MemoryTracker>>, bytes: usize) -> Self {
+        if let Some(tracker) = &tracker {
+            tracker.add(bytes);
+        }
+        Self { bytes, tracker }
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        if let Some(tracker) = &self.tracker {
+            tracker.sub(self.bytes);
         }
     }
 }

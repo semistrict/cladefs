@@ -61,6 +61,8 @@ use zerocopy::{FromBytes, IntoBytes};
 mod disk_linux;
 #[cfg(target_os = "macos")]
 mod disk_macos;
+#[cfg(target_os = "macos")]
+pub(super) use disk_macos::detach as detach_dax_disk;
 
 /// Wrapper around `Arc<OwnedFd>` implementing `AsRawFd` for `tokio::io::unix::AsyncFd`.
 struct SharedFd(Arc<OwnedFd>);
@@ -2068,7 +2070,7 @@ impl Backend for Connection {
             }
             self.disk_commit(open_cell.clone()).await?;
             if commit == Commit::Uploaded {
-                open_cell.commit(None).await?;
+                open_cell.make_uploaded().await?;
             }
             return Ok(());
         }
@@ -2099,7 +2101,7 @@ impl Backend for Connection {
         }
         self.disk_commit_dirty(open_cell.clone(), runs.to_vec(), sync).await?;
         if sync {
-            open_cell.commit(None).await?;
+            open_cell.make_uploaded().await?;
         }
         Ok(())
     }

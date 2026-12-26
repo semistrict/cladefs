@@ -12,7 +12,7 @@
 #![cfg(madsim)]
 
 use extent_device::ExtentId;
-use local_cell::{CellId, Description, Host, HostDir, LocalCell, Options};
+use local_cell::{CellId, Description, Host, HostDir, LocalCell, Options, WriteCommitPhase};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -187,6 +187,43 @@ fn a_wait_for_framed_segments_never_made_durable_says_so() {
         madsim::time::sleep(PAST_A_TRY).await;
         cell.cell.flush().await.unwrap();
         promptly(cell.cell.wait_framed()).await.unwrap();
+        cell.cell.close().await.unwrap();
+    });
+}
+
+/// An image's commit refused as the disk takes no segment before it: nothing of it is attempted, and
+/// it says so, so that the image goes on, committing again once the disk does.
+#[test]
+fn a_commit_refused_before_it_begins_says_so() {
+    on_a_host(async |node| {
+        let mut cell = Cell::new(node);
+        cell.commit(1, SMALL).await;
+        cell.disk_fails_at("segments", libc::ENOSPC);
+        cell.commit(40, FILLING).await;
+        let extent = ExtentId { cell: CELL.id, sequence: cell.written };
+        let image = async || {
+            let page = [7; SMALL];
+            let committed =
+                cell.cell.write_and_commit_ordered_deferred(extent, &[&page], Some(b"root"), None);
+            committed.await.map(drop)
+        };
+        let (phase, error) = promptly(async {
+            loop {
+                madsim::time::sleep(PAST_A_TRY).await;
+                if let Err(refused) = image().await {
+                    break refused;
+                }
+            }
+        })
+        .await;
+        assert!(refused(&error, libc::ENOSPC), "{error:#}");
+        assert_eq!(phase, WriteCommitPhase::Write);
+        assert_ne!(cell.cell.root().unwrap(), b"root");
+        cell.disk_recovers_at("segments");
+        madsim::time::sleep(PAST_A_TRY).await;
+        image().await.map_err(|(_, error)| error).unwrap();
+        assert_eq!(cell.cell.root().unwrap(), b"root");
+        cell.cell.flush().await.unwrap();
         cell.cell.close().await.unwrap();
     });
 }

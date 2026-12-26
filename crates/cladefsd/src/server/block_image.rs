@@ -752,7 +752,7 @@ impl BlockImage {
         queue.wake.notify_one();
         rx.await.map_err(|_| Errno::EIO)??;
         if uploaded {
-            open_cell.commit(None).await?;
+            open_cell.make_uploaded().await?;
         }
         Ok(())
     }
@@ -1199,10 +1199,10 @@ async fn abort_staged_blocks(blocks: Arc<BlockDevice>) -> bool {
 }
 
 /// What a relocation read, for the flusher to write again between its commits, which no other's
-/// then fall in with, and what it answers: the bytes written to.
+/// then fall in with, and what it answers.
 struct Emptying {
     read: Option<Relocating>,
-    done: tokio::sync::oneshot::Sender<anyhow::Result<u64>>,
+    done: tokio::sync::oneshot::Sender<anyhow::Result<Relocated>>,
 }
 
 /// Has the flusher at the other end of `flusher` relocate what was `read`, unless it ended.
@@ -1210,7 +1210,7 @@ async fn relocate_by_flusher(
     flusher: tokio::sync::mpsc::Sender<Emptying>,
     read: Option<Relocating>,
     mut stopping: Stopping,
-) -> anyhow::Result<Option<u64>> {
+) -> anyhow::Result<Option<Relocated>> {
     let (done, answer) = tokio::sync::oneshot::channel();
     let answered = async {
         // The flusher gone, its image is closed or failed: nothing is relocated any more.
@@ -1226,7 +1226,7 @@ async fn relocate_by_flusher(
 }
 
 /// Relocates what `emptying` read, has the window map what replaced the extents dying, and frees
-/// them. The flusher's, with nothing staged.
+/// them; unless a batch of commits is staged, which its last flushes. The flusher's.
 async fn relocate(
     blocks: &Arc<BlockDevice>,
     open_cell: &Arc<OpenCell>,
@@ -1234,23 +1234,16 @@ async fn relocate(
     emptying: Emptying,
 ) {
     let Emptying { read, done } = emptying;
-    let relocated = async {
-        // Nothing is freed while the window may still map it.
-        let pin = blocks.pin_runs();
-        let written = match read {
-            Some(read) => match cladefs_fs::relocate(blocks, read, Unflushed::Wait).await? {
-                Relocated::Emptied(written) => written,
-                Relocated::Busy(_) => anyhow::bail!("changes no commit of the flusher's took"),
-            },
-            None => 0,
-        };
+    // Nothing is freed while the window may still map it.
+    let pin = blocks.pin_runs();
+    let free = async move {
         remap_dying(blocks, open_cell, peer, &blocks.dying_extents()).await?;
         drop(pin);
-        cladefs_fs::free_dying(blocks).await?;
-        Ok(written)
+        cladefs_fs::free_dying(blocks).await
     };
+    let relocated = cladefs_fs::relocate(blocks, read, Unflushed::Wait, free).await;
     // The relocator may have stopped since.
-    drop(done.send(relocated.await));
+    drop(done.send(relocated));
 }
 
 /// Remaps any live `DaxWindow` ranges referencing `dying` extents before releasing `pin` and
@@ -1355,18 +1348,14 @@ async fn run_flusher(
 ) {
     let mut emptying = None;
     loop {
-        // What is staged is its commit's.
-        let staged = queue.state.lock().unwrap_or_else(|e| e.into_inner()).has_staged;
-        if !staged {
-            // Empty, or its relocator stopped.
-            emptying = emptying.or_else(|| relocations.try_recv().ok());
-            if let Some(emptying) = emptying.take() {
-                relocate(&blocks, &open_cell, &peer, emptying).await;
-                if blocks.is_failed() {
-                    log::error!("cladefsd: block image failed relocating");
-                    fail(&queue, Errno::EIO);
-                    break;
-                }
+        // Empty, or its relocator stopped.
+        emptying = emptying.or_else(|| relocations.try_recv().ok());
+        if let Some(emptying) = emptying.take() {
+            relocate(&blocks, &open_cell, &peer, emptying).await;
+            if blocks.is_failed() {
+                log::error!("cladefsd: block image failed relocating");
+                fail(&queue, Errno::EIO);
+                break;
             }
         }
         // Wait for work or shutdown.
@@ -1394,7 +1383,7 @@ async fn run_flusher(
                     tokio::select! {
                         biased;
                         () = queue.wake.notified() => {}
-                        Some(asked) = relocations.recv(), if !staged => emptying = Some(asked),
+                        Some(asked) = relocations.recv() => emptying = Some(asked),
                     }
                 };
                 if has_pool {
@@ -1504,6 +1493,8 @@ async fn run_flusher(
                             tokio::select! {
                                 biased;
                                 () = queue.wake.notified() => {}
+                                // No room for that either: dropped, its round asks for no more.
+                                Some(_) = relocations.recv() => {}
                                 () = tokio::time::sleep(ENOSPC_RETRY_DELAY) => {}
                             }
                             continue;

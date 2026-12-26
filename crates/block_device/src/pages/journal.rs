@@ -488,7 +488,7 @@ impl Pages {
     pub(super) async fn fold_journal(
         &self,
         device: &dyn Device,
-        relocating: Option<&Relocating>,
+        mut relocating: Option<&mut Relocating>,
         cancel: Option<&AtomicBool>,
     ) -> Result<JournalFold, Error> {
         let block_size = self.block_size();
@@ -506,7 +506,7 @@ impl Pages {
                 let mut promote = |entry: &JournalEntry, live: u32| {
                     if self.journal_owned.contains(&entry.extent)
                         && !self.unverified_journal.contains(&entry.extent)
-                        && !relocating.is_some_and(|asked| asked.empties(entry.extent))
+                        && !(relocating.as_deref()).is_some_and(|asked| asked.empties(entry.extent))
                     {
                         if live > 0
                             && (live as u64) * self.sparse_denom
@@ -571,6 +571,11 @@ impl Pages {
                     rewritten.insert(index, RewrittenEntry::JournalCache);
                 } else if self.recent.contains_key(&index) {
                     rewritten.insert(index, RewrittenEntry::Recent);
+                } else if let Some(chunk) = relocating
+                    .as_deref_mut()
+                    .and_then(|relocating| relocating.take_block(at.extent, at.block))
+                {
+                    rewritten.insert(index, RewrittenEntry::Owned(chunk));
                 } else if let Some(mapped) =
                     self.mapped(index * block_size as u64, block_size as u64)
                 {

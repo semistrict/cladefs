@@ -8,6 +8,11 @@
 //! before the commit, with nothing locked, as they may be in the bucket alone.
 
 use super::*;
+use crate::memory::Charge;
+
+/// The most bytes of owners read of extents a commit leaves nodes of, about: each node it rewrites
+/// may be in another extent, long as any. Past it, fewer extents are emptied at once.
+const MOST_LEFT: usize = 4 << 20;
 
 /// What is read of extents to empty them ([`crate::BlockDevice::read_relocating`]): a block written
 /// once never changes, so the commit takes from here those the tree still names.
@@ -20,6 +25,8 @@ pub struct Relocating {
     journaled: BTreeSet<ExtentId>,
     /// The live data blocks of either.
     blocks: HashMap<(ExtentId, u32), Box<[u8]>>,
+    /// All of that.
+    _charge: Charge,
 }
 
 impl std::fmt::Debug for Relocating {
@@ -87,7 +94,8 @@ async fn read_owners_held(
 impl TreeSnapshot {
     /// Reads what a commit takes to empty those of `asked`, extents and their bytes, the snapshot
     /// names, `journal` being the extents of its delta journal: none if it names nothing live in
-    /// any of them.
+    /// any of them. Of extents whose nodes are scattered over many others, it takes the first
+    /// alone ([`MOST_LEFT`]). `memory` counts what it returns.
     ///
     /// It loads the nodes the commit goes through too, to be merged into the committed tree, and
     /// the owners of the extents the commit takes nodes out of: what it would read otherwise with
@@ -97,6 +105,7 @@ impl TreeSnapshot {
         device: &dyn Device,
         asked: &[(ExtentId, u64)],
         journal: &BTreeSet<ExtentId>,
+        memory: Option<Arc<MemoryTracker>>,
     ) -> Result<(Option<Relocating>, LoadedNodes), Error> {
         let block_size = self.tree.block_size;
         let mut journaled = BTreeSet::new();
@@ -110,38 +119,66 @@ impl TreeSnapshot {
             // Else its bytes are no blocks and their owners, and it is none of the tree's.
         }
 
-        let mut reads: Vec<(ExtentId, u32, (ExtentId, u32))> = Vec::new();
-        // The chunks and nodes the commit writes again.
-        let mut places: Vec<Place> = Vec::new();
-        for (&index, at) in self.journal.iter().filter(|(_, at)| journaled.contains(&at.extent)) {
-            reads.push((at.extent, at.block, (at.extent, at.block)));
-            places.push((0, index));
-        }
-        let owners = read_owners_held(device, treed, block_size).await?;
-        for (extent, blocks) in &owners {
-            for (block, place) in self.live_blocks(device, *extent, blocks).await? {
-                if place.0 > 0 {
-                    places.push(place);
-                } else if !self.journal.contains_key(&place.1) {
-                    // One the journal holds newer, the commit folds from there.
-                    places.push(place);
-                    reads.push((*extent, block, (*extent, block)));
-                }
+        // The chunks of the journal's it writes again: of its other extents, most stay as they are.
+        let folded: Vec<(u64, Ref)> = (self.journal.iter())
+            .filter(|(_, at)| journaled.contains(&at.extent))
+            .map(|(&index, &at)| (index, at))
+            .collect();
+        let (mut owners, mut live) = (Vec::new(), Vec::new());
+        for (extent, blocks) in read_owners_held(device, treed, block_size).await? {
+            let mut named = self.live_blocks(device, extent, &blocks).await?;
+            // One the journal holds newer, the commit folds from there.
+            named.retain(|(_, (level, index))| *level > 0 || !self.journal.contains_key(index));
+            // One left for the journal's alone is dead once they are folded.
+            if !named.is_empty() {
+                owners.push((extent, blocks));
+                live.push(named);
             }
         }
         // The journal names its extents until it is folded, whatever is live in them.
-        if places.is_empty() && journaled.is_empty() {
+        if owners.is_empty() && journaled.is_empty() {
             return Ok((None, self.into_loaded()));
         }
-        let left = self.read_left(device, &places, &owners).await?;
+        let left = loop {
+            // The chunks and nodes the commit names anew: all the journal's, which it folds.
+            let places = (self.journal.keys().map(|&index| (0, index)))
+                .chain(live.iter().flatten().map(|&(_, place)| place));
+            let left = self.left(device, places.collect(), &owners).await?;
+            let bytes: usize = left
+                .iter()
+                .filter_map(|(_, blocks)| format::owner_bytes(*blocks, block_size))
+                .sum();
+            if bytes <= MOST_LEFT || owners.len() <= 1 {
+                break left;
+            }
+            owners.truncate(owners.len() / 2);
+            live.truncate(owners.len());
+        };
+        let left = read_owners_held(device, left, block_size).await?;
+        // Of nodes alone, whose lookups take only the few nodes above leaves: an extent of data
+        // has no nodes, but one an older build wrote, which the commit looks up itself.
+        let above: BTreeSet<Place> = (left.iter().flat_map(|(_, owners)| owners.iter()))
+            .filter(|owner| owner.level() > 0)
+            .map(|owner| self.tree.parent((owner.level(), owner.index())))
+            .collect();
+        self.tree.load_checked_with(device, above, true, || true).await?;
 
+        let mut reads: Vec<(ExtentId, u32, (ExtentId, u32))> =
+            (folded.iter()).map(|(_, at)| (at.extent, at.block, (at.extent, at.block))).collect();
+        for ((extent, _), live) in owners.iter().zip(&live) {
+            let data = live.iter().filter(|(_, (level, _))| *level == 0);
+            reads.extend(data.map(|&(block, _)| (*extent, block, (*extent, block))));
+        }
+        let owned = owners.iter().chain(&left).map(|(_, owners)| size_of_val(&**owners));
+        let charge = Charge::new(memory, reads.len() * block_size + owned.sum::<usize>());
         reads.sort_unstable();
         let mut blocks = HashMap::with_capacity(reads.len());
         read_blocks(device, block_size, reads, None, |at, block| {
             blocks.insert(at, block);
         })
         .await?;
-        Ok((Some(Relocating { owners, left, journaled, blocks }), self.into_loaded()))
+        let relocating = Relocating { owners, left, journaled, blocks, _charge: charge };
+        Ok((Some(relocating), self.into_loaded()))
     }
 
     /// The blocks of `extent` the tree names where `owners`, theirs, say, and those places.
@@ -152,55 +189,38 @@ impl TreeSnapshot {
         owners: &[Owner],
     ) -> Result<Vec<(u32, Place)>, Error> {
         let places = || owners.iter().map(|owner| (owner.level(), owner.index()));
-        self.load(device, places()).await?;
+        let above: BTreeSet<Place> = places().map(|place| self.tree.parent(place)).collect();
+        self.tree.load_checked_with(device, above, true, || true).await?;
         let named = |(block, place): &(u32, Place)| {
             self.tree.at(*place).is_some_and(|at| at.extent == extent && at.block == *block)
         };
         Ok((0..).zip(places()).filter(named).collect())
     }
 
-    /// The owners of the extents a commit writing `places` again leaves nodes of, those above
-    /// them: but of `emptied`, which it leaves nothing of. Loads what looking those up takes.
-    async fn read_left(
+    /// The extents a commit writing `places` again leaves nodes of, those above them, and the
+    /// blocks each holds: but of `emptied`, which it leaves nothing of. Loads the nodes it writes
+    /// again, those of `places` among them.
+    async fn left(
         &mut self,
         device: &dyn Device,
-        places: &[Place],
+        places: BTreeSet<Place>,
         emptied: &[(ExtentId, Box<[Owner]>)],
-    ) -> Result<Vec<(ExtentId, Box<[Owner]>)>, Error> {
-        self.load(device, places.iter().copied()).await?;
-        let mut above = BTreeSet::new();
-        for &place in places {
-            let mut place = self.tree.parent(place);
-            while self.tree.has(place) && above.insert(place) {
-                place = self.tree.parent(place);
+    ) -> Result<Vec<(ExtentId, u32)>, Error> {
+        let mut nodes = BTreeSet::new();
+        for &place in &places {
+            let mut node = if place.0 > 0 { place } else { self.tree.parent(place) };
+            while self.tree.has(node) && nodes.insert(node) {
+                node = self.tree.parent(node);
             }
         }
-        let mut extents: BTreeMap<ExtentId, u32> = (above.into_iter())
-            .filter_map(|place| self.tree.at(place))
+        self.tree.load_checked_with(device, nodes.iter().copied(), true, || true).await?;
+        let mut extents: BTreeMap<ExtentId, u32> = (nodes.into_iter())
+            .filter_map(|node| self.tree.at(node))
             .map(|at| (at.extent, at.blocks))
             .collect();
         for (extent, _) in emptied {
             extents.remove(extent);
         }
-        let block_size = self.tree.block_size;
-        let left = read_owners_held(device, extents.into_iter().collect(), block_size).await?;
-        // Of nodes alone, whose lookups take only the few nodes above leaves: an extent of data
-        // has no nodes, but one an older build wrote, which the commit looks up itself.
-        let nodes = (left.iter().flat_map(|(_, owners)| owners.iter()))
-            .map(|owner| (owner.level(), owner.index()))
-            .filter(|(level, _)| *level > 0);
-        self.load(device, nodes).await?;
-        Ok(left)
-    }
-
-    /// Loads the nodes above `places`.
-    async fn load(
-        &mut self,
-        device: &dyn Device,
-        places: impl IntoIterator<Item = Place>,
-    ) -> Result<(), Error> {
-        let above: Vec<Place> = places.into_iter().map(|place| self.tree.parent(place)).collect();
-        self.tree.load_checked_with(device, above, true, || true).await?;
-        Ok(())
+        Ok(extents.into_iter().collect())
     }
 }

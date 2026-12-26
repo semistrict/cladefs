@@ -156,7 +156,7 @@ impl Pages {
         device: &dyn Device,
         mut mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
-        relocating: Option<&mut Relocating>,
+        mut relocating: Option<&mut Relocating>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Plan, Error> {
         check_cancel(cancel)?;
@@ -169,7 +169,7 @@ impl Pages {
         assert!(self.cut <= old_n.min(n), "cut at {} of {old_n} and {n}", self.cut);
         let shape = PlanShape { counts, old_counts, height, old_height };
         let JournalFold { promoted_extents, promoted_owners, promoted_chunks, mut rewritten } =
-            self.fold_journal(device, relocating.as_deref(), cancel).await?;
+            self.fold_journal(device, relocating.as_deref_mut(), cancel).await?;
         check_cancel(cancel)?;
         let journal_rewritten_chunks = rewritten.len() as u64;
         let sparse_t0 = crate::Timer::start();

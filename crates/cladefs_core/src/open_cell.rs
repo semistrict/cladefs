@@ -198,6 +198,11 @@ impl Admitted<'_> {
     }
 }
 
+/// Holds off the relocations of a cell ([`OpenCell::hold_relocations`]).
+pub struct RelocationsHeld<'a>(
+    #[expect(dead_code, reason = "held")] tokio::sync::MutexGuard<'a, ()>,
+);
+
 /// An open cell: the extent store a guest's filesystem lives on. See the module docs.
 pub struct OpenCell {
     /// cladefs: the host context this open cell runs on (board 10962).
@@ -236,6 +241,10 @@ pub struct OpenCell {
     /// cladefs: held, shared, by writes, which open extents, and alone by a fork only once nothing
     /// is open, which none comes between ([`OpenCell::fork_quiescent`]).
     opening: CellRwLock<()>,
+    /// Held while the block device over the cell relocates extents of it, so that no commit but its
+    /// own seals what it has half written, nor finds its frees uncommitted
+    /// ([`OpenCell::hold_relocations`]). Acquired before `opening`.
+    relocating: Arc<tokio::sync::Mutex<()>>,
     /// Serializes `make_version` and `drop_versions` source-path bookkeeping (`versions_made`)
     /// without forcing `drop_versions` to hold `opening.write` across bucket RPCs (board 15845).
     /// Always acquired before `opening`.
@@ -720,6 +729,28 @@ impl OpenCell {
     /// block device over it do so ([`local_cell::Relocation`]).
     pub fn relocations(&self) -> local_cell::Relocations {
         self.local.relocations()
+    }
+
+    /// What whoever serves [`OpenCell::relocations`] holds while it writes to the cell for one.
+    pub fn relocating(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.relocating.clone()
+    }
+
+    /// Waits for a relocation under way to end, frees and all, and holds off the next until what
+    /// this returns is dropped: for whoever commits what a block device over the cell flushed, or
+    /// looks at whether the cell is at rest, which a relocation leaves it. Not to be held calling
+    /// what waits for the cell to be at rest itself, as [`OpenCell::make_version`] does.
+    pub async fn hold_relocations(&self) -> RelocationsHeld<'_> {
+        RelocationsHeld(self.relocating.lock().await)
+    }
+
+    /// Commits what a flush of the block device over the cell freed after its commit, which its next
+    /// flush would commit otherwise, if anything: what leaves the cell at rest.
+    pub async fn commit_frees(&self, _held: &RelocationsHeld<'_>) -> Result<()> {
+        if self.is_quiescent()? {
+            return Ok(());
+        }
+        self.commit_ordered(None).await
     }
 
     /// cladefs: whether the underlying [`LocalCell`] has entered a permanent failed state
@@ -1497,8 +1528,10 @@ impl OpenCell {
         self.uploader.as_ref().and_then(|uploader| uploader.wal_peer())
     }
 
-    /// Makes the commits ordered so far uploaded, if the open cell has an uploader; local, if not.
-    async fn make_uploaded(&self) -> Result<()> {
+    /// Makes the commits ordered so far uploaded, if the open cell has an uploader; local, if not:
+    /// committing nothing, unlike [`OpenCell::commit`], which would seal extents a block device over
+    /// the cell has half written.
+    pub async fn make_uploaded(&self) -> Result<()> {
         let epoch = self.make_local().await?;
         match self.uploader.as_ref() {
             Some(uploader) => {
@@ -1844,6 +1877,7 @@ impl OpenCell {
         then: impl Future<Output = Result<T, Error>>,
     ) -> Result<T, Error> {
         let _admitted = self.admit(Changing::Cell)?;
+        let _relocating = self.hold_relocations().await;
         let _opening = self.opening.write(&self.halt).await?;
         if !self.is_quiescent()? {
             let open = "changes since the last commit are uncommitted (an extent open, a free)";
