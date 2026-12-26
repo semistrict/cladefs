@@ -356,14 +356,15 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
     out.extend(far_behind_bucket_seeds());
     out.extend(model_bookkeeping_seeds());
     out.extend(uploaded_extent_freed_seeds());
-    out.push(busy_owner_of_dead_backup_seed());
+    // Three such runs in ten find the take over before the last checks, by their timing alone.
+    out.extend((130..=133).map(busy_owner_of_dead_backup_seed));
     out
 }
 
 /// A cell whose backup died with commits the bucket lacks, its owner still at a take that its caller
 /// gave up on: healed, the owner refuses the next for that take's sake, not for the Peer WAL's, and
 /// its head names the dead backup all the same (board 20041).
-fn busy_owner_of_dead_backup_seed() -> Vec<u8> {
+fn busy_owner_of_dead_backup_seed(seed: u64) -> Vec<u8> {
     let write = |commit, burst_len, salt| Op::GuestWriteCommit {
         cell_idx: 0,
         commit,
@@ -398,7 +399,7 @@ fn busy_owner_of_dead_backup_seed() -> Vec<u8> {
     ];
     // Out of reach for so long that they are at it still some seconds after it heals.
     ops.extend([Op::AdvanceTime { millis: 4000 }; 5]);
-    tape::encode_schedule(&base_schedule(130, cfg, ops))
+    tape::encode_schedule(&base_schedule(seed, cfg, ops))
 }
 
 /// A writer whose bucket takes nothing goes as far ahead of it as its peer has room for, many small

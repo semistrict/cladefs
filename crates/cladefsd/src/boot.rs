@@ -570,6 +570,20 @@ async fn format_if_empty(
     }
 }
 
+/// `read`, of an object of `home`, but refused by `home`'s storage version if this build doesn't
+/// read that: the object's own refusal names its layout's number alone, the version's what an
+/// operator is to do about it. An object out of reach is no refusal, and is asked for again.
+async fn or_by_its_version<T>(
+    home: &bucket_cell::object_bucket::ObjectBucket,
+    read: impl Future<Output = Result<T, bucket_cell::Error>>,
+) -> Result<T, bucket_cell::Error> {
+    let read = read.await;
+    if read.as_ref().is_err_and(|err| !bucket_cell::identity::unreached(err)) {
+        bucket_cell::gates::load_once(home).await?;
+    }
+    read
+}
+
 /// Opens the home bucket and reads and verifies its identity and registry (board 15645), writing
 /// nothing but an empty bucket's metadata until [`settle_home_metadata`] runs, its KMS verified.
 async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeMetadata> {
@@ -581,30 +595,17 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
     // Fetch `identity` and `buckets` concurrently with bounded transient retries so transient 503s
     // and brief outages succeed while unreachable endpoints fail fast and corrupt metadata
     // short-circuits immediately (board 16544, review 826 #4878, board 16705).
-    let read = async || {
-        let read = futures::future::try_join(
+    let read = || {
+        futures::future::try_join(
             startup_meta_read(
-                || bucket_cell::identity::get_once(&*home_own),
+                || or_by_its_version(&home_own, bucket_cell::identity::get_once(&*home_own)),
                 "reading home bucket identity",
             ),
             startup_meta_read(
-                || bucket_cell::identity::registry_once(&*home_own),
+                || or_by_its_version(&home_own, bucket_cell::identity::registry_once(&*home_own)),
                 "reading home bucket registry",
             ),
-        );
-        match read.await {
-            Ok(read) => Ok(read),
-            // Those of a bucket at a storage version this build doesn't read are refused by their
-            // layout's number: its metadata says what an operator is to do about it.
-            Err(err) => {
-                startup_meta_read(
-                    || bucket_cell::gates::load_once(&*home_own),
-                    "reading the home bucket's storage version",
-                )
-                .await?;
-                Err(err)
-            }
-        }
+        )
     };
     let (mut identity, mut registry) = read().await?;
     // A bucket with neither is empty, and formatted now, or another's, and refused. Another host
