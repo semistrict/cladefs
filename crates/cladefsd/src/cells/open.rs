@@ -361,13 +361,7 @@ pub(super) async fn open_here_detailed(
 ) -> Result<OpenCell, CellError> {
     check_whole(daemon, path).await?;
     attached_detailed(daemon, path, async |keeping| {
-        let opening = Opening::keeping_on(
-            daemon.host.clone(),
-            keeping,
-            cladefs_core::ArenaChoice::BypassCache,
-        )
-        .guest(false);
-        OpenCell::open_with(path, opening).await
+        OpenCell::open_with(path, here(daemon, keeping)).await
     })
     .await
 }
@@ -388,23 +382,53 @@ pub(super) async fn inspect_closed(
     let task = daemon.spawn(parent.around(cladefs_core::caller::inherit(async move {
         let _cleanup = cleanup;
         let _hold = hold;
-        attached_detailed(&daemon_bg, &path_bg, async |keeping| {
-            let opening = Opening::keeping_on(
-                daemon_bg.host.clone(),
-                keeping,
-                cladefs_core::ArenaChoice::BypassCache,
-            )
-            .guest(false);
-            opening.inspect_for_read(&path_bg).await
-        })
-        .await
-        .map_err(|err| err.errno)
+        inspect_held(&daemon_bg, &path_bg).await.map_err(|err| err.errno)
     })));
     // Convert task failure into an error for the caller below.
     task.await.unwrap_or_else(|err| {
         log::error!("cladefsd: inspecting closed cell task: {err}");
         Err(Errno::EIO)
     })
+}
+
+/// [`inspect_closed`], for a caller that holds the cell all the while.
+async fn inspect_held(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+) -> Result<Option<cladefs_core::InspectedCell>, CellError> {
+    attached_detailed(daemon, path, async |keeping| {
+        here(daemon, keeping).inspect_for_read(path).await
+    })
+    .await
+}
+
+/// How `daemon` opens a cell to work on it itself, for no VM.
+fn here(daemon: &Daemon, keeping: local_cell::upload::Options) -> Opening {
+    let around_cache = cladefs_core::ArenaChoice::BypassCache;
+    Opening::keeping_on(daemon.host.clone(), keeping, around_cache).guest(false)
+}
+
+/// cladefs: whether the bucket lacks commits that the closed cell at `path`, which its caller
+/// holds, has here, or its head names a backup peer still, to be let go: found without a take of
+/// the cell. So it does, for all that can be told, if a take of it is under way that never ended.
+pub(crate) async fn lacks_uploads(daemon: &Arc<Daemon>, path: &Path) -> Result<bool, CellError> {
+    let Some(cell) = inspect_held(daemon, path).await? else { return Ok(true) };
+    Ok(cell.durable.is_some_and(|durable| !durable.current_in_bucket(cell.committed)))
+}
+
+/// cladefs: opens the closed cell at `path`, which its caller holds, for its uploader alone: only
+/// if the cell's head still names this directory, as nobody asked for the cell here. One that
+/// closed without its last commits too ([`check_whole`]): those before them are the cell's.
+pub(crate) async fn open_to_upload(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+) -> Result<OpenCell, CellError> {
+    attached_detailed(daemon, path, async |keeping| {
+        let still = bucket_cell::head::Still::Here;
+        let keeping = local_cell::upload::Options { still, ..keeping };
+        OpenCell::open_with(path, here(daemon, keeping)).await
+    })
+    .await
 }
 
 /// The cell at `path` as `daemon` opens it to work on it, not a VM.

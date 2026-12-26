@@ -35,6 +35,8 @@ mod reopen;
 pub mod sim;
 #[path = "madsim/sqlite.rs"]
 mod sqlite;
+#[path = "madsim/unopened.rs"]
+mod unopened;
 #[path = "madsim/wal.rs"]
 mod wal;
 

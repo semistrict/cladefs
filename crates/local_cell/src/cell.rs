@@ -1551,11 +1551,14 @@ impl<D: Dir> LocalCell<D> {
             let durability = self.durability.with(Mutex::lock);
             (durability.ordered(), durability.local())
         };
+        let dir = self.dir.footprint().and_then(|footprint| footprint.path());
         if committed == local {
+            if let (Some(host), Some(dir)) = (self.dir.host(), dir) {
+                host.whole.closed(dir, local);
+            }
             return None;
         }
         let lost = crate::LostCommits { cell: self.cell, committed, local };
-        let dir = self.dir.footprint().and_then(|footprint| footprint.path());
         if last != LastFlush::Tell
             && let (Some(host), Some(dir)) = (self.dir.host(), dir)
             // A look that fails says it may be there.

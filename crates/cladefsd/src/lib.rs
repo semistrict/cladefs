@@ -184,6 +184,7 @@ mod storage;
 mod telemetry;
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
 pub mod testing_control;
+mod unattended;
 pub mod wire;
 pub mod zpages;
 

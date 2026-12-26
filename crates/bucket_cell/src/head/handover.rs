@@ -30,13 +30,20 @@ pub struct Offer {
     pub copy: u64,
     /// The writes of its record before this offer: one more ends it.
     pub swaps: u64,
+    /// The last commit of its log, if its source knows that the directory and the bucket hold every
+    /// commit of the cell's answered for: its backup peer ([`Head::wal_peer`]) has nothing that they
+    /// lack. None says that the peer may.
+    pub whole_through: Option<u64>,
 }
 
 impl Offer {
-    /// An offer of the cell of `head`: [`Error::Stale`] if no host has it in a directory of its own.
+    /// An offer of the cell of `head`, which says nothing of its log: [`Error::Stale`] if no host has
+    /// it in a directory of its own.
     pub fn of(head: &Head) -> Result<Self, Error> {
         match head.copy {
-            Some(copy) if !head.deleted() => Ok(Self { copy, swaps: head.swaps }),
+            Some(copy) if !head.deleted() => {
+                Ok(Self { copy, swaps: head.swaps, whole_through: None })
+            }
             _ => Err(Error::Stale),
         }
     }

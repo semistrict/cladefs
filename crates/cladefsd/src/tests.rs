@@ -275,7 +275,7 @@ fn disconnected_failed_local_fork_retires_child() {
     let dir = tempfile::tempdir().unwrap();
     let root = host_fs::canonicalize(dir.path()).unwrap();
     let pool = futures::executor::block_on(crate::disks::DiskPool::from_roots(
-        daemon.host.bucket_host(),
+        daemon.host.local(),
         &[root.join("disk")],
     ))
     .unwrap();

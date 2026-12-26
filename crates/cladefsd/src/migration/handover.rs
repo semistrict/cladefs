@@ -405,13 +405,15 @@ async fn offer(
 ) -> Result<(Digest32, Offer), Status> {
     let _hold = cells::hold_cell_alone(d, path).await.map_err(errno)?;
     let head = held(b, m.cell).await?.head;
-    let offer = Offer::of(&head).map_err(|_| stale())?;
+    let mut offer = Offer::of(&head).map_err(|_| stale())?;
     if offer.copy != copy_at(path) || !m.at_source(&head) {
         return Err(stale());
     }
     // Whichever commit the plan names: what the cell answered for since, or before a cold move,
     // whose plan names none, only this host knows it lost.
     cells::check_whole(d, path).await.map_err(|err| Status::data_loss(err.to_string()))?;
+    offer.whole_through =
+        host_fs::blocking_async(|| d.host.local().whole_through(path, offer.copy, &head)).await;
     let standing = HandOver::of(path, OFFERED).await.map_err(errno)?;
     if let Some(said) = standing.filter(|said| said.swaps == Some(offer.swaps)) {
         // One offer at a time: which move a head's write was tells no one but its target.
@@ -1015,7 +1017,7 @@ async fn accept(
     let mut done = Ok(());
     for (s, landed) in staged.iter().zip(moves) {
         let adopted = match landed {
-            Ok(held) => adopted(d, &b, s, held).await,
+            Ok(_) => adopted(d, s).await,
             Err(err) => Err(err),
         };
         done = done.and(adopted);
@@ -1041,8 +1043,12 @@ async fn stage<'a>(
         if !m.at_target(head) {
             return Err(stale());
         }
-        copies::settle(d, m.cell).await.map_err(errno)?.ok_or_else(stale)?;
-        forget_own_peer(d, b, m, &found).await;
+        let path = copies::settle(d, m.cell).await.map_err(errno)?.ok_or_else(stale)?;
+        // This daemon may have started since it moved the cell, and know nothing of its log: as the
+        // source says still, but for what a writer here did since.
+        if c.offer.swaps.checked_add(1) == Some(head.swaps) {
+            brings(d, &path, &c.offer, head).await;
+        }
         return Ok(None);
     }
     if !c.offer.is_live(head) || !m.at_source(head) {
@@ -1063,6 +1069,7 @@ async fn stage<'a>(
             && cells::exists(&path.join(local_cell::DESCRIPTION)).await.map_err(errno)?
         {
             let disk = pool.disk_of(&path).ok_or_else(stale)?;
+            brings(d, &path, &c.offer, head).await;
             return Ok(Some(Staged { coming: c, path, disk, _hold: hold }));
         }
     }
@@ -1096,7 +1103,18 @@ async fn stage<'a>(
         discard(d, m.cell, &path).await;
         return Err(err);
     }
+    brings(d, &path, &c.offer, head).await;
     Ok(Some(Staged { coming: c, path, disk, _hold: hold }))
+}
+
+/// Has this host know of the log in the directory at `path`, brought here by `offer`, what the
+/// offer's source said of it, `head` the cell's: whole, or that nobody knows. An opening that finds
+/// it whole needs no backup peer of the source's writer, which may be lost by then, this host's
+/// daemon before a restart among them (board 19672). The head names that peer until the bucket has
+/// what the log holds (review #1540 #6492).
+async fn brings(d: &Daemon, path: &Path, offer: &Offer, head: &Head) {
+    let Some(through) = offer.whole_through else { return };
+    host_fs::blocking_async(|| d.host.local().brought_whole(path, through, head.epoch)).await;
 }
 
 /// `EEXIST` if one of `copies` is a cell's directory that no hand-over left: it would be found
@@ -1157,33 +1175,10 @@ async fn moved(b: &ObjectBucket, p: &Plan, s: &Staged<'_>) -> Result<head::Held,
     })
 }
 
-/// Has the directory of `s`, which `landed`, its head, names, be the cell's here.
-async fn adopted(
-    d: &Arc<Daemon>,
-    b: &ObjectBucket,
-    s: &Staged<'_>,
-    landed: head::Held,
-) -> Result<(), Status> {
-    let m = &s.coming.placement;
-    copies::unmark(d, pool(d)?, m.cell, &s.path, STAGED).await.map_err(errno)?;
-    forget_own_peer(d, b, m, &landed).await;
-    Ok(())
-}
-
-/// Takes this host out of `found`, the head of the cell of `m`, moved here, as the backup peer of
-/// its writer before, if it restarted since: a cluster of two, whose target is its source's peer.
-/// What that daemon kept went with it, and the cell's whole log is on this host's disk, checked
-/// against the source's digest. Another host's stays until the log is uploaded (review #1540 #6492).
-/// Done as the cell moves, or as its move is asked for again; an opening before that is refused
-/// (board 19672).
-async fn forget_own_peer(d: &Daemon, b: &ObjectBucket, m: &Placement, found: &head::Held) {
-    let (Some(address), Some(store)) = (peers::address_on(d), d.peer_wal_store()) else { return };
-    let peer = found.head.wal_peer.as_ref().filter(|_| !m.is_ephemeral());
-    if peer.is_some_and(|peer| peer.addr == address && peer.incarnation != store.incarnation()) {
-        let next = Head { wal_peer: None, ..found.head.clone() };
-        // Best-effort CAS clear: if another holder already took the cell, leave it alone.
-        let _ = head::swap(b, m.cell, found, next).await;
-    }
+/// Has the directory of `s`, which its cell's head names, moved, be the cell's here.
+async fn adopted(d: &Arc<Daemon>, s: &Staged<'_>) -> Result<(), Status> {
+    let cell = s.coming.placement.cell;
+    copies::unmark(d, pool(d)?, cell, &s.path, STAGED).await.map_err(errno)
 }
 
 pub(crate) async fn check(d: &Arc<Daemon>, req: CheckCellHandoverRequest) -> Result<(), Status> {

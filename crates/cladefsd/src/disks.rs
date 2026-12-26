@@ -198,6 +198,9 @@ pub(crate) struct DegradedDisk {
 
 /// The daemon's managed pool of local disks, and the cells' directories on them.
 pub(crate) struct DiskPool {
+    /// What counts the cells whose commits the bucket may lack: a directory found on a disk, or
+    /// brought by a hand-over, among them from when it is the cell ([`DiskPool::set`]).
+    host: Arc<local_cell::Host>,
     disks: Vec<Arc<ManagedDisk>>,
     /// Configured disks that failed to open with `EIO` at boot and remain offline for this run.
     degraded: Vec<DegradedDisk>,
@@ -221,7 +224,7 @@ impl DiskPool {
     /// Opens and validates all configured `[[disks]]`, creating `cells/` and (when requested)
     /// `part-cache/` inside each root and applying each disk's [`DiskPolicy`].
     pub(crate) async fn open(
-        host: &Arc<bucket_cell::Host>,
+        host: &Arc<local_cell::Host>,
         entries: &[DiskEntryConfig],
         defaults: &DiskDefaultsConfig,
         enable_part_cache: bool,
@@ -292,9 +295,10 @@ impl DiskPool {
                         (is_eio(&err), format!("disk {id} ({}): {err}", part_cache_dir.display()))
                     })?;
                 }
-                let host_disk = HostDisk::of_on_async(host, &cells_dir).await.map_err(|err| {
-                    (is_eio(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
-                })?;
+                let host_disk =
+                    HostDisk::of_on_async(host.bucket(), &cells_dir).await.map_err(|err| {
+                        (is_eio(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
+                    })?;
                 Ok((id.clone(), cells_dir, part_cache_dir, host_disk, policy.clone(), owned, root))
             }
             .await;
@@ -348,6 +352,7 @@ impl DiskPool {
             }));
         }
         let pool = Self {
+            host: Arc::clone(host),
             disks,
             degraded,
             part_cache_dirs,
@@ -366,7 +371,7 @@ impl DiskPool {
     /// Creates a [`DiskPool`] from root directories (for tests).
     #[cfg(any(test, not(madsim)))]
     pub(crate) async fn from_roots(
-        host: &Arc<bucket_cell::Host>,
+        host: &Arc<local_cell::Host>,
         roots: &[PathBuf],
     ) -> Result<Self, String> {
         let entries: Vec<DiskEntryConfig> = roots
@@ -403,7 +408,7 @@ impl DiskPool {
                         if listed.unnamed.len() > names.len() { ", ..." } else { "" },
                     ));
                 }
-                Ok(listed) => self.add_listed(listed),
+                Ok(listed) => self.add_listed(listed).await,
                 Err(err) => {
                     log::warn!("cladefsd: listing the cells of disk {}: {err}", disk.id);
                     self.unlisted.lock().unwrap().insert(at);
@@ -421,7 +426,7 @@ impl DiskPool {
             let Some(disk) = self.disks.get(at) else { continue };
             match list(disk).await {
                 Ok(listed) if listed.unnamed.is_empty() => {
-                    self.add_listed(listed);
+                    self.add_listed(listed).await;
                     self.unlisted.lock().unwrap().remove(&at);
                 }
                 Ok(listed) => log::error!(
@@ -434,19 +439,29 @@ impl DiskPool {
         }
     }
 
-    /// Adds what a listing found, but for what is known already, by who made it since.
-    fn add_listed(&self, listed: Listed) {
+    /// Adds what a listing found, but for what is known already, by who made it since. What a cell
+    /// has here may be all there is of its last commits, until a look at its bucket says otherwise.
+    async fn add_listed(&self, listed: Listed) {
         for (cell, path) in listed.leftovers {
             // One known is being made.
             if self.state(cell, &path).is_none() {
                 self.leave(cell, &path);
             }
         }
-        let mut copies = self.copies.lock().unwrap();
         for (cell, copy) in listed.copies {
-            let of = copies.entry(cell).or_default();
-            if of.iter().all(|known| known.path != copy.path) {
-                of.push(copy);
+            {
+                let mut copies = self.copies.lock().unwrap();
+                let of = copies.entry(cell).or_default();
+                if of.iter().any(|known| known.path == copy.path) {
+                    continue;
+                }
+                of.push(copy.clone());
+            }
+            // Counted if its description can't be read: what looks at it then finds out.
+            if copy.state != CopyState::Staged
+                && !crate::cells::never_uploads(&copy.path).await.unwrap_or(false)
+            {
+                self.host.count_unattended(&copy.path, cell);
             }
         }
     }
@@ -688,13 +703,27 @@ impl DiskPool {
         copies.iter().filter(|(_, of)| of.iter().any(unsettled)).map(|(&cell, _)| cell).collect()
     }
 
-    /// The directory at `path` is `cell`'s, and `state`.
+    /// The directory at `path` is `cell`'s, and `state`. One that is the cell from now on, as a
+    /// hand-over brought it, or left it here, holds commits that nobody uploads
+    /// ([`local_cell::Host::unattended`]): said here, where it becomes so, whoever has it do so.
     pub(crate) fn set(&self, cell: CellId, path: &Path, state: CopyState) {
-        let mut copies = self.copies.lock().unwrap();
-        let of = copies.entry(cell).or_default();
-        match of.iter_mut().find(|copy| copy.path == path) {
-            Some(copy) => copy.state = state,
-            None => of.push(CellCopy { path: path.to_owned(), state }),
+        let before = {
+            let mut copies = self.copies.lock().unwrap();
+            let of = copies.entry(cell).or_default();
+            match of.iter_mut().find(|copy| copy.path == path) {
+                Some(copy) => Some(std::mem::replace(&mut copy.state, state)),
+                None => {
+                    of.push(CellCopy { path: path.to_owned(), state });
+                    None
+                }
+            }
+        };
+        match (before, state) {
+            (Some(CopyState::Offered | CopyState::Staged), CopyState::Cell) => {
+                self.host.count_unattended(path, cell);
+            }
+            (_, CopyState::Left) => self.host.strike_closed(path),
+            _ => {}
         }
     }
 

@@ -114,6 +114,14 @@ When backup `B1` receives `SIGTERM`:
 6. Only after S3 acknowledges the recovered tail does `T` CAS `<C>head.wal_peer` to `None` and send `Drop` to `B1`.
    Until then its own commits wait for S3; after, the next one attaches a fresh backup.
 
+**A host whose own log is whole needs no `B1`** (`skip_peer_only_if_whole`).
+A `Wal` commit is answered for once `B1` has it, which may be before it is local, so a log that a crash left on a disk may lack commits that `B1` has, and reads no different.
+But a host that closed the cell with every commit local knows that its log and S3 hold all there is, and remembers it in memory (`local_cell`'s `WholeLogs`); a hand-over's offer carries it to the target with the log (`whole_through`, the log's last commit).
+Such a host takes the cell without steps 1, 3 and 4, uploads the tail from its own disk, and clears `wal_peer` as in step 6, whether `B1` is there, lost or restarted.
+That holds only while no other directory's writer took the cell since (`whole_only_while_named`): the head names that directory still, and its epoch is at most one past the one the log was whole at.
+A log short of the commit it was whole through is not whole either.
+A daemon that restarted knows nothing of its cells' logs, and asks `B1`.
+
 A take whose `B1` is there but can't give what it holds is refused with what `B1` answered (`WalUnreadable`), as waiting for `B1` to come back changes nothing.
 
 ### 6. Orphan Self-Drain on `B1`
@@ -130,5 +138,5 @@ So `B1` waits a grace period after `W`'s stream disconnects, 60 s, long enough t
 
 ## Formal Verification
 
-The protocol—takes, zombie writers, appends, the zero-pause `B1 -> B2` handoff, backup crashes, writer crashes, daemon restarts (new incarnations), orphan self-drain, and operator loss declarations—is model-checked by [`spec_models::peer_wal`](../../crates/spec_models/src/peer_wal.rs) (`bazel test //crates/spec_models:peer_wal_spec_test`).
+The protocol—takes, zombie writers, appends, the zero-pause `B1 -> B2` handoff, backup crashes, writer crashes, daemon restarts (new incarnations), orphan self-drain, closed cells opened again or moved with their logs, and operator loss declarations—is model-checked by [`spec_models::peer_wal`](../../crates/spec_models/src/peer_wal.rs) (`bazel test //crates/spec_models:peer_wal_spec_test`).
 Each rule named above has a spec mutation that removes it and must break an invariant.

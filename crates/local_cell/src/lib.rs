@@ -207,6 +207,7 @@ mod unuploaded;
 pub mod upload;
 mod uploads;
 mod wal;
+mod whole;
 mod written;
 pub use written::{Written, relocations_committed, written};
 

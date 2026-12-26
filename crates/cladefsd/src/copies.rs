@@ -45,6 +45,15 @@ async fn head_of(bucket: &ObjectBucket, cell: CellId) -> Result<Option<Head>, Er
     head.map_err(|err| failed("reading the head of", cell, err))
 }
 
+/// Whether the directory at `path` is `cell`, a live one: as its head says, which names one alone.
+pub(crate) async fn is_named(d: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<bool, Errno> {
+    let bucket = daemon_bucket_on(d)?;
+    let head = cladefs_core::caller::until_gone(head_of(&bucket, cell)).await;
+    let live = |head: &Head| !head.deleted() && !head.shredded && head.forking().is_none();
+    let head = head.ok_or(Errno::ECONNABORTED)??.filter(live);
+    Ok(head.is_some_and(|head| head.copy == Some(copies::at(path))))
+}
+
 /// The incarnation `head` has its cell on the host of: none for a persistent cell's.
 pub(crate) fn owner(head: &Head) -> Option<u64> {
     head.ephemeral_owner.or(head.promoting)
@@ -143,7 +152,7 @@ pub(crate) async fn take_back(
 ) -> Result<Option<()>, Errno> {
     // Never written so: an offer says of which record it was made.
     let swaps = said.swaps.ok_or(Errno::EIO)?;
-    let offer = Offer { copy: copies::at(path), swaps };
+    let offer = Offer { copy: copies::at(path), swaps, whole_through: None };
     let withdrawn = withdraw(&*daemon_bucket_on(d)?, cell, &offer).await;
     match withdrawn.map_err(|err| failed("withdrawing the offer of", cell, err))? {
         Withdrawn::Kept(_) => unmark(d, pool(d)?, cell, path, OFFERED).await.map(Some),
@@ -335,6 +344,12 @@ pub(crate) async fn sweep_all(d: &Arc<Daemon>) {
     if cleaned > 0 {
         log::info!("cladefsd: cleaned up {cleaned} leftover cell directories");
     }
+    sweep_unsettled(d).await;
+}
+
+/// Sees to every directory that a hand-over closed or brought ([`sweep`]).
+pub(crate) async fn sweep_unsettled(d: &Arc<Daemon>) {
+    let Some(pool) = d.disk_pool() else { return };
     let swept = futures::stream::iter(pool.unsettled());
     swept
         .for_each_concurrent(SWEPT_AT_ONCE, |cell| async move {

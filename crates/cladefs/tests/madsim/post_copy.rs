@@ -49,7 +49,7 @@ fn regions(base: u64) -> Vec<GuestRegion> {
     ]
 }
 
-async fn serving() -> Arc<Daemon> {
+pub(super) async fn serving() -> Arc<Daemon> {
     for _ in 0..6000 {
         if let Some(d) = current_daemon().filter(|d| d.serving()) {
             return d;
@@ -614,7 +614,11 @@ async fn start(plan: CellHandover, transfer: Vec<u8>) -> ReceiveCellHandoverRequ
 }
 
 /// [`start`], of cells on `host`.
-async fn start_at(host: u8, plan: CellHandover, transfer: Vec<u8>) -> ReceiveCellHandoverRequest {
+pub(super) async fn start_at(
+    host: u8,
+    plan: CellHandover,
+    transfer: Vec<u8>,
+) -> ReceiveCellHandoverRequest {
     let start = StartCellHandoverRequest { plan: Some(plan.clone()), transfer };
     let started = connect(host).await.start_cell_handover(start).await.unwrap().into_inner();
     ReceiveCellHandoverRequest {
@@ -627,7 +631,7 @@ async fn start_at(host: u8, plan: CellHandover, transfer: Vec<u8>) -> ReceiveCel
 
 /// What a host answered of the cells it received.
 #[derive(Debug)]
-struct Received {
+pub(super) struct Received {
     answer: ReceiveCellHandoverResponse,
     /// It was asked once: of more, the last found the cells staged, and counts none of their bytes.
     at_once: bool,
@@ -640,7 +644,7 @@ async fn receive_cells(offered: ReceiveCellHandoverRequest) -> Result<Received, 
 }
 
 /// [`receive_cells`], by `host`.
-async fn receive_cells_at(
+pub(super) async fn receive_cells_at(
     host: u8,
     offered: ReceiveCellHandoverRequest,
 ) -> Result<Received, tonic::Status> {
@@ -655,7 +659,11 @@ async fn receive_cells_at(
     }
 }
 
-async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: FsyncLevel) -> u64 {
+pub(super) async fn made_cell(
+    mgr: &madsim::runtime::NodeHandle,
+    kind: CellKind,
+    level: FsyncLevel,
+) -> u64 {
     mgr.spawn(async move {
         let mut client = connect(1).await;
         let made = client
@@ -676,7 +684,7 @@ async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: Fsy
     .unwrap()
 }
 
-async fn quiesce(cell: u64) -> QuiesceCellHandoverResponse {
+pub(super) async fn quiesce(cell: u64) -> QuiesceCellHandoverResponse {
     let barrier = connect(1)
         .await
         .quiesce_cell_handover(QuiesceCellHandoverRequest { tenant: 0, cell, source_token: 10 })

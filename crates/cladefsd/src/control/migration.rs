@@ -258,7 +258,9 @@ impl Control {
             crate::migration::handover::start(&self.daemon, req.plan, req.transfer, None).await?;
         let (digests, offers) = offered
             .into_iter()
-            .map(|(digest, Offer { copy, swaps })| (digest.to_vec(), CellOffer { copy, swaps }))
+            .map(|(digest, Offer { copy, swaps, whole_through })| {
+                (digest.to_vec(), CellOffer { copy, swaps, whole_through })
+            })
             .unzip();
         Ok(Response::new(StartCellHandoverResponse { digests, offers }))
     }
@@ -269,7 +271,9 @@ impl Control {
     ) -> Result<Response<ReceiveCellHandoverResponse>, Status> {
         let req = request.into_inner();
         let offers = req.offers.into_iter();
-        let offers = offers.map(|CellOffer { copy, swaps }| Offer { copy, swaps }).collect();
+        let offers = offers
+            .map(|CellOffer { copy, swaps, whole_through }| Offer { copy, swaps, whole_through })
+            .collect();
         let (receipt, transferred_bytes, reused_bytes) = crate::migration::handover::receive(
             &self.daemon,
             req.plan,

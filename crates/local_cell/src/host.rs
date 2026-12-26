@@ -263,6 +263,8 @@ pub struct Host {
     pub(crate) unuploaded: crate::unuploaded::Unuploaded,
     /// cladefs: its cells that closed without commits they answered for.
     pub(crate) lost: crate::lost::Lost,
+    /// cladefs: its closed cells whose logs are whole.
+    pub(crate) whole: crate::whole::WholeLogs,
     /// Host-wide upload lag-wait, segment framing, and commit-seal copy vs. new metrics (board 17254).
     pub(crate) upload_metrics: UploadHostMetrics,
     /// Host-wide active framing concurrency and zstd packer fan-out budget.
@@ -294,6 +296,7 @@ impl Host {
             takings: crate::takings::Takings::default(),
             unuploaded: crate::unuploaded::Unuploaded::default(),
             lost: crate::lost::Lost::default(),
+            whole: crate::whole::WholeLogs::default(),
             upload_metrics: UploadHostMetrics::default(),
             framing: crate::framing::FramingBudget::new(),
         })
@@ -367,6 +370,33 @@ impl Host {
         self.unuploaded.all()
     }
 
+    /// cladefs: counts `cell`, in the directory at `cell_dir`, among [`Host::unuploaded`]: a
+    /// directory this host has from before, or got from another, whose bucket may lack what it
+    /// holds, and which nobody has open.
+    pub fn count_unattended(&self, cell_dir: &Path, cell: CellId) {
+        let by = crate::unuploaded::SeenTo::Nobody;
+        self.unuploaded.set(&crate::deferral::key(cell_dir), cell, by);
+    }
+
+    /// cladefs: the cell in the directory at `cell_dir`, looked at while nobody had it open, has no
+    /// commits here that its bucket lacks, or is this host's no more.
+    pub fn strike_closed(&self, cell_dir: &Path) {
+        self.unuploaded.remove_closed(&crate::deferral::key(cell_dir));
+    }
+
+    /// cladefs: those of [`Host::unuploaded`] whose commits nobody sees to, by their directories:
+    /// no uploader of theirs runs, nor were they closed for a hand-over, which takes their commits
+    /// along.
+    pub fn unattended(&self) -> Vec<(PathBuf, CellId)> {
+        self.unuploaded.unattended()
+    }
+
+    /// cladefs: returns once a cell more is among [`Host::unattended`], if none was since this last
+    /// returned: for the one task that sees to them.
+    pub async fn left_unattended(&self) {
+        self.unuploaded.left_unattended().await;
+    }
+
     /// cladefs: the commits the cell in the directory at `cell_dir` had answered for and closed
     /// without, if any: its directory holds an older state than its user was told of, which is not
     /// to be taken for the cell's, as a hand-over of it to another host would (board 19668). It asks
@@ -378,7 +408,37 @@ impl Host {
     /// cladefs: what this host's cells closed without, of the commits they had answered for, their
     /// directories here still, and not gone on from since.
     pub fn all_lost_commits(&self) -> Vec<crate::LostCommits> {
-        self.lost.all()
+        self.lost.all().into_iter().map(|(_, lost)| lost).collect()
+    }
+
+    /// cladefs: the last commit of the closed cell in the directory at `cell_dir`, which is `copy`,
+    /// if this host knows, by `head`, the cell's, that the directory and the bucket hold every
+    /// commit of it answered for: none if a backup peer may be alone in having some.
+    pub fn whole_through(
+        &self,
+        cell_dir: &Path,
+        copy: u64,
+        head: &bucket_cell::layout::Head,
+    ) -> Option<u64> {
+        self.whole_of(&crate::deferral::key(cell_dir), Some(copy), head)
+    }
+
+    /// cladefs: [`Host::whole_through`], of the directory whose key is `dir`.
+    pub(crate) fn whole_of(
+        &self,
+        dir: &Path,
+        copy: Option<u64>,
+        head: &bucket_cell::layout::Head,
+    ) -> Option<u64> {
+        // One of a cell that closed without commits is not, whatever a hand-over said of it before.
+        let whole = || self.whole.through(dir, copy, head);
+        self.lost.get(dir).is_none().then(whole).flatten()
+    }
+
+    /// cladefs: a hand-over brings the directory at `cell_dir`, whole up to the commit `through` as
+    /// its source says ([`Host::whole_through`] there), at the epoch `epoch` of the cell's head.
+    pub fn brought_whole(&self, cell_dir: &Path, through: u64, epoch: u64) {
+        self.whole.brought(&crate::deferral::key(cell_dir), through, epoch);
     }
 
     /// How long this host's cells' commits waited to be made durable.
@@ -1381,8 +1441,8 @@ async fn delete_host_inner(
 pub const DELETED: &str = "store.deleted";
 
 /// Forgets what `host` keeps by the path of the cell directory at `cell_dir`, which is gone: what a
-/// failed making left there, and that its cell's commits are not uploaded, or were lost as it closed,
-/// which went with it. What is made there next is what it is.
+/// failed making left there, and what its cell's log was: not uploaded, short of commits as it
+/// closed, or whole, which went with it. What is made there next is what it is.
 fn dir_gone(host: &Host, cell_dir: &Path) {
     key_gone(host, &crate::deferral::key(cell_dir));
 }
@@ -1392,6 +1452,7 @@ fn key_gone(host: &Host, key: &Path) {
     host.left_unmade.lock().unwrap().remove(key);
     host.unuploaded.remove(key);
     host.lost.remove(key);
+    host.whole.remove(key);
 }
 
 /// Removes the cell directory at `cell_dir` by `removal`, and forgets what `host` keeps of it: that
@@ -3367,7 +3428,7 @@ mod removing_tests {
             let cell_dir = pool.join("cell");
             std::fs::create_dir_all(&cell_dir).unwrap();
             let cell = CellId { tenant: 0, id: 1 };
-            host.unuploaded.set(&crate::deferral::key(&cell_dir), cell);
+            host.count_unattended(&cell_dir, cell);
             let case = format!("{says:?}");
             let removed = removing_dir_on(&host, &cell_dir, || {
                 if went {

@@ -26,16 +26,18 @@
 //!    ([`Work`]); closes the versions it keeps open for forks; and waits
 //!    for every cell's uploader
 //!    to have uploaded what its cell made durable, and stopped, as each does as its cell closes
-//!    ([`crate::bucket::uploaders`]).
-//! 4. It asks which cells' uploaders stopped with commits the bucket lacks, now or earlier in the
-//!    daemon's life, their cells not uploaded since ([`local_cell::Host::unuploaded`]):
+//!    ([`crate::bucket::uploaders`]); and for what cells that nobody has open have here alone to be
+//!    uploaded too, as those a hand-over just brought, or found on a disk at boot
+//!    ([`crate::unattended`]).
+//! 4. It asks which cells of this host the bucket may lack commits of still, whoever opened them
+//!    last, or nobody ([`local_cell::Host::unuploaded`]):
 //!    with any, it fails, saying which. A host whose disk goes with it is ended once its daemon
 //!    says it drained, and those commits would go with it.
 //!
 //! All of it within a bound, `[daemon].drain_secs` seconds ([`bound`]): past it, what is left is
 //! logged, and the daemon exits anyway, failing; its cells' commits that weren't durable are
-//! lost, as at a crash, and those durable that weren't uploaded are uploaded by the next daemon to
-//! open their cells. cladefs: the daemon's last spans, if it exports them, are exported in what is
+//! lost, as at a crash, and those durable that weren't uploaded are uploaded by the next daemon on
+//! this host's disks. cladefs: the daemon's last spans, if it exports them, are exported in what is
 //! left of the bound once the drain is done, or not at all (`super::otel::shutdown`, board 8569):
 //! a collector that never answers holds its exit no longer.
 
@@ -257,7 +259,10 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             crate::cells::close_all_kept(daemon).await;
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
+            // Those of the cells closed until now first, as what one leaves undone nobody sees to.
             let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
+            crate::unattended::finish(daemon).await;
+            let uploaded = uploaded && uploaders.wait_for(|left| *left == 0).await.is_ok();
             // Stop the published control API listener and wait for its socket + flock to release
             // once all control RPCs and uploaders have drained (board 16769).
             daemon.control_shutdown.send_replace(true);
@@ -276,7 +281,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     if !unuploaded.is_empty() {
         log::error!(
             "cladefsd: draining: commits of cells {unuploaded:?} are on this host's disk alone: \
-             opened by a daemon here again, they are uploaded"
+             a daemon started here again uploads them"
         );
     }
     let lost = daemon.host.local().all_lost_commits();

@@ -333,6 +333,9 @@ A [FUSE disk file](#host-and-remote-storage-interfaces) has its own fsync settin
 A resize, and a version a guest's VM process makes, of a Wal cell are answered on the same condition as its guest's `fsync`; of any other cell, once Local.
 
 **Uploaded** means the bucket has acknowledged the commit.
+A host uploads every commit it holds that the bucket lacks, whether or not a guest has the cell open: those of an open cell behind its commits, and those of a closed one from the moment its directory is the host's, moved there by a hand-over or found on its disks as the daemon starts.
+Nothing waits for that but a drain: a guest opens such a cell at once, and goes on uploading it from there.
+A cell that another host took since is never taken back to upload it.
 The `F_DISK` driver sends dirty runs without the upload flag.
 Guest `fsync`, `sync`, `syncfs` and unmount cannot substitute for `SyncCell` (`cladefsctl sync TENANT/CELL`).
 That RPC waits for existing cell commits.
@@ -365,6 +368,8 @@ zone = "us-east-1a"               # optional failure-domain hint for cross-AZ ba
   Each writer performs a make-before-break handoff to a healthy peer `B2` (attaching `B2`, waiting for `B1`'s segments to upload, atomically swapping `<C>head.wal_peer` from `B1` to `B2`, and dropping `B1`), while `B1` also self-drains any orphaned replicas from crashed writers to object storage before exiting cleanly.
 - **Uncontrolled single-node loss:**
   - If the **writer** crashes, the replacement host reads `<C>head.wal_peer`, verifies `B1`'s incarnation via `PeerWalCheck`, takes `<C>head`, fences and streams the replicated tail from `B1` via `PeerWalFenceAndRead`, verifies all MACs, uploads the tail to object storage, clears `wal_peer`, and drops `B1`.
+    A host that knows it has the whole log, as it closed the cell itself or got it by a hand-over, needs no `B1`: it opens the cell and uploads the tail whether `B1` is still there or not.
+    It knows until its daemon restarts.
   - If the **backup peer** crashes while the writer is alive, the writer transparently falls back to object storage for in-flight commits, drains its tail, clears the dead peer, and attaches a fresh backup peer `B2`.
 
 A backup peer holds at most 256 MiB of a cell that object storage lacks, as much as a replacement host reads off it.
@@ -376,6 +381,8 @@ If **both** the writer and its backup peer are permanently lost simultaneously b
 
 **Irreversible across all tenants.**
 Confirm that both the writer and the named backup incarnation are permanently dead and fenced before declaring loss.
+The writer's host counts as long as it has the cell's directory, closed or open, as does a host the cell moved to: such a host may have every commit, and uploads them itself once it reaches the bucket.
+Only if it is refused there too, as when its daemon restarted before the upload, declare the loss and keep the cell on that host: it goes on from its own log, and uploads all that the log holds.
 Restrict writes and deletes under `lost-wal-volumes/` to the recovery operator via bucket IAM and exclude it from lifecycle expiry.
 
 ```sh
@@ -896,7 +903,7 @@ For **each VM**, use the following sequence.
    Put both `committed` and `writer_epoch` in its plan entry.
    Use zeros only for a cell that was already closed.
    If the writer has yet to acquire the cell, retry `EAGAIN` before release.
-   The barrier makes the last commit local and lets close skip waiting for upload.
+   The barrier makes the last commit local and lets close skip waiting for upload: the destination uploads what the bucket lacks, from when the cell moves.
    Release disks with `PATCH /cladefs/{id}` and close SQLite.
    Even on cancellation, close and reopen quiesced cells before allowing writes again.
 4. Save the final plan durably, then pass the RAM ticket and plan to `StartCellHandover` on the source.
@@ -914,6 +921,7 @@ For **each VM**, use the following sequence.
    The source has the cell until that write, and the destination has it from then on.
    No `SyncCell` or `CreateCell` is needed for those disks.
    Existing bucket data stays in the bucket.
+   The call doesn't wait for the commits that the bucket lacks: the destination uploads them behind it, with no need of the source or of its backup peer, and a drain of the destination waits for them.
    The hosts skip spare logs and temporary frames.
    A segment still needed by local recovery can overlap data already uploaded.
    The receive response reports transferred and reused payload for this attempt.
@@ -1385,9 +1393,10 @@ Host by host if every host has `[bucket] ratchet = "manual"`, the default; under
    - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control and peer calls finish, and promotions stop;
    - copies of cells this host pulls from another end at once, answering `UNAVAILABLE`, as do live copies it sends, whose stream just ends: none of those cells has moved yet, so they stay with their sources, where the hand-over is aborted, or tried again once this host is back;
    - every locally open cell's uploader finishes uploading local commits to object storage, checkpoints if due, clears `Record::wal_peer = None`, drops its backup peer replica, and stops;
+   - every closed cell with commits that the bucket lacks, one just moved here or found at boot among them, is opened for its uploader alone and uploaded the same way, tried again until the deadline if the bucket fails;
    - clean completion logs `drained in ...: every cell closed` and exits `0`: every commit is in the bucket.
-     Timeout logs what remained and exits `1`; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since, a cell that closed without its last commits, unless a VM opened it since, and an export or FUSE disk file that didn't close.
-     **On exit `1`, keep the host's disk:** it may hold the only copy of those commits, which the next daemon to open their cells there uploads.
+     Timeout logs what remained and exits `1`; so does a cell with commits still not uploaded, named in the log, a cell that closed without its last commits, unless a VM opened it since, and an export or FUSE disk file that didn't close.
+     **On exit `1`, keep the host's disk:** it may hold the only copy of those commits, which the next daemon there uploads.
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`, `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit using your deployment system.
    Boot new VMs with a matching guest driver.
 5. **Start `cladefsd` and verify:** check health (`SERVING`), `cladefsd_build_info{commit="..."} 1` on `/metrics`, and `cladefsctl formats <BUCKET_URL>`.

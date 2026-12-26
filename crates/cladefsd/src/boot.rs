@@ -192,7 +192,7 @@ pub(super) async fn boot_embedded_with_vars(
     let disk_entries = config.disks.clone();
     let disk_defaults = config.disk.clone();
     let pool = crate::disks::DiskPool::open(
-        daemon.host.bucket_host(),
+        daemon.host.local(),
         &disk_entries,
         &disk_defaults,
         enable_part_cache && !separate_part_cache,
@@ -420,6 +420,7 @@ pub(super) async fn boot_embedded_with_vars(
         if let Some(store) = peer_wal_store {
             crate::peer_wal::spawn_orphan_drainer(Arc::clone(daemon), store);
         }
+        crate::unattended::start(daemon)?;
 
         #[cfg(not(madsim))]
         if let Some((bound_control, tenants)) = bound_control {

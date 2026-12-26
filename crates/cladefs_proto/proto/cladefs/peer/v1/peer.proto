@@ -210,6 +210,7 @@ message CancelEphemeralPreCopyResponse {}
 message CellOffer {
   uint64 copy = 1;
   uint64 swaps = 2;
+  optional uint64 whole_through = 3;
 }
 message ReceiveEphemeralHandoverRequest {
   string site = 1;

@@ -26,7 +26,7 @@ pub(crate) async fn quiesce_handover(
         if let Some(writer) = writer {
             writer.drain_pending().await?;
         }
-        let cut = open.cut_short().ok_or(Errno::ENOTSUP)?;
+        let cut = open.cut_for_hand_over().ok_or(Errno::ENOTSUP)?;
         let committed = open.make_local().await?;
         let writer_epoch = open.writer_epoch().ok_or(Errno::EAGAIN)?;
         cut();

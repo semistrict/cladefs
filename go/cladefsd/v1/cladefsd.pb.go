@@ -9115,9 +9115,13 @@ func (x *StartCellHandoverRequest) GetTransfer() []byte {
 // A cell as its source closed it, for one move of it. Any write of the cell's head since
 // ends it: its move, an abort, or the cell's next opening at the source.
 type CellOffer struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Copy          uint64                 `protobuf:"varint,1,opt,name=copy,proto3" json:"copy,omitempty"`   // the source's directory of the cell
-	Swaps         uint64                 `protobuf:"varint,2,opt,name=swaps,proto3" json:"swaps,omitempty"` // the writes of the cell's head so far
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Copy  uint64                 `protobuf:"varint,1,opt,name=copy,proto3" json:"copy,omitempty"`   // the source's directory of the cell
+	Swaps uint64                 `protobuf:"varint,2,opt,name=swaps,proto3" json:"swaps,omitempty"` // the writes of the cell's head so far
+	// The last commit of the cell's log, if the source knows that the directory and the bucket hold
+	// every commit answered for: absent, the cell's backup peer may be alone in having some, and the
+	// target opens the cell only with that peer.
+	WholeThrough  *uint64 `protobuf:"varint,3,opt,name=whole_through,json=wholeThrough,proto3,oneof" json:"whole_through,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -9162,6 +9166,13 @@ func (x *CellOffer) GetCopy() uint64 {
 func (x *CellOffer) GetSwaps() uint64 {
 	if x != nil {
 		return x.Swaps
+	}
+	return 0
+}
+
+func (x *CellOffer) GetWholeThrough() uint64 {
+	if x != nil && x.WholeThrough != nil {
+		return *x.WholeThrough
 	}
 	return 0
 }
@@ -10362,10 +10373,12 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\fwriter_epoch\x18\x02 \x01(\x04R\vwriterEpoch\"m\n" +
 	"\x18StartCellHandoverRequest\x125\n" +
 	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\x12\x1a\n" +
-	"\btransfer\x18\x02 \x01(\fR\btransfer\"5\n" +
+	"\btransfer\x18\x02 \x01(\fR\btransfer\"q\n" +
 	"\tCellOffer\x12\x12\n" +
 	"\x04copy\x18\x01 \x01(\x04R\x04copy\x12\x14\n" +
-	"\x05swaps\x18\x02 \x01(\x04R\x05swaps\"m\n" +
+	"\x05swaps\x18\x02 \x01(\x04R\x05swaps\x12(\n" +
+	"\rwhole_through\x18\x03 \x01(\x04H\x00R\fwholeThrough\x88\x01\x01B\x10\n" +
+	"\x0e_whole_through\"m\n" +
 	"\x19StartCellHandoverResponse\x12\x18\n" +
 	"\adigests\x18\x01 \x03(\fR\adigests\x126\n" +
 	"\x06offers\x18\x02 \x03(\v2\x1e.cladefs.cladefsd.v1.CellOfferR\x06offers\"\xb9\x01\n" +
@@ -10888,6 +10901,7 @@ func file_cladefs_cladefsd_v1_cladefsd_proto_init() {
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[97].OneofWrappers = []any{}
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[98].OneofWrappers = []any{}
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[116].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[139].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
