@@ -446,6 +446,16 @@ impl Daemon {
     pub(crate) async fn drop_left(self: &Arc<Self>, cell: CellId, token: u64) -> Result<(), Errno> {
         let Some(pool) = self.disk_pool() else { return Ok(()) };
         let Some(path) = super::find_managed_cell(pool, cell).await? else { return Ok(()) };
+        let came_back = || {
+            log::info!("cladefsd: cell {cell} came back since its move under token {token}");
+            Ok(())
+        };
+        // Asked before the cell is held, which a guest of the later placement may have open
+        // (`EBUSY`). What can't be read here is read again, and answered for, as it is removed.
+        let placed = host_fs::blocking_async(|| local_cell::host_token(&path)).await;
+        if placed.is_ok_and(|placed| placed.is_some_and(|placed| placed != token)) {
+            return came_back();
+        }
         let dropped = delete_alone(self, path, Removal::Left { token }).await;
         if dropped.local_removed {
             pool.forget_cell(cell);
@@ -453,10 +463,7 @@ impl Daemon {
         match dropped.outcome.map_err(|err| err.errno) {
             Ok(_) | Err(Errno::ENOENT) => Ok(()),
             // No bucket is asked, whose own `ESTALE` this could be.
-            Err(Errno::ESTALE) => {
-                log::info!("cladefsd: cell {cell} came back since its move under token {token}");
-                Ok(())
-            }
+            Err(Errno::ESTALE) => came_back(),
             Err(errno) => Err(errno),
         }
     }

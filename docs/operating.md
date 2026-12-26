@@ -902,6 +902,7 @@ For **each VM**, use the following sequence.
 
 After all source VMs have exited, call **`FinishHostMigration`** on the source with the RAM tickets from the entire inventory, once each in any order.
 The daemon checks the tickets against its completed moves, requires no live memory backends or active exports and closes admission under the same lock as registration.
+It refuses (`EBUSY`) while a copy that `FinishVmMigration` has yet to remove is left: retry that call first.
 It does no peer or bucket I/O.
 Only success permits shutting down the source daemon.
 Retry while the last backend unregisters.

@@ -152,7 +152,8 @@ service Cladefsd {
   // loss or EIO.
   rpc FinishVmMigration(FinishVmMigrationRequest) returns (FinishVmMigrationResponse);
   // After all source VMs exit, check the completed tickets and permanently
-  // close admission. No destination contact or cell data is needed here.
+  // close admission. No destination contact or cell data is needed here. EBUSY
+  // while a FinishVmMigration that failed has directories left to remove.
   rpc FinishHostMigration(FinishHostMigrationRequest) returns (FinishHostMigrationResponse);
   // Revoke source access after completion or before resuming an aborted source.
   // On abort, stop the target first. Never resume both VMs.

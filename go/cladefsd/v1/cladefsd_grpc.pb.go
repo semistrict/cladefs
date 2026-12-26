@@ -238,7 +238,8 @@ type CladefsdClient interface {
 	// loss or EIO.
 	FinishVmMigration(ctx context.Context, in *FinishVmMigrationRequest, opts ...grpc.CallOption) (*FinishVmMigrationResponse, error)
 	// After all source VMs exit, check the completed tickets and permanently
-	// close admission. No destination contact or cell data is needed here.
+	// close admission. No destination contact or cell data is needed here. EBUSY
+	// while a FinishVmMigration that failed has directories left to remove.
 	FinishHostMigration(ctx context.Context, in *FinishHostMigrationRequest, opts ...grpc.CallOption) (*FinishHostMigrationResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.
@@ -1269,7 +1270,8 @@ type CladefsdServer interface {
 	// loss or EIO.
 	FinishVmMigration(context.Context, *FinishVmMigrationRequest) (*FinishVmMigrationResponse, error)
 	// After all source VMs exit, check the completed tickets and permanently
-	// close admission. No destination contact or cell data is needed here.
+	// close admission. No destination contact or cell data is needed here. EBUSY
+	// while a FinishVmMigration that failed has directories left to remove.
 	FinishHostMigration(context.Context, *FinishHostMigrationRequest) (*FinishHostMigrationResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.

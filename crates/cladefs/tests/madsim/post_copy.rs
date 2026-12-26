@@ -20,7 +20,10 @@ use bucket_cell::{
 use cladefs::{
     cladefsd::{
         Daemon,
-        control::proto::{FinishVmMigrationRequest, PeerEndpoint, SetScopedPeersRequest},
+        control::proto::{
+            FinishHostMigrationRequest, FinishVmMigrationRequest, PeerEndpoint,
+            SetScopedPeersRequest,
+        },
         post_copy::{Endpoint, Incoming, Progress},
     },
     memory_backend::GuestRegion,
@@ -858,9 +861,7 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
 // The first two completions reuse one slot while the other VM is stalled.
 #[madsim::test]
 async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
-    use cladefs::cladefsd::control::proto::{
-        AbortCellHandoverRequest, FinishHostMigrationRequest, ReceiveCellHandoverRequest,
-    };
+    use cladefs::cladefsd::control::proto::{AbortCellHandoverRequest, ReceiveCellHandoverRequest};
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
     let (mut nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
@@ -2639,20 +2640,27 @@ struct MovedVm {
 }
 
 /// Asks `host`, the source, to finish the move `vm`, as a VM manager does: again if it failed with
-/// a moment's trouble (BUGGIFY's, in `handover::drop_left`).
+/// a moment's trouble (BUGGIFY's, in `handover::drop_left`), the host not to be sealed meanwhile.
 pub(super) async fn finish_vm(host: u8, vm: FinishVmMigrationRequest) {
     let mut source = connect(host).await;
     for _ in 0..100 {
-        match source.finish_vm_migration(vm.clone()).await {
-            Ok(_) => return,
-            Err(err) => assert_eq!(
-                err.metadata().get("cladefs-errno").and_then(|errno| errno.to_str().ok()),
-                Some(libc::EIO.to_string().as_str()),
-                "{err}"
-            ),
+        if finished_vm(host, &vm).await {
+            return;
         }
+        let sealed = FinishHostMigrationRequest { transfers: vec![vm.transfer.clone()] };
+        let sealed = source.finish_host_migration(sealed).await;
+        assert!(sealed.is_err(), "sealed with a copy of a moved cell left");
     }
     panic!("the move never finished");
+}
+
+/// Asks `host` once to finish the move `vm`: whether it did, rather than fail with a moment's
+/// trouble.
+async fn finished_vm(host: u8, vm: &FinishVmMigrationRequest) -> bool {
+    let Err(err) = connect(host).await.finish_vm_migration(vm.clone()).await else { return true };
+    let errno = err.metadata().get("cladefs-errno").and_then(|errno| errno.to_str().ok());
+    assert_eq!(errno, Some(libc::EIO.to_string().as_str()), "{err}");
+    false
 }
 
 async fn moved_vm() -> MovedVm {
@@ -2789,8 +2797,6 @@ async fn moved_vm() -> MovedVm {
 /// the target uploads from now on, so that its drain is clean (board 19949).
 #[madsim::test]
 async fn finish_vm_migration_accepts_mixed_persistent_and_ephemeral_plan() {
-    use cladefs::cladefsd::control::proto::FinishHostMigrationRequest;
-
     let MovedVm { nodes, roots, mgr, disk, parent, ephemeral, finish, _receiving } =
         moved_vm().await;
     let (persistent, pers_seq) = disk;
@@ -2838,8 +2844,10 @@ async fn finish_vm_migration_accepts_mixed_persistent_and_ephemeral_plan() {
         .unwrap();
 }
 
-/// A retry of a finished move that comes late, the cell since brought back to the source under a
-/// later token, leaves it there: that directory is the cell, not a copy the move left.
+/// A retry of a move that comes late, the cell since brought back to the source under a later
+/// token, leaves it there: that directory is the cell, not a copy the move left. So whether the
+/// first try had dropped that copy or failed before it did, and with a guest at the cell, which
+/// the retry neither disturbs nor waits for.
 #[madsim::test]
 async fn a_late_retry_of_a_finished_move_keeps_a_cell_that_came_back() {
     let vm = moved_vm().await;
@@ -2847,7 +2855,8 @@ async fn a_late_retry_of_a_finished_move_keeps_a_cell_that_came_back() {
     let finish = vm.finish.clone();
     vm.mgr
         .spawn(async move {
-            finish_vm(1, finish.clone()).await;
+            // Whether it finished: both are to be retried.
+            finished_vm(1, &finish).await;
             let id = SyncCellRequest { tenant: 0, cell };
             connect(2).await.sync_cell(id).await.unwrap();
             connect(1)
@@ -2863,16 +2872,17 @@ async fn a_late_retry_of_a_finished_move_keeps_a_cell_that_came_back() {
                 })
                 .await
                 .unwrap();
-            finish_vm(1, finish).await;
         })
         .await
         .unwrap();
     let kept = final_cell_path(&vm.roots[0], cell);
+    let mgr = vm.mgr.clone();
     vm.nodes[0]
         .spawn(async move {
-            assert!(host_fs::aio::exists(&kept).await.unwrap(), "the retry dropped the cell");
             let g = guest().await;
             g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+            mgr.spawn(finish_vm(1, finish)).await.unwrap();
+            assert!(host_fs::aio::exists(&kept).await.unwrap(), "the retry dropped the cell");
             let read = g.read(cladefs::ExtentId { cell, sequence }, 0, 4096).await.unwrap();
             assert!(read == block_of(77, sequence));
             g.close();
