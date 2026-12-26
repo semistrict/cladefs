@@ -165,9 +165,6 @@ pub struct Daemon {
     /// Whether writers delete their own cell's dead data inline (`[bucket].inline_cleanup`,
     /// board 18874). Default off in production config, on in tests and `madsim`.
     pub(super) inline_cleanup: OnceLock<bool>,
-    /// Explicit uploader backpressure for the degraded-bucket soak (board 17411).
-    #[cfg(test)]
-    pub(super) max_lag_bytes: OnceLock<u64>,
     /// The daemon's bucket handle, initialized on first use or injected in tests.
     pub(super) bucket: OnceLock<Arc<ObjectBucket>>,
     /// The daemon's part cache, opened once, unless `[disk].part_cache` is off.
@@ -315,8 +312,6 @@ const _: () = {
             upload_intervals,
             default_upload_interval,
             inline_cleanup,
-            #[cfg(test)]
-            max_lag_bytes,
             bucket,
             part_cache,
             peer_wal_store,
@@ -390,8 +385,6 @@ const _: () = {
         assert_send_sync(upload_intervals);
         assert_send_sync(default_upload_interval);
         assert_send_sync(inline_cleanup);
-        #[cfg(test)]
-        assert_send_sync(max_lag_bytes);
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
         assert_send_sync(peer_wal_store);
@@ -477,8 +470,6 @@ impl Daemon {
             upload_intervals: Mutex::new(std::collections::HashMap::new()),
             default_upload_interval: OnceLock::new(),
             inline_cleanup: OnceLock::new(),
-            #[cfg(test)]
-            max_lag_bytes: OnceLock::new(),
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
             peer_wal_store: OnceLock::new(),

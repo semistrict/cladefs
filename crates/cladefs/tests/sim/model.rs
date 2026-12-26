@@ -111,11 +111,21 @@ pub enum Publicness {
     Yes,
 }
 
+/// Whether an ephemeral cell's live migration is under way, for all its manager was told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Migrating {
+    No,
+    /// One's start gave no answer: it may be, to that one's target or to an earlier one's, until its
+    /// manager ends it.
+    Maybe,
+    /// To this host, which holds its prepared receiver.
+    To(u8),
+}
+
 /// Ephemeral-cell lifecycle state tracked alongside [`CellModel`].
 #[derive(Clone, Debug)]
 pub struct EphemeralModel {
-    /// Target host currently holding a prepared live-migration receiver (`MigrateEphemeral`).
-    pub migrating_to: Option<u8>,
+    pub migrating: Migrating,
     /// True after `PrepareEphemeralPromotion` staged cold data before `PromoteEphemeral`.
     pub promotion_prepared: bool,
     /// The host it may be on instead of its owner: one a hand-over whose outcome is unknown went to.
@@ -138,8 +148,6 @@ pub struct Handing {
     pub digests: Option<Vec<Vec<u8>>>,
     /// True once its target lost its disk (board 19633, as [`EphemeralModel::target_lost`]).
     pub target_lost: bool,
-    /// Whether the cell was its owner's for sure before.
-    pub contested: bool,
 }
 
 /// Peer WAL lifecycle state tracked for `SimFsync::Wal` cells.
@@ -204,8 +212,9 @@ pub struct CellModel {
     /// True while its owner was placed on a copy the cell may have moved on from, and no guest
     /// opened it since: the opening may be refused as stale, which its placing did not say.
     pub on_left_copy: bool,
-    /// True once a take, a hand-over or a promotion ended without a sure outcome: another host, or
-    /// another token, may hold the cell now. Cleared as a take succeeds.
+    /// True once a take, a drop or a promotion ended without a sure outcome: another host, or
+    /// another token, may hold the cell now, or its files be gone. Cleared as a take or a hand-over
+    /// succeeds. A hand-over under way says so by itself ([`Self::surely_its_owners`]).
     pub contested: bool,
     /// True once a deletion or a shredding ended without a sure outcome.
     pub maybe_deleted: bool,
@@ -287,7 +296,7 @@ impl CellModel {
             next_seq: 1,
             head_durable: false,
             ephemeral: ephemeral_incarnation.map(|owner_incarnation| EphemeralModel {
-                migrating_to: None,
+                migrating: Migrating::No,
                 promotion_prepared: false,
                 maybe_on: None,
                 target_lost: false,
@@ -325,6 +334,10 @@ impl CellModel {
 
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral.is_some()
+    }
+
+    pub fn migrating(&self) -> Migrating {
+        self.ephemeral.as_ref().map_or(Migrating::No, |ephemeral| ephemeral.migrating)
     }
 
     pub fn is_wal(&self) -> bool {
@@ -386,7 +399,7 @@ impl CellModel {
             | bit(self.durable.keys().any(|e| e.cell == self.cell), 6)
             | bit(self.forked, 7)
             | bit(self.is_ephemeral(), 8)
-            | bit(self.ephemeral.as_ref().is_some_and(|e| e.migrating_to.is_some()), 9)
+            | bit(self.ephemeral.as_ref().is_some_and(|e| e.migrating != Migrating::No), 9)
             | bit(self.ephemeral.as_ref().is_some_and(|e| e.promotion_prepared), 10)
             | bit(self.guest_open, 11)
             | bit(!self.versions.is_empty(), 12)
@@ -626,11 +639,24 @@ impl CellModel {
         }
     }
 
-    /// Its hand-over ended with nothing moved: its owner's as it was before.
-    pub fn handing_aborted(&mut self) {
-        if let Some(handing) = self.handing.take() {
-            self.contested = handing.contested;
+    /// Its hand-over began on its source, which held it then, by the token the model has.
+    pub fn handing_started(&mut self, digests: Vec<Vec<u8>>) {
+        if let Some(handing) = self.handing.as_mut() {
+            handing.digests = Some(digests);
+            self.contested = false;
         }
+    }
+
+    /// Its hand-over ended with nothing moved: its owner's, but for what was asked of it since that
+    /// ended without a sure outcome (board 19981).
+    pub fn handing_aborted(&mut self) {
+        self.handing = None;
+    }
+
+    /// Whether its owner has it for sure, by the token the model has: no other host may, nor may
+    /// its files be gone.
+    pub fn surely_its_owners(&self) -> bool {
+        !self.contested && self.handing.is_none()
     }
 
     /// Its hand-over was accepted by a target whose disk was lost since: board 19887, its head
@@ -646,7 +672,7 @@ impl CellModel {
         self.owner = host;
         self.moves = self.moves.saturating_add(1);
         if let Some(ephemeral) = self.ephemeral.as_mut() {
-            (ephemeral.migrating_to, ephemeral.maybe_on) = (None, None);
+            (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::No, None);
             ephemeral.owner_incarnation = incarnation;
             // Excused while board 19633 is open.
             if std::mem::take(&mut ephemeral.target_lost) {
@@ -655,10 +681,19 @@ impl CellModel {
         }
     }
 
+    /// The ephemeral cell's migration to `host` began, as only one still its owner's does: any
+    /// hand-over before it moved nothing.
+    pub fn ephemeral_migrating(&mut self, host: u8) {
+        if let Some(ephemeral) = self.ephemeral.as_mut() {
+            (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::To(host), None);
+            ephemeral.target_lost = false;
+        }
+    }
+
     /// The ephemeral cell's migration ended, and the cell stayed.
     pub fn ephemeral_stayed(&mut self) {
         if let Some(ephemeral) = self.ephemeral.as_mut() {
-            (ephemeral.migrating_to, ephemeral.maybe_on) = (None, None);
+            (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::No, None);
             ephemeral.target_lost = false;
         }
     }
@@ -877,7 +912,7 @@ impl ClusterModel {
                 if let Some(ephemeral) = cell
                     .ephemeral
                     .as_mut()
-                    .filter(|e| e.migrating_to == Some(host) || e.maybe_on == Some(host))
+                    .filter(|e| e.migrating == Migrating::To(host) || e.maybe_on == Some(host))
                 {
                     ephemeral.target_lost = true;
                 }

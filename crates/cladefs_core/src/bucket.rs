@@ -1849,6 +1849,24 @@ mod tests {
             .await
     }
 
+    /// A cell's disk under pressure until dropped, as its governor puts it once its cells fill it:
+    /// a cell on it, in no allotment, is past its lag bound while its commits wait to be uploaded.
+    struct Pressed(Arc<bucket_cell::host_disk::HostDisk>);
+
+    impl Pressed {
+        fn disk_of(cell: &OpenCell) -> Self {
+            let disk = local_cell::Dir::disk(cell.local().dir()).unwrap().clone();
+            disk.govern(disk.allowance(), disk.headroom(), true);
+            Self(disk)
+        }
+    }
+
+    impl Drop for Pressed {
+        fn drop(&mut self) {
+            self.0.govern(u64::MAX, 0, false);
+        }
+    }
+
     /// Uploads only when a commit waits.
     /// How this process's open cells keep their cells ([`crate::host_cell::keeping`]), but
     /// uploading nothing until a commit waits for it, or the hour is up.
@@ -2006,7 +2024,7 @@ mod tests {
     }
 
     /// A cell survives the loss of its host. Cut off from object storage, the host's open cell goes
-    /// on committing, ordered, until the lag reaches its bound, `max_lag` commits, then waits.
+    /// on committing, ordered, until its disk is under pressure, its lag bound, then waits.
     /// Lost then, its open cell, its uploader and its disk, its commits made durable, which waited
     /// for their uploads, are all in the cell, which another host's empty open cell takes, losing
     /// the lag's commits at most; and writes on. In the objects of `objects` under `prefix`.
@@ -2015,10 +2033,10 @@ mod tests {
         use std::sync::atomic::Ordering::Relaxed;
         let dir = tempfile::tempdir().unwrap();
         let gated = Arc::new(Gated::over(objects.clone()));
-        let max_lag = 2;
+        /// The commits made ahead of their uploads.
+        const LAG: u64 = 2;
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(1),
-            max_lag,
             ..Default::default()
         };
         let lost = Arc::new(
@@ -2035,14 +2053,16 @@ mod tests {
         write(&lost, 1, &pattern(1, BLOCK)).await;
         lost.commit(Some(b"durable")).await.unwrap();
         gated.shut.store(true, Relaxed);
-        for sequence in 2..=1 + max_lag {
+        for sequence in 2..=1 + LAG {
             write(&lost, sequence, &pattern(sequence as u8, BLOCK)).await;
             lost.commit_ordered(Some(b"ordered")).await.unwrap();
         }
+        assert_eq!(lost.uploader().unwrap().stalls(), 0, "a commit waited, its disk with room");
+        let _pressed = Pressed::disk_of(&lost);
         let waiting = {
             let lost = lost.clone();
             tokio::spawn(async move {
-                write(&lost, 2 + max_lag, &pattern(9, BLOCK)).await;
+                write(&lost, 2 + LAG, &pattern(9, BLOCK)).await;
                 lost.commit_ordered(None).await
             })
         };
@@ -2181,11 +2201,11 @@ mod tests {
         assert_eq!((record.map(made), live(&others, &bucket).await), (Some(OWN), lives()));
     }
 
-    /// Board 17272: an `Fsync::Wal` cell must NOT stall on `max_lag` or `max_lag_bytes` while the
-    /// bucket is black-holed and local disk headroom remains available; once bucket connectivity
-    /// returns, every committed block uploads cleanly.
+    /// Board 17272: an `Fsync::Wal` cell commits on, on its backup peer's word, while the bucket is
+    /// black-holed and its disk has room; once bucket connectivity returns, every committed block
+    /// uploads cleanly.
     #[tokio::test(flavor = "multi_thread")]
-    async fn wal_cell_ignores_upload_lag_bounds_during_outage() {
+    async fn wal_cell_commits_through_a_bucket_outage() {
         use futures::future::BoxFuture;
         use local_cell::peer_wal::{PeerWalClient, PeerWalError, PeerWalStream, ReplicaRecord};
         use std::sync::atomic::Ordering::Relaxed;
@@ -2265,8 +2285,6 @@ mod tests {
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "wal-lag"));
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(50),
-            max_lag: 2,
-            max_lag_bytes: 4096,
             peer_wal: Some(Arc::new(StubPeerWalClient(bucket_cell::layout::new_wal_uuid_v7()))),
             fsync: bucket_cell::layout::Fsync::Wal,
             ..Default::default()
@@ -2282,8 +2300,7 @@ mod tests {
         write(&open, 2, &pattern(2, BLOCK)).await;
         open.commit_ordered(Some(b"attached")).await.unwrap();
 
-        // Black-hole object storage completely and commit far past both `max_lag = 2` and
-        // `max_lag_bytes = 4096`.
+        // Black-hole object storage completely and commit on.
         gated.shut.store(true, Relaxed);
         for seq in 3..=14u64 {
             write(&open, seq, &pattern(seq as u8, 2 * BLOCK)).await;
@@ -2292,7 +2309,7 @@ mod tests {
         assert_eq!(
             open.uploader().unwrap().stalls(),
             0,
-            "Fsync::Wal cell must not stall on upload lag while WAL has space"
+            "Fsync::Wal cell must not stall on its uploads while its disk has room"
         );
 
         // Restore object storage and verify every block uploaded cleanly.
@@ -2303,11 +2320,11 @@ mod tests {
         assert_eq!(root.as_deref(), Some(b"outage-14".as_slice()));
     }
 
-    /// Board 17329: default `Fsync::Ordered` cells must NOT stall on an arbitrary commit-count
-    /// (`max_lag`) or 1 GiB (`max_lag_bytes`) S3 backlog cap while local disk headroom remains
-    /// available; backpressure is governed by `HostDisk::under_pressure()` instead.
+    /// Board 17329: `Fsync::Ordered` cells must NOT stall on their upload backlog, however many
+    /// commits it holds, while the local disk has room: `HostDisk::under_pressure()` alone governs
+    /// backpressure.
     #[tokio::test(flavor = "multi_thread")]
-    async fn ordered_cell_default_does_not_stall_on_upload_backlog() {
+    async fn ordered_cell_does_not_stall_on_upload_backlog() {
         use std::sync::atomic::Ordering::Relaxed;
         let dir = tempfile::tempdir().unwrap();
         let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
@@ -2317,8 +2334,6 @@ mod tests {
             interval: Duration::from_millis(50),
             ..Default::default()
         };
-        assert_eq!(options.max_lag, u64::MAX);
-        assert_eq!(options.max_lag_bytes, u64::MAX);
         let cell_dir = dir.path().join("cell");
         let open = kept_in(cell_dir, (1 << 30, None), &bucket, options).await.unwrap();
         let cell = open.cell();
@@ -2326,8 +2341,8 @@ mod tests {
         write(&open, 1, &pattern(1, BLOCK)).await;
         open.commit(Some(b"seed")).await.unwrap();
 
-        // Black-hole object storage and push 4,200 ordered commits (past the old 4,096 default
-        // `max_lag` cap) with overwrite/free churn; zero commits may stall on S3 lag.
+        // Black-hole object storage and push 4,200 ordered commits with overwrite/free churn; zero
+        // commits may stall on S3 lag.
         gated.shut.store(true, Relaxed);
         for seq in 2..=4_201u64 {
             if seq % 32 == 0 {
@@ -2341,7 +2356,7 @@ mod tests {
         assert_eq!(
             open.uploader().unwrap().stalls(),
             0,
-            "default Fsync::Ordered cell must not stall on S3 backlog while local disk has room"
+            "Fsync::Ordered cell must not stall on S3 backlog while local disk has room"
         );
 
         gated.shut.store(false, Relaxed);
@@ -2505,8 +2520,6 @@ mod tests {
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "lag-wait-metric"));
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(20),
-            max_lag: 1,
-            max_lag_bytes: 4096,
             ..Default::default()
         };
         let open = Arc::new(
@@ -2519,9 +2532,9 @@ mod tests {
 
         let before_ns = local_cell::Host::process().upload_metrics().lag_wait_ns;
 
-        // Black-hole object storage and write enough data to exceed `max_lag_bytes = 4096` so the
-        // ordered commit stalls at `Awaited::Lag`; spawn the ungate task before committing so it
-        // waits for the stall to register, holds the gate shut briefly, and then releases it.
+        // Black-hole object storage and put the disk under pressure so the ordered commit stalls at
+        // `Awaited::Lag`; spawn the ungate task before committing so it waits for the stall to
+        // register, holds the gate shut briefly, and then releases it.
         gated.shut.store(true, Relaxed);
         let ungate = Arc::clone(&gated);
         let open_poll = Arc::clone(&open);
@@ -2536,7 +2549,8 @@ mod tests {
             ungate.shut.store(false, Relaxed);
         });
         write(&open, 2, &pattern(2, 2 * BLOCK)).await;
-        open.commit_ordered(Some(b"past-bound")).await.unwrap();
+        open.commit_ordered(Some(b"behind")).await.unwrap();
+        let _pressed = Pressed::disk_of(&open);
         write(&open, 3, &pattern(3, 2 * BLOCK)).await;
         open.commit_ordered(Some(b"stalled")).await.unwrap();
         ungate_task.await.unwrap();

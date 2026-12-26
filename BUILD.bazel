@@ -48,6 +48,7 @@ filegroup(
         "//crates/cladefs:cladefs-cluster-audit",
         "//crates/cladefs:cladefs-memory-driver",
         "//crates/cladefs:cladefs-rewind-s3",
+        "//crates/cladefs:cladefs-vm-crash",
         "//crates/cladefs:cladefsctl",
         "//crates/cladefs:cladefsd",
         "//crates/sqlite_cladefs:cladefs-rewind-driver",

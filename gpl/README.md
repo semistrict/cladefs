@@ -19,7 +19,8 @@ Whenever `cladefs-unkernel-dax` or `unkernel-fs-hardened` is distributed to thir
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **Linux 7.3.8** kernel base | GPL-2.0 | Upstream commit `5c986616994475d0e5f56f22dfddd2fadcd2c07b` on `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` (pinned in `gpl/unkernel/kernel/build.sh` as `LINUX_BASE`) |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **unkernel** `arch/wasm` (SMP unikernel), `kwdax`, `kwblk`, `kwvsock`, XFS-DAX, `knfsd`, its wasm64 musl, + cladefs patches | GPL-2.0-or-later | `gpl/unkernel/`, `gpl/patches/` |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | cladefs's host of the fused guest and its DAX device | GPL-2.0 OR BSD-3-Clause | `gpl/host/`, `gpl/cladefs_unkernel_dax/` |
-| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **`cladefs-guest`** (fused into the kernel) and Rust's std for wasm64 | BSD-3-Clause; MIT OR Apache-2.0 | `crates/cladefs_guest/`, `crates/cladefs_*_guest/`, `tools/rust_wasm64/`, Rust 1.100.0's rust-src |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **`cladefs-guest`** (fused into the kernel) and Rust's std for wasm64 | BSD-3-Clause; MIT OR Apache-2.0 | `crates/cladefs_guest/`, `crates/cladefs_*_guest/`, `tools/rust_wasm64/`, Rust 1.101.0's rust-src |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **rekernel**'s patches to Rust's std and libc for wasm64 Linux | MIT OR Apache-2.0 | `examples/codex-wasm64/patches/` of `https://github.com/semistrict/rekernel` (pinned in `tools/bazel/unkernel.bzl` as `_REKERNEL_COMMIT`) |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **wabt (`wasm2c` runtime with `WASM_RT_DAX`)** | Apache-2.0 | `gpl/wabt/` |
 
 No guest has an initrd: its program, `cladefs-guest` (`lisafsd`, `9pd` or `nfsd`), is linked into the kernel, and starts with the arguments after the kernel command line's `--`.

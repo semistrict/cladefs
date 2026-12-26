@@ -715,6 +715,10 @@ Ephemeral disk cells forked from a parent version can migrate directly between s
 
 Peer live migration serves **ephemeral cells only** and refuses bucket-backed cells with `FAILED_PRECONDITION` (`ENOTSUP`).
 
+`ENOTCONN` from `MigrateEphemeralCell` or `HandOverEphemeralCell` says that a call between the two daemons, either way, failed or went unanswered, as when one of them has just restarted and the connection to it ended.
+It doesn't say whether the peer took the cell.
+Ask again: a hand-over the peer did take answers as it did.
+
 A VM's `Ordered` commits are answered from memory, and made local (on the host's disk) moments later.
 A hand-over takes them all, or fails:
 
@@ -1275,6 +1279,7 @@ Host by host if every host has `[bucket] ratchet = "manual"`, the default; under
    - if this host holds any Peer WAL backup replicas for remote writers, it signals `DrainRequested` on every active `PeerWalStream` (so writers perform zero-pause `B1 -> B2` handoff) and self-drains any orphaned replicas from crashed writers to object storage; its peer gRPC service answers Peer WAL calls alone until the last replica is gone, beside the steps below, which don't wait for it;
    - VM sockets and the control API (`UNAVAILABLE`) stop accepting new work, then remote exports (`Serve9p`/`ServeNfs`) and FUSE disk files flush and close;
    - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control and peer calls finish, and promotions stop;
+   - copies of cells this host pulls from another end at once, answering `UNAVAILABLE`, as do live copies it sends, whose stream just ends: their hand-overs are undecided, so the cells stay with their sources, where the hand-over is aborted, or tried again once this host is back;
    - every locally open cell's uploader finishes uploading local commits to object storage, checkpoints if due, clears `Record::wal_peer = None`, drops its backup peer replica, and stops;
    - once both are done, clean completion logs `drained in ...: every cell closed` and exits `0`: every commit is in the bucket.
      Timeout logs what remained and exits `1`, as for a replica that no writer releases, whatever became of the host's own cells; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since, a cell that closed without its last commits, unless a VM opened it since, and an export or FUSE disk file that didn't close.

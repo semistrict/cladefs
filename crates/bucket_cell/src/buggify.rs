@@ -206,16 +206,34 @@ pub fn always_fail(id: &str, msg: &str) {
     rewind_cov_impl::sdk_line("always fail", id, msg);
 }
 
+/// Tells Falsim that the run is set up, and returns once its explorer, if it waits for this signal
+/// (`setup_complete`), has forked its branches. BUGGIFY is off before they fork, and [`below`] is 0:
+/// what is drawn earlier, all branches share.
+#[cfg(not(all(rewind_cov, target_os = "linux")))]
+#[inline(always)]
+pub fn setup_complete() {}
+
+/// Tells Falsim that the run is set up, and returns once its explorer, if it waits for this signal
+/// (`setup_complete`), has forked its branches. BUGGIFY is off before they fork, and [`below`] is 0:
+/// what is drawn earlier, all branches share.
+#[cfg(all(rewind_cov, target_os = "linux"))]
+pub fn setup_complete() {
+    // Falsim reads Antithesis's lifecycle line as this signal; its own SDK's lines have none.
+    rewind_cov_impl::tell(r#"{"antithesis_setup":{"status":"complete"}}"#);
+    // Falsim stops at the end of the window of virtual time (5 ms) in which it saw the signal.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+}
+
 /// Falsim-only named fault injection point (`--config=rewind-sancov` on Linux, outside tests).
 /// Returns `false` as a compile-time constant in production and in unit/madsim tests so zero
 /// existing tests are disturbed.
 #[macro_export]
 macro_rules! buggify_fault {
     ($name:expr) => {
-        $crate::buggify::fires_named($name, 0.15)
+        $crate::buggify::fails_named($name, 0.15)
     };
     ($name:expr, $p:expr) => {
-        $crate::buggify::fires_named($name, $p)
+        $crate::buggify::fails_named($name, $p)
     };
 }
 
@@ -232,6 +250,26 @@ pub fn fires_named(_name: &str, _p: f64) -> bool {
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn fires_named(name: &str, p: f64) -> bool {
     rewind_cov_impl::buggify_named(name, p)
+}
+
+/// Whether the named Falsim site `name`, whose firing fails what it is in, fires: as
+/// [`fires_named`], but never in a process given `CLADEFS_REWIND_NO_FAILURES=1`, whose sites then
+/// change its timing alone. For a harness whose check holds only while nothing fails: a disk whose
+/// commit failed may lose commits it had acknowledged (`FSYNC_LEVEL_ORDERED`).
+#[cfg(not(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing")))))]
+#[inline(always)]
+pub fn fails_named(_name: &str, _p: f64) -> bool {
+    false
+}
+
+/// Whether the named Falsim site `name`, whose firing fails what it is in, fires.
+#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+pub fn fails_named(name: &str, p: f64) -> bool {
+    // The process's environment, read once: Falsim runs each host as processes of its own.
+    static FAILURES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("CLADEFS_REWIND_NO_FAILURES").is_none_or(|v| v != "1")
+    });
+    *FAILURES && fires_named(name, p)
 }
 
 /// Async scheduling perturbation seam active only under `--config=rewind-sancov` on Linux outside
@@ -876,7 +914,11 @@ mod rewind_cov_impl {
 
     pub fn sdk_line(kind: &str, id: &str, msg: &str) {
         let clean = msg.replace(['\n', '\r'], " ");
-        let line = format!("falsim-sdk 1 {kind} {id} {clean}\n");
+        tell(&format!("falsim-sdk 1 {kind} {id} {clean}"));
+    }
+
+    pub fn tell(line: &str) {
+        let line = format!("{line}\n");
         // Falsim host channel `/dev/falsim` sits outside the simulation; ignore if absent.
         if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(SDK_DEVICE) {
             // Best-effort diagnostic write to `/dev/falsim` when running inside Falsim.

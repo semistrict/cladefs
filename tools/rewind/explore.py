@@ -78,6 +78,11 @@ ORACLE_SUITES = (
 )
 
 
+# The suites whose nodes run cladefs's own Firecracker and guest kernel, on nested KVM: one node
+# each, from the rootfs that holds them (build_rootfs.sh's VM=1).
+VM_SUITES = frozenset({"vm_crash"})
+
+
 def artifact(flag: str | None, env: str, what: str) -> Path:
     raw = flag or os.environ.get(env)
     if not raw:
@@ -125,8 +130,52 @@ def rootfs_from_args(args: argparse.Namespace) -> Path:
     return rootfs
 
 
-def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> tuple[Cluster, int]:
-    """The suite's cluster, its nodes added, and its warm_ms. Both modes run this same cluster."""
+def build_vm_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> Cluster:
+    """One node with nested KVM, whose cladefsd serves real VMs that cladefs-vm-crash kills: it is
+    the driver, so no nemesis crashes it (a disk cell of the default fsync level may lose what was
+    synced when its host dies, which the check would take for a loss)."""
+    rounds = args.vm_rounds
+    if args.warm_ms is not None:
+        raise ValueError(f"--warm-ms: {args.suite}'s branches fork once its disk is formatted, at a signal")
+    if args.no_buggify:
+        raise ValueError(f"--no-buggify: {args.suite} draws its steps and its kills through BUGGIFY")
+    print(
+        f"=== cladefs-explore-{args.suite} (rootfs={rootfs.name}, rounds={rounds}, steps={args.vm_steps}, "
+        f"max_virtual_ms={args.max_virtual_ms}, mem_mib={args.vm_host_mem_mib}) ==="
+    )
+    c = Cluster(
+        f"cladefs-explore-{args.suite}",
+        mem_mib=args.vm_host_mem_mib,
+        stop_when="driver",
+        max_virtual_ms=args.max_virtual_ms,
+        epoch=EPOCH_NOV_2026,
+        # Falsim's own CPU model has 39 physical address bits, and Firecracker puts the DAX window
+        # past them, at 512 GiB. The host's CPU has enough, but a branch then replays only on a
+        # host with the same CPU.
+        cpu="host",
+        **cluster_kwargs,
+    )
+    c.add_node(
+        "vm-host",
+        ["/bin/sh", "/tmp/vm_host.sh"],
+        ip="10.0.0.2",
+        role="driver",
+        root=str(rootfs),
+        disk_mib=args.vm_host_disk_mib,
+        disk_mount="/data",
+        nested_kvm=True,
+        files={"/tmp/vm_host.sh": guest_script("vm_host.sh")},
+        env={"VM_ROUNDS": str(rounds), "VM_STEPS": str(args.vm_steps)},
+    )
+    return c
+
+
+def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> tuple[Cluster, dict]:
+    """The suite's cluster, its nodes added, and where explore() forks its branches, as arguments of
+    its. Both modes run this same cluster."""
+    if args.suite in VM_SUITES:
+        # cladefs-vm-crash's buggify::setup_complete().
+        return build_vm_cluster(args, rootfs, **cluster_kwargs), {"warm_until_signal": "setup_complete"}
     if args.colocate_driver and not args.protect_bucket:
         raise ValueError("--colocate-driver cannot be combined with --no-protect-bucket")
 
@@ -323,7 +372,7 @@ def build_cluster(args: argparse.Namespace, rootfs: Path, **cluster_kwargs) -> t
             files={"/tmp/driver_explore.sh": driver_script},
             env=driver_env,
         )
-    return c, warm_ms
+    return c, {"warm_ms": warm_ms}
 
 
 def only_ran_out_of_virtual_time(outcome: dict) -> bool:
@@ -346,7 +395,7 @@ DAEMON_PROBES = frozenset({
 })
 
 
-def why_unexplored(report: dict, buggify: bool) -> list[str]:
+def why_unexplored(report: dict, suite: str, buggify: bool) -> list[str]:
     """Why a report says nothing of cladefs, though no branch of it need have failed."""
     reasons = []
     if not report.get("passed"):
@@ -357,6 +406,11 @@ def why_unexplored(report: dict, buggify: bool) -> list[str]:
         reasons.append("cladefsd reached none of its probes: it did not find Falsim's coverage region")
     if buggify and not report.get("buggify_sites"):
         reasons.append("no BUGGIFY site was drawn: there were no faults to inject")
+    if suite in VM_SUITES:
+        if "vm_crash_seed_drawn" not in report.get("probes", []):
+            reasons.append("no branch drew a seed of its own: they all took the same steps")
+        if "vm_crash_steps_checked" not in report.get("probes", []):
+            reasons.append("no VM checked a step after a crash: each was killed before its first")
     if report.get("aborted_reason"):
         reasons.append(f"Falsim stopped it early: {report['aborted_reason']}")
     return reasons
@@ -364,7 +418,7 @@ def why_unexplored(report: dict, buggify: bool) -> list[str]:
 
 async def run_explore(args: argparse.Namespace) -> int:
     sancov_filter, sancov_nodes = parse_sancov_selection(args.sancov_nodes)
-    c, warm_ms = build_cluster(args, rootfs_from_args(args))
+    c, fork_at = build_cluster(args, rootfs_from_args(args))
     disk_faults = (
         DiskFaults(
             torn_write_on_crash_ppm=args.torn_ppm,
@@ -385,7 +439,7 @@ async def run_explore(args: argparse.Namespace) -> int:
             branches=args.branches,
             time_budget_ms=args.time_budget_s * 1000 if args.time_budget_s else None,
             sample_ms=args.sample_ms,
-            warm_ms=warm_ms,
+            **fork_at,
             seed=args.seed,
             jobs=args.jobs,
             nemesis=not args.no_nemesis,
@@ -422,6 +476,7 @@ async def run_explore(args: argparse.Namespace) -> int:
         "mode": report.get("mode"),
         "workers": report.get("workers"),
         "warm_ms": report.get("warm_ms"),
+        "warm_until_signal": report.get("warm_until_signal"),
         "boot_ms": report.get("boot_ms"),
         "total_branches": report.get("total_branches"),
         "passed": report.get("passed"),
@@ -451,7 +506,7 @@ async def run_explore(args: argparse.Namespace) -> int:
         "first_failure": report.get("first_failure"),
     }
     print(json.dumps(summary, indent=2))
-    unexplored = why_unexplored(report, buggify=not args.no_buggify)
+    unexplored = why_unexplored(report, args.suite, buggify=not args.no_buggify)
     for reason in unexplored:
         print(f"explore.py: {args.suite} did not explore cladefs: {reason}", file=sys.stderr)
     if real_failures or unexplored or (args.fail_on_timeout and timeout_failures):
@@ -469,10 +524,13 @@ NODE_LOGS = {
         "/tmp/logs/cladefs-gc.log",
     ],
     "driver": ["/tmp/chaos-client-orch.log", "/tmp/bucket.log"],
+    "vm-host": ["/tmp/logs/cladefsd.log", "/run/vm/firecracker.log"],
 }
 
 
 def node_names(args: argparse.Namespace) -> list[str]:
+    if args.suite in VM_SUITES:
+        return ["vm-host"]
     names = []
     if args.two_bucket_nodes:
         names.append("bucket-b")
@@ -516,7 +574,7 @@ async def run_once(args: argparse.Namespace) -> int:
         for name in node_names(args):
             print(f"\n##### {name}: console")
             print("\n".join((await c.logs(name))["lines"])[-6000:])
-            kind = "host" if name.startswith("host") else ("bucket" if name.startswith("bucket") else "driver")
+            kind = next(kind for kind in NODE_LOGS if name.startswith(kind))
             for path in NODE_LOGS[kind]:
                 print(f"\n##### {name}: {path}")
                 try:
@@ -528,7 +586,7 @@ async def run_once(args: argparse.Namespace) -> int:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--suite", choices=sorted(CHAOS_CLIENT_SUITES) + list(ORACLE_SUITES), default="full_chaos")
+    p.add_argument("--suite", choices=sorted(CHAOS_CLIENT_SUITES | VM_SUITES) + list(ORACLE_SUITES), default="full_chaos")
     p.add_argument("--falsim-bin", default=None, help="Falsim binary (default: $FALSIM_BIN)")
     p.add_argument("--kernel", default=None, help="Falsim guest kernel (default: $FALSIM_KERNEL)")
     p.add_argument("--initrd", default=None, help="Falsim guest initrd (default: $FALSIM_INITRD)")
@@ -581,6 +639,10 @@ def parse_args() -> argparse.Namespace:
         help="Exit non-zero if any branch stops on max_virtual_time (useful for deadlock hunting)",
     )
     p.add_argument("--nofile", type=int, default=0)
+    p.add_argument("--vm-rounds", type=int, default=3, help="VMs a branch of a VM suite kills (default: 3)")
+    p.add_argument("--vm-steps", type=int, default=24, help="Steps each of them may take first (default: 24)")
+    p.add_argument("--vm-host-mem-mib", type=int, default=768)
+    p.add_argument("--vm-host-disk-mib", type=int, default=512)
     p.add_argument("--bucket-agent", action="store_true")
     p.add_argument("--two-bucket-nodes", action="store_true")
     p.add_argument(
