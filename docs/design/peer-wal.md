@@ -68,7 +68,7 @@ See [operating.md](../operating.md#permanent-double-node-loss-declare-wal-lost).
    Takers of a build before 2026-12-25 refuse more than 256 MiB, as they held all they read in memory, and what `B1` acknowledged would be lost with `W`.
    None of those builds reads storage 14, so none may take a cell of a bucket at it, and later ones read any amount (section 5).
    What is left to bound is what one cell takes of `B1`'s disk, which `B1`'s own cells share, and how long a takeover takes.
-   Both ends go by the storage version they last read of the bucket, at most a poll (20 s) apart: a record that `W` sends past what `B1` still allows is refused, and `W` falls back to S3 (section 4).
+   Each end goes by the storage version it last read of the bucket, and `B1` may be behind: a record that `W` sends past what `B1` still allows is refused, and `W` falls back to S3 (section 4).
    `W` counts each record against it from before it is sent until the `Trim` of its segment is on the stream, after which `B1` drops the segment before it reads anything sent later.
    A record past the limit waits, its upload and that of all before it urged, until a `Trim` makes room for it or S3 has it.
    So a cell committing faster than its bucket takes segments slows to the bucket's speed once that far ahead of it, and a commit larger than the limit is S3's alone.

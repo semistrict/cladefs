@@ -11,7 +11,7 @@ use cladefs_core::heap::Snapshot;
 use futures::stream::TryStreamExt as _;
 use local_cell::peer_wal::{
     MAX_RECOVERY_BYTES_AT_ONCE, PEER_WAL_SUBDIR, PeerWalClient, PeerWalDisk, PeerWalError,
-    PeerWalStore, ReplicaRecord,
+    PeerWalStore, RecoveryLimit, ReplicaRecord,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -137,6 +137,16 @@ fn a_peer_that_cannot_read_its_replica_says_so() {
         let read = records.try_collect::<Vec<_>>().await;
         assert!(matches!(&read, Err(PeerWalError::Io(why)) if why.contains("reading")), "{read:?}");
     });
+}
+
+/// What a daemon holds of a cell, and sends a peer of its own, is what the storage version of its
+/// bucket allows, as that is ratcheted.
+#[test]
+fn a_daemon_goes_by_its_buckets_storage_version() {
+    let daemon = crate::Daemon::new();
+    let limit = daemon.recovery_limit();
+    let home = daemon.host.bucket_host().ratchet();
+    assert!(matches!(&limit, RecoveryLimit::Of(of) if Arc::ptr_eq(of, home)), "{limit:?}");
 }
 
 /// A taker and its peer hold a few records each, on both ends of the connection, however many the
