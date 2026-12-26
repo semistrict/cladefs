@@ -272,6 +272,9 @@ struct ReclaimState {
     /// Whether the device was asked for frees since the last commit began: a crash brings back what
     /// they freed until one is made.
     frees_uncommitted: bool,
+    /// Whether what a relocation left dying is not all freed, or those frees not committed: until
+    /// [`BlockDevice::free_dying`] does both, however often something keeps it from it.
+    relocation_owes_frees: bool,
     /// Mirrors `inner.list.is_some()` for lock-free threshold checks on snapshot exit.
     list_present: bool,
     /// Mirrors `inner.failed.is_some()` so snapshot exit never frees after an uncertain root commit.
@@ -1581,6 +1584,9 @@ impl BlockDevice {
     /// to the extent device, those a flush made of its own accord among them, which the next flush
     /// would do otherwise: what the extents relocated were in is dropped so though nothing is
     /// written to the block device after ([`Self::relocate`]).
+    ///
+    /// Some may be left, with no error: extents pinned, or a flush staged. Then, as if it fails,
+    /// [`Self::owes_frees`] says so, and it is to be tried again.
     pub fn free_dying(&self, cancel: &AtomicBool) -> Result<(), Error> {
         block_on(self.free_dying_async(cancel))
     }
@@ -1589,18 +1595,28 @@ impl BlockDevice {
     pub async fn free_dying_async(&self, cancel: &AtomicBool) -> Result<(), Error> {
         // Another's frees under way done, and none begun until these are committed.
         let turn = self.reclaiming.lock_async().await;
-        self.reclaim_in_turn(&turn, cancel).await;
+        let all = self.reclaim_in_turn(&turn, cancel).await;
         // Locked, so that no flush is writing extents, which the commit would seal.
         let inner = self.lock_async().await?;
         if inner.staged.is_some() {
-            return Ok(()); // Its flush, soon, commits them.
+            return Ok(()); // Its flush, soon, commits them; unless it fails.
         }
-        if !std::mem::take(&mut self.reclaim().frees_uncommitted) {
-            return Ok(());
+        if std::mem::take(&mut self.reclaim().frees_uncommitted) {
+            let committed = self.device.flush().await;
+            self.reclaim().frees_uncommitted |= committed.is_err();
+            committed.context("committing the frees of what was relocated")?;
         }
-        let committed = self.device.flush().await;
-        self.reclaim().frees_uncommitted |= committed.is_err();
-        committed.context("committing the frees of what was relocated")
+        if all {
+            self.reclaim().relocation_owes_frees = false;
+        }
+        Ok(())
+    }
+
+    /// Whether extents a relocation left dying are not freed yet, or their frees not committed
+    /// ([`Self::free_dying`]). Nothing else sees to that while nothing is written: the extent device
+    /// is not at rest meanwhile.
+    pub fn owes_frees(&self) -> bool {
+        self.reclaim().relocation_owes_frees
     }
 
     /// Async variant of [`Self::reclaim_deferred_dying`].
@@ -1609,11 +1625,13 @@ impl BlockDevice {
         self.reclaim_in_turn(&turn, cancel).await;
     }
 
-    /// [`Self::reclaim_deferred_dying`], `_turn` being the one of `self.reclaiming`.
-    async fn reclaim_in_turn(&self, _turn: &HybridGuard<'_, ()>, cancel: &AtomicBool) {
+    /// [`Self::reclaim_deferred_dying`], `_turn` being the one of `self.reclaiming`: whether it
+    /// left none dying of those that were as it began, but of a block device with a window, whose
+    /// flushes free them.
+    async fn reclaim_in_turn(&self, _turn: &HybridGuard<'_, ()>, cancel: &AtomicBool) -> bool {
         const CHUNK: usize = 256;
         if self.window.is_some() {
-            return;
+            return true;
         }
         struct FreeingGuard<'a> {
             blocks: &'a BlockDevice,
@@ -1632,12 +1650,12 @@ impl BlockDevice {
         }
         loop {
             if cancel.load(Ordering::Acquire) {
-                return;
+                return false;
             }
             let next_batch = {
                 let mut reclaim = self.reclaim();
                 if reclaim.active_runs > 0 || reclaim.failed || reclaim.dying.is_empty() {
-                    return;
+                    return reclaim.dying.is_empty();
                 }
                 let take_n = reclaim.dying.len().min(CHUNK);
                 let split_at = reclaim.dying.len() - take_n;
@@ -1662,7 +1680,7 @@ impl BlockDevice {
                 free_guard.armed = false;
             }
             if had_failure {
-                return;
+                return false;
             }
         }
     }
@@ -2439,6 +2457,8 @@ impl BlockDevice {
 
     /// Gets what is `relocating` ready for a flush of the contents as they are.
     fn plan_relocating(&self, inner: &Inner, relocating: &mut Relocating) {
+        // Whatever comes of the flush: one that fails frees what it wrote.
+        self.reclaim().relocation_owes_frees = true;
         // Dying already, a list of them among them: freed soon, nothing live in them.
         let mut dying: BTreeSet<ExtentId> =
             inner.dying_lists.iter().copied().chain(inner.list).collect();
@@ -2455,13 +2475,12 @@ impl BlockDevice {
         relocating: Relocating,
         flushed: Result<Option<u64>, Error>,
     ) -> Result<Relocated, Error> {
+        // It may have applied nothing, and be tried no more: the nodes and the owners its plan read
+        // are no more to it than others.
+        inner.pages.trim_caches();
         match flushed {
             Ok(written) => Ok(Relocated::Emptied(written.unwrap_or(0))),
-            Err(error) if error.is::<Unread>() => {
-                // It may be tried no more: the nodes its plan read are no more to it than others.
-                inner.pages.trim_nodes();
-                Ok(Relocated::Unread(relocating))
-            }
+            Err(error) if error.is::<Unread>() => Ok(Relocated::Unread(relocating)),
             Err(error) => Err(error),
         }
     }
@@ -2983,6 +3002,7 @@ impl std::fmt::Debug for BlockDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Contents;
     use extent_device::fake_device::{FakeDevice, Op, RoundTrips};
     use formats::gates::{CURRENT_STORAGE, GateError, OLDEST_WRITABLE_STORAGE};
     use std::sync::atomic::AtomicUsize;
@@ -3170,6 +3190,46 @@ mod tests {
             assert_eq!((again.size().unwrap(), read_whole(&again)), was);
             again.check().unwrap();
         }
+    }
+
+    /// Relocations given up on, their plans lacking something still, leave no more owners cached
+    /// than may be.
+    #[test]
+    fn relocations_given_up_on_keep_no_owners() {
+        const BS: usize = 4096;
+        const EXTENTS: usize = 16;
+        const MOST: usize = 4;
+        let options = Options { max_extent_blocks: 4 };
+        let fake = FakeDevice::new(1 << 12, BS as u32);
+        let blocks = BlockDevice::open(DeviceHolder::new(fake), options).unwrap();
+        blocks.write(0, &vec![7; EXTENTS * 4 * BS]).unwrap();
+        blocks.flush().unwrap();
+        let device = blocks.device().snapshot().unwrap();
+        let extents: BTreeSet<_> = (0..EXTENTS)
+            .flat_map(|nth| blocks.runs((nth * 4 * BS) as u64, BS as u64).unwrap())
+            .map(|(_, contents)| match contents {
+                Some(Contents::Extent { extent, .. }) => extent,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(extents.len(), EXTENTS);
+        let blocks = BlockDevice::open(device, options).unwrap();
+        block_on(blocks.lock_async()).unwrap().pages.set_max_owners(MOST);
+        let mut most = 0;
+        for extent in extents {
+            let len = blocks.device().extent_len(extent).unwrap();
+            let mut relocating = blocks.relocating(vec![(extent, len)]);
+            // Its owners first; then what is live in it, or the nodes above that.
+            for _ in 0..2 {
+                relocating = match blocks.relocate(relocating, Unflushed::Wait).unwrap() {
+                    Relocated::Unread(lacking) => lacking,
+                    other => panic!("{other:?}, with nothing read"),
+                };
+                block_on(blocks.read_relocating(&mut relocating)).unwrap();
+            }
+            most = most.max(block_on(blocks.lock_async()).unwrap().pages.cached_owners());
+        }
+        assert!((1..=MOST).contains(&most), "the owners of {most} extents cached");
     }
 
     fn read_whole(blocks: &BlockDevice) -> Vec<u8> {

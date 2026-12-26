@@ -58,10 +58,17 @@ pub(super) async fn read_all_owners(
     Ok(owners)
 }
 
-#[derive(Default)]
 pub(super) struct OwnerCache {
     pub(super) entries: HashMap<ExtentId, (u64, Box<[Owner]>)>,
     pub(super) tick: u64,
+    /// The extents it keeps the owners of, past which it evicts some: [`MAX_CACHED_OWNERS`].
+    pub(super) most: usize,
+}
+
+impl Default for OwnerCache {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), tick: 0, most: MAX_CACHED_OWNERS }
+    }
 }
 
 impl OwnerCache {
@@ -100,12 +107,12 @@ impl OwnerCache {
     }
 
     pub(super) fn trim(&mut self, keep: &BTreeSet<ExtentId>) {
-        if self.entries.len() <= MAX_CACHED_OWNERS {
+        if self.entries.len() <= self.most {
             return;
         }
-        // Evict with 25% hysteresis so steady-state commits past `MAX_CACHED_OWNERS` do not run
-        // an O(MAX_CACHED_OWNERS) scan + `select_nth_unstable` on every single flush.
-        let target = MAX_CACHED_OWNERS - MAX_CACHED_OWNERS / 4;
+        // Evict with 25% hysteresis so steady-state commits past `most` do not run an O(`most`)
+        // scan + `select_nth_unstable` on every single flush.
+        let target = self.most - self.most / 4;
         let excess = self.entries.len() - target;
         let mut evictable: Vec<(u64, ExtentId)> = self
             .entries

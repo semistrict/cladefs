@@ -261,6 +261,8 @@ pub use layout::{
 pub use mem::{Io, MemDir, MemDisk, MemDiskFile, MemFile};
 pub use on_disk::{CLEAR_LOG_MAGIC, ClearFile, OnDisk, on_disk};
 pub use raw::{RawFile, SECTOR};
+#[cfg(feature = "testing")]
+pub use relocations::Asking;
 pub use relocations::{Relocation, Relocations};
 pub use segments::{
     Unsectored, commits_spanning_segments, framing_reads, segment_closes, segments_framed_in_place,

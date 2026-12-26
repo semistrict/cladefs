@@ -123,6 +123,27 @@ impl Relocator {
     }
 }
 
+/// What asks for relocation as a cell does, and is none: for a test of what takes the requests.
+#[cfg(feature = "testing")]
+#[derive(Default)]
+pub struct Asking(Relocator);
+
+#[cfg(feature = "testing")]
+impl Asking {
+    /// As [`LocalCell::relocations`].
+    pub fn relocations(&self) -> Relocations {
+        self.0.take_requests()
+    }
+
+    /// Has `extents` relocated, as a round does: the bytes written to, or none if its taker takes no
+    /// more.
+    pub async fn relocate(&self, extents: Vec<(ExtentId, u64)>) -> Option<anyhow::Result<u64>> {
+        let bytes = extents.iter().map(|(_, len)| len).sum();
+        let room = budget().hold(Priority::Demand, bytes).await;
+        self.0.relocate(extents, room).await
+    }
+}
+
 /// Which background checkpoint-round work to execute in [`round`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RoundMode {

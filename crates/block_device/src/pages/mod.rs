@@ -657,9 +657,23 @@ impl Pages {
         self.tree.nodes.shrink_to(max_nodes);
     }
 
-    /// Evicts the cached nodes past the cap ([`Pages::set_max_nodes`]).
-    pub(crate) fn trim_nodes(&mut self) {
+    /// Evicts the cached nodes and extents' owners past their caps ([`Pages::set_max_nodes`],
+    /// [`OwnerCache`]).
+    pub(crate) fn trim_caches(&mut self) {
         self.tree.trim();
+        self.owners.trim(&BTreeSet::new());
+    }
+
+    /// Caches the owners of `most` extents at most.
+    #[cfg(test)]
+    pub(crate) fn set_max_owners(&mut self, most: usize) {
+        self.owners.most = most;
+    }
+
+    /// The extents whose owners are cached.
+    #[cfg(test)]
+    pub(crate) fn cached_owners(&self) -> usize {
+        self.owners.entries.len()
     }
 
     /// Where chunk `index` is as of the last commit, as the contents read now, its node read: a

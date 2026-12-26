@@ -7,8 +7,8 @@
 use super::*;
 use crate::server::Peer;
 use block_device::ranges::{BoundedRanges, Full};
-use block_device::{Relocated, Relocating, Unflushed};
-use cladefs_fs::{Relocator, Stopping};
+use block_device::{Relocated, Unflushed};
+use cladefs_fs::{Job, Relocator, Stopping};
 use std::sync::Weak;
 
 impl Connection {
@@ -85,10 +85,9 @@ impl Connection {
         } else {
             let (disk, cell) = (Arc::downgrade(&self.dax_disk), Arc::downgrade(open_cell));
             let peer = Arc::clone(&self.peer);
-            let relocator =
-                Relocator::start_with(open_cell, &blocks, move |_, relocating, stopping| {
-                    relocate(disk.clone(), cell.clone(), Arc::clone(&peer), relocating, stopping)
-                });
+            let relocator = Relocator::start_with(open_cell, &blocks, move |_, job, stopping| {
+                relocate(disk.clone(), cell.clone(), Arc::clone(&peer), job, stopping)
+            });
             Some(relocator.map_err(|err| {
                 log::error!("cladefsd: relocating for cell {}: {err:#}", open_cell.cell());
                 Errno::EIO
@@ -530,13 +529,14 @@ pub(in crate::server) async fn detach(disk: &tokio::sync::Mutex<Option<DaxDisk>>
     }
 }
 
-/// Relocates what is `relocating` of the image of `disk`, unless it has discards the guest has not
-/// flushed, or is detached; has the window map what replaced the extents dying; and frees them.
+/// Does `job` for the image of `disk`, unless it is detached: relocates, unless the guest has not
+/// flushed what it wrote or discarded; has the window map what replaced the extents dying; and
+/// frees them.
 async fn relocate(
     disk: Weak<tokio::sync::Mutex<Option<DaxDisk>>>,
     open_cell: Weak<OpenCell>,
     peer: Arc<Peer>,
-    relocating: Relocating,
+    job: Job,
     mut stopping: Stopping,
 ) -> anyhow::Result<Option<Relocated>> {
     let (Some(disk), Some(open_cell)) = (disk.upgrade(), open_cell.upgrade()) else {
@@ -556,7 +556,7 @@ async fn relocate(
         disk.reclaim(&open_cell, &peer, freed_before, pin, &dying, true).await?;
         Ok(())
     };
-    let relocated = cladefs_fs::relocate(&blocks, relocating, Unflushed::Wait, free).await;
+    let relocated = cladefs_fs::relocate(&blocks, job, Unflushed::Wait, free).await;
     disk.failed |= blocks.is_failed();
-    relocated.map(Some)
+    relocated
 }

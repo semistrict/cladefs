@@ -16,5 +16,5 @@ mod sparse_shrink_tests;
 pub mod storage;
 
 pub use storage::{
-    OpenCellDevice, Relocator, Stopping, Storage, VersionDevice, free_dying, relocate,
+    Job, OpenCellDevice, Relocator, Stopping, Storage, VersionDevice, free_dying, relocate,
 };

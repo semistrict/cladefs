@@ -8,6 +8,11 @@
 //! ([`BlockDevice`]'s module docs, Relocating): it reads what that takes beside whatever its user
 //! does with the block device, and has what is live written again between its flushes.
 //!
+//! What was relocated is freed at once, and the frees committed, unless something keeps it from that:
+//! a reader has extents pinned, or the cell refuses the commit, behind in framing. Its cell is not at
+//! rest until they are, and nothing else would see to it if the block device's user writes no more.
+//! So the relocator tries again for as long as any are owed ([`BlockDevice::owes_frees`]).
+//!
 //! A block device whose extents a guest's window maps may not free them until the window maps what
 //! replaced them. Its user does that ([`Relocator::start_with`], [`relocate`], [`free_dying`]):
 //! `cladefsd`'s `BLOCK_ATTACH` images and DAX disks.
@@ -24,6 +29,18 @@ use tokio::sync::{oneshot, watch};
 /// How long it waits for a block device's user to flush what changed before it tries again, and how
 /// often it does before it leaves the rest for the cell's next round.
 const BUSY: (Duration, u32) = (Duration::from_millis(20), 50);
+
+/// The longest it leaves the frees an earlier relocation owes before it tries them again, doubling
+/// from [`BUSY`]'s.
+const OWED_AGAIN: Duration = Duration::from_secs(1);
+
+/// What a [`Relocator`] has done between the commits of its block device's user.
+pub enum Job {
+    /// Has the block device empty this, and frees what is dying.
+    Relocate(Relocating),
+    /// Frees what is dying, which the last relocation could not.
+    Free,
+}
 
 /// A task that relocates for a cell over a block device, until stopped or dropped: declared before
 /// the block device in what holds both.
@@ -54,25 +71,25 @@ impl Relocator {
         blocks: &Arc<BlockDevice>,
         unflushed: Unflushed,
     ) -> Result<Self, Error> {
-        Self::start_with(cell, blocks, move |blocks, relocating, _| async move {
+        Self::start_with(cell, blocks, move |blocks, job, _| async move {
             let free = free_dying(&blocks);
-            relocate(&blocks, relocating, unflushed, free).await.map(Some)
+            relocate(&blocks, job, unflushed, free).await
         })
     }
 
-    /// As [`Relocator::start`], but that `empty` has the block device relocate what it is given, and
-    /// free what is dying ([`relocate`]); or answers none, which leaves it for the cell's next
-    /// round. The relocator stops only once it returns, soon after it is told to.
+    /// As [`Relocator::start`], but that `run` does the jobs it is given ([`relocate`]); or answers
+    /// none, which leaves what was to be relocated for the cell's next round. The relocator stops
+    /// only once it returns, soon after it is told to.
     ///
-    /// No commit but the block device's own falls in with what `empty` does
+    /// No commit but the block device's own falls in with what `run` does
     /// ([`OpenCell::hold_relocations`]).
     pub fn start_with<F, E>(
         cell: &OpenCell,
         blocks: &Arc<BlockDevice>,
-        empty: F,
+        run: F,
     ) -> Result<Self, Error>
     where
-        F: Fn(Arc<BlockDevice>, Relocating, Stopping) -> E + Send + Sync + 'static,
+        F: Fn(Arc<BlockDevice>, Job, Stopping) -> E + Send + Sync + 'static,
         E: Future<Output = Result<Option<Relocated>, Error>> + Send,
     {
         let runtime = cladefs_core::bucket::bucket_runtime_on(&cell.host)
@@ -80,7 +97,7 @@ impl Relocator {
         let (stop, stopping) = watch::channel(false);
         let (ending, ended) = oneshot::channel();
         let (requests, blocks) = (cell.relocations(), Arc::downgrade(blocks));
-        let run = Run { turn: cell.relocating(), empty, stopping: Stopping(stopping) };
+        let run = Run { turn: cell.relocating(), run, stopping: Stopping(stopping) };
         runtime.spawn(async move {
             run.serve(requests, &blocks).await;
             drop(ending);
@@ -127,35 +144,68 @@ impl Drop for Relocator {
 struct Run<F> {
     /// The cell's, held while anything is relocated.
     turn: Arc<tokio::sync::Mutex<()>>,
-    empty: F,
+    run: F,
     stopping: Stopping,
 }
 
 impl<F, E> Run<F>
 where
-    F: Fn(Arc<BlockDevice>, Relocating, Stopping) -> E,
+    F: Fn(Arc<BlockDevice>, Job, Stopping) -> E,
     E: Future<Output = Result<Option<Relocated>, Error>>,
 {
     async fn serve(mut self, mut requests: Relocations, blocks: &Weak<BlockDevice>) {
+        // How long it leaves the frees owed, if any are.
+        let mut owed: Option<Duration> = None;
         loop {
             let request = tokio::select! {
                 biased;
                 () = self.stopping.stopped() => return,
-                request = requests.next() => request,
+                request = requests.next() => match request {
+                    Some(request) => Some(request),
+                    None => return,
+                },
+                () = tokio::time::sleep(owed.unwrap_or_default()), if owed.is_some() => None,
             };
-            let (Some(request), Some(blocks)) = (request, blocks.upgrade()) else { return };
-            let relocating = blocks.relocating(request.extents.clone());
-            let emptied = self.relocate(&blocks, relocating).await;
-            match emptied {
-                Ok(Some(written)) => request.done(Ok(written)),
-                // Not done, and the request dropped: its round asks for no more.
-                Ok(None) => {}
-                Err(error) => request.done(Err(error)),
-            }
+            let Some(blocks) = blocks.upgrade() else { return };
+            let again = match request {
+                Some(request) => {
+                    let relocating = blocks.relocating(request.extents.clone());
+                    match self.relocate(&blocks, relocating).await {
+                        Ok(Some(written)) => request.done(Ok(written)),
+                        // Not done, and the request dropped: its round asks for no more.
+                        Ok(None) => {}
+                        Err(error) => request.done(Err(error)),
+                    }
+                    BUSY.0
+                }
+                None => {
+                    bucket_cell::buggify::probe("relocation_frees_what_it_owes");
+                    if let Err(error) = self.turn(&blocks, Job::Free).await {
+                        // Said when they were put off, and tried again below.
+                        log::debug!("cladefs: freeing what was relocated: {error:#}");
+                    }
+                    owed.map_or(BUSY.0, |waited| OWED_AGAIN.min(waited * 2))
+                }
+            };
             if blocks.is_failed() {
                 return;
             }
+            owed = blocks.owes_frees().then_some(again);
         }
+    }
+
+    /// Has `job` done, in a turn of the cell's: none if it is not, or it is told to stop.
+    async fn turn(
+        &mut self,
+        blocks: &Arc<BlockDevice>,
+        job: Job,
+    ) -> Result<Option<Relocated>, Error> {
+        let _turn = tokio::select! {
+            biased;
+            () = self.stopping.stopped() => return Ok(None),
+            turn = self.turn.lock() => turn,
+        };
+        (self.run)(Arc::clone(blocks), job, self.stopping.clone()).await
     }
 
     /// Has `blocks` empty what is `relocating`, reading what that takes as it says, and waiting for
@@ -169,16 +219,8 @@ where
         let (wait, most) = BUSY;
         let mut waited = 0;
         loop {
-            let tried = {
-                let _turn = tokio::select! {
-                    biased;
-                    () = self.stopping.stopped() => return Ok(None),
-                    turn = self.turn.lock() => turn,
-                };
-                (self.empty)(Arc::clone(blocks), relocating, self.stopping.clone()).await?
-            };
-            // Its turn over, for others meanwhile.
-            relocating = match tried {
+            // Its turn is over after each, for others meanwhile.
+            relocating = match self.turn(blocks, Job::Relocate(relocating)).await? {
                 Some(Relocated::Emptied(written)) => return Ok(Some(written)),
                 Some(Relocated::Unread(mut lacking)) => tokio::select! {
                     biased;
@@ -203,17 +245,21 @@ where
     }
 }
 
-/// Has `blocks` empty what is `relocating` ([`BlockDevice::relocate`]), and, unless it is to be
-/// tried again, runs `free`, which frees what is dying then ([`free_dying`]), and commits that: if it
-/// failed too, unless the block device did, as it freed what it wrote before. `free` failing is
-/// logged alone: what was written is, and the extents stay dying, named by the image's root, for a
-/// later flush or relocation to free.
+/// Does `job`: has `blocks` empty what it is to relocate ([`BlockDevice::relocate`]), and, unless
+/// that is to be tried again, runs `free`, which frees what is dying then ([`free_dying`]), and
+/// commits that: if it failed too, unless the block device did, as it freed what it wrote before.
+/// `free` failing after it is logged alone: what was written is, and the block device owes the
+/// frees, which the relocator has tried again ([`Job::Free`]).
 pub async fn relocate(
     blocks: &Arc<BlockDevice>,
-    relocating: Relocating,
+    job: Job,
     unflushed: Unflushed,
     free: impl Future<Output = Result<(), Error>>,
-) -> Result<Relocated, Error> {
+) -> Result<Option<Relocated>, Error> {
+    let Job::Relocate(relocating) = job else {
+        free.await?;
+        return Ok(None);
+    };
     let relocated = write_again(blocks, relocating, unflushed).await;
     let again = matches!(relocated, Ok(Relocated::Busy(_) | Relocated::Unread(_)));
     if !again && !blocks.is_failed() {
@@ -222,11 +268,16 @@ pub async fn relocate(
             bucket_cell::buggify::probe("relocated_not_freed_yet");
             tokio::time::sleep(BUSY.0).await;
         }
+        // As a reader's may be just then: nothing is freed.
+        let _pinned = bucket_cell::buggify!().then(|| {
+            bucket_cell::buggify::probe("relocated_pinned");
+            blocks.pin_runs()
+        });
         if let Err(error) = free.await {
-            log::warn!("cladefs: freeing what was relocated, left for later: {error:#}");
+            log::warn!("cladefs: freeing what was relocated, to be tried again: {error:#}");
         }
     }
-    relocated
+    relocated.map(Some)
 }
 
 /// [`BlockDevice::relocate`], from a task.
@@ -258,4 +309,86 @@ pub async fn free_dying(blocks: &Arc<BlockDevice>) -> Result<(), Error> {
     #[cfg(madsim)]
     let freed = blocks.free_dying_async(&cancel).await;
     freed.context("freeing what is dying")
+}
+
+#[cfg(all(test, not(madsim)))]
+mod tests {
+    use super::*;
+    use block_device::{Contents, Options};
+    use extent_device::fake_device::{FakeDevice, Op};
+    use extent_device::{BeforeCommit, DeviceHolder, ExtentId};
+    use local_cell::Asking;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const PAGE: usize = 4096;
+
+    /// A block device, and its one extent of data, with its bytes. While the flag is set its device
+    /// refuses to commit a free before it begins to, as a cell behind in framing does.
+    fn one_extent() -> (Arc<BlockDevice>, (ExtentId, u64), Arc<AtomicBool>) {
+        let refusing = Arc::new(AtomicBool::new(false));
+        let (refuse, freed) = (refusing.clone(), AtomicBool::new(false));
+        let mut device = FakeDevice::new(1 << 12, PAGE as u32).with_atomic_commits();
+        device.set_op_callback(move |op| {
+            freed.fetch_or(matches!(op, Op::Free), Ordering::SeqCst);
+            let commits = matches!(op, Op::PostBarrier | Op::Flush);
+            let refused = commits && [&refuse, &freed].iter().all(|set| set.load(Ordering::SeqCst));
+            anyhow::ensure!(!refused, BeforeCommit);
+            Ok(())
+        });
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        blocks.write(0, &[7; 8 * PAGE]).unwrap();
+        blocks.flush().unwrap();
+        let runs = blocks.runs(0, PAGE as u64).unwrap();
+        let Some(Contents::Extent { extent, .. }) = runs[0].1 else { panic!("{runs:?}") };
+        let len = blocks.device().extent_len(extent).unwrap();
+        (blocks, (extent, len), refusing)
+    }
+
+    /// Whether a crash now leaves `extent`.
+    fn left(blocks: &BlockDevice, extent: ExtentId) -> bool {
+        let crashed = blocks.device().snapshot().unwrap();
+        crashed.discard_random_since_last_flush().unwrap();
+        crashed.extents().contains(&extent)
+    }
+
+    /// What a relocation could not free, a reader having it pinned, or not commit as freed, the cell
+    /// refusing it, is freed for good once it can be: though the block device's user writes no more,
+    /// nor its cell asks for more.
+    #[tokio::test]
+    async fn what_a_relocation_owes_is_freed_though_nothing_more_happens() {
+        for pinned in [true, false] {
+            let (blocks, (extent, len), refusing) = one_extent();
+            let asking = Asking::default();
+            let (stop, stopping) = watch::channel(false);
+            let run = Run {
+                turn: Arc::default(),
+                run: |blocks: Arc<BlockDevice>, job, _| async move {
+                    relocate(&blocks, job, Unflushed::Wait, free_dying(&blocks)).await
+                },
+                stopping: Stopping(stopping),
+            };
+            let (requests, serving) = (asking.relocations(), Arc::downgrade(&blocks));
+            let served = tokio::spawn(async move { run.serve(requests, &serving).await });
+
+            let pin = pinned.then(|| blocks.pin_runs());
+            refusing.store(!pinned, Ordering::SeqCst);
+            let written = asking.relocate(vec![(extent, len)]).await.expect("taken").unwrap();
+            assert!(written >= 8 * PAGE as u64, "{written} bytes written");
+            // Tried more than once, to no avail.
+            tokio::time::sleep(BUSY.0 * 5).await;
+            assert!(left(&blocks, extent), "freed for good, pinned: {pinned}");
+            drop(pin);
+            refusing.store(false, Ordering::SeqCst);
+            let freed = async {
+                while left(&blocks, extent) {
+                    tokio::time::sleep(BUSY.0).await;
+                }
+            };
+            let freed = tokio::time::timeout(10 * OWED_AGAIN, freed).await;
+            assert!(freed.is_ok(), "never freed for good, pinned: {pinned}");
+            assert!(!blocks.is_failed());
+            stop.send_replace(true);
+            served.await.unwrap();
+        }
+    }
 }

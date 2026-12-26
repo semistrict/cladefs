@@ -11,8 +11,8 @@
 
 use super::*;
 use block_device::ranges::{BoundedRanges, Full};
-use block_device::{BlockDevice, Contents, Relocated, Relocating, Unflushed};
-use cladefs_fs::{Relocator, Stopping};
+use block_device::{BlockDevice, Contents, Relocated, Unflushed};
+use cladefs_fs::{Job, Relocator, Stopping};
 use cladefs_wire::codec::{BlockAttached, BlockRun};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -414,8 +414,8 @@ impl BlockImage {
         } else {
             let queue = Arc::new(BlockQueue::new(in_flight));
             let (relocate, relocations) = tokio::sync::mpsc::channel(1);
-            let relocator = Relocator::start_with(&open_cell, &blocks, move |_, relocating, stopping| {
-                relocate_by_flusher(relocate.clone(), relocating, stopping)
+            let relocator = Relocator::start_with(&open_cell, &blocks, move |_, job, stopping| {
+                relocate_by_flusher(relocate.clone(), job, stopping)
             })
             .map_err(|err| {
                 log::error!("cladefsd: relocating for cell {}: {err:#}", open_cell.cell());
@@ -1189,42 +1189,42 @@ async fn abort_staged_blocks(blocks: Arc<BlockDevice>) -> bool {
     blocks.abort_staged_async().await.is_ok()
 }
 
-/// What the flusher is to relocate between its commits, which no other's then fall in with, and what
-/// it answers.
+/// What the flusher is to relocate or free between its commits, which no other's then fall in with,
+/// and what it answers.
 struct Emptying {
-    relocating: Relocating,
-    done: tokio::sync::oneshot::Sender<anyhow::Result<Relocated>>,
+    job: Job,
+    done: tokio::sync::oneshot::Sender<anyhow::Result<Option<Relocated>>>,
 }
 
-/// Has the flusher at the other end of `flusher` relocate what is `relocating`, unless it ended.
+/// Has the flusher at the other end of `flusher` do `job`, unless it ended.
 async fn relocate_by_flusher(
     flusher: tokio::sync::mpsc::Sender<Emptying>,
-    relocating: Relocating,
+    job: Job,
     mut stopping: Stopping,
 ) -> anyhow::Result<Option<Relocated>> {
     let (done, answer) = tokio::sync::oneshot::channel();
     let answered = async {
         // The flusher gone, its image is closed or failed: nothing is relocated any more.
-        flusher.send(Emptying { relocating, done }).await.ok()?;
+        flusher.send(Emptying { job, done }).await.ok()?;
         // As above.
         answer.await.ok()
     };
     tokio::select! {
         biased;
         () = stopping.stopped() => Ok(None),
-        answer = answered => answer.transpose(),
+        answer = answered => answer.unwrap_or(Ok(None)),
     }
 }
 
-/// Relocates what `emptying` has, has the window map what replaced the extents dying, and frees
-/// them; unless a batch of commits is staged, which its last flushes. The flusher's.
+/// Does the job `emptying` has: relocates, has the window map what replaced the extents dying, and
+/// frees them; unless a batch of commits is staged, which its last flushes. The flusher's.
 async fn relocate(
     blocks: &Arc<BlockDevice>,
     open_cell: &Arc<OpenCell>,
     peer: &Arc<Peer>,
     emptying: Emptying,
 ) {
-    let Emptying { relocating, done } = emptying;
+    let Emptying { job, done } = emptying;
     // Nothing is freed while the window may still map it.
     let pin = blocks.pin_runs();
     let free = async move {
@@ -1232,7 +1232,7 @@ async fn relocate(
         drop(pin);
         cladefs_fs::free_dying(blocks).await
     };
-    let relocated = cladefs_fs::relocate(blocks, relocating, Unflushed::Wait, free).await;
+    let relocated = cladefs_fs::relocate(blocks, job, Unflushed::Wait, free).await;
     // The relocator may have stopped since.
     drop(done.send(relocated));
 }
