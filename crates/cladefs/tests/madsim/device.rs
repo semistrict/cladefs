@@ -38,7 +38,6 @@ impl MadsimGuestDevice {
     }
 }
 
-#[async_trait::async_trait]
 impl extent_device::Device for MadsimGuestDevice {
     fn allocate_buffer(&self, size: usize) -> extent_device::buffer::BufferFuture<'_> {
         self.allocator.allocate_buffer(size)
@@ -52,83 +51,111 @@ impl extent_device::Device for MadsimGuestDevice {
         self.block_count
     }
 
-    async fn read(
-        &self,
+    fn read<'a>(
+        &'a self,
         extent: extent_device::ExtentId,
         offset: u64,
-        mut buffer: extent_device::buffer::MutableBufferRef<'_>,
-    ) -> Result<(), anyhow::Error> {
-        let len = buffer.len() as u64;
-        let bytes = self.guest.read(extent, offset, len).await.map_err(|e| match e {
-            cladefs::Errno::ENOENT => anyhow::Error::new(extent_device::NoExtent(extent)),
-            other => anyhow::anyhow!("guest read {extent:?} at {offset}: {other:?}"),
-        })?;
-        buffer.as_mut_slice().copy_from_slice(&bytes);
-        Ok(())
+        mut buffer: extent_device::buffer::MutableBufferRef<'a>,
+    ) -> extent_device::DeviceFuture<'a, Result<(), anyhow::Error>> {
+        Box::pin(async move {
+            let len = buffer.len() as u64;
+            let bytes = self.guest.read(extent, offset, len).await.map_err(|e| match e {
+                cladefs::Errno::ENOENT => anyhow::Error::new(extent_device::NoExtent(extent)),
+                other => anyhow::anyhow!("guest read {extent:?} at {offset}: {other:?}"),
+            })?;
+            buffer.as_mut_slice().copy_from_slice(&bytes);
+            Ok(())
+        })
     }
 
-    async fn write_with_opts(
-        &self,
+    fn write_with_opts<'a>(
+        &'a self,
         extent: extent_device::ExtentId,
         offset: u64,
-        buffer: extent_device::buffer::BufferRef<'_>,
-        write_opts: extent_device::WriteOptions<'_>,
-    ) -> Result<(), anyhow::Error> {
-        let data = buffer.as_slice();
-        self.raw_written.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let barriers = cladefs::WriteBarriers {
-            before: write_opts.flags.contains(extent_device::WriteFlags::PRE_BARRIER),
-            after: write_opts
-                .flags
-                .contains(extent_device::WriteFlags::POST_BARRIER)
-                .then_some(cladefs::Commit::Ordered),
-            root: write_opts.root,
-        };
-        self.guest
-            .write_barriers(extent, offset, data, barriers)
-            .await
-            .map_err(|e| anyhow::anyhow!("guest write {extent:?} at {offset}: {e:?}"))
+        buffer: extent_device::buffer::BufferRef<'a>,
+        write_opts: extent_device::WriteOptions<'a>,
+    ) -> extent_device::DeviceFuture<'a, Result<(), anyhow::Error>> {
+        Box::pin(async move {
+            let data = buffer.as_slice();
+            self.raw_written.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let barriers = cladefs::WriteBarriers {
+                before: write_opts.flags.contains(extent_device::WriteFlags::PRE_BARRIER),
+                after: write_opts
+                    .flags
+                    .contains(extent_device::WriteFlags::POST_BARRIER)
+                    .then_some(cladefs::Commit::Ordered),
+                root: write_opts.root,
+            };
+            self.guest
+                .write_barriers(extent, offset, data, barriers)
+                .await
+                .map_err(|e| anyhow::anyhow!("guest write {extent:?} at {offset}: {e:?}"))
+        })
     }
 
     fn cell(&self) -> u64 {
         self.cell_id
     }
 
-    async fn next_sequence(&self) -> Result<u64, anyhow::Error> {
-        self.guest.next_sequence().await.map_err(|e| anyhow::anyhow!("guest next_sequence: {e:?}"))
+    fn next_sequence(&self) -> extent_device::DeviceFuture<'_, Result<u64, anyhow::Error>> {
+        Box::pin(async move {
+            self.guest
+                .next_sequence()
+                .await
+                .map_err(|e| anyhow::anyhow!("guest next_sequence: {e:?}"))
+        })
     }
 
-    async fn sequence_floor(&self) -> Result<u64, anyhow::Error> {
-        self.guest
-            .sequence_floor()
-            .await
-            .map_err(|e| anyhow::anyhow!("guest sequence_floor: {e:?}"))
+    fn sequence_floor(&self) -> extent_device::DeviceFuture<'_, Result<u64, anyhow::Error>> {
+        Box::pin(async move {
+            self.guest
+                .sequence_floor()
+                .await
+                .map_err(|e| anyhow::anyhow!("guest sequence_floor: {e:?}"))
+        })
     }
 
-    async fn free(&self, extent: extent_device::ExtentId) -> Result<(), anyhow::Error> {
-        self.guest.free(extent).await.map_err(|e| anyhow::anyhow!("guest free {extent:?}: {e:?}"))
+    fn free(
+        &self,
+        extent: extent_device::ExtentId,
+    ) -> extent_device::DeviceFuture<'_, Result<(), anyhow::Error>> {
+        Box::pin(async move {
+            self.guest
+                .free(extent)
+                .await
+                .map_err(|e| anyhow::anyhow!("guest free {extent:?}: {e:?}"))
+        })
     }
 
-    async fn root(&self) -> Result<Vec<u8>, anyhow::Error> {
-        self.guest.root().await.map_err(|e| anyhow::anyhow!("guest root: {e:?}"))
+    fn root(&self) -> extent_device::DeviceFuture<'_, Result<Vec<u8>, anyhow::Error>> {
+        Box::pin(async move {
+            self.guest.root().await.map_err(|e| anyhow::anyhow!("guest root: {e:?}"))
+        })
     }
 
-    async fn commit_root(&self, root: &[u8]) -> Result<(), anyhow::Error> {
-        self.guest
-            .commit_root(cladefs::Commit::Ordered, root)
-            .await
-            .map_err(|e| anyhow::anyhow!("guest commit_root: {e:?}"))
+    fn commit_root<'a>(
+        &'a self,
+        root: &'a [u8],
+    ) -> extent_device::DeviceFuture<'a, Result<(), anyhow::Error>> {
+        Box::pin(async move {
+            self.guest
+                .commit_root(cladefs::Commit::Ordered, root)
+                .await
+                .map_err(|e| anyhow::anyhow!("guest commit_root: {e:?}"))
+        })
     }
 
-    async fn close(&self) -> Result<(), anyhow::Error> {
-        Ok(())
+    fn close(&self) -> extent_device::DeviceFuture<'_, Result<(), anyhow::Error>> {
+        Box::pin(async move { Ok(()) })
     }
 
-    async fn flush(&self) -> Result<(), anyhow::Error> {
-        self.guest
-            .commit(cladefs::Commit::Ordered)
-            .await
-            .map_err(|e| anyhow::anyhow!("guest flush: {e:?}"))
+    fn flush(&self) -> extent_device::DeviceFuture<'_, Result<(), anyhow::Error>> {
+        Box::pin(async move {
+            self.guest
+                .commit(cladefs::Commit::Ordered)
+                .await
+                .map_err(|e| anyhow::anyhow!("guest flush: {e:?}"))
+        })
     }
 
     fn is_read_only(&self) -> bool {
