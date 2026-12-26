@@ -47,20 +47,17 @@ const DEADLINE: Duration = Duration::from_secs(5);
 /// How often a peer HTTP/2 connection pings its peer; unanswered past [`CONNECT`] ends it.
 const KEEPALIVE: Duration = Duration::from_secs(5);
 
-/// cladefs: the largest message the peer service sends, and takes of a hand-over, which names every
-/// file of its cell (doc-25).
+/// cladefs: the largest message the peer service sends, and takes of a Peer WAL's stream.
 pub(crate) const MESSAGE_MOST: usize = 64 << 20;
 
 /// cladefs: the largest message of each call the peer service takes (board 8437), refused by its
 /// decoder past it, before it is held whole ([`Limited`]): the calls naming a few numbers, a key or
 /// a path (`PATH_MAX`), 64 KiB; a migration's piece of a file (`migration::PIECE`), the holes of a
-/// file's last piece beside it, as many as 12 MiB name; a hand-over, [`MESSAGE_MOST`].
+/// file's last piece beside it, as many as 12 MiB name; a Peer WAL's frames, [`MESSAGE_MOST`].
 #[cfg(not(madsim))]
 const SMALL_MOST: usize = 64 << 10;
 #[cfg(not(madsim))]
 const FILE_MOST: usize = crate::migration::PIECE + (12 << 20);
-#[cfg(not(madsim))]
-const HAND_OVER_MOST: usize = MESSAGE_MOST;
 
 /// cladefs: the most streams a peer's connection carries at once (board 8437).
 #[cfg(not(madsim))]
@@ -670,7 +667,6 @@ struct Limited {
     get_part: crate::control::Drained<PeerServer<Server>>,
     small: crate::control::Drained<PeerServer<Server>>,
     file: crate::control::Drained<PeerServer<Server>>,
-    hand_over: crate::control::Drained<PeerServer<Server>>,
     peer_wal: crate::control::Drained<PeerServer<Server>>,
 }
 
@@ -683,16 +679,14 @@ impl Limited {
                 .max_decoding_message_size(most)
                 .max_encoding_message_size(MESSAGE_MOST)
         };
-        // Keep `GetPart`, `MigrateFile`, and `PeerWalStream` cancellable inline: `GetPart` is
-        // read-only (review 460 #2922), `MigrateFile` awaits the per-cell migration turn before
-        // `to_the_end` detaches (review 463 #2952), and `PeerWalStream` is a long-lived
-        // bidirectional replication stream carrying up to `MESSAGE_MOST` frames.
+        // Keep `GetPart`, `ReadCellTail`, and `PeerWalStream` cancellable inline: the first two are
+        // read-only (review 460 #2922), and `PeerWalStream` is a long-lived bidirectional
+        // replication stream carrying up to `MESSAGE_MOST` frames.
         Self {
             get_part: crate::control::Drained::peers_cancellable(daemon, limited(SMALL_MOST)),
             small: crate::control::Drained::peers(daemon, limited(SMALL_MOST)),
             file: crate::control::Drained::peers_cancellable(daemon, limited(FILE_MOST)),
-            hand_over: crate::control::Drained::peers(daemon, limited(HAND_OVER_MOST)),
-            peer_wal: crate::control::Drained::peers_cancellable(daemon, limited(HAND_OVER_MOST)),
+            peer_wal: crate::control::Drained::peers_cancellable(daemon, limited(MESSAGE_MOST)),
         }
     }
 }
@@ -730,8 +724,6 @@ where
         let service = match request.uri().path() {
             "/cladefs.peer.v1.Peer/GetPart" => &mut self.get_part,
             "/cladefs.peer.v1.Peer/ReadCellTail" => &mut self.file,
-            "/cladefs.peer.v1.Peer/PreCopyEphemeralHandover"
-            | "/cladefs.peer.v1.Peer/ReceiveEphemeralHandover" => &mut self.hand_over,
             "/cladefs.peer.v1.Peer/PeerWalStream" => &mut self.peer_wal,
             _ => &mut self.small,
         };
@@ -1622,99 +1614,6 @@ impl Server {
         Err(Status::unimplemented("requires Linux userfaultfd"))
     }
 
-    async fn peer_incarnation_rpc(
-        &self,
-        request: Request<proto::PeerIncarnationRequest>,
-    ) -> Result<Response<proto::PeerIncarnationResponse>, Status> {
-        let req = request.into_inner();
-        if req.site != self.site {
-            return Err(Status::failed_precondition("different peer sites"));
-        }
-        let host = cladefs_core::ephemeral_host::host_on(&self.daemon.host)
-            .map_err(crate::control::status)?;
-        Ok(Response::new(proto::PeerIncarnationResponse {
-            incarnation: host.incarnation(),
-            site: self.site.clone(),
-        }))
-    }
-
-    async fn pre_copy_ephemeral_handover_rpc(
-        &self,
-        request: Request<proto::PreCopyEphemeralHandoverRequest>,
-    ) -> Result<Response<proto::PreCopyEphemeralHandoverResponse>, Status> {
-        use prost::Message as _;
-        let req = request.into_inner();
-        if req.site != self.site {
-            return Err(Status::failed_precondition("different peer sites"));
-        }
-        let plan = crate::control::proto::CellHandover::decode(req.plan.as_slice())
-            .map_err(|_| Status::invalid_argument("invalid cell handover plan"))?;
-        let resp = crate::migration::handover::pre_copy(
-            &self.daemon,
-            crate::control::proto::PreCopyCellHandoverRequest {
-                plan: Some(plan),
-                peer: req.peer,
-                max_rounds: req.max_rounds,
-                stop_below_bytes: req.stop_below_bytes,
-            },
-        )
-        .await?;
-        Ok(Response::new(proto::PreCopyEphemeralHandoverResponse {
-            rounds: resp.rounds,
-            transferred_bytes: resp.transferred_bytes,
-            last_round_bytes: resp.last_round_bytes,
-            reused_bytes: resp.reused_bytes,
-        }))
-    }
-
-    async fn cancel_ephemeral_pre_copy_rpc(
-        &self,
-        request: Request<proto::CancelEphemeralPreCopyRequest>,
-    ) -> Result<Response<proto::CancelEphemeralPreCopyResponse>, Status> {
-        use prost::Message as _;
-        let req = request.into_inner();
-        if req.site != self.site {
-            return Err(Status::failed_precondition("different peer sites"));
-        }
-        let plan = crate::control::proto::CellHandover::decode(req.plan.as_slice())
-            .map_err(|_| Status::invalid_argument("invalid cell handover plan"))?;
-        crate::migration::handover::cancel(&self.daemon, Some(plan)).await?;
-        Ok(Response::new(proto::CancelEphemeralPreCopyResponse {}))
-    }
-
-    async fn receive_ephemeral_handover_rpc(
-        &self,
-        request: Request<proto::ReceiveEphemeralHandoverRequest>,
-    ) -> Result<Response<proto::ReceiveEphemeralHandoverResponse>, Status> {
-        use prost::Message as _;
-        let req = request.into_inner();
-        if req.site != self.site {
-            return Err(Status::failed_precondition("different peer sites"));
-        }
-        let plan = crate::control::proto::CellHandover::decode(req.plan.as_slice())
-            .map_err(|_| Status::invalid_argument("invalid cell handover plan"))?;
-        let offers = req.offers.into_iter();
-        let offers = offers
-            .map(|proto::CellOffer { copy, swaps }| bucket_cell::head::handover::Offer {
-                copy,
-                swaps,
-            })
-            .collect();
-        let (receipt, transferred_bytes, reused_bytes) = crate::migration::handover::receive(
-            &self.daemon,
-            Some(plan),
-            req.peer,
-            req.digests,
-            offers,
-        )
-        .await?;
-        Ok(Response::new(proto::ReceiveEphemeralHandoverResponse {
-            receipt,
-            transferred_bytes,
-            reused_bytes,
-        }))
-    }
-
     async fn get_part_rpc(
         &self,
         request: Request<GetPartRequest>,
@@ -1837,14 +1736,6 @@ boxed_service! {
             -> proto::CheckCellHandoverResponse = check_cell_handover_rpc;
         rpc read_guest_ram(proto::ReadGuestRamRequest)
             -> proto::ReadGuestRamResponse = read_guest_ram_rpc;
-        rpc peer_incarnation(proto::PeerIncarnationRequest)
-            -> proto::PeerIncarnationResponse = peer_incarnation_rpc;
-        rpc pre_copy_ephemeral_handover(proto::PreCopyEphemeralHandoverRequest)
-            -> proto::PreCopyEphemeralHandoverResponse = pre_copy_ephemeral_handover_rpc;
-        rpc cancel_ephemeral_pre_copy(proto::CancelEphemeralPreCopyRequest)
-            -> proto::CancelEphemeralPreCopyResponse = cancel_ephemeral_pre_copy_rpc;
-        rpc receive_ephemeral_handover(proto::ReceiveEphemeralHandoverRequest)
-            -> proto::ReceiveEphemeralHandoverResponse = receive_ephemeral_handover_rpc;
         rpc get_part(GetPartRequest) -> GetPartResponse = get_part_rpc;
         rpc peer_wal_stream(tonic::Streaming<proto::PeerWalClientMsg>)
             -> crate::peer_wal::PeerWalServerStream = peer_wal_stream_rpc;

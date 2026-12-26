@@ -45,10 +45,10 @@ pub struct Child {
 /// TASK-141.2; doc-28).
 ///
 /// The head object is the cell's taking record ([`Record`]), written on take, deletion, shred, key
-/// rotation, promotion cutover, and its WAL's backup peer's change; a writer's progress is recorded
+/// rotation, and its WAL's backup peer's change; a writer's progress is recorded
 /// in immutable per-epoch states ([`EpochState`], [`state`]), each counted once a GET of the record
 /// after it still finds the writer's taking ([`crate::states`]). [`Record::ephemeral_owner`] and
-/// [`Record::copy`] fence ephemeral cells, promotions, and hand-overs by a CAS of the record.
+/// [`Record::copy`] fence ephemeral cells and hand-overs by a CAS of the record.
 ///
 /// 46: a record names the cell's local directory ([`Record::copy`]), and no pending hand-over: one
 /// is a single write ([`crate::head::handover`]). None before it is read (the user, 2026-12-24,
@@ -231,8 +231,7 @@ pub struct Origin {
 /// segments to `end`, its newest checkpoint, and its versions.
 ///
 /// The head object in the bucket is the taking record alone ([`Record`]), written on take,
-/// deletion, shred, key rotation, promotion cutover, or its WAL's backup peer's change. What the
-/// cell holds is
+/// deletion, shred, key rotation, or its WAL's backup peer's change. What the cell holds is
 /// recorded in its newest per-epoch state ([`EpochState`]): [`crate::head::read`] reads the record,
 /// then the newest state, and joins them here. Epoch 0 is a head made and never taken, a fork's
 /// child's until its fork is made; [`Head::FINAL`] a deleted cell's: no writer takes it again.
@@ -291,12 +290,6 @@ pub struct Head {
     /// as of a segment it names, kept for as long as it names it. A writer records versions in its
     /// [`EpochState`]s; a deletion's final head names none.
     pub versions: Vec<Version>,
-    /// cladefs: host incarnation currently preparing an ephemeral-to-bucket promotion (board 14975,
-    /// board 15005): `Some(incarnation)` while the cell's head is staged before cutover (fencing
-    /// non-promotion takes without overloading `token == u64::MAX`, and letting the collector reap
-    /// the stranded head + segments if `incarnation` is decommissioned), cleared atomically to
-    /// `None` on cutover (`Writer::acknowledge_with_checkpoint`).
-    pub promoting: Option<u64>,
     /// cladefs: the epoch the cell's first claim opened, as its record says; none for a cell never
     /// opened by a claim ([`Head::opened_epoch`]).
     pub opened: Option<u64>,
@@ -312,7 +305,8 @@ pub struct Head {
     pub level: Option<Fsync>,
     /// The local directory that is the cell ([`Record::copy`]).
     pub copy: Option<u64>,
-    /// Host incarnation owning an ephemeral cell while `end == 0` ([`Record::ephemeral_owner`]).
+    /// The incarnation of the host an ephemeral cell is on, which holds nothing in the bucket
+    /// (`end == 0`): its record's [`Record::ephemeral_owner`], or [`Record::promoting`].
     pub ephemeral_owner: Option<u64>,
     /// The backup peer that may hold the cell's commits not uploaded yet ([`Record::wal_peer`]).
     pub wal_peer: Option<WalPeer>,
@@ -369,7 +363,7 @@ pub enum Fsync {
 }
 
 /// cladefs: a cell's taking record (doc-33, board 16319): its head object, which holds what a take,
-/// a deletion, a shred, a key rotation, a promotion's cutover, and its WAL's backup peer's change
+/// a deletion, a shred, a key rotation, and its WAL's backup peer's change
 /// write, with the condition every head write
 /// has (S3 If-Match, GCS generation, Azure ETag). A writer's progress is in its [`EpochState`]s;
 /// no ordinary commit writes the record.
@@ -388,8 +382,15 @@ pub struct Record {
     pub holder: u64,
     pub token: u64,
     /// One more each write, so that every write of the record writes bytes of its own (S3's ETag
-    /// is the bytes' MD5, and record writes can repeat bytes: a promotion handed A to B to A).
+    /// is the bytes' MD5, and record writes can repeat bytes: a cell handed A to B to A).
     pub swaps: u64,
+    /// The incarnation of the host of an ephemeral cell that a build before promoted, moving it
+    /// into the bucket in place, and never finished (the user, 2026-12-26: promotion is gone). No
+    /// promotion sets it any more, and it is read as what the cell is ([`Head::joined`]): a
+    /// persistent cell once a state of it holds segments, as its promotion wrote that state last,
+    /// with all of the cell in the bucket; else an ephemeral one, on that host. A take
+    /// promotion made left that one an epoch, which [`Record::ephemeral_owner`] has none of, so it
+    /// keeps this spelling for as long as it is ephemeral ([`Record::of`]).
     pub promoting: Option<u64>,
     /// The epoch a cell's first claim opened, set by that claim alone (a cell never opened, with
     /// nothing to carry, opens at its claim): until that epoch's writer writes a state, readers
@@ -400,8 +401,8 @@ pub struct Record {
     pub level: Option<Fsync>,
     /// The one local directory that is the cell, of those any host has of it: a random number,
     /// never 0, drawn as the directory was made, and in its name. Every other directory of the cell
-    /// is a leftover. An ephemeral cell, or one being promoted, always names one; a persistent
-    /// cell, its writer's, if that has any. A hand-over changes it for good, so that who holds a
+    /// is a leftover. An ephemeral cell always names one; a persistent cell, its writer's, if that
+    /// has any. A hand-over changes it for good, so that who holds a
     /// directory tells from the record alone whether the cell left it.
     pub copy: Option<u64>,
     /// Host incarnation owning an ephemeral cell while `end == 0`. Mutually exclusive with
@@ -442,6 +443,11 @@ pub struct EpochState {
 impl Record {
     /// `head`'s record: what its taking holds, its progress none of. Of this format.
     pub fn of(head: &Head) -> Self {
+        // An ephemeral cell of an epoch is one a promotion took and never finished.
+        let (promoting, ephemeral_owner) = match head.epoch {
+            0 => (None, head.ephemeral_owner),
+            _ => (head.ephemeral_owner, None),
+        };
         Self {
             format: FORMAT.current,
             owner: head.owner,
@@ -455,11 +461,11 @@ impl Record {
             holder: head.holder,
             token: head.token,
             swaps: head.swaps,
-            promoting: head.promoting,
+            promoting,
             opened: head.opened,
             level: head.level,
             copy: head.copy,
-            ephemeral_owner: head.ephemeral_owner,
+            ephemeral_owner,
             wal_peer: head.wal_peer.clone(),
         }
     }
@@ -739,6 +745,8 @@ impl Head {
     /// cladefs: `cell`'s head as a reader finds it of `record` and its newest state, `state`, if it
     /// has one, read after it (doc-33): the record's taking, and the progress of the state, else
     /// none. A deleted cell's versions are gone with it.
+    /// Of a record that says `promoting`, the state tells whether the cell is ephemeral: with none
+    /// read, it is taken for that ([`Record::promoting`]).
     /// [`Joined::Behind`] if the state is of an epoch past the record's: a claim that landed after
     /// the record was read, and its taker's state, which no record read after them is ever behind
     /// (the spec's `OpenedFor`, whose read is one step, never sees it).
@@ -752,6 +760,12 @@ impl Head {
         }
         let from = state.as_ref().map(|state| (state.epoch, state.n));
         let progress = state.unwrap_or_default();
+        let (ephemeral_owner, copy) = match record.promoting {
+            // All of it is in the bucket: a persistent cell, which no host's directory is.
+            Some(_) if progress.end != 0 => (None, None),
+            Some(owner) => (Some(owner), record.copy),
+            None => (record.ephemeral_owner, record.copy),
+        };
         if record.ephemeral_owner.is_some() && progress.end != 0 {
             return Err(crate::Error::Corrupt(format!(
                 "{cell}: ephemeral_owner {:?} with non-zero end {}",
@@ -776,13 +790,12 @@ impl Head {
             runs: progress.all_runs(),
             checkpoint: progress.checkpoint,
             versions: if deleted { Vec::new() } else { progress.versions },
-            promoting: record.promoting,
             opened: record.opened,
             dropped: progress.dropped,
             state: from,
             level: record.level,
-            copy: record.copy,
-            ephemeral_owner: record.ephemeral_owner,
+            copy,
+            ephemeral_owner,
             wal_peer: record.wal_peer,
         }))
     }

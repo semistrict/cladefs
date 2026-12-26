@@ -4,8 +4,8 @@
 
 //! cladefs: host incarnation identity for ephemeral cells (`[disk].ephemeral_journal`).
 //!
-//! Ephemeral cell ownership, promotion, and live migration are fenced in the bucket via
-//! `<C>head` (`Record::ephemeral_owner` / `Record::promoting`). The local
+//! Ephemeral cell ownership and live migration are fenced in the bucket via
+//! `<C>head` (`Record::ephemeral_owner`). The local
 //! directory persists the host's `incarnation` ID.
 
 use anyhow::{Context as _, Error, bail};

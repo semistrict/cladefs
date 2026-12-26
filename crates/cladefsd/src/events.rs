@@ -295,9 +295,9 @@ impl Applied {
         for chunk in pending.chunks(RECONCILE_CONCURRENCY) {
             let checks = chunk.iter().map(|&cell| {
                 // Capture ephemeral provenance BEFORE starting `head::get`: if `cell` was
-                // ephemeral when the lookup started and is promoted before `join_all` processes
-                // the `None` result, we must recheck the head rather than fencing a healthy
-                // newly promoted cell (review 291 finding 1679).
+                // ephemeral when the lookup started and is opened as a persistent cell before
+                // `join_all` processes the `None` result, we must recheck the head rather than
+                // fencing it (review 291 finding 1679).
                 let was_ephemeral = cladefs_core::halt::is_ephemeral_on(&daemon.host, cell);
                 async move {
                     let res = tokio::time::timeout(
@@ -352,7 +352,7 @@ impl Applied {
             // `CellShredded` event cannot leave its handles/keys alive.
             // Host-local ephemeral cells (live, opening, or closed with cached extents or rings,
             // review 288 #1649) legitimately have no bucket `Head`. If `cell` transitioned from
-            // ephemeral to promoted while `head::get` was in flight (`was_ephemeral` was true,
+            // ephemeral to persistent while `head::get` was in flight (`was_ephemeral` was true,
             // `is_ephemeral_on` is now false), recheck its head before deciding (review 291 #1679).
             Ok(Ok(None)) => {
                 let now_ephemeral = cladefs_core::halt::is_ephemeral_on(&daemon.host, cell);

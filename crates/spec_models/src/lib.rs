@@ -22,14 +22,12 @@ pub mod liveness;
 pub mod part_slabs;
 pub mod peer_wal;
 pub mod placed_parts;
-pub mod promote;
 pub mod reader_pins;
 pub mod vm_move;
 
 pub const ALL_SPECS: &[&str] = &[
     "placed-parts",
     "fdisk-reclaim",
-    "promote",
     "host-migration",
     "part-slabs",
     "dax-revocation",
@@ -45,7 +43,6 @@ pub fn run_spec(name: &str, threads: usize) {
     match name {
         "placed-parts" => placed_parts::run_all(threads),
         "fdisk-reclaim" => fdisk_reclaim::run_all(threads),
-        "promote" => promote::run_all(threads),
         "host-migration" => host_migration::run_all(threads),
         "part-slabs" => part_slabs::run_all(threads),
         "dax-revocation" => dax_revocation::run_all(threads),

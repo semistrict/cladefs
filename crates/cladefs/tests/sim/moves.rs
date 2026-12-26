@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Hand-overs: of ephemeral cells, and of a plan's cells of either kind.
+//! Hand-overs: of a plan's cells, of either kind.
 //!
 //! A hand-over may stay under way while later steps run ([`Beside`]): hosts crash or lose their
 //! disks, links are cut, another call asks for the same or for its end. Nothing is assumed of such
@@ -11,19 +11,18 @@
 
 use super::cluster::{Cluster, cells_marked, peer};
 use super::config::BucketFaultLevel;
+use super::coverage_guards::SimCommit;
 use super::executor::{ExecCtx, OpFuture, STEP_RPC_TIMEOUT, verify_extents_on_guest};
 use super::heal::{AGAIN_AFTER, HEALED_WITHIN};
-use super::model::{CellModel, Crash, Migrating};
+use super::model::{CellModel, Crash};
 use super::observer::Outcome;
-use super::ops::{Beside, During, HandoverAction, NetFaultKind};
+use super::ops::{Beside, During, HandoverAction, NetFaultKind, WriteSize};
 use bucket_cell::layout::{CellId, Head};
 use cladefs::cladefsd::control::errno;
 use cladefs::cladefsd::control::proto::{
-    AbortCellHandoverRequest, AbortEphemeralMigrationRequest, AbortEphemeralPromotionRequest,
-    AllowCellPreCopyRequest, CancelCellPreCopyRequest, CellHandover, DecommissionHostRequest,
-    HandOverEphemeralCellRequest, HandoverCell, MigrateEphemeralCellRequest,
-    PreCopyCellHandoverRequest, PromoteEphemeralCellRequest, QuiesceCellHandoverRequest,
-    ReceiveCellHandoverRequest, StartCellHandoverRequest, WaitEphemeralHandOverRequest,
+    AbortCellHandoverRequest, AllowCellPreCopyRequest, CancelCellPreCopyRequest, CellHandover,
+    DecommissionHostRequest, HandoverCell, PreCopyCellHandoverRequest, QuiesceCellHandoverRequest,
+    ReceiveCellHandoverRequest, StartCellHandoverRequest, StartCellHandoverResponse,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
@@ -34,7 +33,7 @@ use std::time::Duration;
 /// How long a hand-over's caller waits for its answer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a healed cluster has to do what it must: past the time a target keeps what a
-/// migration it hears no more of left on it (`CLADEFSD_MIGRATION_IDLE`, and its reaper's rounds).
+/// hand-over it hears no more of left on it (`CLADEFSD_MIGRATION_IDLE`, and its reaper's rounds).
 const HEALED_TIMEOUT: Duration = Duration::from_secs(420);
 
 /// What a call that was asked beside other steps answered: `None` if nothing in time.
@@ -61,12 +60,9 @@ pub(super) struct Move {
     /// Boots of the destination, and losses of its disk, as it was asked.
     dst_boots: u64,
     dst_losses: u64,
-    /// The plan, or `None` of a migration's hand-over (`HandOverEphemeralCell`).
-    plan: Option<CellHandover>,
+    plan: CellHandover,
     /// Its answer to come, unless its caller gave up on it.
     answer: Option<madsim::task::JoinHandle<Answered>>,
-    /// Whether it was asked for twice, so that a refusal of one says nothing of the other.
-    twice: bool,
     /// Losses of the source's disk as it was asked: past one, only the heads are left to say.
     src_losses: u64,
     /// What each answer to its caller said, all of them true of where the cells end up.
@@ -76,18 +72,10 @@ pub(super) struct Move {
 }
 
 impl Move {
-    /// Notes the answer to the hand-over itself.
+    /// Notes the answer to the hand-over itself: a refusal says nothing of where the cells are.
     fn heard(&mut self, answered: Answered) {
-        let one = self.plan.is_none();
-        match answered {
-            Some(Ok(())) => self.ended(Said::Target),
-            Some(Err(Refused(Some(Errno::EEXIST), _))) if one => self.ended(Said::Away),
-            // It can't be told of which of the two calls that is.
-            _ if self.twice => {}
-            Some(Err(Refused(Some(Errno::EAGAIN), _))) if one => self.ended(Said::Source),
-            // Open there still, its migration going on.
-            Some(Err(Refused(Some(Errno::EBUSY), _))) if one => self.told.push(Said::Source),
-            _ => {}
+        if let Some(Ok(())) = answered {
+            self.ended(Said::Target);
         }
     }
 
@@ -113,12 +101,19 @@ enum Said {
     Source,
     /// All at the destination.
     Target,
-    /// Not on the source: at the destination, unless another took it first, or since.
-    Away,
     /// Those that this message names moved, the others didn't.
     Named(String),
-    /// No migration is known: the head says where it is.
+    /// The source lost its disk, and what it knew: the heads say where they are.
     Nothing,
+}
+
+/// The target's part of the hand-over by `plan`, which `src` answered its start with.
+fn receiving(
+    plan: CellHandover,
+    src: u8,
+    StartCellHandoverResponse { digests, offers }: StartCellHandoverResponse,
+) -> ReceiveCellHandoverRequest {
+    ReceiveCellHandoverRequest { plan: Some(plan), peer: peer(src).to_string(), digests, offers }
 }
 
 /// Whether the answer to a plan's abort says that `cell` left its source.
@@ -196,8 +191,13 @@ impl ExecCtx {
         let head = self.head_of(idx).await?;
         self.note_incarnations();
         let Some(head) = head.filter(|head| !head.deleted()) else { return Some(Place::Gone) };
-        // One being promoted is its host's until the promotion is whole.
-        let Some(owner) = head.ephemeral_owner.or(head.promoting) else {
+        let ephemeral = self.model.cells[idx].is_ephemeral();
+        assert_eq!(
+            head.ephemeral_owner.is_some(),
+            ephemeral,
+            "a cell stays ephemeral, or persistent, for good: {head:?}"
+        );
+        let Some(owner) = head.ephemeral_owner else {
             return Some(Place::Persistent { token: head.token });
         };
         let host = *self.incarnations.get(&owner).unwrap_or_else(|| {
@@ -207,143 +207,7 @@ impl ExecCtx {
         Some(if lost { Place::Lost(host) } else { Place::Here(host) })
     }
 
-    pub(super) fn op_migrate_ephemeral(
-        &mut self,
-        target_cell: Option<usize>,
-        target_host: u8,
-    ) -> OpFuture<'_> {
-        Box::pin(async move {
-            let Some(idx) = target_cell else { return Outcome::Skipped };
-            if !self.schedule.config.peers || !self.model.cells[idx].is_ephemeral() {
-                return Outcome::Skipped;
-            }
-            let src = self.model.cells[idx].owner;
-            let dst = self.pick_other_host(src, target_host);
-            if self.is_host_down(src) || self.is_host_down(dst) {
-                return Outcome::Skipped;
-            }
-            self.migrate(idx, dst).await
-        })
-    }
-
-    async fn migrate(&mut self, idx: usize, dst: u8) -> Outcome {
-        let CellId { tenant, id: cell } = self.cell_of(idx);
-        let Ok(mut cli) = self.connect_on_manager(self.model.cells[idx].owner).await else {
-            return Outcome::GaveUp;
-        };
-        let req = MigrateEphemeralCellRequest { peer: peer(dst).to_string(), tenant, cell };
-        match self.ask(cli.migrate_ephemeral_cell(req)).await {
-            Ok(_) => {
-                self.note_migrating(idx, Migrating::To(dst));
-                self.observer().milestone("ephemeral_migration_started");
-                Outcome::Done
-            }
-            Err(Some(st)) => Outcome::refused(&st),
-            // Its source goes on with it, whether or not anyone waits (board 19956).
-            Err(None) => {
-                self.note_migrating(idx, Migrating::Maybe);
-                self.observer().milestone("ephemeral_migration_unsure");
-                Outcome::GaveUp
-            }
-        }
-    }
-
-    fn note_migrating(&mut self, idx: usize, migrating: Migrating) {
-        if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-            eph.migrating = migrating;
-        }
-    }
-
-    /// Ends the cell's migration, if one may be under way, as its manager must that gives it up:
-    /// whether its source said so. `last` once everything is healed, when it must.
-    pub(super) async fn abort_migration(&mut self, idx: usize, last: bool) -> bool {
-        let src = self.model.cells[idx].owner;
-        let dst = match self.model.cells[idx].migrating() {
-            Migrating::No => return true,
-            Migrating::To(dst) => dst,
-            // To any: nobody asked for its hand-over, so the cell is on its source still.
-            Migrating::Maybe => self.pick_other_host(src, 0),
-        };
-        let asked = self.asked(vec![idx], (src, dst), None);
-        self.begun(asked, Beside::WAIT).await;
-        self.settle_by(idx, last, true).await
-    }
-
-    pub(super) fn op_hand_over_ephemeral(
-        &mut self,
-        target_cell: Option<usize>,
-        target_host: u8,
-        beside: Beside,
-    ) -> OpFuture<'_> {
-        Box::pin(async move {
-            let Some(idx) = target_cell else { return Outcome::Skipped };
-            if !self.schedule.config.peers || !self.settle(idx, false).await {
-                return Outcome::Skipped;
-            }
-            if self.model.cells[idx].deleted {
-                return Outcome::Skipped;
-            }
-            // One that may be under way, to a host its manager was never told, is ended first.
-            if self.model.cells[idx].migrating() == Migrating::Maybe
-                && !self.abort_migration(idx, false).await
-            {
-                return Outcome::GaveUp;
-            }
-            let c = &self.model.cells[idx];
-            if c.deleted || !c.is_ephemeral() {
-                return Outcome::Skipped;
-            }
-            // One begins with its migration, if none is under way.
-            if c.migrating() == Migrating::No {
-                let src = self.model.cells[idx].owner;
-                let dst = self.pick_other_host(src, target_host);
-                if self.is_host_down(src) || self.is_host_down(dst) {
-                    return Outcome::Skipped;
-                }
-                let migrated = self.migrate(idx, dst).await;
-                if migrated != Outcome::Done {
-                    return migrated;
-                }
-            }
-            let Migrating::To(dst) = self.model.cells[idx].migrating() else {
-                return Outcome::Skipped;
-            };
-            let Some(asked) = self.hand_over(idx, dst).await else { return Outcome::GaveUp };
-            self.begun(asked, beside).await;
-            if beside != Beside::WAIT {
-                return Outcome::Done;
-            }
-            // Also exercise WaitEphemeralHandOver on the destination daemon!
-            if !self.settle(idx, false).await {
-                return Outcome::GaveUp;
-            }
-            let CellId { tenant, id: cell } = self.cell_of(idx);
-            let moved = self.model.cells[idx].owner == dst;
-            if moved && let Ok(mut dst_cli) = self.connect_on_manager(dst).await {
-                let req = WaitEphemeralHandOverRequest { tenant, cell, migration: 0 };
-                let _ = self.ask(dst_cli.wait_ephemeral_hand_over(req)).await;
-            }
-            Outcome::Done
-        })
-    }
-
-    /// Asks for the hand-over of a cell that migrates to `dst`, closed first.
-    async fn hand_over(&mut self, idx: usize, dst: u8) -> Option<Move> {
-        let CellId { tenant, id: cell } = self.cell_of(idx);
-        let src = self.model.cells[idx].owner;
-        self.close_open_guest_for_cell(cell).await;
-        let mut cli = self.connect_on_manager(src).await.ok()?;
-        let asked = self.asked(vec![idx], (src, dst), None);
-        let answer = self.cluster.manager_handle().spawn(async move {
-            let req = HandOverEphemeralCellRequest { tenant, cell };
-            let asked = cli.hand_over_ephemeral_cell(req);
-            let answered = madsim::time::timeout(ANSWER_TIMEOUT, asked).await.ok()?;
-            Some(answered.map(drop).map_err(Refused::from))
-        });
-        Some(Move { answer: Some(answer), ..asked })
-    }
-
-    fn asked(&self, cells: Vec<usize>, (src, dst): (u8, u8), plan: Option<CellHandover>) -> Move {
+    fn asked(&self, cells: Vec<usize>, (src, dst): (u8, u8), plan: CellHandover) -> Move {
         Move {
             cells,
             src,
@@ -354,7 +218,6 @@ impl ExecCtx {
             dst_losses: self.disk_losses(dst),
             plan,
             answer: None,
-            twice: false,
             src_losses: self.disk_losses(src),
             told: Vec::new(),
             over: false,
@@ -425,17 +288,23 @@ impl ExecCtx {
         }
     }
 
-    /// Asks once more for the hand-over of an ephemeral cell under way: whether it was asked.
+    /// Asks once more for the hand-over under way, by the same plan, as a caller that lost its first
+    /// answers would: whether it was asked.
     async fn ask_again(&mut self, idx: usize) -> bool {
-        let CellId { tenant, id: cell } = self.cell_of(idx);
-        let Some(at) = self.moves.iter().position(|m| m.plan.is_none() && m.cells == [idx]) else {
+        let Some(at) = self.moves.iter().position(|m| m.cells.contains(&idx)) else {
             return false;
         };
-        let Ok(mut cli) = self.connect_on_manager(self.moves[at].src).await else { return false };
-        self.moves[at].twice = true;
-        let again = cli.hand_over_ephemeral_cell(HandOverEphemeralCellRequest { tenant, cell });
-        let answered = self.answered(again).await;
-        self.moves[at].heard(answered);
+        let Move { src, dst, .. } = self.moves[at];
+        let plan = self.moves[at].plan.clone();
+        let Ok(mut src_cli) = self.connect_on_manager(src).await else { return false };
+        let Ok(mut dst_cli) = self.connect_on_manager(dst).await else { return false };
+        let req = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
+        // Refused once the cells have moved, or their source is gone: the first call says.
+        if let Ok(started) = self.ask(src_cli.start_cell_handover(req)).await {
+            let received = dst_cli.receive_cell_handover(receiving(plan, src, started));
+            let answered = self.answered(received).await;
+            self.moves[at].heard(answered);
+        }
         true
     }
 
@@ -519,18 +388,15 @@ impl ExecCtx {
         if decommissioned && self.settle_by(idx, false, true).await {
             let c = &self.model.cells[idx];
             let stayed = !c.deleted && c.is_ephemeral() && c.owner == src;
+            let action = HandoverAction::CommitWithoutPreCopy;
             if stayed
-                && self.migrate(idx, dst).await == Outcome::Done
-                && let Some(asked) = self.hand_over(idx, dst).await
+                && self.hand_over_plan(vec![idx], (src, dst), action, Beside::WAIT).await
+                    == Outcome::Done
             {
-                self.model.cells[idx].begins_to_move();
-                self.moves.push(asked);
-                if self.settle(idx, false).await {
-                    let c = &self.model.cells[idx];
-                    let (cell, moved) = (c.cell, c.owner == dst);
-                    assert!(!moved, "cell {cell} moved to host {dst}, decommissioned before");
-                    self.observer().milestone("move_to_decommissioned_refused");
-                }
+                let c = &self.model.cells[idx];
+                let (cell, moved) = (c.cell, c.owner == dst);
+                assert!(!moved, "cell {cell} moved to host {dst}, decommissioned before");
+                self.observer().milestone("move_to_decommissioned_refused");
             }
         }
         self.crash(dst, true, true).await;
@@ -694,9 +560,7 @@ impl ExecCtx {
             self.settled(&m, cell, place);
             self.model.cells[cell].moving = None;
         }
-        if m.plan.is_some() {
-            self.last_plan = Some(m);
-        }
+        self.last_plan = Some(m);
         true
     }
 
@@ -705,7 +569,7 @@ impl ExecCtx {
     /// wherever they were used since.
     pub(super) async fn abort_late(&mut self) {
         let late = self.last_plan.take_if(|_| madsim::rand::thread_rng().gen_bool(0.3));
-        let Some(Move { cells, src, dst, plan: Some(plan), .. }) = late else { return };
+        let Some(Move { cells, src, dst, plan, .. }) = late else { return };
         let host = if madsim::rand::thread_rng().gen_bool(0.5) { src } else { dst };
         let before = self.left_by(&cells, &plan).await;
         let Ok(mut cli) = self.connect_on_manager(host).await else { return };
@@ -737,12 +601,12 @@ impl ExecCtx {
             let head = self.head_of(idx).await.flatten().filter(|head| !head.deleted());
             let planned = plan.cells.iter().find(|planned| planned.cell == cell);
             left.push(head.zip(planned).and_then(|(head, planned)| {
-                match head.ephemeral_owner.or(head.promoting) {
+                match head.ephemeral_owner {
                     // For the target, or further since.
                     Some(host) => Some(host != planned.source_incarnation),
                     None if head.token == planned.source_token => Some(false),
                     None if head.token == planned.target_token => Some(true),
-                    // Promoted, or taken at another token, by any host.
+                    // Taken at another token, by any host.
                     None => None,
                 }
             }));
@@ -774,45 +638,19 @@ impl ExecCtx {
                 }
                 return None;
             };
-            answered = match &m.plan {
-                Some(plan) => {
-                    let req = AbortCellHandoverRequest { plan: Some(plan.clone()) };
-                    self.answered(cli.abort_cell_handover(req)).await
-                }
-                None => {
-                    let CellId { tenant, id: cell } = self.cell_of(m.cells[0]);
-                    let req = AbortEphemeralMigrationRequest { tenant, cell };
-                    self.answered(cli.abort_ephemeral_migration(req)).await
-                }
-            };
-            match (&answered, &m.plan) {
-                (Some(Ok(())), Some(_)) => {
+            let req = AbortCellHandoverRequest { plan: Some(m.plan.clone()) };
+            answered = self.answered(cli.abort_cell_handover(req)).await;
+            match &answered {
+                Some(Ok(())) => {
                     self.observer().milestone("handover_taken_back");
                     return Some(Said::Source);
                 }
-                (Some(Ok(())), None) => {
-                    let migrating = self.model.cells[m.cells[0]].migrating();
-                    self.observer().milestone(match migrating {
-                        Migrating::Maybe => "ephemeral_migration_unsure_aborted",
-                        Migrating::No | Migrating::To(_) => "ephemeral_migration_aborted",
-                    });
-                    return Some(Said::Source);
-                }
-                (Some(Err(Refused(Some(Errno::EEXIST), message))), Some(_)) => {
+                Some(Err(Refused(Some(Errno::EEXIST), message))) => {
                     self.observer().milestone("handover_moved_unanswered");
                     return Some(Said::Named(message.clone()));
                 }
-                (Some(Err(Refused(Some(Errno::EEXIST), _))), None) => {
-                    self.observer().milestone("ephemeral_moved_unanswered");
-                    return Some(Said::Away);
-                }
-                (Some(Err(Refused(Some(Errno::EAGAIN), _))), None) => {
-                    self.observer().milestone("ephemeral_offer_withdrawn");
-                    return Some(Said::Source);
-                }
-                (Some(Err(Refused(Some(Errno::ENOENT), _))), None) => return Some(Said::Nothing),
                 // Its disk is out: brought back now and then, as an operator would.
-                (Some(Err(Refused(Some(Errno::EIO), _))), _)
+                Some(Err(Refused(Some(Errno::EIO), _)))
                     if madsim::rand::thread_rng().gen_bool(0.5) =>
                 {
                     self.bring_disks_back().await;
@@ -828,12 +666,10 @@ impl ExecCtx {
     /// Where `place` is, of the hand-over's hosts: fails if it is none of them.
     fn at(&self, m: &Move, idx: usize, place: Place) -> At {
         let c = &self.model.cells[idx];
-        let planned = m.plan.iter().flat_map(|plan| &plan.cells).find(|p| p.cell == c.cell);
+        let planned = m.plan.cells.iter().find(|p| p.cell == c.cell);
         match place {
             Place::Here(host) | Place::Lost(host) if host == m.src => At::Source,
             Place::Here(host) | Place::Lost(host) if host == m.dst => At::Target,
-            // Its owner promoted it, where it is.
-            Place::Persistent { .. } if c.is_ephemeral() => At::Source,
             Place::Persistent { token } if token == c.token => At::Source,
             Place::Persistent { token } if planned.is_some_and(|p| p.target_token == token) => {
                 At::Target
@@ -856,7 +692,6 @@ impl ExecCtx {
                 let agreed = match said {
                     Said::Source => at != At::Target,
                     Said::Target => at != At::Source,
-                    Said::Away => at != At::Source,
                     Said::Named(message) => match names(message, cell) {
                         true => at != At::Source,
                         false => at != At::Target,
@@ -875,7 +710,6 @@ impl ExecCtx {
 
     /// The cell is at `place`, and its hand-over over.
     fn settled(&mut self, m: &Move, idx: usize, place: Place) {
-        self.note_migrating(idx, Migrating::No);
         match place {
             Place::Here(host) if host == self.model.cells[idx].owner => {
                 self.model.cells[idx].settle_crash();
@@ -893,9 +727,6 @@ impl ExecCtx {
                 let owner = self.model.cells[idx].owner;
                 panic!("cell {} of host {owner} is gone", self.model.cells[idx].cell);
             }
-            Place::Persistent { token } if self.model.cells[idx].is_ephemeral() => {
-                self.note_promoted(idx, token);
-            }
             Place::Persistent { token } => {
                 let since = if self.disk_losses(m.dst) != m.dst_losses {
                     Some(Crash::DiskLost)
@@ -903,22 +734,20 @@ impl ExecCtx {
                     let rebooted = self.cluster.state.boots(m.dst) != m.dst_boots;
                     rebooted.then_some(Crash::PowerLost)
                 };
-                let planned = m.plan.iter().flat_map(|plan| &plan.cells);
                 let cell = self.model.cells[idx].cell;
-                let moved =
-                    planned.clone().any(|p| p.cell == cell && p.target_token == token && token > 0);
+                let moved = m.plan.cells.iter().any(|p| p.cell == cell && p.target_token == token);
                 if !moved {
                     self.model.cells[idx].settle_crash();
                     return;
                 }
                 // Live handover transfers the local WAL peer-to-peer to `dst`'s local disk without
                 // necessarily uploading to the cold bucket, so keep `ordered_pending` local rather
-                // than falsely promoting it to cold `durable`.
+                // than falsely taking it for cold, `durable`.
                 self.model.cells[idx].handed_over(m.dst, token, since);
                 self.observer().milestone("handover_committed");
             }
         }
-        if m.plan.as_ref().is_some_and(|plan| plan.cells.len() > 1) {
+        if m.plan.cells.len() > 1 {
             self.observer().milestone("group_handover_settled");
         }
     }
@@ -932,94 +761,6 @@ impl ExecCtx {
         self.observer().milestone(milestone);
     }
 
-    /// An ephemeral cell is persistent from here on, all it holds in the bucket, as its head says:
-    /// its host may have to be asked again to finish.
-    pub(super) fn note_promoted(&mut self, idx: usize, token: u64) {
-        self.model.cells[idx].promoted(token);
-        self.observer().milestone("ephemeral_promoted");
-    }
-
-    /// Learns what the crashes since took of the cells whose promotion got no answer as their host
-    /// crashed.
-    pub(super) async fn settle_crashes(&mut self) {
-        for idx in 0..self.model.cells.len() {
-            let c = &self.model.cells[idx];
-            if c.deleted || c.is_moving() || c.crash.is_none() {
-                continue;
-            }
-            match self.place_of(idx).await {
-                None => {}
-                Some(Place::Persistent { token }) => {
-                    self.note_promoted(idx, token);
-                    self.observer().milestone("promoted_cell_outlived_its_host");
-                }
-                Some(_) => self.model.cells[idx].settle_crash(),
-            }
-        }
-    }
-
-    pub(super) fn op_abort_ephemeral_migration(
-        &mut self,
-        target_cell: Option<usize>,
-        on_host: u8,
-        try_handover_first: bool,
-    ) -> OpFuture<'_> {
-        Box::pin(async move {
-            let Some(idx) = target_cell else { return Outcome::Skipped };
-            if self.is_moving(idx) {
-                return match self.settle_by(idx, false, true).await {
-                    true => Outcome::Done,
-                    false => Outcome::GaveUp,
-                };
-            }
-            let migrating = self.model.cells[idx].migrating();
-            if migrating == Migrating::No {
-                return self.stray_abort(idx, self.pick_host(on_host)).await;
-            }
-            let ended = if try_handover_first
-                && let Migrating::To(dst) = migrating
-                && let Some(mut handing) = self.hand_over(idx, dst).await
-            {
-                if let Some(answer) = handing.answer.as_mut()
-                    && let Ok(answered) =
-                        madsim::time::timeout(Duration::from_secs(2), answer).await
-                {
-                    handing.answer = None;
-                    handing.heard(answered.ok().flatten());
-                }
-                self.begun(handing, Beside::WAIT).await;
-                self.settle_by(idx, false, true).await
-            } else {
-                self.abort_migration(idx, false).await
-            };
-            if ended { Outcome::Done } else { Outcome::GaveUp }
-        })
-    }
-
-    /// An abort where there is nothing to end changes nothing, and claims no cell that another
-    /// host has.
-    async fn stray_abort(&mut self, idx: usize, host: u8) -> Outcome {
-        let CellId { tenant, id: cell } = self.cell_of(idx);
-        let Ok(mut cli) = self.connect_on_manager(host).await else {
-            return Outcome::GaveUp;
-        };
-        let req = AbortEphemeralMigrationRequest { tenant, cell };
-        let Some(answered) = self.answered(cli.abort_ephemeral_migration(req)).await else {
-            return Outcome::GaveUp;
-        };
-        let owner = self.model.cells[idx].owner;
-        let claimed = matches!(answered, Ok(()) | Err(Refused(Some(Errno::EAGAIN), _)));
-        assert!(
-            !claimed || host == owner,
-            "host {host} says cell {cell} is its own ({answered:?}), which is host {owner}'s"
-        );
-        if let Some(Place::Here(at)) = self.place_of(idx).await {
-            assert_eq!(at, owner, "cell {cell} moved by an abort on host {host} ({answered:?})");
-        }
-        self.observer().milestone("stray_abort_changed_nothing");
-        Outcome::Done
-    }
-
     pub(super) fn op_handover_cell(
         &mut self,
         target_cell: Option<usize>,
@@ -1030,7 +771,9 @@ impl ExecCtx {
     ) -> OpFuture<'_> {
         Box::pin(async move {
             let Some(idx) = target_cell else { return Outcome::Skipped };
-            if !self.schedule.config.peers || self.model.cells[idx].needs_reopen {
+            // An ephemeral cell moves as its host's crash left it, before anything opens it there.
+            let c = &self.model.cells[idx];
+            if !self.schedule.config.peers || (c.needs_reopen && !c.is_ephemeral()) {
                 return Outcome::Skipped;
             }
             let src = self.model.cells[idx].owner;
@@ -1052,33 +795,23 @@ impl ExecCtx {
                 };
                 cells.extend((0..self.model.cells.len()).filter(goes).take(3));
             }
-            for &idx in &cells {
-                if !self.end_migration(idx).await {
-                    return Outcome::GaveUp;
-                }
-            }
             self.hand_over_plan(cells, (src, dst), action, beside).await
         })
     }
 
-    /// Ends the migration of a cell that a plan is to move, as its manager must, but for now and
-    /// then, when the plan is refused: whether the cell is its host's still.
-    async fn end_migration(&mut self, idx: usize) -> bool {
-        let src = self.model.cells[idx].owner;
-        let migrating = self.model.cells[idx].migrating() != Migrating::No;
-        if !migrating || !madsim::rand::thread_rng().gen_bool(0.7) {
-            return true;
-        }
-        let ended = self.abort_migration(idx, false).await;
-        let c = &self.model.cells[idx];
-        if ended && !c.deleted && c.owner == src {
-            self.observer().milestone("migration_ended_for_a_plan");
-            return true;
-        }
-        false
+    /// Hands `cells`, all on `src`, over to `dst` by a plan of their own: `Done` once it is known
+    /// where they are, or it is under way.
+    fn hand_over_plan(
+        &mut self,
+        cells: Vec<usize>,
+        hosts: (u8, u8),
+        action: HandoverAction,
+        beside: Beside,
+    ) -> OpFuture<'_> {
+        Box::pin(self.handing_over(cells, hosts, action, beside))
     }
 
-    async fn hand_over_plan(
+    async fn handing_over(
         &mut self,
         mut cells: Vec<usize>,
         (src, dst): (u8, u8),
@@ -1131,7 +864,12 @@ impl ExecCtx {
             }
         }
 
-        if matches!(action, HandoverAction::PreCopyAndCommit | HandoverAction::PreCopyAndCancel) {
+        if matches!(
+            action,
+            HandoverAction::PreCopyAndCommit
+                | HandoverAction::PreCopyAndCancel
+                | HandoverAction::PreCopyAndLeave
+        ) {
             let req = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
             let allowed = src_cli.allow_cell_pre_copy(req);
             if let Err(Some(st)) = self.ask(allowed).await {
@@ -1143,9 +881,26 @@ impl ExecCtx {
                 max_rounds: 2,
                 stop_below_bytes: 0,
             };
-            // Copied ahead or not, the hand-over copies what is left.
-            if self.answer(dst_cli.pre_copy_cell_handover(req)).await.is_ok() {
+            // Copied ahead or not, the hand-over copies what is left, or was written meanwhile.
+            let copying =
+                madsim::time::timeout(STEP_RPC_TIMEOUT, dst_cli.pre_copy_cell_handover(req));
+            let (copied, wrote) = if madsim::rand::thread_rng().gen_bool(0.5) {
+                let (commit, size) = (SimCommit::Ordered, WriteSize::Block4K);
+                let writing =
+                    self.op_guest_write_commit(Some(cells[0]), commit, size, 2, salt as u8);
+                futures::join!(copying, writing)
+            } else {
+                (copying.await, Outcome::Skipped)
+            };
+            if self.said(copied).is_ok() {
+                if wrote == Outcome::Done {
+                    self.observer().milestone("written_while_precopied");
+                }
                 self.observer().milestone("handover_precopied");
+            }
+            if action == HandoverAction::PreCopyAndLeave {
+                self.observer().milestone("handover_precopy_left");
+                return Outcome::Done;
             }
             if action == HandoverAction::PreCopyAndCancel {
                 let cancelling = CancelCellPreCopyRequest { plan: Some(plan) };
@@ -1178,7 +933,7 @@ impl ExecCtx {
         }
 
         let idx = cells[0];
-        let asked = self.asked(cells, (src, dst), Some(plan.clone()));
+        let asked = self.asked(cells, (src, dst), plan.clone());
         let req = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
         // It closes them first: a crash of its host's since takes nothing from the copies.
         self.begins_to_move(&asked.cells);
@@ -1191,10 +946,6 @@ impl ExecCtx {
                     "a plan like no other: {:?}",
                     asked.plan
                 );
-                let migrating = |&idx: &usize| self.model.cells[idx].migrating() != Migrating::No;
-                if errno(&st) == Some(Errno::EBUSY) && asked.cells.iter().any(migrating) {
-                    self.observer().milestone("plan_refused_a_migrating_cell");
-                }
                 Err(Outcome::refused(&st))
             }
             Err(None) => Err(Outcome::GaveUp),
@@ -1216,12 +967,7 @@ impl ExecCtx {
             }
         };
         let answer = self.cluster.manager_handle().spawn(async move {
-            let received = dst_cli.receive_cell_handover(ReceiveCellHandoverRequest {
-                plan: Some(plan),
-                peer: peer(src).to_string(),
-                digests: started.digests,
-                offers: started.offers,
-            });
+            let received = dst_cli.receive_cell_handover(receiving(plan, src, started));
             let answered = madsim::time::timeout(ANSWER_TIMEOUT, received).await.ok()?;
             Some(answered.map(drop).map_err(Refused::from))
         });
@@ -1246,48 +992,18 @@ impl ExecCtx {
         }
     }
 
-    /// Everything healed: asks again for a promotion that landed unanswered, which must succeed.
-    pub(super) async fn finish_promotion(&mut self, idx: usize) {
-        let CellId { tenant, id: cell } = self.cell_of(idx);
-        let (owner, token) = (self.model.cells[idx].owner, self.model.cells[idx].token);
-        let healing = madsim::time::Instant::now();
-        loop {
-            let mut cli = self.connect_on_manager(owner).await.expect("a healed host answers");
-            let req = PromoteEphemeralCellRequest { tenant, cell, token };
-            let asked = cli.promote_ephemeral_cell(req);
-            let answered = madsim::time::timeout(ANSWER_TIMEOUT, asked).await;
-            if matches!(answered, Ok(Ok(_))) {
-                break;
-            }
-            // A deletion that gave no answer landed meanwhile.
-            if self.model.cells[idx].maybe_deleted && self.place_of(idx).await == Some(Place::Gone)
-            {
-                return;
-            }
-            // It may fail once it is all there (`buggify!`), and is asked for again.
-            assert!(
-                healing.elapsed() < HEALED_WITHIN,
-                "the promotion of cell {cell}, which landed, can't be finished, healed: \
-                 {answered:?}"
-            );
-            madsim::time::sleep(AGAIN_AFTER).await;
-        }
-        self.model.cells[idx].promotion_unfinished = false;
-        self.observer().milestone("landed_promotion_finished");
-    }
-
     /// Everything healed: an ephemeral cell is where its head says, whole; it can move once more,
     /// and is whole there; and no other host has a copy of it left.
     pub(super) async fn verify_ephemeral_cell(&mut self, idx: usize) {
-        self.end_promotion(idx).await;
         let place = self.place_of(idx).await.expect("a healed bucket answers");
         let (cell, owner) = (self.model.cells[idx].cell, self.model.cells[idx].owner);
         match place {
             Place::Here(host) => assert_eq!(host, owner, "cell {cell} is elsewhere"),
-            Place::Persistent { token } => return self.note_promoted(idx, token),
             // An answer lost: it was deleted as asked.
             Place::Gone if self.model.cells[idx].maybe_deleted => return,
-            Place::Lost(_) | Place::Gone => panic!("cell {cell} of host {owner} is {place:?}"),
+            Place::Lost(_) | Place::Gone | Place::Persistent { .. } => {
+                panic!("cell {cell} of host {owner} is {place:?}")
+            }
         }
         self.read_healed(idx, "healed").await;
         if self.schedule.config.peers {
@@ -1308,70 +1024,6 @@ impl ExecCtx {
         self.verify_healed(idx, guest).await;
     }
 
-    /// Ends a promotion that a step prepared, or whose answer it didn't get: at the host the cell
-    /// is on, where it may have moved since. One that a crash cut short goes with the cell, which
-    /// opens nowhere until it is finished; one only prepared doesn't, and there is none to end.
-    pub(super) async fn end_promotion(&mut self, idx: usize) {
-        let Some(eph) = self.model.cells[idx].ephemeral.clone() else { return };
-        if !eph.promotion_prepared && !eph.promotion_unanswered {
-            return;
-        }
-        // Past the point where it can be given up: no host opens the cell until it is finished.
-        let marked = cells_marked(self.cluster.host_node(self.model.cells[idx].owner), "promoting");
-        let cut_short = marked.contains_key(&self.cell_of(idx));
-        self.promotion_ended(idx, &eph).await;
-        if cut_short {
-            self.observer().milestone("final_promotion_finished");
-        }
-        // It is asked for once: the cell may move next, to a host that knows of none.
-        if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-            (eph.promotion_prepared, eph.promotion_unanswered) = (false, false);
-        }
-    }
-
-    async fn promotion_ended(&mut self, idx: usize, eph: &super::model::EphemeralModel) {
-        let CellId { tenant, id: cell } = self.cell_of(idx);
-        let owner = self.model.cells[idx].owner;
-        let deadline = madsim::time::Instant::now() + HEALED_TIMEOUT;
-        loop {
-            let token = self.model.alloc_token();
-            let mut said = "the host can't be reached".to_owned();
-            if let Ok(mut cli) = self.connect_on_manager(owner).await {
-                // A cell that migrates isn't promoted, and a step may have left it migrating.
-                let req = AbortEphemeralMigrationRequest { tenant, cell };
-                drop(self.ask(cli.abort_ephemeral_migration(req)).await);
-                let ended = if eph.promotion_unanswered {
-                    let req = PromoteEphemeralCellRequest { tenant, cell, token };
-                    self.ask(cli.promote_ephemeral_cell(req)).await.map(drop)
-                } else {
-                    let req = AbortEphemeralPromotionRequest { tenant, cell };
-                    self.ask(cli.abort_ephemeral_promotion(req)).await.map(drop)
-                };
-                said = format!("{ended:?}");
-                match ended {
-                    Ok(()) => return,
-                    // None is prepared there, or its end landed, unanswered.
-                    Err(Some(status))
-                        if !eph.promotion_unanswered && status.code() == tonic::Code::NotFound =>
-                    {
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            match self.place_of(idx).await {
-                // It landed, unanswered.
-                Some(Place::Persistent { .. }) => return,
-                // So did a deletion of the cell.
-                Some(Place::Gone) if self.model.cells[idx].maybe_deleted => return,
-                _ => {}
-            }
-            let late = madsim::time::Instant::now() >= deadline;
-            assert!(!late, "the promotion of cell {cell} can't be ended, healed: {said}");
-            madsim::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
-
     /// Everything healed: moves the cell to another host, which must succeed.
     async fn move_healed(&mut self, idx: usize) {
         let (cell, src) = (self.model.cells[idx].cell, self.model.cells[idx].owner);
@@ -1380,18 +1032,11 @@ impl ExecCtx {
         while self.model.cells[idx].owner == src {
             let dst = self.pick_other_host(src, selector + 1);
             selector = (selector + 1) % self.host_count();
-            let migrated = self.migrate(idx, dst).await;
-            let asked = match migrated {
-                Outcome::Done => self.hand_over(idx, dst).await,
-                // One to another host may be under way, begun unanswered: it ends first.
-                _ => Some(self.asked(vec![idx], (src, dst), None)),
-            };
-            if let Some(asked) = asked {
-                self.begun(asked, Beside::WAIT).await;
-                assert!(self.settle(idx, true).await, "a healed hand-over is settled");
-            }
+            let action = HandoverAction::CommitWithoutPreCopy;
+            let asked = self.hand_over_plan(vec![idx], (src, dst), action, Beside::WAIT).await;
+            assert!(self.settle(idx, true).await, "a healed hand-over is settled");
             let late = madsim::time::Instant::now() >= deadline;
-            assert!(!late, "cell {cell} can't leave host {src}, healed: migrating {migrated:?}");
+            assert!(!late, "cell {cell} can't leave host {src}, healed: {asked:?}");
             if self.model.cells[idx].owner == src {
                 madsim::time::sleep(Duration::from_secs(1)).await;
             }

@@ -2,8 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Cell opening, durability inspection, ephemeral cell creation/opening, and ephemeral promotion
-//! helpers.
+//! Cell opening, durability inspection, and ephemeral cell creation/opening.
 
 use super::*;
 use formats::TypeFingerprint;
@@ -477,7 +476,7 @@ pub async fn inspect_for_read_on<D: Dir>(
         if !found.deleted() && found.forking().is_some() {
             return Err(bucket_cell::Error::NoCell.into());
         }
-        head::check_takeable(cell, &found, placement, claimed.kind(), false)?;
+        head::check_takeable(cell, &found, placement, claimed.kind())?;
         // Reject untrusted mid-take heads (`record.epoch > record.opened`): while a take has not
         // yet published its first state, `head::read` can join the new record to a late uncounted
         // state of the previous epoch (e.g. a fused version-cut state naming N+1 after the taker
@@ -605,86 +604,6 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
     let open_cell =
         host_fs::blocking_async(|| recovering.open_ephemeral(cell_options, opening)).await?;
     Ok((Arc::new(open_cell), holding, forked))
-}
-
-/// cladefs: decodes the wrapped encryption keys (`owner`, `kek`, `deks`, `inherited`) stored in an
-/// ephemeral cell's [`crate::LocalCheckpoint`] for promotion into its home bucket (board 14975).
-pub fn ephemeral_promote_keys(
-    checkpoint: &crate::LocalCheckpoint,
-) -> Result<lifecycle::PromoteKeys, Failure> {
-    let EphemeralKeys { owner, kek, deks, inherited } =
-        crate::layout::read_versioned(checkpoint.keys())
-            .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
-    Ok(lifecycle::PromoteKeys { owner, kek, deks, inherited })
-}
-
-/// Encodes `keys` in the versioned `EphemeralKeys` format stored in [`crate::LocalCheckpoint::keys`]
-/// for unit tests constructing authenticated ephemeral checkpoints.
-#[cfg(any(test, feature = "testing"))]
-pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> {
-    let ephemeral_keys = EphemeralKeys {
-        owner: keys.owner,
-        kek: keys.kek.clone(),
-        deks: keys.deks.clone(),
-        inherited: keys.inherited.clone(),
-    };
-    crate::layout::versioned_as(&ephemeral_keys, crate::layout::FORMAT.current)
-}
-
-/// cladefs: unwraps an ephemeral cell's [`lifecycle::PromoteKeys`] through `runtime.keys.kms` into
-/// a [`Ring`] (using a fresh non-zero taking so a shredded tenant fails immediately), without
-/// reading the parent version's state from the bucket (board 14975).
-pub async fn open_ephemeral_ring(
-    bucket: &ObjectBucket,
-    runtime: &Runtime,
-    cell: CellId,
-    origin: Option<Origin>,
-    promote_keys: &lifecycle::PromoteKeys,
-) -> Result<Arc<Ring>, Failure> {
-    let made = match origin {
-        Some(origin) => bucket_cell::record::Made::Clone(origin),
-        None => bucket_cell::record::Made::Root,
-    };
-    let mut head = Head::of(made, promote_keys.owner);
-    head.epoch = 1;
-    head.holder = bucket_cell::Bucket::random_u64(bucket);
-    head.keks.extend(promote_keys.kek.clone());
-    head.deks = promote_keys.deks.clone();
-    head.inherited = promote_keys.inherited.clone();
-    let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
-    Ok(keys::ring(bucket, &cell_keys, cell, &head, true).await?)
-}
-
-/// cladefs: takes a freshly-prepared promoted cell's `Head` in `bucket` at `token` (creating a
-/// [`Writer`] bounded by `runtime.uploads` and holding its ring in `runtime.keys.ring`) so live
-/// extents can be uploaded and acknowledged atomically (board 14975).
-pub async fn promote_take_writer(
-    bucket: Arc<ObjectBucket>,
-    runtime: &Runtime,
-    cell: CellId,
-    kind: bucket_cell::cell::Kind,
-) -> Result<(Writer<ObjectBucket>, RingHold), Failure> {
-    let holder = bucket_cell::Bucket::random_u64(&*bucket);
-    let read = head::read(&*bucket, cell).await?;
-    // cladefs: pre-cutover heads are fenced by `Head::promoting: Some(incarnation)` (board 15005,
-    // review 236 finding 1220) rather than overloading `token == u64::MAX`, so promotion
-    // writers take at `token: 0` until `acknowledge_with_checkpoint` atomically clears `promoting`
-    // and publishes the caller's final placement token.
-    let taking = head::Taking {
-        holder,
-        token: 0,
-        kind: Some(kind),
-        for_promotion: true,
-        ..head::Taking::default()
-    };
-    let (held, cell_keys) = keys::taking(&*bucket, &runtime.keys.kms, cell, read, taking).await?;
-    let ring = keys::ring(&*bucket, &cell_keys, cell, &held.head, true).await?;
-    let ring_hold = runtime.keys.ring.hold(ring.clone());
-    // Promotion writers never run checkpoint cleanup rounds; skip tracking keys up front.
-    let writer = Writer::holding_with_cleanup(bucket, cell, held, None, ring, false)
-        .await?
-        .uploading_within(runtime.uploads.clone());
-    Ok((writer, ring_hold))
 }
 
 /// cladefs: a cell of a fork of a version, as its read evidence needs it (TASK-702.2): the

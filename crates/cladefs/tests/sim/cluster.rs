@@ -310,7 +310,7 @@ impl ClusterState {
 }
 
 /// The cell that `dir` is a directory of on its daemon's disks, as its path names it: any copy's.
-fn cell_named(dir: &Path) -> Option<CellId> {
+pub fn cell_named(dir: &Path) -> Option<CellId> {
     let tenant = dir.parent()?;
     (tenant.parent()?.file_name()? == "cells").then_some(())?;
     let name = |dir: &Path| dir.file_name()?.to_str().map(str::to_owned);

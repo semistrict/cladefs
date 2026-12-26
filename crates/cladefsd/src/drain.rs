@@ -253,7 +253,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.calls_work.done().await;
             daemon.peers_work.done().await;
             daemon.peer_transport.done().await;
-            crate::promote::stop_all(daemon).await;
             crate::cells::close_all_kept(daemon).await;
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);

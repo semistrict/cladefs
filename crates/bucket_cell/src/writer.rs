@@ -836,37 +836,14 @@ impl<B: Bucket> Writer<B> {
         let span = trace::Span::start("upload.segment");
         span.set_cell(self.cell);
         span.set_count(trace::SEGMENT, segment);
-        let uploaded = span.around(self.upload_segment(segment, &span, false)).await;
-        span.result(&uploaded);
-        uploaded
-    }
-
-    /// cladefs: uploads `segment` using a [`fetch::Slot`] already acquired on [`Self::budget`]
-    /// before the caller read and framed the in-memory segment body (board 15005, review 236
-    /// finding 1223), keeping the slot held until the segment's in-memory `Body` is dropped on
-    /// completion without double-charging `self.budget`.
-    pub async fn upload_pregranted(
-        &self,
-        segment: u64,
-        slot: crate::fetch::Slot,
-    ) -> Result<(), Error> {
-        let span = trace::Span::start("upload.segment");
-        span.set_cell(self.cell);
-        span.set_count(trace::SEGMENT, segment);
-        let uploaded = span.around(self.upload_segment(segment, &span, true)).await;
-        drop(slot);
+        let uploaded = span.around(self.upload_segment(segment, &span)).await;
         span.result(&uploaded);
         uploaded
     }
 
     /// Uploads segment `segment`, as [`Writer::upload`] says, saying its extents and bytes on
     /// `span`.
-    async fn upload_segment(
-        &self,
-        segment: u64,
-        span: &trace::Span,
-        pregranted: bool,
-    ) -> Result<(), Error> {
+    async fn upload_segment(&self, segment: u64, span: &trace::Span) -> Result<(), Error> {
         let (footer, framed, own) = {
             let inner = self.inner();
             // Always surface a stored permanent error instead of reporting `Ok(())` for pending
@@ -912,12 +889,7 @@ impl<B: Bucket> Writer<B> {
             }
         };
         failpoint!("writer::upload");
-        let created = if pregranted {
-            self.create_pregranted(&key, &framed, taken).await
-        } else {
-            self.create(&key, &framed, taken).await
-        };
-        match created {
+        match self.create(&key, &framed, taken).await {
             Err(error) => Err(self.stop(error)),
             Ok(Created::Created(_)) => {
                 failpoint!("writer::uploaded");
@@ -953,26 +925,21 @@ impl<B: Bucket> Writer<B> {
 
     /// Reads `body` for upload, retrying transient local resource shortages (`EMFILE`, `ENFILE`,
     /// `ENOMEM`, `ENOSPC`, `EDQUOT`, `ENOBUFS`, `EAGAIN`, `Interrupted`, `WouldBlock`) and bounded
-    /// local `EIO` without permanently stopping the writer (board 15186). When `acquire_budget` is
-    /// true, acquires the memory budget slot per attempt and drops it across retry pauses so other
-    /// uploads can make progress and free descriptors/memory.
+    /// local `EIO` without permanently stopping the writer (board 15186). Acquires the memory
+    /// budget slot per attempt and drops it across retry pauses so other uploads can make progress
+    /// and free descriptors/memory.
     async fn read_body_for_upload(
         &self,
         key: &str,
         body: &Body,
-        acquire_budget: bool,
-    ) -> Result<(Vec<u8>, Option<crate::fetch::Slot>), Error> {
+    ) -> Result<(Vec<u8>, crate::fetch::Slot), Error> {
         let mut failures: u32 = 0;
         let mut eio_attempts: u32 = 0;
         loop {
             if let Some(error) = &self.inner().stopped {
                 return Err(error.clone());
             }
-            let grant = if acquire_budget {
-                Some(self.budget.hold(Priority::Demand, body.len).await)
-            } else {
-                None
-            };
+            let grant = self.budget.hold(Priority::Demand, body.len).await;
             // Offload disk reads, CRC verification, and coalesced repacking onto Tokio's blocking
             // pool so async bucket workers stay responsive for HTTP/TLS I/O and multiple segments /
             // own-extents read in parallel (board 17253). Wrap in `without_block_in_place` because
@@ -984,7 +951,7 @@ impl<B: Bucket> Writer<B> {
             // MadSim (`not(all(feature = "full", not(madsim)))`), poll `body.read().await`
             // directly so per-syscall `host_fs::aio` yield and crash-cut points fire.
             #[cfg(all(feature = "full", not(madsim)))]
-            let (read_res, mut grant) = match tokio::runtime::Handle::try_current() {
+            let read = match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
                     let body = body.clone();
                     let guard = BlockingReadGuard::enter(&self.blocking_reads);
@@ -1001,31 +968,29 @@ impl<B: Bucket> Writer<B> {
                     {
                         Ok((res, grant, guard)) => {
                             drop(guard);
-                            (res, grant)
+                            res.map(|bytes| (bytes, grant))
                         }
-                        Err(err) => (Err(std::io::Error::other(err)), None),
+                        Err(err) => Err(std::io::Error::other(err)),
                     }
                 }
                 // Outside a Tokio runtime (e.g. Shuttle or synchronous caller): read inline.
-                Err(_) => (body.read().await, grant),
+                Err(_) => body.read().await.map(|bytes| (bytes, grant)),
             };
             #[cfg(not(all(feature = "full", not(madsim))))]
-            let (read_res, mut grant) = (body.read().await, grant);
-            match read_res {
-                Ok(mut bytes) => {
+            let read = body.read().await.map(|bytes| (bytes, grant));
+            // One that failed holds no budget while it waits.
+            match read {
+                Ok((mut bytes, mut grant)) => {
                     // Release oversized Vec-doubling slack from repacked/encoded payloads before
                     // shrinking the budget slot so the slot reflects actual heap bytes held across
                     // the network PUT (board 17253).
                     if bytes.capacity().saturating_sub(bytes.len()) > (1 << 20) {
                         bytes.shrink_to_fit();
                     }
-                    if let Some(grant) = grant.as_mut() {
-                        grant.shrink(bytes.capacity() as u64);
-                    }
+                    grant.shrink(bytes.capacity() as u64);
                     return Ok((bytes, grant));
                 }
                 Err(err) => {
-                    drop(grant);
                     if transient_local_resource(&err) {
                         failures = failures.saturating_add(1);
                         if failures == 1 {
@@ -1072,18 +1037,7 @@ impl<B: Bucket> Writer<B> {
         body: &Body,
         check: impl FnOnce(&[u8]) -> Result<(), Error>,
     ) -> Result<Created, Error> {
-        let (bytes, _grant) = self.read_body_for_upload(key, body, true).await?;
-        check(&bytes)?;
-        self.put_object(key, bytes).await
-    }
-
-    async fn create_pregranted(
-        &self,
-        key: &str,
-        body: &Body,
-        check: impl FnOnce(&[u8]) -> Result<(), Error>,
-    ) -> Result<Created, Error> {
-        let (bytes, _grant) = self.read_body_for_upload(key, body, false).await?;
+        let (bytes, _grant) = self.read_body_for_upload(key, body).await?;
         check(&bytes)?;
         self.put_object(key, bytes).await
     }
@@ -1601,128 +1555,6 @@ impl<B: Bucket> Writer<B> {
         Ok(())
     }
 
-    /// cladefs: acknowledges all uploaded pending segments up to the last completed commit,
-    /// writes a checkpoint at that segment with `extra_spent` merged into `state.spent` *before*
-    /// swapping the head, and names the segments, checkpoint, and final placement `final_token` in
-    /// a single atomic [`head::swap`] (board 14975, review 231 finding 1171). Used when promoting
-    /// an ephemeral cell so its `Spent` set, full state, and hand-off from the `u64::MAX`
-    /// pre-cutover sentinel token to `final_token` land atomically in one head swap.
-    pub async fn acknowledge_with_checkpoint(
-        &self,
-        extra_spent: &extent_frame::spent::Spent,
-        final_token: u64,
-    ) -> Result<Option<u64>, Error> {
-        let Some(Naming { through, .. }) = self.naming()? else {
-            let held = self.held.lock().await;
-            if held.head.token == final_token && held.head.promoting.is_none() {
-                return Ok(self.inner().state.through);
-            }
-            return Err(self.stop(Error::Corrupt(format!(
-                "{}: promote cutover had no uploaded pending segment to acknowledge (head token \
-                 {}, promoting {:?})",
-                self.cell, held.head.token, held.head.promoting
-            ))));
-        };
-        // Reserve an upload budget grant BEFORE cloning state, encoding the checkpoint, and
-        // issuing the bucket PUT, and keep it held through `head::swap` until `inner.state` takes
-        // ownership so concurrent promotions cannot hold unbounded checkpoint/state bytes uncharged
-        // (board 15127 #1277, board 15163 / review 246 findings 1323-1324).
-        let est_bytes = {
-            let inner = self.inner();
-            let pending_extents: usize = inner
-                .pending
-                .range(..=through)
-                .map(|(_, p)| {
-                    p.footer.contents.extents.len().saturating_add(
-                        p.footer.contents.continued.as_ref().map_or(0, |c| c.extents.len()),
-                    )
-                })
-                .sum();
-            let pending_root: usize = inner
-                .pending
-                .range(..=through)
-                .filter_map(|(_, p)| p.footer.contents.root.as_ref().map(Vec::len))
-                .max()
-                .unwrap_or(0);
-            let extents = inner.state.extents.len().saturating_add(pending_extents) as u64;
-            let spent_runs = (inner.state.spent.runs().count() + extra_spent.runs().count()) as u64;
-            let root_len = inner.state.root.as_ref().map_or(0, Vec::len).max(pending_root) as u64;
-            extents
-                .saturating_mul(96)
-                .saturating_add(spent_runs.saturating_mul(32))
-                .saturating_add(root_len)
-                .saturating_add(8192)
-                .saturating_mul(3)
-                .max(1)
-        };
-        let _checkpoint_grant = self.budget.hold(Priority::Demand, est_bytes).await;
-        let (state, checkpoint_bytes) = {
-            let inner = self.inner();
-            let mut state = inner.state.clone();
-            for pending in inner.pending.range(..=through).map(|(_, p)| p) {
-                state.apply(&pending.footer, pending.data_len);
-            }
-            for (start, end) in extra_spent.runs() {
-                state.spent.insert_run(start, end);
-            }
-            debug_assert!(state.begun.is_none(), "a checkpoint of a commit begun");
-            let (keys, format) = (self.keys.try_encrypting()?, self.framing().format);
-            let (checkpoint_bytes, _) = crate::checkpoint::encode_kept_as(&state, keys, format);
-            (state, checkpoint_bytes)
-        };
-        let key = layout::checkpoint(self.cell, through, self.epoch);
-        match self.put_object(&key, checkpoint_bytes).await {
-            Err(error) => return Err(self.stop(error)),
-            Ok(Created::Created(_)) => {}
-            Ok(Created::Exists(_)) => {
-                return Err(self.stop(Error::Corrupt(format!("{key} holds another checkpoint"))));
-            }
-        }
-        failpoint!("writer::acknowledge");
-        self.cut_over(through, key, state, final_token).await
-    }
-
-    /// cladefs: [`Writer::acknowledge_with_checkpoint`]'s cutover (doc-33, Promotion): the
-    /// segments to `through` and the checkpoint there, landed, counted by a GET, named by a state,
-    /// then the record's cutover, a CAS of it publishing `final_token` and clearing `promoting`.
-    /// `state`, the cell's as of `through`, with what the promotion spent.
-    async fn cut_over(
-        &self,
-        through: u64,
-        checkpoint_key: String,
-        state: State,
-        final_token: u64,
-    ) -> Result<Option<u64>, Error> {
-        if let Err(error) = states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
-        {
-            return Err(self.stop(error));
-        }
-        {
-            let mut inner = self.inner();
-            let inner = &mut *inner;
-            while let Some(entry) = inner.pending.first_entry() {
-                if *entry.key() > through {
-                    break;
-                }
-                entry.remove();
-            }
-            inner.state = state;
-            inner.checkpoint = inner.checkpoint.max(Some(through));
-            inner.track_data(checkpoint_key);
-        }
-        self.write_state(true, |head| head).await?;
-        let mut held = self.held.lock().await;
-        self.reconcile_wal_if_uncertain(&mut held).await?;
-        let next = layout::Head { token: final_token, promoting: None, ..held.head.clone() };
-        match head::swap(&*self.bucket, self.cell, &held, next).await {
-            Ok(swapped) => *held = swapped,
-            Err(error) => return Err(self.stop(error)),
-        }
-        drop(held);
-        failpoint!("writer::acknowledged");
-        Ok(self.inner().state.through)
-    }
-
     /// What an acknowledgement now would name ([`Writer::acknowledge`]): none if no segment is
     /// uploaded to name; the writer's failure if it stopped.
     fn naming(&self) -> Result<Option<Naming>, Error> {
@@ -2062,9 +1894,7 @@ mod read_body_tests {
             let writer_task = Arc::clone(&writer);
             let task = tokio::spawn(async move {
                 futures::future::Abortable::new(
-                    async move {
-                        writer_task.read_body_for_upload("segments/test", &body, true).await
-                    },
+                    async move { writer_task.read_body_for_upload("segments/test", &body).await },
                     reg,
                 )
                 .await
