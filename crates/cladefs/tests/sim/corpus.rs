@@ -545,6 +545,27 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(202, cfg, ops)));
     }
 
+    // 2b. An ephemeral migration whose caller gives up while the bucket is out of reach, and which
+    //     its source begins all the same once it is back (board 19956).
+    {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.ephemeral = true;
+        let ops = vec![
+            Op::CreateCell {
+                host: 3,
+                tenant: 1,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: true,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::BucketFault { level: BucketFaultLevel::BlackHole },
+            Op::MigrateEphemeral { cell_idx: 0, target_host: 1 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(204, cfg, ops)));
+    }
+
     // 3. Persistent cell handover: PreCopyAndCancel, StartAndAbort, PreCopyAndCommit, CommitWithoutPreCopy.
     {
         let cfg = ClusterConfig::standard_3host();

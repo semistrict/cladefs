@@ -12,7 +12,7 @@
 use super::cluster::{Cluster, STARTED_WITHIN, cells_marked};
 use super::config::BucketFaultLevel;
 use super::executor::{ExecCtx, verify_extents_on_guest, verify_live_reader};
-use super::model::{Publicness, is_loss_error};
+use super::model::{Migrating, Publicness, is_loss_error};
 use super::observer::{CoverageReport, Outcome};
 use super::reopening::is_staging;
 use bucket_cell::layout::{CellId, Head};
@@ -194,16 +194,27 @@ impl ExecCtx {
     }
 
     /// Ends each ephemeral migration still under way, as its caller would who gives it up: its rounds
-    /// go on for as long as nobody does. A source started since knows of none.
+    /// go on for as long as nobody does. A source started since knows of none. One whose start gave
+    /// no answer may be starting still (`EBUSY`), and is ended once it has.
     async fn end_migrations(&mut self) {
         const OVER: Outcome = Outcome::Refused(tonic::Code::NotFound as i32);
+        const BUSY: Outcome = Outcome::Refused(tonic::Code::FailedPrecondition as i32);
         for idx in 0..self.model.cells.len() {
-            let ended = self.op_abort_ephemeral_migration(Some(idx), false).await;
-            assert!(
-                matches!(ended, Outcome::Done | Outcome::Skipped | OVER),
-                "a migration ends not, healed ({ended:?}): {:?}",
-                self.model.cells[idx]
-            );
+            let ending = madsim::time::Instant::now();
+            loop {
+                let unsure = self.model.cells[idx].migrating() == Migrating::Maybe;
+                let ended = self.op_abort_ephemeral_migration(Some(idx), false).await;
+                let settled = unsure && self.model.cells[idx].migrating() == Migrating::No;
+                if settled || matches!(ended, Outcome::Done | Outcome::Skipped | OVER) {
+                    break;
+                }
+                assert!(
+                    ended == BUSY && unsure && ending.elapsed() < HEALED_WITHIN,
+                    "a migration ends not, healed ({ended:?}): {:?}",
+                    self.model.cells[idx]
+                );
+                madsim::time::sleep(AGAIN_AFTER).await;
+            }
         }
     }
 

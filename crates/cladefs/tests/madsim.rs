@@ -899,6 +899,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "bucket_ratcheted",
         "ephemeral_created",
         "ephemeral_migration_started",
+        "ephemeral_migration_unsure_aborted",
         "ephemeral_handed_over",
         "ephemeral_promoted",
         "handover_committed",
