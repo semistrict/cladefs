@@ -111,16 +111,14 @@ def held(made, unmake):
 
 
 def rent(args):
-    """Orders a node, as `hotbed cloud create` answers."""
+    """Orders a node, as `hotbed cloud create` answers. Says nothing of it: until it is held, a print
+    that fails (a closed pipe) would lose it."""
     try:
         made = hotbed("cloud", "create", "--provider", "aws", "--plan", args.plan, "--region", args.region,
                       "--max-lifetime", f"{args.max_minutes}m", "--idle-destroy-after", IDLE)
-        node = made.get("node", made)
+        return made.get("node", made)
     except NotRun as error:
         raise NotRun("no node was had: see `hotbed cloud ls` before ordering again, as AWS may have made it") from error
-    print(f"ordered {node['hostname']} ({args.plan}, ${node.get('hourlyUsd', 0):.2f}/h, deleted in "
-          f"{args.max_minutes} minutes at the latest)", flush=True)
-    return node["hostname"]
 
 
 def wait_ready(host):
@@ -217,8 +215,12 @@ def run_parts(args, parts, output):
             pass  # Before it costs anything.
         until = time.time() + args.max_minutes * 60 - LOGS_SECS
         # The node goes before the pool waits for its runs: interrupted, they end with it.
-        with nullcontext(args.node) if args.node else held(rent(args), delete) as host:
+        with nullcontext({"hostname": args.node}) if args.node else \
+                held(rent(args), lambda node: delete(node["hostname"])) as node:
+            host = node["hostname"]
             if not args.node:
+                print(f"ordered {host} ({args.plan}, ${node.get('hourlyUsd', 0):.2f}/h, deleted in "
+                      f"{args.max_minutes} minutes at the latest)", flush=True)
                 wait_ready(host)
             # Started with signals held, as a thread that takes one hands it to this one.
             running = [pool.submit(run_part, host, args.vendor, part, snapshot, until, output) for part in parts]

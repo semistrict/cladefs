@@ -196,6 +196,14 @@ class IntelChecks(unittest.TestCase):
         self.assertIn("hotbed cloud destroy aws-1", ran.stderr)
         self.assertIn("the snapshot stays", ran.stderr)
 
+    def test_with_no_one_reading_what_it_says_it_deletes_the_node(self):
+        with subprocess.Popen(self.command("unit"), env=self.environment(FAKE_SLOW="cloud create"), text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as running:
+            self.assertIn("built", running.stdout.readline())
+            running.stdout.close()
+            self.assertNotEqual(running.wait(timeout=20), 0)
+        self.assert_deleted()
+
     def test_an_order_aws_did_not_confirm_names_the_node(self):
         ran = self.run_it("unit", FAKE_UNCONFIRMED="1")
         self.assertEqual(ran.returncode, 2)
