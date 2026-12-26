@@ -748,6 +748,10 @@ If the source was lost before the cell moved, the target keeps the copy it made 
 
 Peer live migration serves **ephemeral cells only** and refuses bucket-backed cells with `FAILED_PRECONDITION` (`ENOTSUP`).
 
+`ENOTCONN` from `MigrateEphemeralCell` or `HandOverEphemeralCell` says that a call between the two daemons, either way, failed or went unanswered, as when one of them has just restarted and the connection to it ended.
+It doesn't say whether the peer took the cell.
+Ask again: a hand-over the peer did take answers as it did.
+
 A VM's `Ordered` commits are answered from memory, and made local (on the host's disk) moments later.
 A hand-over takes them all, or fails:
 
