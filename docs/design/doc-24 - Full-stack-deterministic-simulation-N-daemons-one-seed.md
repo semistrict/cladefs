@@ -187,6 +187,16 @@ A fault lowers what may be expected by exactly what the level promises:
 - a commit whose answer never came: its exact bytes or nothing, and never anything else;
 - freed: must read as absent.
 
+Three things look like more than they tell (board 20040):
+
+- What a host reads of an extent whose fate is unsure holds on that host.
+  A host the cell left goes on from its own log if it gets the cell back, as long as no later owner's commit is in the bucket (rule `wal_follows`), and brings back what that log holds.
+  So a read, a sync or a version seals nothing while such a log is left, and a commit of the owner's own, uploaded, does.
+- An answer comes from the daemon that is up as it is given.
+  If the host died of a crash cut after the step before, that daemon has what the crash left, and the model hears of the crash before the answer.
+- A call whose daemon dies has no answer, as one that times out: all of it may be done, or nothing.
+  A take told to drop the Peer WAL may have dropped it, also when it fails past the head's change.
+
 Versions and version readers open at the time keep their contents.
 An error that says data was lost fails the seed, whichever operation it came from.
 

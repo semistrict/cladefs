@@ -186,7 +186,7 @@ impl ExecCtx {
         if disks.into_inner().disks.iter().all(|disk| !disk.device.is_empty()) {
             return;
         }
-        self.close_all_guests_on_host(host).await;
+        self.close_all_guests_on_host(host);
         self.cluster.crash_host(host, false, true).await;
         self.model.on_host_crash(host, false, 0);
         self.model.on_host_restart(host);

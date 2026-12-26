@@ -94,3 +94,6 @@
 20261224200578 board 19724: wal::peer_wal_disk_resize_asked_again_survives_losing_its_host gave the cell's close 30 s, which BUGGIFY's holds of its writes and head reads outlasted
 20261224200061 board 19724: the same
 20261224211147 board 19725: wal::peer_wal_orphan_self_drain_on_backup_shutdown gave the backup's drain 30 s, which BUGGIFY's holds of the orphan's take, upload and detach outlasted
+20261226000301 board 20040: the simulator took a version made by a daemon started since its host's crash cut for one of all the daemon before it was told: an extent whose free the crash lost was FREED EXTENT RESURRECTED
+20261226001118 board 20040: the same of a sync: a write the crash lost was LOST DURABLE EXTENT
+20261226000805 board 20040: the simulator took an extent read absent on a host that took the cell, then synced with nothing to upload, for gone for good; the host before it took the cell back and went on from its own log (wal_follows): FREED EXTENT RESURRECTED (forks_of_deleted_bases_keep_what_they_inherit, frees_and_collection_through_attrition_keep_what_is_live)

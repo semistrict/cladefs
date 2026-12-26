@@ -290,6 +290,9 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
     out.extend(far_behind_bucket_seeds());
     out.extend(model_bookkeeping_seeds());
     out.extend(uploaded_extent_freed_seeds());
+    out.extend(left_log_seeds());
+    out.extend(unanswered_forced_take_seeds());
+    out.extend(rebooted_daemon_seeds());
     out
 }
 
@@ -433,6 +436,130 @@ fn model_bookkeeping_seeds() -> Vec<Vec<u8>> {
     .iter()
     .map(tape::encode_schedule)
     .collect()
+}
+
+/// What a host tells of a cell that another host has a log of (board 20040). Host 1 commits what the
+/// bucket hasn't, host 3 takes the cell without it, and host 1 takes it back: it goes on from its
+/// own log, unless a commit of host 3's is in the bucket (rule `wal_follows`). The bucket is out of
+/// reach as host 1 commits, or it would have it before host 3 asks.
+fn left_log_seeds() -> Vec<Vec<u8>> {
+    let write = |commit| Op::GuestWriteCommit {
+        cell_idx: 0,
+        commit,
+        size: WriteSize::Block4K,
+        burst_len: 1,
+        salt: 0x31,
+    };
+    let free = Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Ordered };
+    let take = |target_host| Op::TakeCell { cell_idx: 0, target_host, force_drop_wal: false };
+    let read = Op::GuestReadVerify { cell_idx: 0 };
+    let sync = Op::SyncCell { cell_idx: 0 };
+    let version = Op::MakeVersion { cell_idx: 0, keep_last: 0 };
+    let mut quiet = ClusterConfig::standard_3host();
+    quiet.ephemeral = false;
+    quiet.buggify = false;
+
+    let mut out = Vec::new();
+    // A write host 3 reads absent, and the free of an uploaded extent, which it reads there still.
+    for left in [write(SimCommit::Ordered), free] {
+        // Neither a sync nor a version seals what it read, a commit of its own in the bucket does.
+        for between in [sync, version, write(SimCommit::Uploaded)] {
+            let ops = vec![
+                Op::CreateCell {
+                    host: 1,
+                    tenant: 0,
+                    kind: SimCellKind::Disk,
+                    fsync: SimFsync::Ordered,
+                    ephemeral: false,
+                    large_cap: false,
+                    short_upload_interval: false,
+                },
+                write(SimCommit::Uploaded),
+                Op::BucketFault { level: BucketFaultLevel::BlackHole },
+                left,
+                Op::BucketFault { level: BucketFaultLevel::Healthy },
+                take(3),
+                read,
+                between,
+                read,
+                take(1),
+                read,
+                sync,
+                read,
+            ];
+            out.push(tape::encode_schedule(&base_schedule(0, quiet, ops)));
+        }
+    }
+    out
+}
+
+/// A take told to drop the Peer WAL whose host dies of a crash cut, before it answers and at any
+/// point of it (board 20040): the WAL may be gone, though nobody was told so.
+fn unanswered_forced_take_seeds() -> Vec<Vec<u8>> {
+    let mut cfg = ClusterConfig::standard_3host();
+    cfg.buggify = false;
+    let ops = vec![
+        Op::CreateCell {
+            host: 1,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Wal,
+            ephemeral: false,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::GuestOpen { cell_idx: 0 },
+        Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Ordered,
+            size: WriteSize::Block4K,
+            burst_len: 2,
+            salt: 0,
+        },
+        Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: true },
+        Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: true },
+    ];
+    // Each cuts the take short past its change of the head.
+    let seeds = [59, 97, 202, 207, 270, 315].into_iter();
+    seeds.map(|seed| tape::encode_schedule(&base_schedule(seed, cfg, ops.clone()))).collect()
+}
+
+/// A sync and a version's making told done by a daemon started since the last step, its host dead of
+/// a crash cut as they were asked (board 20040): it uploaded what the crash left, not what the
+/// daemon before it was told.
+fn rebooted_daemon_seeds() -> Vec<Vec<u8>> {
+    let mut cfg = ClusterConfig::standard_3host();
+    cfg.buggify = false;
+    let write =
+        |commit, size| Op::GuestWriteCommit { cell_idx: 0, commit, size, burst_len: 1, salt: 7 };
+    let schedule = |asked, seed| {
+        let ops = vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: false,
+                large_cap: true,
+                short_upload_interval: true,
+            },
+            write(SimCommit::Uploaded, WriteSize::Block4K),
+            Op::DiskFault { io_faults: false, nvme_latency: true, crash_cut: true },
+            write(SimCommit::Ordered, WriteSize::LargeExtent),
+            Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Ordered },
+            asked,
+            Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: false },
+            Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false },
+            Op::GuestReadVerify { cell_idx: 0 },
+        ];
+        tape::encode_schedule(&base_schedule(seed, cfg, ops))
+    };
+    let version = Op::MakeVersion { cell_idx: 0, keep_last: 0 };
+    // Each kills the host as it is asked, and has it up again within the step.
+    let seeds = [95, 201, 357].into_iter();
+    seeds
+        .flat_map(|seed| [schedule(Op::SyncCell { cell_idx: 0 }, seed), schedule(version, seed)])
+        .collect()
 }
 
 /// An extent the bucket has, freed by a commit the bucket hasn't, is gone for its own host's next
