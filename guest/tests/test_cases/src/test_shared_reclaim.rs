@@ -20,6 +20,10 @@
 //! 2. The RAM in use, which comes back and makes the shortage anew, the file left alone: the cache
 //!    is swapped out and evicted, and the RAM stays. Asked of each VM's cgroup alone, as until
 //!    2026-12-24, the kernel took the RAM, over and over, and never the cache.
+//! 3. The file in use again, the host no longer short: what was taken of it comes back as the
+//!    daemon's cache, which every VM using it shares, not as the VM's own copies. KVM's worker makes
+//!    the VM a copy of each page it faults on (board 19891): VMs sharing an image had one each of all
+//!    they came back to, until 2026-12-27.
 //!
 //! The guest checks each page's bytes as it uses it, those swapped and evicted since among them.
 
@@ -100,6 +104,8 @@ mod host {
         const TAKEN: u64 = 96 * MIB;
         /// Of the one in use, what may go at most.
         const SPARED: u64 = 16 * MIB;
+        /// Of the file, all of which the guest came back to, what the VM may have copies of.
+        const COPIED: u64 = 16 * MIB;
         /// What the host leaves unused while the shortage isn't made.
         const SLACK: u64 = 2048 * MIB;
         /// How long the governor may take, no VM stalling on memory.
@@ -185,6 +191,22 @@ mod host {
                 let faults = stat.lines().find_map(|line| line.strip_prefix("pgmajfault "));
                 Ok(faults.context("no pgmajfault")?.parse::<u64>()? * 4096)
             }
+        }
+
+        /// The bytes of the daemon's cache that process `pid`, mapping it, has copies of its own of
+        /// in memory.
+        fn copied(pid: u32) -> anyhow::Result<u64> {
+            let mappings = std::fs::read_to_string(format!("/proc/{pid}/smaps"))?;
+            let (mut of_the_cache, mut kib) = (false, 0);
+            for line in mappings.lines() {
+                match line.split_whitespace().collect::<Vec<_>>()[..] {
+                    ["Anonymous:", size, "kB"] if of_the_cache => kib += size.parse::<u64>()?,
+                    [name, ..] if name.ends_with(':') => {}
+                    // A mapping's first line: its addresses, and what it maps.
+                    _ => of_the_cache = line.contains("memfd:cladefs-physical-memory"),
+                }
+            }
+            Ok(kib << 10)
         }
 
         /// What the daemon's metric `name` says.
@@ -351,11 +373,14 @@ mod host {
             let again = ram.brought_back()? - brought_back;
             ensure!(again <= SPARED, "{} MiB of the VM's RAM swapped out, in use", again / MIB);
 
-            // Evicted, the file reads as it was.
+            // Evicted, the file reads as it was. No page is swapped out as its copies are counted.
+            drop(shortage);
             guest.use_only("file")?;
+            let copied = copied(vm.pid())?;
+            eprintln!("shared-reclaim: the VM has copies of {} MiB of the file", copied / MIB);
+            ensure!(copied <= COPIED, "the VM has copies of {} MiB of the file", copied / MIB);
             writeln!(guest.to, "done")?;
             vm.wait_clean("use")?;
-            drop(shortage);
             println!("OK");
             Ok(())
         }

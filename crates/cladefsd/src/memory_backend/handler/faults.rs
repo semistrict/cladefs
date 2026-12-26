@@ -32,6 +32,9 @@ pub(super) struct InstallOptions {
     pub(super) wake: WakePolicy,
     pub(super) write_protect: bool,
     pub(super) stale_fallback: bool,
+    /// No fault waits for these pages: one whose mapping the VM process has replaced since is left
+    /// to it, not an error.
+    pub(super) ahead: bool,
 }
 
 /// Address spans of a region needed for UFFD teardown (`base`, `size`, and layout spans) so an
@@ -556,6 +559,7 @@ impl Vm {
                 }
             } else {
                 self.install_dontwake_wp(index, offset, ps, force_wp)?;
+                self.install_around(index, offset)?;
             }
             self.uffd().wake(address, ps).map_err(|err| Error::io("waking a fault", err))?;
             return Ok(FaultOutcome::Resolved(Some(address..address + ps)));
@@ -602,6 +606,7 @@ impl Vm {
                         self.install_backing_page_sync(index, offset, force_wp)?;
                     } else {
                         self.check_image_healthy(index, "installing image pages")?;
+                        self.install_around(index, offset)?;
                     }
                 }
             } else if !self.regions[index].layout.is_unregistered_zeros(offset) {
@@ -748,6 +753,7 @@ impl Vm {
                 wake: WakePolicy::DontWake,
                 write_protect: wp,
                 stale_fallback: true,
+                ahead: false,
             },
         )
     }
@@ -817,6 +823,48 @@ impl Vm {
         offset: u64,
         len: u64,
     ) -> Result<Option<(u64, u64)>, Error> {
+        self.install_present(index, offset, len, false)
+    }
+
+    /// Installs what of its part is in memory around region `index`'s page at `offset`, which a
+    /// guest came back to and which is in, and wakes the faults there ([`around`]).
+    ///
+    /// Without it, VMs stop sharing what they come back to once the host took it from them: x86
+    /// KVM hands a fault it can't resolve at once to a worker, which faults the page in for
+    /// writing whatever the guest's access was (`async_pf_execute`; `cladefs_core::dax::uffd`).
+    /// The mapping is private, so that the worker makes the VM a copy of its own of each page a
+    /// guest faults on, and none of a page there before the guest's access (board 19891).
+    ///
+    /// Only what the page's own fault would install as it does: nothing while a reclaim or a
+    /// collapse holds writes there back, which would miss those to a page installed unprotected,
+    /// nor of guest memory still coming from the VM's last host.
+    #[cfg(target_os = "linux")]
+    pub(super) fn install_around(&mut self, index: usize, offset: u64) -> Result<(), Error> {
+        let region = &self.regions[index];
+        if self.incoming.is_some() && !region.is_window() {
+            return Ok(());
+        }
+        let Some(range) = around(region, offset) else { return Ok(()) };
+        let base = region.described.base_host_virt_addr;
+        let (start, len) = (base + range.start, range.end - range.start);
+        if self.writes_held_back(&(start..start + len)) {
+            return Ok(());
+        }
+        // Evicted meanwhile, the rest waits for a fault of its own.
+        self.install_present(index, range.start, len, true)?;
+        self.check_image_healthy(index, "installing image pages")?;
+        self.uffd().wake(start, len).map_err(|err| Error::io("waking faults", err))
+    }
+
+    /// [`Vm::try_install_present`], of pages a fault waits for or, `ahead`, that none does.
+    #[cfg(target_os = "linux")]
+    fn install_present(
+        &mut self,
+        index: usize,
+        offset: u64,
+        len: u64,
+        ahead: bool,
+    ) -> Result<Option<(u64, u64)>, Error> {
         let uffd = match &self.filling {
             Filling::Faults(uffd) => &**uffd,
             Filling::Closed => return Err(Error::peer_gone("userfaultfd closed (VM gone)")),
@@ -840,6 +888,7 @@ impl Vm {
                 wake: WakePolicy::DontWake,
                 write_protect: false,
                 stale_fallback: false,
+                ahead,
             },
         )
     }
@@ -884,6 +933,7 @@ impl Vm {
                 wake: if dontwake { WakePolicy::DontWake } else { WakePolicy::Wake },
                 write_protect: wp,
                 stale_fallback: false,
+                ahead: false,
             },
         )?;
         debug_assert!(missing.is_none());
@@ -914,6 +964,54 @@ impl Vm {
             len,
             opts,
         )
+    }
+}
+
+/// The least [`around`] a page: Linux's own faults on a file map as much around theirs
+/// (`fault_around_bytes`).
+#[cfg(target_os = "linux")]
+const AROUND: u64 = 64 << 10;
+
+/// What to install with `region`'s page at `offset`: of the part the page is of, as far as the
+/// region maps it on from there, the largest aligned block all in memory, or [`AROUND`] if that is
+/// larger, which brings back from swap what it holds. None if the page isn't in memory, or not
+/// where the region maps it: installing what is elsewhere would copy it.
+#[cfg(target_os = "linux")]
+fn around(region: &Region, offset: u64) -> Option<Range<u64>> {
+    let ps = page_size();
+    let (&start, piece) = region.pieces.range(..=offset).next_back()?;
+    // A retired extent's pages are read from the image anew ([`Vm::install_backing_page_sync`]).
+    if offset >= start + piece.len || piece.cached.is_retired() {
+        return None;
+    }
+    let page = (offset - start) / ps;
+    let mut part = None;
+    piece.cached.each_present(piece.page..piece.page + piece.len / ps, &mut |present| {
+        let first = present.page - piece.page;
+        let home = PhysLocation { arena: piece.at.arena, offset: piece.at.offset + first * ps };
+        if let Some(slab) = present.slab
+            && (first..first + present.count).contains(&page)
+            && present.at == home
+        {
+            let (arena, ..) = slab.residency_handle();
+            part = Some((first, present.count, arena));
+        }
+    });
+    let (first, count, arena) = part?;
+    let mut size = count.next_power_of_two();
+    loop {
+        let from = (page - first) & !(size - 1);
+        let block = first + from..first + (from + size).min(count);
+        let (at, len) = (piece.at.offset + block.start * ps, (block.end - block.start) * ps);
+        // Asked outside the part's lock: a part evicted since installs nothing.
+        let in_memory = || {
+            cladefs_core::slabs::cachestat_range(&arena, at, len)
+                .is_some_and(|pages| pages.evicted_pages == 0)
+        };
+        if size * ps <= AROUND || in_memory() {
+            return Some(start + block.start * ps..start + block.end * ps);
+        }
+        size /= 2;
     }
 }
 
@@ -1009,6 +1107,9 @@ pub(super) fn install_inner_on(
                                 if err.raw_os_error() == Some(libc::ENOENT) && run_bytes > ps =>
                             {
                                 Ok(Step::RetrySinglePage)
+                            }
+                            Err(err) if err.raw_os_error() == Some(libc::ENOENT) && opts.ahead => {
+                                Ok(Step::Advance(ps))
                             }
                             Err(err) => Err(err),
                         }

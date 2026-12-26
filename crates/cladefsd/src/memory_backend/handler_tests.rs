@@ -1556,6 +1556,7 @@ mod uffd_eagain_tests {
                 wake: WakePolicy::Wake,
                 write_protect: true,
                 stale_fallback: false,
+                ahead: false,
             },
         )
         .unwrap();
@@ -1601,6 +1602,7 @@ mod uffd_eagain_tests {
                 wake: WakePolicy::DontWake,
                 write_protect: false,
                 stale_fallback: false,
+                ahead: false,
             },
         )
         .unwrap();
@@ -1636,6 +1638,7 @@ mod uffd_eagain_tests {
                 wake: WakePolicy::DontWake,
                 write_protect: false,
                 stale_fallback: false,
+                ahead: false,
             },
         )
         .unwrap();
@@ -1662,10 +1665,34 @@ mod uffd_eagain_tests {
                 wake: WakePolicy::DontWake,
                 write_protect: false,
                 stale_fallback: false,
+                ahead: false,
             },
         )
         .unwrap_err();
         assert!(err.to_string().contains("installing"), "{err}");
+        // One no fault waits for is left to what the VM process mapped there since.
+        let ahead = InstallOptions {
+            refetch: RefetchPolicy::PresentOnly,
+            wake: WakePolicy::DontWake,
+            write_protect: false,
+            stale_fallback: false,
+            ahead: true,
+        };
+        let missing = faults::install_inner_on(
+            &regions,
+            daemon.runtime().handle(),
+            &fake_unmapped,
+            &mut pending_split,
+            &mut never_stop,
+            0,
+            0,
+            2 * ps,
+            ahead,
+        )
+        .unwrap();
+        assert_eq!(missing, None);
+        let installed: Vec<u64> = fake_unmapped.state().pages.keys().copied().collect();
+        assert_eq!(installed, [base + ps]);
 
         cached.unplace(0..pages_total);
         drop(regions);
