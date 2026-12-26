@@ -134,16 +134,16 @@ PATTERNS = {
     "ops_examples": re.compile(
         rf"^(docs/examples/|scripts/check-alerts\.sh$|{CI_SELF})"
     ),
-    # What cladefsd's soak is the oracle of: the upload lag bound and uploads' memory, the host
-    # disk's pressure the lag also goes by, the page cache's flusher, the bucket's faults, the
-    # daemon's cells and memory budget, and the soak with its helpers. A PR changing them runs it, as push does: #89 (board 17329) unbounded the lag,
-    # merged, and left CI's soak red on main for 13 pushes, then Hunt's, until a later PR set the
-    # bound again (board 17466).
+    # What cladefsd's soak is the oracle of: the upload lag bound, the host disk's pressure that is
+    # it, and uploads' memory, the page cache's flusher, the bucket's faults, the daemon's cells and
+    # memory budget, and the soak with its helpers. A PR changing them runs it, as push does: #89
+    # (board 17329) unbounded the lag, merged, and left CI's soak red on main for 13 pushes, then
+    # Hunt's, until a later PR set the soak a bound again (board 17466).
     "soak": re.compile(
-        r"^(crates/local_cell/src/(uploads?(\.rs$|/)|pages\.rs$)|"
+        r"^(crates/local_cell/src/(uploads?(\.rs$|/)|(footprint|pages)\.rs$)|"
         r"crates/bucket_cell/src/(faults|host_disk|object_bucket)\.rs$|"
         r"crates/cladefs_core/src/(bucket|open_cell)\.rs$|"
-        r"crates/cladefsd/src/(cells/|(cells|daemon|governor|memory|process)\.rs$)|"
+        r"crates/cladefsd/src/(cells/|(cells|daemon|disk|governor|memory|process)\.rs$)|"
         rf"crates/cladefsd/src/tests(\.rs$|/(soak|f_disk)\.rs$)|{CI_SELF})"
     ),
     "firecracker_series": re.compile(

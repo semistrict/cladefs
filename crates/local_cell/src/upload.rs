@@ -246,12 +246,6 @@ pub struct Options {
     /// `interval` (closing no open segment). True in production; tests that pause background
     /// uploads set this to false.
     pub upload_closed: bool,
-    /// How many commits may wait to be uploaded: the next waits, while object storage is out of
-    /// reach, rather than the lag grow without bound (doc-7, decision 3).
-    pub max_lag: u64,
-    /// How many bytes of the cell's write-ahead log may wait to be acknowledged, likewise: what
-    /// the local disk holds until uploaded.
-    pub max_lag_bytes: u64,
     /// The host's cache of the bucket's objects, which its cells share: what the bucket
     /// acknowledged of a cell's goes into it (TASK-165.8).
     pub cache: Option<Arc<Cache>>,
@@ -328,13 +322,6 @@ impl Default for Options {
         Self {
             interval: Duration::from_secs(1),
             upload_closed: true,
-            // Board 17329: do not stall `Fsync::Ordered` guest `fsync`s behind an arbitrary
-            // commit-count or 1 GiB S3 backlog cap while the local disk has headroom; `within_lag`
-            // governs backpressure by the cell's share of a disk under pressure (board 17374,
-            // `Shared::pressed`), and still honors any explicit finite `max_lag` /
-            // `max_lag_bytes` override set by callers/tests.
-            max_lag: u64::MAX,
-            max_lag_bytes: u64::MAX,
             cache: None,
             held: None,
             token: 0,
@@ -591,26 +578,15 @@ pub(crate) type Spawn = Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
 // sync host_fs: synchronous Dir and Body callers use this adapter to yield the runtime worker.
 pub use host_fs::blocking;
 
-/// cladefs: what a commit stalled behind object storage waits for, said as it stalls: the bytes not
-/// uploaded, and of them those past the lag bound, which a stall over the bound waits on alone,
-/// the commits not uploaded and the oldest's age, which a slow upload shows (TASK-92.52).
-fn stalled(
-    pending: u64,
-    max: u64,
-    pressed: bool,
-    commits: u64,
-    oldest: Option<Duration>,
-) -> String {
+/// cladefs: what a commit stalled behind object storage waits for, said as it stalls: the bytes and
+/// the commits not uploaded, and the oldest's age, which a slow upload shows (TASK-92.52).
+fn stalled(pending: u64, commits: u64, oldest: Option<Duration>) -> String {
     let oldest = oldest.map_or("none seen yet".to_owned(), |age| {
         format!("the oldest seen {} ms ago", age.as_millis())
     });
-    let bound = match pressed {
-        true => "past its share of a disk under pressure".to_owned(),
-        false => format!("{} past the lag bound of {max}", pending.saturating_sub(max)),
-    };
     format!(
-        "cladefs: commits wait for object storage: {pending} bytes not uploaded, {bound}; \
-         {commits} commits not uploaded, {oldest}"
+        "cladefs: commits wait for object storage, the cell past its share of a disk under \
+         pressure: {pending} bytes and {commits} commits not uploaded, {oldest}"
     )
 }
 
@@ -622,8 +598,8 @@ pub(crate) enum Awaited {
     /// cell's disk among it (board 16616: the user's decision, 2026-12-06). That record, two fsyncs
     /// on a host's disk, follows: before, a waiter waited for it too, seconds on a loaded disk.
     Uploaded,
-    /// The lag within its bounds (`Options::max_lag`, `Options::max_lag_bytes`), for a commit made
-    /// since: refused once uploading failed, as no commit made since is its cell's (TASK-550).
+    /// The cell within its lag bound ([`Shared::within_lag`]), for a commit made since: refused
+    /// once uploading failed, as no commit made since is its cell's (TASK-550).
     Lag,
 }
 
@@ -858,21 +834,20 @@ impl<D: Dir> Uploader<D> {
         })
     }
 
-    /// Non-blocking check for whether the cell is currently within its upload lag bound and free
-    /// of local-disk-pressure backlog for `epoch` (returns `Err` immediately on terminal uploader
-    /// failure, `Ok(true)` if no wait is needed, `Ok(false)` if the caller should await
-    /// [`Uploader::lag`]). Does not increment the stall counter.
+    /// Non-blocking check for whether the cell, its last commit `epoch`, is within its lag bound
+    /// (returns `Err` immediately on terminal uploader failure, `Ok(true)` if no wait is needed,
+    /// `Ok(false)` if the caller should await [`Uploader::lag`]). Does not increment the stall
+    /// counter.
     pub fn is_within_lag(&self, epoch: u64) -> Result<bool, Failure> {
-        let target = epoch.saturating_sub(self.shared.options.max_lag);
         let progress = self.shared.progress();
-        match self.shared.reached(&progress, target, Awaited::Lag) {
+        match self.shared.reached(&progress, epoch, Awaited::Lag) {
             Some(Ok(())) => Ok(true),
             Some(Err(err)) => Err(err),
             None => Ok(false),
         }
     }
 
-    /// cladefs: returns once the lag is within its bounds, as [`Uploader::lag`] does: a future,
+    /// cladefs: returns once the cell, its last commit `epoch`, is within its lag bound: a future,
     /// which holds no thread while it waits (TASK-685.3).
     pub fn lag(
         &self,
@@ -881,10 +856,9 @@ impl<D: Dir> Uploader<D> {
         self.awaiting(self.waiting_lag(epoch))
     }
 
-    /// cladefs: what waiting for the lag within its bounds, with `epoch`'s commit, waits for, if it
-    /// isn't, a stall counted ([`Uploader::lag`]).
+    /// cladefs: what waiting for the cell within its lag bound, with `epoch`'s commit, waits for, if
+    /// it isn't, a stall counted ([`Uploader::lag`]).
     fn waiting_lag(&self, epoch: u64) -> Result<Option<Waiting>, Failure> {
-        let epoch = epoch.saturating_sub(self.shared.options.max_lag);
         let waiting = Waiting::For(Awaited::Lag, epoch);
         Ok((!self.shared.ask(epoch, Awaited::Lag)?).then_some(waiting))
     }
@@ -1620,8 +1594,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let commits = epoch.saturating_sub(progress.head_acknowledged);
             // A clock gone back: no age to say.
             let oldest = progress.seen.front().and_then(|(_, seen)| seen.elapsed().ok());
-            let max = self.options.max_lag_bytes;
-            log::warn!("{}", stalled(pending, max, self.pressed(), commits, oldest));
+            log::warn!("{}", stalled(pending, commits, oldest));
         }
         drop(progress);
         self.wake.notify_one();
@@ -1631,8 +1604,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// What waiting for `awaited` up to `epoch` finds in `progress`: done, or failed, or, if
     /// nothing yet, `None`. The commits up to `epoch` the bucket acknowledged are done, whether or
     /// not uploading failed since, its record of that acknowledgement among it (board 16616); the
-    /// lag, which a commit made since waits for, is never done once it failed, that commit its
-    /// cell's no more (TASK-550).
+    /// lag, which goes by the cell's last commit whatever `epoch` is, and which a commit made since
+    /// waits for, is never done once it failed, that commit its cell's no more (TASK-550).
     fn reached(
         &self,
         progress: &Progress,
@@ -1642,7 +1615,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let failed = || progress.failed.clone().map(Err);
         match awaited {
             Awaited::Lag => {
-                failed().or_else(|| match self.within_lag(progress.head_acknowledged, epoch) {
+                failed().or_else(|| match self.within_lag(progress.head_acknowledged) {
                     Ok(true) => Some(Ok(())),
                     Ok(false) => None,
                     Err(err) => Some(Err(err)),
@@ -1653,32 +1626,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
     }
 
-    /// Whether, `acknowledged` up to, the commits up to `epoch` are, and the bytes of the
-    /// write-ahead log within `Options::max_lag_bytes`: bytes only bound how far commits go ahead,
-    /// not when one is durable. The commits go by the bucket's acknowledgement, as their upload's
-    /// waiters do (board 16616): by the record of it on the cell's disk, a commit waited for that
-    /// record behind its upload's waiter told; the bytes, the cell's disk's, go by that record.
-    ///
-    /// Both `Fsync::Wal` (board 17272) and default `Fsync::Ordered` (board 17329, where
-    /// `Options::default()` leaves `max_lag` and `max_lag_bytes` unbounded) govern upload-backlog
-    /// backpressure by actual local disk headroom, stalling only while un-uploaded local segments
-    /// remain and the cell is past its fair share of a disk under pressure ([`Shared::pressed`]),
-    /// or when a non-WAL caller explicitly configures finite `max_lag` / `max_lag_bytes`.
-    fn within_lag(&self, acknowledged: u64, epoch: u64) -> Result<bool, Failure> {
-        if self.pressed() {
-            let local_last = self
-                .cell()
-                .last_commit()
-                .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
-            if self.cell().wal_bytes()? > 0 && acknowledged < local_last {
-                return Ok(false);
-            }
-        }
-        if self.waits_for_wal() {
-            return Ok(true);
-        }
-        let max_bytes = self.options.max_lag_bytes;
-        Ok(acknowledged >= epoch && self.cell().wal_bytes()? <= max_bytes)
+    /// Whether the cell is within its lag bound: always, but while it is past its share of a disk
+    /// under pressure ([`Shared::pressed`]) with segments on that disk waiting to be uploaded. What
+    /// waits is on the host's disk, so the disk is the bound (doc-7, The lag bound), `Fsync::Wal`
+    /// cells' and `Fsync::Ordered` ones' alike (boards 17272, 17329). The commits up to
+    /// `acknowledged`, by the bucket's acknowledgement, as their upload's waiters go by (board
+    /// 16616): by the record of it on the cell's disk, a commit waited for that record behind its
+    /// upload's waiter told.
+    fn within_lag(&self, acknowledged: u64) -> Result<bool, Failure> {
+        // Read first, pressed or not: a cell that failed says so.
+        let last = self
+            .cell()
+            .last_commit()
+            .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
+        Ok(!self.pressed() || acknowledged >= last || self.cell().wal_bytes()? == 0)
     }
 
     /// Whether its cell's disk is under pressure and the cell past its fair share of it

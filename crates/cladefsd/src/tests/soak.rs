@@ -14,8 +14,9 @@
 //!   is tried (TASK-317);
 //! - **the failures show** in the stats line (`failed-NAME`) and the metrics
 //!   (`cladefsd_object_storage_failures_total`), by kind (TASK-314);
-//! - **commits wait at the lag bound and never fail** (doc-7, decision 3; doc-12): each cell's
-//!   commits stall, none returning an error, for as long as the bucket fails;
+//! - **commits wait at the lag bound and never fail** (doc-7, decision 3; doc-12): the disk
+//!   governor finds the cells' disk under pressure, its allowance capped ([`DISK_CAP`]), and each
+//!   cell's commits stall, none returning an error, for as long as the bucket fails;
 //! - **everything uploads once the bucket answers, within doc-12's bound**: every commit made
 //!   before it answered uploaded within its next retry, 5 s at most, the upload interval's second,
 //!   and the time the guests took to write what waited, which the bucket takes back at least as
@@ -66,14 +67,21 @@ const VMS: usize = EXTENT_VMS + cfg!(all(target_os = "linux", not(madsim))) as u
 /// (four cells' framings, its fetches and its own).
 const UPLOAD_MEMORY: u64 = 1536 << 20;
 
-/// Each cell's lag bound, the bytes of its write-ahead log not uploaded past which its commits
-/// wait (`local_cell::upload::Options::max_lag_bytes`): the soak's own, as board 17329 left the
-/// daemon's default unbounded, and the soak, passing nothing, then saw no commit wait (board 17466).
-const MAX_LAG_BYTES: u64 = 1 << 30;
+/// What the cells may take of their disk before it is under pressure, their lag bound: a GiB for
+/// each writer. The soak's own, as a host's disk with plenty free would have no commit wait (board
+/// 17466).
+const UNPRESSED: u64 = (VMS as u64) << 30;
 
-/// What the four extent writers write while the bucket fails: past every cell's lag bound
-/// ([`MAX_LAG_BYTES`]), so that their commits stall there, and past the host's upload memory, so
-/// that its uploads hold all of it.
+/// What the disk governor leaves free past that: room for what each writer writes before its next
+/// commit, some MiB, and for what the cells' own work adds, so that no write is refused.
+const DISK_HEADROOM: u64 = 1 << 30;
+
+/// What the disk governor allows the daemon on the disk (`[disk].cap`).
+const DISK_CAP: u64 = UNPRESSED + DISK_HEADROOM;
+
+/// What the four extent writers write while the bucket fails: past the cells' lag bound
+/// ([`UNPRESSED`]), so that their commits stall there, and past the host's upload memory, so that
+/// its uploads hold all of it.
 const WRITTEN_WHILE_FAILING: u64 = 6 << 30;
 
 /// Each extent a VM process writes: a MiB, which doesn't compress, as Fxfs's of a large file.
@@ -324,10 +332,14 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
         std::env::set_var("CLADEFSD_TOKEN", "1");
         std::env::set_var("CLADEFS_BUCKET_FAULTS", &faults);
     }
-    // Board 17329 removed the default cap. Exercise a finite lag limit even on a
-    // host with plenty of free disk so every writer must encounter backpressure.
-    crate::Daemon::process().max_lag_bytes.set(MAX_LAG_BYTES).unwrap();
     crate::Daemon::process().set_stats_file(stats.clone());
+    // As the daemon starts it, but its cap: pressure even on a host with plenty of free disk, so
+    // that every writer must encounter backpressure.
+    crate::disk::start(crate::disk::DiskConfig {
+        headroom: Some(crate::governor::DiskHeadroom::Bytes(DISK_HEADROOM)),
+        fixed: Some(DISK_CAP),
+    })
+    .unwrap();
     cladefs_core::bucket::set_upload_memory(UPLOAD_MEMORY).unwrap();
 
     // Each VM process at the rate that writes WRITTEN_WHILE_FAILING while the bucket fails.
@@ -455,15 +467,16 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
                 let cell = *wrote.cell.get().unwrap();
                 let status = (statuses.iter().find(|(id, _)| id.id == cell))
                     .unwrap_or_else(|| panic!("cell {cell}: no uploader: {statuses:?}"));
-                // Its pending bytes said beside the bound: past it, the bound wasn't in force
-                // (board 17466); within it, the writer fell behind its rate.
+                // The disk said beside the bound: past it, the bound wasn't in force (board 17466);
+                // within it, the writers fell behind their rate.
                 assert!(
                     status.1.stalls > 0,
-                    "cell {cell}: no commit waited at the lag bound of {} MiB, {} MiB pending \
-                     upload: {:?}",
-                    MAX_LAG_BYTES >> 20,
+                    "cell {cell}: no commit waited at the lag bound, the disk's cells taking {} \
+                     MiB, {} MiB of it pending upload: {:?}; {}",
+                    UNPRESSED >> 20,
                     status.1.pending_bytes >> 20,
-                    status.1
+                    status.1,
+                    crate::disk::line()
                 );
             }
         }
