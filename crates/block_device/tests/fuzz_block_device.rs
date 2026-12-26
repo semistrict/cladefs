@@ -254,6 +254,8 @@ fn fuzz_block_device_stateful_reference_model() {
         vec![0, 1, 1, 0, 4, 16, 0, 0, 12, 5, 9, 2, 0, 2, 5, 8, 3],
         // Exercise write + flush + relocate everything + crash + reopen + relocate again.
         vec![0, 0, 0, 0, 1, 0, 1, 7, 1, 5, 0, 10, 255, 255, 0, 8, 10, 255, 255, 1],
+        // Exercise a discard that changes nothing + relocate, waiting for a flush.
+        vec![0, 0, 0, 2, 0, 0, 10],
     ];
 
     let cfg = FuzzConfig::new("block_device_stateful")
@@ -469,7 +471,11 @@ fn fuzz_block_device_stateful_reference_model() {
                     let relocated =
                         relocate(&blocks, &asked, unflushed, &mut meanwhile).expect("relocate");
                     if relocated.is_some() && dirty_since_flush {
-                        assert_eq!(unflushed, Unflushed::Flush, "step {step}: not flushed");
+                        // What was asked for may have changed nothing: a discard past the end.
+                        assert!(
+                            unflushed == Unflushed::Flush || live_model == committed_model,
+                            "step {step}: relocated, what changed not flushed"
+                        );
                         committed_model = live_model.clone();
                         dirty_since_flush = false;
                     }
