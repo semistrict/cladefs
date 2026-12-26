@@ -647,7 +647,7 @@ async fn receive_cells_at(
     let mut at_once = true;
     loop {
         match connect(host).await.receive_cell_handover(offered.clone()).await {
-            Err(status) if status.message().contains("failed before its moves") => at_once = false,
+            Err(status) if status.message().contains("buggify: failed") => at_once = false,
             answered => {
                 return answered.map(|answer| Received { answer: answer.into_inner(), at_once });
             }

@@ -1031,13 +1031,16 @@ async fn stage<'a>(
     let offered = Some(c.offer.swaps);
     let said =
         HandOver { plan: p.id, swaps: offered, target: m.target_incarnation(), digest: c.digest };
-    // One staged whole for the same offer, by a call whose move failed, or a daemon before.
+    // One staged whole for the same offer, by a call whose move failed, or a daemon before: not
+    // one whose removal ([`discard`]) was cut short, which took its description first.
     for CellCopy { path, state } in copies {
         if state != CopyState::Staged || pre_copy::has(d, m.cell, &path) {
             continue;
         }
         let hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
-        if HandOver::of(&path, STAGED).await.map_err(errno)?.as_ref() == Some(&said) {
+        if HandOver::of(&path, STAGED).await.map_err(errno)?.as_ref() == Some(&said)
+            && cells::exists(&path.join(local_cell::DESCRIPTION)).await.map_err(errno)?
+        {
             let disk = pool.disk_of(&path).ok_or_else(stale)?;
             return Ok(Some(Staged { coming: c, path, disk, _hold: hold }));
         }
@@ -1056,7 +1059,12 @@ async fn stage<'a>(
         let pulled = tokio::time::timeout(LIMIT, pulled).await;
         counts.add(pulled.map_err(|_| Status::deadline_exceeded("staging cell tail"))??);
         settle_in(d, m, &path).await?;
-        mark(d, &path, STAGED, said).await
+        mark(d, &path, STAGED, said).await?;
+        // Its marker there, and its directory's sync failed.
+        if bucket_cell::buggify!(0.2) {
+            return Err(Status::unavailable("buggify: failed as it marked the copy staged"));
+        }
+        Ok(())
     };
     if let Err(err) = bringing.await {
         discard(d, m.cell, &path).await;

@@ -319,6 +319,10 @@ fn removed(local: &Arc<local_cell::Host>, path: &Path) -> std::io::Result<()> {
     if host_fs::exists(path.join(local_cell::DESCRIPTION))? {
         host_fs::remove_file(path.join(local_cell::DESCRIPTION))?;
         host_fs::sync_dir(path)?;
+        // What a disk that fails here leaves: the rest of the directory, its markers among it.
+        if bucket_cell::buggify!(0.2) {
+            return Err(std::io::Error::other("buggify: failed after removing the description"));
+        }
     }
     // sync host_fs: as above.
     if host_fs::exists(path)? {
