@@ -203,8 +203,9 @@ fn a_commit_refused_before_it_begins_says_so() {
         let extent = ExtentId { cell: CELL.id, sequence: cell.written };
         let image = async || {
             let page = [7; SMALL];
+            let pages: [&[u8]; 1] = [&page];
             let committed =
-                cell.cell.write_and_commit_ordered_deferred(extent, &[&page], Some(b"root"), None);
+                cell.cell.write_and_commit_ordered_deferred(extent, &pages, Some(b"root"), None);
             committed.await.map(drop)
         };
         let (phase, error) = promptly(async {

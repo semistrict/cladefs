@@ -633,6 +633,13 @@ impl Pages {
         self.journal.entries.clone()
     }
 
+    /// The extents of the delta journal, each with whether a commit folding it may promote it: one
+    /// of those written since the block device was opened, whose owners are known to be its.
+    pub(crate) fn journal_extents(&self) -> BTreeMap<ExtentId, bool> {
+        let promoted = |extent| (extent, self.journal_owned.contains(&extent));
+        self.journal.entries.iter().map(|entry| promoted(entry.extent)).collect()
+    }
+
     pub(crate) fn journal_entries(&self) -> &[JournalEntry] {
         &self.journal.entries
     }

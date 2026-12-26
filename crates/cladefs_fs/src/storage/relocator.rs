@@ -15,7 +15,7 @@
 use anyhow::{Context as _, Error};
 use block_device::{BlockDevice, Relocated, Relocating, Unflushed};
 use cladefs_core::OpenCell;
-use local_cell::{Relocation, Relocations};
+use local_cell::Relocations;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;

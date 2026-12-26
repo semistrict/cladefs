@@ -2377,8 +2377,7 @@ impl BlockDevice {
             }
             let asked: Vec<_> =
                 extents.iter().filter(|(extent, _)| !dying.contains(extent)).copied().collect();
-            let journal: BTreeSet<ExtentId> =
-                inner.pages.journal_entries().iter().map(|entry| entry.extent).collect();
+            let journal = inner.pages.journal_extents();
             (asked, journal, inner.memory.clone(), self.pinned_root()?)
         };
         let (relocating, loaded) =
