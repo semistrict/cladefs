@@ -21,7 +21,7 @@ use cladefs::{
     cladefsd::{
         Daemon,
         control::proto::{
-            FinishHostMigrationRequest, FinishVmMigrationRequest, PeerEndpoint,
+            DropCellRequest, FinishHostMigrationRequest, FinishVmMigrationRequest, PeerEndpoint,
             SetScopedPeersRequest,
         },
         post_copy::{Endpoint, Incoming, Progress},
@@ -2846,19 +2846,23 @@ async fn finish_vm_migration_accepts_mixed_persistent_and_ephemeral_plan() {
 
 /// A retry of a move that comes late, the cell since brought back to the source under a later
 /// token, leaves it there: that directory is the cell, not a copy the move left. So whether the
-/// first try had dropped that copy or failed before it did, and with a guest at the cell, which
-/// the retry neither disturbs nor waits for.
+/// first try finished or not, which leaves the retry to look at the directory, and with a guest at
+/// the cell, which the retry neither disturbs nor waits for.
 #[madsim::test]
 async fn a_late_retry_of_a_finished_move_keeps_a_cell_that_came_back() {
     let vm = moved_vm().await;
     let (cell, sequence) = vm.disk;
-    let finish = vm.finish.clone();
+    let (first, finish) = (vm.finish.clone(), vm.finish.clone());
     vm.mgr
         .spawn(async move {
-            // Whether it finished: both are to be retried.
-            finished_vm(1, &finish).await;
+            let finished = finished_vm(1, &first).await;
             let id = SyncCellRequest { tenant: 0, cell };
             connect(2).await.sync_cell(id).await.unwrap();
+            if !finished {
+                // The copy is in the cell's way back, so its manager drops it itself.
+                let left = DropCellRequest { tenant: 0, cell };
+                connect(1).await.drop_cell(left).await.unwrap();
+            }
             connect(1)
                 .await
                 .create_cell(CreateCellRequest {
