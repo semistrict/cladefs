@@ -2184,12 +2184,7 @@ async fn an_abort_beside_its_hand_over_has_the_last_word() {
             committing(source, round).await.unwrap();
         }
         let handed = handing.await.unwrap();
-        // Its target's answer lost (`buggify!`), it says nothing of where the cell is.
-        let unanswered = handed == Err(Some(Errno::ENOTCONN));
-        assert!(
-            unanswered || handed.is_ok() == moved,
-            "round {round}: {handed:?} beside {aborted:?}"
-        );
+        assert_eq!(handed.is_ok(), moved, "round {round}: {handed:?} beside {aborted:?}");
         if moved {
             (source, target) = (target, source);
         }

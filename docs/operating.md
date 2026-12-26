@@ -786,10 +786,6 @@ This build can't, and a cell whose promotion was cut short is one of these:
 - **Its host's copy is marked `promoting`, and the bucket has none of its data:** opening it fails with `EBUSY`, and the daemon logs why.
   Delete it, or finish its promotion with the build that began it.
 
-Ask a `PromoteEphemeralCell` that failed or went unanswered again, also after a restart of the host: one that was done answers OK.
-One cut short past the point where it can be given up leaves the cell opening on no host (`EBUSY`) until it is asked again and succeeds.
-`AbortEphemeralPromotion` answers `EEXIST` in both cases, done or past that point.
-
 ## Live migration of bucket-backed cells
 
 The bucket path works without peer networking.
@@ -1341,7 +1337,8 @@ This build neither reads nor writes 13, so there is **no rolling upgrade** from 
 
 1. **With the old build, bring every cell into the bucket.**
    Finish or abort each hand-over and promotion.
-   Promote (`PromoteEphemeralCell`) or delete every ephemeral cell; `ListEphemeralHosts` lists the hosts that have some.
+   Promote or delete every ephemeral cell; `ListEphemeralHosts` lists the hosts that have some.
+   Only a build from before 2026-12-26 can promote one (`PromoteEphemeralCell`).
    Then stop every VM, and every `cladefsd` with `SIGTERM`: each must exit `0`, which says that all its commits are uploaded, those with a backup peer among them.
 2. **Stop `cladefs-gc`** and its schedule.
 3. **See what it would do**, writing nothing, with the environment and `--config` of a host, whose KMS it needs:
