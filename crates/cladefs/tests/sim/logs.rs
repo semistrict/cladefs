@@ -54,14 +54,28 @@ impl Logs {
 
     /// `host` took the cell told to drop the Peer WAL, and its own log with it.
     pub fn taken_without_wal(&mut self, host: u8) {
-        self.peer_wal.clear();
+        self.peer_wal_gone();
         self.hosts.insert(host, BTreeSet::new());
     }
 
-    /// `target` was handed the files of `source`, for any it had.
-    pub fn handed(&mut self, source: u8, target: u8) {
-        let log = self.hosts.get(&source).cloned().unwrap_or_default();
+    /// What the log of `host` may hold.
+    pub fn of(&self, host: u8) -> BTreeSet<ExtentId> {
+        self.hosts.get(&host).cloned().unwrap_or_default()
+    }
+
+    /// `target` was handed the cell's files, whose log may hold `log`, for any it had.
+    pub fn handed(&mut self, target: u8, log: BTreeSet<ExtentId>) {
         self.hosts.insert(target, log);
+    }
+
+    /// Whether the Peer WAL may hold anything that the bucket lacks.
+    pub fn in_peer_wal(&self) -> bool {
+        !self.peer_wal.is_empty()
+    }
+
+    /// No host to take the cell recovers what the Peer WAL held.
+    pub fn peer_wal_gone(&mut self) {
+        self.peer_wal.clear();
     }
 
     /// `host` has nothing of the cell more.

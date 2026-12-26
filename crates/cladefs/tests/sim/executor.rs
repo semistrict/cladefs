@@ -28,6 +28,7 @@ use super::rpc::{
     set_scoped_peers_req, take_cell_req,
 };
 use super::tape;
+use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::Daemon;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
@@ -345,11 +346,34 @@ impl ExecCtx {
     async fn landed(&self, idx: usize, token: u64) -> bool {
         let cell = &self.model.cells[idx];
         let id = CellId { tenant: cell.tenant, id: cell.cell };
-        // The objects themselves, whatever the bucket's faults.
-        let ObjectsCopy { bucket, writing } = self.cluster.copy_objects();
-        writing.await;
+        let bucket = self.bucket_beneath_faults().await;
         let head = bucket_cell::head::get(&*bucket, id).await;
         head.expect("a bucket of no faults reads").is_some_and(|head| head.token >= token)
+    }
+
+    /// The bucket's objects as they are, whatever its faults.
+    async fn bucket_beneath_faults(&self) -> Arc<ObjectBucket> {
+        let ObjectsCopy { bucket, writing } = self.cluster.copy_objects();
+        writing.await;
+        bucket
+    }
+
+    /// Tells the model of a Peer WAL of cell `idx` that the next host to take it recovers nothing of:
+    /// its head names none, the cell's commits uploaded or a take told to drop it landed whenever it
+    /// did, or it was declared lost.
+    async fn note_peer_wal(&mut self, idx: usize) {
+        let cell = &self.model.cells[idx];
+        if !cell.logs.in_peer_wal() {
+            return;
+        }
+        let id = CellId { tenant: cell.tenant, id: cell.cell };
+        let bucket = self.bucket_beneath_faults().await;
+        let head = bucket_cell::head::get(&*bucket, id).await.expect("a bucket of no faults reads");
+        let Some(head) = head else { return };
+        let lost = bucket_cell::head::peer_lost(&*bucket, &head).await;
+        if head.wal_peer.is_none() || lost.expect("a bucket of no faults reads") {
+            self.model.cells[idx].logs.peer_wal_gone();
+        }
     }
 
     /// Tells the model of a take of cell `idx` with `token`, told to drop its Peer WAL, that ended as
@@ -870,6 +894,8 @@ impl ExecCtx {
         let mut cli = connected.map_err(|_| NotTaken::before(None))?;
         let cell = &self.model.cells[idx];
         assert!(cell.handing.is_none(), "taken with its hand-over unsettled: {cell:?}");
+        self.note_peer_wal(idx).await;
+        let cell = &self.model.cells[idx];
         let (owner, left) = (cell.owner, host != cell.owner || cell.contested);
         let placing =
             PlaceCellRequest { tenant: cell.tenant, cell: cell.cell, token, require_fsync: None };
@@ -925,6 +951,7 @@ impl ExecCtx {
         let connected = self.connect_on_manager(host).await;
         let mut cli = connected.map_err(|_| NotTaken::before(None))?;
         self.drop_copy(&mut cli, idx, host).await.map_err(NotTaken::before)?;
+        self.note_peer_wal(idx).await;
         let taking = taking(&self.model.cells[idx], token, force_drop_wal);
         self.ask(cli.create_cell(taking)).await.map_err(NotTaken::taking)?;
         self.model.cells[idx].on_left_copy = false;
@@ -3152,7 +3179,7 @@ impl ExecCtx {
         self.model.cells[idx].handing = Some(Box::new(Handing {
             plan: plan.clone(),
             target: dst,
-            digests: None,
+            started: None,
             target_lost: false,
         }));
         let starting = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
@@ -3209,12 +3236,12 @@ impl ExecCtx {
         let id = CellId { tenant: cell.tenant, id: cell.cell };
         let (source, target) = (cell.owner, handing.target);
         let mut refused = String::new();
-        if let Some(digests) = handing.digests {
+        if let Some(started) = handing.started {
             let mut cli = self.connect_on_manager(target).await?;
             let receiving = ReceiveCellHandoverRequest {
                 plan: Some(handing.plan.clone()),
                 peer: peer(source).to_string(),
-                digests,
+                digests: started.digests,
             };
             match self.ask(cli.receive_cell_handover(receiving)).await {
                 Ok(_) => {

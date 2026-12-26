@@ -145,10 +145,19 @@ pub struct EphemeralModel {
 pub struct Handing {
     pub plan: CellHandover,
     pub target: u8,
-    /// What its source told of the logs as it started, which its target checks them by.
-    pub digests: Option<Vec<Vec<u8>>>,
+    /// What its source gave as it started; `None` until it told so.
+    pub started: Option<Started>,
     /// True once its target lost its disk (board 19633, as [`EphemeralModel::target_lost`]).
     pub target_lost: bool,
+}
+
+/// What the source of a [`Handing`] gives its target, whatever becomes of the source since.
+#[derive(Clone, Debug)]
+pub struct Started {
+    /// Of the logs, which its target checks them by.
+    pub digests: Vec<Vec<u8>>,
+    /// The extents its log may hold commits of ([`Logs::of`]).
+    pub log: BTreeSet<ExtentId>,
 }
 
 /// An extent whose fate a read of its cell's owner told ([`CellModel::settle`]).
@@ -701,14 +710,15 @@ impl CellModel {
     pub fn handed_over(&mut self, installed: bool) {
         let Some(handing) = self.handing.take() else { return };
         self.stale_tokens.push(self.token);
-        let source = std::mem::replace(&mut self.owner, handing.target);
+        self.owner = handing.target;
         self.fenced(handing.plan.cells[0].target_token);
         self.moves = self.moves.saturating_add(1);
         self.contested = false;
         (self.needs_reopen, self.disk_lost) = (!installed, !installed);
         self.opened_by_owner = false;
         if installed {
-            self.logs.handed(source, self.owner);
+            let started = handing.started.expect("a target receives what its source started");
+            self.logs.handed(self.owner, started.log);
         } else {
             self.changed_by_owner = false;
             self.settings_told = false;
@@ -719,8 +729,9 @@ impl CellModel {
 
     /// Its hand-over began on its source, which held it then, by the token the model has.
     pub fn handing_started(&mut self, digests: Vec<Vec<u8>>) {
+        let log = self.logs.of(self.owner);
         if let Some(handing) = self.handing.as_mut() {
-            handing.digests = Some(digests);
+            handing.started = Some(Started { digests, log });
             self.contested = false;
         }
     }
@@ -747,9 +758,9 @@ impl CellModel {
     /// The ephemeral cell was handed over to `host`, whose incarnation is `incarnation`: lost there
     /// if that host's disk was, as only the incarnation before could have taken it.
     pub fn ephemeral_handed_over(&mut self, host: u8, incarnation: u64) {
-        let source = std::mem::replace(&mut self.owner, host);
         // Its source has it no more, and no host takes it.
-        self.logs.handed(source, host);
+        self.logs.handed(host, self.logs.of(self.owner));
+        self.owner = host;
         self.logs.end_all_but(host);
         self.moves = self.moves.saturating_add(1);
         if let Some(ephemeral) = self.ephemeral.as_mut() {
