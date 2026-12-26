@@ -4,9 +4,10 @@
 # found in the LICENSE file.
 
 """Runs this checkout's CPU-dependent checks (scripts/test-cpu.sh) on an Intel machine, as production
-has and no usual test host or CI runner does: rents a hotbed cloud node on AWS, runs the parts on it
-side by side, each in a session and workspace of its own, brings their logs back, and deletes the
-node, whatever happened.
+has and no usual test host or CI runner does: builds them on one of hotbed's usual nodes, keeps a
+snapshot of that workspace, rents a hotbed cloud node on AWS, runs the parts on it side by side, each
+in a session of its own and a workspace forked from the snapshot, brings their logs back, and deletes
+the node and the snapshot, whatever happened.
 
     intel-checks.py                      rent a node, run every part, delete the node
     intel-checks.py guest:3/4            one part of them (test-cpu.sh's names)
@@ -15,10 +16,11 @@ node, whatever happened.
 
 It costs money: `hotbed cloud offers --provider aws` has the prices, and the node's is printed as it
 is ordered. If this is killed outright, hotbed deletes the node once it has been idle for IDLE, and
-after --max-lifetime whatever runs on it.
+after --max-minutes whatever runs on it; a part not done LOGS_SECS before then is ended, and fails.
 
-Exits 0 if every part passed, 1 if one failed, 2 if the node couldn't be had. The logs are in
---output: PART.log, as the run printed it, and PART/logs.tar.gz, the guest cases' own.
+Exits 0 if every part passed, 1 if one failed, 2 if they couldn't be built or the node couldn't be
+had. The logs are in --output: build.log and PART.log, as each run printed it, and PART/logs.tar.gz,
+the guest cases' own.
 """
 
 import argparse
@@ -30,12 +32,17 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 # The guest suite in shares, as it is most of the time: side by side, each in a VM of its own.
 PARTS = ("unit", "firecracker", "guest:1/4", "guest:2/4", "guest:3/4", "guest:4/4")
+# The memory each run reserves, which .hotbed/build-resources.sh gives Bazel its CPUs by: 2 GiB each,
+# past the first 4.
+BUILD_MEM = "40G"
+MEM = {"unit": "24G"}
+GUESTS_MEM = "8G"
 PLAN = "r8id.4xlarge"
 REGION = "us-east-2"
 IDLE = "30m"
@@ -43,14 +50,16 @@ RESULTS = "/var/tmp/cladefs-cpu"
 # How long a node may take from its order to its first run; and how often to ask.
 READY_SECS = 30 * 60
 POLL_SECS = float(os.environ.get("INTEL_CHECKS_POLL_SECS", 10))
+# Of a rented node's time, what is left for the logs to come back.
+LOGS_SECS = 10 * 60
 # How long its deletion may take (45 s or so, measured).
 GONE_SECS = float(os.environ.get("INTEL_CHECKS_GONE_SECS", 300))
 
 COMING_UP = ("CLOUD_NODE_STATE_CREATING", "CLOUD_NODE_STATE_BOOTING")
 
 
-class NoNode(Exception):
-    """No Intel node to run on."""
+class NotRun(Exception):
+    """The parts couldn't be run: they don't build, or there is no node to run them on."""
 
 
 def hotbed(*args, session=None):
@@ -71,7 +80,7 @@ def hotbed(*args, session=None):
         error = answer.get("error", {})
         why = error.get("message") or ran.stderr.strip() or ran.stdout.strip()
         # What to do about it: of an order AWS never confirmed, the only place its node is named.
-        raise NoNode("\n  ".join(filter(None, (f"hotbed {' '.join(args[:2])}: {why}", error.get("suggestion")))))
+        raise NotRun("\n  ".join(filter(None, (f"hotbed {' '.join(args[:2])}: {why}", error.get("suggestion")))))
     return answer["data"]
 
 
@@ -94,13 +103,13 @@ def rent(args):
     """Orders a node, as `hotbed cloud create` answers."""
     try:
         made = hotbed("cloud", "create", "--provider", "aws", "--plan", args.plan, "--region", args.region,
-                      "--max-lifetime", args.max_lifetime, "--idle-destroy-after", IDLE)
+                      "--max-lifetime", f"{args.max_minutes}m", "--idle-destroy-after", IDLE)
         return made.get("node", made)
-    except NoNode as error:
+    except NotRun as error:
         # Said here: an interrupt held back until now ends this in place of the exception.
         print(f"intel-checks: {error}\n  See `hotbed cloud ls` before ordering again: AWS may have made it.",
               file=sys.stderr, flush=True)
-        raise NoNode("no node was had") from error
+        raise NotRun("no node was had") from error
 
 
 def wait_ready(host):
@@ -111,7 +120,7 @@ def wait_ready(host):
         if state == "CLOUD_NODE_STATE_READY":
             return
         if state not in COMING_UP or time.monotonic() > deadline:
-            raise NoNode(f"{host} is {state} {(node or {}).get('detail', '')}".rstrip())
+            raise NotRun(f"{host} is {state} {(node or {}).get('detail', '')}".rstrip())
         time.sleep(POLL_SECS)
 
 
@@ -122,7 +131,7 @@ def delete(host):
     try:
         with uninterrupted():
             hotbed("cloud", "destroy", host, "--force")
-    except NoNode as error:
+    except NotRun as error:
         why = str(error)
     deadline = time.monotonic() + GONE_SECS
     while True:
@@ -132,34 +141,90 @@ def delete(host):
                 print(f"deleted {host}", flush=True)
                 return
             why = node.get("detail") or why
-        except NoNode as error:
+        except NotRun as error:
             why = str(error)
         if time.monotonic() > deadline:
-            raise NoNode(f"{host} may still be running, at a cost: hotbed cloud destroy {host} ({why})")
+            raise NotRun(f"{host} may still be running, at a cost: hotbed cloud destroy {host} ({why})")
         time.sleep(POLL_SECS)
 
 
-def run_part(host, vendor, part, output):
-    """Runs `part` on `host` in a session of its own, which it ends; whether it passed."""
-    name = part.replace(":", "-").replace("/", "-")
-    session = hotbed("session", "start", "-p", "cladefs", "--omit-memories", "--omit-skills")["id"]
+@contextmanager
+def session():
+    """A hotbed session of this run's, ended with the block, and its workspaces with it."""
+    name = hotbed("session", "start", "-p", "cladefs", "--omit-memories", "--omit-skills")["id"]
     try:
-        with open(output / f"{name}.log", "w") as log:
-            status = subprocess.run(
-                ["hotbed", "run", "--node", host, "--kvm", "--wait", "0", "--soft-limit", "0", "--mem", "8G",
-                 "--keep-idle", "--kind", "test", "--env", f"CLADEFS_CPU_RESULTS={RESULTS}",
-                 "-d", f"cladefs's CPU-dependent checks on {vendor}: {part}",
-                 "--", "scripts/test-cpu.sh", vendor, part],
-                cwd=ROOT, env={**os.environ, "HOTBED_SESSION": session}, stdout=log,
-                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
-        try:
-            hotbed("workspace", "download", f"{RESULTS}/logs.tar.gz", "-o", str(output / name), session=session)
-        except NoNode as error:
-            print(f"{part}: its cases' logs didn't come back: {error}", flush=True)
+        yield name
     finally:
-        hotbed("session", "end", session=session)
+        hotbed("session", "end", session=name)
+
+
+def run(session, log, what, options, *command):
+    """Runs `command` in a workspace of `session`'s, printing to the file `log`; its status."""
+    with open(log, "w") as out:
+        return subprocess.run(
+            ["hotbed", "run", "--wait", "0", "--soft-limit", "0", *options,
+             "--env", f"CLADEFS_CPU_RESULTS={RESULTS}", "-d", f"cladefs's CPU-dependent checks: {what}",
+             "--", *command],
+            cwd=ROOT, env={**os.environ, "HOTBED_SESSION": session}, stdout=out,
+            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+
+
+@contextmanager
+def built(parts, output):
+    """A snapshot of a workspace where `parts` are built, deleted with the block: built once, for all
+    of them, where hours are free."""
+    log = output / "build.log"
+    snapshot = None
+    try:
+        with session() as building:
+            kinds = dict.fromkeys(part.partition(":")[0] for part in parts)
+            if run(building, log, "build", ["--arch", "amd64", "--mem", BUILD_MEM, "--kind", "build"],
+                   "scripts/test-cpu.sh", "build", *kinds):
+                raise NotRun(f"they don't build: {log}")
+            with uninterrupted():
+                snapshot = hotbed("workspace", "snapshot", "--name", "intel-checks", "--release",
+                                  session=building)["id"]
+        print(f"built: {log}", flush=True)
+        yield snapshot
+    finally:
+        if snapshot:
+            hotbed("workspace", "snapshot-rm", snapshot)
+
+
+def run_part(host, vendor, part, snapshot, deadline, output):
+    """Runs `part` on `host`, until `deadline` at most, if it has one; whether it passed."""
+    name = part.replace(":", "-").replace("/", "-")
+    limit = max(1, int(deadline - time.monotonic())) if deadline else 0
+    with session() as running:
+        status = run(running, output / f"{name}.log", f"{part} on {vendor}",
+                     ["--node", host, "--kvm", "--from-snapshot", snapshot, "--no-sync",
+                      "--mem", MEM.get(part, GUESTS_MEM), "--keep-idle", "--kind", "test",
+                      "--env", "CLADEFS_CPU_PREBUILT=1"],
+                     "timeout", "--kill-after=2m", str(limit), "scripts/test-cpu.sh", vendor, part)
+        try:
+            hotbed("workspace", "download", f"{RESULTS}/logs.tar.gz", "-o", str(output / name), session=running)
+        except NotRun as error:
+            print(f"{part}: its cases' logs didn't come back: {error}", flush=True)
     print(f"{part}: {'passed' if status == 0 else f'failed ({status})'}: {output / name}.log", flush=True)
     return status == 0
+
+
+@contextmanager
+def rented(args):
+    """The name of a node ordered, ready, and when its runs must have ended; deleted with the block."""
+    host = None
+    try:
+        with uninterrupted():
+            node = rent(args)
+            host = node["hostname"]
+        deadline = time.monotonic() + args.max_minutes * 60 - LOGS_SECS
+        print(f"ordered {host} ({args.plan}, ${node.get('hourlyUsd', 0):.2f}/h, deleted in "
+              f"{args.max_minutes} minutes at the latest)", flush=True)
+        wait_ready(host)
+        yield host, deadline
+    finally:
+        if host:
+            delete(host)
 
 
 def main(argv=None):
@@ -169,7 +234,7 @@ def main(argv=None):
     parser.add_argument("--vendor", choices=("intel", "amd"), default="intel", help="the CPU's, of --node's")
     parser.add_argument("--plan", default=PLAN)
     parser.add_argument("--region", default=REGION)
-    parser.add_argument("--max-lifetime", default="3h")
+    parser.add_argument("--max-minutes", type=int, default=180, help="the node's, at most")
     parser.add_argument("--output", type=Path, help="where the logs go (default: a new directory)")
     args = parser.parse_args(argv)
     if args.vendor != "intel" and not args.node:
@@ -179,23 +244,14 @@ def main(argv=None):
     # Terminated, it still deletes the node, as it does interrupted.
     for ending in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(ending, lambda number, _: sys.exit(128 + number))
-    host = args.node
+    parts = args.parts or PARTS
     try:
         # The node goes before the pool waits for its runs: interrupted, they end with it.
-        with ThreadPoolExecutor(len(args.parts or PARTS)) as pool:
-            try:
-                if not args.node:
-                    with uninterrupted():
-                        node = rent(args)
-                        host = node["hostname"]
-                    print(f"ordered {host} ({args.plan}, ${node.get('hourlyUsd', 0):.2f}/h, deleted in "
-                          f"{args.max_lifetime} at the latest)", flush=True)
-                    wait_ready(host)
-                passed = list(pool.map(lambda part: run_part(host, args.vendor, part, output), args.parts or PARTS))
-            finally:
-                if host and not args.node:
-                    delete(host)
-    except NoNode as error:
+        with built(parts, output) as snapshot, ThreadPoolExecutor(len(parts)) as pool, \
+                nullcontext((args.node, None)) if args.node else rented(args) as (host, deadline):
+            passed = list(pool.map(
+                lambda part: run_part(host, args.vendor, part, snapshot, deadline, output), parts))
+    except NotRun as error:
         print(f"intel-checks: {error}", file=sys.stderr)
         return 2
     return 0 if all(passed) else 1

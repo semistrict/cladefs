@@ -8,6 +8,8 @@
 # test hosts are AMD, so a pass that doesn't say where it ran says nothing about production.
 #
 #   scripts/test-cpu.sh intel|amd [PART...]     (default: every part)
+#   scripts/test-cpu.sh build [PART...]         build what they run, on any x86-64 Linux host, and
+#                                               run none of it
 #
 # The parts, and what in each is the CPU's own:
 # - unit: the workspace's unit tests (scripts/test.sh's part). The encryption's, checksums' and
@@ -27,17 +29,20 @@
 #
 # Each part's log and the guest cases' results go in CLADEFS_CPU_RESULTS (default: a new directory
 # in /var/tmp), with the CPU they ran on in cpu.txt. Every part runs, whatever failed before it.
-# On hotbed, scripts/intel-checks.py rents an Intel node and runs this there.
+# With CLADEFS_CPU_PREBUILT=1, the guest part runs what `build` left in the same directory, of the
+# same sources. On hotbed, scripts/intel-checks.py builds on a usual node, whose workspace it copies
+# to an Intel node it rents, and runs the parts there.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 usage() {
-    echo "usage: scripts/test-cpu.sh intel|amd [unit|firecracker|guest|guest:K/N ...]" >&2
+    echo "usage: scripts/test-cpu.sh intel|amd|build [unit|firecracker|guest|guest:K/N ...]" >&2
     exit 2
 }
 case ${1:-} in
     intel) want=GenuineIntel ;;
     amd) want=AuthenticAMD ;;
+    build) want="" ;;
     *) usage ;;
 esac
 shift
@@ -53,13 +58,13 @@ cpu_field() { # NAME: the first CPU's
     sed -n "/^$1[[:space:]]*:/{s/^[^:]*: *//p;q;}" "$cpuinfo"
 }
 vendor=$(cpu_field vendor_id)
-if [[ $vendor != "$want" ]]; then
+if [[ -n $want && $vendor != "$want" ]]; then
     echo "test-cpu.sh: this host's CPU is ${vendor:-of no x86 vendor}, not $want" >&2
     exit 2
 fi
 
 # scripts/test.sh leaves out the VMM's tests that need KVM where it can't have it.
-if [[ " ${parts[*]}" != " unit" && ! ( -r /dev/kvm && -w /dev/kvm ) ]]; then
+if [[ -n $want && " ${parts[*]}" != " unit" && ! ( -r /dev/kvm && -w /dev/kvm ) ]]; then
     echo "test-cpu.sh: ${parts[*]} need read and write access to /dev/kvm" >&2
     exit 2
 fi
@@ -74,28 +79,63 @@ chmod 1777 "$results/tmp"
 printf '%s\n' "vendor_id $vendor" "family $(cpu_field 'cpu family') model $(cpu_field model)" \
     "model name $(cpu_field 'model name')" "kernel $(uname -r)" | tee "$results/cpu.txt"
 
-guest() { # [K/N]
-    local shard=("${@/#/--shard=}") kernel
-    local kind=${CLADEFS_GUEST_KERNEL_BUILD:-release}
-    # Built as this user, then run as root, as podman and the jailer need.
+# In a hotbed workspace, Bazel takes two CPUs unless told otherwise (.hotbed/steps/150-bazelisk.sh):
+# here, up to 16, as the memory allows.
+bazel_cpus() {
+    [[ $(command -v bazel) == */.hotbed/bin/bazel ]] || return 0
+    source "$root/.hotbed/build-resources.sh"
+    bazel_resources 16
+}
+
+kernel_build=${CLADEFS_GUEST_KERNEL_BUILD:-release}
+build_guest() ( # in a shell of its own, as the tests take every CPU
+    bazel_cpus
     CLADEFS_E2E_BUILD_ONLY="$results/artifacts" "$root/scripts/test-e2e.sh" &&
-        kernel=$("$root/scripts/guest-kernel.sh" "$kind") &&
+        kernel=$("$root/scripts/guest-kernel.sh" "$kernel_build") &&
+        cp "$kernel" "$results/artifacts/vmlinux-$kernel_build"
+)
+
+guest() { # [K/N]
+    local shard=("${@/#/--shard=}")
+    # Built as this user, then run as root, as podman and the jailer need.
+    { [[ ${CLADEFS_CPU_PREBUILT:-0} == 1 ]] || build_guest; } &&
         sudo --preserve-env env "PATH=$PATH" "HOME=$HOME" "TMPDIR=$results/tmp" \
-            "CLADEFS_E2E_PREBUILT=$results/artifacts" "CLADEFS_GUEST_KERNEL=$kernel" \
-            "CLADEFS_GUEST_KERNEL_BUILD=$kind" \
+            "CLADEFS_E2E_PREBUILT=$results/artifacts" \
+            "CLADEFS_GUEST_KERNEL=$results/artifacts/vmlinux-$kernel_build" \
+            "CLADEFS_GUEST_KERNEL_BUILD=$kernel_build" \
             CLADEFS_FIRECRACKER_JAIL=1 CLADEFS_FIRECRACKER_SECCOMP=real \
             "CLADEFS_E2E_RESULTS=$results/guest" \
             "$root/scripts/test-e2e-rustfs.sh" --tag nightly ${shard[@]+"${shard[@]}"}
 }
 
+# What the parts said, but for the cells, images and artifacts: to bring back from a rented node,
+# whose time may end a part before it is done. As root, whose the guests' files are, some in
+# directories no one else may read.
+as_root() { if (( EUID == 0 )); then "$@"; else sudo -n "$@"; fi; }
+collect_logs() {
+    # shellcheck disable=SC2016 # $1 is the inner shell's
+    as_root bash -c 'set -o pipefail; cd "$1" && find . \( -name tmp -o -name artifacts \) -prune -o \
+        \( -name "*.txt" -o -name "*.log" -o -name "*.json" \) -type f -print0 |
+        tar --null -T - -czf logs.tar.gz' _ "$results" ||
+        echo "test-cpu.sh: logs.tar.gz is missing or not whole" >&2
+}
+trap collect_logs EXIT
+trap 'echo "test-cpu.sh: ended before it was done" >&2; exit 143' TERM
+
+did="passed on $vendor" log_prefix=""
+if [[ -z $want ]]; then
+    guest() { build_guest; }
+    export CLADEFS_TEST_BUILD_ONLY=1
+    did=built log_prefix=build-
+fi
 failed=()
 for part in "${parts[@]}"; do
     echo "=== $part ($vendor)"
-    log=$results/${part//[:\/]/-}.log
+    log=$results/$log_prefix${part//[:\/]/-}.log
     started=$SECONDS status=0
     case $part in
-        unit) CLADEFS_TEST_HERE=1 CLADEFS_TEST_PARTS=unit "$root/scripts/test.sh" ;;
-        firecracker) CLADEFS_FIRECRACKER_TESTS=all CLADEFS_TEST_PARTS=firecracker "$root/scripts/test.sh" ;;
+        unit) bazel_cpus && CLADEFS_TEST_HERE=1 CLADEFS_TEST_PARTS=unit "$root/scripts/test.sh" ;;
+        firecracker) bazel_cpus && CLADEFS_FIRECRACKER_TESTS=all CLADEFS_TEST_PARTS=firecracker "$root/scripts/test.sh" ;;
         guest) guest ;;
         guest:*) guest "${part#guest:}" ;;
     esac 2>&1 | tee "$log" || status=$?
@@ -103,19 +143,11 @@ for part in "${parts[@]}"; do
         failed+=("$part")
         echo "=== $part: failed ($status) after $(( SECONDS - started )) s"
     else
-        echo "=== $part: passed in $(( SECONDS - started )) s"
+        echo "=== $part: $did in $(( SECONDS - started )) s"
     fi
 done
-# What the parts said, but for the cells, images and artifacts: to bring back from a rented node.
-# As root, whose the guests' files are, some in directories no one else may read.
-as_root() { if (( EUID == 0 )); then "$@"; else sudo -n "$@"; fi; }
-# shellcheck disable=SC2016 # $1 is the inner shell's
-as_root bash -c 'set -o pipefail; cd "$1" && find . \( -name tmp -o -name artifacts \) -prune -o \
-    \( -name "*.txt" -o -name "*.log" -o -name "*.json" \) -type f -print0 |
-    tar --null -T - -czf logs.tar.gz' _ "$results" ||
-    echo "test-cpu.sh: logs.tar.gz is missing or not whole" >&2
 if (( ${#failed[@]} )); then
-    echo "test-cpu.sh: failed on $vendor: ${failed[*]} (logs in $results)" >&2
+    echo "test-cpu.sh: failed${want:+ on $vendor}: ${failed[*]} (logs in $results)" >&2
     exit 1
 fi
-echo "test-cpu.sh: passed on $vendor: ${parts[*]} (logs in $results)"
+echo "test-cpu.sh: $did: ${parts[*]} (logs in $results)"

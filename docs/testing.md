@@ -81,7 +81,7 @@ For kernel-only builds on Linux, use `bazel build //guest/linux:vmlinux` (x86-64
 
 Production runs on Intel Xeon 6, while CI's runners and the usual test hosts are AMD.
 Run [scripts/intel-checks.py](../scripts/intel-checks.py) for a change to what the CPU's vendor can decide: KVM's use, the VMM, CPU templates, the guest kernel, or encryption and checksums.
-It rents an Intel node on AWS through `hotbed cloud`, runs the checkout's unit tests, the VMM's own tests and the nightly guest suite there, brings back their logs, and deletes the node.
+It builds the checkout's unit tests, the VMM's own tests and the nightly guest suite on one of hotbed's usual nodes, rents an Intel node on AWS through `hotbed cloud`, runs them there in copies of that workspace, brings back their logs, and deletes the node.
 It costs a few dollars at most, and `hotbed cloud offers --provider aws` has the prices.
 
 On an Intel KVM host of your own, run what it runs there with `scripts/test-cpu.sh intel`, which refuses any other vendor's CPU.
