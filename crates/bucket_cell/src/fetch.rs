@@ -28,7 +28,7 @@
 //! collector deleted, holding other extents than a reader's index says. Neither CRCs
 //! nor keys tell such an object from the one deleted; its footer, which names what it holds, does,
 //! and an object that holds no longer what a reader's index says is read as one gone: lost there,
-//! as its cell's writer may have relocated the extent since (doc-27). The footer and the table are
+//! as an older build, its cell's writer, may have moved the extent since (doc-27). The footer and the table are
 //! tied to one version of an object by their CRCs, which the trailer and the table hold, and the
 //! parts by theirs, which the table holds.
 //!
@@ -526,8 +526,8 @@ impl<B: Bucket> Fetcher<B> {
     /// `len` bytes at `offset` in `extent`, at `location`: as many as it holds. The object at a key
     /// holds the extent where its footer says. One there that names it not, or whose parts fail
     /// the CRCs its tail gives, is corrupt: a key names one object for good (TASK-407). One gone
-    /// is [`Error::Lost`]: cladefs: its cell's writer may have relocated the extent since, which
-    /// its reader looks up again (doc-27).
+    /// is [`Error::Lost`]: cladefs: an older build, its cell's writer, may have moved the extent
+    /// since, which its reader looks up again (doc-27).
     pub async fn read(
         &self,
         extent: ExtentId,

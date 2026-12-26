@@ -97,7 +97,6 @@ impl PlanShape {
 pub(super) struct Classified {
     pub(super) dead: Vec<ExtentId>,
     pub(super) sparse: Vec<(ExtentId, u32)>,
-    pub(super) overflow_sparse: Vec<(ExtentId, u32)>,
     pub(super) live_updates: Vec<(ExtentId, u32)>,
 }
 
@@ -126,7 +125,7 @@ impl Pages {
             nodes: Vec::new(),
             counts: self.tree.counts.clone(),
             root: self.committed.clone(),
-            overflow_sparse: self.pending_sparse.clone(),
+            sparse: self.sparse.clone(),
             dead: Vec::new(),
             live_updates: Vec::new(),
             promoted_owners: Vec::new(),
@@ -146,16 +145,18 @@ impl Pages {
         mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
     ) -> Result<Plan, Error> {
-        self.plan_cancellable(device, mint, max_blocks, None).await
+        self.plan_cancellable(device, mint, max_blocks, None, None).await
     }
 
     /// Cancellable variant of [`Pages::plan`] that stops before committing if `cancel` is set
-    /// during cold metadata/owner reads (board 18707).
+    /// during cold metadata/owner reads (board 18707). The live blocks of what is `relocating` it
+    /// writes again too, as it does a sparse extent's ([`Relocating`]).
     pub async fn plan_cancellable(
         &mut self,
         device: &dyn Device,
         mut mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
+        relocating: Option<&mut Relocating>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Plan, Error> {
         check_cancel(cancel)?;
@@ -168,12 +169,13 @@ impl Pages {
         assert!(self.cut <= old_n.min(n), "cut at {} of {old_n} and {n}", self.cut);
         let shape = PlanShape { counts, old_counts, height, old_height };
         let JournalFold { promoted_extents, promoted_owners, promoted_chunks, mut rewritten } =
-            self.fold_journal(device, cancel).await?;
+            self.fold_journal(device, relocating.as_deref(), cancel).await?;
         check_cancel(cancel)?;
         let journal_rewritten_chunks = rewritten.len() as u64;
         let sparse_t0 = crate::Timer::start();
-        let forced =
-            self.compact_sparse(device, &shape, &promoted_chunks, &mut rewritten, cancel).await?;
+        let forced = self
+            .compact_sparse(device, &shape, &promoted_chunks, &mut rewritten, relocating, cancel)
+            .await?;
         check_cancel(cancel)?;
         let sparse_chunks = (rewritten.len() as u64).saturating_sub(journal_rewritten_chunks);
         let plan_sparse_ns = sparse_t0.elapsed_ns();
@@ -184,7 +186,7 @@ impl Pages {
             self.collect_changes(device, &shape, &mut scratch, &promoted_chunks, forced, cancel)
                 .await?;
             self.scan_liveness(device, &shape, &mut scratch, cancel).await?;
-            let Classified { dead, sparse, overflow_sparse, live_updates } =
+            let Classified { dead, sparse, live_updates } =
                 self.classify(&scratch, &promoted_extents)?;
             let mut layout = self.layout(
                 &mut scratch,
@@ -198,6 +200,7 @@ impl Pages {
                 self.rebuild(&shape, &mut scratch, &mut mint, &mut layout)?;
             let Layout { data, owners, extents, changed_ranges, .. } = layout;
             let counts = shape.counts;
+            let named = sparse.iter().take(SPARSE_KEPT).copied().collect();
             Ok(Plan {
                 data,
                 owners,
@@ -205,8 +208,8 @@ impl Pages {
                 changed: changed_ranges,
                 nodes,
                 counts,
-                root: TreeRoot { size: self.size, height, top, sparse },
-                overflow_sparse,
+                root: TreeRoot { size: self.size, height, top, sparse: named },
+                sparse,
                 dead,
                 live_updates,
                 promoted_owners,
@@ -366,8 +369,6 @@ impl Pages {
                 _ => {}
             }
         }
-        let overflow_sparse =
-            if sparse.len() > SPARSE_KEPT { sparse.split_off(SPARSE_KEPT) } else { Vec::new() };
         // Verify decoded journal extents are disjoint from `scratch.touched`, `tree.top`,
         // `sparse`, and resident radix-tree nodes before retiring them. Same-cell tree aliasing is
         // refused at decode via monotonic sequence ordering against `tree.top`; cross-cell
@@ -398,8 +399,7 @@ impl Pages {
                     entry.extent
                 );
                 ensure!(
-                    !self.committed.sparse.iter().any(|&(e, _)| e == entry.extent)
-                        && !self.pending_sparse.iter().any(|&(e, _)| e == entry.extent),
+                    !self.sparse.iter().any(|&(e, _)| e == entry.extent),
                     "corrupt root: delta-journal extent {:?} aliases tree.sparse",
                     entry.extent
                 );
@@ -408,7 +408,7 @@ impl Pages {
                 }
             }
         }
-        Ok(Classified { dead, sparse, overflow_sparse, live_updates })
+        Ok(Classified { dead, sparse, live_updates })
     }
 
     pub(super) fn layout(
@@ -669,7 +669,7 @@ impl Pages {
             nodes,
             counts,
             root,
-            overflow_sparse,
+            sparse,
             dead,
             live_updates,
             promoted_owners,
@@ -732,7 +732,7 @@ impl Pages {
         (tree.top, tree.counts) = (root.top, counts);
         tree.trim();
         self.committed = root;
-        self.pending_sparse = overflow_sparse;
+        self.sparse = sparse;
         self.cut = n;
         if !self.journal.entries.is_empty() {
             self.journal.clear();
@@ -960,9 +960,9 @@ pub(crate) struct Plan {
     pub(super) counts: Vec<u64>,
     /// The contents, as the commit leaves them.
     pub root: TreeRoot,
-    /// Sparse extents beyond `SPARSE_KEPT` retained in memory for the next commit (review 477
-    /// #3013).
-    pub(super) overflow_sparse: Vec<(ExtentId, u32)>,
+    /// Every extent it leaves sparse, for the next commit to compact: `root` names the first
+    /// [`SPARSE_KEPT`] of them (review 477 #3013).
+    pub(super) sparse: Vec<(ExtentId, u32)>,
     /// The extents the commit leaves unreferenced.
     pub dead: Vec<ExtentId>,
     /// Updated post-commit live block counts for every extent touched by this commit.
@@ -976,6 +976,14 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// The bytes of the extents it writes, their owners included.
+    pub fn bytes(&self, block_size: usize) -> u64 {
+        let owners =
+            |&(_, blocks): &(ExtentId, u32)| u64::from(format::owner_blocks(blocks, block_size));
+        let owners: u64 = self.extents.iter().map(owners).sum();
+        self.data.len() as u64 + owners * block_size as u64
+    }
+
     /// The extents it writes.
     pub fn extents(&self) -> impl Iterator<Item = ExtentId> + '_ {
         self.extents.iter().map(|(extent, _)| *extent)

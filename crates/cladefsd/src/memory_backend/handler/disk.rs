@@ -19,6 +19,9 @@ pub(super) struct Disk {
     /// a detached disk and a newly attached disk on the same window region (board 15487).
     #[cfg(target_os = "linux")]
     pub(super) id: u64,
+    /// Has its image empty the extents its cell wants gone, unless it is read-only. Before
+    /// `blocks`, which it lets go of as it drops.
+    pub(super) _relocator: Option<cladefs_fs::Relocator>,
     /// `BlockDevice` paired with its [`AsyncCell`] so `blocks` (`OpenCellDevice` ->
     /// `Arc<OpenCell>`) always drops before `cell`, releasing the final `OpenCell` asynchronously
     /// on `runtime` (board 15747).
@@ -507,6 +510,14 @@ impl Vm {
             self.next_disk_id = self.next_disk_id.wrapping_add(1).max(1);
             id
         };
+        let relocator = match cell.live_cell().filter(|_| !read_only) {
+            // A commit's pages are its worker's to commit, or to roll back.
+            Some(cell) => Some(
+                cladefs_fs::Relocator::start(cell, &blocks, block_device::Unflushed::Wait)
+                    .map_err(Error::Storage)?,
+            ),
+            None => None,
+        };
         let private_budget_pages = self.reclaim.disk_private_bytes / ps;
         #[cfg(target_os = "linux")]
         let monitor = Arc::new(disk_metrics::Monitor {
@@ -531,6 +542,7 @@ impl Vm {
             monitor,
             #[cfg(target_os = "linux")]
             id: disk_id,
+            _relocator: relocator,
             blocks: CellBlocks::new(blocks, cell.clone()),
             nodes: HashMap::new(),
             lazy_ranges,

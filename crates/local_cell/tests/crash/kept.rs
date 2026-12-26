@@ -123,14 +123,10 @@ impl Host {
             keys: bucket_cell::keys::testing::host(),
         };
         // Checkpoints often, so that the collector's passes find segments recoveries no longer
-        // read, which they delete. cladefs: no relocation rounds (doc-27): their commits, which
-        // change nothing a guest reads, take commit numbers the workload's model, by its own
-        // commits' numbers, has no place for. The simulation's relocations profile crashes hosts
-        // relocating, its oracle collapsing their commits (`sim`'s `applied`).
+        // read, which they delete.
         let options = upload::Options {
             interval,
             checkpoint_every: CHECKPOINT_EVERY,
-            relocate: false,
             inline_cleanup: self.inline_cleanup,
             ..upload::Options::default()
         };

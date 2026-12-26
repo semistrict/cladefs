@@ -91,6 +91,9 @@ pub type Durable = Arc<dyn Fn() -> BoxFuture<'static, Result<(), Error>> + Send 
 
 /// A SQLite cell's database. See the module docs.
 pub struct Database {
+    /// Has its image empty the extents its cell wants gone ([`Database::relocate_for`]).
+    #[cfg(not(madsim))]
+    relocator: std::sync::OnceLock<cladefs::Relocator>,
     backend: Backend,
     locks: Locks,
     held: Mutex<Held>,
@@ -115,6 +118,8 @@ impl Drop for Database {
 impl Database {
     pub(crate) fn new(blocks: Arc<BlockDevice>, durable: Option<Durable>) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(not(madsim))]
+            relocator: Default::default(),
             backend: Backend::Local(blocks),
             locks: Locks::default(),
             held: Mutex::default(),
@@ -122,9 +127,24 @@ impl Database {
         })
     }
 
+    /// Relocates for `cell`, which its image is on, until it closes.
+    #[cfg(not(madsim))]
+    pub(crate) fn relocate_for(&self, cell: &cladefs::OpenCell) -> Result<(), Error> {
+        let Backend::Local(blocks) = &self.backend else {
+            anyhow::bail!("the daemon relocates for the cells whose images it has");
+        };
+        // Never in the midst of a transaction, whose pages are written before it commits.
+        let relocator = cladefs::Relocator::start(cell, blocks, block_device::Unflushed::Wait)?;
+        let first = self.relocator.set(relocator).is_ok();
+        anyhow::ensure!(first, "relocated for already");
+        Ok(())
+    }
+
     #[cfg(all(target_os = "linux", not(madsim)))]
     pub(crate) fn from_daemon(daemon: Arc<crate::daemon::DaemonBlock>) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(not(madsim))]
+            relocator: Default::default(),
             backend: Backend::Daemon(daemon),
             locks: Locks::default(),
             held: Mutex::default(),
@@ -208,6 +228,10 @@ impl Database {
 
     /// Closes the device: every commit is durable already.
     pub fn close(&self) -> Result<(), Error> {
+        #[cfg(not(madsim))]
+        if let Some(relocator) = self.relocator.get() {
+            relocator.stop_blocking();
+        }
         match &self.backend {
             Backend::Local(blocks) => blocks.close(),
             #[cfg(all(target_os = "linux", not(madsim)))]

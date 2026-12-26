@@ -6,15 +6,16 @@
 //! `block_device`:
 //! - Root, radix-tree node, extent owners list, and dying-list decoding, seeded
 //!   from `formats/block-device`.
-//! - Stateful write/read/discard/zero/resize/stage/abort_staged/flush/crash+reopen sequences
+//! - Stateful write/read/discard/zero/resize/stage/abort_staged/flush/relocate/crash+reopen sequences
 //!   (both unmapped and mapped with `CopyingWindow`) verified byte-for-byte against an exact
 //!   in-memory byte vector model.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use block_device::testing::CopyingWindow;
-use block_device::{BlockDevice, Options};
+use block_device::{BlockDevice, Options, Relocated, Unflushed};
 use extent_device::fake_device::FakeDevice;
 use extent_device::{DeviceHolder, ExtentId};
 use fuzz_engine::mutator::Rng;
@@ -251,6 +252,8 @@ fn fuzz_block_device_stateful_reference_model() {
         vec![1, 0, 0, 1, 0, 1, 8, 6, 0, 2, 7, 1, 0, 4, 20, 5, 8, 2],
         // Exercise mapped window + writes + discard + flush + fetch + reopen.
         vec![0, 1, 1, 0, 4, 16, 0, 0, 12, 5, 9, 2, 0, 2, 5, 8, 3],
+        // Exercise write + flush + relocate everything + crash + reopen + relocate again.
+        vec![0, 0, 0, 0, 1, 0, 1, 7, 1, 5, 0, 10, 255, 255, 0, 8, 10, 255, 255, 1],
     ];
 
     let cfg = FuzzConfig::new("block_device_stateful")
@@ -286,7 +289,7 @@ fn fuzz_block_device_stateful_reference_model() {
             if cur.is_empty() {
                 break;
             }
-            let op = cur.u8() % 10;
+            let op = cur.u8() % 11;
             match op {
                 // 0: Write (aligned or unaligned, may grow device).
                 0 => {
@@ -434,6 +437,44 @@ fn fuzz_block_device_stateful_reference_model() {
                         "step {step}: leaked orphan extents after reopen"
                     );
                     blocks.check().expect("check after reopen");
+                }
+                // 10: Relocate some of the extents the device holds, whatever they are: the tree's,
+                // the journal's, dying ones, lists of them.
+                10 => {
+                    let mask = u64::from(cur.u8()) << 8 | u64::from(cur.u8());
+                    let held = blocks.device().extents().into_iter().enumerate();
+                    let asked: Vec<_> = held
+                        .filter(|(at, _)| mask >> (at % 16) & 1 == 1)
+                        .map(|(_, extent)| (extent, blocks.device().extent_len(extent).unwrap()))
+                        .collect();
+                    let unflushed = if cur.bool() { Unflushed::Flush } else { Unflushed::Wait };
+                    let flushes = dirty_since_flush && unflushed == Unflushed::Flush;
+                    let relocate = || {
+                        let read = futures::executor::block_on(blocks.read_relocating(&asked));
+                        read.expect("read_relocating").map(|relocating| {
+                            blocks.relocate(relocating, unflushed).expect("relocate")
+                        })
+                    };
+                    let mut relocated = relocate();
+                    if flushes && matches!(relocated, Some(Relocated::Emptied(_))) {
+                        committed_model = live_model.clone();
+                        dirty_since_flush = false;
+                        // What it flushed first may have had the journal's extents the tree's.
+                        relocated = relocate();
+                    }
+                    match relocated {
+                        Some(Relocated::Busy(_)) => {
+                            assert!(dirty_since_flush, "step {step}: busy, clean")
+                        }
+                        Some(Relocated::Emptied(_)) | None => {
+                            let live = blocks.live_extents().expect("extents after relocating");
+                            for (extent, _) in &asked {
+                                assert!(!live.contains(extent), "step {step}: {extent:?} live");
+                            }
+                            blocks.free_dying(&AtomicBool::new(false)).expect("free_dying");
+                        }
+                    }
+                    assert_full_image_eq(&blocks, &live_model, "after relocating");
                 }
                 // 9: Mapped window fetch/unfetch or extent runs query.
                 _ => {

@@ -1275,12 +1275,6 @@ pub fn uploaders_on(host: &crate::Host) -> tokio::sync::watch::Receiver<usize> {
     local_cell::upload::uploaders_on(host.local())
 }
 
-/// cladefs: the budget of the GETs of `host`'s fetchers and the memory they keep in (doc-27).
-pub fn fetching_on(host: &crate::Host) -> local_cell::upload::Fetching {
-    let state = host.bucket_state();
-    local_cell::upload::Fetching { budgets: state.budget.clone(), memory: state.memory.clone() }
-}
-
 /// cladefs: `host`'s fetcher memory, whose tails and unified recent/unpacked parts the memory
 /// governor counts and evicts (board 6026).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1374,15 +1368,15 @@ pub fn upload_memory() -> UploadMemory {
 }
 
 /// cladefs: what [`HostFetcher::read_following`] / [`HostFetcher::read_following_chunks`] read:
-/// fetched bytes, or what the cell holds, found again, the extent relocated into it.
+/// fetched bytes, or what the cell holds, found again, the extent moved into it.
 pub enum Followed<T, F = Vec<u8>> {
     Fetched(F),
     Here(T),
 }
 
 /// cladefs: the most times a fetch looks its extent up again, its object found gone: each one is
-/// another relocation acknowledged meanwhile ([`HostFetcher::read_following`]), which a fetch
-/// outlives seldom (doc-27).
+/// another relocation, by a build that moved extents, acknowledged meanwhile
+/// ([`HostFetcher::read_following`]), which a fetch outlives seldom (doc-27).
 const RELOCATED_MOST: usize = 8;
 
 /// Reads the extents an open cell holds whose data is in object storage

@@ -218,8 +218,7 @@ impl Pages {
                 "corrupt root: delta-journal extent {extent:?} aliases tree.top"
             );
             ensure!(
-                !self.committed.sparse.iter().any(|&(e, _)| e == extent)
-                    && !self.pending_sparse.iter().any(|&(e, _)| e == extent),
+                !self.sparse.iter().any(|&(e, _)| e == extent),
                 "corrupt root: delta-journal extent {extent:?} aliases tree.sparse"
             );
         }
@@ -489,12 +488,13 @@ impl Pages {
     pub(super) async fn fold_journal(
         &self,
         device: &dyn Device,
+        relocating: Option<&Relocating>,
         cancel: Option<&AtomicBool>,
     ) -> Result<JournalFold, Error> {
         let block_size = self.block_size();
         // Promote self-owned delta-journal extents (`journal_owned`, carrying valid owners
-        // trailers and still >= 1/sparse_denom live) directly into the radix tree without
-        // rewriting their data blocks; fold any remaining (older unowned or sparse) journal chunks
+        // trailers and still >= 1/sparse_denom live, and not relocating) directly into the radix
+        // tree without rewriting their data blocks; fold any remaining (older unowned or sparse) journal chunks
         // into `rewritten` before sparse compaction so newer journal bytes take precedence over
         // stale blocks in sparse radix-tree extents.
         let mut promoted_extents: HashMap<ExtentId, u32> = HashMap::new();
@@ -506,6 +506,7 @@ impl Pages {
                 let mut promote = |entry: &JournalEntry, live: u32| {
                     if self.journal_owned.contains(&entry.extent)
                         && !self.unverified_journal.contains(&entry.extent)
+                        && !relocating.is_some_and(|asked| asked.empties(entry.extent))
                     {
                         if live > 0
                             && (live as u64) * self.sparse_denom
@@ -610,6 +611,11 @@ pub(crate) struct JournalPlan {
 }
 
 impl JournalPlan {
+    /// The bytes of the extent it writes.
+    pub fn bytes(&self) -> u64 {
+        (self.dirty_buf_len + self.data.len()) as u64
+    }
+
     /// Writes the single delta-journal extent (carrying its optional owners trailer) and commits
     /// `root` with `POST_BARRIER` on the final piece, invoking `on_durable` as soon as the barrier
     /// is durable on disk.

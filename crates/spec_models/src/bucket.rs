@@ -177,6 +177,10 @@ pub struct CanFlags {
     pub seg: bool,
     pub own: bool,
     pub free: bool,
+    /// A writer commits an extent of its cell again as it is, in another segment, as builds did
+    /// until 2026-12-26: what they left in buckets, which any build reads, collects and forks. A
+    /// writer since relocates by writing what is live of the extent in ones it mints, and freeing
+    /// it (doc-27): `mint`, `seg` and `free`.
     pub relocate: bool,
     pub restore: bool,
     pub delete: bool,

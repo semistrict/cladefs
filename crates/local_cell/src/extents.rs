@@ -335,12 +335,13 @@ impl Extents {
         }
     }
 
-    /// cladefs: `extent`, held, its data at `data` now, as a seal, an acknowledgement or a
-    /// relocation places it: returns where it was. One of the bucket's layer is the cell's own
-    /// layer's from then on, over it.
+    /// cladefs: `extent`, held, its data at `data` now, as a seal or an acknowledgement
+    /// places it: returns where it was. One of the bucket's layer is the cell's own layer's from
+    /// then on, over it.
     pub fn place(&mut self, extent: &ExtentId, data: Data) -> Data {
         let Some(entry) = self.own.get_mut(extent) else {
-            // Held in the bucket's layer still: its own over it, as a relocation places it.
+            // Held in the bucket's layer still: its own over it, as the log of a build whose cells
+            // copied the extents they relocated has it moved.
             let at = self.in_bucket(extent).expect("an extent placed is held").clone();
             self.insert(*extent, Extent { len: at.len, data });
             return Data::Bucket(at);
@@ -404,7 +405,7 @@ impl Extents {
     }
 
     /// cladefs: the extents it holds in the bucket in each of the objects `keys` names, where they
-    /// are, by offset: what a relocation round reads to relocate out of them (doc-27). One walk of
+    /// are, by offset: what a relocation round has relocated (doc-27). One walk of
     /// every extent it holds, for all of them.
     pub fn held_in(&self, keys: &HashSet<String>) -> HashMap<String, Vec<(ExtentId, Location)>> {
         let mut held: HashMap<String, Vec<(ExtentId, Location)>> = HashMap::new();

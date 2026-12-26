@@ -280,7 +280,6 @@ pub(super) fn keeping_for(
     Ok(local_cell::upload::Options {
         cache,
         held,
-        fetching: Some(cladefs_core::bucket::fetching_on(&daemon.host)),
         token,
         interval,
         upload_closed: upload_closed(),

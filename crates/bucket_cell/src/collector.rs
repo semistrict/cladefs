@@ -65,9 +65,9 @@
 //! after that names what the pass kept, or what it never listed: what a fork after a state read
 //! inherited, that state holds, or a later object; and a fork before it that state names.
 //!
-//! cladefs: it compacts nothing, and holds no key (doc-27): writers relocate out of their cells'
-//! sparse segments themselves, in commits of their own, and what a pass keeps and deletes it
-//! decides by metadata alone, authenticated, not encrypted.
+//! cladefs: it compacts nothing, and holds no key (doc-27): writers have what is live in their
+//! cells' sparse segments written again themselves, and what a pass keeps and deletes it decides by
+//! metadata alone, authenticated, not encrypted.
 //!
 //! A pass reads records and recovers cells many at once, and deletes objects in batches where the
 //! backend deletes so (TASK-395.5); what forks inherited together, their parent's state where they
@@ -2113,8 +2113,8 @@ impl CellDataKeep<'_> {
         }
         match data {
             CellData::Checkpoint { .. } => !self.touched.contains(key) && !self.ahead(data),
-            // Once a checkpoint covers it, if its extents are dead, or relocated by its cell's
-            // writer (doc-27); but one its head may yet name ([`Self::ahead`]).
+            // Once a checkpoint covers it, if its extents are dead, or moved by an older build's
+            // relocation (doc-27); but one its head may yet name ([`Self::ahead`]).
             CellData::Segment { .. } => {
                 !self.named.contains(key) && !self.touched.contains(key) && !self.ahead(data)
             }

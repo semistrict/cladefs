@@ -10,7 +10,7 @@
 //! taking still, so a writer taken over can add nothing to the cell. Forks record the version they
 //! were made of, and inherit the parent's extents without copying them. The collector deletes what
 //! no live cell can reach, and a writer what its own cell no longer needs. The collector compacts
-//! nothing and holds no key: writers relocate what their cells keep (doc-27).
+//! nothing and holds no key: writers relocate what is live out of sparse segments (doc-27).
 //!
 //! The object store is anything with conditional writes ([`Bucket`]): S3 and GCS through the
 //! `object_store` crate ([`object_bucket::ObjectBucket`]) over cladefs's HTTP client ([`client`]),
@@ -546,7 +546,7 @@ rules! {
     dropped_named,
     /// cladefs: a trusted reader takes a live cell's progress to its newest state's end, never
     /// through segments landed past it ([`states::trusted`], doc-33): one landed there, not
-    /// acknowledged, relocating an extent, would otherwise make a pass delete what the writer's
+    /// acknowledged, freeing an extent, would otherwise make a pass delete what the writer's
     /// state still reads.
     /// Spec: `bucket/NoCollectorToStateEnd` (`crates/spec_models/src/bucket.rs`).
     collector_to_state_end,

@@ -222,7 +222,7 @@ pub(super) async fn run_connection(
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         disk_resizing: tokio::sync::Mutex::new(()),
         #[cfg(all(target_os = "macos", not(madsim)))]
-        dax_disk: tokio::sync::Mutex::new(None),
+        dax_disk: Arc::default(),
         versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
         closing: AtomicBool::new(false),
         peer_gone: AtomicBool::new(false),
@@ -1053,8 +1053,12 @@ impl Drop for Connection {
     fn drop(&mut self) {
         // Drop any DAX-window disk (`BlockDevice` -> `OpenCellDevice` -> `Arc<OpenCell>`) before
         // taking `self.open_cell` so `Arc::into_inner(open_cell)` sees the last strong reference.
+        // A relocation has it locked only if the connection goes without its teardown, which
+        // detaches it: that lets go of it itself, soon.
         #[cfg(all(target_os = "macos", not(madsim)))]
-        drop(self.dax_disk.get_mut().take());
+        if let Ok(mut disk) = self.dax_disk.try_lock() {
+            drop(disk.take());
+        }
         let open_cell = self.open_cell.take();
         let read_only_cell = self.read_only_cell.take();
         let disk_version = self.disk_version.take();

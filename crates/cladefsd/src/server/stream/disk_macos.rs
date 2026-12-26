@@ -5,6 +5,9 @@
 //! macOS DAX disk operations.
 
 use super::*;
+use block_device::{Relocated, Relocating, Unflushed};
+use cladefs_fs::{Relocator, Stopping};
+use std::sync::Weak;
 
 impl Connection {
     /// macOS's VMs have no memory backend, so no pmem-window disk.
@@ -75,7 +78,21 @@ impl Connection {
                 ));
             }
         };
+        let relocator = if how.read_only {
+            None
+        } else {
+            let (disk, cell) = (Arc::downgrade(&self.dax_disk), Arc::downgrade(open_cell));
+            let peer = Arc::clone(&self.peer);
+            let relocator = Relocator::start_with(open_cell, &blocks, move |_, read, stopping| {
+                relocate(disk.clone(), cell.clone(), Arc::clone(&peer), read, stopping)
+            });
+            Some(relocator.map_err(|err| {
+                log::error!("cladefsd: relocating for cell {}: {err:#}", open_cell.cell());
+                Errno::EIO
+            })?)
+        };
         *guard = Some(DaxDisk {
+            relocator,
             blocks,
             window_len,
             size,
@@ -169,56 +186,6 @@ impl Connection {
         self.flush_dax_disk_with_capacity(disk, open_cell, None, None).await
     }
 
-    pub(super) async fn refresh_dax_disk_ranges(
-        &self,
-        disk: &DaxDisk,
-        open_cell: &OpenCell,
-        ranges: &[std::ops::Range<u64>],
-    ) -> Result<(), Errno> {
-        let mut mappings = Vec::new();
-        for range in ranges {
-            let len = range.end.saturating_sub(range.start);
-            if len == 0 {
-                continue;
-            }
-            let runs = disk.blocks.runs(range.start, len).map_err(|err| {
-                log::error!(
-                    "cladefsd: listing live DAX disk runs at {:#x}..{:#x}: {err:#}",
-                    range.start,
-                    range.end
-                );
-                Errno::EIO
-            })?;
-            for (run, contents) in runs {
-                let run_len = run.end - run.start;
-                if run_len == 0 {
-                    continue;
-                }
-                let mapped = match contents {
-                    None | Some(block_device::Contents::Zeros) => {
-                        cladefs_core::MappingContents::Zeros
-                    }
-                    Some(block_device::Contents::Extent { extent, offset: at }) => {
-                        cladefs_core::MappingContents::Extent {
-                            extent: ExtentId::new(extent.cell, extent.sequence),
-                            offset: at,
-                        }
-                    }
-                };
-                mappings.push(WindowMapping {
-                    window_offset: run.start,
-                    len: run_len,
-                    contents: mapped,
-                });
-            }
-        }
-        if !mappings.is_empty() {
-            open_cell.map_many_keeping_private(&mappings).await?;
-            self.peer.acks.made_taking().await;
-        }
-        Ok(())
-    }
-
     pub(super) async fn flush_dax_disk_with_capacity(
         &self,
         disk: &mut DaxDisk,
@@ -254,34 +221,7 @@ impl Connection {
         }
         let dying = disk.blocks.ready_dying_extents();
         if !dying.is_empty() {
-            let ranges = open_cell.mapped_ranges_of_extents(&dying)?;
-            if !ranges.is_empty() {
-                self.refresh_dax_disk_ranges(disk, open_cell, &ranges).await?;
-            }
-            drop(pin);
-            let cancel = std::sync::atomic::AtomicBool::new(false);
-            disk.blocks.reclaim_deferred_dying(&cancel);
-            // Defense in depth: every mapping of `dying` was remapped before `reclaim_deferred_dying`
-            // ran, so `OpenCell::free` must never hit a live window mapping. If this invariant is
-            // ever violated, mark the disk failed and revoke the entire DAX window with
-            // `Private::End` (hotbed review 596 #3793, review 597 #3799) so resident translations
-            // — including any corrupt privatized zero pages — cannot keep serving the guest, then
-            // fail hard with `EIO`.
-            if open_cell.window_freed_seq() != freed_before {
-                log::error!(
-                    "cladefsd: DAX disk reclaim unexpectedly freed a mapped extent; marking disk \
-                     failed and revoking DAX window mappings"
-                );
-                disk.failed = true;
-                if let Err(err) = open_cell.unmap(0, disk.window_len) {
-                    log::error!(
-                        "cladefsd: revoking DAX window after invariant violation failed: {err}"
-                    );
-                } else {
-                    self.peer.acks.made_taking().await;
-                }
-                return Err(Errno::EIO);
-            }
+            disk.reclaim(open_cell, &self.peer, freed_before, pin, &dying, false).await?;
         }
         Ok(())
     }
@@ -463,10 +403,150 @@ impl Connection {
     }
 
     pub(in crate::server) async fn detach_disk(&self) {
-        self.dax_disk.lock().await.take();
+        let disk = self.dax_disk.lock().await.take();
+        // Unlocked, as a relocation may be waiting for it.
+        if let Some(relocator) = disk.as_ref().and_then(|disk| disk.relocator.as_ref()) {
+            relocator.stop().await;
+        }
     }
 }
 
 impl Connection {
     pub(super) fn prefault_pmem(&self, _: u64, _: u64) {}
+}
+
+impl DaxDisk {
+    /// Maps what the last flush has in `ranges`, and waits until the guest no longer reaches what
+    /// was there.
+    async fn refresh_ranges(
+        &self,
+        open_cell: &OpenCell,
+        peer: &Peer,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<(), Errno> {
+        let mut mappings = Vec::new();
+        for range in ranges {
+            let len = range.end.saturating_sub(range.start);
+            if len == 0 {
+                continue;
+            }
+            let runs = self.blocks.runs(range.start, len).map_err(|err| {
+                log::error!(
+                    "cladefsd: listing live DAX disk runs at {:#x}..{:#x}: {err:#}",
+                    range.start,
+                    range.end
+                );
+                Errno::EIO
+            })?;
+            for (run, contents) in runs {
+                let run_len = run.end - run.start;
+                if run_len == 0 {
+                    continue;
+                }
+                let mapped = match contents {
+                    None | Some(block_device::Contents::Zeros) => {
+                        cladefs_core::MappingContents::Zeros
+                    }
+                    Some(block_device::Contents::Extent { extent, offset: at }) => {
+                        cladefs_core::MappingContents::Extent {
+                            extent: ExtentId::new(extent.cell, extent.sequence),
+                            offset: at,
+                        }
+                    }
+                };
+                mappings.push(WindowMapping {
+                    window_offset: run.start,
+                    len: run_len,
+                    contents: mapped,
+                });
+            }
+        }
+        if !mappings.is_empty() {
+            open_cell.map_many_keeping_private(&mappings).await?;
+            peer.acks.made_taking().await;
+        }
+        Ok(())
+    }
+
+    /// Maps what replaced `dying`, its extents dying, wherever the window still maps them, then
+    /// lets go of `pin`, held since before the flush they died in, and frees them. `freed_before`
+    /// is the window's count of mapped extents freed then. If `commit`, commits the frees, which the
+    /// next flush does otherwise.
+    async fn reclaim(
+        &mut self,
+        open_cell: &OpenCell,
+        peer: &Peer,
+        freed_before: u64,
+        pin: block_device::PinnedRuns,
+        dying: &[extent_device::ExtentId],
+        commit: bool,
+    ) -> Result<(), Errno> {
+        let ranges = open_cell.mapped_ranges_of_extents(dying)?;
+        if !ranges.is_empty() {
+            self.refresh_ranges(open_cell, peer, &ranges).await?;
+        }
+        drop(pin);
+        if commit {
+            cladefs_fs::free_dying(&self.blocks).await.map_err(|err| {
+                log::error!("cladefsd: freeing what a DAX disk relocated: {err:#}");
+                Errno::EIO
+            })?;
+        } else {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            self.blocks.reclaim_deferred_dying(&cancel);
+        }
+        // Defense in depth: every mapping of `dying` was remapped before `reclaim_deferred_dying`
+        // ran, so `OpenCell::free` must never hit a live window mapping. If this invariant is
+        // ever violated, mark the disk failed and revoke the entire DAX window with
+        // `Private::End` (hotbed review 596 #3793, review 597 #3799) so resident translations
+        // — including any corrupt privatized zero pages — cannot keep serving the guest, then
+        // fail hard with `EIO`.
+        if open_cell.window_freed_seq() != freed_before {
+            log::error!(
+                "cladefsd: DAX disk reclaim unexpectedly freed a mapped extent; marking disk \
+                 failed and revoking DAX window mappings"
+            );
+            self.failed = true;
+            if let Err(err) = open_cell.unmap(0, self.window_len) {
+                log::error!(
+                    "cladefsd: revoking DAX window after invariant violation failed: {err}"
+                );
+            } else {
+                peer.acks.made_taking().await;
+            }
+            return Err(Errno::EIO);
+        }
+        Ok(())
+    }
+}
+
+/// Relocates what was `read` of the image of `disk`, unless it has discards the guest has not
+/// flushed, or is detached; has the window map what replaced the extents dying; and frees them.
+async fn relocate(
+    disk: Weak<tokio::sync::Mutex<Option<DaxDisk>>>,
+    open_cell: Weak<OpenCell>,
+    peer: Arc<Peer>,
+    read: Option<Relocating>,
+    mut stopping: Stopping,
+) -> anyhow::Result<Option<u64>> {
+    let (Some(disk), Some(open_cell)) = (disk.upgrade(), open_cell.upgrade()) else {
+        return Ok(None);
+    };
+    let mut disk = tokio::select! {
+        biased;
+        () = stopping.stopped() => return Ok(None),
+        disk = disk.lock() => disk,
+    };
+    let Some(disk) = disk.as_mut().filter(|disk| !disk.failed) else { return Ok(None) };
+    let freed_before = open_cell.window_freed_seq();
+    let pin = disk.blocks.pin_runs();
+    let relocated = match read {
+        Some(read) => cladefs_fs::relocate(&disk.blocks, read, Unflushed::Wait).await,
+        None => Ok(Relocated::Emptied(0)),
+    };
+    disk.failed |= disk.blocks.is_failed();
+    let Relocated::Emptied(written) = relocated? else { return Ok(None) };
+    let dying = disk.blocks.dying_extents();
+    disk.reclaim(&open_cell, &peer, freed_before, pin, &dying, true).await?;
+    Ok(Some(written))
 }

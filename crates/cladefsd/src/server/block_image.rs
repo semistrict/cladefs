@@ -11,7 +11,8 @@
 
 use super::*;
 use block_device::ranges::{add_range, sub_range};
-use block_device::{BlockDevice, Contents};
+use block_device::{BlockDevice, Contents, Relocated, Relocating, Unflushed};
+use cladefs_fs::{Relocator, Stopping};
 use cladefs_wire::codec::{BlockAttached, BlockRun};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -359,6 +360,8 @@ pub(super) struct BlockImage {
     blocks: Arc<BlockDevice>,
     read_only: bool,
     queue: Option<Arc<BlockQueue>>,
+    /// Has the flusher empty the extents its cell wants gone.
+    relocator: Option<Relocator>,
     flusher: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -418,17 +421,26 @@ impl BlockImage {
             open_block_device(open_cell_for_dev, read_only, daemon.memory.block_buffers.clone())
                 .await?;
         let (blocks, size, block_size) = opened;
-        let (queue, flusher) = if read_only {
-            (None, None)
+        let (queue, relocator, flusher) = if read_only {
+            (None, None, None)
         } else {
             let queue = Arc::new(BlockQueue::new(in_flight));
+            let (relocate, relocations) = tokio::sync::mpsc::channel(1);
+            let relocator = Relocator::start_with(&open_cell, &blocks, move |_, read, stopping| {
+                relocate_by_flusher(relocate.clone(), read, stopping)
+            })
+            .map_err(|err| {
+                log::error!("cladefsd: relocating for cell {}: {err:#}", open_cell.cell());
+                Errno::EIO
+            })?;
             let q = Arc::clone(&queue);
             let b = Arc::clone(&blocks);
             let c = open_cell.clone();
-            let handle = daemon.spawn(run_flusher(q, b, c, peer));
-            (Some(queue), Some(handle))
+            let handle = daemon.spawn(run_flusher(q, relocations, b, c, peer));
+            (Some(queue), Some(relocator), Some(handle))
         };
-        let image = Arc::new(Self { blocks, read_only, queue, flusher: Mutex::new(flusher) });
+        let flusher = Mutex::new(flusher);
+        let image = Arc::new(Self { blocks, read_only, queue, relocator, flusher });
         Ok((image, BlockAttached { size, block_size }))
     }
 
@@ -449,8 +461,13 @@ impl BlockImage {
             Errno::EIO
         })?;
         let block_size = blocks.block_size() as u32;
-        let image =
-            Arc::new(Self { blocks, read_only: true, queue: None, flusher: Mutex::new(None) });
+        let image = Arc::new(Self {
+            blocks,
+            read_only: true,
+            queue: None,
+            relocator: None,
+            flusher: Mutex::new(None),
+        });
         Ok((image, BlockAttached { size, block_size }))
     }
 
@@ -813,6 +830,9 @@ impl BlockImage {
                 s.pending_discards.clear();
             }
             queue.wake.notify_one();
+        }
+        if let Some(relocator) = &self.relocator {
+            relocator.stop().await;
         }
         let handle = self.flusher.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = handle
@@ -1178,6 +1198,61 @@ async fn abort_staged_blocks(blocks: Arc<BlockDevice>) -> bool {
     blocks.abort_staged_async().await.is_ok()
 }
 
+/// What a relocation read, for the flusher to write again between its commits, which no other's
+/// then fall in with, and what it answers: the bytes written to.
+struct Emptying {
+    read: Option<Relocating>,
+    done: tokio::sync::oneshot::Sender<anyhow::Result<u64>>,
+}
+
+/// Has the flusher at the other end of `flusher` relocate what was `read`, unless it ended.
+async fn relocate_by_flusher(
+    flusher: tokio::sync::mpsc::Sender<Emptying>,
+    read: Option<Relocating>,
+    mut stopping: Stopping,
+) -> anyhow::Result<Option<u64>> {
+    let (done, answer) = tokio::sync::oneshot::channel();
+    let answered = async {
+        // The flusher gone, its image is closed or failed: nothing is relocated any more.
+        flusher.send(Emptying { read, done }).await.ok()?;
+        // As above.
+        answer.await.ok()
+    };
+    tokio::select! {
+        biased;
+        () = stopping.stopped() => Ok(None),
+        answer = answered => answer.transpose(),
+    }
+}
+
+/// Relocates what `emptying` read, has the window map what replaced the extents dying, and frees
+/// them. The flusher's, with nothing staged.
+async fn relocate(
+    blocks: &Arc<BlockDevice>,
+    open_cell: &Arc<OpenCell>,
+    peer: &Arc<Peer>,
+    emptying: Emptying,
+) {
+    let Emptying { read, done } = emptying;
+    let relocated = async {
+        // Nothing is freed while the window may still map it.
+        let pin = blocks.pin_runs();
+        let written = match read {
+            Some(read) => match cladefs_fs::relocate(blocks, read, Unflushed::Wait).await? {
+                Relocated::Emptied(written) => written,
+                Relocated::Busy(_) => anyhow::bail!("changes no commit of the flusher's took"),
+            },
+            None => 0,
+        };
+        remap_dying(blocks, open_cell, peer, &blocks.dying_extents()).await?;
+        drop(pin);
+        cladefs_fs::free_dying(blocks).await?;
+        Ok(written)
+    };
+    // The relocator may have stopped since.
+    drop(done.send(relocated.await));
+}
+
 /// Remaps any live `DaxWindow` ranges referencing `dying` extents before releasing `pin` and
 /// reclaiming those dying extents (matching `disk_macos.rs`'s board 16110 sequence).
 async fn reclaim_dying_safely(
@@ -1191,7 +1266,30 @@ async fn reclaim_dying_safely(
         drop(pin);
         return Ok(());
     }
-    let ranges = open_cell.mapped_ranges_of_extents(&dying)?;
+    remap_dying(blocks, open_cell, peer, &dying).await?;
+    drop(pin);
+    #[cfg(not(madsim))]
+    {
+        let b = Arc::clone(blocks);
+        // outside the simulation: best-effort deferred reclamation on Tokio's blocking pool; any
+        // unfreed extents stay listed in the durable root for later reclamation.
+        let _ = tokio::task::spawn_blocking(move || {
+            let cancel = AtomicBool::new(false);
+            b.reclaim_deferred_dying(&cancel);
+        })
+        .await;
+    }
+    Ok(())
+}
+
+/// Maps what the last flush has where the window still maps extents of `dying`, all of them pinned.
+async fn remap_dying(
+    blocks: &Arc<BlockDevice>,
+    open_cell: &Arc<OpenCell>,
+    peer: &Arc<Peer>,
+    dying: &[extent_device::ExtentId],
+) -> Result<(), Errno> {
+    let ranges = open_cell.mapped_ranges_of_extents(dying)?;
     if !ranges.is_empty() {
         let mut mappings = Vec::new();
         for range in &ranges {
@@ -1226,29 +1324,51 @@ async fn reclaim_dying_safely(
             peer.acks.made_taking().await;
         }
     }
-    drop(pin);
-    #[cfg(not(madsim))]
-    {
-        let b = Arc::clone(blocks);
-        // outside the simulation: best-effort deferred reclamation on Tokio's blocking pool; any
-        // unfreed extents stay listed in the durable root for later reclamation.
-        let _ = tokio::task::spawn_blocking(move || {
-            let cancel = AtomicBool::new(false);
-            b.reclaim_deferred_dying(&cancel);
-        })
-        .await;
-    }
     Ok(())
 }
 
-/// Background coalescing flusher for one attached writable [`BlockImage`].
+/// Fails `queue` for good, and whoever waits for a commit of it, with `errno`.
+fn fail(queue: &BlockQueue, errno: Errno) {
+    let waiters: Vec<_> = {
+        let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.failed = Some(errno);
+        s.queued_bytes = 0;
+        s.buf_pool.clear();
+        s.buf_pool_cap = 0;
+        s.queue.drain(..).filter_map(|entry| entry.sync_reply).collect()
+    };
+    for waiter in waiters {
+        // Waiters may have dropped if connection disconnected.
+        let _ = waiter.send(Err(errno));
+    }
+    queue.flushed.notify(usize::MAX);
+}
+
+/// Background coalescing flusher for one attached writable [`BlockImage`], which relocates between
+/// its commits.
 async fn run_flusher(
     queue: Arc<BlockQueue>,
+    mut relocations: tokio::sync::mpsc::Receiver<Emptying>,
     blocks: Arc<BlockDevice>,
     open_cell: Arc<OpenCell>,
     peer: Arc<Peer>,
 ) {
+    let mut emptying = None;
     loop {
+        // What is staged is its commit's.
+        let staged = queue.state.lock().unwrap_or_else(|e| e.into_inner()).has_staged;
+        if !staged {
+            // Empty, or its relocator stopped.
+            emptying = emptying.or_else(|| relocations.try_recv().ok());
+            if let Some(emptying) = emptying.take() {
+                relocate(&blocks, &open_cell, &peer, emptying).await;
+                if blocks.is_failed() {
+                    log::error!("cladefsd: block image failed relocating");
+                    fail(&queue, Errno::EIO);
+                    break;
+                }
+            }
+        }
         // Wait for work or shutdown.
         let linger_deadline = {
             let s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1270,9 +1390,15 @@ async fn run_flusher(
                     let s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
                     !s.buf_pool.is_empty()
                 };
+                let work = async {
+                    tokio::select! {
+                        biased;
+                        () = queue.wake.notified() => {}
+                        Some(asked) = relocations.recv(), if !staged => emptying = Some(asked),
+                    }
+                };
                 if has_pool {
-                    if tokio::time::timeout(IDLE_SHRINK_DELAY, queue.wake.notified()).await.is_err()
-                    {
+                    if tokio::time::timeout(IDLE_SHRINK_DELAY, work).await.is_err() {
                         let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
                         if s.queue.is_empty() {
                             s.buf_pool.clear();
@@ -1280,7 +1406,7 @@ async fn run_flusher(
                         }
                     }
                 } else {
-                    queue.wake.notified().await;
+                    work.await;
                 }
                 continue;
             }
@@ -1419,7 +1545,6 @@ async fn run_flusher(
                 // transient and keep retrying, whereas a dead flusher cannot recover without
                 // reconnecting, so report `EIO` once unrecoverable.
                 let fatal = if errno == Errno::ENOSPC { Errno::EIO } else { errno };
-                let mut dropped_waiters = Vec::new();
                 {
                     let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
                     s.in_flight = false;
@@ -1431,15 +1556,8 @@ async fn run_flusher(
                             s.recycle_buf(entry.bytes);
                         }
                     } else {
+                        // Before the reply, after which a commit finds it failed.
                         s.failed = Some(fatal);
-                        while let Some(mut entry) = s.queue.pop_front() {
-                            if let Some(tx) = entry.sync_reply.take() {
-                                dropped_waiters.push(tx);
-                            }
-                        }
-                        s.queued_bytes = 0;
-                        s.buf_pool.clear();
-                        s.buf_pool_cap = 0;
                         drop(current_batch);
                     }
                 }
@@ -1447,14 +1565,11 @@ async fn run_flusher(
                     // Caller may have dropped if connection disconnected.
                     let _ = tx.send(Err(if recoverable { errno } else { fatal }));
                 }
-                for tx in dropped_waiters {
-                    // Waiters may have dropped if connection disconnected.
-                    let _ = tx.send(Err(fatal));
-                }
-                queue.flushed.notify(usize::MAX);
                 if !recoverable {
+                    fail(&queue, fatal);
                     break;
                 }
+                queue.flushed.notify(usize::MAX);
             }
         }
     }

@@ -25,9 +25,6 @@ pub(crate) enum Kind {
     Own,
     /// The segments' logs of the commits in them, and the write-ahead log's start.
     Log,
-    /// cladefs: the extents its writer relocated out of its sparse segments in the bucket, into
-    /// its open segment (doc-27): what writers' compaction costs the host's disk.
-    Relocated,
 }
 
 /// The bytes this process's cells wrote, by kind ([`written`]).
@@ -38,7 +35,6 @@ pub struct Written {
     pub framed: u64,
     pub own: u64,
     pub log: u64,
-    pub relocated: u64,
     /// The writes, of every kind, each to a range of a file: what the host's kernel counts the
     /// pages of, as it dirties them, each write's at most one page more than its bytes take
     /// (TASK-330.2).
@@ -47,24 +43,23 @@ pub struct Written {
 
 impl Written {
     /// Each kind, by its name in the extent daemon's stats.
-    pub fn named(&self) -> [(&'static str, u64); 6] {
+    pub fn named(&self) -> [(&'static str, u64); 5] {
         [
             ("raw", self.raw),
             ("copied", self.copied),
             ("framed", self.framed),
             ("own", self.own),
             ("log", self.log),
-            ("relocated", self.relocated),
         ]
     }
 }
 
 // The process's count, every simulated host's together, as a process's metrics are.
-static WRITTEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static WRITTEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 // The process's count, every simulated host's together, as a process's metrics are.
 static WRITES: AtomicU64 = AtomicU64::new(0);
 // The process's count, every simulated host's together, as a process's metrics are.
-static RELOCATIONS: AtomicU64 = AtomicU64::new(0);
+static RELOCATED: AtomicU64 = AtomicU64::new(0);
 
 /// A cell of this process's wrote `bytes` of `kind`, in one write.
 pub(crate) fn wrote(kind: Kind, bytes: usize) {
@@ -72,17 +67,16 @@ pub(crate) fn wrote(kind: Kind, bytes: usize) {
     WRITES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// cladefs: a relocation round of a cell of this process's committed what it copied, and made the
-/// commit durable (doc-27).
-pub(crate) fn relocation_committed() {
-    RELOCATIONS.fetch_add(1, Ordering::Relaxed);
+/// cladefs: a block device wrote `bytes` to relocate extents a cell of this process's asked it to
+/// (doc-27), and freed them.
+pub(crate) fn relocated(bytes: u64) {
+    RELOCATED.fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// cladefs: the relocation rounds this process's cells committed since it started, each durable:
-/// what tells a simulation its runs relocated, as [`Written::relocated`] counts the bytes copied,
-/// which a round's commit may yet fail to name (board 14568).
-pub fn relocations_committed() -> u64 {
-    RELOCATIONS.load(Ordering::Relaxed)
+/// cladefs: the bytes written relocating since this process started: what writers' compaction
+/// costs, counted among [`written`]'s too, by the kinds a guest's writes are.
+pub fn relocated_bytes() -> u64 {
+    RELOCATED.load(Ordering::Relaxed)
 }
 
 /// The bytes this process's cells wrote since it started, by kind.
@@ -94,7 +88,6 @@ pub fn written() -> Written {
         framed: load(Kind::Framed),
         own: load(Kind::Own),
         log: load(Kind::Log),
-        relocated: load(Kind::Relocated),
         writes: WRITES.load(Ordering::Relaxed),
     }
 }

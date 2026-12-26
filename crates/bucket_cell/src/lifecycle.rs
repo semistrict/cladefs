@@ -1070,7 +1070,7 @@ mod full_ops {
                 Ok(()) => {}
                 // cladefs: given up on meanwhile ([`abandon`]), its maker slow, and its version
                 // dropped: nothing keeps what it would read, which the collector may have deleted
-                // since, its cell's writer relocating out of it (doc-27). Failed as the fork given up
+                // since, its cell's writer having freed it. Failed as the fork given up
                 // on is, not as the version's state lost.
                 // Only so: given up on, and its version no longer named, else what it reads is kept
                 // (the verifying review of d33a6c360).

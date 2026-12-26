@@ -288,6 +288,27 @@ impl Disk {
         self.commit(doc4::VIRTIO_EXTENT_COMMIT_DIRTY, run.as_bytes())
     }
 
+    /// Writes `data` at `offset`.
+    fn write_at(&mut self, offset: usize, data: &[u8]) {
+        assert!(offset + data.len() <= SIZE);
+        // SAFETY: As in [`Self::write`], within the window by the check above.
+        unsafe {
+            let to = (self.window.base + offset) as *mut u8;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+        }
+    }
+
+    fn read_at(&self, offset: usize, len: usize) -> Vec<u8> {
+        assert!(offset + len <= SIZE);
+        let mut data = vec![0; len];
+        // SAFETY: As in [`Self::check`], within the window by the check above.
+        unsafe {
+            let from = (self.window.base + offset) as *const u8;
+            std::ptr::copy_nonoverlapping(from, data.as_mut_ptr(), len);
+        }
+        data
+    }
+
     pub fn uploaded(&mut self) -> Result<(), Failure> {
         self.commit(doc4::VIRTIO_EXTENT_COMMIT_UPLOADED, &[])
     }
@@ -390,4 +411,72 @@ fn a_window_let_go_is_not_judged() {
     disk.socket.shutdown(std::net::Shutdown::Both).unwrap();
     disk.maps.join().unwrap();
     disk.backend.join().unwrap().unwrap();
+}
+
+/// Board 20034: a disk whose every commit writes some pages over and over and a few hardly ever,
+/// so that each segment of its cell keeps some of the latter: the cell has its image relocate them,
+/// as the guest writes on and reads through its window what is relocated under it. The bucket holds
+/// about what is live, and the guest finds what it wrote, there and attached cold.
+#[test]
+fn a_disk_written_over_is_compacted_under_its_guest() {
+    const PAGES: usize = 1024;
+    const HOT_EVERY: usize = 16;
+    const COMMITS: usize = 400;
+    super::host();
+    let ps = super::page_size() as usize;
+    assert!(PAGES * ps <= SIZE);
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = Disk::new(dir.path(), 64 << 20);
+    let mut seeds: Vec<u64> = (0..PAGES as u64).collect();
+    let image =
+        |seeds: &[u64]| -> Vec<u8> { seeds.iter().flat_map(|seed| noise(*seed, ps)).collect() };
+    disk.write_at(0, &image(&seeds));
+    let dirty = |pages: &[usize]| -> Vec<u8> {
+        let run = |page: &usize| doc4::DirtyRun {
+            offset: ((page * ps) as u64).to_le(),
+            len: (ps as u64).to_le(),
+        };
+        pages.iter().flat_map(|page| run(page).as_bytes().to_vec()).collect()
+    };
+    let every: Vec<usize> = (0..PAGES).collect();
+    for pages in every.chunks(64) {
+        disk.commit(doc4::VIRTIO_EXTENT_COMMIT_DIRTY, &dirty(pages)).unwrap();
+    }
+
+    let relocated = local_cell::relocated_bytes();
+    let mut cold = every.iter().copied().filter(|page| !page.is_multiple_of(HOT_EVERY)).cycle();
+    for commit in 0..COMMITS {
+        // Three of sixteen pages: more than the eighth under which the image itself would find the
+        // extent sparse.
+        let hot = (0..13).map(|nth| (commit * 13 + nth) % (PAGES / HOT_EVERY) * HOT_EVERY);
+        let mut pages: Vec<usize> = hot.chain(cold.by_ref().take(3)).collect();
+        pages.sort();
+        for &page in &pages {
+            seeds[page] = (PAGES * (commit + 1) + page) as u64;
+            disk.write_at(page * ps, &noise(seeds[page], ps));
+        }
+        disk.commit(doc4::VIRTIO_EXTENT_COMMIT_DIRTY, &dirty(&pages)).unwrap();
+        disk.uploaded().unwrap();
+        if commit % 50 == 49 {
+            assert!(disk.read_at(0, PAGES * ps) == image(&seeds), "after commit {commit}");
+        }
+    }
+    assert!(local_cell::relocated_bytes() > relocated, "nothing was relocated");
+
+    let daemon = crate::Daemon::process();
+    let cell = cladefs_core::CellId { tenant: 0, id: disk.cell() };
+    let held = daemon.block_on(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        bucket_cell::collector::collect_cell(&*bucket, cell, 81).await.unwrap();
+        let objects = bucket_cell::bucket::list(&*bucket, &cell.prefix()).await.unwrap();
+        objects.iter().map(|object| object.size).sum::<u64>()
+    });
+    // Twice what is live, and the commits since the last round, 64 at most; not what every one of
+    // the last 320, each with some pages live, holds.
+    let most = (2 * PAGES + 64 * 20) * ps;
+    assert!(held <= most as u64, "{held} bytes held of a {} byte image", PAGES * ps);
+
+    let disk = disk.cold();
+    assert!(disk.read_at(0, PAGES * ps) == image(&seeds), "attached cold");
+    disk.finish();
 }

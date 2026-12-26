@@ -371,7 +371,7 @@ pub async fn count(bucket: &impl Bucket, cell: CellId, taking: (u64, u64)) -> Re
 /// waits for one that is.
 ///
 /// Its progress reaches the newest state's end, never segments landed past it (rule
-/// `collector_to_state_end`): those may be uploaded and not yet acknowledged, relocating what the
+/// `collector_to_state_end`): those may be uploaded and not yet acknowledged, freeing what the
 /// writer's acknowledged state still reads.
 pub async fn trusted(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Error> {
     Ok(trusted_found(bucket, cell).await?.map(|(_, head)| head))

@@ -2121,7 +2121,7 @@ struct KeyReplay {
     /// Extents whose `extent.cell == self.cell`, keyed by `sequence` (`(u64, u32)` = 16 B vs 24 B
     /// for `(ExtentId, u32)`).
     own_local: FxHashMap<u64, u32>,
-    /// Relocated inherited extents whose `extent.cell != self.cell`.
+    /// Inherited extents an older build relocated, whose `extent.cell != self.cell`.
     own_other: FxHashMap<ExtentId, u32>,
     shadowed: Shadowed,
     track_shadowed: bool,

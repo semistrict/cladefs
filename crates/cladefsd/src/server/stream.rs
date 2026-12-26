@@ -2224,6 +2224,8 @@ impl GuestBackend for Connection {
 /// State of an attached `F_DAX` + `F_DISK` block device on macOS HVF.
 #[cfg(target_os = "macos")]
 pub(super) struct DaxDisk {
+    /// Has its image empty the extents its cell wants gone, unless it is read-only.
+    relocator: Option<cladefs_fs::Relocator>,
     blocks: Arc<block_device::BlockDevice>,
     window_len: u64,
     size: u64,

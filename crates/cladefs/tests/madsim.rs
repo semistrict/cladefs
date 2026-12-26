@@ -29,6 +29,8 @@ mod gates;
 mod post_copy;
 #[path = "madsim/read_only.rs"]
 mod read_only;
+#[path = "madsim/relocating.rs"]
+mod relocating;
 #[path = "madsim/reopen.rs"]
 mod reopen;
 #[path = "sim/mod.rs"]

@@ -76,9 +76,10 @@ mod kernel;
 
 use crate::embedded::EmbeddedCell;
 use crate::{Daemon, cells};
-use block_device::BlockDevice;
+use block_device::{BlockDevice, Unflushed};
 use cladefs_config::{FuseConfig, FuseSync};
 use cladefs_core::{CellId, Errno, OpenCell};
+use cladefs_fs::Relocator;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -192,6 +193,8 @@ struct Handles {
 /// A cell's image open ([`open_disk`]): its cell, open in the daemon's process, the image's block
 /// device, and its bytes.
 pub(crate) struct Disk {
+    /// Has its image empty the extents its cell wants gone, until it closes.
+    relocator: Relocator,
     /// Its image: its device holds the embedded cell, which is let go of after it.
     blocks: Arc<BlockDevice>,
     embedded: Arc<EmbeddedCell>,
@@ -309,6 +312,7 @@ impl Disk {
         let committed = commit(self);
         *closed = committed.is_ok() || anyway(self);
         if *closed {
+            self.relocator.stop_blocking();
             if let Some(handle) =
                 self.warm_task.lock().unwrap_or_else(PoisonError::into_inner).take()
             {
@@ -1000,8 +1004,14 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
     }
     // Its image open, nothing is left to fail: its files go on from what the cell holds.
     embedded.open_cell().goes_on_without_lost();
+    let relocator =
+        Relocator::start(embedded.open_cell(), &blocks, Unflushed::Flush).map_err(|err| {
+            log::error!("cladefsd: relocating for {cell}: {err:#}");
+            Errno::EIO
+        })?;
     let evidence = embedded.open_cell().open_disk_evidence().map(Arc::new);
     let disk = Arc::new(Disk {
+        relocator,
         blocks,
         embedded,
         size,

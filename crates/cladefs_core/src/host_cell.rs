@@ -462,8 +462,7 @@ pub fn token() -> Result<u64, Failure> {
 
 /// How a cell `host` opens where no host's daemon serves it keeps its cell in its bucket.
 pub fn keeping_on(host: &crate::Host) -> Result<upload::Options, Failure> {
-    let fetching = Some(crate::bucket::fetching_on(host));
-    Ok(upload::Options { token: token_on(host)?, fetching, ..Default::default() })
+    Ok(upload::Options { token: token_on(host)?, ..Default::default() })
 }
 
 /// How a cell this process opens where no host's daemon serves it keeps its cell in its bucket:

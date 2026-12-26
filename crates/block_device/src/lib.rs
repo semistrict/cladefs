@@ -29,7 +29,10 @@ pub mod ranges;
 pub mod testing;
 mod window;
 
-pub use block_device::{BlockDevice, Cancelled, Failed, FlushStats, Options, PinnedRuns};
+pub use block_device::{
+    BlockDevice, Cancelled, Failed, FlushStats, Options, PinnedRuns, Relocated, Relocating,
+    Unflushed,
+};
 pub use memory::{DEFAULT_RETAIN_CAP, MemoryTracker};
 pub use window::{Contents, Extents, Run, Window};
 

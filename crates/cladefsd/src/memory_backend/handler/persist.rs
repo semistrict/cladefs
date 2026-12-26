@@ -37,6 +37,15 @@ pub(super) enum PersistError {
     Fatal(Error),
 }
 
+/// A read-only view of the committed root of a VM's memory image, as a persist reads it beside the
+/// block device writing it, which frees nothing it names meanwhile: a relocation would, whose
+/// commit another root's extents outlive only while pinned (`cladefs_fs::Relocator`).
+pub(super) struct CommittedRam {
+    pub(super) blocks: Arc<BlockDevice>,
+    /// Of the block device writing it.
+    pub(super) _pinned: block_device::PinnedRuns,
+}
+
 /// What a persist wrote of a VM's private pages into its image: the nodes of guest memory they
 /// were in, by region.
 pub(super) struct Kept {
@@ -226,11 +235,12 @@ impl Vm {
             Err(PersistError::Recoverable(err)) => {
                 log::error!("cladefsd: persisting a VM's memory: {err}");
                 rollback_persist(self.blocks(), &err)?;
-                let fresh = open_blocks(
-                    &self.memory().embedded,
-                    Arc::clone(&self.tenant.daemon().memory.block_buffers),
-                )?;
-                self.memory.as_mut().expect("memory cell attached").blocks = fresh;
+                let memory = Arc::clone(&self.tenant.daemon().memory.block_buffers);
+                let MemoryHandle { relocator, embedded, .. } =
+                    self.memory.take().expect("memory cell attached");
+                // Before its image is opened anew, which frees what no root names.
+                drop(relocator);
+                self.memory = Some(MemoryHandle::reopened(embedded, memory, &self.peer)?);
                 serde_json::json!({ "error": err.to_string() })
             }
         };
@@ -279,7 +289,7 @@ impl Vm {
         uffd: &dyn Userfaultfd,
         pending_faults: &mut std::collections::VecDeque<Fault>,
         fault: Fault,
-        clean_ram_blocks: &mut Option<Arc<BlockDevice>>,
+        clean_ram_blocks: &mut Option<CommittedRam>,
         materialized_nodes: &mut Vec<(usize, u64, Range<u64>)>,
         disk_dirty: &mut Vec<(usize, u64, u64)>,
     ) -> Result<bool, Error> {
@@ -370,10 +380,13 @@ impl Vm {
                     // AND never run `BlockDevice::open` orphan recovery, which would free extents
                     // already staged by `keep_private_pages` (review 281 #1612, review 300 #1752).
                     let blocks = match clean_ram_blocks {
-                        Some(b) => b.clone(),
+                        Some(ram) => ram.blocks.clone(),
                         None => {
-                            let opened = open_blocks_read_only(&self.memory().embedded)?;
-                            clean_ram_blocks.insert(opened).clone()
+                            // Before it is opened, so that nothing its root names is freed.
+                            let pinned = self.blocks().pin_runs();
+                            let blocks = open_blocks_read_only(&self.memory().embedded)?;
+                            let ram = CommittedRam { blocks, _pinned: pinned };
+                            clean_ram_blocks.insert(ram).blocks.clone()
                         }
                     };
                     let image_start = self.regions[index].image_at;
@@ -491,7 +504,7 @@ impl Vm {
                 scope.spawn(move || keep_private_pages(peer, guest, regions, blocks, abort_ref));
             let mut faulted: Result<(), Error> = Ok(());
             let mut fatal: Option<Error> = None;
-            let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
+            let mut clean_ram_blocks: Option<CommittedRam> = None;
             let abort_scan = |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                 abort.store(true, Ordering::Release);
                 let peer_disconnected = self.gone.load(Ordering::Acquire);

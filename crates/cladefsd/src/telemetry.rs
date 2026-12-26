@@ -213,6 +213,7 @@ async fn daemon_line(daemon: &Daemon) -> String {
         format!("commits_spanning_segments={}", local_cell::commits_spanning_segments()),
         format!("framing_read_bytes={framing_read}"),
         format!("seen_ahead_bytes={seen_ahead}"),
+        format!("relocated_bytes={}", local_cell::relocated_bytes()),
     ];
     let parts = crate::memory::held_parts_on(daemon).counts();
     let held = [

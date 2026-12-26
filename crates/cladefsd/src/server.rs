@@ -384,7 +384,7 @@ pub(super) struct Connection {
     /// Attached DAX-window disk (`F_DAX` + `F_DISK`, macOS HVF), holding its `BlockDevice` and
     /// lazily-mapped chunk table.
     #[cfg(all(target_os = "macos", not(madsim)))]
-    dax_disk: tokio::sync::Mutex<Option<stream::DaxDisk>>,
+    dax_disk: Arc<tokio::sync::Mutex<Option<stream::DaxDisk>>>,
     /// cladefs: the versions its VM process made ([`FORK_QUIESCENT`]), which alone it drops
     /// ([`FORK_DROP`], TASK-575).
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
@@ -1539,7 +1539,7 @@ mod malformed_ack_tests {
             notified_disk_size: AtomicU64::new(0),
             disk_resizing: tokio::sync::Mutex::new(()),
             #[cfg(target_os = "macos")]
-            dax_disk: tokio::sync::Mutex::new(None),
+            dax_disk: Arc::default(),
             block_image: Mutex::new(BlockImageSlot::None),
             versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
             closing: AtomicBool::new(false),

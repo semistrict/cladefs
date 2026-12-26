@@ -469,7 +469,6 @@ fn inline_cleanup_vs_close_or_drain(cut: bool) -> Result<(), String> {
         token: 1,
         checkpoint_every: 1,
         ack_coalesce: Duration::ZERO,
-        relocate: false,
         inline_cleanup: true,
         ..Options::default()
     };
@@ -505,7 +504,6 @@ fn inline_cleanup_vs_close_or_drain(cut: bool) -> Result<(), String> {
             token: 2,
             checkpoint_every: 1,
             ack_coalesce: Duration::ZERO,
-            relocate: false,
             inline_cleanup: true,
             ..Options::default()
         };
@@ -573,7 +571,6 @@ fn inline_cleanup_vs_handoff_and_takeover() -> Result<(), String> {
             token: holder,
             checkpoint_every: 1,
             ack_coalesce: Duration::ZERO,
-            relocate: false,
             inline_cleanup: true,
             ..Options::default()
         };
@@ -626,7 +623,6 @@ fn inline_cleanup_vs_handoff_and_takeover() -> Result<(), String> {
                 token: 2,
                 checkpoint_every: 1,
                 ack_coalesce: Duration::ZERO,
-                relocate: false,
                 inline_cleanup: true,
                 ..Options::default()
             };

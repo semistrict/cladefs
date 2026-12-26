@@ -25,8 +25,9 @@
 //! **Space.** Each extent ends with its blocks' owners (`format`): which chunk or node each holds.
 //! A block a commit replaces is dead. The commit reads the owners of the extents it leaves blocks
 //! of, and looks each up in the tree: an extent none of whose blocks the tree names any more is
-//! freed; one less than half live is named in the root, and the next commit writes its live blocks
-//! again, with its own changes, so that it dies.
+//! freed; one less than half live is sparse, and the next commit writes its live blocks again,
+//! with its own changes, so that it dies. A commit writes again the live blocks of any other
+//! extents it is asked to empty the same way ([`Relocating`]).
 
 use crate::format::{
     self, JournalEntry, JournalRun, MAX_JOURNAL_BLOCKS_PER_ENTRY, MAX_JOURNAL_BYTES,
@@ -47,6 +48,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod journal;
 mod owners;
 mod plan;
+mod relocate;
 mod tree;
 
 use journal::*;
@@ -56,6 +58,7 @@ use tree::*;
 
 pub(crate) use journal::JournalPlan;
 pub(crate) use plan::{Failure, Plan};
+pub use relocate::Relocating;
 pub(crate) use tree::{
     CommittedTree, ExtentPiece, LoadedNodes, MAX_CACHED_NODES, RetiredNodes, TreeDelta,
     TreeSnapshot, UnlockedReadPlan, UnresolvedChunk, build_extent_pieces_from_runs,
@@ -108,22 +111,31 @@ async fn read_block(
     Ok(())
 }
 
-/// Like [`read_block`], calling [`Device::read_no_fill`] so verification reads do not populate
-/// the extent cache on a miss (board 15816).
+/// Like [`read_bytes`], calling [`Device::read_no_fill`], so that what is read once, to verify it
+/// or to write it elsewhere, doesn't populate the extent cache on a miss (board 15816).
+async fn read_bytes_no_fill(
+    device: &dyn Device,
+    extent: ExtentId,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, Error> {
+    let mut buffer = device.allocate_buffer(len).await;
+    device
+        .read_no_fill(extent, offset, buffer.as_mut())
+        .await
+        .with_context(|| format!("reading {len} bytes of {extent:?} at {offset}"))?;
+    Ok(buffer.as_ref().to_vec())
+}
+
+/// Like [`read_block`], as [`read_bytes_no_fill`] reads.
 async fn read_block_no_fill(
     device: &dyn Device,
     extent: ExtentId,
     block: u32,
     out: &mut [u8],
 ) -> Result<(), Error> {
-    let len = out.len();
-    let offset = block as u64 * len as u64;
-    let mut buffer = device.allocate_buffer(len).await;
-    device
-        .read_no_fill(extent, offset, buffer.as_mut())
-        .await
-        .with_context(|| format!("reading {len} bytes of {extent:?} at {offset}"))?;
-    out.copy_from_slice(buffer.as_slice());
+    let offset = u64::from(block) * out.len() as u64;
+    out.copy_from_slice(&read_bytes_no_fill(device, extent, offset, out.len()).await?);
     Ok(())
 }
 
@@ -172,10 +184,10 @@ pub(crate) struct Pages {
     /// commit (default 2 = < 50% live; F_DISK raises this to 8 = < 12.5% live to cut write amp,
     /// board 15418).
     sparse_denom: u64,
-    /// Sparse extents that exceeded the persisted root's `SPARSE_KEPT` (16) cap on the last
-    /// commit: kept in memory so the next commit compacts every sparse extent instead of dropping
-    /// overflow candidates permanently (board 15833, review 477 #3013).
-    pending_sparse: Vec<(ExtentId, u32)>,
+    /// Every extent the last commit left sparse, and the blocks each holds, for the next to
+    /// compact. The root names the first [`SPARSE_KEPT`] alone, so an opening knows no more of
+    /// them (board 15833, review 477 #3013).
+    sparse: Vec<(ExtentId, u32)>,
     /// Reusable backing storage for `Plan::data`, recycled in `Pages::apply` (capped by
     /// `memory.retain_cap()`, default 16 MiB).
     plan_data: TrackedBuf<u8>,
@@ -330,7 +342,7 @@ impl Pages {
             owners: OwnerCache::default(),
             live_counts: HashMap::new(),
             sparse_denom: 2,
-            pending_sparse: Vec::new(),
+            sparse: root.sparse.clone(),
             plan_data: TrackedBuf::new(None),
             plan_owners: TrackedBuf::new(None),
             memory: None,

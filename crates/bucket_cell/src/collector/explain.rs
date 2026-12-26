@@ -117,7 +117,7 @@ fn add(total: &mut u64, bytes: u64) -> Result<(), Error> {
 struct Trace {
     states: Vec<Recovered>,
     objects: BTreeMap<String, Paths>,
-    // Locations, not extent IDs: relocation can leave the same ID in two different objects.
+    // Locations, not extent IDs: an older build's relocation left the same ID in two objects.
     exclusive: BTreeSet<Location>,
 }
 

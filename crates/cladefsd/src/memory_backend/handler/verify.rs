@@ -415,7 +415,7 @@ impl Vm {
                             abort_ref,
                         )
                     });
-                    let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
+                    let mut clean_ram_blocks: Option<CommittedRam> = None;
                     let mut local_pending_faults: std::collections::VecDeque<Fault> =
                         std::collections::VecDeque::new();
                     let abort_scan =

@@ -11,7 +11,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use block_device::BlockDevice;
 use cladefs_core::{CellId, Host, VolatileSlice};
-use cladefs_fs::Storage;
+use cladefs_fs::{Relocator, Storage};
 use cladefs_wire::{BlockRun, CellClient, DaemonConnection};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -847,6 +847,8 @@ enum CellBackend {
 
 /// `cladefs` `Kind::Disk` cell backing (either standalone cell directory or `cladefsd` VM socket).
 pub struct CladefsCellBacking {
+    /// Has a cell directory's image empty the extents its cell wants gone.
+    _relocator: Option<Relocator>,
     backend: CellBackend,
     size: u64,
     read_only: bool,
@@ -865,7 +867,13 @@ impl CladefsCellBacking {
         let size =
             blocks.size().map_err(|e| anyhow::anyhow!("querying BlockDevice size: {e:#}"))?;
         ensure!(size >= DAX_PAGE_SIZE, "cell has disk size {size} < 4 KiB");
-        Ok(Self { backend: CellBackend::Local(blocks), size, read_only, _owner: owner })
+        Ok(Self {
+            _relocator: None,
+            backend: CellBackend::Local(blocks),
+            size,
+            read_only,
+            _owner: owner,
+        })
     }
 
     /// Opens a standalone `cladefs` cell directory (backing bucket may be local, S3, or GCS).
@@ -877,12 +885,16 @@ impl CladefsCellBacking {
             .build()
             .context("starting tokio runtime for cladefs cell")?;
         let host = Host::new();
-        let device = if read_only {
-            rt.block_on(Storage::read_disk_on(&host, dir))
+        let opened = if read_only {
+            rt.block_on(Storage::read_disk_on(&host, dir)).map(|device| (device, None))
         } else {
-            rt.block_on(Storage::open_on(&host, dir)).map(Storage::into_device)
-        }
-        .with_context(|| format!("opening cladefs cell directory {}", dir.display()))?;
+            rt.block_on(Storage::open_on(&host, dir)).map(|storage| {
+                let cell = storage.open_cell_weak().and_then(|cell| cell.upgrade());
+                (storage.into_device(), cell)
+            })
+        };
+        let (device, written) =
+            opened.with_context(|| format!("opening cladefs cell directory {}", dir.display()))?;
         let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
         let blocks = if read_only {
             BlockDevice::open_read_only(device, opts)
@@ -893,7 +905,11 @@ impl CladefsCellBacking {
         let size =
             blocks.size().map_err(|e| anyhow::anyhow!("querying BlockDevice size: {e:#}"))?;
         ensure!(size >= DAX_PAGE_SIZE, "cell {} has disk size {size} < 4 KiB", dir.display());
+        let relocator = written
+            .map(|cell| Relocator::start(&cell, &blocks, block_device::Unflushed::Flush))
+            .transpose()?;
         Ok(Self {
+            _relocator: relocator,
             backend: CellBackend::Local(blocks),
             size,
             read_only,
@@ -910,7 +926,13 @@ impl CladefsCellBacking {
         );
         let (daemon, size) = DaemonBlockBacking::attach(client, read_only)
             .with_context(|| format!("attaching daemon block image for cell {cell}"))?;
-        Ok(Self { backend: CellBackend::Daemon(daemon), size, read_only, _owner: None })
+        Ok(Self {
+            _relocator: None,
+            backend: CellBackend::Daemon(daemon),
+            size,
+            read_only,
+            _owner: None,
+        })
     }
 
     /// Opens an existing persistent `Kind::Disk` cell (`cladefs://cell/<tenant>/<cell>`) through
@@ -1099,6 +1121,7 @@ impl CladefsCellBacking {
         })?;
         ensure!(size >= DAX_PAGE_SIZE, "cell {cell}@{version} has disk size {size} < 4 KiB");
         Ok(Self {
+            _relocator: None,
             backend: CellBackend::Local(blocks),
             size,
             read_only: true,
@@ -1180,6 +1203,7 @@ impl CladefsCellBacking {
             .with_context(|| format!("attaching daemon block image for {forked}"))?;
 
         Ok(Self {
+            _relocator: None,
             backend: CellBackend::Daemon(daemon),
             size,
             read_only,

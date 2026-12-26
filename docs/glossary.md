@@ -416,7 +416,8 @@ There is none by default: commits wait for uploads only while the disk is under 
 **Checkpoint**: A cell's state as of a segment, so recovery reads from it rather than from the beginning.
 An ephemeral cell's is a **local checkpoint**, in its directory.
 
-**Relocation**: A writer's commit copying live extents of its own cell's sparse segments into its open segment, acknowledged like any other commit: compaction, done by writers alone (`local_cell::relocations`).
+**Relocation**: The block device over a cell writing again, in a flush of its own, the live blocks of extents its cell wants emptied, and freeing those extents: compaction, done by writers alone.
+The cell picks them, those in its own sparse segments (`local_cell::relocations`); the block device alone copies (`BlockDevice::relocate`).
 _Avoid_: moves, cleaning
 
 **Inline cleanup**: A writer deleting its own cell's dead data objects (segments, own extents, checkpoints, and superseded per-epoch states) during its uploader's checkpoint round, and clearing predecessor-epoch leftovers its take's freeze already listed once its first state counts (`bucket_cell::cleanup`, `[bucket].inline_cleanup`).

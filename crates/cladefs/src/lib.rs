@@ -50,7 +50,7 @@ pub use cladefs_core::{
     Prefault, describe_windows, guest_access_failed, guest_thread_ended, guest_thread_started,
     userfaultfd_accessible,
 };
-pub use cladefs_fs::{OpenCellDevice, Storage};
+pub use cladefs_fs::{OpenCellDevice, Relocator, Storage};
 pub use cladefs_wire::{
     BlockAttached, BlockRun, CellClient, CustomStage, DaemonConnection, DaemonDevice,
 };

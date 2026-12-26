@@ -208,7 +208,7 @@ pub mod upload;
 mod uploads;
 mod wal;
 mod written;
-pub use written::{Written, relocations_committed, written};
+pub use written::{Written, relocated_bytes, written};
 
 pub use bucket_cell::cell::Kind;
 pub use cached::{CachedDir, CachedFile};
@@ -218,9 +218,8 @@ pub use cell::{
     BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralDelta, EphemeralOpening, Info,
     InspectedMetadata, LastFlushError, LastSequence, LocalCell, LocalCheckpoint, LocatedParts,
     NoSpace, NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER,
-    PROMOTING_MARKER, Parent, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent,
-    TooLong, TooSmall, Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase,
-    WriteCommitResult,
+    PROMOTING_MARKER, Parent, Recovering, SpentExtent, TooLong, TooSmall, Unaligned, Unmade, Usage,
+    Write, WriteBehind, WriteCommitPhase, WriteCommitResult,
 };
 pub use dir::{
     Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_DESCRIPTION_BYTES,
@@ -262,6 +261,7 @@ pub use layout::{
 pub use mem::{Io, MemDir, MemDisk, MemDiskFile, MemFile};
 pub use on_disk::{CLEAR_LOG_MAGIC, ClearFile, OnDisk, on_disk};
 pub use raw::{RawFile, SECTOR};
+pub use relocations::{Relocation, Relocations};
 pub use segments::{
     Unsectored, commits_spanning_segments, framing_reads, segment_closes, segments_framed_in_place,
 };

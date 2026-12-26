@@ -1059,16 +1059,20 @@ const MAX_HANDSHAKE_RAM_BYTES: u64 = 1 << 40;
 use memory_handle::MemoryHandle;
 
 mod memory_handle {
-    use super::{Arc, BlockDevice, EmbeddedCell, OpenCell, Peer};
+    use super::{Arc, BlockDevice, EmbeddedCell, Error, OpenCell, Peer, open_blocks};
+    use block_device::{MemoryTracker, Unflushed};
+    use cladefs_fs::Relocator;
 
     /// The live memory cell handles owned by [`super::Vm`]. Field declaration order is
-    /// load-bearing: `blocks` (which holds `OpenCellDevice` -> `Arc<OpenCell>` +
-    /// `Arc<EmbeddedCell>`) drops first, then `cell`, then `embedded` (which triggers
-    /// `EmbeddedCell::drop` and releases `daemon.table`).
+    /// load-bearing: `relocator` stops first, letting go of `blocks`; then `blocks` (which holds
+    /// `OpenCellDevice` -> `Arc<OpenCell>` + `Arc<EmbeddedCell>`) drops, then `cell`, then
+    /// `embedded` (which triggers `EmbeddedCell::drop` and releases `daemon.table`).
     ///
     /// Made only by [`MemoryHandle::served`] (its private field), so that no memory cell the
     /// backend holds is left unbound from its VM process (board 17483).
     pub(super) struct MemoryHandle {
+        /// Has its image empty the extents its cell wants gone.
+        pub(super) relocator: Relocator,
         pub(super) blocks: Arc<BlockDevice>,
         pub(super) cell: Arc<OpenCell>,
         pub(super) embedded: Arc<EmbeddedCell>,
@@ -1079,15 +1083,28 @@ mod memory_handle {
         /// The handles of `embedded`, the memory cell its VM process `peer` is served from: which
         /// is going once `peer` is gone ([`EmbeddedCell::serve_to`], board 17483), so that a
         /// control call made as the VM process is killed waits for this backend to let the cell
-        /// go rather than being refused `EBUSY` before it has seen so.
+        /// go rather than being refused `EBUSY` before it has seen so. `blocks` is its image, open.
         pub(super) fn served(
             blocks: Arc<BlockDevice>,
-            cell: Arc<OpenCell>,
             embedded: Arc<EmbeddedCell>,
             peer: &Peer,
-        ) -> Self {
+        ) -> Result<Self, Error> {
+            let cell = embedded.open_cell().clone();
+            // What a persist wrote is committed whole, or rolled back.
+            let relocator =
+                Relocator::start(&cell, &blocks, Unflushed::Wait).map_err(Error::Storage)?;
             embedded.serve_to(Arc::new(peer.clone()));
-            Self { blocks, cell, embedded, _served: () }
+            Ok(Self { relocator, blocks, cell, embedded, _served: () })
+        }
+
+        /// As [`MemoryHandle::served`], its image opened anew, which no other handles may have
+        /// open.
+        pub(super) fn reopened(
+            embedded: Arc<EmbeddedCell>,
+            memory: Arc<MemoryTracker>,
+            peer: &Peer,
+        ) -> Result<Self, Error> {
+            Self::served(open_blocks(&embedded, memory)?, embedded, peer)
         }
     }
 }
@@ -1544,7 +1561,7 @@ impl Vm {
                 next_id: 1,
             },
             regions: regions.into_iter().map(Region::new).collect(),
-            memory: Some(MemoryHandle::served(blocks, cell, embedded, &peer)),
+            memory: Some(MemoryHandle::served(blocks, embedded, &peer)?),
             window_dispatch: WindowDispatch {
                 events: async_mpsc::channel(1).1,
                 windows: Some(windows),
@@ -2352,8 +2369,9 @@ impl Vm {
         let swap_hold = self.cell().hold_for_swap(&placed);
         // Drop `blocks` and `cell` first while keeping `embedded` alive so we hand its `CellTable`
         // `Hold` directly to `PromoteEphemeralCell` with zero ownership gap (review 541 #3502).
-        let MemoryHandle { blocks, cell, embedded, .. } =
+        let MemoryHandle { relocator, blocks, cell, embedded, .. } =
             self.memory.take().expect("memory cell attached");
+        drop(relocator);
         drop(blocks);
         drop(cell);
         let handed = {
@@ -2375,10 +2393,8 @@ impl Vm {
         if let Err(embedded) = handed {
             // Caller timed out/cancelled before we committed to parking: restore our live handle
             // and keep the VM running without parking (review 541 #3503, review 550 #3556).
-            let cell = embedded.open_cell().clone();
-            let blocks =
-                open_blocks(&embedded, Arc::clone(&self.tenant.daemon().memory.block_buffers))?;
-            self.memory = Some(MemoryHandle::served(blocks, cell, embedded, &self.peer));
+            let memory = Arc::clone(&self.tenant.daemon().memory.block_buffers);
+            self.memory = Some(MemoryHandle::reopened(embedded, memory, &self.peer)?);
             drop(swap_hold);
             return Ok(());
         }
@@ -2394,17 +2410,15 @@ impl Vm {
                 return Err(err);
             }
         };
-        let cell = embedded.open_cell().clone();
-        let blocks =
-            match open_blocks(&embedded, Arc::clone(&self.tenant.daemon().memory.block_buffers)) {
-                Ok(blocks) => blocks,
-                Err(err) => {
-                    // A closed channel means the receiver has gone.
-                    let _ = ack.send(Err(err.clone_diagnostic()));
-                    return Err(err);
-                }
-            };
-        self.memory = Some(MemoryHandle::served(blocks, cell, embedded, &self.peer));
+        let memory = Arc::clone(&self.tenant.daemon().memory.block_buffers);
+        self.memory = match MemoryHandle::reopened(embedded, memory, &self.peer) {
+            Ok(memory) => Some(memory),
+            Err(err) => {
+                // A closed channel means the receiver has gone.
+                let _ = ack.send(Err(err.clone_diagnostic()));
+                return Err(err);
+            }
+        };
         let rebound = self.rebind_memory_extents(&placed);
         drop(swap_hold);
         // A closed channel means the receiver has gone.

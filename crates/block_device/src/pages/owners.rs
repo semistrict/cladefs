@@ -201,42 +201,52 @@ pub(super) async fn read_rewrites(
     rewritten: &mut BTreeMap<u64, RewrittenEntry>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), Error> {
+    read_blocks(device, block_size, reads, cancel, |index, chunk| {
+        rewritten.insert(index, RewrittenEntry::Owned(chunk));
+    })
+    .await
+}
+
+/// Reads the blocks `reads` names, each an extent and a block of it, neighbours in one read, and
+/// gives `read` each with what names it. None is kept in the device's cache of extents
+/// ([`Device::read_no_fill`]): they are read to be written elsewhere.
+pub(super) async fn read_blocks<T>(
+    device: &dyn Device,
+    block_size: usize,
+    reads: Vec<(ExtentId, u32, T)>,
+    cancel: Option<&AtomicBool>,
+    mut read: impl FnMut(T, Box<[u8]>),
+) -> Result<(), Error> {
     check_cancel(cancel)?;
     let max_run = (TRANSFER_PIECE / block_size).max(1);
-    let mut runs: Vec<(ExtentId, u32, Vec<u64>)> = Vec::new();
-    for (extent, block, index) in reads {
+    let mut runs: Vec<(ExtentId, u32, Vec<T>)> = Vec::new();
+    for (extent, block, name) in reads {
         match runs.last_mut() {
-            Some((e, start, indices))
+            Some((e, start, names))
                 if *e == extent
-                    && *start + indices.len() as u32 == block
-                    && indices.len() < max_run =>
+                    && *start + names.len() as u32 == block
+                    && names.len() < max_run =>
             {
-                indices.push(index);
+                names.push(name);
             }
-            _ => runs.push((extent, block, vec![index])),
+            _ => runs.push((extent, block, vec![name])),
         }
     }
     let mut fetches = futures::stream::iter(runs)
-        .map(|(extent, start, indices)| async move {
-            let bytes = read_bytes(
-                device,
-                extent,
-                u64::from(start) * block_size as u64,
-                indices.len() * block_size,
-            )
-            .await?;
-            Ok::<_, Error>((indices, bytes))
+        .map(|(extent, start, names)| async move {
+            let offset = u64::from(start) * block_size as u64;
+            let bytes =
+                read_bytes_no_fill(device, extent, offset, names.len() * block_size).await?;
+            Ok::<_, Error>((names, bytes))
         })
         .buffered(READS_IN_FLIGHT);
     while let Some(fetched) = fetches.next().await {
         check_cancel(cancel)?;
-        let (indices, bytes) = fetched?;
-        for (i, index) in indices.into_iter().enumerate() {
-            let chunk = bytes[i * block_size..(i + 1) * block_size].to_vec().into_boxed_slice();
-            rewritten.insert(index, RewrittenEntry::Owned(chunk));
+        let (names, bytes) = fetched?;
+        for (name, block) in names.into_iter().zip(bytes.chunks_exact(block_size)) {
+            read(name, block.into());
         }
     }
-
     Ok(())
 }
 
@@ -262,24 +272,29 @@ impl Pages {
         shape: &PlanShape,
         promoted_chunks: &[(u64, Ref)],
         rewritten: &mut BTreeMap<u64, RewrittenEntry>,
+        mut relocating: Option<&mut Relocating>,
         cancel: Option<&AtomicBool>,
     ) -> Result<BTreeSet<Place>, Error> {
         let block_size = self.block_size();
         // The chunks to write: those written, those folded from the delta journal, and the live
-        // ones of the extents left sparse, whose live nodes are written again too; and those
-        // discarded, holes. The written ones borrowed, not copied: a commit's data is copied once,
-        // into the plan (TASK-583).
+        // ones of the extents left sparse and of those relocating, whose live nodes are written
+        // again too; and those discarded, holes. The written ones borrowed, not copied: a
+        // commit's data is copied once, into the plan (TASK-583).
         let mut forced = BTreeSet::new();
-        if !self.committed.sparse.is_empty() || !self.pending_sparse.is_empty() {
-            check_cancel(cancel)?;
-            let mut sparse_extents: Vec<(ExtentId, u32)> =
-                Vec::with_capacity(self.committed.sparse.len() + self.pending_sparse.len());
-            sparse_extents.extend_from_slice(&self.committed.sparse);
-            for &entry in &self.pending_sparse {
-                if !sparse_extents.iter().any(|&(e, _)| e == entry.0) {
-                    sparse_extents.push(entry);
+        let mut sparse_extents = self.sparse.clone();
+        if let Some(relocating) = relocating.as_deref_mut() {
+            for (extent, owners) in relocating.take_owners() {
+                if !sparse_extents.iter().any(|&(e, _)| e == extent) {
+                    sparse_extents.push((extent, owners.len() as u32));
                 }
+                self.owners.insert_untrimmed(extent, owners);
             }
+            for (extent, owners) in relocating.take_left() {
+                self.owners.insert_untrimmed(extent, owners);
+            }
+        }
+        if !sparse_extents.is_empty() {
+            check_cancel(cancel)?;
             self.owners.load(device, block_size, sparse_extents.iter().copied()).await?;
             check_cancel(cancel)?;
             let sparse_owned: Vec<(ExtentId, u32, Place)> = sparse_extents
@@ -308,6 +323,11 @@ impl Pages {
                     {
                         if self.recent.contains_key(&index) {
                             rewritten.insert(index, RewrittenEntry::Recent);
+                        } else if let Some(chunk) = relocating
+                            .as_deref_mut()
+                            .and_then(|relocating| relocating.take_block(extent, block))
+                        {
+                            rewritten.insert(index, RewrittenEntry::Owned(chunk));
                         } else if let Some(mapped) =
                             self.mapped(index * block_size as u64, block_size as u64)
                         {

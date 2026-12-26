@@ -716,6 +716,12 @@ impl OpenCell {
         self.halted().is_some()
     }
 
+    /// The requests to empty extents of the cell its uploader makes from now on, of whoever has the
+    /// block device over it do so ([`local_cell::Relocation`]).
+    pub fn relocations(&self) -> local_cell::Relocations {
+        self.local.relocations()
+    }
+
     /// cladefs: whether the underlying [`LocalCell`] has entered a permanent failed state
     /// (review 288 finding 1655).
     pub fn is_failed(&self) -> bool {

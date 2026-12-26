@@ -6,11 +6,13 @@
 //! daemon, in memory (`server::connect_in_memory`), as the simulation's guests have no VM socket
 //! (doc-24's boundary, TASK-685.6). Its requests are the wire's, encoded by the codec as a VM
 //! process's are, served by the daemon's own handling of them: OPEN, READ, WRITE, COMMIT at each
-//! level, FREE, versions. No window: nothing is mapped, no stage operation made. The daemon's asks
+//! level, FREE, versions, and a disk image the daemon keeps for it. No window: nothing is mapped, no stage operation made. The daemon's asks
 //! of it, its stats and a shrink, it answers as a VM process without a guest of its own would.
 
 use crate::Daemon;
-use crate::codec::{Data, Forked, Opened, Opening, ReadInto, Request, Told};
+use crate::codec::{
+    BlockAttached, BlockRun, Data, Forked, Opened, Opening, ReadInto, Request, Told,
+};
 use crate::wire::{AsyncReceiver, AsyncSender, Header, Message, REPLY};
 use bucket_cell::cell::Kind;
 use cladefs_core::{Commit, Errno, ExtentId, WriteBarriers};
@@ -232,6 +234,39 @@ impl Guest {
     pub async fn make_version(&self) -> Result<u64, Errno> {
         Ok(Forked::decode(&self.call(&Request::Version { require_frozen: false }).await?.header)?
             .version)
+    }
+
+    /// Has the daemon keep its cell's disk image, as a direct SQLite database or a gofer has it:
+    /// the image's size.
+    pub async fn block_attach(&self) -> Result<u64, Errno> {
+        Ok(BlockAttached::decode(&self.call(&Request::BlockAttach).await?.header)?.size)
+    }
+
+    /// Commits `runs`, the bytes at each offset, to its attached disk image, resized to `size` if
+    /// given: complete once flushed if `sync`, once uploaded if `uploaded` too.
+    pub async fn block_commit(
+        &self,
+        runs: &[(u64, Vec<u8>)],
+        size: Option<u64>,
+        (sync, uploaded): (bool, bool),
+    ) -> Result<(), Errno> {
+        let data: Vec<u8> = runs.iter().flat_map(|(_, bytes)| bytes).copied().collect();
+        let runs = runs
+            .iter()
+            .map(|(offset, bytes)| BlockRun { offset: *offset, len: bytes.len() as u64 });
+        let (runs, data) = (runs.collect(), Data::Inline(&data));
+        let more = false;
+        self.call(&Request::BlockCommit { runs, data, size, sync, uploaded, more }).await.map(drop)
+    }
+
+    /// Discards `len` bytes at `offset` of its attached disk image, with its next commit.
+    pub async fn block_discard(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        self.call(&Request::BlockDiscard { offset, len }).await.map(drop)
+    }
+
+    /// `len` bytes at `offset` of its attached disk image.
+    pub async fn block_read(&self, offset: u64, len: u64) -> Result<Vec<u8>, Errno> {
+        Ok(self.call(&Request::BlockFault { offset, len, read: true }).await?.payload)
     }
 
     /// Quiesces its cell, as a VM paused to be migrated, or to release its cells, does before its

@@ -1610,9 +1610,12 @@ fn over_embedded(
     options: Options,
 ) -> Result<Arc<Database>, Error> {
     let device = cell.device()?;
-    drop(cell);
-    Database::open(DeviceHolder::new(device), options)
+    let database = Database::open(DeviceHolder::new(device), options)?;
+    #[cfg(not(madsim))]
+    database.relocate_for(cell.open_cell())?;
+    Ok(database)
 }
+
 /// As [`over_embedded`], its commits ordered as made and durable once its database's
 /// [`Database::durable`] wait returns (`OpenCellDevice::deferring_durability`, `OpenCell::durable`):
 /// a wait to run on the daemon's runtime, as the open cell's work runs.
@@ -1626,11 +1629,14 @@ fn over_embedded_deferring(
     // cell, its last connection closing meanwhile, closes once the wait ends, as the last holder of
     // the embedded cell lets it go (`EmbeddedCell`'s drop), never dropped unclosed under it.
     let device = cell.device()?.deferring_durability();
+    let opened = Arc::clone(&cell);
     let durable: crate::Durable = Arc::new(move || {
         let cell = Arc::clone(&cell);
         async move { cell.open_cell().durable().await.map_err(Error::new) }.boxed()
     });
-    Database::open_deferring(DeviceHolder::new(device), options, durable)
+    let database = Database::open_deferring(DeviceHolder::new(device), options, durable)?;
+    database.relocate_for(opened.open_cell())?;
+    Ok(database)
 }
 
 #[cfg(test)]

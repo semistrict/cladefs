@@ -13,6 +13,7 @@
 
 pub use cladefs_core::collect;
 mod device;
+mod relocator;
 
 use cladefs_core::error::{Error, Result};
 use cladefs_core::host_cell::{self, Opened};
@@ -20,6 +21,7 @@ use cladefs_core::open_cell::{OpenCell, Opening, release};
 pub use device::{OpenCellDevice, VersionDevice};
 use extent_device::DeviceHolder;
 use extent_device::fake_device::FakeDevice;
+pub use relocator::{Relocator, Stopping, free_dying, relocate};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};

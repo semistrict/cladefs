@@ -5,8 +5,9 @@
 //! A VM's memory (TASK-456.2) and sparse disk, crashed at each commit barrier.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicBool;
 
-use block_device::{BlockDevice, Contents, Options};
+use block_device::{BlockDevice, Contents, Options, Relocated, Unflushed};
 use extent_device::DeviceHolder;
 use extent_device::fake_device::{Crashes, FakeDevice};
 use futures::executor::block_on;
@@ -91,8 +92,9 @@ fn sparse_disk_recovers_growth_and_discard_across_wide_page_indices() {
     assert_eq!(seen, [true; 3]);
 }
 
-/// A crash at any barrier of a run of commits, each of pages written and discarded, leaves
-/// the memory as one commit made it, whole, and the device holding what it names alone.
+/// A crash at any barrier of a run of commits, each of pages written and discarded, some with
+/// extents of theirs relocated after, leaves the memory as one commit made it, whole, and the
+/// device holding what it names alone.
 #[test]
 fn a_crash_leaves_the_memory_as_a_commit_made_it() {
     for seed in 0..4 {
@@ -107,6 +109,19 @@ fn a_crash_leaves_the_memory_as_a_commit_made_it() {
         crashes.mark(0);
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         for round in 1..=30u64 {
+            let held = blocks.device().extents().into_iter();
+            let asked: Vec<_> = held
+                .filter(|_| rng.random_bool(0.3))
+                .map(|extent| (extent, blocks.device().extent_len(extent).unwrap()))
+                .collect();
+            if let Some(relocating) = block_on(blocks.read_relocating(&asked)).unwrap() {
+                let relocated = blocks.relocate(relocating, Unflushed::Wait).unwrap();
+                assert!(matches!(relocated, Relocated::Emptied(1..)), "{relocated:?}");
+            }
+            let live = blocks.live_extents().unwrap();
+            assert!(asked.iter().all(|(extent, _)| !live.contains(extent)));
+            blocks.free_dying(&AtomicBool::new(false)).unwrap();
+            assert_eq!(read_image(&blocks), model, "seed {seed}, relocated before {round}");
             for _ in 0..rng.random_range(1..40) {
                 let at = rng.random_range(0..PAGES);
                 let bytes = page(round, at);
@@ -131,7 +146,8 @@ fn a_crash_leaves_the_memory_as_a_commit_made_it() {
             assert!(image == committed[mark as usize], "seed {seed}, mark {mark}: another image");
             recovered += 1;
         }
-        assert_eq!(recovered, 30, "seed {seed}");
+        // At each flush of a round's, and more: the relocations' and those of their frees.
+        assert!(recovered > 30, "seed {seed}: {recovered}");
     }
 }
 

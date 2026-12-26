@@ -24,13 +24,13 @@ _LIB_SRCS = glob(["src/**/*.rs"])
 
 _BASE_DEPS = [
     "//crates/base32_id",
-    "//crates/block_device",
     "//crates/confine",
     "//crates/host_fs",
     "//crates/extent_device",
 ]
 
 _PROD_DEPS = _BASE_DEPS + [
+    "//crates/block_device",
     "//crates/bucket_cell",
     "//crates/cladefs_core",
     "//crates/extent_frame",
@@ -38,6 +38,7 @@ _PROD_DEPS = _BASE_DEPS + [
 ]
 
 _TEST_DEPS = _BASE_DEPS + [
+    "//crates/block_device:block_device_testing",
     "//crates/bucket_cell:bucket_cell_testing",
     "//crates/cladefs_core:cladefs_core_for_test",
     "//crates/extent_frame:extent_frame_testing",
@@ -63,6 +64,7 @@ cladefs_rust_library(
     proc_macro_deps = _PROC_MACROS,
     tags = ["manual"],
     deps = _BASE_DEPS + [
+        "//crates/block_device:block_device_testing",
         "//crates/bucket_cell:bucket_cell_keys_testing",
         "//crates/cladefs_core:cladefs_core_testing",
         "//crates/extent_frame:extent_frame_testing",

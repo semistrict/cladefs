@@ -556,7 +556,7 @@ impl Budget {
     }
 
     /// cladefs: a place for `bytes` held outside a request, as long as what it returns is: what a
-    /// writer's relocation round holds read (doc-27), in the budget of the host's uploads, behind
+    /// writer has its block device relocate (doc-27), in the budget of the host's uploads, behind
     /// them. Dropping the future while queued immediately removes its ticket from the budget queue
     /// so cancelled callers never stall later waiters (review 372 #2230).
     pub async fn hold(self: &Arc<Self>, priority: Priority, bytes: u64) -> Slot {

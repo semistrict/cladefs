@@ -30,7 +30,6 @@ const SAFE_YIELD_FAILPOINTS: &[&str] = &[
     "cell::looking_ahead",
     "cell::closing",
     "version::committed",
-    "relocate::write",
     "segments::making_durable",
     "segments::framing",
     "framing::spawn_packer",

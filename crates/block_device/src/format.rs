@@ -28,8 +28,7 @@
 //! **The root.** [`ROOT_MAGIC`], its version, the sequence number minting goes on from, the extents
 //! to free once the root is durable, and the extent listing more of them, if any, and the tree
 //! ([`TreeRoot`]): the contents' size, the tree's height, the ref to its top node, and the extents
-//! the last commit left less than half live, to be compacted by the next, at most
-//! [`SPARSE_KEPT`]. An extent device's root is small ([`extent_device::MAX_ROOT`], the extent
+//! the last commit left sparse, to be compacted by the next, the first [`SPARSE_KEPT`] of them. An extent device's root is small ([`extent_device::MAX_ROOT`], the extent
 //! daemon's 4 KiB), and the root at its largest fits it ([`MAX_ROOT_BYTES`]).
 
 use anyhow::{Context as _, Error, ensure};
@@ -87,8 +86,9 @@ pub(crate) const MAX_JOURNAL_BYTES: usize = 2048;
 /// The bytes before an extent's owners: their version, and how many follow.
 pub(crate) const OWNERS_HEADER: usize = 8;
 
-/// The most extents the tree names to compact at the next commit: more are left as they are until
-/// a later commit leaves blocks of them again.
+/// The most extents the root names to compact at the next commit. The next commit compacts all
+/// that were left sparse; but after an opening, which knows no more than the root names, the rest
+/// stay as they are until a commit leaves blocks of them again.
 pub(crate) const SPARSE_KEPT: usize = 16;
 
 /// The most dying extents a root names itself: more are listed in an extent of their own.
@@ -177,6 +177,24 @@ pub(crate) fn owner_bytes(blocks: u32, block_size: usize) -> Option<usize> {
         usize::try_from(blocks).ok()?.checked_mul(OWNER_BYTES)?.checked_add(OWNERS_HEADER)?;
     let bytes = payload.div_ceil(block_size).checked_mul(block_size)?;
     (bytes <= MAX_OWNERS_BYTES).then_some(bytes)
+}
+
+/// The blocks an extent of `len` bytes holds if its owners follow them, as [`owner_blocks`] has
+/// it: no two counts of blocks make as many bytes.
+pub(crate) fn blocks_within(len: u64, block_size: usize) -> Option<u32> {
+    // None: longer than any extent is.
+    let total = u32::try_from(len / block_size as u64).ok()?;
+    let with_owners = |blocks: u32| blocks.saturating_add(owner_blocks(blocks, block_size));
+    let (mut fits, mut over) = (0, total.min(MAX_EXTENT_BLOCKS) + 1);
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        match with_owners(middle) <= total {
+            true => fits = middle,
+            false => over = middle,
+        }
+    }
+    let whole = len.is_multiple_of(block_size as u64) && with_owners(fits) == total;
+    (fits > 0 && whole).then_some(fits)
 }
 
 /// `owners`' list, padded to whole blocks of `block_size`, stamped with `FORMAT.current`.
@@ -408,7 +426,7 @@ pub(crate) struct TreeRoot {
     pub height: u32,
     pub top: Option<Ref>,
     /// The extents the last commit left less than half live, and the blocks each holds: the next
-    /// commit writes their live blocks again, so that they die. At most [`SPARSE_KEPT`].
+    /// commit writes their live blocks again, so that they die. The first [`SPARSE_KEPT`] of them.
     pub sparse: Vec<(ExtentId, u32)>,
 }
 
@@ -1016,7 +1034,9 @@ mod tests {
             if blocks == 0 || blocks > MAX_EXTENT_BLOCKS {
                 assert!(ob.is_none(), "owner_bytes(blocks={blocks}) must return None");
             } else {
-                assert!(ob.is_some());
+                let len = u64::from(blocks) * 4096 + ob.unwrap() as u64;
+                assert_eq!(blocks_within(len, 4096), Some(blocks));
+                assert_eq!(blocks_within(len + 1, 4096), None);
             }
         }
     }
