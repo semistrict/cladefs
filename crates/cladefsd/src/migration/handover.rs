@@ -2,12 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Persistent hand-over. The manager keeps the plan until every directory
+//! Hand-over of cells, persistent and ephemeral. The manager keeps the plan until every directory
 //! is installed. Only the receiver decides Accept, after syncing the whole
 //! group. Install before settling: even after a crash no ordinary take can
 //! open an empty cell in place of a WAL that is still being installed.
 
-use super::{PIECE, files, status, target};
+use super::{COUNTS, PIECE, count, files, status, target};
 use crate::{
     Daemon, cells,
     control::{proto::CellHandover, status as errno},
@@ -357,8 +357,7 @@ pub(crate) async fn start(
                 if source.head.deleted()
                     || source.head.shredded
                     || source.head.end != 0
-                    || (source.head.ephemeral_owner != Some(source_inc)
-                        && source.head.promoting != Some(source_inc))
+                    || source.head.ephemeral_owner != Some(source_inc)
                 {
                     return Err(stale());
                 }
@@ -371,6 +370,7 @@ pub(crate) async fn start(
     }
     if members.iter().all(|m| m.source.head.transfer.is_none()) {
         handover::prepare(&*b, p.group, &members).await.map_err(failed)?;
+        count(&COUNTS.offered, members.len() as u64);
     } else {
         // A partially prepared plan must be aborted before a new attempt.
         for m in members {
@@ -410,9 +410,10 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     for m in &p.cells {
         locks.push(target::taking(d, m.cell).await);
     }
-    // Single-cell ephemeral handover: one atomic CAS to clear `transfer` (`Decision::Abort`).
-    // If the target's `Decision::Accept` CAS won first, delete the source's local directory and
-    // return `EEXIST`.
+    let anchor = held(&b, p.first).await?;
+    let offered = anchor.head.transfer.as_ref().is_some_and(|t| t.group() == p.group);
+    // Single-cell ephemeral handover: one atomic CAS to clear `transfer` (`Decision::Abort`), unless
+    // the target's `Decision::Accept` CAS won first.
     if p.cells.len() == 1
         && let Mode::Ephemeral { source_inc, target_inc } = p.cells[0].mode
     {
@@ -421,24 +422,32 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
             handover::resolve_single(&*b, cell, p.group, Decision::Abort, source_inc, target_inc)
                 .await
                 .map_err(failed)?;
-        pre_copy::forget(d, cell, p.live).await?;
-        for disk in pool(d)?.disks() {
-            let stage = stage_path(disk, cell, p.group);
-            target::drop_staged(d.host.local(), &stage).await.map_err(failed)?;
-        }
+        discard_staged(d, &p).await?;
         if outcome == Decision::Accept {
-            if cladefs_core::ephemeral_host::incarnation_on(&d.host) == source_inc {
-                remove_local_ephemeral(d, cell).await?;
-            }
-            return Err(errno(Errno::EEXIST));
+            return Err(moved(d, &p).await?);
+        }
+        if offered {
+            count(&COUNTS.taken_back, 1);
         }
         return Ok(());
     }
-    let anchor = held(&b, p.first).await?;
     if anchor.head.transfer.is_some() {
         handover::publish(&*b, p.first, p.group, Decision::Abort).await.map_err(failed)?;
         handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
+        count(&COUNTS.taken_back, p.cells.len() as u64);
     } else {
+        // The first member's reservation goes last: with none on it, one ephemeral cell of the
+        // target's says that the whole group was accepted, and settled.
+        for m in p.cells.iter().filter(|m| m.is_ephemeral()) {
+            let h = held(&b, m.cell).await?.head;
+            if let Mode::Ephemeral { target_inc, .. } = m.mode
+                && h.ephemeral_owner == Some(target_inc)
+                && h.transfer.is_none()
+            {
+                discard_staged(d, &p).await?;
+                return Err(moved(d, &p).await?);
+            }
+        }
         // A lost abort reply or a failed first prepare. Fence a conditional
         // write still on its way only on the source while the anchor cell is
         // still closed at the plan's taking; never bump the head under a
@@ -449,9 +458,7 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
                 Mode::Persistent { source_token, .. } => {
                     h.token == source_token && (m.writer_epoch == 0 || h.epoch >= m.writer_epoch)
                 }
-                Mode::Ephemeral { source_inc, .. } => {
-                    h.ephemeral_owner == Some(source_inc) || h.promoting == Some(source_inc)
-                }
+                Mode::Ephemeral { source_inc, .. } => h.ephemeral_owner == Some(source_inc),
             };
             if h.transfer.is_some() || !owner_matches || h.deleted() || h.shredded {
                 return Err(stale());
@@ -490,6 +497,11 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
             }
         }
     }
+    discard_staged(d, &p).await
+}
+
+/// Removes what this host staged of `p`'s cells, a hand-over that no longer needs it.
+async fn discard_staged(d: &Arc<Daemon>, p: &Plan) -> Result<(), Status> {
     for m in &p.cells {
         pre_copy::forget(d, m.cell, p.live).await?;
         for disk in pool(d)?.disks() {
@@ -500,7 +512,20 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     Ok(())
 }
 
-pub(super) async fn remove_local_ephemeral(d: &Arc<Daemon>, cell: CellId) -> Result<(), Status> {
+/// Removes, on their source, the directories of `p`'s ephemeral cells, which are the target's now
+/// as their heads say, and returns what its abort answers then: `EEXIST`. A persistent cell's stays
+/// until it is dropped, as any copy of one that another placement took.
+async fn moved(d: &Arc<Daemon>, p: &Plan) -> Result<Status, Status> {
+    let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
+    for m in &p.cells {
+        if matches!(m.mode, Mode::Ephemeral { source_inc, .. } if source_inc == here) {
+            remove_local_ephemeral(d, m.cell).await?;
+        }
+    }
+    Ok(errno(Errno::EEXIST))
+}
+
+async fn remove_local_ephemeral(d: &Arc<Daemon>, cell: CellId) -> Result<(), Status> {
     let pool = pool(d)?;
     if let Some(path) = cells::find_managed_cell(pool, cell).await.map_err(errno)? {
         let _hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
@@ -567,6 +592,7 @@ async fn piece(
         } else {
             0
         };
+        count(&COUNTS.sent_bytes, msg.bytes.len() as u64);
         tx.send(Ok(CellTailChunk { piece: Some(msg), reused, ..Default::default() }))
             .await
             .map_err(|_| stale())?;
@@ -660,7 +686,7 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
                     Ok((Some(Box::new(held) as Box<dyn Send>), None))
                 }
                 Mode::Ephemeral { source_inc, .. } => {
-                    if (h.ephemeral_owner != Some(source_inc) && h.promoting != Some(source_inc))
+                    if h.ephemeral_owner != Some(source_inc)
                         || h.end != 0
                         || h.transfer.is_some()
                         || h.deleted()
@@ -685,7 +711,7 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
         let closed = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
         let h = held(&b, cell).await?;
         bound(&h, group(&req.secret))?;
-        let ephemeral = h.head.ephemeral_owner.is_some() || h.head.promoting.is_some();
+        let ephemeral = h.head.ephemeral_owner.is_some();
         let expected_token = (!ephemeral).then_some(h.head.token);
         validate(d, &path, cell, expected_token, ephemeral).await?;
         (None, Some(closed))
@@ -960,6 +986,7 @@ impl Install {
                 validate(d, &self.stage, m.cell, target_token, ephemeral).await?;
             }
             aio::rename(&self.stage, &self.path).await.map_err(failed)?;
+            count(&COUNTS.moved_here, 1);
         }
         validate(d, &self.path, m.cell, target_token, ephemeral).await?;
         aio::sync_dir(self.path.parent().ok_or_else(invalid)?).await.map_err(failed)?;
@@ -978,7 +1005,7 @@ pub(crate) async fn finish_pending_install(d: &Arc<Daemon>, cell: CellId) -> Res
         return Ok(());
     };
     let _taking = target::taking(d, cell).await;
-    // Re-check under `taking`: a retried `receive_ephemeral_handover` or `reap` may have finished.
+    // Re-check under `taking`: a retried `receive` or `reap` may have finished.
     let Some((disk, stage_path)) = d.migrations.pending_install(cell) else {
         return Ok(());
     };
@@ -1044,34 +1071,24 @@ pub(crate) async fn receive(
     if digests.len() != p.cells.len() || digests.iter().any(|v| v.len() != 32) {
         return Err(invalid());
     }
-    let migration_id = req
-        .as_ref()
-        .and_then(|r| r.secret.first_chunk::<8>())
-        .map(|b| u64::from_le_bytes(*b) | 1)
-        .unwrap_or(1);
     peers::check_on(d, std::slice::from_ref(&peer)).map_err(errno)?;
     let daemon = d.clone();
     let installed = receipt(&p, &digests);
-    let n = target::to_the_end(
-        d,
-        async move { accept(&daemon, p, migration_id, &peer, digests).await },
-    )
-    .await?;
+    let n = target::to_the_end(d, async move { accept(&daemon, p, &peer, digests).await }).await?;
     Ok((installed.to_vec(), n.sent, n.reused))
 }
 
 async fn accept(
     d: &Arc<Daemon>,
     p: Plan,
-    migration_id: u64,
     peer: &str,
     digests: Vec<Vec<u8>>,
 ) -> Result<Counts, Status> {
     let mut counts = Counts::default();
     let b = daemon_bucket_on(d).map_err(errno)?;
-    // Fast single-CAS path for a single ephemeral/promoting cell: stage & fsync, verify digest,
-    // then ONE bucket CAS (`resolve_single(Decision::Accept)`) moving `ephemeral_owner` /
-    // `promoting` to `Some(target_inc)` and clearing `transfer = None`, followed by rename.
+    // Fast single-CAS path for a single ephemeral cell: stage & fsync, verify digest, then ONE
+    // bucket CAS (`resolve_single(Decision::Accept)`) moving `ephemeral_owner` to
+    // `Some(target_inc)` and clearing `transfer = None`, followed by rename.
     if p.cells.len() == 1
         && let Mode::Ephemeral { source_inc, target_inc } = p.cells[0].mode
     {
@@ -1095,16 +1112,13 @@ async fn accept(
                 Err(err) => return Err(errno(err)),
             }
             d.migrations.clear_pending_install(m.cell);
-            d.migrations.note_installed(m.cell, migration_id);
             return Ok(counts);
         }
         let t = bound(&h, p.group)?;
         if t.decision() == Some(Decision::Abort) || t.target() != (target_inc, 0) {
             return Err(stale());
         }
-        if t.decision().is_none()
-            && (h.head.ephemeral_owner == Some(source_inc) || h.head.promoting == Some(source_inc))
-        {
+        if t.decision().is_none() && h.head.ephemeral_owner == Some(source_inc) {
             remove_stale_ephemeral_target(d, m.cell, source_inc, target_inc).await?;
         }
         let i = Install::locate(d, m, &p).await?;
@@ -1136,7 +1150,6 @@ async fn accept(
         d.migrations.note_pending_install(m.cell, i.disk.clone(), i.stage.clone());
         i.install(d).await?;
         d.migrations.clear_pending_install(m.cell);
-        d.migrations.note_installed(m.cell, migration_id);
         return Ok(counts);
     }
     let mut guards = Vec::new();
@@ -1190,8 +1203,7 @@ async fn accept(
         if decision.is_none() {
             if let Mode::Ephemeral { source_inc, target_inc } = m.mode
                 && source_inc != target_inc
-                && (h.head.ephemeral_owner == Some(source_inc)
-                    || h.head.promoting == Some(source_inc))
+                && h.head.ephemeral_owner == Some(source_inc)
                 && aio::exists(&i.path).await.map_err(failed)?
             {
                 // `_hold` on `i.path` is already held in `guards` above.
@@ -1242,11 +1254,6 @@ async fn accept(
             }
         }
     }
-    for i in &installs {
-        if i.placement.is_ephemeral() {
-            d.migrations.note_installed(i.placement.cell, migration_id);
-        }
-    }
     Ok(counts)
 }
 
@@ -1270,7 +1277,7 @@ async fn settled(b: &ObjectBucket, m: Placement) -> Result<u64, Status> {
             Ok(h.holder)
         }
         Mode::Ephemeral { target_inc, .. } => {
-            let owner = h.ephemeral_owner.or(h.promoting).ok_or_else(stale)?;
+            let owner = h.ephemeral_owner.ok_or_else(stale)?;
             if h.end != 0 || owner != target_inc {
                 return Err(stale());
             }
@@ -1318,10 +1325,7 @@ pub(crate) enum RecoveryAction {
 }
 
 fn head_owned_by(h: &bucket_cell::layout::Head, my_inc: u64) -> bool {
-    !h.deleted()
-        && !h.shredded
-        && h.end == 0
-        && (h.ephemeral_owner == Some(my_inc) || h.promoting == Some(my_inc))
+    !h.deleted() && !h.shredded && h.end == 0 && h.ephemeral_owner == Some(my_inc)
 }
 
 async fn classify_staging(
@@ -1333,11 +1337,7 @@ async fn classify_staging(
     let Some(h) = head::get(b, cell).await? else {
         return Ok(StagingDisposition::Drop);
     };
-    if h.deleted()
-        || h.shredded
-        || h.end != 0
-        || (h.ephemeral_owner.is_none() && h.promoting.is_none())
-    {
+    if h.deleted() || h.shredded || h.end != 0 || h.ephemeral_owner.is_none() {
         return Ok(StagingDisposition::Drop);
     }
     let Some(t) = h.transfer.as_ref() else {
@@ -1548,6 +1548,7 @@ pub(crate) async fn recover_boot_staging(
             let final_path = DiskPool::cell_path(disk, cell);
             if !aio::exists(&final_path).await? {
                 aio::rename(stage_path, &final_path).await?;
+                count(&COUNTS.moved_here, 1);
                 if let Some(parent) = final_path.parent() {
                     aio::sync_dir(parent).await?;
                 }
