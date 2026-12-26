@@ -123,7 +123,7 @@ async fn wait_for_attached_peer(
     }
 }
 
-async fn open_cell_retrying(g: &cladefs::cladefsd::guest::Guest, cell: u64) -> bool {
+pub(super) async fn open_cell_retrying(g: &cladefs::cladefsd::guest::Guest, cell: u64) -> bool {
     for _ in 0..40 {
         if g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.is_ok() {
             return true;
