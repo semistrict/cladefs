@@ -407,6 +407,18 @@ impl ExecCtx {
             );
             madsim::time::sleep(AGAIN_AFTER).await;
         };
+        // Where a later start gave no answer, that one may be what was handed over, to a host its
+        // manager was never told: its head tells.
+        let target = match self.model.cells[idx].migrating() {
+            Migrating::Maybe if moved => {
+                self.observer().milestone("final_hand_over_of_unsure_migration");
+                let head = self.head_healed(CellId { tenant, id }).await;
+                let owner = head.and_then(|head| head.ephemeral_owner.or(head.promoting));
+                let of_owner = |&host: &u8| owner == Some(self.ephemeral_incarnation(host));
+                (1..=self.host_count()).find(of_owner).unwrap_or(target)
+            }
+            _ => target,
+        };
         let incarnation = self.ephemeral_incarnation(target);
         let cell = &mut self.model.cells[idx];
         if moved {

@@ -1873,9 +1873,7 @@ impl ExecCtx {
             };
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.migrate_ephemeral_cell(req)).await {
                 Ok(Ok(_)) => {
-                    if let Some(eph) = self.model.cells[idx].ephemeral.as_mut() {
-                        (eph.migrating, eph.target_lost) = (Migrating::To(dst), false);
-                    }
+                    self.model.cells[idx].ephemeral_migrating(dst);
                     self.observer().milestone("ephemeral_migration_started");
                     Outcome::Done
                 }

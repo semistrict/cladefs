@@ -566,6 +566,35 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(204, cfg, ops)));
     }
 
+    // 2c. A migration forgotten by its source's restart, its hand-over refused, then one to another
+    //     host, whose start is answered or, the bucket out of reach, is not. A hand-over from then
+    //     on is to the second's target.
+    for answered in [true, false] {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.ephemeral = true;
+        cfg.buggify = false;
+        let mut ops = vec![
+            Op::CreateCell {
+                host: 3,
+                tenant: 1,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: true,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            Op::MigrateEphemeral { cell_idx: 0, target_host: 1 },
+            Op::CrashHost { host: 3, lose_disk: false, restart_now: true },
+            Op::HandOverEphemeral { cell_idx: 0 },
+        ];
+        if !answered {
+            ops.push(Op::BucketFault { level: BucketFaultLevel::BlackHole });
+        }
+        ops.push(Op::MigrateEphemeral { cell_idx: 0, target_host: 2 });
+        let seed = if answered { 205 } else { 206 };
+        out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
+    }
+
     // 3. Persistent cell handover: PreCopyAndCancel, StartAndAbort, PreCopyAndCommit, CommitWithoutPreCopy.
     {
         let cfg = ClusterConfig::standard_3host();

@@ -669,6 +669,15 @@ impl CellModel {
         }
     }
 
+    /// The ephemeral cell's migration to `host` began, as only one still its owner's does: any
+    /// hand-over before it moved nothing.
+    pub fn ephemeral_migrating(&mut self, host: u8) {
+        if let Some(ephemeral) = self.ephemeral.as_mut() {
+            (ephemeral.migrating, ephemeral.maybe_on) = (Migrating::To(host), None);
+            ephemeral.target_lost = false;
+        }
+    }
+
     /// The ephemeral cell's migration ended, and the cell stayed.
     pub fn ephemeral_stayed(&mut self) {
         if let Some(ephemeral) = self.ephemeral.as_mut() {
