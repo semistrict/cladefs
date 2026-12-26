@@ -375,7 +375,8 @@ async fn a_moved_cell_is_promoted_at_its_new_hosts_token() {
     mgr.spawn(async move {
         let offered = start(plan, Vec::new()).await;
         receive_cells(offered).await.unwrap();
-        promote(2, cell, 0).await.unwrap();
+        // Asked again where it failed after its cut-over, as a manager does.
+        calling(2, || promote(2, cell, 0)).await.unwrap();
         let request = DeleteCellRequest { tenant: 0, cell: other };
         connect(2).await.delete_cell(request).await.unwrap();
     })
