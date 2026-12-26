@@ -9,7 +9,8 @@
 //!
 //! Each minute it says one line, `cells-per-host: soak t_s=...`: the VMs' turns and probes; what
 //! went to swap and came back, what the daemon evicted and read in again; the host's CPUs, its
-//! memory stalls and its swap; and the daemon's own memory. Its results are of the whole hold.
+//! memory stalls and its swap; and the daemon's own memory, `unnamed` what of it the daemon counts
+//! as none of its holders' (`cladefsd::memory::Held`). Its results are of the whole hold.
 //!
 //! It fails if a VM does (one that reads back anything but what it wrote among them); if the
 //! governor reclaims more than [`super::CHURN`] a second; or if the hold's last quarter is worse
@@ -125,7 +126,7 @@ impl Counted {
 }
 
 /// What the host and its daemon hold now, in bytes.
-fn holds(host: &Host) -> anyhow::Result<BTreeMap<&'static str, u64>> {
+fn holds(host: &Host) -> anyhow::Result<BTreeMap<String, u64>> {
     let memory = meminfo(&std::fs::read_to_string("/proc/meminfo")?);
     let of = |name: &str| memory.get(name).copied().with_context(|| format!("no {name}"));
     let daemon = crate::measure::status(host.daemon.id()).context("the daemon's status")?;
@@ -140,14 +141,28 @@ fn holds(host: &Host) -> anyhow::Result<BTreeMap<&'static str, u64>> {
             zram += zram_used(&stat)?;
         }
     }
-    Ok(BTreeMap::from([
-        ("available", of("MemAvailable")?),
-        ("swapped", of("SwapTotal")?.saturating_sub(of("SwapFree")?)),
-        ("zram", zram),
-        // In swap or not. Neither counts its cache, which is shared memory.
-        ("daemon_anon", of_daemon("RssAnon")? + of_daemon("VmSwap")?),
-        ("cache", *gauges.get("cladefsd_memory_bytes").context("no cladefsd_memory_bytes")?),
-    ]))
+    // In swap or not. Neither counts its cache, which is shared memory.
+    let anon = of_daemon("RssAnon")? + of_daemon("VmSwap")?;
+    let mut holds = BTreeMap::from(
+        [
+            ("available", of("MemAvailable")?),
+            ("swapped", of("SwapTotal")?.saturating_sub(of("SwapFree")?)),
+            ("zram", zram),
+            ("daemon_anon", anon),
+            ("cache", *gauges.get("cladefsd_memory_bytes").context("no cladefsd_memory_bytes")?),
+        ]
+        .map(|(name, bytes)| (name.to_owned(), bytes)),
+    );
+    let mut named = 0;
+    for (holder, bytes) in host.daemon_holds()? {
+        // Its cache, said above, and a part of `pages`.
+        if holder != "slabs" && holder != "pages-dirty" {
+            named += bytes;
+            holds.insert(format!("daemon_{}", holder.replace('-', "_")), bytes);
+        }
+    }
+    holds.insert("daemon_unnamed".to_owned(), anon.saturating_sub(named));
+    Ok(holds)
 }
 
 /// The memory a zram device holds what was swapped to it in, its `mm_stat`'s third field.

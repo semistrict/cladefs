@@ -98,9 +98,17 @@ pub fn say_daemon_stats(test_setup: &TestSetup, name: &str) {
 /// cladefs: the `daemon:` line of a daemon's stats file at `path`, its fields by name: what
 /// fxfs-guest-shared-disk and fxfs-guest-sandboxes report and check of their daemons' writes.
 pub fn daemon_stats(path: &Path) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
+    stats_line(path, "daemon")
+}
+
+/// cladefs: the line of a daemon's stats file at `path` that `about:` begins, its fields by name.
+pub fn stats_line(
+    path: &Path,
+    about: &str,
+) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
     let kept = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let line = kept.lines().find_map(|line| line.strip_prefix("daemon: "));
-    Ok((line.context("no daemon line")?.split(' '))
+    let line = kept.lines().find_map(|line| line.strip_prefix(about)?.strip_prefix(": "));
+    Ok((line.with_context(|| format!("{}: no {about} line", path.display()))?.split(' '))
         .filter_map(|field| {
             let (name, value) = field.split_once('=')?;
             Some((name.to_owned(), value.parse().ok()?))

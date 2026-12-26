@@ -733,6 +733,12 @@ mod host {
             bytes.copied().context("no cladefsd_vm_reclaim_bytes_total")
         }
 
+        /// What the daemon says each of its holders of memory holds, in bytes, as of its stats
+        /// file's last turn: its cache (`slabs`) and what of its own memory it can name.
+        pub(super) fn daemon_holds(&self) -> anyhow::Result<BTreeMap<String, u64>> {
+            crate::common::stats_line(&self.test_setup.tmp_dir.join("cladefsd-stats.txt"), "memory")
+        }
+
         fn vm_dir(&self) -> anyhow::Result<&Path> {
             self.root.parent().context("the root has no parent")
         }
