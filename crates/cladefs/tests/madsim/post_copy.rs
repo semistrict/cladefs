@@ -969,16 +969,21 @@ async fn a_move_waits_for_no_upload() {
     for (g, _) in read(opened().await).await {
         g.close();
     }
-    assert_ne!(gate.writes_held(), 0, "no upload was ever tried, so none was held");
-    // Once the bucket takes them, the commits go there from the new host.
-    gate.hold_writes(None);
-    mgr.spawn(async move {
-        for (cell, _) in disks {
+    // Neither disk's commits are in the bucket yet, and they go there, from the new host, once it
+    // takes them.
+    let mut uploads = Vec::new();
+    for (cell, _) in disks {
+        let mut upload = mgr.spawn(async move {
             connect(2).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
+        });
+        let early = madsim::time::timeout(Duration::from_secs(5), &mut upload).await;
+        assert!(early.is_err(), "{cell} was uploaded, so its move had no upload to wait for");
+        uploads.push(upload);
+    }
+    gate.hold_writes(None);
+    for upload in uploads {
+        madsim::time::timeout(STEP, upload).await.expect("a released upload is stuck").unwrap();
+    }
 }
 
 // The manager owns the inventory. Three VMs share two migration slots.

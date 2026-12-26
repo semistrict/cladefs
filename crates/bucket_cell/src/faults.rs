@@ -669,17 +669,8 @@ pub struct Gate {
     waiting: Mutex<Vec<futures::channel::oneshot::Sender<()>>>,
     /// cladefs: told as a request comes to wait, which wakes a scheduler asleep for want of one.
     arrived: tokio::sync::Notify,
-    /// The writes it holds ([`Gate::hold_writes`]).
-    held: tokio::sync::watch::Sender<Held>,
-}
-
-/// The writes a [`Gate`] holds, by their keys.
-#[derive(Clone, Copy, Debug, Default)]
-struct Held {
-    /// Whether it holds a write of this key. None holds none.
-    holds: Option<fn(&str) -> bool>,
-    /// How many writes have come to be held.
-    came: u64,
+    /// Whether it holds a write of this key ([`Gate::hold_writes`]). None holds none.
+    holds: tokio::sync::watch::Sender<Option<fn(&str) -> bool>>,
 }
 
 /// What a [`Gate`] does to a request it lets through.
@@ -756,8 +747,8 @@ impl Gate {
         use rand::SeedableRng as _;
         let rng = Mutex::new(rand::rngs::StdRng::seed_from_u64(seed));
         let (waiting, arrived) = (Mutex::new(Vec::new()), tokio::sync::Notify::new());
-        let held = tokio::sync::watch::Sender::new(Held::default());
-        Self { odds: Mutex::new(odds), rng, out_until: Mutex::new(None), waiting, arrived, held }
+        let holds = tokio::sync::watch::Sender::new(None);
+        Self { odds: Mutex::new(odds), rng, out_until: Mutex::new(None), waiting, arrived, holds }
     }
 
     /// Holds every write from now on of a key that `holds` says, unanswered, until told otherwise:
@@ -765,23 +756,14 @@ impl Gate {
     /// None lets go of those it held. A multipart upload is held as it is begun: one begun before
     /// goes on to its end.
     pub fn hold_writes(&self, holds: Option<fn(&str) -> bool>) {
-        self.held.send_modify(|held| held.holds = holds);
-    }
-
-    /// How many writes have come to be held ([`Gate::hold_writes`]) since it was made.
-    pub fn writes_held(&self) -> u64 {
-        self.held.borrow().came
+        self.holds.send_replace(holds);
     }
 
     /// Waits until a write of `key` is not held.
     async fn write(&self, key: &Path) {
-        let holds = |held: &Held| held.holds.is_some_and(|holds| holds(key.as_ref()));
-        if !holds(&self.held.borrow()) {
-            return;
-        }
-        self.held.send_modify(|held| held.came += 1);
+        let mut holds = self.holds.subscribe();
         // The gate has the sender, so it isn't dropped while this waits.
-        let _ = self.held.subscribe().wait_for(|held| !holds(held)).await;
+        let _ = holds.wait_for(|holds| !holds.is_some_and(|holds| holds(key.as_ref()))).await;
     }
 
     /// cladefs: lets one request go each `every`, the one the seed picks of those waiting, for as
