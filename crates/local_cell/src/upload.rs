@@ -76,7 +76,7 @@ macro_rules! failing {
     ($name:literal) => {{
         fail::fail_point!($name, |_| Err(Failure::msg(concat!("failpoint ", $name))));
         #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
-        if bucket_cell::buggify::fires_named($name, 0.10) {
+        if bucket_cell::buggify::fails_named($name, 0.10) {
             return Err(Failure::msg(concat!("buggify failpoint ", $name)));
         }
     }};
