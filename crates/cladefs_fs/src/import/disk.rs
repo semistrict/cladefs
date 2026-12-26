@@ -1475,7 +1475,7 @@ impl DiskImporter {
         let mut spawn = Spawn::new(&mke2fs);
         spawn
             .command()
-            .args(mke2fs::args(self.disk_size))
+            .args(mke2fs::args(self.disk_size, self.inodes.len() as u64))
             .arg(image_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

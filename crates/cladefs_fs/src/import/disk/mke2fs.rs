@@ -27,9 +27,10 @@ use std::path::{Path, PathBuf};
 const MIN_E2FSPROGS: Version = Version(1, 47, 1);
 
 /// What an ext4 import runs `mke2fs` with for a disk of `disk_size` bytes, its image's path after
-/// them: a tar on standard input (`-d -`) populates it. [`checked`] runs it so too, on an empty tar.
-pub(super) fn args(disk_size: u64) -> Vec<&'static str> {
-    [&["-q", "-F"][..], &ext4_layout::mke2fs_args(disk_size), &["-d", "-"]].concat()
+/// them: a tar of `inodes` files and directories on standard input (`-d -`) populates it.
+/// [`checked`] runs it so too, on an empty tar.
+pub(super) fn args(disk_size: u64, inodes: u64) -> Vec<&'static str> {
+    [&["-q", "-F"][..], &ext4_layout::mke2fs_args(disk_size, inodes), &["-d", "-"]].concat()
 }
 
 /// An e2fsprogs release's number: major, minor, patch.
@@ -83,7 +84,7 @@ fn check(mke2fs: &Path, scratch_parent: Option<&Path>) -> anyhow::Result<()> {
         .with_context(|| format!("creating {}", image.display()))?;
     // An empty standard input is an empty archive to libarchive.
     let mut probe = Spawn::new(mke2fs);
-    probe.command().args(args(MIN_EXT4_BYTES)).arg(&image);
+    probe.command().args(args(MIN_EXT4_BYTES, 0)).arg(&image);
     let out = probe.output().with_context(|| format!("running {}", mke2fs.display()))?;
     if out.status.success() {
         return Ok(());

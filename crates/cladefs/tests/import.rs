@@ -320,6 +320,33 @@ fn an_ext4_import_packs_its_metadata() {
     assert_eq!(journal.trim(), "64M");
 }
 
+/// An ext4 makes all its inodes at first, one for each 16 KiB: a small disk of more files than that
+/// gets as many as they need, and as many again.
+#[test]
+fn an_ext4_import_has_an_inode_for_every_file() {
+    use cladefs::import::{DiskFs, DiskImporter};
+    use std::process::Command;
+
+    const DISK: u64 = 16 << 20;
+    const FILES: u64 = 1500;
+    let dir = tempfile::tempdir().unwrap();
+    let host_root = dir.path().join("root");
+    std::fs::create_dir_all(&host_root).unwrap();
+    for i in 0..FILES {
+        std::fs::write(host_root.join(format!("file-{i}")), b"").unwrap();
+    }
+    let mut importer = DiskImporter::new(DISK, DiskFs::Ext4).unwrap();
+    importer.apply_host_dir(&host_root).unwrap();
+    let img = dir.path().join("out.ext4");
+    importer.write_to_image_file(&img).unwrap();
+
+    let out = Command::new(common::host_tool("dumpe2fs")).arg("-h").arg(&img).output().unwrap();
+    assert!(out.status.success(), "dumpe2fs: {}", String::from_utf8_lossy(&out.stderr));
+    let said = String::from_utf8_lossy(&out.stdout);
+    let free = said.lines().find_map(|line| line.strip_prefix("Free inodes:")).unwrap();
+    assert!(free.trim().parse::<u64>().unwrap() >= FILES, "{said}");
+}
+
 /// `DiskFs::Xfs` formats with XFS's modern `reflink=1` default (`XFS_SB_FEAT_RO_COMPAT_REFLINK`)
 /// while keeping `metadir=0` (`XFS_SB_FEAT_INCOMPAT_METADIR` unset) for Linux < 6.13 host/guest
 /// compatibility.

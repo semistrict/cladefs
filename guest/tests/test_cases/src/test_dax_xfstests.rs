@@ -663,7 +663,7 @@ mod guest {
         let (mount_opts, mkfs_opts) = match fs_kind {
             XfstestsFs::Xfs => ("-o dax=always", "-K -b size=4096".to_owned()),
             // Of no size, as tests make filesystems of any with these.
-            XfstestsFs::Ext4 => ("-o dax", ext4_layout::mke2fs_args(0).join(" ")),
+            XfstestsFs::Ext4 => ("-o dax", ext4_layout::mke2fs_args(0, 0).join(" ")),
         };
         println!("{ASKED}{place} {}", tests.join(" "));
         let mut check = Command::new("./check")

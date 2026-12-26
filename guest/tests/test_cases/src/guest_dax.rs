@@ -52,7 +52,7 @@ pub(crate) fn make_ext4(device: &str, bytes: Option<u64>) {
     let bytes = bytes.unwrap_or(len);
     let blocks = (bytes / 4096).to_string();
     let mut args = vec!["-q", "-F"];
-    args.extend(ext4_layout::mke2fs_args(bytes));
+    args.extend(ext4_layout::mke2fs_args(bytes, 0));
     args.extend([device, &blocks]);
     run("mke2fs", &args);
 }
