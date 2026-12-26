@@ -42,7 +42,7 @@ pub use cladefs_proto::services::{PEER, SERVICES, Service};
 /// It keeps the daemon quick to compile (board 16821). A call's future is boxed, as `Send`, in
 /// `boxed`, a function without `where` clauses; the trait's methods, written as `async_trait`
 /// declares them, have some, and what rustc proves under those it proves again wherever it needs
-/// it. Written as `async fn`s of the trait, each of the 70 calls had it walk all that the daemon's
+/// it. Written as `async fn`s of the trait, each of the 79 calls had it walk all that the daemon's
 /// futures hold in type checking, borrow checking and code generation: 58 s of the crate's 104 s.
 macro_rules! boxed_service {
     (impl $($service:ident)::+ for $server:ty {
