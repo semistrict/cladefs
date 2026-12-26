@@ -18,9 +18,9 @@ use super::reopening::is_staging;
 use bucket_cell::layout::{CellId, Head};
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
 use cladefs::cladefsd::control::proto::{
-    AbortEphemeralMigrationRequest, DeleteCellRequest, DropCellRequest,
-    HandOverEphemeralCellRequest, ListDisksRequest, SetDiskLimitRequest, SetMemoryLimitRequest,
-    ShredCellRequest, SyncCellRequest,
+    AbortEphemeralMigrationRequest, AbortEphemeralPromotionRequest, DeleteCellRequest,
+    DropCellRequest, HandOverEphemeralCellRequest, ListDisksRequest, SetDiskLimitRequest,
+    SetMemoryLimitRequest, ShredCellRequest, SyncCellRequest,
 };
 use cladefs::cladefsd::guest::Guest;
 use cladefs_core::Errno;
@@ -309,12 +309,30 @@ impl ExecCtx {
                 }
                 Err(status) => status,
             };
-            // An ephemeral cell on its way to another host is not deleted from under it.
+            // The cell is another host's, or another token's, by its head: neither this call nor the
+            // one before it ends it.
+            if cell.contested && refused.message().contains("ESTALE") {
+                return self.observer().milestone("final_ending_fenced");
+            }
+            // An ephemeral cell on its way to another host is not deleted from under it. Nor is one
+            // whose promotion is prepared, for all its manager was told: that is given up first.
             let moving = cell.migrating() != Migrating::No
                 || cell.ephemeral.as_ref().is_some_and(|e| e.maybe_on.is_some());
+            if cell.is_ephemeral() && !moving {
+                let aborting = AbortEphemeralPromotionRequest { tenant, cell: cell_id };
+                // Refused if none is prepared. The next deletion tells whether one was in the way.
+                if cli.abort_ephemeral_promotion(aborting).await.is_ok()
+                    && let Some(ephemeral) = self.model.cells[idx].ephemeral.as_mut()
+                {
+                    ephemeral.promotion_prepared = false;
+                }
+            }
             if healing.elapsed() >= HEALED_WITHIN {
-                assert!(moving, "{ending:?} answers not, healed ({refused}): {cell:?}");
-                return;
+                // Moving, or promoted for all its manager knows: by now the call before this one is
+                // over as well, and the cell is held against the model as it is.
+                let excused = moving || cell.contested;
+                assert!(excused, "{ending:?} answers not, healed ({refused}): {cell:?}");
+                return self.observer().milestone("final_ending_refused");
             }
             madsim::time::sleep(AGAIN_AFTER).await;
         }

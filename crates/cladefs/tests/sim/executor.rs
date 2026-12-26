@@ -358,18 +358,16 @@ impl ExecCtx {
         if opened.is_ok() {
             (cell.opened_by_owner, cell.on_left_copy) = (true, false);
         }
-        if cell.settings_told {
-            let refused = matches!(opened, Err(Errno::EPERM));
-            assert!(
-                match cell.public() {
-                    Publicness::Yes => opened.is_err(),
-                    Publicness::Maybe => true,
-                    Publicness::No => !refused,
-                },
-                "opened to write: {:?}; public as told: {cell:?}",
-                opened.as_ref().map(|_| ())
-            );
-        }
+        let refused = matches!(opened, Err(Errno::EPERM));
+        assert!(
+            match cell.public() {
+                Publicness::Yes => opened.is_err(),
+                Publicness::Maybe => true,
+                Publicness::No => !refused,
+            },
+            "opened to write: {:?}; public as told: {cell:?}",
+            opened.as_ref().map(|_| ())
+        );
         opened
     }
 
@@ -1041,11 +1039,11 @@ impl ExecCtx {
                     Outcome::Done
                 }
                 Ok(Err(st)) => {
-                    self.model.cells[idx].settings_told = false;
+                    self.model.cells[idx].capacity_told = false;
                     Outcome::refused(&st)
                 }
                 Err(_) => {
-                    self.model.cells[idx].settings_told = false;
+                    self.model.cells[idx].capacity_told = false;
                     Outcome::GaveUp
                 }
             }
@@ -1068,13 +1066,12 @@ impl ExecCtx {
                     let stat = resp.into_inner();
                     let c = &self.model.cells[idx];
                     assert_eq!((stat.tenant, stat.cell), (c.tenant, c.cell));
-                    if c.settings_told {
-                        let public = match c.public() {
-                            Publicness::Maybe => stat.public,
-                            known => known == Publicness::Yes,
-                        };
-                        let (told, says) = ((c.capacity, public), (stat.capacity, stat.public));
-                        assert_eq!(says, told, "StatCell of cell {:x}: {stat:?}", c.cell);
+                    if c.capacity_told {
+                        assert_eq!(stat.capacity, c.capacity, "StatCell of {:x}: {stat:?}", c.cell);
+                    }
+                    if c.public() != Publicness::Maybe {
+                        let public = c.public() == Publicness::Yes;
+                        assert_eq!(stat.public, public, "StatCell of {:x}: {stat:?}", c.cell);
                     }
                     Outcome::Done
                 }
@@ -3129,6 +3126,7 @@ impl ExecCtx {
             target: dst,
             digests: None,
             target_lost: false,
+            public: self.model.cells[idx].public(),
         }));
         let starting = StartCellHandoverRequest { plan: Some(plan.clone()), transfer: Vec::new() };
         let digests = match answer(src_cli.start_cell_handover(starting)).await {

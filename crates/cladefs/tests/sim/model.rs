@@ -155,6 +155,9 @@ pub struct Handing {
     pub digests: Option<Vec<Vec<u8>>>,
     /// True once its target lost its disk (board 19633, as [`EphemeralModel::target_lost`]).
     pub target_lost: bool,
+    /// Whether its source's copy was a public base as it began, which its target's is then, though
+    /// its source lose its own meanwhile.
+    pub public: Publicness,
 }
 
 /// Peer WAL lifecycle state tracked for `SimFsync::Wal` cells.
@@ -238,9 +241,9 @@ pub struct CellModel {
     /// its head stays until its host is decommissioned. Or if its hand-over was stranded
     /// ([`Self::handing_stranded`]).
     pub lost: bool,
-    /// True while the capacity and the publicness the model holds are what its owner told: not
-    /// once it moved, its owner died, or their setting gave no answer.
-    pub settings_told: bool,
+    /// True while the capacity the model holds is what its owner told: not once it moved, its owner
+    /// died, or its setting gave no answer.
+    pub capacity_told: bool,
     /// True if the cell was shredded (cryptographically erased; reads must fail).
     pub shredded: bool,
     /// The hosts whose copy of the cell is a public base, or may be: a file of each copy's own says
@@ -324,7 +327,7 @@ impl CellModel {
             at_rest: false,
             deleted: false,
             lost: false,
-            settings_told: true,
+            capacity_told: true,
             shredded: false,
             public_on: BTreeMap::new(),
             guest_open: false,
@@ -383,7 +386,7 @@ impl CellModel {
         child_model.unsure = ver.unsure.clone();
         child_model.forked = true;
         // Its capacity is the version's, which the parent may have outgrown since.
-        child_model.settings_told = false;
+        child_model.capacity_told = false;
         child_model
     }
 
@@ -570,7 +573,7 @@ impl CellModel {
             self.demote_ordered_to_unsure();
             self.owner_files_left();
         }
-        self.settings_told &= self.owner == owner && !self.needs_reopen;
+        self.capacity_told &= self.owner == owner && !self.needs_reopen;
         self.owner = owner;
         self.fenced(token);
         self.needs_reopen = false;
@@ -658,7 +661,6 @@ impl CellModel {
 
     /// Its making a public base ended without a sure outcome.
     pub fn maybe_made_public(&mut self) {
-        self.settings_told = false;
         self.public_on.entry(self.owner).or_insert(Publicness::Maybe);
     }
 
@@ -667,10 +669,15 @@ impl CellModel {
     pub fn handed_over(&mut self, installed: bool) {
         let Some(handing) = self.handing.take() else { return };
         self.stale_tokens.push(self.token);
-        // Its target's copy is its source's, file for file.
-        let public = self.public_on.get(&self.owner).copied().filter(|_| installed);
+        // Its target's copy is its source's, file for file, as it was at some moment since it began.
+        let public = match handing.public == self.public() {
+            true => handing.public,
+            false => Publicness::Maybe,
+        };
         self.copy_gone(handing.target);
-        self.public_on.extend(public.map(|public| (handing.target, public)));
+        if installed && public != Publicness::No {
+            self.public_on.insert(handing.target, public);
+        }
         self.owner = handing.target;
         self.fenced(handing.plan.cells[0].target_token);
         self.moves = self.moves.saturating_add(1);
@@ -678,7 +685,7 @@ impl CellModel {
         (self.needs_reopen, self.disk_lost) = (!installed, !installed);
         self.opened_by_owner = false;
         if !installed {
-            self.settings_told = false;
+            self.capacity_told = false;
             self.demote_ordered_to_unsure();
             self.owner_files_left();
         }
@@ -976,7 +983,7 @@ impl ClusterModel {
             }
             if cell.owner == host {
                 cell.guest_open = false;
-                cell.settings_told = false;
+                cell.capacity_told = false;
                 cell.disk_lost |= lose_disk;
                 cell.owner_files_left();
                 if cell.is_ephemeral() {
