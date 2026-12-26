@@ -29,7 +29,7 @@ use tonic::{Request, Response, Status};
 
 pub use cells::ServedMemory;
 pub use status::{ERRNO, errno, failed};
-pub(crate) use status::{saying, status};
+pub(crate) use status::{MAX_GRPC_REASON_BYTES, saying, status};
 pub(super) use transport::Drained;
 #[cfg(not(madsim))]
 pub(super) use transport::Refusal;
@@ -90,7 +90,7 @@ impl Control {
         disks_stats::disk_pool_of(&self.daemon)
     }
 
-    /// Resolves `(tenant, cell)` to its canonical local cell directory across the managed disk
+    /// Resolves `(tenant, cell)` to the directory that is the cell across the managed disk
     /// pool, returning `ENOENT` if no disk on this host holds it.
     pub(super) async fn resolve_cell(
         &self,
@@ -98,24 +98,8 @@ impl Control {
         cell: u64,
     ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
         let id = status::cell_id(tenant, cell)?;
-        crate::migration::handover::finish_pending_install(&self.daemon, id)
-            .await
-            .map_err(status)?;
-        let path = daemon_cells::managed_cell_dir(self.disk_pool()?, id).await.map_err(status)?;
+        let path = daemon_cells::managed_cell_dir(&self.daemon, id).await.map_err(status)?;
         Ok((id, path))
-    }
-
-    /// Resolves `(tenant, cell)` for migration hand-over / abort.
-    pub(super) async fn resolve_migrating_cell(
-        &self,
-        tenant: u64,
-        cell: u64,
-    ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
-        let id = status::cell_id(tenant, cell)?;
-        if let Some(path) = crate::migration::outgoing_path(&self.daemon, id) {
-            return Ok((id, path));
-        }
-        self.resolve_cell(tenant, cell).await
     }
 }
 

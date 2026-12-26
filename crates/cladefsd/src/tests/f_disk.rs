@@ -202,7 +202,7 @@ impl Disk {
                 daemon,
                 memory.clone(),
                 16 << 20,
-                cladefs_core::CellId { tenant: 0, id: 0 },
+                cladefs_core::CellOf::New(0),
                 (None, bucket_cell::cell::Kind::Memory, None, true),
             )
             .await

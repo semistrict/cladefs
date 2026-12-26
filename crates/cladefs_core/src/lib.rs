@@ -23,6 +23,7 @@ pub mod cell_dir;
 pub mod cell_table;
 pub mod collect;
 pub use cladefs_config as config;
+pub mod copies;
 pub mod dax;
 pub mod ephemeral_host;
 pub mod errno;

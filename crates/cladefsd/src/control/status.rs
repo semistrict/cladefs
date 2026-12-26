@@ -20,7 +20,7 @@ pub const ERRNO: &str = "cladefs-errno";
 /// inputs (such as long OCI image references) cannot produce an HTTP/2 `grpc-message` header past
 /// client header-list limits and hide the original status code / `cladefs-errno` metadata (review
 /// 487 #3073).
-const MAX_GRPC_REASON_BYTES: usize = 1024;
+pub(crate) const MAX_GRPC_REASON_BYTES: usize = 1024;
 
 /// cladefs: `answer`, the answer of the API's call `call`, unless it is past [`MAX_MESSAGE_BYTES`]
 /// encoded: refused then, RESOURCE_EXHAUSTED (EMSGSIZE), saying its size, and `smaller`, what the

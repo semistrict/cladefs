@@ -45,15 +45,32 @@ pub struct Disks {
     pub roots: Vec<PathBuf>,
     /// The part cache's directory on each disk, in its shards' order.
     pub part_cache: Vec<PathBuf>,
-    /// Whether a cell may be being made or received as they are compared, or what a failed one
-    /// left cleared later: a staging directory is then no finding yet. Whoever says so checks that
-    /// none stays ([`is_staging`]).
-    pub still_staging: bool,
+    /// Whether a cell may be being handed over as they are compared, or what a hand-over that failed
+    /// left cleared later: a copy it brought is then no finding yet. Whoever says so checks that none
+    /// stays ([`left_over`]).
+    pub still_moving: bool,
 }
 
-/// Whether `path` is the directory of a cell being made or received, not yet where it belongs.
-pub fn is_staging(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".staging-"))
+/// The directories on a disk listed as `disk` that a hand-over brought, and that are not known to be
+/// their cells yet, relative to its root.
+fn staged(disk: &BTreeMap<PathBuf, host_fs::mem::Stat>) -> Vec<&Path> {
+    marked(disk, cladefs_core::cell_dir::STAGED)
+}
+
+/// The directories on `disk` that hold a file named `marker`.
+fn marked<'a>(disk: &'a BTreeMap<PathBuf, host_fs::mem::Stat>, marker: &str) -> Vec<&'a Path> {
+    (disk.keys())
+        .filter(|path| path.file_name().is_some_and(|name| name == marker))
+        .filter_map(|path| path.parent())
+        .collect()
+}
+
+/// What makings and hand-overs that failed left on the disks of the host of `node`, for nobody.
+pub async fn left_over(node: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
+    let disk = host_fs::walk_disk(node.id());
+    let brought = staged(&disk).into_iter().map(|dir| format!("/{}, staged", dir.display()));
+    let brought: Vec<String> = brought.collect();
+    Ok(unmade_for_nobody(node).await?.into_iter().chain(brought).collect())
 }
 
 /// A daemon booted on a copy of a live host's disk and bucket.
@@ -185,44 +202,40 @@ impl Shadow {
         found.extend(compare_caches(held, &reopened));
         found.extend(compare_keks(shadow, daemon, held).await);
         found.extend(thrown_away(held, &reopened, before, &after_boot, &after, disks));
-        found.extend(kept_for_nobody(shadow, disks).await?);
+        found.extend(kept_for_nobody(shadow).await?);
         drop(opened);
         Ok(found)
     }
 }
 
-/// The cell directories at their own paths on `shadow`'s disk that a crash cut the making of short
-/// and no caller will ask for, and that its boot doesn't clear in good time (board 19787): those
-/// whose description doesn't name their cell, and the ephemeral, whose IDs their calls minted.
-async fn kept_for_nobody(
-    shadow: &madsim::runtime::NodeHandle,
-    disks: &Disks,
-) -> Result<Vec<String>, String> {
-    // The disk's paths are relative to its root, `/`.
-    let relative = |root: &PathBuf| root.strip_prefix("/").unwrap_or(root).join("cells");
-    let within: Vec<PathBuf> = disks.roots.iter().map(relative).collect();
+/// The cell directories on the disks of `node`'s host that a crash or a failure cut the making of
+/// short, and no caller will ask for: those whose description doesn't name their cell, and the
+/// ephemeral, whose IDs their calls minted.
+async fn unmade_for_nobody(node: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
+    let disk = host_fs::walk_disk(node.id());
+    let unmade: Vec<PathBuf> =
+        marked(&disk, local_cell::UNMADE).into_iter().map(Path::to_owned).collect();
+    let reading = node.spawn(host_fs::blocking_async(move || {
+        unmade
+            .into_iter()
+            .filter_map(|dir| {
+                match local_cell::unmade_description_host(&Path::new("/").join(&dir)) {
+                    Ok(local_cell::UnmadeDescription::Whole(cell)) if !cell.ephemeral => None,
+                    described => Some(format!("/{}, unmade, {described:?}", dir.display())),
+                }
+            })
+            .collect::<Vec<_>>()
+    }));
+    reading.await.map_err(|err| format!("reading unmade cells: {err}"))
+}
+
+/// Those of [`unmade_for_nobody`] that `shadow`'s boot doesn't clear in good time (board 19787).
+async fn kept_for_nobody(shadow: &madsim::runtime::NodeHandle) -> Result<Vec<String>, String> {
     let looking = madsim::time::Instant::now();
     loop {
-        let unmade: Vec<PathBuf> = (host_fs::walk_disk(shadow.id()).into_keys())
-            .filter(|path| path.file_name().is_some_and(|name| name == "unmade"))
-            .filter_map(|marker| Some(marker.parent()?.to_owned()))
-            .filter(|dir| !is_staging(dir) && within.iter().any(|cells| dir.starts_with(cells)))
-            .collect();
-        let reading = shadow.spawn(host_fs::blocking_async(move || {
-            unmade
-                .into_iter()
-                .filter_map(|dir| {
-                    let described = local_cell::unmade_description_host(&Path::new("/").join(&dir));
-                    match described {
-                        Ok(local_cell::UnmadeDescription::Whole(cell)) if !cell.ephemeral => None,
-                        described => Some(format!("/{}, {described:?}", dir.display())),
-                    }
-                })
-                .collect::<Vec<_>>()
-        }));
-        let kept = reading.await.map_err(|err| format!("the shadow's unmade cells: {err}"))?;
+        let kept = unmade_for_nobody(shadow).await?;
         if kept.is_empty() || looking.elapsed() > SHADOW_WITHIN {
-            let said = |dir| format!("{dir}: unmade, for nobody, and kept by a fresh daemon");
+            let said = |dir| format!("{dir}: for nobody, and kept by a fresh daemon");
             return Ok(kept.into_iter().map(said).collect());
         }
         madsim::time::sleep(Duration::from_secs(1)).await;
@@ -250,7 +263,7 @@ impl Disks {
             false => roots.iter().map(|disk| disk.join("part-cache")).collect(),
         };
         // `heal.rs` checks that none stays.
-        Self { roots, part_cache, still_staging: true }
+        Self { roots, part_cache, still_moving: true }
     }
 }
 
@@ -345,11 +358,13 @@ impl ExecCtx {
         for &cell in held.cells.keys().chain(held.failed.keys()) {
             let known = self.model.cells.iter().find(|known| known.cell == cell.id);
             let elsewhere = known.is_none_or(|known| {
-                let moving = known.ephemeral.as_ref();
+                let ephemeral = known.ephemeral.as_ref();
                 known.owner != h
                     || !known.surely_its_owners()
                     || known.maybe_deleted
-                    || moving.is_some_and(|e| e.migrating != Migrating::No || e.maybe_on.is_some())
+                    || known.promotion_unfinished
+                    || known.migrating() != Migrating::No
+                    || ephemeral.is_some_and(|e| e.promotion_prepared || e.promotion_unanswered)
             });
             let id = bucket_cell::layout::CellId { tenant: cell.tenant, id: cell.id };
             let head = bucket_cell::head::get(bucket, id).await.expect("a copied bucket reads");
@@ -657,18 +672,18 @@ fn thrown_away(
             .collect(),
         None => Vec::new(),
     };
+    let staged = staged(before);
     let removed = before.keys().filter(|path| {
         let in_shard = shard_roots.iter().any(|dir| path.starts_with(dir));
         let checked = if in_shard { after_boot } else { after };
         !checked.contains_key(*path)
     });
     let unaccounted = removed.filter(|path| {
-        // A cell's own files: compared as its state, above. Its tenant's staging directories are
-        // not a cell's.
+        // A cell's own files: compared as its state, above. A copy that a hand-over brought is not a
+        // cell's.
+        let staged = staged.iter().any(|dir| path.starts_with(dir));
         let of_a_cell = cells.iter().any(|cells| {
-            let Ok(within) = path.strip_prefix(cells) else { return false };
-            let mut names = within.components().skip(1);
-            names.next().is_some_and(|cell| !cell.as_os_str().to_string_lossy().starts_with('.'))
+            path.strip_prefix(cells).is_ok_and(|within| within.components().nth(1).is_some())
         });
         let kept = kept.iter().any(|dir| path.starts_with(dir));
         let uninitialized = uninitialized_shards.iter().any(|dir| path.starts_with(dir));
@@ -684,16 +699,15 @@ fn thrown_away(
                 })
             })
         });
-        let staged = disks.still_staging && path.ancestors().any(is_staging);
         let of_a_peer = peer_wals.iter().any(|dir| path.starts_with(dir));
-        !(of_a_cell
+        !((of_a_cell && !staged)
+            || (staged && disks.still_moving)
             || kept
             || uninitialized
             || cache_busy
             || in_wal
             || of_a_peer
-            || evicted
-            || staged)
+            || evicted)
     });
     // A directory removed with what it held: said once.
     let mut said: Vec<&PathBuf> = Vec::new();

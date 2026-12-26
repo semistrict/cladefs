@@ -295,7 +295,7 @@ pub(crate) fn keys_fingerprint() -> String {
     <EphemeralKeys as TypeFingerprint>::fingerprint()
 }
 
-/// cladefs: creates the initial bucket head (`ephemeral_owner: Some(incarnation)`), local
+/// cladefs: creates the initial bucket head (an ephemeral cell's, where `on` says), local
 /// checkpoint, encryption ring, and ring hold for a new standalone (parentless) ephemeral cell of
 /// `capacity` bytes.
 pub async fn create_standalone_ephemeral(
@@ -305,7 +305,7 @@ pub async fn create_standalone_ephemeral(
     capacity: u64,
     owner: u64,
     kind: bucket_cell::cell::Kind,
-    incarnation: u64,
+    on: lifecycle::OnHost,
 ) -> Result<(crate::LocalCheckpoint, Arc<Ring>, RingHold), Failure> {
     let (kek_secret, kek) = keys::new_cell_kek(&runtime.keys.kms, cell).await?;
     let dek =
@@ -314,7 +314,7 @@ pub async fn create_standalone_ephemeral(
         kek: Some(kek.clone()),
         deks: Some((vec![dek.clone()], Vec::new())),
     };
-    lifecycle::create_ephemeral(bucket, cell, owner, kind, incarnation, Some(given)).await?;
+    lifecycle::create_ephemeral(bucket, cell, owner, kind, on, Some(given)).await?;
     let ephemeral_keys = EphemeralKeys {
         owner,
         kek: Some(kek.clone()),
@@ -330,7 +330,7 @@ pub async fn create_standalone_ephemeral(
     let ring = match keys::ring(bucket, &cell_keys, cell, &head, true).await {
         Ok(ring) => ring,
         Err(err) => {
-            if let Err(why) = lifecycle::delete_ephemeral(bucket, cell, incarnation, owner).await {
+            if let Err(why) = lifecycle::delete_ephemeral(bucket, cell, on, owner).await {
                 log::warn!("cladefs: ending failed standalone ephemeral cell {cell}: {why:#}");
             }
             return Err(err.into());

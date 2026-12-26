@@ -6,10 +6,10 @@
 //!
 //! Every ephemeral cell has a `<child>head` record (`ephemeral_owner = Some(inc)`) and one
 //! permanent `<parent>refs/<at>/<child>` written at fork. Promotion is a single CAS moving
-//! `ephemeral_owner -> promoting` (refusing pending transfers), followed by `PROMOTING_MARKER`,
+//! `ephemeral_owner -> promoting` (which kills a hand-over's plan), followed by `PROMOTING_MARKER`,
 //! upload + head swap (`promoting -> None, end > 0`), and local directory flip. Live handover of a
-//! staged-promoting cell uses `layout::Transfer` CAS, and `collector::abandon` checks `<child>head`
-//! alone.
+//! staged-promoting cell is one CAS of the head as it was when the cell was offered (`handover`), and
+//! `collector::abandon` checks `<child>head` alone.
 
 use stateright::{Model, Property};
 
@@ -19,7 +19,7 @@ pub struct Rules {
     pub marker_before_upload: bool,
     pub incarnation_match: bool,
     pub transfer_head_on_migrate: bool,
-    pub refuse_promote_during_transfer: bool,
+    pub move_checks_head: bool,
 }
 
 impl Rules {
@@ -28,7 +28,7 @@ impl Rules {
         marker_before_upload: true,
         incarnation_match: true,
         transfer_head_on_migrate: true,
-        refuse_promote_during_transfer: true,
+        move_checks_head: true,
     };
 }
 
@@ -70,12 +70,6 @@ pub enum HeadState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum XferState {
-    None,
-    Pending,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum GPhase {
     Idle,
     Read,
@@ -95,8 +89,11 @@ pub struct State {
     pub told: u8,
     pub head: HeadState,
     pub head_inc: u8,
-    pub xfer: XferState,
-    pub xfer_inc: u8,
+    /// The hand-over offered: its target's incarnation (0: none), the head it is bound to, and the log
+    /// of the closed cell.
+    pub offer_inc: u8,
+    pub offer_head: HeadState,
+    pub offer_log: u8,
     pub hlog: u8,
     pub gphase: GPhase,
     pub gnamed: bool,
@@ -122,13 +119,20 @@ pub enum Action {
     Crash,
     Start,
     LoseDisk,
-    MigratePrepare,
+    MigrateOffer,
     MigrateAccept,
+    MigrateAbort,
     DecommissionWriteTombstone(u8),
     ChildGcAbandon,
 }
 
 impl State {
+    fn end_offer(&mut self) {
+        self.offer_inc = 0;
+        self.offer_head = HeadState::Ephemeral;
+        self.offer_log = 0;
+    }
+
     fn is_decomm(&self, k: u8) -> bool {
         (self.decomm & (1u8 << k)) != 0
     }
@@ -173,8 +177,9 @@ impl Model for PromoteModel {
             told: 0,
             head: HeadState::Ephemeral,
             head_inc: 1,
-            xfer: XferState::None,
-            xfer_inc: 0,
+            offer_inc: 0,
+            offer_head: HeadState::Ephemeral,
+            offer_log: 0,
             hlog: 0,
             gphase: GPhase::Idle,
             gnamed: true,
@@ -202,7 +207,7 @@ impl Model for PromoteModel {
         }
         if s.phase == Phase::Serving
             && s.lst == LocalState::Ephemeral
-            && s.xfer == XferState::None
+            && s.offer_inc == 0
             && s.llog < self.max_commits
         {
             actions.push(Action::Commit);
@@ -212,7 +217,6 @@ impl Model for PromoteModel {
             && !s.is_decomm(s.inc)
             && s.head == HeadState::Ephemeral
             && s.head_inc == s.inc
-            && (!self.rules.refuse_promote_during_transfer || s.xfer == XferState::None)
         {
             actions.push(Action::PromoteStage);
         }
@@ -220,14 +224,12 @@ impl Model for PromoteModel {
             && s.lst == LocalState::Ephemeral
             && s.head == HeadState::Promoting
             && s.head_inc == s.inc
-            && (!self.rules.refuse_promote_during_transfer || s.xfer == XferState::None)
         {
             actions.push(Action::PromoteMark);
         }
         if s.phase == Phase::Serving
             && s.head == HeadState::Promoting
             && s.head_inc == s.inc
-            && (!self.rules.refuse_promote_during_transfer || s.xfer == XferState::None)
             && if self.rules.marker_before_upload {
                 s.lst == LocalState::Committing
             } else {
@@ -267,13 +269,18 @@ impl Model for PromoteModel {
             && s.migrations < 1
             && s.lst == LocalState::Ephemeral
             && matches!(s.head, HeadState::Ephemeral | HeadState::Promoting)
-            && s.xfer == XferState::None
+            && s.offer_inc == 0
             && !s.is_decomm(s.inc)
         {
-            actions.push(Action::MigratePrepare);
+            actions.push(Action::MigrateOffer);
         }
-        if s.phase == Phase::Serving && s.xfer == XferState::Pending {
-            actions.push(Action::MigrateAccept);
+        if s.offer_inc != 0 {
+            // The promotion's writes and the collector's change the head, which ends the plan.
+            if s.phase == Phase::Serving && (!self.rules.move_checks_head || s.head == s.offer_head)
+            {
+                actions.push(Action::MigrateAccept);
+            }
+            actions.push(Action::MigrateAbort);
         }
         for k in 1..s.inc {
             if !s.is_decomm(k) {
@@ -282,7 +289,6 @@ impl Model for PromoteModel {
         }
         if matches!(s.head, HeadState::Ephemeral | HeadState::Promoting)
             && if self.rules.incarnation_match { s.is_decomm(s.head_inc) } else { s.decomm != 0 }
-            && (s.xfer != XferState::Pending || s.is_decomm(s.xfer_inc))
         {
             actions.push(Action::ChildGcAbandon);
         }
@@ -336,30 +342,30 @@ impl Model for PromoteModel {
                 s.phase = Phase::Down;
                 s.lst = LocalState::Lost;
             }
-            Action::MigratePrepare => {
-                s.xfer = XferState::Pending;
-                s.xfer_inc = last.inc + 1;
+            Action::MigrateOffer => {
+                s.offer_inc = last.inc + 1;
+                s.offer_head = last.head;
+                s.offer_log = last.llog;
             }
+            Action::MigrateAbort => s.end_offer(),
             Action::MigrateAccept => {
                 s.migrations += 1;
-                s.inc = last.xfer_inc;
+                s.inc = last.offer_inc;
+                s.llog = last.offer_log;
                 if matches!(last.head, HeadState::Ephemeral | HeadState::Promoting)
                     && self.rules.transfer_head_on_migrate
                 {
-                    s.head_inc = last.xfer_inc;
+                    s.head_inc = last.offer_inc;
                 }
-                s.xfer = XferState::None;
-                s.xfer_inc = 0;
+                s.end_offer();
                 s.transferred = last.transferred
-                    || (last.head == HeadState::Promoting && s.head_inc == last.xfer_inc);
+                    || (last.head == HeadState::Promoting && s.head_inc == last.offer_inc);
                 s.lst = LocalState::Ephemeral;
             }
             Action::DecommissionWriteTombstone(k) => s.decomm |= 1u8 << k,
             Action::ChildGcAbandon => {
                 s.head = HeadState::Deleted;
                 s.head_inc = 0;
-                s.xfer = XferState::None;
-                s.xfer_inc = 0;
                 s.cref = false;
             }
         }
@@ -409,8 +415,8 @@ pub fn run_all(threads: usize) {
             |_, s| s.live_promotion_not_deleted(),
         ),
         (
-            "promote/NoRefusePromoteDuringTransfer",
-            Rules { refuse_promote_during_transfer: false, ..Rules::ALL },
+            "promote/NoMoveChecksHead",
+            Rules { move_checks_head: false, ..Rules::ALL },
             "PromotedLosesNothing",
             |_, s| s.promoted_loses_nothing(),
         ),

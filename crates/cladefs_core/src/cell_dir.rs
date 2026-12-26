@@ -13,8 +13,8 @@
 //!
 //! cladefs: the records are a family of formats of their own, frozen ([`FORMAT`], doc-28): every
 //! later build reads every version from its oldest on. Each record says its version, its first
-//! line [`HEADER`] and the version; the migration marker its `version` field
-//! (`cladefsd::migration`); a public mark is a name alone.
+//! line [`HEADER`] and the version; what a hand-over says of a directory ([`HandOver`]), in JSON, its
+//! `version` field; a public mark is a name alone.
 
 use crate::error::{Errno, Result};
 use base32_id::{Padded, Short};
@@ -189,21 +189,30 @@ pub fn public_cells(dir: &Path) -> Result<BTreeSet<u64>> {
 
 /// Async counterpart to [`public_cells`] using `host_fs::aio`.
 pub async fn public_cells_async(dir: &Path) -> Result<BTreeSet<u64>> {
-    let listed = async {
-        fail::fail_point!("extents::public_cells", |_| {
-            Err(io::Error::from_raw_os_error(libc::EMFILE))
-        });
-        let mut public = BTreeSet::new();
-        let mut entries = host_fs::aio::read_dir(dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            if let Some(cell) = parse_public_cell_name(&entry.file_name()) {
-                public.insert(cell);
-            }
-        }
-        Ok(public)
+    list_public(dir).await.map_err(|err| failed(dir, "listing the public cells", err))
+}
+
+/// Those of a cell whose directory may go meanwhile, as one that a hand-over left does: none once it
+/// is gone, as on a host that never had it.
+pub async fn public_cells_if_there(dir: &Path) -> Result<BTreeSet<u64>> {
+    match list_public(dir).await {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        listed => listed.map_err(|err| failed(dir, "listing the public cells", err)),
     }
-    .await;
-    listed.map_err(|err| failed(dir, "listing the public cells", err))
+}
+
+async fn list_public(dir: &Path) -> io::Result<BTreeSet<u64>> {
+    fail::fail_point!("extents::public_cells", |_| {
+        Err(io::Error::from_raw_os_error(libc::EMFILE))
+    });
+    let mut public = BTreeSet::new();
+    let mut entries = host_fs::aio::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if let Some(cell) = parse_public_cell_name(&entry.file_name()) {
+            public.insert(cell);
+        }
+    }
+    Ok(public)
 }
 
 /// Marks `cells` public in the cell in `dir` on `local`, durably.
@@ -290,49 +299,115 @@ pub fn inherit_public_on(
     Ok(())
 }
 
-/// What a cell given up to a migration says of it, in its marker (`cladefsd::migration`): what
-/// asking the target again takes, after a restart too.
-#[derive(Clone, Debug)]
-pub struct Marker {
-    pub migration: u64,
-    pub peer: String,
-    pub incarnation: u64,
-    pub token: u64,
+/// The record of a cell directory closed for a hand-over, its cell offered to a target
+/// ([`HandOver`]): there from before the target learns of the offer until the cell opens here
+/// again.
+pub const OFFERED: &str = "offered";
+
+/// The record of a cell directory that a hand-over brought, or brings, which its cell's head may
+/// not name ([`HandOver`]): the first file made in it, gone once the head names it.
+pub const STAGED: &str = "staged";
+
+/// The bytes of a [`HandOver`] record at most, more than any takes.
+const HAND_OVER_MOST: u64 = 1 << 10;
+
+/// What a hand-over says of a cell directory at its source ([`OFFERED`]) or its target
+/// ([`STAGED`]), as `spec_models::handover` has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandOver {
+    /// The hand-over's plan, by its digest.
+    pub plan: [u8; 32],
+    /// The writes of the cell's head as of the offer (`bucket_cell::head::handover::Offer`): none
+    /// while a target still copies the directory, so that no move names it yet.
+    pub swaps: Option<u64>,
+    /// The incarnation of the target's host; 0 for a persistent cell's, which has none.
+    pub target: u64,
+    /// The digest of the closed directory's files; zeroes while a target still copies them.
+    pub digest: [u8; 32],
 }
 
-/// A marker as its file holds it, in JSON: its version, of cladefs's records in a cell directory
-/// ([`FORMAT`], doc-28), then the marker's fields, none other.
+/// A [`HandOver`] as its file holds it, in JSON: its version ([`FORMAT`]), then its fields, none
+/// other.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MarkerFile {
+struct HandOverFile {
     version: u32,
-    migration: u64,
-    peer: String,
-    incarnation: u64,
-    token: u64,
+    plan: [u8; 32],
+    swaps: Option<u64>,
+    target: u64,
+    digest: [u8; 32],
 }
 
-impl Marker {
-    /// Its file's bytes.
-    pub fn bytes(&self) -> Vec<u8> {
-        let Marker { migration, ref peer, incarnation, token } = *self;
-        let version = FORMAT.current;
-        let file = MarkerFile { version, migration, peer: peer.clone(), incarnation, token };
-        serde_json::to_vec(&file).expect("a marker serializes")
+impl HandOver {
+    /// Its file's text.
+    pub fn text(&self) -> String {
+        let HandOver { plan, swaps, target, digest } = *self;
+        let file = HandOverFile { version: FORMAT.current, plan, swaps, target, digest };
+        serde_json::to_string(&file).expect("a hand-over serializes")
     }
 
-    /// The marker `bytes`, its file's, say: refused if of a version this build doesn't read, its
-    /// version read first, whatever follows, or naming a field it doesn't know.
+    /// The hand-over `bytes`, its file's, say: refused if of a version this build doesn't read,
+    /// its version read first, whatever follows, or naming a field it doesn't know.
     pub fn read(bytes: &[u8]) -> anyhow::Result<Self> {
-        #[derive(Deserialize)]
-        struct Version {
-            version: u32,
-        }
-        let Version { version } = serde_json::from_slice(bytes)?;
-        FORMAT.check(version)?;
-        let MarkerFile { migration, peer, incarnation, token, .. } = serde_json::from_slice(bytes)?;
-        Ok(Marker { migration, peer, incarnation, token })
+        json_version(bytes)?;
+        let HandOverFile { plan, swaps, target, digest, .. } = serde_json::from_slice(bytes)?;
+        Ok(HandOver { plan, swaps, target, digest })
     }
+
+    /// The record `name` ([`OFFERED`] or [`STAGED`]) of the cell directory `dir`: none if it has
+    /// none, `EIO`, logged, if it can't be read.
+    pub async fn of(dir: &Path, name: &str) -> Result<Option<Self>> {
+        let path = dir.join(name);
+        let bytes = async {
+            let len = host_fs::aio::symlink_metadata(&path).await?.len();
+            if len > HAND_OVER_MOST {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{len} bytes")));
+            }
+            host_fs::aio::read(&path).await
+        }
+        .await;
+        match bytes {
+            Ok(bytes) => Self::read(&bytes).map(Some).map_err(|err| {
+                log::error!("cladefs: {} says no hand-over: {err:#}", path.display());
+                Errno::EIO
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(failed(dir, "reading what a hand-over says", err)),
+        }
+    }
+
+    /// Writes it as the record `name` of the cell directory `dir` on `local`, durably.
+    pub fn write_on(
+        &self,
+        local: &std::sync::Arc<local_cell::Host>,
+        dir: &Path,
+        name: &str,
+    ) -> Result<()> {
+        write_on(local, dir, name, &self.text())
+            .map_err(|err| failed(dir, "writing what a hand-over says", err))
+    }
+}
+
+/// Takes the record `name` ([`OFFERED`] or [`STAGED`]) out of the cell directory `dir` on `local`,
+/// if it has one. Not synced: brought back by a power loss, it says what the cell's head has
+/// outlived, which its reader finds by the head.
+pub fn unmark_on(local: &std::sync::Arc<local_cell::Host>, dir: &Path, name: &str) -> Result<()> {
+    let removed = local_cell::HostDir::new_on(local, dir).and_then(|dir| dir.remove(name));
+    match removed {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed.map_err(|err| failed(dir, "ending what a hand-over says", err)),
+    }
+}
+
+/// Checks the version a record in JSON says, read before the rest of it, whatever that is.
+fn json_version(bytes: &[u8]) -> anyhow::Result<()> {
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    let Version { version } = serde_json::from_slice(bytes)?;
+    FORMAT.check(version)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -440,8 +515,8 @@ mod tests {
         formats::golden::check::<Records>(env!("CARGO_MANIFEST_DIR"));
     }
 
-    /// cladefs's records in a cell directory: what a cell was forked from, and a migration's
-    /// marker (`cladefsd::migration`).
+    /// cladefs's records in a cell directory: what a cell was forked from, and what a hand-over
+    /// says of it.
     struct Records;
 
     impl formats::golden::Family for Records {
@@ -449,13 +524,18 @@ mod tests {
 
         fn write() -> Vec<(&'static str, Vec<u8>)> {
             let ancestry = [(4, "/cells/parent".into()), (3, "/cells/grandparent".into())];
-            let marker = Marker {
-                migration: 0x51,
-                peer: "10.0.0.7:7777".to_owned(),
-                incarnation: 0xfedc_ba98,
-                token: u64::MAX,
+            let offered = HandOver {
+                plan: [0x5a; 32],
+                swaps: Some(u64::MAX),
+                target: 0xfedc_ba99,
+                digest: std::array::from_fn(|i| i as u8),
             };
-            vec![("ancestry", ancestry_text(&ancestry).into_bytes()), ("migrating", marker.bytes())]
+            let staged = HandOver { target: 0, swaps: None, ..offered.clone() };
+            vec![
+                ("ancestry", ancestry_text(&ancestry).into_bytes()),
+                (OFFERED, offered.text().into_bytes()),
+                (STAGED, staged.text().into_bytes()),
+            ]
         }
 
         fn written(version: u32, case: &str, bytes: &[u8]) -> std::result::Result<String, String> {
@@ -476,8 +556,8 @@ mod tests {
             let text = || std::str::from_utf8(bytes).map_err(|err| err.to_string());
             match case {
                 "ancestry" => parse_lines(text()?, ancestry_line).map(|r| format!("{r:#?}")),
-                "migrating" => Marker::read(bytes)
-                    .map(|marker| format!("{marker:#?}"))
+                OFFERED | STAGED => HandOver::read(bytes)
+                    .map(|said| format!("{said:#?}"))
                     .map_err(|err| format!("{err:#}")),
                 _ => Err(format!("no record {case}")),
             }
@@ -485,12 +565,10 @@ mod tests {
     }
 
     #[test]
-    fn marker_refuses_other_versions() {
+    fn hand_overs_refuse_other_versions() {
         for version in [0, FORMAT.current + 1] {
-            let other = format!(
-                r#"{{"version":{version},"migration":1,"peer":"10.0.0.7:7777","incarnation":1,"token":1}}"#
-            );
-            let err = Marker::read(other.as_bytes()).unwrap_err();
+            let other = format!(r#"{{"version":{version},"plan":"another build's"}}"#);
+            let err = HandOver::read(other.as_bytes()).unwrap_err();
             assert!(err.downcast_ref::<formats::Refused>().is_some(), "{err:#}");
         }
     }

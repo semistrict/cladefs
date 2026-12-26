@@ -4,7 +4,8 @@
 
 //! Shared target-side primitives for unified bucket-fenced [`super::handover`]: per-cell
 //! serialization (`Taking`), bounded peer file staging (`write` / `validate_file_request`),
-//! directory durability (`sync_tree`), staged cleanup (`drop_staged`), and idle pre-copy reaping.
+//! directory durability (`sync_tree`), and the loop that reaps idle live copies and sweeps
+//! directories that are no cell's.
 
 use super::*;
 
@@ -16,9 +17,6 @@ const MAX_DATA_FILE_BYTES: u64 = 1 << 30;
 
 /// Maximum total staged bytes admitted in a single handover directory (64 GiB).
 const MAX_MIGRATION_BYTES: u64 = 64 << 30;
-
-/// Longest cell directory name allowed in `cell_path_in_roots`.
-const NAME_MOST: usize = 255 - 1 - ".migrating-".len() - 16;
 
 /// How many cells currently hold a target-side `Taking` serialization guard.
 pub(super) fn being_taken(daemon: &Daemon) -> usize {
@@ -79,23 +77,6 @@ pub(super) async fn to_the_end<T: Send + 'static>(
     done.unwrap_or_else(|err| Err(status("serving it", err)))
 }
 
-fn valid_target_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('.')
-        && !name.contains(['/', '\0'])
-        && name.len() <= NAME_MOST
-}
-
-fn cell_path(root: &Path, to: &str) -> Option<PathBuf> {
-    let name = to.strip_prefix(root.to_str()?)?.strip_prefix('/')?;
-    valid_target_name(name).then(|| root.join(name))
-}
-
-/// Validates a path directly beneath one of `roots` (kept for `fuzz_hooks`).
-pub(super) fn cell_path_in_roots(roots: &[PathBuf], to: &str) -> Option<PathBuf> {
-    roots.iter().find_map(|root| cell_path(root, to))
-}
-
 /// Maximum file length permitted for a relative path inside a staged cell directory.
 pub(super) fn max_file_len(path: &str) -> u64 {
     if path == local_cell::LOCAL_CHECKPOINT {
@@ -104,7 +85,6 @@ pub(super) fn max_file_len(path: &str) -> u64 {
         local_cell::MAX_LOG_BYTES
     } else if path == local_cell::DESCRIPTION
         || path == "start"
-        || path == "unmade"
         || path == "attached-bases"
         || path == "ancestry"
         || path.starts_with("public-")
@@ -122,11 +102,7 @@ pub(super) fn validate_file_request<'a>(
     request: &'a MigrateFileRequest,
 ) -> Result<Option<&'a str>, Status> {
     let MigrateFileRequest { path, offset, bytes, len, holes, .. } = request;
-    if path
-        .split('/')
-        .next()
-        .is_some_and(|first| ["migrating", "migrating.new", "store.deleted"].contains(&first))
-    {
+    if path.split('/').next().is_some_and(|first| super::CONTROL.contains(&first)) {
         return Err(Status::invalid_argument(format!(
             "{path:?} uses a reserved daemon control name"
         )));
@@ -246,21 +222,8 @@ fn made_dirs(staging: &local_cell::HostDir, dir: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Durably removes a staged handover directory if present.
-pub(super) async fn drop_staged(
-    local: &Arc<local_cell::Host>,
-    staged: &Path,
-) -> std::io::Result<()> {
-    if !host_fs::aio::exists(staged).await? {
-        return Ok(());
-    }
-    host_fs::blocking_async(|| {
-        local_cell::remove_cell_dir_on(local, staged).map_err(std::io::Error::other)
-    })
-    .await
-}
-
-/// Periodically reaps expired handover pre-copy grants and scratch directories.
+/// Periodically reaps expired handover pre-copy grants and scratch directories, and sweeps the
+/// others that hand-overs left ([`crate::copies::sweep_all`]).
 pub(crate) async fn reap(daemon: Arc<Daemon>, idle: Duration) {
     loop {
         tokio::time::sleep((idle / 4).max(Duration::from_millis(250))).await;

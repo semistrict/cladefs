@@ -225,12 +225,21 @@ type CladefsdClient interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
-	// Reserve closed persistent cells on the source. No SyncCell is required.
+	// Offer the closed cells from the source. No SyncCell is required, and the bucket isn't
+	// written: an offer is good for one move, until the cell is next opened here or anything else
+	// writes its head. One offer of a cell at a time, and none of an ephemeral cell that migrates
+	// (MigrateEphemeralCell) or is being promoted, until that ends (EBUSY).
 	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
-	// On the destination, pull the local logs, sync, accept and install.
-	// Retry the same request after a restart or a lost reply.
+	// On the destination, pull every cell whole and sync it, then move each with one write of its
+	// head. The cells of a plan do not move together: after an error, some may be here and the rest
+	// on the source. Retry the same request after a restart or a lost reply; or abort on the source,
+	// which names the cells that moved, and open each cell where it is.
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
-	// Resume the source only on success. Acceptance is irreversible.
+	// Take back, on the source, every cell of the plan that has not moved, so that no late move of
+	// it lands. ALREADY_EXISTS (EEXIST) names the cells that did move, by their IDs in base 32, which
+	// stay moved; the others are taken back all the same. INTERNAL (EIO) while a disk of this host's
+	// that may have one of them can't be read: ask again. Resume a cell on the source only after an
+	// answer that says so.
 	AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error)
 	// Confirm one VM's RAM and persistent cells and revoke just its export.
 	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
@@ -249,7 +258,8 @@ type CladefsdClient interface {
 	// daemon's bucket, which stays, with what else holds it. A cell whose
 	// forks live here keeps its directory, which no longer opens, and takes no CreateCell until the
 	// last of them goes. What its commits hold that the bucket doesn't goes with it: SyncCell first,
-	// to keep it. FAILED_PRECONDITION (EBUSY) while a VM process has it open.
+	// to keep it. FAILED_PRECONDITION (EBUSY) while a VM process has it open, or while it is offered
+	// to another host: AbortCellHandover first.
 	DropCell(ctx context.Context, in *DropCellRequest, opts ...grpc.CallOption) (*DropCellResponse, error)
 	// Sets a cell's capacity, the size of the disk its guest sees: a cell a VM has open grows at
 	// once, the guest seeing it mounted, and shrinks if its guest's filesystem agrees, no lower than
@@ -417,14 +427,20 @@ type CladefsdClient interface {
 	// CreateCell + PlaceCell on target, PUT /snapshot/load, then DropCell on source).
 	MigrateEphemeralCell(ctx context.Context, in *MigrateEphemeralCellRequest, opts ...grpc.CallOption) (*MigrateEphemeralCellResponse, error)
 	// Hands an ephemeral cell over to the daemon its migration names, once nothing has it open
-	// (EBUSY otherwise: its guest paused, its VM process gone or cell released). Accepted, the cell
-	// directory here goes and its reference is retired; refused, it serves the cell again (EAGAIN).
-	// Asked again after a failure or a restart, it asks the other again, which answers as it did.
+	// (EBUSY otherwise, its migration going on: its guest paused, its VM process gone or cell
+	// released). The cell moves
+	// with one write of its head, by the other daemon. Refused, the cell is served here again
+	// (EAGAIN). Without an answer from the other daemon, the cell is where its head says: ask
+	// AbortEphemeralMigration, which takes it back unless it moved.
 	// Serves ephemeral cells only; bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP) and
 	// move through the bucket instead.
 	HandOverEphemeralCell(ctx context.Context, in *HandOverEphemeralCellRequest, opts ...grpc.CallOption) (*HandOverEphemeralCellResponse, error)
-	// Ends the live migration of an ephemeral cell (board 8577). Serves ephemeral cells only;
-	// bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP).
+	// Ends the live migration of an ephemeral cell (board 8577), taking back a hand-over that has
+	// no answer, a daemon's before its restart among them. OK if the cell was not handed over yet;
+	// EAGAIN if it was and is taken back, to be opened here again; ALREADY_EXISTS (EEXIST) if it
+	// moved, and is the other daemon's; NOT_FOUND (ENOENT) if nothing of it is under way; INTERNAL
+	// (EIO) while a disk that may have the cell offered can't be read: it may move yet, ask again.
+	// Serves ephemeral cells only; bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP).
 	AbortEphemeralMigration(ctx context.Context, in *AbortEphemeralMigrationRequest, opts ...grpc.CallOption) (*AbortEphemeralMigrationResponse, error)
 	// Lists all managed host disks and their live per-disk governance state (caps, headroom,
 	// allowance, usage, spare, pressure, health, placement; hotbed question 547).
@@ -1254,12 +1270,21 @@ type CladefsdServer interface {
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
-	// Reserve closed persistent cells on the source. No SyncCell is required.
+	// Offer the closed cells from the source. No SyncCell is required, and the bucket isn't
+	// written: an offer is good for one move, until the cell is next opened here or anything else
+	// writes its head. One offer of a cell at a time, and none of an ephemeral cell that migrates
+	// (MigrateEphemeralCell) or is being promoted, until that ends (EBUSY).
 	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
-	// On the destination, pull the local logs, sync, accept and install.
-	// Retry the same request after a restart or a lost reply.
+	// On the destination, pull every cell whole and sync it, then move each with one write of its
+	// head. The cells of a plan do not move together: after an error, some may be here and the rest
+	// on the source. Retry the same request after a restart or a lost reply; or abort on the source,
+	// which names the cells that moved, and open each cell where it is.
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
-	// Resume the source only on success. Acceptance is irreversible.
+	// Take back, on the source, every cell of the plan that has not moved, so that no late move of
+	// it lands. ALREADY_EXISTS (EEXIST) names the cells that did move, by their IDs in base 32, which
+	// stay moved; the others are taken back all the same. INTERNAL (EIO) while a disk of this host's
+	// that may have one of them can't be read: ask again. Resume a cell on the source only after an
+	// answer that says so.
 	AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error)
 	// Confirm one VM's RAM and persistent cells and revoke just its export.
 	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
@@ -1278,7 +1303,8 @@ type CladefsdServer interface {
 	// daemon's bucket, which stays, with what else holds it. A cell whose
 	// forks live here keeps its directory, which no longer opens, and takes no CreateCell until the
 	// last of them goes. What its commits hold that the bucket doesn't goes with it: SyncCell first,
-	// to keep it. FAILED_PRECONDITION (EBUSY) while a VM process has it open.
+	// to keep it. FAILED_PRECONDITION (EBUSY) while a VM process has it open, or while it is offered
+	// to another host: AbortCellHandover first.
 	DropCell(context.Context, *DropCellRequest) (*DropCellResponse, error)
 	// Sets a cell's capacity, the size of the disk its guest sees: a cell a VM has open grows at
 	// once, the guest seeing it mounted, and shrinks if its guest's filesystem agrees, no lower than
@@ -1446,14 +1472,20 @@ type CladefsdServer interface {
 	// CreateCell + PlaceCell on target, PUT /snapshot/load, then DropCell on source).
 	MigrateEphemeralCell(context.Context, *MigrateEphemeralCellRequest) (*MigrateEphemeralCellResponse, error)
 	// Hands an ephemeral cell over to the daemon its migration names, once nothing has it open
-	// (EBUSY otherwise: its guest paused, its VM process gone or cell released). Accepted, the cell
-	// directory here goes and its reference is retired; refused, it serves the cell again (EAGAIN).
-	// Asked again after a failure or a restart, it asks the other again, which answers as it did.
+	// (EBUSY otherwise, its migration going on: its guest paused, its VM process gone or cell
+	// released). The cell moves
+	// with one write of its head, by the other daemon. Refused, the cell is served here again
+	// (EAGAIN). Without an answer from the other daemon, the cell is where its head says: ask
+	// AbortEphemeralMigration, which takes it back unless it moved.
 	// Serves ephemeral cells only; bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP) and
 	// move through the bucket instead.
 	HandOverEphemeralCell(context.Context, *HandOverEphemeralCellRequest) (*HandOverEphemeralCellResponse, error)
-	// Ends the live migration of an ephemeral cell (board 8577). Serves ephemeral cells only;
-	// bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP).
+	// Ends the live migration of an ephemeral cell (board 8577), taking back a hand-over that has
+	// no answer, a daemon's before its restart among them. OK if the cell was not handed over yet;
+	// EAGAIN if it was and is taken back, to be opened here again; ALREADY_EXISTS (EEXIST) if it
+	// moved, and is the other daemon's; NOT_FOUND (ENOENT) if nothing of it is under way; INTERNAL
+	// (EIO) while a disk that may have the cell offered can't be read: it may move yet, ask again.
+	// Serves ephemeral cells only; bucket-backed cells are refused (FAILED_PRECONDITION, ENOTSUP).
 	AbortEphemeralMigration(context.Context, *AbortEphemeralMigrationRequest) (*AbortEphemeralMigrationResponse, error)
 	// Lists all managed host disks and their live per-disk governance state (caps, headroom,
 	// allowance, usage, spare, pressure, health, placement; hotbed question 547).

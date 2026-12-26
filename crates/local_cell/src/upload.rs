@@ -254,6 +254,9 @@ pub struct Options {
     pub held: Option<Arc<HeldParts>>,
     /// The fencing token of a cell never placed: its host's placement's.
     pub token: u64,
+    /// Which copy of its cell the directory is, which its taking of the head records
+    /// ([`Head::copy`]).
+    pub copy: Option<u64>,
     /// cladefs: how many segments go between checkpoints, which recoveries start from: the segments
     /// a checkpoint covers are no longer read by them, and the writer's relocation rounds run at
     /// checkpoints (doc-27).
@@ -325,6 +328,7 @@ impl Default for Options {
             cache: None,
             held: None,
             token: 0,
+            copy: None,
             checkpoint_every: CHECKPOINT_EVERY,
             checkpoint_min_on_close: CHECKPOINT_MIN_ON_CLOSE,
             ack_coalesce: ACK_COALESCE,
@@ -864,8 +868,8 @@ impl<D: Dir> Uploader<D> {
         self.version_source()?.forked(child, inheriting).await
     }
 
-    /// cladefs: forks the version the cell is at to `child`, an ephemeral cell kept on the host of
-    /// incarnation `incarnation` alone (doc-25, TASK-698.3): its reference written in the bucket
+    /// cladefs: forks the version the cell is at to `child`, an ephemeral cell kept where `on` says
+    /// alone (doc-25, TASK-698.3): its reference written in the bucket
     /// before the cell's head is read, which must name the version still
     /// (`lifecycle::fork_ephemeral`); then what `inheriting` gives it, its keys, kept in its local
     /// checkpoint, which it returns, its state the version's. Fails as [`Uploader::forked`] does.
@@ -874,9 +878,9 @@ impl<D: Dir> Uploader<D> {
         child: Child,
         kind: bucket_cell::cell::Kind,
         inheriting: keys::Inheriting,
-        incarnation: u64,
+        on: bucket_cell::lifecycle::OnHost,
     ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
-        self.version_source()?.forked_ephemeral(child, kind, inheriting, incarnation).await
+        self.version_source()?.forked_ephemeral(child, kind, inheriting, on).await
     }
 
     /// cladefs: what a fork of the cell to `child` gives its child, asked for before anything of
@@ -2548,8 +2552,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             head::check_takeable(cell, &found, placement, recovering.kind(), false)?;
             if let Some(required_peer) = &self.options.require_wal_peer
                 && (found.wal_peer.as_ref() != Some(required_peer)
-                    || found.epoch != required_peer.epoch
-                    || found.transfer.is_some())
+                    || found.epoch != required_peer.epoch)
             {
                 return Err(Failure::from(bucket_cell::Error::Fenced));
             }
@@ -2644,7 +2647,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // head's still, its object unwritten since: gone on from with no take, which would wait out
         // the head's last write on GCS (board 16305). Nor of another placement's token, nor when
         // upgrading an `Ordered` head to `Fsync::Wal` (which must persist `head.level = Some(Wal)`
-        // via `head::take`, review 916 #5357).
+        // via `head::take`, review 916 #5357); nor of another directory of the cell's, which the
+        // head would go on naming.
         let kept = self
             .options
             .require_wal_peer
@@ -2657,6 +2661,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             .flatten()
             .filter(|kept| {
                 kept.held.head.wal_peer.is_none()
+                    && kept.held.head.copy == self.options.copy
                     && (self.options.fsync != bucket_cell::layout::Fsync::Wal
                         || kept.held.head.level == Some(bucket_cell::layout::Fsync::Wal))
             });
@@ -2708,6 +2713,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             token,
             kind,
             keys: None,
+            copy: self.options.copy,
             for_promotion: false,
             force_drop_wal: self.options.force_drop_wal,
             peer_wal_enabled: self.options.peer_wal.is_some(),
@@ -2745,6 +2751,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             kind: recovering.kind(),
             opened: Some(1),
             level,
+            copy: self.options.copy,
             ..Head::of(bucket_cell::record::Made::Root, owner)
         };
         let kms = &self.keys.kms;

@@ -102,11 +102,11 @@
 //! `migrate-ephemeral` begins the live migration of the ephemeral cell TENANT/CELL to the daemon
 //! whose peer address is PEER, and prints `migration ID` (`MigrateEphemeralCell`);
 //! `hand-over-ephemeral` hands the ephemeral cell over to its migration's target
-//! (`HandOverEphemeralCell`); `wait-ephemeral-hand-over` waits on the target daemon until an
-//! incoming ephemeral hand-over of TENANT/CELL is accepted or fails (`WaitEphemeralHandOver`);
-//! `abort-ephemeral-migration` ends its migration, the cell then free to migrate again
-//! (`AbortEphemeralMigration`). Bucket-backed cells move through the bucket instead (`sync`,
-//! `take`/`place`, `drop`). `memory-limit` limits the memory the daemon holds extents' pages in to
+//! (`HandOverEphemeralCell`); `wait-ephemeral-hand-over` waits on the target daemon until a
+//! hand-over has moved TENANT/CELL there (`WaitEphemeralHandOver`); `abort-ephemeral-migration`
+//! ends its migration, a hand-over with no answer among them, the cell then free to open here or
+//! migrate again, or fails with `EEXIST` if it has moved (`AbortEphemeralMigration`). Bucket-backed
+//! cells move through the bucket instead (`sync`, `take`/`place`, `drop`). `memory-limit` limits the memory the daemon holds extents' pages in to
 //! BYTES, or lifts the limit with `none` (`SetMemoryLimit`); `memory-weight` weighs a tenant's
 //! memory against the others' (`SetMemoryWeight`); `in-flight` sets the bytes in flight a tenant's
 //! connections share, or the default with `default` (`SetTenantInFlight`); `shrink-memory` evicts
@@ -122,6 +122,12 @@
 //! the socket given to the user UID and the group GID if named, the daemon's own otherwise, and
 //! prints its path; granting a tenant again prints it again. `revoke` takes the tenant TENANT's
 //! socket away (base 32): its VM processes connected keep their cells, and no more connect.
+//!
+//! `sweep-storage` converts the bucket at URL from the storage version before this build's, once, with
+//! every host and collector of it stopped (`bucket_cell::upgrade`, docs/operating.md): it prints what it
+//! converted, by kind, and fails, having written nothing, if a cell's data is not all in the bucket,
+//! or an object or its key can't be read, naming each. Stopped or failed, it is run again. `--dry-run` says what it would do; `--json` says it
+//! in JSON.
 //!
 //! `shred-cell` and `forget-tenant-keys`, through the daemon alone, are the control API's
 //! `ShredCell` and `ForgetTenantKeys` (TASK-411.7, backlog doc-16, Shredding). `shred-cell` shreds

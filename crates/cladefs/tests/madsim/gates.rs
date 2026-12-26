@@ -76,15 +76,22 @@ impl Drop for KmsDirs {
     }
 }
 
+/// What the hosts find in their bucket.
+enum Leaves {
+    /// This build's objects, and this `metadata.json`.
+    Metadata(Vec<u8>),
+    /// All of the build's before.
+    Older,
+}
+
 struct GateSetup {
-    metadata: Option<Vec<u8>>,
+    left: Leaves,
     kept: Kept,
     foreign_kms: bool,
 }
 
 struct GateWorld {
     seen: Arc<ObjectBucket>,
-    faults: Arc<Seeded>,
     nodes: Vec<NodeHandle>,
     _kmses: KmsDirs,
 }
@@ -118,10 +125,17 @@ impl GateWorld {
         let opened = ObjectBucket::from_url(URL).unwrap();
         identity::format(&opened, &details).await.unwrap();
 
-        bucket_cell::Bucket::delete(&opened, layout::METADATA).await.unwrap();
-        if let Some(bytes) = setup.metadata {
-            let made = bucket_cell::bucket::create(&opened, layout::METADATA, bytes);
-            assert!(matches!(made.await.unwrap(), bucket_cell::bucket::Created::Created(_)));
+        match setup.left {
+            Leaves::Metadata(bytes) => {
+                bucket_cell::Bucket::delete(&opened, layout::METADATA).await.unwrap();
+                let made = bucket_cell::bucket::create(&opened, layout::METADATA, bytes);
+                assert!(matches!(made.await.unwrap(), bucket_cell::bucket::Created::Created(_)));
+            }
+            Leaves::Older => {
+                let kms = Arc::new(extent_keys::kms::LocalKms::open(&dir1).unwrap());
+                let kms = bucket_cell::keys::CachingKms::new(kms);
+                bucket_cell::upgrade::testing::turn_back(&opened, &kms).await;
+            }
         }
 
         faults.set(odds);
@@ -148,7 +162,7 @@ impl GateWorld {
                 )
             })
             .collect();
-        Self { seen, faults, nodes, _kmses: kms_dirs }
+        Self { seen, nodes, _kmses: kms_dirs }
     }
 
     fn node(&self, host: u8) -> NodeHandle {
@@ -160,8 +174,8 @@ impl GateWorld {
 /// How long hosts are given to boot, whatever their bucket's faults.
 const BOOTED_WITHIN: Duration = Duration::from_secs(120);
 
-/// The storage version of the bucket an older build left: one this build doesn't write.
-const OLDER: u32 = formats::gates::OLDEST_WRITABLE_STORAGE - 1;
+/// The storage version of the bucket the build before left, which this one only converts.
+const OLDER: u32 = formats::gates::CONVERTED_STORAGE;
 
 impl GateWorld {
     fn serving(&self, host: u8) -> bool {
@@ -188,14 +202,16 @@ impl GateWorld {
     }
 
     /// Checks that no host serves for a while, each refusing its boot, nor writes over
-    /// `metadata.json`, still `left`.
-    async fn none_boots(&self, left: &[u8]) {
+    /// `metadata.json`, still `left`; and returns what each says of it.
+    async fn none_boots(&self, left: &[u8]) -> Vec<String> {
         madsim::time::sleep(Duration::from_secs(60)).await;
         for host in 1..=HOSTS {
             assert!(!self.serving(host), "host {host} booted");
         }
         let stored = bucket_cell::Bucket::get(&*self.seen, layout::METADATA).await.unwrap();
         assert_eq!(&stored.bytes[..], left, "its `metadata.json` was written");
+        let said = |host| sim::cluster::boot_failure(self.node(host).id());
+        (1..=HOSTS).map(|host| said(host).expect("a boot that failed says why")).collect()
     }
 
     async fn metadata(&self) -> Metadata {
@@ -203,51 +219,35 @@ impl GateWorld {
     }
 }
 
-/// `[bucket] ratchet = "latest"`: hosts boot on a bucket an older build left, under
-/// faults and, in half the seeds, beside an operator's own ratchet of it, and raise it to this
-/// build's storage version, saying still that it may hold the older one's objects.
-#[madsim::test]
-async fn hosts_raise_an_older_builds_bucket_to_their_storage_version() {
-    use madsim::rand::Rng as _;
-    let setup = GateSetup {
-        metadata: Some(metadata_at(OLDER)),
-        kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
-        foreign_kms: false,
-    };
-    let world = GateWorld::boot(ODDS, setup).await;
-    let seen = world.seen.clone();
-    // Not always: an operator there raises it for hosts that can't.
-    let after = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..2000));
-    let operator = madsim::rand::thread_rng().gen_bool(0.5).then(|| {
-        madsim::task::spawn(async move {
-            madsim::time::sleep(after).await;
-            bucket_cell::gates::ratchet(&*seen, CURRENT_STORAGE).await.unwrap();
-        })
-    });
-    world.all_write(CURRENT_STORAGE).await;
-    if let Some(operator) = operator {
-        operator.await.unwrap();
+/// Hosts refuse to boot on a bucket of the build before, whatever `[bucket] ratchet` says, leaving
+/// it as it was and saying what converts it, and boot with no restart of theirs once an operator
+/// did.
+async fn hosts_boot_once_their_bucket_is_converted(policy: RatchetPolicy) {
+    let kept = Kept::NONE.with_ratchet(policy);
+    let setup = GateSetup { left: Leaves::Older, kept, foreign_kms: false };
+    let world = GateWorld::boot(Odds::NONE, setup).await;
+    for said in world.none_boots(&metadata_at(OLDER)).await {
+        assert!(said.contains("cladefsctl sweep-storage"), "{said}");
     }
-    world.faults.set(Odds::NONE);
+    let ratcheted = bucket_cell::gates::ratchet(&*world.seen, CURRENT_STORAGE).await;
+    assert!(ratcheted.is_err(), "ratcheted with none of it converted: {ratcheted:?}");
+    let kms = async |_| panic!("it has no cell yet, whose keys it would need");
+    let options = bucket_cell::upgrade::Options::default();
+    let report = bucket_cell::upgrade::convert(&*world.seen, kms, options).await.unwrap();
+    assert!(report.done, "{report:?}");
+    world.all_write(CURRENT_STORAGE).await;
     let metadata = world.metadata().await;
-    assert_eq!(metadata.storage, CURRENT_STORAGE);
-    assert_eq!(metadata.storage_versions, BTreeSet::from([OLDER, CURRENT_STORAGE]));
+    assert_eq!(metadata.storage_versions, BTreeSet::from([CURRENT_STORAGE]));
 }
 
-/// `[bucket] ratchet = "manual"`, the default: hosts refuse to boot on a bucket at a storage version they don't
-/// write, leaving it as it was, and boot with no restart of theirs once an operator ratchets it.
 #[madsim::test]
-async fn hosts_leaving_the_ratchet_to_an_operator_boot_once_they_did() {
-    let left = metadata_at(OLDER);
-    let setup = GateSetup {
-        metadata: Some(left.clone()),
-        kept: Kept::NONE.with_ratchet(RatchetPolicy::Manual),
-        foreign_kms: false,
-    };
-    let world = GateWorld::boot(Odds::NONE, setup).await;
-    world.none_boots(&left).await;
-    bucket_cell::gates::ratchet(&*world.seen, CURRENT_STORAGE).await.unwrap();
-    world.all_write(CURRENT_STORAGE).await;
+async fn hosts_that_ratchet_boot_once_their_bucket_is_converted() {
+    hosts_boot_once_their_bucket_is_converted(RatchetPolicy::Latest).await;
+}
+
+#[madsim::test]
+async fn hosts_that_leave_the_ratchet_boot_once_their_bucket_is_converted() {
+    hosts_boot_once_their_bucket_is_converted(RatchetPolicy::Manual).await;
 }
 
 /// Review 1153: a boot refused for a foreign KMS leaves its bucket's metadata as it was, one that
@@ -256,7 +256,7 @@ async fn hosts_leaving_the_ratchet_to_an_operator_boot_once_they_did() {
 async fn a_boot_refused_leaves_its_buckets_metadata_as_it_was() {
     let left = metadata_at(OLDER);
     let setup = GateSetup {
-        metadata: Some(left.clone()),
+        left: Leaves::Metadata(left.clone()),
         kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
         foreign_kms: true,
     };
@@ -267,7 +267,8 @@ async fn a_boot_refused_leaves_its_buckets_metadata_as_it_was() {
 #[madsim::test]
 async fn a_newer_builds_bucket_refuses_boot() {
     let left = metadata_at(CURRENT_STORAGE + 1);
-    let setup = GateSetup { metadata: Some(left.clone()), kept: Kept::NONE, foreign_kms: false };
+    let setup =
+        GateSetup { left: Leaves::Metadata(left.clone()), kept: Kept::NONE, foreign_kms: false };
     GateWorld::boot(Odds::NONE, setup).await.none_boots(&left).await;
 }
 
@@ -277,6 +278,7 @@ async fn metadata_of_an_unread_format_refuses_boot() {
     let mut metadata = Metadata::at(CURRENT_STORAGE);
     metadata.format = bucket_cell::metadata::FORMAT.current + 1;
     let left = metadata.encode().unwrap();
-    let setup = GateSetup { metadata: Some(left.clone()), kept: Kept::NONE, foreign_kms: false };
+    let setup =
+        GateSetup { left: Leaves::Metadata(left.clone()), kept: Kept::NONE, foreign_kms: false };
     GateWorld::boot(Odds::NONE, setup).await.none_boots(&left).await;
 }

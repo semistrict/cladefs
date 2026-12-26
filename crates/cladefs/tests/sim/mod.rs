@@ -18,6 +18,7 @@ pub mod coverage_guards;
 pub mod executor;
 pub mod heal;
 pub mod model;
+mod moves;
 pub mod observer;
 pub mod ops;
 pub mod reopening;

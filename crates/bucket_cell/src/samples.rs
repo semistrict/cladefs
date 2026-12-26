@@ -11,8 +11,8 @@ use crate::evidence;
 use crate::identity::{self, Details, Entry, Identity, Registry};
 use crate::keys::{Dek, InheritedDek, Kek};
 use crate::layout::{
-    self, CellId, Contents, Continued, Decision, EpochState, FORMAT, Footer, Fsync, Head, Location,
-    Mirror, NewVersion, Origin, Record, Reference, Retired, Transfer, Version, WalPeer,
+    self, CellId, Contents, Continued, EpochState, FORMAT, Footer, Fsync, Head, Location, Mirror,
+    NewVersion, Origin, Record, Reference, Retired, Version, WalPeer,
 };
 use crate::objectid::BlockTaker;
 use crate::passed::{CollectorLease, Passed, Sum, Usage};
@@ -93,7 +93,7 @@ impl Object {
             Self::SegmentFooter => shown(layout::decode_segment_footer(bytes)),
             Self::OwnExtentFooter => shown(layout::decode_own_extent_footer(bytes)),
             Self::CheckpointFooter => shown(checkpoint::Table::decode(bytes)),
-            Self::CheckpointAppendix => shown(checkpoint::decode_appendix(bytes)),
+            Self::CheckpointAppendix => shown(checkpoint::decode_appendix(bytes, FORMAT)),
             Self::EvidenceFooter => shown(evidence::Footer::decode(bytes)),
             Self::Events => shown(events::decode(bytes)),
             Self::Metadata => shown(metadata::Metadata::decode(bytes).map_err(Error::from)),
@@ -115,11 +115,6 @@ pub fn objects() -> Vec<Sample> {
     let sample = |name, kind, bytes| Sample { name, kind, bytes };
     let head = |name, head: Head| sample(name, Object::Record, Record::of(&head).encode().unwrap());
     let forking = Made::Forking { origin: origin(), version: 0xcd };
-    let accepted = {
-        let head = handed_over();
-        let transfer = head.transfer.as_ref().map(|transfer| transfer.decided(Decision::Accept));
-        Head { transfer, ..head }
-    };
     let shredded = Head { shredded: true, epoch: Head::FINAL, token: u64::MAX, ..clone() };
     let own_extent = layout::own_extent_footer(ExtentId::new(CELL.id, 42));
     let checkpoint = table::encode_footer(&checkpoint_footer(), FORMAT.current);
@@ -128,13 +123,11 @@ pub fn objects() -> Vec<Sample> {
     vec![
         head("head-root", root()),
         head("head-forking", Head { made: forking, ..Head::default() }),
-        head("head-promoting", Head { promoting: Some(0xfeed_face_0001), ..clone() }),
+        head("head-promoting", promoting()),
         head("head-shredded", shredded),
         head("head-peered", peered()),
-        head("head-transfer", handed_over()),
-        head("head-transfer-accepted", accepted),
+        head("head-without-copy", Head { copy: None, ..root() }),
         head("head-ephemeral", ephemeral()),
-        head("head-ephemeral-transfer", ephemeral_handed_over()),
         sample("state", Object::EpochState, EpochState::of(&root(), 4, 2).encode()),
         sample("collector-lease", Object::CollectorLease, layout::encode(&collector_lease())),
         sample("identity", Object::Identity, layout::encode(&identity())),
@@ -182,6 +175,7 @@ fn root() -> Head {
         opened: Some(1),
         holder: 0x99,
         token: 12,
+        copy: Some(0xc0b0),
         end: 5,
         swaps: 7,
         runs: vec![(0, 1), (3, 4)],
@@ -203,21 +197,14 @@ fn peered() -> Head {
     Head { level: Some(Fsync::Wal), wal_peer, ..root() }
 }
 
-/// The head of a cell being handed over to another host.
-fn handed_over() -> Head {
-    let transfer = Some(Transfer::new([7; 16], vec![(CELL.id, 1)], 0x22, 13));
-    Head { transfer, ..peered() }
-}
-
 /// The head of an ephemeral cell.
 fn ephemeral() -> Head {
-    Head { ephemeral_owner: Some(0xfeed_face_0001), ..clone() }
+    Head { ephemeral_owner: Some(0xfeed_face_0001), copy: Some(0xc0b1), ..clone() }
 }
 
-/// The head of an ephemeral cell being handed over to another host.
-fn ephemeral_handed_over() -> Head {
-    let transfer = Some(Transfer::new([9; 16], vec![(CELL.id, 1)], 0xfeed_face_0002, 0));
-    Head { swaps: 2, transfer, ..ephemeral() }
+/// The head of an ephemeral cell being promoted.
+fn promoting() -> Head {
+    Head { promoting: Some(0xfeed_face_0001), copy: Some(0xc0b1), ..clone() }
 }
 
 fn collector_lease() -> CollectorLease {
@@ -339,11 +326,6 @@ mod tests {
             let trailing = [&bytes[..], &[0]].concat();
             assert!(kind.decode(&trailing).is_err(), "{kind:?}: a trailing byte was accepted");
             for wrong in [0, FORMAT.oldest - 1, FORMAT.current + 1, u32::MAX] {
-                // What a bucket is opened by is read of older buckets too.
-                let opens = matches!(kind, Object::Identity | Object::Registry);
-                if opens && identity::READ.contains(&wrong) {
-                    continue;
-                }
                 let mut other = bytes.clone();
                 other[..4].copy_from_slice(&wrong.to_le_bytes());
                 let err = kind.decode(&other).expect_err("another version").to_string();
@@ -352,24 +334,6 @@ mod tests {
             }
         }
         assert_eq!(seen, BTreeSet::from(Object::ALL), "a kind with no sample");
-    }
-
-    /// A bucket any older build formatted opens: its identity and its registry of buckets are read
-    /// at every version that build may have written them at, no cell of which is read (hotbed
-    /// question 742).
-    #[test]
-    fn the_identity_and_registry_of_an_older_bucket_are_read() {
-        for format in identity::READ {
-            let ours = Identity { format, ..identity() };
-            assert_eq!(identity::parse(&layout::encode(&ours)).unwrap(), ours);
-            let theirs = Registry { format, ..registry() };
-            assert_eq!(identity::parse_registry(&layout::encode(&theirs)).unwrap(), theirs);
-            let record = Record { format, ..Record::of(&root()) };
-            let read = Record::decode(CELL, &layout::encode(&record));
-            if FORMAT.check(format).is_err() {
-                assert_eq!(read, Err(Error::Format { cell: CELL, format }));
-            }
-        }
     }
 
     /// A record or a state is written at the version of its bucket's storage version, and at none
@@ -426,11 +390,6 @@ mod tests {
     #[test]
     fn an_ephemeral_cell_is_owned_and_never_taken() {
         let base = Record::of(&ephemeral());
-        let to = |holder, token| Record {
-            transfer: Some(Transfer::new([9; 16], vec![(CELL.id, 1)], holder, token)),
-            swaps: 2,
-            ..base.clone()
-        };
         refused([
             Record { ephemeral_owner: Some(0), ..base.clone() },
             Record { epoch: 1, ..base.clone() },
@@ -440,9 +399,6 @@ mod tests {
             Record { holder: 1, ..base.clone() },
             Record { token: 1, ..base.clone() },
             Record { made: Made::Own, ..base.clone() },
-            // To the host it is on, and by a placement's token, which it has none of.
-            to(0xfeed_face_0001, 0),
-            to(0xfeed_face_0002, 1),
         ]);
         // It uploads nothing: no state of it has an end.
         let state = EpochState { epoch: 0, end: 1, ..EpochState::default() };
@@ -450,29 +406,17 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_over_names_its_cells_and_another_writer() {
-        let base = Record::of(&handed_over());
-        let (id, token) = (CELL.id, base.token + 1);
-        let with = |group, members, holder, token| Record {
-            transfer: Some(Transfer::new(group, members, holder, token)),
-            ..base.clone()
-        };
-        let cells = |n: u64| (1..=n).map(|n| (n, 1)).collect::<Vec<_>>();
+    fn a_copy_is_a_live_cells_and_a_hosts_cell_has_one() {
+        let (taken, on_host, moving) = (root(), ephemeral(), promoting());
+        let [taken, on_host, moving] = [&taken, &on_host, &moving].map(Record::of);
+        let never_taken = Record { epoch: 0, holder: 0, token: 0, opened: None, ..taken.clone() };
         refused([
-            with([0; 16], vec![(id, 1)], 0x22, token),
-            with([1; 16], vec![], 0x22, token),
-            with([1; 16], vec![(0, 1)], 0x22, token),
-            with([1; 16], vec![(id, u64::MAX)], 0x22, token),
-            with([1; 16], vec![(id, 1), (id, 1)], 0x22, token),
-            with([1; 16], vec![(id, 1), (1, 1)], 0x22, token),
-            with([1; 16], cells(65), 0x22, token),
-            with([1; 16], vec![(id, 1)], 0, token),
-            with([1; 16], vec![(id, 1)], base.holder, token),
-            with([1; 16], vec![(id, 1)], 0x22, base.token),
+            Record { copy: Some(0), ..taken.clone() },
+            Record { epoch: Head::FINAL, ..taken },
+            Record { copy: Some(0), ..on_host.clone() },
+            Record { copy: None, ..on_host },
+            Record { copy: None, ..moving },
+            never_taken,
         ]);
-        let mut most = cells(63);
-        most.push((id, 1));
-        let most = with([1; 16], most, 0x22, token);
-        assert_eq!(Record::decode(CELL, &most.encode().unwrap()).unwrap(), most);
     }
 }

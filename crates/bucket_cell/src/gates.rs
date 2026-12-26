@@ -8,19 +8,22 @@
 //!
 //! It is kept in the bucket's metadata ([`Metadata`], board 17383), written before any other
 //! object of the bucket ([`ensure_formatted`]). A bucket holding cladefs's objects and no metadata
-//! is one a build from before it formatted: at [`UNRECORDED`], which no build writes, until
-//! ratcheted. A bucket holding objects that aren't cladefs's is refused ([`Refusal::Foreign`]).
+//! is one a build from before it formatted: at [`UNRECORDED`], which no build reads. A bucket holding
+//! objects that aren't cladefs's is refused ([`Refusal::Foreign`]).
 //!
-//! A bucket older builds wrote to is opened with a warning, never refused for what it holds: each
-//! object says the version of its own format, and one of a version this build doesn't read is
-//! refused by name where it is met (the user, 2026-12-22, hotbed question 742).
+//! A bucket at a storage version this build doesn't read is refused, naming the command that
+//! converts it ([`crate::upgrade`]; the user, 2026-12-24, hotbed question 744). One it reads, which
+//! may still hold objects of versions it doesn't, is opened with a warning: each object says the
+//! version of its own format, and is refused by name where it is met (the user, 2026-12-22, hotbed
+//! question 742).
 
 use crate::bucket::{self, Bucket, Created, IfChanged, Updated, Version};
 use crate::metadata::{Metadata, Refusal, UNRECORDED};
 use crate::{Error, identity, layout};
 pub use formats::Ratchet;
 use formats::gates::{
-    CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE, check_ratchet, check_writable_storage,
+    CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE, check_ratchet, check_readable_storage,
+    check_writable_storage,
 };
 
 /// How a bucket is asked: until it answers, or once, so that one out of reach holds up nothing
@@ -146,7 +149,7 @@ pub async fn metadata(bucket: &impl Bucket) -> Result<Option<Metadata>, Error> {
 }
 
 /// Reads the storage version `bucket` is at into its ratchet, writing nothing, for what only reads
-/// it: whether this build still writes at that version is not asked, but one past this build's is
+/// it: whether this build still writes at that version is not asked, but one it doesn't read is
 /// refused. Warns of what it may hold that this build doesn't read. Returns it, or `None` of an
 /// empty bucket.
 pub async fn load(bucket: &impl Bucket) -> Result<Option<u32>, Error> {
@@ -161,6 +164,7 @@ pub async fn load_once(bucket: &impl Bucket) -> Result<Option<u32>, Error> {
 
 async fn load_as(bucket: &impl Bucket, ask: Ask) -> Result<Option<u32>, Error> {
     let Some(metadata) = found(bucket, ask).await?.metadata() else { return Ok(None) };
+    check_readable_storage(metadata.storage)?;
     metadata.warn_of_unread();
     bucket.ratchet().raise(metadata.storage)?;
     Ok(Some(metadata.storage))
@@ -321,7 +325,6 @@ mod tests {
     use crate::object_bucket::ObjectBucket;
     use formats::GateError;
     use object_store::memory::InMemory;
-    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     fn memory() -> ObjectBucket {
@@ -336,50 +339,34 @@ mod tests {
         stored(bucket, Ask::UntilAnswered).await.unwrap().unwrap().0
     }
 
-    /// A bucket older builds left opens for readers, whatever storage versions it may hold objects
-    /// of, and is written only once ratcheted, when none of them is lost, nor any field.
+    /// A bucket at a storage version this build doesn't read is refused by all but a look at its
+    /// metadata, a ratchet included, which would leave it holding objects nothing reads: it stays
+    /// as it was, for its converter.
     #[test]
-    fn a_bucket_of_older_storage_versions_is_read_then_ratcheted_then_written() {
+    fn a_bucket_of_an_older_storage_version_is_refused_untouched() {
         block_on(async {
-            let store = Arc::new(InMemory::new());
-            let open = || ObjectBucket::new(store.clone(), "");
-            let bucket = open();
+            let bucket = memory();
             let older = br#"{"format": 1, "storage": 9, "fxfs": 66, "storage_versions": [6, 9]}"#;
             bucket::create(&bucket, layout::METADATA, older.to_vec()).await.unwrap();
-            let before = held(&bucket).await;
-            assert_eq!(before.unread().collect::<Vec<_>>(), [6, 9]);
-            assert_eq!(load_once(&bucket).await.unwrap(), Some(9));
-            assert_eq!(load(&bucket).await.unwrap(), Some(9));
-            assert_eq!(bucket.ratchet().storage(), 9);
+            let before = metadata(&bucket).await.unwrap().unwrap();
             for refused in [
+                load(&bucket).await.map(drop),
+                load_once(&bucket).await.map(drop),
                 load_for_writer(&bucket).await.map(drop),
                 ensure_formatted(&bucket).await.map(drop),
+                ratchet(&bucket, CURRENT_STORAGE).await.map(drop),
                 check_writable_or_reread(&bucket).await,
             ] {
-                let Err(Error::Gates(GateError::BelowWriteFloor { gated: 9 })) = refused else {
+                let Err(Error::Gates(GateError::Unread { gated: 9 })) = refused else {
                     panic!("{refused:?}");
                 };
             }
-            assert_eq!(held(&bucket).await, before, "none of them writes");
-
-            let to = CURRENT_STORAGE;
-            let ratcheted = Ratcheted { from: 9, to, wrote: true };
-            // By another process, of a handle of its own.
-            assert_eq!(ratchet(&open(), to).await.unwrap(), ratcheted);
-            let after = held(&bucket).await;
-            assert_eq!((after.storage, &after.unknown), (to, &before.unknown));
-            assert_eq!(after.storage_versions, BTreeSet::from([6, 9, to]));
-            assert_eq!(bucket.ratchet().storage(), 9);
-            check_writable_or_reread(&bucket).await.unwrap();
-            assert_eq!(bucket.ratchet().storage(), to, "with no reopening");
-            assert_eq!(ensure_formatted(&bucket).await.unwrap(), to);
-            let again = Ratcheted { from: to, to, wrote: false };
-            assert_eq!(ratchet(&bucket, to).await.unwrap(), again);
+            assert_eq!(held(&bucket).await, before);
         });
     }
 
     /// An empty bucket is formatted by a writer alone; one with an identity and no metadata is a
-    /// build's from before it, and is ratcheted; one holding anything else is refused, untouched.
+    /// build's from before it, and one holding anything else foreign: both refused, untouched.
     #[test]
     fn a_bucket_with_no_metadata_is_formatted_unless_foreign() {
         block_on(async {
@@ -394,14 +381,13 @@ mod tests {
             let identity = identity::Identity { format: 39, number: identity::ROOT, id: 7 };
             let bytes = layout::encode(&identity);
             bucket::create(&older, layout::IDENTITY, bytes).await.unwrap();
-            assert_eq!(load(&older).await.unwrap(), Some(UNRECORDED));
-            assert!(matches!(
-                ensure_formatted(&older).await,
-                Err(Error::Gates(GateError::BelowWriteFloor { gated: UNRECORDED }))
-            ));
-            ratchet(&older, CURRENT_STORAGE).await.unwrap();
-            // Kept for the hosts that open it later, which find its metadata there.
-            assert_eq!(held(&older).await.unread().collect::<Vec<_>>(), [UNRECORDED]);
+            for refused in [
+                load(&older).await.map(drop),
+                ensure_formatted(&older).await.map(drop),
+                ratchet(&older, CURRENT_STORAGE).await.map(drop),
+            ] {
+                assert!(matches!(refused, Err(Error::BucketFormat(39))), "{refused:?}");
+            }
 
             let foreign = memory();
             bucket::create(&foreign, "photos/cat.jpg", b"cat".to_vec()).await.unwrap();
@@ -475,7 +461,8 @@ mod tests {
             let compact = serde_json::to_vec(&metadata).unwrap();
             assert!(compact.len() <= crate::metadata::MAX_BYTES);
             bucket::create(&bucket, layout::METADATA, compact).await.unwrap();
-            let refused = ratchet(&bucket, CURRENT_STORAGE).await;
+            // No ratchet has a version to raise it from now: OLDEST_STORAGE is the newest.
+            let refused = update(&bucket, 0, |_| Ok(CURRENT_STORAGE)).await;
             assert!(matches!(refused, Err(Error::Metadata(Refusal::TooLarge(_)))), "{refused:?}");
             assert_eq!(held(&bucket).await, metadata);
         });

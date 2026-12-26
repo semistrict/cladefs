@@ -2,137 +2,104 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Persistent hand-over. The manager keeps the plan until every directory
-//! is installed. Only the receiver decides Accept, after syncing the whole
-//! group. Install before settling: even after a crash no ordinary take can
-//! open an empty cell in place of a WAL that is still being installed.
+//! The hand-over of closed cells to another host, persistent and ephemeral ones alike
+//! (`spec_models::handover`, `spec_models::vm_move` for a plan's cells together).
+//!
+//! 1. The source closes each cell of the plan and offers it ([`start`]): durably marks its
+//!    directory `offered`, and says what a move of the cell needs
+//!    ([`bucket_cell::head::handover::Offer`]) and its files' digest. It writes nothing to the
+//!    bucket. An offer is good for one move, and any write of the cell's head ends it.
+//! 2. The target brings every cell into a directory of its own, `<CELL>.<COPY>` of a copy it draws,
+//!    marked `staged` from before its first file ([`receive`]): checks the digests, syncs them.
+//! 3. Then it moves the cells: one conditional write of each one's head, from the offer's to its
+//!    own copy. Each lands or not alone. Those that landed are the target's, whatever becomes of
+//!    the others: the manager asks again for those left, or has the source keep them ([`abort`]).
+//!
+//! Nothing finishes a move after its write, nor recovers one: the head says which directory is the
+//! cell, and one sweep removes the others ([`copies`]).
 
 use super::{PIECE, files, status, target};
 use crate::{
-    Daemon, cells,
-    control::{proto::CellHandover, status as errno},
-    disks::{DiskPool, ManagedDisk},
+    Daemon,
+    cells::{self, AloneHold},
+    control::{MAX_GRPC_REASON_BYTES, proto::CellHandover, saying, status as errno},
+    copies,
+    disks::{CellCopy, CopyState, DiskPool, ManagedDisk},
     peers::{
         self,
         proto::{CellTailChunk, CheckCellHandoverRequest, MigrateFileRequest, ReadCellTailRequest},
     },
     storage::daemon_bucket_on,
 };
+use base32_id::Short;
 use bucket_cell::{
     head::{
         self,
-        handover::{self, Member},
+        handover::{Offer, Target, move_cell},
     },
-    layout::{CellId, Decision},
+    layout::{CellId, Head},
     object_bucket::ObjectBucket,
 };
-use cladefs_core::Errno;
+use cladefs_core::cell_dir::{HandOver, OFFERED, STAGED};
+use cladefs_core::{Errno, copies::at as copy_at};
 use host_fs::aio;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tonic::Status;
 
 mod pre_copy;
-use pre_copy::{Counts, Have};
+use pre_copy::{Counts, Have, Scratch};
 pub(crate) use pre_copy::{PreCopy, allow, cancel, pre_copy};
 
-/// Reaps expired pre-copy grants/scratch AND recovers any post-commit (or cleans up stale/aborted)
-/// ephemeral `.handover-*` staging directories on managed disks.
+/// Ends expired live copies, and sweeps what hand-overs left in the daemon's directories
+/// ([`copies::sweep_all`]).
 pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
     pre_copy::reap(d, idle).await;
-    // While `TargetFault::AfterAccept` is armed, hold off background staging recovery so tests
-    // staging a post-accept crash cannot race a periodic reaper tick before restarting the target
-    // (board 19223).
+    // While `TargetFault::AfterAccept` is armed, the sweep holds off, so that a test of a crash
+    // right after a move cannot race it before the target restarts (board 19223).
     #[cfg(madsim)]
-    if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::AfterAccept) {
+    if d.migrations.fault.armed() == Some(super::TargetFault::AfterAccept) {
         return;
     }
-    let Some(pool) = d.disk_pool().cloned() else {
-        return;
-    };
-    let mut to_settle: BTreeMap<(CellId, Group), Vec<(u64, u64)>> = BTreeMap::new();
-    for disk in pool.disks() {
-        let Ok(mut tenants) = aio::read_dir(&disk.cells_dir).await else {
-            continue;
-        };
-        while let Ok(Some(tenant_entry)) = tenants.next_entry().await {
-            let tenant_name = tenant_entry.file_name();
-            let Some(tenant) = tenant_name.to_str().and_then(base32_id::parse_padded) else {
-                continue;
-            };
-            let tenant_dir = tenant_entry.path();
-            let Ok(mut cells) = aio::read_dir(&tenant_dir).await else {
-                continue;
-            };
-            while let Ok(Some(entry)) = cells.next_entry().await {
-                let name = entry.file_name();
-                let Some(name_str) = name.to_str() else {
-                    continue;
-                };
-                let Some((_, cell_id)) = parse_stage_name(name_str) else {
-                    continue;
-                };
-                let stage_path = entry.path();
-                let cell = CellId { tenant, id: cell_id };
-                let _taking = target::taking(d, cell).await;
-                match aio::exists(&stage_path).await {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(err) => {
-                        log::warn!(
-                            "cladefsd: stating ephemeral handover staging {}: {err}",
-                            stage_path.display()
-                        );
-                        continue;
-                    }
-                }
-                match recover_boot_staging(d, &pool, disk, tenant, &stage_path).await {
-                    Ok(RecoveryAction::Installed(settle)) => {
-                        d.migrations.clear_pending_install(cell);
-                        if let Some(pending) = settle {
-                            to_settle
-                                .entry((pending.coord, pending.group_id))
-                                .or_insert(pending.members);
-                        }
-                    }
-                    Ok(RecoveryAction::Dropped) => {
-                        d.migrations.clear_pending_install(cell);
-                    }
-                    Ok(RecoveryAction::Kept | RecoveryAction::Skipped) => {}
-                    Err(err) => {
-                        log::warn!(
-                            "cladefsd: reaping ephemeral handover staging {}: {err:#}",
-                            stage_path.display()
-                        );
-                    }
-                }
-            }
-        }
-    }
-    settle_ready_groups(d, &pool, to_settle).await;
+    copies::sweep_all(d).await;
 }
 
-type Group = [u8; 16];
+pub(super) type Digest32 = [u8; 32];
 type Sender = tokio::sync::mpsc::Sender<Result<CellTailChunk, Status>>;
 pub(crate) type Tail = tokio_stream::wrappers::ReceiverStream<Result<CellTailChunk, Status>>;
 // Bound even an endless stream of empty entries. At 1 MiB per full
 // piece this leaves 64K entries in addition to the 64 GiB byte limit.
 const MAX_PIECES: usize = 128 << 10;
 const LIMIT: Duration = Duration::from_secs(30);
+/// The most cells of a plan.
+const CELLS_MOST: usize = 64;
+/// What an abort says before the cells it names, each by its ID alone: its tenant is the plan's.
+const MOVED: &str = "handed over before the abort: ";
+const _: () = assert!(
+    MOVED.len() + CELLS_MOST * (base32_id::WIDTH + ", ".len()) <= MAX_GRPC_REASON_BYTES,
+    "an abort's answer names every cell of its plan that moved"
+);
+/// How long a simulated target may be held up between staging its cells and moving them.
+const MOVE_HOLD: Duration = Duration::from_secs(3);
+/// How long a simulated abort may be held up between looking for an offer and reading its cell's head.
+const ABORT_HOLD: Duration = Duration::from_secs(3);
 fn stale() -> Status {
     errno(Errno::ESTALE)
+}
+/// The offer of `cell` ended, by a write of its head, before the cell moved.
+fn offer_ended(cell: CellId) -> Status {
+    saying(Errno::ESTALE, format!("the offer of cell {cell} ended before its move"))
 }
 fn invalid() -> Status {
     errno(Errno::EINVAL)
 }
 fn failed(e: impl Into<anyhow::Error>) -> Status {
-    status("persistent hand-over", e)
+    status("hand-over", e)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,19 +120,75 @@ impl Placement {
     fn is_ephemeral(&self) -> bool {
         matches!(self.mode, Mode::Ephemeral { .. })
     }
+
+    /// The incarnation of the target's host: 0 for a persistent cell's, which has none.
+    fn target_incarnation(&self) -> u64 {
+        match self.mode {
+            Mode::Persistent { .. } => 0,
+            Mode::Ephemeral { target_inc, .. } => target_inc,
+        }
+    }
+
+    /// Whether the host of the incarnation `here` may be the plan's source: a persistent cell's is
+    /// not named.
+    fn may_be_from(&self, here: u64) -> bool {
+        match self.mode {
+            Mode::Persistent { .. } => true,
+            Mode::Ephemeral { source_inc, .. } => source_inc == here,
+        }
+    }
+
+    /// Whether `head` has the cell where the plan moves it from. An intervening take may have the
+    /// same token, even after force-drop: the writer's epoch tells it.
+    fn at_source(&self, head: &Head) -> bool {
+        let whole = !head.deleted() && !head.shredded;
+        whole
+            && match self.mode {
+                Mode::Persistent { .. } => {
+                    self.at_source_token(head)
+                        && (self.writer_epoch == 0 || head.epoch == self.writer_epoch)
+                }
+                Mode::Ephemeral { source_inc, .. } => {
+                    copies::owner(head) == Some(source_inc) && head.end == 0
+                }
+            }
+    }
+
+    /// Whether `head` has a persistent cell at the plan's source's token, whoever wrote it since.
+    fn at_source_token(&self, head: &Head) -> bool {
+        let source = |source_token| copies::owner(head).is_none() && head.token == source_token;
+        matches!(self.mode, Mode::Persistent { source_token, .. } if source(source_token))
+    }
+
+    /// Whether `head` has the cell where the plan moves it to.
+    fn at_target(&self, head: &Head) -> bool {
+        let whole = !head.deleted() && !head.shredded;
+        whole
+            && match self.mode {
+                Mode::Persistent { target_token, .. } => {
+                    copies::owner(head).is_none() && head.token == target_token
+                }
+                Mode::Ephemeral { target_inc, .. } => {
+                    copies::owner(head) == Some(target_inc) && head.end == 0
+                }
+            }
+    }
 }
 
 struct Plan {
+    /// What a live copy's reads are allowed by.
     live: [u8; 32],
+    /// What the closed cells' reads are.
     key: [u8; 32],
-    group: Group,
-    first: CellId,
+    /// What the plan's markers name it by ([`HandOver::plan`]).
+    id: [u8; 32],
     memory: Option<CellId>,
     cells: Vec<Placement>,
 }
 
-fn group(key: &[u8]) -> Group {
-    *Sha256::digest(key).first_chunk().expect("fixed digest prefix")
+/// The digest of a plan's `key`, which its markers have: the key itself is a secret.
+fn plan_id(key: &[u8]) -> [u8; 32] {
+    Sha256::digest(key).into()
 }
 
 impl Plan {
@@ -174,7 +197,7 @@ impl Plan {
         let req = req.ok_or_else(invalid)?;
         if req.secret.len() != 32
             || req.secret.iter().all(|&v| v == 0)
-            || req.cells.len() > 64
+            || req.cells.len() > CELLS_MOST
             || !req.cells.is_sorted_by(|a, b| a.cell < b.cell)
         {
             return Err(invalid());
@@ -214,10 +237,12 @@ impl Plan {
                 mode,
             });
         }
-        let first = cells.first().ok_or_else(invalid)?.cell;
+        if cells.is_empty() {
+            return Err(invalid());
+        }
         let memory = (req.source_memory_cell != 0)
             .then_some(CellId { tenant: req.tenant, id: req.source_memory_cell });
-        Ok(Self { live: pre_copy::key(req), key, group: group(&key), first, memory, cells })
+        Ok(Self { live: pre_copy::key(req), key, id: plan_id(&key), memory, cells })
     }
 }
 
@@ -228,9 +253,6 @@ async fn held(b: &ObjectBucket, c: CellId) -> Result<head::Held, Status> {
     let read =
         head::read(b, c).await.map_err(|refused| failed(bucket_cell::Error::from(refused)))?;
     read.into_held().map_err(failed)?.ok_or_else(stale)
-}
-fn bound(h: &head::Held, id: Group) -> Result<&bucket_cell::layout::Transfer, Status> {
-    h.head.transfer.as_ref().filter(|t| t.group() == id).ok_or_else(stale)
 }
 
 struct LocalLog {
@@ -306,11 +328,17 @@ async fn validate(
     .await
 }
 
+/// Closes the cells of the plan `req` and offers each to its target, `transfer` the ticket of the
+/// memory that goes with them: returns their files' digests, and the offers, which the target needs
+/// to [`receive`] them. Asked again, it returns the same. For the ephemeral `migration` whose
+/// hand-over this is, if it is one's, it offers none once that is aborted: whoever sets that ends the
+/// offers standing after it ([`abort_plan`]). For any other plan, a cell that migrates is `EBUSY`.
 pub(crate) async fn start(
     d: &Arc<Daemon>,
     req: Option<CellHandover>,
     transfer: Vec<u8>,
-) -> Result<Vec<Vec<u8>>, Status> {
+    migration: Option<&super::Outgoing>,
+) -> Result<Vec<(Digest32, Offer)>, Status> {
     let p = Plan::decode(req.as_ref())?;
     match (p.memory, transfer.as_slice()) {
         (None, []) => {}
@@ -325,69 +353,101 @@ pub(crate) async fn start(
     pre_copy::revoke(d, &p).await;
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
-    let _preparing = target::taking(d, p.first).await;
-    let mut holds = Vec::new();
-    let mut members = Vec::new();
-    let mut digests = Vec::new();
+    let mut offered = Vec::new();
     for m in &p.cells {
-        let path = cells::managed_cell_dir(pool(d)?, m.cell).await.map_err(errno)?;
-        holds.push(cells::hold_cell_alone(d, &path).await.map_err(errno)?);
-        // Whichever commit the plan names: what the cell answered for since, or before a cold move,
-        // whose plan names none, only this host knows it lost.
-        cells::check_whole(d, &path).await.map_err(|err| Status::data_loss(err.to_string()))?;
-        let source = held(&b, m.cell).await?;
-        let digest = match m.mode {
-            Mode::Persistent { source_token, target_token } => {
-                let local = validate(d, &path, m.cell, Some(source_token), false).await?;
-                // An intervening take may have the same token, even after force-drop.
-                // `source.head.wal_peer` stays on `<C>head` across Accept until cold upload catches up.
-                if source.head.token != source_token
-                    || (m.writer_epoch != 0 && source.head.epoch != m.writer_epoch)
-                {
-                    return Err(stale());
-                }
-                local.check(m)?;
-                let digest = walk(&path, Pass::Source).await?;
-                let holder = holder(&p.key, &digest)?;
-                members.push(Member { cell: m.cell, source, holder, token: target_token });
-                digest
-            }
-            Mode::Ephemeral { source_inc, target_inc } => {
-                validate(d, &path, m.cell, None, true).await?.check(m)?;
-                if source.head.deleted()
-                    || source.head.shredded
-                    || source.head.end != 0
-                    || (source.head.ephemeral_owner != Some(source_inc)
-                        && source.head.promoting != Some(source_inc))
-                {
-                    return Err(stale());
-                }
-                let digest = walk(&path, Pass::Source).await?;
-                members.push(Member { cell: m.cell, source, holder: target_inc, token: 0 });
-                digest
-            }
-        };
-        digests.push(digest);
-    }
-    if members.iter().all(|m| m.source.head.transfer.is_none()) {
-        handover::prepare(&*b, p.group, &members).await.map_err(failed)?;
-    } else {
-        // A partially prepared plan must be aborted before a new attempt.
-        for m in members {
-            let t = bound(&m.source, p.group)?;
-            if t.decision().is_some() || t.target() != (m.holder, m.token) {
-                return Err(stale());
-            }
+        // Held by the abort too, while it looks for the cell's offer.
+        let _taking = target::taking(d, m.cell).await;
+        if migration.is_some_and(|out| out.aborted.load(Ordering::SeqCst)) {
+            return Err(saying(Errno::ESTALE, "aborted before its move".to_owned()));
         }
+        let path = cells::managed_cell_dir(d, m.cell).await.map_err(errno)?;
+        // Moved by an earlier call, and back since, it is not that migration's to hand over.
+        if migration.is_some_and(|out| out.copy != copy_at(&path)) {
+            return Err(stale());
+        }
+        // Until it is marked as offered, which keeps it from both.
+        let _kept = match migration.is_none() && m.is_ephemeral() {
+            true => Some(kept_from_others(d, m.cell, &path).await?),
+            false => None,
+        };
+        offered.push(offer(d, &b, &p, m, &path).await?);
     }
     #[cfg(any(target_os = "linux", madsim))]
     if !transfer.is_empty() {
+        let digests: Vec<_> = offered.iter().map(|&(digest, _)| digest).collect();
         d.ram_exports().prepared(&transfer, receipt(&p, &digests)).map_err(errno)?;
     }
-    Ok(digests)
+    Ok(offered)
 }
 
-fn receipt(p: &Plan, digests: &[Vec<u8>]) -> [u8; 32] {
+/// Keeps `cell`, at `path`, from migrating and from being promoted: `EBUSY` if it does either, which
+/// ends first. A migration left behind would go on once the cell is back.
+async fn kept_from_others(
+    d: &Arc<Daemon>,
+    cell: CellId,
+    path: &Path,
+) -> Result<impl Sized + use<>, Status> {
+    let busy = |doing| move |err| saying(err, format!("cell {cell} {doing}, not aborted yet"));
+    let migration = super::keep(d, path).await.map_err(busy("migrates"))?;
+    let key = cells::cell_dir_key(path);
+    let promotion = crate::promote::guard_delete(d, &key).map_err(busy("is being promoted"))?;
+    Ok((migration, promotion))
+}
+
+/// Offers the cell of `m`, closed, its directory at `path`: it stays closed until its offer ends
+/// ([`copies::reclaim`]).
+async fn offer(
+    d: &Arc<Daemon>,
+    b: &ObjectBucket,
+    p: &Plan,
+    m: &Placement,
+    path: &Path,
+) -> Result<(Digest32, Offer), Status> {
+    let _hold = cells::hold_cell_alone(d, path).await.map_err(errno)?;
+    let head = held(b, m.cell).await?.head;
+    let offer = Offer::of(&head).map_err(|_| stale())?;
+    if offer.copy != copy_at(path) || !m.at_source(&head) {
+        return Err(stale());
+    }
+    // Whichever commit the plan names: what the cell answered for since, or before a cold move,
+    // whose plan names none, only this host knows it lost.
+    cells::check_whole(d, path).await.map_err(|err| Status::data_loss(err.to_string()))?;
+    let standing = HandOver::of(path, OFFERED).await.map_err(errno)?;
+    if let Some(said) = standing.filter(|said| said.swaps == Some(offer.swaps)) {
+        // One offer at a time: which move a head's write was tells no one but its target.
+        if said.plan != p.id {
+            return Err(saying(
+                Errno::EBUSY,
+                format!("cell {} is offered by another hand-over, not aborted yet", m.cell),
+            ));
+        }
+        // Read, and not durable yet perhaps, if the call that wrote it failed as it synced it.
+        let digest = said.digest;
+        mark(d, path, OFFERED, said).await?;
+        return Ok((digest, offer));
+    }
+    let token = match m.mode {
+        Mode::Persistent { source_token, .. } => Some(source_token),
+        Mode::Ephemeral { .. } => None,
+    };
+    validate(d, path, m.cell, token, m.is_ephemeral()).await?.check(m)?;
+    let digest = walk(path, Pass::Source).await?;
+    let target = m.target_incarnation();
+    let said = HandOver { plan: p.id, swaps: Some(offer.swaps), target, digest };
+    // Known as offered from before it is marked, so that a marker whose writing failed half-way
+    // is taken out by the next opening ([`copies::reclaim`]) rather than refuse every one.
+    pool(d)?.set(m.cell, path, CopyState::Offered);
+    mark(d, path, OFFERED, said).await?;
+    Ok((digest, offer))
+}
+
+/// Writes `said` as the marker `name` of the directory at `path`, durably.
+async fn mark(d: &Daemon, path: &Path, name: &'static str, said: HandOver) -> Result<(), Status> {
+    let (local, dir) = (Arc::clone(d.host.local()), path.to_owned());
+    cells::blocking(move || said.write_on(&local, &dir, name)).await.map_err(errno)
+}
+
+fn receipt(p: &Plan, digests: &[Digest32]) -> [u8; 32] {
     let mut hash = Sha256::new().chain_update(b"installed").chain_update(p.key);
     for digest in digests {
         hash.update(digest);
@@ -395,160 +455,171 @@ fn receipt(p: &Plan, digests: &[Vec<u8>]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn holder(key: &[u8], digest: &[u8]) -> Result<u64, Status> {
+fn holder(key: &[u8], digest: &Digest32) -> Result<u64, Status> {
     let hash = Sha256::new().chain_update(key).chain_update(digest).finalize();
     Ok(u64::from_le_bytes(hash.first_chunk().copied().ok_or_else(invalid)?))
 }
 
+/// What became of a plan's cells that [`abort_plan`] ended the offers of.
+#[derive(Default)]
+pub(super) struct Aborted {
+    /// Those no longer here: their moves landed first, or another hand-over's did.
+    pub moved: Vec<CellId>,
+    /// Whether any was closed for the hand-over, and may be opened here again.
+    pub kept: bool,
+}
+
+/// Has the plan `req` move no cell that it hasn't yet: `EEXIST`, naming them by their IDs, if it
+/// moved any. The source opens the others again; the target drops what it staged of them.
 pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
-    let p = Plan::decode(req.as_ref())?;
-    let b = daemon_bucket_on(d).map_err(errno)?;
-    // Serialize with preparation on the source and staging on the target.
-    // Every receive holds its first member until its last rename is durable.
-    pre_copy::revoke(d, &p).await;
-    let mut locks = Vec::new();
-    for m in &p.cells {
-        locks.push(target::taking(d, m.cell).await);
-    }
-    // Single-cell ephemeral handover: one atomic CAS to clear `transfer` (`Decision::Abort`).
-    // If the target's `Decision::Accept` CAS won first, delete the source's local directory and
-    // return `EEXIST`.
-    if p.cells.len() == 1
-        && let Mode::Ephemeral { source_inc, target_inc } = p.cells[0].mode
-    {
-        let cell = p.first;
-        let outcome =
-            handover::resolve_single(&*b, cell, p.group, Decision::Abort, source_inc, target_inc)
-                .await
-                .map_err(failed)?;
-        pre_copy::forget(d, cell, p.live).await?;
-        for disk in pool(d)?.disks() {
-            let stage = stage_path(disk, cell, p.group);
-            target::drop_staged(d.host.local(), &stage).await.map_err(failed)?;
-        }
-        if outcome == Decision::Accept {
-            if cladefs_core::ephemeral_host::incarnation_on(&d.host) == source_inc {
-                remove_local_ephemeral(d, cell).await?;
-            }
-            return Err(errno(Errno::EEXIST));
-        }
+    let Aborted { moved, .. } = abort_plan(d, req.as_ref()).await?;
+    if moved.is_empty() {
         return Ok(());
     }
-    let anchor = held(&b, p.first).await?;
-    if anchor.head.transfer.is_some() {
-        handover::publish(&*b, p.first, p.group, Decision::Abort).await.map_err(failed)?;
-        handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
-    } else {
-        // A lost abort reply or a failed first prepare. Fence a conditional
-        // write still on its way only on the source while the anchor cell is
-        // still closed at the plan's taking; never bump the head under a
-        // reopened writer or during destination cleanup.
-        for m in &p.cells {
-            let h = held(&b, m.cell).await?.head;
-            let owner_matches = match m.mode {
-                Mode::Persistent { source_token, .. } => {
-                    h.token == source_token && (m.writer_epoch == 0 || h.epoch >= m.writer_epoch)
-                }
-                Mode::Ephemeral { source_inc, .. } => {
-                    h.ephemeral_owner == Some(source_inc) || h.promoting == Some(source_inc)
-                }
-            };
-            if h.transfer.is_some() || !owner_matches || h.deleted() || h.shredded {
-                return Err(stale());
+    let named: Vec<_> = moved.iter().map(|cell| Short(cell.id).to_string()).collect();
+    Err(saying(Errno::EEXIST, format!("{MOVED}{}", named.join(", "))))
+}
+
+pub(super) async fn abort_plan(
+    d: &Arc<Daemon>,
+    req: Option<&CellHandover>,
+) -> Result<Aborted, Status> {
+    let p = Plan::decode(req)?;
+    let b = daemon_bucket_on(d).map_err(errno)?;
+    // Each cell under the lock that an offer and a move of it hold to their end.
+    pre_copy::cancel_plan(d, &p).await;
+    let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
+    let (mut aborted, mut unseen) = (Aborted::default(), Vec::new());
+    for m in &p.cells {
+        let _taking = target::taking(d, m.cell).await;
+        let moved = match take_back(d, m.cell, Some(&p.id)).await? {
+            TakenBack::Kept => {
+                aborted.kept = true;
+                false
             }
-        }
-        let first = p.cells.first().ok_or_else(invalid)?;
-        if let Mode::Persistent { source_token, .. } = first.mode
-            && (first.writer_epoch == 0 || anchor.head.epoch == first.writer_epoch)
-            && let Some(path) = cells::find_managed_cell(pool(d)?, p.first).await.map_err(errno)?
-        {
-            match cells::hold_cell_alone(d, &path).await {
-                Ok(_closed) => {
-                    let current = held(&b, p.first).await?;
-                    if current.head.transfer.is_some() {
-                        handover::publish(&*b, p.first, p.group, Decision::Abort)
-                            .await
-                            .map_err(failed)?;
-                        handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
-                    } else if current.head.token != source_token
-                        || (first.writer_epoch != 0 && current.head.epoch < first.writer_epoch)
-                        || current.head.deleted()
-                        || current.head.shredded
-                    {
-                        return Err(stale());
-                    } else if first.writer_epoch == 0 || current.head.epoch == first.writer_epoch {
-                        head::swap(&*b, p.first, &current, current.head.clone())
-                            .await
-                            .map_err(failed)?;
-                    }
+            // Never offered here, or moved, or its marker went since: its head alone knows.
+            TakenBack::NoOffer(looked) => {
+                #[cfg(madsim)]
+                d.migrations.fault.hold_while(super::TargetFault::AbortLooked).await;
+                if bucket_cell::buggify!(0.25) {
+                    bucket_cell::buggify::hold(ABORT_HOLD).await;
                 }
-                Err(Errno::EBUSY) => {
-                    // A live writer is already open on the source cell; skip
-                    // the fencing swap so we never fence it.
+                let head = head::get(&*b, m.cell).await.map_err(failed)?;
+                match head.filter(|head| !head.deleted()) {
+                    None => looked.spent,
+                    Some(head) => looked.left(m, &head, here).unwrap_or_else(|| {
+                        unseen.push(Short(m.cell.id).to_string());
+                        false
+                    }),
                 }
-                Err(err) => return Err(errno(err)),
             }
+        };
+        if moved {
+            aborted.moved.push(m.cell);
         }
     }
     for m in &p.cells {
-        pre_copy::forget(d, m.cell, p.live).await?;
-        for disk in pool(d)?.disks() {
-            let stage = stage_path(disk, m.cell, p.group);
-            target::drop_staged(d.host.local(), &stage).await.map_err(failed)?;
-        }
+        sweep(d, m.cell).await;
     }
-    Ok(())
+    if !unseen.is_empty() {
+        return Err(saying(
+            Errno::EIO,
+            format!("on a disk that can't be read, so not aborted: {}", unseen.join(", ")),
+        ));
+    }
+    Ok(aborted)
 }
 
-pub(super) async fn remove_local_ephemeral(d: &Arc<Daemon>, cell: CellId) -> Result<(), Status> {
-    let pool = pool(d)?;
-    if let Some(path) = cells::find_managed_cell(pool, cell).await.map_err(errno)? {
-        let _hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
-        host_fs::blocking_async(|| local_cell::remove_cell_dir_on(d.host.local(), &path))
-            .await
-            .map_err(failed)?;
-    } else {
-        // A prior `remove_cell_dir_on` may have unlinked the directory in memory and then failed on
-        // `sync_dir(parent)` with a transient disk fault; sync any existing tenant directory on
-        // retry so a subsequent power loss cannot resurrect the removed cell (board 19189).
-        for disk in pool.disks() {
-            if let Some(parent) = DiskPool::cell_path(disk, cell).parent()
-                && aio::exists(parent).await.map_err(failed)?
-            {
-                aio::sync_dir(parent).await.map_err(failed)?;
-            }
-        }
-    }
-    pool.forget_cell(cell);
-    Ok(())
+/// What [`take_back`] found.
+pub(super) enum TakenBack {
+    /// The cell is here, offered to no one.
+    Kept,
+    /// No offer of it stands, in the directories it looked at: its head says where it is.
+    NoOffer(Looked),
 }
 
-/// Removes any stale local copy of ephemeral `cell` on a handover target once `<cell>head` in the
-/// bucket authoritatively proves `source_inc` (not `target_inc`) owns it — e.g. a leftover from an
-/// earlier handover away from this host whose local removal or parent-dir `fsync` was interrupted
-/// by a crash or transient disk fault (board 19189).
-pub(super) async fn remove_stale_ephemeral_target(
+/// The directories of a cell that a look for its offer went over, as they were known when it began:
+/// one found since, its disk back, was not looked at.
+pub(super) struct Looked {
+    copies: Vec<CellCopy>,
+    /// Whether every disk was listed by then.
+    whole: bool,
+    /// Whether an offer was found whose cell had left by then.
+    spent: bool,
+}
+
+impl Looked {
+    /// Whether the directory that `head` names may be on a disk that was out, and an offer in it: its
+    /// move may land yet.
+    pub(super) fn missed(&self, head: &Head) -> bool {
+        let named = |copy: &CellCopy| head.copy == Some(copy_at(&copy.path));
+        !self.whole && !self.copies.iter().any(named)
+    }
+
+    /// Whether the cell of `m` left the plan's source, as its live `head` says: by the plan, or by
+    /// another move before or since. `None` if a disk that was out, on this host of the incarnation
+    /// `here`, may have it.
+    fn left(&self, m: &Placement, head: &Head, here: u64) -> Option<bool> {
+        let named = |copy: &CellCopy| head.copy == Some(copy_at(&copy.path));
+        if m.at_target(head) {
+            return Some(true);
+        }
+        if self.copies.iter().any(named) {
+            // On this host: its source's, or one it was moved to otherwise, as the plan's target
+            // may be, its host another incarnation than the plan names.
+            return Some(!m.may_be_from(here));
+        }
+        match (m.at_source(head), copies::owner(head)) {
+            (true, _) if !m.may_be_from(here) => Some(false),
+            // Its source opened it again since, which ended the offer.
+            (false, _) if m.at_source_token(head) => Some(false),
+            (false, Some(_)) => Some(true),
+            // The directory that the head names was not looked at. Its move may land yet, whatever
+            // another says: the cell may have come back, and the same plan been asked again.
+            (true, _) => self.whole.then_some(false),
+            // Persistent, at another token since: tokens never go back, so the plan's move can't land.
+            (false, None) => (self.whole || self.spent).then_some(true),
+        }
+    }
+}
+
+/// Ends the offer of `cell` that the plan of `plan`, or any if none is said, has standing here. Its
+/// [`target::taking`] held.
+pub(super) async fn take_back(
     d: &Arc<Daemon>,
     cell: CellId,
-    source_inc: u64,
-    target_inc: u64,
-) -> Result<(), Status> {
-    if source_inc == target_inc {
-        return Ok(());
-    }
+    plan: Option<&[u8; 32]>,
+) -> Result<TakenBack, Status> {
     let pool = pool(d)?;
-    for disk in pool.disks() {
-        let stale_path = DiskPool::cell_path(disk, cell);
-        if !aio::exists(&stale_path).await.map_err(failed)? {
+    pool.list_rest().await;
+    // In this order: what a disk has is known before the disk counts as listed.
+    let whole = !pool.partial();
+    let copies = pool.copies(cell);
+    let mut spent = false;
+    for CellCopy { path, state } in &copies {
+        if *state != CopyState::Offered {
             continue;
         }
-        let _hold = cells::hold_cell_alone(d, &stale_path).await.map_err(errno)?;
-        host_fs::blocking_async(|| local_cell::remove_cell_dir_on(d.host.local(), &stale_path))
-            .await
-            .map_err(failed)?;
-        pool.forget_cell(cell);
+        let _hold = cells::hold_cell_alone(d, path).await.map_err(errno)?;
+        let said = HandOver::of(path, OFFERED).await.map_err(errno)?;
+        let Some(said) = said.filter(|said| plan.is_none_or(|plan| *plan == said.plan)) else {
+            continue;
+        };
+        if copies::take_back(d, cell, path, &said).await.map_err(errno)?.is_some() {
+            return Ok(TakenBack::Kept);
+        }
+        // The cell left this directory, and may be in another here since, offered again.
+        spent = true;
     }
-    Ok(())
+    Ok(TakenBack::NoOffer(Looked { copies, whole, spent }))
+}
+
+/// Sweeps `cell`'s directories here ([`copies::sweep`]): what fails is left for the next sweep of
+/// them all ([`reap`]).
+pub(super) async fn sweep(d: &Arc<Daemon>, cell: CellId) {
+    if let Err(err) = copies::sweep(d, cell).await {
+        log::warn!("cladefsd: sweeping the directories of cell {cell}, for later: {err}");
+    }
 }
 
 // Hash the same canonical sequence at source, in transit and on disk. The
@@ -580,7 +651,7 @@ enum Pass<'a> {
     Staged,
 }
 
-async fn walk(root: &Path, pass: Pass<'_>) -> Result<Vec<u8>, Status> {
+async fn walk(root: &Path, pass: Pass<'_>) -> Result<Digest32, Status> {
     let tx = match pass {
         Pass::Send(tx, have) => Some((tx, have)),
         _ => None,
@@ -588,7 +659,7 @@ async fn walk(root: &Path, pass: Pass<'_>) -> Result<Vec<u8>, Status> {
     let mut hash = Sha256::new();
     let live = tx.is_some_and(|(_, have)| have.live);
     if matches!(pass, Pass::Staged)
-        && aio::exists(root.join("store.deleted")).await.map_err(failed)?
+        && aio::exists(root.join(local_cell::DELETED)).await.map_err(failed)?
     {
         return Err(Status::data_loss("reserved control file in staged cell"));
     }
@@ -628,7 +699,7 @@ async fn walk(root: &Path, pass: Pass<'_>) -> Result<Vec<u8>, Status> {
             }
         }
     }
-    Ok(hash.finalize().to_vec())
+    Ok(hash.finalize().into())
 }
 
 pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Tail, Status> {
@@ -636,7 +707,7 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
         return Err(invalid());
     }
     let cell = CellId { tenant: req.tenant, id: req.cell };
-    let path = cells::managed_cell_dir(pool(d)?, cell).await.map_err(errno)?;
+    let path = cells::managed_cell_dir(d, cell).await.map_err(errno)?;
     let have = Have::decode(&req.have, req.live)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
     let mut revoked = None;
@@ -646,12 +717,7 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
             let h = held(&b, cell).await?.head;
             match mode {
                 Mode::Persistent { source_token, .. } => {
-                    if h.token != source_token
-                        || h.epoch != epoch
-                        || h.transfer.is_some()
-                        || h.deleted()
-                        || h.shredded
-                    {
+                    if h.token != source_token || h.epoch != epoch || h.deleted() || h.shredded {
                         return Err(stale());
                     }
                     let held = cells::pre_copy_hold(d, &path, cell, source_token, epoch)
@@ -662,7 +728,6 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
                 Mode::Ephemeral { source_inc, .. } => {
                     if (h.ephemeral_owner != Some(source_inc) && h.promoting != Some(source_inc))
                         || h.end != 0
-                        || h.transfer.is_some()
                         || h.deleted()
                         || h.shredded
                     {
@@ -683,10 +748,16 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
         live
     } else {
         let closed = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
-        let h = held(&b, cell).await?;
-        bound(&h, group(&req.secret))?;
-        let ephemeral = h.head.ephemeral_owner.is_some() || h.head.promoting.is_some();
-        let expected_token = (!ephemeral).then_some(h.head.token);
+        // Whoever has the plan's key, for as long as its offer stands.
+        let id = plan_id(&req.secret);
+        let said = HandOver::of(&path, OFFERED).await.map_err(errno)?;
+        let said = said.filter(|said| said.plan == id).ok_or_else(stale)?;
+        let h = held(&b, cell).await?.head;
+        if said.swaps != Some(h.swaps) || h.copy != Some(copy_at(&path)) {
+            return Err(stale());
+        }
+        let ephemeral = copies::owner(&h).is_some();
+        let expected_token = (!ephemeral).then_some(h.token);
         validate(d, &path, cell, expected_token, ephemeral).await?;
         (None, Some(closed))
     };
@@ -704,6 +775,7 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
                 .await
                 .map_err(|_| stale())?;
             let digest = walk(&path, Pass::Send(&tx, &have)).await?;
+            let digest = digest.to_vec();
             tx.send(Ok(CellTailChunk { digest, ..Default::default() })).await.map_err(|_| stale())
         };
         // A live copy ends as this host drains, whether or not its reader reads. A closing one goes
@@ -729,848 +801,394 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
     Ok(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
-struct Install {
-    disk: Arc<ManagedDisk>,
-    placement: Placement,
-    stage: PathBuf,
-    path: PathBuf,
+/// Copies the files of the cell of `m` at `peer` into the directory at `into`, but for the pieces
+/// `have` says it has: those of the closed cell, of the digest `expected`, or, if none is, of the
+/// live one as they are now. The directory is no cell's before the hand-over moves one to it: so a
+/// drain ends the copy, whatever `peer` does, and the cell stays with its source.
+async fn pull(
+    d: &Daemon,
+    placed: (&Plan, &Placement),
+    peer: &str,
+    expected: Option<&Digest32>,
+    into: (&Path, Vec<u8>),
+) -> Result<Counts, Status> {
+    crate::drain::or_started(d, pull_all(d, placed, peer, expected, into)).await
 }
 
-fn stage_path(disk: &ManagedDisk, cell: CellId, group: Group) -> PathBuf {
-    let name = format!(".handover-{:032x}-{:016x}", u128::from_le_bytes(group), cell.id);
-    DiskPool::cell_path(disk, cell).with_file_name(name)
-}
-
-impl Install {
-    async fn locate(d: &Daemon, m: Placement, p: &Plan) -> Result<Self, Status> {
-        let pool = pool(d)?;
-        let at = |disk: &Arc<ManagedDisk>| {
-            let path = DiskPool::cell_path(disk, m.cell);
-            let stage = stage_path(disk, m.cell, p.group);
-            Self { disk: disk.clone(), placement: m, stage, path }
-        };
-        let scratch = pre_copy::scratch(d, m.cell, p.live);
-        let mut selected = None;
-        for disk in pool.disks() {
-            let candidate = at(disk);
-            let committed = aio::exists(&candidate.stage).await.map_err(failed)?
-                || aio::exists(&candidate.path).await.map_err(failed)?;
-            let staged =
-                scratch.as_ref().is_some_and(|tmp| tmp.parent() == candidate.path.parent());
-            if staged && !committed && !disk.accepts_new_cells() {
-                return Err(Status::resource_exhausted("live copy disk no longer takes cells"));
-            }
-            if committed || staged {
-                if selected.is_some() {
-                    return Err(stale());
-                }
-                selected = Some(candidate);
-            }
-        }
-        let out = match selected {
-            Some(out) => out,
-            None => at(&pool.pick_disk().map_err(errno)?),
-        };
-        Ok(out)
-    }
-
-    async fn prepare(
-        &self,
-        d: &Arc<Daemon>,
-        p: &Plan,
-        peer: &str,
-        expected: &[u8],
-    ) -> Result<Counts, Status> {
-        // A step of the target's failing with the errno given, as its disk's would.
-        fail::fail_point!("cladefsd::staging_handover", |errno| {
-            let errno = errno.expect("cladefsd::staging_handover=return(ERRNO)");
-            Err(failed(Errno::from_raw(errno.parse().expect("an errno's number"))))
-        });
-        let mut counts = Counts::default();
-        let m = self.placement;
-        if aio::exists(&self.path).await.map_err(failed)? {
-            return Err(errno(Errno::EEXIST));
-        }
-        if aio::exists(&self.stage).await.map_err(failed)? {
-            // A retry after a lost response may find a previous staging
-            // attempt. A valid store description says nothing about its WAL.
-            if walk(&self.stage, Pass::Staged).await? != expected {
-                return Err(Status::data_loss("staged cell differs from source"));
-            }
-        } else {
-            let tmp = match pre_copy::scratch(d, m.cell, p.live) {
-                Some(tmp) => tmp,
-                None => {
-                    let tmp =
-                        DiskPool::staging_path(&self.disk, m.cell.tenant).await.map_err(errno)?;
-                    aio::create_dir(&tmp).await.map_err(failed)?;
-                    tmp
-                }
-            };
-            let pulled = tokio::time::timeout(LIMIT, self.pull(d, p, peer, Some(expected), &tmp))
-                .await
-                .map_err(|_| Status::deadline_exceeded("staging cell tail"))
-                .and_then(std::convert::identity);
-            let result = match pulled {
-                Ok(counts) => aio::rename(&tmp, &self.stage).await.map(|()| counts).map_err(failed),
-                Err(err) => Err(err),
-            };
-            if result.is_err() {
-                if pre_copy::scratch(d, m.cell, p.live).is_some() {
-                    pre_copy::forget(d, m.cell, p.live).await?;
-                } else if let Err(err) = pre_copy::discard(d, &tmp).await {
-                    pre_copy::discard_later(d, &tmp, &err);
-                }
-            }
-            counts = result?;
-            pre_copy::forget(d, m.cell, p.live).await?;
-        }
-        aio::sync_dir(self.stage.parent().ok_or_else(invalid)?).await.map_err(failed)?;
-        let (expected_token, ephemeral) = match m.mode {
-            Mode::Persistent { source_token, .. } => (Some(source_token), false),
-            Mode::Ephemeral { .. } => (None, true),
-        };
-        let local = validate(d, &self.stage, m.cell, expected_token, ephemeral).await?;
-        local.check(&m)?;
-        Ok(counts)
-    }
-
-    /// Pulls the cell from `peer` into `tmp`, which nothing owns until the hand-over is accepted:
-    /// so a drain ends it, whatever `peer` does, and a closing copy's source keeps its cell.
-    async fn pull(
-        &self,
-        d: &Daemon,
-        p: &Plan,
-        peer: &str,
-        expected: Option<&[u8]>,
-        tmp: &Path,
-    ) -> Result<Counts, Status> {
-        crate::drain::or_started(d, self.pull_all(d, p, peer, expected, tmp)).await
-    }
-
-    async fn pull_all(
-        &self,
-        d: &Daemon,
-        p: &Plan,
-        peer: &str,
-        expected: Option<&[u8]>,
-        tmp: &Path,
-    ) -> Result<Counts, Status> {
-        use local_cell::{Dir as _, File as _};
-        let m = self.placement;
-        let (mut client, _channel) = super::client(d, peer).map_err(errno)?;
-        let mut stream = super::within(
-            LIMIT,
-            client.read_cell_tail(ReadCellTailRequest {
-                tenant: m.cell.tenant,
-                cell: m.cell.id,
-                site: peers::site_on(d).to_owned(),
-                secret: if expected.is_some() { p.key } else { p.live }.to_vec(),
-                live: expected.is_none(),
-                have: pre_copy::hints(d, m.cell, p.live),
-            }),
-        )
-        .await?;
-        let first = stream.message().await?.ok_or_else(stale)?;
-        peers::check_migration_formats(m.cell.id, first.versions)?;
-        let dir = host_fs::blocking_async(|| local_cell::HostDir::new_on(d.host.local(), tmp))
-            .await
-            .map_err(failed)?;
-        let mut seen = std::collections::BTreeSet::new();
-        let mut counts = Counts::default();
-        let mut hash = Sha256::new();
-        let mut pieces = 0..MAX_PIECES;
-        loop {
-            let chunk = stream.message().await?.ok_or_else(stale)?;
-            let Some(msg) = chunk.piece else {
-                if chunk.digest.len() != 32
-                    || chunk.reused != 0
-                    || expected.is_some_and(|digest| chunk.digest != digest)
-                    || (counts.reused == 0 && chunk.digest != hash.finalize().as_slice())
-                    || stream.message().await?.is_some()
-                {
-                    return Err(Status::data_loss("cell tail digest mismatch"));
-                }
-                break;
-            };
-            if pieces.next().is_none()
-                || msg.path.len() > 512
-                || msg.path.split('/').count() > 8
-                || msg.migration != 0
-                || !msg.holes.is_empty()
+async fn pull_all(
+    d: &Daemon,
+    (p, m): (&Plan, &Placement),
+    peer: &str,
+    expected: Option<&Digest32>,
+    (into, have): (&Path, Vec<u8>),
+) -> Result<Counts, Status> {
+    use local_cell::{Dir as _, File as _};
+    let (mut client, _channel) = super::client(d, peer).map_err(errno)?;
+    let mut stream = super::within(
+        LIMIT,
+        client.read_cell_tail(ReadCellTailRequest {
+            tenant: m.cell.tenant,
+            cell: m.cell.id,
+            site: peers::site_on(d).to_owned(),
+            secret: if expected.is_some() { p.key } else { p.live }.to_vec(),
+            live: expected.is_none(),
+            have,
+        }),
+    )
+    .await?;
+    let first = stream.message().await?.ok_or_else(stale)?;
+    peers::check_migration_formats(m.cell.id, first.versions)?;
+    let dir = host_fs::blocking_async(|| local_cell::HostDir::new_on(d.host.local(), into))
+        .await
+        .map_err(failed)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut counts = Counts::default();
+    let mut hash = Sha256::new();
+    let mut pieces = 0..MAX_PIECES;
+    loop {
+        let chunk = stream.message().await?.ok_or_else(stale)?;
+        let Some(msg) = chunk.piece else {
+            if chunk.digest.len() != 32
+                || chunk.reused != 0
+                || expected.is_some_and(|digest| chunk.digest != digest.as_slice())
+                || (counts.reused == 0 && chunk.digest != hash.finalize().as_slice())
+                || stream.message().await?.is_some()
             {
-                return Err(invalid());
+                return Err(Status::data_loss("cell tail digest mismatch"));
             }
-            if counts.reused == 0 && chunk.reused == 0 {
-                hash.update(msg.encode_length_delimited_to_vec());
-            }
-            seen.insert(msg.path.clone());
-            let n = pre_copy::piece_len(&msg, chunk.reused)?;
-            counts.reused += u64::from(chunk.reused);
-            counts.sent += msg.bytes.len() as u64;
-            host_fs::blocking_async(|| {
-                let last = !msg.path.ends_with('/') && msg.offset.checked_add(n) == Some(msg.len);
-                let name = msg.path.clone();
-                // A reference needs no write, except to reconcile a file's length
-                // on its first piece. Never take its bytes on trust: the closed
-                // manifest below covers the actual reconstructed files.
-                if chunk.reused == 0 || msg.offset == 0 {
-                    target::write(&dir, msg)?;
-                }
-                if last {
-                    dir.open(&name, false).map_err(failed)?.sync().map_err(failed)?;
-                }
-                Ok::<_, Status>(())
-            })
-            .await?;
-        }
-        pre_copy::prune(&dir, &seen).await?;
-        drop(dir);
-        if let Some(expected) = expected {
-            if walk(tmp, Pass::Staged).await? != expected {
-                return Err(Status::data_loss("staged cell differs from source"));
-            }
-            target::sync_tree(tmp).await.map_err(failed)?;
-        } else {
-            pre_copy::index(d, m.cell, tmp).await?;
-        }
-        Ok(counts)
-    }
-
-    async fn install(&self, d: &Daemon) -> Result<(), Status> {
-        let m = self.placement;
-        let (target_token, ephemeral) = match m.mode {
-            Mode::Persistent { target_token, .. } => (Some(target_token), false),
-            Mode::Ephemeral { .. } => (None, true),
+            break;
         };
-        if aio::exists(&self.stage).await.map_err(failed)? {
-            if aio::exists(&self.path).await.map_err(failed)? {
-                return Err(stale());
-            }
-            if let Some(token) = target_token {
-                // Keep the source digest reproducible up to the decision. The
-                // atomic store replacement can be replayed after any crash.
-                host_fs::blocking_async(|| {
-                    local_cell::place_host_local_on(d.host.local(), &self.stage, token, false)
-                })
-                .await
-                .map_err(failed)?;
-                validate(d, &self.stage, m.cell, target_token, ephemeral).await?;
-            }
-            aio::rename(&self.stage, &self.path).await.map_err(failed)?;
-        }
-        validate(d, &self.path, m.cell, target_token, ephemeral).await?;
-        aio::sync_dir(self.path.parent().ok_or_else(invalid)?).await.map_err(failed)?;
-        pool(d)?.register_cell(m.cell, self.path.clone());
-        Ok(())
-    }
-}
-
-/// Finishes a post-commit ephemeral handover install whose rename/sync previously hit a transient
-/// disk fault (so a subsequent open or migration on the target does not wait for the idle reaper).
-pub(crate) async fn finish_pending_install(d: &Arc<Daemon>, cell: CellId) -> Result<(), Errno> {
-    if d.migrations.pending_install(cell).is_none() {
-        return Ok(());
-    }
-    let Some(pool) = d.disk_pool() else {
-        return Ok(());
-    };
-    let _taking = target::taking(d, cell).await;
-    // Re-check under `taking`: a retried `receive_ephemeral_handover` or `reap` may have finished.
-    let Some((disk, stage_path)) = d.migrations.pending_install(cell) else {
-        return Ok(());
-    };
-    let final_path = DiskPool::cell_path(&disk, cell);
-    let _hold = match cells::hold_cell_alone(d, &final_path).await {
-        Ok(hold) => hold,
-        Err(Errno::EBUSY)
-            if !aio::exists(&stage_path).await.map_err(|_| Errno::EIO)?
-                && aio::exists(&final_path).await.map_err(|_| Errno::EIO)? =>
+        if pieces.next().is_none()
+            || msg.path.len() > 512
+            || msg.path.split('/').count() > 8
+            || msg.migration != 0
+            || !msg.holes.is_empty()
         {
-            pool.register_cell(cell, final_path);
-            d.migrations.clear_pending_install(cell);
-            return Ok(());
+            return Err(invalid());
         }
-        Err(err) => return Err(err),
-    };
-    let mut pending_settle = None;
-    let mut clear_pending = true;
-    if aio::exists(&stage_path).await.map_err(|_| Errno::EIO)? {
-        match recover_boot_staging(d, pool, &disk, cell.tenant, &stage_path).await.map_err(
-            |err| {
-                log::warn!(
-                    "cladefsd: completing pending ephemeral handover install {}: {err:#}",
-                    stage_path.display()
-                );
-                Errno::EIO
-            },
-        )? {
-            RecoveryAction::Installed(settle) => pending_settle = settle,
-            RecoveryAction::Dropped => {}
-            RecoveryAction::Kept | RecoveryAction::Skipped => clear_pending = false,
+        if counts.reused == 0 && chunk.reused == 0 {
+            hash.update(msg.encode_length_delimited_to_vec());
         }
-    } else if aio::exists(&final_path).await.map_err(|_| Errno::EIO)? {
-        if let Some(parent) = final_path.parent() {
-            aio::sync_dir(parent).await.map_err(|_| Errno::EIO)?;
-        }
-        pool.register_cell(cell, final_path);
+        seen.insert(msg.path.clone());
+        let n = pre_copy::piece_len(&msg, chunk.reused)?;
+        counts.reused += u64::from(chunk.reused);
+        counts.sent += msg.bytes.len() as u64;
+        host_fs::blocking_async(|| {
+            let last = !msg.path.ends_with('/') && msg.offset.checked_add(n) == Some(msg.len);
+            let name = msg.path.clone();
+            // A reference needs no write, except to reconcile a file's length
+            // on its first piece. Never take its bytes on trust: the closed
+            // manifest below covers the actual reconstructed files.
+            if chunk.reused == 0 || msg.offset == 0 {
+                target::write(&dir, msg)?;
+            }
+            if last {
+                dir.open(&name, false).map_err(failed)?.sync().map_err(failed)?;
+            }
+            Ok::<_, Status>(())
+        })
+        .await?;
     }
-    if clear_pending {
-        d.migrations.clear_pending_install(cell);
+    pre_copy::prune(&dir, &seen).await?;
+    drop(dir);
+    // What was reused, and what was written, as it is on the disk now.
+    if let Some(expected) = expected
+        && walk(into, Pass::Staged).await? != *expected
+    {
+        return Err(Status::data_loss("staged cell differs from source"));
     }
-    drop(_hold);
-    drop(_taking);
-    if let Some(pending) = pending_settle {
-        let mut to_settle = BTreeMap::new();
-        to_settle.insert((pending.coord, pending.group_id), pending.members);
-        settle_ready_groups(d, pool, to_settle).await;
-    }
-    Ok(())
+    Ok(counts)
 }
 
+/// Brings the cells of the plan `req` from `peer`, of the files of `digests`, and moves each here
+/// by its offer: returns the receipt that ends the hand-over of the memory that goes with them, and
+/// the bytes sent and reused. Asked again, it moves those it hasn't yet.
 pub(crate) async fn receive(
     d: &Arc<Daemon>,
     req: Option<CellHandover>,
     peer: String,
     digests: Vec<Vec<u8>>,
+    offers: Vec<Offer>,
 ) -> Result<(Vec<u8>, u64, u64), Status> {
     #[cfg(madsim)]
-    if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::FileUnanswered) {
+    if d.migrations.fault.armed() == Some(super::TargetFault::FileUnanswered) {
         std::future::pending::<()>().await;
     }
     let p = Plan::decode(req.as_ref())?;
-    if digests.len() != p.cells.len() || digests.iter().any(|v| v.len() != 32) {
+    let digests: Result<Vec<Digest32>, _> = digests.into_iter().map(TryInto::try_into).collect();
+    let digests = digests.map_err(|_| invalid())?;
+    if digests.len() != p.cells.len() {
         return Err(invalid());
     }
-    let migration_id = req
-        .as_ref()
-        .and_then(|r| r.secret.first_chunk::<8>())
-        .map(|b| u64::from_le_bytes(*b) | 1)
-        .unwrap_or(1);
+    if offers.len() != p.cells.len() {
+        return Err(saying(
+            Errno::EINVAL,
+            "a hand-over takes the offer of each of its cells, as its source's start returned them"
+                .to_owned(),
+        ));
+    }
+    if offers.iter().any(|offer| offer.copy <= cladefs_core::copies::UNNAMED) {
+        return Err(invalid());
+    }
     peers::check_on(d, std::slice::from_ref(&peer)).map_err(errno)?;
     let daemon = d.clone();
     let installed = receipt(&p, &digests);
-    let n = target::to_the_end(
-        d,
-        async move { accept(&daemon, p, migration_id, &peer, digests).await },
-    )
+    let coming: Vec<_> = (p.cells.iter().zip(digests).zip(offers))
+        .map(|((&placement, digest), offer)| Coming { placement, digest, offer })
+        .collect();
+    let n = target::to_the_end(d, async move {
+        let accepted = accept(&daemon, &p, &peer, &coming).await;
+        if accepted.is_err() {
+            // What an offer that ended left here goes now; what may move yet stays.
+            for m in &p.cells {
+                sweep(&daemon, m.cell).await;
+            }
+        }
+        accepted
+    })
     .await?;
     Ok((installed.to_vec(), n.sent, n.reused))
 }
 
+/// A cell of a plan, as its source offers it.
+struct Coming {
+    placement: Placement,
+    digest: Digest32,
+    offer: Offer,
+}
+
+/// A cell of a plan, staged here whole and synced: its move is all it lacks.
+struct Staged<'a> {
+    coming: &'a Coming,
+    path: PathBuf,
+    disk: Arc<ManagedDisk>,
+    _hold: AloneHold,
+}
+
 async fn accept(
     d: &Arc<Daemon>,
-    p: Plan,
-    migration_id: u64,
+    p: &Plan,
     peer: &str,
-    digests: Vec<Vec<u8>>,
+    coming: &[Coming],
 ) -> Result<Counts, Status> {
-    let mut counts = Counts::default();
-    let b = daemon_bucket_on(d).map_err(errno)?;
-    // Fast single-CAS path for a single ephemeral/promoting cell: stage & fsync, verify digest,
-    // then ONE bucket CAS (`resolve_single(Decision::Accept)`) moving `ephemeral_owner` /
-    // `promoting` to `Some(target_inc)` and clearing `transfer = None`, followed by rename.
-    if p.cells.len() == 1
-        && let Mode::Ephemeral { source_inc, target_inc } = p.cells[0].mode
-    {
-        let m = p.cells[0];
-        let _taking = target::taking(d, m.cell).await;
-        let _reservation = pool(d)?.reserve_cell(m.cell).map_err(errno)?;
-        let h = held(&b, m.cell).await?;
-        if h.head.transfer.is_none() {
-            if settled(&b, m).await? != target_inc {
-                return Err(stale());
-            }
-            let i = Install::locate(d, m, &p).await?;
-            match cells::hold_cell_alone(d, &i.path).await {
-                Ok(_hold) => i.install(d).await?,
-                Err(Errno::EBUSY)
-                    if !aio::exists(&i.stage).await.map_err(failed)?
-                        && aio::exists(&i.path).await.map_err(failed)? =>
-                {
-                    pool(d)?.register_cell(m.cell, i.path.clone());
-                }
-                Err(err) => return Err(errno(err)),
-            }
-            d.migrations.clear_pending_install(m.cell);
-            d.migrations.note_installed(m.cell, migration_id);
-            return Ok(counts);
-        }
-        let t = bound(&h, p.group)?;
-        if t.decision() == Some(Decision::Abort) || t.target() != (target_inc, 0) {
-            return Err(stale());
-        }
-        if t.decision().is_none()
-            && (h.head.ephemeral_owner == Some(source_inc) || h.head.promoting == Some(source_inc))
-        {
-            remove_stale_ephemeral_target(d, m.cell, source_inc, target_inc).await?;
-        }
-        let i = Install::locate(d, m, &p).await?;
-        let _hold = cells::hold_cell_alone(d, &i.path).await.map_err(errno)?;
-        if t.decision().is_none() {
-            counts.add(i.prepare(d, &p, peer, &digests[0]).await?);
-            if !i.disk.accepts_new_cells() {
-                return Err(Status::resource_exhausted("hand-over disk no longer takes cells"));
-            }
-        }
-        let outcome = handover::resolve_single(
-            &*b,
-            m.cell,
-            p.group,
-            Decision::Accept,
-            source_inc,
-            target_inc,
-        )
-        .await
-        .map_err(failed)?;
-        if outcome == Decision::Abort {
-            target::drop_staged(d.host.local(), &i.stage).await.map_err(failed)?;
-            return Err(stale());
-        }
-        #[cfg(madsim)]
-        if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::AfterAccept) {
-            return Err(Status::unavailable("interrupted after acceptance"));
-        }
-        d.migrations.note_pending_install(m.cell, i.disk.clone(), i.stage.clone());
-        i.install(d).await?;
-        d.migrations.clear_pending_install(m.cell);
-        d.migrations.note_installed(m.cell, migration_id);
-        return Ok(counts);
-    }
-    let mut guards = Vec::new();
-    let mut installs = Vec::new();
-    for m in &p.cells {
-        let taking = target::taking(d, m.cell).await;
-        let reservation = pool(d)?.reserve_cell(m.cell).map_err(errno)?;
-        let install = Install::locate(d, *m, &p).await?;
-        let hold = cells::hold_cell_alone(d, &install.path).await.map_err(errno)?;
-        guards.push((taking, reservation, hold));
-        installs.push(install);
-    }
-    let anchor = held(&b, p.first).await?;
-    let decision = if anchor.head.transfer.is_none() {
-        // A lost final response. Do not treat an unrelated later take as this decision.
-        for (i, digest) in installs.iter().zip(&digests) {
-            let m = i.placement;
-            let expected = expected_target_holder(&p.key, m, digest)?;
-            if settled(&b, m).await? != expected {
-                return Err(stale());
-            }
-            let (target_token, ephemeral) = match m.mode {
-                Mode::Persistent { target_token, .. } => (Some(target_token), false),
-                Mode::Ephemeral { .. } => (None, true),
-            };
-            validate(d, &i.path, m.cell, target_token, ephemeral).await?;
-        }
-        return Ok(counts);
-    } else {
-        bound(&anchor, p.group)?.decision()
-    };
-    if decision == Some(Decision::Abort) {
-        return Err(stale());
-    }
-    for (i, digest) in installs.iter().zip(&digests) {
-        let m = i.placement;
-        let h = held(&b, m.cell).await?;
-        let owner = expected_target_holder(&p.key, m, digest)?;
-        let target_token = match m.mode {
-            Mode::Persistent { target_token, .. } => target_token,
-            Mode::Ephemeral { .. } => 0,
-        };
-        if decision.is_some() && h.head.transfer.is_none() {
-            // A previous attempt settled a prefix of the followers.
-            if settled(&b, m).await? != owner {
-                return Err(stale());
-            }
-        } else if bound(&h, p.group)?.target() != (owner, target_token) {
-            return Err(stale());
-        }
-        if decision.is_none() {
-            if let Mode::Ephemeral { source_inc, target_inc } = m.mode
-                && source_inc != target_inc
-                && (h.head.ephemeral_owner == Some(source_inc)
-                    || h.head.promoting == Some(source_inc))
-                && aio::exists(&i.path).await.map_err(failed)?
-            {
-                // `_hold` on `i.path` is already held in `guards` above.
-                host_fs::blocking_async(|| local_cell::remove_cell_dir_on(d.host.local(), &i.path))
-                    .await
-                    .map_err(failed)?;
-                pool(d)?.forget_cell(m.cell);
-            }
-            counts.add(i.prepare(d, &p, peer, digest).await?);
-        }
-    }
-    if decision.is_none() {
-        if installs.iter().any(|i| !i.disk.accepts_new_cells()) {
-            return Err(Status::resource_exhausted("hand-over disk no longer takes cells"));
-        }
-        handover::publish(&*b, p.first, p.group, Decision::Accept).await.map_err(failed)?;
+    // The directory staged here is this host's, whose incarnation the cell's head is to name.
+    let here = cladefs_core::ephemeral_host::incarnation_on(&d.host);
+    if p.cells.iter().any(|m| m.is_ephemeral() && m.target_incarnation() != here) {
+        return Err(saying(Errno::EINVAL, "the plan moves its cells to another host".to_owned()));
     }
     #[cfg(madsim)]
-    if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::AfterAccept) {
-        return Err(Status::unavailable("interrupted after acceptance"));
+    if let Some(super::TargetFault::Refuses(refusal)) = d.migrations.fault.armed() {
+        return Err(errno(refusal));
     }
-    for i in &installs {
-        i.install(d).await?;
+    let b = daemon_bucket_on(d).map_err(errno)?;
+    pool(d)?.list_rest().await;
+    let mut guards = Vec::new();
+    for m in &p.cells {
+        let taking = target::taking(d, m.cell).await;
+        guards.push((taking, pool(d)?.reserve_cell(m.cell).map_err(errno)?));
     }
-    handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
-    // If a persistent member's preserved `wal_peer` points to THIS host's own address with an
-    // older (pre-restart) incarnation—e.g. a 2-host migration where the target was also the
-    // source's backup peer and restarted between `Accept` and `install`—the digest-verified tail
-    // is now durably installed on this host's disk, so clear the dead self-incarnation while
-    // leaving any third-host `wal_peer` intact until cold upload catches up (review #1540 #6492).
-    if let Some(own_addr) = peers::address_on(d)
-        && let Some(store) = d.peer_wal_store()
-    {
-        let own_inc = store.incarnation();
-        for i in &installs {
-            if let Mode::Persistent { target_token, .. } = i.placement.mode
-                && let Ok(h) = held(&*b, i.placement.cell).await
-                && h.head.token == target_token
-                && h.head.transfer.is_none()
-                && h.head
-                    .wal_peer
-                    .as_ref()
-                    .is_some_and(|peer| peer.addr == own_addr && peer.incarnation != own_inc)
-            {
-                let next = bucket_cell::layout::Head { wal_peer: None, ..h.head.clone() };
-                // Best-effort CAS clear: if another holder already took the cell, leave it alone.
-                let _ = head::swap(&*b, i.placement.cell, &h, next).await;
-            }
-        }
+    // Every one before the first moves, so that what a copy fails by moves none.
+    let (mut counts, mut staged) = (Counts::default(), Vec::new());
+    for c in coming {
+        staged.extend(stage(d, &b, p, peer, c, &mut counts).await?);
     }
-    for i in &installs {
-        if i.placement.is_ephemeral() {
-            d.migrations.note_installed(i.placement.cell, migration_id);
-        }
+    // One that fails here leaves whole copies that are no cell's, and no one's hold on them.
+    if bucket_cell::buggify!(0.3) {
+        return Err(Status::unavailable("buggify: failed before its moves"));
     }
-    Ok(counts)
+    #[cfg(madsim)]
+    d.migrations.fault.hold_while(super::TargetFault::BeforeMoves).await;
+    // A target held up here has all it needs, and nothing of the cells yet.
+    if bucket_cell::buggify!(0.25) {
+        bucket_cell::buggify::hold(MOVE_HOLD).await;
+    }
+    if staged.iter().any(|s| !s.disk.accepts_new_cells()) {
+        return Err(Status::resource_exhausted("hand-over disk no longer takes cells"));
+    }
+    let moves = staged.iter().map(|s| moved(&b, p, s));
+    let moves = futures::future::join_all(moves).await;
+    #[cfg(madsim)]
+    if d.migrations.fault.armed() == Some(super::TargetFault::AfterAccept) {
+        return Err(Status::unavailable("interrupted after its moves"));
+    }
+    // Those that landed are the cells, whatever the others came to.
+    let mut done = Ok(());
+    for (s, landed) in staged.iter().zip(moves) {
+        let adopted = match landed {
+            Ok(held) => adopted(d, &b, s, held).await,
+            Err(err) => Err(err),
+        };
+        done = done.and(adopted);
+    }
+    done.map(|()| counts)
 }
 
-fn expected_target_holder(key: &[u8], m: Placement, digest: &[u8]) -> Result<u64, Status> {
-    match m.mode {
-        Mode::Persistent { .. } => holder(key, digest),
-        Mode::Ephemeral { target_inc, .. } => Ok(target_inc),
-    }
-}
-
-async fn settled(b: &ObjectBucket, m: Placement) -> Result<u64, Status> {
-    let h = held(b, m.cell).await?.head;
-    if h.transfer.is_some() || h.deleted() || h.shredded {
-        return Err(stale());
-    }
-    match m.mode {
-        Mode::Persistent { target_token, .. } => {
-            if h.token != target_token {
-                return Err(stale());
-            }
-            Ok(h.holder)
-        }
-        Mode::Ephemeral { target_inc, .. } => {
-            let owner = h.ephemeral_owner.or(h.promoting).ok_or_else(stale)?;
-            if h.end != 0 || owner != target_inc {
-                return Err(stale());
-            }
-            Ok(owner)
-        }
-    }
-}
-
-/// Parses `.handover-<32 hex group>-<16 hex cell_id>` created by [`stage_path`].
-pub(crate) fn parse_stage_name(name: &str) -> Option<(Group, u64)> {
-    let rest = name.strip_prefix(".handover-")?;
-    let (group_hex, cell_hex) = rest.split_once('-')?;
-    if group_hex.len() != 32 || cell_hex.len() != 16 {
-        return None;
-    }
-    // Non-hex names are not handover staging directories; skip them.
-    let group_val = u128::from_str_radix(group_hex, 16).ok()?;
-    // Non-hex cell IDs are not handover staging directories; skip them.
-    let cell_id = u64::from_str_radix(cell_hex, 16).ok()?;
-    Some((group_val.to_le_bytes(), cell_id))
-}
-
-pub(crate) struct PendingSettle {
-    coord: CellId,
-    group_id: Group,
-    members: Vec<(u64, u64)>,
-}
-
-enum StagingDisposition {
-    /// Ownership is committed to this host (`my_inc`): rename staged dir into place and register.
-    /// `Some(PendingSettle)` means the bucket transfer is accepted and still needs settlement once
-    /// every member of the group is installed locally.
-    Install(Option<PendingSettle>),
-    /// The handover targeting `my_inc` is still undecided (`decision == None`); preserve staging.
-    Keep,
-    /// Aborted, mismatched, deleted/ended, or settled to another host: safe to drop.
-    Drop,
-}
-
-pub(crate) enum RecoveryAction {
-    Installed(Option<PendingSettle>),
-    Kept,
-    Dropped,
-    Skipped,
-}
-
-fn head_owned_by(h: &bucket_cell::layout::Head, my_inc: u64) -> bool {
-    !h.deleted()
-        && !h.shredded
-        && h.end == 0
-        && (h.ephemeral_owner == Some(my_inc) || h.promoting == Some(my_inc))
-}
-
-async fn classify_staging(
+/// Stages the cell `c` here for its move, `counts` what that took: none if it moved here before,
+/// the answer lost.
+async fn stage<'a>(
+    d: &Arc<Daemon>,
     b: &ObjectBucket,
-    cell: CellId,
-    group_id: Group,
-    my_inc: u64,
-) -> anyhow::Result<StagingDisposition> {
-    let Some(h) = head::get(b, cell).await? else {
-        return Ok(StagingDisposition::Drop);
-    };
-    if h.deleted()
-        || h.shredded
-        || h.end != 0
-        || (h.ephemeral_owner.is_none() && h.promoting.is_none())
-    {
-        return Ok(StagingDisposition::Drop);
+    p: &Plan,
+    peer: &str,
+    c: &'a Coming,
+    counts: &mut Counts,
+) -> Result<Option<Staged<'a>>, Status> {
+    let (pool, m) = (pool(d)?, &c.placement);
+    let found = held(b, m.cell).await?;
+    let head = &found.head;
+    let copies = pool.copies(m.cell);
+    if copies.iter().any(|copy| Some(copy_at(&copy.path)) == head.copy) {
+        if !m.at_target(head) {
+            return Err(stale());
+        }
+        copies::settle(d, m.cell).await.map_err(errno)?.ok_or_else(stale)?;
+        forget_own_peer(d, b, m, &found).await;
+        return Ok(None);
     }
-    let Some(t) = h.transfer.as_ref() else {
-        return Ok(if head_owned_by(&h, my_inc) {
-            StagingDisposition::Install(None)
-        } else {
-            StagingDisposition::Drop
+    if !c.offer.is_live(head) || !m.at_source(head) {
+        return Err(offer_ended(m.cell));
+    }
+    refuse_a_cell_here(&copies).await?;
+    let offered = Some(c.offer.swaps);
+    let said =
+        HandOver { plan: p.id, swaps: offered, target: m.target_incarnation(), digest: c.digest };
+    // One staged whole for the same offer, by a call whose move failed, or a daemon before: not
+    // one whose removal ([`discard`]) was cut short, which took its description first.
+    for CellCopy { path, state } in copies {
+        if state != CopyState::Staged || pre_copy::has(d, m.cell, &path) {
+            continue;
+        }
+        let hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
+        if HandOver::of(&path, STAGED).await.map_err(errno)?.as_ref() == Some(&said)
+            && cells::exists(&path.join(local_cell::DESCRIPTION)).await.map_err(errno)?
+        {
+            let disk = pool.disk_of(&path).ok_or_else(stale)?;
+            return Ok(Some(Staged { coming: c, path, disk, _hold: hold }));
+        }
+    }
+    let Scratch { path, disk, hold, have, .. } = match pre_copy::take(d, m.cell, p.live) {
+        Some(scratch) => scratch,
+        None => Scratch::new(d, p, m).await?,
+    };
+    let bringing = async {
+        // A step of the target's failing with the errno given, as its disk's would.
+        fail::fail_point!("cladefsd::staging_handover", |errno| {
+            let errno = errno.expect("cladefsd::staging_handover=return(ERRNO)");
+            Err(failed(Errno::from_raw(errno.parse().expect("an errno's number"))))
         });
-    };
-    if t.group() != group_id || t.target_incarnation() != my_inc {
-        return Ok(StagingDisposition::Drop);
-    }
-    let coord_id = t.members().first().map_or(cell.id, |m| m.0);
-    let coord = CellId { tenant: cell.tenant, id: coord_id };
-    let decision = if coord == cell {
-        t.decision()
-    } else {
-        // Multi-member follower: `Transfer::check_cell` forbids storing `decision` on followers
-        // (`index != 0`), so the authoritative decision lives on `coord` (`members[0]`).
-        let coord_head = head::get(b, coord).await?;
-        let coord_transfer = coord_head
-            .as_ref()
-            .filter(|ch| !ch.deleted() && !ch.shredded)
-            .and_then(|ch| ch.transfer.as_ref())
-            .filter(|ct| ct.group() == group_id && ct.members() == t.members());
-        match coord_transfer {
-            Some(ct) => ct.decision(),
-            None => {
-                // `handover::recover` settles every follower before clearing the coordinator.
-                // Re-read `<cell>head` so a settlement that completed between the two GETs cannot
-                // mistake an accepted follower for an aborted one.
-                let Some(now) = head::get(b, cell).await? else {
-                    return Ok(StagingDisposition::Drop);
-                };
-                if now.deleted() || now.shredded || now.end != 0 {
-                    return Ok(StagingDisposition::Drop);
-                }
-                return Ok(match now.transfer.as_ref() {
-                    None if head_owned_by(&now, my_inc) => StagingDisposition::Install(None),
-                    None => StagingDisposition::Drop,
-                    Some(nt) if nt.group() == group_id && nt.target_incarnation() == my_inc => {
-                        log::warn!(
-                            "cladefsd: follower {cell} still bound to handover group while \
-                             coordinator {coord} has no matching transfer; keeping staging"
-                        );
-                        StagingDisposition::Keep
-                    }
-                    Some(_) => StagingDisposition::Drop,
-                });
-            }
+        let pulled = pull(d, (p, m), peer, Some(&c.digest), (&path, have));
+        let pulled = tokio::time::timeout(LIMIT, pulled).await;
+        counts.add(pulled.map_err(|_| Status::deadline_exceeded("staging cell tail"))??);
+        settle_in(d, m, &path).await?;
+        mark(d, &path, STAGED, said).await?;
+        #[cfg(madsim)]
+        if d.migrations.fault.armed() == Some(super::TargetFault::MarkedStaged) {
+            d.migrations.fault.hold_while(super::TargetFault::MarkedStaged).await;
+            return Err(Status::unavailable("interrupted as it marked the copy staged"));
         }
+        // Its marker there, and its directory's sync failed.
+        if bucket_cell::buggify!(0.2) {
+            return Err(Status::unavailable("buggify: failed as it marked the copy staged"));
+        }
+        Ok(())
     };
-    Ok(match decision {
-        Some(Decision::Accept) => StagingDisposition::Install(Some(PendingSettle {
-            coord,
-            group_id,
-            members: t.members().to_vec(),
-        })),
-        None => StagingDisposition::Keep,
-        Some(Decision::Abort) => StagingDisposition::Drop,
-    })
+    if let Err(err) = bringing.await {
+        discard(d, m.cell, &path).await;
+        return Err(err);
+    }
+    Ok(Some(Staged { coming: c, path, disk, _hold: hold }))
 }
 
-async fn all_members_installed(
-    pool: &DiskPool,
-    tenant: u64,
-    group_id: Group,
-    members: &[(u64, u64)],
-) -> anyhow::Result<bool> {
-    if members.is_empty() {
-        return Ok(false);
-    }
-    for &(id, _) in members {
-        let member = CellId { tenant, id };
-        let mut has_final = false;
-        for disk in pool.disks() {
-            if aio::exists(&stage_path(disk, member, group_id)).await? {
-                return Ok(false);
-            }
-            if aio::exists(&DiskPool::cell_path(disk, member)).await? {
-                has_final = true;
-            }
-        }
-        if !has_final {
-            return Ok(false);
+/// `EEXIST` if one of `copies` is a cell's directory that no hand-over left: it would be found
+/// where the moved cell is meant.
+async fn refuse_a_cell_here(copies: &[CellCopy]) -> Result<(), Status> {
+    for CellCopy { path, state } in copies {
+        if *state == CopyState::Cell && cells::exists(path).await.map_err(errno)? {
+            return Err(errno(Errno::EEXIST));
         }
     }
-    Ok(true)
-}
-
-/// Settles accepted handover groups in the bucket once every member of each group has already been
-/// installed at its final path (so persistent siblings still staged in `.handover-*` are never
-/// settled before `ReceiveCellHandover` installs them, and ephemeral siblings are all renamed
-/// before clearing the group's transfers). Must be called with no `target::taking` locks held.
-async fn settle_ready_groups(
-    d: &Arc<Daemon>,
-    pool: &DiskPool,
-    to_settle: BTreeMap<(CellId, Group), Vec<(u64, u64)>>,
-) {
-    if to_settle.is_empty() {
-        return;
-    }
-    let b = match daemon_bucket_on(d) {
-        Ok(b) => b,
-        Err(err) => {
-            log::warn!("cladefsd: opening bucket to settle accepted handovers: {err}");
-            return;
-        }
-    };
-    for ((coord, group_id), members) in to_settle {
-        let _taking = target::taking(d, coord).await;
-        match all_members_installed(pool, coord.tenant, group_id, &members).await {
-            Ok(true) => {
-                if let Err(err) = handover::recover(&*b, coord, group_id).await {
-                    log::warn!("cladefsd: settling accepted handover {coord}: {err}");
-                }
-            }
-            Ok(false) => {
-                log::info!(
-                    "cladefsd: deferring bucket settlement for handover {coord} until all \
-                     members are installed"
-                );
-            }
-            Err(err) => {
-                log::warn!("cladefsd: checking installed handover members for {coord}: {err:#}");
-            }
-        }
-    }
-}
-
-/// Scans every managed disk in `pool` for leftover ephemeral `.handover-*` staging directories
-/// during daemon boot, completes all local accepted renames across every disk/tenant first, and
-/// only then settles fully-installed accepted groups in the bucket.
-pub(crate) async fn recover_all_boot_staging(
-    d: &Arc<Daemon>,
-    pool: &Arc<DiskPool>,
-) -> anyhow::Result<()> {
-    let disks: Vec<Arc<ManagedDisk>> = pool.disks().iter().cloned().collect();
-    let mut to_settle: BTreeMap<(CellId, Group), Vec<(u64, u64)>> = BTreeMap::new();
-    for disk in &disks {
-        let Ok(mut tenants) = aio::read_dir(&disk.cells_dir).await else { continue };
-        while let Ok(Some(tenant_entry)) = tenants.next_entry().await {
-            let tenant_name = tenant_entry.file_name();
-            let Some(tenant_str) = tenant_name.to_str() else { continue };
-            let Some(tenant) = base32_id::parse_padded(tenant_str) else { continue };
-            let Ok(mut items) = aio::read_dir(tenant_entry.path()).await else { continue };
-            while let Ok(Some(item)) = items.next_entry().await {
-                let name = item.file_name();
-                if name.to_str().is_some_and(|s| s.starts_with(".handover-"))
-                    && let RecoveryAction::Installed(Some(pending)) =
-                        recover_boot_staging(d, pool, disk, tenant, &item.path()).await?
-                {
-                    to_settle.entry((pending.coord, pending.group_id)).or_insert(pending.members);
-                }
-            }
-        }
-    }
-    settle_ready_groups(d, pool, to_settle).await;
     Ok(())
 }
 
-/// Recovers an ephemeral `.handover-<group>-<cell>` staging directory found during daemon boot or
-/// idle reaping (storage v11): classifies `<cell>head` (and, for multi-member followers, the
-/// coordinator `<members[0]>head`) in the bucket; renames accepted/owned staging directories into
-/// place, preserves undecided ones, and drops aborted/mismatched/stale ones.
-/// Non-ephemeral (persistent) `.handover-*` staging directories are left intact for VM manager
-/// recovery.
-pub(crate) async fn recover_boot_staging(
-    d: &Arc<Daemon>,
-    pool: &Arc<DiskPool>,
-    disk: &Arc<ManagedDisk>,
-    tenant: u64,
-    stage_path: &Path,
-) -> anyhow::Result<RecoveryAction> {
-    let Some(name) = stage_path.file_name().and_then(|n| n.to_str()) else {
-        return Ok(RecoveryAction::Skipped);
+/// Removes the directory at `path`, held, that a hand-over of `cell` made here and gave up: what
+/// fails is left for the sweep, which its hold keeps off until then.
+async fn discard(d: &Daemon, cell: CellId, path: &Path) {
+    let removed = match d.disk_pool() {
+        Some(pool) => copies::remove(d, pool, cell, path).await,
+        None => Err(Errno::ENOTSUP),
     };
-    let Some((group_id, cell_id)) = parse_stage_name(name) else {
-        return Ok(RecoveryAction::Skipped);
-    };
-    let is_eph = match host_fs::blocking_async(|| local_cell::host_ephemeral(stage_path)).await {
-        Ok(eph) => eph,
-        Err(err)
-            if err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            }) || aio::metadata(stage_path.join(local_cell::DESCRIPTION))
-                .await
-                .is_ok_and(|m| m.len() == 0) =>
-        {
-            // A `.handover-*` directory without a durable non-empty `store` description was
-            // interrupted before staging finished and could never have committed a bucket CAS;
-            // drop it.
-            target::drop_staged(d.host.local(), stage_path).await?;
-            return Ok(RecoveryAction::Dropped);
-        }
-        Err(err) => return Err(err),
-    };
-    if !is_eph {
-        return Ok(RecoveryAction::Skipped);
+    if let Err(err) = removed {
+        log::warn!("cladefsd: dropping {}, for later: {err}", path.display());
     }
-    let cell = CellId { tenant, id: cell_id };
-    let b = daemon_bucket_on(d).map_err(|e| anyhow::anyhow!("opening bucket: {e}"))?;
-    let my_inc = cladefs_core::ephemeral_host::incarnation_on(&d.host);
-    match classify_staging(&*b, cell, group_id, my_inc).await? {
-        StagingDisposition::Install(settle) => {
-            let final_path = DiskPool::cell_path(disk, cell);
-            if !aio::exists(&final_path).await? {
-                aio::rename(stage_path, &final_path).await?;
-                if let Some(parent) = final_path.parent() {
-                    aio::sync_dir(parent).await?;
-                }
-            } else {
-                target::drop_staged(d.host.local(), stage_path).await?;
-            }
-            pool.register_cell(cell, final_path);
-            log::info!("cladefsd: completed post-commit ephemeral handover rename for {cell}");
-            Ok(RecoveryAction::Installed(settle))
+}
+
+/// Makes the files at `path`, just as the source's of the cell of `m`, this host's cell's: checked,
+/// placed at its token, and all of them durable.
+async fn settle_in(d: &Daemon, m: &Placement, path: &Path) -> Result<(), Status> {
+    match m.mode {
+        Mode::Persistent { source_token, target_token } => {
+            validate(d, path, m.cell, Some(source_token), false).await?.check(m)?;
+            host_fs::blocking_async(|| {
+                local_cell::place_host_local_on(d.host.local(), path, target_token, false)
+            })
+            .await
+            .map_err(failed)?;
+            validate(d, path, m.cell, Some(target_token), false).await?;
         }
-        StagingDisposition::Keep => {
-            log::info!("cladefsd: keeping undecided ephemeral handover staging {cell}");
-            Ok(RecoveryAction::Kept)
+        Mode::Ephemeral { .. } => validate(d, path, m.cell, None, true).await?.check(m)?,
+    }
+    target::sync_tree(path).await.map_err(failed)
+}
+
+/// Moves the cell `s` here: the one write of its head that a hand-over makes.
+async fn moved(b: &ObjectBucket, p: &Plan, s: &Staged<'_>) -> Result<head::Held, Status> {
+    let Coming { placement: m, digest, offer } = s.coming;
+    let (holder, token) = match m.mode {
+        Mode::Persistent { target_token, .. } => (holder(&p.key, digest)?, target_token),
+        Mode::Ephemeral { target_inc, .. } => (target_inc, 0),
+    };
+    let target = Target { holder, token, copy: copy_at(&s.path) };
+    move_cell(b, m.cell, offer, target).await.map_err(|err| match err {
+        bucket_cell::Error::Stale | bucket_cell::Error::NoCell => offer_ended(m.cell),
+        bucket_cell::Error::Decommissioned(_) => {
+            saying(Errno::ESTALE, format!("moving cell {}: {err}", m.cell))
         }
-        StagingDisposition::Drop => {
-            target::drop_staged(d.host.local(), stage_path).await?;
-            log::info!("cladefsd: dropped uncommitted ephemeral handover staging {cell}");
-            Ok(RecoveryAction::Dropped)
-        }
+        err => status(format_args!("moving cell {}", m.cell), err),
+    })
+}
+
+/// Has the directory of `s`, which `landed`, its head, names, be the cell's here.
+async fn adopted(
+    d: &Arc<Daemon>,
+    b: &ObjectBucket,
+    s: &Staged<'_>,
+    landed: head::Held,
+) -> Result<(), Status> {
+    let m = &s.coming.placement;
+    copies::unmark(d, pool(d)?, m.cell, &s.path, STAGED).await.map_err(errno)?;
+    forget_own_peer(d, b, m, &landed).await;
+    Ok(())
+}
+
+/// Takes this host out of `found`, the head of the cell of `m`, moved here, as the backup peer of
+/// its writer before, if it restarted since: a cluster of two, whose target is its source's peer.
+/// What that daemon kept went with it, and the cell's whole log is on this host's disk, checked
+/// against the source's digest. Another host's stays until the log is uploaded (review #1540 #6492).
+/// Done as the cell moves, or as its move is asked for again; an opening before that is refused
+/// (board 19672).
+async fn forget_own_peer(d: &Daemon, b: &ObjectBucket, m: &Placement, found: &head::Held) {
+    let (Some(address), Some(store)) = (peers::address_on(d), d.peer_wal_store()) else { return };
+    let peer = found.head.wal_peer.as_ref().filter(|_| !m.is_ephemeral());
+    if peer.is_some_and(|peer| peer.addr == address && peer.incarnation != store.incarnation()) {
+        let next = Head { wal_peer: None, ..found.head.clone() };
+        // Best-effort CAS clear: if another holder already took the cell, leave it alone.
+        let _ = head::swap(b, m.cell, found, next).await;
     }
 }
 
 pub(crate) async fn check(d: &Arc<Daemon>, req: CheckCellHandoverRequest) -> Result<(), Status> {
     let cell = CellId { tenant: req.tenant, id: req.cell };
-    let path = cells::managed_cell_dir(pool(d)?, cell).await.map_err(errno)?;
+    let path = cells::managed_cell_dir(d, cell).await.map_err(errno)?;
     #[cfg(any(target_os = "linux", madsim))]
     if !d.ram_exports().received(&req.receiver, cell.tenant) {
         return Err(Status::failed_precondition("receiver is no longer live"));
@@ -1579,7 +1197,7 @@ pub(crate) async fn check(d: &Arc<Daemon>, req: CheckCellHandoverRequest) -> Res
     if !req.receiver.is_empty() {
         return Err(stale());
     }
-    // The bucket reservation settled before the first open. StatCell
+    // The cell's move landed before the first open. StatCell
     // needs that opening's first state, even for an idle SQLite cell.
     // Check the installed placement directly, also when a VM has it open.
     host_fs::blocking_async(|| {
@@ -1615,7 +1233,9 @@ pub(crate) async fn confirmed(
     let b = daemon_bucket_on(d).map_err(errno)?;
     let (mut client, _channel) = super::client(d, peer).map_err(errno)?;
     for m in p.cells {
-        settled(&b, m).await?;
+        if !m.at_target(&held(&b, m.cell).await?.head) {
+            return Err(stale());
+        }
         let token = match m.mode {
             Mode::Persistent { target_token, .. } => target_token,
             Mode::Ephemeral { .. } => 0,
@@ -1643,12 +1263,13 @@ pub async fn stalled_pre_copy(
     plan: CellHandover,
 ) -> Result<impl Fn() -> bool + Send + use<>, Status> {
     let p = Plan::decode(Some(&plan))?;
+    let first = p.cells.first().ok_or_else(invalid)?.cell;
     let stream = read(
         d,
         ReadCellTailRequest {
             live: true,
-            tenant: p.first.tenant,
-            cell: p.first.id,
+            tenant: first.tenant,
+            cell: first.id,
             secret: p.live.to_vec(),
             site: peers::site_on(d).to_owned(),
             have: vec![],
@@ -1657,4 +1278,53 @@ pub async fn stalled_pre_copy(
     .await?
     .into_inner();
     Ok(move || stream.is_closed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The directory that the head names is on a disk that couldn't be read, or was looked at: an
+    /// abort says that the cell stays only in the second case, whatever a spent offer in another of
+    /// its directories says. The move of an offer it didn't see may land yet.
+    #[test]
+    fn an_abort_says_nothing_of_a_directory_it_did_not_see() {
+        const HERE: u64 = 5;
+        let cell = CellId { tenant: 0, id: 9 };
+        let copy = |copy, state| CellCopy {
+            path: cladefs_core::copies::path(Path::new("/cells"), cell, copy),
+            state,
+        };
+        let ephemeral = Mode::Ephemeral { source_inc: HERE, target_inc: 6 };
+        let persistent = Mode::Persistent { source_token: 10, target_token: 12 };
+        for (mode, owner) in [(ephemeral, Some(HERE)), (persistent, None)] {
+            let m = Placement { cell, committed: 0, writer_epoch: 0, mode };
+            let head =
+                Head { copy: Some(70), ephemeral_owner: owner, token: 10, ..Head::default() };
+            for spent in [false, true] {
+                let left = copy(80, CopyState::Offered);
+                let blind = Looked { copies: vec![left.clone()], whole: false, spent };
+                assert_eq!(blind.left(&m, &head, HERE), None, "spent: {spent}");
+                let copies = vec![left, copy(70, CopyState::Cell)];
+                let seen = Looked { copies, whole: false, spent };
+                assert_eq!(seen.left(&m, &head, HERE), Some(false), "spent: {spent}");
+            }
+        }
+    }
+
+    /// The plan's target was given up, and another hand-over moved the cell to the same machine, by
+    /// then another incarnation's host, which has its directory: an abort of the plan asked there
+    /// says that the cell left its source.
+    #[test]
+    fn an_abort_where_another_move_took_the_cell_says_that_it_left() {
+        const HERE: u64 = 8;
+        let cell = CellId { tenant: 0, id: 9 };
+        let mode = Mode::Ephemeral { source_inc: 5, target_inc: 6 };
+        let m = Placement { cell, committed: 0, writer_epoch: 0, mode };
+        let head = Head { copy: Some(70), ephemeral_owner: Some(HERE), ..Head::default() };
+        let path = cladefs_core::copies::path(Path::new("/cells"), cell, 70);
+        let copies = vec![CellCopy { path, state: CopyState::Cell }];
+        let looked = Looked { copies, whole: true, spent: false };
+        assert_eq!(looked.left(&m, &head, HERE), Some(true));
+    }
 }

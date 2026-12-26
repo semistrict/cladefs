@@ -40,6 +40,8 @@ struct Scene {
     roots: Vec<PathBuf>,
     manager: madsim::runtime::NodeHandle,
     child: u64,
+    /// The cell's directory on the first host.
+    directory: PathBuf,
 }
 
 impl Scene {
@@ -47,6 +49,7 @@ impl Scene {
     async fn new() -> Self {
         let mut scene = Self::without_a_cell().await;
         (_, scene.child) = fork_ephemeral(&scene.nodes[0], &scene.manager).await.unwrap();
+        scene.directory = scene.directories(1).await.remove(0);
         scene
     }
 
@@ -60,6 +63,7 @@ impl Scene {
             cell
         };
         scene.child = scene.nodes[0].spawn(making).await.unwrap();
+        scene.directory = scene.directories(1).await.remove(0);
         scene.sync().await.unwrap();
         scene
     }
@@ -77,37 +81,39 @@ impl Scene {
             }
         }
         let manager = manager();
-        Self { bucket: bucket_faults, nodes, roots, manager, child: 0 }
+        let directory = PathBuf::new();
+        Self { bucket: bucket_faults, nodes, roots, manager, child: 0, directory }
     }
 
     fn cell(&self) -> cladefs::CellId {
         cladefs::CellId { tenant: 0, id: self.child }
     }
 
-    /// The cell's directory on host `host` (from 1).
-    fn directory(&self, host: usize) -> PathBuf {
-        self.roots[host - 1]
-            .join("cells")
-            .join(base32_id::Padded(0).to_string())
-            .join(base32_id::Padded(self.child).to_string())
+    /// The cell's directories on host `host` (from 1).
+    async fn directories(&self, host: usize) -> Vec<PathBuf> {
+        let dirs = cell_dirs(&self.nodes[host - 1], &self.roots[host - 1]).await;
+        dirs.into_iter().filter_map(|(cell, dir)| (cell == self.child).then_some(dir)).collect()
     }
 
+    /// Whether host `host` has a directory of the cell, one staged for a hand-over aside.
     async fn has_directory(&self, host: usize) -> bool {
-        let directory = self.directory(host);
-        self.nodes[host - 1]
-            .spawn(async move { host_fs::may_block(|| host_fs::exists(&directory).unwrap()) })
-            .await
-            .unwrap()
+        let directories = self.directories(host).await;
+        let looking = async move {
+            let staged =
+                |dir: &PathBuf| host_fs::exists(&dir.join(cladefs_core::cell_dir::STAGED)).unwrap();
+            host_fs::may_block(|| !directories.iter().all(staged))
+        };
+        self.nodes[host - 1].spawn(looking).await.unwrap()
     }
 
     /// The first host's disk fails every call on `name` in the cell's directory, until
     /// [`Self::disk_recovers_at`].
     fn disk_fails_at(&self, name: &str) {
-        host_fs::faults::kill_disk(self.nodes[0].id(), &self.directory(1).join(name));
+        host_fs::faults::kill_disk(self.nodes[0].id(), &self.directory.join(name));
     }
 
     fn disk_recovers_at(&self, name: &str) {
-        host_fs::faults::revive_disk(self.nodes[0].id(), &self.directory(1).join(name));
+        host_fs::faults::revive_disk(self.nodes[0].id(), &self.directory.join(name));
     }
 
     /// The first host's disk fails every call on the logs of the cell, which its flushes write,

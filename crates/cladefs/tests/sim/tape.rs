@@ -16,7 +16,8 @@ use super::coverage_guards::{
     classify_ratchet_policy,
 };
 use super::ops::{
-    DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk, WriteSize,
+    Beside, DiskGovAction, During, HandoverAction, NetFaultKind, Op, PressureAction, Schedule,
+    StaleAsk, WriteSize,
 };
 use fuzz_engine::InputCursor;
 
@@ -178,8 +179,16 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
         21 => Op::GuestFreeCommit { cell_idx: a, commit: SimCommit::from_index(b & 1) },
         22 => Op::GuestReadVerify { cell_idx: a },
         23 => Op::MigrateEphemeral { cell_idx: a, target_host: host_of(b) },
-        24 => Op::HandOverEphemeral { cell_idx: a },
-        25 => Op::AbortEphemeralMigration { cell_idx: a, try_handover_first: (b & 1) != 0 },
+        24 => Op::HandOverEphemeral {
+            cell_idx: a,
+            target_host: host_of(b),
+            beside: Beside { after: c, during: During::from_index(d) },
+        },
+        25 => Op::AbortEphemeralMigration {
+            cell_idx: a,
+            on_host: host_of(c),
+            try_handover_first: (b & 1) != 0,
+        },
         26 => Op::PrepareEphemeralPromotion { cell_idx: a },
         27 => Op::PromoteEphemeral { cell_idx: a },
         28 => Op::AbortEphemeralPromotion { cell_idx: a },
@@ -193,6 +202,8 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
                 2 => HandoverAction::CommitWithoutPreCopy,
                 _ => HandoverAction::StartAndAbort,
             },
+            with_others: (c & 4) != 0,
+            beside: Beside { after: d, during: During::from_index(e) },
         },
         31 => Op::DrainHost { host: host_of(a), restart_after: (b & 1) != 0 },
         32 => Op::DeclareWalLost { cell_idx: a },
@@ -256,7 +267,8 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
             crash_cut: (c & 1) != 0,
         },
         50 => Op::AdvanceTime { millis: 50 + u16::from(a) * 25 },
-        _ => Op::RatchetBucket,
+        51 => Op::RatchetBucket,
+        _ => Op::TakeDiskOut { cell_idx: a },
     }
 }
 
@@ -408,7 +420,6 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
         | Op::GuestOpen { cell_idx }
         | Op::GuestClose { cell_idx }
         | Op::GuestReadVerify { cell_idx }
-        | Op::HandOverEphemeral { cell_idx }
         | Op::PrepareEphemeralPromotion { cell_idx }
         | Op::PromoteEphemeral { cell_idx }
         | Op::AbortEphemeralPromotion { cell_idx }
@@ -442,18 +453,22 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
         }
         Op::GuestFreeCommit { cell_idx, commit } => [tag, cell_idx, commit_idx(commit), 0, 0, 0],
         Op::MigrateEphemeral { cell_idx, target_host } => [tag, cell_idx, h(target_host), 0, 0, 0],
-        Op::AbortEphemeralMigration { cell_idx, try_handover_first } => {
-            [tag, cell_idx, u8::from(try_handover_first), 0, 0, 0]
+        Op::HandOverEphemeral { cell_idx, target_host, beside: Beside { after, during } } => {
+            [tag, cell_idx, h(target_host), after, during as u8, 0]
+        }
+        Op::AbortEphemeralMigration { cell_idx, on_host, try_handover_first } => {
+            [tag, cell_idx, u8::from(try_handover_first), h(on_host), 0, 0]
         }
         Op::DecommissionHost { inc_idx } => [tag, inc_idx, 0, 0, 0, 0],
-        Op::HandoverCell { cell_idx, target_host, action } => {
+        Op::HandoverCell { cell_idx, target_host, action, with_others, beside } => {
             let a = match action {
                 HandoverAction::PreCopyAndCommit => 0,
                 HandoverAction::PreCopyAndCancel => 1,
                 HandoverAction::CommitWithoutPreCopy => 2,
                 HandoverAction::StartAndAbort => 3,
             };
-            [tag, cell_idx, h(target_host), a, 0, 0]
+            let a = a | u8::from(with_others) << 2;
+            [tag, cell_idx, h(target_host), a, beside.after, beside.during as u8]
         }
         Op::DrainHost { host, restart_after } => [tag, h(host), u8::from(restart_after), 0, 0, 0],
         Op::SetPeers { host, peer_mask } => [tag, h(host), peer_mask, 0, 0, 0],
@@ -526,5 +541,6 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
             [tag, (millis.saturating_sub(50) / 25).min(255) as u8, 0, 0, 0, 0]
         }
         Op::RatchetBucket => [tag, 0, 0, 0, 0, 0],
+        Op::TakeDiskOut { cell_idx } => [tag, cell_idx, 0, 0, 0, 0],
     }
 }

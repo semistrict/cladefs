@@ -94,8 +94,7 @@ pub struct ClusterConfig {
     /// `[bucket].ratchet`: `Manual` vs `Latest`.
     pub ratchet_policy: RatchetPolicy,
     /// The storage version an older build left the bucket at (`coverage_guards`'s
-    /// `INITIAL_STORAGE_VERSIONS`); `None` of a fresh bucket. One this build doesn't write, under
-    /// `Manual`, is ratcheted by an operator while its hosts are refusing to boot.
+    /// `INITIAL_STORAGE_VERSIONS`); `None` of a fresh bucket.
     pub initial_storage: Option<u32>,
     /// Enable `bucket_cell::buggify` with `madsim_seed ^ buggify_salt`.
     pub buggify: bool,

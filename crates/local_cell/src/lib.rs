@@ -219,7 +219,7 @@ pub use cell::{
     InspectedMetadata, LastFlushError, LastSequence, LocalCell, LocalCheckpoint, LocatedParts,
     NoSpace, NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER,
     PROMOTING_MARKER, Parent, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent,
-    TooLong, TooSmall, Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase,
+    TooLong, TooSmall, UNMADE, Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase,
     WriteCommitResult,
 };
 pub use dir::{
@@ -239,10 +239,10 @@ pub use framing::{
 #[cfg(not(madsim))]
 pub use host::create_host_with;
 pub use host::{
-    DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta, RemovedAfterSyncError,
-    SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeCell, UnmadeDescription,
-    UnmadeOwnership, UploadHostStats, commit_delete_host, create_cell_dir, create_cell_dir_inode,
-    create_host_at_version_on, create_host_ephemeral_on, create_host_on,
+    DELETED, DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta,
+    RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeCell,
+    UnmadeDescription, UnmadeOwnership, UploadHostStats, commit_delete_host, create_cell_dir,
+    create_cell_dir_inode, create_host_at_version_on, create_host_ephemeral_on, create_host_on,
     create_host_owned_head_with_on, create_host_owned_with_on, create_host_with_on, delete_host_on,
     delete_live_host_on, deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell,
     host_deleted_bucket_cell, host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral,
@@ -251,7 +251,7 @@ pub use host::{
     mark_promote_prepared_on, mark_promoting_on, mark_unmade_owned_head_on, place,
     place_host_local_on, place_host_local_with_hint_on, place_host_on, place_open_cell,
     preserve_created_unmade_with_store_on, promote_host_dir_on, read_promote_prepared_token_on,
-    remove_cell_dir_on, remove_dir_all_on, remove_empty_cell_dir_on, remove_local_checkpoint_host,
+    remove_cell_dir_on, remove_dir_all_on, remove_empty_cell_dir_on, remove_left_dir_on,
     remove_unmade_local_only_force_on, remove_unmade_local_only_on, remove_verified_unmade_dir_on,
     unmade_description_host, unmade_host_on, unmade_marked_host_on, unmade_ownership_host,
 };

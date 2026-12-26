@@ -7,9 +7,10 @@
 
 use super::Control;
 use super::proto::*;
-use super::status::{bounded, bucket_status, cell_id, errno, saying, status};
+use super::status::{bounded, bucket_status, cell_id, saying, status};
 use crate::cells;
 use crate::storage;
+use bucket_cell::head::handover::Offer;
 use cladefs_core::Errno;
 use std::collections::{BTreeMap, BTreeSet};
 use tonic::{Request, Response, Status};
@@ -31,11 +32,7 @@ impl Control {
         request: Request<HandOverEphemeralCellRequest>,
     ) -> Result<Response<HandOverEphemeralCellResponse>, Status> {
         let HandOverEphemeralCellRequest { tenant, cell } = request.into_inner();
-        let (id, cell_dir) = self.resolve_migrating_cell(tenant, cell).await?;
-        crate::migration::hand_over_on(&self.daemon, cell_dir).await?;
-        if let Some(pool) = self.daemon.disk_pool() {
-            pool.forget_cell(id);
-        }
+        crate::migration::hand_over_on(&self.daemon, cell_id(tenant, cell)?).await?;
         Ok(Response::new(HandOverEphemeralCellResponse {}))
     }
 
@@ -44,15 +41,8 @@ impl Control {
         request: Request<AbortEphemeralMigrationRequest>,
     ) -> Result<Response<AbortEphemeralMigrationResponse>, Status> {
         let AbortEphemeralMigrationRequest { tenant, cell } = request.into_inner();
-        let (id, cell_dir) = self.resolve_migrating_cell(tenant, cell).await?;
-        let done = crate::migration::abort_on(&self.daemon, cell_dir).await;
-        if let Err(ref err) = done
-            && errno(err) == Some(Errno::EEXIST)
-            && let Some(pool) = self.daemon.disk_pool()
-        {
-            pool.forget_cell(id);
-        }
-        done.map(|()| Response::new(AbortEphemeralMigrationResponse {}))
+        crate::migration::abort_on(&self.daemon, cell_id(tenant, cell)?).await?;
+        Ok(Response::new(AbortEphemeralMigrationResponse {}))
     }
 
     pub(super) async fn wait_ephemeral_hand_over_rpc(
@@ -264,9 +254,13 @@ impl Control {
         request: Request<StartCellHandoverRequest>,
     ) -> Result<Response<StartCellHandoverResponse>, Status> {
         let req = request.into_inner();
-        let digests =
-            crate::migration::handover::start(&self.daemon, req.plan, req.transfer).await?;
-        Ok(Response::new(StartCellHandoverResponse { digests }))
+        let offered =
+            crate::migration::handover::start(&self.daemon, req.plan, req.transfer, None).await?;
+        let (digests, offers) = offered
+            .into_iter()
+            .map(|(digest, Offer { copy, swaps })| (digest.to_vec(), CellOffer { copy, swaps }))
+            .unzip();
+        Ok(Response::new(StartCellHandoverResponse { digests, offers }))
     }
 
     pub(super) async fn receive_cell_handover_rpc(
@@ -274,9 +268,16 @@ impl Control {
         request: Request<ReceiveCellHandoverRequest>,
     ) -> Result<Response<ReceiveCellHandoverResponse>, Status> {
         let req = request.into_inner();
-        let (receipt, transferred_bytes, reused_bytes) =
-            crate::migration::handover::receive(&self.daemon, req.plan, req.peer, req.digests)
-                .await?;
+        let offers = req.offers.into_iter();
+        let offers = offers.map(|CellOffer { copy, swaps }| Offer { copy, swaps }).collect();
+        let (receipt, transferred_bytes, reused_bytes) = crate::migration::handover::receive(
+            &self.daemon,
+            req.plan,
+            req.peer,
+            req.digests,
+            offers,
+        )
+        .await?;
         Ok(Response::new(ReceiveCellHandoverResponse { receipt, transferred_bytes, reused_bytes }))
     }
 

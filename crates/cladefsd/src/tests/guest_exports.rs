@@ -137,7 +137,7 @@ fn read_after_drop() {
         512 << 20,
         source,
         None,
-        0,
+        cladefs_core::CellOf::New(0),
         options,
     ))
     .unwrap();

@@ -212,10 +212,12 @@ pub struct ClusterState {
     cut_short: Mutex<BTreeMap<(u8, CellId), bool>>,
 }
 
-/// Which hosts' next boot the harness asked for, and which booted unasked: a host whose process
-/// died of itself (a disk crash cut, a failed boot), started again by its supervisor.
+/// How often each host began to boot, which hosts' next boot the harness asked for, and which
+/// booted unasked: a host whose process died of itself (a disk crash cut, a failed boot), started
+/// again by its supervisor.
 #[derive(Default)]
 struct Boots {
+    begun: HashMap<u8, u64>,
     asked: BTreeSet<u8>,
     unasked: BTreeSet<u8>,
 }
@@ -235,6 +237,7 @@ impl ClusterState {
 
     pub fn register(&self, host: u8, daemon: Arc<Daemon>) {
         let mut boots = self.boots.lock().unwrap();
+        *boots.begun.entry(host).or_default() += 1;
         if !boots.asked.remove(&host) {
             boots.unasked.insert(host);
         }
@@ -244,6 +247,11 @@ impl ClusterState {
 
     pub fn daemon(&self, host: u8) -> Option<Arc<Daemon>> {
         self.daemons.lock().unwrap().get(&host).cloned()
+    }
+
+    /// How often `host`'s daemon has begun to boot.
+    pub fn boots(&self, host: u8) -> u64 {
+        self.boots.lock().unwrap().begun.get(&host).copied().unwrap_or(0)
     }
 
     pub fn forget(&self, host: u8) {
@@ -278,21 +286,25 @@ impl ClusterState {
     }
 }
 
-/// The cell whose directory at its own path `dir` is, as that names it.
+/// The cell that `dir` is a directory of on its daemon's disks, as its path names it: any copy's.
 fn cell_named(dir: &Path) -> Option<CellId> {
     let tenant = dir.parent()?;
-    let number = |dir: &Path| base32_id::parse_padded(dir.file_name()?.to_str()?);
     (tenant.parent()?.file_name()? == "cells").then_some(())?;
-    Some(CellId { tenant: number(tenant)?, id: number(dir)? })
+    let name = |dir: &Path| dir.file_name()?.to_str().map(str::to_owned);
+    let name_of_cell = name(dir)?;
+    let copy = cladefs_core::copies::parse(&name_of_cell).map(|(cell, _)| cell);
+    let id = copy.or_else(|| base32_id::parse_padded(&name_of_cell))?;
+    Some(CellId { tenant: base32_id::parse_padded(&name(tenant)?)?, id })
 }
 
-/// The cells that have a directory on `node`'s disk at their own path.
+/// The cells that have a directory on `node`'s disk.
 pub fn cells_on(node: madsim::task::NodeId) -> BTreeSet<CellId> {
     let dirs = host_fs::walk_disk(node).into_iter().filter(|(_, stat)| stat.dir);
     dirs.filter_map(|(dir, _)| cell_named(&dir)).collect()
 }
 
-/// Those of [`cells_on`] whose directory has the file `marker`; and its length.
+/// Those of [`cells_on`] with a directory that has the file `marker`; and its length, of the
+/// last such directory.
 pub fn cells_marked(node: madsim::task::NodeId, marker: &str) -> BTreeMap<CellId, u64> {
     let files = host_fs::walk_disk(node).into_iter();
     let marked = files.filter(|(path, _)| path.ends_with(marker));
@@ -389,18 +401,6 @@ impl Cluster {
             };
             Self::node_handle(manager).spawn(leaving).await.unwrap();
             faults.set(initial_odds);
-            if config.ratchet_policy == RatchetPolicy::Manual
-                && storage < formats::gates::OLDEST_WRITABLE_STORAGE
-            {
-                // Its hosts refuse to boot, time after time, until an operator ratchets it.
-                let ratcheted = bucket.clone();
-                let operator = Self::node_handle(manager).spawn(async move {
-                    madsim::time::sleep(Duration::from_millis(200)).await;
-                    let latest = formats::gates::CURRENT_STORAGE;
-                    bucket_cell::gates::ratchet(&*ratcheted, latest).await.unwrap();
-                });
-                background.push(operator.abort_handle());
-            }
         }
 
         if config.nvme_latency {
@@ -1004,6 +1004,19 @@ fn scenario_daemons() -> &'static Mutex<HashMap<NodeKey, Arc<Daemon>>> {
     DAEMONS.get_or_init(Default::default)
 }
 
+/// What the last boot that failed on each host said, until one of its boots succeeds: the next may
+/// wait long before it says the same (`BUGGIFY`'s late start).
+fn scenario_boot_failures() -> &'static Mutex<HashMap<NodeKey, String>> {
+    static FAILURES: OnceLock<Mutex<HashMap<NodeKey, String>>> = OnceLock::new();
+    FAILURES.get_or_init(Default::default)
+}
+
+/// What the last boot of `node`'s daemon said, if it failed and none succeeded since.
+pub fn boot_failure(node: madsim::task::NodeId) -> Option<String> {
+    let key = (std::thread::current().id(), node);
+    scenario_boot_failures().lock().unwrap().get(&key).cloned()
+}
+
 fn scenario_fenced() -> &'static Mutex<Vec<NodeKey>> {
     static FENCED: OnceLock<Mutex<Vec<NodeKey>>> = OnceLock::new();
     FENCED.get_or_init(Default::default)
@@ -1172,9 +1185,11 @@ pub async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     }
     if let Err(err) = daemon.boot_embedded(cfg).await {
         log::error!("madsim: {BOOT_FAILED}: {err:#}");
+        scenario_boot_failures().lock().unwrap().insert(key, format!("{err:#}"));
         node_local::exit_and_restart();
         std::future::pending::<()>().await;
     }
+    scenario_boot_failures().lock().unwrap().remove(&key);
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
     check_booted_storage(ip, &home).await;
     std::future::pending::<()>().await;

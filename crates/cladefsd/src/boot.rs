@@ -191,16 +191,15 @@ pub(super) async fn boot_embedded_with_vars(
     let separate_part_cache = !config.disk.part_cache_dirs.is_empty();
     let disk_entries = config.disks.clone();
     let disk_defaults = config.disk.clone();
-    let pool = Arc::new(
-        crate::disks::DiskPool::open(
-            daemon.host.bucket_host(),
-            &disk_entries,
-            &disk_defaults,
-            enable_part_cache && !separate_part_cache,
-        )
-        .await
-        .map_err(anyhow::Error::msg)?,
-    );
+    let pool = crate::disks::DiskPool::open(
+        daemon.host.bucket_host(),
+        &disk_entries,
+        &disk_defaults,
+        enable_part_cache && !separate_part_cache,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    let pool = Arc::new(pool);
     let cell_roots: Arc<[std::path::PathBuf]> = pool.cell_roots().into();
     // OnceLock: boot_embedded initializes roots once for this Daemon instance.
     let _ = daemon.roots.set(Ok(Some(cell_roots)));
@@ -260,16 +259,9 @@ pub(super) async fn boot_embedded_with_vars(
             );
         }
     }
-    // AFTER `ephemeral_host::open_on` loads this host's persisted incarnation, so that
-    // `remove_unmade_bucket_cell` retires crashed v11 ephemeral `<child>head` records under the
-    // matching incarnation (board 19197).
-    let cleared = crate::cells::clear_leftovers(daemon, &pool).await;
-    if cleared > 0 {
-        log::info!("cladefsd: cleared {cleared} cell directories a prior run left unmade");
-    }
-    crate::migration::handover::recover_all_boot_staging(daemon, &pool)
-        .await
-        .context("recovering ephemeral handover staging directories on boot")?;
+    // AFTER `ephemeral_host::open_on` loads this host's persisted incarnation, by which it retires the
+    // heads of ephemeral cells left unmade (board 19197).
+    crate::copies::sweep_all(daemon).await;
 
     // Initialize process-scoped NVMe Peer WAL scratch storage across all healthy managed disks
     // (`docs/design/peer-wal.md`): wipes `<disk>/peer-wal/` and mints a fresh random UUIDv7
@@ -589,8 +581,8 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
     // Fetch `identity` and `buckets` concurrently with bounded transient retries so transient 503s
     // and brief outages succeed while unreachable endpoints fail fast and corrupt metadata
     // short-circuits immediately (board 16544, review 826 #4878, board 16705).
-    let read = || {
-        futures::future::try_join(
+    let read = async || {
+        let read = futures::future::try_join(
             startup_meta_read(
                 || bucket_cell::identity::get_once(&*home_own),
                 "reading home bucket identity",
@@ -599,7 +591,20 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
                 || bucket_cell::identity::registry_once(&*home_own),
                 "reading home bucket registry",
             ),
-        )
+        );
+        match read.await {
+            Ok(read) => Ok(read),
+            // Those of a bucket at a storage version this build doesn't read are refused by their
+            // layout's number: its metadata says what an operator is to do about it.
+            Err(err) => {
+                startup_meta_read(
+                    || bucket_cell::gates::load_once(&*home_own),
+                    "reading the home bucket's storage version",
+                )
+                .await?;
+                Err(err)
+            }
+        }
     };
     let (mut identity, mut registry) = read().await?;
     // A bucket with neither is empty, and formatted now, or another's, and refused. Another host

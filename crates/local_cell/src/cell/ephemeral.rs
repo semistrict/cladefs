@@ -456,9 +456,15 @@ fn number_of(cell: CellId, segment_key: &str) -> Option<u64> {
 /// docs): removes any lingering `open-segments/` and `logs/` covered by `checkpoint.through`, and
 /// moves the write-ahead log's start to `checkpoint.last_commit` if behind. Returns
 /// `checkpoint.through` for [`crate::wal::recover`].
+///
+/// The checkpoint read is made durable first: whoever put it there may have been killed before
+/// the sync of its directory, or the sync may have failed. A power loss could then bring back the
+/// one before it, which names files that this, and the opening after it, remove as covered or
+/// given back. A cell never checkpointed, as every fork just made, has none before it to fear.
 pub(crate) fn settle<D: Dir>(dir: &D, cell: CellId) -> Result<Option<u64>, Error> {
     let checkpoint = LocalCheckpoint::read(dir)?;
     if let Some(through) = checkpoint.through {
+        dir.sync_dir("").context("syncing the local checkpoint read")?;
         let segment = |number| SegmentId { cell: cell.id, number };
         let open = list_numbers(dir, &cell_dir(OPEN_SEGMENTS, cell.id))?
             .into_iter()

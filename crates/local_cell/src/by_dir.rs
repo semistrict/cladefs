@@ -38,14 +38,6 @@ impl<T: Copy> ByDir<T> {
         self.map().remove(dir)
     }
 
-    /// The directory at `from`, a key, is at `to` from now on.
-    pub(crate) fn moved(&self, from: &Path, to: &Path) {
-        let mut map = self.map();
-        if let Some(of) = map.remove(from) {
-            map.insert(to.to_owned(), of);
-        }
-    }
-
     /// Every one, in their directories' order.
     pub(crate) fn all(&self) -> Vec<T> {
         self.map().values().copied().collect()

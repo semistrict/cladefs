@@ -1709,9 +1709,21 @@ impl proto::peer_server::Peer for Server {
         }
         let plan = crate::control::proto::CellHandover::decode(req.plan.as_slice())
             .map_err(|_| Status::invalid_argument("invalid cell handover plan"))?;
-        let (receipt, transferred_bytes, reused_bytes) =
-            crate::migration::handover::receive(&self.daemon, Some(plan), req.peer, req.digests)
-                .await?;
+        let offers = req.offers.into_iter();
+        let offers = offers
+            .map(|proto::CellOffer { copy, swaps }| bucket_cell::head::handover::Offer {
+                copy,
+                swaps,
+            })
+            .collect();
+        let (receipt, transferred_bytes, reused_bytes) = crate::migration::handover::receive(
+            &self.daemon,
+            Some(plan),
+            req.peer,
+            req.digests,
+            offers,
+        )
+        .await?;
         Ok(Response::new(proto::ReceiveEphemeralHandoverResponse {
             receipt,
             transferred_bytes,

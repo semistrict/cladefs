@@ -124,7 +124,7 @@ impl Guest {
 
     /// Opens an existing managed cell `cell` (hotbed question 547).
     pub async fn open_cell(&self, cell: cladefs_core::CellId) -> Result<u64, Errno> {
-        self.open(Path::new(&cell.to_string()), 0).await
+        self.opening(Path::new(&cell.to_string()), Opening::Existing).await
     }
 
     /// Opens an existing managed cell `cell` of a VM's memory, as [`Self::open_cell`] does a

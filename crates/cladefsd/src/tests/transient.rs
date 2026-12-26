@@ -1222,22 +1222,7 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
     use crate::control::proto::{CellKind, CreateCellRequest, DropCellRequest};
     let bucket = Bucket::host();
     let dir = tempfile::tempdir().unwrap();
-    let disk_root = dir.path().join("disk0");
-    let control_sock = dir.path().join("control.sock");
-    let grants_dir = dir.path().join("grants");
-    std::fs::create_dir(&grants_dir).unwrap();
-
-    let daemon = crate::Daemon::process();
-    daemon.configure_disks(&[disk_root]).unwrap();
-    let listener = UnixListener::bind(&control_sock).unwrap();
-    let daemon_serve = Arc::clone(daemon);
-    let grants_serve = grants_dir.clone();
-    std::thread::spawn(move || {
-        let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
-    });
-
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let mut client = runtime.block_on(connect_control(&control_sock));
+    let (daemon, runtime, mut client) = controlled(dir.path());
 
     // Create a cell, drop it locally, then stall the S3 proxy so TakeCell waits on object storage.
     let created = runtime
@@ -1355,6 +1340,70 @@ fn a_drain_fails_when_an_uploader_stops_with_commits_not_uploaded() {
     assert_eq!(host.unuploaded(), []);
 }
 
+/// The process's daemon, its cells and its control API's socket in `dir`; a runtime for a client's
+/// calls, and the client.
+fn controlled(
+    dir: &std::path::Path,
+) -> (
+    &'static Arc<crate::Daemon>,
+    tokio::runtime::Runtime,
+    crate::control::proto::cladefsd_client::CladefsdClient<tonic::transport::Channel>,
+) {
+    let control_sock = dir.join("control.sock");
+    let grants_dir = dir.join("grants");
+    std::fs::create_dir(&grants_dir).unwrap();
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[dir.join("disk0")]).unwrap();
+    let listener = UnixListener::bind(&control_sock).unwrap();
+    std::thread::spawn(move || {
+        // It serves until the process ends.
+        let _ = crate::control::serve_control_on(daemon, listener, grants_dir);
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let client = runtime.block_on(connect_control(&control_sock));
+    (daemon, runtime, client)
+}
+
+/// A DropCell takes the cell's description out first. While its directory's sync fails, asked again
+/// or not, it removes nothing else: a power loss could bring the description back, and with it a
+/// cell whose files are gone (board 19979). Once the disk works again, the drop ends.
+#[test]
+fn a_drop_removes_nothing_before_the_description_is_surely_gone() {
+    use crate::control::proto::{CellKind, CreateCellRequest, DropCellRequest};
+    let syncs = fault_injection::syscalls::sync_calls().into_iter();
+    let rule = Rule::new(syncs.map(|call| (call, vec![libc::EIO]))).threads(the_daemons());
+    let injector = Injector::install([&rule], fault_injection::seed());
+    injector.exempt();
+    let _bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, runtime, mut client) = controlled(dir.path());
+    let making =
+        CreateCellRequest { capacity: 4 << 20, kind: CellKind::Disk as i32, ..Default::default() };
+    let made = runtime.block_on(client.create_cell(making)).unwrap().into_inner();
+    let dropping = DropCellRequest { tenant: made.tenant, cell: made.cell };
+    let cell = cladefs_core::CellId { tenant: made.tenant, id: made.cell };
+    let path = daemon.cell_path(cell).expect("a cell made is in the pool");
+    let files = || {
+        let entries = std::fs::read_dir(&path).unwrap();
+        entries.map(|entry| entry.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>()
+    };
+    // Its opening closes behind CreateCell's answer.
+    eventually(HEALED_WITHIN, Poll::Sleep(10), || daemon.cleanup_work.count() == 0);
+
+    let failing = injector.fault(rule.under(&path));
+    runtime.block_on(client.drop_cell(dropping)).unwrap_err();
+    let left = files();
+    assert!(left.contains(std::ffi::OsStr::new(local_cell::DELETED)), "{left:?}");
+    assert!(left.len() > 1, "{left:?}");
+    for _ in 0..3 {
+        runtime.block_on(client.drop_cell(dropping)).unwrap_err();
+        assert_eq!(files(), left);
+    }
+    assert!(failing.end().total() > 0);
+    runtime.block_on(client.drop_cell(dropping)).unwrap();
+    assert!(!path.exists());
+}
+
 /// While a `CreateCell(cell != 0)` is in flight (before publishing the canonical directory on disk),
 /// a concurrent `CreateCell` for the same cell must receive `FailedPrecondition` (`Errno::EBUSY`),
 /// never `AlreadyExists` (`Errno::EEXIST`), because `DropCell` only sees published on-disk cells
@@ -1365,22 +1414,7 @@ fn concurrent_take_cell_returns_ebusy_not_already_exists_while_in_flight() {
     use crate::control::proto::{CellKind, CreateCellRequest, DropCellRequest};
     let bucket = Bucket::host();
     let dir = tempfile::tempdir().unwrap();
-    let disk_root = dir.path().join("disk0");
-    let control_sock = dir.path().join("control.sock");
-    let grants_dir = dir.path().join("grants");
-    std::fs::create_dir(&grants_dir).unwrap();
-
-    let daemon = crate::Daemon::process();
-    daemon.configure_disks(&[disk_root]).unwrap();
-    let listener = UnixListener::bind(&control_sock).unwrap();
-    let daemon_serve = Arc::clone(daemon);
-    let grants_serve = grants_dir.clone();
-    std::thread::spawn(move || {
-        let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
-    });
-
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let mut client = runtime.block_on(connect_control(&control_sock));
+    let (daemon, runtime, mut client) = controlled(dir.path());
 
     let created = runtime
         .block_on(client.create_cell(CreateCellRequest {
@@ -1477,22 +1511,7 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     injector.exempt();
     let _bucket = Bucket::host();
     let dir = tempfile::tempdir().unwrap();
-    let disk_root = dir.path().join("disk0");
-    let control_sock = dir.path().join("control.sock");
-    let grants_dir = dir.path().join("grants");
-    std::fs::create_dir(&grants_dir).unwrap();
-
-    let daemon = crate::Daemon::process();
-    daemon.configure_disks(&[disk_root]).unwrap();
-    let listener = UnixListener::bind(&control_sock).unwrap();
-    let daemon_serve = Arc::clone(daemon);
-    let grants_serve = grants_dir.clone();
-    std::thread::spawn(move || {
-        let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
-    });
-
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let mut client = runtime.block_on(connect_control(&control_sock));
+    let (daemon, runtime, mut client) = controlled(dir.path());
 
     let created = runtime
         .block_on(client.create_cell(CreateCellRequest {

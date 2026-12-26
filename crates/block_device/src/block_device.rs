@@ -2773,12 +2773,10 @@ mod tests {
         });
         let err = BlockDevice::open(DeviceHolder::new(dev), Options::default())
             .expect_err("writable open below write floor must refuse");
-        assert!(
-            matches!(
-                err.downcast_ref::<GateError>(),
-                Some(GateError::BelowWriteFloor { gated }) if *gated == below
-            ),
-            "expected BelowWriteFloor({below}), got {err:#}"
+        assert_eq!(
+            err.downcast_ref::<GateError>().copied(),
+            formats::gates::check_writable_storage(below).err(),
+            "{err:#}"
         );
         assert_eq!(
             flushes.load(Ordering::SeqCst),

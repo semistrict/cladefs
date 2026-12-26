@@ -15,10 +15,76 @@ use super::coverage_guards::{
     BucketBackend, INITIAL_STORAGE_VERSIONS, RATCHET_POLICIES, SimCellKind, SimCommit, SimFsync,
 };
 use super::ops::{
-    DiskGovAction, HandoverAction, NetFaultKind, Op, PressureAction, Schedule, StaleAsk, WriteSize,
+    Beside, DiskGovAction, During, HandoverAction, NetFaultKind, Op, PressureAction, Schedule,
+    StaleAsk, WriteSize,
 };
 use super::tape;
 use cladefs_core::config::RatchetPolicy;
+
+/// An ephemeral cell handed over twice, asked for on its target each time before it has it.
+pub fn asked_for_on_its_target(seed: u64) -> Schedule {
+    let mut cfg = ClusterConfig::standard_3host();
+    cfg.ephemeral = true;
+    let beside = Beside { after: 5, during: During::OpenOnTarget };
+    let ops = vec![
+        Op::CreateCell {
+            host: 0,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: true,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Uploaded,
+            size: WriteSize::Block4K,
+            burst_len: 2,
+            salt: 17,
+        },
+        Op::HandOverEphemeral { cell_idx: 0, target_host: 2, beside },
+        Op::HandoverCell {
+            cell_idx: 0,
+            target_host: 3,
+            action: HandoverAction::CommitWithoutPreCopy,
+            with_others: false,
+            beside,
+        },
+        Op::GuestReadVerify { cell_idx: 0 },
+    ];
+    base_schedule(seed, cfg, ops)
+}
+
+/// An ephemeral cell that a plan moves while it migrates to another host, that comes back, and is
+/// handed over once more: to the host asked for last.
+pub fn moved_while_it_migrates(seed: u64) -> Schedule {
+    let mut cfg = ClusterConfig::standard_3host();
+    cfg.ephemeral = true;
+    let moved_to = |target_host| Op::HandoverCell {
+        cell_idx: 0,
+        target_host,
+        action: HandoverAction::CommitWithoutPreCopy,
+        with_others: false,
+        beside: Beside::WAIT,
+    };
+    let ops = vec![
+        Op::CreateCell {
+            host: 0,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: true,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::MigrateEphemeral { cell_idx: 0, target_host: 3 },
+        moved_to(2),
+        moved_to(1),
+        Op::HandOverEphemeral { cell_idx: 0, target_host: 2, beside: Beside::WAIT },
+    ];
+    base_schedule(seed, cfg, ops)
+}
 
 fn base_schedule(seed: u64, config: ClusterConfig, ops: Vec<Op>) -> Schedule {
     Schedule { madsim_seed: seed, buggify_salt: 0x1234, config, ops, verify_gc_quiet: false }
@@ -241,9 +307,9 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
     }
 
     // 5. A bucket an older build left, under each `[bucket] ratchet`: raised by the hosts' boot, or
-    //    by an operator while they refuse to; then written, by them and after a crash. A cell is
-    //    made before the operator's raise, where the hosts serve by then, and after it. No operator
-    //    raises it for hosts that are to: they would hide hosts that can't.
+    //    by an operator; written before that and after, and after a crash. A cell is made before the
+    //    raise and after it. No operator raises it for hosts that are to: they would hide hosts that
+    //    can't.
     for (seed, (&policy, storage)) in (105..).zip(
         (RATCHET_POLICIES.iter())
             .flat_map(|policy| INITIAL_STORAGE_VERSIONS.map(|storage| (policy, storage))),
@@ -503,7 +569,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 burst_len: 1,
                 salt: 52,
             },
-            Op::HandOverEphemeral { cell_idx: 0 },
+            Op::HandOverEphemeral { cell_idx: 0, target_host: 2, beside: Beside::WAIT },
             Op::GuestReadVerify { cell_idx: 0 },
             Op::PrepareEphemeralPromotion { cell_idx: 0 },
             Op::PromoteEphemeral { cell_idx: 0 },
@@ -535,7 +601,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 salt: 61,
             },
             Op::MigrateEphemeral { cell_idx: 0, target_host: 1 },
-            Op::AbortEphemeralMigration { cell_idx: 0, try_handover_first: false },
+            Op::AbortEphemeralMigration { cell_idx: 0, on_host: 1, try_handover_first: false },
             Op::PrepareEphemeralPromotion { cell_idx: 0 },
             Op::AbortEphemeralPromotion { cell_idx: 0 },
             Op::CrashHost { host: 0, lose_disk: true, restart_now: true },
@@ -545,7 +611,102 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(202, cfg, ops)));
     }
 
-    // 2b. An ephemeral migration whose caller gives up while the bucket is out of reach, and which
+    // 2b. Hand-overs disturbed in each way, each cell written before it, of either kind, moved
+    // alone and in groups.
+    for (seed, during) in (0u8..).zip(During::ALL) {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.ephemeral = true;
+        let create = |kind, ephemeral| Op::CreateCell {
+            host: 0,
+            tenant: 0,
+            kind,
+            fsync: SimFsync::Ordered,
+            ephemeral,
+            large_cap: false,
+            short_upload_interval: false,
+        };
+        let write = |cell_idx, commit| Op::GuestWriteCommit {
+            cell_idx,
+            commit,
+            size: WriteSize::Block4K,
+            burst_len: 2,
+            salt: 90 + seed,
+        };
+        // The target is given up before it has the cell.
+        let after = if during == During::DecommissionTarget { 1 } else { 5 + seed % 5 };
+        let beside = Beside { after, during };
+        let kind = if seed % 2 == 0 { SimCellKind::Disk } else { SimCellKind::Memory };
+        let ops = vec![
+            create(kind, true),
+            create(SimCellKind::Disk, true),
+            create(SimCellKind::Disk, false),
+            write(0, SimCommit::Uploaded),
+            write(1, SimCommit::Uploaded),
+            write(2, SimCommit::Uploaded),
+            Op::HandOverEphemeral { cell_idx: 0, target_host: 2, beside },
+            Op::GuestReadVerify { cell_idx: 0 },
+            Op::HandoverCell {
+                cell_idx: 1,
+                target_host: 3,
+                action: HandoverAction::CommitWithoutPreCopy,
+                with_others: true,
+                beside,
+            },
+            Op::AbortEphemeralMigration { cell_idx: 0, on_host: 3, try_handover_first: false },
+            Op::GuestReadVerify { cell_idx: 1 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(210 + u64::from(seed), cfg, ops)));
+    }
+
+    // One such run in ten opens the cell on its target only once its move is over, by its timing
+    // alone: several, for a change of the daemon's timing not to leave the corpus without.
+    for seed in 250..=253 {
+        out.push(tape::encode_schedule(&asked_for_on_its_target(seed)));
+    }
+
+    // 2c. A guest's last commit made with its cell's disk out, the cell then closed, or moved.
+    for (seed, moved) in [(240, false), (241, true)] {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.ephemeral = true;
+        let write = |commit| Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit,
+            size: WriteSize::Block4K,
+            burst_len: 1,
+            salt: 110,
+        };
+        let ops = vec![
+            Op::CreateCell {
+                host: 0,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: true,
+                large_cap: false,
+                short_upload_interval: false,
+            },
+            write(SimCommit::Uploaded),
+            Op::TakeDiskOut { cell_idx: 0 },
+            write(SimCommit::Ordered),
+            if moved {
+                Op::HandoverCell {
+                    cell_idx: 0,
+                    target_host: 2,
+                    action: HandoverAction::CommitWithoutPreCopy,
+                    with_others: false,
+                    beside: Beside::WAIT,
+                }
+            } else {
+                Op::GuestClose { cell_idx: 0 }
+            },
+            Op::AdvanceTime { millis: 2000 },
+            Op::DiskFault { io_faults: false, nvme_latency: false, crash_cut: false },
+            Op::GuestReadVerify { cell_idx: 0 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(seed, cfg, ops)));
+    }
+
+    // 2d. An ephemeral migration whose caller gives up while the bucket is out of reach, and which
     //     its source begins all the same once it is back (board 19956).
     {
         let mut cfg = ClusterConfig::standard_3host();
@@ -566,9 +727,9 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(204, cfg, ops)));
     }
 
-    // 2c. A migration forgotten by its source's restart, its hand-over refused, then one to another
-    //     host, whose start is answered or, the bucket out of reach, is not. A hand-over from then
-    //     on is to the second's target, whose disk or the first's may be lost since.
+    // 2e. A migration forgotten by its source's restart, its hand-over refused, then one to another
+    //     host, whose start is answered or, the bucket out of reach, is not, and the disk of either
+    //     target lost since: ended with the run, the cell on its source, which then hands it over.
     let crashed = |host, lose_disk| Op::CrashHost { host, lose_disk, restart_now: true };
     for (seed, answered, lost) in
         [(205, true, None), (206, false, None), (207, false, Some(1)), (208, false, Some(2))]
@@ -588,7 +749,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
             },
             Op::MigrateEphemeral { cell_idx: 0, target_host: 1 },
             crashed(3, false),
-            Op::HandOverEphemeral { cell_idx: 0 },
+            Op::HandOverEphemeral { cell_idx: 0, target_host: 1, beside: Beside::WAIT },
         ];
         if !answered {
             ops.push(Op::BucketFault { level: BucketFaultLevel::BlackHole });
@@ -622,18 +783,30 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 cell_idx: 0,
                 target_host: 1,
                 action: HandoverAction::PreCopyAndCancel,
+                with_others: false,
+                beside: Beside::WAIT,
             },
-            Op::HandoverCell { cell_idx: 0, target_host: 1, action: HandoverAction::StartAndAbort },
+            Op::HandoverCell {
+                cell_idx: 0,
+                target_host: 1,
+                action: HandoverAction::StartAndAbort,
+                with_others: false,
+                beside: Beside::WAIT,
+            },
             Op::HandoverCell {
                 cell_idx: 0,
                 target_host: 1,
                 action: HandoverAction::PreCopyAndCommit,
+                with_others: false,
+                beside: Beside::WAIT,
             },
             Op::GuestReadVerify { cell_idx: 0 },
             Op::HandoverCell {
                 cell_idx: 0,
                 target_host: 2,
                 action: HandoverAction::CommitWithoutPreCopy,
+                with_others: false,
+                beside: Beside::WAIT,
             },
             Op::GuestReadVerify { cell_idx: 0 },
         ];
@@ -641,9 +814,10 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
     }
 
     // 3b. Hand-overs that began and can't be received, their target cut off from their source, and
-    //     whose cells are dropped from the source meanwhile, its disk failing some of the drops
-    //     partway: aborted in the end, they leave those cells in doubt (board 19981). About a drop in
-    //     ten fails so: enough of them that no change of timing leaves none.
+    //     whose cells are dropped from the source after, its disk failing some of the drops partway,
+    //     which leaves those cells in doubt (board 19981). A cell is dropped once its hand-over is
+    //     settled: the source refuses it before, with nothing removed
+    //     (`cells_that_moved_and_one_that_did_not_are_told_apart`).
     for seed in 209..=218 {
         let mut cfg = ClusterConfig::standard_3host();
         cfg.buggify = false;
@@ -672,6 +846,8 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
             cell_idx,
             target_host: 2,
             action: HandoverAction::CommitWithoutPreCopy,
+            with_others: false,
+            beside: Beside::WAIT,
         }));
         ops.push(Op::DiskFault { io_faults: true, nvme_latency: false, crash_cut: false });
         ops.extend(cells.map(|cell_idx| Op::DropCell { cell_idx }));
@@ -1147,10 +1323,16 @@ pub fn op_dictionary() -> Vec<Vec<u8>> {
         Op::CheckReopenEquivalence { host: 1 },
         Op::CheckReopenEquivalence { host: 2 },
         Op::MigrateEphemeral { cell_idx: 0, target_host: 2 },
-        Op::HandOverEphemeral { cell_idx: 0 },
+        Op::HandOverEphemeral { cell_idx: 0, target_host: 2, beside: Beside::WAIT },
         Op::PrepareEphemeralPromotion { cell_idx: 0 },
         Op::PromoteEphemeral { cell_idx: 0 },
-        Op::HandoverCell { cell_idx: 0, target_host: 2, action: HandoverAction::PreCopyAndCommit },
+        Op::HandoverCell {
+            cell_idx: 0,
+            target_host: 2,
+            action: HandoverAction::PreCopyAndCommit,
+            with_others: false,
+            beside: Beside::WAIT,
+        },
         Op::NetworkFault { kind: NetFaultKind::CutHost { host: 1 } },
         Op::NetworkFault { kind: NetFaultKind::Lossy { rate_pct: 5, latency_ms: 10 } },
         Op::NetworkFault { kind: NetFaultKind::Heal },

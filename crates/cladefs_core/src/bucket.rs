@@ -326,6 +326,33 @@ pub fn ratchet_bucket(
     on_buckets(bucket_cell::gates::ratchet(&*bucket, storage))
 }
 
+/// cladefs: converts the bucket at `url` from the storage version before this build's
+/// (`cladefsctl sweep-storage`, `bucket_cell::upgrade`), under the KMS its registry pins, or this
+/// host's.
+#[cfg(not(madsim))]
+pub fn sweep_storage(
+    url: &str,
+    options: bucket_cell::upgrade::Options,
+) -> Result<bucket_cell::upgrade::Report, crate::Error> {
+    let refused =
+        |why: String| crate::Error::new(anyhow::anyhow!(why).context(crate::Errno::EINVAL));
+    let vars = crate::Host::process().kms_vars().map_err(refused)?;
+    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
+    let kms = async |bucket_cell::upgrade::Named { identity, registry }| {
+        let entry = registry.iter().flat_map(|registry| &registry.buckets).find(|entry| {
+            identity.is_some_and(|ours| (ours.number, ours.id) == (entry.number, entry.id))
+        });
+        let kms = bucket_cell::bucket_kms::for_home_bucket(entry, &vars, || Ok(bucket.clone()))
+            .map_err(bucket_cell::Error::Kms)?;
+        // Of a version it doesn't read yet, there.
+        if let (Some(kms), Some(identity)) = (kms.bucket(), identity) {
+            kms.identify(identity.id);
+        }
+        Ok(keys::CachingKms::new(kms.shared()))
+    };
+    on_buckets(bucket_cell::upgrade::convert(&*bucket, kms, options))
+}
+
 /// The errno of `failure`, as doc-4 and doc-7 have them: a cell this writer lost, to another
 /// writer or deleted, or one nothing writes, is one the open cell takes no more commits for
 /// (`EROFS`); one a later placement holds, which a placement cut off takes back no more, or one

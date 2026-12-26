@@ -36,6 +36,7 @@ pub enum Outcome {
 
 impl Outcome {
     pub fn refused(status: &tonic::Status) -> Self {
+        log::info!("sim: refused: {status}");
         Self::Refused(status.code() as i32)
     }
 }

@@ -12,6 +12,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 pub(crate) fn isolated_test_dir() -> tempfile::TempDir {
@@ -290,6 +291,8 @@ fn disconnected_failed_local_fork_retires_child() {
     served.join().unwrap();
     let version = control(crate::cells::make_version(daemon, base.clone(), None)).unwrap();
     control(crate::cells::sync(daemon, base)).unwrap();
+    // Only now: a daemon that has one opens no cell by a path of its client's, as `base` was.
+    assert!(daemon.disk_pool.set(Arc::new(pool)).is_ok(), "a pool that this test didn't make");
     let (retiring, started) = std::sync::mpsc::channel();
     fail::cfg_callback("cladefsd::retiring_fork", move || {
         retiring.send(()).unwrap();

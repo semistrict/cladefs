@@ -53,8 +53,8 @@ pub(crate) const FORMAT: formats::Format = formats::Format::new("block device", 
 // Every storage version this build writes has block device format 3. A storage version with
 // another changes this, so that its author sees that the writers here must choose by it.
 const _: () = assert!(
-    formats::gates::OLDEST_WRITABLE_STORAGE == 13
-        && formats::gates::CURRENT_STORAGE == 13
+    formats::gates::OLDEST_WRITABLE_STORAGE == 14
+        && formats::gates::CURRENT_STORAGE == 14
         && FORMAT.current == 3,
     "the writable storage versions moved: which block device format does each write?"
 );

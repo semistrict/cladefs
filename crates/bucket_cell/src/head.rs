@@ -27,6 +27,7 @@ use crate::lifecycle::{Start, Step};
 use crate::{Error, rules};
 use bytes::Bytes;
 
+#[cfg(feature = "full")]
 pub mod handover;
 
 /// A head as its writer last swapped it, or a taking took it: what it holds, and the version of
@@ -282,6 +283,10 @@ pub struct Taking {
     pub holder: u64,
     /// The fencing token of the taker's placement.
     pub token: u64,
+    /// The local directory it writes the cell in, which the record names from then on
+    /// ([`layout::Record::copy`]); none of a taker with none. A promotion's goes on in the one named
+    /// ([`Taking::for_promotion`]).
+    pub copy: Option<u64>,
     /// The kind the cell is of, given it if it has none: refused if it has another
     /// ([`Error::OtherKind`]), as a cell has one (doc-20).
     pub kind: Option<Kind>,
@@ -314,6 +319,7 @@ impl std::fmt::Debug for Taking {
         f.debug_struct("Taking")
             .field("holder", &self.holder)
             .field("token", &self.token)
+            .field("copy", &self.copy)
             .field("kind", &self.kind)
             .field("keys", &self.keys)
             .field("for_promotion", &self.for_promotion)
@@ -451,13 +457,11 @@ pub(crate) async fn take_cancellable(
         };
         let kind = check_takeable(cell, &head, token, taking.kind, taking.for_promotion)?;
         // Recovery-only Peer WAL orphan drainer takeovers must verify on EVERY CAS attempt that
-        // `<C>head` still belongs to the exact crashed writer epoch (`head.epoch == peer.epoch`)
-        // with no handover in flight, so an orphan drainer can never fence a replacement writer or
-        // handover receiver that took `<C>head` while preserving `head.wal_peer`.
+        // `<C>head` still belongs to the exact crashed writer epoch (`head.epoch == peer.epoch`),
+        // so an orphan drainer can never fence a replacement writer or handover receiver that took
+        // `<C>head` while preserving `head.wal_peer`.
         if let Some(required_peer) = &taking.require_wal_peer
-            && (head.wal_peer.as_ref() != Some(required_peer)
-                || head.epoch != required_peer.epoch
-                || head.transfer.is_some())
+            && (head.wal_peer.as_ref() != Some(required_peer) || head.epoch != required_peer.epoch)
         {
             return Err(Error::Fenced);
         }
@@ -490,8 +494,18 @@ pub(crate) async fn take_cancellable(
         if level == Some(layout::Fsync::Wal) && !taking.peer_wal_enabled {
             return Err(Error::WalUnavailable { cell });
         }
-        let mut next =
-            Head { epoch, holder, token, kind, wal_peer: next_wal_peer, level, ..head.clone() };
+        // A promotion goes on in the directory the head names; any other taker says its own.
+        let copy = if taking.for_promotion { head.copy } else { taking.copy };
+        let mut next = Head {
+            epoch,
+            holder,
+            token,
+            copy,
+            kind,
+            wal_peer: next_wal_peer,
+            level,
+            ..head.clone()
+        };
         // Whether its writer opens the taking lazily after the claim.
         #[cfg(feature = "full")]
         let mut opens_later = false;
@@ -603,41 +617,11 @@ impl From<bucket::Refused> for Unwritten {
 /// `found` saw (rule `head_swap`; without it, as a test shows it needed, whatever is there). A
 /// write that landed though its answer was lost, its bytes read back, is its own.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-async fn write(
+pub(crate) async fn write(
     bucket: &impl Bucket,
     cell: CellId,
     found: &Read,
     next: Head,
-) -> Result<Held, Unwritten> {
-    write_record(bucket, cell, found, next, false).await
-}
-
-/// Conditionally ends an abandoned ephemeral/promoting record against the exact pre-check version
-/// in `found` (`resolving: true` so a dead pending `transfer` can be cleared once all participating
-/// incarnations are decommissioned). Returns `Ok(None)` if the head changed concurrently.
-pub(crate) async fn abandon_record(
-    bucket: &impl Bucket,
-    cell: CellId,
-    found: &Read,
-    next: Head,
-) -> Result<Option<Held>, Error> {
-    match write_record(bucket, cell, found, next, true).await {
-        Ok(held) => Ok(Some(held)),
-        Err(Unwritten::Changed) => Ok(None),
-        Err(Unwritten::Refused(refused)) => Err(refused.into()),
-        Err(Unwritten::Invalid(err)) => Err(err),
-    }
-}
-
-// Only handover::publish, handover::recover, handover::resolve_single, and abandon_record may
-// advance a decision or clear a transfer.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-async fn write_record(
-    bucket: &impl Bucket,
-    cell: CellId,
-    found: &Read,
-    next: Head,
-    resolving: bool,
 ) -> Result<Held, Unwritten> {
     // One more than the head found's: bytes of its own ([`Head::swaps`]).
     let swaps = match found.head.as_ref().ok().and_then(Option::as_ref) {
@@ -650,28 +634,6 @@ async fn write_record(
     // A head that failed to decode stopped its writer before ([`Read::head`]'s `?`): none here is
     // a head not there.
     let found_head = found.head.as_ref().ok().and_then(Option::as_ref);
-    // Even a management operation that bypasses take (delete, promotion,
-    // forced WAL recovery, key rotation) cannot erase a reservation. The
-    // current writer can still publish states and change its WAL's backup peer.
-    if let Some(old) = found_head
-        && (old.transfer.is_some() || next.transfer.is_some())
-    {
-        if let Some(transfer) = &next.transfer {
-            transfer.check_cell(cell, swaps).map_err(Unwritten::Invalid)?;
-        }
-        if !resolving
-            && (old.epoch != next.epoch
-                || old.holder != next.holder
-                || old.token != next.token
-                || old.kind != next.kind
-                || old.ephemeral_owner != next.ephemeral_owner
-                || old.promoting != next.promoting
-                || next.shredded
-                || (old.transfer.is_some() && old.transfer != next.transfer))
-        {
-            return Err(Unwritten::Invalid(Error::Stale));
-        }
-    }
     // A claim's progress is its writer's to freeze and state, none of the record's.
     if let Some(found) = found_head
         && (found.epoch == next.epoch || next.deleted())
@@ -828,41 +790,6 @@ mod tests {
         let held = take(bucket, cell, read(bucket, cell).await.unwrap(), &taking).await.unwrap();
         let next = Head { wal_peer: Some(peer(held.head.epoch)), ..held.head.clone() };
         swap(bucket, cell, &held, next).await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn prepared_transfer_survives_restart_and_fences_recovery() {
-        let store = Arc::new(object_store::memory::InMemory::new());
-        let open = || ObjectBucket::new(store.clone(), "");
-        let cell = layout::test_cell(111);
-        let bucket = open();
-        let attached = attached(&bucket, cell).await;
-        let pending = layout::Transfer::new([3; 16], vec![(cell.id, attached.head.swaps)], 2, 9);
-        let next = Head { transfer: Some(pending.clone()), ..attached.head.clone() };
-        drop(swap(&bucket, cell, &attached, next).await.unwrap());
-        drop(bucket);
-        let reopened = open();
-        for force_drop_wal in [false, true] {
-            let attempt = take(
-                &reopened,
-                cell,
-                read(&reopened, cell).await.unwrap(),
-                &Taking {
-                    holder: 3,
-                    token: u64::MAX,
-                    force_drop_wal,
-                    peer_wal_enabled: true,
-                    ..Taking::default()
-                },
-            )
-            .await;
-            assert!(matches!(attempt, Err(Error::Stale)));
-        }
-        let saved = read(&reopened, cell).await.unwrap().into_held().unwrap().unwrap();
-        assert_eq!(saved.head.transfer.as_ref(), Some(&pending));
-        assert_eq!((&saved.head.wal_peer, saved.head.token), (&attached.head.wal_peer, 8));
-        let bypass = Head { transfer: None, wal_peer: None, ..saved.head.clone() };
-        assert!(matches!(swap(&reopened, cell, &saved, bypass).await, Err(Error::Stale)));
     }
 
     #[tokio::test]

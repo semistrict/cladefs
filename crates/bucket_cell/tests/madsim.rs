@@ -142,10 +142,17 @@ fn incompressible(seed: u64, len: usize) -> Vec<u8> {
 
 /// Builds a valid framed object with `data_len` bytes of incompressible payload.
 fn framed_object(seed: u64, data_len: usize) -> Vec<u8> {
+    framed_object_as(seed, data_len, bucket_cell::layout::FORMAT.current)
+}
+
+/// [`framed_object`], its footer of bucket layout version `format`.
+fn framed_object_as(seed: u64, data_len: usize, format: u32) -> Vec<u8> {
     let id = extent_frame::KeyId { cell: 1, generation: 0 };
     let dek = extent_frame::Secret::from_bytes(&[7; 32]);
     let data = incompressible(seed, data_len);
-    extent_frame::framed(&data, b"footer", (&dek, id))
+    let extent = extent_device::ExtentId::new(1, seed);
+    let footer = bucket_cell::layout::own_extent_footer_as(extent, format);
+    extent_frame::framed(&data, &footer, (&dek, id))
 }
 
 /// Extracts the [`bucket_cell::object::Tail`] of a framed object built by [`framed_object`].
@@ -155,6 +162,28 @@ fn tail_of(key: &str, framed: &[u8]) -> bucket_cell::object::Tail {
     let range = frame.tail();
     let tail_bytes = framed[range.start as usize..range.end as usize].to_vec();
     bucket_cell::object::Tail::of(key, tail_bytes).unwrap()
+}
+
+/// A cache that a build before kept, of objects of a bucket layout this one doesn't read, is opened
+/// without them: their keys have converted objects in the bucket since (`bucket_cell::upgrade`),
+/// and one found here would be served, and refused, in their place for as long as it stayed.
+#[madsim::test]
+async fn objects_of_an_unread_layout_are_not_found_again() {
+    use bucket_cell::{cache::Cache, layout::FORMAT};
+
+    let host = bucket_cell::Host::new();
+    let dir = std::path::PathBuf::from("/older-layout-cache");
+    {
+        let cache = Cache::open_on(&host, &dir, 64 << 10).await.unwrap();
+        for (key, format) in [("older", FORMAT.oldest - 1), ("read", FORMAT.current)] {
+            let framed = framed_object_as(1, 5600, format);
+            assert!(cache.keep_framed_object(key, &framed).await.unwrap());
+        }
+    }
+    let reopened = Cache::open_on(&host, &dir, 64 << 10).await.unwrap();
+    let found = reopened.opened_holdings();
+    let found: Vec<_> = found.shards[0].as_ref().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(found, ["read"]);
 }
 
 /// Board 19242: a JBOD shard that booted offline stays `Offline` and not ready (`holdings()`
