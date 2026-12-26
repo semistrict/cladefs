@@ -158,6 +158,7 @@ cladefs_rust_binary(
         "cladefs-cluster-audit",
         "cladefs-memory-driver",
         "cladefs-rewind-s3",
+        "cladefs-vm-crash",
     ]
 ]
 
@@ -250,8 +251,8 @@ _INTEGRATION_TESTS = {
     "cells": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
     "cladefsctl": {"linux": False, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
     # board 17698: a cold restart's anonymous memory against `[memory] bytes`, sampled from /proc.
-    "cold_restart_memory": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [], "timeout": "long"},
-    "fdisk_density_memory": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [], "timeout": "long"},
+    "cold_restart_memory": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [], "timeout": "long"},
+    "fdisk_density_memory": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [], "timeout": "long"},
     # exclusive, one test at a time: its wall-clock budget test
     # (cells_are_made_within_their_budget_on_a_spaced_bucket) runs with nothing beside it, no other
     # target nor another of its own tests (the isolated runner's 4 workers otherwise; board 16444).
@@ -308,6 +309,7 @@ _CLI_PROGRAMS = [
     ":cladefs-gets",
     ":cladefs-memory-driver",
     ":cladefs-rewind-s3",
+    ":cladefs-vm-crash",
     "//crates/bucket_cell:cladefs-gc-fill",
     "//crates/cladefs_fskit:cladefs-setup",
     "//crates/cladefs_gofer:cladefs-gofer",

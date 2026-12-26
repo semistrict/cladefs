@@ -1235,7 +1235,9 @@ async fn finish_cutover(
         // #1680).
         cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
 
-        if bucket_cell::buggify_fault!("promote::before_clear_marker_err", 0.10) {
+        if bucket_cell::buggify_fault!("promote::before_clear_marker_err", 0.10)
+            || bucket_cell::buggify!(0.10)
+        {
             return Err(saying(
                 Errno::EIO,
                 "buggify: failed before clearing PROMOTING_MARKER".to_owned(),

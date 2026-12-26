@@ -29,6 +29,16 @@ echo wasm2c > gpl/wabt/CMakeLists.txt
 commit_tree gpl/wabt CMakeLists.txt
 touch gpl/README.md gpl/LICENSE gpl/patches/overlay.patch gpl/cladefs_unkernel_dax/main.rs
 echo rules > tools/bazel/unkernel_kernel.bzl
+patches=examples/codex-wasm64/patches
+mkdir -p "../rekernel/$patches"
+touch ../rekernel/examples/codex-wasm64/LICENSE-{MIT,APACHE}
+echo std > "../rekernel/$patches/std.patch"
+commit_tree ../rekernel examples
+rekernel=$(git -C ../rekernel rev-parse HEAD)
+cat > tools/bazel/unkernel.bzl <<PINS
+_REKERNEL_REPO = "$TEST_TMPDIR/rekernel"
+_REKERNEL_COMMIT = "$rekernel"
+PINS
 echo library > crates/lib.rs
 commit_tree . gpl tools crates
 
@@ -72,6 +82,9 @@ for archive in *.tar.gz; do
 done
 tar -tzf cladefs-unkernel-patches.tar.gz patches/overlay.patch
 tar -tzf cladefs-unkernel-dax-src.tar.gz cladefs_unkernel_dax/main.rs
+grep -Fx "rekernel_commit=$rekernel" MANIFEST.txt
+tar -tzf "rekernel-${rekernel:0:12}.tar.gz" "rekernel-${rekernel:0:12}/examples/codex-wasm64/LICENSE-MIT" \
+    "rekernel-${rekernel:0:12}/$patches/std.patch"
 tar -xzf cladefs-src.tar.gz
 tar -xzf unkernel-src.tar.gz -C cladefs/gpl
 tar -xzf wabt-src.tar.gz -C cladefs/gpl

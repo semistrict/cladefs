@@ -24,7 +24,8 @@
 #   FALSIM_INITRD      a guest initrd to use instead of building one (with FALSIM_KERNEL)
 #   SKIP_ROOTFS_BUILD  1 to reuse an existing rootfs image (default 0)
 #   SANCOV             1 for the SanCov rootfs (--config=rewind-sancov-x86_64; default 0)
-#   EXPLORE_SUITES     suites to run, space or comma separated (default: the chaos client's six)
+#   EXPLORE_SUITES     suites to run, space or comma separated (default: the chaos client's six, and
+#                      vm_crash, which boots cladefs's own Firecracker and guest kernel)
 #   EXPLORE_BUDGET_S   each suite's --time-budget-s: when it stops starting branches (default 600)
 #   EXPLORE_BRANCHES   each suite's --branches (default 2000)
 #   EXPLORE_JOBS       each suite's --jobs, a cluster of 4 VMs (~1.4 GiB) each
@@ -50,7 +51,7 @@ fi
 
 # semistrict/falsim main as of 2026-12-25, the Falsim this exploration last ran against. Falsim is
 # RewindVM's hard fork and successor (semistrict/rewindvm is archived), named Falsum until that day.
-PINNED_FALSIM_REV=2b11f8ce40464e91ae6c0c10a4e6843d868f4c7f
+PINNED_FALSIM_REV=26804dd63ca4b4740794f847e18e3cab804b80c4
 FALSIM_CACHE_DIR="${FALSIM_CACHE_DIR:-/work/.hotbed/falsim}"
 FALSIM_REPO="$FALSIM_CACHE_DIR"
 FALSIM_GIT_URL="${FALSIM_GIT_URL:-https://github.com/semistrict/falsim.git}"
@@ -59,7 +60,8 @@ FALSIM_REBUILD="${FALSIM_REBUILD:-0}"
 SKIP_ROOTFS_BUILD="${SKIP_ROOTFS_BUILD:-0}"
 SANCOV="${SANCOV:-0}"
 
-EXPLORE_SUITES="${EXPLORE_SUITES:-full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq}"
+EXPLORE_SUITES="${EXPLORE_SUITES:-full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq vm_crash}"
+read -r -a SUITES <<< "${EXPLORE_SUITES//,/ }"
 EXPLORE_BUDGET_S="${EXPLORE_BUDGET_S:-600}"
 EXPLORE_BRANCHES="${EXPLORE_BRANCHES:-2000}"
 EXPLORE_WALL_TIMEOUT_S="${EXPLORE_WALL_TIMEOUT_S:-300}"
@@ -171,11 +173,18 @@ fi
 ARTIFACTS_DIR="$REPO_ROOT/target/rewind-artifacts"
 if [ "$SANCOV" = 1 ]; then
     ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-sancov-x86_64.erofs"
+    VM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-vm-sancov-x86_64.erofs"
 else
     ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-rewind-x86_64.erofs"
+    VM_ROOTFS="$ARTIFACTS_DIR/cladefs-rootfs-vm-x86_64.erofs"
 fi
-if [ "$SKIP_ROOTFS_BUILD" != 1 ] || [ ! -f "$ROOTFS" ]; then
-    SANCOV="$SANCOV" FALSIM_INITRD="$FALSIM_INITRD" OUT_DIR="$ARTIFACTS_DIR" \
+# The vm_* suites boot cladefs's own Firecracker and guest kernel, from an image that holds them.
+VM=0
+for suite in "${SUITES[@]}"; do
+    case "$suite" in vm_*) VM=1 ;; esac
+done
+if [ "$SKIP_ROOTFS_BUILD" != 1 ] || [ ! -f "$ROOTFS" ] || { [ "$VM" = 1 ] && [ ! -f "$VM_ROOTFS" ]; }; then
+    VM="$VM" SANCOV="$SANCOV" FALSIM_INITRD="$FALSIM_INITRD" OUT_DIR="$ARTIFACTS_DIR" \
         "$REPO_ROOT/tools/rewind/build_rootfs.sh"
 else
     echo "=== Reusing $ROOTFS (SKIP_ROOTFS_BUILD=1) ==="
@@ -221,7 +230,6 @@ bounded() {
     fi
     return "$rc"
 }
-read -r -a SUITES <<< "${EXPLORE_SUITES//,/ }"
 EXTRA_ARGS=()
 [ -n "$EXPLORE_EXTRA_ARGS" ] && read -r -a EXTRA_ARGS <<< "$EXPLORE_EXTRA_ARGS"
 
@@ -229,6 +237,8 @@ SUITE_RESULTS=()
 for suite in "${SUITES[@]}"; do
     REPORT_PATH="$ARTIFACTS_DIR/kvm-${suite}-report.json"
     rm -f "$REPORT_PATH"
+    SUITE_ROOTFS="$ROOTFS"
+    case "$suite" in vm_*) SUITE_ROOTFS="$VM_ROOTFS" ;; esac
     echo ""
     echo "=== Suite ${suite} (budget=${EXPLORE_BUDGET_S}s, branches=${EXPLORE_BRANCHES}, jobs=${EXPLORE_JOBS}, limit=${SUITE_LIMIT_S}s) ==="
     set +e
@@ -237,7 +247,7 @@ for suite in "${SUITES[@]}"; do
         --falsim-bin "$FALSIM_BIN" \
         --kernel "$FALSIM_KERNEL" \
         --initrd "$FALSIM_INITRD" \
-        --rootfs "$ROOTFS" \
+        --rootfs "$SUITE_ROOTFS" \
         --time-budget-s "$EXPLORE_BUDGET_S" \
         --branches "$EXPLORE_BRANCHES" \
         --jobs "$EXPLORE_JOBS" \

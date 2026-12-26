@@ -199,7 +199,10 @@ rust_test(
     crate_features = ["cladefs"],
     crate_name = "vmm",
     crate_root = "firecracker/src/vmm/src/lib.rs",
-    data = glob(["firecracker/src/vmm/src/test_utils/**/*"]),
+    data = glob([
+        "firecracker/src/vmm/src/test_utils/**/*",
+        "firecracker/tests/data/custom_cpu_templates/*.json",
+    ]),
     edition = "2024",
     link_deps = LINUX_LLD_LINK_DEPS,
     proc_macro_deps = _VMM_PROC_MACRO_DEPS,

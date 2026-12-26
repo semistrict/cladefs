@@ -17,6 +17,9 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+use common::process::SpawnedDaemon;
+
 use cladefs::cladefsd::control::{self, proto};
 use cladefs::cladefsd::governor::FixedBudget;
 use cladefs::{CellClient, CellId};
@@ -524,7 +527,7 @@ impl Setup {
         Self { config, vms, control, stats, faults, dir }
     }
 
-    fn start(&self) -> (Daemon, Watch) {
+    fn start(&self) -> (SpawnedDaemon, Watch) {
         let _ = std::fs::remove_file(&self.control);
         let _ = std::fs::remove_file(&self.stats);
         let child = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
@@ -532,24 +535,11 @@ impl Setup {
             .env("CLADEFS_BUCKET_FAULTS", &self.faults)
             .spawn()
             .unwrap();
-        let watch = Watch::start(child.id(), self.stats.clone());
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while UnixStream::connect(&self.control).is_err() {
-            assert!(Instant::now() < deadline, "cladefsd never served {}", self.control.display());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        (Daemon { child }, watch)
-    }
-}
-
-struct Daemon {
-    child: std::process::Child,
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut daemon = SpawnedDaemon::new(child);
+        // Watched from its start, before it serves.
+        let watch = Watch::start(daemon.id(), self.stats.clone());
+        daemon.wait_serving(&[&self.control], Duration::from_secs(60));
+        (daemon, watch)
     }
 }
 
@@ -720,7 +710,7 @@ fn many_fdisk_vms_fsyncing_stay_within_tight_memory_budget() {
         let child = Command::new(&exe)
             .args(["--ignored", "--exact", "vm_worker_helper", "--nocapture"])
             .env("FDISK_DENSITY_VM_ID", id.to_string())
-            .env("FDISK_DENSITY_DAEMON_PID", daemon.child.id().to_string())
+            .env("FDISK_DENSITY_DAEMON_PID", daemon.id().to_string())
             .env("FDISK_DENSITY_DISK_CELL", disk_id.to_string())
             .env("FDISK_DENSITY_MEM_SOCK", &mem_sock)
             .env("FDISK_DENSITY_VMS_SOCK", &setup.vms)

@@ -18,7 +18,7 @@
 //! says of it ([`BlockImage::lost_commits`]).
 
 use super::*;
-use block_device::ranges::{add_range, sub_range};
+use block_device::ranges::{BoundedRanges, Full};
 use block_device::{BlockDevice, Contents};
 use cladefs_wire::codec::{BlockAttached, BlockRun};
 use std::collections::VecDeque;
@@ -68,7 +68,8 @@ const FULL_CELL_TRIES: Duration = Duration::from_secs(5);
 /// the bucket is out of reach, and what waits behind the batch is told that there is no room.
 const UPLOADS_STALLED_AFTER: Duration = Duration::from_secs(5);
 
-/// Maximum coalesced disjoint discard ranges queued between `BLOCK_DISCARD` and `BLOCK_COMMIT`.
+/// Maximum coalesced disjoint discard ranges queued between `BLOCK_DISCARD` and `BLOCK_COMMIT`:
+/// one more is refused with `EAGAIN`.
 const MAX_PENDING_DISCARDS: usize = 4096;
 
 /// Maximum retries in `fault_map` if a concurrent flush advances `BlockDevice::tree_epoch()`.
@@ -291,19 +292,6 @@ impl Drop for BudgetedBuf {
     }
 }
 
-/// Inserts `range` into a sorted, coalesced discard list, refusing disjoint growth past
-/// [`MAX_PENDING_DISCARDS`] so a client cannot grow daemon memory without committing.
-fn add_discard_range(ranges: &mut Vec<Range<u64>>, range: Range<u64>) -> Result<(), Errno> {
-    add_range(ranges, range.clone());
-    // One more than before, so `range` met none of the others: taking it out leaves them as they
-    // were.
-    if ranges.len() > MAX_PENDING_DISCARDS {
-        sub_range(ranges, range);
-        return Err(Errno::EAGAIN);
-    }
-    Ok(())
-}
-
 /// What a commit asked for changes, but its bytes.
 struct Asked<'a> {
     runs: &'a [BlockRun],
@@ -381,7 +369,7 @@ struct QueueState {
     has_staged: bool,
     /// Whether the parts of a commit the flusher took are to go, as one after them was refused.
     drop_parts: bool,
-    pending_discards: Vec<Range<u64>>,
+    pending_discards: BoundedRanges,
     buf_pool: Vec<BudgetedBuf>,
     buf_pool_cap: usize,
 }
@@ -404,7 +392,7 @@ impl Default for QueueState {
             lost: false,
             has_staged: false,
             drop_parts: false,
-            pending_discards: Vec::new(),
+            pending_discards: BoundedRanges::new(MAX_PENDING_DISCARDS),
             buf_pool: Vec::new(),
             buf_pool_cap: 0,
         }
@@ -525,7 +513,7 @@ impl QueueState {
         self.queue.push_back(QueuedCommit {
             seq,
             enqueued_at: tokio::time::Instant::now(),
-            discards: std::mem::take(&mut self.pending_discards),
+            discards: self.pending_discards.take(),
             runs: asked.runs.to_vec(),
             bytes,
             size: asked.size,
@@ -745,7 +733,10 @@ impl BlockImage {
         if s.closing {
             return Err(Errno::EIO);
         }
-        add_discard_range(&mut s.pending_discards, offset..offset + len)
+        match s.pending_discards.add(offset..offset + len) {
+            Ok(_) => Ok(()),
+            Err(Full) => Err(Errno::EAGAIN),
+        }
     }
 
     /// Pure synchronous fast path for non-blocking `Ordered` commits (`!sync && !uploaded && !more`)
