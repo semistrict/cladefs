@@ -46,3 +46,4 @@ peer-wal-waits-past-the-uploader: a wake taken out whole: a wait's condition and
 peer-commit-cut-short-waited-for: a count of more than recovery keeps added: which commits a peer's records make whole is the protocol's (board 19602)
 peer-holds-more-than-a-taker-reads: two bounds replaced by none (what a peer holds of a cell): which bound is the protocol's, whose model holds it (bounded_backlog, board 19613)
 a-takeover-holds-all-its-peer-has: a loop split in two, what it reads collected between: how much of a stream may be held is the memory bound of its reader, which a syntactic rule does not know (board 19922)
+a-backup-takes-its-peers-headroom: a term taken out (a disk's headroom, of the room a backup may take): what is left to a disk's own cells is the disk's rule (board 20020)

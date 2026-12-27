@@ -1437,6 +1437,16 @@ impl BlockDevice {
         Ok(Some(byte_runs(runs, block_size)))
     }
 
+    /// Whether the last flush stored nothing in `range` of its bytes, as far as is known at once: with
+    /// nothing read, nor waited for. False says only that something may be there, as of a block
+    /// device that failed. It looks at whole subtrees, never at each block, so that a filesystem's
+    /// trim may ask it of all its free space (board 20178).
+    pub fn known_empty(&self, range: Range<u64>) -> bool {
+        let block_size = self.block_size();
+        let chunks = range.start / block_size..range.end.div_ceil(block_size);
+        matches!(self.try_lock_committed(), Ok(Some(committed)) if committed.tree.known_empty(chunks))
+    }
+
     /// Synchronous pinned variant of [`BlockDevice::runs`]: returns `(extents, tree_epoch, lease)`
     /// holding `active_runs += 1` so concurrent flushes cannot free any returned extent while the
     /// caller opens and places it (review 395 finding 2400).
@@ -3012,6 +3022,7 @@ mod tests {
     use crate::Contents;
     use extent_device::fake_device::{FakeDevice, Op, RoundTrips};
     use formats::gates::{CURRENT_STORAGE, GateError, OLDEST_WRITABLE_STORAGE};
+    use proptest::prelude::*;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -4044,5 +4055,83 @@ mod tests {
             bd.committed_non_hole_runs_in(std::slice::from_ref(&(u64::MAX - 1..u64::MAX))).unwrap(),
             vec![last_block_start..u64::MAX]
         );
+    }
+
+    /// A block of an image of several levels of nodes, a slot's first or last of some level or next
+    /// to one, near the image's start or as far as one goes: where a walk down the levels may miss.
+    fn block_at_a_slots_edge() -> impl Strategy<Value = u64> {
+        let fanout = crate::format::fanout(512) as u64;
+        let last = u64::MAX / 512 - 2;
+        (0..5u32, 0..=2 * fanout, 0..4u64, any::<bool>()).prop_map(
+            move |(level, slot, next, far)| {
+                let near = (slot * fanout.pow(level) + next).saturating_sub(2);
+                if far { last - near } else { near }
+            },
+        )
+    }
+
+    proptest! {
+        /// `known_empty` against the blocks written and not discarded: it says so of no range that
+        /// holds one, and of every other once the image's nodes were read.
+        #[test]
+        fn known_empty_is_never_of_a_block_written(
+            commits in prop::collection::vec(
+                prop::collection::vec((block_at_a_slots_edge(), 1..4u64, 0..4u8), 1..6),
+                1..6,
+            ),
+            asked in prop::collection::vec((block_at_a_slots_edge(), block_at_a_slots_edge()), 24),
+        ) {
+            const BS: u64 = 512;
+            let options = Options { max_extent_blocks: 8 };
+            let holder = DeviceHolder::new(FakeDevice::new(1 << 14, BS as u32));
+            let mut bd = BlockDevice::open(holder, options).unwrap();
+            let reopened = |bd: Arc<BlockDevice>| {
+                let next = bd.device().take_when_dropped();
+                drop(bd);
+                BlockDevice::open(block_on(next), options).unwrap()
+            };
+            let mut written = std::collections::BTreeSet::new();
+            let check = |bd: &BlockDevice, written: &std::collections::BTreeSet<u64>, all_read| {
+                let around = written.iter().flat_map(|&at| [at..at + 1, at.saturating_sub(1)..at]);
+                let asked = asked.iter().map(|&(a, b)| a.min(b)..a.max(b) + 1);
+                for blocks in asked.chain(around).filter(|blocks| !blocks.is_empty()) {
+                    let known = bd.known_empty(blocks.start * BS..blocks.end * BS);
+                    let empty = written.range(blocks.clone()).next().is_none();
+                    prop_assert!(empty || !known, "{blocks:?} said empty, of {written:?}");
+                    prop_assert!(known || !empty || !all_read, "{blocks:?} is empty, of {written:?}");
+                }
+                Ok(())
+            };
+            for commit in commits {
+                for (at, blocks, op) in commit {
+                    let blocks = at..(at + blocks).min(u64::MAX / BS);
+                    let len = blocks.end - blocks.start;
+                    if op == 0 {
+                        bd.discard(at * BS, len * BS).unwrap();
+                        written.retain(|block| !blocks.contains(block));
+                    } else {
+                        bd.write(at * BS, &vec![op; (len * BS) as usize]).unwrap();
+                        written.extend(blocks);
+                    }
+                }
+                bd.flush().unwrap();
+                check(&bd, &written, false)?;
+                bd = reopened(bd);
+                check(&bd, &written, false)?;
+                // A block the journal holds is read without the nodes over it: a discard of one
+                // stored, not of those `written`, folds the journal into them.
+                let spare = (0..).find(|block| !written.contains(block)).unwrap() * BS;
+                bd.write(spare, &[1; BS as usize]).unwrap();
+                bd.flush().unwrap();
+                bd.discard(spare, BS).unwrap();
+                bd.flush().unwrap();
+                bd = reopened(bd);
+                check(&bd, &written, false)?;
+                for &block in &written {
+                    bd.read(block * BS, &mut [0; BS as usize]).unwrap();
+                }
+                check(&bd, &written, true)?;
+            }
+        }
     }
 }

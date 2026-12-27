@@ -432,6 +432,27 @@ impl Tree {
         node.get((place.1 % self.fanout) as usize)
     }
 
+    /// Whether no chunk of `chunks` holds data, as far as the nodes read say: false too if one that
+    /// would say wasn't read.
+    pub(super) fn known_empty(&self, chunks: &Range<u64>) -> bool {
+        self.top.is_none() || self.known_empty_under((self.height(), 0), chunks)
+    }
+
+    /// [`Self::known_empty`], of the chunks under the node at `place`, which some of `chunks` are.
+    fn known_empty_under(&self, (level, index): Place, chunks: &Range<u64>) -> bool {
+        let Some((_, node)) = self.nodes.get(&(level, index)) else { return false };
+        // The chunks each slot stands for. A top level's product may pass a u64, its only node then
+        // covering them all.
+        let each = self.fanout.saturating_pow(level - 1);
+        let first = index * self.fanout;
+        (0..self.fanout)
+            .map(|slot| (slot, (first + slot).saturating_mul(each)))
+            .skip_while(|&(_, start)| start.saturating_add(each) <= chunks.start)
+            .take_while(|&(_, start)| start < chunks.end)
+            .filter(|&(slot, _)| node.get(slot as usize).is_some())
+            .all(|(slot, _)| level > 1 && self.known_empty_under((level - 1, first + slot), chunks))
+    }
+
     /// Reads the nodes of `places`, and those above them, that it hasn't read: a level at a time,
     /// top down, reads in flight at once. Places outside the tree are left out.
     pub(super) async fn load(
@@ -904,6 +925,11 @@ impl CommittedTree {
 
     pub(crate) fn try_runs_cached(&mut self, chunks: Range<u64>) -> Option<Extents> {
         self.tree.try_runs_cached(&self.journal, chunks)
+    }
+
+    /// Whether the last commit holds nothing in `chunks`, as far as is known without a read.
+    pub(crate) fn known_empty(&self, chunks: Range<u64>) -> bool {
+        self.journal.range(chunks.clone()).next().is_none() && self.tree.known_empty(&chunks)
     }
 
     pub(crate) fn snapshot_tree_for(&self, chunks: Range<u64>, epoch: u64) -> TreeSnapshot {
