@@ -6,7 +6,7 @@
 //! userfaultfd installer. Tickets, peer RPCs, retries, read scheduling,
 //! completion and bucket CAS operations are the daemon's own.
 
-use super::*;
+use super::{wal::opened, *};
 use bucket_cell::{
     Error,
     cell::Kind,
@@ -668,7 +668,7 @@ async fn paused_writer(
     source
         .spawn(async move {
             let g = guest().await;
-            g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+            opened(|| g.open_cell(CellId { tenant: 0, id: cell })).await;
             let sequence = g.next_sequence().await.unwrap();
             g.write(cladefs::ExtentId { cell, sequence }, 0, &block_of(77, sequence))
                 .await
@@ -991,7 +991,7 @@ async fn a_host_drains_once_its_vms_have_moved() {
                 .unwrap();
             for (cell, sequence) in disks {
                 let g = guest().await;
-                g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+                opened(|| g.open_cell(CellId { tenant: 0, id: cell })).await;
                 assert!(
                     g.read(cladefs::ExtentId { cell, sequence }, 0, 4096).await.unwrap()
                         == block_of(77, sequence)
@@ -1022,7 +1022,7 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
         .spawn(async move {
             madsim::task::spawn_local(async move {
                 let g = guest().await;
-                g.open_cell(disk_id).await.unwrap();
+                opened(|| g.open_cell(disk_id)).await;
                 let first = g.next_sequence().await.unwrap();
                 g.write(cladefs::ExtentId { cell: disk, sequence: first }, 0, &block_of(28, first))
                     .await
@@ -1097,7 +1097,7 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
         .spawn(async move {
             madsim::task::spawn_local(sqlite::check_migration_marker(db_id)).await.unwrap();
             let g = guest().await;
-            g.open_cell(disk_id).await.unwrap();
+            opened(|| g.open_cell(disk_id)).await;
             for (sequence, tag) in [(first, 28), (last, 77)] {
                 assert!(
                     g.read(cladefs::ExtentId { cell: disk, sequence }, 0, 4096).await.unwrap()
@@ -1700,7 +1700,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let writer_a = nodes[0].spawn(async move {
         let g = guest().await;
-        g.open_cell(id_a).await.unwrap();
+        opened(|| g.open_cell(id_a)).await;
         let s1 = g.next_sequence().await.unwrap();
         g.write(cladefs::ExtentId { cell: cell_a, sequence: s1 }, 0, &block_of(11, s1))
             .await
@@ -1799,7 +1799,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let writer_b = nodes[0].spawn(async move {
         let g = guest().await;
-        g.open_cell(id_b).await.unwrap();
+        opened(|| g.open_cell(id_b)).await;
         let s1 = g.next_sequence().await.unwrap();
         g.write(cladefs::ExtentId { cell: cell_b, sequence: s1 }, 0, &block_of(21, s1))
             .await
@@ -1982,7 +1982,7 @@ async fn finishing_a_move_removes_only_the_copy_it_left() {
     moved_by(mgr, &placing(0x68, cell, (12, 14)), (2, 1)).await;
     let opening = async move {
         let guest = guest().await;
-        guest.open_cell(id).await.unwrap();
+        opened(|| guest.open_cell(id)).await;
         guest
     };
     let back = moving.nodes[0].spawn(opening).await.unwrap();
@@ -2115,7 +2115,7 @@ async fn an_abort_asked_where_an_old_copy_is_fences_no_writer() {
     };
     let opening = async move {
         let guest = guest().await;
-        guest.open_cell(id).await.unwrap();
+        opened(|| guest.open_cell(id)).await;
         commit(guest).await
     };
     let writer = nodes[1].spawn(opening).await.unwrap();
@@ -2187,7 +2187,7 @@ pub(super) fn final_cell_path(disk_root: &std::path::Path, cell: u64) -> std::pa
 async fn verify_persistent_cell(node: &madsim::runtime::NodeHandle, cell: u64, sequence: u64) {
     node.spawn(async move {
         let g = guest().await;
-        g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+        opened(|| g.open_cell(CellId { tenant: 0, id: cell })).await;
         let read = g.read(cladefs::ExtentId { cell, sequence }, 0, 4096).await.unwrap();
         assert!(read == block_of(77, sequence), "wrong extent {cell}/{sequence}");
         g.close();
