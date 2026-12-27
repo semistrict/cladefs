@@ -916,6 +916,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "hand_over_disturbed",
         "handover_precopy_left",
         "written_while_precopied",
+        "handover_written_since_precopy",
         "handover_moved_unanswered",
         "handover_taken_back",
         "group_handover_settled",
@@ -926,6 +927,7 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "moved_cell_opened_on_target",
         "move_to_decommissioned_refused",
         "final_ephemeral_cell_verified",
+        "final_ephemeral_lost",
         "final_public_base",
         "handover_committed",
         "version_made",
@@ -1243,7 +1245,7 @@ fn logs_put_after_takeovers() {
 #[test]
 fn a_random_ephemeral_run_needs_a_hand_over() {
     use sim::SeedProfile::{Ephemeral, EphemeralAborts, EphemeralDisk};
-    const SEEDS: u64 = 20;
+    const SEEDS: u64 = 40;
     for profile in [Ephemeral, EphemeralDisk, EphemeralAborts] {
         let mut runs = std::collections::BTreeMap::<String, u64>::new();
         for seed in 1..=SEEDS {
@@ -1253,9 +1255,10 @@ fn a_random_ephemeral_run_needs_a_hand_over() {
                 *runs.entry(milestone.to_string()).or_default() += 1;
             }
         }
-        // Well below what they reach, for a change of the schedules not to trip it.
+        // Well below what they reach, for a change of the schedules not to trip it: of 200 runs of
+        // EphemeralDisk, whose disks fail, 41 in 100 hand a cell over.
         for (milestone, at_least) in [
-            ("ephemeral_handed_over", SEEDS / 3),
+            ("ephemeral_handed_over", SEEDS / 4),
             ("hand_over_disturbed", SEEDS / 3),
             ("final_ephemeral_cell_verified", SEEDS / 3),
             ("handover_taken_back", 1),

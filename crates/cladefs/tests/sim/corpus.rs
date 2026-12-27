@@ -122,10 +122,11 @@ pub fn rare_seeds() -> Vec<Vec<u8>> {
     among_peers.ephemeral = true;
     let mut kinds: Vec<_> = kinds.into_iter().map(|ops| (among_peers, ops)).collect();
     // Makings that fail on a failing disk, which keeps them from being cleared too, on hosts that
-    // serve no peers: each clears them once its disk works again, as one of many does.
+    // serve no peers: each clears them once its disk works again, as one of many does. Then one
+    // that doesn't fail, as every schedule makes a cell.
     let mut alone = ClusterConfig::standard_3host();
     (alone.peers, alone.alternating_zones, alone.ephemeral) = (false, false, false);
-    let failing = Op::DiskFault { io_faults: true, nvme_latency: false, crash_cut: false };
+    let disk = |io_faults| Op::DiskFault { io_faults, nvme_latency: false, crash_cut: false };
     let making = Op::CreateCell {
         host: 1,
         tenant: 0,
@@ -135,8 +136,10 @@ pub fn rare_seeds() -> Vec<Vec<u8>> {
         large_cap: false,
         short_upload_interval: false,
     };
-    let makings = std::iter::once(failing).chain(std::iter::repeat_n(making, 8));
-    kinds.push((alone, makings.collect()));
+    let mut makings = vec![making; 8];
+    makings.insert(0, disk(true));
+    makings.extend([disk(false), making]);
+    kinds.push((alone, makings));
     let tries = (1000..).zip(kinds.iter().cycle().take(kinds.len() * TRIES as usize));
     let schedule = |(seed, &(cfg, ref ops)): (u64, &(ClusterConfig, Vec<Op>))| {
         tape::encode_schedule(&base_schedule(seed, cfg, ops.clone()))
