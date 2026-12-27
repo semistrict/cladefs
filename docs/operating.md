@@ -105,6 +105,8 @@ Key release build properties:
 
 - **Allocator (`mimalloc`):** `musl`'s default `mallocng` allocator contends heavily under multi-threaded allocation; `musl` builds use `mimalloc` as `#[global_allocator]` with runtime OS page-size detection (one `aarch64-unknown-linux-musl` binary runs on both 4 KiB and 16 KiB kernels).
   At startup, `cladefsd::memory::return_large_allocations()` tunes `mimalloc` so freed segment buffers and 1 MiB parts return to the OS promptly (`RssAnon` stays within its budget).
+  The allocator asks for no transparent huge pages (`no_thp`): with them it gives back only what is free of a whole 2 MiB, and the daemon holds about twice the memory.
+  Only the daemon's page cache asks for them, so leave the host's `/sys/kernel/mm/transparent_hugepage/enabled` at `madvise`, and each `hugepages-*/enabled` beside it at `inherit` or `madvise`; on a host kernel older than 6.18, `always` in any of them puts the allocator's memory in huge pages too.
 - **Static ELF + `.debug_line`:** Release builds keep line-table debuginfo (`-Cdebuginfo=1`, unstripped, zlib-compressed debug sections via `crates/cladefs/build.rs` and `crates/bucket_cell/build.rs`), panic unwinding (so a cell panic halts that cell cleanly), overflow checks, and frame pointers (`-Cforce-frame-pointers=yes` for `perf` and `/z/pprof`; `crates/cladefs_core/build/stamp.rs` refuses a release build without frame pointers or with test features such as `testing` or `tests-kms`).
   `scripts/build-musl.sh` verifies with `readelf` that each binary has no `PT_INTERP` or `DT_NEEDED` and retains `.debug_line`.
 - **Verification:** `cladefsctl --version` and `cladefsd_build_info{commit}` report the commit with no `-dirty` suffix; `readelf -S` lists `.debug_line`; `ldd` reports `not a dynamic executable` (or `statically linked`).
@@ -116,7 +118,7 @@ Run it standalone without starting the daemon:
 
 ```sh
 cladefsd --doctor [--config PATH | MEMORY_BYTES]
-cladefsd --doctor --vm <firecracker-pid|cgroup-path>
+cladefsd --doctor --daemon <cladefsd-pid> --vm <firecracker-pid|cgroup-path>
 ```
 
 Passing `MEMORY_BYTES` (or a config with `[memory].bytes` set) skips the memory governor's prerequisites.
@@ -136,15 +138,20 @@ ok       cachestat: cachestat(2) works
 - **Open files (`RLIMIT_NOFILE`)** under its own 1,024 plus room for 256 cells' files at their most (212 each, 55,296 total): the daemon serves fewer connections at once.
   Raise via systemd's `LimitNOFILE=` (or `ulimit -Hn`).
 - **`vm.max_map_count`** under 262,144: VM processes' windows map fewer runs of pages at once (recommended: `sysctl vm.max_map_count=1048576`).
-- **Memory pressure stall information (PSI)** missing (`/proc/pressure/memory`) in governed mode: the governor falls back to watermarks alone and does not proactively reclaim VM memory.
-- **Swap sizing** in governed mode: warns if `SwapTotal` is under 50% of `MemTotal` (high-density TMO compresses ~30–40 MiB/VM into zram; `cladefsd --setup-host` sizes zstd zram to `MemTotal`).
+- **Memory pressure stall information (PSI)** missing (`/proc/pressure/memory`) in governed mode: the governor falls back to watermarks alone and reclaims no cold memory.
+- **Swap sizing** in governed mode: warns if `SwapTotal` is under 50% of `MemTotal` (each idle VM leaves ~30–40 MiB in zram; `cladefsd --setup-host` sizes zstd zram to `MemTotal`).
+- **The daemon's own memory limits** in governed mode: warns if the daemon's cgroup sets `memory.min`, `memory.low`, `memory.high` or `memory.max` (`MemoryMin=`, `MemoryLow=`, `MemoryHigh=`, `MemoryMax=` of its unit).
+  Set none of them there: [why](#governed-mode-recommended-on-vm-hosts).
 
 **Linux host requirements** (the daemon refuses to start if any fails):
 
 - **Linux 6.5 or later (`SO_PEERPIDFD`):** the daemon identifies the process at the far end of a VM socket by its pidfd so it can kill a stalled VM process without PID-reuse races.
 - **Page size from 4 KiB to 1 MiB:** required for 1 MiB part slabs.
-- **In governed mode (`[memory].bytes` unset):** Linux 6.5+ `cachestat(2)`, MGLRU enabled (`/sys/kernel/mm/lru_gen/enabled != 0`), `SwapTotal >= floor`, writable `/sys/fs/cgroup` (cgroup v2), and `CAP_DAC_OVERRIDE` (or `[memory].vm_cgroup_delegated = true` when VM cgroups are delegated to `cladefsd`'s user).
+- **In governed mode (`[memory].bytes` unset):** Linux 6.5+ `cachestat(2)`, MGLRU enabled (`/sys/kernel/mm/lru_gen/enabled != 0`), `SwapTotal >= floor`, swap on zram alone, writable `/sys/fs/cgroup` (cgroup v2), and `CAP_DAC_OVERRIDE` (or `[memory].vm_cgroup_delegated = true` when the cgroup over the daemon and its VMs, and each VM's, is delegated to `cladefsd`'s user).
   Run `cladefsd --config /etc/cladefs/cladefs.toml --setup-host` as root (`ExecStartPre=+`) to enable MGLRU, set `lru_gen/min_ttl_ms=1000`, and provision zstd zram swap automatically.
+- **No swap on a disk, in governed mode:** the daemon and `--setup-host` refuse a host with any swap device or file that isn't zram, an encrypted one too, or with a zram that writes back to a disk (`backing_dev`).
+  What is swapped out is tenants' data decrypted, the daemon's cache and VMs' RAM: on a disk it would outlive them, and [shredding](#encryption-kms-backends-and-shredding) a tenant's keys would leave it readable.
+  Turn it off yourself, as `--setup-host` turns no swap off: `swapoff DEVICE`, then remove its line in `/etc/fstab` or its systemd `.swap` unit, so that it stays off after a reboot.
 - **Configuration checks at boot:**
   - At least one disk in `[[disks]]`, each locked exclusively at startup (refusing a second daemon or duplicate path), pointing to an existing directory.
   - A working part cache when `[disk].part_cache = true`: `<disk>/part-cache` on a filesystem that supports bypassing the OS page cache (`O_DIRECT` on Linux, `F_NOCACHE` on macOS).
@@ -157,7 +164,9 @@ ok       cachestat: cachestat(2) works
 - **Guest kernel and KVM async PF:** pair that with guest kernel `6.18.65+` (carrying `81d99abe2bd8`, preventing NMI `#PF` from consuming async-PF flags) and keep KVM PV async PF enabled in guests.
   Do **not** pass `no-kvmapf`: host KVM still dispatches `async_pf_execute` kworkers via `KVM_REQ_APF_HALT`, while disabling guest PV async PF degrades 1–2 vCPU p99 interactive latency by 9–18× at 20 ms bucket-fetch latency (4–6× at 50 µs zram/cache latency) and slows 8-thread cold page-in by 12–69% across 50 µs, 1 ms, and 20 ms fault tiers on 1–4 vCPUs (20–47% at 20 ms, up to 59% at 1 ms, up to 69% at 50 µs).
 
-Run `cladefsd --doctor --vm <firecracker-pid|cgroup-path>` as `cladefsd`'s service user (or root) to verify end-to-end that a live VM lives in its own cgroup v2 leaf (not `/` or `cladefsd`'s cgroup) with `+memory`, observable `memory.pressure` (PSI), non-zero effective `memory.swap.max`, and writable `memory.reclaim`.
+Run `cladefsd --doctor --daemon <cladefsd-pid> --vm <firecracker-pid|cgroup-path>` as `cladefsd`'s service user, with its capabilities (or as root), to verify that a live VM is placed as [shared reclaim](#governed-mode-recommended-on-vm-hosts) needs it: in its own cgroup v2 leaf (not `/`, `cladefsd`'s cgroup or one over it) with `+memory`, observable `memory.pressure` (PSI) and non-zero effective `memory.swap.max`.
+It also checks that the `memory.reclaim` of the VM's cgroup and of the lowest one over the daemon and the VM are writable, and names both.
+Without `--daemon` it takes the doctor's own cgroup, your shell's, for the daemon's.
 
 ## Disk import host dependencies
 
@@ -193,10 +202,14 @@ The [reference unit](examples/cladefsd.service) configures the following setting
 - **`RuntimeDirectory=cladefsd`:** holds the VM, control, and tenant sockets, removed automatically when the daemon stops so a restarted daemon never collides with stale sockets.
 - **`LimitNOFILE=1048576`:** `cladefsd` raises its soft limit to this hard limit and serves at most three-quarters of it divided by a cell's worst-case open files (212 by default: its segments, sealed and open extents, open/full segments, flushes, sockets, and VM pidfd) — 3,709 connections at 1,048,576, 195 at the floor; under 55,296 `--doctor` warns.
 - **`KillSignal=SIGTERM`, `TimeoutStopSec=90`:** kept above `[daemon].drain_secs = 60` so systemd never sends `SIGKILL` before a clean drain finishes uploading cells.
-- **`MemoryLow` and `MemoryMax`:** set `MemoryLow` to at least the shared DAX cache floor (default `1/8` of host/cgroup memory, or `[memory].floor`) on both the service and its ancestor slice (e.g. a dedicated top-level `Slice=cladefs.slice`, since Linux cgroup v2 caps effective `memory.low` by every ancestor).
-  In fixed-cache mode (`[memory].bytes` set), set `MemoryMax` above `[memory].bytes` by the daemon's own heap (`cladefsd_process_anon_budget_bytes`).
+- **No `MemoryLow` or `MemoryMax` (nor `MemoryMin`, `MemoryHigh`) in governed mode**, on the service or on a slice of its own: they set the daemon's memory apart from its VMs', and the kernel then takes hot memory from one side while the other's lies cold ([why](#governed-mode-recommended-on-vm-hosts)).
+  The governor bounds the daemon's memory itself, and keeps `[memory].floor`; `--doctor` warns of any of the four.
+  Only in fixed mode (`[memory].bytes` set), set `MemoryMax` above `[memory].bytes` by the daemon's own heap (`cladefsd_process_anon_budget_bytes`).
 - **`OOMScoreAdjust=-900`:** instructs the kernel OOM killer to take individual VMs before the daemon.
-- **Capabilities (`CAP_CHOWN`, `CAP_FOWNER`, `CAP_KILL`, `CAP_DAC_OVERRIDE` — and no others):** `CAP_CHOWN` + `CAP_FOWNER` let `Grant` give a tenant's socket to its jails' uid/gid; `CAP_KILL` lets the daemon verify it can signal jailed VM processes (`Peer::connected`); `CAP_DAC_OVERRIDE` lets the memory governor write `memory.reclaim` to connected VM cgroups (drop `CAP_DAC_OVERRIDE` and set `[memory].vm_cgroup_delegated = true` if VM cgroups are delegated to `User=cladefsd`).
+- **Capabilities (`CAP_CHOWN`, `CAP_FOWNER`, `CAP_KILL`, `CAP_DAC_OVERRIDE` — and no others):** `CAP_CHOWN` + `CAP_FOWNER` let `Grant` give a tenant's socket to its jails' uid/gid; `CAP_KILL` lets the daemon verify it can signal jailed VM processes (`Peer::connected`); `CAP_DAC_OVERRIDE` lets the memory governor write the `memory.reclaim` of the lowest cgroup over the daemon and its VMs, and of each VM's, which root owns.
+  To drop `CAP_DAC_OVERRIDE`, give `User=cladefsd` those files (`chown cladefsd <cgroup>/memory.reclaim`: the one over them at each boot, before the daemon starts, and each VM's as its cgroup is made) and set `[memory].vm_cgroup_delegated = true`.
+  Which cgroup is the lowest goes by the VMs connected at the time: with the daemon in `/cladefs/daemon` and VMs in `/cladefs/vms/<vm>` it is always `/cladefs`, while with VMs in `/cladefs/vms/<vm>` and in `/other/<vm>` it is `/cladefs` or the root.
+  So have every VM's cgroup branch off from the daemon's at the same cgroup, as in the first case, or delegate each cgroup it can be.
 - **`SupplementaryGroups=kvm`, `LoadCredential`, `EnvironmentFile`:** `kvm` grants `/dev/userfaultfd`; pass the bucket KMS master key via `LoadCredential=master-key:...` + `CLADEFS_MASTER_KEY_FILE=%d/master-key`; keep cloud credentials and optional `CLADEFSD_TOKEN` in a root-owned `0600` `EnvironmentFile`.
 - **Sandboxing:** `NoNewPrivileges=yes`, `ProtectSystem=strict` (with `ReadWritePaths` covering disk roots, state, runtime, and `/sys/fs/cgroup`), `ProtectHome=yes`, `PrivateTmp=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`.
   Do **not** attach a seccomp filter or AppArmor profile: blocking an infrequent syscall kills the daemon and every VM on the host.
@@ -217,8 +230,32 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
 - **Headroom and floor:** the governor uses available host/cgroup memory minus `[memory].headroom` (default `max(limit / 16, 1 GiB)`, capped at `limit / 2`), and never shrinks below the shared working-set floor `[memory].floor` (default `limit / 8`, e.g. 8 GiB on a 64 GiB host).
 - **Pressure response:** on a soft `MemAvailable` dip without kernel PSI pressure, the governor sheds derived caches, spare slabs, and idle (unmapped) extents and stops growing without evicting actively mapped DAX extents.
   It shrinks mapped extents gradually only under own-cgroup limits, real Linux PSI pressure, or emergency shortage (`< headroom / 4`), backing off above emergency if refault thrashing is detected.
-- **Cold-slab harvesting:** a budgeted background worker polls `cachestat(2)` outside extent locks and harvests individual parts MGLRU has completely paged out to swap on two consecutive scans (never during thrashing).
-- **Proactive VM reclaim (TMO):** when raw host `MemAvailable < headroom` (plus what the daemon lacks while it holds less than 1.25 × its floor) and host swap has room above reserve (`max(SwapTotal / 8, 256 MiB)`), the governor discovers connected VM cgroups race-free via `SO_PEERPIDFD` and writes deficit-budgeted `memory.reclaim` (`swappiness=max`) only to VMs with low PSI (`some avg10 < 1%`, `full avg10 == 0`), holding cache growth for 5 s after progress.
+- **Shared reclaim:** as the host runs short, the governor has the kernel swap cold memory out to zram, the daemon's cache or its VMs' own RAM, whichever is the coldest.
+  Only the kernel sees both used: VMs use the cache's pages directly, without the daemon.
+  - **When:** the host's own `MemAvailable` is under `headroom` (plus what the daemon lacks while it holds less than 1.25 × its floor), and swap has room above its reserve (`max(SwapTotal / 8, 256 MiB)`).
+    It stops 128 MiB past that, as a host found full refuses VMs until it is back there.
+  - **From where:** by the `memory.reclaim` (`swappiness=max`) of two kinds of cgroup, side by side.
+    The lowest cgroup over the daemon and every connected VM is asked for a sample of 16 MiB, the coldest memory of them all, which shows whose that is.
+    Each VM's own cgroup is asked for its portion of the rest, by what the VM gave of the last sample.
+    If most of a sample was the daemon's, such as a cache that VMs no longer use, its portion of the rest is asked of the first cgroup again.
+    The kernel takes a fraction of a second over a sample, and many seconds on a host with its CPUs busy, during which it goes on by the last one.
+    A VM in a cgroup the daemon can't see, as when the daemon runs in a cgroup namespace of its own, stops it for all of them, as an error.
+    With the daemon in `system.slice` and the VMs elsewhere the cgroup over them is the root, so some cold memory of the host's other services is swapped out too.
+    To keep them out of it, put the daemon's slice and the VMs' in one parent slice of their own; to keep one service's memory in place, set `MemorySwapMax=0` on it, but never on the daemon.
+  - **How much:** at most the shortage, 512 MiB a second, and an eighth of each VM's resident memory (64 MiB at most), counting only VMs in a cgroup of their own that don't stall on memory (PSI `some avg10 < 1%`, `full avg10 == 0`).
+    Put nothing but the VM in its cgroup: whatever else stalls there counts as the VM stalling.
+    If every VM stalls, nothing is reclaimed so.
+  - **When what was taken is used again:** if more than half of what a VM gave is back in memory by the next time, a second or more later, it was in use, and the VM isn't asked for 2 s, twice as long each time in a row, up to 32 s.
+    So too one that gave less than it was asked for, and the daemon.
+    Nobody is asked for more in its place.
+    A full host with nothing cold left still moves some memory out to zram and back, mostly the samples: some 10 MiB/s on a host of 12 GiB (`cladefsd_vm_reclaim_bytes_total`).
+  - The cache doesn't grow for 5 s after a reclaim.
+- **Cold cache is evicted for good:** while the host is under memory pressure or has less than twice `headroom` available, the governor evicts every 5 s the cache's parts (1 MiB each) at least half swapped out, 512 MiB at most a time, never while the cache thrashes.
+  Their data is in the part cache or the bucket, so keeping them in zram would only cost memory.
+- **Set no `memory.min`, `memory.low`, `memory.high` or `memory.max` on the daemon's cgroup:** each splits what must be weighed together.
+  Measured with four VMs beside a cache they used (Linux 6.18): asked of all together, the kernel took only cold memory (over 99%), whichever side was cold.
+  With the cache cold and the VMs' RAM hot, protecting the daemon with `memory.low` made everything taken hot RAM, and so did asking each VM's cgroup alone, as cladefs did before.
+  With the cache hot and the VMs' RAM cold, limiting the daemon with `memory.max` made everything taken hot cache, and a pass over it in a guest went from 5.5 ms to 42 s.
 - **Linux private DAX reclaim target:** `[memory].disk_private_bytes` (default `2 GiB`; `0` reclaims eagerly after every commit) sets a target for clean private pages under host or VM-cgroup memory pressure.
   Private memory can exceed it.
 
@@ -234,7 +271,8 @@ In either mode:
   If nothing can be evicted, allocations fail with `ENOMEM` (an I/O error in the guest) and the daemon continues running.
 - `ShrinkMemory` evicts pages down to a target immediately.
 - Under cgroup v2, arena `memfd`s are shmem charged to the cgroup of the process that first faults each page — `cladefsd`.
-  Give `cladefsd` its own cgroup whose `memory.max` accommodates the extent cache plus its heap (`cladefsd_process_anon_budget_bytes`: its uploads' memory, framings, fetches, open-cell metadata and connection buffers), and limit individual tenants through the control API rather than cgroups.
+  Give `cladefsd` its own cgroup, and limit individual tenants through the control API rather than cgroups.
+  In fixed mode its `memory.max`, if set, must accommodate the extent cache plus the daemon's heap (`cladefsd_process_anon_budget_bytes`: its uploads' memory, framings, fetches, open-cell metadata and connection buffers); in governed mode set none.
 
 ## The host's disk and JBOD pool
 
@@ -380,9 +418,13 @@ zone = "us-east-1a"               # optional failure-domain hint for cross-AZ ba
   - If the **writer** crashes, the replacement host reads `<C>head.wal_peer`, verifies `B1`'s incarnation via `PeerWalCheck`, takes `<C>head`, fences and streams the replicated tail from `B1` via `PeerWalFenceAndRead`, verifies all MACs, uploads the tail to object storage, clears `wal_peer`, and drops `B1`.
   - If the **backup peer** crashes while the writer is alive, the writer transparently falls back to object storage for in-flight commits, drains its tail, clears the dead peer, and attaches a fresh backup peer `B2`.
 
-A backup peer holds at most 256 MiB of a cell that object storage lacks, as much as a replacement host of a build before 2026-12-25 reads off it.
+A backup peer holds at most 1 GiB of a cell that object storage lacks, once the bucket is at storage version 14.
+Before that it holds at most 256 MiB, as much as a replacement host of a build before 2026-12-25 reads off it.
 Later builds read any amount, a record at a time, onto the replacement host's disk.
-A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead, rather than go on to where such a host could not take it over.
+A cell that commits faster than its bucket takes its uploads slows to the bucket's speed once that far ahead.
+What a peer holds counts against its disk's `cap`, but never takes the disk's `headroom`, which is left to the peer's own cells.
+It does make the tenants' weighted shares smaller while the disk is under pressure, so that a tenant past its share is refused writes sooner.
+A writer whose peer has no more room than that waits for object storage instead, its `fsync`s slower but none failing, until it finds a peer with room: to keep them fast through a slow or unreachable bucket, give a disk room for 1 GiB for each cell that may be that far behind at once.
 
 #### Permanent double-node loss (`declare-wal-lost`)
 
@@ -725,36 +767,49 @@ A cell is ephemeral or persistent from its creation to its deletion: to keep an 
 ### Peer live migration of ephemeral cells
 
 Ephemeral cells, disk and memory, forked or standalone, move directly between same-site peers sharing a bucket (`[peers]`), by the same calls that move bucket-backed cells between hosts ([Retiring a source host](#retiring-a-source-host)).
-A plan may list cells of both kinds.
+A plan moves one cell.
+Move a VM's cells at the same time, each by a plan of its own, and start the VM on the target only once every one of them has arrived.
 An ephemeral cell's entry names its hosts instead of its tokens: `source_incarnation` and `target_incarnation`, which `GetStats` on each host returns as `incarnation`, with both tokens zero.
-A VM's memory cell, if it is ephemeral, moves as any other cell of the plan.
+A VM's memory cell, if it is ephemeral, moves as any other of its cells.
 
 1. **While the guest runs:** `AllowCellPreCopy(plan)` on the source, then `PreCopyCellHandover(plan, peer)` on the target, `peer` being the source's peer address.
    This is optional: it makes the pause shorter.
    `CancelCellPreCopy(plan)` on each gives it up.
-2. **At cutover, once the VM has closed its cells:** `StartCellHandover(plan)` on the source reserves them for the target.
-   Ephemeral cells need no `QuiesceCellHandover`, which refuses them.
-3. `ReceiveCellHandover(plan, peer, digests)` on the target copies what it lacks, syncs it to its own disk and takes the cells, `digests` being what `StartCellHandover` returned.
-4. `AbortCellHandover(plan)` on the source ends the hand-over and says where the cells are.
-   Call it after a hand-over that succeeded too: it removes the source's copies.
+2. **At cutover, once the VM has closed its cells:** `StartCellHandover(plan)` on the source reserves the cell for the target.
+   An ephemeral cell needs no `QuiesceCellHandover`, which refuses it.
+3. `ReceiveCellHandover(plan, peer, digests)` on the target copies what it lacks, syncs it to its own disk and takes the cell, `digests` being what `StartCellHandover` returned.
+4. `AbortCellHandover(plan)` on the source ends the hand-over and says where the cell is.
+   Call it after a hand-over that succeeded too: it removes the source's copy of an ephemeral cell.
 
-From `StartCellHandover` until the target took the cells or `AbortCellHandover` took them back, they open on no host (`EBUSY` on the source, `ENOENT` on the target).
+If one of a VM's cells can't move, abort its plan, and move those that did back by plans of their own.
+The source still has its old copy of a persistent cell that moved: remove it with `DropCell` before that cell comes back.
+
+A host with a disk offline takes no cell: `PreCopyCellHandover` and `ReceiveCellHandover` fail with `EIO` there, as the disk may hold an older copy of it.
+Start `cladefsd` again once the disk is back, or taken out of its configuration.
+
+From `StartCellHandover` until the target took the cell or `AbortCellHandover` took it back, it opens on no host (`EBUSY` on the source, `ENOENT` on the target).
 The reservation is in the bucket: it outlives a restart of either daemon.
 
 What to do with each outcome:
 
-| Answer | Where the cells are | Do |
+| Answer | Where the cell is | Do |
 |---|---|---|
-| `StartCellHandover` fails with `EBUSY` | On the source: one is open there still | Close it, then ask again. |
-| `StartCellHandover` fails with `ESTALE` | Reserved by another plan, or no longer the source's | Abort the other plan, then ask again. |
-| `ReceiveCellHandover` succeeds | On the target | Open them there, and call `AbortCellHandover` on the source to remove its copies. |
-| Either fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
-| `AbortCellHandover` succeeds | On the source, and no late hand-over can take them | Open them on the source, or move them by a fresh plan. |
-| `AbortCellHandover` fails with `EEXIST` | On the target | Open them there: the source's copies of the ephemeral ones are removed. |
+| `StartCellHandover` fails with `EBUSY` | On the source: open there still, or [left half promoted](#cells-an-earlier-build-left-half-promoted) | Close it, then ask again; a cell left half promoted can't move. |
+| `StartCellHandover` fails with `ESTALE` | Reserved by another plan, or no longer the source's, or this plan was aborted | Abort the other plan, then ask again, by a fresh plan if this one was aborted. |
+| `PreCopyCellHandover` or `ReceiveCellHandover` fails with `ESTALE` | Undecided: the plan was aborted, or names another host's `target_incarnation`, as when the call went to the source, or the target lost its disk and is a new host | Call `AbortCellHandover` on the source, then move the cell by a fresh plan. |
+| `ReceiveCellHandover` succeeds | On the target | Open it there, and call `AbortCellHandover` on the source, which removes its copy of an ephemeral cell. |
+| Any of these fails otherwise, or never answers | Undecided | Ask again with the same arguments, or call `AbortCellHandover` on the source, until one of the answers below. |
+| `AbortCellHandover` succeeds | On the source, and no late hand-over can take it | Open it on the source, or move it by a fresh plan. |
+| `AbortCellHandover` fails with `EEXIST` | On the target | Open it there: the source's copy, of an ephemeral cell, is removed. |
+| `AbortCellHandover` fails with `ESTALE` | Moved again since, by another plan, or reserved by one | Go by the plan that moved it last: this one's abort leaves alone what the source has of the cell. |
+
+Go by the abort's answer on the source.
+On the target, a success says only that nothing is staged there any more: if the cell is persistent, a reservation that the source sent as it crashed may still land, until the source's abort succeeds.
 
 `ENOTCONN` says that a call between the two daemons, either way, failed or went unanswered, as when one of them has just restarted and the connection to it ended.
-It doesn't say whether the target took the cells.
+It doesn't say whether the target took the cell.
 Ask again: a hand-over the target did take answers as it did.
+A target that crashed once the cell was its own installs it as it starts, before it serves.
 
 A VM's `Ordered` commits are answered from memory, and made local (on the host's disk) moments later.
 A hand-over takes them all, or fails:
@@ -775,6 +830,28 @@ If a host holding ephemeral cells is lost permanently, call `DecommissionHost(in
 An incarnation no cell names is refused with `ENOENT`, as it is most likely mistyped; `--none-ok` (`none_ok`) tombstones it anyway, for a host that may have made none.
 The daemon's own incarnation is refused with `EINVAL`.
 
+### Hand-overs of several cells that an earlier build began
+
+Builds before 2026-12-28 moved up to 64 cells by one plan.
+This build takes a plan of one cell, and refuses more with `EINVAL`.
+It reads a reservation of several cells and doesn't end it: `ReceiveCellHandover` and `AbortCellHandover` fail, and the cells open nowhere.
+Before upgrading a host, finish or abort every such hand-over it takes part in, with the build that began it.
+
+One of a single persistent cell may have been left accepted, but not finished.
+`AbortCellHandover` on its source fails with `EEXIST`, and the cell is reserved until its target finishes it: as the target starts with this build, or when `ReceiveCellHandover` is asked again.
+
+### Going back to a build before 2026-12-28
+
+A target that crashed as a persistent cell became its own finishes that as it starts, but only with this build: an earlier one leaves what was staged of the cell on the disk, and the cell doesn't open there.
+Before you start an earlier build on a host, stop `cladefsd` and look for such directories on each of its disks:
+
+```sh
+ls -d DISK/cells/*/.handover-*-*-*
+```
+
+If there is one, start this build once more, end the hand-over that it is of, if that is undecided still, and look again.
+If an earlier build runs there already, go back to this one before any host takes the cell: taken from the bucket, it lacks what its source had not uploaded.
+
 ### Cells an earlier build left half promoted
 
 Builds before 2026-12-26 could promote an ephemeral cell: turn it into a persistent one under the same ID.
@@ -783,7 +860,7 @@ This build can't, and a cell whose promotion was cut short is one of these:
 - **Its promotion had not reached the bucket:** the cell is ephemeral, and opens, moves and is deleted as any other.
 - **All its data had reached the bucket:** the cell is persistent, and any host takes it as any persistent cell.
   If its old host still has a copy marked `promoting`, `DropCell` there removes the copy alone.
-- **Its host's copy is marked `promoting`, and the bucket has none of its data:** opening it fails with `EBUSY`, and the daemon logs why.
+- **Its host's copy is marked `promoting`, and the bucket has none of its data:** opening or moving it fails with `EBUSY`, and the daemon logs why.
   Delete it, or finish its promotion with the build that began it.
 
 ## Live migration of bucket-backed cells
@@ -813,10 +890,10 @@ For a host drain with direct transfer, see [Retiring a source host](#retiring-a-
    - Call `DropCell(tenant, cell)` on the source daemon to remove its local cell directory (leaving the bucket cell intact) and stop the paused source VM process.
    - To **abort** before step 4, reopen the released cell on the paused source VM with `PATCH /cladefs/{id}` `{"state": "Open"}` and resume (`PATCH /vm` `{"state": "Resumed"}`).
 
-The direct path below moves a VM's cells as one group.
-Each member's taking record in the bucket holds a reservation, which preserves the current holder and WAL while blocking ordinary takes, including a forced WAL takeover.
-The first member's record carries the group's decision, acceptance or abort, until all other placements have been published.
-While the decision is pending, keep the source paused.
+The direct path below moves a VM's cells at the same time, each by a hand-over of its own.
+The cell's record in the bucket holds a reservation, which preserves the current holder and WAL while blocking ordinary takes, including a forced WAL takeover.
+One more write of that record ends it: by acceptance, which gives the cell to the target, or by an abort.
+While any of a VM's cells is undecided, keep the source paused.
 A timeout leaves the outcome unknown.
 
 ### Transferring live RAM directly between Linux hosts
@@ -881,17 +958,16 @@ Choose the limit for the available network, disk and memory capacity.
 
 For **each VM**, use the following sequence.
 
-1. Record one `CellHandover` plan in the manager's durable inventory.
-   Set `source_memory_cell` to the ID of this VM's memory cell.
-   Include only this VM's writable disks and SQLite cells.
+1. Record a `CellHandover` plan for each of this VM's writable disks and SQLite cells in the manager's durable inventory.
+   Set `source_memory_cell` in each to the ID of this VM's memory cell.
    No two plans may claim the same cell.
-   Use a fresh secret of 32 random bytes, one tenant, and 1–64 disk and SQLite cells in increasing ID order.
-   Include each current placement token and a strictly higher target token.
+   Use a fresh secret of 32 random bytes in each, the cell's current placement token and a strictly higher target token.
    Keep secrets, tickets, and receipts out of logs.
-   Give the plan to exactly one destination.
-2. **While the VM is running**, call `AllowCellPreCopy` on the source with that plan.
+   Give all plans of the VM to one destination, and no plan to another.
+   Make each of the calls below for all of them at the same time.
+2. **While the VM is running**, call `AllowCellPreCopy` on the source with each plan.
    Leave `committed` and `writer_epoch` zero for now.
-   Call `PreCopyCellHandover` on the destination with the same plan, the source peer address, `max_rounds` (1–16) and `stop_below_bytes`.
+   Call `PreCopyCellHandover` on the destination with the same plans, the source peer address, `max_rounds` (1–16) and `stop_below_bytes`.
    Each round makes ordered commits local, then copies new or changed 1 MiB chunks directly from the source.
    The VM and SQLite can keep writing.
    The source remains the sole writer and its normal uploads continue.
@@ -899,28 +975,28 @@ For **each VM**, use the following sequence.
    A round stops the loop if its new payload is at most the threshold.
    `transferred_bytes` counts all payload sent in the call.
    Compare `last_round_bytes` and `reused_bytes` to decide whether to pause, run more rounds or defer the move.
-   Wait for the call to finish before pausing.
+   Wait for every call to finish before pausing.
    Pre-copy is optional.
    Skipping it means sending the full local tail during the pause.
 3. Prepare fresh memory, pause, capture state with `post_copy` and start the RAM export as above.
    Stop writes to SQLite.
    **Before releasing each open cell**, call `QuiesceCellHandover` on the source with its tenant, ID and current token.
-   Put both `committed` and `writer_epoch` in its plan entry.
+   Put both `committed` and `writer_epoch` in its plan.
    Use zeros only for a cell that was already closed.
    If the writer has yet to acquire the cell, retry `EAGAIN` before release.
    The barrier makes the last commit local and lets close skip waiting for upload.
    Release disks with `PATCH /cladefs/{id}` and close SQLite.
    Even on cancellation, close and reopen quiesced cells before allowing writes again.
-4. Save the final plan durably, then pass the RAM ticket and plan to `StartCellHandover` on the source.
-   It checks that the ticket belongs to the plan's memory cell before reserving the group, then returns file digests in plan order.
+4. Save the final plans durably, then pass the RAM ticket and each plan to `StartCellHandover` on the source.
+   It checks that the ticket belongs to the plan's memory cell before reserving the cell, then returns the digest of its files.
    The closed log must reach at least the quiesced commit, and the cell must have closed with every commit it answered (`DATA_LOSS` otherwise).
    A change of writer invalidates the plan even if the placement token stayed the same and all commits uploaded.
-   Save the digests with the plan.
+   Save each digest with its plan.
    Keep the source paused and its memory export live.
-5. Send that plan, the digests and the source peer address to `ReceiveCellHandover` on the destination.
+5. Send each plan, its digest and the source peer address to `ReceiveCellHandover` on the destination.
    The receiver asks for chunks it lacks or whose contents changed, including writes captured at the pause.
-   It removes files that disappeared during upload, verifies the entire reconstructed directory against each closed source digest and syncs it to disk.
-   It publishes acceptance once for the group, installs all directories, then settles the placements.
+   It removes files that disappeared during upload, verifies the entire reconstructed directory against the closed source's digest and syncs it to disk.
+   One write of the cell's record then gives it the cell, and it installs the directory.
    The source stays authoritative until acceptance.
    The destination holds a durable copy by then.
    No `SyncCell` or `CreateCell` is needed for those disks.
@@ -929,15 +1005,15 @@ For **each VM**, use the following sequence.
    A segment still needed by local recovery can overlap data already uploaded.
    The receive response reports transferred and reused payload for this attempt.
    An already completed retry returns the receipt and zero bytes.
-6. Save the receipt from `ReceiveCellHandover`.
+6. Save the receipt from each `ReceiveCellHandover`, and go on only once every one has succeeded.
    Set up `ServePostCopyMemory`, load the captured state and resume on the destination as above.
    Wait for `WaitMemoryPostCopy` and retain its receiver ID.
-7. Save a `FinishVmMigrationRequest` with the plan, RAM ticket, receiver ID, installation receipt and destination peer.
-   Call **`FinishVmMigration` on the source**.
-   It checks the live receiver, installed cells and settled placements, then revokes only this VM's export.
+7. Save a `FinishVmMigrationRequest` for each cell, with its plan and installation receipt, the RAM ticket, the receiver ID and the destination peer.
+   Call **`FinishVmMigration` on the source** with each.
+   It checks the live receiver, the installed cell and its settled placement; the call for the last cell revokes only this VM's export.
    Skip `EndMemoryPostCopy` on this path.
    Retry the same request on reply loss or while a read is in flight.
-   After success, record completion and stop this paused source VM.
+   After the success of all of them, record completion and stop this paused source VM.
    Other VMs can still be running or copying.
 
 After all source VMs have exited, call **`FinishHostMigration`** on the source with the RAM tickets from the entire inventory, once each in any order.
@@ -949,19 +1025,19 @@ Keep the manager's inventory across restarts.
 A source daemon restart loses volatile RAM, tickets and completion records.
 A fresh daemon cannot certify a previous drain, even if it has no live VMs.
 
-**To cancel while the VM is still running**, stop scheduling rounds and call `CancelCellPreCopy` on the source and then the destination with the original plan.
+**To cancel while the VM is still running**, stop scheduling rounds and call `CancelCellPreCopy` on the source and then the destination with each original plan.
 This revokes the grant and discards staging without changing the bucket head.
 Live grants and temporary files expire after `[peers].migration_idle_secs` of inactivity (five minutes by default) or a daemon restart.
 Repeat pre-copy with a fresh grant before pausing if staging was lost.
-Use the same secret, cell list and tokens when filling in the writer barriers.
+Use the same secret, cell and tokens when filling in the writer barriers.
 
-If a receive times out or the destination restarts, retry the same receive with the original plan and digests before opening any cells.
-After acceptance the destination can finish installation from its own disk.
+If a receive times out or the destination restarts, retry the same receive with the original plan and digest before opening any cells.
+After acceptance the destination finishes installation from its own disk, by itself if it restarted.
 To cancel before acceptance, stop the destination attempt, call `AbortCellHandover` on the source and retry a lost reply with the same plan.
 Once that succeeds, call `AbortCellHandover` on the destination to remove staged files.
 Revoke the RAM export, reopen the source cells and resume.
 Use a fresh plan for another move.
-An accepted group cannot roll back.
+An accepted cell cannot roll back: if another of the VM's can't move, move it back by a plan of its own, once `DropCell` has removed the source's old copy.
 If the outcome is ambiguous, leave the source paused.
 Never force-drop the WAL to unblock migration.
 
@@ -1037,7 +1113,9 @@ Any host program can load it into SQLite (Linux, SQLite >= 3.21; requires `/dev/
 
 - **Linux VM memory and cgroups.**
   The VM process's cgroup accounts for private DAX pages until reclaimed, including clean private pages retained across flushes.
-  Size each VM's cgroup for guest RAM + private pages together, leave `memory.swap.max` non-zero (e.g. `max`) so `cladefsd`'s memory governor can proactively swap cold anonymous RAM into zram under pressure.
+  Size each VM's cgroup for guest RAM + private pages together, leave `memory.swap.max` non-zero (e.g. `max`) so that [shared reclaim](#governed-mode-recommended-on-vm-hosts) can move its cold RAM to zram as the host runs short.
+  Give each VM a cgroup of its own, with no other service in it: the governor goes by that cgroup's size and memory pressure as the VM's.
+  A VM in the daemon's cgroup has none of its own, and adds nothing to what is reclaimed.
 - **Free page reporting: not always on.**
   With Firecracker's virtio-balloon `free_page_reporting`, the guest reports the memory it frees about 2 s later and Firecracker discards it, so the guest's next touch of each page faults on the host (about 22 µs, against about 2 µs for a fault the guest takes alone).
   A guest that frees and reuses memory, such as one running builds, pays that on every reuse: one deployment measured 38–40 s, against 4–7 s with reporting off, to touch 6 GiB on a 16 GiB guest.
@@ -1114,7 +1192,7 @@ Key metric families present from boot:
 | `cladefsd_grpc_client_calls_total`, `_errors_total`, `_duration_seconds` | Outbound peer gRPC calls (parts, migrations). |
 | `cladefsd_migrations{state}`, `cladefsd_migrations_total{outcome}`, `cladefsd_migration_rounds_total`, `cladefsd_migration_sent_bytes_total`, `cladefsd_migration_taken_bytes_total` | Hand-overs of cells of either kind: cells being taken from other hosts (`taking`), outcomes (`offered`, `taken_back`, `moved_here`), rounds of live copies, and bytes transferred. |
 | `cladefsd_page_cache_bytes`, `_dirty_bytes`, `_writeback_bytes`, `_stuck_bytes`, `_limit_bytes`, `_dirty_limit_bytes`, `_flush_stalls_total`, `_flush_stalled_seconds_total`, `_flusher_died` | Cell page cache residency, dirty/writeback/stuck bytes, limits, writer stalls, and flusher health. |
-| `cladefsd_memory_full`, `_pressure`, `_thrashing`, `_full_entered_total`, `_refaults_total`, `_refaults_per_second`, `_floor_bytes`, `_target_bytes`, `_psi_some_avg10_bps`, `_psi_full_avg10_bps`, `_kernel_cold_harvested_bytes_total`, `cladefsd_vm_reclaim_bytes_total`, `_attempts_total`, `_errors_total` | Memory governor state, floor/target, PSI (basis points), refaults, `cachestat(2)` cold-slab harvests, and proactive VM `memory.reclaim` activity (also returned by `GetStats`). |
+| `cladefsd_memory_full`, `_pressure`, `_thrashing`, `_full_entered_total`, `_refaults_total`, `_refaults_per_second`, `_floor_bytes`, `_target_bytes`, `_psi_some_avg10_bps`, `_psi_full_avg10_bps`, `_kernel_cold_harvested_bytes_total`, `cladefsd_vm_reclaim_bytes_total`, `_attempts_total`, `_errors_total` | Memory governor state, floor/target, PSI (basis points), refaults, cold cache evicted once half swapped out (`_kernel_cold_harvested_`), and shared reclaim: the cold memory of the daemon and its VMs together the kernel took as asked, the requests made, and those refused (`cladefsd_vm_reclaim_*`; also returned by `GetStats`). |
 | `cladefsd_host_disk_*_bytes{device}`, `cladefsd_host_disk_pressure`, `_cap_bytes`, `_cache_cap_bytes`, `_state`, `_placement`, `cladefsd_part_cache_shard_state` | Per-disk (`MAJOR:MINOR`) size, free, headroom, allowance, cells/unframed/reserved/pledged/cache/spare/other bytes, pressure, caps, health state, placement mode, and part-cache shard health. |
 | `cladefsd_peer_wal_info{incarnation}`, `cladefsd_peer_wal_active_replicas` | Process-scoped Peer WAL incarnation UUID and count of active backup replicas held on local NVMe (byte usage is accounted under `cladefsd_host_disk_wal_bytes{device}`). |
 | `cladefsd_otel_spans_exported_total`, `_dropped_total`, `_failed_total` | OTLP span export counters (enable via `[telemetry].otlp = true`; see [`docs/tracing.md`](tracing.md)). |
@@ -1152,7 +1230,7 @@ curl -X POST http://ZPAGES/z/log    # reset to startup filter
 | `CladefsdMemoryExhausted` | critical | `cladefsd_memory_exhausted_arenas > 0` for 5m: reads failing with `ENOMEM`. |
 | `CladefsdMemoryLeaked` | warning | `cladefsd_memory_leaked_bytes > 0`: daemon bug. |
 | `CladefsdMemoryThrashing` | warning | `cladefsd_memory_thrashing == 1` for 5m: DAX extent cache refault-thrashing under pressure. |
-| `CladefsdVmReclaimFailing` | warning | `cladefsd_vm_reclaim_errors_total` rising for 10m: proactive VM `memory.reclaim` failing. |
+| `CladefsdVmReclaimFailing` | warning | `cladefsd_vm_reclaim_errors_total` rising for 10m: the kernel refuses shared reclaim; the daemon's log names the `memory.reclaim` it can't write. |
 | `CladefsdHeapOverBudget` | warning | `cladefsd_process_anon_over_budget_total` increased in 15m: heap exceeded budget. |
 | `CladefsdVmProcessesWedged` | warning | `cladefsd_vm_processes_wedged > 0` for 15m: killed VM processes have not exited. |
 | `CladefsdDiskPressure` | warning | `cladefsd_host_disk_pressure == 1` for 10m: uploads urged, tenants held to weighted shares. |
@@ -1323,12 +1401,17 @@ Host by host if every host has `[bucket] ratchet = "manual"`, the default; under
    - clean completion logs `drained in ...: every cell closed` and exits `0`: every commit is in the bucket.
      Timeout logs what remained and exits `1`; so does a cell whose uploader failed with commits not uploaded, now or earlier in the daemon's life, unless it was opened and uploaded since, a cell that closed without its last commits, unless a VM opened it since, and an export or FUSE disk file that didn't close.
      **On exit `1`, keep the host's disk:** it may hold the only copy of those commits, which the next daemon to open their cells there uploads.
-4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`, `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit using your deployment system.
+4. **Bring a governed host to what the new build requires** (once, coming from a build without shared reclaim, whose `--doctor` takes no `--daemon`):
+   - Turn every swap off but zram's ([how](#host-prerequisites-and-cladefsd---doctor)): the new daemon refuses to start beside one on a disk.
+   - Remove `MemoryLow=`, `MemoryMin=`, `MemoryHigh=` and `MemoryMax=` from the daemon's unit, its drop-ins and its slice, then `systemctl daemon-reload`.
+   - If `[memory].vm_cgroup_delegated = true`, give the daemon's user the `memory.reclaim` of the lowest cgroup over the daemon and its VMs too, beside each VM's own, which was enough before.
+   - If that cgroup is the root (the new build's `cladefsd --doctor --daemon PID --vm PID` names it, beside the old daemon too), set `MemorySwapMax=0` on any other service of the host whose memory must not be swapped out.
+5. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`, `libsqlite_cladefs_ext.so` (if used), and Firecracker together from the same build commit using your deployment system.
    Boot new VMs with a matching guest driver.
-5. **Start `cladefsd` and verify:** check health (`SERVING`), `cladefsd_build_info{commit="..."} 1` on `/metrics`, and `cladefsctl formats <BUCKET_URL>`.
+6. **Start `cladefsd` and verify:** run `cladefsd --doctor` with the daemon's config, check health (`SERVING`), `cladefsd_build_info{commit="..."} 1` on `/metrics`, and `cladefsctl formats <BUCKET_URL>`.
    Re-issue `Grant` for every tenant (grants do not persist across restarts).
-6. **Uncordon the host** and migrate/schedule VMs back (`cladefsd_vm_build_info` confirms VMs are running on the new Firecracker build).
-7. **Ratchet (under `"manual"`):** once **every** host and `cladefs-gc` runs the new build, `CladefsdBuildsDiffer` is clear and you no longer need to go back, run `cladefsctl ratchet <BUCKET_URL>`.
+7. **Uncordon the host** and migrate/schedule VMs back (`cladefsd_vm_build_info` confirms VMs are running on the new Firecracker build).
+8. **Ratchet (under `"manual"`):** once **every** host and `cladefs-gc` runs the new build, `CladefsdBuildsDiffer` is clear and you no longer need to go back, run `cladefsctl ratchet <BUCKET_URL>`.
 
 ### Rolling back
 

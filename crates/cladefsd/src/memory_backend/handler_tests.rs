@@ -1051,7 +1051,7 @@ fn disk_commit_memory_governs_active_pooled_and_wakes_waiters_on_release() {
 #[cfg(target_os = "linux")]
 mod uffd_eagain_tests {
     use super::*;
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::collections::{BTreeMap, VecDeque};
     use std::os::fd::BorrowedFd;
     use std::sync::Mutex;
 
@@ -1080,8 +1080,8 @@ mod uffd_eagain_tests {
         call_count: usize,
         /// Optional VMA boundary: any multi-page call straddling this address returns `ENOENT`.
         vma_split: Option<u64>,
-        /// Unmapped single-page addresses that always return `ENOENT`.
-        unmapped: BTreeSet<u64>,
+        /// Pages that can't be filled, and the error each returns: `ENOENT` where nothing is mapped.
+        failing: BTreeMap<u64, i32>,
         /// Recorded `(op, start, len)` calls to assert partial progress never re-sends a prefix.
         calls: Vec<(&'static str, u64, u64)>,
         /// Recorded `(start, len)` wake calls.
@@ -1106,7 +1106,7 @@ mod uffd_eagain_tests {
                 scripts: VecDeque::new(),
                 call_count: 0,
                 vma_split: None,
-                unmapped: BTreeSet::new(),
+                failing: BTreeMap::new(),
                 calls: Vec::new(),
                 wakes: Vec::new(),
                 wps: Vec::new(),
@@ -1141,8 +1141,10 @@ mod uffd_eagain_tests {
             {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
             }
-            if len == self.ps && self.unmapped.contains(&start) {
-                return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+            if len == self.ps
+                && let Some(&errno) = self.failing.get(&start)
+            {
+                return Err(std::io::Error::from_raw_os_error(errno));
             }
             Ok(())
         }
@@ -1164,11 +1166,11 @@ mod uffd_eagain_tests {
             let mut copied = 0u64;
             while copied < len {
                 let addr = start + copied;
-                if self.unmapped.contains(&addr) {
+                if let Some(&errno) = self.failing.get(&addr) {
                     return if copied > 0 {
                         Ok(uffd::FillOutcome::Again { copied })
                     } else {
-                        Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+                        Err(std::io::Error::from_raw_os_error(errno))
                     };
                 }
                 if self.pages.contains_key(&addr) {
@@ -1371,7 +1373,7 @@ mod uffd_eagain_tests {
         }
 
         // Single unmapped page must still fail hard with ENOENT.
-        fake_vma.state().unmapped.insert(base + 10 * ps);
+        fake_vma.state().failing.insert(base + 10 * ps, libc::ENOENT);
         {
             let mut ops = uffd::Ops::new(
                 &fake_vma,
@@ -1552,6 +1554,7 @@ mod uffd_eagain_tests {
                 wake: WakePolicy::Wake,
                 write_protect: true,
                 stale_fallback: false,
+                ahead: false,
             },
         )
         .unwrap();
@@ -1597,6 +1600,7 @@ mod uffd_eagain_tests {
                 wake: WakePolicy::DontWake,
                 write_protect: false,
                 stale_fallback: false,
+                ahead: false,
             },
         )
         .unwrap();
@@ -1632,6 +1636,7 @@ mod uffd_eagain_tests {
                 wake: WakePolicy::DontWake,
                 write_protect: false,
                 stale_fallback: false,
+                ahead: false,
             },
         )
         .unwrap();
@@ -1643,7 +1648,7 @@ mod uffd_eagain_tests {
             );
         }
         let fake_unmapped = FakeUffd::new(ps);
-        fake_unmapped.state().unmapped.insert(base);
+        fake_unmapped.state().failing.insert(base, libc::ENOENT);
         let err = faults::install_inner_on(
             &regions,
             daemon.runtime().handle(),
@@ -1658,10 +1663,59 @@ mod uffd_eagain_tests {
                 wake: WakePolicy::DontWake,
                 write_protect: false,
                 stale_fallback: false,
+                ahead: false,
             },
         )
         .unwrap_err();
         assert!(err.to_string().contains("installing"), "{err}");
+
+        // 4. Pages no fault waits for (`ahead`) neither end the VM nor hold it up.
+        let mut install = |regions: &[Region], uffd: &FakeUffd, page: u64, count: u64, ahead| {
+            faults::install_inner_on(
+                regions,
+                daemon.runtime().handle(),
+                uffd,
+                &mut pending_split,
+                &mut never_stop,
+                0,
+                page * ps,
+                count * ps,
+                InstallOptions {
+                    refetch: RefetchPolicy::PresentOnly,
+                    wake: WakePolicy::DontWake,
+                    write_protect: false,
+                    stale_fallback: false,
+                    ahead,
+                },
+            )
+        };
+        let installed = |uffd: &FakeUffd| -> Vec<u64> {
+            uffd.state().pages.keys().map(|address| (address - base) / ps).collect()
+        };
+        // One is left to what the VM process mapped there since.
+        assert_eq!(install(&regions, &fake_unmapped, 0, 2, true).unwrap(), None);
+        assert_eq!(installed(&fake_unmapped), [1]);
+        // The host has no memory to bring page 1 back from swap: page 2's fault, answered before,
+        // stays so, and one that waits for page 1 fails.
+        for errno in [libc::ENOMEM, libc::EFAULT] {
+            let fake_swapped = FakeUffd::new(ps);
+            fake_swapped.state().failing.insert(base + ps, errno);
+            assert_eq!(install(&regions, &fake_swapped, 2, 1, false).unwrap(), None);
+            assert_eq!(install(&regions, &fake_swapped, 0, 4, true).unwrap(), None);
+            install(&regions, &fake_swapped, 1, 1, false).unwrap_err();
+            assert_eq!(installed(&fake_swapped), [0, 2], "errno {errno}");
+        }
+        // The process's mappings change: no wait for that to end, nor an event read here.
+        let fake_changing = FakeUffd::new(ps);
+        fake_changing.state().mmap_changing = 1;
+        fake_changing.state().queue.push_back(Next::Event);
+        assert_eq!(install(&regions, &fake_changing, 0, 4, true).unwrap(), None);
+        assert_eq!(fake_changing.state().calls.len(), 1);
+        assert_eq!(fake_changing.state().queue.len(), 1);
+        // Not where the VM maps it: nothing is copied into the VM.
+        let fake_moved = FakeUffd::new(ps);
+        assert_eq!(install(&regions_copy, &fake_moved, 0, 4, true).unwrap(), None);
+        assert!(fake_moved.state().calls.is_empty());
 
         cached.unplace(0..pages_total);
         drop(regions);

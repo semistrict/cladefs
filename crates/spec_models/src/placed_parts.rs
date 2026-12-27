@@ -101,6 +101,9 @@ impl State {
         })
     }
 
+    /// The daemon installs none as a copy. It says nothing of those the host's KVM makes of what
+    /// the daemon installed shared, one of each page a guest faults on (`Vm::install_around`,
+    /// `memory_backend::handler::faults`): the `shared-reclaim` VM case counts them.
     pub fn no_copies(&self) -> bool {
         (0..NUM_OFFSETS).all(|o| !matches!(self.pte[o], Pte::Priv { copied: true, .. }))
     }

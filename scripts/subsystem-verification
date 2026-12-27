@@ -40,7 +40,7 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
   bin/cladefs-gc-fill.rs
 e2e //crates/bucket_cell:gc_explain_test bucket_cell/tests/gc_explain.rs cli_never_probes_or_publishes_partial_savings
   bin/cladefs-gc.rs
-e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/head/handover.rs one_decision_survives_each_prefix_of_publication
+e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/head/handover.rs a_persistent_cells_hand_over_moves_its_placement_or_nothing
   head/handover.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/samples.rs a_hand_over_names_its_cells_and_another_writer
   layout/transfer.rs samples.rs
@@ -170,7 +170,7 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs untouched_ram_survives_source_removal_and_peer_churn
   post_copy.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs retire_only_after_every_peer_has_ram_and_installed_cells
-  migration/handover.rs migration/handover/pre_copy.rs
+  migration/handover.rs migration/handover/pre_copy.rs migration/handover/stage.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_steady_state_commits_without_bucket_writes
   peer_wal.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/post_copy.rs peer_reads_stay_within_one_ram_region
@@ -191,6 +191,14 @@ shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/export.rs a_waiting
   export.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/drain.rs drain_waits_for_admitted_calls_and_their_cleanup
   drain.rs
+# The whole path, with the kernel's reclaim, is the guest case `shared-reclaim`
+# (guest/tests/test_cases/src/test_shared_reclaim.rs), which is no Bazel test to name here.
+transient //crates/cladefsd:cladefsd_test cladefsd/src/governor/reclaim.rs requests_at_once_share_one_budget
+  governor/reclaim.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/governor/cgroup.rs the_common_cgroup_is_found_by_whole_names
+  governor/cgroup.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/governor/swap.rs only_zram_passes_for_zram
+  governor/swap.rs
 transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_upload_again_once_their_bucket_is_reached_again
   boot.rs control/cells.rs control/disks_stats.rs control/exports.rs control/migration.rs
   control/mod.rs control/status.rs control/tenants_kms.rs control/transport.rs

@@ -333,8 +333,9 @@ pub struct MemoryConfig {
     /// `limit / 8`).
     #[serde(default)]
     pub floor: Option<ByteSize>,
-    /// Allow proactive VM `memory.reclaim` without `CAP_DAC_OVERRIDE` when VM cgroups are
-    /// delegated to `cladefsd`'s user.
+    /// Whether the lowest cgroup over the daemon and its VMs, and each VM's, is delegated to
+    /// `cladefsd`'s user, who may then write their `memory.reclaim`, as shared reclaim does, without
+    /// `CAP_DAC_OVERRIDE`.
     #[serde(default)]
     pub vm_cgroup_delegated: Option<bool>,
     /// Per-VM clean private DAX page target (bytes) when reclaiming under host or VM-cgroup memory
