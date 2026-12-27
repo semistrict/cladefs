@@ -6,17 +6,28 @@
 
 use super::*;
 
+/// What a placement ([`place`]) is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placing {
+    /// A fork just made, which no placement has had: any token may be its first.
+    NewFork,
+    /// A copy this host has, at the token of its placement or, never placed, the daemon's own,
+    /// whose level the call may ask for.
+    Copy { require_fsync: Option<bucket_cell::layout::Fsync> },
+}
+
 /// Places the cell at `path` on `daemon` at the placement whose fencing token is `token`,
 /// synchronously fencing the bucket head before returning `Ok(())` when the cell is a closed
 /// live bucket-backed cell whose record carries a lower token (doc-33, boards 16432, 16433,
 /// review 859 findings 5027, 5028). When `require_fsync` is `Some(Fsync::Wal)`, verifies
 /// atomically under the exclusive cell hold that the cell's bucket head is `Fsync::Wal`
-/// (returning `ENOTSUP` otherwise) before mutating local or bucket state.
+/// (returning `ENOTSUP` otherwise) before mutating local or bucket state. `ESTALE`, and nothing
+/// changed, if a later placement has the cell here (board 20470).
 pub(crate) async fn place(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     token: u64,
-    require_fsync: Option<bucket_cell::layout::Fsync>,
+    placing: Placing,
 ) -> Result<bucket_cell::layout::Fsync, CellError> {
     // Which a hand-over's offer of the cell holds too.
     let _held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
@@ -42,7 +53,8 @@ pub(crate) async fn place(
     if is_ephemeral_dir(&path).await? {
         return Err(Errno::ENOTSUP.into());
     }
-    let require_wal = require_fsync == Some(bucket_cell::layout::Fsync::Wal);
+    let wal = Some(bucket_cell::layout::Fsync::Wal);
+    let require_wal = matches!(placing, Placing::Copy { require_fsync } if require_fsync == wal);
     if require_wal {
         let meta_path = path.clone();
         let meta = blocking(move || {
@@ -81,9 +93,13 @@ pub(crate) async fn place(
     }
     let host = daemon.host.clone();
     let place_path = path.clone();
+    let placing_on = Arc::clone(daemon);
     let (meta, hint) = blocking(move || {
         if bucket_cell::buggify_fault!("cells::place_io", 0.10) {
             return Err(Errno::EIO);
+        }
+        if placing != Placing::NewFork && token < placement_token_on(&placing_on, &place_path)? {
+            return Err(Errno::ESTALE);
         }
         Ok(local_cell::place_host_local_with_hint_on(host.local(), &place_path, token, false)
             .map_err(cladefs_core::Error::new)
@@ -252,7 +268,7 @@ pub(super) fn state_of(
 pub(super) fn placement_token_on(daemon: &Daemon, path: &Path) -> Result<u64, Errno> {
     let placed = local_cell::upload::blocking(|| local_cell::host_token(path)).map_err(|err| {
         log::warn!("cladefsd: reading the placement of {}: {err:#}", path.display());
-        Errno::EIO
+        cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
     })?;
     placed.map_or_else(|| daemon_token_on(daemon), Ok)
 }

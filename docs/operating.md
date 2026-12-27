@@ -342,6 +342,9 @@ A bucket-backed cell has **one writer at a time**, enforced by conditional write
   - If `token < head.token`, the take fails with `ESTALE` (`Error::Stale`).
   - If `token >= head.token`, the host advances `head.epoch` and writes its `token` into the head, fencing any earlier placement with a lower token so a partitioned host can never reclaim or delete the cell.
   - Because `>=` is allowed, the same placement can reopen its cell after a VM or daemon restart using the same token; moving a cell to another host requires a strictly greater token.
+- `PlaceCell` never takes a copy back to an earlier placement: with a token lower than the one this host has the cell by, it fails with `ESTALE` and changes nothing.
+  A copy that no call gave a token is at the daemon's own `[daemon].token`.
+  Only a new fork may start lower: `ForkCell.token` is its first placement.
 - `StatCell` reports `placement_token` (this host's placement token for the cell, whether open or closed) and `taken_token` (the token currently held by an active uploader).
 
 ### Formatting a bucket
@@ -779,7 +782,10 @@ A VM's memory cell, if it is ephemeral, moves as any other of its cells.
 2. **At cutover, once the VM has closed its cells:** `StartCellHandover(plan)` on the source closes the cell and offers it.
    An ephemeral cell needs no `QuiesceCellHandover`, which refuses it.
 3. `ReceiveCellHandover(plan, peer, digests, offers)` on the target moves it, `digests` and `offers` being what `StartCellHandover` returned.
-4. `AbortCellHandover(plan)` on the source, at any time, ends the hand-over and says where the cell is.
+4. `FinishCellHandover(plan)` on the source, once the target has the cell, removes the source's copy of it.
+   Keep which host the source is: a persistent cell's plan doesn't name it, and any host with no copy of the cell answers that it has none, which is success.
+
+To give a hand-over up instead, or if its outcome isn't known, call `AbortCellHandover(plan)` on the source, at any time: it ends the hand-over and says where the cell is.
 
 If one of a VM's cells can't move, see [When only some cells of a VM moved](#when-only-some-cells-of-a-vm-moved).
 
@@ -794,13 +800,21 @@ What to do with each outcome:
 |---|---|---|
 | `StartCellHandover` fails with `EBUSY` | On the source: open there still, or offered by another plan, or [left half promoted](#cells-an-earlier-build-left-half-promoted) | Close it, or abort the other plan, then ask again; a cell left half promoted can't move. |
 | `PreCopyCellHandover` or `ReceiveCellHandover` fails with `ESTALE` | As its head says: the offer ended, or a `CreateCell` or another plan brought the cell to the target, or the plan names another host's `target_incarnation`, as when the call went to the source, or the target lost its disk and is a new host | Call `AbortCellHandover` on the source, then move the cell by a fresh plan. |
-| `ReceiveCellHandover` succeeds | On the target | Open it there. |
-| Any of these fails otherwise, or never answers | As its head says | Ask again with the same arguments, or call `AbortCellHandover` on the source, as often as it takes to get one of the answers below. |
+| `ReceiveCellHandover` succeeds | On the target | Open it there, and call `FinishCellHandover` on the source. |
+| `FinishCellHandover` succeeds | Where `ReceiveCellHandover` put it, or a later move since, which may be back to the source; the copy that this plan left is gone for good | Nothing more: the move is over. |
+| `FinishCellHandover` fails with `EBUSY` | On the source: it has yet to move | Call `ReceiveCellHandover` until it succeeds, then ask again. |
+| `FinishCellHandover` fails with `EAGAIN` | No longer on the source, whose copy is in use for a moment | Ask again. |
+| `FinishCellHandover` fails with `ESTALE` | As its head says. The host asked has no copy that this plan left, and the cell didn't move by this plan, or is back on that host, or the call went to the target; or the host that got it was decommissioned, and the source keeps its copy | Nothing: no copy that this plan left is in the way. |
+| `FinishCellHandover` fails otherwise, or never answers | As its head says; the source may still have the copy that this plan left | Ask again. |
+| `StartCellHandover`, `PreCopyCellHandover` or `ReceiveCellHandover` fails otherwise, or never answers | As its head says | Ask again with the same arguments, or call `AbortCellHandover` on the source, as often as it takes to get one of the answers below. |
 | `AbortCellHandover` succeeds | On the source, and no late move can land | Open it on the source, or move it by a fresh plan. |
-| It fails with `EEXIST` | No longer on the source: on the target, or where another plan moved it, or a `CreateCell` took it | Open it there. `ReceiveCellHandover`, asked again, succeeds only while the cell is where this plan moved it. |
-| It fails with `ENOENT` | Nowhere: it was deleted | Nothing. |
-| It fails with `EIO` | On the source, on a disk that can't be read, and may move yet | Bring the disk back, then ask again. |
+| `AbortCellHandover` fails with `EEXIST` | No longer on the source: on the target, or where another plan moved it, or a `CreateCell` took it | Open it there, and call `FinishCellHandover` on the source; if a `CreateCell` took it, read what that leaves behind first, below. `ReceiveCellHandover`, asked again, succeeds only while the cell is where this plan moved it. |
+| `AbortCellHandover` fails with `ENOENT` | Nowhere: it was deleted | Nothing. |
+| `AbortCellHandover` fails with `EIO` | On the source, on a disk that can't be read, and may move yet | Bring the disk back, then ask again. |
 
+- **A cell that a `CreateCell` took has what the bucket had of it, and what its Peer WAL backup did**, unlike one that a plan moved, which has all.
+  Other commits, which the source never uploaded, are in the source's copy alone, and the cell can't have them back.
+  `FinishCellHandover` removes them with that copy, as `DropCell` does: until then a persistent cell's fail the source's drain.
 - **An offer outlives its daemon.**
   After the source restarts, `AbortCellHandover` still takes back what the daemon before it offered.
 - **Opening the cell on its source takes it back too**, with a write of the head first.
@@ -809,9 +823,11 @@ What to do with each outcome:
   Another plan's is refused with `EBUSY` until the first moved the cell or was aborted.
   A copy made ahead by another plan is no offer: it stops nothing, and is dropped.
 
-The source removes its copy of the cell once the head names another host, at the latest a quarter of `[peers].migration_idle_secs` later.
-`AbortCellHandover` on the source once the cell moved (`EEXIST`) has it do so at once.
-It keeps it for as long as the winner is decommissioned (`DecommissionHost`, below), as its copy may be the last.
+`FinishCellHandover` is how the source's copy goes at a time you know: once it succeeds, the copy is gone, and no power loss brings it back.
+The source removes a copy of an ephemeral cell by itself too, once the head names another host, at the latest a quarter of `[peers].migration_idle_secs` later.
+A persistent cell's stays until then, or until `DropCell`, and [holds up the source's drain](#retiring-a-source-host).
+However late it is asked, `FinishCellHandover` removes the directory that its own plan left and no other, so that it never harms a cell that came back.
+The source keeps its copy of an ephemeral cell if the winner is decommissioned (`DecommissionHost`, below), as its copy may be the last.
 If the source was lost before the cell moved, the target keeps the copy it made until the source is decommissioned.
 
 `ENOTCONN` says that a call between the two daemons, either way, failed or went unanswered, as when one of them has just restarted and the connection to it ended.
@@ -993,9 +1009,9 @@ For **each VM**, use the following sequence.
    Record completion and stop this paused source VM.
    Other VMs can still be running or copying.
 8. Remove the source's old copies of the cells.
-   Call `DropCell` for each persistent cell, and `AbortCellHandover` with its plan for each ephemeral one, which answers `EEXIST` as the destination has the cell.
+   Call `FinishCellHandover` on the source with each cell's plan, until it succeeds: the copy is gone.
    A persistent cell's old copy may hold commits that the bucket lacks and only the destination uploads now: left there, it makes the source's drain fail.
-   Get an answer to each before the cell moves back to this host: `DropCell` names no plan, and one that arrives late would remove the cell's new copy.
+   Don't use `DropCell` for this: it names no plan, and one that arrives late would remove the cell itself if it has come back.
 
 After the last of the VMs it inventoried has left, the manager stops the source daemon with SIGTERM.
 The daemon exits cleanly if nothing it had answered for is on its disk alone.
@@ -1043,7 +1059,7 @@ To resume the source after aborts that found every cell there, revoke the RAM ex
 Use fresh plans, with fresh secrets, for another move.
 Never force-drop the WAL to unblock migration.
 
-A bucket-backed cell's directory on the source stays after the move until `DropCell`, or until the host is retired.
+A bucket-backed cell's directory on the source stays after the move until `FinishCellHandover`, `DropCell`, or the host's end.
 `DropCell` of a cell that is offered and hasn't moved is refused with `EBUSY`: abort its hand-over first.
 
 The bucket must be reachable for metadata operations.

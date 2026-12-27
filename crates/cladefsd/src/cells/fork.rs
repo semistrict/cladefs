@@ -318,7 +318,7 @@ pub(crate) async fn fork_version_with_fsync(
     if capacity == 0 && fsync != bucket_cell::layout::Fsync::Wal {
         drop(held);
         if let Some(token) = token
-            && let Err(err) = place(daemon, path.clone(), token, None).await
+            && let Err(err) = place(daemon, path.clone(), token, Placing::NewFork).await
         {
             retire_failed_fork(daemon, child, path, &err).await;
             return Err(err);

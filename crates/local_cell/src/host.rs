@@ -997,8 +997,21 @@ pub fn place_host_local_with_hint_on(
     Ok((meta, hint))
 }
 
+/// cladefs: the error of placing a cell at a placement before the one it is at ([`place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the cell is placed at token {placed}, later than {token}")]
+pub struct PlacedLater {
+    /// The token of the placement the cell is at.
+    pub placed: u64,
+    /// The token it was to be placed at.
+    pub token: u64,
+}
+
 /// cladefs: places the cell in `dir` at the placement whose fencing token is `token`, its takings
 /// forced if `force`, as [`place_host_on`] places a host's cell: its description rewritten, durably.
+/// [`PlacedLater`], and nothing changed, if a later placement has it: a control plane's late call is
+/// not to have the cell's own copy taken for an older one, which opens nowhere, and which the
+/// hand-over away from that placement removes (board 20470).
 pub fn place<D: Dir>(dir: &D, token: u64, force: bool) -> Result<(), Error> {
     place_meta(dir, token, force).map(|_| ())
 }
@@ -1008,6 +1021,9 @@ pub(crate) fn place_meta<D: Dir>(dir: &D, token: u64, force: bool) -> Result<Liv
     let mut text = vec![0; file.size()? as usize];
     file.read_at(&mut text, 0).context("reading the description")?;
     let mut described = CellFile::parse(std::str::from_utf8(&text)?)?;
+    if let Some(placed) = described.token.filter(|placed| *placed > token) {
+        return Err(PlacedLater { placed, token }.into());
+    }
     // A forced taking's report stays its placement's, which placing again at its token is.
     if described.token != Some(token) {
         described.forced_after = None;

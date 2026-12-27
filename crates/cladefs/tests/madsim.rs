@@ -33,6 +33,8 @@ mod post_copy;
 mod read_only;
 #[path = "madsim/reopen.rs"]
 mod reopen;
+#[path = "madsim/rolling.rs"]
+mod rolling;
 #[path = "sim/mod.rs"]
 pub mod sim;
 #[path = "madsim/sqlite.rs"]
@@ -183,6 +185,62 @@ async fn two_daemons_boot_as_hosts_and_one_takes_the_others_cell() {
         })
         .await
         .unwrap();
+}
+
+/// A copy is never placed back at an earlier placement (board 20470): not before the one it is at,
+/// nor, never placed, before its daemon's. A fork just made has had none: any token is its first.
+#[madsim::test]
+async fn only_a_new_fork_is_placed_before_its_daemons_token() {
+    use cladefs::cladefsd::control::proto::{FsyncLevel, MakeVersionRequest, PlaceCellRequest};
+    const DAEMONS: u64 = 2;
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    // The backups that a `Wal` cell needs.
+    let (_nodes, _roots) = hosts_keeping(3, &bucket, Kept::peers(3));
+    let client = manager();
+    let placing = async move {
+        let mut daemon = connect(2).await;
+        let made = CreateCellRequest {
+            capacity: 64 << 20,
+            kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
+            ..CreateCellRequest::default()
+        };
+        let made = daemon.create_cell(made).await.unwrap().into_inner();
+        let (tenant, base) = (made.tenant, made.cell);
+        let versioning = MakeVersionRequest { tenant, cell: base, keep_last: 0 };
+        let version = daemon.make_version(versioning).await.unwrap().into_inner().version;
+        daemon.sync_cell(SyncCellRequest { tenant, cell: base }).await.unwrap();
+        let place = |cell, token| {
+            let request = PlaceCellRequest { tenant, cell, token, require_fsync: None };
+            async move { connect(2).await.place_cell(request).await.map(drop) }
+        };
+        let token_of = |cell| async move {
+            let stat = connect(2).await.stat_cell(StatCellRequest { tenant, cell }).await;
+            stat.unwrap().into_inner().placement_token
+        };
+        let refused = |answer: Result<(), tonic::Status>| {
+            let errno = cladefs::cladefsd::control::errno(&answer.unwrap_err());
+            assert_eq!(errno, Some(cladefs::Errno::ESTALE));
+        };
+        refused(place(base, DAEMONS - 1).await);
+        assert_eq!(token_of(base).await, DAEMONS);
+        for fsync in [FsyncLevel::Ordered, FsyncLevel::Wal] {
+            let forking = ForkCellRequest {
+                tenant,
+                cell: base,
+                version,
+                token: Some(DAEMONS - 1),
+                fsync: fsync.into(),
+                ..Default::default()
+            };
+            let fork = daemon.fork_cell(forking).await.unwrap().into_inner().cell;
+            assert_eq!(token_of(fork).await, DAEMONS - 1, "{fsync:?}");
+            place(fork, DAEMONS + 3).await.unwrap();
+            refused(place(fork, DAEMONS + 2).await);
+            assert_eq!(token_of(fork).await, DAEMONS + 3, "{fsync:?}");
+        }
+    };
+    client.spawn(placing).await.unwrap();
 }
 
 /// Board 16305 (doc-33, "Cells made off the bucket path"; the spec's `recordBeforeUpload`): a cell
@@ -927,6 +985,10 @@ fn sim_corpus_reaches_all_modes_and_buggify_sites() {
         "move_of_a_taken_cell_refused",
         "ephemeral_kept_from_a_replaced_host",
         "plan_aborted_late",
+        "plan_finished_late",
+        "handover_finished_too_soon",
+        "ephemeral_source_copy_removed",
+        "persistent_source_copy_removed",
         "disk_taken_out",
         "closed_with_its_disk_out",
         "daemon_stopped",
@@ -1989,8 +2051,7 @@ async fn offered(source: u8, moving: CellMove) -> Result<CellMove, tonic::Status
 }
 
 /// Hands the cell of `moving` over from host `source` to host `target`, each call asked again as in
-/// [`answering`], and tells the source, which drops what it has left of it: what was answered, by its
-/// errno.
+/// [`answering`], and has the source remove what it has left of it: what was answered, by its errno.
 async fn handed_over(
     (source, target): (u8, u8),
     moving: CellMove,
@@ -2000,10 +2061,8 @@ async fn handed_over(
     let moving = &offered(source, moving).await.map_err(errno)?;
     let receiving = || async move { moving.receive(&mut connect(target).await).await };
     answering(target, receiving).await.map_err(errno)?;
-    let telling = || async move { moving.abort(&mut connect(source).await).await };
-    let told = answering(source, telling).await.map(drop).map_err(errno);
-    assert_eq!(told, Err(Some(cladefs::Errno::EEXIST)), "the source doesn't know that it moved");
-    Ok(())
+    let finishing = || async move { moving.finish(&mut connect(source).await).await };
+    answering(source, finishing).await.map(drop).map_err(errno)
 }
 
 /// An ephemeral cell forked on host 1, `host`, of a version of a base there whose block it
@@ -2174,7 +2233,7 @@ fn committing(
 
 /// Board 19631, 19658: AbortCellHandover's answer holds whatever becomes of the hand-over it
 /// raced: a cell it says is kept is the source's for good, with what a guest commits there since,
-/// and one it says moved is the target's.
+/// and one it says moved is the target's, its source's copy removed or there still as it comes back.
 #[madsim::test]
 async fn an_abort_beside_its_hand_over_has_the_last_word() {
     use cladefs::Errno;
@@ -2194,7 +2253,7 @@ async fn an_abort_beside_its_hand_over_has_the_last_word() {
         let offering =
             async move { offered(source, migrating(source, target, child).await?).await };
         let moving = manager.spawn(offering).await.unwrap().unwrap();
-        let received = moving.clone();
+        let (received, finished) = (moving.clone(), moving.clone());
         let handing =
             manager.spawn(async move { received.receive(&mut connect(target).await).await });
         let wait = Duration::from_millis(madsim::rand::random::<u64>() % 3000);
@@ -2217,6 +2276,15 @@ async fn an_abort_beside_its_hand_over_has_the_last_word() {
         let handed = handing.await.unwrap();
         assert_eq!(handed.is_ok(), moved, "round {round}: {handed:?} beside {aborted:?}");
         if moved {
+            if madsim::rand::random() {
+                let finishing = async move {
+                    let finished = &finished;
+                    let finishing =
+                        || async move { finished.finish(&mut connect(source).await).await };
+                    calling(source, finishing).await.map(drop)
+                };
+                assert_eq!(manager.spawn(finishing).await.unwrap(), Ok(()), "round {round}");
+            }
             (source, target) = (target, source);
         }
         let head = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();

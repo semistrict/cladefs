@@ -334,6 +334,23 @@ pub fn cells_marked(node: madsim::task::NodeId, marker: &str) -> BTreeMap<CellId
     marked.filter_map(|(path, stat)| Some((cell_named(path.parent()?)?, stat.len))).collect()
 }
 
+/// The directories of `cell` on the disks of the host `node`: the cell itself, and the copies that a
+/// hand-over staged or left there.
+pub fn dirs_of(node: madsim::task::NodeId, cell: CellId) -> Vec<PathBuf> {
+    let tenant = base32_id::Padded(cell.tenant).to_string();
+    let unnamed = base32_id::Padded(cell.id).to_string();
+    let named = |path: &Path| {
+        let part = |path: Option<&Path>| Some(path?.file_name()?.to_str()?.to_owned());
+        let of_tenant = part(path.parent()).is_some_and(|name| name == tenant)
+            && part(path.parent().and_then(Path::parent)).is_some_and(|name| name == "cells");
+        let name = part(Some(path)).unwrap_or_default();
+        let copy = cladefs_core::copies::parse(&name);
+        of_tenant && (name == unnamed || copy.is_some_and(|(id, _)| id == cell.id))
+    };
+    let disk = host_fs::walk_disk(node).into_keys();
+    disk.filter(|path| named(path)).map(|path| Path::new("/").join(path)).collect()
+}
+
 /// One self-contained simulated cluster of 2..=4 hosts, a manager node, optional GCS & collector
 /// nodes, and clean RAII teardown so repeated coverage-guided runs share one process cleanly.
 pub struct Cluster {

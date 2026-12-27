@@ -312,12 +312,13 @@ Its record says `promoting`: it is ephemeral while no state of it holds a segmen
 **Hand over**: Moving a cell between hosts during live migration by one conditional write of its record, for ephemeral and bucket-backed cells alike.
 The source closes the cell and makes an **offer** of it; the target **stages** a copy, whole and synced; the target's **move** writes the record, naming its own copy.
 Until the move the cell is the source's, after it the target's.
+After it the source **finishes** the hand-over (`FinishCellHandover`), removing the copy it left; before it, a hand-over can be **aborted** (`AbortCellHandover`), which leaves the cell at its source.
 A hand-over is of one cell; a VM's cells move at the same time, by one each: some may move and others not, which the VM manager puts right.
 _Avoid_: take (a bucket cell's, by its head), failover
 
 **Copy** (of a cell): One local directory of a cell, `<CELL>.<COPY>`, under a random ID it is made with and keeps for good.
 The ID of one that a hand-over's target makes says which plan it was made for, by a digest in its lower half.
-The cell's record names the one that is the cell; any other is what a hand-over left, for the **sweep of copies** or `DropCell`.
+The cell's record names the one that is the cell; any other is what a hand-over left, for `FinishCellHandover`, the **sweep of copies** or `DropCell`.
 _Avoid_: replica (Peer WAL's), incarnation (a host's), staging directory
 
 **Offer** (of a cell): What a hand-over's source says of the cell it closed, good for one move: its copy and how many writes its record has had (`swaps`).
@@ -326,7 +327,7 @@ The source's directory holds it as the record `offered`, the target's as `staged
 _Avoid_: reservation, ticket (post-copy's), grant (pre-copy's)
 
 **Sweep of copies**: A daemon's removal of the copies that no cell's record names and no offer standing may yet move to (`cladefs_core::copies`, `cladefsd::copies`).
-It is the only thing that removes a hand-over's leftovers, at boot and from time to time.
+It removes a hand-over's leftovers at boot and from time to time, whether or not anyone finishes the hand-over; but a persistent cell's old copy stays for `FinishCellHandover` or `DropCell`.
 _Avoid_: collection (a bucket's), reap
 
 **Post-copy** (guest memory): Resuming a VM on a peer before all its RAM arrives.

@@ -125,7 +125,24 @@ async fn wait_for_attached_peer(
     }
 }
 
-async fn open_cell_retrying(g: &cladefs::cladefsd::guest::Guest, cell: u64) -> bool {
+/// Opens a cell with `open`, asking again while the backup peer of the host that had it can't be
+/// reached (`EBUSY`), as a VMM does. Any other refusal fails the test.
+/// For an opening that may have to read a replica another host keeps: elsewhere `EBUSY` is a bug,
+/// which asking again would hide.
+pub(super) async fn opened<T, F>(open: impl Fn() -> F) -> T
+where
+    F: Future<Output = Result<T, cladefs::Errno>>,
+{
+    for _ in 0..40 {
+        match open().await {
+            Err(cladefs::Errno::EBUSY) => madsim::time::sleep(Duration::from_millis(25)).await,
+            answer => return answer.unwrap(),
+        }
+    }
+    panic!("the cell's backup peer is never reached");
+}
+
+pub(super) async fn open_cell_retrying(g: &cladefs::cladefsd::guest::Guest, cell: u64) -> bool {
     for _ in 0..40 {
         if g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.is_ok() {
             return true;

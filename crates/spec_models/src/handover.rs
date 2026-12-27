@@ -329,7 +329,8 @@ impl Inc {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum Life {
     Ephemeral,
-    /// Its commits are in the bucket: any host may take it, and `DropCell` alone removes old copies.
+    /// Its commits are in the bucket: any host may take it, and only `FinishCellHandover`
+    /// or `DropCell` removes old copies.
     Persistent,
     /// Deleted by its owner.
     Ended,
