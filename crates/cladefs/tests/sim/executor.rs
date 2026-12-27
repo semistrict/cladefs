@@ -272,6 +272,15 @@ impl ExecCtx {
         }
     }
 
+    /// Before an answer of `host`'s counts, to a call begun at its boot number `boots`: if it booted
+    /// since, the daemon that answered had what the crash before it left, and the crash is noted
+    /// first. One that died, and booted no more yet, had answered before: its answer holds.
+    async fn note_crash_before_answer(&mut self, host: u8, boots: u64) {
+        if self.cluster.state.boots(host) != boots {
+            self.note_unasked_crashes().await;
+        }
+    }
+
     pub(super) fn is_host_down(&self, host: u8) -> bool {
         self.cluster.down_hosts.contains(&host)
     }
@@ -1129,6 +1138,7 @@ impl ExecCtx {
                 return Outcome::Skipped;
             }
             let h = self.model.cells[idx].owner;
+            let boots = self.cluster.state.boots(h);
             let Ok(mut cli) = self.connect_on_manager(h).await else {
                 return Outcome::GaveUp;
             };
@@ -1138,8 +1148,7 @@ impl ExecCtx {
             };
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.sync_cell(req)).await {
                 Ok(Ok(_)) => {
-                    // Of what a host that died and booted since this began still had.
-                    self.note_unasked_crashes().await;
+                    self.note_crash_before_answer(h, boots).await;
                     self.model.cells[idx].promote_all_to_cold();
                     Outcome::Done
                 }
@@ -1193,6 +1202,7 @@ impl ExecCtx {
             let cell_id = self.model.cells[idx].cell;
             // MakeVersion requires no uncommitted guest writes open on the cell.
             self.close_open_guest_for_cell(cell_id).await;
+            let boots = self.cluster.state.boots(h);
             let Ok(mut cli) = self.connect_on_manager(h).await else {
                 return Outcome::GaveUp;
             };
@@ -1204,8 +1214,7 @@ impl ExecCtx {
             match madsim::time::timeout(STEP_RPC_TIMEOUT, cli.make_version(req)).await {
                 Ok(Ok(resp)) => {
                     let made = resp.into_inner().version;
-                    // Of what a host that died and booted since this began still had.
-                    self.note_unasked_crashes().await;
+                    self.note_crash_before_answer(h, boots).await;
                     self.model.cells[idx].version_made(made, keep_last % 4);
                     self.observer().milestone("version_made");
                     Outcome::Done
